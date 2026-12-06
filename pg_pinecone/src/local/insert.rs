@@ -274,7 +274,7 @@ unsafe fn bump_inserted_count(index: pg_sys::Relation, meta: &MetaPage) -> u64 {
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let new_count = metapage::bump_inserted_on_page(page);
@@ -330,7 +330,7 @@ unsafe fn append_to_chain(
             // `scan::scan_list`'s identical guard — a corrupt/cyclic chain
             // must ERROR here, not hold this record's exclusive page locks
             // in an uninterruptible spin.
-            pg_sys::check_for_interrupts!();
+            pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
                 error!(
@@ -345,7 +345,7 @@ unsafe fn append_to_chain(
                 pg_sys::ReadBufferMode::RBM_NORMAL,
                 std::ptr::null_mut(),
             );
-            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
             let page = pg_sys::BufferGetPage(buffer);
             let contents = pg_sys::PageGetContents(page) as *const u8;
             let buf = std::slice::from_raw_parts(contents, metapage::usable_page_bytes());

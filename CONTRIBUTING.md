@@ -34,11 +34,11 @@ the upgrade path consistent across releases.
 This section is for contributors a maintainer has asked to open a pull request. To install
 pg_pinecone and use it, follow the [quickstart](https://docs.pinecone.io/guides/pg-pinecone/quickstart) instead.
 
-You need PostgreSQL 17 or 18, Rust, and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.19.2:
+You need PostgreSQL 17, 18 or 19, Rust 1.99.1+, and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1:
 
 ```bash
-cargo install cargo-pgrx --version 0.19.2 --locked
-cargo pgrx init --pg17=download          # or point --pg17/--pg18 at an existing pg_config
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo pgrx init --pg17=download          # or point --pg17/--pg18/--pg19 at an existing pg_config
 ./scripts/install-pgvector.sh            # pgvector into the pgrx-managed Postgres
 ```
 
@@ -46,7 +46,7 @@ Before you push:
 
 ```bash
 cargo test -p pg_pinecone-client            # client crate, no Postgres
-cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18 likewise)
+cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -54,9 +54,9 @@ When you open the pull request:
 
 - Target `main`, link the issue, and keep the title and description short.
 - Fill in the [PR checklist](.github/pull_request_template.md). Schema changes need an upgrade
-  script with `upgrade-test` green, and a touched `#[pg_extern]` keeps its C symbol and call shape
+  script that passes `scripts/upgrade-drill.sh`, and a touched `#[pg_extern]` keeps its C symbol and call shape
   until a script drops it.
-- CI must be green (`pgrx-tests`, `upgrade-test`, `lint`, `client-tests`) before merge.
+- CI must be green (`pgrx-tests`, `docker-pg19`, `lint`, `client-tests`) before merge.
 
 Two kinds of changes have extra rules. If your change touches the schema or on-disk format, read the
 [upgrade-script rules](docs/contributing.md#schema-changes-and-upgrade-scripts). If it touches

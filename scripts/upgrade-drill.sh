@@ -15,9 +15,9 @@
 #   ./scripts/upgrade-drill.sh <base-tag> [pg_config]
 # Exits non-zero on the first difference. Needs gh (tarball download), cargo-pgrx, python3, curl; no
 # Pinecone key is ever set. Replaces pg_pinecone files in <pg_config>'s pkglibdir/sharedir (via sudo if
-# needed): never aim it at a live server. CI's base is `scripts/upgrade/pick-base.py derive` (the latest
+# needed): never aim it at a live server. The usual base is `scripts/upgrade/pick-base.py derive` (the latest
 # release below this tree's version); the drill refuses a base without an upgrade script path to this tree.
-# Env: UPGRADE_ORDER = restart-first (default, the only order CI runs: restart onto the new library, whose
+# Env: UPGRADE_ORDER = restart-first (default: restart onto the new library, whose
 # worker idles until the UPDATE) or update-first (UPDATE while the old library still runs, then restart;
 # local only: it fails once a script creates a C function the preloaded library lacks);
 # UPGRADE_BASE_DIR (tarball cache, default /tmp/pg_pinecone-upgrade-base); UPGRADE_BASE_TARBALL (use this

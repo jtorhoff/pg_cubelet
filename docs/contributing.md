@@ -7,7 +7,7 @@ From 0.10.0 on, a release upgrades in place: install the new files, restart Post
 `pinegres` (renamed in 0.10.0: a reinstall), so v0.10.0 is the first base. Anything that changes
 what `CREATE EXTENSION` builds (a table, column, constraint, index, event trigger, view, function
 signature or body in SQL, an operator class) needs a line in the upgrade script of the cycle, or the
-upgraded catalog stops matching a fresh install. CI says so (`upgrade-test`, below).
+upgraded catalog stops matching a fresh install. The upgrade drill says so (below).
 
 ### Where the script lives
 
@@ -17,7 +17,7 @@ the release tarballs carry them. Postgres chains hops (0.10.0 to 0.12.0 runs bot
 
 The first PR of a cycle bumps `pg_pinecone/Cargo.toml` and `pg_pinecone-client/Cargo.toml` (and the lockfile):
 `default_version` in the control file follows the crate version, and main is that release's line from then
-on. The same PR adds `pg_pinecone--<last release>--<new>.sql` (empty is fine): CI upgrades from the latest
+on. The same PR adds `pg_pinecone--<last release>--<new>.sql` (empty is fine): the drill upgrades from the latest
 release tag below the crate version (`scripts/upgrade/pick-base.py derive`) and fails, naming the file, when
 that script is missing.
 
@@ -87,16 +87,15 @@ has to follow the restart immediately. Within a cycle:
    proposal: SQL for functions, event triggers, views and indexes; `CHECK BY HAND` for tables; a list of
    operators, opclasses, types and the access method only a human can write. Nothing is applied for you.
 3. Copy what applies into `pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql`.
-4. Run the drill: `scripts/upgrade-drill.sh v0.10.0 [pg_config]` (CI's base is
+4. Run the drill: `scripts/upgrade-drill.sh v0.10.0 [pg_config]` (the usual base is
    `scripts/upgrade/pick-base.py derive`; `UPGRADE_BASES=<tag>` overrides it). It builds this tree with
    `cargo pgrx package`, replaces pg_pinecone files in that Postgres install (never aim it at a live server) and
    needs pgvector there (`scripts/install-pgvector.sh`). `UPGRADE_ORDER=update-first` runs the old order: it
    fails as soon as the script creates a C function.
 
-### What `upgrade-test` checks
+### What the upgrade drill checks
 
-For Postgres 17 and 18, from the latest release below this version, on a scratch cluster against a fake
-Pinecone:
+For the given `pg_config`, from the base release's tarball, on a scratch cluster against a fake Pinecone:
 
 - installs the released tarball (checked against its `.sha256`; a missing one fails the drill unless
   `UPGRADE_ALLOW_UNVERIFIED=1`, for local runs) and builds a fixture (a promoted table, a partition-column table, an
@@ -129,8 +128,7 @@ Pinecone:
   `create_index` built survives `REINDEX CONCURRENTLY` and goes with `DROP INDEX` (the update deletes the one the base
   kept); the `track()`ed table keeps its row.
 
-CI runs restart-first only, on x86_64 Linux: macOS is drilled by hand, linux-arm64 (also a release tarball)
-not at all.
+CI does not run the drill; it runs by hand.
 
 ## Live tests
 
@@ -151,20 +149,3 @@ from any proprietary or third-party implementation". When you add such a module:
   third party is needed, review its licence first and attribute it in the file and in `LICENSE`'s notices.
 - Test the math against an independent evaluation (the f64 oracle in `local/testkit.rs` is written from the
   formulas, with no code shared with the implementation), not against the implementation's own output.
-
-## Postgres.app package
-
-Each `v*` release builds `pg_pinecone-pg18-<version>.pkg` (PostgreSQL 18, Apple silicon), signs and
-notarizes it as Pinecone Systems Inc, and attaches it to the release. The signing secrets live in the
-`postgresapp-signing` environment; without them the job skips with a warning and the release ships
-without the package.
-
-- **Release day:** the run pauses at `sign (postgres.app pg18 arm64)` until a required reviewer
-  approves it, and the release stays a draft until then.
-- **Postgres.app listing:** [postgresapp.com/extensions](https://postgresapp.com/extensions/) reads
-  `docs/_data/extensions/18/pg_pinecone.json` in PostgresApp/PostgresApp. To point it at a new
-  release, open a PR there bumping `version` and `download_url`. Its maintainer merges these by hand,
-  so bump it occasionally, not on every release.
-- **Renewal:** the Developer ID certificates expire in December 2027. The Apple Account Holder issues
-  new ones, each from its own certificate signing request; rebuild the two `.p12` files and update
-  the `APPLE_DEVELOPER_ID_*_CERT` and `APPLE_CERT_PASSWORD` secrets.

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **PostgreSQL 19.** Supported next to 17 and 18; the Dockerfile builds 19 by default. pgrx moves to 0.20.1
+  (Rust 1.99.1+), so source builds need `cargo-pgrx` 0.20.1. PGXN recommends pgvector 0.8.7. No catalog
+  change.
+- **No release or Docker publish workflows.** Nothing in this repo builds, signs or publishes release
+  tarballs, the SBOM, the PGXN upload or Docker images anymore.
+- **No more Postgres.app package.** Releases no longer include the Postgres.app installer
+  (`pg_pinecone-pg18-<version>.pkg`).
+
 ## 0.13.0 — 2026-11-16
 
 - **`pinecone.doctor()`: a one-call setup and health check.** One row per check (`check_name`, `status` of

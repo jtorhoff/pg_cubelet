@@ -14,11 +14,11 @@ workspace of two crates: `pg_pinecone` (the extension) and `pg_pinecone-client` 
 ```bash
 cargo test -p pg_pinecone-client            # client crate, no Postgres needed
 ./scripts/install-pgvector.sh            # one-time: pgvector into the pgrx-managed Postgres
-cd pg_pinecone && cargo pgrx test pg17      # extension tests incl. e2e vs a mock (pg18 likewise)
+cd pg_pinecone && cargo pgrx test pg17      # extension tests incl. e2e vs a mock (pg18, pg19 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-CI required checks: `pgrx-tests-pg17/pg18`, `upgrade-test-pg17/pg18`, `lint`, `client-tests`.
+CI required checks: `pgrx-tests-pg19`, `docker-pg19`, `lint`, `client-tests`.
 Main requires green CI; don't merge red.
 
 Diagnosing an install: `SELECT * FROM pinecone.doctor()` (`remote => false` makes no request) lists
@@ -29,7 +29,7 @@ error about setup, credentials or reachability should point at it.
 ## Invariants that bite
 
 - **Upgrades are in place from 0.10.0 on** (the rename from `pinegres` was the last clean break). Anything that changes what `CREATE EXTENSION`
-  builds needs a line in `pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql`, or `upgrade-test` fails.
+  builds needs a line in `pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql`, or `scripts/upgrade-drill.sh` fails.
   Full rules in [docs/contributing.md](docs/contributing.md).
 - **Don't break a shipped `#[pg_extern]`.** Its C symbol and call shape must stay until an
   upgrade script drops it. New SQL signature = new Rust function, not a changed one.
