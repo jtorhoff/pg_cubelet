@@ -498,7 +498,7 @@ fn calibrate_defaults(
         workers: parallelism,
     };
     let interrupt = || {
-        pg_sys::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     };
     let outcome = match drawn {
         Some(drawn) => {
@@ -778,7 +778,7 @@ unsafe fn write_page(index: pg_sys::Relation, body: &[u8]) {
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
 
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(
@@ -832,7 +832,7 @@ pub(crate) unsafe fn test_overwrite_directory_entry(
             pg_sys::ReadBufferMode::RBM_NORMAL,
             std::ptr::null_mut(),
         );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let contents = pg_sys::PageGetContents(page) as *mut u8;

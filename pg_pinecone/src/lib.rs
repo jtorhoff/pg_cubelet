@@ -980,7 +980,7 @@ mod pinecone {
         docs_outbox::flush(
             tbl.oid(),
             &catalog::display_name(&tbl),
-            tbl.name(),
+            &tbl.name(),
             timeout_ms,
         )
     }
@@ -1023,7 +1023,7 @@ mod pinecone {
             name!(failed_at, TimestampWithTimeZone),
         ),
     > {
-        let rows = docs_outbox::failed_docs(tbl.oid(), &catalog::display_name(&tbl), tbl.name());
+        let rows = docs_outbox::failed_docs(tbl.oid(), &catalog::display_name(&tbl), &tbl.name());
         TableIterator::new(rows.into_iter().map(|d| (d.id, d.error, d.failed_at)))
     }
 
@@ -1742,7 +1742,7 @@ mod tests {
     /// Regression test: `backend::interruptible_sleep` (the sleep fn
     /// `pinecone.promote`'s client uses for retry backoff / `wait_index_ready`
     /// polling) must still sleep for ~the full requested duration despite
-    /// slicing it into ≤100ms chunks and calling `check_for_interrupts!`
+    /// slicing it into ≤100ms chunks and calling `check_for_interrupts()`
     /// between them — run inside a real backend (unlike a plain `#[test]`,
     /// which has no valid Postgres interrupt state for that macro to read).
     #[pg_test]
@@ -3327,6 +3327,8 @@ mod tests {
         assert_eq!(still_there, 20, "table must survive the injection attempt");
     }
 
+    // PG19 refuses `standard_conforming_strings = off`, so this session can't exist there.
+    #[cfg(not(feature = "pg19"))]
     #[pg_test]
     fn topk_filter_backslash_value_is_safe_when_scs_is_off() {
         create_extension_vector();
@@ -19814,6 +19816,8 @@ mod tests {
                 message_level: pg_sys::DEBUG2 as i32,
                 num_heap_tuples: 3.0,
                 strategy: std::ptr::null_mut(),
+                #[cfg(feature = "pg19")]
+                is_autovacuum: false,
             };
             pg_sys::index_bulk_delete(
                 &mut info,
@@ -27220,11 +27224,7 @@ mod tests {
             .split_once(':')
             .map(|(b, o)| (b.parse::<u32>().unwrap(), o.parse::<u16>().unwrap()))
             .expect("block:offset");
-        let mut tid = pg_sys::ItemPointerData {
-            ip_blkid: pg_sys::BlockIdData { bi_hi: 0, bi_lo: 0 },
-            ip_posid: 0,
-        };
-        pgrx::itemptr::item_pointer_set_all(&mut tid, block, offset);
+        let tid = crate::local::scan::tid_of((block, offset));
         let index_oid =
             Spi::get_one::<pg_sys::Oid>(&format!("SELECT '{table}_idx'::regclass::oid"))
                 .expect("index oid query")
@@ -48509,7 +48509,7 @@ mod tests {
                     pg_sys::ReadBufferMode::RBM_NORMAL,
                     std::ptr::null_mut(),
                 );
-                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+                pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
                 let contents = pg_sys::PageGetContents(pg_sys::BufferGetPage(buffer)) as *const u8;
                 let buf = std::slice::from_raw_parts(
                     contents,
@@ -51818,7 +51818,7 @@ pub mod pg_test {
             "full_page_writes = off",
         ];
         // PG17 does not know `io_method` and would not start.
-        #[cfg(feature = "pg18")]
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
         opts.push("io_method = 'sync'");
         // `scripts/smoke.sh` runs `live_worker_drain` as its own isolated
         // `cargo pgrx test` invocation (a fresh cluster, one test), so it's

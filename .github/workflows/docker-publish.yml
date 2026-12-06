@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -112,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -133,7 +133,7 @@ jobs:
           tags=(-t "${IMAGE}:${VERSION}-pg${{ matrix.pg }}")
           if [ "$MOVE_LATEST" = true ]; then
             tags+=(-t "${IMAGE}:pg${{ matrix.pg }}")
-            [ "${{ matrix.pg }}" = 18 ] && tags+=(-t "${IMAGE}:latest")
+            [ "${{ matrix.pg }}" = 19 ] && tags+=(-t "${IMAGE}:latest")
           fi
           docker buildx imagetools create "${tags[@]}" \
             $(for d in *; do echo "${IMAGE}@sha256:$d"; done)

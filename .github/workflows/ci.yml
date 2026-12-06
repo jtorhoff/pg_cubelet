@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
     steps:
       - uses: actions/checkout@v7
       - name: Runner CPU
@@ -77,11 +77,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}
+          key: cargo-pgrx-0.20.1-${{ runner.os }}
 
       - name: Install cargo-pgrx
         if: steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-pgrx --version 0.19.2 --locked --force
+        run: cargo install cargo-pgrx --version 0.20.1 --locked --force
 
       - name: cargo pgrx init
         run: cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
@@ -106,6 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # 19 joins once a release ships a pg19 tarball to upgrade from.
         pg: [17, 18]
     env:
       GH_TOKEN: ${{ github.token }}
@@ -153,11 +154,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.19.2-${{ runner.os }}
+          key: cargo-pgrx-0.20.1-${{ runner.os }}
 
       - name: Install cargo-pgrx
         if: env.UPGRADE_BASES != '' && steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-pgrx --version 0.19.2 --locked --force
+        run: cargo install cargo-pgrx --version 0.20.1 --locked --force
 
       - name: cargo pgrx init
         if: env.UPGRADE_BASES != ''

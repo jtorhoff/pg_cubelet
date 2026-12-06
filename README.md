@@ -37,23 +37,20 @@ to switch between them.
 
 ## Quickstart
 
-**Requirements:** PostgreSQL 17 or 18, superuser access, and [pgvector][pgvector] installed on the
+**Requirements:** PostgreSQL 17, 18 or 19, superuser access, and [pgvector][pgvector] installed on the
 server.
 
-Install it one of four ways:
+Install it one of three ways:
 
 - **Prebuilt release**: download the archive for your platform and Postgres version from the
   [releases page](https://github.com/pinecone-io/pg_pinecone/releases) and copy its files into your
   Postgres installation, as step 1 of the [quickstart][quickstart] shows.
-- **Postgres.app** (PostgreSQL 18, Apple silicon): download `pg_pinecone-pg18-<version>.pkg` from the
-  [releases page](https://github.com/pinecone-io/pg_pinecone/releases), open it, and restart the
-  server.
 - **Docker**: [`pineconeteam/pg_pinecone`](https://hub.docker.com/r/pineconeteam/pg_pinecone) is the
   [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image with `pg_pinecone` added.
-  `pg17`, `pg18`, and `latest` track the current release (`latest` is Postgres 18):
+  `pg17`, `pg18`, `pg19`, and `latest` track the current release (`latest` is Postgres 19):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17`
   (add `-c shared_preload_libraries=pg_pinecone` for the `remote` engine).
-- **PGXN**: with Rust, cargo-pgrx 0.19.2, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
+- **PGXN**: with Rust, cargo-pgrx 0.20.1, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
   `pgxn install pg_pinecone` builds the [PGXN release](https://pgxn.org/dist/pg_pinecone/) for the
   `pg_config` on your `PATH`.
 
@@ -102,8 +99,8 @@ pass its path to `--pg-config`).
 ```bash
 git clone https://github.com/pinecone-io/pg_pinecone.git
 cd pg_pinecone/pg_pinecone
-cargo install cargo-pgrx --version 0.19.2 --locked
-cargo pgrx init --pg17 "$(which pg_config)"   # use --pg18 for PostgreSQL 18
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo pgrx init --pg17 "$(which pg_config)"   # --pg18/--pg19 for PostgreSQL 18/19
 cargo pgrx install --release                  # builds and installs into that Postgres
 ```
 
@@ -113,7 +110,7 @@ own CPU, so it runs anywhere you build it. For running the tests, see [CONTRIBUT
 
 ## Verifying releases
 
-Release tarballs, the source zip, the Postgres.app package, and the SBOM
+Release tarballs, the source zip, and the SBOM
 (`pg_pinecone-<version>.cdx.json`) carry GitHub build-provenance attestations. The Docker
 images are also signed with keyless cosign. Pin the signer to this repo's release workflows
 on `main` or a `v*` tag; a run from any other branch is not a release.

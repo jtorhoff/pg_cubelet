@@ -1,21 +1,19 @@
 name: Release
 
 # Cut a release by pushing a v* tag (e.g. `git tag v0.2.1 && git push --tags`).
-# Builds a packaged pg_pinecone extension per OS/arch and Postgres major (17, 18),
+# Builds a packaged pg_pinecone extension per OS/arch and Postgres major (17, 18, 19),
 # smoke-tests each tarball on its Postgres, attaches the tarballs to a draft
 # GitHub release, then publishes it (draft so uploads work under immutable
 # releases, which lock a release on publish). workflow_dispatch re-runs the build against an existing tag; it refuses to replace
 # assets already attached to that release unless `overwrite` is set (a re-run of a tag push's own
-# run replaces its earlier upload). postgresapp-sign also attaches
-# pg_pinecone-pg18-<version>.pkg; a notarization failure does not block the tarball upload.
+# run replaces its earlier upload).
 # pgxn-release uploads the source zip to PGXN. PGXN will not replace a version, so a
 # repeat of the same tag leaves the existing PGXN release in place. A missing
 # credential or a PGXN failure does not block the tarball upload.
 #
-# Dry run: a PR touching this file, the smoke script, packaging/postgresapp, or the
-# PGXN packaging also runs the full six-leg build matrix (same jobs, same matrix),
-# the unsigned Postgres.app build, and `make pgxn-zip`, but skips
-# create-release/upload/publish/postgresapp-sign/pgxn-release
+# Dry run: a PR touching this file, the smoke script, or the PGXN packaging also runs the
+# full nine-leg build matrix (same jobs, same matrix) and `make pgxn-zip`, but skips
+# create-release/upload/publish/pgxn-release
 # — it never touches a real release. This exists because v0.5.0 shipped a
 # release.yml change (per-arch RUSTFLAGS) that broke both arm64 legs, and the
 # matrix only ever builds at tag time, so nothing caught it pre-tag. Now editing
@@ -31,15 +29,14 @@ name: Release
 # matching the crate version.
 #
 # The build runs PR-controlled code (build scripts, proc-macros, the smoke script), so it gets
-# a read-only token that is not persisted in .git/config. Only create-release, upload, publish, and
-# postgresapp-sign hold `contents: write`. None of them run on a PR. postgresapp-sign does run
-# packaging scripts, but only on a tag or a dispatch. pgxn-release uploads to PGXN on a tag
+# a read-only token that is not persisted in .git/config. Only create-release, upload, and publish
+# hold `contents: write`. None of them run on a PR. pgxn-release uploads to PGXN on a tag
 # or a dispatch; it does not run on a PR, and its password lives on the `pgxn` environment.
 on:
   push:
     tags: ['v*']
   pull_request:
-    paths: ['.github/workflows/release.yml', 'scripts/release-smoke.sh', 'Dockerfile', '.dockerignore', 'packaging/postgresapp/**', 'Makefile', 'META.json.in', '.gitattributes']
+    paths: ['.github/workflows/release.yml', 'scripts/release-smoke.sh', 'Dockerfile', '.dockerignore', 'Makefile', 'META.json.in', '.gitattributes']
   workflow_dispatch:
     inputs:
       tag:
@@ -55,7 +52,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PGRX_VERSION: 0.19.2
+  PGRX_VERSION: 0.20.1
   IMAGE: pineconeteam/pg_pinecone
   # No real tag on a dry-run PR — "dry-run" is a safe, slash-free stand-in
   # (it only ever names a build artifact that never reaches a release).
@@ -150,7 +147,7 @@ jobs:
       fail-fast: false
       matrix:
         # platform x pg; each include entry attaches that platform's runner and flags.
-        pg: [17, 18]
+        pg: [17, 18, 19]
         platform: [linux-x86_64, linux-arm64, darwin-arm64]
         include:
           # rustflags: the x86_64 artifact must NOT build at Rust's generic
@@ -253,7 +250,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Attaches the tarballs and SBOM to the release once all six legs passed, with their
+  # Attaches the tarballs and SBOM to the release once all nine legs passed, with their
   # attestations. Holds the write token, runs no repo code (no checkout), never runs on a PR.
   upload:
     if: github.event_name != 'pull_request'
@@ -298,13 +295,12 @@ jobs:
           fi
           gh release upload "$RELEASE_TAG" dist/* "${flags[@]}"
 
-  # Flips the draft live once the tarballs are up (and the Postgres.app package,
-  # when the sign job produced one). The tarball upload must have succeeded; the
-  # signed package and the PGXN upload are best-effort, so a skipped or failed
-  # sign or PGXN job still ships.
+  # Flips the draft live once the tarballs are up. The tarball upload must have
+  # succeeded; the PGXN upload is best-effort, so a skipped or failed PGXN job
+  # still ships.
   publish:
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.upload.result == 'success' }}
-    needs: [upload, postgresapp-sign, pgxn-release]
+    needs: [upload, pgxn-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -314,215 +310,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release edit "$RELEASE_TAG" --draft=false --latest="${{ github.event_name == 'push' && env.PRERELEASE != 'true' }}"
-
-  # Unsigned Postgres.app build. Runs on a PR dry run too. No signing secrets:
-  # the signed package is a separate job so a pull request cannot read them.
-  postgresapp:
-    name: package (postgres.app pg18 arm64)
-    needs: create-release
-    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
-    runs-on: macos-26
-    outputs:
-      present: ${{ steps.present.outputs.present }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name != 'pull_request' && env.RELEASE_TAG || '' }}
-          persist-credentials: false
-      # A dispatch for a tag older than this job has no packaging/postgresapp:
-      # skip the build, and the sign job with it, instead of failing the run.
-      - id: present
-        run: |
-          if [ -f packaging/postgresapp/build.zsh ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::$RELEASE_TAG has no packaging/postgresapp; skipping the Postgres.app package"
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.present.outputs.present == 'true'
-      - uses: Swatinem/rust-cache@v2
-        if: steps.present.outputs.present == 'true'
-        with:
-          key: pg18-postgresapp
-
-      # The pg18-only disk image, not the combined 14-through-18 image, which
-      # also ends in -18.dmg.
-      - name: Install Postgres.app
-        if: steps.present.outputs.present == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          ASSET=$(gh release view --repo PostgresApp/PostgresApp --json assets \
-            --jq '[.assets[].name | select(test("^Postgres-[0-9.]+-18\\.dmg$"))][0]')
-          if [ -z "$ASSET" ] || [ "$ASSET" = "null" ]; then
-            echo "no PostgreSQL 18 Postgres.app disk image on the latest release" >&2
-            exit 1
-          fi
-          echo "Downloading $ASSET"
-          gh release download --repo PostgresApp/PostgresApp --pattern "$ASSET" --output postgres.dmg
-          MOUNT=$(hdiutil attach -nobrowse -noverify -noautoopen postgres.dmg | tail -1 | awk '{print $3}')
-          if [ ! -d "$MOUNT/Postgres.app" ]; then
-            echo "Postgres.app not found at $MOUNT" >&2
-            exit 1
-          fi
-          cp -R "$MOUNT/Postgres.app" /Applications/Postgres.app
-          hdiutil detach "$MOUNT"
-          /Applications/Postgres.app/Contents/Versions/18/bin/pg_config --version
-
-      - name: Install cargo-pgrx
-        if: steps.present.outputs.present == 'true'
-        run: cargo install cargo-pgrx --version "$PGRX_VERSION" --locked
-
-      - name: Build unsigned install root
-        if: steps.present.outputs.present == 'true'
-        id: build
-        run: |
-          set -euo pipefail
-          SIGN=0 packaging/postgresapp/build.zsh
-          root=$(cat target/postgresapp-install-root.txt)
-          echo "root=$root" >> "$GITHUB_OUTPUT"
-
-      - name: Smoke against Postgres.app
-        if: steps.present.outputs.present == 'true'
-        run: packaging/postgresapp/smoke.sh "${{ steps.build.outputs.root }}"
-
-      # upload-artifact zips files as mode 644. A tar keeps the build's modes
-      # for the sign job's pkgbuild.
-      - name: Tar install root
-        if: steps.present.outputs.present == 'true'
-        run: COPYFILE_DISABLE=1 tar -C "${{ steps.build.outputs.root }}" -czf postgresapp-install-root.tar.gz .
-
-      - uses: actions/upload-artifact@v7
-        if: steps.present.outputs.present == 'true'
-        with:
-          name: postgresapp-pg18-arm64
-          path: postgresapp-install-root.tar.gz
-          if-no-files-found: error
-          retention-days: 7
-
-  # Sign and notarize on a Mac. Does not gate `upload`: tarballs still publish
-  # if Apple notarization fails. Re-run the failed job to retry; that does not
-  # pass through create-release again.
-  postgresapp-sign:
-    name: sign (postgres.app pg18 arm64)
-    needs: [create-release, postgresapp]
-    if: github.event_name != 'pull_request' && needs.create-release.result == 'success' && needs.postgresapp.result == 'success' && needs.postgresapp.outputs.present == 'true'
-    runs-on: macos-26
-    environment: postgresapp-signing
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      # Until the environment holds the Apple secrets, skip with a warning
-      # instead of failing every release run.
-      - id: secrets
-        env:
-          APPLE_DEVELOPER_ID_APPLICATION_CERT: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERT }}
-          APPLE_DEVELOPER_ID_INSTALLER_CERT: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CERT }}
-          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-        run: |
-          missing=()
-          for name in APPLE_DEVELOPER_ID_APPLICATION_CERT APPLE_DEVELOPER_ID_INSTALLER_CERT APPLE_CERT_PASSWORD \
-                      APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8; do
-            [ -n "${!name}" ] || missing+=("$name")
-          done
-          if [ ${#missing[@]} -eq 0 ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::postgresapp-signing is missing ${missing[*]}; no Postgres.app package for $RELEASE_TAG"
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: actions/checkout@v7
-        if: steps.secrets.outputs.ready == 'true'
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-          persist-credentials: false
-
-      - uses: actions/download-artifact@v8
-        if: steps.secrets.outputs.ready == 'true'
-        with:
-          name: postgresapp-pg18-arm64
-          path: postgresapp-artifact
-
-      - name: Untar install root
-        if: steps.secrets.outputs.ready == 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p install-root
-          COPYFILE_DISABLE=1 tar -xzf postgresapp-artifact/postgresapp-install-root.tar.gz -C install-root
-
-      # Secrets live on the postgresapp-signing environment (v* tags and the
-      # default branch). Certs and the API key are base64. A pull-request ref
-      # matches neither rule, so PR code cannot read them.
-      - name: Import Apple Developer ID certificates
-        if: steps.secrets.outputs.ready == 'true'
-        env:
-          APPLE_DEVELOPER_ID_APPLICATION_CERT: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_CERT }}
-          APPLE_DEVELOPER_ID_INSTALLER_CERT: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CERT }}
-          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-        run: |
-          set -euo pipefail
-          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          echo "$APPLE_DEVELOPER_ID_APPLICATION_CERT" | base64 --decode > "$RUNNER_TEMP/application.p12"
-          echo "$APPLE_DEVELOPER_ID_INSTALLER_CERT" | base64 --decode > "$RUNNER_TEMP/installer.p12"
-          security import "$RUNNER_TEMP/application.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security import "$RUNNER_TEMP/installer.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          rm -f "$RUNNER_TEMP/application.p12" "$RUNNER_TEMP/installer.p12"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-
-      - name: Sign, package, and notarize
-        if: steps.secrets.outputs.ready == 'true'
-        env:
-          SIGN: "1"
-          INSTALL_ROOT: ${{ github.workspace }}/install-root
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-        run: packaging/postgresapp/build.zsh
-
-      - name: Locate the package
-        if: steps.secrets.outputs.ready == 'true'
-        id: pkg
-        run: |
-          set -euo pipefail
-          version=$(grep -m1 '^version' pg_pinecone/Cargo.toml | cut -d'"' -f2)
-          pkg="target/pg_pinecone-pg18-${version}.pkg"
-          test -f "$pkg"
-          echo "path=$pkg" >> "$GITHUB_OUTPUT"
-
-      - name: Attest build provenance
-        if: steps.secrets.outputs.ready == 'true'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ steps.pkg.outputs.path }}
-
-      - name: Upload package to the release
-        if: steps.secrets.outputs.ready == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OVERWRITE: ${{ inputs.overwrite }}
-          PKG: ${{ steps.pkg.outputs.path }}
-        run: |
-          set -euo pipefail
-          pkg="$PKG"
-          flags=()
-          if [ "$GITHUB_EVENT_NAME" = push ] || [ "$OVERWRITE" = true ]; then
-            flags+=(--clobber)
-          fi
-          # bash 3.2 on macOS: an empty array is unbound under set -u.
-          gh release upload "$RELEASE_TAG" "$pkg" ${flags[@]+"${flags[@]}"}
 
   # Source zip PGXN indexes. Runs on a PR dry run too: `make pgxn-zip` does not
   # compile, and it does not upload. A tag older than this packaging skips it.
@@ -668,7 +455,7 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          build-args: PG_MAJOR=17
+          build-args: PG_MAJOR=19
           platforms: linux/amd64
           push: false
 
@@ -682,7 +469,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -749,7 +536,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -770,7 +557,7 @@ jobs:
           # tag or a pre-release must not retarget them.
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$PRERELEASE" != true ]; then
             tags+=(-t "${IMAGE}:pg${{ matrix.pg }}")
-            [ "${{ matrix.pg }}" = 18 ] && tags+=(-t "${IMAGE}:latest")
+            [ "${{ matrix.pg }}" = 19 ] && tags+=(-t "${IMAGE}:latest")
           fi
           digests=()
           for d in *; do

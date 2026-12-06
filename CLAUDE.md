@@ -14,11 +14,11 @@ workspace of two crates: `pg_pinecone` (the extension) and `pg_pinecone-client` 
 ```bash
 cargo test -p pg_pinecone-client            # client crate, no Postgres needed
 ./scripts/install-pgvector.sh            # one-time: pgvector into the pgrx-managed Postgres
-cd pg_pinecone && cargo pgrx test pg17      # extension tests incl. e2e vs a mock (pg18 likewise)
+cd pg_pinecone && cargo pgrx test pg17      # extension tests incl. e2e vs a mock (pg18, pg19 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-CI required checks: `pgrx-tests-pg17/pg18`, `upgrade-test-pg17/pg18`, `lint`, `client-tests`.
+CI required checks: `pgrx-tests-pg17/pg18/pg19`, `upgrade-test-pg17/pg18`, `lint`, `client-tests`.
 Main requires green CI; don't merge red.
 
 Diagnosing an install: `SELECT * FROM pinecone.doctor()` (`remote => false` makes no request) lists
