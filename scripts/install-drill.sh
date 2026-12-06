@@ -5,7 +5,7 @@
 # Against the shared pgrx pg17 instance this proves, end to end:
 #   1. `cargo pgrx install` writes the base-install script as
 #      `pg_pinecone--<crate version>.sql` into the sharedir (the release artifact's
-#      filename — see .github/workflows/release.yml).
+#      filename).
 #   2. `CREATE EXTENSION pg_pinecone` installs at exactly that version.
 #   3. the core schema objects exist (pinecone.tables / pinecone.outbox /
 #      pinecone.status()).

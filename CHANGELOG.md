@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- **PostgreSQL 19.** Release tarballs and a Docker `pg19` image next to 17 and 18; Docker `latest` moves to
+- **PostgreSQL 19.** Supported next to 17 and 18, with a Docker `pg19` image; Docker `latest` moves to
   Postgres 19. pgrx moves to 0.20.1 (Rust 1.99.1+), so source builds need `cargo-pgrx` 0.20.1. PGXN
   recommends pgvector 0.8.7. No catalog change.
+- **No release workflow.** A `v*` tag no longer builds, signs or publishes release tarballs, the SBOM, the
+  PGXN upload or Docker images. Publish images with the `Docker publish` workflow.
 - **No more Postgres.app package.** Releases no longer include the Postgres.app installer
   (`pg_pinecone-pg18-<version>.pkg`).
 

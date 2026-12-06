@@ -1,8 +1,7 @@
 name: Docker publish
 
-# Manual image publish from the checked-out tree, for versions whose tag
-# predates the Dockerfile (backfill) or to rebuild an image. The release
-# workflow publishes images automatically for new tags; this is the escape hatch.
+# Manual image publish from the checked-out tree: a new version, a version whose
+# tag predates the Dockerfile (backfill), or a rebuild.
 on:
   workflow_dispatch:
     inputs:
