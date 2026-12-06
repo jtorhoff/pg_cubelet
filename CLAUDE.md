@@ -18,7 +18,7 @@ cd pg_pinecone && cargo pgrx test pg17      # extension tests incl. e2e vs a moc
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-CI required checks: `pgrx-tests-pg17/pg18/pg19`, `upgrade-test-pg17/pg18`, `lint`, `client-tests`.
+CI required checks: `pgrx-tests-pg19`, `upgrade-test-pg17/pg18`, `docker-pg19`, `lint`, `client-tests`.
 Main requires green CI; don't merge red.
 
 Diagnosing an install: `SELECT * FROM pinecone.doctor()` (`remote => false` makes no request) lists

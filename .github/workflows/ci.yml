@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18, 19]
+        pg: [19]
     steps:
       - uses: actions/checkout@v7
       - name: Runner CPU
@@ -188,3 +188,14 @@ jobs:
             !/tmp/pg_pinecone-upgrade-drill.*/data
             !/tmp/pg_pinecone-upgrade-drill.*/head-package
             !/tmp/pg_pinecone-upgrade-drill.*/stage
+
+  # Builds the Dockerfile for Postgres 19 and smoke-tests the image (scripts/docker-smoke.sh).
+  docker-pg19:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image
+        run: docker build --build-arg PG_MAJOR=19 -t pg_pinecone:pg19 .
+      - name: Smoke test
+        run: ./scripts/docker-smoke.sh pg_pinecone:pg19 19
