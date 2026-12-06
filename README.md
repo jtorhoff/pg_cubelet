@@ -47,7 +47,7 @@ Install it one of three ways:
   Postgres installation, as step 1 of the [quickstart][quickstart] shows.
 - **Docker**: [`pineconeteam/pg_pinecone`](https://hub.docker.com/r/pineconeteam/pg_pinecone) is the
   [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image with `pg_pinecone` added.
-  `pg17`, `pg18`, `pg19`, and `latest` track the current release (`latest` is Postgres 19):
+  `pg17`, `pg18`, and `latest` track the current release (`latest` is Postgres 18):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17`
   (add `-c shared_preload_libraries=pg_pinecone` for the `remote` engine).
 - **PGXN**: with Rust, cargo-pgrx 0.20.1, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
