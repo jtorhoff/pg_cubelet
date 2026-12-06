@@ -54,9 +54,9 @@ When you open the pull request:
 
 - Target `main`, link the issue, and keep the title and description short.
 - Fill in the [PR checklist](.github/pull_request_template.md). Schema changes need an upgrade
-  script with `upgrade-test` green, and a touched `#[pg_extern]` keeps its C symbol and call shape
+  script that passes `scripts/upgrade-drill.sh`, and a touched `#[pg_extern]` keeps its C symbol and call shape
   until a script drops it.
-- CI must be green (`pgrx-tests`, `upgrade-test`, `lint`, `client-tests`) before merge.
+- CI must be green (`pgrx-tests`, `docker-pg19`, `lint`, `client-tests`) before merge.
 
 Two kinds of changes have extra rules. If your change touches the schema or on-disk format, read the
 [upgrade-script rules](docs/contributing.md#schema-changes-and-upgrade-scripts). If it touches
