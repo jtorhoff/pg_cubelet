@@ -21,7 +21,7 @@ diff: `./scripts/schema-snapshot.sh` rewrites it, and CI (`pgrx-tests`) fails wh
 sorted (pgrx's order varies from run to run) and its source-line comments dropped, so it is a review copy, not a
 script to run. libpg_query 18.1.0 (Postgres's parser: `brew install libpg_query`; `LIBPG_QUERY` names
 another prefix) deparses it, one statement at a time, through `scripts/sql-format.c`: comments between statements
-stay as written, a function's arguments go one per line with their Rust types in comments (aligned), `RETURNS`, `LANGUAGE` and `AS` start lines, and other comments inside
+stay as written, a function's arguments go one per line with their Rust types in comments (aligned), `RETURNS`, `LANGUAGE` and `AS` start lines (pgrx's comment on the return type or the language ends its line), and other comments inside
 a statement go above it. The deparser spells some things its own way (`STRICT` as `RETURNS
 NULL ON NULL INPUT`, `$$MODULE_PATHNAME$$`), so the script fails unless the parse tree and the comments match
 pgrx's output. A change to it is a change `CREATE EXTENSION` builds: it needs its line in the upgrade script.

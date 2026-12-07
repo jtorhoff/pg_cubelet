@@ -18,7 +18,6 @@ LANGUAGE c
 AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 
 -- pg_pinecone::pinecone::_debug_local_list_pages
-/* Rust */
 CREATE FUNCTION pinecone._debug_local_list_pages(
     index regclass     /* PgRelation */
 )
@@ -30,11 +29,10 @@ RETURNS TABLE (
     tids text[]        /* Vec < String > */
 )
 RETURNS NULL ON NULL INPUT
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$_debug_local_list_pages_wrapper$$;
 
 -- pg_pinecone::pinecone::create_index
-/* Rust */
 CREATE FUNCTION pinecone.create_index(
     tbl regclass,             /* PgRelation */
     col text,                 /* & str */
@@ -43,11 +41,10 @@ CREATE FUNCTION pinecone.create_index(
     filter_column text = NULL /* Option < & str > */
 )
 RETURNS void
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$create_index_wrapper$$;
 
 -- pg_pinecone::pinecone::doctor
-/* Rust */
 CREATE FUNCTION pinecone.doctor()
 RETURNS TABLE (
     check_name text, /* String */
@@ -56,11 +53,10 @@ RETURNS TABLE (
     hint text        /* Option < String > */
 )
 RETURNS NULL ON NULL INPUT
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$doctor_wrapper$$;
 
 -- pg_pinecone::pinecone::index_calibration
-/* Rust */
 CREATE FUNCTION pinecone.index_calibration(
     index regclass       /* PgRelation */
 )
@@ -77,11 +73,10 @@ RETURNS TABLE (
     queries_count int    /* i32 */
 )
 RETURNS NULL ON NULL INPUT STABLE
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$index_calibration_wrapper$$;
 
 -- pg_pinecone::pinecone::index_drift
-/* Rust */
 CREATE FUNCTION pinecone.index_drift(
     idx regclass                    /* PgRelation */
 )
@@ -91,11 +86,10 @@ RETURNS TABLE (
     drift_fraction double precision /* f64 */
 )
 RETURNS NULL ON NULL INPUT
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$index_drift_wrapper$$;
 
 -- pg_pinecone::pinecone::index_format
-/* Rust */
 CREATE FUNCTION pinecone.index_format(
     index regclass      /* PgRelation */
 )
@@ -104,20 +98,17 @@ RETURNS TABLE (
     readable bool       /* bool */
 )
 RETURNS NULL ON NULL INPUT STABLE
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$index_format_wrapper$$;
 
 -- pg_pinecone::pinecone::last_scan_mode
-/* String */
-/* Rust */
 CREATE FUNCTION pinecone.last_scan_mode()
-RETURNS text
+RETURNS text /* String */
 RETURNS NULL ON NULL INPUT
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$last_scan_mode_wrapper$$;
 
 -- pg_pinecone::pinecone::last_scan_stats
-/* Rust */
 CREATE FUNCTION pinecone.last_scan_stats()
 RETURNS TABLE (
     batches int,          /* i32 */
@@ -130,11 +121,10 @@ RETURNS TABLE (
     blocks_skipped bigint /* i64 */
 )
 RETURNS NULL ON NULL INPUT
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$last_scan_stats_wrapper$$;
 
 -- pg_pinecone::pinecone::maintenance_status
-/* Rust */
 CREATE FUNCTION pinecone.maintenance_status()
 RETURNS TABLE (
     index_name text,                            /* String */
@@ -147,11 +137,10 @@ RETURNS TABLE (
     last_maintained_at timestamp with time zone /* Option < TimestampWithTimeZone > */
 )
 RETURNS NULL ON NULL INPUT
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$maintenance_status_wrapper$$;
 
 -- pg_pinecone::pinecone::reindex_native_indexes
-/* Rust */
 CREATE FUNCTION pinecone.reindex_native_indexes(
     dry_run bool = false /* bool */
 )
@@ -160,22 +149,20 @@ RETURNS TABLE (
     outcome text         /* String */
 )
 RETURNS NULL ON NULL INPUT
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$reindex_native_indexes_wrapper$$;
 
 -- pg_pinecone::pinecone::schedule_maintenance
-/* Rust */
 CREATE FUNCTION pinecone.schedule_maintenance(
     idx regclass,                          /* PgRelation */
     drift_threshold double precision = 0.2 /* f64 */
 )
 RETURNS void
 RETURNS NULL ON NULL INPUT
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$schedule_maintenance_wrapper$$;
 
 -- pg_pinecone::pinecone::worker_version
-/* Rust */
 CREATE FUNCTION pinecone.worker_version()
 RETURNS TABLE (
     compiled text,  /* String */
@@ -183,7 +170,7 @@ RETURNS TABLE (
     idle bool       /* bool */
 )
 RETURNS NULL ON NULL INPUT STABLE
-LANGUAGE c
+LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$worker_version_wrapper$$;
 
 -- requires:

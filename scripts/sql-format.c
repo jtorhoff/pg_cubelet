@@ -1,9 +1,9 @@
 // Formats SQL with libpg_query's deparser (Postgres's own parser; pretty print, 4-space indent, lists wrapped at
 // 70 columns), one statement at a time. Comments between statements stay as written. A CREATE FUNCTION's
 // arguments (and RETURNS TABLE columns) go one per line, each with the comments that followed it on its line
-// (pgrx's Rust type), aligned in one column per statement, and RETURNS, LANGUAGE and AS start lines; other
-// comments inside a statement go above it, in order: the deparser would attach them to other nodes (a parameter
-// has no location to attach to).
+// (pgrx's Rust type), aligned in one column per statement; RETURNS, LANGUAGE and AS start lines, comments on the
+// return type's and the language's lines staying there. Other comments inside a statement go above it, in order: the deparser would
+// attach them to other nodes (a parameter has no location to attach to).
 // `--tree` prints the parse tree and the comments instead (JSON), to check a format changed nothing else.
 //   cc -I<libpg_query>/include scripts/sql-format.c <libpg_query>/lib/libpg_query.a -o sql-format
 //   sql-format [--tree] [FILE]   (stdin without FILE)
@@ -165,8 +165,30 @@ static int arg_text(const char *d, const PgQueryScanToken *t, int n, int from, s
     return to;
 }
 
-// Function d (freed) with a line break before each RETURNS, LANGUAGE and AS after its parameters.
-static char *break_clauses(char *d) {
+// Takes the /* */ comments on the source line of the function's first top-level keyword (RETURNS or LANGUAGE)
+// after its parameters, marking them in taken: pgrx's `RETURNS TEXT /* String */`, `LANGUAGE c /* Rust */`. None
+// for RETURNS TABLE: its columns carry theirs.
+static void clause_notes(const char *s, const PgQueryScanToken *t, int n, int open, PgQueryToken keyword, bool *taken,
+                         Buf *into) {
+    int k = list_end(t, n, open) + 1;
+    for (int depth = 0; k < n; k++) {
+        if (t[k].token == PG_QUERY_TOKEN_ASCII_40) depth++;
+        else if (t[k].token == PG_QUERY_TOKEN_ASCII_41) depth--;
+        else if (depth == 0 && t[k].token == keyword) break;
+    }
+    if (k == n || (keyword == PG_QUERY_TOKEN_RETURNS && t[next_code(t, n, k + 1)].token == PG_QUERY_TOKEN_TABLE))
+        return;
+    for (int c = k + 1; c < n && !memchr(s + t[k].end, '\n', t[c].start - t[k].end); c++) {
+        if (t[c].token != PG_QUERY_TOKEN_C_COMMENT || taken[c]) continue;
+        if (into->len) put(into, " ", 1);
+        put(into, s + t[c].start, t[c].end - t[c].start);
+        taken[c] = true;
+    }
+}
+
+// Function d (freed) with a line break before each RETURNS, LANGUAGE and AS after its parameters, and the
+// clause comments at the end of the first RETURNS line and the LANGUAGE line.
+static char *break_clauses(char *d, const Buf *returns, const Buf *language) {
     PgQueryScanTokensResult scan = pg_query_scan_tokens(d);
     if (scan.error) fail("scan", scan.error);
     const PgQueryScanToken *t = scan.tokens;
@@ -180,19 +202,28 @@ static char *break_clauses(char *d) {
     pad[0] = '\n';
     Buf out = {0};
     size_t done = 0;
-    for (int i = list_end(t, n, open[0]) + 1, depth = 0; i < n; i++) {
-        if (t[i].token == PG_QUERY_TOKEN_ASCII_40) depth++;
-        else if (t[i].token == PG_QUERY_TOKEN_ASCII_41) depth--;
-        else if (depth == 0 && (t[i].token == PG_QUERY_TOKEN_RETURNS || t[i].token == PG_QUERY_TOKEN_LANGUAGE ||
-                                t[i].token == PG_QUERY_TOKEN_AS)) {
-            size_t z = t[i].start;
+    const Buf *note = NULL;
+    int n_returns = 0;
+    for (int i = list_end(t, n, open[0]) + 1, depth = 0; i <= n; i++) {
+        if (i < n && t[i].token == PG_QUERY_TOKEN_ASCII_40) depth++;
+        else if (i < n && t[i].token == PG_QUERY_TOKEN_ASCII_41) depth--;
+        else if (i == n || (depth == 0 && (t[i].token == PG_QUERY_TOKEN_RETURNS ||
+                                           t[i].token == PG_QUERY_TOKEN_LANGUAGE || t[i].token == PG_QUERY_TOKEN_AS))) {
+            size_t z = i < n ? t[i].start : strlen(d);
             while (z > done && strchr(" \t\r\n", d[z - 1])) z--;
             put(&out, d + done, z - done);
+            if (note && note->len) {
+                put(&out, " ", 1);
+                put(&out, note->s, note->len);
+            }
+            if (i == n) break;
             put(&out, pad, indent + 1);
             done = t[i].start;
+            note = t[i].token == PG_QUERY_TOKEN_LANGUAGE                      ? language
+                   : t[i].token == PG_QUERY_TOKEN_RETURNS && n_returns++ == 0 ? returns
+                                                                               : NULL;
         }
     }
-    put(&out, d + done, strlen(d + done));
     pg_query_free_scan_tokens_result(scan);
     free(d);
     return out.s;
@@ -200,7 +231,8 @@ static char *break_clauses(char *d) {
 
 // The deparsed function d with each argument of its lists on a line of its own, with its comments, and RETURNS,
 // LANGUAGE and AS on new lines.
-static char *lay_out_function(const char *d, ArgNotes *notes[2], const int counts[2], int lists) {
+static char *lay_out_function(const char *d, ArgNotes *notes[2], const int counts[2], int lists,
+                              const Buf *returns, const Buf *language) {
     PgQueryScanTokensResult scan = pg_query_scan_tokens(d);
     if (scan.error) fail("scan", scan.error);
     const PgQueryScanToken *t = scan.tokens;
@@ -257,7 +289,7 @@ static char *lay_out_function(const char *d, ArgNotes *notes[2], const int count
     }
     put(&out, d + done, strlen(d + done));
     pg_query_free_scan_tokens_result(scan);
-    return break_clauses(out.s);
+    return break_clauses(out.s, returns, language);
 }
 
 int main(int argc, char **argv) {
@@ -308,6 +340,11 @@ int main(int argc, char **argv) {
             counts[j] = arg_count(scan.tokens, scan.n_tokens, open[j]);
             notes[j] = list_notes(stmt, scan.tokens, scan.n_tokens, open[j], taken);
         }
+        Buf returns = {0}, language = {0};
+        if (lists) {
+            clause_notes(stmt, scan.tokens, scan.n_tokens, open[0], PG_QUERY_TOKEN_LANGUAGE, taken, &language);
+            clause_notes(stmt, scan.tokens, scan.n_tokens, open[0], PG_QUERY_TOKEN_RETURNS, taken, &returns);
+        }
         for (int i = 0; i < scan.n_tokens; i++)
             if (is_comment(scan.tokens[i].token) && !taken[i])
                 printf("%.*s\n", scan.tokens[i].end - scan.tokens[i].start, stmt + scan.tokens[i].start);
@@ -318,13 +355,14 @@ int main(int argc, char **argv) {
         };
         PgQueryDeparseResult out = pg_query_deparse_protobuf_opts(parsed.parse_tree, opts);
         if (out.error) fail("deparse", out.error);
-        char *laid = lists ? lay_out_function(out.query, notes, counts, lists) : strdup(out.query);
+        char *laid = lists ? lay_out_function(out.query, notes, counts, lists, &returns, &language) : strdup(out.query);
         printf("%s;\n", laid);
         free(laid);
         for (int j = 0; j < lists; j++) {
             for (int arg = 0; arg < counts[j]; arg++) free(notes[j][arg].lead.s), free(notes[j][arg].trail.s);
             free(notes[j]);
         }
+        free(returns.s), free(language.s);
         free(taken);
         pg_query_free_scan_tokens_result(scan);
         pg_query_free_deparse_result(out);
