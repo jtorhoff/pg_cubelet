@@ -1,11 +1,6 @@
-//! The native local vector engine: local ambuild /
-//! amgettuple / small-N exact bootstrap. Everything
-//! under this module runs entirely inside the index relation's own pages —
-//! no Pinecone client, no `pinecone.tables` registry row, no outbox — the
-//! opposite of `am.rs`'s pre-existing remote-mode path, which this module
-//! sits alongside (never replaces): `am.rs` reads a build's metapage
-//! ([`metapage::read`]) to decide, per index, which of the two this scan/
-//! build/insert/vacuum call should run.
+//! The native vector engine: ambuild / amgettuple / small-N exact bootstrap.
+//! Everything under this module runs entirely inside the index relation's own
+//! pages; `am.rs` is the access-method shell that calls into it.
 //!
 //! Module map:
 //! - [`metapage`]: block 0's on-disk format + version-gated read/write.
@@ -18,17 +13,17 @@
 //!   list pages (used by `build`, `scan`, and `vacuum`).
 //! - [`stats`]: the per-index filter-value sketch feeding the two-mode
 //!   filtered scan's cardinality estimate.
-//! - [`build`]: `ambuild`'s local-mode path.
+//! - [`build`]: `ambuild`'s body.
 //! - [`calibrate`]: the build-time sample that picks the default probe count and rescore pool for a
 //!   recall target.
 //! - [`queries`]: the table of real queries a build can calibrate on (`calibration_queries`).
 //! - [`blockscan`]: the block scan of a list page and the error-bound early stop of the rescore (pure
 //!   functions: no Postgres).
-//! - [`scan`]: `amgettuple`'s local-mode path (mode-H IVF probe scored by RaBitQ codes, mode-L
+//! - [`scan`]: `amgettuple`'s body (mode-H IVF probe scored by RaBitQ codes, mode-L
 //!   filter-first exact scan, and the small-N exact bootstrap).
-//! - [`insert`]: `aminsert`'s local-mode path (nearest-centroid append,
+//! - [`insert`]: `aminsert`'s body (nearest-centroid append,
 //!   flat-mode counter + transition warning, stats-staleness counter).
-//! - [`cost`]: mode-aware `amcostestimate` math + the insert-path
+//! - [`cost`]: `amcostestimate` math + the insert-path
 //!   pricing notes.
 //! - [`rotation`] / [`rabitq`] / [`kernel`]: the RaBitQ quantiser — random orthonormal rotation,
 //!   `D`-bit codes with an unbiased distance estimator and error bound, and the block-table

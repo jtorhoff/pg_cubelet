@@ -1,7 +1,7 @@
 {
   "name": "pg_pinecone",
   "abstract": "Pinecone vector search inside PostgreSQL",
-  "description": "pg_pinecone brings Pinecone vector search into PostgreSQL. Index a vector column with the native engine, pgvector, or a remote Pinecone serverless index, and keep a Pinecone full-text index in sync with a table.",
+  "description": "pg_pinecone brings Pinecone's vector search engine into PostgreSQL: an index access method for pgvector columns (IVF lists of RaBitQ codes, with filters), built and queried in-process.",
   "version": "@CARGO_VERSION@",
   "maintainer": [
     "Pinecone Engineering <eng_admin@pinecone.io>"

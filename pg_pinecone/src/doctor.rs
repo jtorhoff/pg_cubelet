@@ -1,16 +1,12 @@
 //! Implementation of `pinecone.doctor`: one row per install/health check. Runs as the caller and
 //! never raises for something it can report; what the caller cannot see is a `warn`, not a `fail`.
-//! It reuses the probes `status()` is built from (queue stats, failed partitions, the launcher lock).
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-
-use pg_pinecone_client::Error as ClientError;
 use pgrx::{pg_sys, spi::Spi};
 
 use crate::{
-    API_KEY, CONTROL_PLANE_URL, WORKER_ENABLED,
-    backend::{self, EffectiveCredentials, Limit429, guc_string},
-    catalog, docs_outbox, docs_registry, outbox, registry, secret, status,
+    AUTO_MAINTAIN, WORKER_ENABLED,
+    local::metapage::{self, Mode},
+    worker,
 };
 
 /// `(check_name, status, detail, hint)`.
@@ -37,11 +33,15 @@ fn fail(name: &str, detail: impl Into<String>, hint: &str) -> DoctorRow {
     row(name, "fail", detail.into(), Some(hint))
 }
 
-pub(crate) fn doctor(remote: bool) -> Vec<DoctorRow> {
+pub(crate) fn doctor() -> Vec<DoctorRow> {
     let mut rows = vec![version_check(
         env!("CARGO_PKG_VERSION"),
         extension_version("pg_pinecone"),
     )];
+
+    let schedules = Schedules::read();
+    let auto_maintain = AUTO_MAINTAIN.get();
+    let wants_worker = auto_maintain && schedules.count.is_none_or(|n| n > 0);
 
     // `pg_settings` shows NULL where `current_setting` would raise for a role without the grant.
     let preload = Spi::get_one::<String>(
@@ -50,18 +50,22 @@ pub(crate) fn doctor(remote: bool) -> Vec<DoctorRow> {
     .ok()
     .flatten();
     let preloaded = preload.as_deref().map(is_preloaded);
-    rows.push(preload_check(preloaded));
-    rows.push(pgvector_check(extension_version("vector")));
+    rows.push(preload_check(preloaded, wants_worker));
+    let pgvector = extension_version("vector");
+    let has_pgvector = pgvector.is_some();
+    rows.push(pgvector_check(pgvector));
+    rows.push(opclass_check(has_pgvector, missing_opclasses()));
 
-    let source = credential_source();
-    rows.push(credential_check(&source));
-    rows.push(url_check(&source));
-    rows.push(reachability(remote, &source));
-
-    let queues = Queues::read();
-    rows.push(outbox_check(&queues));
-    rows.push(failed_partitions_check(&queues));
-    rows.push(worker_check(preloaded, queues.backlog));
+    let indexes = Indexes::read();
+    rows.push(index_format_check(&indexes));
+    rows.push(remote_index_check(&indexes));
+    rows.push(worker_check(
+        worker::launcher_lock_held(),
+        WORKER_ENABLED.get(),
+        preloaded,
+        wants_worker,
+    ));
+    rows.push(maintenance_check(&schedules, auto_maintain));
     rows
 }
 
@@ -100,13 +104,18 @@ fn is_preloaded(setting: &str) -> bool {
     })
 }
 
-fn preload_check(preloaded: Option<bool>) -> DoctorRow {
+/// Indexes work without the preload; only the background worker (scheduled maintenance) needs it.
+fn preload_check(preloaded: Option<bool>, wants_worker: bool) -> DoctorRow {
     match preloaded {
         Some(true) => ok("shared_preload_libraries", "pg_pinecone is preloaded"),
-        Some(false) => warn(
+        Some(false) if wants_worker => warn(
             "shared_preload_libraries",
-            "pg_pinecone is not preloaded: no background worker, so async tables never drain",
+            "pg_pinecone is not preloaded: no background worker, so scheduled maintenance never runs",
             "add pg_pinecone to shared_preload_libraries in postgresql.conf and restart",
+        ),
+        Some(false) => ok(
+            "shared_preload_libraries",
+            "pg_pinecone is not preloaded: indexes work, scheduled maintenance would need the worker",
         ),
         None => warn(
             "shared_preload_libraries",
@@ -127,356 +136,167 @@ fn pgvector_check(version: Option<String>) -> DoctorRow {
     }
 }
 
-enum Source {
-    Session(EffectiveCredentials),
-    Stored(EffectiveCredentials),
-    Unreadable,
-    Missing,
+const VECTOR_OPCLASSES: [&str; 3] = ["vector_cosine_ops", "vector_l2_ops", "vector_ip_ops"];
+
+/// The vector operator classes of the access method that no schema holds.
+fn missing_opclasses() -> Vec<String> {
+    let present: Vec<String> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT DISTINCT c.opcname::text AS name FROM pg_catalog.pg_opclass c \
+                 JOIN pg_catalog.pg_am a ON a.oid = c.opcmethod WHERE a.amname = 'pinecone'",
+                None,
+                &[],
+            )
+            .map(|rows| {
+                rows.filter_map(|row| row.get_by_name::<String, _>("name").ok().flatten())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    VECTOR_OPCLASSES
+        .iter()
+        .filter(|name| !present.iter().any(|p| p == *name))
+        .map(|name| name.to_string())
+        .collect()
 }
 
-impl Source {
-    fn credentials(&self) -> Option<&EffectiveCredentials> {
-        match self {
-            Source::Session(creds) | Source::Stored(creds) => Some(creds),
-            Source::Unreadable | Source::Missing => None,
-        }
+fn opclass_check(has_pgvector: bool, missing: Vec<String>) -> DoctorRow {
+    if missing.is_empty() {
+        return ok("operator_classes", VECTOR_OPCLASSES.join(", "));
     }
-}
-
-/// `backend::effective_credentials` without the raise. A stored key is bound to its stored URL.
-fn credential_source() -> Source {
-    let guc_key = guc_string(&API_KEY);
-    if !guc_key.is_empty() {
-        return Source::Session(EffectiveCredentials {
-            api_key: guc_key,
-            control_plane_url: guc_string(&CONTROL_PLANE_URL),
-        });
-    }
-    if !secret::has_stored_api_key() {
-        return Source::Missing;
-    }
-    let can_read = Spi::get_one::<bool>(
-        "SELECT pg_catalog.has_table_privilege(current_user, 'pinecone.secret'::regclass, 'SELECT')",
-    )
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if !can_read {
-        return Source::Unreadable;
-    }
-    let stored = Spi::get_two::<String, String>(
-        "SELECT (SELECT api_key FROM pinecone.secret WHERE id), \
-                (SELECT control_plane_url FROM pinecone.secret WHERE id)",
-    )
-    .ok();
-    match stored {
-        Some((Some(key), url)) if !key.is_empty() => Source::Stored(EffectiveCredentials {
-            api_key: key,
-            control_plane_url: url.unwrap_or_default(),
-        }),
-        _ => Source::Missing,
-    }
-}
-
-fn credential_check(source: &Source) -> DoctorRow {
-    match source {
-        Source::Session(_) => ok(
-            "credentials",
-            "session setting pinecone.api_key (it overrides the stored key; the background worker \
-             only uses a key stored by pinecone.set_api_key)",
-        ),
-        Source::Stored(_) => ok("credentials", "key stored in pinecone.secret"),
-        Source::Unreadable => warn(
-            "credentials",
-            "a key is stored, but this role cannot read pinecone.secret",
-            "SET pinecone.api_key for the session, or GRANT SELECT ON pinecone.secret TO this role",
-        ),
-        Source::Missing => warn(
-            "credentials",
-            "no API key: remote calls and the background worker cannot reach Pinecone",
-            "SET pinecone.api_key = '<key>' for the session, or run pinecone.set_api_key('<key>') as an owner",
-        ),
-    }
-}
-
-fn url_check(source: &Source) -> DoctorRow {
-    const NAME: &str = "control_plane_url";
-    const SET_GUC: &str = "SET pinecone.control_plane_url to an https:// URL (the default is https://api.pinecone.io)";
-    let (url, origin, hint) = match source {
-        Source::Session(creds) => (creds.control_plane_url.clone(), "", SET_GUC),
-        Source::Stored(creds) => (
-            creds.control_plane_url.clone(),
-            " (stored with the key)",
-            "re-run pinecone.set_api_key('<key>', 'https://api.pinecone.io') with an https:// URL",
-        ),
-        Source::Unreadable | Source::Missing => (
-            guc_string(&CONTROL_PLANE_URL),
-            " (session setting; the stored URL is not visible)",
-            SET_GUC,
-        ),
-    };
-    let shown = redact(&url);
-    match url_kind(&url) {
-        UrlKind::Https => ok(NAME, format!("{shown}{origin}")),
-        UrlKind::LoopbackHttp => warn(
-            NAME,
-            format!("{shown}{origin} is plain http on loopback"),
-            "fine for a local mock; use https:// anywhere else",
-        ),
-        UrlKind::Insecure => fail(
-            NAME,
-            format!("{shown}{origin} is not https: the API key would travel unencrypted"),
-            hint,
-        ),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum UrlKind {
-    Https,
-    LoopbackHttp,
-    Insecure,
-}
-
-/// The policy of `pg_pinecone_client::require_secure_url` (PR #37); switch to it once both are merged.
-fn url_kind(url: &str) -> UrlKind {
-    if url
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
-        return UrlKind::Insecure;
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return UrlKind::Insecure;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match hostport.strip_prefix('[') {
-        Some(v6) => v6.split_once(']').map_or("", |(h, _)| h),
-        None => hostport.split(':').next().unwrap_or(""),
-    };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
-        || host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
-    if host.is_empty() {
-        UrlKind::Insecure
-    } else if scheme.eq_ignore_ascii_case("https") {
-        UrlKind::Https
-    } else if scheme.eq_ignore_ascii_case("http") && loopback {
-        UrlKind::LoopbackHttp
-    } else {
-        UrlKind::Insecure
-    }
-}
-
-/// Doctor output gets pasted into tickets: drop any `user:password@` from a URL.
-fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..end].rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://***@{host}{}", &rest[end..]),
-        None => url.to_string(),
-    }
-}
-
-fn reachability(remote: bool, source: &Source) -> DoctorRow {
-    if !remote {
-        return ok("reachability", "skipped (remote => false)");
-    }
-    let Some(creds) = source.credentials() else {
-        return warn(
-            "reachability",
-            "not checked: no API key this session can use",
-            "fix the credentials check first",
-        );
-    };
-    if url_kind(&creds.control_plane_url) == UrlKind::Insecure {
-        return warn(
-            "reachability",
-            "not checked: the key is only sent over https",
-            "fix the control_plane_url check first",
-        );
-    }
-    let client = backend::client_for(creds.api_key.clone(), creds.control_plane_url.clone());
-    classify_probe(client.probe(), &redact(&creds.control_plane_url))
-}
-
-/// The detail's prefix (`network:`, `auth:`, `plan or permission:`) is what tells the causes apart.
-fn classify_probe(result: Result<(), ClientError>, url: &str) -> DoctorRow {
-    const NAME: &str = "reachability";
-    match result {
-        Ok(()) => ok(NAME, format!("Pinecone at {url} accepted the key")),
-        Err(ClientError::Auth) => fail(
-            NAME,
-            "auth: Pinecone refused the key (HTTP 401)",
-            "check the key belongs to the right project, then pinecone.set_api_key or SET pinecone.api_key again",
-        ),
-        Err(ClientError::Api {
-            status: 403,
-            message,
-        }) => fail(
-            NAME,
-            format!(
-                "plan or permission: Pinecone refused the request (HTTP 403): {}",
-                clip(&message)
-            ),
-            "the key is valid but not allowed this call: check its role and the project's plan",
-        ),
-        Err(ClientError::Api {
-            status: 429,
-            message,
-        }) => row(
-            NAME,
-            "warn",
-            format!("limit: Pinecone answered HTTP 429: {}", clip(&message)),
-            backend::classify_429(429, &message).map(Limit429::hint),
-        ),
-        Err(ClientError::Api { status, message }) => fail(
-            NAME,
-            format!(
-                "unexpected: Pinecone answered HTTP {status}: {}",
-                clip(&message)
-            ),
-            "check pinecone.control_plane_url points at a Pinecone control plane",
-        ),
-        Err(ClientError::Timeout { ms }) => fail(
-            NAME,
-            format!("network: no answer from {url} within {ms} ms"),
-            "raise pinecone.timeout_ms, or check connectivity and proxy settings from this host",
-        ),
-        Err(ClientError::Transport { url, reason }) => fail(
-            NAME,
-            format!("network: could not reach {}: {reason}", redact(&url)),
-            "check pinecone.control_plane_url, DNS, firewall and proxy settings; remote => false skips this check",
-        ),
-        Err(other) => fail(NAME, other.to_string(), "see the runbook"),
-    }
-}
-
-fn clip(message: &str) -> String {
-    const MAX: usize = 200;
-    match message.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{}...", &message[..at]),
-        None => message.to_string(),
-    }
-}
-
-#[derive(Default)]
-struct Queues {
-    /// Stats functions this role cannot run for a lane it sees: that lane's `backlog` and `backoff`
-    /// are unknown, `parked` is not.
-    blind: Vec<&'static str>,
-    backlog: i64,
-    backoff: Vec<String>,
-    parked: Vec<String>,
-    failed_partitions: i64,
-}
-
-impl Queues {
-    fn read() -> Self {
-        let mut queues = Queues::default();
-        let tables = registry::list_for_reader();
-        let stats_allowed = tables.is_empty() || outbox::can_call_outbox_stats();
-        let docs = docs_registry::list_visible();
-        let doc_stats_allowed = docs.is_empty() || docs_outbox::can_call_doc_outbox_stats();
-        if !stats_allowed {
-            queues.blind.push("pinecone._outbox_stats(oid)");
-        }
-        if !doc_stats_allowed {
-            queues.blind.push("pinecone._doc_outbox_stats(oid)");
-        }
-
-        for row in tables {
-            let name = table_label(row.relid);
-            if row.queue_parked {
-                queues.parked.push(name.clone());
-            }
-            if stats_allowed {
-                let (backlog, _, _, in_backoff) = status::outbox_stats(row.relid, true);
-                queues.backlog += backlog.unwrap_or(0);
-                if in_backoff && !row.queue_parked {
-                    queues.backoff.push(name);
-                }
-            }
-            queues.failed_partitions += i64::from(status::failed_partitions(
-                row.relid,
-                row.syncs(),
-                row.partition.as_ref(),
-            ));
-        }
-        for doc in &docs {
-            let name = format!("{} (documents)", table_label(doc.relid));
-            if doc.queue_parked {
-                queues.parked.push(name.clone());
-            }
-            if let Some(stats) = docs_outbox::stats_if(doc_stats_allowed, doc.relid) {
-                queues.backlog += stats.backlog;
-                if stats.in_backoff && !doc.queue_parked {
-                    queues.backoff.push(name);
-                }
-            }
-        }
-        queues
-    }
-}
-
-fn table_label(relid: pg_sys::Oid) -> String {
-    match catalog::resolve_table_name(relid) {
-        Some((schema, table)) => format!("{schema}.{table}"),
-        None => format!("<dropped:{relid}>"),
-    }
-}
-
-fn outbox_check(queues: &Queues) -> DoctorRow {
-    if !queues.parked.is_empty() {
+    let detail = format!("missing: {}", missing.join(", "));
+    if !has_pgvector {
         return fail(
-            "outbox",
-            format!("queue parked: {}", queues.parked.join(", ")),
-            "pinecone.status() shows last_error; fix the cause, then pinecone.outbox_retry(tbl), or \
-             pinecone.unpark_docs(tbl) for a (documents) queue (runbook: Parked queue)",
+            "operator_classes",
+            detail,
+            "CREATE EXTENSION vector creates them (an event trigger runs pinecone._install_opclasses())",
         );
     }
-    if !queues.backoff.is_empty() {
-        return warn(
-            "outbox",
+    fail(
+        "operator_classes",
+        detail,
+        "run SELECT pinecone._install_opclasses() as a superuser",
+    )
+}
+
+/// The pg_pinecone indexes of this database this build cannot serve, read from block 0 without
+/// waiting on a lock: an index a REINDEX holds is counted `busy`, not waited for.
+#[derive(Default)]
+struct Indexes {
+    total: usize,
+    /// A native index of another format or page layout (or an unknown block 0): offline until
+    /// REINDEX.
+    unreadable: Vec<String>,
+    /// Built by the remote engine 0.14.0 removed: refused until dropped.
+    remote: Vec<String>,
+    busy: Vec<String>,
+}
+
+impl Indexes {
+    fn read() -> Self {
+        let listed: Vec<(pg_sys::Oid, String)> = Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT c.oid, pg_catalog.quote_ident(n.nspname) || '.' \
+                         || pg_catalog.quote_ident(c.relname) AS name \
+                     FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     JOIN pg_catalog.pg_am a ON a.oid = c.relam \
+                     WHERE a.amname = 'pinecone' AND c.relkind = 'i' \
+                     ORDER BY n.nspname, c.relname",
+                    None,
+                    &[],
+                )
+                .map(|rows| {
+                    rows.filter_map(|row| {
+                        Some((
+                            row.get_by_name::<pg_sys::Oid, _>("oid").ok().flatten()?,
+                            row.get_by_name::<String, _>("name").ok().flatten()?,
+                        ))
+                    })
+                    .collect()
+                })
+                .unwrap_or_default()
+        });
+        let mut indexes = Indexes::default();
+        const LOCK: pg_sys::LOCKMODE = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        for (oid, name) in listed {
+            unsafe {
+                if !pg_sys::ConditionalLockRelationOid(oid, LOCK) {
+                    indexes.busy.push(name);
+                    continue;
+                }
+                // Dropped since the listing: not an index of this database any more.
+                let rel = pg_sys::try_relation_open(oid, pg_sys::NoLock as pg_sys::LOCKMODE);
+                if rel.is_null() {
+                    pg_sys::UnlockRelationOid(oid, LOCK);
+                    continue;
+                }
+                let peeked = metapage::peek(rel);
+                pg_sys::relation_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+                indexes.total += 1;
+                match peeked {
+                    Some((_, Some(Mode::Remote))) => indexes.remote.push(name),
+                    peeked if !metapage::describe_format(peeked).1 => indexes.unreadable.push(name),
+                    _ => {}
+                }
+            }
+        }
+        indexes
+    }
+}
+
+fn index_format_check(indexes: &Indexes) -> DoctorRow {
+    if !indexes.unreadable.is_empty() {
+        return fail(
+            "index_format",
             format!(
-                "{} queued, retrying with backoff: {}",
-                queues.backlog,
-                queues.backoff.join(", ")
+                "offline until REINDEX (another format or page layout): {}",
+                indexes.unreadable.join(", ")
             ),
-            "Pinecone is failing these writes; pinecone.status() shows last_error (runbook: Backlog monitoring)",
+            "SELECT * FROM pinecone.reindex_native_indexes() rebuilds them (runbook: Upgrading)",
         );
     }
-    if !queues.blind.is_empty() {
-        let functions = queues.blind.join(", ");
+    if !indexes.busy.is_empty() {
         return warn(
-            "outbox",
-            format!("queue depth not visible: this role cannot run {functions}"),
-            &format!("GRANT EXECUTE ON FUNCTION {functions} TO this role"),
+            "index_format",
+            format!("locked, not checked: {}", indexes.busy.join(", ")),
+            "run pinecone.doctor() again once the REINDEX or DDL holding them finishes",
         );
     }
-    ok("outbox", format!("{} queued", queues.backlog))
+    ok(
+        "index_format",
+        format!("{} pg_pinecone index(es), all readable", indexes.total),
+    )
 }
 
-fn failed_partitions_check(queues: &Queues) -> DoctorRow {
-    match queues.failed_partitions {
-        0 => ok("failed_partitions", "none"),
-        n => fail(
-            "failed_partitions",
-            format!("{n} partition(s) Pinecone refused for good"),
-            "pinecone.failed_partitions(tbl) lists them; fix the cause, then pinecone.retry_failed_partitions(tbl)",
-        ),
+fn remote_index_check(indexes: &Indexes) -> DoctorRow {
+    if indexes.remote.is_empty() {
+        return ok("remote_indexes", "none");
     }
+    fail(
+        "remote_indexes",
+        format!(
+            "built by the remote engine, which this version removed: {}",
+            indexes.remote.join(", ")
+        ),
+        "DROP INDEX each, then pinecone.create_index(tbl, col) builds a native one (runbook: Upgrading to 0.14.0)",
+    )
 }
 
-/// A stopped launcher is only an outage while something is queued, so it is a `warn` until then.
-fn worker_check(preloaded: Option<bool>, backlog: i64) -> DoctorRow {
-    if outbox::launcher_lock_held() {
+/// The worker runs scheduled maintenance only, so a stopped launcher matters only once
+/// `pinecone.auto_maintain` is on with an index scheduled.
+fn worker_check(
+    running: bool,
+    enabled: bool,
+    preloaded: Option<bool>,
+    wants_worker: bool,
+) -> DoctorRow {
+    if running {
         return ok("worker", "launcher running");
     }
-    let (detail, hint) = if !WORKER_ENABLED.get() {
+    let (detail, hint) = if !enabled {
         (
             "launcher not running: pinecone.worker_enabled is off",
             "ALTER SYSTEM SET pinecone.worker_enabled = on, then SELECT pg_reload_conf()",
@@ -492,11 +312,84 @@ fn worker_check(preloaded: Option<bool>, backlog: i64) -> DoctorRow {
             "check the server log for the pg_pinecone launcher (runbook: NO WORKER)",
         )
     };
-    if backlog > 0 {
-        fail("worker", format!("{detail}; {backlog} queued"), hint)
+    if wants_worker {
+        warn(
+            "worker",
+            format!("{detail}; scheduled maintenance does not run"),
+            hint,
+        )
     } else {
-        warn("worker", detail, hint)
+        ok(
+            "worker",
+            format!("{detail} (nothing needs it: no scheduled maintenance is due to run)"),
+        )
     }
+}
+
+/// `pinecone.index_maintenance`, as far as this role may read it.
+#[derive(Default)]
+struct Schedules {
+    /// `None`: the role cannot read the table.
+    count: Option<i64>,
+    parked: Vec<String>,
+}
+
+impl Schedules {
+    fn read() -> Self {
+        let readable = Spi::get_one::<bool>(
+            "SELECT pg_catalog.has_table_privilege('pinecone.index_maintenance', 'SELECT')",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+        if !readable {
+            return Schedules::default();
+        }
+        let count = Spi::get_one::<i64>("SELECT count(*) FROM pinecone.index_maintenance")
+            .ok()
+            .flatten();
+        let parked = Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+                                              WHERE c.oid = m.index_relid) \
+                                 THEN m.index_relid::text \
+                                 ELSE '<dropped:' || m.index_relid::oid || '>' END AS name \
+                     FROM pinecone.index_maintenance m WHERE m.queue_parked ORDER BY 1",
+                    None,
+                    &[],
+                )
+                .map(|rows| {
+                    rows.filter_map(|row| row.get_by_name::<String, _>("name").ok().flatten())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        Schedules { count, parked }
+    }
+}
+
+fn maintenance_check(schedules: &Schedules, auto_maintain: bool) -> DoctorRow {
+    let Some(count) = schedules.count else {
+        return warn(
+            "maintenance",
+            "pinecone.index_maintenance is not visible to this role",
+            "run as a superuser, or GRANT SELECT ON pinecone.index_maintenance to this role",
+        );
+    };
+    if !schedules.parked.is_empty() {
+        return fail(
+            "maintenance",
+            format!("schedule parked: {}", schedules.parked.join(", ")),
+            "pinecone.maintenance_status() shows last_error; fix the cause, then run \
+             pinecone.schedule_maintenance(idx) again to clear the park",
+        );
+    }
+    let auto = if auto_maintain { "on" } else { "off" };
+    ok(
+        "maintenance",
+        format!("{count} index(es) scheduled, none parked; pinecone.auto_maintain is {auto}"),
+    )
 }
 
 #[cfg(test)]
@@ -519,136 +412,108 @@ mod tests {
 
     #[test]
     fn a_version_mismatch_or_unreadable_catalog_warns() {
-        let same = version_check("0.13.0", Some("0.13.0".into()));
+        let same = version_check("0.14.0", Some("0.14.0".into()));
         assert_eq!(status_of(&same), "ok");
-        let old = version_check("0.13.0", Some("0.12.1".into()));
+        let old = version_check("0.14.0", Some("0.13.0".into()));
         assert_eq!(status_of(&old), "warn");
-        assert!(old.2.contains("0.12.1"), "{}", old.2);
-        assert_eq!(status_of(&version_check("0.13.0", None)), "warn");
+        assert!(old.2.contains("0.13.0"), "{}", old.2);
+        assert_eq!(status_of(&version_check("0.14.0", None)), "warn");
     }
 
     #[test]
-    fn the_probe_separates_network_auth_and_plan() {
-        let url = "https://api.pinecone.io";
-        let api = |status, message: &str| ClientError::Api {
-            status,
-            message: message.to_string(),
-        };
-        let probe = |result| classify_probe(result, url);
+    fn a_missing_preload_warns_only_when_maintenance_needs_the_worker() {
+        assert_eq!(status_of(&preload_check(Some(true), true)), "ok");
+        assert_eq!(status_of(&preload_check(Some(false), false)), "ok");
+        assert_eq!(status_of(&preload_check(Some(false), true)), "warn");
+        assert_eq!(status_of(&preload_check(None, false)), "warn");
+    }
 
-        assert_eq!(status_of(&probe(Ok(()))), "ok");
-        let auth = probe(Err(ClientError::Auth));
-        assert!(auth.1 == "fail" && auth.2.starts_with("auth:"), "{auth:?}");
-        let plan = probe(Err(api(403, "upgrade your plan")));
-        assert!(
-            plan.1 == "fail" && plan.2.starts_with("plan or permission:"),
-            "{plan:?}"
-        );
-        let network = probe(Err(ClientError::Transport {
-            url: url.to_string(),
-            reason: "refused".to_string(),
-        }));
-        assert!(
-            network.1 == "fail" && network.2.starts_with("network:"),
-            "{network:?}"
-        );
-        let timeout = probe(Err(ClientError::Timeout { ms: 5 }));
-        assert!(timeout.2.starts_with("network:"), "{timeout:?}");
+    #[test]
+    fn a_stopped_launcher_warns_only_when_maintenance_needs_it() {
+        assert_eq!(status_of(&worker_check(true, true, Some(true), true)), "ok");
         assert_eq!(
-            status_of(&probe(Err(api(429, "Pace your requests")))),
+            status_of(&worker_check(false, true, Some(true), false)),
+            "ok"
+        );
+        let off = worker_check(false, false, Some(true), true);
+        assert_eq!(status_of(&off), "warn");
+        assert!(off.3.unwrap().contains("worker_enabled"));
+        let not_preloaded = worker_check(false, true, Some(false), true);
+        assert!(
+            not_preloaded.2.contains("not preloaded"),
+            "{not_preloaded:?}"
+        );
+    }
+
+    #[test]
+    fn missing_opclasses_fail_with_the_remedy_for_the_cause() {
+        assert_eq!(status_of(&opclass_check(true, vec![])), "ok");
+        let without_vector = opclass_check(false, vec!["vector_l2_ops".into()]);
+        assert_eq!(status_of(&without_vector), "fail");
+        assert!(
+            without_vector
+                .3
+                .unwrap()
+                .contains("CREATE EXTENSION vector")
+        );
+        let with_vector = opclass_check(true, vec!["vector_l2_ops".into()]);
+        assert!(with_vector.3.unwrap().contains("_install_opclasses"));
+    }
+
+    #[test]
+    fn unservable_indexes_fail_and_name_the_way_out() {
+        let healthy = Indexes {
+            total: 2,
+            ..Indexes::default()
+        };
+        assert_eq!(status_of(&index_format_check(&healthy)), "ok");
+        assert_eq!(status_of(&remote_index_check(&healthy)), "ok");
+
+        let stale = Indexes {
+            unreadable: vec!["public.a".into()],
+            busy: vec!["public.b".into()],
+            ..Indexes::default()
+        };
+        let row = index_format_check(&stale);
+        assert_eq!(status_of(&row), "fail");
+        assert!(row.3.unwrap().contains("reindex_native_indexes"));
+
+        let busy = Indexes {
+            busy: vec!["public.b".into()],
+            ..Indexes::default()
+        };
+        assert_eq!(status_of(&index_format_check(&busy)), "warn");
+
+        let remote = Indexes {
+            remote: vec!["public.r".into()],
+            ..Indexes::default()
+        };
+        let row = remote_index_check(&remote);
+        assert_eq!(status_of(&row), "fail");
+        assert!(row.2.contains("public.r") && row.3.unwrap().contains("DROP INDEX"));
+    }
+
+    #[test]
+    fn a_parked_schedule_fails_and_an_unreadable_table_warns() {
+        let parked = Schedules {
+            count: Some(2),
+            parked: vec!["public.idx".into()],
+        };
+        let row = maintenance_check(&parked, true);
+        assert_eq!(status_of(&row), "fail");
+        assert!(row.3.unwrap().contains("schedule_maintenance"));
+        assert_eq!(
+            status_of(&maintenance_check(&Schedules::default(), false)),
             "warn"
         );
-        assert_eq!(status_of(&probe(Err(api(500, "boom")))), "fail");
-    }
-
-    #[test]
-    fn a_long_error_body_is_clipped() {
-        assert_eq!(clip("short"), "short");
-        assert_eq!(clip(&"x".repeat(500)).len(), 203);
-    }
-
-    #[test]
-    fn parked_beats_backoff_beats_blind() {
-        let mut queues = Queues {
-            blind: vec!["pinecone._doc_outbox_stats(oid)"],
-            parked: vec!["public.t (documents)".into()],
-            backoff: vec!["public.u".into()],
-            ..Queues::default()
+        let healthy = Schedules {
+            count: Some(0),
+            parked: vec![],
         };
-        let parked = outbox_check(&queues);
-        assert_eq!(status_of(&parked), "fail");
-        assert!(parked.3.unwrap().contains("unpark_docs"));
-        queues.parked.clear();
-        assert!(outbox_check(&queues).2.contains("backoff"));
-        queues.backoff.clear();
-        let blind = outbox_check(&queues);
-        assert_eq!(status_of(&blind), "warn");
-        assert!(blind.2.contains("_doc_outbox_stats"), "{blind:?}");
-        queues.blind.clear();
-        assert_eq!(status_of(&outbox_check(&queues)), "ok");
-    }
-
-    #[test]
-    fn only_https_or_loopback_http_carries_the_key() {
-        for url in [
-            "https://api.pinecone.io",
-            "HTTPS://api.pinecone.io/",
-            "https://user:pw@api.pinecone.io",
-        ] {
-            assert_eq!(url_kind(url), UrlKind::Https, "{url}");
-        }
-        for url in [
-            "http://localhost:5080",
-            "http://127.0.0.1:5555",
-            "http://[::1]:9000/path",
-        ] {
-            assert_eq!(url_kind(url), UrlKind::LoopbackHttp, "{url}");
-        }
-        for url in [
-            "http://api.pinecone.io",
-            "http://localhost.evil.com",
-            "http://127.0.0.1@evil.com",
-            "http://evil.com\\@127.0.0.1",
-            "ftp://localhost",
-            "api.pinecone.io",
-            "",
-        ] {
-            assert_eq!(url_kind(url), UrlKind::Insecure, "{url}");
-        }
-    }
-
-    #[test]
-    fn a_cleartext_url_fails_with_the_fix_for_its_source() {
-        let creds = |url: &str| EffectiveCredentials {
-            api_key: "k".into(),
-            control_plane_url: url.into(),
-        };
-        let stored = url_check(&Source::Stored(creds("http://u:secret@pinecone.example")));
-        assert_eq!(status_of(&stored), "fail");
-        assert!(stored.3.as_deref().unwrap().contains("set_api_key"));
-        assert!(!stored.2.contains("secret"), "{stored:?}");
-        let session = url_check(&Source::Session(creds("http://pinecone.example")));
-        assert_eq!(status_of(&session), "fail");
         assert!(
-            session
-                .3
-                .as_deref()
-                .unwrap()
-                .contains("SET pinecone.control_plane_url")
+            maintenance_check(&healthy, false)
+                .2
+                .contains("auto_maintain is off")
         );
-        let mock = url_check(&Source::Session(creds("http://127.0.0.1:5080")));
-        assert_eq!(status_of(&mock), "warn");
-        let https = url_check(&Source::Stored(creds("https://api.pinecone.io")));
-        assert_eq!(status_of(&https), "ok");
-    }
-
-    #[test]
-    fn userinfo_is_redacted() {
-        assert_eq!(
-            redact("https://u:pw@host:1/p?q#f"),
-            "https://***@host:1/p?q#f"
-        );
-        assert_eq!(redact("https://host/a@b"), "https://host/a@b");
-        assert_eq!(redact("no scheme"), "no scheme");
     }
 }

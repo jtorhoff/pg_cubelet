@@ -1,7 +1,6 @@
-//! Mode-aware `amcostestimate` — replaces `am.rs`'s original
-//! mode-blind constant (a flat `10_000 * cpu_operator_cost`, which priced a
-//! LOCAL index scan as if it were one remote HTTP round trip, forcing every
-//! local-mode test/benchmark to lean on the `enable_seqscan = off` crutch).
+//! `amcostestimate`'s model — replaces `am.rs`'s original constant (a flat
+//! `10_000 * cpu_operator_cost`, one remote HTTP round trip, which forced every
+//! native-index test/benchmark to lean on the `enable_seqscan = off` crutch).
 //!
 //! ## The model (local, clustered)
 //! Derived from the measured 768-d cost structure (`p50 ≈ 1ms + 27.6µs ×
@@ -37,17 +36,6 @@
 //! tiny/flat tables by design** (the task's own "correct behavior" case);
 //! `enable_seqscan = off` remains the explicit forcing lever tests use to
 //! exercise the flat path itself.
-//!
-//! ## The model (remote / demoting / detached / v1 metapages)
-//! Unchanged 0.3 shape: high constant startup approximating one HTTP round
-//! trip ([`REMOTE_STARTUP_OPS`] × `cpu_operator_cost` — the exact constant
-//! `am.rs` used before, so every existing remote-mode planner interaction is
-//! byte-identical) plus a network-bound per-returned-tuple term. Tiny tables
-//! still seqscan; big ones use the index.
-//!
-//! `Promoting` prices as LOCAL and `Demoting` as REMOTE — cost must follow
-//! the mode a scan would actually SERVE (`am::ambeginscan`'s dispatch), not
-//! the transition's target.
 //!
 //! ## Insert-path pricing
 //! A clustered local `aminsert` currently costs **2 GenericXLog WAL records**
@@ -95,17 +83,6 @@ pub(crate) const TOAST_DIM_THRESHOLD: u32 = 500;
 /// dispatch overhead and no sort-avoidance advantage, so it must lose the
 /// cost comparison (module docstring).
 const FLAT_OVERHEAD_MULT: f64 = 2.0;
-
-/// The remote path's startup constant, in `cpu_operator_cost` units —
-/// exactly the value `am.rs`'s earlier `amcostestimate` used for everything,
-/// kept byte-identical for the remote path so no existing remote-mode
-/// planner behavior shifts.
-const REMOTE_STARTUP_OPS: f64 = 10_000.0;
-
-/// Per-returned-tuple network cost for the remote path, in
-/// `cpu_operator_cost` units — the 0.3 shape's "network-bound per-tuple"
-/// term (response parsing + TID translation per match, dwarfed by startup).
-const REMOTE_TUPLE_OPS: f64 = 10.0;
 
 /// The planner cost GUCs, captured once per estimate — a plain struct so the
 /// arithmetic below is pure and unit-testable without a backend.
@@ -211,15 +188,6 @@ pub(crate) fn local_cost(inputs: &LocalCostInputs, costs: &PlannerCosts) -> (f64
         + pool * (costs.cpu_operator + costs.cpu_tuple);
     let total = startup + pool * costs.cpu_index_tuple;
     (startup, total, dir_pages + probed_list_pages)
-}
-
-/// `(startup_cost, total_cost)` for a REMOTE-mode scan (also `Demoting`/
-/// `Detached`/v1 metapages) — the 0.3 shape, startup byte-identical to the
-/// earlier constant.
-pub(crate) fn remote_cost(min_topk: f64, costs: &PlannerCosts) -> (f64, f64) {
-    let startup = REMOTE_STARTUP_OPS * costs.cpu_operator;
-    let total = startup + min_topk * REMOTE_TUPLE_OPS * costs.cpu_operator;
-    (startup, total)
 }
 
 /// Resolves [`LocalCostInputs`] from the metapage + planner numbers — thin,
@@ -354,14 +322,6 @@ mod tests {
             "a TOASTed (768d) rescore pool must cost more than an inline (128d) one: \
              wide={wide:.0} narrow={narrow:.0}"
         );
-    }
-
-    #[test]
-    fn remote_startup_matches_the_pre_q3_constant() {
-        let costs = default_costs();
-        let (startup, total) = remote_cost(50.0, &costs);
-        assert_eq!(startup, 10_000.0 * 0.0025); // = 25.0, the 0.3 constant
-        assert!(total > startup);
     }
 
     fn million_by_768(nprobe: u32, pool: u32) -> LocalCostInputs {

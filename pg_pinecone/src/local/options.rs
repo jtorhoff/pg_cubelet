@@ -8,10 +8,7 @@
 //! "value ... out of range" errors itself (this module's job is just to
 //! register the fields and their bounds).
 //!
-//! `mode` is a three-way enum, not the two-way `local`/`remote` split the
-//! rest of this module talks about — see [`Mode`]'s own docs for why `auto`
-//! has to be a real, distinct value rather than merely "the default local/
-//! remote resolves to when omitted".
+//! `mode` is accepted and ignored: see [`Mode`].
 //!
 //! One knob here is a GUC, not a reloption: [`build_parallelism`]'s backing
 //! `pinecone.build_parallelism` (registered in [`init`] alongside the
@@ -33,37 +30,19 @@ use pgrx::{
     prelude::*,
 };
 
-/// `mode`'s three reloption values. `Auto` (the default) defers the local-
-/// vs-remote choice to `am::resolve_mode`'s "least-surprising" rule (an
-/// existing registry row, or a stored API key, means remote; otherwise
-/// local) — it has to be a distinct enum member, not just "whatever `mode`
-/// defaults to", because Postgres's reloptions machinery always hands
-/// `amoptions` a fully-defaulted struct (there is no "the user didn't
-/// specify this field at all" signal once `build_reloptions` returns) — see
-/// this module's docstring.
+/// `mode`'s reloption values, both the native engine: kept so `WITH (mode = 'local')` in existing
+/// DDL and dumps still runs. `remote` went with the remote engine in 0.14.0: `CREATE INDEX` refuses
+/// it, and a relcache load of an old index that names it reads the default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
+enum Mode {
     Auto = 0,
     Local = 1,
-    Remote = 2,
 }
 
-impl Mode {
-    fn from_i32(v: i32) -> Self {
-        match v {
-            0 => Mode::Auto,
-            1 => Mode::Local,
-            2 => Mode::Remote,
-            other => error!("pg_pinecone: corrupt reloptions — unknown mode code {other}"),
-        }
-    }
-}
-
-/// The parsed, defaulted reloptions view every local-mode code path reads —
+/// The parsed, defaulted reloptions view every build and scan reads —
 /// [`effective`] is the only public entry point; [`PgPineconeOptionsRaw`] is
 /// purely the on-disk/`rd_options` wire format.
 pub(crate) struct Options {
-    pub(crate) mode: Mode,
     /// `0` means "auto: `ceil(sqrt(row_count))`" — resolved by
     /// `local::build`, which is the only place that knows `row_count`.
     pub(crate) n_lists: u32,
@@ -96,6 +75,8 @@ pub(crate) struct Options {
 #[derive(Clone, Copy)]
 struct PgPineconeOptionsRaw {
     vl_len_: i32,
+    /// Parsed for the reloption, never read ([`Mode`]).
+    #[allow(dead_code)]
     mode: i32,
     n_lists: i32,
     k_bits: i32,
@@ -193,10 +174,6 @@ pub(crate) fn init() {
                 string_val: c"local".as_ptr(),
                 symbol_val: Mode::Local as i32,
             },
-            pg_sys::relopt_enum_elt_def {
-                string_val: c"remote".as_ptr(),
-                symbol_val: Mode::Remote as i32,
-            },
             // Sentinel: reloptions.c's enum parser walks this array until
             // `string_val == NULL`.
             pg_sys::relopt_enum_elt_def {
@@ -208,13 +185,12 @@ pub(crate) fn init() {
         pg_sys::add_enum_reloption(
             kind,
             c"mode".as_ptr(),
-            c"Storage engine this index uses: 'local' (the native in-index engine), \
-              'remote' (Pinecone-backed, 0.3's original access-method mode), or 'auto' \
-              (defers to whether this table already has remote credentials/registration)."
+            c"Storage engine of this index: 'auto' or 'local', both the native engine (accepted \
+              for existing DDL)."
                 .as_ptr(),
             members.as_mut_ptr(),
             Mode::Auto as i32,
-            c"Valid values are \"auto\", \"local\", and \"remote\".".as_ptr(),
+            c"Valid values are \"auto\" and \"local\".".as_ptr(),
             pg_sys::AccessExclusiveLock as i32,
         );
         pg_sys::add_int_reloption(
@@ -298,7 +274,7 @@ pub(crate) fn init() {
 
     GucRegistry::define_int_guc(
         c"pinecone.build_parallelism",
-        c"Worker-thread count for a local-mode ambuild's k-means training and final \
+        c"Worker-thread count for a pg_pinecone index build's k-means training and final \
           centroid-assignment phases (-1 = auto: min(8, cores/2); 0 = fully serial, \
           for determinism cross-checks; all values, including auto's resolved count, \
           produce byte-identical index pages for the same (seed, data)).",
@@ -477,7 +453,6 @@ pub(crate) fn effective(index: pg_sys::Relation) -> Options {
         let ptr = (*index).rd_options as *const PgPineconeOptionsRaw;
         if ptr.is_null() {
             return Options {
-                mode: Mode::Auto,
                 n_lists: DEFAULT_N_LISTS as u32,
                 k_bits: DEFAULT_K_BITS as u32,
                 rescore_multiplier: DEFAULT_RESCORE_MULTIPLIER as u32,
@@ -489,7 +464,6 @@ pub(crate) fn effective(index: pg_sys::Relation) -> Options {
         }
         let raw = std::ptr::read_unaligned(ptr);
         Options {
-            mode: Mode::from_i32(raw.mode),
             n_lists: raw.n_lists as u32,
             k_bits: raw.k_bits as u32,
             rescore_multiplier: raw.rescore_multiplier as u32,

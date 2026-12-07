@@ -18,7 +18,6 @@ from . import datasets as ds_mod
 from . import groundtruth as gt_mod
 from . import loader as loader_mod
 from . import metrics as metrics_mod
-from . import remote as remote_mod
 from . import sift as sift_mod
 from .pgctl import PgInstance
 from .systems import default_systems
@@ -60,12 +59,10 @@ def _keep_base_vectors(cfg: dict, systems) -> bool:
     After COPY the heap is the source of truth for search. Holding the numpy
     copy next to Postgres is what OOM-killed the 10M Cohere run on a 128 GB
     box (python 31 GB + shared_buffers 32 GB + parallel CREATE INDEX). Drop it
-    unless churn, a remote lane, or a mid-run heap reload (mixed storage_type)
-    still needs the array.
+    unless churn or a mid-run heap reload (mixed storage_type) still needs
+    the array.
     """
     if cfg.get("churn", {}).get("enabled"):
-        return True
-    if any(s.kind in remote_mod.REMOTE_KINDS for s in systems):
         return True
     if len({s.storage_type for s in systems}) > 1:
         return True
@@ -357,20 +354,6 @@ def _pg_settings(conn) -> dict:
     return out
 
 
-def _run_partition(wl_mod, pg, table, metric, system, part_workload, part_cfg, n_conns_list, warmup_n,
-                   min_throughput_seconds, expected_index) -> dict:
-    queries, warmup, gt = part_workload
-    col = system.build_params["partition_column"]
-    out = {}
-    for kk in part_cfg.get("k_values", [10]):
-        out[str(kk)] = wl_mod.run_sweep(
-            pg.dsn(), table, COLUMN, metric, system, queries, warmup, gt, kk,
-            where_clause=f"WHERE {col} = %s", plan_where=f"WHERE {col} = {queries[0][0]}",
-            n_conns_list=n_conns_list, warmup_n=warmup_n, expected_index=expected_index,
-            min_throughput_seconds=min_throughput_seconds)
-    return out
-
-
 def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict | None:
     """`data_dir`, if given, overrides `PgInstance`'s default throwaway
     `bench/vector/.pgdata` location -- REQUIRED whenever another run (e.g. a
@@ -402,15 +385,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
     filter_specs = cfg["filters"].get("run", [])
     col_specs = loader_mod.column_specs(filter_specs + cfg["filters"].get("load", []))
     table = cfg.get("table", TABLE)
-    stage = cfg.get("stage") or "all"
-    reuse = bool(cfg.get("reuse")) or stage == "measure"
-    remote_mod.configure(cfg.get("remote"))
-    part_cfg = cfg.get("partition")
-    tenant_ids = None
-    if part_cfg:
-        n_tenants = int(part_cfg["n_tenants"])
-        per_t = max(1, -(-int(cfg["dataset"]["n_centers"]) // n_tenants))
-        tenant_ids = np.minimum(dataset.cluster_ids // per_t, n_tenants - 1).astype(np.int32)
+    reuse = bool(cfg.get("reuse"))
     # Which query regimes to run for filtered cells (default: out_region, plus
     # in_region for correlated filters). A residual-filter benchmark only needs
     # the cross-tenant (out_region) regime.
@@ -424,10 +399,6 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             raise ValueError(f"{system.name}: pgvector halfvec HNSW supports at most 4000 dimensions")
     uses_halfvec = any(s.index_type == "halfvec" or s.storage_type == "halfvec"
                        for s in systems)
-    if uses_halfvec and cfg.get("stage") in ("build", "measure"):
-        raise ValueError("halfvec comparison requires stage=all so heap reloads cannot reuse a mismatched index")
-    if uses_halfvec and any(s.kind in remote_mod.REMOTE_KINDS for s in systems):
-        raise ValueError("halfvec comparison cannot share a run with remote systems")
     if uses_halfvec and cfg.get("churn", {}).get("enabled"):
         raise ValueError("halfvec comparison does not support the churn workload")
     # `fp32_column_storage: plain` keeps a 768d FP32 vector (3,080 bytes) in the heap tuple instead of
@@ -574,13 +545,6 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                                                region="in", queries_hash=bytes_hash(iq.tobytes()))))
         del half_vectors, half_queries
 
-    part_workload = None
-    if part_cfg:
-        part_workload = remote_mod.partition_workload(
-            dataset, tenant_ids, n_tenants, int(part_cfg.get("queries_per_tenant", 20)), 100, metric, cfg["seed"],
-            max(n_conns_list) * warmup_n)
-        log.info("partition workload: %d queries over %d tenants", len(part_workload[0]), n_tenants)
-
     if prep_only:
         log.info("prep only: ground truth and clustering cached")
         return None
@@ -610,7 +574,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             with timed() as load_t, pg.connect() as conn:
                 loader_mod.create_and_load(conn, table, dataset.vectors, dataset.cluster_ids,
                                             filter_specs=col_specs, seed=cfg["seed"],
-                                            n_centers=n_centers, tenant_ids=tenant_ids,
+                                            n_centers=n_centers,
                                             storage_type=first_storage,
                                             column_storage=fp32_storage if first_storage == "vector" else None)
             log.info("loaded %d rows: %.1fs", n_rows, load_t["seconds"])
@@ -644,7 +608,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 with timed() as reload_t, pg.connect() as conn:
                     loader_mod.create_and_load(conn, table, dataset.vectors, dataset.cluster_ids,
                                                filter_specs=col_specs, seed=cfg["seed"],
-                                               n_centers=n_centers, tenant_ids=tenant_ids,
+                                               n_centers=n_centers,
                                                storage_type=system.storage_type,
                                                column_storage=(fp32_storage if system.storage_type == "vector"
                                                                else None))
@@ -659,12 +623,9 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             hooks = cfg.get("hooks") or {}
             hook_runs = dict(before_build=_run_hook(hooks.get("before_build"), system.name))
             force_seqscan = system.kind == "exact"
-            is_remote = system.kind in remote_mod.REMOTE_KINDS
             # build_index drops every OTHER index on the table first:
             # at no point do two systems' indexes coexist.
-            build = wl_mod.build_index(
-                pg, table, COLUMN, metric, system, n_rows,
-                remote=dict(dataset=dataset, reuse=reuse, tenant_ids=tenant_ids) if is_remote else None)
+            build = wl_mod.build_index(pg, table, COLUMN, metric, system, n_rows)
             if uses_halfvec or fp32_storage is not None:
                 with pg.connect() as conn:
                     build["heap_size_bytes"], build["total_storage_bytes"], build["toast_size_bytes"] = conn.execute(
@@ -676,12 +637,6 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                       build["index_size_bytes"] / 1e6, build["peak_rss_bytes"] / 1e6)
             if "calibration" in build:
                 log.info("  calibration: %s", build["calibration"])
-            if is_remote and stage == "build":
-                system_results[system.name] = dict(kind=system.kind, build_params=system.build_params,
-                                                     build=build, unfiltered=dict(sweep=[], latency_at_recall={}),
-                                                     filtered={})
-                checkpoint(f"{system.name}/build")
-                continue
             hook_runs["before_measure"] = _run_hook(hooks.get("before_measure"), system.name)
             if hooks:
                 build["hooks"] = hook_runs
@@ -736,8 +691,6 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                                          recall_key=("recall_halfvec_truth" if system.index_type == "halfvec"
                                                      else "recall"))
                     hardness_check[system.name] = None
-                elif is_remote:
-                    hardness_check[system.name] = None
                 else:
                     hardness_check[system.name] = _hardness_check(system, unfiltered_first, n_conns_sys,
                                                                     system.iterative_scan_values,
@@ -770,7 +723,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 base_col = loader_mod.filter_column_name(spec["selectivity"], spec["mode"])
                 eq_col = loader_mod.filter_eq_column_name(spec["selectivity"], spec["mode"])
                 resid = spec.get("residual")
-                if system.kind in ("pg_pinecone_native", "pg_pinecone_remote") and system.build_params.get("filter_column") != eq_col:
+                if system.kind == "pg_pinecone_native" and system.build_params.get("filter_column") != eq_col:
                     # am.rs's ambuild: at most ONE filter column per pg_pinecone
                     # index, fixed at CREATE INDEX time -- this build wasn't
                     # made with this filter's column, so its equality qual
@@ -791,7 +744,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 # A residual is a SECOND column that is never an index key: the planner
                 # pushes the pg_pinecone key column into the AM and leaves the residual as
                 # an executor Filter (pgvector: both are Filters over the index scan).
-                if system.kind in ("pg_pinecone_native", "pg_pinecone_remote"):
+                if system.kind == "pg_pinecone_native":
                     where = f"WHERE {eq_col} = 1"
                     if resid:
                         r_eq = loader_mod.filter_eq_column_name(resid["selectivity"], resid["mode"])
@@ -866,42 +819,6 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                     query_modes=query_modes,
                 )
                 checkpoint(f"{system.name}/filtered/{col}")
-
-            if is_remote:
-                rcfg = cfg.get("remote") or {}
-                extras = {}
-                if part_workload is not None and system.build_params.get("partition_column"):
-                    extras["partition"] = _run_partition(
-                        wl_mod, pg, table, metric, system, part_workload, part_cfg, n_conns_sys, warmup_n,
-                        min_throughput_seconds, expected_index)
-                    system_results[system.name]["remote_extras"] = extras
-                    checkpoint(f"{system.name}/partition")
-                elif rcfg.get("direct"):
-                    dcfg = rcfg["direct"]
-                    host = remote_mod.index_host(build["remote"]["index"])
-                    extras["direct"] = []
-                    for top_k in dcfg.get("top_k", [50]):
-                        extras["direct"] += remote_mod.direct_lane(
-                            host, build["remote"]["namespace"], dataset.queries, int(top_k),
-                            concurrency=tuple(dcfg.get("concurrency", n_conns_sys)), n=int(dcfg.get("n", 1000)),
-                            label=f"direct:{system.name}")
-                    system_results[system.name]["remote_extras"] = extras
-                    checkpoint(f"{system.name}/direct")
-                if rcfg.get("flood") and not system.build_params.get("partition_column"):
-                    fcfg = rcfg["flood"]
-                    extras["flood"] = remote_mod.flood_probe(
-                        remote_mod.index_host(build["remote"]["index"]), build["remote"]["namespace"], dataset.queries,
-                        top_k=int(fcfg.get("top_k", 50)), clients=int(fcfg.get("clients", 4)), secs=int(fcfg.get("secs", 30)),
-                        rest_s=int(fcfg.get("rest_s", 120)), label=f"flood:{system.name}")
-                    system_results[system.name]["remote_extras"] = extras
-                    checkpoint(f"{system.name}/flood")
-                delete_after = bool(rcfg.get("delete_index_after", True))
-                extras["teardown"] = remote_mod.teardown(pg, table, system, delete_after)
-                if delete_after:
-                    with pg.connect() as conn:
-                        remote_mod.clear_key(conn)
-                system_results[system.name]["remote_extras"] = extras
-                checkpoint(f"{system.name}/teardown")
 
             hook_runs["after_measure"] = _run_hook(hooks.get("after_measure"), system.name)
 
@@ -986,12 +903,8 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
     # run actually executed against, independent of commit boundaries.
     dirty = git_dirty(cwd=str(BENCH_DIR))
     content_hash_end = bench_content_hash(BENCH_DIR)
-    remote_info = None
-    if any(sr["kind"] in remote_mod.REMOTE_KINDS for sr in system_results.values()):
-        remote_info = dict(tally=remote_mod.tally_totals(), units=remote_mod.state_glob("units"),
-                           indexes=remote_mod.state_glob("index"), stage=stage, reuse=reuse)
     return dict(
-        run_name=cfg["name"] + ("-build" if stage == "build" else ""), started=started.isoformat(), finished=finished.isoformat(),
+        run_name=cfg["name"], started=started.isoformat(), finished=finished.isoformat(),
         wall_seconds=(finished - started).total_seconds(), machine=_machine_info(),
         stamps=dict(git_sha=git_sha(cwd=str(BENCH_DIR)), git_dirty=dirty,
                     bench_content_hash=content_hash_end,
@@ -1009,7 +922,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                       meta=dataset.meta, geometry=geometry, cluster_impurity=impurity),
         filters_realized_selectivity=filtered_realized, hardness_check=hardness_check,
         systems=system_results, churn=churn_results, sift1m=sift_results,
-        pg_settings=pg_settings, remote=remote_info,
+        pg_settings=pg_settings,
     )
 
 

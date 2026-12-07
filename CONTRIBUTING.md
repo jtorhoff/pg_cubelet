@@ -14,7 +14,6 @@ Open a [GitHub issue](https://github.com/pinecone-io/pg_pinecone/issues) and inc
 
 - The pg_pinecone version (`SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone';`)
 - The PostgreSQL version (`SELECT version();`) and your operating system
-- The table's engine (`pgvector`, `native`, or `remote`)
 - The steps to reproduce and the full error message
 
 To report a security issue, don't open an issue. Follow [SECURITY.md](SECURITY.md) instead.
@@ -45,7 +44,6 @@ cargo pgrx init --pg17=download          # or point --pg17/--pg18/--pg19 at an e
 Before you push:
 
 ```bash
-cargo test -p pg_pinecone-client            # client crate, no Postgres
 cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
@@ -56,7 +54,7 @@ When you open the pull request:
 - Fill in the [PR checklist](.github/pull_request_template.md). Schema changes need an upgrade
   script that passes `scripts/upgrade-drill.sh`, and a touched `#[pg_extern]` keeps its C symbol and call shape
   until a script drops it.
-- CI must be green (`pgrx-tests`, `docker-pg19`, `lint`, `client-tests`) before merge.
+- CI must be green (`pgrx-tests`, `docker-pg19`, `lint`) before merge.
 
 Two kinds of changes have extra rules. If your change touches the schema or on-disk format, read the
 [upgrade-script rules](docs/contributing.md#schema-changes-and-upgrade-scripts). If it touches

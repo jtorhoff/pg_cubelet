@@ -1,4 +1,4 @@
-//! `aminsert`'s local-mode path (maintenance = O(churn) by construction:
+//! `aminsert`'s body (maintenance = O(churn) by construction:
 //! aminsert = nearest-centroid append, 1–2 pages/record).
 //! Replaces the earlier stub `ERROR`.
 //!

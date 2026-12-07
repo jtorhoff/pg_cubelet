@@ -22,7 +22,6 @@ import psycopg
 from pgvector.psycopg import register_vector
 
 from . import metrics as metrics_mod
-from . import remote as remote_mod
 from .groundtruth import recall_at_k
 from .systems import System, distance_operator
 from .util import RssSampler, timed
@@ -94,8 +93,7 @@ def drop_all_secondary_indexes(conn, table: str) -> list[str]:
     return dropped
 
 
-def build_index(pg, table: str, column: str, metric: str, system: System, n_rows: int,
-                remote: dict | None = None) -> dict:
+def build_index(pg, table: str, column: str, metric: str, system: System, n_rows: int) -> dict:
     """Builds `system`'s index, tracking wall time, leader-backend peak RSS, and
     on-disk size. Drops every OTHER index on the table first (not just this
     system's own index name) so the table never carries more than one ANN
@@ -116,8 +114,6 @@ def build_index(pg, table: str, column: str, metric: str, system: System, n_rows
     series runs, or the planner could pick one of them instead of the seqscan
     we're trying to measure).
     """
-    if system.kind in remote_mod.REMOTE_KINDS:
-        return remote_mod.build(pg, table, column, metric, system, n_rows, **(remote or {}))
     with pg.connect() as conn:
         dropped = drop_all_secondary_indexes(conn, table)
         if system.kind == "exact":
@@ -188,8 +184,6 @@ _EFFECTIVE_GUC_NAMES = {
                         "pinecone.mode_l_threshold", "pinecone.force_scan_mode",
                         "pinecone.iterative_scan", "pinecone.max_scan_tuples",
                         "pinecone.scan_prune"),
-    "pg_pinecone_remote": ("pinecone.am_min_topk", "pinecone.am_max_topk", "pinecone.iterative_scan",
-                        "pinecone.max_scan_tuples", "pinecone.worker_naptime_ms"),
 }
 
 
@@ -250,7 +244,7 @@ def capture_plan(dsn: str, table: str, column: str, op: str, system: System, swe
         # makes every SET/SHOW below deterministic regardless of whether
         # this particular plan happens to cost the index.
         conn.execute("LOAD 'vector'")
-        if system.kind in ("pg_pinecone_native", "pg_pinecone_remote"):
+        if system.kind == "pg_pinecone_native":
             conn.execute("LOAD 'pg_pinecone'")
         if force_index:
             conn.execute("SET enable_seqscan = off")
@@ -484,12 +478,6 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
     once-per-grid mode string would assert wrongly on exactly the sweep it
     matters most for.
     """
-    if system.kind in remote_mod.REMOTE_KINDS:
-        return remote_mod.run_sweep_point_remote(
-            pool, manager, dsn, table, column, metric, system, sweep_value, iterative_scan,
-            measured_queries, warmup_pool, ground_truth, k, where_clause, n_conns, warmup_n,
-            expected_index=expected_index, scan_budget=scan_budget, force_index=force_index,
-            min_throughput_seconds=min_throughput_seconds, plan_where=plan_where)
     pg_pinecone_expected_mode = None
     if system.kind == "pg_pinecone_native" and pg_pinecone_mode_ctx is not None:
         pg_pinecone_expected_mode = system.pg_pinecone_native_expected_mode(

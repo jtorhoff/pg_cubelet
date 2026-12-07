@@ -1,4 +1,4 @@
-//! `ambuild`'s local-mode path. Block layout is fixed and computed entirely
+//! `ambuild`'s body. Block layout is fixed and computed entirely
 //! up front, before any page is written, so every page is written exactly
 //! once, in strictly increasing block order:
 //! - block 0: the metapage ([`metapage::write`]).
@@ -145,7 +145,7 @@ fn derive_seed(index_relid: pg_sys::Oid) -> u64 {
     nanos ^ (index_relid.to_u32() as u64).wrapping_mul(0x9E3779B97F4A7C15)
 }
 
-/// The local-mode `ambuild` path — see this module's docstring for the block
+/// The `ambuild` body — see this module's docstring for the block
 /// layout. Returns `(heap_tuples, index_tuples)` for `IndexBuildResult`.
 #[allow(clippy::too_many_arguments)] // one arg per ambuild-resolved build input
 pub(crate) unsafe fn ambuild_local(

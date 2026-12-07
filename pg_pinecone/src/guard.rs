@@ -1,15 +1,14 @@
-//! Subtransactions around SQL whose ERROR must not take the surrounding transaction down: the
-//! document lane's (the worker runs a round in one transaction, so an ERROR from one table's rows
-//! would abort it for every table) and `pinecone.reindex_native_indexes`'s (one index per
-//! subtransaction). [`isolated`] confines an ERROR to its step; [`rolled_back_caught`] runs one read
-//! of a table's rows, gives its locks back before the HTTP calls that follow and hands an ERROR
-//! back as an answer.
+//! Subtransactions around SQL whose ERROR must not take the surrounding transaction down:
+//! `pinecone.reindex_native_indexes`'s (one index per subtransaction) and the build's read of a
+//! `calibration_queries` table (`local::queries`). [`isolated`] confines an ERROR to its step;
+//! [`rolled_back_caught`] runs one read, gives its locks back and hands an ERROR back as an
+//! answer.
 
 use std::panic::UnwindSafe;
 
 use pgrx::{PgSqlErrorCode, PgTryBuilder, pg_sys, pg_sys::submodules::panic::CaughtError};
 
-/// A Postgres ERROR (or panic) caught at a lane boundary.
+/// A Postgres ERROR (or panic) caught at a subtransaction boundary.
 #[derive(Debug, Clone)]
 pub(crate) struct Caught {
     pub(crate) message: String,

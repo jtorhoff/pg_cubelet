@@ -16,7 +16,7 @@
 //! databases every [`naptime`], and spawns a [`DynamicBackgroundWorker`] for
 //! any that doesn't already have one it's tracking, isn't inside its own
 //! post-exit [`RespawnCooldown`] window, or that the per-database advisory
-//! lock (`outbox::worker_lock_held_for`) shows already running — that
+//! lock ([`worker_lock_held_for`]) shows already running — that
 //! advisory lock, not the launcher's own handle bookkeeping, is the
 //! *authoritative* single-worker guard; the handle map is just an
 //! optimization to skip pointless respawn attempts.
@@ -24,21 +24,20 @@
 //! Per-database worker: connects straight to its assigned database, takes the
 //! per-database singleton advisory lock (exits immediately if some other
 //! backend already holds it), checks `pg_pinecone` is installed (else exits),
-//! then loops `outbox::Scheduler::round` with a commit after every round
-//! and a `wait_latch(naptime)` in between (none while a backfill, rebuild or
-//! recover job has chunks left: its next round starts at once) — re-checking
-//! `pinecone.worker_enabled` every round and (every
-//! [`EXTENSION_CHECK_EVERY_ROUNDS`] rounds) that `pg_pinecone` is still installed,
-//! exiting cleanly the moment either fails — and exiting on its own after
-//! [`IDLE_EXIT_ROUNDS`] consecutive idle rounds to free its
-//! `max_worker_processes` slot — the launcher respawns one on demand. A SIGTERM ends the round
-//! after its current backfill chunk (`outbox::shutdown_requested`) and the worker exits.
+//! then loops [`crate::maintain::run_round`] (scheduled maintenance, a no-op
+//! while `pinecone.auto_maintain` is off) with a commit after every round and
+//! a `wait_latch(naptime)` in between — re-checking `pinecone.worker_enabled`
+//! every round and (every [`EXTENSION_CHECK_EVERY_ROUNDS`] rounds) that
+//! `pg_pinecone` is still installed, exiting cleanly the moment either fails —
+//! and exiting on its own after [`IDLE_EXIT_ROUNDS`] consecutive rounds that
+//! rebuilt nothing, to free its `max_worker_processes` slot — the launcher
+//! respawns one on demand.
 //!
 //! Version guard ([`VersionGuard`]): every round starts by comparing the
 //! installed extension version with this library's compiled one. While they
 //! differ (a preloaded library keeps its old code after `ALTER EXTENSION
 //! pg_pinecone UPDATE`) the round runs nothing and the worker only naps: old code
-//! must not drain op kinds it does not know. A restart loads the new code.
+//! must not run against a catalog it does not know. A restart loads the new code.
 
 use std::{
     collections::HashMap,
@@ -55,10 +54,77 @@ use pgrx::{
     spi::Spi,
 };
 
-use crate::{
-    WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS, catalog, docs_backfill, docs_outbox,
-    outbox,
-};
+use crate::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS, catalog};
+
+/// First key of the per-database worker's session advisory lock
+/// (`pg_advisory_lock(WORKER_LOCK_MAGIC, <this database's oid>)`) — the
+/// single-worker-per-database guard. Paired with the database oid (rather
+/// than used alone) so workers in different databases never contend for the
+/// same cluster-wide key.
+pub(crate) const WORKER_LOCK_MAGIC: i32 = 0x5056574B; // b"PVWK"
+
+/// Cluster-wide, single-instance advisory-lock key for the launcher itself —
+/// distinct from [`WORKER_LOCK_MAGIC`] (one per database): there is at most
+/// one launcher process in the whole cluster, so this one always pairs with a
+/// fixed second key (`0`). [`pg_pinecone_launcher_main`] takes (and releases)
+/// it in step with `pinecone.worker_enabled`, so [`launcher_lock_held`] reads
+/// `true` only while the launcher is preloaded *and* enabled.
+pub(crate) const LAUNCHER_LOCK_MAGIC: i32 = 0x5056_4C43; // b"PVLC"
+
+/// Whether *some* backend currently holds the worker's per-database session
+/// advisory lock — "is a per-database worker running *right now*", used by
+/// [`try_take_singleton_lock`]'s probe-before-acquire shape (see its rustdoc).
+/// A per-database worker idle-exits by design and is respawned on demand, so
+/// [`launcher_lock_held`] is the liveness signal `pinecone.doctor()` reads.
+pub(crate) fn worker_lock_held() -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks
+            -- objsubid = 2 for the two-int4-key advisory lock form
+            -- (`pg_advisory_lock(int, int)`): it encodes the lock-tag shape
+            -- (2 keys vs. a single bigint, objsubid = 1), not its scope.
+            WHERE locktype = 'advisory' AND granted AND objsubid = 2
+              AND classid = $1
+              AND objid = (SELECT oid::int4 FROM pg_catalog.pg_database \
+                           WHERE datname = pg_catalog.current_database())
+         )",
+        &[WORKER_LOCK_MAGIC.into()],
+    )
+    .expect("pg_pinecone: worker lock probe query failed")
+    .expect("pg_pinecone: EXISTS unexpectedly NULL")
+}
+
+/// Like [`worker_lock_held`], but for an arbitrary database `dbid` rather
+/// than `current_database()` — the launcher's probe before it spawns a worker
+/// for each discovered database.
+pub(crate) fn worker_lock_held_for(dbid: pg_sys::Oid) -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks
+            WHERE locktype = 'advisory' AND granted AND objsubid = 2
+              AND classid = $1 AND objid = $2::int4
+         )",
+        &[WORKER_LOCK_MAGIC.into(), dbid.into()],
+    )
+    .expect("pg_pinecone: worker lock probe (by dbid) query failed")
+    .expect("pg_pinecone: EXISTS unexpectedly NULL")
+}
+
+/// Whether *some* backend currently holds the launcher's singleton advisory
+/// lock — see [`LAUNCHER_LOCK_MAGIC`]'s rustdoc: "will scheduled maintenance
+/// ever run here", what `pinecone.doctor()` reports.
+pub(crate) fn launcher_lock_held() -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks
+            WHERE locktype = 'advisory' AND granted AND objsubid = 2
+              AND classid = $1 AND objid = 0
+         )",
+        &[LAUNCHER_LOCK_MAGIC.into()],
+    )
+    .expect("pg_pinecone: launcher lock probe query failed")
+    .expect("pg_pinecone: EXISTS unexpectedly NULL")
+}
 
 /// Current `pinecone.worker_naptime_ms` GUC value, as a `Duration` — the
 /// launcher's own tick interval and every per-database worker's
@@ -138,18 +204,14 @@ impl DiscoveryCache {
 /// [`Launcher`]'s per-dboid respawn cooldown: once a
 /// database's worker exits (idle timeout, crash, disabled GUC, dropped
 /// extension — anything `reap_dead` observes), the launcher won't spawn it a
-/// fresh one again until `naptime * NEGATIVE_SCAN_TTL_ROUNDS` has passed,
-/// even if a later tick re-discovers it with fresh queued rows. Without
-/// this, a worker that exits on its own idle timeout
+/// fresh one again until `naptime * NEGATIVE_SCAN_TTL_ROUNDS` has passed.
+/// Without this, a worker that exits on its own idle timeout
 /// (`IDLE_EXIT_ROUNDS`) gets respawned on literally the very next launcher
 /// tick — constant spawn/exit churn that defeats the whole point of the
-/// idle exit (freeing the `max_worker_processes` slot).
-///
-/// Trade-off: a write to a `sync_mode = 'async'` table whose worker just
-/// exited can now wait up to this same cooldown window before a fresh
-/// worker picks it up and drains it, instead of on the very next tick.
-/// `sync_mode = 'sync'` tables are unaffected — those drain inline,
-/// regardless of whether any worker is running.
+/// idle exit (freeing the `max_worker_processes` slot). The trade-off: a
+/// scheduled index's drift is re-checked about every cooldown window while
+/// the database is otherwise idle, which is fine for a threshold meant to
+/// trip at 20-30% drift.
 struct RespawnCooldown {
     exited_at: HashMap<pg_sys::Oid, Instant>,
 }
@@ -241,7 +303,7 @@ fn explicit_databases(names: &[String]) -> Vec<pg_sys::Oid> {
 /// it, for the rest of its process lifetime (a session-level advisory lock,
 /// released automatically when the worker disconnects).
 ///
-/// Checks `outbox::worker_lock_held()` (a `pg_locks` probe) *before*
+/// Checks [`worker_lock_held`] (a `pg_locks` probe) *before*
 /// attempting the real `pg_try_advisory_lock`: Postgres's advisory locks are
 /// self-compatible (a session re-requesting a lock it already holds always
 /// succeeds instantly), so a bare `pg_try_advisory_lock` retry could never
@@ -252,13 +314,13 @@ fn explicit_databases(names: &[String]) -> Vec<pg_sys::Oid> {
 /// production "held by any backend" and "held by another worker" coincide,
 /// and the two checks always agree.
 pub(crate) fn try_take_singleton_lock() -> bool {
-    if outbox::worker_lock_held() {
+    if worker_lock_held() {
         return false;
     }
     Spi::get_one_with_args::<bool>(
         "SELECT pg_catalog.pg_try_advisory_lock($1, $2::int4)",
         &[
-            outbox::WORKER_LOCK_MAGIC.into(),
+            WORKER_LOCK_MAGIC.into(),
             unsafe { pg_sys::MyDatabaseId }.into(),
         ],
     )
@@ -350,10 +412,9 @@ pub(crate) fn worker_version() -> (String, Option<String>, bool) {
     (compiled.to_string(), installed, idle)
 }
 
-/// Consecutive idle rounds (no eligible relid had anything to drain) a
-/// per-database worker tolerates before exiting — frees its
-/// `max_worker_processes` slot; the launcher respawns one on demand the next
-/// time this database has queued work.
+/// Consecutive idle rounds (no index rebuilt) a per-database worker tolerates
+/// before exiting — frees its `max_worker_processes` slot; the launcher
+/// respawns one after its cooldown, so drift is still re-checked.
 const IDLE_EXIT_ROUNDS: u32 = 30;
 
 /// Registers the static launcher BGW — called from `_PG_init`, guarded by
@@ -385,9 +446,8 @@ pub(crate) fn register_launcher() {
 /// `reap_dead()` call dereferences already-freed memory and reliably
 /// crashes the whole postmaster (`Assert("handle->slot <
 /// max_worker_processes")` in Postgres's own `bgworker.c`) — reproduced by
-/// hand against a real cluster with `pinecone.worker_enabled = on`, and by
-/// running `worker_bgw_drain_against_mock` (this module's ignored
-/// integration test) in isolation, before this fix.
+/// hand against a real cluster with `pinecone.worker_enabled = on`, before
+/// this fix.
 fn spawn_worker(dboid: pg_sys::Oid) -> Result<DynamicBackgroundWorker, ()> {
     unsafe {
         PgMemoryContexts::TopMemoryContext.switch_to(|_cxt| {
@@ -436,7 +496,7 @@ impl Launcher {
             if self.respawn_cooldown.should_skip(dboid, naptime) {
                 continue;
             }
-            if outbox::worker_lock_held_for(dboid) {
+            if worker_lock_held_for(dboid) {
                 continue;
             }
             if let Ok(handle) = spawn_worker(dboid) {
@@ -477,14 +537,12 @@ pub extern "C-unwind" fn pg_pinecone_launcher_main(_arg: pg_sys::Datum) {
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
 
     let mut launcher = Launcher::new();
-    // The launcher's cluster-wide liveness signal:
-    // `pinecone.flush`/`status()`'s `queue_state` probe this session-scoped
-    // advisory lock (`outbox::launcher_lock_held`) to decide whether a
-    // queued backlog will *ever* drain — the per-database worker's own lock
-    // is useless for that (it idle-exits between backlogs by design). Held
+    // The launcher's cluster-wide liveness signal: `pinecone.doctor()` probes
+    // this session-scoped advisory lock ([`launcher_lock_held`]) to decide
+    // whether scheduled maintenance will *ever* run — the per-database
+    // worker's own lock is useless for that (it idle-exits by design). Held
     // in step with `pinecone.worker_enabled` rather than for the whole
-    // process lifetime: a disabled launcher spawns nothing, which is exactly
-    // the "nothing will drain this" condition those probes exist to detect.
+    // process lifetime: a disabled launcher spawns nothing.
     let mut holds_liveness_lock = false;
     loop {
         if worker_enabled() {
@@ -510,7 +568,7 @@ pub extern "C-unwind" fn pg_pinecone_launcher_main(_arg: pg_sys::Datum) {
 }
 
 /// Takes the launcher's session-scoped liveness lock
-/// (`outbox::LAUNCHER_LOCK_MAGIC`, second key fixed at `0` — see its rustdoc
+/// ([`LAUNCHER_LOCK_MAGIC`], second key fixed at `0` — see its rustdoc
 /// for why there's no per-database component). `try_`, not a blocking
 /// `pg_advisory_lock`: a test simulating a live launcher may already hold
 /// it, and the real launcher must never wedge its whole loop behind that —
@@ -521,7 +579,7 @@ pub extern "C-unwind" fn pg_pinecone_launcher_main(_arg: pg_sys::Datum) {
 fn try_take_launcher_liveness_lock() -> bool {
     Spi::get_one_with_args::<bool>(
         "SELECT pg_catalog.pg_try_advisory_lock($1, 0)",
-        &[outbox::LAUNCHER_LOCK_MAGIC.into()],
+        &[LAUNCHER_LOCK_MAGIC.into()],
     )
     .expect("pg_pinecone: launcher liveness lock attempt failed")
     .expect("pg_pinecone: pg_try_advisory_lock unexpectedly NULL")
@@ -529,13 +587,13 @@ fn try_take_launcher_liveness_lock() -> bool {
 
 /// Releases [`try_take_launcher_liveness_lock`]'s lock — the launcher drops
 /// it the tick it notices `pinecone.worker_enabled` went off, so
-/// `outbox::launcher_lock_held` flips to `false` (and `flush()`/`status()`
-/// report `NO WORKER`) without waiting for the launcher process to exit —
-/// it never does; it keeps ticking, disabled, until postmaster shutdown.
+/// [`launcher_lock_held`] flips to `false` (and `pinecone.doctor()` says so)
+/// without waiting for the launcher process to exit — it never does; it
+/// keeps ticking, disabled, until postmaster shutdown.
 fn release_launcher_liveness_lock() {
     Spi::run_with_args(
         "SELECT pg_catalog.pg_advisory_unlock($1, 0)",
-        &[outbox::LAUNCHER_LOCK_MAGIC.into()],
+        &[LAUNCHER_LOCK_MAGIC.into()],
     )
     .expect("pg_pinecone: launcher liveness lock release failed");
 }
@@ -549,14 +607,7 @@ fn release_launcher_liveness_lock() {
 /// [`VersionGuard`].)
 const EXTENSION_CHECK_EVERY_ROUNDS: u64 = 30;
 
-/// How long the worker waits after a round: not at all while a job has chunks left (live rows go
-/// first in the next round anyway), else `naptime`.
-pub(crate) fn pause_after(chunks_left: bool, naptime: Duration) -> Duration {
-    if chunks_left { Duration::ZERO } else { naptime }
-}
-
-/// Waits `duration` on the latch (a zero wait still serves interrupts, SIGHUP and SIGTERM). `false`:
-/// the postmaster died or SIGTERM arrived.
+/// Waits `duration` on the latch, serving SIGHUP. `false`: the postmaster died or SIGTERM arrived.
 fn pause(duration: Duration) -> bool {
     if !BackgroundWorker::wait_latch(Some(duration)) {
         return false;
@@ -581,17 +632,13 @@ pub extern "C-unwind" fn pg_pinecone_worker_main(arg: pg_sys::Datum) {
         return;
     }
 
-    let mut scheduler = outbox::Scheduler::new();
-    let mut doc_scheduler = docs_outbox::DocScheduler::new();
     let mut version_guard = VersionGuard::new();
     let mut idle_rounds = 0u32;
     let mut round_num: u64 = 0;
     loop {
-        // Re-checked every round: once running, this
-        // worker previously never noticed `pinecone.worker_enabled` being
-        // turned back off, or `pg_pinecone` being updated out from under it,
-        // until its own idle-exit timeout eventually happened to kick in —
-        // which a busy database with steady backlog might never reach.
+        // Re-checked every round: a running worker must notice
+        // `pinecone.worker_enabled` going off, or `pg_pinecone` being dropped,
+        // without waiting for its idle exit.
         if !worker_enabled() {
             log!("pg_pinecone worker: pinecone.worker_enabled is now off — exiting");
             break;
@@ -603,103 +650,20 @@ pub extern "C-unwind" fn pg_pinecone_worker_main(arg: pg_sys::Datum) {
             break;
         }
 
-        // Guard first, in the drain's transaction: a skipped round runs nothing else and is no
-        // idle round, so the worker stays up and resumes once the versions agree.
-        let Some(round) = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
+        // Guard first, in the round's transaction: a skipped round runs nothing and is no idle
+        // round, so the worker stays up and resumes once the versions agree.
+        let reindexed = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
             guarded(&mut version_guard, env!("CARGO_PKG_VERSION"), || {
-                scheduler.round()
+                crate::maintain::run_round()
             })
-        })) else {
-            if !pause(naptime()) {
+        }));
+        if let Some(reindexed) = reindexed {
+            idle_rounds = if reindexed > 0 { 0 } else { idle_rounds + 1 };
+            if idle_rounds >= IDLE_EXIT_ROUNDS {
                 break;
             }
-            continue;
-        };
-        // SIGTERM: the round ended after its current chunk and committed, so nothing else starts.
-        if outbox::shutdown_requested() {
-            break;
         }
-        // The document lane (`track_docs` tables): its own transactions, one per table's step, so
-        // a failing or slow Pinecone documents API never holds back the vector drain above (or
-        // another table's lane lock), and the other way round. Async only: documents are never
-        // delivered inside the writer's statement.
-        let docs_active = docs_outbox::worker_doc_round(&mut doc_scheduler);
-        // Then the backfill chunks of those tables: one transaction per chunk (the table lock
-        // is held only inside a chunk, every cursor commits at once), for at most
-        // `pinecone.backfill_round_ms`. A pending job keeps `docs_active` true (which also
-        // spares databases without document tables the extra transaction), so the worker does
-        // not idle out between budgets.
-        let mut docs_chunks_left = false;
-        if docs_active {
-            let step = docs_backfill::worker_step(&mut doc_scheduler);
-            if step.terminated {
-                break;
-            }
-            docs_chunks_left = step.chunks_left;
-        }
-        idle_rounds = if round.active || docs_active {
-            0
-        } else {
-            idle_rounds + 1
-        };
-
-        // Local-engine maintenance: a separate round, own
-        // transaction — `crate::maintain::run_round`'s own no-op-unless-
-        // `pinecone.auto_maintain` gate, evaluated every round alongside the
-        // outbox drain. Deliberately NOT folded into `any_active`/
-        // `idle_rounds`: a database with no outbox backlog but scheduled
-        // maintenance still idle-exits on its own ordinary cadence — the
-        // launcher's `RespawnCooldown` window (`worker.rs` module rustdoc)
-        // just means drift gets re-checked every ~10 naptimes instead of
-        // every one while otherwise idle, which is fine for a threshold
-        // meant to trip at 20-30% drift, not a tight SLA.
-        BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-            crate::maintain::run_round();
-        }));
-
-        // Lifecycle: pending `pinecone.demote_index` rebuilds — same
-        // "separate round, not folded into idle_rounds" rationale as
-        // `maintain::run_round` just above (a demote's REINDEX wait is not a
-        // tight SLA either). ONE TRANSACTION PER STEP, deliberately not one
-        // `lifecycle::run_round()` call in one transaction: each demote's
-        // REINDEX + registry delete + outbox purge + pending-row purge commit
-        // FIRST (their own
-        // `demote_step` transaction — releasing the rebuild's
-        // AccessExclusiveLock before any network wait), and only then does
-        // the remote-deletion HTTP call run, in its own follow-up
-        // transaction where nothing local remains to abort — an abort after
-        // the remote data is gone is structurally impossible, and the AEL
-        // never spans HTTP.
-        let pending = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-            crate::lifecycle::pending_demotes()
-        }));
-        for pd in pending {
-            BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-                crate::lifecycle::demote_step(&pd);
-            }));
-        }
-        // Phase 2 is a RETRIABLE queue drained separately —
-        // `demote_step` persists each cleanup obligation to
-        // `pinecone.pending_cleanups` (in its own committed transaction above),
-        // and this loop retries the remote-delete HTTP call, one transaction
-        // per row, removing the row only once the resource is confirmed gone.
-        // A partition or crash that outlasts phase 1 just leaves the row for a
-        // later round, so the superseded remote index is never orphaned.
-        let cleanups = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-            crate::lifecycle::pending_cleanups()
-        }));
-        for cleanup in cleanups {
-            BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-                crate::lifecycle::remote_cleanup(&cleanup);
-            }));
-        }
-        if idle_rounds >= IDLE_EXIT_ROUNDS {
-            break;
-        }
-        if !pause(pause_after(
-            round.chunks_left || docs_chunks_left,
-            naptime(),
-        )) {
+        if !pause(naptime()) {
             break;
         }
     }
@@ -723,17 +687,6 @@ mod tests {
     fn parse_databases_list_empty_string_is_empty() {
         assert!(parse_databases_list("").is_empty());
         assert!(parse_databases_list("   ").is_empty());
-    }
-
-    #[test]
-    fn the_worker_starts_the_next_round_at_once_while_chunks_are_left() {
-        let nap = Duration::from_millis(2000);
-        assert_eq!(pause_after(true, nap), Duration::ZERO);
-        assert_eq!(
-            pause_after(false, nap),
-            nap,
-            "an idle or blocked queue naps"
-        );
     }
 
     #[test]

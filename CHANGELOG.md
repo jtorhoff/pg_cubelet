@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Only the native engine.** pg_pinecone is the `pinecone` index access method (IVF lists of RaBitQ codes,
+  built and queried in-process) and its maintenance. Removed: the remote engine (Pinecone serverless:
+  `promote`, `demote`, `sync`, the outbox, `flush`, `outbox_retry`/`outbox_discard`, `promote_index`/`demote_index`,
+  `CREATE INDEX ... WITH (mode = 'remote')`, attached indexes, partition columns, `recover_from_remote`, `repoint`,
+  `backup_readiness`, `detach_storage`/`attach_storage`), the document lane (`track_docs`, `search_docs`, `headline`,
+  the ad-hoc document API and the rest), `embed`/`embed_batch`/`rerank`, `set_api_key`/`clear_api_key`,
+  `user_agent()`, the `pgvector` engine (`create_index(engine => 'pgvector')`, `set_engine`) and
+  `track`/`topk`/`untrack`/`status`. The `pg_pinecone-client` crate goes with them, and so do its dependencies
+  (`ureq`, `tokio`, `serde_json`, `wiremock`): the extension makes no network request.
+  - `pinecone.create_index(tbl, col, metric, index_name, filter_column)` builds a native index (it had
+    `engine`, `pinecone_index`, `pinecone_namespace`, `attach_unchecked` and `partition_column` too).
+  - `pinecone.doctor()` takes no argument and checks the install, the operator classes, indexes this build
+    cannot read (an index the remote engine built is named), the worker and parked maintenance.
+  - `pinecone.outbox_max_attempts` is now `pinecone.maintenance_max_attempts`. Gone: `pinecone.api_key`,
+    `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`, `am_min_topk`,
+    `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.
+  - **Upgrade note:** on 0.13.0, before installing this release, demote promoted tables and remote indexes,
+    untrack document tables, attach detached ones and let the queues drain. From the restart on, a write to a
+    table 0.13.0 still syncs fails, an index the remote engine built is refused (`DROP INDEX` it), and
+    `ALTER EXTENSION pg_pinecone UPDATE` refuses (55000) while any of that state is left. The update drops the
+    removed functions, the registry and queue tables (and the stored API key) and their event triggers; an HNSW
+    index `create_index(engine => 'pgvector')` built stays, as a plain pgvector index. Native indexes are
+    untouched. Steps: [runbook](docs/runbook.md#upgrading-to-0140).
 - **PostgreSQL 19.** Supported next to 17 and 18; the Dockerfile builds 19 by default. pgrx moves to 0.20.1
   (Rust 1.99.1+), so source builds need `cargo-pgrx` 0.20.1. PGXN recommends pgvector 0.8.7. No catalog
   change.

@@ -1,5 +1,5 @@
-//! `ambulkdelete`'s local-mode path (maintenance = O(churn) by
-//! construction). Before this module existed, local-mode `ambulkdelete` was a
+//! `ambulkdelete`'s body (maintenance = O(churn) by
+//! construction). Before this module existed, `ambulkdelete` was a
 //! documented no-op (`am.rs`'s old rustdoc: "a no-op is safe... stale
 //! list-page entries just become
 //! candidates [that a heap fetch] naturally drops"). That was wrong in one
@@ -42,7 +42,7 @@
 //! [`ambulkdelete_local`]'s sweep already visits and reports every live TID
 //! to its callback unconditionally, so a clustered (non-flat) local-mode
 //! index's enumeration half of that protocol works for free, and local
-//! `aminsert` could serve the catch-up inserts. Three holes keep the
+//! `aminsert` could serve the catch-up inserts. Two holes keep the
 //! rejection in place regardless:
 //! 1. A FLAT (small-N bootstrap) index stores no TIDs at all, so the
 //!    enumerate-and-diff protocol degenerates: `validate_index` sees zero
@@ -53,21 +53,16 @@
 //!    firing spurious transition warnings. An AM lying to `validate_index`
 //!    about its contents is not a foundation, even when the lie happens to
 //!    be harmless today.
-//! 2. A CONCURRENTLY build creates a fresh index oid mid-flight, and
-//!    `pinecone._am_engine`'s engine stickiness is keyed by oid — a
-//!    `mode = auto` index could silently flip engines across the rebuild,
-//!    the exact drift `am::resolve_mode`'s WARNING exists to prevent.
-//! 3. The interplay between the k-means training snapshot and the catch-up
+//! 2. The interplay between the k-means training snapshot and the catch-up
 //!    insert window is unvalidated (inserts assigned against centroids
 //!    trained on a snapshot that never saw them — plausibly fine, IVF
 //!    assignment is approximate anyway, but "plausibly" isn't a crash
 //!    matrix).
 //!
-//! `am::ambuild` therefore rejects `index_info->ii_Concurrent` for local
-//! mode up front, with a clear error naming the remedy (plain `CREATE
-//! INDEX`/`REINDEX`, which take the required exclusive lock instead).
-//! Honest rejection beats subtle corruption; revisit with the lifecycle work
-//! alongside promote/demote's own crash matrix.
+//! `am::ambuild` therefore rejects `index_info->ii_Concurrent` up front, with
+//! a clear error naming the remedy (plain `CREATE INDEX`/`REINDEX`, which
+//! take the required exclusive lock instead). Honest rejection beats subtle
+//! corruption.
 
 // `pg_test`-only (its sole callers are `lib.rs`'s `#[pg_test]`s, which are
 // themselves feature-gated) — `any(test, ...)` would leave it dead, and
@@ -333,9 +328,8 @@ unsafe fn sweep_page(
 }
 
 /// Testable, TID-only core used by [`ambulkdelete_local`]'s `#[pg_test]`s to
-/// build a `is_dead` predicate straight from a set of TIDs — same "test
-/// against a plain closure over ids, not a real Postgres callback" pattern
-/// `am::ambulkdelete_core`'s own rustdoc documents for the remote path.
+/// build a `is_dead` predicate straight from a set of TIDs: a plain closure
+/// over ids, not a real Postgres callback.
 #[cfg(feature = "pg_test")]
 pub(crate) fn dead_set_predicate(
     dead_tids: HashSet<(pg_sys::BlockNumber, pg_sys::OffsetNumber)>,
@@ -346,8 +340,7 @@ pub(crate) fn dead_set_predicate(
 /// One list page's identity + contents summary, as reported by
 /// [`debug_list_pages`]: `(list_idx, blkno, next_blkno, n_records, tids)`.
 /// `next_blkno` is `-1` for a chain tail (`INVALID_BLOCK` doesn't fit the
-/// SQL-friendly `i64` sign convention); `tids` are `"block:offset"` strings,
-/// the same rendering `am::tid_to_id` uses for remote ids.
+/// SQL-friendly `i64` sign convention); `tids` are `"block:offset"` strings.
 pub(crate) type DebugListPage = (i32, i64, i64, i32, Vec<String>);
 
 /// Walks EVERY list chain read-only (share locks, one page at a time) and

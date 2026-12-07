@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
-# Crash/WAL kill drills for the pg_pinecone 0.5 LOCAL (native) engine
-# (pg_ctl kill; a correctness check, not a bench bar). Precedent: scripts/vacuum-drill.sh /
-# scripts/install-drill.sh (shared-lock + instance-lifecycle pattern) and
-# scripts/disaster-recovery-drill.sh (multi-leg record()/report pattern) --
-# but unlike every one of those, the LOCAL legs (D1-D8) need NO Pinecone
-# credentials at all: local mode never leaves the index relation's own pages.
-# The LIFECYCLE legs (D9-D11) exercise pinecone.promote_index/demote_index,
-# whose flows genuinely talk to a control/data plane -- fixtured by a tiny
-# local HTTP mock (started in SETUP, one process, survives every postmaster
-# kill by construction since it lives outside the cluster), still zero real
-# credentials.
+# Crash/WAL kill drills for the pg_pinecone native engine (pg_ctl kill; a correctness
+# check, not a bench bar). Shared-lock + instance-lifecycle pattern of
+# scripts/install-drill.sh. No network: the index never leaves its own pages.
 #
 # Each leg: setup -> kill -9 at the target moment -> restart -> verify
 # (EXPLAIN-gated index scan + recall-vs-brute-force spot-check + a server-log
@@ -53,39 +45,6 @@
 #                            heap ctids (both directions, duplicates
 #                            included), total record count, plus sampled
 #                            end-to-end self-findability.
-#   D9 mid-promote-backfill -- kill -9 while pinecone.promote_index's TID
-#                            backfill is mid-drain (cursor advanced, chunks
-#                            remaining). Post-restart: metapage/registry
-#                            still 'promoting', scans still LOCAL-correct
-#                            (never-partial-namespace), and once the worker
-#                            resumes, the backfill drains from its persisted
-#                            block cursor and the flip to remote completes.
-#   D10 flip window  -- kill -9 immediately after the worker's
-#                            promoting->remote metapage flip commits (no
-#                            checkpoint in between): the flip is ONE
-#                            GenericXLog record, so WAL replay must
-#                            reproduce it atomically -- post-restart scans
-#                            dispatch REMOTE, registry says remote, no
-#                            leftover backfill job. (Killing *inside* the
-#                            flip's own microsecond window isn't steerable
-#                            from bash; single-record atomicity is what
-#                            makes any intra-window kill equivalent to
-#                            before-or-after, which this leg verifies from
-#                            the after side. The crash matrix's
-#                            metapage-vs-registry divergence case -- flip
-#                            durable, registry transaction rolled back -- is
-#                            argued in outbox.rs's flip call-site comment:
-#                            it converges next round via the idempotency
-#                            guard, serving a COMPLETE namespace either way.)
-#   D11 mid-demote-rebuild -- kill -9 while the demote's blocking
-#                            REINDEX-to-local is mid-build (AEL held,
-#                            a 120k-row serial rebuild). Transactional DDL:
-#                            the aborted REINDEX leaves the index REMOTE-
-#                            serving (metapage still 'demoting' -- never
-#                            unavailable, never wrong), the pending_demotes
-#                            row survives, and the re-enabled worker retries
-#                            to completion (local rebuild + remote cleanup +
-#                            registry-row removal).
 #
 # Health-gate hardening: every leg starts with a
 # leg_precheck (instance reachable, else one restart attempt -- a prior
@@ -122,11 +81,11 @@ PORT=""
 echo "== crash-drill: dedicated instance PGDATA=$PGDATA (own port/socket, release build) ==" >&2
 
 # ---------------------------------------------------------------------------
-# Bookkeeping + reporting (disaster-recovery-drill.sh's pattern: macOS ships
+# Bookkeeping + reporting (macOS ships
 # bash 3.2, no associative arrays -- per-leg RESULT_<LEG>/NOTE_<LEG> scalars
 # via printf -v / indirect expansion).
 # ---------------------------------------------------------------------------
-LEG_ORDER=(SETUP D1_AMBUILD D2_POST_BUILD D3_MIDSCAN D4_UNLOGGED D5_VACUUM D6_REPLICA D7_INSERT D8_CONCURRENT D9_PROMOTE D10_FLIP D11_DEMOTE TEARDOWN)
+LEG_ORDER=(SETUP D1_AMBUILD D2_POST_BUILD D3_MIDSCAN D4_UNLOGGED D5_VACUUM D6_REPLICA D7_INSERT D8_CONCURRENT TEARDOWN)
 
 record() {
     printf -v "RESULT_$1" '%s' "$2"
@@ -234,32 +193,6 @@ leg_precheck() {
     if restart_instance && db -tAc 'SELECT 1' >/dev/null 2>&1; then return 0; fi
     record "$leg" FAIL "instance unreachable at leg start (prior leg left it down; restart retry failed too)"
     return 1
-}
-
-# Toggle the background worker cluster-wide (SIGHUP GUC). The lifecycle legs
-# use this to make their kill windows deterministic: with the worker off, a
-# queued promote-backfill/pending-demote sits untouched until the leg either
-# drives one step itself (via pinecone._drain_relid / pinecone._demote_attempt from
-# a killable foreground backend) or re-enables the worker to finish the job
-# end-to-end. ALTER SYSTEM persists across the leg's kill -9 (it lands in
-# postgresql.auto.conf), which is exactly what makes the post-restart
-# verification window race-free.
-set_worker() {
-    db -c "ALTER SYSTEM SET pinecone.worker_enabled = $1" >/dev/null
-    db -c "SELECT pg_reload_conf()" >/dev/null
-    sleep 0.5 # one launcher tick at the drill's 100ms naptime, with margin
-}
-
-# Poll helper: retries a scalar query until it returns $2 (or tries run out).
-wait_for_value() {
-    local query="$1" expected="$2" max_tries="$3" tries=0 got
-    while true; do
-        got="$("$PSQL" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -d "$DBNAME" -tAc "$query" 2>/dev/null | tail -n1)"
-        [ "$got" = "$expected" ] && return 0
-        tries=$((tries + 1))
-        [ "$tries" -ge "$max_tries" ] && return 1
-        sleep 0.25
-    done
 }
 
 log_mark() { wc -l <"$SERVER_LOG" 2>/dev/null | tr -d ' '; }
@@ -405,10 +338,9 @@ cleanup() {
         "$PG_CTL" -D "$PGDATA" -m immediate -w stop >/dev/null 2>&1
         crash_kill >/dev/null 2>&1
     fi
-    [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" 2>/dev/null
     rm -rf "$PGDATA" "$SOCKDIR" "$SERVER_LOG" /tmp/pg_pinecone_crash_replica_pgdata /tmp/pg_pinecone_crash_replica_sock \
         /tmp/pg_pinecone_crash_initdb.log /tmp/pg_pinecone_crash_basebackup.log /tmp/pg_pinecone_crash_replica_server.log \
-        /tmp/pg_pinecone_crash_mock.py /tmp/pg_pinecone_crash_mock.log /tmp/pg_pinecone_crash_drains.* /tmp/pg_pinecone_crash_inserts.*
+        /tmp/pg_pinecone_crash_inserts.*
 
     record TEARDOWN PASS "instance stopped, /tmp dirs and server log removed (failing legs already captured what they needed into their own NOTE before this point)"
 
@@ -462,10 +394,6 @@ max_wal_size = 4GB
 autovacuum = off
 wal_level = replica
 max_wal_senders = 4
-# Lifecycle legs (D9-D11): the real background worker drives the
-# promote-backfill/flip/demote flows -- a snappy naptime keeps their
-# polling loops fast. Harmless for the local legs (their outbox is empty).
-pinecone.worker_naptime_ms = 100
 CONF
 
 if ! restart_instance; then
@@ -478,107 +406,7 @@ db -c "CREATE EXTENSION vector"
 db -c "CREATE EXTENSION pg_pinecone"
 installed_version="$(db -tAc "SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone'" | tail -n1)"
 
-# Pinecone control+data-plane mock for the lifecycle legs (D9-D11): one
-# tiny local HTTP process serving exactly the endpoints promote_index/
-# demote_index and the worker's backfill/cleanup touch. It lives OUTSIDE the
-# cluster, so every kill -9 leaves it (and its in-memory index registry)
-# intact -- the "remote side" deliberately survives each crash, like the
-# real Pinecone would.
-MOCK_PY=/tmp/pg_pinecone_crash_mock.py
-MOCK_LOG=/tmp/pg_pinecone_crash_mock.log
-MOCK_PORT="$(free_port)"
-MOCK_URL="http://127.0.0.1:$MOCK_PORT"
-cat >"$MOCK_PY" <<'PYEOF'
-import json, sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-PORT = int(sys.argv[1])
-BASE = "http://127.0.0.1:%d" % PORT
-INDEXES = {}
-
-class H(BaseHTTPRequestHandler):
-    def _json(self, code, obj):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n) if n else b"{}"
-        try:
-            return json.loads(raw or b"{}")
-        except Exception:
-            return {}
-
-    def _index_desc(self, name):
-        info = INDEXES.get(name, {"dimension": 0, "metric": "cosine"})
-        return {
-            "host": BASE,
-            "dimension": info["dimension"],
-            "metric": info["metric"],
-            "vector_type": "dense",
-            "status": {"ready": True, "state": "Ready"},
-        }
-
-    def do_POST(self):
-        if self.path == "/indexes":
-            body = self._body()
-            name = body.get("name", "")
-            INDEXES[name] = {
-                "dimension": body.get("dimension", 0),
-                "metric": body.get("metric", "cosine"),
-            }
-            return self._json(201, self._index_desc(name))
-        if self.path.startswith("/vectors/upsert"):
-            body = self._body()
-            return self._json(200, {"upsertedCount": len(body.get("vectors", []))})
-        if self.path.startswith("/vectors/delete"):
-            return self._json(200, {})
-        if self.path.startswith("/query"):
-            return self._json(200, {"matches": []})
-        return self._json(404, {"message": "no route: POST %s" % self.path})
-
-    def do_GET(self):
-        if self.path.startswith("/indexes/"):
-            name = self.path.split("/indexes/", 1)[1].split("?")[0]
-            if name in INDEXES:
-                return self._json(200, self._index_desc(name))
-            return self._json(404, {"message": "index not found"})
-        if self.path.startswith("/vectors/list"):
-            return self._json(200, {"vectors": []})
-        return self._json(404, {"message": "no route: GET %s" % self.path})
-
-    def do_DELETE(self):
-        if self.path.startswith("/indexes/"):
-            name = self.path.split("/indexes/", 1)[1]
-            INDEXES.pop(name, None)
-            self.send_response(202)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        return self._json(404, {"message": "no route: DELETE %s" % self.path})
-
-    def log_message(self, *args):
-        pass
-
-ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
-PYEOF
-python3 "$MOCK_PY" "$MOCK_PORT" >"$MOCK_LOG" 2>&1 &
-MOCK_PID=$!
-mock_tries=0
-until (exec 3<>"/dev/tcp/127.0.0.1/$MOCK_PORT") 2>/dev/null; do
-    mock_tries=$((mock_tries + 1))
-    if [ "$mock_tries" -ge 40 ]; then
-        record SETUP FAIL "Pinecone mock never came up on port $MOCK_PORT: $(tail -3 "$MOCK_LOG" 2>/dev/null | tr '\n' ' ')"
-        exit 1
-    fi
-    sleep 0.25
-done
-
-record SETUP PASS "dedicated instance up on port $PORT (data checksums on, pg_pinecone $installed_version, release build); Pinecone mock on $MOCK_URL"
+record SETUP PASS "dedicated instance up on port $PORT (data checksums on, pg_pinecone $installed_version, release build)"
 
 # ---------------------------------------------------------------------------
 # D1: kill mid-ambuild -- transactional DDL must roll back cleanly.
@@ -1278,355 +1106,7 @@ drill_concurrent_inserts() {
 }
 
 # ---------------------------------------------------------------------------
-# D9: kill -9 mid-promote-backfill (lifecycle). Deterministic kill window:
-# the worker stays DISABLED for the whole first act (ALTER SYSTEM, which also
-# survives the kill via postgresql.auto.conf), and the backfill's first
-# chunks are driven by a killable foreground backend (pinecone._drain_relid --
-# the same drain_step code path the worker runs). The kill lands once the
-# job's persisted block cursor proves a chunk committed (mid-backfill by
-# construction, no timing calibration). Post-restart, with the worker still
-# off: metapage/registry must still say 'promoting' and scans must still be
-# LOCAL-correct (never-partial-namespace). Then the worker is re-enabled and
-# must finish the job end-to-end: resume from the persisted cursor, exhaust,
-# and flip to remote -- verified by the registry row AND by scan dispatch
-# (the mock's /query returns no matches, so a remote-served ORDER BY LIMIT
-# comes back EMPTY where the local-served one returned rows: the metapage
-# flip is directly observable from plan-visible behavior).
-# ---------------------------------------------------------------------------
-drill_promote_backfill() {
-    record D9_PROMOTE RUNNING "promote_index, kill -9 mid-TID-backfill, resume + flip"
-    leg_precheck D9_PROMOTE || return
-    local table=crash9 n=30000 dim=32 nclust=100
-
-    set_worker off
-    db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
-    gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 31, small_n_threshold = 1000)"; then
-        record D9_PROMOTE FAIL "local CREATE INDEX failed before the promote drill could start"
-        return
-    fi
-    db -c "SELECT pinecone.set_api_key('crash-drill-key', '$MOCK_URL')" >/dev/null
-
-    local promote_out
-    promote_out="$(db -c "SELECT pinecone.promote_index('${table}_idx')" 2>&1)"
-    if [ $? -ne 0 ]; then
-        record D9_PROMOTE FAIL "pinecone.promote_index failed: $(echo "$promote_out" | tr '\n' ' ')"
-        return
-    fi
-
-    local mode
-    mode="$(db -tAc "SELECT mode FROM pinecone.tables WHERE relid = '$table'::regclass" | tail -n1)"
-    if [ "$mode" != "promoting" ]; then
-        record D9_PROMOTE FAIL "expected registry mode 'promoting' right after promote_index, got '$mode'"
-        return
-    fi
-    local recall0; recall0="$(recall_check "$table" 10 5 "$n")"
-    if ! recall_ok "$recall0"; then
-        record D9_PROMOTE FAIL "scans not local-correct while promoting (pre-kill): recall@10=$recall0"
-        return
-    fi
-
-    # Drive the backfill from a killable foreground backend (worker is off).
-    # One pinecone._drain_relid call processes exactly ONE backfill chunk (an
-    # in-progress backfill ends the drain loop's round), so the driver is a
-    # psql -f file of paced drain calls -- the pg_sleep between chunks is
-    # what makes the kill window wide and deterministic instead of racing
-    # 30 fast chunks.
-    local sqlfile; sqlfile="$(mktemp /tmp/pg_pinecone_crash_drains.XXXXXX)"
-    local i
-    for i in $(seq 1 200); do
-        printf "SELECT pinecone._drain_relid('%s'::regclass::oid);\nSELECT pg_sleep(0.2);\n" "$table"
-    done >"$sqlfile"
-    local outfile; outfile="$(mktemp)"
-    "$PSQL" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -d "$DBNAME" -q -v ON_ERROR_STOP=1 -f "$sqlfile" >"$outfile" 2>&1 &
-    local bgpid=$!
-    local tries=0 after_id=""
-    while true; do
-        after_id="$(db -tAc "SELECT coalesce(payload->>'after_id', '') FROM pinecone.outbox WHERE relid = '$table'::regclass AND op = 'backfill'" 2>/dev/null | tail -n1)"
-        [ -n "$after_id" ] && break
-        if ! kill -0 "$bgpid" 2>/dev/null; then
-            record D9_PROMOTE FAIL "the foreground drain finished before any cursor was observed (backfill raced to completion): $(tail -2 "$outfile" | tr '\n' ' ')"
-            rm -f "$outfile" "$sqlfile"
-            return
-        fi
-        tries=$((tries + 1))
-        if [ "$tries" -ge 400 ]; then
-            record D9_PROMOTE FAIL "backfill cursor never advanced (no chunk committed within 20s)"
-            kill "$bgpid" 2>/dev/null; wait "$bgpid" 2>/dev/null; rm -f "$outfile" "$sqlfile"
-            return
-        fi
-        sleep 0.05
-    done
-    local mark; mark="$(log_mark)"
-    crash_kill
-    wait "$bgpid" 2>/dev/null
-    rm -f "$outfile" "$sqlfile"
-
-    if ! restart_instance; then
-        record D9_PROMOTE FAIL "instance did not come back up after the mid-backfill crash"
-        return
-    fi
-    if ! log_since_clean "$mark"; then
-        record D9_PROMOTE FAIL "PANIC/ERROR recovering from the mid-backfill crash"
-        return
-    fi
-
-    # Worker still off (auto.conf survived the kill): verify at leisure.
-    mode="$(db -tAc "SELECT mode FROM pinecone.tables WHERE relid = '$table'::regclass" | tail -n1)"
-    if [ "$mode" != "promoting" ]; then
-        record D9_PROMOTE FAIL "post-crash registry mode should still be 'promoting', got '$mode'"
-        return
-    fi
-    local cursor
-    cursor="$(db -tAc "SELECT coalesce(payload->>'after_id', '') FROM pinecone.outbox WHERE relid = '$table'::regclass AND op = 'backfill'" | tail -n1)"
-    if [ -z "$cursor" ]; then
-        record D9_PROMOTE FAIL "the backfill job (or its persisted cursor) did not survive the crash"
-        return
-    fi
-    local recall1; recall1="$(recall_check "$table" 10 5 "$n")"
-    if ! recall_ok "$recall1"; then
-        record D9_PROMOTE FAIL "scans not local-correct after the mid-backfill crash: recall@10=$recall1"
-        return
-    fi
-
-    # Re-enable the worker; it must resume from the persisted cursor and flip.
-    set_worker on
-    if ! wait_for_value "SELECT mode FROM pinecone.tables WHERE relid = '$table'::regclass" "remote" 480; then
-        record D9_PROMOTE FAIL "worker never completed the backfill + flip within 120s of re-enable"
-        return
-    fi
-    local backlog
-    backlog="$(db -tAc "SELECT count(*) FROM pinecone.outbox WHERE relid = '$table'::regclass" | tail -n1)"
-    if [ "$backlog" != "0" ]; then
-        record D9_PROMOTE FAIL "outbox not empty after the flip (backlog=$backlog)"
-        return
-    fi
-    # The metapage flip is observable from scan dispatch: remote-served scans
-    # hit the mock's /query (no matches) and come back EMPTY.
-    local idx_rows
-    idx_rows="$(db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; \
-        SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 5) s" | tail -n1)"
-    if [ "$idx_rows" != "0" ]; then
-        record D9_PROMOTE FAIL "post-flip index scan still served locally (got $idx_rows rows; expected 0 = remote-dispatched against the empty mock)"
-        return
-    fi
-    record D9_PROMOTE PASS "mid-backfill crash kept 'promoting' + local-correct scans (recall@10=$recall1, cursor=$cursor survived); worker resumed and flipped to remote (scan dispatch verified)"
-}
-
-# ---------------------------------------------------------------------------
-# D10: the flip window (lifecycle). The promoting->remote metapage flip
-# is ONE GenericXLog record; killing inside its microsecond window isn't
-# steerable from bash, but single-record atomicity means any such kill is
-# equivalent to before-or-after -- so this leg kills IMMEDIATELY after the
-# flip is first observed (no checkpoint in between: checkpoint_timeout=1h)
-# and asserts pure WAL replay reproduces the flipped state: registry remote,
-# scans dispatch remote, no leftover backfill job.
-# ---------------------------------------------------------------------------
-drill_flip_window() {
-    record D10_FLIP RUNNING "kill -9 right after the promoting->remote flip; verify replay"
-    leg_precheck D10_FLIP || return
-    local table=crash10 n=3000 dim=32 nclust=30
-
-    set_worker on
-    db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
-    gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 37, small_n_threshold = 1000)"; then
-        record D10_FLIP FAIL "local CREATE INDEX failed before the flip drill could start"
-        return
-    fi
-    db -c "SELECT pinecone.set_api_key('crash-drill-key', '$MOCK_URL')" >/dev/null
-    if ! db -c "SELECT pinecone.promote_index('${table}_idx')"; then
-        record D10_FLIP FAIL "pinecone.promote_index failed"
-        return
-    fi
-
-    if ! wait_for_value "SELECT mode FROM pinecone.tables WHERE relid = '$table'::regclass" "remote" 480; then
-        record D10_FLIP FAIL "worker never flipped the promotion to remote within 120s"
-        return
-    fi
-    local mark; mark="$(log_mark)"
-    crash_kill
-
-    if ! restart_instance; then
-        record D10_FLIP FAIL "instance did not come back up after the post-flip crash"
-        return
-    fi
-    if ! log_since_clean "$mark"; then
-        record D10_FLIP FAIL "PANIC/ERROR replaying the flip's WAL"
-        return
-    fi
-
-    local mode
-    mode="$(db -tAc "SELECT mode FROM pinecone.tables WHERE relid = '$table'::regclass" | tail -n1)"
-    if [ "$mode" != "remote" ]; then
-        record D10_FLIP FAIL "registry mode did not survive replay as 'remote' (got '$mode')"
-        return
-    fi
-    local leftover
-    leftover="$(db -tAc "SELECT count(*) FROM pinecone.outbox WHERE relid = '$table'::regclass AND op = 'backfill'" | tail -n1)"
-    if [ "$leftover" != "0" ]; then
-        record D10_FLIP FAIL "a backfill job survived past the flip ($leftover rows) -- flip and job deletion diverged"
-        return
-    fi
-    local idx_rows heap_rows
-    idx_rows="$(db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; \
-        SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 5) s" | tail -n1)"
-    heap_rows="$(db -tAc "SELECT count(*) FROM $table" | tail -n1)"
-    if [ "$idx_rows" != "0" ] || [ "$heap_rows" != "$n" ]; then
-        record D10_FLIP FAIL "post-replay dispatch wrong: index scan returned $idx_rows rows (expected 0 = remote-dispatched) / heap has $heap_rows (expected $n)"
-        return
-    fi
-    record D10_FLIP PASS "flip survived kill -9 via WAL replay of its single GenericXLog record: registry remote, scans dispatch remote, no leftover backfill job, heap intact"
-}
-
-# ---------------------------------------------------------------------------
-# D11: kill -9 mid-demote-rebuild (lifecycle). The demote's REINDEX-to-
-# local is plain transactional DDL, so an aborted rebuild must leave the
-# index REMOTE-serving (metapage still 'demoting' -- the never-unavailable
-# guarantee's crash case: never wrong, never absent-without-fallback), with
-# the pending_demotes row intact for the worker to retry to completion.
-# Deterministic window: worker disabled, the rebuild driven by a killable
-# foreground backend running the same pinecone._demote_attempt the worker's
-# round calls; kill lands while the REINDEX's AccessExclusiveLock is
-# observably held (a serial rebuild of 150k 128-d rows: a few seconds).
-# ---------------------------------------------------------------------------
-drill_demote_rebuild() {
-    record D11_DEMOTE RUNNING "demote_index, kill -9 mid-REINDEX-to-local, worker retries to completion"
-    leg_precheck D11_DEMOTE || return
-    local table=crash11 n=150000 dim=128 nclust=200
-
-    set_worker on
-    db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
-    gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    db -c "SELECT pinecone.set_api_key('crash-drill-key', '$MOCK_URL')" >/dev/null
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'remote', seed = 41, small_n_threshold = 1000)"; then
-        record D11_DEMOTE FAIL "remote CREATE INDEX failed before the demote drill could start"
-        return
-    fi
-    # Let the worker drain the initial TID backfill so the fixture starts
-    # fully remote-synced.
-    if ! wait_for_value "SELECT count(*) FROM pinecone.outbox WHERE relid = '$table'::regclass" "0" 480; then
-        record D11_DEMOTE FAIL "initial remote backfill never drained within 120s"
-        return
-    fi
-
-    set_worker off
-    if ! db -c "SELECT pinecone.demote_index('${table}_idx')"; then
-        record D11_DEMOTE FAIL "pinecone.demote_index failed"
-        return
-    fi
-    local pending
-    pending="$(db -tAc "SELECT count(*) FROM pinecone.pending_demotes WHERE index_relid = '${table}_idx'::regclass" | tail -n1)"
-    if [ "$pending" != "1" ]; then
-        record D11_DEMOTE FAIL "expected one pinecone.pending_demotes row after demote_index, got '$pending'"
-        return
-    fi
-    # Queued state serves REMOTE (never unavailable): index-dispatched scans
-    # hit the mock (no matches -> 0 rows); the heap is fully intact.
-    local idx_rows heap_rows
-    idx_rows="$(db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; \
-        SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 5) s" | tail -n1)"
-    heap_rows="$(db -tAc "SELECT count(*) FROM $table" | tail -n1)"
-    if [ "$idx_rows" != "0" ] || [ "$heap_rows" != "$n" ]; then
-        record D11_DEMOTE FAIL "queued demote not remote-serving: index scan returned $idx_rows rows (expected 0) / heap $heap_rows (expected $n)"
-        return
-    fi
-
-    # Drive the rebuild from a killable foreground backend (the same
-    # _demote_attempt the worker's round calls), then kill mid-REINDEX.
-    local outfile; outfile="$(mktemp)"
-    # Serial rebuild (same rationale as D1's serial build): keeps the
-    # REINDEX a multi-second window so the kill lands mid-flight
-    # instead of racing a ~6x-faster parallel build.
-    db -c "SET pinecone.build_parallelism = 0; SELECT * FROM pinecone._demote_attempt('${table}_idx'::regclass::oid)" >"$outfile" 2>&1 &
-    local bgpid=$!
-    local tries=0 ael=0
-    while true; do
-        ael="$(db -tAc "SELECT count(*) FROM pg_locks WHERE relation = '${table}_idx'::regclass AND mode = 'AccessExclusiveLock' AND granted" 2>/dev/null | tail -n1)"
-        [ "$ael" = "1" ] && break
-        if ! kill -0 "$bgpid" 2>/dev/null; then
-            record D11_DEMOTE FAIL "_demote_attempt finished before its REINDEX lock was ever observed: $(tail -2 "$outfile" | tr '\n' ' ')"
-            rm -f "$outfile"
-            return
-        fi
-        tries=$((tries + 1))
-        if [ "$tries" -ge 400 ]; then
-            record D11_DEMOTE FAIL "REINDEX's AccessExclusiveLock never observed within 20s"
-            kill "$bgpid" 2>/dev/null; wait "$bgpid" 2>/dev/null; rm -f "$outfile"
-            return
-        fi
-        sleep 0.05
-    done
-    sleep 1 # into the multi-second serial rebuild -- genuinely mid-REINDEX
-    local mark; mark="$(log_mark)"
-    crash_kill
-    wait "$bgpid" 2>/dev/null
-    rm -f "$outfile"
-
-    if ! restart_instance; then
-        record D11_DEMOTE FAIL "instance did not come back up after the mid-REINDEX crash"
-        return
-    fi
-    if ! log_since_clean "$mark"; then
-        record D11_DEMOTE FAIL "PANIC/ERROR recovering from the mid-REINDEX crash"
-        return
-    fi
-
-    # Worker still off: the aborted REINDEX must have left remote-serving
-    # state (transactional DDL), pending row intact.
-    local scan_out scan_rc
-    scan_out="$(db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; \
-        SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 5) s" 2>&1)"
-    scan_rc=$?
-    if [ "$scan_rc" -ne 0 ]; then
-        record D11_DEMOTE FAIL "post-crash index scan errored instead of serving remote (or local, if raced): $(echo "$scan_out" | tr '\n' ' ')"
-        return
-    fi
-    idx_rows="$(echo "$scan_out" | tail -n1)"
-    heap_rows="$(db -tAc "SELECT count(*) FROM $table" | tail -n1)"
-    local race=""
-    if [ "$idx_rows" != "0" ]; then
-        # The kill can lose the race if the rebuild committed first: then the
-        # index is already LOCAL-serving. Verify that state honestly instead.
-        race=" (race note: the REINDEX committed before the kill this run -- verified the completed-local state instead)"
-        if [ "$heap_rows" != "$n" ]; then
-            record D11_DEMOTE FAIL "heap lost rows across the crash: expected $n, got $heap_rows$race"
-            return
-        fi
-    else
-        if [ "$heap_rows" != "$n" ]; then
-            record D11_DEMOTE FAIL "heap lost rows across the crash: expected $n, got $heap_rows"
-            return
-        fi
-        pending="$(db -tAc "SELECT count(*) FROM pinecone.pending_demotes WHERE index_relid = '${table}_idx'::regclass" | tail -n1)"
-        if [ "$pending" != "1" ]; then
-            record D11_DEMOTE FAIL "pending_demotes row did not survive the mid-REINDEX crash (got '$pending')"
-            return
-        fi
-    fi
-
-    # Re-enable the worker: it must retry (or finish) the demote end-to-end
-    # -- local rebuild, remote cleanup, registry-row removal.
-    set_worker on
-    if ! wait_for_value "SELECT count(*) FROM pinecone.pending_demotes WHERE index_relid = '${table}_idx'::regclass" "0" 960; then
-        record D11_DEMOTE FAIL "worker never completed the demote within 240s of re-enable"
-        return
-    fi
-    if ! wait_for_value "SELECT count(*) FROM pinecone.tables WHERE relid = '$table'::regclass" "0" 120; then
-        record D11_DEMOTE FAIL "registry row was not removed after the demote completed"
-        return
-    fi
-    # Now genuinely local: index-dispatched scans return real rows, correctly.
-    local recall; recall="$(recall_check "$table" 10 10 "$n")"
-    if recall_ok "$recall"; then
-        record D11_DEMOTE PASS "mid-REINDEX crash left remote-serving state + pending row; worker retried to completion (local rebuild + registry cleanup); post-demote local recall@10=$recall$race"
-    else
-        record D11_DEMOTE FAIL "post-demote local index gives wrong answers: recall@10=$recall$race"
-    fi
-}
-
-# ---------------------------------------------------------------------------
-# Run all eleven legs. Each is independent (its own table/index), so one
+# Run all eight legs. Each is independent (its own table/index), so one
 # leg's failure never blocks the rest -- the report is the deliverable.
 # ---------------------------------------------------------------------------
 drill_ambuild
@@ -1637,8 +1117,5 @@ drill_vacuum_sweep
 drill_replica_smoke
 drill_insert_batch
 drill_concurrent_inserts
-drill_promote_backfill
-drill_flip_window
-drill_demote_rebuild
 
 echo "== all legs complete; handing off to teardown (EXIT trap) ==" >&2

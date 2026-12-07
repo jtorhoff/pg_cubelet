@@ -8,14 +8,13 @@ The resolved facts of each session (AMI, kernel, versions, settings, checksums) 
 
 ## Run it again
 
-Needs the AWS CLI v2 logged in (`aws sso login`) with `AWS_PROFILE` set, `BOX_OWNER` (the Owner tag), and `jq`. The Pinecone-backed phases also need a file `ee.env` holding
-`PINECONE_API_KEY=...` (never committed, never printed) and spend real money: the harness tallies every request and stops at 6M write units, 1M read units or $40 (`harness/remote.py`).
+Needs the AWS CLI v2 logged in (`aws sso login`) with `AWS_PROFILE` set, `BOX_OWNER` (the Owner tag), and `jq`.
 
 ```
 curl -fsSLO https://github.com/pinecone-io/pg_pinecone/releases/download/v0.10.0/pg_pinecone-0.10.0-pg17-linux-x86_64.tar.gz
 export AWS_PROFILE=<profile> BOX_OWNER=<you> BOX_DATE=<date> BOX_JSON=$HOME/.pg_pinecone-bench/box-<date>.json
 bench/vector/box/provision.sh                                # key pair, security group (SSH from this IP only), instance
-EE_ENV=/path/to/ee.env TARBALL=$PWD/pg_pinecone-0.10.0-pg17-linux-x86_64.tar.gz bench/vector/box/upload.sh
+TARBALL=$PWD/pg_pinecone-0.10.0-pg17-linux-x86_64.tar.gz bench/vector/box/upload.sh
 source bench/vector/box/conn.sh && bssh                      # a shell on the box
 ```
 
@@ -23,23 +22,16 @@ On the box (`B=~/pg_pinecone/bench`; every long step detached with `vector/box/s
 
 ```
 $B/vector/box/install-pg_pinecone.sh                         # sha256-checked, into the PGDG directories
-$B/vector/box/setup-box.sh                                   # env file, venv, key file mode, sar
+$B/vector/box/setup-box.sh                                   # env file, venv, sar
 $B/vector/box/step.sh data   $B/vector/box/phase.sh data     # wiki_dpr: 5.3 GB of shards, 3.4 GB npz, sha256 list
 $B/vector/box/step.sh prep   $B/vector/box/phase.sh prep     # k-means and ground-truth caches of every config, no Postgres
-$B/vector/box/step.sh smoke  $B/vector/box/phase.sh smoke    # 5k-row rehearsal of the Pinecone lane
 ```
 
 `phase.sh` phases (finished ones leave `/data/state/done-<phase>` and are skipped when the chain is started again):
 
-| Phase | What | Pinecone |
-|---|---|---|
-| `local_1m`, `c1`, `c2`, `ext`, `ext_model` | leg A: `local_1m_0.10.yaml`, `residual-c1-0.10.yaml`, `residual-c2-0.10.yaml`, `residual-ext-0.10.yaml`, `residual-ext-model.yaml` (its mode-L system alone) | no |
-| `remote_1m_build`, `remote_1m`, `remote_filtered` | `remote_1m.yaml` (build, then measure) and `remote_filtered_keep.yaml` on the same index | one 1M-row index |
-| `lane_am_build`, `lane_am`, `lane_topk_build`, `lane_topk` | the two 100k lane configs | two 100k-row indexes |
-| `partition_build`, `partition` | `remote_partition.yaml`, 100 tenants on 500k rows | one index, 100 namespaces |
-| `cleanup` | `pc_indexes.py delete-all --yes`: every index whose name contains `pg-pinecone-bench-vec` | deletes |
-
-A `*_build` phase loads the table, creates the index, waits for the backfill and the gate and stops, leaving the cluster under `/data/cl/pgdata-<name>` and the index in place; the matching measure phase reuses both (`run.py --stage measure`). Backfills take hours at the default worker settings, so the build phases run beside leg A (a backfill is network-bound and uses well under one core); the measure phases run after it.
+| Phase | What |
+|---|---|
+| `local_1m`, `c1`, `c2`, `ext`, `ext_model` | `local_1m_0.10.yaml`, `residual-c1-0.10.yaml`, `residual-c2-0.10.yaml`, `residual-ext-0.10.yaml`, `residual-ext-model.yaml` (its mode-L system alone) |
 
 ## Kernel microbench
 
@@ -51,7 +43,7 @@ cd bench/vector/kernels && cargo run --release -- --cpu 3
 
 ## Cohere residual cells
 
-`residual-cohere-c1.yaml` and `residual-cohere-c2.yaml` on the box recipe above (Cohere wikipedia-22-12 1M, cosine), PostgreSQL 18 (copy the pg18 tarball as in the filtered halfvec session below), no Pinecone, no key file. `data_cohere` downloads the HDF5 and converts it (needs `h5py`, in `requirements.txt`).
+`residual-cohere-c1.yaml` and `residual-cohere-c2.yaml` on the box recipe above (Cohere wikipedia-22-12 1M, cosine), PostgreSQL 18 (copy the pg18 tarball as in the filtered halfvec session below). `data_cohere` downloads the HDF5 and converts it (needs `h5py`, in `requirements.txt`).
 
 ```
 $S cohere $P pg18_install data_cohere residual_cohere_c1_prep residual_cohere_c1 residual_cohere_c2_prep residual_cohere_c2
@@ -61,14 +53,14 @@ $S cohere $P pg18_install data_cohere residual_cohere_c1_prep residual_cohere_c1
 
 ## Halfvec session
 
-`configs/halfvec_1m.yaml` (pgvector FP16 arms against FP32 hnsw and native) on the box recipe above, no Pinecone, no key file. Its native arms measure **pg_pinecone built from main** on the box, not the release tarball: the tarball is still uploaded and installed only because `upload.sh` and `setup-box.sh` expect one, and `hv_install` replaces it. The pg_pinecone commit is the `origin/main` uploaded below, stamped at run time in `/data/state/pg_pinecone-build.txt` (commit and library sha256); the run itself stamps `pg_pinecone_extversion` 0.10.0. Copy both into the session's facts file, and run `settings.py <label>` and copy `/data/state`, `/data/logs` and `/data/raw` off the box (check them) before `teardown.sh`: the 2026-10-16 session lost its state and logs (`BOX-2026-10-16-halfvec.md`, Gaps). Results: `../REPORT-halfvec.md`.
+`configs/halfvec_1m.yaml` (pgvector FP16 arms against FP32 hnsw and native) on the box recipe above. Its native arms measure **pg_pinecone built from main** on the box, not the release tarball: the tarball is still uploaded and installed only because `upload.sh` and `setup-box.sh` expect one, and `hv_install` replaces it. The pg_pinecone commit is the `origin/main` uploaded below, stamped at run time in `/data/state/pg_pinecone-build.txt` (commit and library sha256); the run itself stamps `pg_pinecone_extversion` 0.10.0. Copy both into the session's facts file, and run `settings.py <label>` and copy `/data/state`, `/data/logs` and `/data/raw` off the box (check them) before `teardown.sh`: the 2026-10-16 session lost its state and logs (`BOX-2026-10-16-halfvec.md`, Gaps). Results: `../REPORT-halfvec.md`.
 
 ```
 export BOX_DATE=<date>-halfvec BOX_JSON=$HOME/.pg_pinecone-bench/box-<date>-halfvec.json BOX_OWNER=<you> AWS_PROFILE=<profile>
 bench/vector/box/provision.sh
 TARBALL=$PWD/pg_pinecone-0.10.0-pg17-linux-x86_64.tar.gz bench/vector/box/upload.sh
 git fetch origin && SRC_SHA=$(git rev-parse origin/main) && source bench/vector/box/conn.sh
-git archive --format=tar --prefix=pg_pinecone-src/ "$SRC_SHA" Cargo.toml Cargo.lock pg_pinecone pg_pinecone-client \
+git archive --format=tar --prefix=pg_pinecone-src/ "$SRC_SHA" Cargo.toml Cargo.lock pg_pinecone \
     | bssh "rm -rf ~/pg_pinecone-src && tar -x -C ~ && echo $SRC_SHA > ~/pg_pinecone-src/COMMIT"
 ```
 
@@ -86,7 +78,7 @@ $S hv1m $P hv_1m                   # halfvec_1m.yaml: 2.5 to 3 h, an estimate
 
 ## Filtered halfvec session
 
-`configs/halfvec_filtered_1m_0.10.yaml` (the 1% and 10% filtered cells of the 0.10.0 release with pgvector's FP16 expression index added) on PostgreSQL 18 with the 0.10.0 tarballs, no Pinecone, no key file. Facts: `BOX-2026-10-22-hvfilt.md`; results: `../REPORT-halfvec-filtered.md`.
+`configs/halfvec_filtered_1m_0.10.yaml` (the 1% and 10% filtered cells of the 0.10.0 release with pgvector's FP16 expression index added) on PostgreSQL 18 with the 0.10.0 tarballs. Facts: `BOX-2026-10-22-hvfilt.md`; results: `../REPORT-halfvec-filtered.md`.
 
 ```
 for pg in 17 18; do curl -fsSLO https://github.com/pinecone-io/pg_pinecone/releases/download/v0.10.0/pg_pinecone-0.10.0-pg$pg-linux-x86_64.tar.gz; done
@@ -100,19 +92,17 @@ On the box: `$B/vector/box/install-pg_pinecone.sh`, `$B/vector/box/setup-box.sh`
 
 ## Over-RAM session
 
-`configs/overram_1m.yaml` against the PostgreSQL 17 unit of `overram-pg.sh` (cgroup v2, no swap), uncapped and at 4G, with the 0.10.0 pg17 tarball, no Pinecone. The harness's `hooks` lower the unit's `MemoryMax` after each index build and lift it after the sweep. Facts: `BOX-2026-10-22-overram.md`; results: `../REPORT-overram.md`.
+`configs/overram_1m.yaml` against the PostgreSQL 17 unit of `overram-pg.sh` (cgroup v2, no swap), uncapped and at 4G, with the 0.10.0 pg17 tarball. The harness's `hooks` lower the unit's `MemoryMax` after each index build and lift it after the sweep. Facts: `BOX-2026-10-22-overram.md`; results: `../REPORT-overram.md`.
 
 As the filtered halfvec session, with the pg17 tarball only, then on the box: `$S setup bash -c "$B/vector/box/install-pg_pinecone.sh && $B/vector/box/setup-box.sh"` (detached: `setup-box.sh` leaves `sar` running), `$S ovr $P data overram_prep overram_smoke overram_1m` (about 25 min), `BOX_LABEL=<date>-overram $P settings`; copy off and check before `teardown.sh`.
 
 ## Teardown
 
 ```
-$VENV/bin/python $B/vector/box/pc_indexes.py delete-all --yes     # then it lists: must print []
 bench/vector/box/teardown.sh                                     # terminate, key pair, security group, leftovers listing
 ```
 
 ## Notes
 
 - `/data` is the instance store: its contents are gone after a stop. Logs, state and raw results sit on the EBS root (`/data/logs`, `/data/state`, `/data/raw` are links); the clusters are on the NVMe.
-- The AM names its Pinecone index `pv-<schema>-<table>` and offers no way to change it, so the tables are named `pg_pinecone_bench_vec_*` and every cleanup and listing check matches the substring `pg-pinecone-bench-vec`. The trigger lane takes an `index_name`: `pg-pinecone-bench-vec-lane-topk`.
-- Postgres settings: `pg/tuned.linux-aws.conf` (memory, planner and `jit` as `postgresql.bench.conf`; durability traded for speed and autovacuum off as the harness always does); remote configs lower `shared_buffers` to 4 GB because several clusters run at once.
+- Postgres settings: `pg/tuned.linux-aws.conf` (memory, planner and `jit` as `postgresql.bench.conf`; durability traded for speed and autovacuum off as the harness always does).

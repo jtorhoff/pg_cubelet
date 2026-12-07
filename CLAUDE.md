@@ -4,27 +4,25 @@ Guidance for Claude Code (and other agents) working in this repo.
 
 ## What this is
 
-Pinecone for Postgres (`pg_pinecone`): a Postgres extension that backs one pgvector column
-with three interchangeable engines — `pgvector`, `native` (Pinecone's engine in-process),
-and `remote` (Pinecone serverless). Rust + [pgrx](https://github.com/pgcentralfoundation/pgrx),
-workspace of two crates: `pg_pinecone` (the extension) and `pg_pinecone-client` (pure Rust, no Postgres).
+Pinecone for Postgres (`pg_pinecone`): a Postgres extension that indexes a pgvector column with
+Pinecone's native engine in-process: the `pinecone` index access method, IVF lists of RaBitQ codes.
+Rust + [pgrx](https://github.com/pgcentralfoundation/pgrx), one crate: `pg_pinecone`.
 
 ## Build & test
 
 ```bash
-cargo test -p pg_pinecone-client            # client crate, no Postgres needed
 ./scripts/install-pgvector.sh            # one-time: pgvector into the pgrx-managed Postgres
-cd pg_pinecone && cargo pgrx test pg17      # extension tests incl. e2e vs a mock (pg18, pg19 likewise)
+cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-CI required checks: `pgrx-tests-pg19`, `docker-pg19`, `lint`, `client-tests`.
+CI required checks: `pgrx-tests-pg19`, `docker-pg19`, `lint`.
 Main requires green CI; don't merge red.
 
-Diagnosing an install: `SELECT * FROM pinecone.doctor()` (`remote => false` makes no request) lists
-version, preload, pgvector, credentials, URL, Pinecone reachability, worker, outbox and failed partitions
-as `ok`/`warn`/`fail` with a hint. A new setup or failure check belongs in `pg_pinecone/src/doctor.rs`, and an
-error about setup, credentials or reachability should point at it.
+Diagnosing an install: `SELECT * FROM pinecone.doctor()` lists version, preload, pgvector, operator
+classes, indexes this build cannot read, the worker and parked maintenance as `ok`/`warn`/`fail` with a
+hint. A new setup or failure check belongs in `pg_pinecone/src/doctor.rs`, and an error about setup should
+point at it.
 
 ## Invariants that bite
 

@@ -8,16 +8,10 @@
 //! anything else is interpreted.
 //! - `version == 1`: a pre-0.5 (0.3-built) index — [`MetaPageV1`] is
 //!   `{version, reserved}` and carries no mode field at all, because 0.3 had
-//!   only one mode. By design (v1 metapages map to mode=remote
-//!   FOREVER, `ALTER EXTENSION UPDATE` never forces `REINDEX`), this maps
-//!   unconditionally to [`Mode::Remote`] — permanently, not just until the
-//!   next rebuild: an `ALTER EXTENSION pg_pinecone UPDATE` from 0.3 rewrites no
-//!   index files, so any physical index built under 0.3 keeps these exact
-//!   bytes on disk until its owner runs `REINDEX` (which calls [`ambuild`]
-//!   again and writes a fresh metapage) — a v1-tagged index must keep
-//!   working with zero forced maintenance.
+//!   only the remote engine. It maps to [`Mode::Remote`]: an index the
+//!   removed remote engine built, refused by name until it is dropped.
 //! - `version == 2`: [`MetaPageV2Raw`] below, read in full. **Still the live
-//!   write format for every UNFILTERED index** (local or remote mode) — v2
+//!   write format for every UNFILTERED index** — v2
 //!   is not a fossil: an index with no filter column gets the same bytes
 //!   earlier builds wrote (bar the format word, below), metapage and list pages alike, which is
 //!   what makes the "unfiltered scans stay byte-identical" claim
@@ -40,13 +34,13 @@
 //! list pages included: a later on-disk change bumps it. Zero (a 0.9 page, where the word sits in
 //! `_reserved`) reads as format 1; this build writes [`FORMAT_VERSION`] (3: RaBitQ codes, `pages.rs`).
 //! [`read`] refuses a *newer* format with `55000` and "REINDEX it" before it interprets a field. An
-//! *older* one matters only where list pages are read: a remote-mode (or `Demoting`) index carries no
-//! codes and keeps working at format 1 or 2, while a native (`Local`/`Promoting`) one holds codes this
-//! build cannot score. [`read`] still returns it ([`MetaPage::needs_reindex`]) and each entry point
-//! decides: the planner walks away, scans and inserts raise `55000`, VACUUM and the maintenance
-//! readers warn ([`refuse_old_format`], [`warn_old_format`]), until REINDEX writes format 3. Only a
-//! build (`CREATE INDEX`, `REINDEX`) stamps the word: the in-place page updates ([`flip_mode`],
-//! [`bump_inserted_on_page`]) keep what they read, so an upgrade rewrites no index. No separate
+//! *older* native one holds codes this build cannot score. [`read`] still returns it
+//! ([`MetaPage::needs_reindex`]) and each entry point decides: the planner walks away, scans and
+//! inserts raise `55000`, VACUUM and the maintenance readers warn ([`refuse_old_format`],
+//! [`warn_old_format`]), until REINDEX writes format 3. An index the removed remote engine built
+//! gets the same treatment whatever its format ([`refuse_remote`], [`warn_remote`]), until it is
+//! dropped. Only a build (`CREATE INDEX`, `REINDEX`) stamps the word: the in-place page update
+//! ([`bump_inserted_on_page`]) keeps what it read, so an upgrade rewrites no index. No separate
 //! magic: the tag, checked first, is the page's type tag.
 //!
 //! Within format 3 the word's second byte is the **list page layout** ([`LAYOUT_VERSION`]): 0 is the
@@ -56,7 +50,7 @@
 //!
 //! Format 3 adds the codec fields: `code_bits` (in the slot `k_bits` had: the width of a code, now
 //! always `D`, the dimension padded to 64 and to at least 256), `rotation_rounds` (4) and `bq_bits` (4, bits per query
-//! coordinate), carved out of `_reserved`. Zero in a remote-mode page, which has no codes.
+//! coordinate), carved out of `_reserved`. Zero in a page the remote engine wrote, which has no codes.
 //!
 //! It also carries the build's calibration (`local::calibrate`): the probe count in the slot `nprobe` had
 //! (a page below format 3 still holds 0.9.0's probe count there, which [`read`] ignores), and from the
@@ -69,36 +63,21 @@ use pgrx::prelude::*;
 
 use super::metric::Metric;
 
-/// One byte on disk (metapage v2's `mode` field) — `Detached` is RESERVED
-/// and unused by any code path; it exists purely so
-/// a future version never has to widen this field. `Promoting`/`Demoting`
-/// (`pinecone.promote_index`/`demote_index`) are the two in-flight lifecycle
-/// states: a `Promoting` index is a local-mode index whose backfill to
-/// remote is in progress (scans/dual-writes still serve/maintain LOCAL —
-/// never-partial-namespace); a `Demoting` index is a remote-mode index whose
-/// local rebuild is scheduled/in progress (scans/writes still serve REMOTE —
-/// never-unavailable). Neither needs a metapage version bump — same
-/// padding-scavenged-value technique `Promoting`/`Detached` themselves used
-/// (one more of 256 possible byte values).
+/// One byte on disk (metapage v2's `mode` field). This build writes only `Local` (0): the native
+/// engine. Bytes 1 to 4 are the states of the remote engine 0.14.0 removed (remote, promoting,
+/// detached, demoting), all read as `Remote`: an index this build refuses by name until it is dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Local = 0,
     Remote = 1,
-    Promoting = 2,
-    #[allow(dead_code)]
-    Detached = 3,
-    Demoting = 4,
 }
 
 impl Mode {
-    /// `None` for a byte this build never wrote (what [`peek`] reports without raising).
+    /// `None` for a byte no build ever wrote (what [`peek`] reports without raising).
     fn try_from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Mode::Local),
-            1 => Some(Mode::Remote),
-            2 => Some(Mode::Promoting),
-            3 => Some(Mode::Detached),
-            4 => Some(Mode::Demoting),
+            1..=4 => Some(Mode::Remote),
             _ => None,
         }
     }
@@ -108,10 +87,9 @@ impl Mode {
             .unwrap_or_else(|| error!("pg_pinecone: corrupt metapage — unknown mode code {v}"))
     }
 
-    /// Whether scans, inserts and sweeps in this mode read the list pages: `Local`, and
-    /// `Promoting` (still serving local scans). The remote modes keep no codes.
+    /// Whether this build serves the index: one the native engine built.
     pub(crate) fn is_native(self) -> bool {
-        matches!(self, Mode::Local | Mode::Promoting)
+        self == Mode::Local
     }
 }
 
@@ -156,37 +134,6 @@ impl FilterKind {
             "int8" => Some(FilterKind::Int8),
             "text" | "varchar" => Some(FilterKind::Text),
             _ => None,
-        }
-    }
-
-    /// The text of one non-NULL `text`/`varchar` datum, as Pinecone filters on it (exact bytes).
-    ///
-    /// # Safety
-    /// `d` must be a valid, non-NULL `text` or `varchar` datum.
-    pub(crate) unsafe fn datum_to_text(d: pg_sys::Datum) -> String {
-        unsafe {
-            String::from_datum(d, false)
-                .expect("pg_pinecone: non-null text filter datum failed to convert")
-        }
-    }
-
-    /// The Pinecone metadata value of one non-NULL datum OF THIS KIND'S OWN TYPE: an integer is
-    /// a JSON number (any width, exact), text its string. What `aminsert` and the backfill sync,
-    /// and what a scan's `$eq` compares against.
-    ///
-    /// # Safety
-    /// `d` must be a valid, non-NULL datum of the Postgres type this kind was derived from.
-    pub(crate) unsafe fn datum_to_json(self, d: pg_sys::Datum) -> serde_json::Value {
-        unsafe {
-            match self {
-                FilterKind::None => {
-                    error!(
-                        "pg_pinecone: filter value requested with no filter column — unreachable"
-                    )
-                }
-                FilterKind::Text => serde_json::Value::String(Self::datum_to_text(d)),
-                _ => serde_json::Value::from(self.datum_to_value(d)),
-            }
         }
     }
 
@@ -337,14 +284,12 @@ struct MetaPageV2Raw {
     _pad0: u8,
     /// Which `heap`'s attribute number holds the indexed vector column —
     /// needed at scan time (exact-rescore, small-N bootstrap) to pull the
-    /// raw vector back out of a heap tuple; the remote path never needed this
-    /// since it has no rescore/bootstrap step of its own, but it costs
-    /// nothing to record uniformly for both modes.
+    /// raw vector back out of a heap tuple.
     heap_attnum: i32,
     dim: u32,
     n_lists: u32,
     /// Formats 1 and 2: the FJLT code width (the `k_bits` reloption, resolved). Format 3: `D`, the
-    /// RaBitQ code width (the dimension padded to 64, at least 256); zero in a remote-mode page.
+    /// RaBitQ code width (the dimension padded to 64, at least 256); zero in a remote-engine page.
     code_bits: u32,
     rescore_multiplier: u32,
     small_n_threshold: u32,
@@ -361,9 +306,9 @@ struct MetaPageV2Raw {
     /// via [`read_inserted_count_fresh`] — never maintained through the
     /// `rd_amcache`d view, which goes stale the moment anyone inserts.
     inserted_since_build: u32,
-    /// Format 3: the RaBitQ rotation's round count (0 below format 3 and in remote mode).
+    /// Format 3: the RaBitQ rotation's round count (0 below format 3 and in a remote-engine page).
     rotation_rounds: u32,
-    /// Format 3: bits per query coordinate of the estimator (0 below format 3 and in remote mode).
+    /// Format 3: bits per query coordinate of the estimator (0 below format 3 and in a remote-engine page).
     bq_bits: u32,
     /// Format 3, from `calib_pool_samples` on: the calibration's pool (low 16 bits), sample count (the
     /// next 13), queries source (the two above, [`QueriesSource`]; the top bit is set when the target
@@ -434,8 +379,8 @@ const _: () = {
     assert!(std::mem::size_of::<MetaPageV3Raw>() == FORMAT_OFFSET + 4);
 };
 
-/// The parsed, mode-aware view [`read`] hands back — what every local-mode
-/// (and remote-mode, minimally) code path actually works with. `Copy` (every
+/// The parsed view [`read`] hands back — what every code path works with
+/// (and, for an index the remote engine built, what refuses it). `Copy` (every
 /// field already is) so [`read`]'s `rd_amcache` fast path can return a plain
 /// value copy instead of a borrow tied to the cache's lifetime. Also the
 /// argument [`write`]/[`write_init_fork_direct`] take — one struct, one
@@ -454,7 +399,7 @@ pub(crate) struct MetaPage {
     /// The list page layout within the format (the format word's second byte; module docs).
     pub(crate) layout: u32,
     /// RaBitQ codec of a format-3 native index: `rotation_rounds` (4), `bq_bits` (4) and
-    /// `code_bits` (`D`). Zero in a remote-mode page; below format 3, `code_bits` is the old
+    /// `code_bits` (`D`). Zero in a remote-engine page; below format 3, `code_bits` is the old
     /// FJLT width and the other two are zero.
     pub(crate) rotation_rounds: u32,
     pub(crate) bq_bits: u32,
@@ -500,9 +445,9 @@ impl MetaPage {
         self.filter_kind != FilterKind::None
     }
 
-    /// A native index (`Local`, or `Promoting`, which still serves local scans) built below
-    /// [`FORMAT_VERSION`]: its list pages hold codes this build cannot score, so it is offline until
-    /// REINDEX. A remote-mode page carries no codes and never needs it (module docs).
+    /// A native index built below [`FORMAT_VERSION`]: its list pages hold codes this build cannot
+    /// score, so it is offline until REINDEX. An index the remote engine built is refused whatever
+    /// its format ([`refuse_remote`]), so it never counts here.
     pub(crate) fn needs_reindex(&self) -> bool {
         format_needs_reindex(self.stored(), Some(self.mode))
     }
@@ -660,7 +605,7 @@ impl MetaPage {
 }
 
 /// What `pinecone.index_calibration` reports. `nprobe` and `pool` are the defaults a scan uses (`None`
-/// where none apply: a flat index, a remote one, a native one below format 3); the `calib_` fields are
+/// where none apply: a flat index, one the remote engine built, a native one below format 3); the `calib_` fields are
 /// what the build measured, `None` and a zero sample count when it measured nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CalibrationReport {
@@ -806,8 +751,8 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                 let _v1 = std::ptr::read_unaligned(contents as *const MetaPageV1);
                 MetaPage {
                     mode: Mode::Remote,
-                    // Never read for a remote-mode index (see `metric`'s own
-                    // field docs) — `Metric::L2` is an arbitrary, inert
+                    // Never read: an index the remote engine built is refused
+                    // before its metric matters — `Metric::L2` is an inert
                     // placeholder, not a semantically meaningful default.
                     metric: Metric::L2,
                     is_flat: false,
@@ -1002,7 +947,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
 }
 
 /// [`read`]'s own defense-in-depth bound check — see its call site's
-/// comment for why this exists. `dim == 0`/`n_lists == 0` (a v1 remote-mode
+/// comment for why this exists. `dim == 0`/`n_lists == 0` (a v1 remote-engine
 /// metapage, or any legitimately degenerate value) trivially pass every
 /// bound here, so this never rejects a genuinely-valid metapage of any
 /// version.
@@ -1120,7 +1065,7 @@ unsafe fn refuse_format(index: pg_sys::Relation, stored: Stored) -> ! {
             stored.format, stored.layout
         )
     };
-    crate::backend::error_with_code(
+    crate::errors::error_with_code(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         format!("pg_pinecone index '{name}' has {what}: REINDEX it"),
         None,
@@ -1154,7 +1099,7 @@ const OLD_FORMAT_HINT: &str = "native indexes built by an older format or page l
 /// [`MetaPage::stored`].
 pub(crate) unsafe fn refuse_old_format(index: pg_sys::Relation, stored: Stored) -> ! {
     let name = unsafe { relation_name(index) };
-    crate::backend::error_with_code(
+    crate::errors::error_with_code(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         old_format_message(&name, stored),
         None,
@@ -1172,6 +1117,41 @@ pub(crate) unsafe fn warn_old_format(index: pg_sys::Relation, stored: Stored) {
         pgrx::function_name!(),
     )
     .set_hint(OLD_FORMAT_HINT)
+    .report(PgLogLevel::WARNING);
+}
+
+const REMOTE_HINT: &str = "pg_pinecone 0.14.0 removed the remote engine: DROP INDEX it, then \
+    pinecone.create_index(...) builds a native index on the same column";
+
+/// The refusal text of an index the removed remote engine built, as an error and as a warning.
+pub(crate) fn remote_message(name: &str) -> String {
+    format!(
+        "pg_pinecone index '{name}' was built by the remote engine, which this version cannot serve"
+    )
+}
+
+/// Raises `55000` for an index the removed remote engine built: its vectors live in Pinecone, which
+/// this build no longer calls (scans and inserts refuse it).
+pub(crate) unsafe fn refuse_remote(index: pg_sys::Relation) -> ! {
+    let name = unsafe { relation_name(index) };
+    crate::errors::error_with_code(
+        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        remote_message(&name),
+        None,
+        Some(REMOTE_HINT),
+    )
+}
+
+/// The same as a `WARNING`, for the callers that skip the index instead of failing (VACUUM, the
+/// maintenance readers, the planner).
+pub(crate) unsafe fn warn_remote(index: pg_sys::Relation) {
+    let name = unsafe { relation_name(index) };
+    pgrx::pg_sys::panic::ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        remote_message(&name),
+        pgrx::function_name!(),
+    )
+    .set_hint(REMOTE_HINT)
     .report(PgLogLevel::WARNING);
 }
 
@@ -1214,17 +1194,14 @@ pub(crate) unsafe fn peek(index: pg_sys::Relation) -> Option<(Stored, Option<Mod
     }
 }
 
-/// `(format_version, readable)` as `pinecone.index_format` reports a [`peek`] result: readable is
-/// false for a newer format, for a native index older than this build reads (format or page
-/// layout), for a native one of a newer page layout, and for a mode byte this build does not know.
+/// `(format_version, readable)` as `pinecone.index_format` reports a [`peek`] result: readable only
+/// for a native index of this build's format and page layout — not for an older or newer one, one
+/// the remote engine built, or a mode byte no build wrote.
 pub(crate) fn describe_format(peeked: Option<(Stored, Option<Mode>)>) -> (Option<i32>, bool) {
     match peeked {
         Some((stored, mode)) => (
             Some(i32::try_from(stored.format).unwrap_or(i32::MAX)),
-            stored.format <= FORMAT_VERSION
-                && mode.is_some()
-                && !format_needs_reindex(stored, mode)
-                && !(stored.is_newer() && mode.is_some_and(Mode::is_native)),
+            mode == Some(Mode::Local) && !stored.is_older() && !stored.is_newer(),
         ),
         None => (None, false),
     }
@@ -1329,7 +1306,7 @@ unsafe fn init_meta_page(page: pg_sys::Page, meta: &MetaPage) {
 }
 
 /// Writes a fresh metapage to block 0 of `index`'s `MAIN_FORKNUM` — the
-/// first page any local- or remote-mode `ambuild` writes (see `am.rs`'s
+/// first page `ambuild` writes (see `am.rs`'s
 /// `write_metapage`'s old rustdoc for the `GenericXLogStart -> RegisterBuffer
 /// -> PageInit -> GenericXLogFinish` sequence this follows, contrib/bloom's
 /// own `BloomInitMetapage` pattern). Always allocates via `P_NEW`, so callers
@@ -1364,121 +1341,6 @@ pub(crate) unsafe fn write(index: pg_sys::Relation, meta: &MetaPage) {
 
         pg_sys::GenericXLogFinish(state);
         pg_sys::UnlockReleaseBuffer(buffer);
-    }
-}
-
-/// Atomically flips an EXISTING metapage's `mode` byte to `new_mode` — the
-/// mechanics behind `pinecone.promote_index`/`demote_index`: local ->
-/// promoting, promoting -> remote (worker, on backfill exhaustion), remote ->
-/// demoting, demoting -> local (worker, after the rebuild `REINDEX`
-/// commits — though in practice that REINDEX's own `ambuild` writes a whole
-/// fresh metapage via [`write`] rather than reaching this function at all;
-/// this function's real callers are the two flips that do NOT go through a
-/// full rebuild). ONE `GenericXLog` record, delta mode (only the mode byte
-/// changes) — the crash-drill invariant this exists to make true: a crash at
-/// any point during this call either replays the OLD mode (record never
-/// flushed) or the NEW one (replayed), never a torn mix, since a single WAL
-/// record is atomic by construction.
-///
-/// Does **not** itself verify the on-disk mode was some particular "expected"
-/// value before flipping — callers are responsible for that (via a
-/// [`read`]/`rd_amcache`-fresh check under whatever serialization they already
-/// hold, e.g. an advisory lock on the index's own heap relid — see
-/// `lifecycle::promote_index`/`demote_index`), which keeps this primitive
-/// itself simple and side-effect-free beyond the one byte it's asked to
-/// write.
-///
-/// **Known gap, documented rather than solved**: for an
-/// `UNLOGGED` index relation, this updates `MAIN_FORKNUM` only — the
-/// `INIT_FORKNUM` reset image `ambuildempty`/[`write_init_fork_direct`] wrote
-/// at CREATE INDEX time still shows whatever mode was current THEN. A crash
-/// restart's `ResetUnloggedRelations` recopies that stale image over
-/// `MAIN_FORKNUM`, silently reverting an unlogged pg_pinecone index's lifecycle
-/// state to what it was at build time. `lifecycle::promote_index`/
-/// `demote_index` warn (not refuse) on an unlogged target index for exactly
-/// this reason; a full fix would extend this function to also
-/// read-modify-write `INIT_FORKNUM` when `relpersistence` is unlogged,
-/// mirroring [`write_init_fork_direct`]'s own reasoning — left for a future
-/// pass since UNLOGGED + promote_index/demote_index is expected to be rare.
-pub(crate) unsafe fn flip_mode(index: pg_sys::Relation, new_mode: Mode) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            0,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
-
-        let state = pg_sys::GenericXLogStart(index);
-        // Flag `0` (delta mode), matching `bump_inserted_on_page`: only the
-        // mode byte changes, so a full-image copy would be wasted WAL.
-        let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page);
-        let version = std::ptr::read_unaligned(contents as *const u32);
-        match version {
-            META_VERSION_V2 => {
-                let mut raw = std::ptr::read_unaligned(contents as *const MetaPageV2Raw);
-                raw.mode = new_mode as u8;
-                std::ptr::write_unaligned(contents as *mut MetaPageV2Raw, raw);
-            }
-            META_VERSION_V3 => {
-                let mut raw = std::ptr::read_unaligned(contents as *const MetaPageV3Raw);
-                raw.mode = new_mode as u8;
-                std::ptr::write_unaligned(contents as *mut MetaPageV3Raw, raw);
-            }
-            other => {
-                pg_sys::UnlockReleaseBuffer(buffer);
-                error!(
-                    "pg_pinecone: cannot flip mode on metapage version {other} — should be unreachable"
-                );
-            }
-        }
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-
-        // Keep `rd_amcache` in sync — unlike `inserted_since_build`
-        // (deliberately left stale through the cache; see
-        // `MetaPage::inserted_since_build`'s own field docs for why that one
-        // specific field is advisory-only), `mode` drives EVERY scan/insert/
-        // vacuum dispatch decision in `am.rs`, all of which go through
-        // [`read`]'s cached fast path. Postgres's relcache is shared by every
-        // handle to the same relation oid within one backend (a fresh
-        // `RelationIdGetRelation`/`PgRelation::with_lock` call on the SAME
-        // oid returns the SAME underlying struct, `rd_amcache` included) and
-        // is *not* invalidated by an ordinary page write — only a relfilenode
-        // swap (REINDEX) or an unrelated cache-invalidating operation resets
-        // it. Without this, this backend's own very next `aminsert`/
-        // `ambeginscan` on this index (and any later call in the SAME
-        // backend, indefinitely — confirmed by hand: a stale read survived
-        // until process exit in earlier testing of this function) would keep
-        // dispatching against the OLD mode despite the on-disk byte already
-        // being correct. `AmCache` places `meta` as its first field
-        // specifically so this cast is exactly the same value [`read`]'s own
-        // fast path dereferences.
-        if !(*index).rd_amcache.is_null() {
-            (*((*index).rd_amcache as *mut AmCache)).meta.mode = new_mode;
-        }
-
-        // Cross-backend half: the in-place
-        // patch above only fixes THIS backend's cached copy — every OTHER
-        // backend that has ever scanned this index holds its own
-        // `rd_amcache`d mode, and nothing about a GenericXLog page write
-        // invalidates relcaches. Without this, a backend that scanned before
-        // a promote finished keeps dispatching on the STALE mode
-        // indefinitely (it never re-reads block 0) — serving local scans
-        // against an index whose contract is now remote, or vice versa.
-        // `CacheInvalidateRelcacheByRelid` registers a relcache invalidation
-        // in the current transaction, broadcast at COMMIT — exactly the
-        // right delivery point: the mode flip's WAL record and its
-        // registry-row companion commit together, and other backends process
-        // the queued invalidation at their next command boundary, resetting
-        // `rd_amcache` so their next dispatch re-reads the flipped metapage.
-        // (Locally it also fires at the next CommandCounterIncrement, which
-        // is harmless — the in-place patch above already covers same-command
-        // reads, and a post-CCI re-read just reloads the same new mode.)
-        pg_sys::CacheInvalidateRelcacheByRelid((*index).rd_id);
     }
 }
 
@@ -1605,6 +1467,18 @@ pub(crate) unsafe fn test_corrupt_n_lists(index: pg_sys::Relation, value: u32) {
 /// next read sees it.
 #[cfg(feature = "pg_test")]
 pub(crate) unsafe fn test_write_u32(index: pg_sys::Relation, offset: usize, value: u32) {
+    unsafe { test_write_bytes(index, offset, &value.to_ne_bytes()) }
+}
+
+/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the mode byte (1: an index the remote
+/// engine built).
+#[cfg(feature = "pg_test")]
+pub(crate) unsafe fn test_write_mode(index: pg_sys::Relation, code: u8) {
+    unsafe { test_write_bytes(index, std::mem::offset_of!(MetaPageV2Raw, mode), &[code]) }
+}
+
+#[cfg(feature = "pg_test")]
+unsafe fn test_write_bytes(index: pg_sys::Relation, offset: usize, bytes: &[u8]) {
     unsafe {
         let buffer = pg_sys::ReadBufferExtended(
             index,
@@ -1617,7 +1491,7 @@ pub(crate) unsafe fn test_write_u32(index: pg_sys::Relation, offset: usize, valu
         let state = pg_sys::GenericXLogStart(index);
         let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
         let contents = pg_sys::PageGetContents(page) as *mut u8;
-        std::ptr::copy_nonoverlapping(value.to_ne_bytes().as_ptr(), contents.add(offset), 4);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.add(offset), bytes.len());
         pg_sys::GenericXLogFinish(state);
         pg_sys::UnlockReleaseBuffer(buffer);
 
@@ -1641,7 +1515,7 @@ pub(crate) unsafe fn test_write_u32(index: pg_sys::Relation, offset: usize, valu
 ///
 /// Version-dispatched like [`read`]: v2 and v3 store the field at different
 /// offsets (the raw structs above), and a v1 page can never reach here (v1
-/// maps to remote mode forever, and only local-mode `aminsert` bumps this).
+/// is an index the remote engine built, and `aminsert` refuses it first).
 pub(crate) unsafe fn bump_inserted_on_page(page: pg_sys::Page) -> u32 {
     unsafe {
         let contents = pg_sys::PageGetContents(page);
@@ -1661,7 +1535,7 @@ pub(crate) unsafe fn bump_inserted_on_page(page: pg_sys::Page) -> u32 {
             }
             other => error!(
                 "pg_pinecone: cannot bump insert counter on metapage version {other} — \
-                 should be unreachable from local-mode aminsert"
+                 should be unreachable from aminsert"
             ),
         }
     }
@@ -1693,7 +1567,7 @@ pub(crate) unsafe fn read_inserted_count_fresh(index: pg_sys::Relation) -> u32 {
             META_VERSION_V3 => {
                 std::ptr::read_unaligned(contents as *const MetaPageV3Raw).inserted_since_build
             }
-            // v1 (remote-forever) has no counter; anything else would have
+            // v1 (remote engine) has no counter; anything else would have
             // already errored in `read` before any caller got this far.
             _ => 0,
         };
@@ -1751,21 +1625,14 @@ mod tests {
 
     #[test]
     fn only_a_native_index_below_this_format_needs_a_reindex() {
-        for mode in [Mode::Local, Mode::Promoting] {
-            assert!(format_needs_reindex(at(1, 0), Some(mode)), "{mode:?} at 1");
-            assert!(format_needs_reindex(at(2, 0), Some(mode)), "{mode:?} at 2");
+        assert!(format_needs_reindex(at(1, 0), Some(Mode::Local)), "at 1");
+        assert!(format_needs_reindex(at(2, 0), Some(Mode::Local)), "at 2");
+        assert!(!format_needs_reindex(Stored::CURRENT, Some(Mode::Local)));
+        for stored in [at(1, 0), at(2, 0), at(3, 0), Stored::CURRENT] {
             assert!(
-                !format_needs_reindex(Stored::CURRENT, Some(mode)),
-                "{mode:?} at 3"
+                !format_needs_reindex(stored, Some(Mode::Remote)),
+                "remote at {stored:?}"
             );
-        }
-        for mode in [Mode::Remote, Mode::Demoting, Mode::Detached] {
-            for stored in [at(1, 0), at(2, 0), at(3, 0), Stored::CURRENT] {
-                assert!(
-                    !format_needs_reindex(stored, Some(mode)),
-                    "{mode:?} at {stored:?}"
-                );
-            }
         }
         assert!(
             format_needs_reindex(at(2, 0), None),
@@ -1798,12 +1665,8 @@ mod tests {
     fn a_native_index_of_the_pre_block_page_layout_needs_a_reindex_a_newer_one_is_not_readable() {
         let old_layout = at(3, 0);
         assert!(old_layout.is_older() && !old_layout.is_newer());
-        for mode in [Mode::Local, Mode::Promoting] {
-            assert!(format_needs_reindex(old_layout, Some(mode)), "{mode:?}");
-        }
-        for mode in [Mode::Remote, Mode::Demoting] {
-            assert!(!format_needs_reindex(old_layout, Some(mode)), "{mode:?}");
-        }
+        assert!(format_needs_reindex(old_layout, Some(Mode::Local)));
+        assert!(!format_needs_reindex(old_layout, Some(Mode::Remote)));
         assert!(at(3, 2).is_newer() && !at(3, 2).is_older());
         assert!(at(4, 0).is_newer() && !at(3, 1).is_newer() && !at(3, 1).is_older());
         assert!(!meta(Mode::Local, 3, 8).needs_reindex());
@@ -1824,16 +1687,16 @@ mod tests {
     }
 
     #[test]
-    fn describe_format_reports_native_indexes_below_3_and_newer_ones_unreadable() {
+    fn describe_format_reads_only_a_native_index_of_this_format_and_layout() {
         let native = Some(Mode::Local);
         let remote = Some(Mode::Remote);
         let cur = Stored::CURRENT;
         assert_eq!(describe_format(Some((at(1, 0), native))), (Some(1), false));
         assert_eq!(describe_format(Some((at(2, 0), native))), (Some(2), false));
         assert_eq!(describe_format(Some((cur, native))), (Some(3), true));
-        assert_eq!(describe_format(Some((at(1, 0), remote))), (Some(1), true));
-        assert_eq!(describe_format(Some((at(2, 0), remote))), (Some(2), true));
-        assert_eq!(describe_format(Some((cur, remote))), (Some(3), true));
+        assert_eq!(describe_format(Some((at(1, 0), remote))), (Some(1), false));
+        assert_eq!(describe_format(Some((at(2, 0), remote))), (Some(2), false));
+        assert_eq!(describe_format(Some((cur, remote))), (Some(3), false));
         assert_eq!(describe_format(Some((at(4, 0), native))), (Some(4), false));
         assert_eq!(describe_format(Some((at(4, 0), remote))), (Some(4), false));
         assert_eq!(describe_format(Some((cur, None))), (Some(3), false));
@@ -1844,24 +1707,26 @@ mod tests {
         assert_eq!(describe_format(None), (None, false));
         assert_eq!(describe_format(Some((at(3, 0), native))), (Some(3), false));
         assert_eq!(describe_format(Some((at(3, 2), native))), (Some(3), false));
-        assert_eq!(describe_format(Some((at(3, 0), remote))), (Some(3), true));
+        assert_eq!(describe_format(Some((at(3, 0), remote))), (Some(3), false));
     }
 
     #[test]
-    fn the_mode_byte_round_trips_and_unknown_bytes_are_none() {
-        for mode in [
-            Mode::Local,
-            Mode::Remote,
-            Mode::Promoting,
-            Mode::Detached,
-            Mode::Demoting,
-        ] {
-            assert_eq!(
-                Mode::try_from_u8(mode as u8).map(|m| m as u8),
-                Some(mode as u8)
-            );
+    fn every_remote_engine_mode_byte_reads_as_remote_and_unknown_bytes_are_none() {
+        assert_eq!(Mode::try_from_u8(0), Some(Mode::Local));
+        for byte in 1..=4 {
+            assert_eq!(Mode::try_from_u8(byte), Some(Mode::Remote), "{byte}");
         }
         assert!(Mode::try_from_u8(5).is_none() && Mode::try_from_u8(255).is_none());
+        assert!(Mode::Local.is_native() && !Mode::Remote.is_native());
+    }
+
+    #[test]
+    fn the_remote_refusal_names_the_index() {
+        assert_eq!(
+            remote_message("docs_idx"),
+            "pg_pinecone index 'docs_idx' was built by the remote engine, which this version cannot \
+             serve"
+        );
     }
 
     #[test]
@@ -2184,10 +2049,10 @@ mod tests {
     #[test]
     fn needs_reindex_follows_the_mode_and_the_stored_format() {
         assert!(meta(Mode::Local, 2, 8).needs_reindex());
-        assert!(meta(Mode::Promoting, 1, 8).needs_reindex());
+        assert!(meta(Mode::Local, 1, 8).needs_reindex());
         assert!(!meta(Mode::Local, 3, 8).needs_reindex());
         assert!(!meta(Mode::Remote, 1, 8).needs_reindex());
-        assert!(!meta(Mode::Demoting, 2, 8).needs_reindex());
+        assert!(!meta(Mode::Remote, 2, 8).needs_reindex());
     }
     #[test]
     fn the_report_shows_the_defaults_in_force_and_what_the_build_measured() {

@@ -2,7 +2,7 @@
 # trimmed sweeps. Proves the halfvec expression index under a correlated filter with iterative scan (FP16-rounded filtered truth,
 # the ef_search >= LIMIT check, the plan gate) beside FP32 hnsw and native with a pushed key. Not a result worth reporting.
 # Run (from bench/vector; PG_PINECONE_BENCH_PG = a Postgres with pgvector and pg_pinecone installed):
-#   env -u PINECONE_API_KEY .venv/bin/python run.py --config configs/smoke-halfvec-filtered.yaml \
+#   .venv/bin/python run.py --config configs/smoke-halfvec-filtered.yaml \
 #       --data-dir "$PG_PINECONE_BENCH_DATA/vector/pgdata-hvfilt" -v
 name: smoke_halfvec_filtered
 seed: 42
