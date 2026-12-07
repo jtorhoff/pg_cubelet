@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pg_pinecone", "pg_pinecone-client"]
+members = ["pg_pinecone"]
 
 [workspace.package]
 edition = "2024"

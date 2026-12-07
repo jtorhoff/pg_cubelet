@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke-tests a pg_pinecone Docker image: starts it with pg_pinecone preloaded, then
-# creates the extensions and runs the local engines end to end (no network, no API key).
+# creates the extensions and runs a native index end to end (no network).
 # CI builds the Dockerfile and runs this against the image (.github/workflows/ci.yml). Usage:
 #   ./scripts/docker-smoke.sh <image> <pg-major>
 set -euo pipefail
@@ -73,23 +73,15 @@ installed="$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_pin
 [ "$installed" = "$crate_version" ] || fail "CREATE EXTENSION installed '$installed', expected '$crate_version'"
 echo "PASS: CREATE EXTENSION pg_pinecone installed at $installed" >&2
 
-for obj in tables outbox secret; do
-    [ "$(scalar "SELECT to_regclass('pinecone.$obj') IS NOT NULL")" = "t" ] \
-        || fail "pinecone.$obj missing after a fresh install"
-done
-psql_pg -c "SELECT * FROM pinecone.status()" >/dev/null
-echo "PASS: core schema objects present (tables/outbox/secret/status())" >&2
-
-psql_pg -c "CREATE TABLE smoke_docs (id bigint PRIMARY KEY, embedding vector(3))"
-psql_pg -c "INSERT INTO smoke_docs (id, embedding) VALUES (1, '[1,0,0]'), (2, '[0,1,0]')"
-psql_pg -c "SELECT pinecone.track('smoke_docs')" >/dev/null
-top_id="$(scalar "SELECT id FROM pinecone.topk('smoke_docs', ARRAY[1,0,0]::real[], 1) AS r ORDER BY r.distance")"
-[ "$top_id" = "1" ] || fail "local topk() returned '$top_id', expected the nearest row '1'"
-echo "PASS: local track -> topk round-trip returned the nearest row" >&2
+[ "$(scalar "SELECT to_regclass('pinecone.index_maintenance') IS NOT NULL")" = "t" ] \
+    || fail "pinecone.index_maintenance missing after a fresh install"
+doctor_fail="$(scalar "SELECT coalesce(string_agg(check_name || ': ' || detail, '; '), '') FROM pinecone.doctor() WHERE status = 'fail'")"
+[ -z "$doctor_fail" ] || fail "pinecone.doctor() reports a failure: $doctor_fail"
+echo "PASS: core schema objects present, pinecone.doctor() reports no failure" >&2
 
 psql_pg -c "CREATE TABLE smoke_am (id bigint PRIMARY KEY, embedding vector(3))"
 psql_pg -c "INSERT INTO smoke_am SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 50) g"
-psql_pg -c "SELECT pinecone.create_index('smoke_am', 'embedding', engine => 'native')" >/dev/null
+psql_pg -c "SELECT pinecone.create_index('smoke_am', 'embedding')" >/dev/null
 am_query="SELECT id FROM smoke_am ORDER BY embedding <=> '[50,1,0]' LIMIT 1"
 am_plan="$(PGOPTIONS='-c enable_seqscan=off' scalar "EXPLAIN (COSTS OFF) $am_query")"
 case "$am_plan" in
@@ -108,7 +100,6 @@ am_id="$(PGOPTIONS='-c enable_seqscan=off' scalar "$am_query")"
 echo "PASS: VACUUM of the native index, and the scan after it skips the deleted row" >&2
 
 psql_pg -c "DROP TABLE smoke_am"
-psql_pg -c "DROP TABLE smoke_docs"
 psql_pg -c "DROP EXTENSION pg_pinecone"
 [ "$(scalar "SELECT count(*) FROM pg_extension WHERE extname = 'pg_pinecone'")" = "0" ] \
     || fail "DROP EXTENSION pg_pinecone left the extension registered"

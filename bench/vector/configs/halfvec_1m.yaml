@@ -9,7 +9,7 @@
 # fp32_column_storage: plain keeps the FP32 heap's 3,080-byte vectors in the heap tuple, like the FP16 heap's 1,544-byte ones; pgvector's
 # default would TOAST them, charging the rerank, native and exact FP32 arms a TOAST fetch per vector read that the FP16 heap never pays.
 # Run (from bench/vector; PG_PINECONE_BENCH_PG = a Postgres 17 with pgvector and pg_pinecone from main installed):
-#   env -u PINECONE_API_KEY .venv/bin/python run.py --config configs/halfvec_1m.yaml \
+#   .venv/bin/python run.py --config configs/halfvec_1m.yaml \
 #       --data-dir "$PG_PINECONE_BENCH_DATA/vector/pgdata-halfvec" -v
 # On the box: phase.sh hv_1m (box/README.md, "Halfvec session"). Wall time: 95 min on the box (2026-10-16, REPORT-halfvec.md):
 # 16 systems (14 builds, 4 of them m32), 531 points, two heap loads.

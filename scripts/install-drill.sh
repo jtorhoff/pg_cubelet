@@ -7,15 +7,13 @@
 #      `pg_pinecone--<crate version>.sql` into the sharedir (the release artifact's
 #      filename).
 #   2. `CREATE EXTENSION pg_pinecone` installs at exactly that version.
-#   3. the core schema objects exist (pinecone.tables / pinecone.outbox /
-#      pinecone.status()).
-#   4. a local track -> topk round-trip works mock-free (no network, no API key,
-#      pgvector engine only).
+#   3. the core schema objects exist (pinecone.index_maintenance / pinecone.doctor()).
+#   4. pinecone.create_index builds a native index the planner uses and that returns
+#      the nearest row (no network).
 #   5. `DROP EXTENSION pg_pinecone` tears the schema down cleanly.
 #
-# Shared-lock + instance-lifecycle scaffolding mirrors vacuum-drill.sh: the whole
-# install/drill/restore sequence runs as one atomic section under the shared pgrx
-# lock, and this repo's own HEAD install is restored on exit.
+# The whole install/drill/restore sequence runs as one atomic section under the shared
+# pgrx lock, and this repo's own HEAD install is restored on exit.
 set -euo pipefail
 
 LOCKED=0
@@ -138,26 +136,30 @@ fi
 echo "PASS: CREATE EXTENSION pg_pinecone installed at $installed" >&2
 
 # 3. core schema objects exist.
-for obj in tables outbox secret; do
-    have="$(db -tAc "SELECT to_regclass('pinecone.$obj') IS NOT NULL")"
-    if [ "$have" != "t" ]; then
-        echo "FAIL: pinecone.$obj missing after fresh install" >&2
-        exit 1
-    fi
-done
-db -c "SELECT * FROM pinecone.status()" >/dev/null
-echo "PASS: core schema objects present (tables/outbox/secret/status())" >&2
-
-# 4. a local track -> topk round-trip, mock-free (pgvector engine, no network).
-db -c "CREATE TABLE drill_docs (id bigint PRIMARY KEY, embedding vector(3))"
-db -c "INSERT INTO drill_docs (id, embedding) VALUES (1, '[1,0,0]'::vector), (2, '[0,1,0]'::vector)"
-db -c "SELECT pinecone.track('drill_docs')"
-top_id="$(db -tAc "SELECT id FROM pinecone.topk('drill_docs', ARRAY[1,0,0]::real[], 1) AS r ORDER BY r.distance")"
-if [ "$top_id" != "1" ]; then
-    echo "FAIL: local topk() did not return the nearest row (got '$top_id', expected '1')" >&2
+have="$(db -tAc "SELECT to_regclass('pinecone.index_maintenance') IS NOT NULL")"
+if [ "$have" != "t" ]; then
+    echo "FAIL: pinecone.index_maintenance missing after fresh install" >&2
     exit 1
 fi
-echo "PASS: local track -> topk round-trip returned the nearest row" >&2
+db -c "SELECT * FROM pinecone.doctor()" >/dev/null
+echo "PASS: core schema objects present (index_maintenance/doctor())" >&2
+
+# 4. a native index built by create_index answers through the planner (no network).
+db -c "CREATE TABLE drill_docs (id bigint PRIMARY KEY, embedding vector(3))"
+db -c "INSERT INTO drill_docs SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 50) g"
+db -c "SELECT pinecone.create_index('drill_docs', 'embedding')"
+query="SELECT id FROM drill_docs ORDER BY embedding <=> '[50,1,0]' LIMIT 1"
+plan="$(PGOPTIONS='-c enable_seqscan=off' db -tAc "EXPLAIN (COSTS OFF) $query")"
+case "$plan" in
+    *drill_docs_embedding_pinecone_idx*) ;;
+    *) echo "FAIL: the planner did not use the pg_pinecone index: $plan" >&2; exit 1 ;;
+esac
+top_id="$(PGOPTIONS='-c enable_seqscan=off' db -tAc "$query")"
+if [ "$top_id" != "50" ]; then
+    echo "FAIL: the native index did not return the nearest row (got '$top_id', expected '50')" >&2
+    exit 1
+fi
+echo "PASS: create_index built a native index that returned the nearest row" >&2
 
 # 5. DROP EXTENSION tears the schema down cleanly.
 db -c "DROP EXTENSION pg_pinecone"

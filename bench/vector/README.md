@@ -1,12 +1,10 @@
 # pg_pinecone/pgvector ANN benchmark harness
 
 What it measures: filtered and unfiltered ANN search of pgvector (hnsw, ivfflat, forced exact seqscan) against
-pg_pinecone's native local engine (`pg_pinecone_native` = `CREATE INDEX ... USING pinecone ... WITH (mode = 'local')`), on synthetic
+pg_pinecone's native engine (`pg_pinecone_native` = `CREATE INDEX ... USING pinecone ... WITH (mode = 'local')`), on synthetic
 clustered data and on real embeddings (SIFT1M 128d, wiki_dpr 768d): tie-aware recall against exact ground truth, latency
 percentiles, QPS under concurrency, build time and size, churn. The harness runs its **own throwaway Postgres**
-(`harness/pgctl.py`); it never touches a shared instance and makes no Pinecone call, except the `remote*` configs, which
-measure the Pinecone-backed lanes (`pg_pinecone_remote`, `pg_pinecone_remote_topk`) against a real serverless index (see
-"Pinecone-backed leg (box)" below).
+(`harness/pgctl.py`); it never touches a shared instance.
 
 Evidence velocity over elegance, but reproducible: one entrypoint (`run.py --config ...`), configs as checked-in YAML,
 results as timestamped JSON plus a generated markdown summary.
@@ -22,8 +20,8 @@ Write-ups:
   `box/BOX-2026-10-22-overram.md`).
 
 **Last verified:** 2026-10-14 on an AWS `r6id.4xlarge` (PostgreSQL 17.11 PGDG, pgvector 0.8.7, the pg_pinecone 0.9.0 release tarball, Python 3.12.3):
-`local_1m`, `residual-c1`, `residual-c2`, `residual-ext` (its mode-L system re-run as `residual-ext-model`), `remote_1m`, `remote_filtered`,
-`remote_partition` and both `remote_lanes_*` configs, all from clean commits (the residual cells' recall equals the 2026-10-07 run
+`local_1m`, `residual-c1`, `residual-c2` and `residual-ext` (its mode-L system re-run as `residual-ext-model`), all from clean commits
+(the residual cells' recall equals the 2026-10-07 run
 within 0.023). On 2026-10-12 (main dc3e29c, M4 Max, pgrx cassert Postgres 17.10, Python 3.14.6) `configs/smoke-native.yaml` ran 50,000 rows in 411 s,
 44/44 sweep points valid: pg_pinecone recall 0.812 / 0.879 / 0.930 at `rescore_multiplier` 4 / 10 / 20, hnsw 0.646 / 0.843 at `ef_search` 10 / 40;
 `configs/ci_tiny_exact.yaml` 12 s, 8/8 points valid. On 2026-10-16, against pg_pinecone 0.10.0 built from main (d1b57ff) with PostgreSQL 17.11 /
@@ -41,11 +39,9 @@ config not named here.
 | `PG_PINECONE_BENCH_DATA` | datasets, ground-truth caches and scratch Postgres dirs, under `vector/` | `bench/.data` |
 | `BENCH_TUNED_CONF` | settings appended to `postgresql.conf` after `initdb` | `pg/tuned.conf` (sized for a 36 GB laptop; `pg/tuned.linux-aws.conf` is the r6id.4xlarge box) |
 | `BENCH_RESULTS_DIR` | where results JSON and markdown land | `bench/vector/results/` |
-| `PINECONE_API_KEY` or `EE_ENV` | the key (or a file holding `PINECONE_API_KEY=...`) of the `remote*` configs; never printed or stored in results | unset |
-| `STATE`, `RAW` | the Pinecone legs' spend tally, events, build state and backfill CSVs | `results/state`, `results/raw` |
 
 Results land in `bench/vector/results/` (gitignored): `<name>_<timestamp>.json` plus the matching `.md`. Run every command
-from `bench/vector`. Only the `remote*` configs call Pinecone; `env -u PINECONE_API_KEY` costs nothing and is used below for the others.
+from `bench/vector`.
 
 ## Setup
 
@@ -65,7 +61,7 @@ overwrite the build under test. Re-install after every engine-side change before
 export PGRX_HOME=/path/to/private-pgrx-home      # any empty dir, e.g. $PG_PINECONE_BENCH_DATA/pgrx
 mkdir -p "$PGRX_HOME" && cp -cR ~/.pgrx/17.10 "$PGRX_HOME/17.10"     # a pgrx PG 17.10 that has pgvector installed
 printf '[configs]\npg17 = "%s/17.10/pgrx-install/bin/pg_config"\n' "$PGRX_HOME" > "$PGRX_HOME/config.toml"
-(cd ../../pg_pinecone && env -u PINECONE_API_KEY cargo pgrx install --release \
+(cd ../../pg_pinecone && cargo pgrx install --release \
     --pg-config "$PGRX_HOME/17.10/pgrx-install/bin/pg_config")
 export PG_PINECONE_BENCH_PG="$PGRX_HOME/17.10/pgrx-install"
 ```
@@ -91,7 +87,7 @@ The Cohere 1M file is the one Tiger Data publishes on `s3://vector-datasets`; `d
 ## Run
 
 ```
-env -u PINECONE_API_KEY .venv/bin/python run.py --config configs/smoke-native.yaml \
+.venv/bin/python run.py --config configs/smoke-native.yaml \
     --data-dir "$PG_PINECONE_BENCH_DATA/vector/pgdata-smoke" -v
 ```
 
@@ -116,14 +112,12 @@ OS-assigned; see `harness/util.free_port`). Pass an absolute path (the socket di
 | `residual-smoke` | 50k x 768d synthetic | iterative-scan grid, one residual cell; rehearsal of `residual-c1/c2` | ~7 min (its header) |
 | `residual-c1`, `residual-c2`, `residual-ext`, `residual-ext2`, `residual-ext-model` | wiki_dpr 1M x 768d | residual-filter benchmark (`REPORT-residual-filter.md`), run from `configs/README-residual.md`; `residual-ext-model` is the mode-L system of `residual-ext` alone | c1, c2: 55 min each on the laptop, 83 and 88 min on the box (ext: 23 min, ext-model: 6 min) |
 | `local_1m` | wiki_dpr 1M x 768d | unfiltered hnsw, ivfflat, `pg_pinecone_native` and forced exact at k = 10 and 100, 1 / 4 / 16 clients (`k_values`, `sweep_values_by_k`, `max_queries`) | box run 2026-10-14 |
-| `local_1m_0.10`, `residual-c1-0.10`, `residual-c2-0.10`, `residual-ext-0.10`, `remote_filtered_keep` | wiki_dpr 1M x 768d | the 0.10.0 versions of the configs above: the native grid is `scan_fraction` x `rescore_multiplier` with the calibrated default as its first point, `iterative_scan` `auto` (the new default) beside `off` and `relaxed_order`, `remote_filtered_keep` is `remote_filtered` without deleting the 1M index | 0.10.0 release run on the box |
+| `local_1m_0.10`, `residual-c1-0.10`, `residual-c2-0.10`, `residual-ext-0.10` | wiki_dpr 1M x 768d | the 0.10.0 versions of the configs above: the native grid is `scan_fraction` x `rescore_multiplier` with the calibrated default as its first point, `iterative_scan` `auto` (the new default) beside `off` and `relaxed_order` | 0.10.0 release run on the box |
 | `smoke-halfvec-native` | 50k x 768d synthetic | rehearsal of `halfvec_1m`: every arm kind in its order (FP32 hnsw, 5x rerank, the four `target_recall` native builds and the 0.95 grid, exact FP32, FP16 heap, exact FP16), k = 10 and 100, 1 / 4 clients; needs pg_pinecone from main | 80 s (verified 2026-10-16) |
 | `halfvec_1m` | wiki_dpr 1M x 768d | FP32 hnsw; FP16 expression hnsw with and without 2x / 5x / 10x FP32 rerank; FP16 heap hnsw; m16 and m32 builds; `pg_pinecone_native` from main at `target_recall` 0.90 / 0.95 / 0.98 / 0.99 (calibrated defaults, plus a probe x pool grid on 0.95); exact FP32 and FP16 scans; k = 10 and 100, 1 / 4 / 16 clients | 95 min on the box (2026-10-16, `REPORT-halfvec.md`) |
 | `smoke-halfvec-filtered`, `halfvec_filtered_1m_0.10` | 50k x 768d synthetic / wiki_dpr 1M x 768d | halfvec expression hnsw next to FP32 hnsw and native under the 1% and 10% correlated key with iterative scan; the smoke rehearses it (PostgreSQL 18 and the 0.10.0 pg18 tarball on the box) | box run 2026-10-22 (`REPORT-halfvec-filtered.md`) |
 | `smoke-overram`, `overram_1m` | 50k synthetic / wiki_dpr 1M x 768d | FP32 hnsw, FP16 hnsw and native on an external Postgres under a cgroup memory cap (`box/overram-pg.sh`), uncapped and 4 GB | box run 2026-10-23 (`REPORT-overram.md`) |
 | `residual-cohere-c1`, `residual-cohere-c2` | Cohere wikipedia-22-12 1M x 768d, cosine | the residual-filter cells of `residual-c1/c2` on Cohere: pushed 1% / 10% key plus a 0.3% / 1% residual, hnsw and native against the exact scan | box run 2026-10-24 |
-| `remote-smoke`, `remote-smoke-lanes` | 5k x 768d synthetic | rehearsals of the Pinecone lanes against a real index: AM with a filter key and residuals, direct REST, a partitioned AM index, the trigger lane | 3 to 5 min, about 15 to 30k write units each |
-| `remote_1m`, `remote_filtered`, `remote_partition`, `remote_lanes_am_100k`, `remote_lanes_topk_100k` | wiki_dpr 1M / 500k / 100k x 768d | the Pinecone-backed leg (staged: `--stage build`, then `--stage measure`); real money, see below | hours (backfill) plus about 1 h of queries |
 | `baselines_exact`, `baselines_exact_real`, `baselines_exact_real_r50` | synthetic / wiki_dpr | forced-seqscan exact baselines (recall asserted == 1.0) | hours |
 | `sweep_pg_pinecone_50k`, `spotcheck_pg_pinecone_50k` | 50k synthetic | `pg_pinecone_native` knob sweep and spot check | not run in this pass |
 | `full`, `full_1m`, `full_1m_mid`, `full_1m_mid_pg_pinecone`, `sift_hard_pg_pinecone`, `wikidpr_1m_pg_pinecone`, `followup_c1_mid`, `followup_c1_wikidpr`, `followup_c5_sift_k512` | 1M synthetic / SIFT1M / wiki_dpr | the 2026-09 records and follow-ups | hours; budget before launching |
@@ -131,50 +125,9 @@ OS-assigned; see `harness/util.free_port`). Pass an absolute path (the socket di
 Only the configs named in the verification above were run. The rest load and generate valid DDL but are
 unverified on this tree, and the 1M configs also need the datasets above.
 
-## Pinecone-backed leg (box)
-
-`pg_pinecone_remote` is `pinecone.create_index(tbl, col, engine => 'remote', metric, index_name[, filter_column][, partition_column])`
-(what `CREATE INDEX ... USING pinecone ... WITH (mode = 'remote')` runs): the build creates a serverless index on Pinecone
-(`pinecone.am_cloud` / `am_region`, default aws us-east-1, dimension and metric from the column and opclass), queues a backfill
-that the background worker drains (`pinecone.worker_naptime_ms`, default 2000), and every query is the plain
-`ORDER BY embedding <-> $1 LIMIT k` served by the access method. `pg_pinecone_remote_topk` is `pinecone.promote` plus
-`pinecone.topk(tbl, q, k)`. What the harness adds on top of the sweep machinery (`harness/remote.py`):
-
-- **Build and gate.** After `create_index` it polls `pinecone.status()` until the queue is idle in remote mode, counts the vectors Pinecone
-  holds (`describe_index_stats`), calibrates the reported read units per query on the finished namespace, and runs the
-  searchability gate: 100 sampled rows queried with their own vector through the lane under test, at least 99% must come back as
-  their own nearest neighbour. Time-to-searchable is `create_index` to that gate. Backfill rows per second, the worker's CPU seconds
-  and WAL are recorded; the number of upsert requests is **estimated** from the extension's chunking rule (at most 1,000
-  rows or 1.9 MB of record size per request, counted as Pinecone counts it: 4 bytes a value, the id, the metadata; one request per
-  tenant per 5,000-row window for a partitioned index), because the extension logs none.
-- **Sweep points.** Same EXPLAIN gate as every system (a plan that does not use the pg_pinecone index invalidates the point), same
-  tie-aware recall against exact ground truth (Pinecone's own recall, since it answers the query), plus `pinecone.last_scan_stats()`
-  per query (`batches` = Pinecone `/query` calls per SQL query). Pinecone documents 100 queries per second per namespace and answers
-  the excess with HTTP 429, which `pg_pinecone` raises as an error and never retries: a failed attempt is retried with backoff,
-  its latency is not counted, and each point reports the rejected share. The box run saw about 245 per second on one namespace before
-  queueing (1M) or 429s (100k). `remote.rest_seconds` pauses between points so the allowance refills.
-- **Knobs.** `pinecone.am_min_topk` (the first `topK`, also for `LIMIT 10`: default 50 in the 0.9.0 run, 100 from 0.10; a `LIMIT` above it
-  re-queries at `topK` x 4), `pinecone.iterative_scan` and `pinecone.max_scan_tuples` (rows requested from Pinecone, bounded by
-  `pinecone.am_max_topk`, default 10,000) for a residual `WHERE`.
-- **Direct lane.** The same `/query` over keep-alive HTTPS from Python (`remote.direct`), with Pinecone's own
-  `x-pinecone-request-latency-ms`, the reported read units and the RTT (TCP, TLS, keep-alive GET).
-- **Partition.** `partition:` in the config adds a `tenant_id` column (100 tenants, each a group of k-means clusters) and a
-  per-tenant workload; per-tenant p50 is the median over tenants.
-- **Spend.** Every request is tallied in `$STATE/cost-tally.jsonl` (write units from the logical record size, 1 WU per KB with 5 per
-  request, which is what Pinecone reports in `x-pinecone-request-logical-size`; read units as the API reports them, rounded up per query,
-  429s counted as reads) and the run stops at 6M WU, 1M RU or $40 at the high end of Standard list ($4.50 per M WU, $18 per M RU).
-- **Cleanup.** `box/pc_indexes.py delete-all --yes` deletes every index whose name contains `pg-pinecone-bench-vec` (the access method
-  names its index `pv-<schema>-<table>`, so the tables are called `pg_pinecone_bench_vec_*`) and lists what is left.
-
-Stages: `run.py --config configs/remote_1m.yaml --data-dir D --stage build` loads the table, builds the index, waits for the backfill
-and the gate, and stops; `--stage measure` (or `--reuse`) starts the cluster in `D` again, skips the load and the build, re-runs a short
-gate and measures. `remote_filtered.yaml` runs on the same `D`. Rehearse any change first with `configs/remote-smoke.yaml` and
-`remote-smoke-lanes.yaml` (about $0.10 each). The box recipe, phases and teardown are in `box/README.md`.
-
 ## Not reproducible from this tree
 
-- The 2026-09 production-build runs on a GCP VM and in Docker, including their Pinecone-backed leg, which never completed (the free tier's
-  write quota ran out): their scripts are not in this tree.
+- The 2026-09 production-build runs on a GCP VM and in Docker: their scripts are not in this tree.
 - Absolute latencies: they depend on the machine and on cassert vs release Postgres. The reports say which was used.
 - The over-RAM workload's Docker variant (`overram/RUNBOOK.md`) was only smoke-checked locally; the capped runs of `REPORT-overram.md` use
   `box/overram-pg.sh` on a Linux host.
@@ -344,7 +297,7 @@ denominators for the filtered-search claims).
 
 **`pg_pinecone_native` (`harness/systems.py`'s `System(kind="pg_pinecone_native")`):**
 `CREATE INDEX ... USING pinecone (embedding <opclass>[, filter_column]) WITH
-(mode = 'local', ...)` -- the native local engine.
+(mode = 'local', ...)` -- the native engine.
 
 - *Install first, separately.* This harness never builds/installs pg_pinecone --
   it assumes the extension is already installed into the Postgres install
@@ -551,11 +504,11 @@ bench/vector/
   requirements.txt
   configs/                  run configs (*.yaml); README-residual.md = runbook of the residual-filter benchmark
   pg/tuned.conf             appended to postgresql.conf after initdb (tuned.linux-aws.conf / tuned.linux-gcp.conf: the AWS and GCP boxes)
-  harness/                  the package (pgctl, datasets, sift, groundtruth, loader, systems, workloads, remote, churn,
+  harness/                  the package (pgctl, datasets, sift, groundtruth, loader, systems, workloads, churn,
                             metrics, runner, report, config, util)
   scripts/                  download-datasets.sh, convert_wikidpr.py, convert_cohere.py
   box/                      the AWS boxes: provision.sh, upload.sh, teardown.sh, conn.sh, step.sh, user-data.sh, install-pg_pinecone.sh,
-                            install-pg18.sh, setup-box.sh, phase.sh, settings.py, pc_indexes.py, overram-pg.sh, tables_halfvec.py, README.md,
+                            install-pg18.sh, setup-box.sh, phase.sh, settings.py, overram-pg.sh, tables_halfvec.py, README.md,
                             BOX-2026-10-16-halfvec.md, BOX-2026-10-22-hvfilt.md, BOX-2026-10-22-overram.md and their settings-*.json
   overram/                  docker-compose.yml + tuned conf + RUNBOOK.md (the Docker design)
   kernels/                  standalone microbench crate, no dependencies: `cargo run --release` times the Hamming and 1-bit-code

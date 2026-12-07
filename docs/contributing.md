@@ -15,7 +15,7 @@ upgraded catalog stops matching a fresh install. The upgrade drill says so (belo
 `cargo pgrx package` copy every `sql/pg_pinecone--*--*.sql` next to the generated `pg_pinecone--<new>.sql`, so
 the release tarballs carry them. Postgres chains hops (0.10.0 to 0.12.0 runs both scripts).
 
-The first PR of a cycle bumps `pg_pinecone/Cargo.toml` and `pg_pinecone-client/Cargo.toml` (and the lockfile):
+The first PR of a cycle bumps `pg_pinecone/Cargo.toml` (and the lockfile):
 `default_version` in the control file follows the crate version, and main is that release's line from then
 on. The same PR adds `pg_pinecone--<last release>--<new>.sql` (empty is fine): the drill upgrades from the latest
 release tag below the crate version (`scripts/upgrade/pick-base.py derive`) and fails, naming the file, when
@@ -39,12 +39,10 @@ has to follow the restart immediately. Within a cycle:
   library the session has loaded, so the update cannot come first: with `pg_pinecone` preloaded the session still
   maps the old library and fails with `could not find function "..._wrapper"` (`UPGRADE_ORDER=update-first`
   shows it locally).
-- **Registry and outbox changes are additive with defaults**, and what runs before the update (sync triggers,
-  searches, scans, `status()`) must work without them. A new column goes last in the Rust `CREATE TABLE` (an
+- **Table changes are additive with defaults**, and what runs before the update (scans, inserts, VACUUM,
+  the worker's maintenance) must work without them. A new column goes last in the Rust `CREATE TABLE` (an
   upgraded table gets it by `ADD COLUMN`, which appends, and the catalog compare checks column order),
   nullable or with a `DEFAULT`. `CHECK` lists only grow.
-- **Op kinds are additive**, and so are payload keys: the new worker drains what the old library queued. A
-  new kind widens the `CHECK` in the script.
 - **Dropped objects go through `DROP ... IF EXISTS` in the script**, never a rename. The compare ignores the
   stub of a dropped column, but the new library writes the old table until the update: the column must be
   nullable or have a default.
@@ -95,44 +93,35 @@ has to follow the restart immediately. Within a cycle:
 
 ### What the upgrade drill checks
 
-For the given `pg_config`, from the base release's tarball, on a scratch cluster against a fake Pinecone:
+For the given `pg_config`, from the base release's tarball, on a scratch cluster:
 
 - installs the released tarball (checked against its `.sha256`; a missing one fails the drill unless
-  `UPGRADE_ALLOW_UNVERIFIED=1`, for local runs) and builds a fixture (a promoted table, a partition-column table, an
-  access-method remote index, a full-text table, a clustered native index (600 rows over its
-  `small_n_threshold` of 50: a flat one has no codes and no calibration), a table indexed by `create_index`
-  with `engine` left out (hnsw under 0.10.0), an empty one whose `engine => 'pgvector'` index was dropped (0.10.0
-  kept its registry row) and a `track()`ed local table whose `engine => 'pgvector'` index was dropped too; a few
-  hundred rows each; drained);
+  `UPGRADE_ALLOW_UNVERIFIED=1`, for local runs; `UPGRADE_BASE_TARBALL` names a local build) and builds a fixture: a
+  clustered native index with a filter column and a maintenance schedule (600 rows over its `small_n_threshold`
+  of 50: a flat one has no codes and no calibration) and a native index `create_index` built;
 - builds this tree, swaps its files in, restarts Postgres and runs `ALTER EXTENSION pg_pinecone UPDATE`;
 - **catalog**: `pg_dump --schema-only` of the extension's objects (normalized: comments, OIDs, order, the
-  stubs of dropped columns) is identical to a fresh `CREATE EXTENSION` in a second database;
-- **per-table objects**: the fixture's own schema (`pg_dump --schema-only -n fx`: the triggers and indexes
-  the lanes created on the user's tables) is identical before and after the update. An update that rewrites
-  them has to say so in the runbook, and the drill's expectation changes with it;
-- **function**: `status()`, `backup_readiness()`, every lane's search and `partitions_of()` return what they
-  returned before, also in the window between restart and update (new library, old catalog);
-  `worker_version()` shows `compiled` newer there and equal after the update; a write queued while the
-  worker idles drains after it; new writes drain (a new partition included) and the fake holds exactly the
-  tables' ids.
-- **access-method indexes**: each keeps the format word the base wrote and reads through
-  `pinecone.index_format()`. At this tree's format (3, from 0.10.0 on) the native index stays readable, scans,
-  takes inserts and keeps its calibration; `pinecone.reindex_native_indexes()` finds nothing and the update warns
-  of nothing. A new index writes format 3. (An older word would leave the native index refused until the helper
-  rebuilds it: the drill keeps that branch, unexercised, for the next format change.)
-- **default engine**: the index `create_index` built under the base with `engine` left out (hnsw under 0.10.0) is
-  not rebuilt (same `relfilenode`). The function's default is the base's until the update (new library, old
-  catalog) and this tree's (`native`) after: a new `create_index` without `engine` builds a native index the
-  planner uses, `engine => 'pgvector'` an hnsw one. At the end `set_engine(.., 'native')` moves the base's hnsw
-  index to a native one under the same name (the exact top 5, no registry row); the row of an hnsw index
-  `create_index` built survives `REINDEX CONCURRENTLY` and goes with `DROP INDEX` (the update deletes the one the base
-  kept); the `track()`ed table keeps its row.
+  stubs of dropped columns), `extconfig` and the extension's comment are identical to a fresh
+  `CREATE EXTENSION` in a second database;
+- **per-table objects**: the fixture's own schema (`pg_dump --schema-only -n fx`) is identical before and
+  after the update. An update that rewrites it has to say so in the runbook, and the drill's expectation
+  changes with it;
+- **function**: `maintenance_status()`, every search and its plan return what they returned before, also in
+  the window between restart and update (new library, old catalog); `worker_version()` shows `compiled` newer
+  there and equal after the update; after it, `create_index` builds a native index, the native index takes
+  inserts and `doctor()` reports no failure;
+- **native indexes**: each keeps the format word the base wrote, its calibration and its `relfilenode` (the update
+  rebuilds nothing), reads as format 3 through `pinecone.index_format()`, and `pinecone.reindex_native_indexes()`
+  finds nothing; the update warns of nothing. A new index writes format 3. A base whose native indexes have an
+  older format word fails the drill: the next format change adds that branch, with its helper and warning.
+- **from a base before 0.14.0**: the fixture also has an hnsw index `create_index(engine => 'pgvector')` built and
+  a `track()`ed table. The hnsw index answers the same through the update and stays a plain pgvector index; the
+  registry and queue tables are gone after it. In the window, the old `create_index` signature builds native and
+  refuses `engine => 'pgvector'`, a write to a table with 0.13.0's sync trigger fails with `0A000` and the way
+  out, 0.13.0's `doctor()` answers, a removed function errors, and the update refuses (`55000`, naming them, nothing changed) a synced table
+  and a queued write while a dropped table's rows do not count.
 
 CI does not run the drill; it runs by hand.
-
-## Live tests
-
-The `live_*` pg tests and the `--ignored` client tests call a real Pinecone project: they run only with `PG_PINECONE_LIVE_TESTS=1` as well as `PINECONE_API_KEY` (set by `scripts/smoke.sh` and the two backup drills); without it the pg tests skip with a notice and the client tests fail.
 
 ## Provenance
 

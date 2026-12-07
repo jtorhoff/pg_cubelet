@@ -8,7 +8,7 @@
 # The grid's fractions (0.1, 0.5: 23 and 112 lists) bracket the calibrated probe count, as 0.025 to 0.4 of 1,000 lists do at 1M.
 # Too small to compare speed or quality, not a result worth reporting. Its own synthetic corpus, generated on first use.
 # Run (from bench/vector; PG_PINECONE_BENCH_PG = a Postgres 17 with pgvector and pg_pinecone from main installed, or an external one):
-#   env -u PINECONE_API_KEY .venv/bin/python run.py --config configs/smoke-halfvec-native.yaml \
+#   .venv/bin/python run.py --config configs/smoke-halfvec-native.yaml \
 #       --data-dir "$PG_PINECONE_BENCH_DATA/vector/pgdata-hvnative" -v
 # On the box: phase.sh hv_smoke (box/README.md, "Halfvec session").
 # Wall time: 80 s (verified 2026-10-16 against PostgreSQL 17.11 / pgvector 0.8.7 / pg_pinecone 0.10.0 from main in Docker on a laptop).

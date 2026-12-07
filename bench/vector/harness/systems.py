@@ -1,6 +1,6 @@
 """System/index definitions under test: pgvector hnsw, pgvector ivfflat,
-the exact-scan baseline, pg_pinecone_native (the native local engine's
-`USING pinecone ... WITH (mode = 'local')` index) and the remote engine.
+the exact-scan baseline and pg_pinecone_native (the native engine's
+`USING pinecone` index).
 
 Each system exposes: DDL to build its index, the GUC(s) to set per sweep
 point on the *querying* connection, and the ORDER BY operator to use for the
@@ -76,7 +76,7 @@ def _norm_iscan(v):
 @dataclass
 class System:
     name: str
-    kind: str  # "hnsw" | "ivfflat" | "exact" | "pg_pinecone_native" | "pg_pinecone_remote" | "pg_pinecone_remote_topk"
+    kind: str  # "hnsw" | "ivfflat" | "exact" | "pg_pinecone_native"
     build_params: dict
     sweep_param: str
     sweep_values: list
@@ -194,7 +194,7 @@ class System:
         # skip the "did the planner use MY index" contamination check that
         # doesn't apply to a deliberately index-free series (see
         # workloads.run_sweep_point's force_seqscan branch instead).
-        if self.kind in ("exact", "pg_pinecone_remote_topk"):
+        if self.kind == "exact":
             return None
         return f"{table}_{self.name}_idx"
 
@@ -210,9 +210,6 @@ class System:
     def build_sql(self, table: str, column: str, metric: str, n_rows: int) -> str:
         opclass = _OPCLASS[metric]
         idx = self.index_name(table)
-        if self.kind in ("pg_pinecone_remote", "pg_pinecone_remote_topk"):
-            from . import remote
-            return remote.build_sql(self, table, column, metric)
         if self.kind == "hnsw":
             m = self.build_params.get("m", 16)
             ef_c = self.build_params.get("ef_construction", 64)
@@ -294,20 +291,6 @@ class System:
         elif self.kind == "pg_pinecone_native":
             self._set_pg_pinecone_native_session_params(conn, sweep_value, iterative_scan,
                                                      scan_budget, scan_fraction)
-        elif self.kind == "pg_pinecone_remote":
-            assert self.sweep_param in ("am_min_topk", "none"), (
-                f"pg_pinecone_remote sweep_param must be am_min_topk or none, got {self.sweep_param!r}")
-            if self.sweep_param == "am_min_topk":
-                conn.execute(f"SET pinecone.am_min_topk = {int(sweep_value)}")
-            if self.build_params.get("am_max_topk") is not None:
-                conn.execute(f"SET pinecone.am_max_topk = {int(self.build_params['am_max_topk'])}")
-            if iterative_scan is not None:
-                assert iterative_scan in ("off", "relaxed_order", "strict_order"), iterative_scan
-                conn.execute(f"SET pinecone.iterative_scan = {iterative_scan}")
-            if scan_budget is not None:
-                conn.execute(f"SET pinecone.max_scan_tuples = {int(scan_budget)}")
-        elif self.kind == "pg_pinecone_remote_topk":
-            pass
         else:
             raise ValueError(self.kind)
 

@@ -36,14 +36,11 @@ def main():
                           "just a port clash (ports are always freshly OS-assigned regardless).")
     ap.add_argument("--prep-only", action="store_true",
                      help="compute and cache datasets, k-means and ground truth, then exit (no Postgres)")
-    ap.add_argument("--stage", choices=["all", "build", "measure"], default=None,
-                     help="remote configs: `build` stops after the backfill and gate, `measure` reuses "
-                          "the built index of an earlier `build` run in the same --data-dir")
     ap.add_argument("--set", action="append", default=[], metavar="PATH=VALUE",
                      help="override one config value; PATH is a /-separated key path, VALUE is YAML "
-                          "(e.g. --set postgres/pinecone.worker_naptime_ms=100)")
+                          "(e.g. --set postgres/shared_buffers=8GB)")
     ap.add_argument("--reuse", action="store_true",
-                     help="keep an existing --data-dir, loaded table and built remote index")
+                     help="keep an existing --data-dir and its loaded table")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
@@ -57,8 +54,6 @@ def main():
         for key in keys[:-1]:
             node = node.setdefault(key, {})
         node[keys[-1]] = yaml.safe_load(value)
-    if args.stage:
-        cfg["stage"] = args.stage
     if args.reuse:
         cfg["reuse"] = True
     results = run(cfg, data_dir=args.data_dir, prep_only=args.prep_only)

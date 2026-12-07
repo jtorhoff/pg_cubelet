@@ -3,37 +3,18 @@
 [![CI](https://github.com/pinecone-io/pg_pinecone/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pinecone-io/pg_pinecone/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-An open-source PostgreSQL extension that brings Pinecone's vector search into the Postgres
-database you already run. Keep your tables and your pgvector queries, and choose an engine per
-table.
+An open-source PostgreSQL extension that adds a vector index access method, `pinecone`, to the
+Postgres database you already run. Keep your tables and your pgvector queries; the index searches
+them in Postgres, with no account or network access.
 
-- **Three engines behind one index**: `pgvector`, `native` (the default), and `remote`. Switch a
-  table between them without changing a query.
-- **Filtered search inside Postgres**: the `native` engine applies a filter such as a tenant ID
-  during the search, with no account or network access.
-- **Scale out when you need to**: the `remote` engine moves a table's search to a Pinecone
-  serverless index, and Postgres keeps every row.
-- **Full-text search**: keep a Pinecone index for full-text search in sync with a table and run
-  BM25, vector, or hybrid searches from SQL.
-- **pgvector compatible**: index existing `vector` columns as they are.
-
-## How it works
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/pg-pinecone-overview-dark.svg">
-  <img alt="An application sends pgvector SQL to Postgres, which keeps the rows and their vector column. pg_pinecone searches them with the native engine (the default), the pgvector engine, or the remote engine, which syncs to a Pinecone serverless index and returns the results." src="docs/images/pg-pinecone-overview-light.svg" width="720">
-</picture>
-
-## Engines
-
-| Engine | Where the search runs | Use it for |
-|---|---|---|
-| `pgvector` | pgvector's own HNSW or IVFFlat index, in Postgres | Tables that already have a pgvector index and don't filter |
-| `native` (default) | The search engine Pinecone uses at scale, in Postgres | Filtered and unfiltered search, with a small index and no network calls |
-| `remote` | A Pinecone serverless index | A table that has outgrown one Postgres server |
-
-Every switch can be reversed. The [pg_pinecone docs][docs] cover how the engines compare and how
-to switch between them.
+- **IVF with RaBitQ codes**: a small index (about one bit per dimension, plus the clustering) that
+  rescores a candidate pool with the exact distance, calibrated at build time to a target recall.
+- **Filtered search**: an index can carry one filter column, such as a tenant ID, and applies the
+  filter during the search instead of after it.
+- **pgvector compatible**: index existing `vector` columns as they are, with pgvector's
+  `vector_cosine_ops`, `vector_l2_ops` and `vector_ip_ops` operator classes and its distance operators.
+- **Maintenance built in**: `pinecone.index_drift()` measures how far inserts have moved the index
+  from its build, and an optional background worker rebuilds scheduled indexes past a threshold.
 
 ## Quickstart
 
@@ -49,7 +30,7 @@ Install it one of three ways:
   [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image with `pg_pinecone` added.
   `pg17`, `pg18`, and `latest` track the current release (`latest` is Postgres 18):
   `docker run -d -e POSTGRES_PASSWORD=secret pineconeteam/pg_pinecone:pg17`
-  (add `-c shared_preload_libraries=pg_pinecone` for the `remote` engine).
+  (add `-c shared_preload_libraries=pg_pinecone` for the background maintenance worker).
 - **PGXN**: with Rust, cargo-pgrx 0.20.1, and the [PGXN client](https://pgxn.github.io/pgxnclient/),
   `pgxn install pg_pinecone` builds the [PGXN release](https://pgxn.org/dist/pg_pinecone/) for the
   `pg_config` on your `PATH`.
@@ -63,14 +44,15 @@ CREATE EXTENSION pg_pinecone;
 CREATE TABLE items (id bigint PRIMARY KEY, embedding vector(3));
 INSERT INTO items VALUES (1, '[1,2,3]'), (2, '[4,5,6]'), (3, '[7,8,9]');
 
--- Builds a native index. No API key or network access needed.
+-- CREATE INDEX ... USING pinecone (embedding vector_cosine_ops), in one call.
 SELECT pinecone.create_index('items', 'embedding');
 
 SELECT id FROM items ORDER BY embedding <=> '[1,2,4]' LIMIT 2;
 ```
 
-For a full walkthrough on a sample table, including semantic search with embeddings, see the
-[quickstart in the pg_pinecone docs][quickstart].
+`pinecone.create_index(tbl, col, metric => 'l2', filter_column => 'tenant_id')` picks another metric
+(`cosine`, `l2` or `ip`) and a filter column; a plain `CREATE INDEX ... USING pinecone` works too. The
+[SQL reference](docs/reference.md) lists every function and setting.
 
 ## Deploy
 
@@ -86,7 +68,6 @@ One-click Postgres 18 with pg_pinecone already installed:
 | Project | What it shows |
 |---|---|
 | [Filtered search on the Met collection](https://github.com/pinecone-io/pg-pinecone-examples/tree/main/filtered-search-with-pg-pinecone) | The same filtered SQL on pgvector HNSW and pg_pinecone over 503,480 artworks. pg_pinecone returns a full, accurate page on 93% of searches; default HNSW on 7%. Runs locally with no API key. |
-| [pg-pinecone-search](https://github.com/pinecone-io/pg-pinecone-search) | A CLI that searches any docs site with an `llms.txt`, or a folder of markdown, for you and your coding agent. Hybrid vector and full-text search in one SQL statement. |
 
 More sample apps: [pg-pinecone-examples](https://github.com/pinecone-io/pg-pinecone-examples).
 
@@ -130,14 +111,8 @@ cosign verify pineconeteam/pg_pinecone:<version>-pg18 \
 
 ## Documentation
 
-The [pg_pinecone docs][docs] on docs.pinecone.io cover installation, the storage engines,
-switching engines, and full-text search.
-
-In this repository:
-
 - [SQL reference](docs/reference.md): every function, setting, and error message
 - [Operator runbook](docs/runbook.md): monitoring, upgrades, and maintenance; start with `SELECT * FROM pinecone.doctor()`
-- [Disaster recovery](docs/disaster-recovery.md): restoring a `remote` table
 - [Changelog](CHANGELOG.md)
 
 ## Support
@@ -157,5 +132,4 @@ work.
 
 <!-- Links -->
 [pgvector]: https://github.com/pgvector/pgvector
-[docs]: https://docs.pinecone.io/guides/pg-pinecone/overview
 [quickstart]: https://docs.pinecone.io/guides/pg-pinecone/quickstart

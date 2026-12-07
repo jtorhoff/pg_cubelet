@@ -1,4 +1,4 @@
-//! `amgettuple`'s local-mode path (the IVF probe scan, the small-N exact
+//! `amgettuple` (the IVF probe scan, the small-N exact
 //! bootstrap, and the two-mode filtered scan). Every sub-path computes the
 //! *entire* answer on the scan's first `amgettuple` call (there is no
 //! per-tuple incremental work beyond serving a precomputed,
@@ -28,15 +28,14 @@
 //! order. The documented fallback stands: **rescore the candidate pool
 //! with exact fp32 distance before returning anything**, sort those exact
 //! distances, and serve the result
-//! with `xs_recheckorderby = false` (Postgres trusts our order outright —
-//! same as the remote AM's own choice, `am.rs`'s `amgettuple` rustdoc).
+//! with `xs_recheckorderby = false` (Postgres trusts our order outright, as it
+//! does pgvector's own AMs).
 //!
 //! ## The `LIMIT`-blindness problem, and why this design never grows a batch
 //!
-//! `amgettuple` has no visibility into the query's `LIMIT`. The remote AM
-//! copes by *growing* `topK` and re-querying (safe there because a trusted
-//! remote order never needs revising). Growing anything *locally* — probing
-//! more lists, or exact-rescoring further down an already-ranked pool —
+//! `amgettuple` has no visibility into the query's `LIMIT`. Growing anything
+//! mid-scan — probing more lists, or exact-rescoring further down an
+//! already-ranked pool —
 //! risks discovering a candidate whose *true* distance undercuts a row
 //! already handed to the executor, silently breaking the "results actually
 //! sorted by true distance" guarantee (once a tuple is returned, it can
@@ -206,7 +205,7 @@ static FORCE_SCAN_MODE: GucSetting<Option<std::ffi::CString>> =
 pub(crate) fn init_gucs() {
     GucRegistry::define_int_guc(
         c"pinecone.rescore_multiplier",
-        c"Overrides every local-mode index's rescore pool (this times 100 rows) for scans in this \
+        c"Overrides every pg_pinecone index's rescore pool (this times 100 rows) for scans in this \
           session (0 = no override: each index's own rescore_multiplier reloption, else the pool \
           its build calibrated).",
         c"",
@@ -218,7 +217,7 @@ pub(crate) fn init_gucs() {
     );
     GucRegistry::define_float_guc(
         c"pinecone.scan_fraction",
-        c"Overrides every local-mode index's IVF probe fraction (nprobe / n_lists) for scans \
+        c"Overrides every pg_pinecone index's IVF probe fraction (nprobe / n_lists) for scans \
           in this session (0.0 = no override: unfiltered scans use each index's own \
           calibrated nprobe, iterative scans 4 / sqrt(n_lists), and FILTERED mode-H scans an \
           automatically ramped fraction — min(0.5, 16 / sqrt(n_lists)), already 0.5 up to \
@@ -244,7 +243,7 @@ pub(crate) fn init_gucs() {
     );
     GucRegistry::define_float_guc(
         c"pinecone.mode_l_threshold",
-        c"Estimated filter selectivity at or below which a filtered local-mode scan uses \
+        c"Estimated filter selectivity at or below which a filtered pg_pinecone scan uses \
           mode L (filter-first exact scan, recall 1.0) instead of mode H (IVF probe with \
           in-loop filtering).",
         c"",
@@ -256,7 +255,7 @@ pub(crate) fn init_gucs() {
     );
     GucRegistry::define_string_guc(
         c"pinecone.force_scan_mode",
-        c"Forces every filtered local-mode scan's mode: 'auto' (selectivity estimate vs \
+        c"Forces every filtered pg_pinecone scan's mode: 'auto' (selectivity estimate vs \
           pinecone.mode_l_threshold), 'l', or 'h'.",
         c"",
         &FORCE_SCAN_MODE,
@@ -390,7 +389,7 @@ const MODE_FLAT: u8 = 1;
 const MODE_H: u8 = 2;
 const MODE_L: u8 = 3;
 
-/// Which path the most recent local-mode scan in THIS backend ran — a plain
+/// Which path the most recent scan in THIS backend ran — a plain
 /// backend-local flag (Postgres backends are single-threaded; `AtomicU8`
 /// only to satisfy Rust's `static` rules). Read by `pinecone.last_scan_mode()`
 /// (`lib.rs`'s `pg_pinecone` schema module) so tests/benchmarks can assert the
@@ -412,10 +411,9 @@ pub(crate) fn last_scan_mode_name() -> &'static str {
     }
 }
 
-/// Batches computed, rows exact-rescored (native) or fetched from Pinecone
-/// (remote), whether `pinecone.max_scan_tuples` ended the most recent scan in
-/// THIS backend, native batches that went deeper into lists already probed,
-/// and lists probed. Reset when a scan computes its first batch; read by
+/// Batches computed, rows exact-rescored, whether `pinecone.max_scan_tuples`
+/// ended the most recent scan in THIS backend, batches that went deeper into
+/// lists already probed, and lists probed. Reset when a scan computes its first batch; read by
 /// `pinecone.last_scan_stats()`.
 static LAST_SCAN_BATCHES: AtomicU32 = AtomicU32::new(0);
 static LAST_SCAN_RESCORED: AtomicU64 = AtomicU64::new(0);
@@ -428,7 +426,7 @@ static LAST_SCAN_SCANNED: AtomicU64 = AtomicU64::new(0);
 static LAST_SCAN_ADMITTED: AtomicU64 = AtomicU64::new(0);
 static LAST_SCAN_BLOCKS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn reset_scan_stats() {
+fn reset_scan_stats() {
     LAST_SCAN_BATCHES.store(0, Ordering::Relaxed);
     LAST_SCAN_RESCORED.store(0, Ordering::Relaxed);
     LAST_SCAN_CAPPED.store(false, Ordering::Relaxed);
@@ -445,7 +443,7 @@ fn record_scan_counters(c: &ScanCounters) {
     LAST_SCAN_BLOCKS_SKIPPED.fetch_add(c.blocks_skipped, Ordering::Relaxed);
 }
 
-/// One more native batch; `rescored` rows join the running total.
+/// One more batch; `rescored` rows join the running total.
 fn record_scan_batch(rescored: u64) {
     LAST_SCAN_BATCHES.fetch_add(1, Ordering::Relaxed);
     LAST_SCAN_RESCORED.fetch_add(rescored, Ordering::Relaxed);
@@ -459,15 +457,8 @@ fn record_lists_probed(n: usize) {
     LAST_SCAN_LISTS.fetch_add(n as u32, Ordering::Relaxed);
 }
 
-/// One more remote `/query`. Each re-query starts from scratch, so the running
-/// total is the largest `topK` asked for, not a sum.
-pub(crate) fn record_remote_query(top_k: u64) {
-    LAST_SCAN_BATCHES.fetch_add(1, Ordering::Relaxed);
-    LAST_SCAN_RESCORED.store(top_k, Ordering::Relaxed);
-}
-
 /// The scan stopped at `pinecone.max_scan_tuples` with the executor still asking.
-pub(crate) fn record_scan_capped() {
+fn record_scan_capped() {
     LAST_SCAN_CAPPED.store(true, Ordering::Relaxed);
 }
 
@@ -692,7 +683,7 @@ impl LocalScanState {
     }
 }
 
-/// The local-mode `amgettuple` body — see module docstring for the
+/// The `amgettuple` body — see module docstring for the
 /// compute-then-stream design, the two-mode filtered dispatch and the
 /// iterative continuation.
 pub(crate) unsafe fn amgettuple(scan: pg_sys::IndexScanDesc, state: &mut LocalScanState) -> bool {
@@ -703,8 +694,7 @@ pub(crate) unsafe fn amgettuple(scan: pg_sys::IndexScanDesc, state: &mut LocalSc
             reset_scan_stats();
             let ob = &*(*scan).orderByData;
             let results = if ob.sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
-                // A NULL query vector matches nothing — mirrors the remote
-                // AM's own handling in `am::amgettuple`.
+                // A NULL query vector matches nothing.
                 Vec::new()
             } else {
                 let query = crate::am::parse_vector(ob.sk_argument);
@@ -782,7 +772,7 @@ pub(crate) unsafe fn amgettuple(scan: pg_sys::IndexScanDesc, state: &mut LocalSc
                 // executor rechecks the original qual per tuple (module
                 // docstring); int filters and unfiltered scans are exact.
                 (*scan).xs_recheck = state.recheck;
-                // See module docstring: local mode never hands Postgres an
+                // See module docstring: the scan never hands Postgres an
                 // order-by value to reorder against — our own sort is already
                 // exact for whatever subset we return.
                 (*scan).xs_recheckorderby = false;

@@ -97,7 +97,7 @@ pub(crate) fn dir_entries_per_page(dim: usize) -> usize {
 
 /// The largest vector dimension whose centroid directory entry still fits at
 /// least once on a page (`dir_entries_per_page(dim) >= 1`) — the real,
-/// page-format-derived local-mode dimension cap (Part A quick win #3), not a
+/// page-format-derived dimension cap (Part A quick win #3), not a
 /// hardcoded "~2000" folklore number (which this happens to sit close to
 /// only because pgvector's own ivfflat cap is governed by a similarly-shaped
 /// one-page constraint over a similarly-sized `BLCKSZ`). Derived by solving

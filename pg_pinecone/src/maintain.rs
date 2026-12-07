@@ -1,26 +1,16 @@
-//! Worker-driven maintenance for the local (native) engine, with
-//! evidence-gated re-cluster. CIC/RIC stays rejected (see
-//! `local::vacuum`'s own "CIC/RIC decision" section) — the rebuild path here
-//! is plain, blocking `REINDEX INDEX`, never `CONCURRENTLY`.
+//! Worker-driven maintenance for the native engine, with evidence-gated
+//! re-cluster. CIC/RIC stays rejected (see `local::vacuum`'s own "CIC/RIC
+//! decision" section) — the rebuild path here is plain, blocking
+//! `REINDEX INDEX`, never `CONCURRENTLY`.
 //!
-//! ## Why this module owns a table of its own, not `pinecone.tables`/`pinecone.outbox`
-//! A local-mode pg_pinecone-AM index gets **no `pinecone.tables` row at all** —
-//! `am::ambuild`'s local branch returns before any registry-row/Pinecone
-//! machinery runs (see `local::build`'s module docstring: "no `pinecone.tables`
-//! row, no primary key requirement, no outbox"). That means there is no
-//! heap-relid registry row to key an outbox job off of, and no PK-having
-//! "table" for `pinecone.outbox`'s existing relid-keyed queue semantics to make
-//! sense against. Rather than force local-index maintenance through a
-//! table/HTTP-shaped queue built for a completely different job (remote sync
-//! dispatch), this module keeps its own tiny registry —
-//! [`pinecone.index_maintenance`], keyed by the pg_pinecone-AM **index's own oid** —
-//! and its own round, evaluated by the SAME background worker
-//! (`worker.rs`'s per-database loop calls [`run_round`] once per round,
-//! right alongside `outbox::Scheduler::round`).
+//! ## The schedule table
+//! [`pinecone.index_maintenance`] is a tiny registry keyed by the
+//! pg_pinecone-AM **index's own oid**, evaluated by the background worker
+//! (`worker.rs`'s per-database loop calls [`run_round`] once per round).
 //!
 //! ## The drift metric
 //! [`index_drift`] is read-only and free-standing — it works on ANY
-//! local-mode pg_pinecone index, scheduled or not. It reads the metapage's
+//! pg_pinecone index, scheduled or not. It reads the metapage's
 //! `total_vectors` (frozen at build time) and `inserted_since_build` (fresh,
 //! uncached — `metapage::read_inserted_count_fresh`, which bypasses the
 //! per-backend `rd_amcache` since inserts never invalidate it). `total` is
@@ -43,8 +33,7 @@
 //! would add a metapage write to every VACUUM to shave a bias that already
 //! self-corrects in the safe direction.
 //!
-//! ## Failure handling (poison/parking — the outbox op framework's own
-//! vocabulary, reused here)
+//! ## Failure handling (poison/parking)
 //! The entire "check drift, maybe REINDEX" sequence for one index runs
 //! inside [`pinecone._maintenance_attempt`], a plain (`SECURITY INVOKER`)
 //! plpgsql function whose `EXCEPTION WHEN OTHERS` clause is what makes a
@@ -55,14 +44,12 @@
 //! tests — see the note on the reloption-validation tests in `lib.rs`),
 //! which would strand this round's own bookkeeping update right after the
 //! catch; plpgsql's own internal subtransaction is what makes recovery safe.
-//! A consecutive-failure counter (mirroring `outbox::record_permanent_failure`
-//! / `pinecone.outbox_max_attempts` — the SAME GUC, same "attempts" vocabulary)
+//! A consecutive-failure counter (`pinecone.maintenance_max_attempts`)
 //! parks the schedule after too many failures; re-running
 //! `pinecone.schedule_maintenance` on a parked index clears the park (no
 //! separate `..._retry` hatch — one enqueue path is enough surface).
 //! An index whose schedule outlives the index itself (dropped between
-//! `schedule_maintenance` and a later round) is silently purged with a
-//! `WARNING`, mirroring `outbox::dispatch_backfill`'s dropped-relid purge.
+//! `schedule_maintenance` and a later round) is purged with a `WARNING`.
 //!
 //! ## What this does NOT do (honest scope line for 0.6+/backlog)
 //! No `REINDEX CONCURRENTLY` (rejected — see module docstring above), no
@@ -78,10 +65,7 @@ use std::panic::AssertUnwindSafe;
 
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
-use crate::{
-    backend, docs_guard,
-    local::metapage::{self, Mode},
-};
+use crate::{errors, guard, local::metapage};
 
 extension_sql!(
     r#"
@@ -107,8 +91,7 @@ extension_sql!(
         created_at timestamptz NOT NULL DEFAULT now()
     );
     REVOKE ALL ON pinecone.index_maintenance FROM PUBLIC;
-    -- State (an operator's standing maintenance policy per index), not a
-    -- queue — dumped like `pinecone.tables`, unlike `pinecone.outbox`.
+    -- State (an operator's standing maintenance policy per index): dumped.
     SELECT pg_catalog.pg_extension_config_dump('pinecone.index_maintenance', '');
     "#,
     name = "pg_pinecone_index_maintenance",
@@ -207,13 +190,12 @@ extension_sql!(
     requires = [pinecone, "pg_pinecone_index_maintenance", index_drift],
 );
 
-/// Errors clearly (naming `func`) unless `idx` is a local-mode pg_pinecone
+/// Errors clearly (naming `func`) unless `idx` is a native pg_pinecone
 /// access-method index — the one precondition both [`index_drift`] and
-/// [`schedule_maintenance`] share. A plain pgvector/other-AM index, or a
-/// REMOTE-mode pg_pinecone index (Pinecone-backed — no local per-record storage,
-/// hence no drift/maintenance story of its own), both error here rather than
-/// silently no-op.
-fn require_local_pg_pinecone_index(idx: &PgRelation, func: &'static str) -> metapage::MetaPage {
+/// [`schedule_maintenance`] share. A plain pgvector/other-AM index, or one the
+/// removed remote engine built (no per-record storage here, hence no drift),
+/// both error here rather than silently no-op.
+fn require_native_index(idx: &PgRelation, func: &'static str) -> metapage::MetaPage {
     if !is_pg_pinecone_am_index(idx) {
         error!(
             "{func}: \"{}\" is not a pg_pinecone access-method index — CREATE INDEX ... USING pinecone \
@@ -222,13 +204,8 @@ fn require_local_pg_pinecone_index(idx: &PgRelation, func: &'static str) -> meta
         );
     }
     let meta = metapage::read(idx.as_ptr());
-    if meta.mode != Mode::Local {
-        error!(
-            "{func}: \"{}\" is not a local-mode pg_pinecone index (mode = {:?}) — remote-mode pg_pinecone \
-             indexes are served by Pinecone directly and have no local drift/maintenance story",
-            idx.name(),
-            meta.mode
-        );
+    if !meta.mode.is_native() {
+        unsafe { metapage::refuse_remote(idx.as_ptr()) };
     }
     warn_if_offline(idx, &meta, func);
     meta
@@ -301,10 +278,7 @@ fn require_table_owner(idx: &PgRelation, func: &str) {
 /// ACL check would already gate — nothing stopped an arbitrary caller with
 /// `EXECUTE` on `pinecone.index_drift` (PUBLIC by default) from learning a
 /// table's approximate row count regardless of whether they could actually
-/// read the table. `SELECT`, not ownership, is
-/// the right bar here — parity with `pinecone.status()`'s own `local_rows`
-/// column, which already degrades to `NULL` rather than leak a count past
-/// `catalog::has_select_privilege`.
+/// read the table. `SELECT`, not ownership, is the right bar here.
 fn require_readable(idx: &PgRelation, func: &str) {
     let table_relid = unsafe { pg_sys::IndexGetRelation(idx.oid(), false) };
     if !crate::catalog::has_select_privilege(table_relid) {
@@ -333,29 +307,30 @@ fn drift_from_counts(total_vectors: u32, inserted_since_build: u32) -> (i64, i64
     (inserted, total, drift_fraction)
 }
 
-/// Core drift computation, once `idx` is already known to be a local-mode
+/// Core drift computation, once `idx` is already known to be a native
 /// pg_pinecone index (both this module's own callers and [`index_drift`] itself
-/// funnel through [`require_local_pg_pinecone_index`] first).
+/// funnel through [`require_native_index`] first).
 fn compute_drift(idx: &PgRelation, meta: &metapage::MetaPage) -> (i64, i64, f64) {
     let inserted = unsafe { metapage::read_inserted_count_fresh(idx.as_ptr()) };
     drift_from_counts(meta.total_vectors, inserted)
 }
 
 /// Implements `pinecone.index_drift`: `(inserted_since_build, total,
-/// drift_fraction)` for `idx`, a local-mode pg_pinecone access-method index.
+/// drift_fraction)` for `idx`, a native pg_pinecone access-method index.
 /// Requires `SELECT` on `idx`'s underlying table — read-only, but it would
 /// otherwise leak an approximate row count to any caller with bare `EXECUTE`,
 /// bypassing the table's own ACL entirely
 /// (see [`require_readable`]'s own rustdoc).
 pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
-    let meta = require_local_pg_pinecone_index(&idx, "pinecone.index_drift");
+    let meta = require_native_index(&idx, "pinecone.index_drift");
     require_readable(&idx, "pinecone.index_drift");
     compute_drift(&idx, &meta)
 }
 
-/// Implements `pinecone.index_format`: `(format_version, readable)` of `idx`, a pg_pinecone access-method
-/// index of either mode. Reads block 0 fresh and never refuses (`metapage::peek`), so it can
-/// diagnose the index every other call rejects; holds `AccessShareLock`, so a REINDEX finishes first.
+/// Implements `pinecone.index_format`: `(format_version, readable)` of `idx`, any pg_pinecone
+/// access-method index (one the remote engine built included). Reads block 0 fresh and never
+/// refuses (`metapage::peek`), so it can diagnose the index every other call rejects; holds
+/// `AccessShareLock`, so a REINDEX finishes first.
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
     if !is_pg_pinecone_am_index(&idx) {
         error!(
@@ -388,10 +363,10 @@ impl Reindexed {
     }
 }
 
-/// Implements `pinecone.index_calibration`: what the build calibrated for `idx`, a pg_pinecone
-/// access-method index of either mode, and the probe count and pool its scans use by default
-/// (`metapage::MetaPage::calibration_report`). Needs `SELECT` on the underlying table, like
-/// [`index_drift`]: the numbers describe its data.
+/// Implements `pinecone.index_calibration`: what the build calibrated for `idx`, any pg_pinecone
+/// access-method index (nothing, for one the remote engine built), and the probe count and pool
+/// its scans use by default (`metapage::MetaPage::calibration_report`). Needs `SELECT` on the
+/// underlying table, like [`index_drift`]: the numbers describe its data.
 #[allow(clippy::type_complexity)]
 pub(crate) fn index_calibration(
     idx: PgRelation,
@@ -431,11 +406,12 @@ pub(crate) fn index_calibration(
     )
 }
 
-/// Implements `pinecone.reindex_native_indexes`: the native-mode pg_pinecone indexes the calling role
+/// Implements `pinecone.reindex_native_indexes`: the native pg_pinecone indexes the calling role
 /// can REINDEX (it owns their table, or is superuser or a member of the owner) that are below this
-/// build's format, `REINDEX INDEX` each (unless `dry_run`), each with its outcome. Remote-mode
-/// indexes carry no codes and are never touched; a second call finds nothing. Runs as the caller
-/// (no privilege change): each statement is the REINDEX the caller could type.
+/// build's format, `REINDEX INDEX` each (unless `dry_run`), each with its outcome. An index the
+/// remote engine built is never listed (`pinecone.doctor()` names it); a second call finds
+/// nothing. Runs as the caller (no privilege change): each statement is the REINDEX the caller
+/// could type.
 pub(crate) fn reindex_native_indexes(dry_run: bool) -> Vec<(String, Reindexed)> {
     rebuild_native_indexes(stale_native_indexes(), dry_run)
 }
@@ -508,7 +484,7 @@ pub(crate) fn rebuild_native_indexes(
         if dry_run {
             return Reindexed::Stale;
         }
-        let rebuilt = docs_guard::isolated(AssertUnwindSafe(|| {
+        let rebuilt = guard::isolated(AssertUnwindSafe(|| {
             Spi::run(&format!("REINDEX INDEX {name}"))
         }));
         match rebuilt {
@@ -517,7 +493,7 @@ pub(crate) fn rebuild_native_indexes(
                 error!("pinecone.reindex_native_indexes: REINDEX INDEX {name} failed: {e}")
             }
             Err(gone) if gone.names_a_missing_relation() => Reindexed::Skipped,
-            Err(caught) => backend::error_with_code(
+            Err(caught) => errors::error_with_code(
                 caught.code,
                 format!(
                     "pinecone.reindex_native_indexes: REINDEX INDEX {name} failed: {}",
@@ -547,7 +523,7 @@ pub(crate) fn rebuild_native_indexes(
 /// own; `scheduled_by` records exactly who this check passed
 /// for, for audit.
 pub(crate) fn schedule_maintenance(idx: PgRelation, drift_threshold: f64) {
-    require_local_pg_pinecone_index(&idx, "pinecone.schedule_maintenance");
+    require_native_index(&idx, "pinecone.schedule_maintenance");
     require_table_owner(&idx, "pinecone.schedule_maintenance");
     if !(drift_threshold > 0.0 && drift_threshold <= 1.0) {
         error!(
@@ -666,8 +642,7 @@ fn attempt(index_relid: pg_sys::Oid, drift_threshold: f64) -> AttemptResult {
 }
 
 /// Deletes a schedule whose index no longer exists (dropped between
-/// `schedule_maintenance` and this round) — mirrors
-/// `outbox::dispatch_backfill`'s dropped-relid purge.
+/// `schedule_maintenance` and this round).
 fn purge_gone(index_relid: pg_sys::Oid) {
     let deleted = Spi::get_one_with_args::<i64>(
         "WITH d AS (DELETE FROM pinecone.index_maintenance WHERE index_relid::oid = $1::oid \
@@ -685,8 +660,8 @@ fn purge_gone(index_relid: pg_sys::Oid) {
 }
 
 /// Records a failed attempt: increments `attempts`, sets `last_error`, and —
-/// past `pinecone.outbox_max_attempts` consecutive failures (the SAME GUC and
-/// vocabulary the outbox op framework itself uses) — parks the schedule.
+/// past `pinecone.maintenance_max_attempts` consecutive failures — parks the
+/// schedule.
 fn record_failure(index_relid: pg_sys::Oid, message: &str) {
     let attempts = Spi::get_one_with_args::<i32>(
         "UPDATE pinecone.index_maintenance SET attempts = attempts + 1, last_error = $2, \
@@ -696,7 +671,7 @@ fn record_failure(index_relid: pg_sys::Oid, message: &str) {
     .expect("pg_pinecone: maintenance failure record update failed")
     .expect("pg_pinecone: maintenance failure record RETURNING attempts unexpectedly NULL");
 
-    if attempts >= crate::OUTBOX_MAX_ATTEMPTS.get() {
+    if attempts >= crate::MAINTENANCE_MAX_ATTEMPTS.get() {
         Spi::run_with_args(
             "UPDATE pinecone.index_maintenance SET queue_parked = true, parked_reason = $2 \
              WHERE index_relid::oid = $1::oid",
@@ -722,9 +697,8 @@ fn record_success(index_relid: pg_sys::Oid, reindexed: bool, drift_fraction: f64
 }
 
 /// The worker's per-round maintenance entry point (`worker.rs` calls this
-/// once per round, alongside `outbox::Scheduler::round`) — also
-/// called directly, Rust-internal, by tests (same "no SQL surface" pattern
-/// `Scheduler::round` itself uses). A complete no-op while
+/// once per round) — also called directly, Rust-internal, by tests (no SQL
+/// surface). A complete no-op while
 /// `pinecone.auto_maintain` is off. Returns how many indexes were actually
 /// REINDEXed this round, for test assertions.
 pub(crate) fn run_round() -> u32 {
@@ -856,7 +830,7 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<(i64, i64, f64)>) {
 pub(crate) fn init_gucs() {
     pgrx::guc::GucRegistry::define_bool_guc(
         c"pinecone.auto_maintain",
-        c"Whether the pg_pinecone background worker automatically REINDEXes a local-mode pg_pinecone \
+        c"Whether the pg_pinecone background worker automatically REINDEXes a pg_pinecone \
           index once pinecone.schedule_maintenance's drift threshold is reached. A maintenance \
           REINDEX is a plain, blocking rebuild (same locks as any REINDEX) — off by default so \
           it never fires unannounced; schedule_maintenance/index_drift/maintenance_status work \

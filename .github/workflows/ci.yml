@@ -21,21 +21,10 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      # Workspace-wide clippy needs a pgrx environment ($PGRX_HOME) to compile
-      # the extension crate; it runs in the pgrx-tests job. Only the pure-Rust
-      # client is linted here.
-      - run: cargo clippy -p pg_pinecone-client --all-targets -- -D warnings
+      # Clippy needs a pgrx environment ($PGRX_HOME) to compile the extension; it runs in pgrx-tests.
 
       # Advisories, licenses, sources and bans; policy lives in deny.toml.
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-
-  client-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p pg_pinecone-client
 
   pgrx-tests:
     name: pgrx-tests-pg${{ matrix.pg }}
@@ -87,7 +76,7 @@ jobs:
         run: cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
 
       # Workspace clippy lives here because the extension crate needs $PGRX_HOME.
-      # The pg_test run also covers mock_backend.rs, smoke.rs, and the test module.
+      # The pg_test run also covers the test module.
       # Exactly one pgNN feature per build, so the default (pg17) is switched off.
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_pinecone/pg${{ matrix.pg }} -- -D warnings
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_pinecone/pg${{ matrix.pg }},pg_pinecone/pg_test -- -D warnings

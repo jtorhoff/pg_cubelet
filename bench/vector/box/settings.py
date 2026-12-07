@@ -70,7 +70,6 @@ out = {
     "dataset_sha256": data_sums,
     "harness_sha": open(os.path.join(bench, "HARNESS_SHA")).read().strip() if os.path.exists(os.path.join(bench, "HARNESS_SHA")) else None,
     "tuned_conf": open(os.environ["BENCH_TUNED_CONF"]).read() if os.environ.get("BENCH_TUNED_CONF") else None,
-    "pinecone_api_version": {"vector data plane (pg_pinecone-client)": "2026-04", "control plane (REST helper)": "2026-07"},
     "runs": runs,
 }
 path = os.path.join(os.environ.get("RAW", "/data/raw"), f"settings-{label}.json")

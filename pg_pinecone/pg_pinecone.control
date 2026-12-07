@@ -1,4 +1,4 @@
-comment = 'Pinecone for Postgres: query Pinecone from Postgres via SQL'
+comment = 'Pinecone for Postgres: an IVF index with RaBitQ codes for pgvector columns'
 default_version = '@CARGO_VERSION@'
 module_pathname = 'pg_pinecone'
 relocatable = false

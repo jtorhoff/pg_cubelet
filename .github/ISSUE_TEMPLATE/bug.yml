@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for a report. Include the version, Postgres, engine, and a way to reproduce.
+        Thanks for a report. Include the version, Postgres, and a way to reproduce.
 
         To report a security issue, do not use this form. Follow [SECURITY.md](https://github.com/pinecone-io/pg_pinecone/blob/main/SECURITY.md) instead.
   - type: input
@@ -23,18 +23,6 @@ body:
       placeholder: |
         PostgreSQL 17.6 on aarch64-apple-darwin
         macOS 15.4
-    validations:
-      required: true
-  - type: dropdown
-    id: engine
-    attributes:
-      label: Engine
-      description: The table's engine. Choose n/a for an install, docs, or full-text issue.
-      options:
-        - native
-        - pgvector
-        - remote
-        - n/a
     validations:
       required: true
   - type: textarea

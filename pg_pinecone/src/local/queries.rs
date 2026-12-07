@@ -20,7 +20,7 @@ use pgrx::{
 };
 
 use super::calibrate::MIN_SAMPLES;
-use crate::docs_guard::{self, Caught, sqlstate};
+use crate::guard::{self, Caught, sqlstate};
 
 /// Fewer queries than this cannot calibrate (the floor of the row sample).
 pub(crate) const MIN_QUERIES: usize = MIN_SAMPLES;
@@ -383,7 +383,7 @@ pub(crate) fn draw(
     };
     let (heap_id, owner) = unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
     let indexed_type = unsafe { pg_sys::get_atttype(heap_id, heap_attnum) };
-    let attempt = docs_guard::rolled_back_caught(AssertUnwindSafe(|| {
+    let attempt = guard::rolled_back_caught(AssertUnwindSafe(|| {
         fetch(&spec, owner, heap_id, indexed_type, dim, seed, limit)
     }));
     match attempt {

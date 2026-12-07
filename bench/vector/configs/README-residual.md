@@ -50,7 +50,7 @@ Recorded per point (results JSON `systems.<s>.filtered.<cell>.query_modes.out_re
 ```
 cd bench/vector
 export PG_PINECONE_BENCH_DATA="$(cd .. && pwd)/.data"
-env -u PINECONE_API_KEY nohup nice -n 10 .venv/bin/python run.py \
+nohup nice -n 10 .venv/bin/python run.py \
     --config configs/residual-c1.yaml --data-dir "$PG_PINECONE_BENCH_DATA/vector/pgdata-residual-c1" -v \
     > "$PG_PINECONE_BENCH_DATA/vector/residual-c1.log" 2>&1 &
 ```
