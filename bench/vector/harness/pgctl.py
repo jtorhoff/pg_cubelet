@@ -40,7 +40,7 @@ TUNED_CONF = Path(os.environ.get("BENCH_TUNED_CONF", str(BENCH_DIR / "pg" / "tun
 
 
 class PgInstance:
-    def __init__(self, data_dir: Path | None = None, pg_bin: Path = DEFAULT_PG_BIN,
+    def __init__(self, data_dir: str | Path | None = None, pg_bin: Path = DEFAULT_PG_BIN,
                  extra_libs: list[str] | None = None, conf_overrides: dict | None = None,
                  external: dict | None = None, reuse: bool = False):
         """`external`, if given, is a dict of `{host, port, user, password?,
@@ -90,6 +90,7 @@ class PgInstance:
     def initdb(self):
         if self.external is not None:
             return
+        assert self.data_dir is not None  # set unless external
         if self.reuse and (self.data_dir / "PG_VERSION").exists():
             self.socket_dir.mkdir(parents=True, exist_ok=True)
             return
@@ -134,10 +135,11 @@ class PgInstance:
             if self.conf_overrides:
                 with self.connect(dbname=self.admin_dbname) as conn:
                     for key, value in self.conf_overrides.items():
-                        conn.execute(f"ALTER SYSTEM SET {key} = '{value}'")
+                        conn.execute(util.trusted(f"ALTER SYSTEM SET {key} = '{value}'"))
                     conn.execute("SELECT pg_reload_conf()")
             self._started = True
             return
+        assert self.data_dir is not None  # set unless external
         log_path = self.data_dir.parent / f"{self.data_dir.name}.log"
         if self.reuse:
             running = self._run("pg_ctl", "-D", str(self.data_dir), "status", check=False).returncode == 0

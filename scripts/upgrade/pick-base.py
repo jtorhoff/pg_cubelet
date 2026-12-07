@@ -53,14 +53,15 @@ def derive(tags, crate, released=None):
 def published_releases():
     """Tags that have a downloadable GitHub release; the drill can only start from one of these."""
     done = subprocess.run(["gh", "release", "list", "--json", "tagName", "--jq", ".[].tagName"],
-                          cwd=ROOT, capture_output=True, text=True)
+                          cwd=ROOT, capture_output=True, text=True, check=False)
     if done.returncode != 0:
         sys.exit(f"gh release list failed: {done.stderr.strip()}")
     return set(done.stdout.split())
 
 
 def check(base, crate, sql_dir):
-    if version(base) is None or not FIRST_IN_PLACE <= version(base) < release(crate):
+    base_version = version(base)
+    if base_version is None or not FIRST_IN_PLACE <= base_version < release(crate):
         sys.exit(f"{base} is not a release from v0.14.0 (the first release that upgrades in place) up to below this tree's version {crate}")
     edges = collections.defaultdict(set)
     for name in os.listdir(sql_dir):

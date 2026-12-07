@@ -13,6 +13,7 @@ BENCH = HERE.parent
 sys.path.insert(0, str(BENCH))
 
 spec = importlib.util.spec_from_file_location("convert_wikidpr", HERE / "convert_wikidpr.py")
+assert spec and spec.loader
 conv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(conv)
 

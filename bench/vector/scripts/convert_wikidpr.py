@@ -87,7 +87,7 @@ def convert_1m(shards_dir, out):
 
 
 def convert_10m(shards_dir, out, n_base=N_BASE_10M, n_queries=N_QUERIES, n_warmup=N_WARMUP,
-                n_bank=N_BANK, seed=SEED, check_prefix_sha=BASE_SHA, prefix_rows=N_BASE):
+                n_bank=N_BANK, seed=SEED, check_prefix_sha: str | None = BASE_SHA, prefix_rows=N_BASE):
     """Stream shards into a base .vectors.npy plus an npz of the holdout.
 
     `check_prefix_sha` compares the first `prefix_rows` of the base to the 1M artifact.

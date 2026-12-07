@@ -5,6 +5,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("pick_base", os.path.join(HERE, os.pardir, "pick-base.py"))
+assert spec and spec.loader
 pb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pb)
 

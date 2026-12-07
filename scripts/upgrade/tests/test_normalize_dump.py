@@ -4,6 +4,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("normalize_dump", os.path.join(HERE, os.pardir, "normalize-dump.py"))
+assert spec and spec.loader
 nd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nd)
 

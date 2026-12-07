@@ -11,6 +11,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRILL = os.path.join(HERE, os.pardir, os.pardir, "upgrade-drill.sh")
 spec = importlib.util.spec_from_file_location("pick_base", os.path.join(HERE, os.pardir, "pick-base.py"))
+assert spec and spec.loader
 pb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pb)
 
@@ -76,9 +77,10 @@ class FetchBaseChecksumTest(unittest.TestCase):
         run_env.update(env)
         run_env["PATH"] = os.path.join(self.dir, "bin") + os.pathsep + run_env["PATH"]
         run_env["UPGRADE_BASE_TARBALL"] = self.tarball
+        assert BASE  # the class is skipped without one
         done = subprocess.run(
             ["bash", DRILL, BASE, os.path.join(self.dir, "pg_config")],
-            capture_output=True, text=True, env=run_env, timeout=120,
+            capture_output=True, text=True, env=run_env, timeout=120, check=False,
         )
         for kept in re.findall(r"scratch dir kept for inspection: (\S+)", done.stderr):
             shutil.rmtree(kept, ignore_errors=True)
