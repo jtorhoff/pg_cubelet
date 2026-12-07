@@ -4,10 +4,6 @@
 # built), builds this tree with `cargo pgrx package`, restarts onto it, runs ALTER EXTENSION pg_pinecone UPDATE
 # and proves the result equals a fresh install of this tree (pg_dump of the extension's objects, normalized)
 # and still works. The native indexes keep the format word the base wrote and are never rebuilt.
-# From a base before 0.14.0 the fixture also holds what 0.14.0 removed (an hnsw index create_index built, a
-# track()ed table): the hnsw index stays a plain pgvector index. In the window between restart and update the
-# old create_index signature builds native and refuses another engine, a write to a table the base still syncs
-# fails with the way out, the old doctor() answers, and the update refuses while state that needs Pinecone is left.
 #   ./scripts/upgrade-drill.sh <base-tag> [pg_config]
 # Exits non-zero on the first difference. Needs gh (tarball download), cargo-pgrx and python3. Replaces
 # pg_pinecone files in <pg_config>'s pkglibdir/sharedir (via sudo if needed): never aim it at a live server.
@@ -53,12 +49,6 @@ case "$(uname -m)" in
     arm64 | aarch64) ARCH=arm64 ;;
     *) echo "FAIL: unsupported CPU $(uname -m)" >&2; exit 2 ;;
 esac
-version_lt() {
-    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
-}
-# A base before 0.14.0 still has the engines 0.14.0 removed.
-OLD_ENGINES=0
-! version_lt "$BASE_VERSION" 0.14.0 || OLD_ENGINES=1
 ASSET="pg_pinecone-$BASE_VERSION-pg$PG_MAJOR-$OS-$ARCH.tar.gz"
 TARBALL="${UPGRADE_BASE_TARBALL:-$CACHE/$BASE_TAG/$ASSET}"
 
@@ -208,19 +198,6 @@ CREATE INDEX t_nat_idx ON fx.t_nat USING pinecone (embedding vector_cosine_ops, 
 SELECT pinecone.schedule_maintenance('fx.t_nat_idx', 0.2);
 SELECT pinecone.create_index('fx.t_dflt', 'embedding');
 SQL
-    [ "$OLD_ENGINES" = 1 ] || return 0
-    sql >/dev/null <<'SQL'
-CREATE TABLE fx.t_hnsw (id bigint PRIMARY KEY, embedding vector(8));
-INSERT INTO fx.t_hnsw
-  SELECT g, (SELECT array_agg(((g*13 + k*5) % 31 - 15)::float4 + 0.01*k) FROM generate_series(1,8) k)::vector
-  FROM generate_series(1,200) g;
-CREATE TABLE fx.t_loc (id bigint PRIMARY KEY, embedding vector(8));
-INSERT INTO fx.t_loc
-  SELECT g, (SELECT array_agg(((g*11 + k*3) % 29 - 14)::float4 + 0.01*k) FROM generate_series(1,8) k)::vector
-  FROM generate_series(1,60) g;
-SELECT pinecone.create_index('fx.t_hnsw', 'embedding', engine => 'pgvector');  -- hnsw, with a registry row
-SELECT pinecone.track('fx.t_loc');                                             -- a registry row, no index
-SQL
 }
 
 fixture_schema() {
@@ -273,15 +250,10 @@ snapshot() {
         PGOPTIONS='-c enable_seqscan=off' sql -c "SELECT id FROM fx.t_nat WHERE tenant_id = 2 ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5"
         echo "== native, create_index"
         PGOPTIONS='-c enable_seqscan=off' sql -c "SELECT id FROM fx.t_dflt ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5"
-        if [ "$OLD_ENGINES" = 1 ]; then
-            echo "== hnsw"
-            PGOPTIONS='-c enable_seqscan=off' sql -c "SELECT id FROM fx.t_hnsw ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5"
-        fi
     } > "$dir/searches.txt"
     awk '/^==/ { if (seen && rows != 5) bad = 1; seen = 1; rows = 0; next } { rows++ } END { exit (bad || rows != 5) }' "$dir/searches.txt" \
         || { cat "$dir/searches.txt" >&2; fail "$1: a search did not return 5 rows"; }
     local lanes=("fx.t_nat WHERE tenant_id = 2|t_nat_idx" "fx.t_dflt|t_dflt_embedding_pinecone_idx")
-    [ "$OLD_ENGINES" = 0 ] || lanes+=("fx.t_hnsw|t_hnsw_embedding_pinecone_idx")
     for lane in "${lanes[@]}"; do
         plan="$(PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (COSTS OFF) SELECT id FROM ${lane%%|*} ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5")"
         grep -q "Index Scan using ${lane##*|}" <<< "$plan" || fail "$1: the planner does not use ${lane##*|}: $plan"
@@ -331,17 +303,6 @@ assert_worker_version() {
     pass "worker_version(): compiled $compiled, installed $installed, idle $idle"
 }
 
-# expect_error <sqlstate> <text> <sql>: the statement fails with that SQLSTATE and message text.
-expect_error() {
-    local state="$1" text="$2" out
-    if out="$(sql -v VERBOSITY=verbose -c "$3" 2>&1)"; then
-        fail "expected $state ($text), but it succeeded: $3"
-    fi
-    if ! grep -q "ERROR:  $state: " <<< "$out" || ! grep -qF -- "$text" <<< "$out"; then
-        fail "expected $state with \"$text\" from: $3; got: $out"
-    fi
-}
-
 # The native indexes stay readable (format 3), keep their format word and calibration, and VACUUM and
 # maintenance_status() stay quiet: nothing to rebuild.
 assert_native_current() {
@@ -356,82 +317,6 @@ assert_native_current() {
     ! grep -q '^WARNING:' <<< "$out" || fail "$label: a native index drew a WARNING: $out"
     [ "$(index_files)" = "$INDEX_FILES_BEFORE" ] || fail "$label: an index the base built was rebuilt: $INDEX_FILES_BEFORE -> $(index_files)"
     pass "$label: the native indexes $BASE_VERSION built stay readable (format 3, same word, calibration and relfilenode; VACUUM is quiet)"
-}
-
-# In the window the old catalog's create_index (0.13.0's ten arguments) reaches this library: it builds native
-# and refuses another engine. Its index is dropped again, so the fixture is what the base left.
-assert_window_create_index() {
-    sql -c "CREATE TABLE fx.t_win (id bigint PRIMARY KEY, embedding vector(8))" -c "INSERT INTO fx.t_win SELECT * FROM fx.t_dflt" \
-        -c "SELECT pinecone.create_index('fx.t_win', 'embedding')" >/dev/null
-    [ "$(index_ams fx.t_win)" = pinecone ] || fail "in the window, create_index built '$(index_ams fx.t_win)', not a native index"
-    [ "$(index_format_of fx.t_win_embedding_pinecone_idx)" = "3|t" ] || fail "in the window, create_index's index is not format 3"
-    expect_error 0A000 "serves only the native engine (engine 'pgvector')" \
-        "SELECT pinecone.create_index('fx.t_win', 'embedding', engine => 'pgvector', index_name => 't_win_hnsw')"
-    sql -c "DROP TABLE fx.t_win" >/dev/null
-    pass "in the window: 0.13.0's create_index signature builds a native index and refuses engine => 'pgvector' (0A000)"
-}
-
-# A table 0.13.0 synced to Pinecone keeps its triggers until the update refuses to run over it; from the restart
-# on, its writes fail with the way out. promote() needs Pinecone, so the drill installs its trigger by hand.
-assert_window_sync_trigger() {
-    sql >/dev/null <<'SQL'
-CREATE SCHEMA wx;
-CREATE TABLE wx.t_sync (id bigint PRIMARY KEY, embedding vector(8));
-CREATE TRIGGER pg_pinecone_sync_ins AFTER INSERT ON wx.t_sync REFERENCING NEW TABLE AS new_table
-    FOR EACH STATEMENT EXECUTE FUNCTION pinecone._sync_trigger();
-SQL
-    expect_error 0A000 "pg_pinecone 0.14.0 removed the remote engine, but table wx.t_sync is still synced to Pinecone" \
-        "INSERT INTO wx.t_sync VALUES (1, $QUERY_VECTOR)"
-    sql -c "DROP SCHEMA wx CASCADE" >/dev/null
-    pass "in the window: a write to a table 0.13.0 still synced fails with the way out (0A000)"
-}
-
-# 0.13.0's doctor(remote) reaches the C symbol it shipped with; its version row asks for the update.
-assert_window_doctor() {
-    [ "$(scalar "SELECT to_regprocedure('pinecone.doctor(boolean)') IS NOT NULL")" = t ] || return 0
-    [ "$(scalar "SELECT status || ': ' || detail FROM pinecone.doctor() WHERE check_name = 'version'")" \
-        = "warn: library $HEAD_VERSION, catalog $BASE_VERSION" ] \
-        || fail "in the window, 0.13.0's pinecone.doctor() answered: $(sql -c "SELECT * FROM pinecone.doctor()" 2>&1)"
-    pass "in the window: 0.13.0's doctor() answers and its version row asks for the update"
-}
-
-# The update refuses while 0.13.0 still syncs a table or holds queued work, names what is left and changes nothing;
-# rows of a dropped table do not count. The drill fakes that state in the old catalog.
-assert_update_guard() {
-    local out
-    sql >/dev/null <<'SQL'
-CREATE TABLE fx.t_drop (id bigint PRIMARY KEY, embedding vector(8));
-INSERT INTO pinecone.tables
-  SELECT (jsonb_populate_record(t, jsonb_build_object('relid', 'fx.t_drop'))).* FROM pinecone.tables t
-   WHERE relid = 'fx.t_loc'::regclass;
-UPDATE pinecone.tables SET mode = 'remote' WHERE relid IN ('fx.t_loc'::regclass, 'fx.t_drop'::regclass);
-INSERT INTO pinecone.outbox (relid, op) VALUES ('fx.t_loc', 'upsert'), ('fx.t_drop', 'delete');
-DROP TABLE fx.t_drop;
-SQL
-    [ "$(scalar "SELECT count(*) FROM pinecone.tables WHERE NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = relid::oid)")" = 1 ] \
-        || fail "the 0.13.0 catalog did not keep the registry row of the dropped table"
-    if out="$(sql -v VERBOSITY=verbose -c "ALTER EXTENSION pg_pinecone UPDATE" 2>&1)"; then
-        fail "ALTER EXTENSION pg_pinecone UPDATE ran over a synced table and a queued write"
-    fi
-    grep -qF "ERROR:  55000: pg_pinecone 0.14.0 serves only the native engine: tables synced to Pinecone: fx.t_loc; 1 queued writes (pinecone.outbox)" <<< "$out" \
-        || fail "the update refused with the wrong message: $out"
-    [ "$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone'")" = "$BASE_VERSION" ] \
-        || fail "the refused update changed the extension version"
-    sql -c "UPDATE pinecone.tables SET mode = 'local' WHERE relid = 'fx.t_loc'::regclass" \
-        -c "DELETE FROM pinecone.outbox WHERE relid = 'fx.t_loc'::regclass" >/dev/null
-    pass "the update refuses a synced table and a queued write (55000, naming them, nothing changed); a dropped table's rows do not count"
-}
-
-# After the update from a base before 0.14.0: the registry and queues are gone and the hnsw index create_index
-# built is a plain pgvector index (the snapshot compared its answers and plan).
-assert_old_engines_gone() {
-    local gone
-    for gone in tables outbox doc_tables doc_outbox partitions pending_demotes pending_cleanups recover_quarantine secret _am_engine; do
-        [ "$(scalar "SELECT to_regclass('pinecone.$gone') IS NULL")" = t ] || fail "the update left pinecone.$gone"
-    done
-    [ "$(index_ams fx.t_hnsw)" = hnsw ] || fail "the update changed fx.t_hnsw's index: $(index_ams fx.t_hnsw)"
-    expect_error 42883 "function pinecone.create_index(" "SELECT pinecone.create_index('fx.t_dflt', 'embedding', engine => 'pgvector')"
-    pass "after the update: the registry, queues and stored key are gone, fx.t_hnsw keeps its hnsw index, create_index has no engine"
 }
 
 # After the update: create_index builds native, and the native indexes take inserts.
@@ -483,8 +368,6 @@ load_fixture
     || fail "the fixture database is not at $BASE_VERSION"
 assert_worker_version "$BASE_VERSION" "$BASE_VERSION" f
 [ "$(index_ams fx.t_dflt)" = pinecone ] || fail "the base's create_index built '$(index_ams fx.t_dflt)' on fx.t_dflt, not a native index"
-[ "$OLD_ENGINES" = 0 ] || [ "$(index_ams fx.t_hnsw)" = hnsw ] \
-    || fail "the base's create_index(engine => 'pgvector') built '$(index_ams fx.t_hnsw)', not hnsw"
 for index in $NATIVE_INDEXES; do
     # A base at an older format would leave these offline until REINDEX: give the drill that branch with the change.
     [ "$(format_word "$index")" = "$HEAD_FORMAT_WORD" ] \
@@ -504,14 +387,6 @@ if [ "$ORDER" = restart-first ]; then
     snapshot window
     assert_same_snapshot window
     assert_native_current "in the window between restart and update"
-    if [ "$OLD_ENGINES" = 1 ]; then
-        assert_window_create_index
-        assert_window_sync_trigger
-        assert_window_doctor
-        expect_error 42883 "could not find function \"status_wrapper\"" "SELECT * FROM pinecone.status()"
-        pass "in the window: a function 0.14.0 removed errors until the update drops it"
-        assert_update_guard
-    fi
 fi
 sql -c "ALTER EXTENSION pg_pinecone UPDATE" >/dev/null 2> "$WORK/update.stderr" \
     || { cat "$WORK/update.stderr" >&2; fail "ALTER EXTENSION pg_pinecone UPDATE failed in $ORDER order (update-first cannot create C functions the old library lacks)"; }
@@ -530,7 +405,6 @@ assert_same_catalog
 assert_native_current "after the update"
 [ "$(scalar "SELECT count(*) FROM pinecone.reindex_native_indexes(true)")" = 0 ] \
     || fail "reindex_native_indexes(dry_run => true) lists an index although every native index is at this tree's format"
-[ "$OLD_ENGINES" = 0 ] || assert_old_engines_gone
 assert_after_update
 
 pass "in-place upgrade $BASE_TAG -> $HEAD_VERSION ($ORDER) on $PG_VERSION, ${SECONDS}s"

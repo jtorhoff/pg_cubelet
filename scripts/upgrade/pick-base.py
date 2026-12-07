@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pick and check the release the upgrade drill starts from.
 
-  pick-base.py derive        the highest tag from v0.10.0 (the first pg_pinecone release) below this tree's
-                             crate version (git tag --list 'v*') that still has a published GitHub release to
-                             download — a tag whose release was deleted/burned is skipped — or nothing when
+  pick-base.py derive        the highest tag from v0.14.0 (the first release that upgrades in place) below this
+                             tree's crate version (git tag --list 'v*') that still has a published GitHub release
+                             to download — a tag whose release was deleted/burned is skipped — or nothing when
                              there is none yet; $UPGRADE_BASES, if set, is printed instead
   pick-base.py check <tag>   fail unless pg_pinecone/sql chains upgrade scripts from <tag> to the crate version
 """
@@ -15,7 +15,8 @@ import subprocess
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
-FIRST_IN_PLACE = (0, 10, 0)
+# Earlier releases reinstall: 0.14.0 folded their upgrade scripts into its install script.
+FIRST_IN_PLACE = (0, 14, 0)
 SCRIPT = re.compile(r"pg_pinecone--(\d+\.\d+\.\d+)--(\d+\.\d+\.\d+)\.sql")
 
 
@@ -44,7 +45,7 @@ def derive(tags, crate, released=None):
     if not below:
         if version(crate) == FIRST_IN_PLACE:
             return ""
-        sys.exit(f"no published release from v0.10.0 (the first pg_pinecone release) up to below {crate}: fetch "
+        sys.exit(f"no published release from v0.14.0 (the first release that upgrades in place) up to below {crate}: fetch "
                  "the tags (git fetch --tags; CI checks out with fetch-depth: 0) and check `gh release list`")
     return "v" + ".".join(map(str, below[-1]))
 
@@ -52,15 +53,16 @@ def derive(tags, crate, released=None):
 def published_releases():
     """Tags that have a downloadable GitHub release; the drill can only start from one of these."""
     done = subprocess.run(["gh", "release", "list", "--json", "tagName", "--jq", ".[].tagName"],
-                          cwd=ROOT, capture_output=True, text=True)
+                          cwd=ROOT, capture_output=True, text=True, check=False)
     if done.returncode != 0:
         sys.exit(f"gh release list failed: {done.stderr.strip()}")
     return set(done.stdout.split())
 
 
 def check(base, crate, sql_dir):
-    if version(base) is None or not FIRST_IN_PLACE <= version(base) < release(crate):
-        sys.exit(f"{base} is not a release from v0.10.0 (the first pg_pinecone release) up to below this tree's version {crate}")
+    base_version = version(base)
+    if base_version is None or not FIRST_IN_PLACE <= base_version < release(crate):
+        sys.exit(f"{base} is not a release from v0.14.0 (the first release that upgrades in place) up to below this tree's version {crate}")
     edges = collections.defaultdict(set)
     for name in os.listdir(sql_dir):
         found = SCRIPT.fullmatch(name)

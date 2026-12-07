@@ -2,9 +2,10 @@
 
 ## Schema changes and upgrade scripts
 
-From 0.10.0 on, a release upgrades in place: install the new files, restart Postgres, then
-`ALTER EXTENSION pg_pinecone UPDATE` ([runbook](runbook.md#upgrading-from-0100-and-later)). There is no path from
-`pinegres` (renamed in 0.10.0: a reinstall), so v0.10.0 is the first base. Anything that changes
+From 0.14.0 on, a release upgrades in place: install the new files, restart Postgres, then
+`ALTER EXTENSION pg_pinecone UPDATE` ([runbook](runbook.md#upgrading-from-0140-and-later)). An earlier release
+reinstalls (0.14.0 folded the upgrade scripts before it into its install script; `pinegres`, renamed in 0.10.0,
+too), so v0.14.0 is the first base. Anything that changes
 what `CREATE EXTENSION` builds (a table, column, constraint, index, event trigger, view, function
 signature or body in SQL, an operator class) needs a line in the upgrade script of the cycle, or the
 upgraded catalog stops matching a fresh install. The upgrade drill says so (below).
@@ -13,7 +14,17 @@ upgraded catalog stops matching a fresh install. The upgrade drill says so (belo
 
 `pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql`, one per consecutive release pair. `cargo pgrx install` and
 `cargo pgrx package` copy every `sql/pg_pinecone--*--*.sql` next to the generated `pg_pinecone--<new>.sql`, so
-the release tarballs carry them. Postgres chains hops (0.10.0 to 0.12.0 runs both scripts).
+the release tarballs carry them. Postgres chains hops (0.14.0 to 0.16.0 runs both scripts).
+
+`pg_pinecone/sql/schema.sql` is the generated install script, committed so a schema change shows in the
+diff: `./scripts/schema-snapshot.sh` rewrites it, and CI (`pgrx-tests`) fails while it is stale. Its blocks are
+sorted (pgrx's order varies from run to run) and its source-line comments dropped, so it is a review copy, not a
+script to run. libpg_query 18.1.0 (Postgres's parser: `brew install libpg_query`; `LIBPG_QUERY` names
+another prefix) deparses it, one statement at a time, through `scripts/sql-format.c`: comments between statements
+stay as written, a function's arguments go one per line with their Rust types in comments (aligned), `RETURNS`, `LANGUAGE` and `AS` start lines (pgrx's comment on the return type or the language ends its line), and other comments inside
+a statement go above it. The deparser spells some things its own way (`STRICT` as `RETURNS
+NULL ON NULL INPUT`, `$$MODULE_PATHNAME$$`), so the script fails unless the parse tree and the comments match
+pgrx's output. A change to it is a change `CREATE EXTENSION` builds: it needs its line in the upgrade script.
 
 The first PR of a cycle bumps `pg_pinecone/Cargo.toml` (and the lockfile):
 `default_version` in the control file follows the crate version, and main is that release's line from then
@@ -76,16 +87,16 @@ has to follow the restart immediately. Within a cycle:
 
    ```sh
    (cd pg_pinecone && cargo pgrx schema pg17 --out /tmp/head.sql)
-   gh release download v0.10.0 -p 'pg_pinecone-0.10.0-pg17-linux-x86_64.tar.gz' -D /tmp/pg_pinecone-upgrade-base/v0.10.0
-   scripts/upgrade/diff-schema.py /tmp/pg_pinecone-upgrade-base/v0.10.0/pg_pinecone-0.10.0-pg17-linux-x86_64.tar.gz /tmp/head.sql
+   gh release download v0.14.0 -p 'pg_pinecone-0.14.0-pg17-linux-x86_64.tar.gz' -D /tmp/pg_pinecone-upgrade-base/v0.14.0
+   scripts/upgrade/diff-schema.py /tmp/pg_pinecone-upgrade-base/v0.14.0/pg_pinecone-0.14.0-pg17-linux-x86_64.tar.gz /tmp/head.sql
    ```
 
    (Use the `darwin-arm64` tarball on a Mac. To build the base from its tag instead:
-   `git worktree add /tmp/pg_pinecone-base v0.10.0`, then the same `cargo pgrx schema` there.) The output is a
+   `git worktree add /tmp/pg_pinecone-base v0.14.0`, then the same `cargo pgrx schema` there.) The output is a
    proposal: SQL for functions, event triggers, views and indexes; `CHECK BY HAND` for tables; a list of
    operators, opclasses, types and the access method only a human can write. Nothing is applied for you.
 3. Copy what applies into `pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql`.
-4. Run the drill: `scripts/upgrade-drill.sh v0.10.0 [pg_config]` (the usual base is
+4. Run the drill: `scripts/upgrade-drill.sh v0.14.0 [pg_config]` (the usual base is
    `scripts/upgrade/pick-base.py derive`; `UPGRADE_BASES=<tag>` overrides it). It builds this tree with
    `cargo pgrx package`, replaces pg_pinecone files in that Postgres install (never aim it at a live server) and
    needs pgvector there (`scripts/install-pgvector.sh`). `UPGRADE_ORDER=update-first` runs the old order: it
@@ -114,14 +125,9 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
   rebuilds nothing), reads as format 3 through `pinecone.index_format()`, and `pinecone.reindex_native_indexes()`
   finds nothing; the update warns of nothing. A new index writes format 3. A base whose native indexes have an
   older format word fails the drill: the next format change adds that branch, with its helper and warning.
-- **from a base before 0.14.0**: the fixture also has an hnsw index `create_index(engine => 'pgvector')` built and
-  a `track()`ed table. The hnsw index answers the same through the update and stays a plain pgvector index; the
-  registry and queue tables are gone after it. In the window, the old `create_index` signature builds native and
-  refuses `engine => 'pgvector'`, a write to a table with 0.13.0's sync trigger fails with `0A000` and the way
-  out, 0.13.0's `doctor()` answers, a removed function errors, and the update refuses (`55000`, naming them, nothing changed) a synced table
-  and a queued write while a dropped table's rows do not count.
 
-CI does not run the drill; it runs by hand.
+CI does not run the drill; it runs by hand. Until a release follows 0.14.0 there is no base: `pick-base.py derive`
+prints nothing.
 
 ## Provenance
 

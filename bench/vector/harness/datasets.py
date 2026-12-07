@@ -322,6 +322,7 @@ def sample_region_queries_real(dataset: Dataset, allowed_cluster_ids: np.ndarray
                            "bank too small for this selectivity")
     chosen = (rng.permutation(in_region)[:total] if len(in_region) >= total
               else rng.choice(in_region, size=total, replace=True))
+    assert dataset.query_bank is not None  # a real corpus carries one
     q = dataset.query_bank[chosen]
     return q[:n], q[n:], info
 

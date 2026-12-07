@@ -18,13 +18,15 @@
   - `pinecone.outbox_max_attempts` is now `pinecone.maintenance_max_attempts`. Gone: `pinecone.api_key`,
     `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`, `am_min_topk`,
     `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.
-  - **Upgrade note:** on 0.13.0, before installing this release, demote promoted tables and remote indexes,
-    untrack document tables, attach detached ones and let the queues drain. From the restart on, a write to a
-    table 0.13.0 still syncs fails, an index the remote engine built is refused (`DROP INDEX` it), and
-    `ALTER EXTENSION pg_pinecone UPDATE` refuses (55000) while any of that state is left. The update drops the
-    removed functions, the registry and queue tables (and the stored API key) and their event triggers; an HNSW
-    index `create_index(engine => 'pgvector')` built stays, as a plain pgvector index. Native indexes are
-    untouched. Steps: [runbook](docs/runbook.md#upgrading-to-0140).
+  - **Upgrade note:** there is no `ALTER EXTENSION pg_pinecone UPDATE` to this release: reinstall. On 0.13.0,
+    attach detached tables and copy what you need out of `pinecone.recover_quarantine`, then
+    `DROP EXTENSION pg_pinecone CASCADE` (an HNSW index `create_index(engine => 'pgvector')` built stays, as a
+    plain pgvector index), install this release, restart, `CREATE EXTENSION pg_pinecone` and build the native
+    indexes again. Steps: [runbook](docs/runbook.md#upgrading-to-0140).
+- **In-place upgrades start at 0.14.0.** The extension had no users, so the upgrade scripts from 0.10.0 to
+  0.14.0 are folded into the install script the Rust definitions generate: one `pinecone.create_index`, one
+  `pinecone.doctor`. The upgrade drill takes 0.14.0 as its first base; the next release brings
+  `pg_pinecone--0.14.0--<new>.sql`.
 - **PostgreSQL 19.** Supported next to 17 and 18; the Dockerfile builds 19 by default. pgrx moves to 0.20.1
   (Rust 1.99.1+), so source builds need `cargo-pgrx` 0.20.1. PGXN recommends pgvector 0.8.7. No catalog
   change.
@@ -104,7 +106,7 @@
   `pinecone.create_index` (the new default) and `pinecone._on_sql_drop` (the fix above), and deletes the rows 0.10.0
   kept for hnsw indexes dropped under it. Indexes already built stay as they are (an hnsw index made under 0.10.0
   too). Install, restart, then `ALTER EXTENSION pg_pinecone UPDATE`
-  ([runbook](docs/runbook.md#upgrading-from-0100-and-later)): until the update runs, a call without `engine` still
+  ([runbook](docs/runbook.md#upgrading-from-0140-and-later)): until the update runs, a call without `engine` still
   builds hnsw.
 
 ## 0.10.0 — 2026-10-17
@@ -139,7 +141,7 @@ At a glance:
 - `ALTER EXTENSION pg_pinecone UPDATE` takes a release to the next without dropping the extension: every
   release from 0.10.0 on ships `pg_pinecone--<prev>--<new>.sql` in its tarballs. Install the new files,
   restart Postgres, then update: the worker idles until `pinecone.worker_version()` shows equal versions.
-  See the [runbook](docs/runbook.md#upgrading-from-0100-and-later).
+  See the [runbook](docs/runbook.md#upgrading-from-0140-and-later).
 - Every PR proves the upgrade: CI upgrades the latest release's tarball (install, restart, update) under a
   fixture of all lanes (`upgrade-test`, `scripts/upgrade-drill.sh`) and compares the catalog and the fixture's
   own schema. Until v0.10.0 is tagged there is nothing to upgrade from and the job skips its drill (the
@@ -276,7 +278,7 @@ details in the [reference](docs/reference.md#native-engine-probe-count-pool-and-
   per million 768-d rows. Remote-mode indexes carry no codes and are unaffected. A `pinegres` index goes
   with `DROP EXTENSION pinegres` (the rename is a clean break), so a released install never meets this; the
   guard is for the next format change. Runbook:
-  [Upgrading from 0.10.0 and later](docs/runbook.md#upgrading-from-0100-and-later).
+  [Upgrading from 0.10.0 and later](docs/runbook.md#upgrading-from-0140-and-later).
 - **RaBitQ** (Gao and Long, SIGMOD 2024), implemented clean-room from the paper. A record is a `D`-bit code
   (the dimension padded to 64, at least 256: 96 bytes at 768 dimensions) from a seeded random rotation of the offset to its
   list's centroid, three floats, the code's popcount and the TID: 116 bytes (125 with a filter column). A scan
@@ -365,7 +367,7 @@ details in the [reference](docs/reference.md#native-engine-probe-count-pool-and-
 - **`pinecone.reindex_native_indexes()` skips an index dropped meanwhile** instead of aborting the call and
   rolling back the rebuilds before it: each REINDEX runs in a subtransaction and the result lists
   `(index_name, outcome)`, `rebuilt` or `skipped` (it returned names). The call is still one transaction, so
-  a rebuilt index stays locked until it returns: [runbook](docs/runbook.md#upgrading-from-0100-and-later).
+  a rebuilt index stays locked until it returns: [runbook](docs/runbook.md#upgrading-from-0140-and-later).
 - **Offline native indexes are rebuilt by scheduled maintenance.** With `pinecone.auto_maintain` on, a
   scheduled index below format 3 counts as drift 1.0 and is rebuilt in the worker's next round, whatever its
   threshold (it stayed offline until it had drifted).

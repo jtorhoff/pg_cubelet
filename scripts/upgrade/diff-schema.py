@@ -47,8 +47,8 @@ def scan(text):
     while i < n:
         c = text[i]
         dollar = DOLLAR.match(text, i) if c == "$" else None
-        if c.isspace():
-            kind, j = "ws", SPACE.match(text, i).end()
+        if space := SPACE.match(text, i):
+            kind, j = "ws", space.end()
         elif text.startswith("--", i):
             j = text.find("\n", i)
             kind, j = "comment", n if j < 0 else j
@@ -62,8 +62,8 @@ def scan(text):
         elif dollar:
             close = text.find(dollar.group(0), dollar.end())
             kind, j = "dstr", n if close < 0 else close + len(dollar.group(0))
-        elif WORD.match(text, i):
-            kind, j = "word", WORD.match(text, i).end()
+        elif word := WORD.match(text, i):
+            kind, j = "word", word.end()
         else:
             kind, j = "punct", i + 1
         toks.append(Tok(kind, text[i:j], i, j))
@@ -105,8 +105,8 @@ def render(toks, lang=None):
     for t in significant(toks):
         if t.kind in ("word", "qident"):
             s = unquote(t)
-        elif t.kind == "dstr" and lang in ("plpgsql", "sql"):
-            tag = DOLLAR.match(t.text).group(0)
+        elif t.kind == "dstr" and lang in ("plpgsql", "sql") and (dollar := DOLLAR.match(t.text)):
+            tag = dollar.group(0)
             s = f"{tag} {render(scan(t.text[len(tag):-len(tag)]))} {tag}"
         else:
             s = t.text
@@ -264,7 +264,10 @@ class Func:
         toks = stmt.toks
         i = next(k for k, t in enumerate(toks) if t.text.upper() in ("FUNCTION", "PROCEDURE"))
         self.kind = toks[i].text.upper()
-        self.name, self.params, end = parse_signature(toks, i + 1)
+        self.name, params, end = parse_signature(toks, i + 1)
+        if params is None:
+            sys.exit(f"{self.name}: a {self.kind} without a parameter list")
+        self.params = params
         self.key = func_key(self.name, self.params)
         outs = ", ".join(f"{p.name} {p.type}" for p in self.params if p.mode == "out")
         self.result = (returns_clause(toks[end:]) + (f" out({outs})" if outs else "")).strip()
@@ -472,7 +475,9 @@ def read_schema(path):
                      if m.isfile() and re.fullmatch(r"pg_pinecone--(?!.*--).+\.sql", os.path.basename(m.name))]
             if len(found) != 1:
                 sys.exit(f"{path}: expected one pg_pinecone--<version>.sql in the tarball, found {len(found)}")
-            return tar.extractfile(found[0]).read().decode("utf-8")
+            member = tar.extractfile(found[0])
+            assert member  # a regular file
+            return member.read().decode("utf-8")
     with open(path, encoding="utf-8") as fh:
         return fh.read()
 

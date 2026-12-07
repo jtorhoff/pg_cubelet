@@ -24,7 +24,7 @@ from pgvector.psycopg import register_vector
 from . import metrics as metrics_mod
 from .groundtruth import recall_at_k
 from .systems import System, distance_operator
-from .util import RssSampler, timed
+from .util import RssSampler, one, timed, trusted
 
 
 def _assert_phase_b_pg_pinecone_installed(conn, system: System | None = None) -> None:
@@ -53,7 +53,7 @@ def _assert_phase_b_pg_pinecone_installed(conn, system: System | None = None) ->
     if system is None:
         return
     wants_iter = (any(v is not None for v in system.iterative_scan_values)
-                  or any(v is not None for v in system.filtered_iterative_scan_values)
+                  or any(v is not None for v in system.filtered_iterative_scan_values or [])
                   or system.scan_budget_param is not None)
     missing = []
     if wants_iter:
@@ -132,10 +132,11 @@ def build_index(pg, table: str, column: str, metric: str, system: System, n_rows
         size_bytes = conn.execute(
             "SELECT pg_relation_size(%s)", (system.index_name(table),)
         ).fetchone()[0]
-        calibration = (_index_calibration(conn, system.index_name(table))
-                       if system.kind == "pg_pinecone_native" else None)
+        index = system.index_name(table)
+        calibration = (_index_calibration(conn, index)
+                       if system.kind == "pg_pinecone_native" and index else None)
     graph_spilled = any(n and "no longer fits into maintenance_work_mem" in n for n in notices)
-    out = dict(build_seconds=t["seconds"], peak_rss_bytes=sampler.peak_bytes,
+    out: dict[str, object] = dict(build_seconds=t["seconds"], peak_rss_bytes=sampler.peak_bytes,
                index_size_bytes=size_bytes, dropped_indexes=dropped,
                build_notices=notices, graph_spilled_to_disk=graph_spilled)
     if system.kind == "pg_pinecone_native":
@@ -255,7 +256,7 @@ def capture_plan(dsn: str, table: str, column: str, op: str, system: System, swe
         system.set_session_params(conn, sweep_value, iterative_scan, scan_budget, scan_fraction)
         effective_gucs = _capture_effective_gucs(conn, system)
         sql, params = system.query_sql(table, column, op, where_clause, q_vec, k)
-        plan = conn.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchone()[0]
+        plan = one(conn.execute(trusted("EXPLAIN (FORMAT JSON) " + sql), params))[0]
         root = plan[0]["Plan"]
         shape, index_name = _classify_plan_node(root)
         if shape is None:
@@ -298,8 +299,8 @@ def explain_cost_probe(dsn: str, table: str, column: str, op: str, system: Syste
         fetched, removed, hit, read = [], [], [], []
         for q in probe_queries:
             sql, params = system.query_sql(table, column, op, where_clause, q, k)
-            top = conn.execute("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) " + sql,
-                               params).fetchone()[0][0]["Plan"]
+            top = one(conn.execute(trusted("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) " + sql),
+                                   params))[0][0]["Plan"]
             node = _find_index_node(top)
             if node is None:
                 continue
@@ -385,6 +386,7 @@ def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_s
     IS a measured number there.
     """
     conn = _worker_conn
+    assert conn is not None  # set by the pool initializer
     if force_index:
         conn.execute("SET enable_seqscan = off")
     if force_seqscan:
@@ -392,7 +394,7 @@ def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_s
         conn.execute("SET enable_indexscan = off")
         conn.execute("SET enable_bitmapscan = off")
     system.set_session_params(conn, sweep_value, iterative_scan, scan_budget, scan_fraction)
-    backend_pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+    backend_pid = one(conn.execute("SELECT pg_backend_pid()"))[0]
     budget = system.point_budget_seconds
     warm_end = time.perf_counter() + budget / 5 if budget else None
     for q in warmup_queries:
@@ -412,7 +414,7 @@ def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_s
                 break
             result = _run_one_query(conn, table, column, op, system, q, k, where_clause)
             if pg_pinecone_expected_mode is not None:
-                mode = conn.execute("SELECT pinecone.last_scan_mode()").fetchone()[0]
+                mode = one(conn.execute("SELECT pinecone.last_scan_mode()"))[0]
                 assert mode == pg_pinecone_expected_mode, (
                     f"pg_pinecone_native: expected scan mode {pg_pinecone_expected_mode!r}, "
                     f"pinecone.last_scan_mode() reported {mode!r} "
@@ -422,7 +424,7 @@ def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_s
             if system.record_scan_stats:
                 # (batches, rescored, capped[, deepened, lists_probed]) of the query just run --
                 # read on the recall pass only, after the timer, so it never costs latency.
-                scan_stats = conn.execute(_scan_stats_sql(conn)).fetchone()
+                scan_stats = conn.execute(trusted(_scan_stats_sql(conn))).fetchone()
             results.append((*result, scan_stats))
     query_peak_rss = rss.peak_bytes
 
@@ -542,7 +544,7 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
     gtd_slices = [gt_dists[i::n_conns] if gt_dists is not None else None
                   for i in range(n_conns)]
     half_slices = [(half_ids[i::n_conns], half_dists[i::n_conns])
-                   if half_ids is not None else None for i in range(n_conns)]
+                   if half_ids is not None and half_dists is not None else None for i in range(n_conns)]
     w_slices = [warmup_pool[i * warmup_n:(i + 1) * warmup_n] for i in range(n_conns)]
 
     recall_barrier = manager.Barrier(n_conns)
@@ -570,8 +572,9 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
             recalls.append(recall_at_k(ids, truth_row, k,
                                         truth_dists_row=None if dist_rows is None
                                         else dist_rows[qi]))
-            if half_slices[proc_idx] is not None:
-                h_ids, h_dists = half_slices[proc_idx]
+            half = half_slices[proc_idx]
+            if half is not None:
+                h_ids, h_dists = half
                 half_recalls.append(recall_at_k(ids, h_ids[qi], k,
                                                 truth_dists_row=h_dists[qi]))
 

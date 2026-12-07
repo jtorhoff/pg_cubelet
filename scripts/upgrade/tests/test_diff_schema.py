@@ -11,6 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, os.pardir, "diff-schema.py")
 
 spec = importlib.util.spec_from_file_location("diff_schema", TOOL)
+assert spec and spec.loader
 ds = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ds)
 

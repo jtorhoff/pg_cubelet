@@ -7,6 +7,7 @@ from pgvector import HalfVector
 from pgvector.psycopg import register_vector
 
 from . import datasets
+from .util import trusted
 
 
 def filter_column_name(selectivity: float, mode: str) -> str:
@@ -98,14 +99,14 @@ def create_and_load(conn: psycopg.Connection, table: str, vectors: np.ndarray,
     # Load time and disk footprint aren't measured/reported metrics -- this
     # doesn't touch anything the benchmark actually compares.
     with conn.transaction():
-        conn.execute(f"DROP TABLE IF EXISTS {table}")
-        conn.execute(
+        conn.execute(trusted(f"DROP TABLE IF EXISTS {table}"))
+        conn.execute(trusted(
             f"CREATE TABLE {table} (id bigint PRIMARY KEY, embedding {storage_type}({dim}), "
             f"cluster_id int{',' if col_defs else ''} {col_defs})"
-        )
+        ))
         if column_storage is not None:
-            conn.execute(f"ALTER TABLE {table} ALTER COLUMN embedding SET STORAGE {column_storage}")
-        with conn.cursor().copy(copy_sql) as copy:
+            conn.execute(trusted(f"ALTER TABLE {table} ALTER COLUMN embedding SET STORAGE {column_storage}"))
+        with conn.cursor().copy(trusted(copy_sql)) as copy:
             types = ["int8", storage_type, "int4"]
             for _ in cols_meta:
                 types += ["bool", "int2"]
@@ -121,6 +122,6 @@ def create_and_load(conn: psycopg.Connection, table: str, vectors: np.ndarray,
                     row.append(int(tenant_ids[i]))
                 copy.write_row(row)
 
-    conn.execute(f"ANALYZE {table}")
+    conn.execute(trusted(f"ANALYZE {table}"))
     realized = {bc: float(np.mean(mask)) for bc, mask in masks.items()}
     return realized

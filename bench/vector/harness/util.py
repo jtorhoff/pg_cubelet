@@ -11,6 +11,10 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from typing import LiteralString
 
 
 def datasets_cache_dir() -> Path:
@@ -125,6 +129,19 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def one(cursor):
+    """The row of a query that always returns one (psycopg types fetchone() as possibly None)."""
+    row = cursor.fetchone()
+    assert row is not None
+    return row
+
+
+def trusted(query: str) -> LiteralString:
+    """A query composed from the harness's own names and settings, not from input: psycopg types execute() for
+    literal strings only."""
+    return cast("LiteralString", query)
 
 
 def stable_hash(obj) -> str:

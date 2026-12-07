@@ -21,7 +21,7 @@ from . import metrics as metrics_mod
 from . import sift as sift_mod
 from .pgctl import PgInstance
 from .systems import default_systems
-from .util import bench_content_hash, bytes_hash, git_dirty, git_sha, sanitize_for_json, stable_hash, timed
+from .util import bench_content_hash, bytes_hash, git_dirty, git_sha, one, sanitize_for_json, stable_hash, timed
 
 log = logging.getLogger(__name__)
 RESULTS_DIR = Path(os.environ.get("BENCH_RESULTS_DIR") or Path(__file__).resolve().parent.parent / "results")
@@ -70,7 +70,7 @@ def _keep_base_vectors(cfg: dict, systems) -> bool:
 
 
 def _machine_info() -> dict:
-    info = dict(platform=platform.platform(), processor=platform.processor())
+    info: dict[str, object] = dict(platform=platform.platform(), processor=platform.processor())
     if platform.system() == "Darwin":
         try:
             info["cpu_count"] = int(subprocess.run(["sysctl", "-n", "hw.physicalcpu"],
@@ -346,7 +346,7 @@ def _run_hook(cmd: str | None, system_name: str) -> dict | None:
 def _pg_settings(conn) -> dict:
     rows = conn.execute("SELECT name, setting, coalesce(unit, ''), source FROM pg_settings "
                         "WHERE source NOT IN ('default', 'override') ORDER BY name").fetchall()
-    out = dict(non_default=[list(r) for r in rows],
+    out: dict[str, object] = dict(non_default=[list(r) for r in rows],
                version=conn.execute("SELECT version()").fetchone()[0])
     for ext in ("vector", "pg_pinecone"):
         r = conn.execute("SELECT extversion FROM pg_extension WHERE extname = %s", (ext,)).fetchone()
@@ -394,8 +394,8 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
     want_in = query_modes_wanted is None or "in_region" in query_modes_wanted
     systems = default_systems(cfg["systems"])
     for system in systems:
-        system.dimension = dataset.vectors.shape[1]
-        if (system.storage_type == "halfvec" or system.index_type == "halfvec") and system.dimension > 4000:
+        system.dimension = dim = dataset.vectors.shape[1]
+        if (system.storage_type == "halfvec" or system.index_type == "halfvec") and dim > 4000:
             raise ValueError(f"{system.name}: pgvector halfvec HNSW supports at most 4000 dimensions")
     uses_halfvec = any(s.index_type == "halfvec" or s.storage_type == "halfvec"
                        for s in systems)
@@ -553,15 +553,15 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                     external=cfg.get("external_pg"), reuse=reuse) as pg:
         with pg.connect() as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            pgvector_version = conn.execute(
-                "SELECT extversion FROM pg_extension WHERE extname = 'vector'").fetchone()[0]
+            pgvector_version = one(conn.execute(
+                "SELECT extversion FROM pg_extension WHERE extname = 'vector'"))[0]
             # In-band production-build proof (production-build runs): the
             # debug_assertions GUC is on iff the server was compiled with
             # --enable-cassert -- stamping it from the live server beats
             # trusting an out-of-band pg_config parse of whatever binary
             # happened to be on PATH.
-            pg_server_version = conn.execute("SHOW server_version").fetchone()[0]
-            pg_debug_assertions = conn.execute("SHOW debug_assertions").fetchone()[0]
+            pg_server_version = one(conn.execute("SHOW server_version"))[0]
+            pg_debug_assertions = one(conn.execute("SHOW debug_assertions"))[0]
             pg_settings = _pg_settings(conn)
             first_storage = systems[0].storage_type
             stored = _table_storage_type(conn, table)
@@ -628,11 +628,13 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             build = wl_mod.build_index(pg, table, COLUMN, metric, system, n_rows)
             if uses_halfvec or fp32_storage is not None:
                 with pg.connect() as conn:
-                    build["heap_size_bytes"], build["total_storage_bytes"], build["toast_size_bytes"] = conn.execute(
+                    build["heap_size_bytes"], build["total_storage_bytes"], build["toast_size_bytes"] = one(conn.execute(
                         "SELECT pg_table_size(c.oid), pg_total_relation_size(c.oid), "
                         "coalesce(pg_relation_size(nullif(c.reltoastrelid, 0)), 0) "
-                        "FROM pg_class c WHERE c.oid = %s::regclass", (table,)).fetchone()
-                    build["column_storage"] = _table_storage_type(conn, table)[1]
+                        "FROM pg_class c WHERE c.oid = %s::regclass", (table,)))
+                    storage = _table_storage_type(conn, table)
+                    assert storage  # the table was just loaded
+                    build["column_storage"] = storage[1]
             log.info("  build: %.1fs, %.1f MB, peak RSS %.1f MB", build["build_seconds"],
                       build["index_size_bytes"] / 1e6, build["peak_rss_bytes"] / 1e6)
             if "calibration" in build:
