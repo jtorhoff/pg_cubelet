@@ -282,8 +282,8 @@ the one equality key a scan pushes down. A plain `CREATE INDEX ... USING pinecon
 takes the reloptions too.
 
 Before 0.14.0 it took `engine`, `pinecone_index`, `pinecone_namespace`, `attach_unchecked` and
-`partition_column` as well. `ALTER EXTENSION pg_pinecone UPDATE` replaces that signature; until it runs,
-the old one still builds a native index and refuses the other engines.
+`partition_column` as well; there is no update from that signature: 0.14.0 is a reinstall
+([runbook](runbook.md#upgrading-to-0140)).
 
 ### Index format version
 
@@ -296,8 +296,8 @@ rewrites no index. What an older one does:
   is refused from the restart onto 0.14.0 on, whatever its format: a scan and an `INSERT` raise SQLSTATE
   55000, `pg_pinecone index '...' was built by the remote engine, which this version cannot serve`, the
   planner walks away from it and `VACUUM` skips it, each with a WARNING, and `index_format` answers
-  `readable = false`. `DROP INDEX` it and build a native one with `pinecone.create_index(...)`. The update to
-  0.14.0 refuses to run while one is registered ([runbook](runbook.md#upgrading-to-0140)).
+  `readable = false`. `DROP INDEX` it and build a native one with `pinecone.create_index(...)`. The reinstall
+  onto 0.14.0 drops it with the extension ([runbook](runbook.md#upgrading-to-0140)).
 - **A native index of an older page layout** (format 3, layout 0: built by a 0.10 development snapshot
   before the code blocks; none was released) is refused like one of an older format, with
   `pg_pinecone index '...' has format version 3 with page layout 0 (this build reads layout 1): REINDEX it`;
@@ -358,10 +358,7 @@ The function runs as the caller and does not raise for what a role cannot see: t
 | `pg_pinecone: calibration_queries: ...` (SQLSTATE 22023 for a name that is not `schema.table` or `schema.table(column)` or a table with fewer than 50 distinct queries, 42P01 no such table, 42703 no such or no `vector` column, 42804 a column that is not a `vector` of the indexed dimension or a query of another dimension, 42702 two candidate columns, 42809 not a table or view, or a foreign table, 42501 the owner of the indexed table cannot read it, 55P03 the table is locked, 22000 a non-finite value) | `CREATE INDEX .. WITH (calibration_queries = ..)`, or `ALTER INDEX .. SET` for the name's shape. At a rebuild the same problems are a WARNING (`calibrating on table rows instead`) and `queries_source` reads `fallback`; an error raised while reading (a view's function) is reported by its SQLSTATE, its text in the server log. | Name `schema.table` or `schema.table(column)` of 50 or more queries of the indexed dimension that the owner of the indexed table can `SELECT`; `ALTER INDEX .. RESET (calibration_queries)` drops the setting; see [Calibrated defaults](#native-engine-calibrated-defaults). |
 | `pg_pinecone worker ... idle: extension is ... — restart Postgres to load the new worker` (WARNING, once per database and change) | The preloaded library and the installed extension differ, between an upgrade's restart and its `ALTER EXTENSION pg_pinecone UPDATE` (or after an update that came before the restart): the worker skips every round, so no scheduled maintenance runs. | Run the update if `compiled` is newer, restart if it is older (`pinecone.worker_version()`); see the [runbook](runbook.md#after-alter-extension-pg_pinecone-update). |
 | `pg_pinecone index '...' was built by the remote engine, which this version cannot serve` (an error on a scan, an `INSERT` and the maintenance functions, a WARNING from the planner and `VACUUM`) | An index 0.13.0 or earlier built in `remote` mode (its vectors are in Pinecone), after the restart onto 0.14.0 (SQLSTATE 55000). | `DROP INDEX` it, then `pinecone.create_index(...)` builds a native one; see the [runbook](runbook.md#upgrading-to-0140). |
-| `pg_pinecone 0.14.0 removed the remote engine, but table ... is still synced to Pinecone` | A write to a table 0.13.0 promoted or tracked with `track_docs`, between the restart onto 0.14.0 and the update (0A000). | Install 0.13.0 again, `pinecone.demote` (or `untrack_docs`) the table, then upgrade; see the [runbook](runbook.md#upgrading-to-0140). |
-| `pg_pinecone 0.14.0 serves only the native engine: ...` | `ALTER EXTENSION pg_pinecone UPDATE` found remote-engine state (a promoted, document or detached table, a remote index, queued writes) left by 0.13.0; nothing was changed (55000). | Finish what the message lists on 0.13.0; see the [runbook](runbook.md#upgrading-to-0140). |
 | `pinecone.create_index: metric '...' is not supported` / `column "..." not found` / `... has type ..., not vector` / `filter column "..." of ... has type ...` | A metric other than `cosine`, `l2` or `ip`, or a column that is missing, not a `vector`, or (the filter column) not `smallint`, `integer`, `bigint`, `text` or `varchar`. | Fix the argument. |
-| `pinecone.create_index: pg_pinecone 0.14.0 serves only the native engine (engine '...')` | The 0.13.0 signature (`engine`, `pinecone_index`, `partition_column`, ...) called between the restart onto 0.14.0 and the update (0A000). | `ALTER EXTENSION pg_pinecone UPDATE`, then `pinecone.create_index(tbl, col)`. |
 | `invalid value for enum option "mode": remote` | `CREATE INDEX ... USING pinecone WITH (mode = 'remote')`: the remote engine is gone (22023). | Leave `mode` out (or `'local'`). |
 
 ## Limits

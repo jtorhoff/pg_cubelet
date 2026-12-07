@@ -81,6 +81,24 @@ jobs:
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_pinecone/pg${{ matrix.pg }} -- -D warnings
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_pinecone/pg${{ matrix.pg }},pg_pinecone/pg_test -- -D warnings
 
+      # pg_pinecone/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
+      # libpg_query 18.1.0 (built from its release tarball, checked against its sha256; make install leaves out
+      # postgres_deparse.h, as Homebrew's formula notes).
+      - name: Install libpg_query
+        if: matrix.pg == 19
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/libpg_query.tar.gz" https://github.com/pganalyze/libpg_query/archive/refs/tags/18.1.0.tar.gz
+          echo "2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d  $RUNNER_TEMP/libpg_query.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/libpg_query.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/libpg_query-18.1.0"
+          make -j"$(nproc)"
+          make install prefix="$RUNNER_TEMP/libpg_query"
+          cp postgres_deparse.h "$RUNNER_TEMP/libpg_query/include/"
+          echo "LIBPG_QUERY=$RUNNER_TEMP/libpg_query" >> "$GITHUB_ENV"
+      - name: Schema snapshot is current
+        if: matrix.pg == 19
+        run: ./scripts/schema-snapshot.sh --check pg19
+
       - name: cargo pgrx test
         working-directory: pg_pinecone
         run: cargo pgrx test pg${{ matrix.pg }} --profile ci-test

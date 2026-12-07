@@ -51,7 +51,7 @@ authoritative check; `pinecone.doctor()` uses it.
 
 ## After `ALTER EXTENSION pg_pinecone UPDATE`
 
-An upgrade is install, restart, `ALTER EXTENSION pg_pinecone UPDATE` ([steps](#upgrading-from-0100-and-later)).
+An upgrade is install, restart, `ALTER EXTENSION pg_pinecone UPDATE` ([steps](#upgrading-from-0140-and-later)).
 A preloaded library keeps its code until Postgres restarts, and a worker must not run maintenance with code
 that does not match the catalog. Every round the worker compares its compiled version with
 `pg_extension.extversion`; while they differ it skips the whole round, naps, and logs one WARNING per
@@ -170,8 +170,8 @@ ALTER SYSTEM SET pinecone.auto_maintain = on;   -- or: SET pinecone.auto_maintai
 SELECT pg_reload_conf();
 ```
 
-A scheduled index that is offline (built by an older index format, see [Upgrading from 0.10.0 and
-later](#upgrading-from-0100-and-later)) counts as drift 1.0: with `auto_maintain` on, the worker rebuilds
+A scheduled index that is offline (built by an older index format, see [Upgrading from 0.14.0 and
+later](#upgrading-from-0140-and-later)) counts as drift 1.0: with `auto_maintain` on, the worker rebuilds
 it in its next round, whatever its threshold.
 
 **The blocking-REINDEX caveat (read this before turning `auto_maintain` on).** There is no
@@ -259,51 +259,24 @@ before standardizing on a value.
 `recover_from_remote`, `repoint`, `backup_readiness`, `detach_storage`/`attach_storage`), the document lane
 (`track_docs`, `search_docs`, `headline` and the rest), `embed`/`rerank`, the API key functions, the
 `pgvector` engine (`create_index(engine => 'pgvector')`, `set_engine`) and `track`/`topk`/`untrack`/`status`.
-Native indexes, their maintenance and their on-disk format are unchanged: they keep working through the
-upgrade with no `REINDEX`.
 
-**Before installing 0.14.0, still on 0.13.0**, undo what the removed features set up, in every database
-that has `pg_pinecone`. The new library cannot do it: from the restart on, a write to a table that is
-still synced fails (`pg_pinecone 0.14.0 removed the remote engine, but table ... is still synced to
-Pinecone`), and `ALTER EXTENSION pg_pinecone UPDATE` refuses to run while any of it is left. Nothing in
-Pinecone is deleted by the upgrade; delete what you no longer need there yourself.
+There is no `ALTER EXTENSION pg_pinecone UPDATE` to 0.14.0: the extension had no users, so 0.14.0 folded the
+upgrade scripts before it into its install script, and in-place upgrades start from it. From 0.13.0 or
+earlier, reinstall. Your tables and their rows stay; the `USING pinecone` indexes and their maintenance
+schedules go and are built again. On every node, per Postgres major:
 
-```sql
--- On 0.13.0: what the update would refuse to run over. No row may come back.
-SELECT relid::regclass::text AS left_over, 'synced table' AS kind FROM pinecone.tables
- WHERE synced_by <> 'am' AND (mode <> 'local' OR storage = 'detached')
-UNION ALL SELECT am_index_relid::regclass::text, 'remote index' FROM pinecone.tables WHERE synced_by = 'am' AND mode <> 'local'
-UNION ALL SELECT relid::regclass::text, 'document table' FROM pinecone.doc_tables
-UNION ALL SELECT relid::regclass::text, 'queued writes' FROM pinecone.outbox GROUP BY relid
-UNION ALL SELECT relid::regclass::text, 'queued document writes' FROM pinecone.doc_outbox GROUP BY relid
-UNION ALL SELECT index_relid::regclass::text, 'pending demote' FROM pinecone.pending_demotes
-UNION ALL SELECT index_name, 'Pinecone index to delete' FROM pinecone.pending_cleanups
-UNION ALL SELECT relid::regclass::text, 'quarantined vectors' FROM pinecone.recover_quarantine GROUP BY relid;
-```
-
-- A detached table: `pinecone.attach_storage(tbl)` first, then as a promoted table.
-- A promoted table: `pinecone.demote(tbl)`. Its rows stay in the table; `pinecone.create_index(tbl, col)`
-  builds a native index on it (0.13.0 builds native too).
-- A remote index: `pinecone.demote_index(idx)` rebuilds it as a native index (the worker does it: wait
-  until `pinecone.pending_demotes` is empty), or `DROP INDEX` it.
-- A document table: `pinecone.untrack_docs(tbl)`.
-- Queued writes: let the worker drain them (`pinecone.flush(tbl)`, `pinecone.flush_docs(tbl)`), or
-  `pinecone.outbox_discard(tbl)` what you no longer need. `pinecone.status()` shows what is left.
-- A Pinecone index to delete: the worker deletes it. If it cannot (a parked row, its `last_error` says
-  why), delete the index in Pinecone yourself and the row from `pinecone.pending_cleanups`.
-- Quarantined vectors (`pinecone.recover_from_remote`'s misses, possibly their only copy): copy what you
-  need out of `pinecone.recover_quarantine`, then delete its rows.
-
-A bare OID names a table or index that was dropped: it does not count. Tables registered with `track()` or
-`create_index(engine => 'pgvector')` need nothing: their HNSW indexes stay, as plain pgvector indexes
-queried with `ORDER BY`. Then upgrade as below. The update drops the removed functions, the registry and
-queue tables, the stored API key, and the event triggers that served them; your tables, their rows and
-every index stay.
-
-If 0.14.0 is already installed and the update refuses (`pg_pinecone 0.14.0 serves only the native engine:
-...`, listing what is left; nothing changed), install 0.13.0's files again, restart, undo what the
-message lists, then install 0.14.0 and restart again. A remote index is the exception: `DROP INDEX`
-works on 0.14.0 too, and `pinecone.create_index(tbl, col)` builds the native one after the update.
+1. **Still on 0.13.0, keep what only the extension holds**: `pinecone.attach_storage(tbl)` each detached
+   table (its vectors are only in Pinecone), and copy what you need out of `pinecone.recover_quarantine`
+   (`pinecone.recover_from_remote`'s misses, possibly their only copy). Nothing in Pinecone is deleted; delete
+   what you no longer need there yourself.
+2. **`DROP EXTENSION pg_pinecone CASCADE;`** in every database that has it, before the new library is
+   loaded. It takes the `USING pinecone` indexes, the registry and queue tables, the stored API key and the
+   sync triggers with it. An HNSW index `track()` or `create_index(engine => 'pgvector')` built stays, as a
+   plain pgvector index.
+3. **Install the 0.14.0 files and restart Postgres**, as in steps 1 and 2 [below](#upgrading-from-0140-and-later).
+4. **`CREATE EXTENSION pg_pinecone;`** in each database, then build each index again (`pinecone.create_index(tbl,
+   col)`, on a table 0.13.0 promoted too) and schedule its maintenance again (`pinecone.schedule_maintenance`).
+   `pinecone.doctor()` should report no failure.
 
 Settings: `pinecone.outbox_max_attempts` is now `pinecone.maintenance_max_attempts` (rename it in
 `postgresql.conf` or `ALTER SYSTEM`: 0.14.0 refuses the old name in a `SET`, and the server logs a WARNING for an unknown
@@ -312,13 +285,13 @@ Settings: `pinecone.outbox_max_attempts` is now `pinecone.maintenance_max_attemp
 `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`. `pinecone.doctor()` takes no
 argument any more.
 
-## Upgrading from 0.10.0 and later
+## Upgrading from 0.14.0 and later
 
-In place: no drop, tables keep their indexes. The only downtime is the restart. (From `pinegres`: [below](#upgrading-from-pinegres-090-or-earlier).) On every node, per Postgres major:
+In place: no drop, tables keep their indexes. The only downtime is the restart. (From 0.13.0 or earlier: [a reinstall](#upgrading-to-0140).) On every node, per Postgres major:
 
 1. **Install the new files**: the tarball's library into `pg_config --pkglibdir`, its `.control` and every `.sql` (the install script and the `pg_pinecone--<old>--<new>.sql` upgrade scripts) into `$(pg_config --sharedir)/extension`, or `cargo pgrx install --release`. Delete the old library file first: the running server keeps it mapped, and overwriting it in place (`cp`, `cargo pgrx install`) can crash it (`install -m 755` replaces it safely).
 2. **Restart Postgres** to load the new library. Its worker idles, with one WARNING per database, until step 3 (`worker_version()` shows `compiled` newer than `installed`). Until then the new library serves the old catalog (releases keep that safe, see [contributing](contributing.md#schema-changes-and-upgrade-scripts)), except that a function the release removed errors: do step 3 right after the restart.
-3. **`ALTER EXTENSION pg_pinecone UPDATE;`** as a superuser, in every database that has `pg_pinecone`. Postgres chains the scripts, so 0.10.0 to 0.12.0 works. The worker resumes within a naptime:
+3. **`ALTER EXTENSION pg_pinecone UPDATE;`** as a superuser, in every database that has `pg_pinecone`. Postgres chains the scripts, so 0.14.0 to 0.16.0 works. The worker resumes within a naptime:
 
    ```sql
    SELECT * FROM pinecone.worker_version();   -- compiled = installed, idle = f
@@ -327,7 +300,6 @@ In place: no drop, tables keep their indexes. The only downtime is the restart. 
    `compiled` older than `installed` after the restart means the old library file is still in place: redo step 1.
 
 A changed function signature or default lives in the catalog, so it takes effect at step 3, not at the restart.
-To 0.14.0 from 0.12.x or earlier, [undo the remote state first](#upgrading-to-0140): the update refuses to run over it.
 
 **A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (0.10.0 writes format 3; under `pg_pinecone` nothing older exists, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_pinecone index '...' has format version 1 (this build reads 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `pinecone.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_pinecone UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
 
@@ -349,7 +321,7 @@ Do not update before the restart. With `pg_pinecone` in `shared_preload_librarie
 
 ## Upgrading from pinegres (0.9.0 or earlier)
 
-There is no upgrade path: 0.10.0 renamed the extension (`pinegres` became `pg_pinecone`; schema, settings and access method `pinecone`) and Postgres cannot rename an installed extension. Reinstall: `DROP EXTENSION pinegres CASCADE` (your tables, rows and vector columns stay; the registry, queues, sync triggers and `USING pinegres` indexes go), install `pg_pinecone`, replace `pinegres` by `pg_pinecone` in `shared_preload_libraries`, restart, `CREATE EXTENSION pg_pinecone`, then build each index again (`pinecone.create_index`). From 0.10.0 on, upgrades are [in place](#upgrading-from-0100-and-later).
+There is no upgrade path: 0.10.0 renamed the extension (`pinegres` became `pg_pinecone`; schema, settings and access method `pinecone`) and Postgres cannot rename an installed extension. Reinstall: `DROP EXTENSION pinegres CASCADE` (your tables, rows and vector columns stay; the registry, queues, sync triggers and `USING pinegres` indexes go), install `pg_pinecone`, replace `pinegres` by `pg_pinecone` in `shared_preload_libraries`, restart, `CREATE EXTENSION pg_pinecone`, then build each index again (`pinecone.create_index`). From 0.14.0 on, upgrades are [in place](#upgrading-from-0140-and-later).
 
 ## See also
 

@@ -121,27 +121,8 @@ mod pinecone {
     /// pgvector and the access method's operator classes, indexes this build cannot serve, the
     /// background worker and parked maintenance schedules. Runs as the caller; what the role cannot
     /// see is a `warn`, not a `fail`.
-    #[pg_extern(name = "doctor")]
-    fn doctor_local() -> TableIterator<
-        'static,
-        (
-            name!(check_name, String),
-            name!(status, String),
-            name!(detail, String),
-            name!(hint, Option<String>),
-        ),
-    > {
-        TableIterator::new(doctor::doctor())
-    }
-
-    /// The C symbol (`doctor_wrapper`) of 0.13.0's `doctor(remote)`, which no fresh install
-    /// declares: the old catalog calls it between the restart and `ALTER EXTENSION UPDATE`, and
-    /// the upgrade scripts from 0.12.1 create it. The update drops it. No check makes a request,
-    /// so `remote` is ignored.
-    #[pg_extern(sql = false)]
-    fn doctor(
-        _remote: default!(Option<bool>, true),
-    ) -> TableIterator<
+    #[pg_extern]
+    fn doctor() -> TableIterator<
         'static,
         (
             name!(check_name, String),
@@ -373,8 +354,8 @@ mod pinecone {
     /// the operator class picked from `metric` (`cosine`, `l2` or `ip`). `filter_column` makes the
     /// index `(col, filter_column)`: `smallint`, `integer`, `bigint`, `text` or `varchar`, the one
     /// equality key a scan pushes down. `index_name` defaults to `<table>_<col>_pinecone_idx`.
-    #[pg_extern(name = "create_index")]
-    fn create_native_index(
+    #[pg_extern]
+    fn create_index(
         tbl: PgRelation,
         col: &str,
         metric: default!(&str, "'cosine'"),
@@ -382,56 +363,6 @@ mod pinecone {
         filter_column: default!(Option<&str>, NULL),
     ) {
         crate::create_index::create_index(tbl, col, metric, index_name, filter_column)
-    }
-
-    /// The C symbol (`create_index_wrapper`) of 0.13.0's ten-argument `create_index`, which no
-    /// fresh install declares: the old catalog calls it between the restart and `ALTER EXTENSION
-    /// UPDATE`, and the upgrade scripts from 0.10.0 create it. The update drops it.
-    #[pg_extern(sql = false)]
-    #[allow(clippy::too_many_arguments)]
-    fn create_index(
-        tbl: PgRelation,
-        col: &str,
-        engine: default!(&str, "'native'"),
-        metric: default!(&str, "'cosine'"),
-        index_name: default!(Option<&str>, NULL),
-        pinecone_index: default!(Option<&str>, NULL),
-        pinecone_namespace: default!(Option<&str>, NULL),
-        attach_unchecked: default!(bool, false),
-        filter_column: default!(Option<&str>, NULL),
-        partition_column: default!(Option<&str>, NULL),
-    ) {
-        crate::create_index::create_index_0_13(
-            tbl,
-            col,
-            engine,
-            metric,
-            index_name,
-            pinecone_index,
-            pinecone_namespace,
-            attach_unchecked,
-            filter_column,
-            partition_column,
-        )
-    }
-
-    // The first C functions 0.13.0's sync triggers call on a write (`sql = false`: only the old
-    // catalog declares them). A table still synced to Pinecone after the restart fails its writes
-    // here with the way out, until the update refuses to run over it. The update drops them.
-
-    #[pg_extern(sql = false)]
-    fn _is_recovering(relid: pg_sys::Oid) -> bool {
-        crate::create_index::refuse_synced_table(Some(relid))
-    }
-
-    #[pg_extern(sql = false)]
-    fn _doc_text_over_limit(_value: &str) -> bool {
-        crate::create_index::refuse_synced_table(None)
-    }
-
-    #[pg_extern(sql = false)]
-    fn _partition_namespace_bytes(_prefix: &str, _value: &str) -> i32 {
-        crate::create_index::refuse_synced_table(None)
     }
 
     /// Lists every index registered via `pinecone.schedule_maintenance`, with a
