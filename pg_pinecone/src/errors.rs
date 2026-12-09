@@ -1,6 +1,87 @@
-use pgrx::PgSqlErrorCode;
+use pgrx::{PgSqlErrorCode, pg_sys};
 
-/// Raises a Postgres ERROR with an explicit SQLSTATE and optional DETAIL/HINT:
+/// A Postgres ERROR with a real SQLSTATE: the message says what is wrong, the HINT the next SQL to
+/// run. `error!()` (XX000) is for can't-happen internal errors only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SqlError {
+    pub(crate) code: PgSqlErrorCode,
+    pub(crate) message: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) hint: Option<String>,
+}
+
+impl SqlError {
+    pub(crate) fn new(code: PgSqlErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: None,
+            hint: None,
+        }
+    }
+
+    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub(crate) fn raise(self) -> ! {
+        error_with_code(
+            self.code,
+            self.message,
+            self.detail.as_deref(),
+            self.hint.as_deref(),
+        )
+    }
+}
+
+macro_rules! shorthand {
+    ($($(#[$doc:meta])* $name:ident => $code:ident,)*) => {$(
+        $(#[$doc])*
+        pub(crate) fn $name(message: impl Into<String>) -> SqlError {
+            SqlError::new(PgSqlErrorCode::$code, message)
+        }
+    )*};
+}
+
+shorthand! {
+    /// 22023: bad argument value, shape or unknown name.
+    invalid => ERRCODE_INVALID_PARAMETER_VALUE,
+    /// 22000: vector content (non-finite component, dimension mismatch).
+    bad_data => ERRCODE_DATA_EXCEPTION,
+    /// 55000: indexed, but in the wrong state.
+    wrong_state => ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    /// 0A000: a combination pg_pinecone refuses by design.
+    unsupported => ERRCODE_FEATURE_NOT_SUPPORTED,
+    /// 42501: must own, missing privilege.
+    no_privilege => ERRCODE_INSUFFICIENT_PRIVILEGE,
+    /// 54000: dimension or row-count caps.
+    limit => ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    /// XX002: a native index page the reader cannot trust.
+    corrupt_index => ERRCODE_INDEX_CORRUPTED,
+}
+
+/// `REINDEX INDEX <name>` for `index`, the HINT of every unreadable-index error.
+pub(crate) fn reindex_hint(index: pg_sys::Relation) -> String {
+    // SAFETY: the caller holds `index` open; only its relname is read.
+    let rel = unsafe { pgrx::PgRelation::from_pg(index) };
+    let name = pgrx::spi::quote_qualified_identifier(rel.namespace(), rel.name());
+    format!("REINDEX INDEX {name}")
+}
+
+/// XX002 for a native index page the reader cannot trust.
+pub(crate) fn corrupt_index_error(index: pg_sys::Relation, message: String) -> ! {
+    corrupt_index(message).hint(reindex_hint(index)).raise()
+}
+
+macro_rules! corrupt {
+    ($index:expr, $($arg:tt)+) => {
+        $crate::errors::corrupt_index_error($index, format!($($arg)+))
+    };
+}
+pub(crate) use corrupt;
+
+/// Raises a Postgres ERROR with an explicit SQLSTATE and optional DETAIL/HINT; see [`SqlError`]:
 /// `error!()` is always XX000, and `ereport!()` takes a DETAIL but no HINT.
 pub(crate) fn error_with_code(
     code: PgSqlErrorCode,

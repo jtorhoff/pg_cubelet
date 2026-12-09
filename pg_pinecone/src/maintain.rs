@@ -65,6 +65,13 @@ use std::panic::AssertUnwindSafe;
 
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
+/// 42809: `idx` is not a pg_pinecone access-method index.
+fn not_am_index(message: String) -> ! {
+    errors::SqlError::new(PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, message)
+        .hint("CREATE INDEX ... USING pinecone first")
+        .raise()
+}
+
 use crate::{errors, guard, local::metapage};
 
 extension_sql!(
@@ -197,11 +204,10 @@ extension_sql!(
 /// both error here rather than silently no-op.
 fn require_native_index(idx: &PgRelation, func: &'static str) -> metapage::MetaPage {
     if !is_pg_pinecone_am_index(idx) {
-        error!(
-            "{func}: \"{}\" is not a pg_pinecone access-method index — CREATE INDEX ... USING pinecone \
-             first",
+        not_am_index(format!(
+            "{func}: \"{}\" is not a pg_pinecone access-method index",
             idx.name()
-        );
+        ));
     }
     let meta = metapage::read(idx.as_ptr());
     if !meta.mode.is_native() {
@@ -261,11 +267,13 @@ fn require_table_owner(idx: &PgRelation, func: &str) {
     let owns =
         unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, table_relid, caller) };
     if !owns {
-        error!(
+        errors::no_privilege(format!(
             "{func}: must own \"{}\"'s underlying table (or be superuser) to schedule \
              maintenance on it",
             idx.name()
-        );
+        ))
+        .hint("run it as the table's owner or a superuser")
+        .raise();
     }
 }
 
@@ -282,10 +290,12 @@ fn require_table_owner(idx: &PgRelation, func: &str) {
 fn require_readable(idx: &PgRelation, func: &str) {
     let table_relid = unsafe { pg_sys::IndexGetRelation(idx.oid(), false) };
     if !crate::catalog::has_select_privilege(table_relid) {
-        error!(
+        errors::no_privilege(format!(
             "{func}: insufficient privilege — SELECT on \"{}\"'s underlying table is required",
             idx.name()
-        );
+        ))
+        .hint("GRANT SELECT on the underlying table to this role")
+        .raise();
     }
 }
 
@@ -333,10 +343,10 @@ pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
 /// `AccessShareLock`, so a REINDEX finishes first.
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
     if !is_pg_pinecone_am_index(&idx) {
-        error!(
+        not_am_index(format!(
             "pinecone.index_format: \"{}\" is not a pg_pinecone access-method index",
             idx.name()
-        );
+        ));
     }
     let idx =
         unsafe { PgRelation::with_lock(idx.oid(), pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
@@ -383,10 +393,10 @@ pub(crate) fn index_calibration(
     i32,
 ) {
     if !is_pg_pinecone_am_index(&idx) {
-        error!(
+        not_am_index(format!(
             "pinecone.index_calibration: \"{}\" is not a pg_pinecone access-method index",
             idx.name()
-        );
+        ));
     }
     require_readable(&idx, "pinecone.index_calibration");
     let idx =
@@ -490,6 +500,7 @@ pub(crate) fn rebuild_native_indexes(
         match rebuilt {
             Ok(Ok(())) => Reindexed::Rebuilt,
             Ok(Err(e)) => {
+                // internal
                 error!("pinecone.reindex_native_indexes: REINDEX INDEX {name} failed: {e}")
             }
             Err(gone) if gone.names_a_missing_relation() => Reindexed::Skipped,
@@ -526,10 +537,12 @@ pub(crate) fn schedule_maintenance(idx: PgRelation, drift_threshold: f64) {
     require_native_index(&idx, "pinecone.schedule_maintenance");
     require_table_owner(&idx, "pinecone.schedule_maintenance");
     if !(drift_threshold > 0.0 && drift_threshold <= 1.0) {
-        error!(
-            "pinecone.schedule_maintenance: drift_threshold must be in the range (0, 1] — got \
+        errors::invalid(format!(
+            "pinecone.schedule_maintenance: drift_threshold must be in the range (0, 1], got \
              {drift_threshold}"
-        );
+        ))
+        .hint("pass a drift_threshold between 0 (exclusive) and 1, e.g. 0.2")
+        .raise();
     }
     Spi::run_with_args(
         "INSERT INTO pinecone.index_maintenance (index_relid, drift_threshold, scheduled_by) \

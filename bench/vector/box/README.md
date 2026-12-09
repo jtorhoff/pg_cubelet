@@ -32,6 +32,7 @@ $B/vector/box/step.sh prep   $B/vector/box/phase.sh prep     # k-means and groun
 | Phase | What |
 |---|---|
 | `local_1m`, `c1`, `c2`, `ext`, `ext_model` | `local_1m_0.10.yaml`, `residual-c1-0.10.yaml`, `residual-c2-0.10.yaml`, `residual-ext-0.10.yaml`, `residual-ext-model.yaml` (its mode-L system alone) |
+| `cost_prep`, `cost_smoke`, `cost_1m` | `native_cost_selectivity_wikidpr.yaml` (planner vs forced L/H native scan per key fraction; PostgreSQL 18 after `pg18_install`) and its rehearsal `smoke-native-cost.yaml` |
 
 ## Kernel microbench
 
@@ -95,6 +96,12 @@ On the box: `$B/vector/box/install-pg_pinecone.sh`, `$B/vector/box/setup-box.sh`
 `configs/overram_1m.yaml` against the PostgreSQL 17 unit of `overram-pg.sh` (cgroup v2, no swap), uncapped and at 4G, with the 0.10.0 pg17 tarball. The harness's `hooks` lower the unit's `MemoryMax` after each index build and lift it after the sweep. Facts: `BOX-2026-10-22-overram.md`; results: `../REPORT-overram.md`.
 
 As the filtered halfvec session, with the pg17 tarball only, then on the box: `$S setup bash -c "$B/vector/box/install-pg_pinecone.sh && $B/vector/box/setup-box.sh"` (detached: `setup-box.sh` leaves `sar` running), `$S ovr $P data overram_prep overram_smoke overram_1m` (about 25 min), `BOX_LABEL=<date>-overram $P settings`; copy off and check before `teardown.sh`.
+
+## Mixed-load session
+
+`configs/mixed_1m.yaml` on the harness's own PostgreSQL 17 (durability and autovacuum back on), with the 0.13.0 pg17 tarball (`PG_PINECONE_VERSION=0.13.0`): no load, then 500 TPS of OLTP plus 50 vector updates/s, then 4x that (`harness/load.py`). As the over-RAM session, then `$S mixed $P data mixed_prep mixed_smoke mixed_1m`, `BOX_LABEL=<date>-mixed $P settings`; copy off and check before `teardown.sh`.
+
+The run of `../REPORT-mixed.md` puts the harness on its own box: provision a second one with `INSTANCE_TYPE=c6id.8xlarge` (it needs an instance-store NVMe), allow its security group to the server's on TCP 55434, start the server with `box/mixed-pg.sh start <client private IP>/32`, then on the client `echo "export MIXED_PG_HOST=<server private IP>" >> ~/.bench-env` and `$S split $P data mixed_prep mixed_split_smoke mixed_split` (about 1 h with the download). `BOX_LABEL=<date>-split-client $P settings` writes to `/data/raw`. Revoke the cross-group rule before `teardown.sh`, or the server's group cannot be deleted. A run killed mid-sweep can leave a backend on the server that blocks the next run's `DROP DATABASE` until it finishes.
 
 ## Teardown
 

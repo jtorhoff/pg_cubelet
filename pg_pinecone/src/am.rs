@@ -15,8 +15,11 @@ use pgrx::{
     spi::{Spi, quote_identifier, quote_qualified_identifier},
 };
 
-use crate::catalog;
 use crate::local::metapage::{self, MetaPage};
+use crate::{
+    catalog,
+    errors::{self, SqlError},
+};
 
 /// `SHOW pinecone.am_enabled`'s default — the AM planner-visibility kill
 /// switch: when off, [`amcostestimate`] reports
@@ -240,6 +243,7 @@ fn install_opclasses() {
             "CREATE OPERATOR CLASS {opclass} FOR TYPE {vector_type} USING pinecone AS \
              OPERATOR 1 {ns_ident}.{op} ({vector_type}, {vector_type}) FOR ORDER BY float_ops"
         ))
+        // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class {opclass}: {e}"));
         made.push(opclass);
     }
@@ -250,6 +254,7 @@ fn install_opclasses() {
     let new_family = !opfamily_exists("integer_ops");
     if new_family {
         Spi::run("CREATE OPERATOR FAMILY integer_ops USING pinecone").unwrap_or_else(|e| {
+            // internal
             error!("pg_pinecone: failed to create operator family integer_ops: {e}")
         });
         made.push("integer_ops");
@@ -266,6 +271,7 @@ fn install_opclasses() {
             "CREATE OPERATOR CLASS {opclass} DEFAULT FOR TYPE {ty} USING pinecone \
              FAMILY integer_ops AS OPERATOR 1 = ({ty}, {ty})"
         ))
+        // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class {opclass}: {e}"));
         made.push(opclass);
     }
@@ -276,6 +282,7 @@ fn install_opclasses() {
              OPERATOR 1 = (int4, int2), OPERATOR 1 = (int4, int8), \
              OPERATOR 1 = (int8, int2), OPERATOR 1 = (int8, int4)",
         )
+        // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to add cross-type integer operators: {e}"));
     }
     if !opclass_exists("text_ops") {
@@ -283,6 +290,7 @@ fn install_opclasses() {
             "CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text USING pinecone AS \
              OPERATOR 1 = (text, text)",
         )
+        // internal
         .unwrap_or_else(|e| error!("pg_pinecone: failed to create operator class text_ops: {e}"));
         made.push("text_ops");
     }
@@ -364,6 +372,7 @@ fn join_extension(names: &[&str]) {
             "ALTER EXTENSION pg_pinecone ADD {kind} {object} USING pinecone"
         ))
         .unwrap_or_else(|e| {
+            // internal
             error!("pg_pinecone: failed to add {kind} {object} to the extension: {e}")
         });
     }
@@ -440,10 +449,11 @@ fn metric_for_opclass(opclass: &str) -> crate::local::metric::Metric {
         "vector_cosine_ops" => "cosine",
         "vector_l2_ops" => "l2",
         "vector_ip_ops" => "ip",
-        other => error!(
-            "pg_pinecone: operator class '{other}' is not supported by the pg_pinecone access method — \
-             use vector_cosine_ops, vector_l2_ops, or vector_ip_ops"
-        ),
+        other => errors::unsupported(format!(
+            "pg_pinecone: operator class '{other}' is not supported by the pg_pinecone access method"
+        ))
+        .hint("use vector_cosine_ops, vector_l2_ops, or vector_ip_ops")
+        .raise(),
     };
     crate::local::metric::Metric::from_opclass_metric(metric)
 }
@@ -468,13 +478,16 @@ pub(crate) fn reject_nondeterministic_filter_collation(
     display: &str,
 ) {
     if !is_deterministic {
-        error!(
-            "pg_pinecone: filter column \"{column}\" of {display} uses a nondeterministic collation \
-             — a pg_pinecone filter column's stored value is a hash of its exact bytes, and \
+        errors::unsupported(format!(
+            "pg_pinecone: filter column \"{column}\" of {display} uses a nondeterministic collation"
+        ))
+        .hint(
+            "a pg_pinecone filter column's stored value is a hash of its exact bytes, and \
              nondeterministic collation equality (\"equal but not byte-identical\", e.g. ICU \
              case/accent-insensitive) can never be honored by a byte hash; use a deterministic \
-             collation (the default, or any COLLATE without ICU's deterministic=false)"
-        );
+             collation (the default, or any COLLATE without ICU's deterministic=false)",
+        )
+        .raise();
     }
 }
 
@@ -493,13 +506,16 @@ unsafe fn validate_filter_column(
         }
         let f_attnum = (*index_info).ii_IndexAttrNumbers[1];
         if f_attnum <= 0 {
-            error!(
-                "pg_pinecone: a pg_pinecone filter column must be a plain column, not an expression"
-            );
+            errors::unsupported(
+                "pg_pinecone: a pg_pinecone filter column must be a plain column, not an expression",
+            )
+            .hint("index a plain column, not an expression")
+            .raise();
         }
         let fcol = columns
             .iter()
             .find(|c| c.attnum == f_attnum)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: filter column not found on {display}"));
         let kind = match fcol.type_name.as_str() {
             "int2" => metapage::FilterKind::Int2,
@@ -525,11 +541,15 @@ unsafe fn validate_filter_column(
                 reject_nondeterministic_filter_collation(is_deterministic, &fcol.name, display);
                 metapage::FilterKind::Text
             }
-            other => error!(
-                "pg_pinecone: filter column \"{}\" of {display} has type {other} — a pg_pinecone \
-                     filter column must be smallint, integer, bigint, text, or varchar",
-                fcol.name
-            ),
+            other => SqlError::new(
+                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+                format!(
+                    "pg_pinecone: filter column \"{}\" of {display} has type {other}",
+                    fcol.name
+                ),
+            )
+            .hint("a pg_pinecone filter column must be smallint, integer, bigint, text, or varchar")
+            .raise(),
         };
         Some(crate::local::build::FilterSpec {
             heap_attnum: f_attnum,
@@ -608,31 +628,37 @@ unsafe extern "C-unwind" fn ambuild(
         // columns before ambuild ever runs).
         let n_key_atts = (*index_info).ii_NumIndexKeyAttrs;
         if !(1..=2).contains(&n_key_atts) {
-            error!(
+            errors::invalid(format!(
                 "pg_pinecone: the pg_pinecone access method supports one vector column plus at most one \
-                 filter column — CREATE INDEX ... USING pinecone (embedding <opclass>[, \
-                 filter_column]) — got {n_key_atts} columns"
-            );
+                 filter column, got {n_key_atts} columns"
+            ))
+            .hint("CREATE INDEX ... USING pinecone (embedding <opclass>[, filter_column])")
+            .raise();
         }
         let attnum = (*index_info).ii_IndexAttrNumbers[0];
         if attnum <= 0 {
-            error!(
+            errors::unsupported(
                 "pg_pinecone: the pg_pinecone access method only supports a plain indexed column, not an \
-                 expression"
-            );
+                 expression",
+            )
+            .hint("index a plain column, not an expression")
+            .raise();
         }
         // Partial indexes: `ii_Predicate` is never evaluated — the build
         // and `aminsert` index every row regardless of any `WHERE` clause —
         // so a `CREATE INDEX ... WHERE ...` would silently behave as a full
         // index while looking like a partial one. Rejected at DDL time.
         if !(*index_info).ii_Predicate.is_null() {
-            error!(
+            errors::unsupported(
                 "pg_pinecone: partial indexes (CREATE INDEX ... WHERE ...) are not supported by the \
-                 pg_pinecone access method — the predicate would never actually be evaluated"
-            );
+                 pg_pinecone access method",
+            )
+            .hint("drop the WHERE clause: the predicate would never actually be evaluated")
+            .raise();
         }
 
         let (schema, table) = catalog::resolve_table_name(heap_relid)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: could not resolve the indexed table's name"));
         let display = format!("{schema}.{table}");
 
@@ -640,31 +666,47 @@ unsafe extern "C-unwind" fn ambuild(
         let column = columns
             .iter()
             .find(|c| c.attnum == attnum)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: indexed column not found on {display}"));
         if column.type_name != "vector" {
             if n_key_atts == 2 {
-                error!(
-                    "pg_pinecone: column \"{}\" of {display} has type {}, not vector — a pg_pinecone \
-                     index's FIRST column must be the vector column; the filter column comes \
-                     second",
-                    column.name, column.type_name
-                );
+                SqlError::new(
+                    PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+                    format!(
+                        "pg_pinecone: column \"{}\" of {display} has type {}, not vector",
+                        column.name, column.type_name
+                    ),
+                )
+                .hint(
+                    "a pg_pinecone index's FIRST column must be the vector column; the filter \
+                     column comes second",
+                )
+                .raise();
             }
-            error!(
-                "pg_pinecone: column \"{}\" of {display} has type {}, not vector",
-                column.name, column.type_name
-            );
+            SqlError::new(
+                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+                format!(
+                    "pg_pinecone: column \"{}\" of {display} has type {}, not vector",
+                    column.name, column.type_name
+                ),
+            )
+            .raise();
         }
         let dimension = catalog::vector_dimension(heap_relid, &column.name);
         if dimension <= 0 {
-            error!(
-                "pg_pinecone: column \"{}\" of {display} has an undeclared vector dimension — \
-                 declare it as vector(n), e.g. vector(1536)",
-                column.name
-            );
+            SqlError::new(
+                PgSqlErrorCode::ERRCODE_INVALID_TABLE_DEFINITION,
+                format!(
+                    "pg_pinecone: column \"{}\" of {display} has an undeclared vector dimension",
+                    column.name
+                ),
+            )
+            .hint("declare it as vector(n), e.g. vector(1536)")
+            .raise();
         }
 
         let opclass = catalog::index_first_opclass_name(index_relid)
+            // internal
             .unwrap_or_else(|| error!("pg_pinecone: could not resolve {display}'s operator class"));
         let metric = metric_for_opclass(&opclass);
 
@@ -679,10 +721,12 @@ unsafe extern "C-unwind" fn ambuild(
         // interplay between the k-means training set and the catch-up
         // inserts is unvalidated. Honest rejection beats subtle corruption.
         if (*index_info).ii_Concurrent {
-            error!(
+            errors::unsupported(
                 "pg_pinecone: CREATE INDEX CONCURRENTLY / REINDEX CONCURRENTLY is not supported \
-                 for a pg_pinecone index — use a plain CREATE INDEX/REINDEX instead"
-            );
+                 for a pg_pinecone index",
+            )
+            .hint("use a plain CREATE INDEX/REINDEX instead")
+            .raise();
         }
         // The optional filter key column: validated at DDL time.
         let filter = validate_filter_column(heap, index_info, &columns, &display);
@@ -1000,6 +1044,12 @@ unsafe extern "C-unwind" fn amcostestimate(
             *index_total_cost = pg_sys::disable_cost;
             return;
         }
+        // A pushed key (an `indexclauses` entry) scans with the 0.9.0 pool and the ramped lists.
+        let pushed_key = !(*path).indexclauses.is_null();
+        let planned = (pushed_key && meta.has_filter() && !meta.is_flat)
+            .then(|| planned_key_value(path))
+            .flatten()
+            .map(|value| crate::local::scan::planned_filtered_mode(index_rel, &meta, value));
         pg_sys::index_close(index_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
 
         let costs = crate::local::cost::PlannerCosts::current();
@@ -1011,9 +1061,14 @@ unsafe extern "C-unwind" fn amcostestimate(
         } else {
             meta.total_vectors as f64 + meta.inserted_since_build as f64
         };
-        // A pushed key (an `indexclauses` entry) scans with the 0.9.0 pool and the ramped lists.
-        let pushed_key = !(*path).indexclauses.is_null();
-        let (pool_rows, nprobe) = crate::local::scan::planned_pool_and_nprobe(&meta, pushed_key);
+        // Mode L reads every list and rescores every match.
+        let (pool_rows, nprobe) = match planned {
+            Some((true, fraction)) => ((fraction * rows).ceil() as u32, meta.n_lists),
+            _ => crate::local::scan::planned_pool_and_nprobe(&meta, pushed_key),
+        };
+        if let Some((_, fraction)) = planned {
+            *index_selectivity = fraction.clamp(0.0, 1.0);
+        }
         let pool = crate::local::cost::rescore_pool(pool_rows, rows);
         // The planner's own Mackert–Lohman estimator — how many
         // physical page reads `pool` random heap fetches actually
@@ -1033,6 +1088,51 @@ unsafe extern "C-unwind" fn amcostestimate(
         *index_startup_cost = startup;
         *index_total_cost = total;
         *index_pages = pages;
+    }
+}
+
+/// The sketch value of a pushed key the planner can see: every index clause compares the filter
+/// column with a non-NULL `Const` of one value. `None` otherwise (a `Param` in a generic plan,
+/// two different values), which keeps the key-blind price.
+unsafe fn planned_key_value(path: *mut pg_sys::IndexPath) -> Option<i64> {
+    use crate::local::metapage::FilterKind;
+    use pg_sys::NodeTag::{T_Const, T_OpExpr, T_RelabelType};
+    use pg_sys::PgNode;
+    use pgrx::PgList;
+    let is_a = |node: *mut pg_sys::Node, tag| unsafe { pg_sys::Node::is_a_ptr(node, tag) };
+    unsafe {
+        let mut value = None;
+        for clause in PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr() {
+            for rinfo in PgList::<pg_sys::RestrictInfo>::from_pg((*clause).indexquals).iter_ptr() {
+                let expr = (*rinfo).clause.cast::<pg_sys::Node>();
+                if !is_a(expr, T_OpExpr) {
+                    return None;
+                }
+                let args = PgList::<pg_sys::Node>::from_pg((*expr.cast::<pg_sys::OpExpr>()).args);
+                let konst = args.iter_ptr().find_map(|mut arg| {
+                    while is_a(arg, T_RelabelType) {
+                        arg = (*arg.cast::<pg_sys::RelabelType>()).arg.cast();
+                    }
+                    is_a(arg, T_Const).then(|| arg.cast::<pg_sys::Const>())
+                })?;
+                if (*konst).constisnull {
+                    return None;
+                }
+                let kind = match (*konst).consttype {
+                    pg_sys::INT2OID => FilterKind::Int2,
+                    pg_sys::INT4OID => FilterKind::Int4,
+                    pg_sys::INT8OID => FilterKind::Int8,
+                    pg_sys::TEXTOID | pg_sys::VARCHAROID => FilterKind::Text,
+                    _ => return None,
+                };
+                let v = kind.datum_to_value((*konst).constvalue);
+                match value {
+                    Some(prev) if prev != v => return None,
+                    _ => value = Some(v),
+                }
+            }
+        }
+        value
     }
 }
 
@@ -1068,11 +1168,15 @@ unsafe extern "C-unwind" fn ambeginscan(
         // than lazily on the first `amgettuple` call — the loud backstop if
         // a plan with every alternative disabled picks this index anyway.
         if norderbys != 1 {
-            error!(
+            errors::unsupported(format!(
                 "pg_pinecone: the pg_pinecone access method only supports plans with exactly one ORDER BY \
-                 <column> <op> <vector> clause, got {norderbys} — for a filtered query keep the \
-                 ORDER BY and add the equality condition on the index's filter column"
-            );
+                 <column> <op> <vector> clause, got {norderbys}"
+            ))
+            .hint(
+                "for a filtered query keep the ORDER BY and add the equality condition on the \
+                 index's filter column",
+            )
+            .raise();
         }
         let scan = pg_sys::RelationGetIndexScan(index, nkeys, norderbys);
         // Forced or chosen, a scan of an index this build cannot read is an error, not a wrong

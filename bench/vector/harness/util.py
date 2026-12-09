@@ -170,7 +170,7 @@ class RssSampler:
     CREATE INDEX. Good enough as a directional signal, not a precise figure.
     """
 
-    def __init__(self, pid: int, interval_s: float = 0.2):
+    def __init__(self, pid: int | None, interval_s: float = 0.2):
         self.pid = pid
         self.interval_s = interval_s
         self.peak_bytes = 0
@@ -178,6 +178,8 @@ class RssSampler:
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _sample_once(self) -> int:
+        if self.pid is None:
+            return 0
         try:
             out = subprocess.run(
                 ["ps", "-o", "rss=", "-p", str(self.pid)],
@@ -201,6 +203,14 @@ class RssSampler:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join(timeout=2)
+
+
+def local_backend_pid(conn) -> int | None:
+    """The backend's pid when the server runs on this machine, else None: `ps` here cannot see a remote backend."""
+    host = conn.info.host or ""
+    if host.startswith("/") or host in ("localhost", "127.0.0.1", "::1"):
+        return one(conn.execute("SELECT pg_backend_pid()"))[0]
+    return None
 
 
 def percentile(sorted_values, p: float) -> float:
