@@ -9,6 +9,7 @@ import logging
 import os
 import platform
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -16,12 +17,14 @@ import numpy as np
 from . import churn as churn_mod
 from . import datasets as ds_mod
 from . import groundtruth as gt_mod
+from . import load as load_mod
 from . import loader as loader_mod
 from . import metrics as metrics_mod
 from . import sift as sift_mod
 from .pgctl import PgInstance
 from .systems import default_systems
-from .util import bench_content_hash, bytes_hash, git_dirty, git_sha, one, sanitize_for_json, stable_hash, timed
+from .util import (bench_content_hash, bytes_hash, git_dirty, git_sha, one, sanitize_for_json, stable_hash, timed,
+                   trusted)
 
 log = logging.getLogger(__name__)
 RESULTS_DIR = Path(os.environ.get("BENCH_RESULTS_DIR") or Path(__file__).resolve().parent.parent / "results")
@@ -401,6 +404,9 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                        for s in systems)
     if uses_halfvec and cfg.get("churn", {}).get("enabled"):
         raise ValueError("halfvec comparison does not support the churn workload")
+    bg_load = load_mod.normalize(cfg["background_load"]) if cfg.get("background_load") else None
+    if bg_load and uses_halfvec:
+        raise ValueError("background_load supports FP32 heaps only")
     # `fp32_column_storage: plain` keeps a 768d FP32 vector (3,080 bytes) in the heap tuple instead of
     # pgvector's default out-of-line TOAST, which an FP16 vector (1,544 bytes) never needs: without it the
     # FP32-heap arms pay a TOAST fetch per vector read that the FP16 heap does not.
@@ -588,6 +594,9 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
         # Delayed import to avoid a cycle at module load time.
         from . import workloads as wl_mod
 
+        if bg_load:
+            wl_mod.BACKGROUND_LOAD = dict(bg_load, n_rows=n_rows)
+
         hardness_check = {}
         system_results = {}
         # Incremental checkpoint state: `hardness_check`/`system_results` (and
@@ -640,6 +649,21 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             if "calibration" in build:
                 log.info("  calibration: %s", build["calibration"])
             hook_runs["before_measure"] = _run_hook(hooks.get("before_measure"), system.name)
+            if bg_load:
+                with pg.connect() as conn:
+                    load_mod.setup_oltp(conn, bg_load["oltp_scale"])
+            if cfg.get("settle_after_build"):
+                with pg.connect() as conn:
+                    conn.execute(trusted(f"VACUUM ANALYZE {table}"))
+                    conn.execute("CHECKPOINT")
+            load_baseline = None
+            if bg_load:
+                assert wl_mod.BACKGROUND_LOAD is not None
+                with load_mod.BackgroundLoad(wl_mod.BACKGROUND_LOAD, pg.dsn(), table, COLUMN, n_rows) as bl:
+                    t0 = time.perf_counter()
+                    time.sleep(bg_load["baseline_seconds"])
+                    load_baseline = bl.stats(t0, time.perf_counter())
+                log.info("  load alone: %s", load_baseline)
             if hooks:
                 build["hooks"] = hook_runs
             expected_index = system.index_name(table)
@@ -712,6 +736,8 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             system_results[system.name] = dict(kind=system.kind, build_params=system.build_params,
                                                  build=build, unfiltered=unfiltered_result,
                                                  filtered=filtered_result)
+            if load_baseline is not None:
+                system_results[system.name]["load_baseline"] = load_baseline
             if uses_halfvec:
                 system_results[system.name].update(storage_type=system.storage_type,
                                                    index_type=system.index_type,
@@ -772,7 +798,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                         where_clause=where, n_conns_list=n_conns_sys, warmup_n=warmup_n,
                         iterative_scan_values=system.filtered_iterative_scan_values,
                         expected_index=expected_index, n_rows=n_rows,
-                        force_seqscan=force_seqscan,
+                        force_seqscan=force_seqscan, force_index=system.force_index,
                         min_throughput_seconds=min_throughput_seconds,
                         pg_pinecone_mode_ctx=filtered_pg_pinecone_ctx,
                         halfvec_ground_truth=(filtered_half_truth.get(col) if mode_name == "out_region"
@@ -782,7 +808,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                                              recall_key=("recall_halfvec_truth" if system.index_type == "halfvec"
                                                          else "recall"))
                     forced = None
-                    if not force_seqscan and _all_seqscan(mode_sweep):
+                    if not force_seqscan and not system.force_index and _all_seqscan(mode_sweep):
                         # The default planner never
                         # chose the index for ANY point in this sweep -- run the
                         # SAME grid again with enable_seqscan=off so the report

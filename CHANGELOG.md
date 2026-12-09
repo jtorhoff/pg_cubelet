@@ -34,6 +34,27 @@
   tarballs, the SBOM, the PGXN upload or Docker images anymore.
 - **No more Postgres.app package.** Releases no longer include the Postgres.app installer
   (`pg_pinecone-pg18-<version>.pkg`).
+- **`pinecone.mode_l_threshold` defaults to `0.01` (was `0.03`).** A native filtered scan whose key matches
+  1 to 3 % of rows now takes the IVF path (mode H) instead of the exact filter-first scan (mode L), whose cost
+  grows with the matching rows. On 1M x 768-d (GCP `n2-highmem-16`, PostgreSQL 17.12 release, Cohere and wiki_dpr)
+  a 2 % key fell from 96 to 143 ms p50 to 16 to 25 ms, at recall 0.994 to 1.000; the worst cell (a 1.02 %
+  correlated key queried from outside its region) reads 0.976. Mean p50 over the 18 cells per corpus fell from
+  57 / 45 ms to 27 / 22 ms. Keys at or below 1 % keep the exact scan (mode H fell to 0.914 at 0.5 %).
+  `SET pinecone.mode_l_threshold = 0.03` restores the old routing. No catalog change.
+- **The planner prices a native index's constant filter key by its selectivity.** It used to give a 1 %
+  and a 10 % key the same cost, so it could pick the exact filter-first scan (mode L) where the sequential
+  scan was faster (1M x 768-d, 1 % key: 33 to 34 ms against 17 to 20 ms). `amcostestimate` now reads the
+  stats sketch the scan reads and prices the mode the scan will pick; a `$1` in a generic plan keeps the old
+  price. No catalog or on-disk change.
+- **Errors carry a real SQLSTATE and a HINT.** A user-facing error used to be `XX000` with the fix appended
+  to the message after ` — `; it now has the SQLSTATE of its class (22023 bad argument, 22000 bad vector,
+  55000 wrong state, 0A000 unsupported, 42501 privilege, 42703/42804/42809 missing column, wrong type, not a
+  pg_pinecone index, 54000 limits, XX002 corrupt native index, whose HINT is `REINDEX INDEX <name>`) and the
+  fix as the HINT line. The message prefix is unchanged. **Upgrade note:** an application that matches on
+  SQLSTATE `XX000` or on the full message text (including the ` — do X` tail) should match on the new
+  SQLSTATE or the prefix instead; [reference.md](docs/reference.md#errors) lists them. No catalog change.
+- **`COMMENT ON` the public SQL API.** Every public function and table in schema `pinecone` has a one-line
+  comment with an example call, so `\df+`, `\dt+` and `obj_description()` describe it.
 
 ## 0.13.0 — 2026-11-16
 

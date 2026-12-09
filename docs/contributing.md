@@ -129,6 +129,28 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
 CI does not run the drill; it runs by hand. Until a release follows 0.14.0 there is no base: `pick-base.py derive`
 prints nothing.
 
+## Errors
+
+A user-facing error is an `errors::SqlError`: a real SQLSTATE, a message that says what is wrong, and a
+HINT that names the next SQL to run. `error!()` raises XX000 and is only for can't-happen internals
+(extension-owned SQL failing, a catalog lookup that cannot miss); mark each one `// internal` on the line
+above. `scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `error!()`, on
+`ereport!(ERROR, ..)` (a WARNING/NOTICE with a SQLSTATE is fine) and on `error_with_hint()`.
+
+| Class | SQLSTATE | Constructor | Example |
+|---|---|---|---|
+| bad argument value or unknown name | 22023 | `invalid` | `metric 'bogus' is not supported` |
+| vector content (dimension, non-finite) | 22000 | `bad_data` | `cannot index a vector with a non-finite value` |
+| indexed, but in the wrong state | 55000 | `wrong_state` | `index metapage has unknown version` |
+| refused by design | 0A000 | `unsupported` | `partial indexes are not supported` |
+| privilege | 42501 | `no_privilege` | `must own the table` |
+| dimension or row caps | 54000 | `limit` | `supports at most N dimensions` |
+| unreadable native index page | XX002 | `corrupt_index` | `corrupt list page`; the HINT is `REINDEX INDEX <name>` |
+
+A shape Postgres already names keeps its code (42703 missing column, 42804 wrong type, 42809 wrong relation
+kind), not `invalid`. Keep the prefix (`pinecone.create_index: ...`) in the message, since docs and tests key
+on it; the fix, which used to follow ` — `, is the HINT.
+
 ## Provenance
 
 The quantiser and scan algorithms are implemented from their published papers, not from anyone's code. A

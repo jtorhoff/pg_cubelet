@@ -1,31 +1,46 @@
 //! `pinecone.create_index`: a native index on a vector column in one call, with the operator class
 //! of the metric and the optional filter column.
 
-use pgrx::{PgRelation, prelude::*, spi::Spi};
+use pgrx::{PgRelation, PgSqlErrorCode, prelude::*, spi::Spi};
 
-use crate::{catalog, local::metapage};
+use crate::{
+    catalog,
+    errors::{SqlError, invalid},
+    local::metapage,
+};
 
 fn opclass_for_metric(metric: &str) -> &'static str {
     match metric {
         "cosine" => "vector_cosine_ops",
         "l2" => "vector_l2_ops",
         "ip" => "vector_ip_ops",
-        other => error!(
-            "pinecone.create_index: metric '{other}' is not supported — must be 'cosine', 'l2', or 'ip'"
-        ),
+        other => invalid(format!(
+            "pinecone.create_index: metric '{other}' is not supported"
+        ))
+        .hint("pass metric => 'cosine', 'l2', or 'ip'")
+        .raise(),
     }
 }
 
 /// `filter_column`: an equality operator class has to exist for its type.
 fn require_filter_column(relid: pg_sys::Oid, display: &str, column: &str) {
     let column_type = catalog::column_type(relid, column).unwrap_or_else(|| {
-        error!("pinecone.create_index: filter column \"{column}\" not found on {display}")
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
+            format!("pinecone.create_index: filter column \"{column}\" not found on {display}"),
+        )
+        .raise()
     });
     if metapage::FilterKind::from_typname(&column_type).is_none() {
-        error!(
-            "pinecone.create_index: filter column \"{column}\" of {display} has type {column_type} \
-             — a pg_pinecone filter column must be smallint, integer, bigint, text, or varchar"
-        );
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            format!(
+                "pinecone.create_index: filter column \"{column}\" of {display} has type \
+                 {column_type}"
+            ),
+        )
+        .hint("a pg_pinecone filter column must be smallint, integer, bigint, text, or varchar")
+        .raise();
     }
 }
 
@@ -55,12 +70,21 @@ pub(crate) fn create_index(
     let display = catalog::display_name(&tbl);
 
     let column_type = catalog::column_type(relid, col).unwrap_or_else(|| {
-        error!("pinecone.create_index: column \"{col}\" not found on {display}")
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
+            format!("pinecone.create_index: column \"{col}\" not found on {display}"),
+        )
+        .raise()
     });
     if column_type != "vector" {
-        error!(
-            "pinecone.create_index: column \"{col}\" of {display} has type {column_type}, not vector"
-        );
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            format!(
+                "pinecone.create_index: column \"{col}\" of {display} has type {column_type}, not vector"
+            ),
+        )
+        .hint("pass a vector(n) column")
+        .raise();
     }
     if let Some(column) = filter_column {
         require_filter_column(relid, &display, column);
@@ -91,5 +115,6 @@ pub(crate) fn create_index(
     Spi::run(&format!(
         "CREATE INDEX {name_ident} ON {table_ident} USING pinecone ({col_ident} {opclass}{filter_key})"
     ))
+    // internal
     .unwrap_or_else(|e| error!("pinecone.create_index: {e}"));
 }

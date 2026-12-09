@@ -126,7 +126,8 @@ pub(crate) unsafe fn ambulkdelete_local(
                 vacuum_delay();
                 hops += 1;
                 if hops > max_hops {
-                    error!(
+                    crate::errors::corrupt!(
+                        index,
                         "pg_pinecone: list page chain exceeds the relation's own block count — cyclic \
                          or corrupt chain"
                     );
@@ -179,7 +180,8 @@ pub(crate) unsafe fn read_list_heads(
             pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
-                error!(
+                crate::errors::corrupt!(
+                    index,
                     "pg_pinecone: centroid directory chain exceeds the relation's own block count — \
                      cyclic or corrupt chain"
                 );
@@ -202,7 +204,10 @@ pub(crate) unsafe fn read_list_heads(
                     // Unlock/release before erroring — see `scan::cached_directory`'s identical
                     // comment.
                     pg_sys::UnlockReleaseBuffer(buffer);
-                    error!("pg_pinecone: corrupt directory page at block {block} — {problem}");
+                    crate::errors::corrupt!(
+                        index,
+                        "pg_pinecone: corrupt directory page at block {block} — {problem}"
+                    );
                 }
             };
             let next_block = dir_page.next_block;
@@ -211,7 +216,8 @@ pub(crate) unsafe fn read_list_heads(
             for i in 0..dir_page.n_entries {
                 if out.len() >= meta.n_lists as usize {
                     pg_sys::UnlockReleaseBuffer(buffer);
-                    error!(
+                    crate::errors::corrupt!(
+                        index,
                         "pg_pinecone: corrupt centroid directory — more entries across its pages than \
                          the metapage's n_lists ({})",
                         meta.n_lists
@@ -272,7 +278,10 @@ unsafe fn sweep_page(
             Ok(list_page) => list_page,
             Err(problem) => {
                 pg_sys::UnlockReleaseBuffer(buffer);
-                error!("pg_pinecone: corrupt list page at block {block} — {problem}");
+                crate::errors::corrupt!(
+                    index,
+                    "pg_pinecone: corrupt list page at block {block} — {problem}"
+                );
             }
         };
         let next_block = list_page.next_block;
@@ -372,7 +381,8 @@ pub(crate) unsafe fn debug_list_pages(
                 pgrx::check_for_interrupts();
                 hops += 1;
                 if hops > max_hops {
-                    error!(
+                    crate::errors::corrupt!(
+                        index,
                         "pg_pinecone: list {list_idx} chain exceeds the relation's own block count — \
                          cyclic or corrupt chain"
                     );
@@ -393,7 +403,10 @@ pub(crate) unsafe fn debug_list_pages(
                     Ok(list_page) => list_page,
                     Err(problem) => {
                         pg_sys::UnlockReleaseBuffer(buffer);
-                        error!("pg_pinecone: corrupt list page at block {block} — {problem}");
+                        crate::errors::corrupt!(
+                            index,
+                            "pg_pinecone: corrupt list page at block {block} — {problem}"
+                        );
                     }
                 };
                 let (next_block, n_in_page) = (list_page.next_block, list_page.n);

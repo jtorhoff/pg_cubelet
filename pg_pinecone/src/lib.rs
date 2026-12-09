@@ -7,6 +7,7 @@ use pgrx::{
 
 mod am;
 mod catalog;
+mod comments;
 mod create_index;
 mod doctor;
 mod errors;
@@ -215,10 +216,15 @@ mod pinecone {
         // never an arbitrary relation this caller may have no read access to
         // at all.
         if !crate::maintain::is_pg_pinecone_am_index(&index) {
-            error!(
-                "pg_pinecone: _debug_local_list_pages: \"{}\" is not a pg_pinecone access-method index",
-                index.name()
-            );
+            crate::errors::SqlError::new(
+                PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
+                format!(
+                    "pg_pinecone: _debug_local_list_pages: \"{}\" is not a pg_pinecone access-method index",
+                    index.name()
+                ),
+            )
+            .hint("CREATE INDEX ... USING pinecone first")
+            .raise();
         }
         let rel = index.as_ptr();
         let meta = crate::local::metapage::read(rel);
@@ -419,6 +425,59 @@ mod tests {
     use std::sync::Mutex;
 
     use pgrx::{pg_sys::submodules::panic::CaughtError, prelude::*};
+
+    #[pg_test]
+    fn public_objects_carry_a_comment() {
+        // Every non-underscore function and relation in schema pinecone: comments.rs plus the upgrade script.
+        let missing = Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT kind || ' ' || name AS object FROM ( \
+                       SELECT 'function' AS kind, p.oid::regprocedure::text AS name, \
+                              obj_description(p.oid, 'pg_proc') AS comment \
+                         FROM pg_catalog.pg_proc p \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                        WHERE n.nspname = 'pinecone' AND left(p.proname, 1) <> '_' \
+                       UNION ALL \
+                       SELECT 'relation', c.relname::text, obj_description(c.oid, 'pg_class') \
+                         FROM pg_catalog.pg_class c \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                        WHERE n.nspname = 'pinecone' AND c.relkind IN ('r', 'v', 'm') \
+                          AND left(c.relname, 1) <> '_' \
+                     ) o WHERE coalesce(btrim(comment), '') = '' ORDER BY 1",
+                    None,
+                    &[],
+                )
+                .expect("select uncommented objects")
+                .map(|row| {
+                    row.get_by_name::<String, _>("object")
+                        .expect("get object")
+                        .expect("object is NOT NULL")
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            missing.is_empty(),
+            "public objects without a COMMENT (add one to comments.rs and the upgrade script): {missing:?}"
+        );
+        let doctor = Spi::get_one::<String>(
+            "SELECT obj_description('pinecone.doctor()'::regprocedure, 'pg_proc')",
+        )
+        .expect("obj_description")
+        .expect("doctor has a comment");
+        assert!(doctor.starts_with("Setup and health check"), "{doctor}");
+        let commented = Spi::get_one::<i64>(
+            "SELECT count(*) FROM pg_catalog.pg_description d \
+             JOIN pg_catalog.pg_proc p ON p.oid = d.objoid AND d.classoid = 'pg_catalog.pg_proc'::regclass \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'pinecone'",
+        )
+        .expect("count")
+        .expect("count is NOT NULL");
+        assert!(
+            commented >= 11,
+            "{commented} commented functions in schema pinecone"
+        );
+    }
 
     #[pg_test]
     fn guc_defaults() {
@@ -2331,7 +2390,7 @@ mod tests {
         let table = "am_insert_filtered";
         let dim = 16;
         let n = 4_000;
-        let n_tenants = 50; // 2% -> mode L by default
+        let n_tenants = 50; // 2% each
         Spi::run(&format!(
             "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant int4)"
         ))
@@ -2507,8 +2566,8 @@ mod tests {
             "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant int8)"
         ))
         .expect("create table");
-        // Tenant 0: exactly 120 rows = 4% of 3000 (> the 3% default
-        // threshold -> mode H); everyone else spread over tenants 1..=28.
+        // Tenant 0: exactly 120 rows = 4% of 3000 (> the 3% threshold set
+        // below -> mode H); everyone else spread over tenants 1..=28.
         let vectors = deterministic_clustered_vectors(67, n + 1_500, dim, 30);
         bulk_insert_vectors_with_tenant(table, &vectors[..n], |i| {
             if i < 120 { 0 } else { 1 + (i % 28) }.to_string()
@@ -2518,6 +2577,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 67)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("3% threshold");
 
         let query = &vectors[0];
         let _ = filtered_nearest_ids(table, "tenant = 0", query, 10, false);
@@ -2650,14 +2710,17 @@ mod tests {
     /// EXCEPTION` (errcode `raise_exception`, which no real DDL failure
     /// uses) distinguishes "didn't error at all" from "errored wrong".
     fn expect_ddl_error(sql: &str, needle: &str) {
+        // The needle may sit in the message or the HINT.
         Spi::run(&format!(
-            "DO $pg_pinecone_ddl$ BEGIN \
+            "DO $pg_pinecone_ddl$ DECLARE hint text; BEGIN \
                {sql}; \
                RAISE EXCEPTION 'pg_pinecone-test: statement did not error'; \
              EXCEPTION \
                WHEN raise_exception THEN RAISE; \
                WHEN others THEN \
-                 IF position($pg_pinecone_needle${needle}$pg_pinecone_needle$ IN SQLERRM) = 0 THEN \
+                 GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT; \
+                 IF position($pg_pinecone_needle${needle}$pg_pinecone_needle$ \
+                             IN SQLERRM || ' ' || coalesce(hint, '')) = 0 THEN \
                    RAISE; \
                  END IF; \
              END $pg_pinecone_ddl$"
@@ -2929,6 +2992,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 21)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         assert_filtered_plan_uses_index(table, "tenant = 7", &vectors[7], 10);
 
@@ -3087,7 +3151,7 @@ mod tests {
 
         // Force H so the comparison is apples-to-apples regardless of the
         // selectivity estimator's exact fraction (20% is comfortably above
-        // the 0.03 default threshold anyway).
+        // the 0.01 default threshold anyway).
         Spi::run("SET pinecone.force_scan_mode = 'h'").expect("force h");
 
         let measure_recall = |fraction_override: Option<f64>| -> f64 {
@@ -3172,7 +3236,7 @@ mod tests {
             let _ = filtered_nearest_ids(table, "tenant = 3", query, k, false);
         };
 
-        // Default threshold (0.03) vs a 20% tenant: mode H.
+        // Default threshold (0.01) vs a 20% tenant: mode H.
         run(10);
         assert_eq!(last_scan_mode(), "h");
 
@@ -3184,7 +3248,7 @@ mod tests {
             "l",
             "raising the threshold must flip to L"
         );
-        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("restore threshold");
+        Spi::run("RESET pinecone.mode_l_threshold").expect("restore threshold");
 
         // Forced modes win regardless of the estimate/threshold.
         Spi::run("SET pinecone.force_scan_mode = 'l'").expect("force l");
@@ -3206,7 +3270,7 @@ mod tests {
             "force_scan_mode must beat the threshold"
         );
         Spi::run("SET pinecone.force_scan_mode = 'auto'").expect("restore force");
-        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("restore threshold");
+        Spi::run("RESET pinecone.mode_l_threshold").expect("restore threshold");
     }
 
     /// Text filter columns: values are stored as 64-bit hashes, so matches
@@ -3222,7 +3286,7 @@ mod tests {
         let table = "am_filtered_text";
         let dim = 16;
         let n = 4_000;
-        let n_tenants = 50; // 2% each -> mode L by default
+        let n_tenants = 50; // 2% each
 
         Spi::run(&format!(
             "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant text)"
@@ -3235,6 +3299,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 55)"
         ))
         .expect("create text-filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         assert_filtered_plan_uses_index(table, "tenant = 'tenant-7'", &vectors[7], 10);
 
@@ -3294,6 +3359,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 66)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         // Filtered: exact match against ground truth (which excludes NULLs
         // by SQL semantics) in both modes.
@@ -3390,6 +3456,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 88)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         // Mark every 100th row dead (ids 1, 101, ...), WITHOUT deleting the
         // heap rows — isolating the index's own purge exactly like
@@ -4166,26 +4233,38 @@ mod tests {
         install_am_opclasses();
         Spi::run("CREATE TABLE ci_bad (id bigint PRIMARY KEY, embedding vector(4), note jsonb)")
             .expect("create table");
-        for (sql, part) in [
+        for (sql, sqlstate, message, hint) in [
             (
                 "SELECT pinecone.create_index('ci_bad', 'embedding', 'dotproduct')",
+                "22023",
                 "metric 'dotproduct' is not supported",
+                Some("'cosine', 'l2', or 'ip'"),
             ),
             (
                 "SELECT pinecone.create_index('ci_bad', 'missing')",
+                "42703",
                 "column \"missing\" not found",
+                None,
             ),
             (
                 "SELECT pinecone.create_index('ci_bad', 'id')",
+                "42804",
                 "has type int8, not vector",
+                Some("vector(n)"),
             ),
             (
                 "SELECT pinecone.create_index('ci_bad', 'embedding', filter_column => 'note')",
-                "must be smallint, integer, bigint, text, or varchar",
+                "42804",
+                "has type jsonb",
+                Some("must be smallint, integer, bigint, text, or varchar"),
             ),
         ] {
             let error = sql_error(sql);
-            assert!(error.message.contains(part), "{sql}: {error:?}");
+            assert_sql_error(&error, sqlstate, &[message]);
+            match hint {
+                Some(hint) => assert_sql_hint(&error, hint),
+                None => assert_eq!(error.hint, None, "{sql}: {error:?}"),
+            }
         }
     }
 
@@ -4306,6 +4385,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 23)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
 
         let lists = Spi::get_one::<i64>(&format!(
             "SELECT count(DISTINCT list_idx) \
@@ -4637,6 +4717,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 205)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
         set_iterative_scan("relaxed_order");
 
         let query = &vectors[42];
@@ -4826,6 +4907,7 @@ mod tests {
              WITH (mode = 'local', small_n_threshold = 100, seed = 21)"
         ))
         .expect("create filtered local index");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("1-2% keys: mode L");
         for tenant in [0usize, 42, 99] {
             let where_sql = format!("tenant = {tenant}");
             let query = &vectors[tenant + n_tenants];
@@ -7613,9 +7695,9 @@ mod tests {
         )
     }
 
-    /// A scan with a pushed key rescores the 0.9.0 pool (1,000 rows) and probes the ramped lists,
-    /// not the index's calibrated pair, and the estimate prices that: the index scan of the
-    /// keyed query costs more than the unfiltered one's on the same index.
+    /// The mode-H price of a pushed key: it rescores the 0.9.0 pool (1,000 rows) and probes the
+    /// ramped lists, not the index's calibrated pair, and the estimate prices that: the index scan
+    /// of the keyed query starts later than the unfiltered one's on the same index.
     #[pg_test]
     fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use() {
         install_am_opclasses();
@@ -7642,6 +7724,7 @@ mod tests {
         );
 
         Spi::run("SET enable_seqscan = off").expect("index plans only");
+        Spi::run("SET pinecone.mode_l_threshold = 0.01").expect("the 2 % key runs in mode H");
         let q = vector_literal(&vectors[7]);
         let plain = explain_lines(&format!(
             "SELECT id FROM {table} ORDER BY embedding <-> '{q}'::vector LIMIT 10"
@@ -7653,15 +7736,78 @@ mod tests {
             keyed.join("\n").contains("Index Cond"),
             "the key must be pushed into the index scan: {keyed:?}"
         );
-        // The startup is what the old estimate priced the same for both; the totals also move with the
-        // planner's own charge for the key.
-        let ((plain_startup, plain_total), (keyed_startup, keyed_total)) =
+        // Only the startup compares: the total also carries the planner's heap charge, which now
+        // scales with the key's estimated selectivity (2 % here) and so can fall below the
+        // unfiltered scan's.
+        let ((plain_startup, _), (keyed_startup, _)) =
             (index_scan_cost(&plain), index_scan_cost(&keyed));
         assert!(
-            keyed_total > plain_total && keyed_startup > plain_startup,
-            "a pushed key scans a larger pool over more lists: keyed {keyed_startup}..{keyed_total}, \
-             unfiltered {plain_startup}..{plain_total}"
+            keyed_startup > plain_startup,
+            "a pushed key scans a larger pool over more lists: keyed {keyed_startup}, unfiltered \
+             {plain_startup}"
         );
+    }
+
+    /// A constant key is priced by the mode its sketch estimate routes it to: a mode-L key matching
+    /// 2.5 % of the rows rescores all of them and loses to the sequential scan, a common key (mode H)
+    /// keeps the index, and a generic plan's `Param`, which the planner cannot see, keeps the
+    /// key-blind price and the index.
+    #[pg_test]
+    fn am_costestimate_prices_a_constant_key_by_its_selectivity() {
+        install_am_opclasses();
+        let table = "am_cost_selectivity";
+        let (n, dim) = (100_000, 16);
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding vector({dim}), tenant int8)"
+        ))
+        .expect("create table");
+        let vectors = deterministic_clustered_vectors(57, n, dim, 40);
+        // Tenant 0: 50 %, tenant 1: 2.5 %, the rest over 400 tenants.
+        bulk_insert_vectors_with_tenant(table, &vectors, |i| match i % 1000 {
+            0..500 => "0".to_string(),
+            500..525 => "1".to_string(),
+            _ => (2 + i % 400).to_string(),
+        });
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING pinecone (embedding vector_l2_ops, tenant) \
+             WITH (mode = 'local', small_n_threshold = 1000, rescore_multiplier = 2, seed = 57)"
+        ))
+        .expect("create filtered native index");
+        Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+        Spi::run("SET pinecone.mode_l_threshold = 0.03").expect("2.5 % routes to mode L");
+
+        let q = vector_literal(&vectors[7]);
+        let plan = |tenant: &str| {
+            explain_lines(&format!(
+                "SELECT id FROM {table} WHERE tenant = {tenant} ORDER BY embedding <-> '{q}'::vector \
+                 LIMIT 10"
+            ))
+            .join("\n")
+        };
+        let index = format!("{table}_idx");
+        let common = plan("0");
+        assert!(
+            common.contains(&index),
+            "a common key keeps the index: {common}"
+        );
+        let many = plan("1");
+        assert!(
+            many.contains("Seq Scan") && !many.contains(&index),
+            "a mode-L key of 2,500 rows rescores them all: the seqscan is cheaper: {many}"
+        );
+
+        Spi::run("SET plan_cache_mode = force_generic_plan").expect("keep the parameter");
+        Spi::run(&format!(
+            "PREPARE am_cost_selectivity_q(int8) AS SELECT id FROM {table} WHERE tenant = $1 \
+             ORDER BY embedding <-> '{q}'::vector LIMIT 10"
+        ))
+        .expect("prepare");
+        let generic = explain_lines("EXECUTE am_cost_selectivity_q(1)").join("\n");
+        assert!(
+            generic.contains(&index),
+            "a Param key keeps the key-blind price: {generic}"
+        );
+        Spi::run("DEALLOCATE am_cost_selectivity_q").expect("deallocate");
     }
 
     // ---- C7 parbuild: pinecone.build_parallelism (local::kmeans/local::build) ----
@@ -12562,6 +12708,69 @@ mod tests {
 
     // ---- end of the calibration tests ----
     // ---- end of the RaBitQ tests ----
+
+    // ---- real SQLSTATEs and HINTs ----
+    //
+    // Every user-facing error carries the SQLSTATE of its class and the fix as the HINT
+    // (`errors::SqlError`); the internal-error rule is in docs/contributing.md#errors.
+
+    #[pg_test]
+    fn am_errors_carry_sqlstate_and_hint() {
+        install_am_opclasses();
+        Spi::run("CREATE TABLE err_am (id bigint PRIMARY KEY, embedding vector(2))")
+            .expect("create table");
+
+        let error = sql_error(
+            "CREATE INDEX err_am_partial ON err_am USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local') WHERE id > 0",
+        );
+        assert_sql_error(&error, "0A000", &["partial indexes"]);
+        assert_sql_hint(&error, "WHERE");
+
+        let error = sql_error(
+            "CREATE INDEX err_am_bits ON err_am USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local', k_bits = 100)",
+        );
+        assert_sql_error(&error, "22023", &["multiple of 8"]);
+        assert_sql_hint(&error, "multiple of 8");
+    }
+
+    #[pg_test]
+    fn native_index_errors_carry_sqlstate_and_hint() {
+        install_am_opclasses();
+        let dim = crate::local::pages::max_centroid_dimension() + 1;
+        Spi::run(&format!(
+            "CREATE TABLE err_native_wide (id bigint PRIMARY KEY, embedding vector({dim}))"
+        ))
+        .expect("create table");
+        let error = sql_error(
+            "CREATE INDEX err_native_wide_idx ON err_native_wide USING pinecone \
+             (embedding vector_l2_ops) WITH (mode = 'local')",
+        );
+        assert_sql_error(&error, "54000", &["supports at most"]);
+        assert_sql_hint(&error, "reduce the dimension");
+    }
+
+    #[pg_test]
+    fn maintain_errors_carry_sqlstate_and_hint() {
+        install_am_opclasses();
+        Spi::run(
+            "CREATE TABLE err_maint (id bigint PRIMARY KEY, embedding vector(2)); \
+             CREATE INDEX err_maint_idx ON err_maint USING pinecone (embedding vector_l2_ops) \
+             WITH (mode = 'local')",
+        )
+        .expect("create a local index");
+
+        let error = sql_error("SELECT * FROM pinecone.index_drift('err_maint_pkey'::regclass)");
+        assert_sql_error(&error, "42809", &["not a pg_pinecone access-method index"]);
+        assert_sql_hint(&error, "USING pinecone");
+
+        let error = sql_error(
+            "SELECT pinecone.schedule_maintenance('err_maint_idx'::regclass, drift_threshold => 2)",
+        );
+        assert_sql_error(&error, "22023", &["drift_threshold"]);
+        assert_sql_hint(&error, "between 0");
+    }
 }
 
 /// This module is required by `cargo pgrx test` invocations.

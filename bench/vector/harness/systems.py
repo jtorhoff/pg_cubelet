@@ -102,6 +102,9 @@ class System:
     # identically on two corpora) and re-measuring it costs ~2.5h of a
     # record run for a number that's already on record.
     skip_unfiltered: bool = False
+    # Run the filtered sweep with `enable_seqscan = off` (config key `force_index`), so a forced scan mode (`force_scan_mode`
+    # l|h) is measured on the index even where the planner would pick a seqscan.
+    force_index: bool = False
     # pg_pinecone_native only: extra grid axis over `pinecone.scan_fraction`
     # (0 = no override = the engine's own auto ramp), alongside `sweep_param`.
     # None = not an axis (no stamping, no extra points).
@@ -335,7 +338,7 @@ class System:
             conn.execute(f"SET pinecone.max_scan_tuples = {int(scan_budget)}")
 
     def pg_pinecone_native_expected_mode(self, *, filtered: bool, realized_selectivity: float | None = None,
-                                   is_flat: bool = False, sweep_value=None) -> str:
+                                   is_flat: bool = False, sweep_value=None) -> str | None:
         """The scan mode `pinecone.last_scan_mode()` must report for a query
         against this system's build, given whether the query carries THIS
         system's own filter equality qual (`filtered`) -- mirrors
@@ -373,11 +376,13 @@ class System:
         if self.sweep_param == "mode_l_threshold" and sweep_value is not None:
             threshold = float(sweep_value)
         else:
-            threshold = self.build_params.get("mode_l_threshold", 0.03)
+            threshold = self.build_params.get("mode_l_threshold", 0.01)
         assert realized_selectivity is not None, (
             "pg_pinecone_native_expected_mode(filtered=True) needs realized_selectivity "
             "to predict L vs H when force_scan_mode isn't pinned to 'l'/'h'"
         )
+        if threshold > 0 and abs(realized_selectivity - threshold) <= 0.05 * threshold:
+            return None
         return "l" if realized_selectivity <= threshold else "h"
 
 
@@ -415,6 +420,7 @@ def default_systems(cfg_systems: list[dict]) -> list[System]:
                     scan_budget_param=s.get("scan_budget_param"),
                     filtered_scan_budget_values=s.get("filtered_scan_budget_values"),
                     skip_unfiltered=s.get("skip_unfiltered", False),
+                    force_index=s.get("force_index", False),
                     scan_fraction_values=s.get("scan_fraction_values"),
                     record_scan_stats=s.get("record_scan_stats", False),
                     explain_probe=s.get("explain_probe", False),

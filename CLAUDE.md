@@ -36,6 +36,9 @@ point at it.
   window. Code that runs before `ALTER EXTENSION UPDATE` must work without new columns/kinds.
 - **On-disk layout changes bump the index format version** (`FORMAT_VERSION` in
   `local/metapage.rs`) and add a reader branch or a refusal.
+- **User-facing errors are `errors::SqlError` with a real SQLSTATE and a HINT naming the next SQL to run.**
+  `error!()` is XX000: only for can't-happen internals, marked `// internal`; `scripts/check-error-macros.py`
+  enforces it. Codes: docs/contributing.md#errors.
 - **Clean-room provenance.** Algorithm modules are implemented from published papers only —
   no code from any proprietary or third-party implementation. Cite the
   paper in the module header; test against an independent oracle, not another implementation.
