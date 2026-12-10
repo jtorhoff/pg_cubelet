@@ -1,33 +1,33 @@
 # Operator runbook
 
-Running pg_pinecone's `pinecone` index access method: the install check, the background worker,
+Running pg_cubelet's `cubelet` index access method: the install check, the background worker,
 index maintenance, and upgrades.
 
-## Start here: `pinecone.doctor()`
+## Start here: `cubelet.doctor()`
 
-`pinecone.doctor()` walks a new install or a broken one in one call: one row per check (library and
+`cubelet.doctor()` walks a new install or a broken one in one call: one row per check (library and
 catalog version, `shared_preload_libraries`, pgvector, the operator classes, indexes this build cannot
 serve, the worker, parked maintenance schedules), each `ok`, `warn` or `fail` with a `hint`. It makes no
 network request.
 
 ```sql
-SELECT check_name, status, detail, hint FROM pinecone.doctor() WHERE status <> 'ok';
+SELECT check_name, status, detail, hint FROM cubelet.doctor() WHERE status <> 'ok';
 ```
 
-The [reference](reference.md#pineconedoctor) lists what each check looks at.
+The [reference](reference.md#cubeletdoctor) lists what each check looks at.
 
 ## Scheduled maintenance does not run
 
 The background worker runs scheduled maintenance and nothing else, so it matters only once
-`pinecone.auto_maintain` is on and an index is scheduled ([Index maintenance](#index-maintenance)).
-**Symptom**: `pinecone.maintenance_status()` shows an index past its `drift_threshold` that is never
-rebuilt, or `pinecone.doctor()` warns on `worker`. Checklist, in order:
+`cubelet.auto_maintain` is on and an index is scheduled ([Index maintenance](#index-maintenance)).
+**Symptom**: `cubelet.maintenance_status()` shows an index past its `drift_threshold` that is never
+rebuilt, or `cubelet.doctor()` warns on `worker`. Checklist, in order:
 
-1. **Preloaded?** `SHOW shared_preload_libraries;` must include `pg_pinecone`. Not there → add it and
+1. **Preloaded?** `SHOW shared_preload_libraries;` must include `pg_cubelet`. Not there → add it and
    restart Postgres (a config reload isn't enough — background workers only register at
    `_PG_init`, during preload).
-2. **Enabled?** `SHOW pinecone.worker_enabled;` — `off` means the launcher never spawns anything.
-   `ALTER SYSTEM SET pinecone.worker_enabled = on;` then `SELECT pg_reload_conf();` (it's `SIGHUP`,
+2. **Enabled?** `SHOW cubelet.worker_enabled;` — `off` means the launcher never spawns anything.
+   `ALTER SYSTEM SET cubelet.worker_enabled = on;` then `SELECT pg_reload_conf();` (it's `SIGHUP`,
    not a plain `SET`).
 3. **Launcher actually running?**
    ```sql
@@ -41,25 +41,25 @@ rebuilt, or `pinecone.doctor()` warns on `worker`. Checklist, in order:
    itself isn't up (crash-looping, `max_worker_processes` exhausted by other extensions, etc.).
 4. **Library and extension out of step?** A preloaded `.so` never swaps itself out from under an
    already-started postmaster, and a restart does not update the extension: the worker idles until the two
-   versions match, see [After `ALTER EXTENSION pg_pinecone UPDATE`](#after-alter-extension-pg_pinecone-update).
-   `SELECT * FROM pinecone.worker_version();` says so with `idle = true`.
+   versions match, see [After `ALTER EXTENSION pg_cubelet UPDATE`](#after-alter-extension-pg_cubelet-update).
+   `SELECT * FROM cubelet.worker_version();` says so with `idle = true`.
 
 Don't check the *per-database worker's* own lock as a liveness signal — it idle-exits after 30
 quiet rounds by design and is respawned by the launcher on demand (up to
-`pinecone.worker_naptime_ms × 10` later if it just exited). The launcher lock above is the
-authoritative check; `pinecone.doctor()` uses it.
+`cubelet.worker_naptime_ms × 10` later if it just exited). The launcher lock above is the
+authoritative check; `cubelet.doctor()` uses it.
 
-## After `ALTER EXTENSION pg_pinecone UPDATE`
+## After `ALTER EXTENSION pg_cubelet UPDATE`
 
-An upgrade is install, restart, `ALTER EXTENSION pg_pinecone UPDATE` ([steps](#upgrading-from-0140-and-later)).
+An upgrade is install, restart, `ALTER EXTENSION pg_cubelet UPDATE` ([steps](#upgrading-pg_cubelet)).
 A preloaded library keeps its code until Postgres restarts, and a worker must not run maintenance with code
 that does not match the catalog. Every round the worker compares its compiled version with
 `pg_extension.extversion`; while they differ it skips the whole round, naps, and logs one WARNING per
-database: `pg_pinecone worker 0.10.0 idle: extension is 0.9.0 — restart Postgres to load the new
+database: `pg_cubelet worker 0.10.0 idle: extension is 0.9.0 — restart Postgres to load the new
 worker`.
 
 ```sql
-SELECT * FROM pinecone.worker_version();   -- compiled | installed | idle
+SELECT * FROM cubelet.worker_version();   -- compiled | installed | idle
 ```
 
 `idle = true`, and which way the versions differ says what is missing:
@@ -70,12 +70,12 @@ SELECT * FROM pinecone.worker_version();   -- compiled | installed | idle
 - `compiled` older than `installed`: the update ran before the restart, or the old library file is still in
   place. Restart Postgres, with the new file installed.
 
-`pinecone.doctor()` reports it as a `version` warning, so check one of them after every upgrade. Only the worker has this guard; every other `pinecone.*` call runs the library its session
+`cubelet.doctor()` reports it as a `version` warning, so check one of them after every upgrade. Only the worker has this guard; every other `cubelet.*` call runs the library its session
 loaded against whatever catalog is installed.
 
 ## Index maintenance
 
-A pg_pinecone index (`CREATE INDEX ... USING pinecone (col vector_l2_ops)`, or `pinecone.create_index`)
+A pg_cubelet index (`CREATE INDEX ... USING cubelet (col vector_l2_ops)`, or `cubelet.create_index`)
 is clustered once, at the build, and takes inserts in place after that. This section is about keeping it
 fast and accurate as the table changes.
 
@@ -87,7 +87,7 @@ prebuilt x86_64 artifacts still target x86-64-v3 (README install section).
 
 ```sql
 ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN;
-VACUUM FULL items;   -- ACCESS EXCLUSIVE for the rewrite; rebuilds the pg_pinecone index
+VACUUM FULL items;   -- ACCESS EXCLUSIVE for the rewrite; rebuilds the pg_cubelet index
 ```
 
 `UPDATE items SET embedding = embedding` leaves the rows out of line. A row must fit one 8 KB page, about 2,000 dimensions at most: see the [reference](reference.md#native-engine-probe-count-pool-and-storage-plain) for the limits and numbers.
@@ -95,16 +95,16 @@ VACUUM FULL items;   -- ACCESS EXCLUSIVE for the rewrite; rebuilds the pg_pineco
 **Calibrated defaults: check them, and when to override them.** `CREATE INDEX` and `REINDEX` calibrate the probe count and the rescore pool of a clustered index for `target_recall` (default 0.95) and say what they chose in a NOTICE. Read it back at any time:
 
 ```sql
-SELECT * FROM pinecone.index_calibration('items_idx');
+SELECT * FROM cubelet.index_calibration('items_idx');
 -- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count
 ```
 
-- `nprobe` and `pool` are what an unfiltered scan uses (`SET pinecone.scan_fraction` and `pinecone.rescore_multiplier` override them per session). `calib_samples = 0` means the build measured nothing (a table under 500 rows, or a flat index, which scans exactly and shows `NULL`s): the 0.9.0 constants apply.
+- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` means the build measured nothing (a table under 500 rows, or a flat index, which scans exactly and shows `NULL`s): the 0.9.0 constants apply.
 - `calib_reached = f` means no pair on the grid reached the target (the NOTICE said so) and the cheapest pair near the best recall was kept, which on data with no cluster structure can be a near-exhaustive scan. Lower `target_recall` to trade recall for speed, unset a `rescore_multiplier` that pins the pool too low, or raise `n_lists`.
-- By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET pinecone.am_enabled = off`), sweep `pinecone.scan_fraction` and `pinecone.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
-- A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `pinecone.iterative_scan = auto`, up to `pinecone.max_scan_tuples` rescored rows: watch `capped` in `pinecone.last_scan_stats()`; `SET pinecone.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `pinecone.scan_prune`, is `auto`'s first batch only).
-- **Capacity.** Behind a selective residual `WHERE`, the `auto` default fetches up to `pinecone.max_scan_tuples` rows (20,000, about 4 µs each when warm) for one query, and every client can do that at once. Lower it for roles whose queries carry such filters (`ALTER ROLE app SET pinecone.max_scan_tuples = 2000`) or set a `statement_timeout`.
-- Inserts do not recalibrate: the pair stays what the build found. When `pinecone.index_drift` shows the data has moved, `REINDEX` recalibrates (scheduled maintenance does too).
+- By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET cubelet.am_enabled = off`), sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
+- A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `cubelet.iterative_scan = auto`, up to `cubelet.max_scan_tuples` rescored rows: watch `capped` in `cubelet.last_scan_stats()`; `SET cubelet.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `cubelet.scan_prune`, is `auto`'s first batch only).
+- **Capacity.** Behind a selective residual `WHERE`, the `auto` default fetches up to `cubelet.max_scan_tuples` rows (20,000, about 4 µs each when warm) for one query, and every client can do that at once. Lower it for roles whose queries carry such filters (`ALTER ROLE app SET cubelet.max_scan_tuples = 2000`) or set a `statement_timeout`.
+- Inserts do not recalibrate: the pair stays what the build found. When `cubelet.index_drift` shows the data has moved, `REINDEX` recalibrates (scheduled maintenance does too).
 - Calibration costs the build 200 sample queries of exact distances over the table (fewer above a million rows) and a scan per probe count: 1.7 s for a million 768-d rows with eight workers (0.5 s for 300,000, 0.04 s for 20,000), small next to the k-means it follows. [Reference](reference.md#native-engine-calibrated-defaults) has the method and its limits.
 
 <a id="calibrate-with-real-queries"></a>
@@ -115,7 +115,7 @@ CREATE TABLE real_queries (id serial PRIMARY KEY, embedding vector(768));
 -- load 200 to 1,000 recent queries, embedded with the model of items.embedding
 ALTER INDEX items_idx SET (calibration_queries = 'public.real_queries');  -- or WITH (...) at CREATE INDEX
 REINDEX INDEX items_idx;                                                  -- the table is read at the next build
-SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM pinecone.index_calibration('items_idx');
+SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.index_calibration('items_idx');
 -- queries_source | queries_count | calib_nprobe | calib_recall
 -- table          |           200 |           15 |       0.9715
 ```
@@ -131,18 +131,18 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM pinecone.i
 once at `CREATE INDEX` and recomputed **only** by a full build/REINDEX — there is no incremental or
 scheduled centroid refresh, and `aminsert` never moves them (it assigns each new row to the nearest
 existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none by
-default** (`pinecone.auto_maintain` is `off`, so centroids never change after the initial build until
+default** (`cubelet.auto_maintain` is `off`, so centroids never change after the initial build until
 you `REINDEX` by hand), or — with drift-gated maintenance enabled — once a scheduled index reaches
 `drift_threshold` inserts (default `0.2`, i.e. roughly every 20% of net row growth; see below).
 Deletes don't count toward drift and never trigger a recompute on their own.
 
 **The drift model.** `aminsert` appends new rows in place (nearest-centroid, 1-2 pages/record) —
 cheap, but every append leaves the index's IVF clustering (its centroids and lists) a little
-more stale relative to what a fresh build would produce. `pinecone.index_drift(idx)` reports exactly
+more stale relative to what a fresh build would produce. `cubelet.index_drift(idx)` reports exactly
 how stale:
 
 ```sql
-SELECT * FROM pinecone.index_drift('docs_idx');
+SELECT * FROM cubelet.index_drift('docs_idx');
 -- inserted_since_build | total | drift_fraction
 -- ------------------- +------+---------------
 --                  300 | 1300 |          0.23
@@ -150,28 +150,28 @@ SELECT * FROM pinecone.index_drift('docs_idx');
 
 `inserted_since_build` is rows appended via `aminsert` since the last build/REINDEX;
 `total` is the current effective row count; `drift_fraction = inserted_since_build / total`. It
-works on any pg_pinecone index whether or not maintenance is scheduled on it — call it ad hoc
+works on any pg_cubelet index whether or not maintenance is scheduled on it — call it ad hoc
 any time.
 
 **Scheduling maintenance:**
 
 ```sql
-SELECT pinecone.schedule_maintenance('docs_idx', drift_threshold => 0.2);  -- default 0.2
-SELECT * FROM pinecone.maintenance_status();  -- per-scheduled-index drift, cheap
+SELECT cubelet.schedule_maintenance('docs_idx', drift_threshold => 0.2);  -- default 0.2
+SELECT * FROM cubelet.maintenance_status();  -- per-scheduled-index drift, cheap
 ```
 
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
 background worker evaluates every scheduled index each round and REINDEXes it once
-`drift_fraction >= drift_threshold`, but **only if `pinecone.auto_maintain` is `on`** (default
+`drift_fraction >= drift_threshold`, but **only if `cubelet.auto_maintain` is `on`** (default
 `off`):
 
 ```sql
-ALTER SYSTEM SET pinecone.auto_maintain = on;   -- or: SET pinecone.auto_maintain = on; (session-scoped)
+ALTER SYSTEM SET cubelet.auto_maintain = on;   -- or: SET cubelet.auto_maintain = on; (session-scoped)
 SELECT pg_reload_conf();
 ```
 
-A scheduled index that is offline (built by an older index format, see [Upgrading from 0.14.0 and
-later](#upgrading-from-0140-and-later)) counts as drift 1.0: with `auto_maintain` on, the worker rebuilds
+A scheduled index that is offline (built by an older index format, see [Upgrading
+later](#upgrading-pg_cubelet)) counts as drift 1.0: with `auto_maintain` on, the worker rebuilds
 it in its next round, whatever its threshold.
 
 **The blocking-REINDEX caveat (read this before turning `auto_maintain` on).** There is no
@@ -179,9 +179,9 @@ it in its next round, whatever its threshold.
 `local/vacuum.rs`'s "CIC/RIC decision": a flat/bootstrap index has no TIDs to enumerate, and the k-means
 snapshot/catch-up-insert interplay is unvalidated). A maintenance REINDEX therefore takes the
 **same locks as any plain `REINDEX INDEX`** — it blocks writes to the table and blocks reads that
-would use this index for the whole rebuild. Turning `pinecone.auto_maintain` on means the worker can
+would use this index for the whole rebuild. Turning `cubelet.auto_maintain` on means the worker can
 trigger that blocking rebuild unattended, on its own naptime cadence; schedule it (or watch
-`pinecone.maintenance_status()` and REINDEX by hand) inside a maintenance window, not against a table
+`cubelet.maintenance_status()` and REINDEX by hand) inside a maintenance window, not against a table
 serving live traffic you can't afford to stall. This module's value is the drift *visibility* and
 the *evidence-gated trigger*, never a non-blocking rebuild.
 
@@ -196,24 +196,24 @@ magnitude fewer REINDEX cycles than rebuilding on every couple of percent of chu
 carried from those measurements, ~14x). Lower it if query latency/recall visibly degrades before
 drift reaches that band; there's no evidence in that benchmark that it does.
 
-**Who may schedule, and who the REINDEX runs as.** `pinecone.schedule_maintenance` requires the
+**Who may schedule, and who the REINDEX runs as.** `cubelet.schedule_maintenance` requires the
 caller to own the index's table (same rule as `REINDEX` itself; superuser bypasses), and records
-who scheduled it (`pinecone.index_maintenance.scheduled_by`). The worker's REINDEX then runs under
+who scheduled it (`cubelet.index_maintenance.scheduled_by`). The worker's REINDEX then runs under
 `SET ROLE` to the table's *current* owner — never as the worker's own (typically superuser)
 identity — so a non-superuser-owned table's owner needs everything a manual `REINDEX` needs:
 `USAGE` on the index's schema.
 
-**Warning — a DML grant on `pinecone.index_maintenance` bypasses the ownership check.** The check
+**Warning — a DML grant on `cubelet.index_maintenance` bypasses the ownership check.** The check
 lives in `schedule_maintenance`, not in the table it writes. A role with DML on
-`pinecone.index_maintenance` can insert rows directly and the worker will REINDEX an arbitrary index
+`cubelet.index_maintenance` can insert rows directly and the worker will REINDEX an arbitrary index
 with no ownership check ever running. Treat DML on it as admin-only; see
 [the reference's privileges](reference.md#privileges) for the grants a table owner actually needs.
 
 **Poison/parking.** A REINDEX attempt that fails (lock conflict, permission error, whatever) is
-recorded (`pinecone.maintenance_status().last_error`); after `pinecone.maintenance_max_attempts` consecutive
+recorded (`cubelet.maintenance_status().last_error`); after `cubelet.maintenance_max_attempts` consecutive
 failures the schedule parks
 (`queue_parked = true`) and the worker stops retrying it. Re-running
-`pinecone.schedule_maintenance(idx, ...)` clears the park — there is no separate retry function.
+`cubelet.schedule_maintenance(idx, ...)` clears the park — there is no separate retry function.
 
 **The owner-split parking case.** The worker's rebuild runs `SET ROLE` to the *table's* current
 owner, but `ALTER INDEX`/`REINDEX` require owning the *index* — normally the same role, but the
@@ -237,7 +237,7 @@ overhead), then peaks at roughly double that while k-means clustering runs along
 collected set. There is no spill-to-disk path: an allocation failure here crashes the backend
 running the build, not just the statement. Size `maintenance_work_mem`-equivalent RAM (i.e. actual
 available backend memory, since this isn't `maintenance_work_mem`-budgeted today) for the largest
-table you'll `CREATE INDEX`/`REINDEX` before turning on `pinecone.auto_maintain` or scheduling
+table you'll `CREATE INDEX`/`REINDEX` before turning on `cubelet.auto_maintain` or scheduling
 maintenance against it.
 
 **The filtered probe-fraction ramp, and its limits.** A filtered scan in mode H
@@ -248,80 +248,67 @@ full scoring pass. Both numbers come straight from the measured sweep (doubling 
 measured points, not a fitted curve**: the 4x multiplier is the largest swept multiple that stayed
 inside the safe latency band, and the 0.5 cap is the sweep's own winning point, not an
 extrapolation past it. On a corpus whose filter/cluster correlation differs a lot from the bench
-fixtures, don't assume the ramp extrapolates — sweep `pinecone.scan_fraction` yourself (any explicit
+fixtures, don't assume the ramp extrapolates — sweep `cubelet.scan_fraction` yourself (any explicit
 value overrides the ramp, session- or query-scoped via `SET LOCAL`) and watch recall/latency
 before standardizing on a value.
 
-## Upgrading to 0.14.0
+## Upgrading pg_cubelet
 
-0.14.0 keeps only the native engine. It removes the `remote` engine (Pinecone serverless: `promote`,
-`demote`, `sync`, the outbox, `promote_index`/`demote_index`, attached indexes, partition columns,
-`recover_from_remote`, `repoint`, `backup_readiness`, `detach_storage`/`attach_storage`), the document lane
-(`track_docs`, `search_docs`, `headline` and the rest), `embed`/`rerank`, the API key functions, the
-`pgvector` engine (`create_index(engine => 'pgvector')`, `set_engine`) and `track`/`topk`/`untrack`/`status`.
+In place from 0.1.0 on: no drop, tables keep their indexes. The only downtime is the restart. (From pg_pinecone: [move over](#moving-from-pg_pinecone).) On every node, per Postgres major:
 
-There is no `ALTER EXTENSION pg_pinecone UPDATE` to 0.14.0: the extension had no users, so 0.14.0 folded the
-upgrade scripts before it into its install script, and in-place upgrades start from it. From 0.13.0 or
-earlier, reinstall. Your tables and their rows stay; the `USING pinecone` indexes and their maintenance
-schedules go and are built again. On every node, per Postgres major:
-
-1. **Still on 0.13.0, keep what only the extension holds**: `pinecone.attach_storage(tbl)` each detached
-   table (its vectors are only in Pinecone), and copy what you need out of `pinecone.recover_quarantine`
-   (`pinecone.recover_from_remote`'s misses, possibly their only copy). Nothing in Pinecone is deleted; delete
-   what you no longer need there yourself.
-2. **`DROP EXTENSION pg_pinecone CASCADE;`** in every database that has it, before the new library is
-   loaded. It takes the `USING pinecone` indexes, the registry and queue tables, the stored API key and the
-   sync triggers with it. An HNSW index `track()` or `create_index(engine => 'pgvector')` built stays, as a
-   plain pgvector index.
-3. **Install the 0.14.0 files and restart Postgres**, as in steps 1 and 2 [below](#upgrading-from-0140-and-later).
-4. **`CREATE EXTENSION pg_pinecone;`** in each database, then build each index again (`pinecone.create_index(tbl,
-   col)`, on a table 0.13.0 promoted too) and schedule its maintenance again (`pinecone.schedule_maintenance`).
-   `pinecone.doctor()` should report no failure.
-
-Settings: `pinecone.outbox_max_attempts` is now `pinecone.maintenance_max_attempts` (rename it in
-`postgresql.conf` or `ALTER SYSTEM`: 0.14.0 refuses the old name in a `SET`, and the server logs a WARNING for an unknown
-`pinecone.*` setting in the file). The settings of the removed features are gone: `pinecone.api_key`,
-`control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`, `am_min_topk`,
-`am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`. `pinecone.doctor()` takes no
-argument any more.
-
-## Upgrading from 0.14.0 and later
-
-In place: no drop, tables keep their indexes. The only downtime is the restart. (From 0.13.0 or earlier: [a reinstall](#upgrading-to-0140).) On every node, per Postgres major:
-
-1. **Install the new files**: the tarball's library into `pg_config --pkglibdir`, its `.control` and every `.sql` (the install script and the `pg_pinecone--<old>--<new>.sql` upgrade scripts) into `$(pg_config --sharedir)/extension`, or `cargo pgrx install --release`. Delete the old library file first: the running server keeps it mapped, and overwriting it in place (`cp`, `cargo pgrx install`) can crash it (`install -m 755` replaces it safely).
+1. **Install the new files**: the tarball's library into `pg_config --pkglibdir`, its `.control` and every `.sql` (the install script and the `pg_cubelet--<old>--<new>.sql` upgrade scripts) into `$(pg_config --sharedir)/extension`, or `cargo pgrx install --release`. Delete the old library file first: the running server keeps it mapped, and overwriting it in place (`cp`, `cargo pgrx install`) can crash it (`install -m 755` replaces it safely).
 2. **Restart Postgres** to load the new library. Its worker idles, with one WARNING per database, until step 3 (`worker_version()` shows `compiled` newer than `installed`). Until then the new library serves the old catalog (releases keep that safe, see [contributing](contributing.md#schema-changes-and-upgrade-scripts)), except that a function the release removed errors: do step 3 right after the restart.
-3. **`ALTER EXTENSION pg_pinecone UPDATE;`** as a superuser, in every database that has `pg_pinecone`. Postgres chains the scripts, so 0.14.0 to 0.16.0 works. The worker resumes within a naptime:
+3. **`ALTER EXTENSION pg_cubelet UPDATE;`** as a superuser, in every database that has `pg_cubelet`. Postgres chains the scripts, so 0.1.0 to 0.3.0 works. The worker resumes within a naptime:
 
    ```sql
-   SELECT * FROM pinecone.worker_version();   -- compiled = installed, idle = f
+   SELECT * FROM cubelet.worker_version();   -- compiled = installed, idle = f
    ```
 
    `compiled` older than `installed` after the restart means the old library file is still in place: redo step 1.
 
 A changed function signature or default lives in the catalog, so it takes effect at step 3, not at the restart.
 
-**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (0.10.0 writes format 3; under `pg_pinecone` nothing older exists, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_pinecone index '...' has format version 1 (this build reads 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `pinecone.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_pinecone UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
+**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (pg_cubelet writes format 3 and has never written another, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_cubelet index '...' has format version 1 (this build reads 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `cubelet.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_cubelet UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
 
 ```sql
-SELECT * FROM pinecone.reindex_native_indexes(dry_run => true);   -- (index_name, 'stale'): what it would rebuild
-SELECT * FROM pinecone.reindex_native_indexes();                  -- REINDEX INDEX for each, as the caller: 'rebuilt'
-SELECT * FROM pinecone.index_format('docs_idx');                  -- 3 | t
+SELECT * FROM cubelet.reindex_native_indexes(dry_run => true);   -- (index_name, 'stale'): what it would rebuild
+SELECT * FROM cubelet.reindex_native_indexes();                  -- REINDEX INDEX for each, as the caller: 'rebuilt'
+SELECT * FROM cubelet.index_format('docs_idx');                  -- 3 | t
 ```
 
 An index dropped or renamed while the call runs (a rebuild takes minutes) comes back `skipped` and the others are rebuilt; any other error aborts the call. The helper is one transaction: each rebuilt index keeps its `AccessExclusiveLock` (and the table a `ShareLock`) until the call returns, so writes to a table with a rebuilt index stay blocked for the rest of the run. To release them one index at a time, run the statements separately (in `psql`, `\gexec` runs each row as its own statement):
 
 ```sql
-SELECT format('REINDEX INDEX %s', index_name) FROM pinecone.reindex_native_indexes(dry_run => true) \gexec
+SELECT format('REINDEX INDEX %s', index_name) FROM cubelet.reindex_native_indexes(dry_run => true) \gexec
 ```
 
-A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 768-d rows (the 0.9.0 box build took 235 s). The new index is calibrated for `target_recall` instead of probing 127 lists and rescoring 1,000 rows at 1M rows (a NOTICE says what it chose and `pinecone.index_calibration()` shows it: [reference](reference.md#native-engine-calibrated-defaults)); the calibration adds about 2 s per million 768-d rows to the rebuild with eight workers. Writes to a table with a native index fail from the restart until that index is rebuilt, so run the update and the REINDEX together, one table at a time with `REINDEX INDEX` if the writers cannot all wait.
+A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 768-d rows (the 0.9.0 box build took 235 s). The new index is calibrated for `target_recall` instead of probing 127 lists and rescoring 1,000 rows at 1M rows (a NOTICE says what it chose and `cubelet.index_calibration()` shows it: [reference](reference.md#native-engine-calibrated-defaults)); the calibration adds about 2 s per million 768-d rows to the rebuild with eight workers. Writes to a table with a native index fail from the restart until that index is rebuilt, so run the update and the REINDEX together, one table at a time with `REINDEX INDEX` if the writers cannot all wait.
 
-Do not update before the restart. With `pg_pinecone` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_pinecone.so"`) and the update rolls back; restart and run it again. Check `pinecone.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
+Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 
-## Upgrading from pinegres (0.9.0 or earlier)
+## Moving from pg_pinecone
 
-There is no upgrade path: 0.10.0 renamed the extension (`pinegres` became `pg_pinecone`; schema, settings and access method `pinecone`) and Postgres cannot rename an installed extension. Reinstall: `DROP EXTENSION pinegres CASCADE` (your tables, rows and vector columns stay; the registry, queues, sync triggers and `USING pinegres` indexes go), install `pg_pinecone`, replace `pinegres` by `pg_pinecone` in `shared_preload_libraries`, restart, `CREATE EXTENSION pg_pinecone`, then build each index again (`pinecone.create_index`). From 0.14.0 on, upgrades are [in place](#upgrading-from-0140-and-later).
+pg_cubelet is pg_pinecone's native engine under a new name: extension `pg_cubelet` (was `pg_pinecone`), access
+method `USING cubelet` (was `USING pinecone`), schema and functions `cubelet.*` (was `pinecone.*`), settings
+`cubelet.*` (was `pinecone.*`, same names after the prefix). Postgres cannot rename an installed extension, so
+there is no `ALTER EXTENSION ... UPDATE` across: the indexes are built again. Your tables, rows and vector
+columns stay. Indexes of pg_pinecone 0.14.0 have the same on-disk format, but they belong to the `pinecone`
+access method and go with it. From pg_pinecone 0.13.0 or earlier, first keep what only pg_pinecone holds
+(its `attach_storage` for each detached table, its `recover_quarantine`): pg_cubelet has no remote engine. On
+every node, per Postgres major:
+
+1. **`DROP EXTENSION pg_pinecone CASCADE;`** in every database that has it. It takes the `USING pinecone`
+   indexes and their maintenance schedules with it.
+2. **Install pg_cubelet** ([build from source](../README.md#build-from-source)), replace `pg_pinecone` by `pg_cubelet`
+   in `shared_preload_libraries`, rename the `pinecone.*` settings in `postgresql.conf` or `ALTER SYSTEM`
+   to `cubelet.*`, and restart Postgres.
+3. **`CREATE EXTENSION pg_cubelet;`** in each database, then build each index again (`cubelet.create_index(tbl,
+   col)`, or `CREATE INDEX ... USING cubelet`) and schedule its maintenance again (`cubelet.schedule_maintenance`).
+   `cubelet.doctor()` should report no failure.
+
+Queries need no change: they use pgvector's operators, not the index name. Code that calls `pinecone.*`
+functions or sets `pinecone.*` settings moves to `cubelet.*`. A search has no index between steps 1 and 3 and
+falls back to a sequential scan; `CREATE INDEX` takes about 4 minutes per million 768-d rows.
 
 ## See also
 

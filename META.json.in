@@ -1,17 +1,17 @@
 {
-  "name": "pg_pinecone",
-  "abstract": "Pinecone vector search inside PostgreSQL",
-  "description": "pg_pinecone brings Pinecone's vector search engine into PostgreSQL: an index access method for pgvector columns (IVF lists of RaBitQ codes, with filters), built and queried in-process.",
+  "name": "pg_cubelet",
+  "abstract": "In-process vector index for pgvector columns: IVF lists of RaBitQ codes",
+  "description": "pg_cubelet adds an index access method for pgvector columns to PostgreSQL: IVF lists of RaBitQ codes, with filters, built and queried in-process. A fork of pg_pinecone.",
   "version": "@CARGO_VERSION@",
   "maintainer": [
-    "Pinecone Engineering <eng_admin@pinecone.io>"
+    "Juri Torhoff"
   ],
   "license": "apache_2_0",
   "release_status": "stable",
   "provides": {
-    "pg_pinecone": {
-      "abstract": "Pinecone vector search inside PostgreSQL",
-      "file": "pg_pinecone/src/lib.rs",
+    "pg_cubelet": {
+      "abstract": "In-process vector index for pgvector columns: IVF lists of RaBitQ codes",
+      "file": "pg_cubelet/src/lib.rs",
       "docfile": "README.md",
       "version": "@CARGO_VERSION@"
     }
@@ -28,13 +28,13 @@
     }
   },
   "resources": {
-    "homepage": "https://docs.pinecone.io/guides/pg-pinecone/overview",
+    "homepage": "https://github.com/jtorhoff/pg_cubelet",
     "bugtracker": {
-      "web": "https://github.com/pinecone-io/pg_pinecone/issues"
+      "web": "https://github.com/jtorhoff/pg_cubelet/issues"
     },
     "repository": {
-      "url": "https://github.com/pinecone-io/pg_pinecone.git",
-      "web": "https://github.com/pinecone-io/pg_pinecone",
+      "url": "https://github.com/jtorhoff/pg_cubelet.git",
+      "web": "https://github.com/jtorhoff/pg_cubelet",
       "type": "git"
     }
   },
@@ -46,7 +46,7 @@
   "tags": [
     "vector-search",
     "pgvector",
-    "pinecone",
+    "cubelet",
     "pgrx",
     "rust"
   ]

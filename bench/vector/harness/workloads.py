@@ -31,26 +31,26 @@ from .util import RssSampler, local_backend_pid, one, timed, trusted
 BACKGROUND_LOAD: dict | None = None
 
 
-def _assert_phase_b_pg_pinecone_installed(conn, system: System | None = None) -> None:
+def _assert_phase_b_pg_cubelet_installed(conn, system: System | None = None) -> None:
     """Fails loud, with the actual cause named, instead of a confusing
     downstream error if the Postgres install this harness launches
-    (`PG_PINECONE_BENCH_PG`; see `systems.py`'s module docstring -- the harness never
-    installs pg_pinecone itself) holds a different pg_pinecone build than expected.
+    (`PG_CUBELET_BENCH_PG`; see `systems.py`'s module docstring -- the harness never
+    installs pg_cubelet itself) holds a different pg_cubelet build than expected.
 
     `SELECT extversion` cannot tell builds apart (several branches report the
     same version string), so the check is whether the SQL surface the run
-    needs is present: `pinecone.last_scan_mode()` always; plus, when `system`
+    needs is present: `cubelet.last_scan_mode()` always; plus, when `system`
     asks for iterative-scan axes or `record_scan_stats`, the
-    `pinecone.iterative_scan` / `pinecone.max_scan_tuples` GUCs and
-    `pinecone.last_scan_stats()`.
+    `cubelet.iterative_scan` / `cubelet.max_scan_tuples` GUCs and
+    `cubelet.last_scan_stats()`.
     """
     try:
-        conn.execute("SELECT pinecone.last_scan_mode()")
+        conn.execute("SELECT cubelet.last_scan_mode()")
     except Exception as e:
         raise RuntimeError(
-            "pg_pinecone_native: the pg_pinecone extension in the install under PG_PINECONE_BENCH_PG does not "
-            "have pinecone.last_scan_mode() (native-engine AM) -- wrong or stale build. "
-            "Re-install: cd <repo>/pg_pinecone && PGRX_HOME=<private pgrx home> "
+            "pg_cubelet_native: the pg_cubelet extension in the install under PG_CUBELET_BENCH_PG does not "
+            "have cubelet.last_scan_mode() (native-engine AM) -- wrong or stale build. "
+            "Re-install: cd <repo>/pg_cubelet && PGRX_HOME=<private pgrx home> "
             "cargo pgrx install --release --pg-config <that home>/17.10/pgrx-install/bin/pg_config. "
             f"Underlying error: {e}"
         ) from e
@@ -61,19 +61,19 @@ def _assert_phase_b_pg_pinecone_installed(conn, system: System | None = None) ->
                   or system.scan_budget_param is not None)
     missing = []
     if wants_iter:
-        for guc in ("pinecone.iterative_scan", "pinecone.max_scan_tuples"):
+        for guc in ("cubelet.iterative_scan", "cubelet.max_scan_tuples"):
             try:
                 conn.execute(f"SHOW {guc}")
             except Exception:
                 missing.append(guc)
     if system.record_scan_stats:
         try:
-            conn.execute("SELECT batches, rescored, capped FROM pinecone.last_scan_stats()")
+            conn.execute("SELECT batches, rescored, capped FROM cubelet.last_scan_stats()")
         except Exception:
-            missing.append("pinecone.last_scan_stats()")
+            missing.append("cubelet.last_scan_stats()")
     if missing:
         raise RuntimeError(
-            f"pg_pinecone_native system {system.name!r} needs {missing} but the installed pg_pinecone "
+            f"pg_cubelet_native system {system.name!r} needs {missing} but the installed pg_cubelet "
             "build lacks them -- the iterative-scan work is not in "
             "this build. Rebuild from a tree that has it, or drop iterative_scan_values/"
             "scan_budget_param/record_scan_stats from the config.")
@@ -125,8 +125,8 @@ def build_index(pg, table: str, column: str, metric: str, system: System, n_rows
                         dropped_indexes=dropped, build_notices=[], graph_spilled_to_disk=False)
         for stmt in system.pre_build_sql(table, column, metric, n_rows):
             conn.execute(stmt)
-        if system.kind == "pg_pinecone_native":
-            _assert_phase_b_pg_pinecone_installed(conn, system)
+        if system.kind == "pg_cubelet_native":
+            _assert_phase_b_pg_cubelet_installed(conn, system)
         pid = local_backend_pid(conn)
         sql = system.build_sql(table, column, metric, n_rows)
         notices: list[str] = []
@@ -138,22 +138,22 @@ def build_index(pg, table: str, column: str, metric: str, system: System, n_rows
         ).fetchone()[0]
         index = system.index_name(table)
         calibration = (_index_calibration(conn, index)
-                       if system.kind == "pg_pinecone_native" and index else None)
+                       if system.kind == "pg_cubelet_native" and index else None)
     graph_spilled = any(n and "no longer fits into maintenance_work_mem" in n for n in notices)
     out: dict[str, object] = dict(build_seconds=t["seconds"], peak_rss_bytes=sampler.peak_bytes,
                index_size_bytes=size_bytes, dropped_indexes=dropped,
                build_notices=notices, graph_spilled_to_disk=graph_spilled)
-    if system.kind == "pg_pinecone_native":
+    if system.kind == "pg_cubelet_native":
         out["calibration"] = calibration
     return out
 
 
 def _index_calibration(conn, index: str) -> dict | None:
-    """Every column of `pinecone.index_calibration(index)` (0.10+): the probe count and pool a scan
+    """Every column of `cubelet.index_calibration(index)` (0.10+): the probe count and pool a scan
     uses by default and what the build measured for `target_recall`. None on a build without it."""
-    if conn.execute("SELECT to_regprocedure('pinecone.index_calibration(regclass)')").fetchone()[0] is None:
+    if conn.execute("SELECT to_regprocedure('cubelet.index_calibration(regclass)')").fetchone()[0] is None:
         return None
-    cur = conn.execute("SELECT * FROM pinecone.index_calibration(%s::regclass)", (index,))
+    cur = conn.execute("SELECT * FROM cubelet.index_calibration(%s::regclass)", (index,))
     row = cur.fetchone()
     return dict(zip([d.name for d in cur.description], row))
 
@@ -185,16 +185,16 @@ def _classify_plan_node(node: dict):
 _EFFECTIVE_GUC_NAMES = {
     "hnsw": ("hnsw.max_scan_tuples", "hnsw.scan_mem_multiplier"),
     "ivfflat": ("ivfflat.max_probes",),
-    "pg_pinecone_native": ("pinecone.rescore_multiplier", "pinecone.scan_fraction",
-                        "pinecone.mode_l_threshold", "pinecone.force_scan_mode",
-                        "pinecone.iterative_scan", "pinecone.max_scan_tuples",
-                        "pinecone.scan_prune"),
+    "pg_cubelet_native": ("cubelet.rescore_multiplier", "cubelet.scan_fraction",
+                        "cubelet.mode_l_threshold", "cubelet.force_scan_mode",
+                        "cubelet.iterative_scan", "cubelet.max_scan_tuples",
+                        "cubelet.scan_prune"),
 }
 
 
-# pg_pinecone GUCs a build without the iterative-scan work or the
+# pg_cubelet GUCs a build without the iterative-scan work or the
 # early stop does not define: recorded as "n/a" instead of failing the SHOW.
-_OPTIONAL_GUCS = {"pinecone.iterative_scan", "pinecone.max_scan_tuples", "pinecone.scan_prune"}
+_OPTIONAL_GUCS = {"cubelet.iterative_scan", "cubelet.max_scan_tuples", "cubelet.scan_prune"}
 
 
 def _capture_effective_gucs(conn, system: System) -> dict:
@@ -249,8 +249,8 @@ def capture_plan(dsn: str, table: str, column: str, op: str, system: System, swe
         # makes every SET/SHOW below deterministic regardless of whether
         # this particular plan happens to cost the index.
         conn.execute("LOAD 'vector'")
-        if system.kind == "pg_pinecone_native":
-            conn.execute("LOAD 'pg_pinecone'")
+        if system.kind == "pg_cubelet_native":
+            conn.execute("LOAD 'pg_cubelet'")
         if force_index:
             conn.execute("SET enable_seqscan = off")
         if force_seqscan:
@@ -290,13 +290,13 @@ def explain_cost_probe(dsn: str, table: str, column: str, op: str, system: Syste
     queries, on its own connection after every timer has stopped (never perturbs latency).
     `ea_fetched_mean` = tuples the executor pulled through the index scan node (rows kept +
     rows removed by the residual Filter / recheck) = its heap fetches; buffers are the whole
-    query (index pages, heap pages, pg_pinecone's own rescore fetches). Never raises."""
+    query (index pages, heap pages, pg_cubelet's own rescore fetches). Never raises."""
     conn = psycopg.connect(dsn, autocommit=True, prepare_threshold=None)
     try:
         register_vector(conn)
         conn.execute("LOAD 'vector'")
-        if system.kind == "pg_pinecone_native":
-            conn.execute("LOAD 'pg_pinecone'")
+        if system.kind == "pg_cubelet_native":
+            conn.execute("LOAD 'pg_cubelet'")
         if force_index:
             conn.execute("SET enable_seqscan = off")
         system.set_session_params(conn, sweep_value, iterative_scan, scan_budget, scan_fraction)
@@ -345,11 +345,11 @@ def _scan_stats_sql(conn) -> str:
     global _SCAN_STATS_SQL
     if _SCAN_STATS_SQL is None:
         try:
-            conn.execute("SELECT deepened, lists_probed FROM pinecone.last_scan_stats()")
+            conn.execute("SELECT deepened, lists_probed FROM cubelet.last_scan_stats()")
             _SCAN_STATS_SQL = ("SELECT batches, rescored, capped, deepened, lists_probed "
-                               "FROM pinecone.last_scan_stats()")
+                               "FROM cubelet.last_scan_stats()")
         except psycopg.Error:
-            _SCAN_STATS_SQL = "SELECT batches, rescored, capped FROM pinecone.last_scan_stats()"
+            _SCAN_STATS_SQL = "SELECT batches, rescored, capped FROM cubelet.last_scan_stats()"
     return _SCAN_STATS_SQL
 
 
@@ -362,7 +362,7 @@ def _pool_worker_init(dsn: str):
 def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_scan, scan_budget,
                       force_index, force_seqscan, warmup_queries, measured_queries, k, where_clause,
                       recall_barrier, throughput_barrier, min_throughput_seconds,
-                      pg_pinecone_expected_mode=None, scan_fraction=None):
+                      pg_cubelet_expected_mode=None, scan_fraction=None):
     """Runs in a worker *process* (real OS-level
     concurrency, not GIL-shared threads). Session GUCs are set exactly once
     for this point, then warmup runs untimed, then every worker
@@ -379,9 +379,9 @@ def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_s
        a window for a wall-clock QPS to mean anything (scheduler jitter
        dominates). This pass's queries are never counted toward recall.
 
-    `pg_pinecone_expected_mode`, if given (pg_pinecone_native systems only -- see
-    `System.pg_pinecone_native_expected_mode`), is asserted against
-    `pinecone.last_scan_mode()` after EVERY recall-pass query (a protocol
+    `pg_cubelet_expected_mode`, if given (pg_cubelet_native systems only -- see
+    `System.pg_cubelet_native_expected_mode`), is asserted against
+    `cubelet.last_scan_mode()` after EVERY recall-pass query (a protocol
     constraint: a benchmark cell must prove which scan path
     actually served it, not just report a number and assume). Checked only
     on the recall pass, not the throughput pass -- the mode can't differ
@@ -417,11 +417,11 @@ def _pool_worker_run(table, column, op, system: System, sweep_value, iterative_s
             if recall_end is not None and results and time.perf_counter() > recall_end:
                 break
             result = _run_one_query(conn, table, column, op, system, q, k, where_clause)
-            if pg_pinecone_expected_mode is not None:
-                mode = one(conn.execute("SELECT pinecone.last_scan_mode()"))[0]
-                assert mode == pg_pinecone_expected_mode, (
-                    f"pg_pinecone_native: expected scan mode {pg_pinecone_expected_mode!r}, "
-                    f"pinecone.last_scan_mode() reported {mode!r} "
+            if pg_cubelet_expected_mode is not None:
+                mode = one(conn.execute("SELECT cubelet.last_scan_mode()"))[0]
+                assert mode == pg_cubelet_expected_mode, (
+                    f"pg_cubelet_native: expected scan mode {pg_cubelet_expected_mode!r}, "
+                    f"cubelet.last_scan_mode() reported {mode!r} "
                     f"(where_clause={where_clause!r}, sweep_value={sweep_value!r})"
                 )
             scan_stats = None
@@ -454,7 +454,7 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
                      where_clause: str = "", n_conns: int = 1, warmup_n: int = 10,
                      expected_index: str | None = None, scan_budget=None,
                      force_index: bool = False, force_seqscan: bool = False,
-                     min_throughput_seconds: float = 5.0, pg_pinecone_mode_ctx: dict | None = None,
+                     min_throughput_seconds: float = 5.0, pg_cubelet_mode_ctx: dict | None = None,
                      scan_fraction=None, plan_where: str | None = None,
                      halfvec_ground_truth=None) -> dict:
     """Runs the full measured query set at one (sweep_value, iterative_scan,
@@ -475,8 +475,8 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
     the plan MUST be a seqscan, or the point is invalid. `expected_index` is
     meaningless here (there's no index under test) and is ignored.
 
-    `pg_pinecone_mode_ctx`, if given (pg_pinecone_native systems only), carries the
-    grid-constant inputs of `System.pg_pinecone_native_expected_mode` (`filtered`/
+    `pg_cubelet_mode_ctx`, if given (pg_cubelet_native systems only), carries the
+    grid-constant inputs of `System.pg_cubelet_native_expected_mode` (`filtered`/
     `realized_selectivity`/`is_flat`); the expected mode itself is computed
     HERE, per point, with this point's own `sweep_value` -- a
     `mode_l_threshold` sweep changes the expected mode across its own grid
@@ -484,11 +484,11 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
     once-per-grid mode string would assert wrongly on exactly the sweep it
     matters most for.
     """
-    pg_pinecone_expected_mode = None
-    if system.kind == "pg_pinecone_native" and pg_pinecone_mode_ctx is not None:
-        pg_pinecone_expected_mode = system.pg_pinecone_native_expected_mode(
-            **pg_pinecone_mode_ctx, sweep_value=sweep_value)
-    if system.kind == "pg_pinecone_native":
+    pg_cubelet_expected_mode = None
+    if system.kind == "pg_cubelet_native" and pg_cubelet_mode_ctx is not None:
+        pg_cubelet_expected_mode = system.pg_cubelet_native_expected_mode(
+            **pg_cubelet_mode_ctx, sweep_value=sweep_value)
+    if system.kind == "pg_cubelet_native":
         # local/scan.rs's ASSUMED_TOP_K=100 caps the exact-rescore pool at a
         # FIXED size (no real LIMIT propagation into the AM -- see that
         # module's own docstring): a query k above it doesn't error, it
@@ -497,7 +497,7 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
         # misconfiguration, not an engine quality number. Fail the point
         # loudly instead (protocol constraint: "query k <= 100").
         assert k <= 100, (
-            f"pg_pinecone_native: query k={k} exceeds local/scan.rs's fixed ASSUMED_TOP_K=100 "
+            f"pg_cubelet_native: query k={k} exceeds local/scan.rs's fixed ASSUMED_TOP_K=100 "
             "rescore-pool cap -- lower k, or this benchmark cell measures the cap, not recall"
         )
     gt_ids, gt_dists = (ground_truth if isinstance(ground_truth, tuple)
@@ -510,12 +510,12 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
         measured_queries[0], k, scan_budget=scan_budget, force_index=force_index,
         force_seqscan=force_seqscan, scan_fraction=scan_fraction)
     index_plan = plan_shape.startswith("index_scan:")
-    if pg_pinecone_expected_mode is not None and not index_plan:
+    if pg_cubelet_expected_mode is not None and not index_plan:
         # 0.8's AM cost model lets the planner pick a seqscan for a selective cell on
-        # a small table: no pg_pinecone scan runs, so last_scan_mode() is stale ('none').
+        # a small table: no pg_cubelet scan runs, so last_scan_mode() is stale ('none').
         # The point stays on record as its own plan shape; the forced-index companion
         # series (runner) is where the mode assertion applies.
-        pg_pinecone_expected_mode = None
+        pg_cubelet_expected_mode = None
     base = dict(sweep_param=system.sweep_param, sweep_value=sweep_value,
                 iterative_scan=iterative_scan, scan_budget=scan_budget,
                 scan_fraction=scan_fraction, force_index=force_index,
@@ -560,7 +560,7 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
         futures = [pool.submit(_pool_worker_run, table, column, op, system, sweep_value,
                                 iterative_scan, scan_budget, force_index, force_seqscan, w_slices[i],
                                 m_slices[i], k, where_clause, recall_barrier, throughput_barrier,
-                                min_throughput_seconds, pg_pinecone_expected_mode, scan_fraction)
+                                min_throughput_seconds, pg_cubelet_expected_mode, scan_fraction)
                    for i in range(n_conns)]
         per_proc = [f.result() for f in futures]
         load_stats = load.stats(t0, time.perf_counter()) if load else None
@@ -639,7 +639,7 @@ def run_sweep(dsn, table, column, metric, system: System, measured_queries, warm
               ground_truth, k, where_clause="", n_conns_list=(1,), warmup_n=10,
               iterative_scan_values=None, expected_index=None, n_rows: int | None = None,
               force_index: bool = False, force_seqscan: bool = False,
-              min_throughput_seconds: float = 5.0, pg_pinecone_mode_ctx: dict | None = None,
+              min_throughput_seconds: float = 5.0, pg_cubelet_mode_ctx: dict | None = None,
               plan_where: str | None = None, halfvec_ground_truth=None) -> list[dict]:
     """Runs `system`'s full (iterative_scan x scan_budget x scan_fraction x
     sweep_value x n_conns) grid.
@@ -654,7 +654,7 @@ def run_sweep(dsn, table, column, metric, system: System, measured_queries, warm
     point with `enable_seqscan = on, enable_indexscan = off, enable_bitmapscan
     = off` -- the forced-seqscan exact-scan baseline series.
 
-    `pg_pinecone_mode_ctx` (pg_pinecone_native systems only) carries the grid-constant
+    `pg_cubelet_mode_ctx` (pg_cubelet_native systems only) carries the grid-constant
     inputs of the per-measured-query scan-mode assertion (`filtered`/
     `realized_selectivity`/`is_flat` -- fixed for any one `run_sweep` call,
     since the filter/build is fixed for its duration); the expected mode
@@ -682,7 +682,7 @@ def run_sweep(dsn, table, column, metric, system: System, measured_queries, warm
                                     expected_index=expected_index, scan_budget=scan_budget,
                                     force_index=force_index, force_seqscan=force_seqscan,
                                     min_throughput_seconds=min_throughput_seconds,
-                                    pg_pinecone_mode_ctx=pg_pinecone_mode_ctx,
+                                    pg_cubelet_mode_ctx=pg_cubelet_mode_ctx,
                                     scan_fraction=scan_fraction, plan_where=plan_where,
                                     halfvec_ground_truth=halfvec_ground_truth))
     finally:

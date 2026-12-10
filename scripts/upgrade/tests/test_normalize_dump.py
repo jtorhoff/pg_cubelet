@@ -19,17 +19,17 @@ SET statement_timeout = 0;
 
 ENTRIES = {
     "extension": """--
--- Name: pg_pinecone; Type: EXTENSION; Schema: -; Owner: -
+-- Name: pg_cubelet; Type: EXTENSION; Schema: -; Owner: -
 --
 
-DROP EXTENSION IF EXISTS pg_pinecone;
-SELECT pg_catalog.binary_upgrade_create_empty_extension('pg_pinecone', 'public', false, '0.10.0', '{{{oids}}}', '{{{conditions}}}', ARRAY[]::pg_catalog.text[]);
+DROP EXTENSION IF EXISTS pg_cubelet;
+SELECT pg_catalog.binary_upgrade_create_empty_extension('pg_cubelet', 'public', false, '0.10.0', '{{{oids}}}', '{{{conditions}}}', ARRAY[]::pg_catalog.text[]);
 """,
     "function": """--
--- Name: f(); Type: FUNCTION; Schema: pg_pinecone; Owner: postgres
+-- Name: f(); Type: FUNCTION; Schema: pg_cubelet; Owner: postgres
 --
 
-CREATE FUNCTION pinecone.f() RETURNS integer
+CREATE FUNCTION cubelet.f() RETURNS integer
     LANGUAGE plpgsql
     AS $$
 {comment}BEGIN
@@ -38,35 +38,35 @@ END
 $$;
 """,
     "table": """--
--- Name: outbox; Type: TABLE; Schema: pg_pinecone; Owner: postgres
+-- Name: outbox; Type: TABLE; Schema: pg_cubelet; Owner: postgres
 --
 
 -- For binary upgrade, must preserve pg_class oids and relfilenodes
 SELECT pg_catalog.binary_upgrade_set_next_heap_pg_class_oid('{oid}'::pg_catalog.oid);
 
-CREATE TABLE pinecone.outbox (
+CREATE TABLE cubelet.outbox (
     id bigint NOT NULL{extra}
 );
 
 -- For binary upgrade, set heap's relfrozenxid and relminmxid
 UPDATE pg_catalog.pg_class
 SET relfrozenxid = '{xid}', relminmxid = '1'
-WHERE oid = 'pinecone.outbox'::pg_catalog.regclass;
+WHERE oid = 'cubelet.outbox'::pg_catalog.regclass;
 
-ALTER EXTENSION pg_pinecone ADD TABLE pinecone.outbox;
+ALTER EXTENSION pg_cubelet ADD TABLE cubelet.outbox;
 """,
     "sequence": """--
--- Name: outbox_id_seq; Type: SEQUENCE SET; Schema: pg_pinecone; Owner: postgres
+-- Name: outbox_id_seq; Type: SEQUENCE SET; Schema: pg_cubelet; Owner: postgres
 --
 
-SELECT pg_catalog.setval('pinecone.outbox_id_seq', {seq}, true);
+SELECT pg_catalog.setval('cubelet.outbox_id_seq', {seq}, true);
 """,
     "family": """--
 -- Name: integer_ops; Type: OPERATOR FAMILY; Schema: public; Owner: postgres
 --
 
-CREATE OPERATOR FAMILY public.integer_ops USING pinecone;
-ALTER OPERATOR FAMILY public.integer_ops USING pinecone ADD
+CREATE OPERATOR FAMILY public.integer_ops USING cubelet;
+ALTER OPERATOR FAMILY public.integer_ops USING cubelet ADD
 {members};
 """,
 }

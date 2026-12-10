@@ -1,7 +1,7 @@
 #!/bin/bash
 # Readable from instance metadata: no secrets here.
 set -euxo pipefail
-exec > >(tee -a /var/log/pg_pinecone-bench-userdata.log) 2>&1
+exec > >(tee -a /var/log/pg_cubelet-bench-userdata.log) 2>&1
 export DEBIAN_FRONTEND=noninteractive
 
 PG_VER=17.11-1.pgdg24.04+2
@@ -57,11 +57,11 @@ EOF_UNIT
 systemctl daemon-reload
 systemctl enable --now bench-nvme.service
 
-install -d /opt/pg_pinecone-bench
-cat > /opt/pg_pinecone-bench/postgresql.bench.conf <<'EOF_CONF'
+install -d /opt/pg_cubelet-bench
+cat > /opt/pg_cubelet-bench/postgresql.bench.conf <<'EOF_CONF'
 @@POSTGRESQL_BENCH_CONF@@
 EOF_CONF
 
-shutdown -h +4320 "pg_pinecone-bench: 72 h limit"
-dpkg-query -W -f '${Package} ${Version}\n' postgresql-17 postgresql-client-17 postgresql-server-dev-17 postgresql-17-pgvector postgresql-common > /var/lib/pg_pinecone-bench-ready
-date -u +%FT%TZ >> /var/lib/pg_pinecone-bench-ready
+shutdown -h +4320 "pg_cubelet-bench: 72 h limit"
+dpkg-query -W -f '${Package} ${Version}\n' postgresql-17 postgresql-client-17 postgresql-server-dev-17 postgresql-17-pgvector postgresql-common > /var/lib/pg_cubelet-bench-ready
+date -u +%FT%TZ >> /var/lib/pg_cubelet-bench-ready

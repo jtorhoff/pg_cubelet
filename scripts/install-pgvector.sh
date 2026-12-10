@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds and installs pgvector (pinned tag) against a pg_config — the local-mode
-# prerequisite for pg_pinecone's tests (`CREATE EXTENSION vector` inside `cargo pgrx
+# prerequisite for pg_cubelet's tests (`CREATE EXTENSION vector` inside `cargo pgrx
 # test pg17`). Usage:
 #   ./scripts/install-pgvector.sh [pg_config-path] [--force]
 # Defaults to the pgrx-managed pg17's pg_config (same one `cargo pgrx test pg17`

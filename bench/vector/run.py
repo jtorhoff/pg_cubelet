@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single entrypoint for the pg_pinecone/pgvector ANN benchmark harness.
+"""Single entrypoint for the pg_cubelet/pgvector ANN benchmark harness.
 
 Usage:
     bench/vector/.venv/bin/python bench/vector/run.py --config bench/vector/configs/smoke.yaml

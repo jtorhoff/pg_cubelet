@@ -26,7 +26,7 @@ esac
 
 
 def a_base_with_an_upgrade_path():
-    sql_dir = os.path.join(pb.ROOT, "pg_pinecone", "sql")
+    sql_dir = os.path.join(pb.ROOT, "pg_cubelet", "sql")
     crate = pb.crate_version()
     for name in sorted(os.listdir(sql_dir)) if os.path.isdir(sql_dir) else []:
         found = pb.SCRIPT.fullmatch(name)

@@ -15,7 +15,7 @@ ENV PATH=/root/.cargo/bin:${PATH}
 RUN cargo install cargo-pgrx --version ${PGRX_VERSION} --locked
 
 COPY . /src
-WORKDIR /src/pg_pinecone
+WORKDIR /src/pg_cubelet
 ARG TARGETARCH
 # amd64 at the generic x86-64 baseline is ~2.6x slower on the native engine's
 # Hamming scan (no POPCNT); x86-64-v3 matches the release artifacts. arm64 baseline has CNT.
@@ -25,7 +25,7 @@ RUN cargo pgrx init --pg${PG_MAJOR} "$(which pg_config)" \
 
 FROM pgvector/pgvector:pg${PG_MAJOR}
 ARG PG_MAJOR
-COPY --from=build /usr/lib/postgresql/${PG_MAJOR}/lib/pg_pinecone.so \
+COPY --from=build /usr/lib/postgresql/${PG_MAJOR}/lib/pg_cubelet.so \
                   /usr/lib/postgresql/${PG_MAJOR}/lib/
-COPY --from=build /usr/share/postgresql/${PG_MAJOR}/extension/pg_pinecone* \
+COPY --from=build /usr/share/postgresql/${PG_MAJOR}/extension/pg_cubelet* \
                   /usr/share/postgresql/${PG_MAJOR}/extension/

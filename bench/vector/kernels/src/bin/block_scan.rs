@@ -1,5 +1,5 @@
 //! The scan phase of one query, record-major (the page layout before blocks: one `estimate_bits` call
-//! and one candidate push per record) against the blocked scan (`pg_pinecone/src/local/{pages, blockscan,
+//! and one candidate push per record) against the blocked scan (`pg_cubelet/src/local/{pages, blockscan,
 //! kernel, rabitq}.rs`, included verbatim): ns per record over a probed set of lists.
 //! `cargo run --release --bin block_scan -- [--cpu N] [--quick]` prints Markdown.
 
@@ -12,21 +12,21 @@ mod local {
         }
         pub(crate) const INVALID_BLOCK: u32 = u32::MAX;
     }
-    #[path = "../../../../../pg_pinecone/src/local/blockscan.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/blockscan.rs"]
     pub mod blockscan;
-    #[path = "../../../../../pg_pinecone/src/local/distance.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/distance.rs"]
     pub mod distance;
-    #[path = "../../../../../pg_pinecone/src/local/kernel.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/kernel.rs"]
     pub mod kernel;
-    #[path = "../../../../../pg_pinecone/src/local/metric.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/metric.rs"]
     pub mod metric;
-    #[path = "../../../../../pg_pinecone/src/local/pages.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/pages.rs"]
     pub mod pages;
-    #[path = "../../../../../pg_pinecone/src/local/rabitq.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/rabitq.rs"]
     pub mod rabitq;
-    #[path = "../../../../../pg_pinecone/src/local/rng.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/rng.rs"]
     pub mod rng;
-    #[path = "../../../../../pg_pinecone/src/local/rotation.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/rotation.rs"]
     pub mod rotation;
 }
 

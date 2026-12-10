@@ -5,7 +5,7 @@
                              tree's crate version (git tag --list 'v*') that still has a published GitHub release
                              to download — a tag whose release was deleted/burned is skipped — or nothing when
                              there is none yet; $UPGRADE_BASES, if set, is printed instead
-  pick-base.py check <tag>   fail unless pg_pinecone/sql chains upgrade scripts from <tag> to the crate version
+  pick-base.py check <tag>   fail unless pg_cubelet/sql chains upgrade scripts from <tag> to the crate version
 """
 
 import collections
@@ -17,7 +17,7 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
 # Earlier releases reinstall: 0.14.0 folded their upgrade scripts into its install script.
 FIRST_IN_PLACE = (0, 14, 0)
-SCRIPT = re.compile(r"pg_pinecone--(\d+\.\d+\.\d+)--(\d+\.\d+\.\d+)\.sql")
+SCRIPT = re.compile(r"pg_cubelet--(\d+\.\d+\.\d+)--(\d+\.\d+\.\d+)\.sql")
 
 
 def version(text):
@@ -26,12 +26,12 @@ def version(text):
 
 
 def crate_version():
-    with open(os.path.join(ROOT, "pg_pinecone", "Cargo.toml"), encoding="utf-8") as fh:
+    with open(os.path.join(ROOT, "pg_cubelet", "Cargo.toml"), encoding="utf-8") as fh:
         for line in fh:
             found = re.match(r'version = "(.*)"', line)
             if found:
                 return found.group(1)
-    sys.exit("no version in pg_pinecone/Cargo.toml")
+    sys.exit("no version in pg_cubelet/Cargo.toml")
 
 
 def release(crate):
@@ -76,7 +76,7 @@ def check(base, crate, sql_dir):
         if at not in seen:
             seen.add(at)
             queue.extend(edges[at])
-    sys.exit(f"no upgrade script path {base} -> {crate}: add pg_pinecone/sql/pg_pinecone--{base.lstrip('v')}--{crate}.sql "
+    sys.exit(f"no upgrade script path {base} -> {crate}: add pg_cubelet/sql/pg_cubelet--{base.lstrip('v')}--{crate}.sql "
              "(an empty one is fine) in the PR that bumps the version; every release pair needs one (docs/contributing.md)")
 
 
@@ -86,7 +86,7 @@ def main(argv):
         tags = subprocess.run(["git", "-C", ROOT, "tag", "--list", "v*"], capture_output=True, text=True, check=True).stdout.split()
         print(override or derive(tags, crate_version(), published_releases()))
     elif argv[:1] == ["check"] and len(argv) == 2:
-        check(argv[1], crate_version(), os.path.join(ROOT, "pg_pinecone", "sql"))
+        check(argv[1], crate_version(), os.path.join(ROOT, "pg_cubelet", "sql"))
     else:
         sys.exit(__doc__)
 

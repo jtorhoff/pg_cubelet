@@ -273,20 +273,20 @@ def _run_sift_sanity(cfg: dict) -> dict:
         out = {}
         for system in systems:
             build = wl_mod.build_index(pg, TABLE, COLUMN, "l2", system, len(sift.vectors))
-            # pg_pinecone_native in the SIFT section gets the same per-measured-query
+            # pg_cubelet_native in the SIFT section gets the same per-measured-query
             # scan-mode assertion as the main loop: unfiltered scans on a
             # clustered build are mode H (computed via the same
             # small_n_threshold rule as the main loop, not assumed).
-            sift_pg_pinecone_ctx = (dict(filtered=False,
+            sift_pg_cubelet_ctx = (dict(filtered=False,
                                      is_flat=len(sift.vectors)
                                      <= system.build_params.get("small_n_threshold", 10_000))
-                                if system.kind == "pg_pinecone_native" else None)
+                                if system.kind == "pg_cubelet_native" else None)
             sweep = wl_mod.run_sweep(pg.dsn(), TABLE, COLUMN, "l2", system, queries, warmup_pool,
                                       truth, k=cfg.get("k", 10), n_conns_list=n_conns_list,
                                       warmup_n=warmup_n, expected_index=system.index_name(TABLE),
                                       n_rows=len(sift.vectors),
                                       min_throughput_seconds=cfg.get("min_throughput_seconds", 5.0),
-                                      pg_pinecone_mode_ctx=sift_pg_pinecone_ctx)
+                                      pg_cubelet_mode_ctx=sift_pg_cubelet_ctx)
             out[system.name] = dict(build=build, sweep=sweep,
                                      latency_at_recall=_latency_at_recall_grouped(
                                          sweep, n_conns_list, system.iterative_scan_values))
@@ -351,7 +351,7 @@ def _pg_settings(conn) -> dict:
                         "WHERE source NOT IN ('default', 'override') ORDER BY name").fetchall()
     out: dict[str, object] = dict(non_default=[list(r) for r in rows],
                version=conn.execute("SELECT version()").fetchone()[0])
-    for ext in ("vector", "pg_pinecone"):
+    for ext in ("vector", "pg_cubelet"):
         r = conn.execute("SELECT extversion FROM pg_extension WHERE extname = %s", (ext,)).fetchone()
         out[f"{ext}_extversion"] = r[0] if r else None
     return out
@@ -669,16 +669,16 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             expected_index = system.index_name(table)
             n_conns_sys = tuple(system.concurrency or n_conns_list)
             k_list = system.k_values or cfg.get("k_values") or [k]
-            # pg_pinecone_native only: whether THIS build resolved to the small-N
+            # pg_cubelet_native only: whether THIS build resolved to the small-N
             # exact bootstrap (`am.rs`'s `is_flat`) -- `small_n_threshold`
             # defaults to `local::options::DEFAULT_SMALL_N_THRESHOLD` (10000)
             # when the config doesn't override it, matching `ambuild_local`'s
-            # own default resolution exactly (see `System.pg_pinecone_native_expected_mode`).
-            pg_pinecone_is_flat = (system.kind == "pg_pinecone_native"
+            # own default resolution exactly (see `System.pg_cubelet_native_expected_mode`).
+            pg_cubelet_is_flat = (system.kind == "pg_cubelet_native"
                               and n_rows <= system.build_params.get("small_n_threshold", 10_000))
 
-            unfiltered_pg_pinecone_ctx = (dict(filtered=False, is_flat=pg_pinecone_is_flat)
-                                      if system.kind == "pg_pinecone_native" else None)
+            unfiltered_pg_cubelet_ctx = (dict(filtered=False, is_flat=pg_cubelet_is_flat)
+                                      if system.kind == "pg_cubelet_native" else None)
             by_k = {}
             unfiltered_sweep = []
             unfiltered_first = []
@@ -703,7 +703,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                                                expected_index=expected_index, n_rows=n_rows,
                                                force_seqscan=force_seqscan,
                                                min_throughput_seconds=min_throughput_seconds,
-                                               pg_pinecone_mode_ctx=unfiltered_pg_pinecone_ctx,
+                                               pg_cubelet_mode_ctx=unfiltered_pg_cubelet_ctx,
                                                halfvec_ground_truth=(tuple(t[:mq] for t in unfiltered_half_truth)
                                                                      if mq and unfiltered_half_truth is not None
                                                                      else unfiltered_half_truth))
@@ -751,8 +751,8 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 base_col = loader_mod.filter_column_name(spec["selectivity"], spec["mode"])
                 eq_col = loader_mod.filter_eq_column_name(spec["selectivity"], spec["mode"])
                 resid = spec.get("residual")
-                if system.kind == "pg_pinecone_native" and system.build_params.get("filter_column") != eq_col:
-                    # am.rs's ambuild: at most ONE filter column per pg_pinecone
+                if system.kind == "pg_cubelet_native" and system.build_params.get("filter_column") != eq_col:
+                    # am.rs's ambuild: at most ONE filter column per pg_cubelet
                     # index, fixed at CREATE INDEX time -- this build wasn't
                     # made with this filter's column, so its equality qual
                     # can't be pushed into this index's scan key at all (it
@@ -763,16 +763,16 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                     # executor post-filter, not a test of filtered behavior).
                     filtered_result[col] = dict(
                         not_applicable=True,
-                        reason=f"pg_pinecone_native index built with filter_column="
+                        reason=f"pg_cubelet_native index built with filter_column="
                                 f"{system.build_params.get('filter_column')!r}, not {eq_col!r} "
                                 "-- rebuild against this filter to measure it",
                     )
                     checkpoint(f"{system.name}/filtered/{col}")
                     continue
                 # A residual is a SECOND column that is never an index key: the planner
-                # pushes the pg_pinecone key column into the AM and leaves the residual as
+                # pushes the pg_cubelet key column into the AM and leaves the residual as
                 # an executor Filter (pgvector: both are Filters over the index scan).
-                if system.kind == "pg_pinecone_native":
+                if system.kind == "pg_cubelet_native":
                     where = f"WHERE {eq_col} = 1"
                     if resid:
                         r_eq = loader_mod.filter_eq_column_name(resid["selectivity"], resid["mode"])
@@ -782,10 +782,10 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                     if resid:
                         where += " AND " + loader_mod.filter_column_name(resid["selectivity"],
                                                                          resid["mode"])
-                filtered_pg_pinecone_ctx = (
+                filtered_pg_cubelet_ctx = (
                     dict(filtered=True, realized_selectivity=filtered_realized[col],
-                         is_flat=pg_pinecone_is_flat)
-                    if system.kind == "pg_pinecone_native" else None)
+                         is_flat=pg_cubelet_is_flat)
+                    if system.kind == "pg_cubelet_native" else None)
                 query_modes = {}
                 for mode_name, mq, mw, mtruth in (
                     *([("out_region", dataset.queries, dataset.warmup_pool, filtered_truth[col])]
@@ -800,7 +800,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                         expected_index=expected_index, n_rows=n_rows,
                         force_seqscan=force_seqscan, force_index=system.force_index,
                         min_throughput_seconds=min_throughput_seconds,
-                        pg_pinecone_mode_ctx=filtered_pg_pinecone_ctx,
+                        pg_cubelet_mode_ctx=filtered_pg_cubelet_ctx,
                         halfvec_ground_truth=(filtered_half_truth.get(col) if mode_name == "out_region"
                                               else in_region_half_truth.get(col)))
                     if force_seqscan:
@@ -824,7 +824,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                             iterative_scan_values=system.filtered_iterative_scan_values,
                             expected_index=expected_index, n_rows=n_rows,
                             min_throughput_seconds=min_throughput_seconds, force_index=True,
-                            pg_pinecone_mode_ctx=filtered_pg_pinecone_ctx,
+                            pg_cubelet_mode_ctx=filtered_pg_cubelet_ctx,
                             halfvec_ground_truth=(filtered_half_truth.get(col) if mode_name == "out_region"
                                                   else in_region_half_truth.get(col)))
                         forced = dict(sweep=forced_sweep,
@@ -877,14 +877,14 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             log.info("  churn index isolation: dropped %s, building %s fresh", dropped, churn_system.name)
             churn_build = wl_mod.build_index(pg, table, COLUMN, metric, churn_system,
                                               n_rows)
-            if churn_system.kind == "pg_pinecone_native":
+            if churn_system.kind == "pg_cubelet_native":
                 # REINDEX-shaped protocol, not `run_churn`'s in-place live-index
                 # churn -- local mode's aminsert is a hard-stub ERROR, so churn's
                 # mutations can only reach the index via a full rebuild (see
-                # `churn_mod.run_churn_pg_pinecone_native`'s own docstring for the
+                # `churn_mod.run_churn_pg_cubelet_native`'s own docstring for the
                 # honest-comparability note this is; the rebuild time is
                 # counted fully).
-                cycles = churn_mod.run_churn_pg_pinecone_native(
+                cycles = churn_mod.run_churn_pg_cubelet_native(
                     pg, table, COLUMN, metric, churn_system, dataset, n_centers,
                     cycles=churn_cfg["cycles"], reembed_pct=churn_cfg["reembed_pct"],
                     delete_pct=churn_cfg["delete_reinsert_pct"], seed=cfg["seed"],
@@ -907,7 +907,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 # if a config ever set k != 10. Also records the pre-churn drop
                 # list (previously computed but only logged, never persisted).
                 pre_churn_dropped_indexes=dropped,
-                reindex_shaped=churn_system.kind == "pg_pinecone_native",
+                reindex_shaped=churn_system.kind == "pg_cubelet_native",
                 cycles=cycles,
             )
             ckpt_state["churn"] = churn_results

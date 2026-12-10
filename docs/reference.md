@@ -7,23 +7,23 @@ every GUC and function, the error-message table, and known limits.
 
 | GUC | Default | |
 |---|---|---|
-| `pinecone.maintenance_max_attempts` | `10` | Consecutive failed attempts a scheduled maintenance `REINDEX` tolerates before its schedule parks (`pinecone.maintenance_status()` shows `queue_parked`; `pinecone.schedule_maintenance(idx)` clears it). Named `pinecone.outbox_max_attempts` before 0.14.0. |
-| `pinecone.worker_enabled` | `on` | Whether the launcher spawns per-database background workers, which run scheduled maintenance. `SIGHUP` — `ALTER SYSTEM SET` + reload, not a plain `SET`. |
-| `pinecone.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. `SIGHUP`. |
-| `pinecone.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
-| `pinecone.am_enabled` | `on` | Planner kill switch for `pg_pinecone`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
-| `pinecone.auto_maintain` | `off` | Whether the background worker automatically `REINDEX`es a native-engine index once `pinecone.schedule_maintenance`'s drift threshold is reached (an index below format 3 counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
-| `pinecone.build_parallelism` | `-1` (auto: `min(8, cores/2)`) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
-| `pinecone.rescore_multiplier` | `0` (no override) | Overrides every native-engine index's rescore pool (this times 100 rows) for scans in this session. The pool is the most rows a scan rescores: `iterative_scan = off` rescores all of it, the first batch of `auto` fewer when the estimator's bound shows the rest cannot matter ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). Without it a scan uses the index's `rescore_multiplier` reloption if one was set, else the pool its build calibrated, else 1,000 rows (a scan with a pushed key: 1,000 rows unless the reloption pins one). See [Calibrated defaults](#native-engine-calibrated-defaults). |
-| `pinecone.scan_prune` | `on` | Whether the first batch of an `auto` scan stops rescoring early (see the [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)); `off` rescores its whole pool, as 0.9 did. An explicit `iterative_scan = off`, `relaxed_order`, `strict_order` and what `auto` goes on with never stop early. |
-| `pinecone.scan_fraction` | `0.0` (no override) | Overrides every native-engine index's IVF probe fraction (`nprobe / n_lists`) for scans in this session. Without it an unfiltered scan probes the index's own `nprobe`, calibrated at build ([defaults](#native-engine-calibrated-defaults)); filtered (mode-H) scans auto-ramp to `min(0.5, 16 / sqrt(n_lists))`, since in-loop filtering makes extra probed lists nearly free. That ramp is already `0.5` up to about 1,000 lists (1M rows), so for a scan with a pushed key `0.5` there changes nothing and only a higher value (up to `1.0`) probes more lists. `relaxed_order`, `strict_order` and what `auto` goes on with use `ceil(4 x sqrt(n_lists))` lists. |
-| `pinecone.mode_l_threshold` | `0.01` | Estimated filter selectivity at or below which a filtered native-engine scan uses mode L (filter-first exact scan, recall 1.0) instead of mode H (IVF probe + in-loop filtering). |
-| `pinecone.force_scan_mode` | `auto` | Forces every filtered native-engine scan's mode: `auto`, `l`, or `h`. |
-| `pinecone.iterative_scan` | `auto` | `auto`, `off`, `relaxed_order` or `strict_order`: whether a `pg_pinecone`-AM index scan keeps fetching past its first batch while the executor still wants rows (a `WHERE` the index cannot push, or a `LIMIT` above the first batch). `auto`: the scan returns `off`'s first batch with the early stop and goes on as `relaxed_order` only if the executor asks for more. `off` stops after the first batch: the whole rescored pool. Prefer `relaxed_order` and re-sort its few rows in a CTE for an exact order; `strict_order` drops rows to keep the order, so it may return fewer rows and can rescore up to `pinecone.max_scan_tuples` rows for a handful. See [Iterative scan](#iterative-scan). |
-| `pinecone.max_scan_tuples` | `20000` (min `1`) | Exact-rescored rows an iterative scan may fetch before it ends quietly (the first batch is never cut, a later slice is cut to what the cap leaves; the scan reads more lists only after rescoring the ones already probed, so from about 85,000 rows the default ends it first, see [Iterative scan](#iterative-scan)). |
+| `cubelet.maintenance_max_attempts` | `10` | Consecutive failed attempts a scheduled maintenance `REINDEX` tolerates before its schedule parks (`cubelet.maintenance_status()` shows `queue_parked`; `cubelet.schedule_maintenance(idx)` clears it). |
+| `cubelet.worker_enabled` | `on` | Whether the launcher spawns per-database background workers, which run scheduled maintenance. `SIGHUP` — `ALTER SYSTEM SET` + reload, not a plain `SET`. |
+| `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. `SIGHUP`. |
+| `cubelet.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
+| `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
+| `cubelet.auto_maintain` | `off` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index below format 3 counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
+| `cubelet.build_parallelism` | `-1` (auto: `min(8, cores/2)`) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
+| `cubelet.rescore_multiplier` | `0` (no override) | Overrides every native-engine index's rescore pool (this times 100 rows) for scans in this session. The pool is the most rows a scan rescores: `iterative_scan = off` rescores all of it, the first batch of `auto` fewer when the estimator's bound shows the rest cannot matter ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). Without it a scan uses the index's `rescore_multiplier` reloption if one was set, else the pool its build calibrated, else 1,000 rows (a scan with a pushed key: 1,000 rows unless the reloption pins one). See [Calibrated defaults](#native-engine-calibrated-defaults). |
+| `cubelet.scan_prune` | `on` | Whether the first batch of an `auto` scan stops rescoring early (see the [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)); `off` rescores its whole pool, as 0.9 did. An explicit `iterative_scan = off`, `relaxed_order`, `strict_order` and what `auto` goes on with never stop early. |
+| `cubelet.scan_fraction` | `0.0` (no override) | Overrides every native-engine index's IVF probe fraction (`nprobe / n_lists`) for scans in this session. Without it an unfiltered scan probes the index's own `nprobe`, calibrated at build ([defaults](#native-engine-calibrated-defaults)); filtered (mode-H) scans auto-ramp to `min(0.5, 16 / sqrt(n_lists))`, since in-loop filtering makes extra probed lists nearly free. That ramp is already `0.5` up to about 1,000 lists (1M rows), so for a scan with a pushed key `0.5` there changes nothing and only a higher value (up to `1.0`) probes more lists. `relaxed_order`, `strict_order` and what `auto` goes on with use `ceil(4 x sqrt(n_lists))` lists. |
+| `cubelet.mode_l_threshold` | `0.01` | Estimated filter selectivity at or below which a filtered native-engine scan uses mode L (filter-first exact scan, recall 1.0) instead of mode H (IVF probe + in-loop filtering). |
+| `cubelet.force_scan_mode` | `auto` | Forces every filtered native-engine scan's mode: `auto`, `l`, or `h`. |
+| `cubelet.iterative_scan` | `auto` | `auto`, `off`, `relaxed_order` or `strict_order`: whether a `pg_cubelet`-AM index scan keeps fetching past its first batch while the executor still wants rows (a `WHERE` the index cannot push, or a `LIMIT` above the first batch). `auto`: the scan returns `off`'s first batch with the early stop and goes on as `relaxed_order` only if the executor asks for more. `off` stops after the first batch: the whole rescored pool. Prefer `relaxed_order` and re-sort its few rows in a CTE for an exact order; `strict_order` drops rows to keep the order, so it may return fewer rows and can rescore up to `cubelet.max_scan_tuples` rows for a handful. See [Iterative scan](#iterative-scan). |
+| `cubelet.max_scan_tuples` | `20000` (min `1`) | Exact-rescored rows an iterative scan may fetch before it ends quietly (the first batch is never cut, a later slice is cut to what the cap leaves; the scan reads more lists only after rescoring the ones already probed, so from about 85,000 rows the default ends it first, see [Iterative scan](#iterative-scan)). |
 
-`pinecone.worker_enabled`/`worker_naptime_ms`/`databases` only take effect with
-`shared_preload_libraries = 'pg_pinecone'` — see the [README's quickstart](../README.md#quickstart).
+`cubelet.worker_enabled`/`worker_naptime_ms`/`databases` only take effect with
+`shared_preload_libraries = 'pg_cubelet'` — see the [README's quickstart](../README.md#quickstart).
 
 ### Native engine: RaBitQ codes
 
@@ -32,9 +32,9 @@ Since 0.10 a native index stores each vector as a RaBitQ code (Gao and Long, SIG
 A scan rotates the query once, quantises it to 4 bits per coordinate once per probed list, and scores the records of a list a block at a time with table lookups over their codes (AVX-512, AVX2 or NEON, else scalar, chosen when the backend first scans; [blocked scan](#native-engine-blocked-scan-and-error-bound-early-stop)). The estimate is unbiased and comes with an error bound: the scan keeps the best `pool` records by estimated distance ([calibrated](#native-engine-calibrated-defaults) per index) and rescores them exactly (in the first batch of `auto`, best estimate first, stopping once the bound shows the rest cannot enter the top rows).
 
 - **L2** estimates the squared distance from the list's centroid. For **inner product and cosine** each probed list uses whichever of `q - c` and `q` has the smaller norm, because the estimate's error scales with that norm. A cosine index encodes `x / |x|` and scores `q / |q|`.
-- The `k_bits` reloption is still accepted and does nothing (the codes are `D` bits); `CREATE INDEX` and `REINDEX` say so in a NOTICE when it is set. `seed` seeds the rotation as well as k-means; the same `(seed, data)` build the same pages at any `pinecone.build_parallelism`.
+- The `k_bits` reloption is still accepted and does nothing (the codes are `D` bits); `CREATE INDEX` and `REINDEX` say so in a NOTICE when it is set. `seed` seeds the rotation as well as k-means; the same `(seed, data)` build the same pages at any `cubelet.build_parallelism`.
 - A vector with a NaN or infinite component (pgvector stores none) is refused at build and at insert with an error (the build names the heap tuple). A finite one whose square overflows single precision (components near 1e20) is stored: its estimate is NaN, which ranks it last in the pool.
-- A native index built before 0.10 holds the old sketch and is offline until `REINDEX`: [`pinecone.reindex_native_indexes()`](#index-format-version).
+- A native index built before 0.10 holds the old sketch and is offline until `REINDEX`: [`cubelet.reindex_native_indexes()`](#index-format-version).
 - **Minimum code width.** A column of fewer than 256 dimensions is zero-padded to 256 and gets a 256-bit code: 150 records to a list page. The estimator's error shrinks with the square root of the code width whatever the data's dimension, and the rotation spreads the padding over all 256 bits, so a short column ranks like a 256-d one. On a 64-bit code a pool of 300 over every list read recall@10 0.919 on a synthetic 64-d mixture (20,000 rows, 50 weakly separated blobs) and 0.870 on 24-d uniform data behind a 1-in-333 residual `WHERE`; with 256 bits it reads 1.000 and 0.925. Format 3 is unreleased, so the wider code needed no format bump.
 - **Inner-product lists are partitioned by L2.** Inner product isn't a distance, so assigning rows by it lets the largest-norm centroid take most of the table on data with a common offset. An inner-product index clusters and assigns rows by L2 and ranks lists by inner product at query time. `REINDEX` an inner-product index built before 0.11.0: it keeps its skewed lists, and rows inserted after the upgrade are placed by L2 against its old centroids, which queries may probe late.
 
@@ -46,33 +46,33 @@ A scan rotates the query once, quantises it to 4 bits per coordinate once per pr
 
 **Early stop** (the first batch of `auto` only). The rescore walks the candidates best estimate first, 32 at a time, and keeps `tau`, the `k`-th best exact distance found so far. A candidate is fetched only if its bound is below `tau`; the walk ends when none of the rest is. The bound is the estimate moved by twice the estimator's own 1.9-sigma error (3.8 sigma): a candidate that belongs in the top rows is lost only if its estimate is off by more than that, about 7 in 100,000 under the estimator's error model. At the estimator's own bound, up to 16 % of the queries (1.9 % of all runs) on five synthetic sets (20,000 rows, pools of 100, 200 and 300) lost a neighbour of the unpruned pool's top 10; at 1.5 times it 3 of 9,000 runs did, at twice it none. `k` is a tenth of the pool, at least 10, so `rescore_multiplier = 10` still serves a `LIMIT 100`; the pool stays the cap. The walk goes on until at least `min(pool, 100)` rows are found (a candidate whose heap row is gone does not count), so a `LIMIT` up to 100 is filled as before. What is certified is the pool's top `k`: the ranks after it are the best of the rows the walk fetched, in exact order, not the pool's top (20,000 x 256-d inner product, 60 queries, `LIMIT 100`: other rows than the pool's top 100 on 59 queries at a pool of 200, 57 at 300 and 24 at 500).
 
-The first batch of an `auto` scan returns the rows it rescored, sorted by exact distance. That is fewer than the pool when the bound allows, so a `LIMIT` above it, or a residual `WHERE` that discards some of the rows, leaves the executor asking for more, and `auto` goes on ([Iterative scan](#iterative-scan)). An explicit `iterative_scan = off` has nothing after its one batch, and the index cannot see a residual `WHERE`: it rescores the whole pool, as 0.9.0 did, and returns every row of it (`SET pinecone.scan_prune = off` does the same for `auto`'s first batch). How much the walk saves depends on the data and grows with the pool: on four synthetic sets (20,000 rows, `LIMIT 10`) a pool of 300 rescored on average 100, 100, 99.7 and 48 % of its rows, a pool of 1,000 rescored 77, 71, 61 and 32 % (768-d cosine mixture, 200-d unnormalised cosine, 128-d unnormalised L2, 256-d inner product with a large offset). The calibrated pool of those sets is the 100-row floor, which is never pruned: the scan phase is where such an index gains. The pool is the cap in every case.
+The first batch of an `auto` scan returns the rows it rescored, sorted by exact distance. That is fewer than the pool when the bound allows, so a `LIMIT` above it, or a residual `WHERE` that discards some of the rows, leaves the executor asking for more, and `auto` goes on ([Iterative scan](#iterative-scan)). An explicit `iterative_scan = off` has nothing after its one batch, and the index cannot see a residual `WHERE`: it rescores the whole pool, as 0.9.0 did, and returns every row of it (`SET cubelet.scan_prune = off` does the same for `auto`'s first batch). How much the walk saves depends on the data and grows with the pool: on four synthetic sets (20,000 rows, `LIMIT 10`) a pool of 300 rescored on average 100, 100, 99.7 and 48 % of its rows, a pool of 1,000 rescored 77, 71, 61 and 32 % (768-d cosine mixture, 200-d unnormalised cosine, 128-d unnormalised L2, 256-d inner product with a large offset). The calibrated pool of those sets is the 100-row floor, which is never pruned: the scan phase is where such an index gains. The pool is the cap in every case.
 
 An explicit `off`, `relaxed_order` or `strict_order` scan never stops early, and neither does what `auto` goes on with: a batch that left candidates out would hand them over in a later batch, after rows that are farther (and `strict_order` would drop them), so every batch is rescored whole, as before. Only the first batch of `auto` stops early: it is `off`'s batch with the early stop, and the continuation takes up the rest. `strict_order` and the `max_scan_tuples` cap work on the rows rescored, as before.
 
-`pinecone.last_scan_stats()` reports the scan phase of the last scan in the session: `scanned` (records scored: live, and passing a pushed key), `admitted` (those that entered the candidate buffer), `blocks_skipped` (blocks that gave it none), next to `rescored` (heap fetches). The three are zero for a flat or mode-L scan.
+`cubelet.last_scan_stats()` reports the scan phase of the last scan in the session: `scanned` (records scored: live, and passing a pushed key), `admitted` (those that entered the candidate buffer), `blocks_skipped` (blocks that gave it none), next to `rescored` (heap fetches). The three are zero for a flat or mode-L scan.
 
 ### Native engine: calibrated defaults
 
 A clustered native index picks its default probe count and rescore pool when it is built, instead of carrying constants. `CREATE INDEX` and `REINDEX` search a fixed grid for the cheapest `(nprobe, pool)` whose recall@10 reaches `target_recall` (plus a safety offset, below), keep the pair and what it measured in the index, and say what they chose:
 
 ```
-NOTICE:  pg_pinecone: calibrated for recall@10 0.95: probing 9 of 142 lists and rescoring 100 rows reached 0.970 on 200 sample queries (0.04 s)
+NOTICE:  pg_cubelet: calibrated for recall@10 0.95: probing 9 of 142 lists and rescoring 100 rows reached 0.970 on 200 sample queries (0.04 s)
 ```
 
 All of it runs on the build's data in memory, before the first page is written:
 
 1. **Sample.** `min(200, 2 % of the rows)` rows of the table, seeded by the index's `seed`, at least 50 and fewer than 200 above a million rows (the exact pass below never costs more than 200 queries over a million rows), stand in for queries. A row is left out of its own search (leave one out): it is neither its own neighbour nor a candidate. With [`calibration_queries`](#native-engine-calibrated-defaults) the sample is instead up to 200 of your own queries, none left out.
-2. **Truth.** The exact top 10 of every sample query over the table, by the distance the rescore uses (rows tied with the tenth count as neighbours), split across `pinecone.build_parallelism` workers.
+2. **Truth.** The exact top 10 of every sample query over the table, by the distance the rescore uses (rows tied with the tenth count as neighbours), split across `cubelet.build_parallelism` workers.
 3. **Search.** Probe counts 8, 12, 16, 25, 37, 50, 75, 100, 150 and 200, then 300, 400, 600, 800, 1,200 and so on up to `n_lists`, and pools of 100, 200, 300, 500, 1,000 and 2,000 rows (the smallest is the `LIMIT` a scan's pool is sized for: a smaller one would underfill `LIMIT 100`). A pair costs `nprobe x rows per list + 100 x pool`: the codes scanned plus 100 per rescored row (a heap fetch and an exact distance cost 55 to 170 codes' worth on the box, `STORAGE PLAIN` to TOAST). Pairs are tried in increasing cost and the first one whose sample recall, less two standard errors, reaches `target_recall + 0.01` wins (the two standard errors: a fresh query set from the same distribution then misses the target about one time in forty; the 0.01 offset: the sample reads above queries from outside the table, see below). The offset is one constant for every data set and stops halfway to 1.0, so `target_recall = 0.99` asks for 0.995. If no pair reaches it, the cheapest that reaches `target_recall` itself wins. Each probe count is scanned once, with the scan's own estimator over the build's codes, and serves every pool: the rescore is exact, so recall at pool `P` is the share of the true neighbours among the `P` best estimates. A probe count that cannot cost less than the pair already held is not scanned.
 4. **Refine.** The winner's probe count is bisected back toward the grid value below it (at most four more scans of the sample, each held to the same margin), so the default can sit between grid values: 14 lists rather than 16.
 
 - **`target_recall`**: reloption, default `0.95`, `0.5` to `0.999` (a value outside is refused with SQLSTATE 22023). It applies at the next `CREATE INDEX` or `REINDEX`; `ALTER INDEX .. SET` alone changes nothing.
 - **`calibration_queries`**: reloption, text, default empty: `'schema.table'` or `'schema.table(column)'`, a table, view or materialized view of real queries to calibrate on instead of rows of the indexed table (below); a foreign table is refused (a remote that does not answer would stall the build), and a view over the indexed table passes the check but calibrates on its own rows (do not). The schema is required (a build runs with a restricted `search_path`, which the functions a view calls see too); the column defaults to the one `vector` column of the indexed dimension (name it when several match or the column is a bare `vector`); identifiers fold to lower case unless double-quoted. Like `target_recall` it applies at the next `CREATE INDEX` or `REINDEX` (`ALTER INDEX .. SET (calibration_queries = '..')` alone changes nothing; `RESET` drops it). It is ignored by a flat index and a table below 500 rows, which are not calibrated (a NOTICE says so).
-- **`pinecone.index_calibration(index)`**: one row: `nprobe` and `pool`, what an unfiltered scan uses by default; `calib_nprobe`, `calib_pool`, `calib_recall` (the sample's mean recall@10 at that pair; a table row is left out of its own search), `calib_samples`, `calib_reached` and `target_recall`, what the build measured; `queries_source`, what the sample was made of (`rows` of the table, `table` for a `calibration_queries` sample, `fallback` when that table could not be read at the last rebuild and rows were used; `NULL` when nothing was measured) and `queries_count`, the queries drawn from the table (`calib_samples` when `queries_source` is `table`, else 0). Needs `SELECT` on the table; works on any `pg_pinecone` index.
+- **`cubelet.index_calibration(index)`**: one row: `nprobe` and `pool`, what an unfiltered scan uses by default; `calib_nprobe`, `calib_pool`, `calib_recall` (the sample's mean recall@10 at that pair; a table row is left out of its own search), `calib_samples`, `calib_reached` and `target_recall`, what the build measured; `queries_source`, what the sample was made of (`rows` of the table, `table` for a `calibration_queries` sample, `fallback` when that table could not be read at the last rebuild and rows were used; `NULL` when nothing was measured) and `queries_count`, the queries drawn from the table (`calib_samples` when `queries_source` is `table`, else 0). Needs `SELECT` on the table; works on any `pg_cubelet` index.
 
 ```sql
-SELECT * FROM pinecone.index_calibration('items_idx');
+SELECT * FROM cubelet.index_calibration('items_idx');
 --  nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count
 --       9 |  100 |            9 |        100 |         0.97 |           200 |          0.95 | t             | rows           |             0
 ```
@@ -80,17 +80,17 @@ SELECT * FROM pinecone.index_calibration('items_idx');
 - **Calibrating on real queries.** `calibration_queries` names a table (or view) of query vectors, embedded with the model of the indexed column and never the queries you evaluate recall with. A build draws up to 200 distinct queries (equal vectors count once; seeded by `seed`; a table below 200 is used whole; at least 50, the floor of the row sample), takes the exact top 10 of each over the whole indexed table with nothing left out (so the queries must not be rows of that table: naming it is refused), and runs the search, offset and refinement above unchanged. On wiki_dpr 1M x 768-d (six builds, seeds 42, 1, 2, 3, 4 and 5; fresh recall@10 on 500 held-out queries): calibrated on rows 0.913 to 0.958, two of six below 0.95 and the sample reading 0.021 above the fresh recall (median); calibrated on 200 held-out vectors 0.965 to 0.981, six of six, the sample 0.005 above (median), at 15 to 22 probed lists instead of 8 to 14.
 
   ```sql
-  CREATE INDEX items_idx ON items USING pinecone (embedding vector_l2_ops)
+  CREATE INDEX items_idx ON items USING cubelet (embedding vector_l2_ops)
       WITH (mode = 'local', calibration_queries = 'public.real_queries');
-  -- NOTICE:  pg_pinecone: calibrated for recall@10 0.95: probing 15 of 1000 lists and rescoring 100 rows reached 0.972 on 200 queries of public.real_queries (1.46 s)
+  -- NOTICE:  pg_cubelet: calibrated for recall@10 0.95: probing 15 of 1000 lists and rescoring 100 rows reached 0.972 on 200 queries of public.real_queries (1.46 s)
   ```
 
-  The table is read as the owner of the indexed table, whoever runs the statement (row-level security applies to that role): it needs `USAGE` on the schema and `SELECT` on the column, and a superuser's `REINDEX`, `pinecone.reindex_native_indexes()` and the maintenance worker check the owner's privileges first, so they never read a table the owner cannot. It is read at `CREATE INDEX` and at every rebuild of a clustered index (`REINDEX`, `VACUUM FULL`, `CLUSTER`), under a share lock taken without waiting (a lock its indexes or TOAST need is waited for 2 s at most) and given back when the read ends. The read sorts every row of the table, so a table or view of more than 100,000 rows is refused (the planner's estimate, or a count when there is none: a table never vacuumed or analyzed, a partitioned table, a view): name a view over a sample. It runs in a subtransaction, so the build drops out of `pg_stat_progress_create_index` once the queries are read. A table that cannot be used at `CREATE INDEX` is an ERROR that names the problem (the table, the column, a column that is not a `vector` of the indexed dimension, two candidate columns, fewer than 50 distinct queries, a query of another dimension, a missing privilege, a table another transaction holds exclusively; [errors](#errors); `ALTER TABLE .. ALTER COLUMN .. TYPE` on the indexed column re-creates the index like `CREATE INDEX`, so an unusable table fails it too). At a rebuild the same problems are a WARNING and the build calibrates on table rows, so a dropped, renamed, emptied or unreadable table never fails a `REINDEX` or the worker; `queries_source` reads `fallback` until a rebuild finds the table again. `pg_dump` writes the option into the `CREATE INDEX`, which a restore runs before it restores GRANTs and refreshes materialized views, so a restore fails that build when the owner of the indexed table reads the queries through a GRANT or the queries are a materialized view; a parallel `pg_restore -j` can also build the index before the queries table is loaded (it does not know the dependency), which fails on too few queries. Restore without `-j` when the queries are a table (or a view over tables) the indexed table's owner owns, in `public` or a schema that role owns; otherwise create the index after the restore.
+  The table is read as the owner of the indexed table, whoever runs the statement (row-level security applies to that role): it needs `USAGE` on the schema and `SELECT` on the column, and a superuser's `REINDEX`, `cubelet.reindex_native_indexes()` and the maintenance worker check the owner's privileges first, so they never read a table the owner cannot. It is read at `CREATE INDEX` and at every rebuild of a clustered index (`REINDEX`, `VACUUM FULL`, `CLUSTER`), under a share lock taken without waiting (a lock its indexes or TOAST need is waited for 2 s at most) and given back when the read ends. The read sorts every row of the table, so a table or view of more than 100,000 rows is refused (the planner's estimate, or a count when there is none: a table never vacuumed or analyzed, a partitioned table, a view): name a view over a sample. It runs in a subtransaction, so the build drops out of `pg_stat_progress_create_index` once the queries are read. A table that cannot be used at `CREATE INDEX` is an ERROR that names the problem (the table, the column, a column that is not a `vector` of the indexed dimension, two candidate columns, fewer than 50 distinct queries, a query of another dimension, a missing privilege, a table another transaction holds exclusively; [errors](#errors); `ALTER TABLE .. ALTER COLUMN .. TYPE` on the indexed column re-creates the index like `CREATE INDEX`, so an unusable table fails it too). At a rebuild the same problems are a WARNING and the build calibrates on table rows, so a dropped, renamed, emptied or unreadable table never fails a `REINDEX` or the worker; `queries_source` reads `fallback` until a rebuild finds the table again. `pg_dump` writes the option into the `CREATE INDEX`, which a restore runs before it restores GRANTs and refreshes materialized views, so a restore fails that build when the owner of the indexed table reads the queries through a GRANT or the queries are a materialized view; a parallel `pg_restore -j` can also build the index before the queries table is loaded (it does not know the dependency), which fails on too few queries. Restore without `-j` when the queries are a table (or a view over tables) the indexed table's owner owns, in `public` or a schema that role owns; otherwise create the index after the restore.
 - **Nothing to calibrate.** A flat index (a table below `small_n_threshold`) scans every row and reports `NULL`s. A clustered index on a table of fewer than 500 rows is not calibrated (a sample of 50 would be a tenth of it): it keeps the 0.9.0 constants, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows, `calib_samples` is `0` and `nprobe` and `pool` show the constants. An index built by 0.9.0 is offline until `REINDEX` and reports `NULL`s too.
 - **A target out of reach.** If no pair reaches the target (offset or not), the build keeps the cheapest pair within 0.005 of the best recall it saw, `calib_reached` is `false` and the NOTICE says so. Data with no cluster structure at the index's list count, or a `rescore_multiplier` that pins the pool too low, can do this; the best pair can then be a near-exhaustive scan (300,000 uniform 768-d vectors: all 548 lists and a pool of 2,000, recall 0.928), so lower `target_recall` to trade recall for speed.
-- **Overrides.** A `rescore_multiplier` reloption (default `0`: calibrate) pins the pool in rows (`x 100`); the build then calibrates the probe count for that pool. `pinecone.scan_fraction` and `pinecone.rescore_multiplier` win over the index on every scan path, per session (the planner's cost estimate leaves them out).
+- **Overrides.** A `rescore_multiplier` reloption (default `0`: calibrate) pins the pool in rows (`x 100`); the build then calibrates the probe count for that pool. `cubelet.scan_fraction` and `cubelet.rescore_multiplier` win over the index on every scan path, per session (the planner's cost estimate leaves them out).
 - **Not calibrated, kept as they were.** A scan with a pushed key (mode H) rescores the 0.9.0 pool of 1,000 rows unless a pool is pinned, and an iterative scan (`relaxed_order`, `strict_order`, and `auto` once it goes on past its first batch) probes the 0.9.0 list count: see [below](#native-engine-probe-count-pool-and-storage-plain).
-- **What the sample cannot know.** By default calibration uses rows of the table as its queries, so it measures queries that look like the rows, and a query set unlike the data (question embeddings against passage embeddings, a few busy tenants) can land below the target. On the box, rows of wiki_dpr passages read 0.01 to 0.04 above held-out queries (0.06 at eight of 1,000 lists); the 0.01 offset covers a part of that, not all. Calibrate on a sample of the real queries with `calibration_queries` (next bullet), or measure recall@10 of real queries against the exact answers, sweep `pinecone.scan_fraction` and `pinecone.rescore_multiplier` with `SET`, and pin the pool with `ALTER INDEX .. SET (rescore_multiplier = N)` and a `REINDEX` (the probe count is then calibrated for it), or raise `target_recall`. The target is recall@10, and the calibrated pool is often the 100-row minimum: a `LIMIT 100` needs a bigger one (`rescore_multiplier = 10`, [below](#native-engine-probe-count-pool-and-storage-plain)). Rows inserted after the build do not recalibrate it; when `pinecone.index_drift` says the data has moved, a `REINDEX` does (so does scheduled maintenance).
+- **What the sample cannot know.** By default calibration uses rows of the table as its queries, so it measures queries that look like the rows, and a query set unlike the data (question embeddings against passage embeddings, a few busy tenants) can land below the target. On the box, rows of wiki_dpr passages read 0.01 to 0.04 above held-out queries (0.06 at eight of 1,000 lists); the 0.01 offset covers a part of that, not all. Calibrate on a sample of the real queries with `calibration_queries` (next bullet), or measure recall@10 of real queries against the exact answers, sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, and pin the pool with `ALTER INDEX .. SET (rescore_multiplier = N)` and a `REINDEX` (the probe count is then calibrated for it), or raise `target_recall`. The target is recall@10, and the calibrated pool is often the 100-row minimum: a `LIMIT 100` needs a bigger one (`rescore_multiplier = 10`, [below](#native-engine-probe-count-pool-and-storage-plain)). Rows inserted after the build do not recalibrate it; when `cubelet.index_drift` says the data has moved, a `REINDEX` does (so does scheduled maintenance).
 - **Cost.** 200 sample queries over the table, one distance per row each (fewer queries above a million rows: `200 x rows` is capped at 2e8), plus a scan per probe count tried and up to four more to refine. On an Apple M4 Max (release build, eight workers, 768 dimensions): 0.04 s at 20,000 rows, 0.5 s at 300,000 and 1.7 s at 1,000,000, where the k-means takes 5.6 s and the assignment and encoding about 45 s of CPU. A target out of reach scans every probe count and costs a little more (0.6 s at 300,000 rows of uniform vectors).
 - **Minimum code width.** See [RaBitQ codes](#native-engine-rabitq-codes).
 
@@ -100,14 +100,14 @@ An unfiltered native scan ranks the index's centroids, probes the `nprobe` neare
 
 Which scans use them:
 
-- **Unfiltered scans** (`pinecone.iterative_scan = off`, and the first batch of `auto`): both numbers as stored.
-- **Filtered scans, mode H (a pushed key):** the pool is the 0.9.0 one, 1,000 rows, unless the reloption pins one, whatever the calibration found: the key runs inside the scan loop, so the pool is cut over candidates that all passed it, and a pool tuned for unfiltered recall@10 is too small there. On the box (1M x 768d wiki_dpr) a 300-row pool took a scan with a residual `WHERE` and `iterative_scan = off` from recall 0.751 to 0.281 behind a 1 % key (3.1 rows of 10 returned), and `relaxed_order` lost 0.02 to 0.05; at 1,000 rows recall equals the 0.9.0 report's to the third decimal. The lists come from the ramp in the `pinecone.scan_fraction` row above, which calibration does not touch.
-- **Iterative scans** (`relaxed_order`, `strict_order`, and `auto` past its first batch): the 0.9.0 probe count, `ceil(4 x sqrt(n_lists))` lists, and the index's pool. The residual `WHERE` runs after the pool is cut and the candidates of the first lists decide which rows come back, so fewer lists cost recall: `LIMIT 100` behind a residual that passes 10 % of the rows gave recall@100 0.632 at 48 lists and 0.529 at 25 on a synthetic 20,000-row mixture. The pool does not matter there (0.636 at 1,000 rows), because the scan keeps rescoring until the executor has its rows. The first batch of `relaxed_order` or `strict_order` is `off`'s only when both probe the same lists, so set `pinecone.scan_fraction` for an identical one; the first batch of `auto` always is `off`'s.
-- `pinecone.scan_fraction` and `pinecone.rescore_multiplier` win on every scan path (the planner's cost estimate leaves them out).
+- **Unfiltered scans** (`cubelet.iterative_scan = off`, and the first batch of `auto`): both numbers as stored.
+- **Filtered scans, mode H (a pushed key):** the pool is the 0.9.0 one, 1,000 rows, unless the reloption pins one, whatever the calibration found: the key runs inside the scan loop, so the pool is cut over candidates that all passed it, and a pool tuned for unfiltered recall@10 is too small there. On the box (1M x 768d wiki_dpr) a 300-row pool took a scan with a residual `WHERE` and `iterative_scan = off` from recall 0.751 to 0.281 behind a 1 % key (3.1 rows of 10 returned), and `relaxed_order` lost 0.02 to 0.05; at 1,000 rows recall equals the 0.9.0 report's to the third decimal. The lists come from the ramp in the `cubelet.scan_fraction` row above, which calibration does not touch.
+- **Iterative scans** (`relaxed_order`, `strict_order`, and `auto` past its first batch): the 0.9.0 probe count, `ceil(4 x sqrt(n_lists))` lists, and the index's pool. The residual `WHERE` runs after the pool is cut and the candidates of the first lists decide which rows come back, so fewer lists cost recall: `LIMIT 100` behind a residual that passes 10 % of the rows gave recall@100 0.632 at 48 lists and 0.529 at 25 on a synthetic 20,000-row mixture. The pool does not matter there (0.636 at 1,000 rows), because the scan keeps rescoring until the executor has its rows. The first batch of `relaxed_order` or `strict_order` is `off`'s only when both probe the same lists, so set `cubelet.scan_fraction` for an identical one; the first batch of `auto` always is `off`'s.
+- `cubelet.scan_fraction` and `cubelet.rescore_multiplier` win on every scan path (the planner's cost estimate leaves them out).
 
 Calibration targets recall@10 and the pool does not follow the `LIMIT` (none reaches an index access method), so a larger `LIMIT` gets less over-fetch: a calibrated pool is often the 100-row minimum, which leaves a `LIMIT 100` no over-fetch at all (on the box a pool of 300 read recall@100 0.842 and a pool of 1,000 read 0.956). For `LIMIT 100` workloads set `rescore_multiplier = 10`.
 
-**`STORAGE PLAIN` for the vector column.** pgvector declares `vector` `STORAGE EXTERNAL`: a 768-d vector (3,080 bytes) lives in the TOAST table, and each rescored row costs about 5 buffer accesses (heap 0.7, TOAST heap 1.05, TOAST index 3.15) and a detoast, 3.9 ms of the 11.45 ms default query on the box. With the column `STORAGE PLAIN` the vector sits in the heap tuple: fetching 200 rows took 0.62 ms against 1.1 to 1.3 ms, and the native query at pool 200 and 20 lists fell from 2.96 to 2.29 ms (box, 0.9.0 library). `CREATE INDEX` and `pinecone.create_index(..)` print a NOTICE with the statement when the column is `EXTERNAL` or `EXTENDED`, the vector is wide enough to be moved out of line (over 500 dimensions) and a PLAIN row would fit a page. They never change the column.
+**`STORAGE PLAIN` for the vector column.** pgvector declares `vector` `STORAGE EXTERNAL`: a 768-d vector (3,080 bytes) lives in the TOAST table, and each rescored row costs about 5 buffer accesses (heap 0.7, TOAST heap 1.05, TOAST index 3.15) and a detoast, 3.9 ms of the 11.45 ms default query on the box. With the column `STORAGE PLAIN` the vector sits in the heap tuple: fetching 200 rows took 0.62 ms against 1.1 to 1.3 ms, and the native query at pool 200 and 20 lists fell from 2.96 to 2.29 ms (box, 0.9.0 library). `CREATE INDEX` and `cubelet.create_index(..)` print a NOTICE with the statement when the column is `EXTERNAL` or `EXTENDED`, the vector is wide enough to be moved out of line (over 500 dimensions) and a PLAIN row would fit a page. They never change the column.
 
 ```sql
 ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN;   -- new rows
@@ -119,18 +119,18 @@ CREATE TABLE items (id bigint PRIMARY KEY, embedding vector(768) STORAGE PLAIN);
 
 ### Iterative scan
 
-A `pg_pinecone`-AM index scan hands the executor one batch: at most the rescore pool of exact-rescored
+A `pg_cubelet`-AM index scan hands the executor one batch: at most the rescore pool of exact-rescored
 rows (100 at the calibrated minimum; fewer in the first batch of `auto` when the
 [early stop](#native-engine-blocked-scan-and-error-bound-early-stop) ends the walk) from `nprobe` lists.
 A `WHERE` the index cannot push (a range, `IN`, a second column) is applied after that, so a selective
-one returns fewer than `LIMIT` rows, and so does a `LIMIT` above the batch. `pinecone.iterative_scan`
+one returns fewer than `LIMIT` rows, and so does a `LIMIT` above the batch. `cubelet.iterative_scan`
 lets the scan keep going while the executor wants rows:
 
 | Value | Behavior |
 |---|---|
 | `auto` (default) | The first batch is `off`'s (the index's calibrated lists and pool) with the early stop: its top `pool / 10` rows (at least 10) are `off`'s, and it rescores fewer of the pool when the bound allows. Only if the executor drains it and asks for more, the scan starts over as `relaxed_order` (below) and leaves out the rows it already returned. |
 | `off` | One batch: the whole rescored pool (no early stop), so a `LIMIT` above it returns fewer rows, with no error. |
-| `relaxed_order` | Rescores the next `pool` candidates ([the index's pool](#native-engine-probe-count-pool-and-storage-plain)) of the probed lists per batch, best estimated distance first (all of them: an iterative scan has no [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)), and probes the next `nprobe` lists (each once) only when none are left; ends quietly at `pinecone.max_scan_tuples` rescored rows or when the lists run out. |
+| `relaxed_order` | Rescores the next `pool` candidates ([the index's pool](#native-engine-probe-count-pool-and-storage-plain)) of the probed lists per batch, best estimated distance first (all of them: an iterative scan has no [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)), and probes the next `nprobe` lists (each once) only when none are left; ends quietly at `cubelet.max_scan_tuples` rescored rows or when the lists run out. |
 | `strict_order` | As `relaxed_order`, dropping a row closer than the last one returned. |
 
 **`auto`.** A query the first batch satisfies, which is nearly every `LIMIT 10`, runs as under
@@ -140,15 +140,15 @@ same cost or less (the early stop rescores fewer rows of the pool, which `rescor
 `LIMIT` above the pool, a residual `WHERE` that discards most of the batch) pays for a second scan: the
 first batch keeps only the best `pool` candidates, so the continuation probes the lists again from the
 nearest, with every candidate kept, and `relaxed_order`'s rules apply from there (the 0.9.0 list count, a
-pool of candidates a batch, rows ordered per batch only, a stop at `pinecone.max_scan_tuples` rescored
+pool of candidates a batch, rows ordered per batch only, a stop at `cubelet.max_scan_tuples` rescored
 rows: the first batch counts against it and is never cut). The lists of the first batch are read twice
 and count twice in `lists_probed`. A first batch that probed every list and fetched every row they hold
 starts no second scan. The rows after the first batch are the next best by estimate over the
 probed lists, so depth depends on the data: `LIMIT 200` read recall@200 0.93 on 20,000 uniform 6-d rows
 (`off`: 100 rows, 0.50), 0.83 on 16-d ones and 0.80 on a 32-d mixture of 200 blobs (`off`: 0.49, 0.48), and
 a larger `rescore_multiplier` buys more. A residual `WHERE` that passes few rows is paid for in rescored
-rows up to the cap (20,000 at the defaults): lower `pinecone.max_scan_tuples` to bound it, or `SET
-pinecone.iterative_scan = off` to stop after the first batch.
+rows up to the cap (20,000 at the defaults): lower `cubelet.max_scan_tuples` to bound it, or `SET
+cubelet.iterative_scan = off` to stop after the first batch.
 
 The first batch of `relaxed_order` and `strict_order` is exact and sorted by true distance and holds what
 `off` returns when both probe the same lists. They probe the 0.9.0 count of lists and `off` the index's calibrated one
@@ -175,31 +175,31 @@ partitions, a merge join, `DISTINCT ON`, window frames and `OFFSET` all take it 
 later batch's out-of-order rows come out out of order (and `OFFSET` skips the first rows of the
 batch-wise stream, not the nearest). Re-sort first (the CTE above) or use `strict_order`.
 
-Mode-L and flat scans already return every qualifying row and ignore the setting. `pinecone.last_scan_stats()`
+Mode-L and flat scans already return every qualifying row and ignore the setting. `cubelet.last_scan_stats()`
 returns `(batches, rescored, capped, deepened, lists_probed, scanned, admitted, blocks_skipped)` for the session's last scan:
 `capped` means the cap, not the lists, ended it; `deepened` counts the batches that
 rescored more candidates of lists already probed; `lists_probed` the lists read (twice for the
 lists of an `auto` first batch the continuation probes again); `scanned`,
 `admitted` and `blocks_skipped` count the scan phase (see the [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). The
 counters belong to the session, not to a scan: each scan zeroes them when it computes its first
-batch and every later batch of any scan adds to them, so with two pg_pinecone scans in one statement
+batch and every later batch of any scan adds to them, so with two pg_cubelet scans in one statement
 they describe the scan that started last (in a nested loop its last inner rescan), plus any batch
 another scan computed after that.
 
 Batches follow the estimated-distance ranking of the probed lists, which the `WHERE` cannot see, so a
-selective one is paid for in rescored rows (up to `pinecone.max_scan_tuples`; raise it if `capped`
+selective one is paid for in rescored rows (up to `cubelet.max_scan_tuples`; raise it if `capped`
 shows), not lost to the rescore pool. Recall is still bounded by the lists probed: raise
-`pinecone.scan_fraction` for a `WHERE` whose matches lie far from the query.
+`cubelet.scan_fraction` for a `WHERE` whose matches lie far from the query.
 
 **The cap and widening.** The scan reads more lists only after it has rescored every candidate of
 the lists already probed, that is after about `nprobe / lists x rows` rows: `4 x rows^0.75` at an
 iterative scan's fraction (`4 / sqrt(n_lists)`), 126,000 at 1M rows. From about 85,000 rows that is more
-than the default `pinecone.max_scan_tuples`, so a scan whose matches sit in other lists ends `capped` before it
+than the default `cubelet.max_scan_tuples`, so a scan whose matches sit in other lists ends `capped` before it
 reads one. At 1M rows with nothing pushed and 33 matching rows the default cap stopped every query
 at 0.64 rows on the first 127 lists; a cap of 1,000,000 filled the `LIMIT` after rescoring 313,000
 rows (1.2 s). A pushed key shrinks the first set to its own rows and never reached the default cap
-in the four benchmark cells below. The levers are `pinecone.scan_fraction` (more lists in the first
-batch) and a `pinecone.max_scan_tuples` of at least the probed set's size, both paid in heap
+in the four benchmark cells below. The levers are `cubelet.scan_fraction` (more lists in the first
+batch) and a `cubelet.max_scan_tuples` of at least the probed set's size, both paid in heap
 fetches (3.5 to 4 us per rescored row in the benchmark below, warm cache).
 
 The candidates of the probed lists (12 bytes each: 1.5 MB at 1M rows, 48 MB at 100M with `4 / sqrt(n_lists)`)
@@ -208,7 +208,7 @@ cursor keeps them until it is closed or exhausted.
 
 #### Measured: a pushed key plus a residual `WHERE` (1M x 768d)
 
-pg_pinecone 0.9.0,
+pg_cubelet 0.9.0,
 release Postgres 17.10, pgvector 0.8.6, `LIMIT 10`, 500 cross-tenant queries, one run per point. A
 key the index pushes (1 % or 10 % of the rows) plus an uncorrelated residual it cannot (0.3 % or
 1 %, 33 to 1,004 matches). `rm` is `rescore_multiplier`; times are p50 in ms at 1 / 8 clients.
@@ -228,18 +228,18 @@ key the index pushes (1 % or 10 % of the rows) plus an uncorrelated residual it 
   returned 0 rows at the default `hnsw.max_scan_tuples`. Forced, hnsw reached 10 rows in two cells
   only at `hnsw.max_scan_tuples` 100,000 (49 and 112 ms); the other two gave 3.3 and 8.3 rows (160
   to 180 ms).
-- In the three cells that reach recall >= 0.95, pg_pinecone needs 0.95 to 1.8x the sequential scan's
+- In the three cells that reach recall >= 0.95, pg_cubelet needs 0.95 to 1.8x the sequential scan's
   time at one client and runs 2 to 5x faster at eight (22 to 43 ms against 85 to 103 ms). The scan
   is cheap here: the vectors sit in TOAST (a 100 MB main heap) and the cache is warm.
 
 ### Privileges
 
-`pinecone.schedule_maintenance` is **ownership-gated in code** (`object_ownercheck` on the table, the
+`cubelet.schedule_maintenance` is **ownership-gated in code** (`object_ownercheck` on the table, the
 same rule as `REINDEX`; a superuser bypasses it). A non-superuser table owner also needs `USAGE` on
-schema `pinecone` and `SELECT, INSERT, UPDATE ON pinecone.index_maintenance` (one upsert; re-running it is
+schema `cubelet` and `SELECT, INSERT, UPDATE ON cubelet.index_maintenance` (one upsert; re-running it is
 also the unpark path), because the extension's tables carry `REVOKE ALL FROM PUBLIC`.
 
-> **Warning: a DML grant on `pinecone.index_maintenance` bypasses the ownership check.** The check lives
+> **Warning: a DML grant on `cubelet.index_maintenance` bypasses the ownership check.** The check lives
 > in the function, not in the table it writes. A role that can `INSERT` there schedules a `REINDEX` of
 > any index, which the background worker runs `SET ROLE` to the table's owner. Grant it only to roles
 > you would trust with `schedule_maintenance` on every table.
@@ -249,19 +249,19 @@ the index's schema (and on the schema and table of its `calibration_queries`, if
 
 ## Functions
 
-All live in schema `pinecone`.
+All live in schema `cubelet`.
 
 | Function | What it does |
 |---|---|
-| `create_index(tbl, col, metric, index_name, filter_column)` | `CREATE INDEX ... USING pinecone` in one call; see [below](#create_index) |
+| `create_index(tbl, col, metric, index_name, filter_column)` | `CREATE INDEX ... USING cubelet` in one call; see [below](#create_index) |
 | `index_drift(idx)` | `(inserted_since_build, total, drift_fraction)`: how far inserts have moved the index from its build |
-| `schedule_maintenance(idx, drift_threshold => 0.2)` | Lets the background worker `REINDEX` the index once `drift_fraction` reaches the threshold (with `pinecone.auto_maintain` on); owner only, see [Privileges](#privileges). Re-running it updates the threshold and clears a park |
+| `schedule_maintenance(idx, drift_threshold => 0.2)` | Lets the background worker `REINDEX` the index once `drift_fraction` reaches the threshold (with `cubelet.auto_maintain` on); owner only, see [Privileges](#privileges). Re-running it updates the threshold and clears a park |
 | `maintenance_status()` | One row per scheduled index: threshold, a fresh drift read, `queue_parked`, `last_error`, `last_maintained_at` |
-| `index_format(idx)` | `(format_version, readable)` of any `pg_pinecone` index, without raising on an old or unservable one; see [Index format version](#index-format-version) |
+| `index_format(idx)` | `(format_version, readable)` of any `pg_cubelet` index, without raising on an old or unservable one; see [Index format version](#index-format-version) |
 | `reindex_native_indexes(dry_run => false)` | `REINDEX`es every index below format 3 whose table the caller owns; see [Index format version](#index-format-version) |
 | `index_calibration(idx)` | The probe count and pool a scan uses, what the build measured and what its sample was made of; `NULL`s for a flat or old index. Needs `SELECT` on the table; see [Calibrated defaults](#native-engine-calibrated-defaults) |
 | `last_scan_mode()` / `last_scan_stats()` | This session's last scan: its path (`flat`, `h`, `l`) and its batch and scan counters; see [Iterative scan](#iterative-scan) |
-| `doctor()` | One row per install check; see [below](#pineconedoctor) |
+| `doctor()` | One row per install check; see [below](#cubeletdoctor) |
 | `worker_version()` | `(compiled, installed, idle)` of the background worker's version guard; any role, see [Limits](#limits) |
 
 `index_drift`, `schedule_maintenance` and `maintenance_status()` answer for an index below format 3
@@ -270,77 +270,70 @@ with a WARNING, and refuse an index the removed remote engine built (SQLSTATE 55
 ### `create_index`
 
 ```sql
-pinecone.create_index(tbl regclass, col text, metric text DEFAULT 'cosine',
+cubelet.create_index(tbl regclass, col text, metric text DEFAULT 'cosine',
                       index_name text DEFAULT NULL, filter_column text DEFAULT NULL)
 ```
 
-Runs `CREATE INDEX <index_name> ON tbl USING pinecone (col <opclass>[, filter_column])` as the caller:
+Runs `CREATE INDEX <index_name> ON tbl USING cubelet (col <opclass>[, filter_column])` as the caller:
 `metric` picks the operator class (`cosine`: `vector_cosine_ops`, `l2`: `vector_l2_ops`, `ip`:
-`vector_ip_ops`), `index_name` defaults to `<table>_<col>_pinecone_idx` (cut to 63 bytes), and
+`vector_ip_ops`), `index_name` defaults to `<table>_<col>_cubelet_idx` (cut to 63 bytes), and
 `filter_column` (`smallint`, `integer`, `bigint`, `text` or `varchar` with a deterministic collation) is
-the one equality key a scan pushes down. A plain `CREATE INDEX ... USING pinecone` does the same and
+the one equality key a scan pushes down. A plain `CREATE INDEX ... USING cubelet` does the same and
 takes the reloptions too.
-
-Before 0.14.0 it took `engine`, `pinecone_index`, `pinecone_namespace`, `attach_unchecked` and
-`partition_column` as well; there is no update from that signature: 0.14.0 is a reinstall
-([runbook](runbook.md#upgrading-to-0140)).
 
 ### Index format version
 
-An access-method index records its on-disk format in its metapage: 0.9 indexes read as format 1, a
-`CREATE INDEX` or `REINDEX` by 0.10 writes 3 (RaBitQ codes), and `pinecone.index_format(idx)` returns
-`(format_version, readable)` (once Postgres has restarted onto 0.10). `ALTER EXTENSION pg_pinecone UPDATE`
-rewrites no index. What an older one does:
+An access-method index records its on-disk format in its metapage. pg_cubelet writes format 3 (RaBitQ codes,
+the format pg_pinecone 0.10 introduced; pg_pinecone 0.9 indexes read as format 1), and
+`cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION pg_cubelet UPDATE` rewrites no
+index. The refusals below guard the next format change; the older formats themselves were pg_pinecone's:
 
-- **An index the remote engine built** (0.13.0 and earlier, `mode = 'remote'`: its vectors are in Pinecone)
-  is refused from the restart onto 0.14.0 on, whatever its format: a scan and an `INSERT` raise SQLSTATE
-  55000, `pg_pinecone index '...' was built by the remote engine, which this version cannot serve`, the
-  planner walks away from it and `VACUUM` skips it, each with a WARNING, and `index_format` answers
-  `readable = false`. `DROP INDEX` it and build a native one with `pinecone.create_index(...)`. The reinstall
-  onto 0.14.0 drops it with the extension ([runbook](runbook.md#upgrading-to-0140)).
+- **An index marked as built by a remote engine** (pg_pinecone's `mode = 'remote'`, which pg_cubelet never
+  writes) is refused whatever its format: a scan and an `INSERT` raise SQLSTATE 55000, `pg_cubelet index '...'
+  was built by the remote engine, which this version cannot serve`, the planner walks away from it and
+  `VACUUM` skips it, each with a WARNING, and `index_format` answers `readable = false`.
 - **A native index of an older page layout** (format 3, layout 0: built by a 0.10 development snapshot
   before the code blocks; none was released) is refused like one of an older format, with
-  `pg_pinecone index '...' has format version 3 with page layout 0 (this build reads layout 1): REINDEX it`;
+  `pg_cubelet index '...' has format version 3 with page layout 0 (this build reads layout 1): REINDEX it`;
   `index_format` reports `(3, false)`. The layout is the second byte of the format word, so the layout
   changes of a format that has not shipped need no new format number.
-- **A native index below 3** (every one 0.9.0 built) holds sketch codes this build cannot score, so it is
+- **A native index below 3** (every one pg_pinecone 0.9.0 built) holds sketch codes this build cannot score, so it is
   **offline until `REINDEX`**, from the restart on. The planner walks away from it (one WARNING per backend
   and index); a scan, forced or chosen, and every `INSERT` into its table raise SQLSTATE 55000,
-  `pg_pinecone index '...' has format version N (this build reads 3): REINDEX it`; `VACUUM` skips it with a
+  `pg_cubelet index '...' has format version N (this build reads 3): REINDEX it`; `VACUUM` skips it with a
   WARNING and completes; `index_drift`, `schedule_maintenance` and `maintenance_status()` still answer, with
   a WARNING. `index_format` never raises: it
-  answers `readable = false`. `ALTER EXTENSION pg_pinecone UPDATE` prints a WARNING listing these indexes.
-- **`pinecone.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each native index below
+  answers `readable = false`. `ALTER EXTENSION pg_cubelet UPDATE` prints a WARNING listing these indexes.
+- **`cubelet.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each native index below
   3 whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,
   or `skipped` if the index was dropped or renamed since the listing (a rebuild takes minutes, so one can
   be; any other error aborts the call); `dry_run => true` only lists them, outcome `stale`. A second call
   returns no rows. A plain, blocking REINDEX per index: about
   4 minutes per million 768-d rows. The call is one transaction, so every rebuilt index stays locked until
   it returns; to release each lock as its rebuild ends, run the statements one by one (in `psql`:
-  `SELECT format('REINDEX INDEX %s', index_name) FROM pinecone.reindex_native_indexes(true) \gexec`).
+  `SELECT format('REINDEX INDEX %s', index_name) FROM cubelet.reindex_native_indexes(true) \gexec`).
 - **A newer format** (a downgrade after a newer release built it) fails every scan, insert, `VACUUM` of dead
   rows, `index_drift`, `schedule_maintenance` and `maintenance_status()` with SQLSTATE 55000, `... (this
   build reads up to 3): REINDEX it`; `index_format` still answers (`readable = false`; `format_version` is
   `NULL` for a block 0 it does not know), and `REINDEX` repairs it.
 
-## `pinecone.doctor()`
+## `cubelet.doctor()`
 
-`pinecone.doctor()` is the one-call install check: one row per check, `check_name`, `status` (`ok`,
+`cubelet.doctor()` is the one-call install check: one row per check, `check_name`, `status` (`ok`,
 `warn` or `fail`), `detail` and a `hint` with the fix (`NULL` when `ok`). It makes no network request.
 
 | `check_name` | Looks at | Not `ok` when |
 |---|---|---|
 | `version` | the loaded library against `pg_extension.extversion` | `warn`: they differ (the restart came without `ALTER EXTENSION UPDATE`), or the catalog version is unreadable |
-| `shared_preload_libraries` | whether it names `pg_pinecone` | `warn`: it does not while scheduled maintenance needs the worker, or the role may not read the setting |
+| `shared_preload_libraries` | whether it names `pg_cubelet` | `warn`: it does not while scheduled maintenance needs the worker, or the role may not read the setting |
 | `pgvector` | `CREATE EXTENSION vector` in this database | `fail`: not installed |
-| `operator_classes` | the access method's operator classes for pgvector's `vector` | `fail`: one is missing (the hint names `pinecone._install_opclasses()`, or `CREATE EXTENSION vector` first) |
-| `index_format` | every `pg_pinecone` index's block 0 | `fail`: an index of another format or page layout, offline until `REINDEX`; `warn`: an index locked by a running `REINDEX` or DDL, not checked |
-| `remote_indexes` | the same, for indexes the removed remote engine built | `fail`: any (`DROP INDEX` each, then `pinecone.create_index(...)`) |
-| `worker` | the launcher | `warn`: not running (`pinecone.worker_enabled` off, not preloaded, or down) while `pinecone.auto_maintain` is on and an index is scheduled |
-| `maintenance` | `pinecone.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table |
+| `operator_classes` | the access method's operator classes for pgvector's `vector` | `fail`: one is missing (the hint names `cubelet._install_opclasses()`, or `CREATE EXTENSION vector` first) |
+| `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of another format or page layout, offline until `REINDEX`; `warn`: an index locked by a running `REINDEX` or DDL, not checked |
+| `remote_indexes` | the same, for indexes the removed remote engine built | `fail`: any (`DROP INDEX` each, then `cubelet.create_index(...)`) |
+| `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down) while `cubelet.auto_maintain` is on and an index is scheduled |
+| `maintenance` | `cubelet.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table |
 
-The function runs as the caller and does not raise for what a role cannot see: that is a `warn`. Before
-0.14.0 it took a `remote` argument and checked credentials and Pinecone's reachability.
+The function runs as the caller and does not raise for what a role cannot see: that is a `warn`.
 
 ## Errors
 
@@ -348,45 +341,45 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
-| 55000 | `pg_pinecone index '...' has format version N (this build reads up to M): REINDEX it` | An index a newer release built, after a downgrade. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
-| 55000 | `pg_pinecone index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout 0 (this build reads layout 1): REINDEX it`) | A native index built before 0.10 (its sketch codes), or by a development snapshot of 0.10 before the code blocks: offline until rebuilt. | `SELECT pinecone.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
-| 22000 | `pg_pinecone: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |
+| 55000 | `pg_cubelet index '...' has format version N (this build reads up to M): REINDEX it` | An index a newer release built, after a downgrade. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout 0 (this build reads layout 1): REINDEX it`) | A native index built before 0.10 (its sketch codes), or by a development snapshot of 0.10 before the code blocks: offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| 22000 | `pg_cubelet: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |
 | 22004 | `<function>: <arg> must not be NULL` / `<arg>[N] is NULL` | A required argument (or array element) was `NULL`. | Pass a non-`NULL` value, or omit the argument to use its default. |
-| 22023, 0A000 | `pg_pinecone: the pg_pinecone access method supports one vector column plus at most one filter column` | `CREATE INDEX ... USING pinecone` named more than one filter column, or an expression. | Index one vector column, optionally with one plain filter column. |
-| 42804 | `pg_pinecone: column "..." of ... has type ..., not vector` | The indexed column isn't `vector`. | Index a `vector` column. |
-| 54000 | `pg_pinecone: local mode supports at most N dimensions (a centroid must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap. | Reduce the dimension (pgvector's hnsw stops at 2,000 dimensions too). |
-| 22023 | `pg_pinecone: k_bits (...) must be a multiple of 8` | An explicit `k_bits` reloption wasn't byte-aligned. (The value is ignored since 0.10, but a typo is still refused.) | Pass a multiple of 8, or omit it. |
+| 22023, 0A000 | `pg_cubelet: the pg_cubelet access method supports one vector column plus at most one filter column` | `CREATE INDEX ... USING cubelet` named more than one filter column, or an expression. | Index one vector column, optionally with one plain filter column. |
+| 42804 | `pg_cubelet: column "..." of ... has type ..., not vector` | The indexed column isn't `vector`. | Index a `vector` column. |
+| 54000 | `pg_cubelet: local mode supports at most N dimensions (a centroid must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap. | Reduce the dimension (pgvector's hnsw stops at 2,000 dimensions too). |
+| 22023 | `pg_cubelet: k_bits (...) must be a multiple of 8` | An explicit `k_bits` reloption wasn't byte-aligned. (The value is ignored since 0.10, but a typo is still refused.) | Pass a multiple of 8, or omit it. |
 | 22023 | `value ... out of bounds for option "target_recall"` | `target_recall` outside 0.5 to 0.999, at `CREATE INDEX` or `ALTER INDEX .. SET`. | Pass a value in range; see [Calibrated defaults](#native-engine-calibrated-defaults). |
-| see cause | `pg_pinecone: calibration_queries: ...` (SQLSTATE 22023 for a name that is not `schema.table` or `schema.table(column)` or a table with fewer than 50 distinct queries, 42P01 no such table, 42703 no such or no `vector` column, 42804 a column that is not a `vector` of the indexed dimension or a query of another dimension, 42702 two candidate columns, 42809 not a table or view, or a foreign table, 42501 the owner of the indexed table cannot read it, 55P03 the table is locked, 22000 a non-finite value) | `CREATE INDEX .. WITH (calibration_queries = ..)`, or `ALTER INDEX .. SET` for the name's shape. At a rebuild the same problems are a WARNING (`calibrating on table rows instead`) and `queries_source` reads `fallback`; an error raised while reading (a view's function) is reported by its SQLSTATE, its text in the server log. | Name `schema.table` or `schema.table(column)` of 50 or more queries of the indexed dimension that the owner of the indexed table can `SELECT`; `ALTER INDEX .. RESET (calibration_queries)` drops the setting; see [Calibrated defaults](#native-engine-calibrated-defaults). |
-| - | `pg_pinecone worker ... idle: extension is ... — restart Postgres to load the new worker` (WARNING, once per database and change) | The preloaded library and the installed extension differ, between an upgrade's restart and its `ALTER EXTENSION pg_pinecone UPDATE` (or after an update that came before the restart): the worker skips every round, so no scheduled maintenance runs. | Run the update if `compiled` is newer, restart if it is older (`pinecone.worker_version()`); see the [runbook](runbook.md#after-alter-extension-pg_pinecone-update). |
-| 55000 | `pg_pinecone index '...' was built by the remote engine, which this version cannot serve` (an error on a scan, an `INSERT` and the maintenance functions, a WARNING from the planner and `VACUUM`) | An index 0.13.0 or earlier built in `remote` mode (its vectors are in Pinecone), after the restart onto 0.14.0. | `DROP INDEX` it, then `pinecone.create_index(...)` builds a native one; see the [runbook](runbook.md#upgrading-to-0140). |
-| 22023 / 42703 / 42804 / 42804 | `pinecone.create_index: metric '...' is not supported` / `column "..." not found` / `... has type ..., not vector` / `filter column "..." of ... has type ...` | A metric other than `cosine`, `l2` or `ip`, or a column that is missing, not a `vector`, or (the filter column) not `smallint`, `integer`, `bigint`, `text` or `varchar`. | Fix the argument. |
-| 22023 | `invalid value for enum option "mode": remote` | `CREATE INDEX ... USING pinecone WITH (mode = 'remote')`: the remote engine is gone. | Leave `mode` out (or `'local'`). |
+| see cause | `pg_cubelet: calibration_queries: ...` (SQLSTATE 22023 for a name that is not `schema.table` or `schema.table(column)` or a table with fewer than 50 distinct queries, 42P01 no such table, 42703 no such or no `vector` column, 42804 a column that is not a `vector` of the indexed dimension or a query of another dimension, 42702 two candidate columns, 42809 not a table or view, or a foreign table, 42501 the owner of the indexed table cannot read it, 55P03 the table is locked, 22000 a non-finite value) | `CREATE INDEX .. WITH (calibration_queries = ..)`, or `ALTER INDEX .. SET` for the name's shape. At a rebuild the same problems are a WARNING (`calibrating on table rows instead`) and `queries_source` reads `fallback`; an error raised while reading (a view's function) is reported by its SQLSTATE, its text in the server log. | Name `schema.table` or `schema.table(column)` of 50 or more queries of the indexed dimension that the owner of the indexed table can `SELECT`; `ALTER INDEX .. RESET (calibration_queries)` drops the setting; see [Calibrated defaults](#native-engine-calibrated-defaults). |
+| - | `pg_cubelet worker ... idle: extension is ... — restart Postgres to load the new worker` (WARNING, once per database and change) | The preloaded library and the installed extension differ, between an upgrade's restart and its `ALTER EXTENSION pg_cubelet UPDATE` (or after an update that came before the restart): the worker skips every round, so no scheduled maintenance runs. | Run the update if `compiled` is newer, restart if it is older (`cubelet.worker_version()`); see the [runbook](runbook.md#after-alter-extension-pg_cubelet-update). |
+| 55000 | `pg_cubelet index '...' was built by the remote engine, which this version cannot serve` (an error on a scan, an `INSERT` and the maintenance functions, a WARNING from the planner and `VACUUM`) | An index marked as built by pg_pinecone's remote engine, which pg_cubelet never writes. | `DROP INDEX` it, then `cubelet.create_index(...)` builds a native one; see the [runbook](runbook.md#moving-from-pg_pinecone). |
+| 22023 / 42703 / 42804 / 42804 | `cubelet.create_index: metric '...' is not supported` / `column "..." not found` / `... has type ..., not vector` / `filter column "..." of ... has type ...` | A metric other than `cosine`, `l2` or `ip`, or a column that is missing, not a `vector`, or (the filter column) not `smallint`, `integer`, `bigint`, `text` or `varchar`. | Fix the argument. |
+| 22023 | `invalid value for enum option "mode": remote` | `CREATE INDEX ... USING cubelet WITH (mode = 'remote')`: the remote engine is gone. | Leave `mode` out (or `'local'`). |
 
 ## Limits
 
 - **The planner prices a constant key by its selectivity.** For `WHERE col = <constant>` on a
   native index, `amcostestimate` reads the stats sketch the scan reads and prices the mode the scan
-  will pick: mode L (at or below `pinecone.mode_l_threshold`) as every list page plus a heap fetch per
+  will pick: mode L (at or below `cubelet.mode_l_threshold`) as every list page plus a heap fetch per
   estimated match, mode H as the 1,000-row pool (the pinned `rescore_multiplier`, if any) over the
   ramped lists; the index selectivity is the estimate. So a mode-L key that matches many rows of wide
   (TOASTed) vectors goes to the sequential scan. A key the planner cannot see, a `$1` in a generic
-  plan, keeps the mode-H price. `SET pinecone.am_enabled = off` still steers a query away.
-- **A preloaded `.so` changes only with a restart, for every `pinecone.*` call — not just the
+  plan, keeps the mode-H price. `SET cubelet.am_enabled = off` still steers a query away.
+- **A preloaded `.so` changes only with a restart, for every `cubelet.*` call — not just the
   worker, so an upgrade restarts first and runs `ALTER EXTENSION` after.** `shared_preload_libraries =
-  'pg_pinecone'` loads the library once per postmaster lifetime, shared by every backend until a real
+  'pg_cubelet'` loads the library once per postmaster lifetime, shared by every backend until a real
   restart; `ALTER EXTENSION` updates the catalog, not that already-loaded code, and a script that
   creates a function the loaded library lacks fails. The worker has its own version guard: every
   round it compares its compiled version with `pg_extension.extversion` and, while they differ,
   skips the whole round (no maintenance) after one WARNING per database;
-  `pinecone.worker_version()` returns `(compiled, installed, idle)`. Every other call has no guard:
+  `cubelet.worker_version()` returns `(compiled, installed, idle)`. Every other call has no guard:
   it runs the loaded library against whatever catalog is installed. See "After `ALTER EXTENSION
-  pg_pinecone UPDATE`" in [`docs/runbook.md`](runbook.md#after-alter-extension-pg_pinecone-update).
+  pg_cubelet UPDATE`" in [`docs/runbook.md`](runbook.md#after-alter-extension-pg_cubelet-update).
 - **A native-engine index caps vector dimension at whatever fits one centroid directory entry per
   page** (page-format-derived, similar order of magnitude to pgvector's own `ivfflat` cap) —
   enforced with a clear error at `CREATE INDEX`/`REINDEX` time, regardless of table size.
 - **A composite index takes at most one filter column** (`smallint`, `integer`, `bigint`, `text`
-  or `varchar` with a deterministic collation): `pinecone.create_index(..., filter_column => 'col')`,
-  or `CREATE INDEX ... USING pinecone (col opclass, filter_col)`. A scan pushes `WHERE filter_col = v`
+  or `varchar` with a deterministic collation): `cubelet.create_index(..., filter_column => 'col')`,
+  or `CREATE INDEX ... USING cubelet (col opclass, filter_col)`. A scan pushes `WHERE filter_col = v`
   into the list scan, compared per record (no bitmap); every other qual runs after the index returns a
   batch (see [Iterative scan](#iterative-scan)).

@@ -1,17 +1,17 @@
 name: Bug report
-description: Something in pg_pinecone is not working as expected
+description: Something in pg_cubelet is not working as expected
 body:
   - type: markdown
     attributes:
       value: |
         Thanks for a report. Include the version, Postgres, and a way to reproduce.
 
-        To report a security issue, do not use this form. Follow [SECURITY.md](https://github.com/pinecone-io/pg_pinecone/blob/main/SECURITY.md) instead.
+        To report a security issue, do not use this form. Follow [SECURITY.md](https://github.com/jtorhoff/pg_cubelet/blob/main/SECURITY.md) instead.
   - type: input
-    id: pg_pinecone_version
+    id: pg_cubelet_version
     attributes:
-      label: pg_pinecone version
-      description: "`SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone';`"
+      label: pg_cubelet version
+      description: "`SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet';`"
       placeholder: "0.12.0"
     validations:
       required: true
@@ -32,7 +32,7 @@ body:
       description: The smallest SQL or commands that show the problem.
       placeholder: |
         CREATE EXTENSION vector;
-        CREATE EXTENSION pg_pinecone;
+        CREATE EXTENSION pg_cubelet;
         ...
     validations:
       required: true

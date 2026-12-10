@@ -21,4 +21,4 @@ for _ in $(seq 1 18); do
 done
 echo "key pairs left: $(A ec2 describe-key-pairs --query "KeyPairs[?KeyName=='$KEY'].KeyName" --output text)"
 echo "security groups left: $(A ec2 describe-security-groups --filters "Name=group-name,Values=$KEY" --query 'SecurityGroups[].GroupId' --output text)"
-echo "volumes left: $(A ec2 describe-volumes --filters Name=tag:Project,Values=pg_pinecone-bench --query 'Volumes[].VolumeId' --output text)"
+echo "volumes left: $(A ec2 describe-volumes --filters Name=tag:Project,Values=pg_cubelet-bench --query 'Volumes[].VolumeId' --output text)"

@@ -1,5 +1,5 @@
 -- diff-schema.py: base=base.sql head=head.sql
--- Proposal for pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql: review every statement, nothing is applied for you.
+-- Proposal for pg_cubelet/sql/pg_cubelet--<prev>--<new>.sql: review every statement, nothing is applied for you.
 -- Summary: event triggers changed 1, event triggers dropped 1, event triggers new 1, functions changed 3, functions dropped 2, functions new 2, functions recreated 2, hand-written 3, indexes new 1, statements gone 1, statements new 2, tables changed 2, tables dropped 1, tables new 1, views changed 1, views dropped 1, views new 1
 
 -- === TABLES ===

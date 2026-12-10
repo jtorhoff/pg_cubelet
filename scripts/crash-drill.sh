@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Crash/WAL kill drills for the pg_pinecone native engine (pg_ctl kill; a correctness
+# Crash/WAL kill drills for the pg_cubelet native engine (pg_ctl kill; a correctness
 # check, not a bench bar). Shared-lock + instance-lifecycle pattern of
 # scripts/install-drill.sh. No network: the index never leaves its own pages.
 #
@@ -40,7 +40,7 @@
 #                            force constant chain extensions: exercises the
 #                            relation-extension serialization (ExtendBufferedRel WITHOUT
 #                            EB_SKIP_EXTENSION_LOCK). Asserts full chain
-#                            integrity via pinecone._debug_local_list_pages:
+#                            integrity via cubelet._debug_local_list_pages:
 #                            no block in two chains, chain TIDs exactly ==
 #                            heap ctids (both directions, duplicates
 #                            included), total record count, plus sampled
@@ -63,17 +63,17 @@
 # sharing ~/.pgrx).
 set -uo pipefail
 
-LOCK=/tmp/pg_pinecone-pgrx.lock
+LOCK=/tmp/pg_cubelet-pgrx.lock
 if [ "${1:-}" != "--locked" ]; then
     exec lockf -t 1800 "$LOCK" "$0" --locked
 fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PG_PINECONE_DIR="$REPO_ROOT/pg_pinecone"
+PG_CUBELET_DIR="$REPO_ROOT/pg_cubelet"
 
-PGDATA=/tmp/pg_pinecone_crash_pgdata
-SOCKDIR=/tmp/pg_pinecone_crash_sock
-SERVER_LOG=/tmp/pg_pinecone_crash_server.log
+PGDATA=/tmp/pg_cubelet_crash_pgdata
+SOCKDIR=/tmp/pg_cubelet_crash_sock
+SERVER_LOG=/tmp/pg_cubelet_crash_server.log
 DBNAME=crashdrill
 PGUSER="$(whoami)"
 PORT=""
@@ -274,20 +274,20 @@ insert_clustered_rows() {
            JOIN ${table}_centers c ON c.c = 1 + (gs % $nclust)"
 }
 
-# EXPLAIN-gated: fails unless the pg_pinecone-AM index is actually the plan node
-# chosen (enable_seqscan off + pinecone.am_enabled on), not just "some plan ran
+# EXPLAIN-gated: fails unless the pg_cubelet-AM index is actually the plan node
+# chosen (enable_seqscan off + cubelet.am_enabled on), not just "some plan ran
 # without erroring".
 explain_uses_index() {
     local table="$1" idxname="$2" order_expr="$3" plan
-    plan="$(db -c "SET enable_seqscan = off; SET pinecone.am_enabled = on; \
+    plan="$(db -c "SET enable_seqscan = off; SET cubelet.am_enabled = on; \
         EXPLAIN SELECT id FROM $table ORDER BY $order_expr LIMIT 10" 2>&1)"
     echo "$plan" | grep -q "$idxname"
 }
 
 # Mean recall@k over evenly-spaced probe rows: exact = brute-force seqscan
-# (enable_seqscan on + pinecone.am_enabled off, same "brute force via pgvector's
+# (enable_seqscan on + cubelet.am_enabled off, same "brute force via pgvector's
 # own operator" ground truth the pg_test suite's `nearest_ids` helper uses),
-# approx = the pg_pinecone-AM index scan under test. `tail -n1` strips the literal
+# approx = the pg_cubelet-AM index scan under test. `tail -n1` strips the literal
 # "SET"/"SET" acknowledgement lines psql -tAc prints for the two leading SET
 # statements in the same multi-statement string.
 # The approximate side runs with the 0.9.0 pool (rescore_multiplier 10: 1,000 rows). These legs prove the
@@ -301,9 +301,9 @@ recall_check() {
     for i in $(seq 1 "$num_queries"); do
         qid=$(((i - 1) * step + 1))
         q="(SELECT embedding FROM $table WHERE id = $qid)"
-        exact="$(db -tAc "SET enable_seqscan = on; SET pinecone.am_enabled = off; \
+        exact="$(db -tAc "SET enable_seqscan = on; SET cubelet.am_enabled = off; \
             SELECT string_agg(id::text, ',') FROM (SELECT id FROM $table ORDER BY embedding <-> $q LIMIT $k) s" | tail -n1)"
-        approx="$(db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; SET pinecone.rescore_multiplier = 10; \
+        approx="$(db -tAc "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.rescore_multiplier = 10; \
             SELECT string_agg(id::text, ',') FROM (SELECT id FROM $table ORDER BY embedding <-> $q LIMIT $k) s" | tail -n1)"
         hit="$(comm -12 <(echo "$exact" | tr ',' '\n' | sort) <(echo "$approx" | tr ',' '\n' | sort) | wc -l | tr -d ' ')"
         total=$((total + hit))
@@ -320,7 +320,7 @@ approx_answers() {
     local step=$((n_rows / num_queries)) i qid
     for i in $(seq 1 "$num_queries"); do
         qid=$(((i - 1) * step + 1))
-        db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; SET pinecone.rescore_multiplier = 10; \
+        db -tAc "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.rescore_multiplier = 10; \
             SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $qid) LIMIT $k) s" | tail -n1
     done
 }
@@ -338,9 +338,9 @@ cleanup() {
         "$PG_CTL" -D "$PGDATA" -m immediate -w stop >/dev/null 2>&1
         crash_kill >/dev/null 2>&1
     fi
-    rm -rf "$PGDATA" "$SOCKDIR" "$SERVER_LOG" /tmp/pg_pinecone_crash_replica_pgdata /tmp/pg_pinecone_crash_replica_sock \
-        /tmp/pg_pinecone_crash_initdb.log /tmp/pg_pinecone_crash_basebackup.log /tmp/pg_pinecone_crash_replica_server.log \
-        /tmp/pg_pinecone_crash_inserts.*
+    rm -rf "$PGDATA" "$SOCKDIR" "$SERVER_LOG" /tmp/pg_cubelet_crash_replica_pgdata /tmp/pg_cubelet_crash_replica_sock \
+        /tmp/pg_cubelet_crash_initdb.log /tmp/pg_cubelet_crash_basebackup.log /tmp/pg_cubelet_crash_replica_server.log \
+        /tmp/pg_cubelet_crash_inserts.*
 
     record TEARDOWN PASS "instance stopped, /tmp dirs and server log removed (failing legs already captured what they needed into their own NOTE before this point)"
 
@@ -365,8 +365,8 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 record SETUP RUNNING "release build + initdb + start dedicated instance"
 
-PG_CONFIG="$(cd "$PG_PINECONE_DIR" && cargo pgrx info pg-config pg17)"
-if ! (cd "$PG_PINECONE_DIR" && cargo pgrx install --release -c "$PG_CONFIG"); then
+PG_CONFIG="$(cd "$PG_CUBELET_DIR" && cargo pgrx info pg-config pg17)"
+if ! (cd "$PG_CUBELET_DIR" && cargo pgrx install --release -c "$PG_CONFIG"); then
     record SETUP FAIL "cargo pgrx install --release failed"
     exit 1
 fi
@@ -378,8 +378,8 @@ PG_BASEBACKUP="$PG_BINDIR/pg_basebackup"
 
 rm -rf "$PGDATA" "$SOCKDIR"
 mkdir -p "$SOCKDIR"
-if ! "$INITDB" -D "$PGDATA" -U "$PGUSER" --auth=trust -E UTF8 --data-checksums >/tmp/pg_pinecone_crash_initdb.log 2>&1; then
-    record SETUP FAIL "initdb failed: $(tail -5 /tmp/pg_pinecone_crash_initdb.log | tr '\n' ' ')"
+if ! "$INITDB" -D "$PGDATA" -U "$PGUSER" --auth=trust -E UTF8 --data-checksums >/tmp/pg_cubelet_crash_initdb.log 2>&1; then
+    record SETUP FAIL "initdb failed: $(tail -5 /tmp/pg_cubelet_crash_initdb.log | tr '\n' ' ')"
     exit 1
 fi
 
@@ -388,7 +388,7 @@ cat >>"$PGDATA/postgresql.conf" <<CONF
 port = $PORT
 unix_socket_directories = '$SOCKDIR'
 listen_addresses = 'localhost'
-shared_preload_libraries = 'pg_pinecone'
+shared_preload_libraries = 'pg_cubelet'
 checkpoint_timeout = 1h
 max_wal_size = 4GB
 autovacuum = off
@@ -403,10 +403,10 @@ fi
 
 "$PSQL" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE $DBNAME"
 db -c "CREATE EXTENSION vector"
-db -c "CREATE EXTENSION pg_pinecone"
-installed_version="$(db -tAc "SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone'" | tail -n1)"
+db -c "CREATE EXTENSION pg_cubelet"
+installed_version="$(db -tAc "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'" | tail -n1)"
 
-record SETUP PASS "dedicated instance up on port $PORT (data checksums on, pg_pinecone $installed_version, release build)"
+record SETUP PASS "dedicated instance up on port $PORT (data checksums on, pg_cubelet $installed_version, release build)"
 
 # ---------------------------------------------------------------------------
 # D1: kill mid-ambuild -- transactional DDL must roll back cleanly.
@@ -430,14 +430,14 @@ drill_ambuild() {
     # time one serial build of this table first and kill at 40 % of it.
     local pilot_start pilot_end build_ms
     pilot_start="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-    if ! db -c "SET pinecone.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)" >/dev/null 2>&1; then
+    if ! db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)" >/dev/null 2>&1; then
         record D1_AMBUILD FAIL "the pilot build failed"
         return
     fi
     pilot_end="$(python3 -c 'import time; print(int(time.time() * 1000))')"
     build_ms=$((pilot_end - pilot_start))
     db -c "DROP INDEX ${table}_idx" >/dev/null
-    db -c "SET pinecone.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)" \
+    db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)" \
         >"$outfile" 2>&1 &
     local bgpid=$!
 
@@ -484,7 +484,7 @@ drill_ambuild() {
         record D1_AMBUILD FAIL "heap table lost rows across the crash: expected $n, got $rowcount"
         return
     fi
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)"; then
         record D1_AMBUILD FAIL "CREATE INDEX did not succeed on retry after the crash"
         return
     fi
@@ -513,7 +513,7 @@ drill_post_build_crash() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 7)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 7)"; then
         record D2_POST_BUILD FAIL "CREATE INDEX itself failed before we ever got to crash it"
         return
     fi
@@ -566,7 +566,7 @@ drill_mid_scan() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 5, small_n_threshold = 1000)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 5, small_n_threshold = 1000)"; then
         record D3_MIDSCAN FAIL "CREATE INDEX failed before the scan drill could start"
         return
     fi
@@ -577,7 +577,7 @@ drill_mid_scan() {
     # real toast lookup (measured in the sweeps), which is what turns
     # this into a multi-second scan worth killing mid-flight.
     local outfile; outfile="$(mktemp)"
-    db -c "SET enable_seqscan = off; SET pinecone.am_enabled = on; SET pinecone.scan_fraction = 1.0; SET pinecone.rescore_multiplier = 1000; \
+    db -c "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; SET cubelet.rescore_multiplier = 1000; \
         SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 5000) s" \
         >"$outfile" 2>&1 &
     local bgpid=$!
@@ -636,7 +636,7 @@ drill_unlogged() {
            GROUP BY c"
     insert_clustered_rows "$table" "$n" "$nclust"
 
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 3)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 3)"; then
         record D4_UNLOGGED FAIL "CREATE INDEX on the unlogged table failed before we ever crashed it"
         return
     fi
@@ -653,7 +653,7 @@ drill_unlogged() {
     fi
 
     # UNLOGGED semantics reset the HEAP to zero rows too (Postgres's own
-    # guarantee, not pg_pinecone-specific) -- a cheap sanity check that this is
+    # guarantee, not pg_cubelet-specific) -- a cheap sanity check that this is
     # genuinely the reset path, not a no-op restart.
     local heap_rows
     heap_rows="$(db -tAc "SELECT count(*) FROM $table" | tail -n1)"
@@ -663,7 +663,7 @@ drill_unlogged() {
     fi
 
     local scan_out scan_rc
-    scan_out="$(db -c "SET enable_seqscan = off; SET pinecone.am_enabled = on; \
+    scan_out="$(db -c "SET enable_seqscan = off; SET cubelet.am_enabled = on; \
         SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT v FROM ${table}_centers LIMIT 1) LIMIT 5) s" 2>&1)"
     scan_rc=$?
     if [ "$scan_rc" -ne 0 ]; then
@@ -722,7 +722,7 @@ drill_vacuum_sweep() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 11)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 11)"; then
         record D5_VACUUM FAIL "CREATE INDEX failed before the VACUUM drill could start"
         return
     fi
@@ -773,7 +773,7 @@ drill_vacuum_sweep() {
         return
     fi
     local scan_out scan_rc
-    scan_out="$(db -c "SET enable_seqscan = off; SET pinecone.am_enabled = on; \
+    scan_out="$(db -c "SET enable_seqscan = off; SET cubelet.am_enabled = on; \
         SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 2) LIMIT 10) s" 2>&1)"
     scan_rc=$?
     if [ "$scan_rc" -ne 0 ]; then
@@ -808,16 +808,16 @@ drill_replica_smoke() {
         return
     fi
 
-    local rep_pgdata=/tmp/pg_pinecone_crash_replica_pgdata
-    local rep_sock=/tmp/pg_pinecone_crash_replica_sock
-    local rep_log=/tmp/pg_pinecone_crash_replica_server.log
+    local rep_pgdata=/tmp/pg_cubelet_crash_replica_pgdata
+    local rep_sock=/tmp/pg_cubelet_crash_replica_sock
+    local rep_log=/tmp/pg_cubelet_crash_replica_server.log
     rm -rf "$rep_pgdata" "$rep_sock"
     mkdir -p "$rep_sock"
 
     if ! "$PG_BASEBACKUP" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -D "$rep_pgdata" -Fp -Xstream -R -c fast \
-        >/tmp/pg_pinecone_crash_basebackup.log 2>&1
+        >/tmp/pg_cubelet_crash_basebackup.log 2>&1
     then
-        record D6_REPLICA SKIPPED "pg_basebackup failed: $(tail -3 /tmp/pg_pinecone_crash_basebackup.log | tr '\n' ' ')"
+        record D6_REPLICA SKIPPED "pg_basebackup failed: $(tail -3 /tmp/pg_cubelet_crash_basebackup.log | tr '\n' ' ')"
         rm -rf "$rep_pgdata" "$rep_sock"
         return
     fi
@@ -849,7 +849,7 @@ CONF
         sleep 0.5
     done
 
-    local q="SET enable_seqscan = off; SET pinecone.am_enabled = on; \
+    local q="SET enable_seqscan = off; SET cubelet.am_enabled = on; \
         SELECT string_agg(id::text, ',') FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 10) s"
     local primary_ids replica_ids
     primary_ids="$(db -tAc "$q" | tail -n1)"
@@ -883,7 +883,7 @@ drill_insert_batch() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 13)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 13)"; then
         record D7_INSERT FAIL "CREATE INDEX failed before the insert drill could start"
         return
     fi
@@ -892,12 +892,12 @@ drill_insert_batch() {
     # local-mode rejection, and the INVALID index a failed CIC leaves behind
     # must drop cleanly.
     local cic_out
-    cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local')" 2>&1)"
+    cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local')" 2>&1)"
     if [ $? -eq 0 ]; then
         record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY unexpectedly SUCCEEDED against local mode (the documented rejection is gone)"
         return
     fi
-    if ! echo "$cic_out" | grep -q "not supported for a local-mode pg_pinecone index"; then
+    if ! echo "$cic_out" | grep -q "not supported for a local-mode pg_cubelet index"; then
         record D7_INSERT FAIL "CIC failed with the wrong error: $(echo "$cic_out" | tr '\n' ' ')"
         return
     fi
@@ -911,7 +911,7 @@ drill_insert_batch() {
     # One INSERT statement per line -> psql -f runs each as its own
     # autocommit transaction (no enclosing BEGIN), which is what makes
     # "committed prefix" well-defined at kill time.
-    local sqlfile; sqlfile="$(mktemp /tmp/pg_pinecone_crash_inserts.XXXXXX)"
+    local sqlfile; sqlfile="$(mktemp /tmp/pg_cubelet_crash_inserts.XXXXXX)"
     NCLUST_FOR_BATCH="$nclust" gen_insert_batch "$table" $((n + 1)) $((n + n_insert)) "$sqlfile"
 
     local outfile; outfile="$(mktemp)"
@@ -955,7 +955,7 @@ drill_insert_batch() {
 
     # ALL committed rows (base build + every committed insert) must be
     # structurally present in the index chains -- asserted via the
-    # pinecone._debug_local_list_pages walker, not by sampling: every visible
+    # cubelet._debug_local_list_pages walker, not by sampling: every visible
     # heap ctid must appear in some chain. (The REVERSE containment is
     # deliberately not asserted: the one insert possibly in flight at kill
     # time may have gotten its index append into WAL without its heap commit
@@ -963,7 +963,7 @@ drill_insert_batch() {
     # since the exact rescore's heap fetch is snapshot-checked, and the next
     # VACUUM sweep reclaims it.)
     local missing
-    missing="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM pinecone._debug_local_list_pages('${table}_idx'))
+    missing="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_local_list_pages('${table}_idx'))
                         SELECT count(*) FROM (SELECT ctid::text FROM $table EXCEPT ALL SELECT t FROM chain) x" | tail -n1)"
     if [ "$missing" != "0" ]; then
         record D7_INSERT FAIL "$missing committed row(s) missing from the index chains after replay"
@@ -977,7 +977,7 @@ drill_insert_batch() {
     local i sid got
     for i in 1 2 3 4 5; do
         sid=$((n + (i - 1) * step + 1))
-        got="$(db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; SET pinecone.scan_fraction = 1.0; SET pinecone.rescore_multiplier = 1000;             SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $sid) LIMIT 1" | tail -n1)"
+        got="$(db -tAc "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; SET cubelet.rescore_multiplier = 1000;             SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $sid) LIMIT 1" | tail -n1)"
         if [ "$got" != "$sid" ]; then
             record D7_INSERT FAIL "committed inserted row $sid did not replay into the index (top-1 was '$got')"
             return
@@ -991,7 +991,7 @@ drill_insert_batch() {
     # such record exists on disk (the walker containment above is one-way
     # for exactly this reason; VACUUM reclaims the strays).
     local idx_committed
-    idx_committed="$(db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; SET pinecone.scan_fraction = 1.0; SET pinecone.rescore_multiplier = 1000;         SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $((n + 1))) LIMIT 100000) s WHERE s.id > $n" | tail -n1)"
+    idx_committed="$(db -tAc "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; SET cubelet.rescore_multiplier = 1000;         SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $((n + 1))) LIMIT 100000) s WHERE s.id > $n" | tail -n1)"
     if [ "$idx_committed" -gt "$committed" ]; then
         record D7_INSERT FAIL "index served MORE inserted rows ($idx_committed) than the heap committed ($committed) -- an uncommitted insert leaked"
         return
@@ -1020,7 +1020,7 @@ drill_insert_batch() {
 # handed the same new block => one backend's committed record erased +
 # cross-linked chains). (Before 0.10 a `k_bits = 4096` list held 15 records
 # a page; the codes are D bits now, so the width comes from the column.)
-# Integrity is asserted STRUCTURALLY via pinecone._debug_local_list_pages, not
+# Integrity is asserted STRUCTURALLY via cubelet._debug_local_list_pages, not
 # by sampling: every chain page listed once (no block in two chains), and
 # the multiset of chain TIDs exactly equals the heap's ctids (EXCEPT ALL in
 # both directions, so duplicates count too).
@@ -1032,12 +1032,12 @@ drill_concurrent_inserts() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING pinecone (embedding vector_l2_ops) WITH (mode = 'local', seed = 21)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 21)"; then
         record D8_CONCURRENT FAIL "CREATE INDEX failed before the concurrency drill could start"
         return
     fi
 
-    local f1 f2; f1="$(mktemp /tmp/pg_pinecone_crash_c1.XXXXXX)"; f2="$(mktemp /tmp/pg_pinecone_crash_c2.XXXXXX)"
+    local f1 f2; f1="$(mktemp /tmp/pg_cubelet_crash_c1.XXXXXX)"; f2="$(mktemp /tmp/pg_cubelet_crash_c2.XXXXXX)"
     NCLUST_FOR_BATCH="$nclust" gen_insert_batch "$table" $((n + 1)) $((n + per_backend)) "$f1"
     NCLUST_FOR_BATCH="$nclust" gen_insert_batch "$table" $((n + per_backend + 1)) $((n + 2 * per_backend)) "$f2"
 
@@ -1066,14 +1066,14 @@ drill_concurrent_inserts() {
 
     # (a) No block appears in two chains (or twice in one).
     local dup_blocks
-    dup_blocks="$(db -tAc "SELECT count(*) - count(DISTINCT blkno) FROM pinecone._debug_local_list_pages('${table}_idx')" | tail -n1)"
+    dup_blocks="$(db -tAc "SELECT count(*) - count(DISTINCT blkno) FROM cubelet._debug_local_list_pages('${table}_idx')" | tail -n1)"
     if [ "$dup_blocks" != "0" ]; then
         record D8_CONCURRENT FAIL "$dup_blocks chain page(s) appear in more than one chain position -- cross-linked chains"
         return
     fi
     # (b) Chain record count == heap count.
     local chain_records
-    chain_records="$(db -tAc "SELECT coalesce(sum(n_records), 0) FROM pinecone._debug_local_list_pages('${table}_idx')" | tail -n1)"
+    chain_records="$(db -tAc "SELECT coalesce(sum(n_records), 0) FROM cubelet._debug_local_list_pages('${table}_idx')" | tail -n1)"
     if [ "$chain_records" != "$total" ]; then
         record D8_CONCURRENT FAIL "chain record count $chain_records != heap count $total (lost or duplicated inserts)"
         return
@@ -1082,7 +1082,7 @@ drill_concurrent_inserts() {
     # (EXCEPT ALL keeps duplicates, so a TID stored twice is caught even
     # though the counts in (b) would balance).
     local tid_diff
-    tid_diff="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM pinecone._debug_local_list_pages('${table}_idx')),
+    tid_diff="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_local_list_pages('${table}_idx')),
                               heap AS (SELECT ctid::text AS t FROM $table)
                          SELECT (SELECT count(*) FROM (SELECT t FROM chain EXCEPT ALL SELECT t FROM heap) x)
                               + (SELECT count(*) FROM (SELECT t FROM heap EXCEPT ALL SELECT t FROM chain) y)" | tail -n1)"
@@ -1095,7 +1095,7 @@ drill_concurrent_inserts() {
     local i sid got
     for i in 0 1 2 3 4 5 6 7 8 9; do
         sid=$((n + 1 + i * (2 * per_backend - 1) / 9))
-        got="$(db -tAc "SET enable_seqscan = off; SET pinecone.am_enabled = on; SET pinecone.scan_fraction = 1.0; SET pinecone.rescore_multiplier = 1000;             SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $sid) LIMIT 1" | tail -n1)"
+        got="$(db -tAc "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; SET cubelet.rescore_multiplier = 1000;             SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $sid) LIMIT 1" | tail -n1)"
         if [ "$got" != "$sid" ]; then
             record D8_CONCURRENT FAIL "concurrently-inserted row $sid not self-findable (top-1 was '$got')"
             return

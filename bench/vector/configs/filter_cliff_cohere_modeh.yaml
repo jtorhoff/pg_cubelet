@@ -34,22 +34,22 @@ filters:
     - {selectivity: 0.001, mode: correlated}
 
 systems:
-  - {name: native_u1_h, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: native_u1_h, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.005, filter_column: filt_uncorrelated_0010_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 2, 4], filtered_iterative_scan_values: ["auto"],
-     scan_budget_param: pinecone.max_scan_tuples, filtered_scan_budget_values: [20000]}
-  - {name: native_c1_h, type: pg_pinecone_native, skip_unfiltered: true,
+     scan_budget_param: cubelet.max_scan_tuples, filtered_scan_budget_values: [20000]}
+  - {name: native_c1_h, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.005, filter_column: filt_correlated_0010_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 2, 4], filtered_iterative_scan_values: ["auto"],
-     scan_budget_param: pinecone.max_scan_tuples, filtered_scan_budget_values: [20000]}
-  - {name: native_u01_h, type: pg_pinecone_native, skip_unfiltered: true,
+     scan_budget_param: cubelet.max_scan_tuples, filtered_scan_budget_values: [20000]}
+  - {name: native_u01_h, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0005, filter_column: filt_uncorrelated_0001_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 2, 4], filtered_iterative_scan_values: ["auto"],
-     scan_budget_param: pinecone.max_scan_tuples, filtered_scan_budget_values: [20000]}
-  - {name: native_c01_h, type: pg_pinecone_native, skip_unfiltered: true,
+     scan_budget_param: cubelet.max_scan_tuples, filtered_scan_budget_values: [20000]}
+  - {name: native_c01_h, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0005, filter_column: filt_correlated_0001_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 2, 4], filtered_iterative_scan_values: ["auto"],
-     scan_budget_param: pinecone.max_scan_tuples, filtered_scan_budget_values: [20000]}
+     scan_budget_param: cubelet.max_scan_tuples, filtered_scan_budget_values: [20000]}
 
 concurrency: [1]
 

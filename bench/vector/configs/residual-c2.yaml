@@ -1,9 +1,9 @@
 # Iterative-scan benchmark, case C2: 10% correlated CROSS-TENANT key + a residual predicate.
-# RUN 2026-10-07 (55 min on a release Postgres; analysis in REPORT-residual-filter.md). Needs a pg_pinecone build with iterative scan + deepen-before-widen;
+# RUN 2026-10-07 (55 min on a release Postgres; analysis in REPORT-residual-filter.md). Needs a pg_cubelet build with iterative scan + deepen-before-widen;
 # see configs/README-residual.md for setup and the run command.
 #
 # Shape (the 2026-09 "wiki_dpr 10% correlated cross-tenant -- C2" cell): wiki_dpr 1M x 768d, same
-# artifact/seed/k-means as configs/wikidpr_1m_pg_pinecone.yaml. The pg_pinecone index is built on
+# artifact/seed/k-means as configs/wikidpr_1m_pg_cubelet.yaml. The pg_cubelet index is built on
 # (embedding, filt_correlated_0100_eq): the PUSHED key (100k rows). The residual is a second
 # column the index cannot push (filt_uncorrelated_0003_eq / _0010_eq, i.e. `category = X` with a
 # 0.3% / 1% pass rate, independent of the tenant key): an executor Filter, so the scan can
@@ -54,8 +54,8 @@ systems:
     scan_budget_param: hnsw.max_scan_tuples
     filtered_scan_budget_values: [20000, 100000]
 
-  - name: pg_pinecone_native
-    type: pg_pinecone_native
+  - name: pg_cubelet_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     explain_probe: true
     record_scan_stats: true
@@ -63,7 +63,7 @@ systems:
     sweep_param: rescore_multiplier
     sweep_values: [10, 50]
     iterative_scan_values: ["off", "relaxed_order", "strict_order"]
-    scan_budget_param: pinecone.max_scan_tuples
+    scan_budget_param: cubelet.max_scan_tuples
     filtered_scan_budget_values: [2000, 20000, 100000]
     scan_fraction_values: [0.0, 0.5]
 

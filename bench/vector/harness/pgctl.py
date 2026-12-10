@@ -28,9 +28,9 @@ import psycopg
 from . import util
 
 BENCH_DIR = Path(__file__).resolve().parent.parent
-# PG_PINECONE_BENCH_PG = Postgres install prefix (<prefix>/bin/pg_ctl); PGRX_PG_BIN (the bin/ dir) is the older spelling.
+# PG_CUBELET_BENCH_PG = Postgres install prefix (<prefix>/bin/pg_ctl); PGRX_PG_BIN (the bin/ dir) is the older spelling.
 DEFAULT_PG_BIN = Path(
-    os.path.join(os.environ["PG_PINECONE_BENCH_PG"], "bin") if os.environ.get("PG_PINECONE_BENCH_PG")
+    os.path.join(os.environ["PG_CUBELET_BENCH_PG"], "bin") if os.environ.get("PG_CUBELET_BENCH_PG")
     else os.environ.get("PGRX_PG_BIN", str(Path.home() / ".pgrx/17.10/pgrx-install/bin"))
 )
 # BENCH_TUNED_CONF selects a different tuned conf (e.g. pg/tuned.linux-gcp.conf
@@ -64,7 +64,7 @@ class PgInstance:
         self.pg_bin = Path(pg_bin)
         if not (self.pg_bin / "pg_ctl").exists():
             raise RuntimeError(
-                f"pg_ctl not found under {self.pg_bin}. Set PG_PINECONE_BENCH_PG to the "
+                f"pg_ctl not found under {self.pg_bin}. Set PG_CUBELET_BENCH_PG to the "
                 "Postgres 17 install prefix (the directory that holds bin/pg_ctl)."
             )
         self.data_dir = Path(data_dir or (BENCH_DIR / ".pgdata"))

@@ -33,7 +33,7 @@ def lar(pts, c):
 def curves(r, name, k):
     s = r["systems"][name]
     pts = sweep(r, name, k)
-    if s["kind"] != "pg_pinecone_native":
+    if s["kind"] != "pg_cubelet_native":
         return [("ef_search", pts)]
     out = []
     for rm in sorted({p["sweep_value"] for p in pts}):
@@ -47,7 +47,7 @@ def build_size(r):
     rows = []
     for name, s in r["systems"].items():
         b = s["build"]
-        rows.append((f"`{name}`", s.get("storage_type", "vector"), s.get("index_type", "-") if s["kind"] != "pg_pinecone_native" else "native",
+        rows.append((f"`{name}`", s.get("storage_type", "vector"), s.get("index_type", "-") if s["kind"] != "pg_cubelet_native" else "native",
                      b.get("column_storage", "-"), n(b["build_seconds"], 0), n(b["index_size_bytes"] / 1e6, 0),
                      n(b["heap_size_bytes"] / 1e6, 0), n(b["total_storage_bytes"] / 1e6, 0),
                      n(b["peak_rss_bytes"] / 1e9, 2) if b["peak_rss_bytes"] else "-"))
@@ -60,7 +60,7 @@ def frontier(r, k):
         if s["kind"] == "exact":
             continue
         for label, pts in curves(r, name, k):
-            if len({p["recall"] for p in pts if p["n_conns"] == 1}) == 1 and s["kind"] == "pg_pinecone_native" and "swept" not in label:
+            if len({p["recall"] for p in pts if p["n_conns"] == 1}) == 1 and s["kind"] == "pg_cubelet_native" and "swept" not in label:
                 continue
             best = max((p["recall"] for p in pts), default=None)
             rows.append((f"`{name}`", label, *(" / ".join(lar(pts, c)) for c in CONNS), n(best, 3)))
@@ -76,7 +76,7 @@ def points(r, k, names):
         for (sv, sf), cs in by.items():
             c1, c16 = cs.get(1), cs.get(16)
             knob = (f"pool {'calibrated' if sv == 0 else sv * 100}" + (f", probes {c1.get('scan_lists_probed_mean'):.0f}" if c1 and c1.get("scan_lists_probed_mean") else "")
-                    if r["systems"][name]["kind"] == "pg_pinecone_native" else "forced seqscan" if r["systems"][name]["kind"] == "exact" else f"ef {sv}")
+                    if r["systems"][name]["kind"] == "pg_cubelet_native" else "forced seqscan" if r["systems"][name]["kind"] == "exact" else f"ef {sv}")
             rows.append((f"`{name}`", knob, n(c1["recall"], 3), f"{n(c1['p50_ms'])} / {n(c1['p95_ms'])} / {n(c1['p99_ms'])}",
                          n(c1.get("scan_rescored_mean"), 0) if c1.get("scan_rescored_mean") is not None else "-",
                          f"{n(c16['p50_ms'])} ({n(c16['qps_wall'], 0)}/s)" if c16 else "-"))
@@ -111,7 +111,7 @@ def precision(r):
 
 FAMILIES = (("pgvector FP32", lambda s: s["kind"] == "hnsw" and s.get("index_type") == "vector"),
             ("pgvector FP16", lambda s: s["kind"] == "hnsw" and s.get("index_type") == "halfvec" and not s.get("rerank_multiplier")),
-            ("native", lambda s: s["kind"] == "pg_pinecone_native"))
+            ("native", lambda s: s["kind"] == "pg_cubelet_native"))
 
 
 def fastest(r, test, k, c, t):
@@ -146,7 +146,7 @@ def footprint(r):
 def main():
     r = load(sys.argv[1])["halfvec_1m"]
     pg_arms = [nm for nm, s in r["systems"].items() if s["kind"] == "hnsw"]
-    native = [nm for nm, s in r["systems"].items() if s["kind"] == "pg_pinecone_native"]
+    native = [nm for nm, s in r["systems"].items() if s["kind"] == "pg_cubelet_native"]
     exact = [nm for nm, s in r["systems"].items() if s["kind"] == "exact"]
     parts = ["## Gap to native", gap(r), "## Footprint by family", footprint(r),
              "## Build and size", build_size(r),

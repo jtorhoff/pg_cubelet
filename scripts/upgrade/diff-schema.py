@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Propose the statements of pg_pinecone--<base>--<head>.sql from two generated schemas."""
+"""Propose the statements of pg_cubelet--<base>--<head>.sql from two generated schemas."""
 
 import argparse
 import collections
@@ -472,9 +472,9 @@ def read_schema(path):
     if tarfile.is_tarfile(path):
         with tarfile.open(path) as tar:
             found = [m for m in tar.getmembers()
-                     if m.isfile() and re.fullmatch(r"pg_pinecone--(?!.*--).+\.sql", os.path.basename(m.name))]
+                     if m.isfile() and re.fullmatch(r"pg_cubelet--(?!.*--).+\.sql", os.path.basename(m.name))]
             if len(found) != 1:
-                sys.exit(f"{path}: expected one pg_pinecone--<version>.sql in the tarball, found {len(found)}")
+                sys.exit(f"{path}: expected one pg_cubelet--<version>.sql in the tarball, found {len(found)}")
             member = tar.extractfile(found[0])
             assert member  # a regular file
             return member.read().decode("utf-8")
@@ -732,7 +732,7 @@ def propose(base_text, head_text, base_name="base", head_name="head"):
     diff_hand(base, head, plan)
     diff_loose(base, head, plan)
     out = [f"-- diff-schema.py: base={base_name} head={head_name}",
-           "-- Proposal for pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql: review every statement, nothing is applied for you."]
+           "-- Proposal for pg_cubelet/sql/pg_cubelet--<prev>--<new>.sql: review every statement, nothing is applied for you."]
     if not any(plan.steps.values()) and not plan.hand:
         out.append("-- No schema differences: the upgrade script needs no statements.")
     else:
@@ -756,13 +756,13 @@ def propose(base_text, head_text, base_name="base", head_name="head"):
 
 
 EPILOG = """\
-HEAD:  (cd pg_pinecone && cargo pgrx schema pg17 --out /tmp/head.sql)
+HEAD:  (cd pg_cubelet && cargo pgrx schema pg17 --out /tmp/head.sql)
 BASE:  a release tarball carries its schema, no build needed:
-         gh release download v0.9.0 -p 'pg_pinecone-0.9.0-pg17-linux-x86_64.tar.gz' -D /tmp/pg_pinecone-upgrade-base/v0.9.0
-         diff-schema.py /tmp/pg_pinecone-upgrade-base/v0.9.0/pg_pinecone-0.9.0-pg17-linux-x86_64.tar.gz /tmp/head.sql
+         gh release download v0.9.0 -p 'pg_cubelet-0.9.0-pg17-linux-x86_64.tar.gz' -D /tmp/pg_cubelet-upgrade-base/v0.9.0
+         diff-schema.py /tmp/pg_cubelet-upgrade-base/v0.9.0/pg_cubelet-0.9.0-pg17-linux-x86_64.tar.gz /tmp/head.sql
        (scripts/upgrade-drill.sh downloads and caches the same file). From a tag build instead:
-         git worktree add /tmp/pg_pinecone-base v0.9.0
-         (cd /tmp/pg_pinecone-base/pg_pinecone && cargo pgrx schema pg17 --out /tmp/pg_pinecone-upgrade-base/v0.9.0/schema.sql)
+         git worktree add /tmp/pg_cubelet-base v0.9.0
+         (cd /tmp/pg_cubelet-base/pg_cubelet && cargo pgrx schema pg17 --out /tmp/pg_cubelet-upgrade-base/v0.9.0/schema.sql)
 """
 
 

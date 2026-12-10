@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """error!() raises XX000, which is for can't-happen internal errors only.
 
-Every error!() in pg_pinecone/src carries a "// internal" mark (same line, or the line above);
+Every error!() in pg_cubelet/src carries a "// internal" mark (same line, or the line above);
 a user-facing error is a errors::SqlError with a real SQLSTATE and a HINT. Also bans the removed
 ereport!(ERROR) and error_with_hint() shapes. Run from the repo root.
 """
@@ -16,7 +16,7 @@ BANNED = re.compile(r"(^|[^`\w])(ereport!\(\s*(?:PgLogLevel::)?ERROR|error_with_
 def main():
     bad = []
     internal = 0
-    for path in sorted(pathlib.Path("pg_pinecone/src").rglob("*.rs")):
+    for path in sorted(pathlib.Path("pg_cubelet/src").rglob("*.rs")):
         src = path.read_text()
         lines = src.split("\n")
         # BANNED spans lines (rustfmt splits ereport!( ERROR, ..); blank comments first, keep offsets

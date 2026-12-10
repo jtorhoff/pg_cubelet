@@ -1,43 +1,43 @@
 """System/index definitions under test: pgvector hnsw, pgvector ivfflat,
-the exact-scan baseline and pg_pinecone_native (the native engine's
-`USING pinecone` index).
+the exact-scan baseline and pg_cubelet_native (the native engine's
+`USING cubelet` index).
 
 Each system exposes: DDL to build its index, the GUC(s) to set per sweep
 point on the *querying* connection, and the ORDER BY operator to use for the
 configured distance metric.
 
-## pg_pinecone_native -- install first (read before running)
+## pg_cubelet_native -- install first (read before running)
 
-`pg_pinecone_native`'s DDL (`build_sql` below) assumes the `pg_pinecone` extension
+`pg_cubelet_native`'s DDL (`build_sql` below) assumes the `pg_cubelet` extension
 (control file/`.sql`/shared library) is ALREADY installed into the Postgres
 install `harness/pgctl.py`'s `PgInstance` launches its throwaway `.pgdata`
-from (`PG_PINECONE_BENCH_PG` = the install prefix, or its bin/ dir as `PGRX_PG_BIN`;
+from (`PG_CUBELET_BENCH_PG` = the install prefix, or its bin/ dir as `PGRX_PG_BIN`;
 default `~/.pgrx/17.10/pgrx-install`) -- this harness never builds or installs
 the engine itself. Use a PRIVATE pgrx home so other worktrees'
 `cargo pgrx install`/`test` cannot overwrite the build under test (exact
-commands: README.md, "Install pg_pinecone"):
+commands: README.md, "Install pg_cubelet"):
 
     cp -cR ~/.pgrx "$PGRX_HOME"       # then repoint $PGRX_HOME/config.toml's pg17 path
-    cd <repo>/pg_pinecone && cargo pgrx install --release \
+    cd <repo>/pg_cubelet && cargo pgrx install --release \
         --pg-config "$PGRX_HOME/17.10/pgrx-install/bin/pg_config"
-    export PG_PINECONE_BENCH_PG="$PGRX_HOME/17.10/pgrx-install"
+    export PG_CUBELET_BENCH_PG="$PGRX_HOME/17.10/pgrx-install"
 
 `PgInstance` always `initdb`s a brand-new data directory per run, so a bench
 run never needs a restart dance. Re-run the install after every engine-side
-code change before trusting a `pg_pinecone_native` result.
+code change before trusting a `pg_cubelet_native` result.
 
-## pg_pinecone_native -- GUC mapping (extension 0.8.0+)
+## pg_cubelet_native -- GUC mapping (extension 0.8.0+)
 
 Sweep axes: `sweep_param` (rescore_multiplier | scan_fraction |
-mode_l_threshold), `iterative_scan_values` -> `pinecone.iterative_scan`
+mode_l_threshold), `iterative_scan_values` -> `cubelet.iterative_scan`
 (off | relaxed_order | strict_order, and `auto` from 0.10, the shipped default;
 needs an iterative-scan build; `null` leaves the GUC alone, so a worker's persistent connection keeps
 the previous point's value: name `auto` to measure the default),
 `filtered_scan_budget_values`
--> `pinecone.max_scan_tuples`, `scan_fraction_values` ->
-`pinecone.scan_fraction` as a further grid axis (0 = no override, the auto
+-> `cubelet.max_scan_tuples`, `scan_fraction_values` ->
+`cubelet.scan_fraction` as a further grid axis (0 = no override, the auto
 ramp). `record_scan_stats: true` additionally reads
-`pinecone.last_scan_stats()` after every recall-pass query.
+`cubelet.last_scan_stats()` after every recall-pass query.
 """
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def _norm_iscan(v):
 @dataclass
 class System:
     name: str
-    kind: str  # "hnsw" | "ivfflat" | "exact" | "pg_pinecone_native"
+    kind: str  # "hnsw" | "ivfflat" | "exact" | "pg_cubelet_native"
     build_params: dict
     sweep_param: str
     sweep_values: list
@@ -105,11 +105,11 @@ class System:
     # Run the filtered sweep with `enable_seqscan = off` (config key `force_index`), so a forced scan mode (`force_scan_mode`
     # l|h) is measured on the index even where the planner would pick a seqscan.
     force_index: bool = False
-    # pg_pinecone_native only: extra grid axis over `pinecone.scan_fraction`
+    # pg_cubelet_native only: extra grid axis over `cubelet.scan_fraction`
     # (0 = no override = the engine's own auto ramp), alongside `sweep_param`.
     # None = not an axis (no stamping, no extra points).
     scan_fraction_values: list | None = None
-    # pg_pinecone_native only: read `pinecone.last_scan_stats()` after every
+    # pg_cubelet_native only: read `cubelet.last_scan_stats()` after every
     # recall-pass query and aggregate batches/rescored/capped per point.
     # Needs an extension build that has the function.
     record_scan_stats: bool = False
@@ -133,6 +133,8 @@ class System:
     dimension: int | None = None  # filled from the dataset before index build
 
     def __post_init__(self):
+        if self.kind == "pg_pinecone_native":  # configs from before the rename to pg_cubelet
+            self.kind = "pg_cubelet_native"
         if self.storage_type not in ("vector", "halfvec"):
             raise ValueError(f"{self.name}: unknown storage_type {self.storage_type!r}")
         if self.index_type not in ("vector", "halfvec"):
@@ -154,11 +156,11 @@ class System:
         self.filtered_iterative_scan_values = [_norm_iscan(v)
                                                for v in self.filtered_iterative_scan_values]
         if self.scan_fraction_values is not None:
-            assert self.kind == "pg_pinecone_native", "scan_fraction_values is pg_pinecone_native only"
+            assert self.kind == "pg_cubelet_native", "scan_fraction_values is pg_cubelet_native only"
             assert self.sweep_param != "scan_fraction", (
                 "scan_fraction is already the sweep_param; drop scan_fraction_values")
-        if self.kind == "pg_pinecone_native" and self.build_params.get("target_recall") is not None:
-            lo, hi = _PG_PINECONE_NATIVE_TARGET_RECALL
+        if self.kind == "pg_cubelet_native" and self.build_params.get("target_recall") is not None:
+            lo, hi = _PG_CUBELET_NATIVE_TARGET_RECALL
             tr = float(self.build_params["target_recall"])
             assert lo <= tr <= hi, f"{self.name}: target_recall out of range [{lo}, {hi}]: {tr}"
 
@@ -203,11 +205,11 @@ class System:
 
     def pre_build_sql(self, table: str, column: str, metric: str, n_rows: int) -> list[str]:
         """Statements to run (on the build connection) before `build_sql`.
-        Only `pg_pinecone_native` needs one so far: the extension itself, since
-        this harness never installs pg_pinecone -- see the module docstring's
+        Only `pg_cubelet_native` needs one so far: the extension itself, since
+        this harness never installs pg_cubelet -- see the module docstring's
         shared-install note."""
-        if self.kind == "pg_pinecone_native":
-            return ["CREATE EXTENSION IF NOT EXISTS pg_pinecone"]
+        if self.kind == "pg_cubelet_native":
+            return ["CREATE EXTENSION IF NOT EXISTS pg_cubelet"]
         return []
 
     def build_sql(self, table: str, column: str, metric: str, n_rows: int) -> str:
@@ -230,22 +232,22 @@ class System:
             lists = self.build_params.get("lists") or ivfflat_lists_heuristic(n_rows)
             return (f"CREATE INDEX {idx} ON {table} USING ivfflat ({column} {opclass}) "
                     f"WITH (lists = {lists})")
-        if self.kind == "pg_pinecone_native":
+        if self.kind == "pg_cubelet_native":
             # am.rs's ambuild: one vector column, then AT MOST one filter
             # column -- `build_params["filter_column"]` (if set) must be the
             # int2 EQUALITY-mirror column (`loader.filter_eq_column_name`),
             # never the boolean one pgvector systems query (bool has no
-            # pg_pinecone opclass and is rejected at DDL time). `None`/absent means
+            # pg_cubelet opclass and is rejected at DDL time). `None`/absent means
             # an unfiltered build (the unfiltered/SIFT/synthetic-floor
             # criteria).
             bp = self.build_params
             filter_col = bp.get("filter_column")
             key_cols = f"{column} {opclass}" + (f", {filter_col}" if filter_col else "")
             opts = ["mode = 'local'"]
-            for name, cast in _PG_PINECONE_NATIVE_RELOPTIONS.items():
+            for name, cast in _PG_CUBELET_NATIVE_RELOPTIONS.items():
                 if bp.get(name) is not None:
                     opts.append(f"{name} = {cast(bp[name])}")
-            return (f"CREATE INDEX {idx} ON {table} USING pinecone ({key_cols}) "
+            return (f"CREATE INDEX {idx} ON {table} USING cubelet ({key_cols}) "
                     f"WITH ({', '.join(opts)})")
         raise ValueError(f"unknown system kind {self.kind!r}")
 
@@ -291,16 +293,16 @@ class System:
             # not here; sweep_value is just a placeholder to reuse run_sweep's
             # grid machinery for a system with nothing to sweep.
             pass
-        elif self.kind == "pg_pinecone_native":
-            self._set_pg_pinecone_native_session_params(conn, sweep_value, iterative_scan,
+        elif self.kind == "pg_cubelet_native":
+            self._set_pg_cubelet_native_session_params(conn, sweep_value, iterative_scan,
                                                      scan_budget, scan_fraction)
         else:
             raise ValueError(self.kind)
 
-    def _set_pg_pinecone_native_session_params(self, conn, sweep_value, iterative_scan=None,
+    def _set_pg_cubelet_native_session_params(self, conn, sweep_value, iterative_scan=None,
                                             scan_budget=None, scan_fraction=None):
-        """B3's whole reason for `pinecone.rescore_multiplier`/`pinecone.scan_fraction`/
-        `pinecone.mode_l_threshold` existing as session GUCs (`local/scan.rs`'s
+        """B3's whole reason for `cubelet.rescore_multiplier`/`cubelet.scan_fraction`/
+        `cubelet.mode_l_threshold` existing as session GUCs (`local/scan.rs`'s
         B2 scan-time overrides): a sweep across `sweep_values` never
         rebuilds this system's index -- `sweep_param` must name one of
         those three, and every OTHER one of the three, if fixed for this
@@ -311,35 +313,35 @@ class System:
         level with the sweep point it broke, not a bare SQL error deep in a
         worker process.
         """
-        assert self.sweep_param in _PG_PINECONE_NATIVE_SESSION_GUCS, (
-            f"pg_pinecone_native sweep_param must be one of {sorted(_PG_PINECONE_NATIVE_SESSION_GUCS)} "
+        assert self.sweep_param in _PG_CUBELET_NATIVE_SESSION_GUCS, (
+            f"pg_cubelet_native sweep_param must be one of {sorted(_PG_CUBELET_NATIVE_SESSION_GUCS)} "
             f"(a scan-time GUC -- no rebuild within a sweep), got {self.sweep_param!r}"
         )
-        _assert_and_set_pg_pinecone_guc(conn, self.sweep_param, sweep_value)
+        _assert_and_set_pg_cubelet_guc(conn, self.sweep_param, sweep_value)
         bp = self.build_params
-        for guc in _PG_PINECONE_NATIVE_SESSION_GUCS:
+        for guc in _PG_CUBELET_NATIVE_SESSION_GUCS:
             if guc != self.sweep_param and guc in bp:
-                _assert_and_set_pg_pinecone_guc(conn, guc, bp[guc])
+                _assert_and_set_pg_cubelet_guc(conn, guc, bp[guc])
         forced = bp.get("force_scan_mode")
         if forced is not None:
-            assert forced in ("auto", "l", "h"), f"pinecone.force_scan_mode must be auto/l/h, got {forced!r}"
-            conn.execute(f"SET pinecone.force_scan_mode = '{forced}'")
-        # Iterative-scan axes (`pinecone.iterative_scan` enum,
-        # `pinecone.max_scan_tuples` int). Left untouched when None so a build
+            assert forced in ("auto", "l", "h"), f"cubelet.force_scan_mode must be auto/l/h, got {forced!r}"
+            conn.execute(f"SET cubelet.force_scan_mode = '{forced}'")
+        # Iterative-scan axes (`cubelet.iterative_scan` enum,
+        # `cubelet.max_scan_tuples` int). Left untouched when None so a build
         # without them keeps working for every non-residual config.
         if scan_fraction is not None:
-            _assert_and_set_pg_pinecone_guc(conn, "scan_fraction", scan_fraction)
+            _assert_and_set_pg_cubelet_guc(conn, "scan_fraction", scan_fraction)
         if iterative_scan is not None:
             assert iterative_scan in ("auto", "off", "relaxed_order", "strict_order"), (
-                f"pinecone.iterative_scan must be auto/off/relaxed_order/strict_order, got "
+                f"cubelet.iterative_scan must be auto/off/relaxed_order/strict_order, got "
                 f"{iterative_scan!r}")
-            conn.execute(f"SET pinecone.iterative_scan = {iterative_scan}")
+            conn.execute(f"SET cubelet.iterative_scan = {iterative_scan}")
         if scan_budget is not None:
-            conn.execute(f"SET pinecone.max_scan_tuples = {int(scan_budget)}")
+            conn.execute(f"SET cubelet.max_scan_tuples = {int(scan_budget)}")
 
-    def pg_pinecone_native_expected_mode(self, *, filtered: bool, realized_selectivity: float | None = None,
+    def pg_cubelet_native_expected_mode(self, *, filtered: bool, realized_selectivity: float | None = None,
                                    is_flat: bool = False, sweep_value=None) -> str | None:
-        """The scan mode `pinecone.last_scan_mode()` must report for a query
+        """The scan mode `cubelet.last_scan_mode()` must report for a query
         against this system's build, given whether the query carries THIS
         system's own filter equality qual (`filtered`) -- mirrors
         `local::scan`'s mode dispatch so a broken estimator, a
@@ -351,7 +353,7 @@ class System:
         beats every other rule. An unfiltered query against a NON-flat
         index -- filtered-built or not, since a query without this index's
         filter equality qual supplies no scankey at all -- is always mode H.
-        A filtered query's mode follows `pinecone.force_scan_mode` if forced,
+        A filtered query's mode follows `cubelet.force_scan_mode` if forced,
         else the same estimate-vs-threshold rule `choose_filtered_mode`
         applies, using the harness's own already-measured
         `realized_selectivity` (not the target one) as the estimate's stand-in.
@@ -365,7 +367,7 @@ class System:
         point). The other two sweepable GUCs (`rescore_multiplier`/
         `scan_fraction`) never affect mode selection.
         """
-        assert self.kind == "pg_pinecone_native"
+        assert self.kind == "pg_cubelet_native"
         if is_flat:
             return "flat"
         if not filtered:
@@ -378,7 +380,7 @@ class System:
         else:
             threshold = self.build_params.get("mode_l_threshold", 0.01)
         assert realized_selectivity is not None, (
-            "pg_pinecone_native_expected_mode(filtered=True) needs realized_selectivity "
+            "pg_cubelet_native_expected_mode(filtered=True) needs realized_selectivity "
             "to predict L vs H when force_scan_mode isn't pinned to 'l'/'h'"
         )
         if threshold > 0 and abs(realized_selectivity - threshold) <= 0.05 * threshold:
@@ -386,30 +388,30 @@ class System:
         return "l" if realized_selectivity <= threshold else "h"
 
 
-# Build-time reloptions (`local/options.rs`'s `PgPineconeOptionsRaw`) `build_sql`
+# Build-time reloptions (`local/options.rs`'s `PgCubeletOptionsRaw`) `build_sql`
 # passes through from `build_params` when present, name -> type; `mode`/
 # `filter_column` are handled separately above. `target_recall` (0.10+) is a
 # real reloption, bounded like `local/options.rs`'s MIN/MAX_TARGET_RECALL.
-_PG_PINECONE_NATIVE_RELOPTIONS = {"seed": int, "k_bits": int, "rescore_multiplier": int,
+_PG_CUBELET_NATIVE_RELOPTIONS = {"seed": int, "k_bits": int, "rescore_multiplier": int,
                                "small_n_threshold": int, "n_lists": int, "target_recall": float}
-_PG_PINECONE_NATIVE_TARGET_RECALL = (0.5, 0.999)
+_PG_CUBELET_NATIVE_TARGET_RECALL = (0.5, 0.999)
 
 # Scan-time GUCs (`local/scan.rs`'s B2 overrides) -- name -> (lo, hi) for the
-# assertion in `_assert_and_set_pg_pinecone_guc`, matching each GUC's own
-# `GucRegistry::define_*` bounds exactly (`pinecone.rescore_multiplier`:
+# assertion in `_assert_and_set_pg_cubelet_guc`, matching each GUC's own
+# `GucRegistry::define_*` bounds exactly (`cubelet.rescore_multiplier`:
 # 0..=1000 int; the other two: 0.0..=1.0 float).
-_PG_PINECONE_NATIVE_SESSION_GUCS = {
+_PG_CUBELET_NATIVE_SESSION_GUCS = {
     "rescore_multiplier": (0, 1000, int),
     "scan_fraction": (0.0, 1.0, float),
     "mode_l_threshold": (0.0, 1.0, float),
 }
 
 
-def _assert_and_set_pg_pinecone_guc(conn, name: str, value) -> None:
-    lo, hi, cast = _PG_PINECONE_NATIVE_SESSION_GUCS[name]
+def _assert_and_set_pg_cubelet_guc(conn, name: str, value) -> None:
+    lo, hi, cast = _PG_CUBELET_NATIVE_SESSION_GUCS[name]
     value = cast(value)
-    assert lo <= value <= hi, f"pinecone.{name} out of range [{lo}, {hi}]: {value}"
-    conn.execute(f"SET pinecone.{name} = {value}")
+    assert lo <= value <= hi, f"cubelet.{name} out of range [{lo}, {hi}]: {value}"
+    conn.execute(f"SET cubelet.{name} = {value}")
 
 
 def default_systems(cfg_systems: list[dict]) -> list[System]:

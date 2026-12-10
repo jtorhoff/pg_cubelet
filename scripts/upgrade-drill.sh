@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # In-place upgrade drill (docs/contributing.md): installs release <base-tag> from its tarball, loads a fixture
 # (a clustered native index with a filter column and a maintenance schedule, and a native index create_index
-# built), builds this tree with `cargo pgrx package`, restarts onto it, runs ALTER EXTENSION pg_pinecone UPDATE
+# built), builds this tree with `cargo pgrx package`, restarts onto it, runs ALTER EXTENSION pg_cubelet UPDATE
 # and proves the result equals a fresh install of this tree (pg_dump of the extension's objects, normalized)
 # and still works. The native indexes keep the format word the base wrote and are never rebuilt.
 #   ./scripts/upgrade-drill.sh <base-tag> [pg_config]
 # Exits non-zero on the first difference. Needs gh (tarball download), cargo-pgrx and python3. Replaces
-# pg_pinecone files in <pg_config>'s pkglibdir/sharedir (via sudo if needed): never aim it at a live server.
+# pg_cubelet files in <pg_config>'s pkglibdir/sharedir (via sudo if needed): never aim it at a live server.
 # The usual base is `scripts/upgrade/pick-base.py derive` (the latest release below this tree's version); the
 # drill refuses a base without an upgrade script path to this tree.
 # Env: UPGRADE_ORDER = restart-first (default: restart onto the new library, whose worker idles until the
 # UPDATE) or update-first (UPDATE while the old library still runs, then restart; local only: it fails once a
 # script creates a C function the preloaded library lacks); UPGRADE_BASE_DIR (tarball cache, default
-# /tmp/pg_pinecone-upgrade-base); UPGRADE_BASE_TARBALL (use this file); UPGRADE_ALLOW_UNVERIFIED=1 (accept a
+# /tmp/pg_cubelet-upgrade-base); UPGRADE_BASE_TARBALL (use this file); UPGRADE_ALLOW_UNVERIFIED=1 (accept a
 # base tarball without its .sha256, local only); UPGRADE_KEEP=1 (keep the scratch dir); UPGRADE_PACKAGE_FLAGS
 # (`cargo pgrx package` flags, --debug).
 set -euo pipefail
@@ -28,14 +28,14 @@ PG_CONFIG="${2:-$(command -v pg_config || true)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
 UPGRADE_DIR="$HERE/upgrade"
-CACHE="${UPGRADE_BASE_DIR:-/tmp/pg_pinecone-upgrade-base}"
+CACHE="${UPGRADE_BASE_DIR:-/tmp/pg_cubelet-upgrade-base}"
 
 BINDIR="$("$PG_CONFIG" --bindir)"
 PKGLIBDIR="$("$PG_CONFIG" --pkglibdir)"
 EXTDIR="$("$PG_CONFIG" --sharedir)/extension"
 PG_VERSION="$("$PG_CONFIG" --version)"
 PG_MAJOR="$(printf '%s' "$PG_VERSION" | sed -E 's/^PostgreSQL ([0-9]+).*/\1/')"
-HEAD_VERSION="$(grep -m1 '^version = ' "$REPO_ROOT/pg_pinecone/Cargo.toml" | sed -E 's/version = "(.*)"/\1/')"
+HEAD_VERSION="$(grep -m1 '^version = ' "$REPO_ROOT/pg_cubelet/Cargo.toml" | sed -E 's/version = "(.*)"/\1/')"
 BASE_VERSION="${BASE_TAG#v}"
 check_error="$(python3 "$UPGRADE_DIR/pick-base.py" check "$BASE_TAG" 2>&1)" || { echo "FAIL: $check_error" >&2; exit 1; }
 
@@ -49,10 +49,10 @@ case "$(uname -m)" in
     arm64 | aarch64) ARCH=arm64 ;;
     *) echo "FAIL: unsupported CPU $(uname -m)" >&2; exit 2 ;;
 esac
-ASSET="pg_pinecone-$BASE_VERSION-pg$PG_MAJOR-$OS-$ARCH.tar.gz"
+ASSET="pg_cubelet-$BASE_VERSION-pg$PG_MAJOR-$OS-$ARCH.tar.gz"
 TARBALL="${UPGRADE_BASE_TARBALL:-$CACHE/$BASE_TAG/$ASSET}"
 
-WORK="$(mktemp -d /tmp/pg_pinecone-upgrade-drill.XXXXXX)"
+WORK="$(mktemp -d /tmp/pg_cubelet-upgrade-drill.XXXXXX)"
 PGDATA="$WORK/data"
 SOCK="$WORK/sock"
 PG_LOG="$WORK/postgres.log"
@@ -133,22 +133,22 @@ put() {
 install_base() {
     tar -xzf "$TARBALL" -C "$WORK/stage"
     local lib control installed
-    lib="$(find_one "$WORK/stage" 'pg_pinecone shared library' \( -name pg_pinecone.so -o -name pg_pinecone.dylib \))"
-    control="$(find_one "$WORK/stage" 'pg_pinecone.control' -name pg_pinecone.control)"
+    lib="$(find_one "$WORK/stage" 'pg_cubelet shared library' \( -name pg_cubelet.so -o -name pg_cubelet.dylib \))"
+    control="$(find_one "$WORK/stage" 'pg_cubelet.control' -name pg_cubelet.control)"
     installed="$(sed -n "s/^default_version *= *'\(.*\)'.*/\1/p" "$control")"
-    [ "$installed" = "$BASE_VERSION" ] || fail "$ASSET is pg_pinecone $installed, not $BASE_VERSION"
-    $SUDO rm -f "$PKGLIBDIR"/pg_pinecone.so "$PKGLIBDIR"/pg_pinecone.dylib "$EXTDIR"/pg_pinecone.control "$EXTDIR"/pg_pinecone--*.sql
+    [ "$installed" = "$BASE_VERSION" ] || fail "$ASSET is pg_cubelet $installed, not $BASE_VERSION"
+    $SUDO rm -f "$PKGLIBDIR"/pg_cubelet.so "$PKGLIBDIR"/pg_cubelet.dylib "$EXTDIR"/pg_cubelet.control "$EXTDIR"/pg_cubelet--*.sql
     put 755 "$lib" "$PKGLIBDIR"
     put 644 "$control" "$EXTDIR"
     while read -r script; do
         put 644 "$script" "$EXTDIR"
-    done < <(find "$WORK/stage" -type f -name 'pg_pinecone--*.sql')
+    done < <(find "$WORK/stage" -type f -name 'pg_cubelet--*.sql')
     $SUDO "$HERE/install-pgvector.sh" "$PG_CONFIG" >/dev/null 2>&1 || fail "pgvector is not installed for $PG_CONFIG"
 }
 
 build_head() {
     # shellcheck disable=SC2086
-    (cd "$REPO_ROOT/pg_pinecone" && cargo pgrx package --pg-config "$PG_CONFIG" --out-dir "$HEAD_PKG" ${UPGRADE_PACKAGE_FLAGS:---debug}) \
+    (cd "$REPO_ROOT/pg_cubelet" && cargo pgrx package --pg-config "$PG_CONFIG" --out-dir "$HEAD_PKG" ${UPGRADE_PACKAGE_FLAGS:---debug}) \
         > "$WORK/package-head.log" 2>&1 \
         || { tail -n 30 "$WORK/package-head.log" >&2; fail "cargo pgrx package of this tree failed"; }
 }
@@ -174,8 +174,8 @@ init_cluster() {
 port = $PG_PORT
 listen_addresses = ''
 unix_socket_directories = '$SOCK'
-shared_preload_libraries = 'pg_pinecone'
-pinecone.worker_naptime_ms = 200
+shared_preload_libraries = 'pg_cubelet'
+cubelet.worker_naptime_ms = 200
 fsync = off
 CONF
 }
@@ -183,7 +183,7 @@ CONF
 QUERY_VECTOR="'[1,2,3,4,5,6,7,8]'"
 
 load_fixture() {
-    sql -c "CREATE EXTENSION vector" -c "CREATE EXTENSION pg_pinecone" -c "CREATE EXTENSION pageinspect" >/dev/null
+    sql -c "CREATE EXTENSION vector" -c "CREATE EXTENSION pg_cubelet" -c "CREATE EXTENSION pageinspect" >/dev/null
     sql >/dev/null <<'SQL'
 CREATE SCHEMA fx;
 CREATE TABLE fx.t_nat (id bigint PRIMARY KEY, tenant_id int NOT NULL, embedding vector(8));
@@ -194,9 +194,9 @@ CREATE TABLE fx.t_dflt (id bigint PRIMARY KEY, embedding vector(8));
 INSERT INTO fx.t_dflt
   SELECT g, (SELECT array_agg(((g*17 + k*7) % 23 - 11)::float4 + 0.01*k) FROM generate_series(1,8) k)::vector
   FROM generate_series(1,200) g;
-CREATE INDEX t_nat_idx ON fx.t_nat USING pinecone (embedding vector_cosine_ops, tenant_id int4_ops) WITH (mode = 'local', small_n_threshold = 50);
-SELECT pinecone.schedule_maintenance('fx.t_nat_idx', 0.2);
-SELECT pinecone.create_index('fx.t_dflt', 'embedding');
+CREATE INDEX t_nat_idx ON fx.t_nat USING cubelet (embedding vector_cosine_ops, tenant_id int4_ops) WITH (mode = 'local', small_n_threshold = 50);
+SELECT cubelet.schedule_maintenance('fx.t_nat_idx', 0.2);
+SELECT cubelet.create_index('fx.t_dflt', 'embedding');
 SQL
 }
 
@@ -211,7 +211,7 @@ FORMAT_WORD_AT=108
 # What a build by this tree writes there: format 3 in the low byte and the list page layout (1) in the next
 # (local/metapage.rs Stored::CURRENT), 3 + 256.
 HEAD_FORMAT_WORD=259
-NATIVE_INDEXES="fx.t_nat_idx fx.t_dflt_embedding_pinecone_idx"
+NATIVE_INDEXES="fx.t_nat_idx fx.t_dflt_embedding_cubelet_idx"
 
 format_word() {
     sql -c "SELECT get_byte(p, $FORMAT_WORD_AT) + (get_byte(p, $FORMAT_WORD_AT + 1) << 8)
@@ -220,10 +220,10 @@ format_word() {
 }
 
 index_format_of() {
-    scalar "SELECT format('%s|%s', format_version, readable) FROM pinecone.index_format('$1')"
+    scalar "SELECT format('%s|%s', format_version, readable) FROM cubelet.index_format('$1')"
 }
 
-# The access methods of a table's indexes other than its primary key, e.g. `hnsw` or `pinecone`.
+# The access methods of a table's indexes other than its primary key, e.g. `hnsw` or `cubelet`.
 index_ams() {
     scalar "SELECT coalesce(string_agg(a.amname, ',' ORDER BY a.amname), '') FROM pg_index i
         JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam
@@ -237,14 +237,14 @@ index_files() {
 }
 
 calibration() {
-    scalar "SELECT row(i.*) FROM pinecone.index_calibration('fx.t_nat_idx') i"
+    scalar "SELECT row(i.*) FROM cubelet.index_calibration('fx.t_nat_idx') i"
 }
 
 # What each index answers, and the plan that uses it: equal before the restart, in the window and after the update.
 snapshot() {
     local dir="$WORK/$1" plan lane
     mkdir -p "$dir"
-    sql -c "SELECT index_name || ' ' || drift_threshold FROM pinecone.maintenance_status() ORDER BY 1" > "$dir/maintenance.txt"
+    sql -c "SELECT index_name || ' ' || drift_threshold FROM cubelet.maintenance_status() ORDER BY 1" > "$dir/maintenance.txt"
     {
         echo "== native, filtered"
         PGOPTIONS='-c enable_seqscan=off' sql -c "SELECT id FROM fx.t_nat WHERE tenant_id = 2 ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5"
@@ -253,13 +253,13 @@ snapshot() {
     } > "$dir/searches.txt"
     awk '/^==/ { if (seen && rows != 5) bad = 1; seen = 1; rows = 0; next } { rows++ } END { exit (bad || rows != 5) }' "$dir/searches.txt" \
         || { cat "$dir/searches.txt" >&2; fail "$1: a search did not return 5 rows"; }
-    local lanes=("fx.t_nat WHERE tenant_id = 2|t_nat_idx" "fx.t_dflt|t_dflt_embedding_pinecone_idx")
+    local lanes=("fx.t_nat WHERE tenant_id = 2|t_nat_idx" "fx.t_dflt|t_dflt_embedding_cubelet_idx")
     for lane in "${lanes[@]}"; do
         plan="$(PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (COSTS OFF) SELECT id FROM ${lane%%|*} ORDER BY embedding <=> $QUERY_VECTOR LIMIT 5")"
         grep -q "Index Scan using ${lane##*|}" <<< "$plan" || fail "$1: the planner does not use ${lane##*|}: $plan"
     done
     fixture_schema "$dir/fixture-schema.txt"
-    for object in "INDEX fx.t_nat_idx" "INDEX fx.t_dflt_embedding_pinecone_idx"; do
+    for object in "INDEX fx.t_nat_idx" "INDEX fx.t_dflt_embedding_cubelet_idx"; do
         grep -q "^== $object\$" "$dir/fixture-schema.txt" || fail "$1: the dump of the fixture schema lacks $object"
     done
 }
@@ -276,17 +276,17 @@ assert_same_snapshot() {
 dump_catalog() {
     local db="$1" out="$2"
     # --binary-upgrade is the only mode in which pg_dump prints an extension's member objects
-    "$BINDIR/pg_dump" -h "$SOCK" -p "$PG_PORT" -U postgres -d "$db" --schema-only --binary-upgrade -e pg_pinecone -N fx > "$out.raw"
+    "$BINDIR/pg_dump" -h "$SOCK" -p "$PG_PORT" -U postgres -d "$db" --schema-only --binary-upgrade -e pg_cubelet -N fx > "$out.raw"
     python3 "$UPGRADE_DIR/normalize-dump.py" "$out.raw" > "$out"
     psql_db "$db" -c "SELECT 'extconfig: ' || coalesce(string_agg(c::regclass::text || ' [' || coalesce(cond, '') || ']', ', '
         ORDER BY c::regclass::text), '') FROM pg_extension e, unnest(e.extconfig, e.extcondition) AS u(c, cond)
-        WHERE e.extname = 'pg_pinecone'" >> "$out"
-    psql_db "$db" -c "SELECT 'comment: ' || obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'pg_pinecone'" >> "$out"
+        WHERE e.extname = 'pg_cubelet'" >> "$out"
+    psql_db "$db" -c "SELECT 'comment: ' || obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'pg_cubelet'" >> "$out"
 }
 
 assert_same_catalog() {
     psql_db postgres -c "CREATE DATABASE $FRESH_DB" >/dev/null
-    psql_db "$FRESH_DB" -c "CREATE EXTENSION vector" -c "CREATE EXTENSION pg_pinecone" >/dev/null
+    psql_db "$FRESH_DB" -c "CREATE EXTENSION vector" -c "CREATE EXTENSION pg_cubelet" >/dev/null
     dump_catalog "$FRESH_DB" "$WORK/catalog-fresh.txt"
     dump_catalog "$DRILL_DB" "$WORK/catalog-upgraded.txt"
     [ "$(grep -c '^== ' "$WORK/catalog-fresh.txt")" -gt 20 ] || fail "the extension dump of the fresh database is implausibly small"
@@ -297,7 +297,7 @@ assert_same_catalog() {
 
 assert_worker_version() {
     local compiled installed idle
-    IFS='|' read -r compiled installed idle <<< "$(scalar "SELECT compiled, installed, idle FROM pinecone.worker_version()")"
+    IFS='|' read -r compiled installed idle <<< "$(scalar "SELECT compiled, installed, idle FROM cubelet.worker_version()")"
     [ "$compiled|$installed|$idle" = "$1|$2|$3" ] \
         || fail "worker_version() is $compiled|$installed|idle=$idle, expected $1|$2|idle=$3"
     pass "worker_version(): compiled $compiled, installed $installed, idle $idle"
@@ -312,7 +312,7 @@ assert_native_current() {
         [ "$(format_word "$index")" = "$HEAD_FORMAT_WORD" ] || fail "$label: the format word of $index changed"
     done
     [ "$(calibration)" = "$CALIB_BEFORE" ] || fail "$label: the calibration of fx.t_nat_idx changed: $CALIB_BEFORE -> $(calibration)"
-    out="$(sql -c "VACUUM fx.t_nat" -c "VACUUM fx.t_dflt" -c "SELECT * FROM pinecone.maintenance_status()" 2>&1)" \
+    out="$(sql -c "VACUUM fx.t_nat" -c "VACUUM fx.t_dflt" -c "SELECT * FROM cubelet.maintenance_status()" 2>&1)" \
         || fail "$label: VACUUM or maintenance_status() failed: $out"
     ! grep -q '^WARNING:' <<< "$out" || fail "$label: a native index drew a WARNING: $out"
     [ "$(index_files)" = "$INDEX_FILES_BEFORE" ] || fail "$label: an index the base built was rebuilt: $INDEX_FILES_BEFORE -> $(index_files)"
@@ -322,15 +322,15 @@ assert_native_current() {
 # After the update: create_index builds native, and the native indexes take inserts.
 assert_after_update() {
     sql -c "CREATE TABLE fx.t_new (id bigint PRIMARY KEY, embedding vector(8))" -c "INSERT INTO fx.t_new SELECT * FROM fx.t_dflt" \
-        -c "SELECT pinecone.create_index('fx.t_new', 'embedding', 'l2')" >/dev/null
-    [ "$(index_ams fx.t_new)" = pinecone ] || fail "create_index built '$(index_ams fx.t_new)' on fx.t_new, not a native index"
-    [ "$(format_word fx.t_new_embedding_pinecone_idx)" = "$HEAD_FORMAT_WORD" ] || fail "a new native index does not store format word $HEAD_FORMAT_WORD"
+        -c "SELECT cubelet.create_index('fx.t_new', 'embedding', 'l2')" >/dev/null
+    [ "$(index_ams fx.t_new)" = cubelet ] || fail "create_index built '$(index_ams fx.t_new)' on fx.t_new, not a native index"
+    [ "$(format_word fx.t_new_embedding_cubelet_idx)" = "$HEAD_FORMAT_WORD" ] || fail "a new native index does not store format word $HEAD_FORMAT_WORD"
     sql -c "INSERT INTO fx.t_nat SELECT 2000 + g, g % 4, '[8,7,6,5,4,3,2,1]'::vector FROM generate_series(1, 20) g" >/dev/null
     [ "$(PGOPTIONS='-c enable_seqscan=off' scalar "SELECT count(*) FROM (SELECT id FROM fx.t_nat WHERE tenant_id = 2
         ORDER BY embedding <=> '[8,7,6,5,4,3,2,1]' LIMIT 5) q WHERE id > 2000")" = 5 ] \
         || fail "the native index does not return the rows inserted after the update"
-    [ "$(scalar "SELECT count(*) FROM pinecone.doctor() WHERE status = 'fail'")" = 0 ] \
-        || fail "pinecone.doctor() fails after the update: $(scalar "SELECT string_agg(check_name || ': ' || detail, '; ') FROM pinecone.doctor() WHERE status = 'fail'")"
+    [ "$(scalar "SELECT count(*) FROM cubelet.doctor() WHERE status = 'fail'")" = 0 ] \
+        || fail "cubelet.doctor() fails after the update: $(scalar "SELECT string_agg(check_name || ': ' || detail, '; ') FROM cubelet.doctor() WHERE status = 'fail'")"
     pass "after the update: create_index builds a native index (format word $HEAD_FORMAT_WORD), the native index takes inserts, doctor() reports no failure"
 }
 
@@ -343,20 +343,20 @@ esac
 
 install_head_while_running() {
     local lib control script
-    lib="$(find_one "$HEAD_PKG" 'pg_pinecone shared library' \( -name pg_pinecone.so -o -name pg_pinecone.dylib \))"
-    control="$(find_one "$HEAD_PKG" 'pg_pinecone.control' -name pg_pinecone.control)"
+    lib="$(find_one "$HEAD_PKG" 'pg_cubelet shared library' \( -name pg_cubelet.so -o -name pg_cubelet.dylib \))"
+    control="$(find_one "$HEAD_PKG" 'pg_cubelet.control' -name pg_cubelet.control)"
     put 755 "$lib" "$PKGLIBDIR"
     put 644 "$control" "$EXTDIR"
     while read -r script; do
         put 644 "$script" "$EXTDIR"
-    done < <(find "$HEAD_PKG" -type f -name 'pg_pinecone--*.sql')
-    for script in "$REPO_ROOT"/pg_pinecone/sql/pg_pinecone--*--*.sql; do
+    done < <(find "$HEAD_PKG" -type f -name 'pg_cubelet--*.sql')
+    for script in "$REPO_ROOT"/pg_cubelet/sql/pg_cubelet--*--*.sql; do
         [ -f "$EXTDIR/${script##*/}" ] || fail "cargo pgrx package did not carry ${script##*/}"
     done
-    [ -f "$EXTDIR/pg_pinecone--$HEAD_VERSION.sql" ] || fail "cargo pgrx package did not write pg_pinecone--$HEAD_VERSION.sql"
+    [ -f "$EXTDIR/pg_cubelet--$HEAD_VERSION.sql" ] || fail "cargo pgrx package did not write pg_cubelet--$HEAD_VERSION.sql"
 }
 
-step "pg_pinecone $BASE_VERSION (release $ASSET) on $PG_VERSION"
+step "pg_cubelet $BASE_VERSION (release $ASSET) on $PG_VERSION"
 fetch_base
 build_head
 install_base
@@ -364,16 +364,16 @@ init_cluster
 start_pg
 psql_db postgres -c "CREATE DATABASE $DRILL_DB" >/dev/null
 load_fixture
-[ "$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone'")" = "$BASE_VERSION" ] \
+[ "$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'")" = "$BASE_VERSION" ] \
     || fail "the fixture database is not at $BASE_VERSION"
 assert_worker_version "$BASE_VERSION" "$BASE_VERSION" f
-[ "$(index_ams fx.t_dflt)" = pinecone ] || fail "the base's create_index built '$(index_ams fx.t_dflt)' on fx.t_dflt, not a native index"
+[ "$(index_ams fx.t_dflt)" = cubelet ] || fail "the base's create_index built '$(index_ams fx.t_dflt)' on fx.t_dflt, not a native index"
 for index in $NATIVE_INDEXES; do
     # A base at an older format would leave these offline until REINDEX: give the drill that branch with the change.
     [ "$(format_word "$index")" = "$HEAD_FORMAT_WORD" ] \
         || fail "$index, built by $BASE_VERSION, stores format word $(format_word "$index"), not this tree's $HEAD_FORMAT_WORD: the drill has no branch for an older format"
 done
-[ "$(scalar "SELECT calib_samples >= 50 AND nprobe = calib_nprobe AND pool = calib_pool FROM pinecone.index_calibration('fx.t_nat_idx')")" = t ] \
+[ "$(scalar "SELECT calib_samples >= 50 AND nprobe = calib_nprobe AND pool = calib_pool FROM cubelet.index_calibration('fx.t_nat_idx')")" = t ] \
     || fail "the native index the base built reports no calibration: $(calibration)"
 CALIB_BEFORE="$(calibration)"
 INDEX_FILES_BEFORE="$(index_files)"
@@ -388,12 +388,12 @@ if [ "$ORDER" = restart-first ]; then
     assert_same_snapshot window
     assert_native_current "in the window between restart and update"
 fi
-sql -c "ALTER EXTENSION pg_pinecone UPDATE" >/dev/null 2> "$WORK/update.stderr" \
-    || { cat "$WORK/update.stderr" >&2; fail "ALTER EXTENSION pg_pinecone UPDATE failed in $ORDER order (update-first cannot create C functions the old library lacks)"; }
-[ "$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone'")" = "$HEAD_VERSION" ] \
-    || fail "ALTER EXTENSION pg_pinecone UPDATE did not reach $HEAD_VERSION"
+sql -c "ALTER EXTENSION pg_cubelet UPDATE" >/dev/null 2> "$WORK/update.stderr" \
+    || { cat "$WORK/update.stderr" >&2; fail "ALTER EXTENSION pg_cubelet UPDATE failed in $ORDER order (update-first cannot create C functions the old library lacks)"; }
+[ "$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'")" = "$HEAD_VERSION" ] \
+    || fail "ALTER EXTENSION pg_cubelet UPDATE did not reach $HEAD_VERSION"
 ! grep -q '^WARNING:' "$WORK/update.stderr" || { cat "$WORK/update.stderr" >&2; fail "the update warned"; }
-pass "ALTER EXTENSION pg_pinecone UPDATE: $BASE_VERSION -> $HEAD_VERSION, no warning"
+pass "ALTER EXTENSION pg_cubelet UPDATE: $BASE_VERSION -> $HEAD_VERSION, no warning"
 if [ "$ORDER" = update-first ]; then
     assert_worker_version "$BASE_VERSION" "$HEAD_VERSION" t
     restart_pg
@@ -403,7 +403,7 @@ snapshot after
 assert_same_snapshot after
 assert_same_catalog
 assert_native_current "after the update"
-[ "$(scalar "SELECT count(*) FROM pinecone.reindex_native_indexes(true)")" = 0 ] \
+[ "$(scalar "SELECT count(*) FROM cubelet.reindex_native_indexes(true)")" = 0 ] \
     || fail "reindex_native_indexes(dry_run => true) lists an index although every native index is at this tree's format"
 assert_after_update
 

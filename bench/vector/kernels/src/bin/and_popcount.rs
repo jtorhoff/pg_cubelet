@@ -1,4 +1,4 @@
-//! RaBitQ kernels of pg_pinecone (`pg_pinecone/src/local/{kernel,rotation,rabitq}.rs`, included verbatim):
+//! RaBitQ kernels of pg_cubelet (`pg_cubelet/src/local/{kernel,rotation,rabitq}.rs`, included verbatim):
 //! ns per code of `and_popcount_4` on every path this CPU has, record-major, and of `acc_block` on
 //! the block layout beside it, then the per-code estimate, the per-list query prep, the rotation
 //! and the encoder.
@@ -9,17 +9,17 @@
 #[allow(dead_code)]
 #[path = "."]
 mod local {
-    #[path = "../../../../../pg_pinecone/src/local/distance.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/distance.rs"]
     pub mod distance;
-    #[path = "../../../../../pg_pinecone/src/local/kernel.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/kernel.rs"]
     pub mod kernel;
-    #[path = "../../../../../pg_pinecone/src/local/metric.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/metric.rs"]
     pub mod metric;
-    #[path = "../../../../../pg_pinecone/src/local/rabitq.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/rabitq.rs"]
     pub mod rabitq;
-    #[path = "../../../../../pg_pinecone/src/local/rng.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/rng.rs"]
     pub mod rng;
-    #[path = "../../../../../pg_pinecone/src/local/rotation.rs"]
+    #[path = "../../../../../pg_cubelet/src/local/rotation.rs"]
     pub mod rotation;
 }
 

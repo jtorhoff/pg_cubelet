@@ -1,31 +1,31 @@
 # Benchmarks
 
-Harnesses, configs, dataset scripts and the write-ups behind pg_pinecone's performance numbers. Nothing here is
+Harnesses, configs, dataset scripts and the write-ups behind pg_cubelet's performance numbers. Nothing here is
 built or run by CI: `.github/workflows/ci.yml` formats and lints the Rust crates and runs the Rust tests only.
 
 | dir | measures |
 |---|---|
-| [`vector/`](vector/README.md) | Filtered and unfiltered ANN search: pgvector hnsw / ivfflat / halfvec against pg_pinecone's native engine; residual `WHERE` filters and the iterative scan, on synthetic data, SIFT1M, wiki_dpr 768d and Cohere wikipedia-22-12 768d |
+| [`vector/`](vector/README.md) | Filtered and unfiltered ANN search: pgvector hnsw / ivfflat / halfvec against pg_cubelet's native engine; residual `WHERE` filters and the iterative scan, on synthetic data, SIFT1M, wiki_dpr 768d and Cohere wikipedia-22-12 768d |
 
 ## Common setup
 
-- State, downloads and scratch clusters live in `bench/.data/` (gitignored). Move them with `PG_PINECONE_BENCH_DATA=/path`.
-- The Postgres under test is `PG_PINECONE_BENCH_PG` (an install prefix with `bin/pg_ctl`). `vector/` defaults to a pgrx-managed
+- State, downloads and scratch clusters live in `bench/.data/` (gitignored). Move them with `PG_CUBELET_BENCH_DATA=/path`.
+- The Postgres under test is `PG_CUBELET_BENCH_PG` (an install prefix with `bin/pg_ctl`). `vector/` defaults to a pgrx-managed
   PG 17 (`~/.pgrx/17.10/pgrx-install`) that has pgvector. pgrx's own PG is a `--enable-cassert` build: fine for plumbing and
   recall, not for timing.
-- Build pg_pinecone into a private pgrx home (`PGRX_HOME`), never into one other worktrees install into.
+- Build pg_cubelet into a private pgrx home (`PGRX_HOME`), never into one other worktrees install into.
 - The Python venv is `vector/.venv` (verified with Python 3.14). Paths must not contain spaces.
 
 ## Smoke command (verified 2026-10-12; sizes and timings in `vector/README.md`)
 
-From `bench/vector` (`PG_PINECONE_BENCH_PG` needs pgvector and pg_pinecone installed: see "Install pg_pinecone" in `vector/README.md`):
+From `bench/vector` (`PG_CUBELET_BENCH_PG` needs pgvector and pg_cubelet installed: see "Install pg_cubelet" in `vector/README.md`):
 
 ```
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-export PG_PINECONE_BENCH_DATA="$(cd .. && pwd)/.data" PG_PINECONE_BENCH_PG=/path/to/postgres-install-prefix
+export PG_CUBELET_BENCH_DATA="$(cd .. && pwd)/.data" PG_CUBELET_BENCH_PG=/path/to/postgres-install-prefix
 scripts/download-datasets.sh sift                # 168 MB; `wikidpr` is 5.3 GB
 .venv/bin/python run.py --config configs/smoke-native.yaml \
-    --data-dir "$PG_PINECONE_BENCH_DATA/vector/pgdata-smoke" -v      # 50k x 768d, 411 s
+    --data-dir "$PG_CUBELET_BENCH_DATA/vector/pgdata-smoke" -v      # 50k x 768d, 411 s
 ```
 
 Results land in `vector/results/` (one JSON and one markdown file per run), gitignored. The committed write-ups are the records of past runs:

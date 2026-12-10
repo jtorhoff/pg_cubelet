@@ -32,7 +32,8 @@ Examples of unacceptable behavior:
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the
-community leaders responsible for enforcement at **conduct@pinecone.io**. All complaints will
+community leaders responsible for enforcement through a private report to the maintainer on
+GitHub ([@jtorhoff](https://github.com/jtorhoff)). All complaints will
 be reviewed and investigated promptly and fairly. Community leaders are obligated to respect
 the privacy and security of the reporter of any incident.
 

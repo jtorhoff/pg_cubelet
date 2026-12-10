@@ -1,0 +1,10 @@
+pg_cubelet
+Copyright 2026 Juri Torhoff
+
+This product is derived from pg_pinecone (https://github.com/pinecone-io/pg_pinecone),
+Copyright 2026 Pinecone Systems, Inc., licensed under the Apache License, Version 2.0.
+
+Changes from pg_pinecone: renamed to pg_cubelet (extension, access method, schema and settings);
+the remote engine, the pgvector engine, the document search and the Pinecone client removed,
+leaving the native index engine. pg_cubelet is not affiliated with or endorsed by Pinecone.
+"Pinecone" is a trademark of Pinecone Systems, Inc.

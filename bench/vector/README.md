@@ -1,7 +1,7 @@
-# pg_pinecone/pgvector ANN benchmark harness
+# pg_cubelet/pgvector ANN benchmark harness
 
 What it measures: filtered and unfiltered ANN search of pgvector (hnsw, ivfflat, forced exact seqscan) against
-pg_pinecone's native engine (`pg_pinecone_native` = `CREATE INDEX ... USING pinecone ... WITH (mode = 'local')`), on synthetic
+pg_cubelet's native engine (`pg_cubelet_native` = `CREATE INDEX ... USING cubelet ... WITH (mode = 'local')`), on synthetic
 clustered data and on real embeddings (SIFT1M 128d, wiki_dpr 768d): tie-aware recall against exact ground truth, latency
 percentiles, QPS under concurrency, build time and size, churn. The harness runs its **own throwaway Postgres**
 (`harness/pgctl.py`); it never touches a shared instance.
@@ -12,21 +12,21 @@ results as timestamped JSON plus a generated markdown summary.
 Write-ups:
 - `REPORT-residual-filter.md`: iterative scan vs pgvector hnsw for a pushed key plus a residual `WHERE`, 1M x 768d, 2026-10-07
   (how to rerun: `configs/README-residual.md`).
-- `REPORT-halfvec.md`: pgvector FP16 (halfvec) against FP32 hnsw and pg_pinecone native from `main` (0.10.0), 1M x 768d, one AWS box,
+- `REPORT-halfvec.md`: pgvector FP16 (halfvec) against FP32 hnsw and pg_cubelet native from `main` (0.10.0), 1M x 768d, one AWS box,
   2026-10-16 (`configs/halfvec_1m.yaml`; box facts `box/BOX-2026-10-16-halfvec.md`).
 - `REPORT-halfvec-filtered.md`: the same arms under 1% and 10% filters on the 0.10.0 release, 2026-10-22 (`configs/halfvec_filtered_1m_0.10.yaml`;
   box facts `box/BOX-2026-10-22-hvfilt.md`).
 - `REPORT-overram.md`: FP32 / FP16 hnsw and native under a 4 GB memory cap, 2026-10-23 (`configs/overram_1m.yaml`; box facts
   `box/BOX-2026-10-22-overram.md`).
-- `REPORT-mixed.md`: hnsw and pg_pinecone native 0.13.0 searched while OLTP and vector updates share the Postgres, 1M x 768d, two AWS boxes,
+- `REPORT-mixed.md`: hnsw and pg_cubelet native 0.13.0 searched while OLTP and vector updates share the Postgres, 1M x 768d, two AWS boxes,
   2026-12-08 (`configs/mixed_1m.yaml`; box facts `box/settings-2026-12-08-split-{server,client}.json`).
 
-**Last verified:** 2026-10-14 on an AWS `r6id.4xlarge` (PostgreSQL 17.11 PGDG, pgvector 0.8.7, the pg_pinecone 0.9.0 release tarball, Python 3.12.3):
+**Last verified:** 2026-10-14 on an AWS `r6id.4xlarge` (PostgreSQL 17.11 PGDG, pgvector 0.8.7, the pg_cubelet 0.9.0 release tarball, Python 3.12.3):
 `local_1m`, `residual-c1`, `residual-c2` and `residual-ext` (its mode-L system re-run as `residual-ext-model`), all from clean commits
 (the residual cells' recall equals the 2026-10-07 run
 within 0.023). On 2026-10-12 (main dc3e29c, M4 Max, pgrx cassert Postgres 17.10, Python 3.14.6) `configs/smoke-native.yaml` ran 50,000 rows in 411 s,
-44/44 sweep points valid: pg_pinecone recall 0.812 / 0.879 / 0.930 at `rescore_multiplier` 4 / 10 / 20, hnsw 0.646 / 0.843 at `ef_search` 10 / 40;
-`configs/ci_tiny_exact.yaml` 12 s, 8/8 points valid. On 2026-10-16, against pg_pinecone 0.10.0 built from main (d1b57ff) with PostgreSQL 17.11 /
+44/44 sweep points valid: pg_cubelet recall 0.812 / 0.879 / 0.930 at `rescore_multiplier` 4 / 10 / 20, hnsw 0.646 / 0.843 at `ef_search` 10 / 40;
+`configs/ci_tiny_exact.yaml` 12 s, 8/8 points valid. On 2026-10-16, against pg_cubelet 0.10.0 built from main (d1b57ff) with PostgreSQL 17.11 /
 pgvector 0.8.7 in Docker on a laptop, `configs/smoke-halfvec-native.yaml` ran in 80 s, 76/76 points valid, every native point on its index: `target_recall` 0.90 / 0.95 / 0.98 / 0.99
 calibrated (`nprobe`, pool) to (50, 200) / (75, 500) / (75, 1,000) / (75, 2,000) of 224 lists. Datasets via `scripts/download-datasets.sh`: `sift` (25 s; `sift1m.npz` byte-identical to the
 2026-09 cache) and `wikidpr` (9 min on the laptop, 7 min on the box; 5.3 GB of shards became a 3.38 GB `wikidpr_768d_1m.npz` whose base set, dataset key and
@@ -37,8 +37,8 @@ config not named here.
 
 | variable | meaning | default |
 |---|---|---|
-| `PG_PINECONE_BENCH_PG` | Postgres 17 install prefix (`<prefix>/bin/pg_ctl`) with pgvector and pg_pinecone installed | `~/.pgrx/17.10/pgrx-install` (`PGRX_PG_BIN`, the `bin/` dir, still works) |
-| `PG_PINECONE_BENCH_DATA` | datasets, ground-truth caches and scratch Postgres dirs, under `vector/` | `bench/.data` |
+| `PG_CUBELET_BENCH_PG` | Postgres 17 install prefix (`<prefix>/bin/pg_ctl`) with pgvector and pg_cubelet installed | `~/.pgrx/17.10/pgrx-install` (`PGRX_PG_BIN`, the `bin/` dir, still works) |
+| `PG_CUBELET_BENCH_DATA` | datasets, ground-truth caches and scratch Postgres dirs, under `vector/` | `bench/.data` |
 | `BENCH_TUNED_CONF` | settings appended to `postgresql.conf` after `initdb` | `pg/tuned.conf` (sized for a 36 GB laptop; `pg/tuned.linux-aws.conf` is the r6id.4xlarge box) |
 | `BENCH_RESULTS_DIR` | where results JSON and markdown land | `bench/vector/results/` |
 
@@ -50,22 +50,22 @@ from `bench/vector`.
 ```
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt        # numpy, psycopg[binary], pgvector, pyyaml
-export PG_PINECONE_BENCH_DATA="$(cd .. && pwd)/.data"
+export PG_CUBELET_BENCH_DATA="$(cd .. && pwd)/.data"
 ```
 
-### Install pg_pinecone
+### Install pg_cubelet
 
-The harness never builds the engine: it needs a Postgres 17 with pgvector and pg_pinecone installed, in which it runs `CREATE
+The harness never builds the engine: it needs a Postgres 17 with pgvector and pg_cubelet installed, in which it runs `CREATE
 EXTENSION` inside its own throwaway instance. Use a PRIVATE pgrx home so other worktrees' `cargo pgrx install` / `test` cannot
-overwrite the build under test. Re-install after every engine-side change before trusting a `pg_pinecone_native` result.
+overwrite the build under test. Re-install after every engine-side change before trusting a `pg_cubelet_native` result.
 
 ```
-export PGRX_HOME=/path/to/private-pgrx-home      # any empty dir, e.g. $PG_PINECONE_BENCH_DATA/pgrx
+export PGRX_HOME=/path/to/private-pgrx-home      # any empty dir, e.g. $PG_CUBELET_BENCH_DATA/pgrx
 mkdir -p "$PGRX_HOME" && cp -cR ~/.pgrx/17.10 "$PGRX_HOME/17.10"     # a pgrx PG 17.10 that has pgvector installed
 printf '[configs]\npg17 = "%s/17.10/pgrx-install/bin/pg_config"\n' "$PGRX_HOME" > "$PGRX_HOME/config.toml"
-(cd ../../pg_pinecone && cargo pgrx install --release \
+(cd ../../pg_cubelet && cargo pgrx install --release \
     --pg-config "$PGRX_HOME/17.10/pgrx-install/bin/pg_config")
-export PG_PINECONE_BENCH_PG="$PGRX_HOME/17.10/pgrx-install"
+export PG_CUBELET_BENCH_PG="$PGRX_HOME/17.10/pgrx-install"
 ```
 
 The `cp` line assumes `cargo pgrx init --pg17 download` was run once and pgvector installed into it with
@@ -81,16 +81,16 @@ scripts/download-datasets.sh wikidpr    # wiki_dpr: 5.3 GB download (4 shards) -
 scripts/download-datasets.sh cohere     # Cohere wikipedia-22-12 1M, cosine: 2.9 GB HDF5 -> cohere_768d_1m.npz (needs h5py)
 ```
 
-All land in `$PG_PINECONE_BENCH_DATA/vector/datasets_cache`. The synthetic datasets (everything named smoke, sweep, spotcheck, full)
+All land in `$PG_CUBELET_BENCH_DATA/vector/datasets_cache`. The synthetic datasets (everything named smoke, sweep, spotcheck, full)
 are generated on first use; nothing to download. SIFT1M is only read by configs whose `sift1m:` block is enabled; wiki_dpr
-only by the `kind: real` configs (baselines_exact_real*, wikidpr_1m_pg_pinecone, followup_c1_wikidpr, residual-*, except residual-smoke).
+only by the `kind: real` configs (baselines_exact_real*, wikidpr_1m_pg_cubelet, followup_c1_wikidpr, residual-*, except residual-smoke).
 The Cohere 1M file is the one Tiger Data publishes on `s3://vector-datasets`; `download-datasets.sh cohere10m` converts its 10M sibling the same way.
 
 ## Run
 
 ```
 .venv/bin/python run.py --config configs/smoke-native.yaml \
-    --data-dir "$PG_PINECONE_BENCH_DATA/vector/pgdata-smoke" -v
+    --data-dir "$PG_CUBELET_BENCH_DATA/vector/pgdata-smoke" -v
 ```
 
 `results/<name>_<timestamp>.json` holds the full data, the `.md` the summary (build stats, latency-at-recall tables, raw
@@ -107,24 +107,24 @@ OS-assigned; see `harness/util.free_port`). Pass an absolute path (the socket di
 
 | config | data | runs | wall time |
 |---|---|---|---|
-| `smoke-native` | 50k x 768d synthetic | pgvector hnsw + `pg_pinecone_native` (unfiltered, filtered, one residual cell); the pg_pinecone 0.8 port smoke | 411 s (verified 2026-10-12) |
+| `smoke-native` | 50k x 768d synthetic | pgvector hnsw + `pg_cubelet_native` (unfiltered, filtered, one residual cell); the pg_cubelet 0.8 port smoke | 411 s (verified 2026-10-12) |
 | `ci_tiny_exact` | tiny synthetic | exact-seqscan regression gate before a long run | 12 s (verified 2026-10-12) |
 | `smoke` | 50k x 768d synthetic + SIFT1M | pgvector hnsw/ivfflat only; the 2026-09 smoke | ~21 min (2026-09 record) |
-| `smoke_pg_pinecone_native` | 50k x 768d synthetic | trimmed plumbing proof with forced mode L / mode H | not run in this pass |
+| `smoke_pg_cubelet_native` | 50k x 768d synthetic | trimmed plumbing proof with forced mode L / mode H | not run in this pass |
 | `residual-smoke` | 50k x 768d synthetic | iterative-scan grid, one residual cell; rehearsal of `residual-c1/c2` | ~7 min (its header) |
 | `residual-c1`, `residual-c2`, `residual-ext`, `residual-ext2`, `residual-ext-model` | wiki_dpr 1M x 768d | residual-filter benchmark (`REPORT-residual-filter.md`), run from `configs/README-residual.md`; `residual-ext-model` is the mode-L system of `residual-ext` alone | c1, c2: 55 min each on the laptop, 83 and 88 min on the box (ext: 23 min, ext-model: 6 min) |
-| `local_1m` | wiki_dpr 1M x 768d | unfiltered hnsw, ivfflat, `pg_pinecone_native` and forced exact at k = 10 and 100, 1 / 4 / 16 clients (`k_values`, `sweep_values_by_k`, `max_queries`) | box run 2026-10-14 |
+| `local_1m` | wiki_dpr 1M x 768d | unfiltered hnsw, ivfflat, `pg_cubelet_native` and forced exact at k = 10 and 100, 1 / 4 / 16 clients (`k_values`, `sweep_values_by_k`, `max_queries`) | box run 2026-10-14 |
 | `local_1m_0.10`, `residual-c1-0.10`, `residual-c2-0.10`, `residual-ext-0.10` | wiki_dpr 1M x 768d | the 0.10.0 versions of the configs above: the native grid is `scan_fraction` x `rescore_multiplier` with the calibrated default as its first point, `iterative_scan` `auto` (the new default) beside `off` and `relaxed_order` | 0.10.0 release run on the box |
-| `smoke-halfvec-native` | 50k x 768d synthetic | rehearsal of `halfvec_1m`: every arm kind in its order (FP32 hnsw, 5x rerank, the four `target_recall` native builds and the 0.95 grid, exact FP32, FP16 heap, exact FP16), k = 10 and 100, 1 / 4 clients; needs pg_pinecone from main | 80 s (verified 2026-10-16) |
-| `halfvec_1m` | wiki_dpr 1M x 768d | FP32 hnsw; FP16 expression hnsw with and without 2x / 5x / 10x FP32 rerank; FP16 heap hnsw; m16 and m32 builds; `pg_pinecone_native` from main at `target_recall` 0.90 / 0.95 / 0.98 / 0.99 (calibrated defaults, plus a probe x pool grid on 0.95); exact FP32 and FP16 scans; k = 10 and 100, 1 / 4 / 16 clients | 95 min on the box (2026-10-16, `REPORT-halfvec.md`) |
+| `smoke-halfvec-native` | 50k x 768d synthetic | rehearsal of `halfvec_1m`: every arm kind in its order (FP32 hnsw, 5x rerank, the four `target_recall` native builds and the 0.95 grid, exact FP32, FP16 heap, exact FP16), k = 10 and 100, 1 / 4 clients; needs pg_cubelet from main | 80 s (verified 2026-10-16) |
+| `halfvec_1m` | wiki_dpr 1M x 768d | FP32 hnsw; FP16 expression hnsw with and without 2x / 5x / 10x FP32 rerank; FP16 heap hnsw; m16 and m32 builds; `pg_cubelet_native` from main at `target_recall` 0.90 / 0.95 / 0.98 / 0.99 (calibrated defaults, plus a probe x pool grid on 0.95); exact FP32 and FP16 scans; k = 10 and 100, 1 / 4 / 16 clients | 95 min on the box (2026-10-16, `REPORT-halfvec.md`) |
 | `smoke-halfvec-filtered`, `halfvec_filtered_1m_0.10` | 50k x 768d synthetic / wiki_dpr 1M x 768d | halfvec expression hnsw next to FP32 hnsw and native under the 1% and 10% correlated key with iterative scan; the smoke rehearses it (PostgreSQL 18 and the 0.10.0 pg18 tarball on the box) | box run 2026-10-22 (`REPORT-halfvec-filtered.md`) |
 | `smoke-overram`, `overram_1m` | 50k synthetic / wiki_dpr 1M x 768d | FP32 hnsw, FP16 hnsw and native on an external Postgres under a cgroup memory cap (`box/overram-pg.sh`), uncapped and 4 GB | box run 2026-10-23 (`REPORT-overram.md`) |
 | `residual-cohere-c1`, `residual-cohere-c2` | Cohere wikipedia-22-12 1M x 768d, cosine | the residual-filter cells of `residual-c1/c2` on Cohere: pushed 1% / 10% key plus a 0.3% / 1% residual, hnsw and native against the exact scan | box run 2026-10-24 |
 | `smoke-mixed` | 20k x 128d synthetic | hnsw and native searched under `background_load` on the release Docker image (durable settings); compare with `--set background_load=null` | ~2 min (2026-12-07, laptop) |
 | `mixed_1m` | wiki_dpr 1M x 768d | hnsw (ef 80 / 160) and native (`target_recall` 0.95, defaults and 25 lists) at 1 / 4 / 16 clients, durable settings, no load, 500 TPS + 50 updates/s, and 4x that: `phase.sh mixed_1m` on one box, `mixed_split` from a client box, three times (`REPORT-mixed.md`) | about 50 min split, three repeats (2026-12-08) |
 | `baselines_exact`, `baselines_exact_real`, `baselines_exact_real_r50` | synthetic / wiki_dpr | forced-seqscan exact baselines (recall asserted == 1.0) | hours |
-| `sweep_pg_pinecone_50k`, `spotcheck_pg_pinecone_50k` | 50k synthetic | `pg_pinecone_native` knob sweep and spot check | not run in this pass |
-| `full`, `full_1m`, `full_1m_mid`, `full_1m_mid_pg_pinecone`, `sift_hard_pg_pinecone`, `wikidpr_1m_pg_pinecone`, `followup_c1_mid`, `followup_c1_wikidpr`, `followup_c5_sift_k512` | 1M synthetic / SIFT1M / wiki_dpr | the 2026-09 records and follow-ups | hours; budget before launching |
+| `sweep_pg_cubelet_50k`, `spotcheck_pg_cubelet_50k` | 50k synthetic | `pg_cubelet_native` knob sweep and spot check | not run in this pass |
+| `full`, `full_1m`, `full_1m_mid`, `full_1m_mid_pg_cubelet`, `sift_hard_pg_cubelet`, `wikidpr_1m_pg_cubelet`, `followup_c1_mid`, `followup_c1_wikidpr`, `followup_c5_sift_k512` | 1M synthetic / SIFT1M / wiki_dpr | the 2026-09 records and follow-ups | hours; budget before launching |
 
 Only the configs named in the verification above were run. The rest load and generate valid DDL but are
 unverified on this tree, and the 1M configs also need the datasets above.
@@ -308,32 +308,32 @@ exact scan against the FP16-rounded truth: "pgvector halfvec (FP16)" below)
 (`configs/baselines_exact.yaml`; these measured exact-scan p50s are the
 denominators for the filtered-search claims).
 
-**`pg_pinecone_native` (`harness/systems.py`'s `System(kind="pg_pinecone_native")`):**
-`CREATE INDEX ... USING pinecone (embedding <opclass>[, filter_column]) WITH
+**`pg_cubelet_native` (`harness/systems.py`'s `System(kind="pg_cubelet_native")`):**
+`CREATE INDEX ... USING cubelet (embedding <opclass>[, filter_column]) WITH
 (mode = 'local', ...)` -- the native engine.
 
-- *Install first, separately.* This harness never builds/installs pg_pinecone --
+- *Install first, separately.* This harness never builds/installs pg_cubelet --
   it assumes the extension is already installed into the Postgres install
-  `PG_PINECONE_BENCH_PG` points at (the binaries `harness/pgctl.py`'s `PgInstance`
-  launches its own throwaway `.pgdata` from); see "Install pg_pinecone" above.
-  Re-install after every engine-side change before trusting a `pg_pinecone_native`
+  `PG_CUBELET_BENCH_PG` points at (the binaries `harness/pgctl.py`'s `PgInstance`
+  launches its own throwaway `.pgdata` from); see "Install pg_cubelet" above.
+  Re-install after every engine-side change before trusting a `pg_cubelet_native`
   result. `PgInstance` always `initdb`s a brand-new data directory per run, so a
   bench run itself never needs a stop/start restart.
-- *Filter columns are equality-typed, not boolean.* pg_pinecone's AM only accepts
+- *Filter columns are equality-typed, not boolean.* pg_cubelet's AM only accepts
   an int2/int4/int8/text/varchar filter column (`am.rs`'s `ambuild`: bare
-  `boolean` has no pg_pinecone opclass and is rejected at DDL time), so
+  `boolean` has no pg_cubelet opclass and is rejected at DDL time), so
   `harness/loader.py` writes an int2 companion column per filter spec
   (`loader.filter_eq_column_name`, `1`/`0` mirroring the SAME mask the
-  boolean column pgvector systems query) -- a `pg_pinecone_native` system's
+  boolean column pgvector systems query) -- a `pg_cubelet_native` system's
   `build_params.filter_column` names that companion column, and
   `runner.py`'s per-filter loop queries it (`WHERE {eq_col} = 1`) instead of
   the boolean one. `am.rs` supports AT MOST ONE filter column per index,
-  fixed at `CREATE INDEX` time, so a `pg_pinecone_native` build only ever gets swept against ITS
+  fixed at `CREATE INDEX` time, so a `pg_cubelet_native` build only ever gets swept against ITS
   OWN filter column -- `runner.py` records every OTHER filter spec as
   `not_applicable` for that system rather than silently skip it or (worse)
   run it anyway as an unfiltered-scan-plus-executor-postfilter and
   misreport it as a filtered result. Sweeping a different filter cell means
-  a different `pg_pinecone_native` system entry (a different build) in the config,
+  a different `pg_cubelet_native` system entry (a different build) in the config,
   same as sweeping `m`/`ef_construction` would for hnsw.
 - *Protocol constraints, encoded as assertions:*
   - Query `k <= 100` (`workloads.run_sweep_point`): `local/scan.rs`'s
@@ -342,28 +342,28 @@ denominators for the filtered-search claims).
     engine -- it silently under-returns. The harness asserts this instead of
     reporting an artificially low "recall" that's actually a
     misconfiguration.
-  - Per-measured-query `pinecone.last_scan_mode()` (`workloads._pool_worker_run`):
-    every recall-pass query for a `pg_pinecone_native` system asserts the reported
-    mode (`'flat'`/`'h'`/`'l'`) against `System.pg_pinecone_native_expected_mode`'s
+  - Per-measured-query `cubelet.last_scan_mode()` (`workloads._pool_worker_run`):
+    every recall-pass query for a `pg_cubelet_native` system asserts the reported
+    mode (`'flat'`/`'h'`/`'l'`) against `System.pg_cubelet_native_expected_mode`'s
     prediction (small-N bootstrap vs. filtered-vs-not vs. the
     estimate-vs-`mode_l_threshold` rule, using the harness's own already-
     measured realized selectivity) -- not just recorded, asserted, so a
     silently-wrong scan path shows up as a hard failure at the exact sweep
     point it happened, not a puzzling recall number three tables later.
-  - Sweep knobs are session GUCs (`pinecone.rescore_multiplier <= 1000`,
-    `pinecone.scan_fraction`/`pinecone.mode_l_threshold` in `[0, 1]`,
-    `_assert_and_set_pg_pinecone_guc` bounds-checks every one before `SET`) --
+  - Sweep knobs are session GUCs (`cubelet.rescore_multiplier <= 1000`,
+    `cubelet.scan_fraction`/`cubelet.mode_l_threshold` in `[0, 1]`,
+    `_assert_and_set_pg_cubelet_guc` bounds-checks every one before `SET`) --
     `System.sweep_param` must name one of the three; `k_bits`/`seed`/etc.
     are build-time reloptions and can never be `sweep_param` (that would
-    silently rebuild mid-sweep). A `k_bits` sweep is multiple `pg_pinecone_native`
+    silently rebuild mid-sweep). A `k_bits` sweep is multiple `pg_cubelet_native`
     system entries (multiple builds), each sweeping a GUC -- same pattern
     as sweeping hnsw's `m` via multiple systems. `target_recall` (0.10+, a real
     in `[0.5, 0.999]`) passes through `build_params` the same way; every native
-    build records `pinecone.index_calibration()` (`build.calibration`, `None` on
-    a build without it), and every point `SHOW`s `pinecone.scan_prune`.
+    build records `cubelet.index_calibration()` (`build.calibration`, `None` on
+    a build without it), and every point `SHOW`s `cubelet.scan_prune`.
 - *Churn is REINDEX-shaped, not pgvector's in-place live-index churn* --
   an HONEST comparability difference, documented at the call site
-  (`harness/churn.py:run_churn_pg_pinecone_native`), not a like-for-like
+  (`harness/churn.py:run_churn_pg_cubelet_native`), not a like-for-like
   substitute. (Stale since 0.8.0: the engine now has an incremental `aminsert`,
   `local/insert.rs`; the protocol below was written for an earlier engine
   and was not re-validated.)
@@ -377,8 +377,8 @@ denominators for the filtered-search claims).
   fully) -> recall against the fresh
   build. There's no "pre-vacuum recall" here (no live index existed to
   drift); recall reflects a normal fresh build every cycle, by construction.
-- See `configs/smoke_pg_pinecone_native.yaml` for a runnable plumbing-proof config
-  (unfiltered + forced-mode-L + forced-mode-H `pg_pinecone_native` systems
+- See `configs/smoke_pg_cubelet_native.yaml` for a runnable plumbing-proof config
+  (unfiltered + forced-mode-L + forced-mode-H `pg_cubelet_native` systems
   alongside a trimmed `pgvector_hnsw` sweep, 50k rows) -- run it with
   `--data-dir` pointed at a scratch directory, never the default
   `bench/vector/.pgdata`, whenever another run might already own that path.
@@ -437,13 +437,13 @@ without a halfvec system records and reports exactly what it did before. `halfve
 candidate count at k = 10 and 100, on m16 / ef_construction 64 and m32 / ef_construction 200 builds: report the recall-latency frontier and
 the plan shape, not one hand-picked setting.
 
-Its native arms are pg_pinecone from main (0.10), one build per `target_recall` (0.90, 0.95, 0.98, 0.99), each queried at the defaults its
+Its native arms are pg_cubelet from main (0.10), one build per `target_recall` (0.90, 0.95, 0.98, 0.99), each queried at the defaults its
 build calibrated (sweep value 0: no session override) and at `rescore_multiplier` 10 for k = 100; the 0.95 build also sweeps
-`pinecone.scan_fraction` x `pinecone.rescore_multiplier` to reach recall above its calibration (`docs/reference.md`, "Native engine:
-calibrated defaults"). Every native build stamps `pinecone.index_calibration()` into its build result and report line.
+`cubelet.scan_fraction` x `cubelet.rescore_multiplier` to reach recall above its calibration (`docs/reference.md`, "Native engine:
+calibrated defaults"). Every native build stamps `cubelet.index_calibration()` into its build result and report line.
 Configs: `smoke-halfvec-native.yaml` (every arm kind of `halfvec_1m` at 50k x 768d, native included: run it on the same
-pg_pinecone build before the record run), `halfvec_1m.yaml` (the record run, on the box with pg_pinecone built from main: `box/README.md`, "Halfvec session"). The halfvec
-arms benchmark pgvector; they do not imply pg_pinecone supports a halfvec column.
+pg_cubelet build before the record run), `halfvec_1m.yaml` (the record run, on the box with pg_cubelet built from main: `box/README.md`, "Halfvec session"). The halfvec
+arms benchmark pgvector; they do not imply pg_cubelet supports a halfvec column.
 
 ## Over-RAM workload
 
@@ -520,7 +520,7 @@ bench/vector/
   harness/                  the package (pgctl, datasets, sift, groundtruth, loader, systems, workloads, churn,
                             metrics, runner, report, config, util)
   scripts/                  download-datasets.sh, convert_wikidpr.py, convert_cohere.py
-  box/                      the AWS boxes: provision.sh, upload.sh, teardown.sh, conn.sh, step.sh, user-data.sh, install-pg_pinecone.sh,
+  box/                      the AWS boxes: provision.sh, upload.sh, teardown.sh, conn.sh, step.sh, user-data.sh, install-pg_cubelet.sh,
                             install-pg18.sh, setup-box.sh, phase.sh, settings.py, overram-pg.sh, tables_halfvec.py, README.md,
                             BOX-2026-10-16-halfvec.md, BOX-2026-10-22-hvfilt.md, BOX-2026-10-22-overram.md and their settings-*.json
   overram/                  docker-compose.yml + tuned conf + RUNBOOK.md (the Docker design)

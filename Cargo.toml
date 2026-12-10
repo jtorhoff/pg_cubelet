@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pg_pinecone"]
+members = ["pg_cubelet"]
 
 [workspace.package]
 edition = "2024"
@@ -11,5 +11,5 @@ license = "Apache-2.0"
 inherits = "dev"
 debug = "line-tables-only"
 
-[profile.ci-test.package.pg_pinecone]
+[profile.ci-test.package.pg_cubelet]
 opt-level = 2
