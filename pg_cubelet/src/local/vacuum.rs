@@ -485,6 +485,44 @@ pub(crate) unsafe fn test_overwrite_filter_value(
     value: i64,
 ) -> bool {
     unsafe {
+        test_edit_record(index, meta, tid, |contents, layout, i| {
+            let at = layout.fvals_off + i * pages::FILTER_VALUE_SIZE;
+            std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), contents.add(at), 8);
+            *contents.add(layout.fnulls_off + i) = 0;
+        })
+    }
+}
+
+/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): points the list record whose heap TID is `tid` at
+/// `to` instead, returning whether it was found: an index entry for a heap row it was never built
+/// from.
+#[cfg(feature = "pg_test")]
+pub(crate) unsafe fn test_overwrite_tid(
+    index: pg_sys::Relation,
+    meta: &MetaPage,
+    tid: pg_sys::ItemPointerData,
+    to: pg_sys::ItemPointerData,
+) -> bool {
+    unsafe {
+        let (block, offset) = pgrx::itemptr::item_pointer_get_both(to);
+        test_edit_record(index, meta, tid, |contents, layout, i| {
+            let at = layout.tids_off + i * pages::TID_SIZE;
+            std::ptr::copy_nonoverlapping(block.to_le_bytes().as_ptr(), contents.add(at), 4);
+            std::ptr::copy_nonoverlapping(offset.to_le_bytes().as_ptr(), contents.add(at + 4), 2);
+        })
+    }
+}
+
+/// Finds the list record whose heap TID is `tid` and applies `edit` to its page's contents
+/// (WAL-logged), returning whether it was found.
+#[cfg(feature = "pg_test")]
+unsafe fn test_edit_record(
+    index: pg_sys::Relation,
+    meta: &MetaPage,
+    tid: pg_sys::ItemPointerData,
+    edit: impl FnOnce(*mut u8, &pages::ListLayout, usize),
+) -> bool {
+    unsafe {
         let (want_block, want_offset) = pgrx::itemptr::item_pointer_get_both(tid);
         let code_bytes = meta.code_bytes();
         for head in read_list_heads(index, meta) {
@@ -512,14 +550,7 @@ pub(crate) unsafe fn test_overwrite_filter_value(
                 if let Some(i) = found {
                     let state = pg_sys::GenericXLogStart(index);
                     let page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-                    let contents = pg_sys::PageGetContents(page) as *mut u8;
-                    let at = layout.fvals_off + i * pages::FILTER_VALUE_SIZE;
-                    std::ptr::copy_nonoverlapping(
-                        value.to_le_bytes().as_ptr(),
-                        contents.add(at),
-                        8,
-                    );
-                    *contents.add(layout.fnulls_off + i) = 0;
+                    edit(pg_sys::PageGetContents(page) as *mut u8, &layout, i);
                     pg_sys::GenericXLogFinish(state);
                     pg_sys::UnlockReleaseBuffer(buffer);
                     return true;

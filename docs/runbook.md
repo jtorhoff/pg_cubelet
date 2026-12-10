@@ -34,7 +34,7 @@ rebuilt, or `cubelet.doctor()` warns on `worker`. Checklist, in order:
    SELECT EXISTS (
        SELECT 1 FROM pg_catalog.pg_locks
        WHERE locktype = 'advisory' AND granted AND objsubid = 2
-         AND classid = 1347832899 AND objid = 0
+         AND classid = 1128418371 AND objid = 0  -- 0x43424C43, "CBLC"
    ) AS launcher_alive;
    ```
    `false` despite preload + `worker_enabled = on` → check the server log for why the launcher BGW

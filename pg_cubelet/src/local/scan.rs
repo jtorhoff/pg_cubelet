@@ -1521,10 +1521,11 @@ unsafe fn fetch_vector_into(
             // A same-column heap value can't legitimately differ from the
             // index's dimension (typmod-enforced) — corrupt data deserves an
             // error, not a silent skip that reads as "deleted row". The row is
-            // at fault, not the index, so the hint names the row.
+            // at fault, not the index, so the hint names the row: the version found (`tid_mut`),
+            // not the HOT chain's root, whose ctid may name no row.
             let heap = pgrx::PgRelation::from_pg((*fetch).rel);
             let table = pgrx::spi::quote_qualified_identifier(heap.namespace(), heap.name());
-            let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
+            let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid_mut);
             crate::errors::bad_data(format!(
                 "pg_cubelet: heap tuple ({block},{offset}) of {table} has vector dimension {vdim}, \
                  the index {}",

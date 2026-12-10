@@ -4265,6 +4265,21 @@ mod tests {
         }
     }
 
+    /// The `\d` hint quotes a name that needs it, so psql can run it as written.
+    #[pg_test]
+    fn create_index_missing_column_hint_quotes_the_table() {
+        install_am_opclasses();
+        run_sql("CREATE TABLE \"CI Items\" (id bigint, embedding vector(4), tenant int4)");
+        for sql in [
+            "SELECT cubelet.create_index('\"CI Items\"', 'missing')",
+            "SELECT cubelet.create_index('\"CI Items\"', 'embedding', filter_column => 'missing')",
+        ] {
+            let error = sql_error(sql);
+            assert_sql_error(&error, "42703", &["\"missing\" not found"]);
+            assert_sql_hint(&error, "\\d public.\"CI Items\" lists its columns");
+        }
+    }
+
     /// The remote engine is gone: `mode = 'remote'` is not a value of the reloption any more.
     #[pg_test]
     fn am_mode_remote_reloption_is_refused() {
@@ -6490,6 +6505,123 @@ mod tests {
         assert_sql_error(&error, "55000", &["was built by the remote engine"]);
     }
 
+    /// A metapage byte no build wrote (mode, metric, filter kind) is a corrupt index: XX002 with
+    /// the REINDEX hint, never a bare XX000.
+    #[pg_test]
+    fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
+        type Write = unsafe fn(pg_sys::Relation, u8);
+        let cases: [(&str, Write, &str); 3] = [
+            (
+                "meta_bad_mode",
+                crate::local::metapage::test_write_mode,
+                "unknown mode code 9",
+            ),
+            (
+                "meta_bad_metric",
+                crate::local::metapage::test_write_metric,
+                "unknown metric code 9",
+            ),
+            (
+                "meta_bad_filter",
+                crate::local::metapage::test_write_filter_kind,
+                "unknown filter kind 9",
+            ),
+        ];
+        for (table, write, message) in cases {
+            am_format_native(table, true);
+            let index = format!("{table}_idx");
+            unsafe {
+                let rel = pg_sys::RelationIdGetRelation(am_format_oid(&index));
+                write(rel, 9);
+                pg_sys::RelationClose(rel);
+            }
+            let error = sql_error(&format!("SELECT * FROM cubelet.index_drift('{index}')"));
+            assert_sql_error(&error, "XX002", &[message]);
+            assert_sql_hint(&error, "REINDEX INDEX");
+            assert_sql_hint(&error, &index);
+        }
+    }
+
+    /// A heap row whose vector has another dimension than the index is 22000, and the hint's ctid
+    /// selects the row even after a HOT update moved it off the index entry's TID.
+    #[pg_test]
+    fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version() {
+        let table = "heap_dim_mismatch";
+        let vectors = am_format_native(table, false);
+        let ctid = |id: i64| -> String {
+            Spi::get_one::<String>(&format!("SELECT ctid::text FROM {table} WHERE id = {id}"))
+                .expect("ctid query")
+                .expect("row exists")
+        };
+        let index = format!("{table}_idx");
+        run_sql(&format!("ALTER TABLE {table} ADD COLUMN note text"));
+        // Only a corrupt catalog lets a 3-element vector into the column, and only an index that
+        // is not ready for inserts lets the row past `aminsert`'s own dimension check.
+        run_sql(&format!(
+            "UPDATE pg_attribute SET atttypmod = -1 \
+             WHERE attrelid = '{table}'::regclass AND attname = 'embedding'"
+        ));
+        run_sql(&format!(
+            "UPDATE pg_index SET indisready = false WHERE indexrelid = '{index}'::regclass"
+        ));
+        run_sql(&format!(
+            "INSERT INTO {table} (id, embedding) VALUES (100000, '[1,2,3]')"
+        ));
+        run_sql(&format!(
+            "UPDATE pg_index SET indisready = true WHERE indexrelid = '{index}'::regclass"
+        ));
+        let root = ctid(100000);
+        // HOT: `note` is not indexed (a non-HOT update would reach `aminsert` and fail there).
+        run_sql(&format!(
+            "UPDATE {table} SET note = 'moved' WHERE id = 100000"
+        ));
+        let live = ctid(100000);
+        assert_ne!(root, live, "the update wrote a new version");
+
+        let tid_of = |text: &str| {
+            let (block, offset) = text
+                .trim_matches(|c| c == '(' || c == ')')
+                .split_once(',')
+                .expect("(block,offset)");
+            crate::local::scan::tid_of((block.parse().unwrap(), offset.parse().unwrap()))
+        };
+        unsafe {
+            let rel = pg_sys::RelationIdGetRelation(am_format_oid(&index));
+            let meta = crate::local::metapage::read(rel);
+            assert!(crate::local::vacuum::test_overwrite_tid(
+                rel,
+                &meta,
+                tid_of(&ctid(1)),
+                tid_of(&root)
+            ));
+            pg_sys::RelationClose(rel);
+        }
+
+        Spi::run("SET enable_seqscan = off").expect("set enable_seqscan off");
+        let error = sql_error(&format!(
+            "SELECT id FROM {table} ORDER BY embedding <-> '{}' LIMIT 1",
+            vector_literal(&vectors[0])
+        ));
+        assert_sql_error(&error, "22000", &["has vector dimension 3, the index 4"]);
+        let live_tid = live.trim_matches(|c| c == '(' || c == ')');
+        assert_sql_hint(&error, &format!("ctid = '({live_tid})'"));
+        let found = Spi::get_one::<i64>(&format!("SELECT id FROM {table} WHERE ctid = '{live}'"));
+        assert_eq!(found, Ok(Some(100000)), "the hint's ctid selects the row");
+    }
+
+    /// A column whose type is not `vector` itself (a domain over it passes the opclass) is 42804
+    /// with a hint naming the fix.
+    #[pg_test]
+    fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
+        install_am_opclasses();
+        run_sql("CREATE DOMAIN ambuild_vec AS vector(4)");
+        run_sql("CREATE TABLE ambuild_domain (id bigint, embedding ambuild_vec)");
+        let error =
+            sql_error("CREATE INDEX ON ambuild_domain USING cubelet (embedding vector_l2_ops)");
+        assert_sql_error(&error, "42804", &["has type ambuild_vec, not vector"]);
+        assert_sql_hint(&error, "vector(n)");
+    }
+
     #[pg_test]
     fn maintenance_schedule_maintenance_refuses_a_remote_engine_index_and_schedules_nothing() {
         let table = "maint_schedule_remote_guard";
@@ -8014,8 +8146,39 @@ mod tests {
     #[pg_test]
     fn install_opclasses_runs_twice() {
         create_extension_vector();
+        // Every cubelet opclass and opfamily by OID, schema and name: a drop and re-create, or a
+        // copy in another schema, changes it.
+        let catalog = || {
+            Spi::get_one::<String>(
+                "SELECT string_agg(k, ',' ORDER BY k) FROM ( \
+                   SELECT format('c:%s:%s.%s', c.oid, c.opcnamespace::regnamespace, c.opcname) AS k \
+                     FROM pg_opclass c JOIN pg_am a ON a.oid = c.opcmethod \
+                     WHERE a.amname = 'cubelet' \
+                   UNION ALL SELECT format('f:%s:%s.%s', f.oid, f.opfnamespace::regnamespace, f.opfname) \
+                     FROM pg_opfamily f JOIN pg_am a ON a.oid = f.opfmethod \
+                     WHERE a.amname = 'cubelet') s",
+            )
+            .expect("read the cubelet opclasses")
+            .unwrap_or_default()
+        };
+        // `CREATE EXTENSION vector` installed them already: take one away so the first run has
+        // something to create.
+        let has_l2_opclass = |catalog: &str| {
+            catalog
+                .split(',')
+                .any(|k| k.starts_with("c:") && k.ends_with(".vector_l2_ops"))
+        };
+        let before = catalog();
+        run_sql("ALTER EXTENSION pg_cubelet DROP OPERATOR CLASS vector_l2_ops USING cubelet");
+        run_sql("DROP OPERATOR CLASS vector_l2_ops USING cubelet");
+        assert!(!has_l2_opclass(&catalog()), "dropped");
+
         run_sql("SELECT cubelet._install_opclasses()");
+        let once = catalog();
+        assert!(has_l2_opclass(&once), "re-created: {once}");
+        assert_ne!(once, before, "re-created under a new OID");
         run_sql("SELECT cubelet._install_opclasses()");
+        assert_eq!(catalog(), once, "the second run must create nothing");
     }
 
     // =========================================================================

@@ -33,7 +33,7 @@ pg_pinecone's history.
     `pinecone.recover_quarantine` first (an HNSW index `create_index(engine => 'pgvector')` built survives
     the drop, as a plain pgvector index).
 - **Clearer errors.** A heap vector whose dimension differs from the index's is 22000 (was XX002) and its
-  HINT names the row; an unknown mode or filter-kind byte in the metapage is XX002 with a `REINDEX` hint
+  HINT names the row; an unknown mode, metric or filter-kind byte in the metapage is XX002 with a `REINDEX` hint
   (was XX000); `create_index`'s missing-column errors and `CREATE INDEX` on a non-vector column get a HINT.
   The default index name is cut at 63 bytes, not characters.
 - **PostgreSQL 19.** Supported next to 17 and 18; the Dockerfile builds 19 by default. pgrx moves to 0.20.1
