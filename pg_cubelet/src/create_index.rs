@@ -29,6 +29,7 @@ fn require_filter_column(relid: pg_sys::Oid, display: &str, column: &str) {
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
             format!("cubelet.create_index: filter column \"{column}\" not found on {display}"),
         )
+        .hint(format!("\\d {display} lists its columns"))
         .raise()
     });
     if metapage::FilterKind::from_typname(&column_type).is_none() {
@@ -47,12 +48,14 @@ fn require_filter_column(relid: pg_sys::Oid, display: &str, column: &str) {
 /// A safe, deterministic Postgres index-name default: `<table>_<col>_cubelet_idx`,
 /// truncated to fit Postgres's 63-byte identifier limit (NAMEDATALEN - 1).
 fn default_pg_index_name(table: &str, col: &str) -> String {
-    let raw = format!("{table}_{col}_cubelet_idx");
-    if raw.len() <= 63 {
-        raw
-    } else {
-        raw.chars().take(63).collect()
+    let mut raw = format!("{table}_{col}_cubelet_idx");
+    // Bytes, not chars: a multibyte name would still overflow. Cut on a char boundary.
+    let mut end = raw.len().min(63);
+    while !raw.is_char_boundary(end) {
+        end -= 1;
     }
+    raw.truncate(end);
+    raw
 }
 
 /// Implements `cubelet.create_index(tbl, col, metric, index_name, filter_column)`: `CREATE INDEX
@@ -74,6 +77,7 @@ pub(crate) fn create_index(
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
             format!("cubelet.create_index: column \"{col}\" not found on {display}"),
         )
+        .hint(format!("\\d {display} lists its columns"))
         .raise()
     });
     if column_type != "vector" {
@@ -117,4 +121,17 @@ pub(crate) fn create_index(
     ))
     // internal
     .unwrap_or_else(|e| error!("cubelet.create_index: {e}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_pg_index_name;
+
+    #[test]
+    fn default_name_fits_63_bytes_on_a_char_boundary() {
+        assert_eq!(default_pg_index_name("t", "v"), "t_v_cubelet_idx");
+        // Byte 63 falls inside the last two-byte char: the cut moves back to 62.
+        let name = default_pg_index_name(&format!("aa{}", "я".repeat(31)), "v");
+        assert_eq!(name.len(), 62, "{name}");
+    }
 }

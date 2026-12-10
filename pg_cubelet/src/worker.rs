@@ -61,7 +61,7 @@ use crate::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS, catalog};
 /// single-worker-per-database guard. Paired with the database oid (rather
 /// than used alone) so workers in different databases never contend for the
 /// same cluster-wide key.
-pub(crate) const WORKER_LOCK_MAGIC: i32 = 0x5056574B; // b"PVWK"
+pub(crate) const WORKER_LOCK_MAGIC: i32 = 0x4342574B; // b"CBWK"
 
 /// Cluster-wide, single-instance advisory-lock key for the launcher itself —
 /// distinct from [`WORKER_LOCK_MAGIC`] (one per database): there is at most
@@ -69,7 +69,7 @@ pub(crate) const WORKER_LOCK_MAGIC: i32 = 0x5056574B; // b"PVWK"
 /// fixed second key (`0`). [`pg_cubelet_launcher_main`] takes (and releases)
 /// it in step with `cubelet.worker_enabled`, so [`launcher_lock_held`] reads
 /// `true` only while the launcher is preloaded *and* enabled.
-pub(crate) const LAUNCHER_LOCK_MAGIC: i32 = 0x5056_4C43; // b"PVLC"
+pub(crate) const LAUNCHER_LOCK_MAGIC: i32 = 0x4342_4C43; // b"CBLC"
 
 /// Whether *some* backend currently holds the worker's per-database session
 /// advisory lock — "is a per-database worker running *right now*", used by

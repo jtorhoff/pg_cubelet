@@ -59,18 +59,18 @@ has to follow the restart immediately. Within a cycle:
 - **Data migrations are idempotent `DO $$ ... $$` blocks**: the script may run on a database that had
   part of it applied by hand.
 - **An on-disk layout change bumps the index format version.** The access-method metapage carries
-  `format_version` (`FORMAT_VERSION` in `local/metapage.rs`; 0.9 pages hold zero there, read as 1; 0.10
+  `format_version` (`FORMAT_VERSION` in `local/metapage.rs`; pg_pinecone 0.9 pages hold zero there, read as 1; pg_pinecone 0.10
   writes 3). A change to the layout of any index page bumps it and adds a reader branch for the old
   format or a refusal, per entry point: a build meeting a newer format raises 55000 `REINDEX it` rather
-  than misread it; an older native format (0.10 refuses 1 and 2: the sketch codes) is refused by
+  than misread it; an older native format (pg_pinecone 0.10 refuses 1 and 2: the sketch codes) is refused by
   `MetaPage::needs_reindex` at the planner, the scan, the insert, VACUUM and the maintenance readers, and
   `cubelet.index_format` reports it without raising. An update rewrites no index, so an index keeps its
-  format until `REINDEX`; a change that refuses old indexes ships the way 0.10's did: a
+  format until `REINDEX`; a change that refuses old indexes ships the way pg_pinecone 0.10's did: a
   `reindex_native_indexes()`-style helper, a WARNING listing the affected indexes in the upgrade script (an
   extension script runs with `client_min_messages = warning`, so a NOTICE would not reach the operator) and
   a runbook step.
   While a format is unreleased, a change to its list pages bumps `LAYOUT_VERSION` instead, the second byte
-  of the same word (0.10's format 3 has layout 1: byte-interleaved code blocks; layout 0 is the record-major
+  of the same word (pg_pinecone 0.10's format 3 has layout 1: byte-interleaved code blocks; layout 0 is the record-major
   pages of the development snapshots): the refusals are the older format's, with the layout in the message
   (`Stored::is_older`), and no format number is spent. Once a format ships, a layout change takes a new one.
 - A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is

@@ -205,7 +205,7 @@ pub(crate) fn init() {
         pg_sys::add_int_reloption(
             kind,
             c"k_bits".as_ptr(),
-            c"Ignored since 0.10 (codes are D bits, the dimension padded to a multiple of 64); \
+            c"Ignored since pg_pinecone 0.10 (codes are D bits, the dimension padded to a multiple of 64); \
               accepted so existing indexes and scripts keep working. Must be a multiple of 8."
                 .as_ptr(),
             DEFAULT_K_BITS,

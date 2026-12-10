@@ -275,9 +275,9 @@ mod cubelet {
     }
 
     /// The on-disk format of pg_cubelet access-method index `index` and whether this build reads
-    /// it: `format_version` is 1 for an index built by 0.9, 3 for one built (or REINDEXed) by this
+    /// it: `format_version` is 1 for an index built by pg_pinecone 0.9, 3 for one built (or REINDEXed) by this
     /// release. A newer one, one below 3 (its codes are the old sketch: see
-    /// `reindex_native_indexes`), and one the remote engine of 0.13.0 or earlier built have
+    /// `reindex_native_indexes`), and one the remote engine of pg_pinecone 0.13.0 or earlier built have
     /// `readable = false`: every scan and insert fails until it is rebuilt. `NULL`
     /// `format_version`: block 0 is not a metapage this build knows. Errors if `index` is not a
     /// pg_cubelet access-method index.
@@ -324,7 +324,7 @@ mod cubelet {
     }
 
     /// Rebuilds the pg_cubelet indexes below this build's on-disk format (every index built by
-    /// 0.9.0 or earlier: 0.10's RaBitQ codes are format 3) and returns each with its outcome:
+    /// pg_pinecone 0.9.0 or earlier: its 0.10 RaBitQ codes are format 3) and returns each with its outcome:
     /// `rebuilt`, or `skipped` if the index was dropped or renamed since the listing (a rebuild
     /// takes minutes, so one can be). Those indexes are offline (scans and inserts raise 55000
     /// `REINDEX it`, the planner avoids them) until rebuilt; this runs the `REINDEX INDEX` for
@@ -749,7 +749,7 @@ mod tests {
     /// from `worker::WORKER_LOCK_MAGIC` itself (the lock being
     /// tested/simulated here), so acquiring this one never contends with
     /// whatever a test is about to do to *that* lock.
-    const TEST_SERIALIZE_LOCK_MAGIC: i64 = 0x5056_5453; // b"PVTS"
+    const TEST_SERIALIZE_LOCK_MAGIC: i64 = 0x4342_5453; // b"CBTS"
 
     /// RAII guard for [`TEST_SERIALIZE_LOCK_MAGIC`]: blocks (a plain,
     /// session-scoped `pg_advisory_lock` — not `pg_try_advisory_lock`) until
@@ -4241,7 +4241,7 @@ mod tests {
                 "SELECT cubelet.create_index('ci_bad', 'missing')",
                 "42703",
                 "column \"missing\" not found",
-                None,
+                Some("lists its columns"),
             ),
             (
                 "SELECT cubelet.create_index('ci_bad', 'id')",

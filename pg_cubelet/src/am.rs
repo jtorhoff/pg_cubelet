@@ -690,6 +690,7 @@ unsafe extern "C-unwind" fn ambuild(
                     column.name, column.type_name
                 ),
             )
+            .hint("index a vector(n) column, or ALTER TABLE ... ALTER COLUMN ... TYPE vector(n) first")
             .raise();
         }
         let dimension = catalog::vector_dimension(heap_relid, &column.name);
