@@ -1520,12 +1520,19 @@ unsafe fn fetch_vector_into(
         if vdim != out.len() {
             // A same-column heap value can't legitimately differ from the
             // index's dimension (typmod-enforced) — corrupt data deserves an
-            // error, not a silent skip that reads as "deleted row".
-            crate::errors::corrupt_index(format!(
-                "pg_cubelet: heap tuple vector dimension {vdim} != index dimension {} — corrupt data?",
+            // error, not a silent skip that reads as "deleted row". The row is
+            // at fault, not the index, so the hint names the row.
+            let heap = pgrx::PgRelation::from_pg((*fetch).rel);
+            let table = pgrx::spi::quote_qualified_identifier(heap.namespace(), heap.name());
+            let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
+            crate::errors::bad_data(format!(
+                "pg_cubelet: heap tuple ({block},{offset}) of {table} has vector dimension {vdim}, \
+                 the index {}",
                 out.len()
             ))
-            .hint("REINDEX the index")
+            .hint(format!(
+                "inspect the row: SELECT * FROM {table} WHERE ctid = '({block},{offset})'"
+            ))
             .raise();
         }
         std::ptr::copy_nonoverlapping(base.add(8), out.as_mut_ptr() as *mut u8, out.len() * 4);

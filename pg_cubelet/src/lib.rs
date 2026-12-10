@@ -4241,7 +4241,7 @@ mod tests {
                 "SELECT cubelet.create_index('ci_bad', 'missing')",
                 "42703",
                 "column \"missing\" not found",
-                None,
+                Some("lists its columns"),
             ),
             (
                 "SELECT cubelet.create_index('ci_bad', 'id')",

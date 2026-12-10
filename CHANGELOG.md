@@ -32,6 +32,10 @@ pg_pinecone's history.
   - **Moving from pg_pinecone 0.13.0:** attach detached tables and copy what you need out of
     `pinecone.recover_quarantine` first (an HNSW index `create_index(engine => 'pgvector')` built survives
     the drop, as a plain pgvector index).
+- **Clearer errors.** A heap vector whose dimension differs from the index's is 22000 (was XX002) and its
+  HINT names the row; an unknown mode or filter-kind byte in the metapage is XX002 with a `REINDEX` hint
+  (was XX000); `create_index`'s missing-column errors and `CREATE INDEX` on a non-vector column get a HINT.
+  The default index name is cut at 63 bytes, not characters.
 - **PostgreSQL 19.** Supported next to 17 and 18; the Dockerfile builds 19 by default. pgrx moves to 0.20.1
   (Rust 1.99.1+), so source builds need `cargo-pgrx` 0.20.1. PGXN recommends pgvector 0.8.7. No catalog
   change.

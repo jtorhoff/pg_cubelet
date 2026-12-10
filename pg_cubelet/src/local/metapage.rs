@@ -82,10 +82,13 @@ impl Mode {
         }
     }
 
-    fn from_u8(v: u8) -> Self {
-        Self::try_from_u8(v)
-            // internal
-            .unwrap_or_else(|| error!("pg_cubelet: corrupt metapage — unknown mode code {v}"))
+    fn from_u8(index: pg_sys::Relation, v: u8) -> Self {
+        Self::try_from_u8(v).unwrap_or_else(|| {
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt metapage — unknown mode code {v}"
+            )
+        })
     }
 
     /// Whether this build serves the index: one the native engine built.
@@ -112,15 +115,17 @@ pub(crate) enum FilterKind {
 }
 
 impl FilterKind {
-    pub(crate) fn from_u8(v: u8) -> Self {
+    pub(crate) fn from_u8(index: pg_sys::Relation, v: u8) -> Self {
         match v {
             0 => FilterKind::None,
             1 => FilterKind::Int2,
             2 => FilterKind::Int4,
             3 => FilterKind::Int8,
             4 => FilterKind::Text,
-            // internal
-            other => error!("pg_cubelet: corrupt metapage — unknown filter kind {other}"),
+            other => crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt metapage — unknown filter kind {other}"
+            ),
         }
     }
 
@@ -802,7 +807,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                     ],
                 );
                 MetaPage {
-                    mode: Mode::from_u8(raw.mode),
+                    mode: Mode::from_u8(index, raw.mode),
                     metric: Metric::from_u8(raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
@@ -857,7 +862,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                     ],
                 );
                 MetaPage {
-                    mode: Mode::from_u8(raw.mode),
+                    mode: Mode::from_u8(index, raw.mode),
                     metric: Metric::from_u8(raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
@@ -887,7 +892,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                     total_vectors: raw.total_vectors,
                     seed: raw.seed,
                     centroid_dir_start: raw.centroid_dir_start,
-                    filter_kind: FilterKind::from_u8(raw.filter_kind),
+                    filter_kind: FilterKind::from_u8(index, raw.filter_kind),
                     filter_heap_attnum: raw.filter_heap_attnum as i16,
                     stats_start: raw.stats_start,
                     inserted_since_build: raw.inserted_since_build,
