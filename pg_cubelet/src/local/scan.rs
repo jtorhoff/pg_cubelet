@@ -235,7 +235,7 @@ pub(crate) fn init_gucs() {
         c"cubelet.scan_prune",
         c"Whether the first batch of an auto native scan stops rescoring once the estimator's error \
           bound shows that no remaining candidate can enter the top rows of the pool (on); off \
-          rescores the whole pool (rescore_multiplier x 100 rows), as 0.9 did. An explicit \
+          rescores the whole pool (rescore_multiplier x 100 rows), as pg_pinecone 0.9 did. An explicit \
           iterative_scan = off always rescores the whole pool.",
         c"",
         &SCAN_PRUNE,

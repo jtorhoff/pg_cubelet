@@ -55,7 +55,7 @@ An upgrade is install, restart, `ALTER EXTENSION pg_cubelet UPDATE` ([steps](#up
 A preloaded library keeps its code until Postgres restarts, and a worker must not run maintenance with code
 that does not match the catalog. Every round the worker compares its compiled version with
 `pg_extension.extversion`; while they differ it skips the whole round, naps, and logs one WARNING per
-database: `pg_cubelet worker 0.10.0 idle: extension is 0.9.0 — restart Postgres to load the new
+database: `pg_cubelet worker 0.2.0 idle: extension is 0.1.0 — restart Postgres to load the new
 worker`.
 
 ```sql
@@ -83,7 +83,7 @@ fast and accurate as the table changes.
 NEON at runtime (a scalar path otherwise), so a source build needs no `target-cpu` flag for them; the
 prebuilt x86_64 artifacts still target x86-64-v3 (README install section).
 
-**Keep the vectors inline (`STORAGE PLAIN`).** `CREATE INDEX` prints a NOTICE when a wide vector column is stored out of line (pgvector's default, `EXTERNAL`): every rescored row then costs a TOAST fetch, about 0.65 ms per 200 rows (measured on the 0.9.0 profile box). The statement it prints, and the rewrite that moves the existing rows:
+**Keep the vectors inline (`STORAGE PLAIN`).** `CREATE INDEX` prints a NOTICE when a wide vector column is stored out of line (pgvector's default, `EXTERNAL`): every rescored row then costs a TOAST fetch, about 0.65 ms per 200 rows (measured on the pg_pinecone 0.9.0 profile box). The statement it prints, and the rewrite that moves the existing rows:
 
 ```sql
 ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN;
@@ -99,7 +99,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 -- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count
 ```
 
-- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` means the build measured nothing (a table under 500 rows, or a flat index, which scans exactly and shows `NULL`s): the 0.9.0 constants apply.
+- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` means the build measured nothing (a table under 500 rows, or a flat index, which scans exactly and shows `NULL`s): the pg_pinecone 0.9.0 constants apply.
 - `calib_reached = f` means no pair on the grid reached the target (the NOTICE said so) and the cheapest pair near the best recall was kept, which on data with no cluster structure can be a near-exhaustive scan. Lower `target_recall` to trade recall for speed, unset a `rescore_multiplier` that pins the pool too low, or raise `n_lists`.
 - By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET cubelet.am_enabled = off`), sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
 - A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `cubelet.iterative_scan = auto`, up to `cubelet.max_scan_tuples` rescored rows: watch `capped` in `cubelet.last_scan_stats()`; `SET cubelet.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `cubelet.scan_prune`, is `auto`'s first batch only).
@@ -282,7 +282,7 @@ An index dropped or renamed while the call runs (a rebuild takes minutes) comes 
 SELECT format('REINDEX INDEX %s', index_name) FROM cubelet.reindex_native_indexes(dry_run => true) \gexec
 ```
 
-A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 768-d rows (the 0.9.0 box build took 235 s). The new index is calibrated for `target_recall` instead of probing 127 lists and rescoring 1,000 rows at 1M rows (a NOTICE says what it chose and `cubelet.index_calibration()` shows it: [reference](reference.md#native-engine-calibrated-defaults)); the calibration adds about 2 s per million 768-d rows to the rebuild with eight workers. Writes to a table with a native index fail from the restart until that index is rebuilt, so run the update and the REINDEX together, one table at a time with `REINDEX INDEX` if the writers cannot all wait.
+A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 768-d rows (the pg_pinecone 0.9.0 box build took 235 s). The new index is calibrated for `target_recall` instead of probing 127 lists and rescoring 1,000 rows at 1M rows (a NOTICE says what it chose and `cubelet.index_calibration()` shows it: [reference](reference.md#native-engine-calibrated-defaults)); the calibration adds about 2 s per million 768-d rows to the rebuild with eight workers. Writes to a table with a native index fail from the restart until that index is rebuilt, so run the update and the REINDEX together, one table at a time with `REINDEX INDEX` if the writers cannot all wait.
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 

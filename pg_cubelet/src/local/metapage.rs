@@ -1,5 +1,5 @@
 //! Metapage v2/v3: block 0 of every pg_cubelet-AM index relation, extended from
-//! 0.3's placeholder (`am.rs`'s old `PgCubeletMetaPageData { version, reserved }`)
+//! pg_pinecone 0.3's placeholder (`am.rs`'s old `PgPineconeMetaPageData { version, reserved }`)
 //! to carry the mode discriminator + engine params, and (v3) the
 //! filter-column metadata the two-mode filtered scan needs.
 //!
@@ -256,9 +256,9 @@ impl Stored {
     }
 }
 
-/// 0.3's original metapage payload — read-only from 0.5 onward (see this
+/// pg_pinecone 0.3's original metapage payload — read-only from 0.5 onward (see this
 /// module's docstring). Byte-for-byte identical to `am.rs`'s old
-/// `PgCubeletMetaPageData`.
+/// `PgPineconeMetaPageData`.
 #[repr(C)]
 struct MetaPageV1 {
     version: u32,
