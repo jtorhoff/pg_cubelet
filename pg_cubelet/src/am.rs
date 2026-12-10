@@ -669,7 +669,15 @@ unsafe extern "C-unwind" fn ambuild(
             // internal
             .unwrap_or_else(|| error!("pg_cubelet: indexed column not found on {display}"));
         if column.type_name != "vector" {
-            if n_key_atts == 2 {
+            // The column-order hint only when the vector column is the second one; a domain over
+            // vector, say, is first and gets the general hint.
+            let second_is_vector = n_key_atts == 2 && {
+                let second = (*index_info).ii_IndexAttrNumbers[1];
+                columns
+                    .iter()
+                    .any(|c| c.attnum == second && c.type_name == "vector")
+            };
+            if second_is_vector {
                 SqlError::new(
                     PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
                     format!(

@@ -97,6 +97,20 @@ impl Mode {
     }
 }
 
+/// The metric byte, raised as a corrupt index when no build wrote it. A remote-built index's is never
+/// read (it is refused by name first): `Metric::L2` is an inert placeholder, as for format 1.
+fn metric_of(index: pg_sys::Relation, mode: Mode, v: u8) -> Metric {
+    if !mode.is_native() {
+        return Metric::L2;
+    }
+    Metric::try_from_u8(v).unwrap_or_else(|| {
+        crate::errors::corrupt!(
+            index,
+            "pg_cubelet: corrupt metapage — unknown metric code {v}"
+        )
+    })
+}
+
 /// One byte on disk (metapage v3's `filter_kind` field): what a filtered
 /// index's second key column stores per record. The int kinds all store the
 /// raw value sign-extended to `i64` (so cross-width equality is one integer
@@ -806,9 +820,10 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                         raw.target_recall_bits,
                     ],
                 );
+                let mode = Mode::from_u8(index, raw.mode);
                 MetaPage {
-                    mode: Mode::from_u8(index, raw.mode),
-                    metric: Metric::from_u8(raw.metric),
+                    mode,
+                    metric: metric_of(index, mode, raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
                     dim: raw.dim,
@@ -861,9 +876,10 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                         raw.target_recall_bits,
                     ],
                 );
+                let mode = Mode::from_u8(index, raw.mode);
                 MetaPage {
-                    mode: Mode::from_u8(index, raw.mode),
-                    metric: Metric::from_u8(raw.metric),
+                    mode,
+                    metric: metric_of(index, mode, raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
                     dim: raw.dim,
@@ -1485,6 +1501,25 @@ pub(crate) unsafe fn test_write_u32(index: pg_sys::Relation, offset: usize, valu
 #[cfg(feature = "pg_test")]
 pub(crate) unsafe fn test_write_mode(index: pg_sys::Relation, code: u8) {
     unsafe { test_write_bytes(index, std::mem::offset_of!(MetaPageV2Raw, mode), &[code]) }
+}
+
+/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the metric byte.
+#[cfg(feature = "pg_test")]
+pub(crate) unsafe fn test_write_metric(index: pg_sys::Relation, code: u8) {
+    unsafe { test_write_bytes(index, std::mem::offset_of!(MetaPageV2Raw, metric), &[code]) }
+}
+
+/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as a filtered (v3) metapage's
+/// filter-kind byte.
+#[cfg(feature = "pg_test")]
+pub(crate) unsafe fn test_write_filter_kind(index: pg_sys::Relation, code: u8) {
+    unsafe {
+        test_write_bytes(
+            index,
+            std::mem::offset_of!(MetaPageV3Raw, filter_kind),
+            &[code],
+        )
+    }
 }
 
 #[cfg(feature = "pg_test")]

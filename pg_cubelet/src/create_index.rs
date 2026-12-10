@@ -22,14 +22,15 @@ fn opclass_for_metric(metric: &str) -> &'static str {
     }
 }
 
-/// `filter_column`: an equality operator class has to exist for its type.
-fn require_filter_column(relid: pg_sys::Oid, display: &str, column: &str) {
+/// `filter_column`: an equality operator class has to exist for its type. `table_ident` is the
+/// quoted name psql's `\d` takes.
+fn require_filter_column(relid: pg_sys::Oid, display: &str, table_ident: &str, column: &str) {
     let column_type = catalog::column_type(relid, column).unwrap_or_else(|| {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
             format!("cubelet.create_index: filter column \"{column}\" not found on {display}"),
         )
-        .hint(format!("\\d {display} lists its columns"))
+        .hint(format!("\\d {table_ident} lists its columns"))
         .raise()
     });
     if metapage::FilterKind::from_typname(&column_type).is_none() {
@@ -71,13 +72,16 @@ pub(crate) fn create_index(
     let opclass = opclass_for_metric(metric);
     let relid = tbl.oid();
     let display = catalog::display_name(&tbl);
+    let schema = tbl.namespace().to_string();
+    let table = tbl.name().to_string();
+    let table_ident = pgrx::spi::quote_qualified_identifier(&schema, &table);
 
     let column_type = catalog::column_type(relid, col).unwrap_or_else(|| {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
             format!("cubelet.create_index: column \"{col}\" not found on {display}"),
         )
-        .hint(format!("\\d {display} lists its columns"))
+        .hint(format!("\\d {table_ident} lists its columns"))
         .raise()
     });
     if column_type != "vector" {
@@ -91,15 +95,12 @@ pub(crate) fn create_index(
         .raise();
     }
     if let Some(column) = filter_column {
-        require_filter_column(relid, &display, column);
+        require_filter_column(relid, &display, &table_ident, column);
     }
     let filter_key = filter_column
         .map(|c| format!(", {}", pgrx::spi::quote_identifier(c)))
         .unwrap_or_default();
 
-    let schema = tbl.namespace().to_string();
-    let table = tbl.name().to_string();
-    let table_ident = pgrx::spi::quote_qualified_identifier(&schema, &table);
     let col_ident = pgrx::spi::quote_identifier(col);
     let name = index_name
         .map(str::to_string)

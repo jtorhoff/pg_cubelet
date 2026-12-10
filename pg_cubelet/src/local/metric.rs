@@ -31,15 +31,14 @@ impl Metric {
         }
     }
 
-    /// Round-trips through the metapage's `u8` encoding — panics on a value
-    /// this build never wrote itself (metapage version validation is what
-    /// protects this from ever seeing a foreign/corrupt byte in practice).
-    pub(crate) fn from_u8(v: u8) -> Self {
+    /// Round-trips through the metapage's `u8` encoding; `None` for a byte no build wrote (the
+    /// metapage reader raises it as a corrupt index).
+    pub(crate) fn try_from_u8(v: u8) -> Option<Self> {
         match v {
-            0 => Metric::L2,
-            1 => Metric::Cosine,
-            2 => Metric::Ip,
-            other => panic!("pg_cubelet: corrupt metapage — unknown metric code {other}"),
+            0 => Some(Metric::L2),
+            1 => Some(Metric::Cosine),
+            2 => Some(Metric::Ip),
+            _ => None,
         }
     }
 
@@ -233,7 +232,8 @@ mod tests {
     #[test]
     fn metric_u8_round_trips() {
         for m in [Metric::L2, Metric::Cosine, Metric::Ip] {
-            assert_eq!(Metric::from_u8(m.as_u8()), m);
+            assert_eq!(Metric::try_from_u8(m.as_u8()), Some(m));
         }
+        assert_eq!(Metric::try_from_u8(3), None);
     }
 }
