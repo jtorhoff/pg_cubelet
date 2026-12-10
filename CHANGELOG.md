@@ -1,32 +1,37 @@
 # Changelog
 
-## Unreleased
+## Unreleased (0.1.0)
 
-- **Only the native engine.** pg_pinecone is the `pinecone` index access method (IVF lists of RaBitQ codes,
-  built and queried in-process) and its maintenance. Removed: the remote engine (Pinecone serverless:
-  `promote`, `demote`, `sync`, the outbox, `flush`, `outbox_retry`/`outbox_discard`, `promote_index`/`demote_index`,
-  `CREATE INDEX ... WITH (mode = 'remote')`, attached indexes, partition columns, `recover_from_remote`, `repoint`,
-  `backup_readiness`, `detach_storage`/`attach_storage`), the document lane (`track_docs`, `search_docs`, `headline`,
-  the ad-hoc document API and the rest), `embed`/`embed_batch`/`rerank`, `set_api_key`/`clear_api_key`,
-  `user_agent()`, the `pgvector` engine (`create_index(engine => 'pgvector')`, `set_engine`) and
-  `track`/`topk`/`untrack`/`status`. The `pg_pinecone-client` crate goes with them, and so do its dependencies
-  (`ureq`, `tokio`, `serde_json`, `wiremock`): the extension makes no network request.
-  - `pinecone.create_index(tbl, col, metric, index_name, filter_column)` builds a native index (it had
-    `engine`, `pinecone_index`, `pinecone_namespace`, `attach_unchecked` and `partition_column` too).
-  - `pinecone.doctor()` takes no argument and checks the install, the operator classes, indexes this build
-    cannot read (an index the remote engine built is named), the worker and parked maintenance.
-  - `pinecone.outbox_max_attempts` is now `pinecone.maintenance_max_attempts`. Gone: `pinecone.api_key`,
-    `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`, `am_min_topk`,
-    `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.
-  - **Upgrade note:** there is no `ALTER EXTENSION pg_pinecone UPDATE` to this release: reinstall. On 0.13.0,
-    attach detached tables and copy what you need out of `pinecone.recover_quarantine`, then
-    `DROP EXTENSION pg_pinecone CASCADE` (an HNSW index `create_index(engine => 'pgvector')` built stays, as a
-    plain pgvector index), install this release, restart, `CREATE EXTENSION pg_pinecone` and build the native
-    indexes again. Steps: [runbook](docs/runbook.md#upgrading-to-0140).
-- **In-place upgrades start at 0.14.0.** The extension had no users, so the upgrade scripts from 0.10.0 to
-  0.14.0 are folded into the install script the Rust definitions generate: one `pinecone.create_index`, one
-  `pinecone.doctor`. The upgrade drill takes 0.14.0 as its first base; the next release brings
-  `pg_pinecone--0.14.0--<new>.sql`.
+pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
+pg_pinecone's history.
+
+- **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
+  `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
+  `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names and the on-disk
+  format are unchanged, but there is no `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and build the
+  indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at 0.1.0;
+  the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see NOTICE.
+- **Only the native engine.** pg_cubelet is the `cubelet` index access method (IVF lists of RaBitQ codes,
+  built and queried in-process) and its maintenance. Not carried over from pg_pinecone: the remote engine
+  (Pinecone serverless: `promote`, `demote`, `sync`, the outbox, `flush`, `outbox_retry`/`outbox_discard`,
+  `promote_index`/`demote_index`, `CREATE INDEX ... WITH (mode = 'remote')`, attached indexes, partition
+  columns, `recover_from_remote`, `repoint`, `backup_readiness`, `detach_storage`/`attach_storage`), the
+  document lane (`track_docs`, `search_docs`, `headline`, the ad-hoc document API and the rest),
+  `embed`/`embed_batch`/`rerank`, `set_api_key`/`clear_api_key`, `user_agent()`, the `pgvector` engine
+  (`create_index(engine => 'pgvector')`, `set_engine`) and `track`/`topk`/`untrack`/`status`. The
+  `pg_pinecone-client` crate goes with them, and so do its dependencies (`ureq`, `tokio`, `serde_json`,
+  `wiremock`): the extension makes no network request.
+  - `cubelet.create_index(tbl, col, metric, index_name, filter_column)` builds a native index
+    (pg_pinecone's had `engine`, `pinecone_index`, `pinecone_namespace`, `attach_unchecked` and
+    `partition_column` too).
+  - `cubelet.doctor()` takes no argument and checks the install, the operator classes, indexes this build
+    cannot read (an index pg_pinecone's remote engine built is named), the worker and parked maintenance.
+  - `pinecone.outbox_max_attempts` is now `cubelet.maintenance_max_attempts`. No counterpart for
+    `pinecone.api_key`, `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`,
+    `am_min_topk`, `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.
+  - **Moving from pg_pinecone 0.13.0:** attach detached tables and copy what you need out of
+    `pinecone.recover_quarantine` first (an HNSW index `create_index(engine => 'pgvector')` built survives
+    the drop, as a plain pgvector index).
 - **PostgreSQL 19.** Supported next to 17 and 18; the Dockerfile builds 19 by default. pgrx moves to 0.20.1
   (Rust 1.99.1+), so source builds need `cargo-pgrx` 0.20.1. PGXN recommends pgvector 0.8.7. No catalog
   change.
@@ -34,13 +39,13 @@
   tarballs, the SBOM, the PGXN upload or Docker images anymore.
 - **No more Postgres.app package.** Releases no longer include the Postgres.app installer
   (`pg_pinecone-pg18-<version>.pkg`).
-- **`pinecone.mode_l_threshold` defaults to `0.01` (was `0.03`).** A native filtered scan whose key matches
+- **`cubelet.mode_l_threshold` defaults to `0.01` (pg_pinecone's `pinecone.mode_l_threshold` was `0.03`).** A native filtered scan whose key matches
   1 to 3 % of rows now takes the IVF path (mode H) instead of the exact filter-first scan (mode L), whose cost
   grows with the matching rows. On 1M x 768-d (GCP `n2-highmem-16`, PostgreSQL 17.12 release, Cohere and wiki_dpr)
   a 2 % key fell from 96 to 143 ms p50 to 16 to 25 ms, at recall 0.994 to 1.000; the worst cell (a 1.02 %
   correlated key queried from outside its region) reads 0.976. Mean p50 over the 18 cells per corpus fell from
   57 / 45 ms to 27 / 22 ms. Keys at or below 1 % keep the exact scan (mode H fell to 0.914 at 0.5 %).
-  `SET pinecone.mode_l_threshold = 0.03` restores the old routing. No catalog change.
+  `SET cubelet.mode_l_threshold = 0.03` restores the old routing. No catalog change.
 - **The planner prices a native index's constant filter key by its selectivity.** It used to give a 1 %
   and a 10 % key the same cost, so it could pick the exact filter-first scan (mode L) where the sequential
   scan was faster (1M x 768-d, 1 % key: 33 to 34 ms against 17 to 20 ms). `amcostestimate` now reads the
@@ -49,11 +54,11 @@
 - **Errors carry a real SQLSTATE and a HINT.** A user-facing error used to be `XX000` with the fix appended
   to the message after ` — `; it now has the SQLSTATE of its class (22023 bad argument, 22000 bad vector,
   55000 wrong state, 0A000 unsupported, 42501 privilege, 42703/42804/42809 missing column, wrong type, not a
-  pg_pinecone index, 54000 limits, XX002 corrupt native index, whose HINT is `REINDEX INDEX <name>`) and the
+  pg_cubelet index, 54000 limits, XX002 corrupt native index, whose HINT is `REINDEX INDEX <name>`) and the
   fix as the HINT line. The message prefix is unchanged. **Upgrade note:** an application that matches on
   SQLSTATE `XX000` or on the full message text (including the ` — do X` tail) should match on the new
   SQLSTATE or the prefix instead; [reference.md](docs/reference.md#errors) lists them. No catalog change.
-- **`COMMENT ON` the public SQL API.** Every public function and table in schema `pinecone` has a one-line
+- **`COMMENT ON` the public SQL API.** Every public function and table in schema `cubelet` has a one-line
   comment with an example call, so `\df+`, `\dt+` and `obj_description()` describe it.
 
 ## 0.13.0 — 2026-11-16

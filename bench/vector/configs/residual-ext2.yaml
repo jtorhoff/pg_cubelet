@@ -34,7 +34,7 @@ filters:
     
 systems:
   - name: pn_model_k1
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     record_scan_stats: true
     explain_probe: true

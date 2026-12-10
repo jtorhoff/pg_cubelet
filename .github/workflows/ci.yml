@@ -81,12 +81,12 @@ jobs:
       # Workspace clippy lives here because the extension crate needs $PGRX_HOME.
       # The pg_test run also covers the test module.
       # Exactly one pgNN feature per build, so the default (pg17) is switched off.
-      - run: cargo clippy --workspace --all-targets --no-default-features --features pg_pinecone/pg${{ matrix.pg }} -- -D warnings
-      - run: cargo clippy --workspace --all-targets --no-default-features --features pg_pinecone/pg${{ matrix.pg }},pg_pinecone/pg_test -- -D warnings
+      - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }} -- -D warnings
+      - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }},pg_cubelet/pg_test -- -D warnings
 
-      # pg_pinecone/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
-      # libpg_query 18.1.0 (built from its release tarball, checked against its sha256; make install leaves out
-      # postgres_deparse.h, as Homebrew's formula notes).
+      # pg_cubelet/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
+      # libpg_query 18.1.0 (built from its release tarball, checked against its sha256), which
+      # scripts/sql-format.py loads.
       - name: Install libpg_query
         if: matrix.pg == 19
         run: |
@@ -96,14 +96,13 @@ jobs:
           cd "$RUNNER_TEMP/libpg_query-18.1.0"
           make -j"$(nproc)"
           make install prefix="$RUNNER_TEMP/libpg_query"
-          cp postgres_deparse.h "$RUNNER_TEMP/libpg_query/include/"
           echo "LIBPG_QUERY=$RUNNER_TEMP/libpg_query" >> "$GITHUB_ENV"
       - name: Schema snapshot is current
         if: matrix.pg == 19
         run: ./scripts/schema-snapshot.sh --check pg19
 
       - name: cargo pgrx test
-        working-directory: pg_pinecone
+        working-directory: pg_cubelet
         run: cargo pgrx test pg${{ matrix.pg }} --profile ci-test
 
   # Builds the Dockerfile for Postgres 19 and smoke-tests the image (scripts/docker-smoke.sh).
@@ -113,6 +112,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Build the image
-        run: docker build --build-arg PG_MAJOR=19 -t pg_pinecone:pg19 .
+        run: docker build --build-arg PG_MAJOR=19 -t pg_cubelet:pg19 .
       - name: Smoke test
-        run: ./scripts/docker-smoke.sh pg_pinecone:pg19 19
+        run: ./scripts/docker-smoke.sh pg_cubelet:pg19 19

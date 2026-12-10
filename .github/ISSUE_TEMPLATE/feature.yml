@@ -4,10 +4,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Pinecone maintains the extension and its roadmap. A maintainer replies here, and you
-        agree on the approach, before anyone opens a pull request.
-
-        Questions and feedback belong in the [Pinecone Discord](https://discord.gg/tJ8V62S3sH).
+        A maintainer replies here, and you agree on the approach, before anyone opens a pull
+        request.
   - type: textarea
     id: problem
     attributes:

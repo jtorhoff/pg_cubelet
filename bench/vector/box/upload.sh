@@ -5,7 +5,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/conn.sh"
 ROOT=$(git -C "$HERE" rev-parse --show-toplevel)
 SHA=$(git -C "$ROOT" rev-parse HEAD)
-TARBALL=${TARBALL:?path of the pg_pinecone release tarball}
+TARBALL=${TARBALL:?path of the pg_cubelet release tarball}
 PATHS_=${UPLOAD_PATHS:-bench/vector}
 [ -z "$(git -C "$ROOT" status --porcelain -- $PATHS_)" ] || { echo "uncommitted changes in $PATHS_: commit first" >&2; exit 1; }
 
@@ -13,7 +13,7 @@ if [ -z "${FORCE:-}" ] && bssh 'for f in /data/state/step-*.json; do [ -f "$f" ]
     echo "a step is running on the box and would pick up the new code mid-chain: wait, or FORCE=1" >&2
     exit 1
 fi
-DIR=pg_pinecone-${SHA:0:9}
-git -C "$ROOT" archive --format=tar "$SHA" $PATHS_ | bssh "mkdir -p ~/$DIR && tar -x -C ~/$DIR && for p in $PATHS_; do echo $SHA > ~/$DIR/\$p/HARNESS_SHA; done && ln -sfn $DIR ~/pg_pinecone"
+DIR=pg_cubelet-${SHA:0:9}
+git -C "$ROOT" archive --format=tar "$SHA" $PATHS_ | bssh "mkdir -p ~/$DIR && tar -x -C ~/$DIR && for p in $PATHS_; do echo $SHA > ~/$DIR/\$p/HARNESS_SHA; done && ln -sfn $DIR ~/pg_cubelet"
 bscp "$TARBALL" "ubuntu@$BOX_IP:"
-echo "uploaded $PATHS_ at $SHA to ~/$DIR (symlink ~/pg_pinecone)"
+echo "uploaded $PATHS_ at $SHA to ~/$DIR (symlink ~/pg_cubelet)"

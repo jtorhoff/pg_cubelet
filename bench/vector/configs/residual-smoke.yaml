@@ -1,5 +1,5 @@
 # 50k-row rehearsal of residual-c1/c2: same code path and GUC axes, tiny data (~7 min). Needs a
-# pg_pinecone build with iterative scan (main 549898b+). Not a result: at 50k the planner picks a seqscan for
+# pg_cubelet build with iterative scan (main 549898b+). Not a result: at 50k the planner picks a seqscan for
 # both systems, and the forced-index companion series then carries the index numbers.
 # Cell: 10% correlated pushed key (5,035 rows) + 0.5% uncorrelated residual (24 combined rows), so
 # `off` under-fills LIMIT 10 and the iterative modes need several batches (or hit the 2000 cap).
@@ -45,8 +45,8 @@ systems:
     scan_budget_param: hnsw.max_scan_tuples
     filtered_scan_budget_values: [20000, 100000]
 
-  - name: pg_pinecone_native
-    type: pg_pinecone_native
+  - name: pg_cubelet_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     explain_probe: true
     record_scan_stats: true
@@ -55,7 +55,7 @@ systems:
     sweep_param: rescore_multiplier
     sweep_values: [10, 50]
     iterative_scan_values: ["off", "relaxed_order", "strict_order"]
-    scan_budget_param: pinecone.max_scan_tuples
+    scan_budget_param: cubelet.max_scan_tuples
     filtered_scan_budget_values: [2000, 20000, 100000]
     scan_fraction_values: [0.0, 0.5]
 

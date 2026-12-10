@@ -47,7 +47,7 @@ systems:
     sweep_values: [0]
 
   - name: default_u0001
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_uncorrelated_0001_eq}
     sweep_param: rescore_multiplier
@@ -55,7 +55,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceL_u0001
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_uncorrelated_0001_eq}
@@ -64,7 +64,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceH_u0001
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_uncorrelated_0001_eq}
@@ -73,7 +73,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: default_u0010
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_uncorrelated_0010_eq}
     sweep_param: rescore_multiplier
@@ -81,7 +81,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceL_u0010
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_uncorrelated_0010_eq}
@@ -90,7 +90,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceH_u0010
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_uncorrelated_0010_eq}
@@ -99,7 +99,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: default_u0030
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_uncorrelated_0030_eq}
     sweep_param: rescore_multiplier
@@ -107,7 +107,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceL_u0030
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_uncorrelated_0030_eq}
@@ -116,7 +116,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceH_u0030
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_uncorrelated_0030_eq}
@@ -125,7 +125,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: default_u0100
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_uncorrelated_0100_eq}
     sweep_param: rescore_multiplier
@@ -133,7 +133,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceL_u0100
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_uncorrelated_0100_eq}
@@ -142,7 +142,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceH_u0100
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_uncorrelated_0100_eq}
@@ -151,7 +151,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: default_c0001
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0001_eq}
     sweep_param: rescore_multiplier
@@ -159,7 +159,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceL_c0001
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0001_eq}
@@ -168,7 +168,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceH_c0001
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0001_eq}
@@ -177,7 +177,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: default_c0010
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0010_eq}
     sweep_param: rescore_multiplier
@@ -185,7 +185,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceL_c0010
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0010_eq}
@@ -194,7 +194,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceH_c0010
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0010_eq}
@@ -203,7 +203,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: default_c0030
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0030_eq}
     sweep_param: rescore_multiplier
@@ -211,7 +211,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceL_c0030
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0030_eq}
@@ -220,7 +220,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceH_c0030
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0030_eq}
@@ -229,7 +229,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: default_c0100
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, mode_l_threshold: 0.01, filter_column: filt_correlated_0100_eq}
     sweep_param: rescore_multiplier
@@ -237,7 +237,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceL_c0100
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: l, filter_column: filt_correlated_0100_eq}
@@ -246,7 +246,7 @@ systems:
     filtered_iterative_scan_values: ["auto"]
 
   - name: forceH_c0100
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     force_index: true
     build_params: {seed: 42, mode_l_threshold: 0.01, force_scan_mode: h, filter_column: filt_correlated_0100_eq}

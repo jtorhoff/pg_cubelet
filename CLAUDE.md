@@ -4,31 +4,31 @@ Guidance for Claude Code (and other agents) working in this repo.
 
 ## What this is
 
-Pinecone for Postgres (`pg_pinecone`): a Postgres extension that indexes a pgvector column with
-Pinecone's native engine in-process: the `pinecone` index access method, IVF lists of RaBitQ codes.
-Rust + [pgrx](https://github.com/pgcentralfoundation/pgrx), one crate: `pg_pinecone`.
+pg_cubelet: a Postgres extension that indexes a pgvector column in-process (a fork of Pinecone's
+pg_pinecone, native engine only): the `cubelet` index access method, IVF lists of RaBitQ codes.
+Rust + [pgrx](https://github.com/pgcentralfoundation/pgrx), one crate: `pg_cubelet`.
 
 ## Build & test
 
 ```bash
 ./scripts/install-pgvector.sh            # one-time: pgvector into the pgrx-managed Postgres
-cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
+cd pg_cubelet && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-./scripts/schema-snapshot.sh             # after a schema change: refresh pg_pinecone/sql/schema.sql (CI checks it; needs libpg_query 18.1.0)
+./scripts/schema-snapshot.sh             # after a schema change: refresh pg_cubelet/sql/schema.sql (CI checks it; needs libpg_query 18.1.0)
 ```
 
 CI required checks: `pgrx-tests-pg19`, `docker-pg19`, `lint`.
 Main requires green CI; don't merge red.
 
-Diagnosing an install: `SELECT * FROM pinecone.doctor()` lists version, preload, pgvector, operator
+Diagnosing an install: `SELECT * FROM cubelet.doctor()` lists version, preload, pgvector, operator
 classes, indexes this build cannot read, the worker and parked maintenance as `ok`/`warn`/`fail` with a
-hint. A new setup or failure check belongs in `pg_pinecone/src/doctor.rs`, and an error about setup should
+hint. A new setup or failure check belongs in `pg_cubelet/src/doctor.rs`, and an error about setup should
 point at it.
 
 ## Invariants that bite
 
-- **Upgrades are in place from 0.14.0 on** (it folded the earlier upgrade scripts into its install script: the last clean break). Anything that changes what `CREATE EXTENSION`
-  builds needs a line in `pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql`, or `scripts/upgrade-drill.sh` fails.
+- **Upgrades are in place from 0.1.0 on** (pg_cubelet's first release; nothing upgrades from pg_pinecone). Anything that changes what `CREATE EXTENSION`
+  builds needs a line in `pg_cubelet/sql/pg_cubelet--<prev>--<new>.sql`, or `scripts/upgrade-drill.sh` fails.
   Full rules in [docs/contributing.md](docs/contributing.md).
 - **Don't break a shipped `#[pg_extern]`.** Its C symbol and call shape must stay until an
   upgrade script drops it. New SQL signature = new Rust function, not a changed one.

@@ -31,7 +31,7 @@ class LiveDumpTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.work = tempfile.mkdtemp(prefix="pg_pinecone-nd.", dir="/tmp")
+        cls.work = tempfile.mkdtemp(prefix="pg_cubelet-nd.", dir="/tmp")
         cls.addClassCleanup(shutil.rmtree, cls.work, True)
         data, cls.sock, cls.port = os.path.join(cls.work, "data"), os.path.join(cls.work, "s"), str(20000 + os.getpid() % 20000)
         os.mkdir(cls.sock)

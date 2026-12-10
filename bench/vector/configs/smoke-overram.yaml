@@ -43,8 +43,8 @@ systems:
     sweep_param: ef_search
     sweep_values: [40, 40, 160]
 
-  - name: pg_pinecone_native
-    type: pg_pinecone_native
+  - name: pg_cubelet_native
+    type: pg_cubelet_native
     record_scan_stats: true
     build_params: {seed: 42}
     sweep_param: rescore_multiplier

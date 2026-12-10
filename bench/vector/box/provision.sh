@@ -6,17 +6,17 @@ PROFILE=${AWS_PROFILE:?set AWS_PROFILE}
 REGION=us-east-1
 AZ=${AZ:-us-east-1a}
 DATE=${BOX_DATE:-$(date +%F)}
-NAME=pg_pinecone-bench-$DATE
+NAME=pg_cubelet-bench-$DATE
 INSTANCE_TYPE=${INSTANCE_TYPE:-r6id.4xlarge}
 ROOT_GB=100
 AMI_PINNED=ami-0fa5967347d08d2df
 AMI_ID=${AMI_ID:-$AMI_PINNED}
 AMI_SSM=/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
 KEY_PATH=${KEY_PATH:-$HOME/.ssh/$NAME.pem}
-export BOX_JSON=${BOX_JSON:-$HOME/.pg_pinecone-bench/box-$DATE.json}
-KNOWN_HOSTS=$HOME/.pg_pinecone-bench/known_hosts-$DATE
+export BOX_JSON=${BOX_JSON:-$HOME/.pg_cubelet-bench/box-$DATE.json}
+KNOWN_HOSTS=$HOME/.pg_cubelet-bench/known_hosts-$DATE
 OWNER=${BOX_OWNER:?set BOX_OWNER (the Owner tag value)}
-TAGS="{Key=Name,Value=$NAME},{Key=Project,Value=pg_pinecone-bench},{Key=Owner,Value=$OWNER},{Key=TTL,Value=3d}"
+TAGS="{Key=Name,Value=$NAME},{Key=Project,Value=pg_cubelet-bench},{Key=Owner,Value=$OWNER},{Key=TTL,Value=3d}"
 
 A() { aws --profile "$PROFILE" --region "$REGION" --no-cli-pager "$@"; }
 mkdir -p "$(dirname "$BOX_JSON")" "$(dirname "$KNOWN_HOSTS")"
@@ -38,7 +38,7 @@ MYIP=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
 umask 077
 A ec2 create-key-pair --key-name "$NAME" --key-type ed25519 --query KeyMaterial --output text > "$KEY_PATH" || { rm -f "$KEY_PATH"; exit 1; }
 chmod 600 "$KEY_PATH"
-SG=$(A ec2 create-security-group --group-name "$NAME" --description "pg_pinecone bench: SSH from one IP" --vpc-id "$VPC" \
+SG=$(A ec2 create-security-group --group-name "$NAME" --description "pg_cubelet bench: SSH from one IP" --vpc-id "$VPC" \
     --tag-specifications "ResourceType=security-group,Tags=[$TAGS]" --query GroupId --output text)
 A ec2 authorize-security-group-ingress --group-id "$SG" --protocol tcp --port 22 --cidr "$MYIP/32" > /dev/null
 jq -n --arg sg "$SG" --arg key "$NAME" --arg key_path "$KEY_PATH" --arg known "$KNOWN_HOSTS" \
@@ -71,8 +71,8 @@ jq -n --arg date "$DATE" --arg iid "$IID" --arg ip "$IP" --arg az "$AZ" --arg ty
 
 source "$HERE/conn.sh"
 for _ in $(seq 1 120); do
-    bssh 'test -f /var/lib/pg_pinecone-bench-ready' 2> /dev/null && break
+    bssh 'test -f /var/lib/pg_cubelet-bench-ready' 2> /dev/null && break
     sleep 10
 done
-bssh 'cat /var/lib/pg_pinecone-bench-ready' || { bssh 'tail -40 /var/log/pg_pinecone-bench-userdata.log' || true; exit 1; }
+bssh 'cat /var/lib/pg_cubelet-bench-ready' || { bssh 'tail -40 /var/log/pg_cubelet-bench-userdata.log' || true; exit 1; }
 echo "box ready: $BOX_JSON"

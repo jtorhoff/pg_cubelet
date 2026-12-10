@@ -5,7 +5,7 @@
 # 20:40 EDT (started at commit 29316bc, tie-aware recall) completed the
 # unfiltered series and all 0.1%/1%/10% filter cells (22/28 points, every one
 # recall==1.0, plan-verified seqscan_forced), then crashed at the first 50%
-# cell at ~01:04: pg_pinecone-integration commits landed in this tree MID-RUN
+# cell at ~01:04: pg_cubelet-integration commits landed in this tree MID-RUN
 # (00:34/00:39), and multiprocessing spawn workers re-import code from disk --
 # the freshly spawned pool for the 50% sweep returned the new 5-tuple worker
 # results to a parent still running the old 4-tuple unpack. The completed

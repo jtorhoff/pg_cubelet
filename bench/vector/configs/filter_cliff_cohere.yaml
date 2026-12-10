@@ -46,27 +46,27 @@ systems:
     filtered_scan_budget_values: [auto]
 
   - name: native
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     build_params: {seed: 42}
     sweep_param: rescore_multiplier
     sweep_values: [0, 4]
 
-  - {name: native_u10, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: native_u10, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0100_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 4], filtered_iterative_scan_values: ["auto"]}
-  - {name: native_u1, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: native_u1, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0010_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 4], filtered_iterative_scan_values: ["auto"]}
-  - {name: native_u01, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: native_u01, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0001_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 4], filtered_iterative_scan_values: ["auto"]}
-  - {name: native_c10, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: native_c10, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0100_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 4], filtered_iterative_scan_values: ["auto"]}
-  - {name: native_c1, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: native_c1, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0010_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 4], filtered_iterative_scan_values: ["auto"]}
-  - {name: native_c01, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: native_c01, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0001_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 4], filtered_iterative_scan_values: ["auto"]}
 

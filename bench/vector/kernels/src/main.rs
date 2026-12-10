@@ -1,5 +1,5 @@
 //! Standalone kernel microbench. `cargo run --release -- [--cpu N] [--quick]` prints Markdown.
-//! A: Hamming over 1,024-bit sketches as pg_pinecone 0.9.0 scans them. B: 1-bit code x 4-bit query planes at 768-d (scalar,
+//! A: Hamming over 1,024-bit sketches as pg_cubelet 0.9.0 scans them. B: 1-bit code x 4-bit query planes at 768-d (scalar,
 //! AVX2, AVX-512; record-major and 64-code blocks). C: read roofline and a core-frequency probe.
 //! Every variant is checked against the scalar reference before it is timed.
 
@@ -129,7 +129,7 @@ fn measure<F: FnMut() -> u64>(cfg: &Cfg, items: usize, bytes_per_item: usize, mu
     }
 }
 
-mod pg_pinecone_simd_verbatim {
+mod pg_cubelet_simd_verbatim {
     use std::arch::x86_64::*;
     use std::sync::OnceLock;
 
@@ -176,7 +176,7 @@ mod pg_pinecone_simd_verbatim {
     }
 }
 
-use pg_pinecone_simd_verbatim as shipped;
+use pg_cubelet_simd_verbatim as shipped;
 
 fn hamming_shipped(sketches: &[u8], n: usize, query: &[u8], out: &mut [u32]) {
     for i in 0..n {

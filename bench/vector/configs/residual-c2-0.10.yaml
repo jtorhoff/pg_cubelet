@@ -1,4 +1,4 @@
-# Residual-filter cell C2, pg_pinecone 0.10.0
+# Residual-filter cell C2, pg_cubelet 0.10.0
 # residual-c2.yaml trimmed to the rows that matter for 0.10 (the 0.9.0 settings plus the 0.10 default).
 # Same cells, masks, queries and clients as residual-c2.yaml; what changed:
 #   native: iterative_scan {auto (the 0.10 default), off, relaxed_order} x rescore_multiplier {0 (the index's own pool; a pushed key keeps the 0.9.0 pool of 1,000 rows), 10, 50}
@@ -48,8 +48,8 @@ systems:
     scan_budget_param: hnsw.max_scan_tuples
     filtered_scan_budget_values: [100000]
 
-  - name: pg_pinecone_native
-    type: pg_pinecone_native
+  - name: pg_cubelet_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     explain_probe: true
     record_scan_stats: true
@@ -57,7 +57,7 @@ systems:
     sweep_param: rescore_multiplier
     sweep_values: [0, 10, 50]
     iterative_scan_values: ["auto", "off", "relaxed_order"]
-    scan_budget_param: pinecone.max_scan_tuples
+    scan_budget_param: cubelet.max_scan_tuples
     filtered_scan_budget_values: [20000]
     scan_fraction_values: [0.0]
 

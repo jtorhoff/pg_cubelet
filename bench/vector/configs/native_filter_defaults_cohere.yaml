@@ -1,5 +1,5 @@
 # Native filtered-scan defaults: per key, mode L (threshold 1.0) vs mode H (threshold 0.0, default pool 1000),
-# and mode H at pools 100 / 200 / 300 (rescore_multiplier 1-3). Picks pinecone.mode_l_threshold and the mode-H pool.
+# and mode H at pools 100 / 200 / 300 (rescore_multiplier 1-3). Picks cubelet.mode_l_threshold and the mode-H pool.
 # Cohere wikipedia-22-12 1M, cosine.
 name: native_filter_defaults_cohere
 seed: 42
@@ -42,76 +42,76 @@ filters:
     - {selectivity: 0.05, mode: correlated}
 
 systems:
-  - {name: lh_u0001, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_u0001, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0001_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_u0001, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_u0001, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_uncorrelated_0001_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_u0002, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_u0002, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0002_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_u0002, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_u0002, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_uncorrelated_0002_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_u0005, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_u0005, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0005_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_u0005, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_u0005, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_uncorrelated_0005_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_u0010, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_u0010, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0010_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_u0010, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_u0010, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_uncorrelated_0010_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_u0020, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_u0020, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0020_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_u0020, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_u0020, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_uncorrelated_0020_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_u0050, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_u0050, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_uncorrelated_0050_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_u0050, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_u0050, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_uncorrelated_0050_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_c0001, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_c0001, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0001_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_c0001, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_c0001, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0001_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_c0002, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_c0002, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0002_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_c0002, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_c0002, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0002_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_c0005, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_c0005, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0005_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_c0005, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_c0005, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0005_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_c0010, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_c0010, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0010_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_c0010, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_c0010, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0010_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_c0020, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_c0020, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0020_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_c0020, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_c0020, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0020_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
-  - {name: lh_c0050, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: lh_c0050, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, filter_column: filt_correlated_0050_eq},
      sweep_param: mode_l_threshold, sweep_values: [1.0, 0.0], filtered_iterative_scan_values: ["auto"]}
-  - {name: pool_c0050, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_c0050, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0050_eq},
      sweep_param: rescore_multiplier, sweep_values: [1, 2, 3], filtered_iterative_scan_values: ["auto"]}
 

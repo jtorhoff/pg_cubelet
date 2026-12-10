@@ -41,13 +41,13 @@ def _latency_at_recall_table(lar_by_iscan_budget_shape_conns: dict) -> list[str]
 
 def _fmt_calibration(cal: dict | None) -> str:
     if cal is None:
-        return "n/a (this pg_pinecone build has no index_calibration)"
+        return "n/a (this pg_cubelet build has no index_calibration)"
     return ", ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in cal.items())
 
 
 def _sweep_table(sweep: list[dict]) -> list[str]:
     """`rows` = mean rows returned at LIMIT k; `rescored` = mean exact-rescored
-    tuples per query (`pinecone.last_scan_stats()`, only when the system sets
+    tuples per query (`cubelet.last_scan_stats()`, only when the system sets
     `record_scan_stats`); `scan_frac` only for systems that sweep it."""
     has_half_truth = any("recall_halfvec_truth" in p for p in sweep)
     recall_header = "FP32 recall | FP16 truth" if has_half_truth else "recall"
@@ -187,7 +187,7 @@ def render(results: dict) -> str:
                       f"peak backend RSS: {b['peak_rss_bytes']/1e6:.1f} MB, "
                       f"dropped other indexes first: {b.get('dropped_indexes')}")
         if "calibration" in b:
-            lines.append(f"- calibration (`pinecone.index_calibration`): {_fmt_calibration(b['calibration'])}")
+            lines.append(f"- calibration (`cubelet.index_calibration`): {_fmt_calibration(b['calibration'])}")
         if "heap_size_bytes" in b:
             storage = (f" (column storage {b['column_storage']}, TOAST {b['toast_size_bytes']/1e6:.1f} MB)"
                        if "column_storage" in b else "")
@@ -213,7 +213,7 @@ def render(results: dict) -> str:
 
         for col, fres in sysres["filtered"].items():
             if fres.get("not_applicable"):
-                # pg_pinecone_native only: this system's index was built with a
+                # pg_cubelet_native only: this system's index was built with a
                 # DIFFERENT (or no) filter column -- am.rs's ambuild fixes at
                 # most one filter column per index at CREATE INDEX time, so
                 # this filter's equality qual can't be pushed into this
@@ -244,15 +244,15 @@ def render(results: dict) -> str:
             lines.append(f"- index rebuilt in isolation: {b['build_seconds']:.2f}s, "
                           f"{b['index_size_bytes']/1e6:.1f} MB, dropped first: {b.get('dropped_indexes')}")
         if c.get("reindex_shaped"):
-            # pg_pinecone_native's REINDEX-shaped protocol (churn.py:
-            # run_churn_pg_pinecone_native's own docstring) -- no live index exists
+            # pg_cubelet_native's REINDEX-shaped protocol (churn.py:
+            # run_churn_pg_cubelet_native's own docstring) -- no live index exists
             # mid-cycle to have a "pre-vacuum" recall, so this is a DIFFERENT
             # table shape from pgvector's in-place churn, not the same
             # columns with blanks: the number is
             # maintenance_seconds_total (vacuum + drop + full rebuild,
             # counted fully), not a vacuum time alone.
             lines.append("**REINDEX-shaped protocol** (local mode's `aminsert` is a hard-stub ERROR -- "
-                         "see `churn.py:run_churn_pg_pinecone_native`'s docstring): each cycle's mutations "
+                         "see `churn.py:run_churn_pg_cubelet_native`'s docstring): each cycle's mutations "
                          "only reach the index via a full rebuild, an HONEST comparability "
                          "difference from pgvector's in-place churn above, not a like-for-like one.")
             lines.append("")

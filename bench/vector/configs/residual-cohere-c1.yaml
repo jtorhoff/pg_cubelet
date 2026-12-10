@@ -42,8 +42,8 @@ systems:
     scan_budget_param: hnsw.max_scan_tuples
     filtered_scan_budget_values: [100000]
 
-  - name: pg_pinecone_native
-    type: pg_pinecone_native
+  - name: pg_cubelet_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     explain_probe: true
     record_scan_stats: true
@@ -51,7 +51,7 @@ systems:
     sweep_param: rescore_multiplier
     sweep_values: [0, 10, 50]
     iterative_scan_values: ["auto", "off", "relaxed_order"]
-    scan_budget_param: pinecone.max_scan_tuples
+    scan_budget_param: cubelet.max_scan_tuples
     filtered_scan_budget_values: [20000]
     scan_fraction_values: [0.0]
 

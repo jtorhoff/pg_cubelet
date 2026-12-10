@@ -33,15 +33,15 @@ filters:
     - {selectivity: 0.05, mode: uncorrelated, residual: {selectivity: 0.1, mode: uncorrelated}}
 
 systems:
-  - {name: pool_c0010, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_c0010, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0010_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 2, 3, 5],
      filtered_iterative_scan_values: ["off", "auto"]}
-  - {name: pool_c0050, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_c0050, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_correlated_0050_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 2, 3, 5],
      filtered_iterative_scan_values: ["off", "auto"]}
-  - {name: pool_u0050, type: pg_pinecone_native, skip_unfiltered: true,
+  - {name: pool_u0050, type: pg_cubelet_native, skip_unfiltered: true,
      build_params: {seed: 42, mode_l_threshold: 0.0, filter_column: filt_uncorrelated_0050_eq},
      sweep_param: rescore_multiplier, sweep_values: [0, 2, 3, 5],
      filtered_iterative_scan_values: ["off", "auto"]}

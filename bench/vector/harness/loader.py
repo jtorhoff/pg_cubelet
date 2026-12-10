@@ -18,15 +18,15 @@ def filter_eq_column_name(selectivity: float, mode: str) -> str:
     """The SAME qualifying mask as `filter_column_name`'s boolean column,
     mirrored into an int2 (1 = qualifying, 0 = not) companion column.
 
-    pg_pinecone's AM only supports equality on an int2/int4/int8/text/varchar
-    filter column (`am.rs`'s `ambuild`: a bare `boolean` column has no pg_pinecone
+    pg_cubelet's AM only supports equality on an int2/int4/int8/text/varchar
+    filter column (`am.rs`'s `ambuild`: a bare `boolean` column has no pg_cubelet
     opclass at all and is rejected at DDL time) -- every pgvector system in
     this harness queries the boolean column directly (`WHERE {bool_col}`),
-    but a `pg_pinecone_native` system's `CREATE INDEX ... USING pinecone (embedding
+    but a `pg_cubelet_native` system's `CREATE INDEX ... USING cubelet (embedding
     op, filter_col)` must declare an equality-filterable column instead, so
     it queries this one (`WHERE {eq_col} = 1`) against identical mask
     values -- same realized selectivity, same ground truth, just a type
-    pg_pinecone's validation accepts.
+    pg_cubelet's validation accepts.
     """
     return f"{filter_column_name(selectivity, mode)}_eq"
 
@@ -64,7 +64,7 @@ def create_and_load(conn: psycopg.Connection, table: str, vectors: np.ndarray,
                      n_centers: int, tenant_ids: np.ndarray | None = None,
                      storage_type: str = "vector", column_storage: str | None = None):
     """(Re)create `table` and bulk-load vectors + cluster_id + one boolean column
-    (for pgvector systems) + one int2 equality-mirror column (for pg_pinecone_native,
+    (for pgvector systems) + one int2 equality-mirror column (for pg_cubelet_native,
     see `filter_eq_column_name`) per filter spec ({selectivity, mode}).
     `column_storage` (e.g. "plain") is set on `embedding` before the COPY; None keeps the type's default.
     Returns {bool_column_name: realized_selectivity}.

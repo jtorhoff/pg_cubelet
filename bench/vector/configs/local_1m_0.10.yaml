@@ -1,10 +1,10 @@
-# Unfiltered local engines at wiki_dpr 1M x 768d for pg_pinecone 0.10.0: the systems and knob grids of
+# Unfiltered local engines at wiki_dpr 1M x 768d for pg_cubelet 0.10.0: the systems and knob grids of
 # local_1m.yaml (the 0.9.0 box run) for hnsw, ivfflat and the exact scan, and the 0.10.0 native engine with its CALIBRATED defaults.
 # Native (0.10): the build calibrates the probe count and the rescore pool, so `rescore_multiplier` 0 and `scan_fraction` 0.0 are "no override":
 # that row is the shipped default. scan_fraction values are (L - 0.4) / 1000 for L lists (the engine probes ceil(fraction x n_lists)).
-#   pg_pinecone_native       k = 10:  scan_fraction x rescore_multiplier grid (the recall curve: the 0.95 and 0.99 points)
-#   pg_pinecone_native_k100  k = 100: the grid LIMIT 100 needs (pool, lists); rescore_multiplier 10 is the documented setting
-#   pg_pinecone_native_09    the 0.9.0 default parameters on the 0.10.0 engine: 127 lists, pool = rescore_multiplier x 100 (rm 1, 2, 4, 10, 20, 50 as local_1m.yaml)
+#   pg_cubelet_native       k = 10:  scan_fraction x rescore_multiplier grid (the recall curve: the 0.95 and 0.99 points)
+#   pg_cubelet_native_k100  k = 100: the grid LIMIT 100 needs (pool, lists); rescore_multiplier 10 is the documented setting
+#   pg_cubelet_native_09    the 0.9.0 default parameters on the 0.10.0 engine: 127 lists, pool = rescore_multiplier x 100 (rm 1, 2, 4, 10, 20, 50 as local_1m.yaml)
 # iterative_scan is left at its default (auto). hardness_recall_threshold is 1.0: the 0.9.0 parameters read above 0.97.
 # Same artifact, seed, k-means and ground-truth caches as local_1m.yaml (dataset key real_fd937e5862449934).
 name: local_1m_0.10
@@ -49,8 +49,8 @@ systems:
     sweep_param: probes
     sweep_values: [1, 2, 4, 8, 16, 32, 64]
 
-  - name: pg_pinecone_native
-    type: pg_pinecone_native
+  - name: pg_cubelet_native
+    type: pg_cubelet_native
     k_values: [10]
     record_scan_stats: true
     build_params: {seed: 42}
@@ -58,8 +58,8 @@ systems:
     sweep_values: [0, 3, 10]
     scan_fraction_values: [0.0, 0.0076, 0.0116, 0.0156, 0.0246, 0.0366, 0.0496, 0.0746, 0.0996]
 
-  - name: pg_pinecone_native_k100
-    type: pg_pinecone_native
+  - name: pg_cubelet_native_k100
+    type: pg_cubelet_native
     k_values: [100]
     record_scan_stats: true
     build_params: {seed: 42}
@@ -67,8 +67,8 @@ systems:
     sweep_values: [0, 3, 5, 10, 20]
     scan_fraction_values: [0.0, 0.0196, 0.0496, 0.0996]
 
-  - name: pg_pinecone_native_09
-    type: pg_pinecone_native
+  - name: pg_cubelet_native_09
+    type: pg_cubelet_native
     record_scan_stats: true
     build_params: {seed: 42}
     sweep_param: rescore_multiplier

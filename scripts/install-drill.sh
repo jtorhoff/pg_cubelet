@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# pg_pinecone fresh-install drill: a fresh `CREATE EXTENSION pg_pinecone` at the current
+# pg_cubelet fresh-install drill: a fresh `CREATE EXTENSION pg_cubelet` at the current
 # crate version. In-place upgrades (from 0.14.0 on) are gated by upgrade-drill.sh.
 #
 # Against the shared pgrx pg17 instance this proves, end to end:
 #   1. `cargo pgrx install` writes the base-install script as
-#      `pg_pinecone--<crate version>.sql` into the sharedir (the release artifact's
+#      `pg_cubelet--<crate version>.sql` into the sharedir (the release artifact's
 #      filename).
-#   2. `CREATE EXTENSION pg_pinecone` installs at exactly that version.
-#   3. the core schema objects exist (pinecone.index_maintenance / pinecone.doctor()).
-#   4. pinecone.create_index builds a native index the planner uses and that returns
+#   2. `CREATE EXTENSION pg_cubelet` installs at exactly that version.
+#   3. the core schema objects exist (cubelet.index_maintenance / cubelet.doctor()).
+#   4. cubelet.create_index builds a native index the planner uses and that returns
 #      the nearest row (no network).
-#   5. `DROP EXTENSION pg_pinecone` tears the schema down cleanly.
+#   5. `DROP EXTENSION pg_cubelet` tears the schema down cleanly.
 #
 # The whole install/drill/restore sequence runs as one atomic section under the shared
 # pgrx lock, and this repo's own HEAD install is restored on exit.
@@ -26,14 +26,14 @@ done
 # Re-execs itself once under the shared pgrx lock so the whole install/drill/
 # restore sequence is one atomic section against every other cooperating
 # `cargo pgrx ...` invocation on this machine.
-LOCK=/tmp/pg_pinecone-pgrx.lock
+LOCK=/tmp/pg_cubelet-pgrx.lock
 if [ "$LOCKED" -eq 0 ]; then
     exec lockf -t 1800 "$LOCK" "$0" --locked "$@"
 fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PG_PINECONE_DIR="$REPO_ROOT/pg_pinecone"
-PG_CONFIG="$(cd "$PG_PINECONE_DIR" && cargo pgrx info pg-config pg17)"
+PG_CUBELET_DIR="$REPO_ROOT/pg_cubelet"
+PG_CONFIG="$(cd "$PG_CUBELET_DIR" && cargo pgrx info pg-config pg17)"
 # pgrx's own fixed per-major-version layout (pgrx-install/ and data-17/ are
 # siblings under ~/.pgrx, not nested under each other).
 PGRX_HOME="${PGRX_HOME:-$HOME/.pgrx}"
@@ -83,7 +83,7 @@ cleanup() {
         # Leave the shared instance's installed extension files matching this
         # repo's checked-out HEAD again (the drill only ever installs HEAD, so
         # this is a no-op reinstall — kept for symmetry with the other drills).
-        (cd "$PG_PINECONE_DIR" && cargo pgrx install -c "$PG_CONFIG") >/dev/null 2>&1
+        (cd "$PG_CUBELET_DIR" && cargo pgrx install -c "$PG_CONFIG") >/dev/null 2>&1
     fi
     if [ "$was_running" -eq 0 ]; then
         cargo pgrx stop pg17 >/dev/null 2>&1
@@ -101,58 +101,58 @@ wait_for_ready
 PORT="$(pg_port)"
 psql_pg() { psql -h 127.0.0.1 -p "$PORT" -U "$(whoami)" -v ON_ERROR_STOP=1 "$@"; }
 
-cur_version="$(grep -m1 '^version = ' "$PG_PINECONE_DIR/Cargo.toml" | sed -E 's/version = "(.*)"/\1/')"
+cur_version="$(grep -m1 '^version = ' "$PG_CUBELET_DIR/Cargo.toml" | sed -E 's/version = "(.*)"/\1/')"
 if [ -z "$cur_version" ]; then
-    echo "FAIL: could not read version from $PG_PINECONE_DIR/Cargo.toml" >&2
+    echo "FAIL: could not read version from $PG_CUBELET_DIR/Cargo.toml" >&2
     exit 1
 fi
-echo "== fresh-install drill for pg_pinecone $cur_version ==" >&2
+echo "== fresh-install drill for pg_cubelet $cur_version ==" >&2
 
-echo "== building + installing pg_pinecone $cur_version (current tree) ==" >&2
-(cd "$PG_PINECONE_DIR" && cargo pgrx install -c "$PG_CONFIG")
+echo "== building + installing pg_cubelet $cur_version (current tree) ==" >&2
+(cd "$PG_CUBELET_DIR" && cargo pgrx install -c "$PG_CONFIG")
 restore_install=1
 restart_pg # guarantee the just-installed .so is what's actually loaded
 
 # 1. the base-install script the release artifact ships, named for the version.
-base_install="$("$PG_CONFIG" --sharedir)/extension/pg_pinecone--$cur_version.sql"
+base_install="$("$PG_CONFIG" --sharedir)/extension/pg_cubelet--$cur_version.sql"
 if [ ! -f "$base_install" ]; then
-    echo "FAIL: cargo pgrx install did not write pg_pinecone--$cur_version.sql (looked for $base_install)" >&2
+    echo "FAIL: cargo pgrx install did not write pg_cubelet--$cur_version.sql (looked for $base_install)" >&2
     exit 1
 fi
 echo "PASS: base-install script present at $base_install" >&2
 
-DBNAME="pg_pinecone_install_drill_$PID"
+DBNAME="pg_cubelet_install_drill_$PID"
 psql_pg -d postgres -c "CREATE DATABASE \"$DBNAME\""
 db() { psql_pg -d "$DBNAME" "$@"; }
 
 # 2. fresh CREATE EXTENSION installs at exactly the crate version.
-db -c "CREATE EXTENSION IF NOT EXISTS vector"   # pg_pinecone auto-installs its opclasses against pgvector
-db -c "CREATE EXTENSION pg_pinecone"
-installed="$(db -tAc "SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone'")"
+db -c "CREATE EXTENSION IF NOT EXISTS vector"   # pg_cubelet auto-installs its opclasses against pgvector
+db -c "CREATE EXTENSION pg_cubelet"
+installed="$(db -tAc "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'")"
 if [ "$installed" != "$cur_version" ]; then
     echo "FAIL: CREATE EXTENSION installed '$installed', expected '$cur_version'" >&2
     exit 1
 fi
-echo "PASS: CREATE EXTENSION pg_pinecone installed at $installed" >&2
+echo "PASS: CREATE EXTENSION pg_cubelet installed at $installed" >&2
 
 # 3. core schema objects exist.
-have="$(db -tAc "SELECT to_regclass('pinecone.index_maintenance') IS NOT NULL")"
+have="$(db -tAc "SELECT to_regclass('cubelet.index_maintenance') IS NOT NULL")"
 if [ "$have" != "t" ]; then
-    echo "FAIL: pinecone.index_maintenance missing after fresh install" >&2
+    echo "FAIL: cubelet.index_maintenance missing after fresh install" >&2
     exit 1
 fi
-db -c "SELECT * FROM pinecone.doctor()" >/dev/null
+db -c "SELECT * FROM cubelet.doctor()" >/dev/null
 echo "PASS: core schema objects present (index_maintenance/doctor())" >&2
 
 # 4. a native index built by create_index answers through the planner (no network).
 db -c "CREATE TABLE drill_docs (id bigint PRIMARY KEY, embedding vector(3))"
 db -c "INSERT INTO drill_docs SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 50) g"
-db -c "SELECT pinecone.create_index('drill_docs', 'embedding')"
+db -c "SELECT cubelet.create_index('drill_docs', 'embedding')"
 query="SELECT id FROM drill_docs ORDER BY embedding <=> '[50,1,0]' LIMIT 1"
 plan="$(PGOPTIONS='-c enable_seqscan=off' db -tAc "EXPLAIN (COSTS OFF) $query")"
 case "$plan" in
-    *drill_docs_embedding_pinecone_idx*) ;;
-    *) echo "FAIL: the planner did not use the pg_pinecone index: $plan" >&2; exit 1 ;;
+    *drill_docs_embedding_cubelet_idx*) ;;
+    *) echo "FAIL: the planner did not use the pg_cubelet index: $plan" >&2; exit 1 ;;
 esac
 top_id="$(PGOPTIONS='-c enable_seqscan=off' db -tAc "$query")"
 if [ "$top_id" != "50" ]; then
@@ -162,17 +162,17 @@ fi
 echo "PASS: create_index built a native index that returned the nearest row" >&2
 
 # 5. DROP EXTENSION tears the schema down cleanly.
-db -c "DROP EXTENSION pg_pinecone"
-still_there="$(db -tAc "SELECT count(*) FROM pg_extension WHERE extname = 'pg_pinecone'")"
+db -c "DROP EXTENSION pg_cubelet"
+still_there="$(db -tAc "SELECT count(*) FROM pg_extension WHERE extname = 'pg_cubelet'")"
 if [ "$still_there" != "0" ]; then
-    echo "FAIL: DROP EXTENSION pg_pinecone left the extension registered" >&2
+    echo "FAIL: DROP EXTENSION pg_cubelet left the extension registered" >&2
     exit 1
 fi
-schema_gone="$(db -tAc "SELECT to_regnamespace('pinecone') IS NULL")"
+schema_gone="$(db -tAc "SELECT to_regnamespace('cubelet') IS NULL")"
 if [ "$schema_gone" != "t" ]; then
-    echo "FAIL: DROP EXTENSION pg_pinecone left the pg_pinecone schema behind" >&2
+    echo "FAIL: DROP EXTENSION pg_cubelet left the pg_cubelet schema behind" >&2
     exit 1
 fi
-echo "PASS: DROP EXTENSION pg_pinecone removed the extension and its schema" >&2
+echo "PASS: DROP EXTENSION pg_cubelet removed the extension and its schema" >&2
 
-echo "PASS: fresh-install drill succeeded for pg_pinecone $cur_version." >&2
+echo "PASS: fresh-install drill succeeded for pg_cubelet $cur_version." >&2

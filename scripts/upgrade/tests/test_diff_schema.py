@@ -50,11 +50,11 @@ class ProposalTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             member_dir = os.path.join(tmp, "usr", "share", "postgresql", "17", "extension")
             os.makedirs(member_dir)
-            with open(os.path.join(member_dir, "pg_pinecone--0.1.0.sql"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(member_dir, "pg_cubelet--0.1.0.sql"), "w", encoding="utf-8") as fh:
                 fh.write(read("base.sql"))
-            with open(os.path.join(member_dir, "pg_pinecone--0.0.9--0.1.0.sql"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(member_dir, "pg_cubelet--0.0.9--0.1.0.sql"), "w", encoding="utf-8") as fh:
                 fh.write("SELECT 'upgrade scripts are not schemas';")
-            tarball = os.path.join(tmp, "pg_pinecone-0.1.0-pg17-linux-x86_64.tar.gz")
+            tarball = os.path.join(tmp, "pg_cubelet-0.1.0-pg17-linux-x86_64.tar.gz")
             with tarfile.open(tarball, "w:gz") as tar:
                 tar.add(os.path.join(tmp, "usr"), arcname="usr")
             out = ds.propose(ds.read_schema(tarball), read("head.sql"), "base.sql", "head.sql")

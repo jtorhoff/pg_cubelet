@@ -58,20 +58,20 @@ systems:
     filtered_scan_budget_values: [auto]
 
   - name: pnat_filt_1pct
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     build_params: {seed: 42, mode_l_threshold: 0.005, filter_column: filt_correlated_0010_eq}
     sweep_param: rescore_multiplier
     sweep_values: [0, 2, 4]
     filtered_iterative_scan_values: ["auto", "relaxed_order"]
-    scan_budget_param: pinecone.max_scan_tuples
+    scan_budget_param: cubelet.max_scan_tuples
     filtered_scan_budget_values: [20000]
   - name: pnat_filt_10pct
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     build_params: {seed: 42, mode_l_threshold: 0.005, filter_column: filt_correlated_0100_eq}
     sweep_param: rescore_multiplier
     sweep_values: [0, 2, 4]
     filtered_iterative_scan_values: ["auto", "relaxed_order"]
-    scan_budget_param: pinecone.max_scan_tuples
+    scan_budget_param: cubelet.max_scan_tuples
     filtered_scan_budget_values: [20000]
 
   - name: exact_seqscan

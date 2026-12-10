@@ -1,18 +1,12 @@
-# Contributing to pg_pinecone
+# Contributing to pg_cubelet
 
-Thanks for your interest in pg_pinecone. Pinecone maintains the extension and its roadmap, and
-contributions start with an issue.
-
-## Ask a question or share feedback
-
-Join the [Pinecone Discord community](https://discord.gg/tJ8V62S3sH). Questions, ideas, and
-feedback on pg_pinecone are welcome there.
+Thanks for your interest in pg_cubelet. Contributions start with an issue.
 
 ## Report a bug
 
-Open a [GitHub issue](https://github.com/pinecone-io/pg_pinecone/issues) and include:
+Open a [GitHub issue](https://github.com/jtorhoff/pg_cubelet/issues) and include:
 
-- The pg_pinecone version (`SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone';`)
+- The pg_cubelet version (`SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet';`)
 - The PostgreSQL version (`SELECT version();`) and your operating system
 - The steps to reproduce and the full error message
 
@@ -31,7 +25,7 @@ the upgrade path consistent across releases.
 ## Set up a development environment
 
 This section is for contributors a maintainer has asked to open a pull request. To install
-pg_pinecone and use it, follow the [quickstart](https://docs.pinecone.io/guides/pg-pinecone/quickstart) instead.
+pg_cubelet and use it, follow the [quickstart](README.md#quickstart) instead.
 
 You need PostgreSQL 17, 18 or 19, Rust 1.99.1+, and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1:
 
@@ -44,7 +38,7 @@ cargo pgrx init --pg17=download          # or point --pg17/--pg18/--pg19 at an e
 Before you push:
 
 ```bash
-cd pg_pinecone && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
+cd pg_cubelet && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 

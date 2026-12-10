@@ -3,7 +3,7 @@
 # The harness's tuned conf with durability and autovacuum on, as configs/mixed_1m.yaml sets them on its own instance.
 set -euo pipefail
 source "$HOME/.bench-env"
-BIN=$PG_PINECONE_BENCH_PG/bin
+BIN=$PG_CUBELET_BENCH_PG/bin
 PGDATA=$CL/pgdata-mixedsrv
 PORT=55434
 case ${1:-} in

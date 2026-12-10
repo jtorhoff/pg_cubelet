@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Installs a packaged pg_pinecone tarball into the Postgres it was built for and runs the
+# Installs a packaged pg_cubelet tarball into the Postgres it was built for and runs the
 # checks of install-drill.sh on a throwaway cluster (no network).
-#   ./scripts/release-smoke.sh <pg_config> <pg_pinecone-...tar.gz>
+#   ./scripts/release-smoke.sh <pg_config> <pg_cubelet-...tar.gz>
 # Writes into <pg_config>'s pkglibdir/sharedir (via sudo if needed): never aim it at a live server.
 set -euo pipefail
 
@@ -25,7 +25,7 @@ PG_VERSION="$("$PG_CONFIG" --version)"
 PG_MAJOR="$(printf '%s' "$PG_VERSION" | sed -E 's/^PostgreSQL ([0-9]+).*/\1/')"
 echo "== release smoke: $(basename "$TARBALL") on $PG_VERSION ==" >&2
 
-WORK="$(mktemp -d /tmp/pg_pinecone-release-smoke.XXXXXX)"
+WORK="$(mktemp -d /tmp/pg_cubelet-release-smoke.XXXXXX)"
 STAGE="$WORK/stage"
 PGDATA="$WORK/data"
 SOCKDIR="$WORK/sock"
@@ -74,26 +74,26 @@ find_one() {
     printf '%s\n' "$found"
 }
 
-lib="$(find_one 'pg_pinecone shared library' \( -name pg_pinecone.so -o -name pg_pinecone.dylib \))"
-control="$(find_one 'pg_pinecone.control' -name pg_pinecone.control)"
+lib="$(find_one 'pg_cubelet shared library' \( -name pg_cubelet.so -o -name pg_cubelet.dylib \))"
+control="$(find_one 'pg_cubelet.control' -name pg_cubelet.control)"
 ext_version="$(sed -n "s/^default_version *= *'\(.*\)'.*/\1/p" "$control")"
-[ -n "$ext_version" ] || fail "no default_version in the tarball's pg_pinecone.control"
-find_one "pg_pinecone--$ext_version.sql" -name "pg_pinecone--$ext_version.sql" >/dev/null
+[ -n "$ext_version" ] || fail "no default_version in the tarball's pg_cubelet.control"
+find_one "pg_cubelet--$ext_version.sql" -name "pg_cubelet--$ext_version.sql" >/dev/null
 upgrade_scripts=0
-for script in "$REPO_ROOT"/pg_pinecone/sql/pg_pinecone--*--*.sql; do
+for script in "$REPO_ROOT"/pg_cubelet/sql/pg_cubelet--*--*.sql; do
     [ -f "$script" ] || continue
     find_one "${script##*/}" -name "${script##*/}" >/dev/null
     upgrade_scripts=$((upgrade_scripts + 1))
 done
 # 0.14.0 is the first release that upgrades in place: nothing upgrades into it.
-[ "$ext_version" = 0.14.0 ] || [ -n "$(find "$STAGE" -type f -name "pg_pinecone--*--$ext_version.sql")" ] \
-    || fail "tarball carries no upgrade script into $ext_version (pg_pinecone/sql/pg_pinecone--<prev>--$ext_version.sql)"
-echo "PASS: tarball carries $(basename "$lib"), pg_pinecone.control, pg_pinecone--$ext_version.sql and $upgrade_scripts upgrade scripts" >&2
+[ "$ext_version" = 0.14.0 ] || [ -n "$(find "$STAGE" -type f -name "pg_cubelet--*--$ext_version.sql")" ] \
+    || fail "tarball carries no upgrade script into $ext_version (pg_cubelet/sql/pg_cubelet--<prev>--$ext_version.sql)"
+echo "PASS: tarball carries $(basename "$lib"), pg_cubelet.control, pg_cubelet--$ext_version.sql and $upgrade_scripts upgrade scripts" >&2
 
-if [ -f "$REPO_ROOT/pg_pinecone/Cargo.toml" ]; then
-    crate_version="$(grep -m1 '^version = ' "$REPO_ROOT/pg_pinecone/Cargo.toml" | sed -E 's/version = "(.*)"/\1/')"
+if [ -f "$REPO_ROOT/pg_cubelet/Cargo.toml" ]; then
+    crate_version="$(grep -m1 '^version = ' "$REPO_ROOT/pg_cubelet/Cargo.toml" | sed -E 's/version = "(.*)"/\1/')"
     [ "$ext_version" = "$crate_version" ] \
-        || fail "tarball is pg_pinecone $ext_version, but this tree's crate version is $crate_version"
+        || fail "tarball is pg_cubelet $ext_version, but this tree's crate version is $crate_version"
 fi
 
 SUDO=""
@@ -108,7 +108,7 @@ put() {
 }
 put 755 "$lib" "$PKGLIBDIR"
 put 644 "$control" "$EXTDIR"
-for sql in $(find "$STAGE" -type f -name 'pg_pinecone--*.sql'); do
+for sql in $(find "$STAGE" -type f -name 'pg_cubelet--*.sql'); do
     put 644 "$sql" "$EXTDIR"
 done
 echo "PASS: tarball installed into $PKGLIBDIR and $EXTDIR" >&2
@@ -121,7 +121,7 @@ cat >> "$PGDATA/postgresql.conf" <<CONF
 port = $PORT
 listen_addresses = ''
 unix_socket_directories = '$SOCKDIR'
-shared_preload_libraries = 'pg_pinecone'
+shared_preload_libraries = 'pg_cubelet'
 fsync = off
 CONF
 "$BINDIR/pg_ctl" -D "$PGDATA" -l "$LOG" -w -t 60 start >/dev/null
@@ -132,48 +132,48 @@ scalar() { psql_pg -tAc "$1"; }
 
 server_major="$(scalar "SELECT current_setting('server_version_num')::int / 10000")"
 [ "$server_major" = "$PG_MAJOR" ] || fail "server is Postgres $server_major, expected $PG_MAJOR"
-[ "$(scalar 'SHOW shared_preload_libraries')" = "pg_pinecone" ] || fail "pg_pinecone is not preloaded"
+[ "$(scalar 'SHOW shared_preload_libraries')" = "pg_cubelet" ] || fail "pg_cubelet is not preloaded"
 launcher=0
 for _ in $(seq 1 30); do
-    launcher="$(scalar "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_pinecone launcher'")"
+    launcher="$(scalar "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_cubelet launcher'")"
     [ "$launcher" -ge 1 ] && break
     sleep 1
 done
-[ "$launcher" -ge 1 ] || fail "the pg_pinecone launcher background worker did not start"
-echo "PASS: Postgres $PG_MAJOR started with pg_pinecone preloaded (launcher running)" >&2
+[ "$launcher" -ge 1 ] || fail "the pg_cubelet launcher background worker did not start"
+echo "PASS: Postgres $PG_MAJOR started with pg_cubelet preloaded (launcher running)" >&2
 
 psql_pg -c "CREATE EXTENSION vector"
-psql_pg -c "CREATE EXTENSION pg_pinecone"
-installed="$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_pinecone'")"
+psql_pg -c "CREATE EXTENSION pg_cubelet"
+installed="$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'")"
 [ "$installed" = "$ext_version" ] || fail "CREATE EXTENSION installed '$installed', expected '$ext_version'"
-echo "PASS: CREATE EXTENSION pg_pinecone installed at $installed" >&2
+echo "PASS: CREATE EXTENSION pg_cubelet installed at $installed" >&2
 
-[ "$(scalar "SELECT to_regclass('pinecone.index_maintenance') IS NOT NULL")" = "t" ] \
-    || fail "pinecone.index_maintenance missing after fresh install"
-doctor_fail="$(scalar "SELECT coalesce(string_agg(check_name || ': ' || detail, '; '), '') FROM pinecone.doctor() WHERE status = 'fail'")"
-[ -z "$doctor_fail" ] || fail "pinecone.doctor() reports a failure: $doctor_fail"
-echo "PASS: core schema objects present, pinecone.doctor() reports no failure" >&2
+[ "$(scalar "SELECT to_regclass('cubelet.index_maintenance') IS NOT NULL")" = "t" ] \
+    || fail "cubelet.index_maintenance missing after fresh install"
+doctor_fail="$(scalar "SELECT coalesce(string_agg(check_name || ': ' || detail, '; '), '') FROM cubelet.doctor() WHERE status = 'fail'")"
+[ -z "$doctor_fail" ] || fail "cubelet.doctor() reports a failure: $doctor_fail"
+echo "PASS: core schema objects present, cubelet.doctor() reports no failure" >&2
 
 psql_pg -c "CREATE TABLE smoke_am (id bigint PRIMARY KEY, embedding vector(3))"
 psql_pg -c "INSERT INTO smoke_am SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 50) g"
-psql_pg -c "SELECT pinecone.create_index('smoke_am', 'embedding')" >/dev/null
+psql_pg -c "SELECT cubelet.create_index('smoke_am', 'embedding')" >/dev/null
 am_query="SELECT id FROM smoke_am ORDER BY embedding <=> '[50,1,0]' LIMIT 1"
 am_plan="$(PGOPTIONS='-c enable_seqscan=off' scalar "EXPLAIN (COSTS OFF) $am_query")"
 case "$am_plan" in
-    *smoke_am_embedding_pinecone_idx*) ;;
-    *) fail "the planner did not use the pg_pinecone index: $am_plan" ;;
+    *smoke_am_embedding_cubelet_idx*) ;;
+    *) fail "the planner did not use the pg_cubelet index: $am_plan" ;;
 esac
 am_id="$(PGOPTIONS='-c enable_seqscan=off' scalar "$am_query")"
 [ "$am_id" = "50" ] || fail "native index scan returned '$am_id', expected the nearest row '50'"
 echo "PASS: native index (access method) scan returned the nearest row" >&2
 
 psql_pg -c "DROP TABLE smoke_am"
-psql_pg -c "DROP EXTENSION pg_pinecone"
-[ "$(scalar "SELECT count(*) FROM pg_extension WHERE extname = 'pg_pinecone'")" = "0" ] \
-    || fail "DROP EXTENSION pg_pinecone left the extension registered"
-[ "$(scalar "SELECT to_regnamespace('pinecone') IS NULL")" = "t" ] \
-    || fail "DROP EXTENSION pg_pinecone left the pg_pinecone schema behind"
-echo "PASS: DROP EXTENSION pg_pinecone removed the extension and its schema" >&2
+psql_pg -c "DROP EXTENSION pg_cubelet"
+[ "$(scalar "SELECT count(*) FROM pg_extension WHERE extname = 'pg_cubelet'")" = "0" ] \
+    || fail "DROP EXTENSION pg_cubelet left the extension registered"
+[ "$(scalar "SELECT to_regnamespace('cubelet') IS NULL")" = "t" ] \
+    || fail "DROP EXTENSION pg_cubelet left the pg_cubelet schema behind"
+echo "PASS: DROP EXTENSION pg_cubelet removed the extension and its schema" >&2
 
 "$BINDIR/pg_ctl" -D "$PGDATA" -m fast -w stop >/dev/null
 started=0

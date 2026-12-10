@@ -3,7 +3,7 @@
 # rescore_multiplier -- the hypothesis is a probe-
 # COVERAGE ceiling: nprobe = 12.6% of lists nearest the query only partially
 # overlaps a correlated filter's qualifying clusters for out-of-region
-# queries. pinecone.scan_fraction buys coverage at scan-time (no rebuild). This
+# queries. cubelet.scan_fraction buys coverage at scan-time (no rebuild). This
 # run sweeps it upward from the record run's default anchor (0.126) to the
 # exact-coverage anchor (1.0 = probe everything; recall then bounded only by
 # Hamming ranking within the full qualifying set).
@@ -52,7 +52,7 @@ systems:
   # binding constraint; 0.126 anchors to the record run's default-fraction
   # points (must reproduce ~0.833).
   - name: pnat_f1_rm12
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, k_bits: 1024, rescore_multiplier: 12,
                    mode_l_threshold: 0.005, filter_column: filt_correlated_0010_eq}
@@ -62,7 +62,7 @@ systems:
   # reachable, this is the point that decides whether C1's <=37.9ms bar
   # survives the coverage cost.
   - name: pnat_f1_rm2
-    type: pg_pinecone_native
+    type: pg_cubelet_native
     skip_unfiltered: true
     build_params: {seed: 42, k_bits: 1024, rescore_multiplier: 2,
                    mode_l_threshold: 0.005, filter_column: filt_correlated_0010_eq}

@@ -18,9 +18,9 @@ if TYPE_CHECKING:
 
 
 def datasets_cache_dir() -> Path:
-    """Dataset and ground-truth cache: $PG_PINECONE_BENCH_DATA/vector/datasets_cache
+    """Dataset and ground-truth cache: $PG_CUBELET_BENCH_DATA/vector/datasets_cache
     (default bench/.data/vector/datasets_cache; gitignored)."""
-    root = os.environ.get("PG_PINECONE_BENCH_DATA") or str(Path(__file__).resolve().parents[2] / ".data")
+    root = os.environ.get("PG_CUBELET_BENCH_DATA") or str(Path(__file__).resolve().parents[2] / ".data")
     return Path(root) / "vector" / "datasets_cache"
 
 

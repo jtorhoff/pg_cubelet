@@ -1,11 +1,11 @@
 #!/bin/sh
 # Stops leftover scratch Postgres instances and bench processes of the vector harness and removes scratch data dirs.
-# Scratch convention: run.py --data-dir "$DATA/pgdata-<name>", where DATA = $PG_PINECONE_BENCH_DATA/vector (default bench/.data/vector).
+# Scratch convention: run.py --data-dir "$DATA/pgdata-<name>", where DATA = $PG_CUBELET_BENCH_DATA/vector (default bench/.data/vector).
 # Keeps: datasets_cache/, results/, logs. Usage: ./cleanup.sh [extra-data-dir ...] (extra dirs are stopped, not deleted).
 HERE=$(cd "$(dirname "$0")" && pwd)
-DATA=${PG_PINECONE_BENCH_DATA:-$HERE/../.data}/vector
-if [ -n "$PG_PINECONE_BENCH_PG" ]; then PGBIN=$PG_PINECONE_BENCH_PG/bin; else PGBIN=${PGRX_PG_BIN:-$HOME/.pgrx/17.10/pgrx-install/bin}; fi
-PIDS=${PG_PINECONE_BENCH_PIDS:-$DATA/pids}
+DATA=${PG_CUBELET_BENCH_DATA:-$HERE/../.data}/vector
+if [ -n "$PG_CUBELET_BENCH_PG" ]; then PGBIN=$PG_CUBELET_BENCH_PG/bin; else PGBIN=${PGRX_PG_BIN:-$HOME/.pgrx/17.10/pgrx-install/bin}; fi
+PIDS=${PG_CUBELET_BENCH_PIDS:-$DATA/pids}
 
 kill_tree() {  # kill a pid and all its descendants (spawn-pool workers, postmasters)
   for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done

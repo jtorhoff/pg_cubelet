@@ -3,7 +3,7 @@
 # phases: tools data prep local_1m c1 c2 ext ext_model
 #         pg18_install   (PostgreSQL 18 and the pg18 tarball next to the 17 of user-data.sh)
 #         data_cohere residual_cohere_c1_prep residual_cohere_c1 residual_cohere_c2_prep residual_cohere_c2   (residual cells on Cohere 1M, cosine; PostgreSQL 18 after pg18_install)
-#         hv_install hv_prep hv_smoke hv_1m   (the halfvec session: pg_pinecone built from main)
+#         hv_install hv_prep hv_smoke hv_1m   (the halfvec session: pg_cubelet built from main)
 #         hvf_prep hvf_smoke hvf_1m   (filtered halfvec: PostgreSQL 18 and the 0.10.0 pg18 tarball after pg18_install)
 #         cost_prep cost_smoke cost_1m   (native cost model vs filter selectivity: PostgreSQL 18 after pg18_install)
 #         overram_prep overram_smoke overram_1m   (search under a memory cap: box/overram-pg.sh, PostgreSQL 17)
@@ -14,7 +14,7 @@
 # local_1m, c1, c2 and ext run the configs/*-0.10.yaml variants. Finished phases leave $STATE/done-<phase>.
 set -euo pipefail
 source "$HOME/.bench-env"
-V=$HOME/pg_pinecone/bench/vector
+V=$HOME/pg_cubelet/bench/vector
 cd "$V"
 export BENCH_RESULTS_DIR=$RAW/results
 PY=$VENV/bin/python
@@ -22,14 +22,14 @@ mkdir -p "$BENCH_RESULTS_DIR"
 
 run() { local name=$1 cfg=$2; shift 2; "$PY" run.py --config "configs/$cfg.yaml" --data-dir "$CL/pgdata-$name" -v "$@"; }
 split_pg() { echo "external_pg={host: ${MIXED_PG_HOST:?set MIXED_PG_HOST}, port: 55434, user: ubuntu, admin_dbname: postgres}"; }
-run18() { PG_PINECONE_BENCH_PG=/usr/lib/postgresql/18 run "$@"; }
+run18() { PG_CUBELET_BENCH_PG=/usr/lib/postgresql/18 run "$@"; }
 
 phase() {
     case $1 in
         tools) "$V/box/tools.sh" ;;
         data)
             PY=$PY "$V/scripts/download-datasets.sh" wikidpr
-            (cd "$PG_PINECONE_BENCH_DATA/vector/datasets_cache" && sha256sum wikidpr_shards/wiki_passages_{0..3} wikidpr_768d_1m.npz > "$STATE/data-sha256.txt")
+            (cd "$PG_CUBELET_BENCH_DATA/vector/datasets_cache" && sha256sum wikidpr_shards/wiki_passages_{0..3} wikidpr_768d_1m.npz > "$STATE/data-sha256.txt")
             ;;
         prep)
             for c in local_1m_0.10 residual-c1-0.10 residual-c2-0.10 residual-ext-0.10; do
@@ -44,17 +44,17 @@ phase() {
         pg18_install) "$V/box/install-pg18.sh" ;;
         data_cohere)
             PY=$PY "$V/scripts/download-datasets.sh" cohere
-            (cd "$PG_PINECONE_BENCH_DATA/vector/datasets_cache" && sha256sum cohere/cohere-wikipedia-22-12-1M-angular.hdf5 cohere_768d_1m.npz > "$STATE/data-cohere-sha256.txt")
+            (cd "$PG_CUBELET_BENCH_DATA/vector/datasets_cache" && sha256sum cohere/cohere-wikipedia-22-12-1M-angular.hdf5 cohere_768d_1m.npz > "$STATE/data-cohere-sha256.txt")
             ;;
         residual_cohere_c1_prep) "$PY" run.py --config configs/residual-cohere-c1.yaml --prep-only -v ;;
         residual_cohere_c1) run18 rc1cohere residual-cohere-c1 ;;
         residual_cohere_c2_prep) "$PY" run.py --config configs/residual-cohere-c2.yaml --prep-only -v ;;
         residual_cohere_c2) run18 rc2cohere residual-cohere-c2 ;;
         hv_install)
-            # pg_pinecone from main (~/pg_pinecone-src and its COMMIT, uploaded as box/README.md "Halfvec session" says) over the release
+            # pg_cubelet from main (~/pg_cubelet-src and its COMMIT, uploaded as box/README.md "Halfvec session" says) over the release
             # tarball: the workspace's cargo-pgrx pin under its own --root, x86-64-v3 as the release build; commit and sha256 to $STATE
-            SRC=$HOME/pg_pinecone-src PGC=$PG_PINECONE_BENCH_PG/bin/pg_config
-            PGRX=$(sed -n 's/^pgrx = "=\([0-9.]*\)".*/\1/p' "$SRC/pg_pinecone/Cargo.toml")
+            SRC=$HOME/pg_cubelet-src PGC=$PG_CUBELET_BENCH_PG/bin/pg_config
+            PGRX=$(sed -n 's/^pgrx = "=\([0-9.]*\)".*/\1/p' "$SRC/pg_cubelet/Cargo.toml")
             CPGRX=$HOME/.cargo-pgrx-$PGRX/bin/cargo-pgrx
             sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 -y install clang libclang-dev pkg-config libssl-dev
             [ -x "$HOME/.cargo/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -62,8 +62,8 @@ phase() {
             [ -x "$CPGRX" ] || cargo install cargo-pgrx --version "$PGRX" --locked --root "$HOME/.cargo-pgrx-$PGRX"
             "$CPGRX" pgrx init --pg17 "$PGC"
             sudo chown -R "$(whoami)" "$("$PGC" --pkglibdir)" "$("$PGC" --sharedir)/extension"
-            (cd "$SRC/pg_pinecone" && RUSTFLAGS='-C target-cpu=x86-64-v3' "$CPGRX" pgrx install --release --pg-config "$PGC")
-            echo "pg_pinecone $(cat "$SRC/COMMIT") $(sha256sum "$("$PGC" --pkglibdir)/pg_pinecone.so" | cut -d' ' -f1)" | tee "$STATE/pg_pinecone-build.txt"
+            (cd "$SRC/pg_cubelet" && RUSTFLAGS='-C target-cpu=x86-64-v3' "$CPGRX" pgrx install --release --pg-config "$PGC")
+            echo "pg_cubelet $(cat "$SRC/COMMIT") $(sha256sum "$("$PGC" --pkglibdir)/pg_cubelet.so" | cut -d' ' -f1)" | tee "$STATE/pg_cubelet-build.txt"
             ;;
         hv_prep) "$PY" run.py --config configs/halfvec_1m.yaml --prep-only -v ;;
         hv_smoke) run hvsmoke smoke-halfvec-native ;;
@@ -85,7 +85,7 @@ phase() {
             ;;
         data_wikidpr10m)
             PY=$PY "$V/scripts/download-datasets.sh" wikidpr10m
-            (cd "$PG_PINECONE_BENCH_DATA/vector/datasets_cache" && sha256sum wikidpr_768d_10m.vectors.npy wikidpr_768d_10m.npz > "$STATE/data-wikidpr10m-sha256.txt")
+            (cd "$PG_CUBELET_BENCH_DATA/vector/datasets_cache" && sha256sum wikidpr_768d_10m.vectors.npy wikidpr_768d_10m.npz > "$STATE/data-wikidpr10m-sha256.txt")
             ;;
         local_10m_prep) "$PY" run.py --config configs/local_10m.yaml --prep-only -v ;;
         local_10m) run local10m local_10m ;;

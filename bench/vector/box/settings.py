@@ -1,4 +1,4 @@
-"""Writes settings-<label>.json on the box: instance, OS, Postgres and pgvector packages, the pg_pinecone tarball and installed library
+"""Writes settings-<label>.json on the box: instance, OS, Postgres and pgvector packages, the pg_cubelet tarball and installed library
 checksums, Python and pip freeze, dataset checksums, harness commit, and per run the Postgres settings the harness stamped.
 No account id, address or key. usage: settings.py <label>"""
 import glob
@@ -37,9 +37,9 @@ def sh(cmd):
 label = sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
 bench = os.path.dirname(here)
-pg = os.environ.get("PG_PINECONE_BENCH_PG", "/usr/lib/postgresql/17")
+pg = os.environ.get("PG_CUBELET_BENCH_PG", "/usr/lib/postgresql/17")
 pkglib = sh(f"{pg}/bin/pg_config --pkglibdir")
-tarballs = glob.glob(os.path.expanduser("~/pg_pinecone-*.tar.gz"))
+tarballs = glob.glob(os.path.expanduser("~/pg_cubelet-*.tar.gz"))
 runs = {}
 for f in sorted(glob.glob(os.path.join(os.environ.get("BENCH_RESULTS_DIR", os.path.join(os.environ.get("RAW", "/data/raw"), "results")), "*.json"))):
     if ".partial" in f:
@@ -61,12 +61,12 @@ out = {
              "instance_type": imds("instance-type"), "az": imds("placement/availability-zone"), "ami_id": imds("ami-id"), "ami_name": None},
     "postgres": {"server": sh(f"{pg}/bin/postgres --version"),
                  "packages": sh("dpkg-query -W -f '${Package}=${Version}\\n' postgresql-17 postgresql-client-17 postgresql-17-pgvector postgresql-common")},
-    "pg_pinecone": {"tarball_sha256": {os.path.basename(p): sha256(p) for p in tarballs}, "so_sha256_installed": sha256(os.path.join(pkglib, "pg_pinecone.so"))},
+    "pg_cubelet": {"tarball_sha256": {os.path.basename(p): sha256(p) for p in tarballs}, "so_sha256_installed": sha256(os.path.join(pkglib, "pg_cubelet.so"))},
     "python": {"version": sys.version.split()[0], "pip_freeze": sh(f"{sys.executable} -m pip freeze").splitlines()},
     "postgres18": {"server": sh("/usr/lib/postgresql/18/bin/postgres --version"),
                    "packages": sh("dpkg-query -W -f '${Package}=${Version}\\n' postgresql-18 postgresql-client-18 postgresql-18-pgvector"),
-                   "pg_pinecone_so_sha256_installed": sha256("/usr/lib/postgresql/18/lib/pg_pinecone.so")}
-                  if os.path.exists("/usr/lib/postgresql/18/lib/pg_pinecone.so") else None,
+                   "pg_cubelet_so_sha256_installed": sha256("/usr/lib/postgresql/18/lib/pg_cubelet.so")}
+                  if os.path.exists("/usr/lib/postgresql/18/lib/pg_cubelet.so") else None,
     "dataset_sha256": data_sums,
     "harness_sha": open(os.path.join(bench, "HARNESS_SHA")).read().strip() if os.path.exists(os.path.join(bench, "HARNESS_SHA")) else None,
     "tuned_conf": open(os.environ["BENCH_TUNED_CONF"]).read() if os.environ.get("BENCH_TUNED_CONF") else None,

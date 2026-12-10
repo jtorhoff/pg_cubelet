@@ -80,7 +80,7 @@ def churn_cycle(conn, table: str, column: str, dim: int, centers: np.ndarray,
                  + rng.normal(0, 1, size=(n_new, dim)).astype(np.float32) * new_sigma[:, None])
 
     # `filter_cols`/`eq_cols` mirror the SAME values (bool vs int2 companion
-    # -- see `loader.filter_eq_column_name`) so pg_pinecone_native churn cycles (its
+    # -- see `loader.filter_eq_column_name`) so pg_cubelet_native churn cycles (its
     # only path into these columns: local mode has no incremental aminsert,
     # so new rows only ever reach the table -- and later a rebuilt index --
     # via this COPY, never via a live index update) stay populated exactly
@@ -204,21 +204,21 @@ def run_churn(pg, table, column, metric, system: System, dataset, n_centers, cyc
     return results
 
 
-def run_churn_pg_pinecone_native(pg, table, column, metric, system: System, dataset, n_centers,
+def run_churn_pg_cubelet_native(pg, table, column, metric, system: System, dataset, n_centers,
                            cycles: int, reembed_pct: float, delete_pct: float, seed: int,
                            sweep_value, filter_specs: list[dict] | None = None, k: int = 10,
                            expected_index: str | None = None):
-    """pg_pinecone_native's churn protocol -- REINDEX-shaped, NOT `run_churn`'s
+    """pg_cubelet_native's churn protocol -- REINDEX-shaped, NOT `run_churn`'s
     in-place live-index churn. Documented, honest comparability difference
     (a protocol constraint), not a like-for-like substitute:
 
-    Local-mode pg_pinecone's `aminsert` is a hard-stub `ERROR` (incremental insert
+    Local-mode pg_cubelet's `aminsert` is a hard-stub `ERROR` (incremental insert
     is not implemented yet) -- so ANY `INSERT`, or any `UPDATE` that touches
     the indexed vector column (always a non-HOT update, since the vector
-    column IS indexed), raises immediately while this system's pg_pinecone index
+    column IS indexed), raises immediately while this system's pg_cubelet index
     exists on the table. `run_churn`'s `churn_cycle` does both (re-embed via
     `UPDATE`, delete+reinsert via `COPY`), so it cannot run as-is against a
-    live pg_pinecone_native index. The only way churn's mutated rows ever reach the
+    live pg_cubelet_native index. The only way churn's mutated rows ever reach the
     index at all is a full rebuild. Per cycle:
 
       1. (index present) `VACUUM` -- reclaims already-dead TIDs
@@ -229,7 +229,7 @@ def run_churn_pg_pinecone_native(pg, table, column, metric, system: System, data
       2. `DROP INDEX` (measured; expected to be cheap).
       3. Mutate the table exactly like pgvector's churn (`churn_cycle`):
          re-embed `reembed_pct`, delete+reinsert `delete_pct` -- safe now,
-         since no pg_pinecone index exists to reject the writes.
+         since no pg_cubelet index exists to reject the writes.
       4. `CREATE INDEX` fresh (`workloads.build_index`) -- THE number
          ("REINDEX time IS the number, count it fully"):
          `maintenance_seconds_total` sums all three steps, no discount.
@@ -269,7 +269,7 @@ def run_churn_pg_pinecone_native(pg, table, column, metric, system: System, data
                 pg.dsn(), table, column, op, system, sweep_value, None, "", dataset.queries[0], k)
             if plan_shape != f"index_scan:{idx_name}":
                 raise RuntimeError(
-                    f"pg_pinecone_native churn cycle {cycle}: rebuilt index isn't being used -- "
+                    f"pg_cubelet_native churn cycle {cycle}: rebuilt index isn't being used -- "
                     f"expected plan to use index {idx_name!r}, got plan_shape={plan_shape!r} "
                     f"index_used={index_used!r}")
 

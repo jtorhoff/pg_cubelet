@@ -2,40 +2,39 @@
 
 ## Schema changes and upgrade scripts
 
-From 0.14.0 on, a release upgrades in place: install the new files, restart Postgres, then
-`ALTER EXTENSION pg_pinecone UPDATE` ([runbook](runbook.md#upgrading-from-0140-and-later)). An earlier release
-reinstalls (0.14.0 folded the upgrade scripts before it into its install script; `pinegres`, renamed in 0.10.0,
-too), so v0.14.0 is the first base. Anything that changes
+From 0.1.0, pg_cubelet's first release, on, a release upgrades in place: install the new files, restart
+Postgres, then `ALTER EXTENSION pg_cubelet UPDATE` ([runbook](runbook.md#upgrading-pg_cubelet)). Nothing upgrades
+from pg_pinecone ([runbook](runbook.md#moving-from-pg_pinecone)), so v0.1.0 is the first base. Anything that changes
 what `CREATE EXTENSION` builds (a table, column, constraint, index, event trigger, view, function
 signature or body in SQL, an operator class) needs a line in the upgrade script of the cycle, or the
 upgraded catalog stops matching a fresh install. The upgrade drill says so (below).
 
 ### Where the script lives
 
-`pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql`, one per consecutive release pair. `cargo pgrx install` and
-`cargo pgrx package` copy every `sql/pg_pinecone--*--*.sql` next to the generated `pg_pinecone--<new>.sql`, so
-the release tarballs carry them. Postgres chains hops (0.14.0 to 0.16.0 runs both scripts).
+`pg_cubelet/sql/pg_cubelet--<prev>--<new>.sql`, one per consecutive release pair. `cargo pgrx install` and
+`cargo pgrx package` copy every `sql/pg_cubelet--*--*.sql` next to the generated `pg_cubelet--<new>.sql`, so
+the release tarballs carry them. Postgres chains hops (0.1.0 to 0.3.0 runs both scripts).
 
-`pg_pinecone/sql/schema.sql` is the generated install script, committed so a schema change shows in the
+`pg_cubelet/sql/schema.sql` is the generated install script, committed so a schema change shows in the
 diff: `./scripts/schema-snapshot.sh` rewrites it, and CI (`pgrx-tests`) fails while it is stale. Its blocks are
 sorted (pgrx's order varies from run to run) and its source-line comments dropped, so it is a review copy, not a
 script to run. libpg_query 18.1.0 (Postgres's parser: `brew install libpg_query`; `LIBPG_QUERY` names
-another prefix) deparses it, one statement at a time, through `scripts/sql-format.c`: comments between statements
+another prefix) deparses it, one statement at a time, through `scripts/sql-format.py` (ctypes, so no compiler): comments between statements
 stay as written, a function's arguments go one per line with their Rust types in comments (aligned), `RETURNS`, `LANGUAGE` and `AS` start lines (pgrx's comment on the return type or the language ends its line), and other comments inside
 a statement go above it. The deparser spells some things its own way (`STRICT` as `RETURNS
 NULL ON NULL INPUT`, `$$MODULE_PATHNAME$$`), so the script fails unless the parse tree and the comments match
 pgrx's output. A change to it is a change `CREATE EXTENSION` builds: it needs its line in the upgrade script.
 
-The first PR of a cycle bumps `pg_pinecone/Cargo.toml` (and the lockfile):
+The first PR of a cycle bumps `pg_cubelet/Cargo.toml` (and the lockfile):
 `default_version` in the control file follows the crate version, and main is that release's line from then
-on. The same PR adds `pg_pinecone--<last release>--<new>.sql` (empty is fine): the drill upgrades from the latest
+on. The same PR adds `pg_cubelet--<last release>--<new>.sql` (empty is fine): the drill upgrades from the latest
 release tag below the crate version (`scripts/upgrade/pick-base.py derive`) and fails, naming the file, when
 that script is missing.
 
 ### Rules
 
 The restart comes first, so **until `ALTER EXTENSION UPDATE` runs, the new library serves the old catalog**
-(its worker idles meanwhile, see [the runbook](runbook.md#after-alter-extension-pg_pinecone-update)); the update
+(its worker idles meanwhile, see [the runbook](runbook.md#after-alter-extension-pg_cubelet-update)); the update
 has to follow the restart immediately. Within a cycle:
 
 - **Every function in the previous release's catalog keeps its C symbol and call shape.** pgrx derives the
@@ -47,7 +46,7 @@ has to follow the restart immediately. Within a cycle:
 - **A removed `#[pg_extern]` is dropped by the script** (`DROP FUNCTION IF EXISTS`). The script runs after the
   restart, so a call to it errors in between.
 - **A new `#[pg_extern]` is a plain `CREATE FUNCTION` in the script.** Postgres resolves its symbol in the
-  library the session has loaded, so the update cannot come first: with `pg_pinecone` preloaded the session still
+  library the session has loaded, so the update cannot come first: with `pg_cubelet` preloaded the session still
   maps the old library and fails with `could not find function "..._wrapper"` (`UPGRADE_ORDER=update-first`
   shows it locally).
 - **Table changes are additive with defaults**, and what runs before the update (scans, inserts, VACUUM,
@@ -65,7 +64,7 @@ has to follow the restart immediately. Within a cycle:
   format or a refusal, per entry point: a build meeting a newer format raises 55000 `REINDEX it` rather
   than misread it; an older native format (0.10 refuses 1 and 2: the sketch codes) is refused by
   `MetaPage::needs_reindex` at the planner, the scan, the insert, VACUUM and the maintenance readers, and
-  `pinecone.index_format` reports it without raising. An update rewrites no index, so an index keeps its
+  `cubelet.index_format` reports it without raising. An update rewrites no index, so an index keeps its
   format until `REINDEX`; a change that refuses old indexes ships the way 0.10's did: a
   `reindex_native_indexes()`-style helper, a WARNING listing the affected indexes in the upgrade script (an
   extension script runs with `client_min_messages = warning`, so a NOTICE would not reach the operator) and
@@ -74,7 +73,7 @@ has to follow the restart immediately. Within a cycle:
   of the same word (0.10's format 3 has layout 1: byte-interleaved code blocks; layout 0 is the record-major
   pages of the development snapshots): the refusals are the older format's, with the layout in the message
   (`Stored::is_older`), and no format number is spent. Once a format ships, a layout change takes a new one.
-- A changed operator class or access method is hand-written (`SELECT pinecone._install_opclasses();` is
+- A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is
   idempotent and adds missing opclasses, with the new library: the update runs after the restart). Existing
   indexes keep the opclasses they were built with. A member added to an existing operator class cannot pass
   the compare (`ALTER OPERATOR FAMILY ... ADD` dumps as a loose member, `CREATE OPERATOR CLASS` lists its
@@ -86,19 +85,19 @@ has to follow the restart immediately. Within a cycle:
 2. Ask the diff tool what changed. The base schema needs no build, a release tarball carries it:
 
    ```sh
-   (cd pg_pinecone && cargo pgrx schema pg17 --out /tmp/head.sql)
-   gh release download v0.14.0 -p 'pg_pinecone-0.14.0-pg17-linux-x86_64.tar.gz' -D /tmp/pg_pinecone-upgrade-base/v0.14.0
-   scripts/upgrade/diff-schema.py /tmp/pg_pinecone-upgrade-base/v0.14.0/pg_pinecone-0.14.0-pg17-linux-x86_64.tar.gz /tmp/head.sql
+   (cd pg_cubelet && cargo pgrx schema pg17 --out /tmp/head.sql)
+   gh release download v0.1.0 -p 'pg_cubelet-0.1.0-pg17-linux-x86_64.tar.gz' -D /tmp/pg_cubelet-upgrade-base/v0.1.0
+   scripts/upgrade/diff-schema.py /tmp/pg_cubelet-upgrade-base/v0.1.0/pg_cubelet-0.1.0-pg17-linux-x86_64.tar.gz /tmp/head.sql
    ```
 
    (Use the `darwin-arm64` tarball on a Mac. To build the base from its tag instead:
-   `git worktree add /tmp/pg_pinecone-base v0.14.0`, then the same `cargo pgrx schema` there.) The output is a
+   `git worktree add /tmp/pg_cubelet-base v0.1.0`, then the same `cargo pgrx schema` there.) The output is a
    proposal: SQL for functions, event triggers, views and indexes; `CHECK BY HAND` for tables; a list of
    operators, opclasses, types and the access method only a human can write. Nothing is applied for you.
-3. Copy what applies into `pg_pinecone/sql/pg_pinecone--<prev>--<new>.sql`.
-4. Run the drill: `scripts/upgrade-drill.sh v0.14.0 [pg_config]` (the usual base is
+3. Copy what applies into `pg_cubelet/sql/pg_cubelet--<prev>--<new>.sql`.
+4. Run the drill: `scripts/upgrade-drill.sh v0.1.0 [pg_config]` (the usual base is
    `scripts/upgrade/pick-base.py derive`; `UPGRADE_BASES=<tag>` overrides it). It builds this tree with
-   `cargo pgrx package`, replaces pg_pinecone files in that Postgres install (never aim it at a live server) and
+   `cargo pgrx package`, replaces pg_cubelet files in that Postgres install (never aim it at a live server) and
    needs pgvector there (`scripts/install-pgvector.sh`). `UPGRADE_ORDER=update-first` runs the old order: it
    fails as soon as the script creates a C function.
 
@@ -110,7 +109,7 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
   `UPGRADE_ALLOW_UNVERIFIED=1`, for local runs; `UPGRADE_BASE_TARBALL` names a local build) and builds a fixture: a
   clustered native index with a filter column and a maintenance schedule (600 rows over its `small_n_threshold`
   of 50: a flat one has no codes and no calibration) and a native index `create_index` built;
-- builds this tree, swaps its files in, restarts Postgres and runs `ALTER EXTENSION pg_pinecone UPDATE`;
+- builds this tree, swaps its files in, restarts Postgres and runs `ALTER EXTENSION pg_cubelet UPDATE`;
 - **catalog**: `pg_dump --schema-only` of the extension's objects (normalized: comments, OIDs, order, the
   stubs of dropped columns), `extconfig` and the extension's comment are identical to a fresh
   `CREATE EXTENSION` in a second database;
@@ -122,11 +121,11 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
   there and equal after the update; after it, `create_index` builds a native index, the native index takes
   inserts and `doctor()` reports no failure;
 - **native indexes**: each keeps the format word the base wrote, its calibration and its `relfilenode` (the update
-  rebuilds nothing), reads as format 3 through `pinecone.index_format()`, and `pinecone.reindex_native_indexes()`
+  rebuilds nothing), reads as format 3 through `cubelet.index_format()`, and `cubelet.reindex_native_indexes()`
   finds nothing; the update warns of nothing. A new index writes format 3. A base whose native indexes have an
   older format word fails the drill: the next format change adds that branch, with its helper and warning.
 
-CI does not run the drill; it runs by hand. Until a release follows 0.14.0 there is no base: `pick-base.py derive`
+CI does not run the drill; it runs by hand. Until a release follows 0.1.0 there is no base: `pick-base.py derive`
 prints nothing.
 
 ## Errors
@@ -148,7 +147,7 @@ above. `scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `er
 | unreadable native index page | XX002 | `corrupt_index` | `corrupt list page`; the HINT is `REINDEX INDEX <name>` |
 
 A shape Postgres already names keeps its code (42703 missing column, 42804 wrong type, 42809 wrong relation
-kind), not `invalid`. Keep the prefix (`pinecone.create_index: ...`) in the message, since docs and tests key
+kind), not `invalid`. Keep the prefix (`cubelet.create_index: ...`) in the message, since docs and tests key
 on it; the fix, which used to follow ` — `, is the HINT.
 
 ## Provenance
