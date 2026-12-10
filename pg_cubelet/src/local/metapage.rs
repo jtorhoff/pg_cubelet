@@ -45,8 +45,10 @@
 //!
 //! Within format 3 the word's second byte is the **list page layout** ([`LAYOUT_VERSION`]): 0 is the
 //! record-major pages of the 0.10 snapshots before page blocks, 1 the byte-interleaved code blocks
-//! (`pages.rs`). Format 3 stays the format the release ships; a native index of an older layout is
-//! refused exactly like an older format (REINDEX), a newer one like a newer format.
+//! with each array packed to `n_in_page` records, 2 each array with a full page's slots, so an insert
+//! writes its record in place (`pages.rs`). Format 3 stays the format the release ships; a native
+//! index of an older layout is refused exactly like an older format (REINDEX), a newer one like a
+//! newer format.
 //!
 //! Format 3 adds the codec fields: `code_bits` (in the slot `k_bits` had: the width of a code, now
 //! always `D`, the dimension padded to 64 and to at least 256), `rotation_rounds` (4) and `bq_bits` (4, bits per query
@@ -227,7 +229,7 @@ pub(crate) const FORMAT_VERSION: u32 = 3;
 pub(crate) const FORMAT_OFFSET: usize = 84;
 /// The list page layout this build writes and reads within format 3 (module docs): the second byte of
 /// the format word.
-pub(crate) const LAYOUT_VERSION: u32 = 1;
+pub(crate) const LAYOUT_VERSION: u32 = 2;
 
 /// What the format word of block 0 says: the format version and, within it, the list page layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1689,7 +1691,7 @@ mod tests {
     #[test]
     fn the_layout_rides_in_the_second_byte_of_the_format_word() {
         assert_eq!(Stored::CURRENT, at(3, LAYOUT_VERSION));
-        assert_eq!(Stored::CURRENT.word(), 3 | 1 << 8);
+        assert_eq!(Stored::CURRENT.word(), 3 | 2 << 8);
         for (word, format, layout) in [
             (0, 1, 0),
             (1, 1, 0),
@@ -1702,19 +1704,21 @@ mod tests {
         ] {
             assert_eq!(Stored::from_word(word), at(format, layout), "{word:#x}");
         }
-        for stored in [Stored::CURRENT, at(3, 0), at(2, 0), at(3, 2)] {
+        for stored in [Stored::CURRENT, at(3, 0), at(3, 1), at(2, 0), at(3, 3)] {
             assert_eq!(Stored::from_word(stored.word()), stored);
         }
     }
 
     #[test]
-    fn a_native_index_of_the_pre_block_page_layout_needs_a_reindex_a_newer_one_is_not_readable() {
-        let old_layout = at(3, 0);
-        assert!(old_layout.is_older() && !old_layout.is_newer());
-        assert!(format_needs_reindex(old_layout, Some(Mode::Local)));
-        assert!(!format_needs_reindex(old_layout, Some(Mode::Remote)));
-        assert!(at(3, 2).is_newer() && !at(3, 2).is_older());
-        assert!(at(4, 0).is_newer() && !at(3, 1).is_newer() && !at(3, 1).is_older());
+    fn a_native_index_of_an_older_page_layout_needs_a_reindex_a_newer_one_is_not_readable() {
+        // 0: record-major pages; 1: arrays packed to the page's record count.
+        for old_layout in [at(3, 0), at(3, 1)] {
+            assert!(old_layout.is_older() && !old_layout.is_newer());
+            assert!(format_needs_reindex(old_layout, Some(Mode::Local)));
+            assert!(!format_needs_reindex(old_layout, Some(Mode::Remote)));
+        }
+        assert!(at(3, 3).is_newer() && !at(3, 3).is_older());
+        assert!(at(4, 0).is_newer() && !at(3, 2).is_newer() && !at(3, 2).is_older());
         assert!(!meta(Mode::Local, 3, 8).needs_reindex());
         assert!(
             MetaPage {
@@ -1752,7 +1756,8 @@ mod tests {
         );
         assert_eq!(describe_format(None), (None, false));
         assert_eq!(describe_format(Some((at(3, 0), native))), (Some(3), false));
-        assert_eq!(describe_format(Some((at(3, 2), native))), (Some(3), false));
+        assert_eq!(describe_format(Some((at(3, 1), native))), (Some(3), false));
+        assert_eq!(describe_format(Some((at(3, 3), native))), (Some(3), false));
         assert_eq!(describe_format(Some((at(3, 0), remote))), (Some(3), false));
     }
 
@@ -2088,7 +2093,12 @@ mod tests {
         assert_eq!(
             old_format_message("docs_idx", at(3, 0)),
             "pg_cubelet index 'docs_idx' has format version 3 with page layout 0 (this build reads \
-             layout 1): REINDEX it"
+             layout 2): REINDEX it"
+        );
+        assert_eq!(
+            old_format_message("docs_idx", at(3, 1)),
+            "pg_cubelet index 'docs_idx' has format version 3 with page layout 1 (this build reads \
+             layout 2): REINDEX it"
         );
     }
 

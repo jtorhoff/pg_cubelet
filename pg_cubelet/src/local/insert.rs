@@ -10,7 +10,8 @@
 //! or extend the chain with a fresh page when the last one is full. The
 //! append is ONE GenericXLog record touching at most TWO pages (the plan's
 //! design claim, verified here: in-place append registers only the last page
-//! — full image, since the columnar arrays all shift; chain extension
+//! — delta, since the arrays sit at fixed offsets (page layout 2) and only the
+//! new record's slots change; chain extension
 //! registers the old last page — delta, only its `next_block` word changes —
 //! plus the fresh page), comfortably inside `MAX_GENERIC_XLOG_PAGES` (4).
 //!
@@ -314,8 +315,7 @@ unsafe fn relation_name(index: pg_sys::Relation) -> String {
 }
 
 /// Walks `head`'s chain to the current tail and appends one record there —
-/// in place if the tail has room (one page, full image: every columnar array
-/// shifts), else by extending the chain (two pages, one record: the old
+/// in place if the tail has room (one page, delta: the record's slots), else by extending the chain (two pages, one record: the old
 /// tail's `next_block` word — delta — plus the fresh `P_NEW` page). See the
 /// module docstring's concurrency section for the locking discipline.
 unsafe fn append_to_chain(
@@ -326,7 +326,8 @@ unsafe fn append_to_chain(
     record: &ListRecord<'_>,
 ) {
     unsafe {
-        let capacity = pages::list_entries_per_page(code_bytes, has_filter);
+        let geometry = pages::Geometry::new(code_bytes, has_filter);
+        let capacity = geometry.capacity;
         let max_hops = metapage::max_chain_hops(index);
         let mut hops = 0u64;
         let mut block = head;
@@ -376,10 +377,43 @@ unsafe fn append_to_chain(
                 continue;
             }
 
+            if list_page.n > 0 && list_page.n < capacity {
+                // In-place append: the arrays sit at fixed offsets (page layout 2), so only the new
+                // record's slots and the count change: a delta record, not a page image. The slots
+                // must lie below `pd_lower`: generic WAL zeroes the hole above it, which would drop
+                // the record with no error.
+                let lower = (*(page as *const pg_sys::PageHeaderData)).pd_lower as usize;
+                let needed = pages::CONTENTS_OFFSET + geometry.layout(list_page.n + 1).end;
+                if lower < needed {
+                    pg_sys::UnlockReleaseBuffer(buffer);
+                    crate::errors::corrupt!(
+                        index,
+                        "pg_cubelet: corrupt list page at block {block} — pd_lower {lower} ends \
+                         before its arrays ({needed})"
+                    );
+                }
+                let state = pg_sys::GenericXLogStart(index);
+                let new_page = pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
+                let contents = std::slice::from_raw_parts_mut(
+                    pg_sys::PageGetContents(new_page) as *mut u8,
+                    metapage::usable_page_bytes(),
+                );
+                if let Err(problem) = pages::append_in_place(contents, &geometry, record) {
+                    pg_sys::GenericXLogAbort(state);
+                    pg_sys::UnlockReleaseBuffer(buffer);
+                    crate::errors::corrupt!(
+                        index,
+                        "pg_cubelet: corrupt list page at block {block} — {problem}"
+                    );
+                }
+                pg_sys::GenericXLogFinish(state);
+                pg_sys::UnlockReleaseBuffer(buffer);
+                return;
+            }
+
             if list_page.n < capacity {
-                // In-place append: rebuild the page body with n+1 records
-                // (the columnar arrays all shift) — one page, full image,
-                // same shape as `vacuum::sweep_page`'s compaction rewrite.
+                // An empty tail (VACUUM emptied it): its arrays are not laid out yet, so write the
+                // page whole, as `vacuum::sweep_page`'s compaction rewrite does.
                 let mut appended = ListBody::with_capacity(has_filter, code_bytes, list_page.n + 1);
                 for i in 0..list_page.n {
                     appended.push(&list_page.record(i));
@@ -472,6 +506,35 @@ unsafe fn write_body(page: pg_sys::Page, body: &[u8]) {
         std::ptr::copy_nonoverlapping(body.as_ptr(), dest, body.len());
         let header = page as *mut pg_sys::PageHeaderData;
         (*header).pd_lower += body.len() as u16;
+    }
+}
+
+/// Sets the `pd_lower` of page `block` (WAL-logged): lets a test give a list page a header that ends
+/// before its arrays.
+#[cfg(feature = "pg_test")]
+pub(crate) unsafe fn test_set_pd_lower(
+    index: pg_sys::Relation,
+    block: pg_sys::BlockNumber,
+    lower: u16,
+) {
+    unsafe {
+        let buffer = pg_sys::ReadBufferExtended(
+            index,
+            pg_sys::ForkNumber::MAIN_FORKNUM,
+            block,
+            pg_sys::ReadBufferMode::RBM_NORMAL,
+            std::ptr::null_mut(),
+        );
+        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
+        let state = pg_sys::GenericXLogStart(index);
+        let page = pg_sys::GenericXLogRegisterBuffer(
+            state,
+            buffer,
+            pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
+        );
+        (*(page as *mut pg_sys::PageHeaderData)).pd_lower = lower;
+        pg_sys::GenericXLogFinish(state);
+        pg_sys::UnlockReleaseBuffer(buffer);
     }
 }
 

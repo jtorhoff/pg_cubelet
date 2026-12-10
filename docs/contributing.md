@@ -71,7 +71,8 @@ has to follow the restart immediately. Within a cycle:
   a runbook step.
   While a format is unreleased, a change to its list pages bumps `LAYOUT_VERSION` instead, the second byte
   of the same word (pg_pinecone 0.10's format 3 has layout 1: byte-interleaved code blocks; layout 0 is the record-major
-  pages of the development snapshots): the refusals are the older format's, with the layout in the message
+  pages of the development snapshots; pg_cubelet 0.1.0 writes layout 2, each array with a full page's slots:
+  format 3 shipped in pg_pinecone, but pg_cubelet reads no pg_pinecone index, so it counts as unreleased here): the refusals are the older format's, with the layout in the message
   (`Stored::is_older`), and no format number is spent. Once a format ships, a layout change takes a new one.
 - A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is
   idempotent and adds missing opclasses, with the new library: the update runs after the restart). Existing

@@ -13,18 +13,19 @@
 //! [`crate::local::metapage::INVALID_BLOCK`] for an empty list) +
 //! `list_count: u32` (informational — the list's total live vector count).
 //!
-//! **List page** (format 3, page layout 1; one list's records, chained across as many pages as needed):
+//! **List page** (format 3, page layout 2; one list's records, chained across as many pages as needed):
 //! `ListPageHeader` (`next_block: u32`, `n_in_page: u32`, 8 bytes), padding up to [`CODES_OFFSET`], then
-//! page-local arrays of `n_in_page` elements (the codes in whole blocks), in this order:
+//! page-local arrays of `cap` (the page's capacity) elements, the first `n_in_page` live (the codes in
+//! whole blocks), in this order:
 //! ```text
-//! codes   blocks * lanes * D/8 bytes   RaBitQ codes in blocks of `lanes` records (below)
-//! rnorm   n * f32                      |x - c|, the residual norm
-//! dot     n * f32                      |o'|_1 / sqrt(D), the estimator's correction factor
-//! rc      n * f32                      <x - c, c>, the centroid term of the inner-product keys
-//! pb      n * u16                      popcount of the code (the estimator's `pb`)
-//! tids    n * 6 bytes                  heap block u32 + offset u16
-//! fvals   n * i64                      filtered indexes only: the filter value (int kinds raw, text its FNV hash)
-//! fnulls  n * u8                       filtered indexes only: 1 = the filter column was NULL (then fval is 0)
+//! codes   blocks(cap) * lanes * D/8 bytes   RaBitQ codes in blocks of `lanes` records (below)
+//! rnorm   cap * f32                         |x - c|, the residual norm
+//! dot     cap * f32                         |o'|_1 / sqrt(D), the estimator's correction factor
+//! rc      cap * f32                         <x - c, c>, the centroid term of the inner-product keys
+//! pb      cap * u16                         popcount of the code (the estimator's `pb`)
+//! tids    cap * 6 bytes                     heap block u32 + offset u16
+//! fvals   cap * i64                         filtered indexes only: the filter value (int kinds raw, text its FNV hash)
+//! fnulls  cap * u8                          filtered indexes only: 1 = the filter column was NULL (then fval is 0)
 //! ```
 //! A block holds `lanes` records (64, 32 or 16: [`Geometry`] picks the width that fits the most records
 //! on a page; 64 up to 832 dimensions) and is byte-interleaved: byte `j` of record `r` of block `b` is at
@@ -32,7 +33,10 @@
 //! block (`kernel.rs`, FastScan). The last block is zero-padded: its dead lanes are not counted in
 //! `n_in_page`, which counts live records only, and hold the zero code. The codes start at
 //! [`CODES_OFFSET`], where every row of a 64-lane block is one cache line of a page-aligned buffer.
-//! VACUUM compacts every array together and rebuilds the blocks; an insert rewrites the page.
+//! Page layout 2: each array has room for a full page's records, at offsets that do not depend on
+//! `n_in_page` (the unused slots are zero), so an insert writes its record's slots in place and WAL
+//! logs those bytes rather than the page.
+//! VACUUM compacts every array together and rebuilds the blocks.
 //!
 //! The filter value lives *alongside* the code on the same page — not in a sidecar relation/fork —
 //! so mode H can skip non-qualifying records before scoring them and mode L can collect
@@ -208,20 +212,23 @@ impl Geometry {
         n.div_ceil(self.lanes)
     }
 
-    /// Byte offsets of the arrays of a page holding `n` records.
+    /// Byte offsets of the arrays of a page holding `n` records. Each array has room for a full
+    /// page's records, so its offsets do not depend on `n` up to the capacity: an append writes one
+    /// slot of each in place ([`append_in_place`]) rather than shifting them all.
     pub(crate) fn layout(&self, n: usize) -> ListLayout {
+        let slots = n.max(self.capacity);
         let codes_off = CODES_OFFSET;
-        let rnorm_off = codes_off + self.blocks(n) * self.block_bytes();
-        let dot_off = rnorm_off + n * SCALAR_SIZE;
-        let rc_off = dot_off + n * SCALAR_SIZE;
-        let pb_off = rc_off + n * SCALAR_SIZE;
-        let tids_off = pb_off + n * PB_SIZE;
-        let fvals_off = tids_off + n * TID_SIZE;
-        let fnulls_off = fvals_off + n * FILTER_VALUE_SIZE;
+        let rnorm_off = codes_off + self.blocks(slots) * self.block_bytes();
+        let dot_off = rnorm_off + slots * SCALAR_SIZE;
+        let rc_off = dot_off + slots * SCALAR_SIZE;
+        let pb_off = rc_off + slots * SCALAR_SIZE;
+        let tids_off = pb_off + slots * PB_SIZE;
+        let fvals_off = tids_off + slots * TID_SIZE;
+        let fnulls_off = fvals_off + slots * FILTER_VALUE_SIZE;
         let end = if n == 0 {
             LIST_HEADER_SIZE
         } else if self.has_filter {
-            fnulls_off + n * FILTER_FLAG_SIZE
+            fnulls_off + slots * FILTER_FLAG_SIZE
         } else {
             fvals_off
         };
@@ -344,8 +351,7 @@ impl ListBody {
         self.rnorm.extend_from_slice(&r.rnorm.to_le_bytes());
         self.dot.extend_from_slice(&r.dot.to_le_bytes());
         self.rc.extend_from_slice(&r.rc.to_le_bytes());
-        let pb: u32 = r.code.iter().map(|b| b.count_ones()).sum();
-        self.pb.extend_from_slice(&(pb as u16).to_le_bytes());
+        self.pb.extend_from_slice(&popcount(&r.code).to_le_bytes());
         self.tids.extend_from_slice(&r.tid.0.to_le_bytes());
         self.tids.extend_from_slice(&r.tid.1.to_le_bytes());
         if self.geo.has_filter {
@@ -354,34 +360,87 @@ impl ListBody {
         }
     }
 
-    /// The bytes to write at `PageGetContents`: header, padding, then the arrays in order.
+    /// The bytes to write at `PageGetContents`: the header, then each array at its offset, the
+    /// unused slots zero.
     pub(crate) fn finish(self, next_block: u32) -> Vec<u8> {
-        let end = if self.n == 0 {
-            LIST_HEADER_SIZE
-        } else {
-            self.geo.layout(self.n as usize).end
-        };
-        let mut body = Vec::with_capacity(end);
-        body.extend_from_slice(&next_block.to_le_bytes());
-        body.extend_from_slice(&self.n.to_le_bytes());
+        let l = self.geo.layout(self.n as usize);
+        let mut body = vec![0; l.end];
+        body[..4].copy_from_slice(&next_block.to_le_bytes());
+        body[4..8].copy_from_slice(&self.n.to_le_bytes());
         if self.n > 0 {
-            body.resize(CODES_OFFSET, 0);
-            for array in [
-                &self.codes,
-                &self.rnorm,
-                &self.dot,
-                &self.rc,
-                &self.pb,
-                &self.tids,
-                &self.fvals,
-                &self.fnulls,
+            for (off, array) in [
+                (l.codes_off, &self.codes),
+                (l.rnorm_off, &self.rnorm),
+                (l.dot_off, &self.dot),
+                (l.rc_off, &self.rc),
+                (l.pb_off, &self.pb),
+                (l.tids_off, &self.tids),
+                (l.fvals_off, &self.fvals),
+                (l.fnulls_off, &self.fnulls),
             ] {
-                body.extend_from_slice(array);
+                // An unfiltered page's filter arrays are empty, their offsets past its end.
+                if array.is_empty() {
+                    continue;
+                }
+                body[off..off + array.len()].copy_from_slice(array);
             }
         }
-        debug_assert_eq!(body.len(), end);
         body
     }
+}
+
+/// The popcount of a code, its `pb`.
+fn popcount(code: &[u8]) -> u16 {
+    code.iter().map(|b| b.count_ones()).sum::<u32>() as u16
+}
+
+/// Appends `r` to the list page whose contents are `buf`, in place: slot `n` of each array and the
+/// header's count, nothing else, so a generic WAL delta logs about a record's worth of bytes. The
+/// page must hold at least one record (its arrays are laid out) and have room for one more.
+pub(crate) fn append_in_place(
+    buf: &mut [u8],
+    geo: &Geometry,
+    r: &ListRecord<'_>,
+) -> Result<(), String> {
+    let n = read_u32(buf, 4) as usize;
+    if n == 0 || n >= geo.capacity {
+        return Err(format!(
+            "append to a page of {n} records (capacity {})",
+            geo.capacity
+        ));
+    }
+    if r.code.len() != geo.code_bytes {
+        return Err(format!(
+            "a {}-byte code on a {}-byte page",
+            r.code.len(),
+            geo.code_bytes
+        ));
+    }
+    let l = geo.layout(n + 1);
+    if l.end > buf.len() {
+        return Err(format!(
+            "a {}-byte page holds no {}-byte layout",
+            buf.len(),
+            l.end
+        ));
+    }
+    let (lanes, block) = (geo.lanes, l.codes_off + n / geo.lanes * geo.block_bytes());
+    for (j, byte) in r.code.iter().enumerate() {
+        buf[block + j * lanes + n % lanes] = *byte;
+    }
+    let mut put = |off: usize, bytes: &[u8]| buf[off..off + bytes.len()].copy_from_slice(bytes);
+    put(l.rnorm_off + n * SCALAR_SIZE, &r.rnorm.to_le_bytes());
+    put(l.dot_off + n * SCALAR_SIZE, &r.dot.to_le_bytes());
+    put(l.rc_off + n * SCALAR_SIZE, &r.rc.to_le_bytes());
+    put(l.pb_off + n * PB_SIZE, &popcount(&r.code).to_le_bytes());
+    put(l.tids_off + n * TID_SIZE, &r.tid.0.to_le_bytes());
+    put(l.tids_off + n * TID_SIZE + 4, &r.tid.1.to_le_bytes());
+    if geo.has_filter {
+        put(l.fvals_off + n * FILTER_VALUE_SIZE, &r.fval.to_le_bytes());
+        put(l.fnulls_off + n * FILTER_FLAG_SIZE, &[r.fnull as u8]);
+    }
+    put(4, &((n + 1) as u32).to_le_bytes());
+    Ok(())
 }
 
 /// The scalars of one block, copied out of the page as native values.
@@ -844,11 +903,13 @@ mod tests {
     }
 
     #[test]
-    fn layout_arrays_follow_each_other_without_gaps() {
+    fn layout_arrays_sit_at_a_full_pages_offsets_whatever_the_count() {
         for (code_bytes, has_filter) in [(32, false), (96, true), (128, false), (256, true)] {
             let geo = Geometry::new(code_bytes, has_filter);
-            for n in [1, 2, geo.lanes - 1, geo.lanes, geo.lanes + 1, geo.capacity] {
-                let l = geo.layout(n);
+            let counts = [1, 2, geo.lanes - 1, geo.lanes, geo.lanes + 1, geo.capacity];
+            for count in counts.into_iter().filter(|&n| n <= geo.capacity) {
+                let l = geo.layout(count);
+                let n = geo.capacity;
                 let blocks = n.div_ceil(geo.lanes);
                 assert_eq!(l.codes_off, CODES_OFFSET);
                 assert_eq!(l.rnorm_off, l.codes_off + blocks * geo.lanes * code_bytes);
@@ -863,8 +924,8 @@ mod tests {
                 } else {
                     l.tids_off + 6 * n
                 };
-                assert_eq!(l.end, end, "n = {n}");
-                assert_eq!(list_layout(n, code_bytes, has_filter).end, end);
+                assert_eq!(l.end, end, "{count} records");
+                assert_eq!(list_layout(count, code_bytes, has_filter).end, end);
             }
             assert_eq!(geo.layout(0).end, LIST_HEADER_SIZE);
         }
@@ -950,6 +1011,44 @@ mod tests {
     }
 
     #[test]
+    fn an_append_in_place_writes_the_page_the_writer_would() {
+        for code_bytes in [32, 96, 128, 256] {
+            for has_filter in [false, true] {
+                let geo = Geometry::new(code_bytes, has_filter);
+                let mut page = page_with(&body_of(1, code_bytes, has_filter, 77));
+                for n in 1..geo.capacity {
+                    append_in_place(
+                        &mut page.0[..USABLE],
+                        &geo,
+                        &record_of(n, code_bytes, has_filter),
+                    )
+                    .expect("room for one more");
+                    let want = body_of(n + 1, code_bytes, has_filter, 77);
+                    assert_eq!(
+                        &page.0[..want.len()],
+                        &want[..],
+                        "D/8 = {code_bytes}, n = {n}"
+                    );
+                    assert!(page.0[want.len()..].iter().all(|&b| b == 0));
+                }
+                let full = append_in_place(
+                    &mut page.0[..USABLE],
+                    &geo,
+                    &record_of(0, code_bytes, has_filter),
+                );
+                assert!(full.is_err(), "a full page takes no more");
+                let mut empty = page_with(&body_of(0, code_bytes, has_filter, 77));
+                let none = append_in_place(
+                    &mut empty.0[..USABLE],
+                    &geo,
+                    &record_of(0, code_bytes, has_filter),
+                );
+                assert!(none.is_err(), "an empty page has no arrays laid out");
+            }
+        }
+    }
+
+    #[test]
     fn a_page_round_trips_through_the_writer_and_the_reader() {
         for code_bytes in [32, 96, 128, 256] {
             for has_filter in [false, true] {
@@ -1032,7 +1131,11 @@ mod tests {
             });
         }
         let bytes = body.finish(0x0102_0304);
-        assert_eq!(bytes.len(), 40 + 32 * 32 + 3 * 12 + 3 * 2 + 3 * 6);
+        // A full page: 150 records of 20 bytes beside 5 blocks of 32 codes (40 + 5 * 1024 + 150 * 20
+        // fits 8168 bytes; a sixth block leaves room for 99 records, fewer than five blocks hold).
+        let slots = 150;
+        assert_eq!(geo.capacity, slots);
+        assert_eq!(bytes.len(), 40 + 5 * 32 * 32 + slots * 20);
         assert_eq!(&bytes[0..4], &0x0102_0304u32.to_le_bytes());
         assert_eq!(&bytes[4..8], &3u32.to_le_bytes());
         assert!(
@@ -1050,22 +1153,32 @@ mod tests {
             bytes[40 + 3..40 + 32].iter().all(|b| *b == 0),
             "dead lanes of row 0 are zero"
         );
-        let rnorm = 40 + 32 * 32;
+        assert!(
+            bytes[40 + 32 * 32..40 + 5 * 32 * 32]
+                .iter()
+                .all(|b| *b == 0),
+            "the unused blocks are zero"
+        );
+        let rnorm = 40 + 5 * 32 * 32;
         assert_eq!(&bytes[rnorm + 4..rnorm + 8], &2.5f32.to_le_bytes());
-        let dot = rnorm + 12;
+        let dot = rnorm + 4 * slots;
         assert_eq!(&bytes[dot..dot + 4], &0.75f32.to_le_bytes());
-        let rc = dot + 12;
+        let rc = dot + 4 * slots;
         assert_eq!(&bytes[rc + 8..rc + 12], &(-2.0f32).to_le_bytes());
-        let pb = rc + 12;
+        let pb = rc + 4 * slots;
         let pb0: u32 = (0..32u32).map(|j| (j as u8).count_ones()).sum();
         assert_eq!(&bytes[pb..pb + 2], &(pb0 as u16).to_le_bytes());
-        let tids = pb + 6;
+        let tids = pb + 2 * slots;
         assert_eq!(
             &bytes[tids + 6..tids + 10],
             &(0x0A0B_0C0D_u32 + 1).to_le_bytes()
         );
         assert_eq!(&bytes[tids + 10..tids + 12], &8u16.to_le_bytes());
-        assert_eq!(bytes.len(), tids + 18);
+        assert!(
+            bytes[tids + 18..].iter().all(|b| *b == 0),
+            "the unused slots are zero"
+        );
+        assert_eq!(bytes.len(), tids + 6 * slots);
     }
 
     /// The page image is a function of its record sequence alone: rebuilding it after an append or
@@ -1185,13 +1298,15 @@ mod tests {
     fn a_buffer_shorter_than_the_arrays_it_claims_is_refused() {
         let body = body_of(100, 32, false, 0);
         let page = page_with(&body);
-        for len in [LIST_HEADER_SIZE, 40, 500, body.len() - 1] {
+        // The last array a page of 100 records reads is the TIDs, 100 of the page's slots.
+        let tids_end = Geometry::new(32, false).layout(100).tids_off + 100 * TID_SIZE;
+        for len in [LIST_HEADER_SIZE, 40, 500, tids_end - 1] {
             assert!(
                 ListPage::parse(&page.0[..len], 32, false).is_err(),
                 "a {len}-byte buffer cannot hold 100 records"
             );
         }
-        assert!(ListPage::parse(&page.0[..body.len()], 32, false).is_ok());
+        assert!(ListPage::parse(&page.0[..tids_end], 32, false).is_ok());
     }
 
     /// Everything a reader may do with a page that parsed.
