@@ -6542,6 +6542,23 @@ mod tests {
         }
     }
 
+    /// A remote-built index is refused by name whatever its metric byte holds: the byte is never
+    /// decoded for it.
+    #[pg_test]
+    fn a_remote_index_with_an_unknown_metric_byte_is_still_refused_by_name() {
+        let table = "meta_remote_bad_metric";
+        am_format_native(table, false);
+        let index = format!("{table}_idx");
+        am_format_mark_remote(&index);
+        unsafe {
+            let rel = pg_sys::RelationIdGetRelation(am_format_oid(&index));
+            crate::local::metapage::test_write_metric(rel, 9);
+            pg_sys::RelationClose(rel);
+        }
+        let error = sql_error(&format!("SELECT * FROM cubelet.index_drift('{index}')"));
+        assert_sql_error(&error, "55000", &["was built by the remote engine"]);
+    }
+
     /// A heap row whose vector has another dimension than the index is 22000, and the hint's ctid
     /// selects the row even after a HOT update moved it off the index entry's TID.
     #[pg_test]
@@ -6555,6 +6572,8 @@ mod tests {
         };
         let index = format!("{table}_idx");
         run_sql(&format!("ALTER TABLE {table} ADD COLUMN note text"));
+        // Inserts leave half of each page free, so the HOT update below fits beside the row.
+        run_sql(&format!("ALTER TABLE {table} SET (fillfactor = 50)"));
         // Only a corrupt catalog lets a 3-element vector into the column, and only an index that
         // is not ready for inserts lets the row past `aminsert`'s own dimension check.
         run_sql(&format!(
@@ -6572,9 +6591,18 @@ mod tests {
         ));
         let root = ctid(100000);
         // HOT: `note` is not indexed (a non-HOT update would reach `aminsert` and fail there).
-        run_sql(&format!(
-            "UPDATE {table} SET note = 'moved' WHERE id = 100000"
-        ));
+        PgTryBuilder::new(|| {
+            run_sql(&format!(
+                "UPDATE {table} SET note = 'moved' WHERE id = 100000"
+            ))
+        })
+        .catch_others(|caught| {
+            panic!(
+                "fixture: the update must be HOT, with room on the page: {:?}",
+                sql_error_of_caught(caught)
+            )
+        })
+        .execute();
         let live = ctid(100000);
         assert_ne!(root, live, "the update wrote a new version");
 
@@ -6615,11 +6643,24 @@ mod tests {
     fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
         install_am_opclasses();
         run_sql("CREATE DOMAIN ambuild_vec AS vector(4)");
-        run_sql("CREATE TABLE ambuild_domain (id bigint, embedding ambuild_vec)");
-        let error =
-            sql_error("CREATE INDEX ON ambuild_domain USING cubelet (embedding vector_l2_ops)");
-        assert_sql_error(&error, "42804", &["has type ambuild_vec, not vector"]);
-        assert_sql_hint(&error, "vector(n)");
+        run_sql("CREATE TABLE ambuild_domain (id bigint, embedding ambuild_vec, tenant int4)");
+        // With a filter column too: the domain is already first, so the hint is not the
+        // column-order one.
+        for key in ["", ", tenant"] {
+            let error = sql_error(&format!(
+                "CREATE INDEX ON ambuild_domain USING cubelet (embedding vector_l2_ops{key})"
+            ));
+            assert_sql_error(&error, "42804", &["has type ambuild_vec, not vector"]);
+            assert_sql_hint(&error, "vector(n)");
+            assert!(
+                !error
+                    .hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("FIRST column"),
+                "{key:?}: {error:?}"
+            );
+        }
     }
 
     #[pg_test]

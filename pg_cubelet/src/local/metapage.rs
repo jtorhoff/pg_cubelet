@@ -97,8 +97,12 @@ impl Mode {
     }
 }
 
-/// The metric byte, raised as a corrupt index when no build wrote it.
-fn metric_of(index: pg_sys::Relation, v: u8) -> Metric {
+/// The metric byte, raised as a corrupt index when no build wrote it. A remote-built index's is never
+/// read (it is refused by name first): `Metric::L2` is an inert placeholder, as for format 1.
+fn metric_of(index: pg_sys::Relation, mode: Mode, v: u8) -> Metric {
+    if !mode.is_native() {
+        return Metric::L2;
+    }
     Metric::try_from_u8(v).unwrap_or_else(|| {
         crate::errors::corrupt!(
             index,
@@ -816,9 +820,10 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                         raw.target_recall_bits,
                     ],
                 );
+                let mode = Mode::from_u8(index, raw.mode);
                 MetaPage {
-                    mode: Mode::from_u8(index, raw.mode),
-                    metric: metric_of(index, raw.metric),
+                    mode,
+                    metric: metric_of(index, mode, raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
                     dim: raw.dim,
@@ -871,9 +876,10 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                         raw.target_recall_bits,
                     ],
                 );
+                let mode = Mode::from_u8(index, raw.mode);
                 MetaPage {
-                    mode: Mode::from_u8(index, raw.mode),
-                    metric: metric_of(index, raw.metric),
+                    mode,
+                    metric: metric_of(index, mode, raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
                     dim: raw.dim,

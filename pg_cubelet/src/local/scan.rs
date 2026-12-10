@@ -1532,7 +1532,8 @@ unsafe fn fetch_vector_into(
                 out.len()
             ))
             .hint(format!(
-                "inspect the row: SELECT * FROM {table} WHERE ctid = '({block},{offset})'"
+                "inspect the row (its ctid as of this statement; an update since moves it): \
+                 SELECT * FROM {table} WHERE ctid = '({block},{offset})'"
             ))
             .raise();
         }
