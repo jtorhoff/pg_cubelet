@@ -12,13 +12,24 @@ Rust + [pgrx](https://github.com/pgcentralfoundation/pgrx), one crate: `pg_cubel
 
 ```bash
 ./scripts/install-pgvector.sh            # one-time: pgvector into the pgrx-managed Postgres
-cd pg_cubelet && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-./scripts/schema-snapshot.sh             # after a schema change: refresh pg_cubelet/sql/schema.sql (CI checks it; needs libpg_query 18.1.0)
+cd pg_cubelet && cargo pgrx test pg19 <filter>   # tests for what you touched (pg17, pg18 likewise)
+```
+
+The full suite takes ~45 min in the debug profile; leave it to CI (`--profile ci-test`) unless asked.
+
+Before pushing, run what CI runs:
+
+```bash
+cargo fmt --all -- --check
+python3 scripts/check-error-macros.py
+cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg19 -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg19,pg_cubelet/pg_test -- -D warnings
+./scripts/schema-snapshot.sh --check pg19   # after a schema change drop --check to refresh pg_cubelet/sql/schema.sql (needs libpg_query 18.1.0)
 ```
 
 CI required checks: `pgrx-tests-pg19`, `docker-pg19`, `lint`.
 Main requires green CI; don't merge red.
+Before opening a PR you **must** run `/code-review` locally on the branch and fix what it finds.
 
 Diagnosing an install: `SELECT * FROM cubelet.doctor()` lists version, preload, pgvector, operator
 classes, indexes this build cannot read, the worker and parked maintenance as `ok`/`warn`/`fail` with a
@@ -47,5 +58,10 @@ point at it.
 
 - Keep comments and PR text short; state the why in as few words as possible.
 - Match the surrounding code's idiom and comment density.
+- New behavior ships with a `#[pg_test]`; a bug fix ships with a test that fails without it.
+- User-facing changes get a `CHANGELOG.md` entry under Unreleased; a new SQL function or GUC also goes in
+  [docs/reference.md](docs/reference.md).
+- Scope narrowly: change what the task names and what breaks without it. List adjacent cleanups (tooling,
+  docs, CI) in the PR and ask before doing them.
 - See [docs/contributing.md](docs/contributing.md) for the upgrade-script authoring loop and
   the full schema-change checklist, and the [runbook](docs/runbook.md) for operational detail.
