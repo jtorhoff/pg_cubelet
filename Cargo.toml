@@ -6,7 +6,12 @@ members = ["pg_cubelet"]
 edition = "2024"
 license = "Apache-2.0"
 
-# CI test builds (`cargo pgrx test --profile ci-test`): the RaBitQ tests build and scan large indexes, hopeless at opt-level 0.
+# The RaBitQ tests build and scan large indexes, hopeless at opt-level 0: `cargo test` and
+# `cargo pgrx test` optimize this crate. Debug assertions and overflow checks stay on.
+[profile.dev.package.pg_cubelet]
+opt-level = 2
+
+# CI test builds (`cargo pgrx test --profile ci-test`): the same, with less debug info.
 [profile.ci-test]
 inherits = "dev"
 debug = "line-tables-only"

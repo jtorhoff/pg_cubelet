@@ -15,7 +15,7 @@ Rust + [pgrx](https://github.com/pgcentralfoundation/pgrx), one crate: `pg_cubel
 cd pg_cubelet && cargo pgrx test pg19 <filter>   # tests for what you touched (pg17, pg18 likewise)
 ```
 
-The full suite takes ~45 min in the debug profile; leave it to CI (`--profile ci-test`) unless asked.
+The dev profile builds `pg_cubelet` at opt-level 2 (debug assertions stay on), so the full suite takes ~4 min.
 
 Before pushing, run what CI runs:
 
