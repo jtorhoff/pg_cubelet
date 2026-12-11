@@ -82,7 +82,7 @@ const MODE_NATIVE: u8 = 0;
 
 /// Raises a corrupt index for a `mode` byte no build wrote.
 fn check_mode(
-    index: pg_sys::Relation,
+    index: Index,
     v: u8,
 ) {
     if v != MODE_NATIVE {
@@ -95,7 +95,7 @@ fn check_mode(
 
 /// The metric byte, raised as a corrupt index when no build wrote it.
 fn metric_of(
-    index: pg_sys::Relation,
+    index: Index,
     v: u8,
 ) -> Metric {
     Metric::try_from_u8(v).unwrap_or_else(|| {
@@ -126,7 +126,7 @@ pub(crate) enum FilterKind {
 
 impl FilterKind {
     pub(crate) fn from_u8(
-        index: pg_sys::Relation,
+        index: Index,
         v: u8,
     ) -> Self {
         match v {
@@ -841,13 +841,17 @@ pub(crate) struct AmCache {
 /// can never serve a stale metapage across a rebuild; the same
 /// assumption core btree/gin/gist already rely on for their own
 /// `rd_amcache` build-time caches.
-pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
-    unsafe {
-        if !(*index).rd_amcache.is_null() {
-            return (*((*index).rd_amcache as *const AmCache)).meta;
-        }
-
-        let payload = read_payload(Index::from_raw(index));
+pub(crate) fn read(index: Index) -> MetaPage {
+    let rel = pg_sys::Relation::from(index);
+    // SAFETY: a `cubelet` index's `rd_amcache` is null or the
+    // `AmCache` installed below.
+    if let Some(cached) =
+        unsafe { ((*rel).rd_amcache as *const AmCache).as_ref() }
+    {
+        return cached.meta;
+    }
+    {
+        let payload = read_payload(index);
         let version = tag_of(&payload);
 
         // A newer format is refused before any other field is
@@ -1016,18 +1020,22 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
         // function's own rustdoc). Directory starts uncached
         // (`dir_entries = 0`); `scan::cached_directory` upgrades the
         // payload in place on the first clustered scan.
-        let cached = pg_sys::MemoryContextAlloc(
-            (*index).rd_indexcxt,
-            std::mem::size_of::<AmCache>(),
-        ) as *mut AmCache;
-        std::ptr::write(
-            cached,
-            AmCache {
-                meta: result,
-                dir_entries: 0,
-            },
-        );
-        (*index).rd_amcache = cached as *mut std::ffi::c_void;
+        // SAFETY: an open relation's `rd_indexcxt`; the allocation
+        // is `AmCache`-sized and MAXALIGN'd.
+        unsafe {
+            let cached = pg_sys::MemoryContextAlloc(
+                (*rel).rd_indexcxt,
+                std::mem::size_of::<AmCache>(),
+            ) as *mut AmCache;
+            std::ptr::write(
+                cached,
+                AmCache {
+                    meta: result,
+                    dir_entries: 0,
+                },
+            );
+            (*rel).rd_amcache = cached as *mut std::ffi::c_void;
+        }
 
         result
     }
@@ -1038,7 +1046,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
 /// legitimately degenerate value) trivially pass every bound here, so
 /// this never rejects a genuinely-valid metapage of any version.
 fn validate_untrusted_fields(
-    index: pg_sys::Relation,
+    index: Index,
     meta: &MetaPage,
 ) {
     if let Some(problem) = untrusted_field_problem(meta) {
@@ -1161,24 +1169,13 @@ fn format_of(
     stored_of(payload, tag).map(|stored| stored.format)
 }
 
-/// The relation's name, for a refusal message.
-unsafe fn relation_name(index: pg_sys::Relation) -> String {
-    unsafe {
-        std::ffi::CStr::from_ptr(
-            (*(*index).rd_rel).relname.data.as_ptr(),
-        )
-    }
-    .to_string_lossy()
-    .into_owned()
-}
-
 /// Raises the `55000` refusal of an index in a format or page layout
 /// newer than this build's.
-unsafe fn refuse_format(
-    index: pg_sys::Relation,
+fn refuse_format(
+    index: Index,
     stored: Stored,
 ) -> ! {
-    let name = unsafe { relation_name(index) };
+    let name = index.name();
     let what = if stored.format > FORMAT_VERSION {
         format!(
             "format version {} (this build reads up to \
@@ -1230,11 +1227,11 @@ const OLD_FORMAT_HINT: &str =
 /// Raises `55000` for a native index older than this build reads: its
 /// codes are in a layout this build cannot score (scans, inserts and
 /// the engine switch refuse it). `stored` is [`MetaPage::stored`].
-pub(crate) unsafe fn refuse_old_format(
-    index: pg_sys::Relation,
+pub(crate) fn refuse_old_format(
+    index: Index,
     stored: Stored,
 ) -> ! {
-    let name = unsafe { relation_name(index) };
+    let name = index.name();
     crate::errors::error_with_code(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         old_format_message(&name, stored),
@@ -1245,11 +1242,11 @@ pub(crate) unsafe fn refuse_old_format(
 
 /// The same as a `WARNING`, for the callers that skip the index
 /// instead of failing (VACUUM, the maintenance readers, the planner).
-pub(crate) unsafe fn warn_old_format(
-    index: pg_sys::Relation,
+pub(crate) fn warn_old_format(
+    index: Index,
     stored: Stored,
 ) {
-    let name = unsafe { relation_name(index) };
+    let name = index.name();
     pgrx::pg_sys::panic::ErrorReport::new(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         old_format_message(&name, stored),

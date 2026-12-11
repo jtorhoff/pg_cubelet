@@ -394,7 +394,7 @@ fn opfamily_exists(name: &str) -> bool {
 /// by hand) has to, or a dump would carry them and a restore would
 /// meet them twice.
 fn join_extension(names: &[&str]) {
-    if names.is_empty() || unsafe { pg_sys::creating_extension } {
+    if names.is_empty() || crate::pg::creating_extension() {
         return;
     }
     let names: Vec<String> =
@@ -1025,7 +1025,9 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
         // back over `MAIN_FORKNUM`, so it only needs to look like "
         // freshly built, empty", never to carry real cluster/list
         // data of its own.
-        let meta = metapage::read(index);
+        let meta = metapage::read(
+            crate::local::buffer::Index::from_raw(index),
+        );
         metapage::write_init_fork_direct(
             index,
             &MetaPage {
@@ -1077,7 +1079,9 @@ unsafe extern "C-unwind" fn aminsert(
         if *isnull {
             return false;
         }
-        let meta = metapage::read(index);
+        let meta = metapage::read(
+            crate::local::buffer::Index::from_raw(index),
+        );
         refuse_unservable(index, &meta);
         crate::local::insert::aminsert_local(
             index, values, isnull, heap_tid, &meta,
@@ -1096,7 +1100,10 @@ unsafe fn refuse_unservable(
 ) {
     unsafe {
         if meta.needs_reindex() {
-            metapage::refuse_old_format(index, meta.stored());
+            metapage::refuse_old_format(
+                crate::local::buffer::Index::from_raw(index),
+                meta.stored(),
+            );
         }
     }
 }
@@ -1139,9 +1146,14 @@ unsafe extern "C-unwind" fn ambulkdelete(
     unsafe {
         let stats = ensure_stats(stats);
         let index = (*info).index;
-        let meta = metapage::read(index);
+        let meta = metapage::read(
+            crate::local::buffer::Index::from_raw(index),
+        );
         if meta.needs_reindex() {
-            metapage::warn_old_format(index, meta.stored());
+            metapage::warn_old_format(
+                crate::local::buffer::Index::from_raw(index),
+                meta.stored(),
+            );
             return stats;
         }
         // Should be unreachable in practice (Postgres always supplies
@@ -1195,7 +1207,10 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
         if let Some(format) = metapage::stale_native_format(
             crate::local::buffer::Index::from_raw((*info).index),
         ) {
-            metapage::warn_old_format((*info).index, format);
+            metapage::warn_old_format(
+                crate::local::buffer::Index::from_raw((*info).index),
+                format,
+            );
         }
         ensure_stats(stats)
     }
@@ -1235,7 +1250,12 @@ unsafe fn warn_unservable_once(
         warned.insert(unsafe { (*index).rd_id }.to_u32())
     });
     if first {
-        unsafe { metapage::warn_old_format(index, meta.stored()) }
+        unsafe {
+            metapage::warn_old_format(
+                crate::local::buffer::Index::from_raw(index),
+                meta.stored(),
+            )
+        }
     }
 }
 
@@ -1320,7 +1340,9 @@ unsafe extern "C-unwind" fn amcostestimate(
             disable(index_startup_cost, index_total_cost);
             return;
         }
-        let meta = metapage::read(index_rel);
+        let meta = metapage::read(
+            crate::local::buffer::Index::from_raw(index_rel),
+        );
         // An index this build cannot read cannot serve a scan: the
         // disabled cost sends the planner to another path (a
         // seqscan), with one WARNING per backend and index. Only the
@@ -1519,7 +1541,12 @@ unsafe extern "C-unwind" fn ambeginscan(
             pg_sys::RelationGetIndexScan(index, nkeys, norderbys);
         // Forced or chosen, a scan of an index this build cannot read
         // is an error, not a wrong answer.
-        refuse_unservable(index, &metapage::read(index));
+        refuse_unservable(
+            index,
+            &metapage::read(crate::local::buffer::Index::from_raw(
+                index,
+            )),
+        );
         // A plain `Box::into_raw` would be invisible to Postgres's
         // memory-context machinery: a scan that errors out mid-way
         // rather than reaching `amendscan` would leak the

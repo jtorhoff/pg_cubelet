@@ -2,12 +2,12 @@
 //! and WAL-logs them, but for `metapage::write_init_fork_direct`,
 //! whose init-fork page must bypass GenericXLog.
 //!
-//! An [`Index`] is made once, `unsafe`ly, where Postgres hands over
-//! the relation (the access-method callbacks, the SQL functions);
-//! everything below reads and writes pages through it without
-//! `unsafe`. A [`PageBuf`] is a pinned, locked page that unlocks and
-//! unpins on drop; an error leaves it to the transaction abort, as
-//! for C code. [`write`] and
+//! An [`Index`] is made `unsafe`ly where Postgres hands over the
+//! relation (the access-method callbacks), or safely from an
+//! [`OpenIndex`] (the SQL functions, the tests); everything below
+//! reads and writes pages through it without `unsafe`. A [`PageBuf`]
+//! is a pinned, locked page that unlocks and unpins on drop; an error
+//! leaves it to the transaction abort, as for C code. [`write`] and
 //! [`try_write`] change pages through one GenericXLog record: the
 //! closure edits the pages' working copies, which are applied and
 //! logged together when it returns (`Ok`), and discarded on `Err` or
@@ -19,18 +19,60 @@ use pgrx::pg_sys;
 
 use super::{metapage, pages};
 
-/// An open index relation the caller holds a lock on.
+/// An open `cubelet` index the caller holds a lock on, for `'rel`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Index {
+pub(crate) struct Index<'rel> {
     rel: pg_sys::Relation,
+    _rel: PhantomData<&'rel pg_sys::RelationData>,
 }
 
-impl Index {
+impl<'rel> Index<'rel> {
     /// # Safety
-    /// `rel` is an open relation that stays open, under a lock, while
-    /// this handle or any copy of it is used.
+    /// `rel` is an open `cubelet` index that stays open, under a
+    /// lock, for `'rel`.
     pub(crate) unsafe fn from_raw(rel: pg_sys::Relation) -> Self {
-        Index { rel }
+        Index {
+            rel,
+            _rel: PhantomData,
+        }
+    }
+
+    pub(crate) fn oid(self) -> pg_sys::Oid {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe { (*self.rel).rd_id }
+    }
+
+    /// The index's schema name.
+    pub(crate) fn schema(self) -> String {
+        // SAFETY: an open relation's `rd_rel`; `get_namespace_name`
+        // returns a palloc'd copy, or NULL for a schema dropped
+        // meanwhile.
+        unsafe {
+            let name = pg_sys::get_namespace_name(
+                (*(*self.rel).rd_rel).relnamespace,
+            );
+            if name.is_null() {
+                return String::new();
+            }
+            let copy = std::ffi::CStr::from_ptr(name)
+                .to_string_lossy()
+                .into_owned();
+            pg_sys::pfree(name.cast());
+            copy
+        }
+    }
+
+    /// The index's name, unqualified.
+    pub(crate) fn name(self) -> String {
+        // SAFETY: an open relation's `rd_rel` and its NUL-terminated
+        // name.
+        unsafe {
+            std::ffi::CStr::from_ptr(
+                (*(*self.rel).rd_rel).relname.data.as_ptr(),
+            )
+        }
+        .to_string_lossy()
+        .into_owned()
     }
 
     /// The relation's block count (main fork).
@@ -128,9 +170,55 @@ impl Index {
     }
 }
 
-impl From<Index> for pg_sys::Relation {
-    fn from(index: Index) -> Self {
+impl From<Index<'_>> for pg_sys::Relation {
+    fn from(index: Index<'_>) -> Self {
         index.rel
+    }
+}
+
+/// A `cubelet` index opened by OID under a lock; closed, and the
+/// lock released, on drop.
+pub(crate) struct OpenIndex {
+    rel: pg_sys::Relation,
+    lock: pg_sys::LOCKMODE,
+}
+
+impl OpenIndex {
+    /// Opens `oid` under `lock`: `None` if no such relation exists or
+    /// it is an index of another access method. Postgres raises if it
+    /// is not an index.
+    pub(crate) fn open(
+        oid: pg_sys::Oid,
+        lock: pg_sys::LOCKMODE,
+    ) -> Option<Self> {
+        // SAFETY: `try_index_open` takes any OID; an open relation's
+        // `rd_rel` is valid.
+        unsafe {
+            let rel = pg_sys::try_index_open(oid, lock);
+            if rel.is_null() {
+                return None;
+            }
+            let opened = OpenIndex { rel, lock };
+            let cubelet =
+                pg_sys::get_am_oid(c"cubelet".as_ptr(), false);
+            ((*(*rel).rd_rel).relam == cubelet).then_some(opened)
+        }
+    }
+
+    pub(crate) fn index(&self) -> Index<'_> {
+        // SAFETY: a `cubelet` index, open while `self` is borrowed.
+        unsafe { Index::from_raw(self.rel) }
+    }
+}
+
+impl Drop for OpenIndex {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The abort closes it.
+            return;
+        }
+        // SAFETY: opened by `open`.
+        unsafe { pg_sys::index_close(self.rel, self.lock) }
     }
 }
 

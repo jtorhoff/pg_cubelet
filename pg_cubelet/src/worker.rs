@@ -413,7 +413,7 @@ pub(crate) fn try_take_singleton_lock() -> bool {
         "SELECT pg_catalog.pg_try_advisory_lock($1, $2::INTEGER)",
         &[
             WORKER_LOCK_MAGIC.into(),
-            unsafe { pg_sys::MyDatabaseId }.into(),
+            crate::pg::current_database().into(),
         ],
     )
     .expect("pg_cubelet: worker singleton lock attempt failed")

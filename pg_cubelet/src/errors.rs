@@ -1,4 +1,6 @@
-use pgrx::{PgSqlErrorCode, pg_sys};
+use pgrx::PgSqlErrorCode;
+
+use crate::local::buffer::Index;
 
 /// A Postgres ERROR with a real SQLSTATE: the message says what is
 /// wrong, the HINT the next SQL to run. `error!()` (XX000) is for
@@ -71,22 +73,17 @@ shorthand! {
 
 /// `REINDEX INDEX <name>` for `index`, the HINT of every
 /// unreadable-index error.
-pub(crate) fn reindex_hint(
-    index: impl Into<pg_sys::Relation>
-) -> String {
-    // SAFETY: the caller holds `index` open; only its relname is
-    // read.
-    let rel = unsafe { pgrx::PgRelation::from_pg(index.into()) };
+pub(crate) fn reindex_hint(index: Index) -> String {
     let name = pgrx::spi::quote_qualified_identifier(
-        rel.namespace(),
-        rel.name(),
+        index.schema(),
+        index.name(),
     );
     format!("REINDEX INDEX {name}")
 }
 
 /// XX002 for a native index page the reader cannot trust.
 pub(crate) fn corrupt_index_error(
-    index: impl Into<pg_sys::Relation>,
+    index: Index,
     message: String,
 ) -> ! {
     corrupt_index(message).hint(reindex_hint(index)).raise()

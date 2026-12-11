@@ -844,7 +844,9 @@ pub(crate) unsafe fn amgettuple(
                 let index = (*scan).indexRelation;
                 let heap = (*scan).heapRelation;
                 let snapshot = (*scan).xs_snapshot;
-                let meta = metapage::read(index);
+                let meta = metapage::read(
+                    crate::local::buffer::Index::from_raw(index),
+                );
                 // Every path below indexes into per-record data sized
                 // by `meta.dim` (the rotation's padding, the exact-
                 // distance loops, the flat bootstrap's heap vectors)
@@ -1363,7 +1365,7 @@ pub(crate) unsafe fn cached_directory(
         // after the directory entries, at a fixed offset.
         let overflow = || -> ! {
             crate::errors::corrupt!(
-                index,
+                Index::from_raw(index),
                 "pg_cubelet: corrupt metapage — directory \
                  allocation size overflows (n_lists {}, dim {dim})",
                 meta.n_lists
@@ -1388,7 +1390,9 @@ pub(crate) unsafe fn cached_directory(
         // rules out.
         let mut cache = (*index).rd_amcache as *mut metapage::AmCache;
         if cache.is_null() {
-            metapage::read(index);
+            metapage::read(crate::local::buffer::Index::from_raw(
+                index,
+            ));
             cache = (*index).rd_amcache as *mut metapage::AmCache;
         }
         assert!(
@@ -2376,7 +2380,9 @@ unsafe fn restart_relaxed(
     restart: Restart,
 ) -> IvfCont {
     unsafe {
-        let meta = metapage::read(index);
+        let meta = metapage::read(
+            crate::local::buffer::Index::from_raw(index),
+        );
         let mut cont = IvfCont::begin(
             index,
             &meta,

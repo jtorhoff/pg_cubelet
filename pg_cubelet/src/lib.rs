@@ -14,6 +14,7 @@ mod errors;
 mod guard;
 mod local;
 mod maintain;
+mod pg;
 mod worker;
 
 ::pgrx::pg_module_magic!(name, version);
@@ -238,7 +239,16 @@ mod cubelet {
         // that path is now only ever reachable against a genuine
         // (corrupt) pg_cubelet index, never an arbitrary relation
         // this caller may have no read access to at all.
-        if !crate::maintain::is_pg_cubelet_am_index(&index) {
+        let open = index
+            .is_index()
+            .then(|| {
+                crate::local::buffer::OpenIndex::open(
+                    index.oid(),
+                    pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+                )
+            })
+            .flatten();
+        let Some(open) = open else {
             crate::errors::SqlError::new(
                 PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
                 format!(
@@ -249,23 +259,18 @@ mod cubelet {
             )
             .hint("CREATE INDEX ... USING cubelet first")
             .raise();
-        }
-        let rel = index.as_ptr();
-        let meta = crate::local::metapage::read(rel);
-        if meta.needs_reindex() {
-            unsafe {
-                crate::local::metapage::refuse_old_format(
-                    rel,
-                    meta.stored(),
-                )
-            };
-        }
-        let pages = unsafe {
-            crate::local::vacuum::debug_list_pages(
-                crate::local::buffer::Index::from_raw(rel),
-                &meta,
-            )
         };
+        let meta = crate::local::metapage::read(open.index());
+        if meta.needs_reindex() {
+            crate::local::metapage::refuse_old_format(
+                open.index(),
+                meta.stored(),
+            );
+        }
+        let pages = crate::local::vacuum::debug_list_pages(
+            open.index(),
+            &meta,
+        );
         TableIterator::new(pages)
     }
 
@@ -498,6 +503,17 @@ extension_sql!(
 #[cfg(feature = "pg_test")]
 #[pg_schema]
 mod tests {
+    /// Opens a `cubelet` index for a test, by OID.
+    fn open_index_oid(
+        oid: pg_sys::Oid
+    ) -> crate::local::buffer::OpenIndex {
+        crate::local::buffer::OpenIndex::open(
+            oid,
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        )
+        .expect("a cubelet index")
+    }
+
     use std::sync::Mutex;
 
     use pgrx::{pg_sys::submodules::panic::CaughtError, prelude::*};
@@ -836,15 +852,12 @@ mod tests {
         am_format_native("doctor_old", false);
         am_format_native("doctor_mode", false);
         am_format_set("doctor_old_idx", 2);
-        unsafe {
-            let rel = pg_sys::RelationIdGetRelation(am_format_oid(
-                "doctor_mode_idx",
-            ));
-            crate::local::metapage::test_write_mode(
-                crate::local::buffer::Index::from_raw(rel),
-                1,
-            );
-            pg_sys::RelationClose(rel);
+        {
+            let rel_open =
+                open_index_oid(am_format_oid("doctor_mode_idx"));
+            let rel = rel_open.index();
+            crate::local::metapage::test_write_mode(rel, 1);
+            drop(rel_open);
         }
         let (status, detail, hint) =
             doctor_check(&doctor_rows(), "index_format");
@@ -2133,19 +2146,20 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let sweep = unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let sweep = {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(
                 !meta.is_flat,
                 "fixture sanity: must be the clustered IVF path"
             );
             let stats = crate::local::vacuum::ambulkdelete_local(
-                crate::local::buffer::Index::from_raw(index),
+                index,
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
             stats
         };
         assert_eq!(
@@ -3280,15 +3294,16 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let sweep = unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let sweep = {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             let stats = crate::local::vacuum::ambulkdelete_local(
-                crate::local::buffer::Index::from_raw(index),
+                index,
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
             stats
         };
         assert_eq!(
@@ -3466,19 +3481,20 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             assert_eq!(meta.n_lists, 2, "fixture sanity: two lists");
             crate::local::build::test_overwrite_directory_entry(
-                crate::local::buffer::Index::from_raw(index),
+                index,
                 &meta,
                 1,
                 &q,
                 crate::local::metapage::INVALID_BLOCK,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         // nprobe = 1 (ceil(0.0001 * 2) = 1): the single probe slot
@@ -4627,8 +4643,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let sweep = unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let sweep = {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(
                 !meta.is_flat,
@@ -4639,11 +4656,11 @@ mod tests {
                 "fixture sanity: filtered index required"
             );
             let stats = crate::local::vacuum::ambulkdelete_local(
-                crate::local::buffer::Index::from_raw(index),
+                index,
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
             stats
         };
         assert_eq!(sweep.dead, expected_dead);
@@ -4923,10 +4940,11 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(oid);
+        {
+            let index_open = open_index_oid(oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
-            pg_sys::RelationClose(index);
+            drop(index_open);
             meta
         }
     }
@@ -6595,19 +6613,17 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             let hash = crate::local::pages::fnv1a64(b"lbl-1");
             assert!(
                 crate::local::vacuum::test_overwrite_filter_value(
-                    crate::local::buffer::Index::from_raw(index),
-                    &meta,
-                    tid,
-                    hash
+                    index, &meta, tid, hash
                 )
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         let analyze = format!(
@@ -8584,15 +8600,16 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let swept = unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let swept = {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             let stats = crate::local::vacuum::ambulkdelete_local(
-                crate::local::buffer::Index::from_raw(index),
+                index,
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead),
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
             stats
         };
         assert_eq!(
@@ -8724,14 +8741,13 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let poke = |to: u32| unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let poke = |to: u32| {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             crate::local::vacuum::test_set_next_block(
-                crate::local::buffer::Index::from_raw(index),
-                blkno,
-                to,
+                index, blkno, to,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         };
         poke(blkno);
         let corrupt = format!(
@@ -9070,15 +9086,11 @@ mod tests {
         for (table, write, byte, message) in cases {
             am_format_native(table, true);
             let index = format!("{table}_idx");
-            unsafe {
-                let rel = pg_sys::RelationIdGetRelation(
-                    am_format_oid(&index),
-                );
-                write(
-                    crate::local::buffer::Index::from_raw(rel),
-                    byte,
-                );
-                pg_sys::RelationClose(rel);
+            {
+                let rel_open = open_index_oid(am_format_oid(&index));
+                let rel = rel_open.index();
+                write(rel, byte);
+                drop(rel_open);
             }
             let error = sql_error(&format!(
                 r#"
@@ -9192,17 +9204,17 @@ mod tests {
                 offset.parse().unwrap(),
             ))
         };
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
             assert!(crate::local::vacuum::test_overwrite_tid(
-                crate::local::buffer::Index::from_raw(rel),
+                rel,
                 &meta,
                 tid_of(&ctid(1)),
                 tid_of(&root)
             ));
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
 
         Spi::run("SET enable_seqscan = OFF")
@@ -9950,14 +9962,14 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             // Well above MAX_N_LISTS (1_000_000).
             crate::local::metapage::test_corrupt_n_lists(
-                crate::local::buffer::Index::from_raw(index),
-                5_000_000,
+                index, 5_000_000,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
@@ -10043,15 +10055,13 @@ mod tests {
         offset: usize,
         value: u32,
     ) {
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(index));
+        {
+            let rel_open = open_index_oid(am_format_oid(index));
+            let rel = rel_open.index();
             crate::local::metapage::test_write_u32(
-                crate::local::buffer::Index::from_raw(rel),
-                offset,
-                value,
+                rel, offset, value,
             );
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
     }
 
@@ -10423,16 +10433,17 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             crate::local::scan::test_corrupt_directory_n_entries(
-                crate::local::buffer::Index::from_raw(index),
+                index,
                 meta.centroid_dir_start,
                 u32::MAX / 2,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         Spi::run("SET enable_seqscan = OFF")
@@ -10501,8 +10512,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             assert_ne!(
@@ -10511,11 +10523,11 @@ mod tests {
                 "fixture sanity: a filtered index has a stats page"
             );
             crate::local::stats::test_corrupt_n_entries(
-                crate::local::buffer::Index::from_raw(index),
+                index,
                 meta.stats_start,
                 u32::MAX,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         Spi::run("SET enable_seqscan = OFF")
@@ -10587,14 +10599,13 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
-            let heads = crate::local::vacuum::read_list_heads(
-                crate::local::buffer::Index::from_raw(index),
-                &meta,
-            );
+            let heads =
+                crate::local::vacuum::read_list_heads(index, &meta);
             let head = heads[0];
             assert_ne!(
                 head,
@@ -10604,11 +10615,9 @@ mod tests {
             // Self-loop: the list's own (only) page points its
             // `next_block` back at itself.
             crate::local::vacuum::test_set_next_block(
-                crate::local::buffer::Index::from_raw(index),
-                head,
-                head,
+                index, head, head,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         Spi::run("SET enable_seqscan = OFF")
@@ -12103,11 +12112,11 @@ mod tests {
         filtered: bool,
     ) -> RqPages {
         rq_assert_format_3(index);
-        let (dim, seed, directory, flat) = unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(index));
+        let (dim, seed, directory, flat) = {
+            let rel_open = open_index_oid(am_format_oid(index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
             (
                 meta.dim as usize,
                 meta.seed,
@@ -12967,18 +12976,18 @@ mod tests {
                 (block.parse().unwrap(), offset.parse().unwrap())
             })
             .collect();
-        let sweep = unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        let sweep = {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
             let stats = crate::local::vacuum::ambulkdelete_local(
-                crate::local::buffer::Index::from_raw(rel),
+                rel,
                 &meta,
                 crate::local::vacuum::dead_set_predicate(
                     dead_set.clone(),
                 ),
             );
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
             stats
         };
         assert_eq!(sweep.dead, dead_ids.len() as u64);
@@ -13326,11 +13335,11 @@ mod tests {
         );
         rq_assert_format_3(&index);
         let mut seen = 0;
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
-            let idx = crate::local::buffer::Index::from_raw(rel);
+            let idx = rel;
             for head in
                 crate::local::vacuum::read_list_heads(idx, &meta)
             {
@@ -13367,7 +13376,7 @@ mod tests {
                 }
                 seen += 1;
             }
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
         assert!(seen > 10, "several lists were checked: {seen}");
     }
@@ -13557,11 +13566,11 @@ mod tests {
              77)"
         ))
         .expect("create flat native index");
-        let is_flat = unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        let is_flat = {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let flat = crate::local::metapage::read(rel).is_flat;
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
             flat
         };
         assert!(
@@ -17425,19 +17434,18 @@ mod tests {
                 "#
             ))
             .expect("delete");
-            let sweep = unsafe {
-                let rel = pg_sys::RelationIdGetRelation(
-                    am_format_oid(&index),
-                );
+            let sweep = {
+                let rel_open = open_index_oid(am_format_oid(&index));
+                let rel = rel_open.index();
                 let meta = crate::local::metapage::read(rel);
                 let stats = crate::local::vacuum::ambulkdelete_local(
-                    crate::local::buffer::Index::from_raw(rel),
+                    rel,
                     &meta,
                     crate::local::vacuum::dead_set_predicate(
                         dead_set,
                     ),
                 );
-                pg_sys::RelationClose(rel);
+                drop(rel_open);
                 stats
             };
             assert_eq!(sweep.dead, ids.len() as u64);
@@ -17656,17 +17664,19 @@ mod tests {
             (b.parse().expect("block"), o.parse().expect("offset"))
         };
         unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
             assert!(
                 !meta.is_flat,
                 "a clustered index reads the directory"
             );
-            pg_sys::CacheInvalidateRelcache(rel);
+            // This test is about the raw relcache entry.
+            let raw = pg_sys::Relation::from(rel);
+            pg_sys::CacheInvalidateRelcache(raw);
             pg_sys::CommandCounterIncrement();
             assert!(
-                (*rel).rd_amcache.is_null(),
+                (*raw).rd_amcache.is_null(),
                 "the invalidation freed the cache"
             );
 
@@ -17687,13 +17697,13 @@ mod tests {
                 offset as u16,
             ));
             crate::local::insert::aminsert_local(
-                rel,
+                raw,
                 values.as_mut_ptr(),
                 isnull.as_mut_ptr(),
                 &mut tid,
                 &meta,
             );
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
         assert_eq!(
             records(),
@@ -17830,16 +17840,16 @@ mod tests {
         ))
         .expect("the list page")
         .expect("a block");
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             // The page header and the list header only.
             crate::local::insert::test_set_pd_lower(
-                crate::local::buffer::Index::from_raw(rel),
+                rel,
                 block as u32,
                 24 + 8,
             );
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
         let error = sql_error(&format!(
             r#"
@@ -17888,11 +17898,8 @@ mod tests {
         .expect("the list page")
         .expect("a block");
         let block = block as u32;
-        let idx = unsafe {
-            crate::local::buffer::Index::from_raw(
-                pg_sys::RelationIdGetRelation(am_format_oid(&index)),
-            )
-        };
+        let open = open_index_oid(am_format_oid(&index));
+        let idx = open.index();
         // The page header and the list header only.
         crate::local::insert::test_set_pd_lower(idx, block, 24 + 8);
 
@@ -17914,7 +17921,7 @@ mod tests {
             message.contains("out of range for slice of length 8"),
             "message = {message}"
         );
-        unsafe { pg_sys::RelationClose(idx.into()) };
+        drop(open);
     }
 
     /// An ERROR inside VACUUM's bulk-delete callback (C code, which
@@ -17942,14 +17949,9 @@ mod tests {
         }
 
         am_format_native("bulk_cb_error", false);
-        let rel = unsafe {
-            pg_sys::RelationIdGetRelation(am_format_oid(
-                "bulk_cb_error_idx",
-            ))
-        };
-        let idx =
-            unsafe { crate::local::buffer::Index::from_raw(rel) };
-        let meta = crate::local::metapage::read(rel);
+        let open = open_index_oid(am_format_oid("bulk_cb_error_idx"));
+        let idx = open.index();
+        let meta = crate::local::metapage::read(idx);
 
         let outcome: Result<(), String> =
             PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
@@ -17972,7 +17974,7 @@ mod tests {
             message.contains("invalid memory alloc request size"),
             "message = {message}"
         );
-        unsafe { pg_sys::RelationClose(rel) };
+        drop(open);
     }
 
     /// The whole scan against a record-major model: the pages

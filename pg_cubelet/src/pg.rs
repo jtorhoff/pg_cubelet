@@ -1,0 +1,107 @@
+//! Safe wrappers for the Postgres C functions and globals this crate
+//! uses that are sound for any argument: each takes plain values,
+//! raises on its own errors and returns no pointer into Postgres
+//! memory.
+
+use std::ffi::CString;
+
+use pgrx::pg_sys;
+
+/// The calling role (`GetUserId`).
+pub(crate) fn current_user() -> pg_sys::Oid {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::GetUserId() }
+}
+
+/// The current database (`MyDatabaseId`).
+pub(crate) fn current_database() -> pg_sys::Oid {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::MyDatabaseId }
+}
+
+/// Whether a `CREATE EXTENSION` or `ALTER EXTENSION UPDATE` script is
+/// running.
+pub(crate) fn creating_extension() -> bool {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::creating_extension }
+}
+
+/// The table `index` is on; Postgres raises if it is not an index.
+pub(crate) fn index_table(index: pg_sys::Oid) -> pg_sys::Oid {
+    // SAFETY: a syscache lookup by OID.
+    unsafe { pg_sys::IndexGetRelation(index, false) }
+}
+
+/// [`index_table`], `None` for an OID that is not an index.
+pub(crate) fn try_index_table(
+    index: pg_sys::Oid
+) -> Option<pg_sys::Oid> {
+    // SAFETY: a syscache lookup by OID.
+    let table = unsafe { pg_sys::IndexGetRelation(index, true) };
+    (table != pg_sys::InvalidOid).then_some(table)
+}
+
+/// Whether `role` owns relation `relid`, or is a member of its owner
+/// or superuser (`object_ownercheck`).
+pub(crate) fn owns_relation(
+    relid: pg_sys::Oid,
+    role: pg_sys::Oid,
+) -> bool {
+    // SAFETY: a syscache lookup by OIDs.
+    unsafe {
+        pg_sys::object_ownercheck(
+            pg_sys::RelationRelationId,
+            relid,
+            role,
+        )
+    }
+}
+
+/// The type of column `attnum` of `relid`, `InvalidOid` if none.
+pub(crate) fn column_type(
+    relid: pg_sys::Oid,
+    attnum: i16,
+) -> pg_sys::Oid {
+    // SAFETY: a syscache lookup.
+    unsafe { pg_sys::get_atttype(relid, attnum) }
+}
+
+/// The OID of schema `name`, `None` if none (or the name holds a
+/// NUL).
+pub(crate) fn schema_oid(name: &str) -> Option<pg_sys::Oid> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: a NUL-terminated name; `missing_ok`.
+    let oid =
+        unsafe { pg_sys::get_namespace_oid(name.as_ptr(), true) };
+    (oid != pg_sys::InvalidOid).then_some(oid)
+}
+
+/// The OID of relation `name` in schema `namespace`, `None` if none
+/// (or the name holds a NUL).
+pub(crate) fn relation_oid(
+    name: &str,
+    namespace: pg_sys::Oid,
+) -> Option<pg_sys::Oid> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: a NUL-terminated name.
+    let oid = unsafe {
+        pg_sys::get_relname_relid(name.as_ptr(), namespace)
+    };
+    (oid != pg_sys::InvalidOid).then_some(oid)
+}
+
+/// The `relkind` of `relid` (`'\0'` if none).
+pub(crate) fn relation_kind(relid: pg_sys::Oid) -> char {
+    // SAFETY: a syscache lookup by OID.
+    unsafe { pg_sys::get_rel_relkind(relid) as u8 as char }
+}
+
+/// Takes `lock` on `relid` if it is free now (to the end of the
+/// transaction).
+pub(crate) fn try_lock_relation(
+    relid: pg_sys::Oid,
+    lock: pg_sys::LOCKMODE,
+) -> bool {
+    // SAFETY: a lock-manager call by OID.
+    unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
+}
