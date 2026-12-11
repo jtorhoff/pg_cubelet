@@ -1,19 +1,24 @@
 //! Random orthonormal rotation `P` of the RaBitQ quantiser.
 //!
-//! Papers: Gao & Long, RaBitQ, SIGMOD 2024; Fino & Algazi, Unified matrix treatment of the fast
-//! Walsh-Hadamard transform, IEEE Trans. Computers 1976. Clean-room from the papers: no code from
+//! Papers: Gao & Long, RaBitQ, SIGMOD 2024; Fino & Algazi, Unified
+//! matrix treatment of the fast Walsh-Hadamard transform, IEEE Trans.
+//! Computers 1976. Clean-room from the papers: no code from
 //! any proprietary or third-party implementation.
 //!
-//! RaBitQ assumes a Haar-random rotation. This is the structured substitute of the JL literature:
-//! random signs followed by a Walsh-Hadamard transform (Ailon & Chazelle, the fast
-//! Johnson-Lindenstrauss transform, STOC 2006), repeated with fresh signs (the `HD1 HD2 HD3` blocks
-//! of Yu et al., Orthogonal random features, NeurIPS 2016), with a permutation between rounds
-//! (Le, Sarlos & Smola, Fastfood, ICML 2013) and `H_64` per 64-block so that `D` need not be a
-//! power of two. Orthonormal by construction; that it spreads structured inputs is what the tests
+//! RaBitQ assumes a Haar-random rotation. This is the structured
+//! substitute of the JL literature: random signs followed by a
+//! Walsh-Hadamard transform (Ailon & Chazelle, the fast
+//! Johnson-Lindenstrauss transform, STOC 2006), repeated with fresh
+//! signs (the `HD1 HD2 HD3` blocks of Yu et al., Orthogonal random
+//! features, NeurIPS 2016), with a permutation between rounds
+//! (Le, Sarlos & Smola, Fastfood, ICML 2013) and `H_64` per 64-block
+//! so that `D` need not be a power of two. Orthonormal by
+//! construction; that it spreads structured inputs is what the tests
 //! check.
 //!
-//! The construction is on-disk format (never stored, regenerated from the metapage seed, pinned by
-//! the golden tests): scalar f32, fixed evaluation order, no `mul_add`, no fast-math.
+//! The construction is on-disk format (never stored, regenerated from
+//! the metapage seed, pinned by the golden tests): scalar f32, fixed
+//! evaluation order, no `mul_add`, no fast-math.
 //! ```text
 //! D = max(256, ceil(d / 64) * 64)   rng = SplitMix64::for_domain(seed, rng::domain::ROTATION)
 //! per round r in 0..4: signs[r][i] = rng.next_sign() for i in 0..D, then perm[r] = identity(D)
@@ -22,13 +27,16 @@
 //!                   H_64 * block / 8 (Sylvester order, H[i][j] = (-1)^popcount(i & j));
 //!                   y[perm[r][i]] = x[i]; x = y
 //! ```
-//! The 1/8 is folded into the stored signs (a power of two, so the products are exact). The 64-point
-//! transform runs its stages in the order `h = 1, 2, 4, 8, 16, 32`.
+//! The 1/8 is folded into the stored signs (a power of two, so the
+//! products are exact). The 64-point transform runs its stages in the
+//! order `h = 1, 2, 4, 8, 16, 32`.
 //!
-//! Evaluation: the blocks are transformed side by side. Between rounds a value sits at `i * nb + b`
-//! (coordinate `i` of block `b`, `nb = D / 64`), so a stage is one vector add and subtract over
-//! contiguous floats, and the permutation tables point into that layout. The sums are the same, in
-//! the same order, as the per-block definition above, so the results are bit-identical to it.
+//! Evaluation: the blocks are transformed side by side. Between
+//! rounds a value sits at `i * nb + b` (coordinate `i` of block `b`,
+//! `nb = D / 64`), so a stage is one vector add and subtract over
+//! contiguous floats, and the permutation tables point into that
+//! layout. The sums are the same, in the same order, as the per-block
+//! definition above, so the results are bit-identical to it.
 
 use std::cell::RefCell;
 
@@ -36,19 +44,24 @@ use super::rng::{SplitMix64, domain};
 
 pub(crate) const BLOCK: usize = 64;
 pub(crate) const ROUNDS: usize = 4;
-/// The narrowest code: a column of fewer dimensions is zero-padded up to it.
+/// The narrowest code: a column of fewer dimensions is zero-padded up
+/// to it.
 pub(crate) const MIN_CODE_BITS: usize = 256;
 
-/// Rounds ping-pong between two buffers and the last must land in the caller's.
+/// Rounds ping-pong between two buffers and the last must land in the
+/// caller's.
 const _: () = assert!(ROUNDS.is_multiple_of(2));
 
-/// `1 / sqrt(BLOCK)`: a power of two, so folding it into the signs changes no rounding.
+/// `1 / sqrt(BLOCK)`: a power of two, so folding it into the signs
+/// changes no rounding.
 const BLOCK_SCALE: f32 = 0.125;
 
-/// `D`: code width, estimator dimension and the `D - 1` of the error bound. The dimension padded up
-/// to a whole 64-block and to at least [`MIN_CODE_BITS`]: the estimator's error shrinks with `sqrt(D)`
-/// whatever the dimension of the data (the padding is zeros, which the rotation spreads), so a column
-/// of 64 or 24 dimensions would rank worse than 0.9.0's 512-bit sketch on a 64-bit code.
+/// `D`: code width, estimator dimension and the `D - 1` of the error
+/// bound. The dimension padded up to a whole 64-block and to at least
+/// [`MIN_CODE_BITS`]: the estimator's error shrinks with `sqrt(D)`
+/// whatever the dimension of the data (the padding is zeros, which
+/// the rotation spreads), so a column of 64 or 24 dimensions would
+/// rank worse than 0.9.0's 512-bit sketch on a 64-bit code.
 pub(crate) fn padded_dim(d: usize) -> usize {
     (d.div_ceil(BLOCK) * BLOCK).max(MIN_CODE_BITS)
 }
@@ -56,20 +69,26 @@ pub(crate) fn padded_dim(d: usize) -> usize {
 pub(crate) struct Rotation {
     d: usize,
     dp: usize,
-    /// `ROUNDS * D` entries of `+-1/8`, each round in the layout of its input.
+    /// `ROUNDS * D` entries of `+-1/8`, each round in the layout of
+    /// its input.
     signs: Vec<f32>,
-    /// `ROUNDS * D` entries: where the value at each position of a round's layout goes next (a
-    /// natural-order index after the last round).
+    /// `ROUNDS * D` entries: where the value at each position of a
+    /// round's layout goes next (a natural-order index after the
+    /// last round).
     targets: Vec<u32>,
 }
 
 thread_local! {
-    static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH: RefCell<Vec<f32>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 impl Rotation {
     /// `seed` is the index's metapage seed.
-    pub(crate) fn new(seed: u64, d: usize) -> Rotation {
+    pub(crate) fn new(
+        seed: u64,
+        d: usize,
+    ) -> Rotation {
         let dp = padded_dim(d);
         assert!(
             d > 0 && u32::try_from(dp).is_ok(),
@@ -81,10 +100,14 @@ impl Rotation {
         let mut signs = vec![0.0; ROUNDS * dp];
         let mut targets = vec![0; ROUNDS * dp];
         for round in 0..ROUNDS {
-            let natural: Vec<f32> = (0..dp).map(|_| rng.next_sign() * BLOCK_SCALE).collect();
+            let natural: Vec<f32> = (0..dp)
+                .map(|_| rng.next_sign() * BLOCK_SCALE)
+                .collect();
             let mut perm: Vec<u32> = (0..dp as u32).collect();
             rng.shuffle(&mut perm);
-            for (p, (sign, target)) in natural.into_iter().zip(perm).enumerate() {
+            for (p, (sign, target)) in
+                natural.into_iter().zip(perm).enumerate()
+            {
                 let at = round * dp + layout(p);
                 signs[at] = sign;
                 targets[at] = if round + 1 < ROUNDS {
@@ -111,41 +134,63 @@ impl Rotation {
     }
 
     /// `v.len() == d`; the result has length `D`.
-    pub(crate) fn apply(&self, v: &[f32]) -> Vec<f32> {
+    pub(crate) fn apply(
+        &self,
+        v: &[f32],
+    ) -> Vec<f32> {
         let mut out = vec![0.0; self.dp];
         self.apply_into(v, &mut out);
         out
     }
 
-    /// `out.len() == D`. Allocation-free after the thread's first call (thread-local scratch).
-    pub(crate) fn apply_into(&self, v: &[f32], out: &mut [f32]) {
+    /// `out.len() == D`. Allocation-free after the thread's first
+    /// call (thread-local scratch).
+    pub(crate) fn apply_into(
+        &self,
+        v: &[f32],
+        out: &mut [f32],
+    ) {
         SCRATCH.with_borrow_mut(|scratch| {
             scratch.resize(self.dp, 0.0);
             self.apply_into_with(v, out, scratch);
         });
     }
 
-    /// [`apply_into`](Self::apply_into) with a caller-owned `scratch` of length `D`: never
-    /// allocates.
-    pub(crate) fn apply_into_with(&self, v: &[f32], out: &mut [f32], scratch: &mut [f32]) {
+    /// [`apply_into`](Self::apply_into) with a caller-owned `scratch`
+    /// of length `D`: never allocates.
+    pub(crate) fn apply_into_with(
+        &self,
+        v: &[f32],
+        out: &mut [f32],
+        scratch: &mut [f32],
+    ) {
         assert_eq!(v.len(), self.d, "rotation: input length");
         assert_eq!(out.len(), self.dp, "rotation: output length");
-        assert_eq!(scratch.len(), self.dp, "rotation: scratch length");
+        assert_eq!(
+            scratch.len(),
+            self.dp,
+            "rotation: scratch length"
+        );
         let (dp, nb) = (self.dp, self.dp / BLOCK);
         let first_signs = &self.signs[..dp];
         for b in 0..nb {
             for i in 0..BLOCK {
                 let at = i * nb + b;
-                out[at] = v.get(b * BLOCK + i).map_or(0.0, |x| x * first_signs[at]);
+                out[at] = v
+                    .get(b * BLOCK + i)
+                    .map_or(0.0, |x| x * first_signs[at]);
             }
         }
         let (mut from, mut to) = (out, scratch);
-        for (r, targets) in self.targets.chunks_exact(dp).enumerate() {
+        for (r, targets) in self.targets.chunks_exact(dp).enumerate()
+        {
             hadamard_stages(from, nb);
             for (value, target) in from.iter().zip(targets) {
                 to[*target as usize] = *value;
             }
-            if let Some(next_signs) = self.signs.get((r + 1) * dp..(r + 2) * dp) {
+            if let Some(next_signs) =
+                self.signs.get((r + 1) * dp..(r + 2) * dp)
+            {
                 for (value, sign) in to.iter_mut().zip(next_signs) {
                     *value *= sign;
                 }
@@ -155,10 +200,14 @@ impl Rotation {
     }
 }
 
-/// The six stages of `H_64` (unnormalised, Sylvester order) on `nb` blocks stored side by side,
-/// `x.len() == 64 * nb`: stage `h` replaces the rows `i` and `i + h` (`nb` floats each) of every
+/// The six stages of `H_64` (unnormalised, Sylvester order) on `nb`
+/// blocks stored side by side, `x.len() == 64 * nb`: stage `h`
+/// replaces the rows `i` and `i + h` (`nb` floats each) of every
 /// aligned group of `2h` rows by their sum and difference.
-fn hadamard_stages(x: &mut [f32], nb: usize) {
+fn hadamard_stages(
+    x: &mut [f32],
+    nb: usize,
+) {
     let mut width = nb;
     while width < x.len() {
         for pair in x.chunks_exact_mut(2 * width) {
@@ -177,13 +226,18 @@ fn hadamard_stages(x: &mut [f32], nb: usize) {
 mod tests {
     use super::*;
     use crate::local::testkit::{
-        Rng, dot64, norm64, oracle_rotation, structured_unit_vectors, to_f32, to_f64,
+        Rng, dot64, norm64, oracle_rotation, structured_unit_vectors,
+        to_f32, to_f64,
     };
 
     const SEED: u64 = 0x5EED_0001;
-    const DIMS: [usize; 11] = [1, 3, 64, 65, 100, 128, 768, 800, 1024, 1536, 2000];
+    const DIMS: [usize; 11] =
+        [1, 3, 64, 65, 100, 128, 768, 800, 1024, 1536, 2000];
 
-    fn rotated(rot: &Rotation, v: &[f64]) -> Vec<f64> {
+    fn rotated(
+        rot: &Rotation,
+        v: &[f64],
+    ) -> Vec<f64> {
         to_f64(&rot.apply(&to_f32(v)))
     }
 
@@ -221,7 +275,8 @@ mod tests {
     }
 
     #[test]
-    fn padded_dim_is_the_smallest_multiple_of_64_that_holds_the_column_and_the_floor() {
+    fn padded_dim_is_the_smallest_multiple_of_64_that_holds_the_column_and_the_floor()
+     {
         assert_eq!(MIN_CODE_BITS, 256);
         for d in 1..=2048usize {
             let dp = padded_dim(d);
@@ -242,7 +297,11 @@ mod tests {
             let rot = Rotation::new(SEED, d);
             assert_eq!(rot.dim(), d);
             assert_eq!(rot.padded(), padded_dim(d));
-            assert_eq!(rot.apply(&vec![0.5; d]).len(), padded_dim(d), "d = {d}");
+            assert_eq!(
+                rot.apply(&vec![0.5; d]).len(),
+                padded_dim(d),
+                "d = {d}"
+            );
         }
     }
 
@@ -260,10 +319,17 @@ mod tests {
         for &d in &DIMS {
             let rot = Rotation::new(SEED, d);
             let mut rng = Rng::new(d as u64);
-            let mut inputs: Vec<Vec<f64>> = (0..4).map(|_| rng.normals(d)).collect();
-            inputs.extend(structured_unit_vectors(d, 7).into_iter().map(|(_, v)| v));
-            let inputs: Vec<Vec<f64>> = inputs.iter().map(|v| to_f64(&to_f32(v))).collect();
-            let outputs: Vec<Vec<f64>> = inputs.iter().map(|v| rotated(&rot, v)).collect();
+            let mut inputs: Vec<Vec<f64>> =
+                (0..4).map(|_| rng.normals(d)).collect();
+            inputs.extend(
+                structured_unit_vectors(d, 7)
+                    .into_iter()
+                    .map(|(_, v)| v),
+            );
+            let inputs: Vec<Vec<f64>> =
+                inputs.iter().map(|v| to_f64(&to_f32(v))).collect();
+            let outputs: Vec<Vec<f64>> =
+                inputs.iter().map(|v| rotated(&rot, v)).collect();
             for (u, pu) in inputs.iter().zip(&outputs) {
                 let (n, pn) = (norm64(u), norm64(pu));
                 assert!(
@@ -275,7 +341,8 @@ mod tests {
                 for j in i + 1..inputs.len() {
                     let want = dot64(&inputs[i], &inputs[j]);
                     let got = dot64(&outputs[i], &outputs[j]);
-                    let scale = norm64(&inputs[i]) * norm64(&inputs[j]);
+                    let scale =
+                        norm64(&inputs[i]) * norm64(&inputs[j]);
                     assert!(
                         (got - want).abs() <= 1e-5 * scale,
                         "d = {d}, pair ({i}, {j}): {got} vs {want}"
@@ -298,7 +365,11 @@ mod tests {
                 .collect();
             for i in 0..d {
                 for j in i..d {
-                    let want = if i == j { 1.0 } else { 0.0 };
+                    let want = if i == j {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     let got = dot64(&columns[i], &columns[j]);
                     assert!(
                         (got - want).abs() <= 1e-5,
@@ -314,8 +385,13 @@ mod tests {
         for d in [64usize, 100, 768] {
             let rot = Rotation::new(SEED, d);
             let mut rng = Rng::new(d as u64);
-            let (u, v) = (to_f32(&rng.normals(d)), to_f32(&rng.normals(d)));
-            let mixed: Vec<f32> = u.iter().zip(&v).map(|(a, b)| 2.5 * a - 0.75 * b).collect();
+            let (u, v) =
+                (to_f32(&rng.normals(d)), to_f32(&rng.normals(d)));
+            let mixed: Vec<f32> = u
+                .iter()
+                .zip(&v)
+                .map(|(a, b)| 2.5 * a - 0.75 * b)
+                .collect();
             let (pu, pv) = (rot.apply(&u), rot.apply(&v));
             let want: Vec<f64> = pu
                 .iter()
@@ -340,9 +416,17 @@ mod tests {
         for d in [64usize, 100, 768] {
             let v = to_f32(&Rng::new(d as u64).normals(d));
             let first = Rotation::new(SEED, d).apply(&v);
-            assert_eq!(first, Rotation::new(SEED, d).apply(&v), "d = {d}");
+            assert_eq!(
+                first,
+                Rotation::new(SEED, d).apply(&v),
+                "d = {d}"
+            );
             let other = Rotation::new(SEED + 1, d).apply(&v);
-            let differing = first.iter().zip(&other).filter(|(a, b)| a != b).count();
+            let differing = first
+                .iter()
+                .zip(&other)
+                .filter(|(a, b)| a != b)
+                .count();
             assert!(
                 differing > first.len() / 2,
                 "d = {d}: {differing} coordinates differ"
@@ -361,14 +445,22 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Rotation>();
         let rot = Rotation::new(SEED, 768);
-        let inputs: Vec<Vec<f32>> = (0..16).map(|i| to_f32(&Rng::new(i).normals(768))).collect();
-        let serial: Vec<Vec<f32>> = inputs.iter().map(|v| rot.apply(v)).collect();
+        let inputs: Vec<Vec<f32>> = (0..16)
+            .map(|i| to_f32(&Rng::new(i).normals(768)))
+            .collect();
+        let serial: Vec<Vec<f32>> =
+            inputs.iter().map(|v| rot.apply(v)).collect();
         let parallel: Vec<Vec<f32>> = std::thread::scope(|scope| {
             let handles: Vec<_> = inputs
                 .chunks(4)
                 .map(|chunk| {
                     let rot = &rot;
-                    scope.spawn(move || chunk.iter().map(|v| rot.apply(v)).collect::<Vec<_>>())
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|v| rot.apply(v))
+                            .collect::<Vec<_>>()
+                    })
                 })
                 .collect();
             handles
@@ -382,7 +474,8 @@ mod tests {
     #[test]
     fn rotation_matches_the_f64_oracle() {
         for d in [1usize, 3, 64, 65, 100, 128, 768, 800, 1024] {
-            let (rot, oracle) = (Rotation::new(SEED, d), oracle_rotation(SEED, d));
+            let (rot, oracle) =
+                (Rotation::new(SEED, d), oracle_rotation(SEED, d));
             let mut inputs = vec![Rng::new(d as u64).normals(d)];
             inputs.extend(
                 structured_unit_vectors(d, 3)
@@ -400,15 +493,20 @@ mod tests {
                     .zip(&want)
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0, f64::max);
-                assert!(worst <= 5e-6 * scale, "d = {d}: worst deviation {worst}");
+                assert!(
+                    worst <= 5e-6 * scale,
+                    "d = {d}: worst deviation {worst}"
+                );
             }
         }
     }
 
     #[test]
-    fn rotation_spreads_structured_inputs_so_the_code_keeps_their_mass() {
-        // The columns below 256 dimensions are zero-padded to D = 256: the rotation must spread a
-        // structured vector over all of it, not leave it in the padded block's corner.
+    fn rotation_spreads_structured_inputs_so_the_code_keeps_their_mass()
+     {
+        // The columns below 256 dimensions are zero-padded to D =
+        // 256: the rotation must spread a structured vector
+        // over all of it, not leave it in the padded block's corner.
         let floors = [
             (24usize, 0.65),
             (64, 0.65),
@@ -423,17 +521,25 @@ mod tests {
                 let sqrt_dp = (rot.padded() as f64).sqrt();
                 for (name, v) in structured_unit_vectors(d, 11) {
                     let rotated = rotated(&rot, &v);
-                    let dot = rotated.iter().map(|x| x.abs()).sum::<f64>() / sqrt_dp;
+                    let dot =
+                        rotated.iter().map(|x| x.abs()).sum::<f64>()
+                            / sqrt_dp;
                     assert!(
                         dot >= floor,
-                        "d = {d}, seed = {seed:#x}, {name}: |Pv|_1 / sqrt(D) = {dot:.3} < {floor}"
+                        "d = {d}, seed = {seed:#x}, {name}: |Pv|_1 \
+                         / sqrt(D) = {dot:.3} < {floor}"
                     );
                 }
             }
         }
     }
 
-    fn pinned_input(d: usize, a: usize, b: usize, m: usize) -> Vec<f32> {
+    fn pinned_input(
+        d: usize,
+        a: usize,
+        b: usize,
+        m: usize,
+    ) -> Vec<f32> {
         (0..d)
             .map(|i| ((i * a + b) % m) as f32 - (m / 2) as f32)
             .collect()
@@ -448,8 +554,9 @@ mod tests {
         l1: f64,
     }
 
-    /// Derived from `testkit::oracle_rotation` (the f64 definition of the construction in this
-    /// module's docs): integer inputs, so every value is a dyadic rational. On-disk format: change
+    /// Derived from `testkit::oracle_rotation` (the f64 definition of
+    /// the construction in this module's docs): integer inputs,
+    /// so every value is a dyadic rational. On-disk format: change
     /// them only with a format bump.
     const PINNED: [Pinned; 2] = [
         Pinned {
@@ -487,12 +594,14 @@ mod tests {
     #[test]
     fn golden_rotation_outputs_are_pinned() {
         for p in &PINNED {
-            let out = Rotation::new(p.seed, p.d)
-                .apply(&pinned_input(p.d, p.input.0, p.input.1, p.input.2));
+            let out = Rotation::new(p.seed, p.d).apply(
+                &pinned_input(p.d, p.input.0, p.input.1, p.input.2),
+            );
             let label = format!("seed {:#x}, d = {}", p.seed, p.d);
             for (i, want) in p.first.iter().enumerate() {
                 assert!(
-                    (out[i] as f64 - want).abs() <= 1e-6 * want.abs().max(1.0),
+                    (out[i] as f64 - want).abs()
+                        <= 1e-6 * want.abs().max(1.0),
                     "{label}: out[{i}] = {} vs {want}",
                     out[i]
                 );
@@ -516,16 +625,23 @@ mod tests {
     #[test]
     fn oracle_reproduces_the_golden_rotation_outputs() {
         for p in &PINNED {
-            let v = to_f64(&pinned_input(p.d, p.input.0, p.input.1, p.input.2));
+            let v = to_f64(&pinned_input(
+                p.d, p.input.0, p.input.1, p.input.2,
+            ));
             let out = oracle_rotation(p.seed, p.d).apply(&v);
             for (i, want) in p.first.iter().enumerate() {
                 assert!(
-                    (out[i] - want).abs() <= 1e-6 * want.abs().max(1.0),
+                    (out[i] - want).abs()
+                        <= 1e-6 * want.abs().max(1.0),
                     "out[{i}] = {} vs {want}",
                     out[i]
                 );
             }
-            assert!((out.iter().map(|x| x.abs()).sum::<f64>() - p.l1).abs() <= 1e-6 * p.l1);
+            assert!(
+                (out.iter().map(|x| x.abs()).sum::<f64>() - p.l1)
+                    .abs()
+                    <= 1e-6 * p.l1
+            );
         }
     }
 }
@@ -536,14 +652,21 @@ mod hot_path_tests {
     use crate::local::testkit::{Rng, to_f32};
     use std::panic::catch_unwind;
 
-    /// The construction of the module docs block by block, in f32 with the same stage order.
-    fn per_block(seed: u64, d: usize, v: &[f32]) -> Vec<f32> {
+    /// The construction of the module docs block by block, in f32
+    /// with the same stage order.
+    fn per_block(
+        seed: u64,
+        d: usize,
+        v: &[f32],
+    ) -> Vec<f32> {
         let dp = padded_dim(d);
         let mut rng = SplitMix64::for_domain(seed, domain::ROTATION);
         let mut x = v.to_vec();
         x.resize(dp, 0.0);
         for _ in 0..ROUNDS {
-            let signs: Vec<f32> = (0..dp).map(|_| rng.next_sign() * BLOCK_SCALE).collect();
+            let signs: Vec<f32> = (0..dp)
+                .map(|_| rng.next_sign() * BLOCK_SCALE)
+                .collect();
             let mut perm: Vec<usize> = (0..dp).collect();
             rng.shuffle(&mut perm);
             for (value, sign) in x.iter_mut().zip(&signs) {
@@ -572,13 +695,21 @@ mod hot_path_tests {
     }
 
     #[test]
-    fn side_by_side_evaluation_equals_the_block_by_block_definition() {
-        for (n, d) in [1usize, 3, 63, 64, 65, 100, 128, 129, 768, 800, 1024, 2000]
-            .into_iter()
-            .enumerate()
+    fn side_by_side_evaluation_equals_the_block_by_block_definition()
+    {
+        for (n, d) in [
+            1usize, 3, 63, 64, 65, 100, 128, 129, 768, 800, 1024,
+            2000,
+        ]
+        .into_iter()
+        .enumerate()
         {
             let mut rng = Rng::new(n as u64);
-            let mut inputs = vec![to_f32(&rng.normals(d)), vec![0.0; d], vec![1.0; d]];
+            let mut inputs = vec![
+                to_f32(&rng.normals(d)),
+                vec![0.0; d],
+                vec![1.0; d],
+            ];
             let mut one_hot = vec![0.0f32; d];
             one_hot[d / 2] = 3.5;
             inputs.push(one_hot);
@@ -610,10 +741,12 @@ mod hot_path_tests {
 
     #[test]
     fn the_thread_local_scratch_follows_the_dimension() {
-        let (small, large) = (Rotation::new(3, 100), Rotation::new(3, 1024));
+        let (small, large) =
+            (Rotation::new(3, 100), Rotation::new(3, 1024));
         let u = to_f32(&Rng::new(1).normals(100));
         let w = to_f32(&Rng::new(2).normals(1024));
-        let (first_small, first_large) = (small.apply(&u), large.apply(&w));
+        let (first_small, first_large) =
+            (small.apply(&u), large.apply(&w));
         for _ in 0..3 {
             assert_eq!(small.apply(&u), first_small);
             assert_eq!(large.apply(&w), first_large);
@@ -623,8 +756,12 @@ mod hot_path_tests {
     #[test]
     fn wrong_lengths_and_a_zero_dimension_panic() {
         let rot = Rotation::new(1, 100);
-        let (v, mut out) = (vec![0.5f32; 100], vec![0.0f32; padded_dim(100)]);
-        assert!(catch_unwind(|| rot.apply(&v[..99])).is_err(), "short input");
+        let (v, mut out) =
+            (vec![0.5f32; 100], vec![0.0f32; padded_dim(100)]);
+        assert!(
+            catch_unwind(|| rot.apply(&v[..99])).is_err(),
+            "short input"
+        );
         assert!(
             catch_unwind(std::panic::AssertUnwindSafe(
                 || rot.apply_into(&v, &mut out[..100])
@@ -639,6 +776,9 @@ mod hot_path_tests {
             .is_err(),
             "short scratch"
         );
-        assert!(catch_unwind(|| Rotation::new(1, 0)).is_err(), "d = 0");
+        assert!(
+            catch_unwind(|| Rotation::new(1, 0)).is_err(),
+            "d = 0"
+        );
     }
 }

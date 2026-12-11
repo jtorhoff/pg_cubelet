@@ -1,13 +1,18 @@
-//! Build-time calibration of a clustered index's default probe count and rescore pool.
+//! Build-time calibration of a clustered index's default probe count
+//! and rescore pool.
 //!
-//! The build holds every vector, centroid and code in memory, so it can search the
-//! `(nprobe, pool)` grid for the cheapest pair whose recall@10 reaches `target_recall`. Sample rows
-//! stand in for queries and are left out of their own search (a row is neither its own neighbour nor
-//! a candidate); their exact neighbours come from the rescore's own `exact_distance`; each probe
-//! count is scanned once with the scan's `Scorer`, which serves every pool because the rescore is
-//! exact. A pair must reach the target plus [`CALIB_OFFSET`], and the winner's probe count is then
-//! bisected toward the grid value below it. Counts stay integers until the last comparison, so the
-//! result is the same for any worker count.
+//! The build holds every vector, centroid and code in memory, so it
+//! can search the `(nprobe, pool)` grid for the cheapest pair whose
+//! recall@10 reaches `target_recall`. Sample rows stand in for
+//! queries and are left out of their own search (a row is neither its
+//! own neighbour nor a candidate); their exact neighbours come from
+//! the rescore's own `exact_distance`; each probe count is scanned
+//! once with the scan's `Scorer`, which serves every pool because the
+//! rescore is exact. A pair must reach the target plus
+//! [`CALIB_OFFSET`], and the winner's probe count is then
+//! bisected toward the grid value below it. Counts stay integers
+//! until the last comparison, so the result is the same for any
+//! worker count.
 
 use std::{collections::BTreeSet, sync::OnceLock, thread};
 
@@ -21,27 +26,36 @@ use super::{
 };
 
 pub(crate) const TOP_K: usize = 10;
-/// Nearest rows kept per sample query; ties with the tenth beyond it are ignored.
+/// Nearest rows kept per sample query; ties with the tenth beyond it
+/// are ignored.
 pub(crate) const TRUTH_KEPT: usize = 32;
-/// Below this a sample of [`MIN_SAMPLES`] would be a tenth of the table.
+/// Below this a sample of [`MIN_SAMPLES`] would be a tenth of the
+/// table.
 pub(crate) const MIN_ROWS: usize = 500;
 pub(crate) const MAX_SAMPLES: usize = 200;
 pub(crate) const MIN_SAMPLES: usize = 50;
 pub(crate) const SAMPLE_ROW_DIVISOR: usize = 50;
-/// Sample queries times rows for the exact pass: 200 over a million, 1.7 s with 8 workers at 768-d.
+/// Sample queries times rows for the exact pass: 200 over a million,
+/// 1.7 s with 8 workers at 768-d.
 pub(crate) const TRUTH_BUDGET: u64 = 200_000_000;
-pub(crate) const NPROBE_GRID: [u32; 10] = [8, 12, 16, 25, 37, 50, 75, 100, 150, 200];
-pub(crate) const POOL_GRID: [u32; 6] = [100, 200, 300, 500, 1000, 2000];
-/// One rescored row in scanned codes; measured 55 (`STORAGE PLAIN`) to 170 (TOAST) at 768-d.
+pub(crate) const NPROBE_GRID: [u32; 10] =
+    [8, 12, 16, 25, 37, 50, 75, 100, 150, 200];
+pub(crate) const POOL_GRID: [u32; 6] =
+    [100, 200, 300, 500, 1000, 2000];
+/// One rescored row in scanned codes; measured 55 (`STORAGE PLAIN`)
+/// to 170 (TOAST) at 768-d.
 pub(crate) const RESCORE_COST: f64 = 100.0;
 pub(crate) const BEST_EFFORT_SLACK: f64 = 0.005;
-/// A pair reaches the target when the sample's recall, less this many standard errors, does: a fresh
-/// query set then misses it about one time in forty.
+/// A pair reaches the target when the sample's recall, less this many
+/// standard errors, does: a fresh query set then misses it about one
+/// time in forty.
 pub(crate) const MARGIN_SIGMAS: f64 = 2.0;
-/// Table rows read 0.01 to 0.04 above held-out queries on wiki_dpr, so a pair must reach
-/// `target + CALIB_OFFSET` on the sample. One constant for every data set.
+/// Table rows read 0.01 to 0.04 above held-out queries on wiki_dpr,
+/// so a pair must reach `target + CALIB_OFFSET` on the sample. One
+/// constant for every data set.
 pub(crate) const CALIB_OFFSET: f64 = 0.01;
-/// Probe counts tried between the last grid value that misses and the first that reaches.
+/// Probe counts tried between the last grid value that misses and the
+/// first that reaches.
 pub(crate) const REFINE_EVALUATIONS: usize = 4;
 
 /// Per-query hits (`0..=TOP_K`) summed and squared over the sample.
@@ -52,14 +66,15 @@ pub(crate) struct Stats {
     pub(crate) queries: u32,
 }
 
-/// The target plus [`CALIB_OFFSET`], at most halfway to 1.0: a target of 0.99 asks for 0.995, not for
-/// an unreachable 1.0.
+/// The target plus [`CALIB_OFFSET`], at most halfway to 1.0: a target
+/// of 0.99 asks for 0.995, not for an unreachable 1.0.
 pub(crate) fn goal(target: f64) -> f64 {
     (target + CALIB_OFFSET).min(f64::midpoint(target, 1.0))
 }
 
-/// The bars a pair is held to, against the sample's mean less [`MARGIN_SIGMAS`] standard errors: the
-/// goal is preferred, the floor taken when no pair reaches the goal.
+/// The bars a pair is held to, against the sample's mean less
+/// [`MARGIN_SIGMAS`] standard errors: the goal is preferred, the
+/// floor taken when no pair reaches the goal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Aim {
     pub(crate) goal: f64,
@@ -141,12 +156,16 @@ impl Stats {
             return f64::INFINITY;
         }
         let n = u128::from(self.queries);
-        let spread = u128::from(self.sum_sq) * n - u128::from(self.sum) * u128::from(self.sum);
-        let variance = spread as f64 / (n * (n - 1)) as f64 / (TOP_K * TOP_K) as f64;
+        let spread = u128::from(self.sum_sq) * n
+            - u128::from(self.sum) * u128::from(self.sum);
+        let variance = spread as f64
+            / (n * (n - 1)) as f64
+            / (TOP_K * TOP_K) as f64;
         (variance / n as f64).sqrt()
     }
 
-    /// The mean less [`MARGIN_SIGMAS`] standard errors: what the target is held against.
+    /// The mean less [`MARGIN_SIGMAS`] standard errors: what the
+    /// target is held against.
     pub(crate) fn lower_bound(&self) -> f64 {
         self.mean() - MARGIN_SIGMAS * self.std_err()
     }
@@ -160,19 +179,27 @@ pub(crate) fn sample_size(rows: usize) -> usize {
         .max(MIN_SAMPLES)
 }
 
-/// Queries the exact pass can afford against `rows` rows (see [`TRUTH_BUDGET`]).
+/// Queries the exact pass can afford against `rows` rows (see
+/// [`TRUTH_BUDGET`]).
 fn budget_samples(rows: usize) -> usize {
-    usize::try_from(TRUTH_BUDGET / rows.max(1) as u64).unwrap_or(usize::MAX)
+    usize::try_from(TRUTH_BUDGET / rows.max(1) as u64)
+        .unwrap_or(usize::MAX)
 }
 
-/// How many of the user's own queries (`calibration_queries`) a build draws for `rows` table rows:
-/// as many as [`sample_size`] allows a table of any size, so a few hundred real queries are all used.
+/// How many of the user's own queries (`calibration_queries`) a build
+/// draws for `rows` table rows: as many as [`sample_size`] allows a
+/// table of any size, so a few hundred real queries are all used.
 pub(crate) fn query_sample_size(rows: usize) -> usize {
     MAX_SAMPLES.min(budget_samples(rows)).max(MIN_SAMPLES)
 }
 
-/// Floyd's algorithm: `count` distinct rows without building a permutation of the table.
-pub(crate) fn sample_rows(rows: usize, count: usize, seed: u64) -> Vec<u32> {
+/// Floyd's algorithm: `count` distinct rows without building a
+/// permutation of the table.
+pub(crate) fn sample_rows(
+    rows: usize,
+    count: usize,
+    seed: u64,
+) -> Vec<u32> {
     let count = count.min(rows);
     let mut rng = SplitMix64::for_domain(seed, domain::CALIBRATION);
     let mut chosen = BTreeSet::new();
@@ -187,10 +214,15 @@ pub(crate) fn sample_rows(rows: usize, count: usize, seed: u64) -> Vec<u32> {
 
 pub(crate) fn nprobe_levels(n_lists: usize) -> Vec<u32> {
     let n_lists = n_lists.max(1) as u64;
-    let mut grid: Vec<u64> = NPROBE_GRID.iter().map(|&n| u64::from(n)).collect();
+    let mut grid: Vec<u64> =
+        NPROBE_GRID.iter().map(|&n| u64::from(n)).collect();
     let (mut at, mut half_step) = (200u64, true);
     while at < n_lists {
-        at = if half_step { at * 3 / 2 } else { at * 4 / 3 };
+        at = if half_step {
+            at * 3 / 2
+        } else {
+            at * 4 / 3
+        };
         half_step = !half_step;
         grid.push(at);
     }
@@ -203,7 +235,11 @@ pub(crate) fn nprobe_levels(n_lists: usize) -> Vec<u32> {
     levels
 }
 
-pub(crate) fn pair_cost(nprobe: u32, pool: u32, rows_per_list: f64) -> f64 {
+pub(crate) fn pair_cost(
+    nprobe: u32,
+    pool: u32,
+    rows_per_list: f64,
+) -> f64 {
     f64::from(nprobe) * rows_per_list + RESCORE_COST * f64::from(pool)
 }
 
@@ -215,9 +251,11 @@ struct Seen {
     level: usize,
 }
 
-/// `evaluate(level index)` returns one [`Stats`] per pool; levels are scanned lazily. The cheapest pair
-/// reaching the goal wins and stops the search at the first level that cannot cost less; failing that
-/// the cheapest reaching the floor (every level scanned); failing that the cheapest near the best mean.
+/// `evaluate(level index)` returns one [`Stats`] per pool; levels are
+/// scanned lazily. The cheapest pair reaching the goal wins and stops
+/// the search at the first level that cannot cost less; failing that
+/// the cheapest reaching the floor (every level scanned); failing
+/// that the cheapest near the best mean.
 pub(crate) fn search(
     levels: &[u32],
     pools: &[u32],
@@ -232,7 +270,8 @@ pub(crate) fn search(
     let mut levels_scanned = 0;
     for (level, &nprobe) in levels.iter().enumerate() {
         if let Some(h) = goal_at
-            && pair_cost(nprobe, cheapest_pool, rows_per_list) >= seen[h].cost
+            && pair_cost(nprobe, cheapest_pool, rows_per_list)
+                >= seen[h].cost
         {
             break;
         }
@@ -249,7 +288,9 @@ pub(crate) fn search(
                 level,
             });
             let at = seen.len() - 1;
-            let cheaper = |held: Option<usize>| held.is_none_or(|h| cost < seen[h].cost);
+            let cheaper = |held: Option<usize>| {
+                held.is_none_or(|h| cost < seen[h].cost)
+            };
             if bound >= aim.goal && cheaper(goal_at) {
                 goal_at = Some(at);
             }
@@ -266,10 +307,13 @@ pub(crate) fn search(
                 .iter()
                 .map(|e| e.stats.mean())
                 .fold(f64::NEG_INFINITY, f64::max);
-            let near = |e: &Seen| e.stats.mean() >= best - BEST_EFFORT_SLACK;
+            let near =
+                |e: &Seen| e.stats.mean() >= best - BEST_EFFORT_SLACK;
             let mut cheapest: Option<usize> = None;
             for (i, e) in seen.iter().enumerate() {
-                if near(e) && cheapest.is_none_or(|c| e.cost < seen[c].cost) {
+                if near(e)
+                    && cheapest.is_none_or(|c| e.cost < seen[c].cost)
+                {
                     cheapest = Some(i);
                 }
             }
@@ -301,10 +345,12 @@ pub(crate) struct Refined {
     pub(crate) evaluations: usize,
 }
 
-/// Bisects `(lo, hi]` for the smallest probe count reaching `bar` at the chosen pool; `lo` misses it,
-/// `hi` reached it with `hi_stats`. At most [`REFINE_EVALUATIONS`] probes, each held to the grid's
-/// margin, so the count returned has been seen to reach the bar (the smallest one when the bracket is
-/// no wider than 2^[`REFINE_EVALUATIONS`] and recall rises with the probe count).
+/// Bisects `(lo, hi]` for the smallest probe count reaching `bar` at
+/// the chosen pool; `lo` misses it, `hi` reached it with `hi_stats`.
+/// At most [`REFINE_EVALUATIONS`] probes, each held to the grid's
+/// margin, so the count returned has been seen to reach the bar (the
+/// smallest one when the bracket is no wider than
+/// 2^[`REFINE_EVALUATIONS`] and recall rises with the probe count).
 pub(crate) fn refine(
     lo: u32,
     hi: u32,
@@ -312,8 +358,11 @@ pub(crate) fn refine(
     bar: f64,
     mut probe: impl FnMut(u32) -> Stats,
 ) -> Refined {
-    let (mut lo, mut hi, mut stats, mut evaluations) = (lo, hi, hi_stats, 0);
-    while hi.saturating_sub(lo) > 1 && evaluations < REFINE_EVALUATIONS {
+    let (mut lo, mut hi, mut stats, mut evaluations) =
+        (lo, hi, hi_stats, 0);
+    while hi.saturating_sub(lo) > 1
+        && evaluations < REFINE_EVALUATIONS
+    {
         let mid = lo + (hi - lo) / 2;
         let at_mid = probe(mid);
         evaluations += 1;
@@ -330,10 +379,14 @@ pub(crate) fn refine(
     }
 }
 
-/// The truth's order, the scan's: ascending distance with a NaN last whatever its sign (`total_cmp`
-/// puts one with the sign bit set first: x86 makes one of `inf - inf`, aarch64 of the negated
+/// The truth's order, the scan's: ascending distance with a NaN last
+/// whatever its sign (`total_cmp` puts one with the sign bit set
+/// first: x86 makes one of `inf - inf`, aarch64 of the negated
 /// inner product), then the row.
-fn order(a: (f32, u32), b: (f32, u32)) -> std::cmp::Ordering {
+fn order(
+    a: (f32, u32),
+    b: (f32, u32),
+) -> std::cmp::Ordering {
     nan_last(a.0, b.0).then(a.1.cmp(&b.1))
 }
 
@@ -344,17 +397,27 @@ struct Nearest {
 }
 
 impl Nearest {
-    fn offer(&mut self, dist: f32, row: u32) {
+    fn offer(
+        &mut self,
+        dist: f32,
+        row: u32,
+    ) {
         let entry = (dist, row);
-        if self.kept.len() == TRUTH_KEPT && order(entry, self.kept[TRUTH_KEPT - 1]).is_ge() {
+        if self.kept.len() == TRUTH_KEPT
+            && order(entry, self.kept[TRUTH_KEPT - 1]).is_ge()
+        {
             return;
         }
-        let at = self.kept.partition_point(|&e| order(e, entry).is_lt());
+        let at =
+            self.kept.partition_point(|&e| order(e, entry).is_lt());
         self.kept.insert(at, entry);
         self.kept.truncate(TRUTH_KEPT);
     }
 
-    fn merge(&mut self, other: &Nearest) {
+    fn merge(
+        &mut self,
+        other: &Nearest,
+    ) {
         for &(dist, row) in &other.kept {
             self.offer(dist, row);
         }
@@ -362,7 +425,9 @@ impl Nearest {
 
     /// Every kept row within the tenth distance, ascending by row.
     fn neighbours(&self) -> Vec<u32> {
-        let Some(&(tenth, _)) = self.kept.get(TOP_K - 1).or(self.kept.last()) else {
+        let Some(&(tenth, _)) =
+            self.kept.get(TOP_K - 1).or(self.kept.last())
+        else {
             return Vec::new();
         };
         let mut rows: Vec<u32> = self
@@ -379,15 +444,18 @@ impl Nearest {
 /// Rows per round of the exact pass: `interrupt` runs between rounds.
 const TRUTH_ROUND_ROWS: usize = 65_536;
 
-/// A calibration query; `leave_out` is the table row it copies, left out of its search as neighbour
-/// and as candidate.
+/// A calibration query; `leave_out` is the table row it copies, left
+/// out of its search as neighbour and as candidate.
 #[derive(Clone, Copy)]
 pub(crate) struct Query<'a> {
     pub(crate) vector: &'a [f32],
     pub(crate) leave_out: Option<u32>,
 }
 
-pub(crate) fn sample_queries<'a>(vectors: &[&'a [f32]], sample: &[u32]) -> Vec<Query<'a>> {
+pub(crate) fn sample_queries<'a>(
+    vectors: &[&'a [f32]],
+    sample: &[u32],
+) -> Vec<Query<'a>> {
     sample
         .iter()
         .map(|&row| Query {
@@ -397,8 +465,8 @@ pub(crate) fn sample_queries<'a>(vectors: &[&'a [f32]], sample: &[u32]) -> Vec<Q
         .collect()
 }
 
-/// Per query: every row but its `leave_out` within its tenth-smallest distance (ties included),
-/// ascending.
+/// Per query: every row but its `leave_out` within its tenth-smallest
+/// distance (ties included), ascending.
 pub(crate) fn exact_neighbours_of(
     vectors: &[&[f32]],
     metric: Metric,
@@ -412,7 +480,10 @@ pub(crate) fn exact_neighbours_of(
             let v = vectors[row];
             for (nearest, query) in local.iter_mut().zip(queries) {
                 if query.leave_out != Some(row as u32) {
-                    nearest.offer(exact_distance(metric, query.vector, v), row as u32);
+                    nearest.offer(
+                        exact_distance(metric, query.vector, v),
+                        row as u32,
+                    );
                 }
             }
         }
@@ -430,12 +501,18 @@ pub(crate) fn exact_neighbours_of(
                     .step_by(share)
                     .map(|from| {
                         let scan = &scan;
-                        scope.spawn(move || scan(from..(from + share).min(end)))
+                        scope.spawn(move || {
+                            scan(from..(from + share).min(end))
+                        })
                     })
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("pg_cubelet: calibration worker panicked"))
+                    .map(|h| {
+                        h.join().expect(
+                            "pg_cubelet: calibration worker panicked",
+                        )
+                    })
                     .collect()
             })
         };
@@ -449,8 +526,9 @@ pub(crate) fn exact_neighbours_of(
     total.iter().map(Nearest::neighbours).collect()
 }
 
-/// What a scan reads, regrouped by list: the build's per-row arrays in list order, and the rotated
-/// centroids, computed once per list when a query first reaches it.
+/// What a scan reads, regrouped by list: the build's per-row arrays
+/// in list order, and the rotated centroids, computed once per list
+/// when a query first reaches it.
 struct Engine<'a> {
     built: &'a Built<'a>,
     rotation: Rotation,
@@ -466,7 +544,8 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(built: &'a Built<'a>) -> Engine<'a> {
-        let rotation = Rotation::new(built.seed, built.vectors[0].len());
+        let rotation =
+            Rotation::new(built.seed, built.vectors[0].len());
         let words_per_code = rotation.padded() / 64;
         let total: usize = built.lists.iter().map(Vec::len).sum();
         let mut engine = Engine {
@@ -478,7 +557,11 @@ impl<'a> Engine<'a> {
             dot: Vec::with_capacity(total),
             rnorm: Vec::with_capacity(total),
             rc: Vec::with_capacity(total),
-            rotated_centroids: built.centroids.iter().map(|_| OnceLock::new()).collect(),
+            rotated_centroids: built
+                .centroids
+                .iter()
+                .map(|_| OnceLock::new())
+                .collect(),
             rotation,
         };
         let code_bytes = words_per_code * 8;
@@ -487,7 +570,8 @@ impl<'a> Engine<'a> {
             for &row in list {
                 let at = row as usize;
                 engine.rows.push(row);
-                let code = &built.codes[at * code_bytes..(at + 1) * code_bytes];
+                let code = &built.codes
+                    [at * code_bytes..(at + 1) * code_bytes];
                 engine.words.extend(
                     code.as_chunks::<8>()
                         .0
@@ -503,7 +587,10 @@ impl<'a> Engine<'a> {
         engine
     }
 
-    fn rotated_centroid(&self, list: usize) -> &[f32] {
+    fn rotated_centroid(
+        &self,
+        list: usize,
+    ) -> &[f32] {
         self.rotated_centroids[list].get_or_init(|| {
             self.rotation
                 .apply(&self.built.centroids[list])
@@ -522,7 +609,8 @@ struct QueryScan {
     truth: Vec<u32>,
 }
 
-/// Pools beyond this are scored as this one: a pool that size rescores most of what is probed.
+/// Pools beyond this are scored as this one: a pool that size
+/// rescores most of what is probed.
 const MAX_TRACKED_POOL: usize = 20_000;
 
 struct Mark {
@@ -531,14 +619,24 @@ struct Mark {
 }
 
 impl QueryScan {
-    fn new(engine: &Engine, query: Query, truth: Vec<u32>) -> QueryScan {
+    fn new(
+        engine: &Engine,
+        query: Query,
+        truth: Vec<u32>,
+    ) -> QueryScan {
         let built = engine.built;
         let mut ranked: Vec<(u32, f32)> = (0..built.centroids.len())
-            .filter(|&l| engine.list_start[l] < engine.list_start[l + 1])
+            .filter(|&l| {
+                engine.list_start[l] < engine.list_start[l + 1]
+            })
             .map(|l| {
                 (
                     l as u32,
-                    exact_distance(built.metric, query.vector, &built.centroids[l]),
+                    exact_distance(
+                        built.metric,
+                        query.vector,
+                        &built.centroids[l],
+                    ),
                 )
             })
             .collect();
@@ -566,22 +664,35 @@ impl QueryScan {
         }
     }
 
-    fn rewind(&mut self, mark: &Mark) {
+    fn rewind(
+        &mut self,
+        mark: &Mark,
+    ) {
         self.consumed = mark.consumed;
         self.best.clone_from(&mark.best);
     }
 
-    fn prune(&mut self, keep: usize) {
+    fn prune(
+        &mut self,
+        keep: usize,
+    ) {
         if self.best.len() > keep {
-            self.best
-                .select_nth_unstable_by(keep - 1, |a, b| order(*a, *b));
+            self.best.select_nth_unstable_by(keep - 1, |a, b| {
+                order(*a, *b)
+            });
             self.best.truncate(keep);
         }
     }
 
-    /// Scans lists up to `nprobe`, then counts the true neighbours among the best `pool` candidates
-    /// for every pool.
-    fn hits(&mut self, engine: &Engine, nprobe: usize, pools: &[u32], keep: usize) -> Vec<u8> {
+    /// Scans lists up to `nprobe`, then counts the true neighbours
+    /// among the best `pool` candidates for every pool.
+    fn hits(
+        &mut self,
+        engine: &Engine,
+        nprobe: usize,
+        pools: &[u32],
+        keep: usize,
+    ) -> Vec<u8> {
         let built = engine.built;
         let upto = nprobe.min(self.ranked.len());
         while self.consumed < upto {
@@ -592,15 +703,21 @@ impl QueryScan {
                 engine.rotated_centroid(list),
             );
             let words = engine.words_per_code;
-            for slot in engine.list_start[list]..engine.list_start[list + 1] {
+            for slot in
+                engine.list_start[list]..engine.list_start[list + 1]
+            {
                 let row = engine.rows[slot];
                 if Some(row) == self.leave_out {
                     continue;
                 }
-                let code = &engine.words[slot * words..(slot + 1) * words];
-                let key =
-                    self.scorer
-                        .key(code, engine.dot[slot], engine.rnorm[slot], engine.rc[slot]);
+                let code =
+                    &engine.words[slot * words..(slot + 1) * words];
+                let key = self.scorer.key(
+                    code,
+                    engine.dot[slot],
+                    engine.rnorm[slot],
+                    engine.rc[slot],
+                );
                 self.best.push((key, row));
                 if self.best.len() >= 2 * keep {
                     self.prune(keep);
@@ -616,7 +733,9 @@ impl QueryScan {
                 let pool = (pool as usize).min(self.best.len());
                 let found = self.best[..pool]
                     .iter()
-                    .filter(|(_, r)| self.truth.binary_search(r).is_ok())
+                    .filter(|(_, r)| {
+                        self.truth.binary_search(r).is_ok()
+                    })
                     .count();
                 found.min(TOP_K) as u8
             })
@@ -649,17 +768,26 @@ fn evaluate_level(
                 .collect();
             handles
                 .into_iter()
-                .flat_map(|h| h.join().expect("pg_cubelet: calibration worker panicked"))
+                .flat_map(|h| {
+                    h.join().expect(
+                        "pg_cubelet: calibration worker panicked",
+                    )
+                })
                 .collect()
         })
     };
     (0..pools.len())
-        .map(|p| Stats::of_hits(&per_query.iter().map(|h| h[p]).collect::<Vec<u8>>()))
+        .map(|p| {
+            Stats::of_hits(
+                &per_query.iter().map(|h| h[p]).collect::<Vec<u8>>(),
+            )
+        })
         .collect()
 }
 
-/// The sample's scans, level by level. A scan only moves forward, so every query's state after each
-/// level is kept: a probe count between two levels restarts from the lower one.
+/// The sample's scans, level by level. A scan only moves forward, so
+/// every query's state after each level is kept: a probe count
+/// between two levels restarts from the lower one.
 struct Sweep<'a> {
     engine: &'a Engine<'a>,
     scans: Vec<QueryScan>,
@@ -671,7 +799,10 @@ struct Sweep<'a> {
 }
 
 impl Sweep<'_> {
-    fn level(&mut self, i: usize) -> Vec<Stats> {
+    fn level(
+        &mut self,
+        i: usize,
+    ) -> Vec<Stats> {
         let stats = evaluate_level(
             self.engine,
             &mut self.scans,
@@ -685,9 +816,17 @@ impl Sweep<'_> {
         stats
     }
 
-    /// `nprobe` lists for one pool, restarted from the state after level `below`.
-    fn probe(&mut self, below: usize, nprobe: u32, pool: u32) -> Stats {
-        for (scan, mark) in self.scans.iter_mut().zip(&self.after[below]) {
+    /// `nprobe` lists for one pool, restarted from the state after
+    /// level `below`.
+    fn probe(
+        &mut self,
+        below: usize,
+        nprobe: u32,
+        pool: u32,
+    ) -> Stats {
+        for (scan, mark) in
+            self.scans.iter_mut().zip(&self.after[below])
+        {
             scan.rewind(mark);
         }
         let stats = evaluate_level(
@@ -702,7 +841,8 @@ impl Sweep<'_> {
     }
 }
 
-/// `None` below [`MIN_ROWS`]. `interrupt` runs between phases on the calling thread.
+/// `None` below [`MIN_ROWS`]. `interrupt` runs between phases on the
+/// calling thread.
 pub(crate) fn calibrate(
     built: &Built,
     settings: &Settings,
@@ -717,24 +857,32 @@ pub(crate) fn calibrate(
     Some(calibrate_queries(built, settings, &queries, interrupt))
 }
 
-/// [`calibrate`] against the user's own `queries` instead of table rows (`calibration_queries`): vectors
-/// of the table's dimension, none of them a row, so nothing is left out and the truth is the exact top
-/// ten of the whole table. `None` below [`MIN_ROWS`] or without queries.
+/// [`calibrate`] against the user's own `queries` instead of table
+/// rows (`calibration_queries`): vectors of the table's dimension,
+/// none of them a row, so nothing is left out and the truth is the
+/// exact top ten of the whole table. `None` below [`MIN_ROWS`] or
+/// without queries.
 pub(crate) fn calibrate_on(
     built: &Built,
     settings: &Settings,
     queries: &[&[f32]],
     interrupt: &dyn Fn(),
 ) -> Option<Outcome> {
-    if built.vectors.len() < MIN_ROWS || built.centroids.is_empty() || queries.is_empty() {
+    if built.vectors.len() < MIN_ROWS
+        || built.centroids.is_empty()
+        || queries.is_empty()
+    {
         return None;
     }
     let queries = external_queries(queries);
     Some(calibrate_queries(built, settings, &queries, interrupt))
 }
 
-/// The user's own queries: no table row behind them, so nothing is left out of any search.
-pub(crate) fn external_queries<'a>(vectors: &[&'a [f32]]) -> Vec<Query<'a>> {
+/// The user's own queries: no table row behind them, so nothing is
+/// left out of any search.
+pub(crate) fn external_queries<'a>(
+    vectors: &[&'a [f32]]
+) -> Vec<Query<'a>> {
     vectors
         .iter()
         .map(|&vector| Query {
@@ -790,11 +938,19 @@ fn calibrate_queries(
         },
     );
     let mut refine_probes = 0;
-    if let (Some(bar), Some(below)) = (chosen.held_to, chosen.level.checked_sub(1)) {
-        let refined = refine(levels[below], chosen.nprobe, chosen.stats, bar, |nprobe| {
-            interrupt();
-            sweep.probe(below, nprobe, chosen.pool)
-        });
+    if let (Some(bar), Some(below)) =
+        (chosen.held_to, chosen.level.checked_sub(1))
+    {
+        let refined = refine(
+            levels[below],
+            chosen.nprobe,
+            chosen.stats,
+            bar,
+            |nprobe| {
+                interrupt();
+                sweep.probe(below, nprobe, chosen.pool)
+            },
+        );
         chosen.nprobe = refined.nprobe;
         chosen.stats = refined.stats;
         refine_probes = refined.evaluations;
@@ -824,14 +980,16 @@ mod tests {
 
     fn stats_at(permille: u32) -> Stats {
         let total = 10 * permille;
-        let (base, extra) = ((total / 1000) as u8, (total % 1000) as usize);
+        let (base, extra) =
+            ((total / 1000) as u8, (total % 1000) as usize);
         let mut hits = vec![base + 1; extra];
         hits.resize(1000, base);
         Stats::of_hits(&hits)
     }
 
     #[test]
-    fn stats_are_exact_integer_sums_and_the_bound_is_the_mean_less_two_standard_errors() {
+    fn stats_are_exact_integer_sums_and_the_bound_is_the_mean_less_two_standard_errors()
+     {
         let s = Stats::of_hits(&[10, 10, 9, 10]);
         assert_eq!((s.sum, s.sum_sq, s.queries), (39, 381, 4));
         assert!((s.mean() - 0.975).abs() < 1e-12);
@@ -850,7 +1008,8 @@ mod tests {
     }
 
     #[test]
-    fn the_sample_is_two_percent_of_the_rows_between_50_and_200_within_the_exact_pass_budget() {
+    fn the_sample_is_two_percent_of_the_rows_between_50_and_200_within_the_exact_pass_budget()
+     {
         let table = [
             (500, 50),
             (2_500, 50),
@@ -877,19 +1036,31 @@ mod tests {
                 "rows = {rows}: {s}"
             );
             if s > MIN_SAMPLES {
-                assert!(s <= rows / SAMPLE_ROW_DIVISOR, "rows = {rows}: {s}");
-                assert!(s as u64 * rows as u64 <= TRUTH_BUDGET, "rows = {rows}: {s}");
+                assert!(
+                    s <= rows / SAMPLE_ROW_DIVISOR,
+                    "rows = {rows}: {s}"
+                );
+                assert!(
+                    s as u64 * rows as u64 <= TRUTH_BUDGET,
+                    "rows = {rows}: {s}"
+                );
             }
             if rows >= 10_000 {
-                assert!(s <= previous, "rows = {rows}: {s} after {previous}");
+                assert!(
+                    s <= previous,
+                    "rows = {rows}: {s} after {previous}"
+                );
                 previous = s;
             }
         }
     }
 
     #[test]
-    fn sample_rows_are_distinct_ascending_in_range_and_a_function_of_the_seed() {
-        for (rows, count) in [(500, 50), (1_000, 200), (60, 60), (10_000, 1)] {
+    fn sample_rows_are_distinct_ascending_in_range_and_a_function_of_the_seed()
+     {
+        for (rows, count) in
+            [(500, 50), (1_000, 200), (60, 60), (10_000, 1)]
+        {
             let sample = sample_rows(rows, count, 7);
             assert_eq!(sample.len(), count);
             assert!(
@@ -899,26 +1070,42 @@ mod tests {
             assert!(sample.iter().all(|&r| (r as usize) < rows));
             assert_eq!(sample, sample_rows(rows, count, 7));
         }
-        assert_ne!(sample_rows(1_000, 50, 1), sample_rows(1_000, 50, 2));
-        assert_eq!(sample_rows(60, 60, 3), (0..60).collect::<Vec<u32>>());
+        assert_ne!(
+            sample_rows(1_000, 50, 1),
+            sample_rows(1_000, 50, 2)
+        );
+        assert_eq!(
+            sample_rows(60, 60, 3),
+            (0..60).collect::<Vec<u32>>()
+        );
     }
 
     #[test]
     fn probe_counts_are_the_grid_then_steps_of_one_and_a_half_and_one_and_a_third_up_to_the_lists()
-    {
+     {
         let to = |n: usize| nprobe_levels(n);
         assert_eq!(
             to(1000),
             [
-                8, 12, 16, 25, 37, 50, 75, 100, 150, 200, 300, 400, 600, 800, 1000
+                8, 12, 16, 25, 37, 50, 75, 100, 150, 200, 300, 400,
+                600, 800, 1000
             ]
         );
         assert_eq!(to(142), [8, 12, 16, 25, 37, 50, 75, 100, 142]);
         assert_eq!(to(25), [8, 12, 16, 25]);
         assert_eq!(to(20), [8, 12, 16, 20]);
-        assert_eq!(to(200), [8, 12, 16, 25, 37, 50, 75, 100, 150, 200]);
-        assert_eq!(to(201), [8, 12, 16, 25, 37, 50, 75, 100, 150, 200, 201]);
-        assert_eq!((to(8), to(5), to(1)), (vec![8], vec![5], vec![1]));
+        assert_eq!(
+            to(200),
+            [8, 12, 16, 25, 37, 50, 75, 100, 150, 200]
+        );
+        assert_eq!(
+            to(201),
+            [8, 12, 16, 25, 37, 50, 75, 100, 150, 200, 201]
+        );
+        assert_eq!(
+            (to(8), to(5), to(1)),
+            (vec![8], vec![5], vec![1])
+        );
         let big = to(1_000_000);
         assert_eq!(big.last(), Some(&1_000_000));
         assert!(
@@ -967,11 +1154,18 @@ mod tests {
         rows_per_list: f64,
         recall: impl Fn(u32, u32) -> u32,
     ) -> (Chosen, Vec<u32>) {
-        run_search_for(plain(0.95), levels, pools, rows_per_list, recall)
+        run_search_for(
+            plain(0.95),
+            levels,
+            pools,
+            rows_per_list,
+            recall,
+        )
     }
 
     #[test]
-    fn the_search_keeps_the_cheapest_pair_and_stops_at_a_level_that_cannot_beat_it() {
+    fn the_search_keeps_the_cheapest_pair_and_stops_at_a_level_that_cannot_beat_it()
+     {
         let recall = |nprobe: u32, pool: u32| match (nprobe, pool) {
             (8, _) => 600,
             (12, _) => 700,
@@ -984,7 +1178,12 @@ mod tests {
             _ => 990,
         };
         let pools = [100, 200, 300, 500, 1000, 2000];
-        let (chosen, scanned) = run_search(&[8, 12, 16, 25, 37, 50], &pools, 1000.0, recall);
+        let (chosen, scanned) = run_search(
+            &[8, 12, 16, 25, 37, 50],
+            &pools,
+            1000.0,
+            recall,
+        );
         assert_eq!(
             (chosen.nprobe, chosen.pool, chosen.reached),
             (25, 200, true)
@@ -998,7 +1197,8 @@ mod tests {
     }
 
     #[test]
-    fn a_target_no_pair_reaches_keeps_the_cheapest_pair_near_the_best_recall() {
+    fn a_target_no_pair_reaches_keeps_the_cheapest_pair_near_the_best_recall()
+     {
         let recall = |nprobe: u32, pool: u32| match (nprobe, pool) {
             (25, 1000) => 897,
             (25, 2000) => 899,
@@ -1007,7 +1207,12 @@ mod tests {
             _ => 800,
         };
         let pools = [100, 200, 300, 500, 1000, 2000];
-        let (chosen, scanned) = run_search(&[8, 12, 16, 25, 37, 50], &pools, 1000.0, recall);
+        let (chosen, scanned) = run_search(
+            &[8, 12, 16, 25, 37, 50],
+            &pools,
+            1000.0,
+            recall,
+        );
         assert_eq!(
             (chosen.nprobe, chosen.pool, chosen.reached),
             (25, 1000, false)
@@ -1021,25 +1226,41 @@ mod tests {
     }
 
     #[test]
-    fn the_target_is_held_against_the_mean_less_two_standard_errors() {
+    fn the_target_is_held_against_the_mean_less_two_standard_errors()
+    {
         let noisy = |hits_high: usize, low: u8| {
             let mut hits = vec![10u8; hits_high];
             hits.resize(100, low);
             Stats::of_hits(&hits)
         };
         let (wide, narrow) = (noisy(88, 6), noisy(97, 7));
-        assert!(wide.mean() >= 0.95 && wide.lower_bound() < 0.95, "{wide:?}");
+        assert!(
+            wide.mean() >= 0.95 && wide.lower_bound() < 0.95,
+            "{wide:?}"
+        );
         assert!(narrow.lower_bound() >= 0.95, "{narrow:?}");
-        let chosen = search(&[16, 25], &[100], 1000.0, plain(0.95), |i| {
-            vec![if i == 0 { wide } else { narrow }]
-        });
+        let chosen =
+            search(&[16, 25], &[100], 1000.0, plain(0.95), |i| {
+                vec![if i == 0 {
+                    wide
+                } else {
+                    narrow
+                }]
+            });
         assert_eq!((chosen.nprobe, chosen.reached), (25, true));
     }
 
     #[test]
     fn a_pinned_pool_searches_the_probe_count_alone() {
-        let recall = |nprobe: u32, _pool: u32| if nprobe >= 25 { 970 } else { 940 };
-        let (chosen, scanned) = run_search(&[8, 12, 16, 25, 37], &[300], 1000.0, recall);
+        let recall = |nprobe: u32, _pool: u32| {
+            if nprobe >= 25 {
+                970
+            } else {
+                940
+            }
+        };
+        let (chosen, scanned) =
+            run_search(&[8, 12, 16, 25, 37], &[300], 1000.0, recall);
         assert_eq!(
             (chosen.nprobe, chosen.pool, chosen.reached),
             (25, 300, true)
@@ -1056,7 +1277,8 @@ mod tests {
                 970
             }
         };
-        let (chosen, scanned) = run_search(&[50, 150], &[100, 200], 100.0, recall);
+        let (chosen, scanned) =
+            run_search(&[50, 150], &[100, 200], 100.0, recall);
         assert_eq!((chosen.nprobe, chosen.pool), (50, 200));
         assert_eq!(scanned, [50], "(150, 100) costs the same 25,000");
     }
@@ -1074,7 +1296,10 @@ mod tests {
         seed: u64,
     }
 
-    fn spec(dim: usize, components: usize) -> MixtureSpec {
+    fn spec(
+        dim: usize,
+        components: usize,
+    ) -> MixtureSpec {
         MixtureSpec {
             dim,
             components,
@@ -1096,7 +1321,8 @@ mod tests {
     ) -> Fixture {
         let seed = 0xFA57;
         let dim = vectors[0].len();
-        let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+        let refs: Vec<&[f32]> =
+            vectors.iter().map(Vec::as_slice).collect();
         let km = KMeans::train(&refs, dim, n_lists, metric, seed, 0);
         let rotation = Rotation::new(seed, dim);
         let mut f = Fixture {
@@ -1111,7 +1337,8 @@ mod tests {
             metric,
             seed,
         };
-        let (mut scratch, mut unit) = (EncodeScratch::default(), Vec::new());
+        let (mut scratch, mut unit) =
+            (EncodeScratch::default(), Vec::new());
         let mut code = Code {
             bits: Vec::new(),
             rnorm: 0.0,
@@ -1134,9 +1361,9 @@ mod tests {
                 &mut scratch,
                 &mut code,
             );
-            code.bits
-                .iter()
-                .for_each(|w| f.codes.extend_from_slice(&w.to_le_bytes()));
+            code.bits.iter().for_each(|w| {
+                f.codes.extend_from_slice(&w.to_le_bytes())
+            });
             f.rnorm.push(code.rnorm);
             f.dot.push(code.dot);
             f.rc.push(code.rc);
@@ -1145,8 +1372,18 @@ mod tests {
         f
     }
 
-    fn mixture_fixture(dim: usize, rows: usize, n_lists: u32, metric: Metric) -> Fixture {
-        let data = tk::mixture(&spec(dim, 20), rows, 100, 0xDA7A + dim as u64);
+    fn mixture_fixture(
+        dim: usize,
+        rows: usize,
+        n_lists: u32,
+        metric: Metric,
+    ) -> Fixture {
+        let data = tk::mixture(
+            &spec(dim, 20),
+            rows,
+            100,
+            0xDA7A + dim as u64,
+        );
         fixture_of(data.vectors, data.queries, n_lists, metric)
     }
 
@@ -1156,7 +1393,8 @@ mod tests {
         pinned_pool: Option<u32>,
         workers: usize,
     ) -> Option<Outcome> {
-        let refs: Vec<&[f32]> = f.vectors.iter().map(Vec::as_slice).collect();
+        let refs: Vec<&[f32]> =
+            f.vectors.iter().map(Vec::as_slice).collect();
         let built = Built {
             metric: f.metric,
             seed: f.seed,
@@ -1190,7 +1428,9 @@ mod tests {
             .iter()
             .enumerate()
             .filter(|(j, _)| Some(*j as u32) != skip)
-            .map(|(j, v)| (exact_distance(metric, query, v), j as u32))
+            .map(|(j, v)| {
+                (exact_distance(metric, query, v), j as u32)
+            })
             .collect();
         all.sort_by(|a, b| nan_last(a.0, b.0).then(a.1.cmp(&b.1)));
         all.truncate(TRUTH_KEPT);
@@ -1233,14 +1473,22 @@ mod tests {
         for &(list, _) in ranked.iter().take(nprobe) {
             let centroid = &f.centroids[list];
             let ptc = rotation.apply(centroid);
-            let prep =
-                rabitq::prepare_query(f.metric, q, &ptq, centroid, &ptc, f.seed, list as u32);
+            let prep = rabitq::prepare_query(
+                f.metric,
+                q,
+                &ptq,
+                centroid,
+                &ptc,
+                f.seed,
+                list as u32,
+            );
             for &row in &f.lists[list] {
                 if Some(row) == skip {
                     continue;
                 }
                 let at = row as usize;
-                let bits = f.codes[at * code_bytes..(at + 1) * code_bytes]
+                let bits = f.codes
+                    [at * code_bytes..(at + 1) * code_bytes]
                     .as_chunks::<8>()
                     .0
                     .iter()
@@ -1253,12 +1501,16 @@ mod tests {
                     rc: f.rc[at],
                 };
                 let (est, _) = rabitq::estimate(&prep, &code);
-                cands.push((rabitq::key(f.metric, &prep, &code, est), row));
+                cands.push((
+                    rabitq::key(f.metric, &prep, &code, est),
+                    row,
+                ));
             }
         }
         cands.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         cands.truncate(pool);
-        let truth = brute_neighbours(&f.vectors, f.metric, query, skip);
+        let truth =
+            brute_neighbours(&f.vectors, f.metric, query, skip);
         cands
             .iter()
             .filter(|(_, r)| truth.binary_search(r).is_ok())
@@ -1267,22 +1519,46 @@ mod tests {
     }
 
     #[test]
-    fn exact_neighbours_equal_a_brute_force_ranking_with_ties_for_any_worker_count() {
+    fn exact_neighbours_equal_a_brute_force_ranking_with_ties_for_any_worker_count()
+     {
         let mut rng = tk::Rng::new(7);
-        for (rows, dims, values) in [(700usize, 5usize, 3usize), (600, 12, 40)] {
+        for (rows, dims, values) in
+            [(700usize, 5usize, 3usize), (600, 12, 40)]
+        {
             let vectors: Vec<Vec<f32>> = (0..rows)
-                .map(|_| (0..dims).map(|_| rng.below(values) as f32).collect())
+                .map(|_| {
+                    (0..dims)
+                        .map(|_| rng.below(values) as f32)
+                        .collect()
+                })
                 .collect();
-            let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+            let refs: Vec<&[f32]> =
+                vectors.iter().map(Vec::as_slice).collect();
             let sample = sample_rows(rows, 50, 3);
             for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
                 let want: Vec<Vec<u32>> = sample
                     .iter()
-                    .map(|&s| brute_neighbours(&vectors, metric, &vectors[s as usize], Some(s)))
+                    .map(|&s| {
+                        brute_neighbours(
+                            &vectors,
+                            metric,
+                            &vectors[s as usize],
+                            Some(s),
+                        )
+                    })
                     .collect();
                 for workers in [0, 1, 3, 8] {
-                    let got = exact_neighbours(&refs, metric, &sample, workers, &|| {});
-                    assert_eq!(got, want, "{metric:?}, {rows} rows, {workers} workers");
+                    let got = exact_neighbours(
+                        &refs,
+                        metric,
+                        &sample,
+                        workers,
+                        &|| {},
+                    );
+                    assert_eq!(
+                        got, want,
+                        "{metric:?}, {rows} rows, {workers} workers"
+                    );
                 }
             }
         }
@@ -1293,13 +1569,27 @@ mod tests {
      {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1500, 40, metric);
-            let outcome = calibrated(&f, 0.95, None, 3).expect("1,500 rows are calibrated");
+            let outcome = calibrated(&f, 0.95, None, 3)
+                .expect("1,500 rows are calibrated");
             assert_eq!(outcome.samples as usize, sample_size(1500));
-            let sample = sample_rows(f.vectors.len(), outcome.samples as usize, f.seed);
-            let (nprobe, pool) = (outcome.nprobe as usize, outcome.pool as usize);
+            let sample = sample_rows(
+                f.vectors.len(),
+                outcome.samples as usize,
+                f.seed,
+            );
+            let (nprobe, pool) =
+                (outcome.nprobe as usize, outcome.pool as usize);
             let hits: usize = sample
                 .iter()
-                .map(|&s| naive_hits(&f, &f.vectors[s as usize], Some(s), nprobe, pool))
+                .map(|&s| {
+                    naive_hits(
+                        &f,
+                        &f.vectors[s as usize],
+                        Some(s),
+                        nprobe,
+                        pool,
+                    )
+                })
                 .sum();
             assert_eq!(
                 outcome.recall,
@@ -1310,14 +1600,16 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_scan_gets_the_hits_of_a_naive_scan_at_every_probe_count_and_pool() {
+    fn a_resumed_scan_gets_the_hits_of_a_naive_scan_at_every_probe_count_and_pool()
+     {
         let weak = MixtureSpec {
             noise_norm: 2.0,
             ..spec(32, 40)
         };
         let data = tk::mixture(&weak, 1_200, 0, 0x5CA7);
         let f = fixture_of(data.vectors, Vec::new(), 35, Metric::L2);
-        let refs: Vec<&[f32]> = f.vectors.iter().map(Vec::as_slice).collect();
+        let refs: Vec<&[f32]> =
+            f.vectors.iter().map(Vec::as_slice).collect();
         let built = Built {
             metric: f.metric,
             seed: f.seed,
@@ -1331,12 +1623,15 @@ mod tests {
             rc: &f.rc,
         };
         let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
-        let truth = exact_neighbours(&refs, f.metric, &sample, 2, &|| {});
+        let truth =
+            exact_neighbours(&refs, f.metric, &sample, 2, &|| {});
         let engine = Engine::new(&built);
         let mut scans: Vec<QueryScan> = sample
             .iter()
             .zip(truth)
-            .map(|(&row, t)| QueryScan::new(&engine, sample_query(&refs, row), t))
+            .map(|(&row, t)| {
+                QueryScan::new(&engine, sample_query(&refs, row), t)
+            })
             .collect();
         let pools = [100u32, 200, 300];
         let mut imperfect = 0;
@@ -1345,7 +1640,13 @@ mod tests {
                 let hits = scan.hits(&engine, nprobe, &pools, 300);
                 for (&hit, &pool) in hits.iter().zip(&pools) {
                     let query = &f.vectors[row as usize];
-                    let naive = naive_hits(&f, query, Some(row), nprobe, pool as usize);
+                    let naive = naive_hits(
+                        &f,
+                        query,
+                        Some(row),
+                        nprobe,
+                        pool as usize,
+                    );
                     assert_eq!(
                         usize::from(hit),
                         naive,
@@ -1357,14 +1658,16 @@ mod tests {
         }
         assert!(
             imperfect > 10,
-            "premise: the settings differ in recall ({imperfect} misses)"
+            "premise: the settings differ in recall ({imperfect} \
+             misses)"
         );
     }
 
     #[test]
     fn the_outcome_is_the_same_for_every_worker_count() {
         let f = mixture_fixture(32, 1200, 35, Metric::L2);
-        let serial = calibrated(&f, 0.95, None, 0).expect("calibrated");
+        let serial =
+            calibrated(&f, 0.95, None, 0).expect("calibrated");
         for workers in [1, 2, 5, 16] {
             assert_eq!(
                 calibrated(&f, 0.95, None, workers),
@@ -1372,7 +1675,8 @@ mod tests {
                 "workers = {workers}"
             );
         }
-        let pinned = calibrated(&f, 0.95, Some(300), 0).expect("calibrated");
+        let pinned =
+            calibrated(&f, 0.95, Some(300), 0).expect("calibrated");
         assert_eq!(pinned.pool, 300);
         assert_eq!(calibrated(&f, 0.95, Some(300), 4), Some(pinned));
     }
@@ -1390,21 +1694,28 @@ mod tests {
      {
         for metric in [Metric::L2, Metric::Cosine] {
             let f = mixture_fixture(32, 2000, 45, metric);
-            let outcome = calibrated(&f, 0.95, None, 2).expect("calibrated");
+            let outcome =
+                calibrated(&f, 0.95, None, 2).expect("calibrated");
             assert!(
                 outcome.reached && outcome.recall >= 0.95,
                 "{metric:?}: {outcome:?}"
             );
             let per_list = 2000.0 / 45.0;
-            let fallback = pair_cost(legacy_nprobe(45), 1000, per_list);
-            assert!(pair_cost(outcome.nprobe, outcome.pool, per_list) < fallback);
-            let (nprobe, pool) = (outcome.nprobe as usize, outcome.pool as usize);
+            let fallback =
+                pair_cost(legacy_nprobe(45), 1000, per_list);
+            assert!(
+                pair_cost(outcome.nprobe, outcome.pool, per_list)
+                    < fallback
+            );
+            let (nprobe, pool) =
+                (outcome.nprobe as usize, outcome.pool as usize);
             let hits: usize = f
                 .queries
                 .iter()
                 .map(|q| naive_hits(&f, q, None, nprobe, pool))
                 .sum();
-            let fresh = hits as f64 / (TOP_K * f.queries.len()) as f64;
+            let fresh =
+                hits as f64 / (TOP_K * f.queries.len()) as f64;
             assert!(
                 fresh >= 0.93,
                 "{metric:?}: fresh queries {fresh}, sample {}",
@@ -1414,17 +1725,24 @@ mod tests {
     }
 
     #[test]
-    fn exact_duplicates_count_as_neighbours_instead_of_making_the_target_unreachable() {
+    fn exact_duplicates_count_as_neighbours_instead_of_making_the_target_unreachable()
+     {
         let base = tk::mixture(&spec(16, 5), 20, 0, 0xD0).vectors;
-        let vectors: Vec<Vec<f32>> = (0..600).map(|i| base[i % 20].clone()).collect();
+        let vectors: Vec<Vec<f32>> =
+            (0..600).map(|i| base[i % 20].clone()).collect();
         let f = fixture_of(vectors, Vec::new(), 12, Metric::L2);
-        let outcome = calibrated(&f, 0.95, None, 2).expect("calibrated");
-        assert!(outcome.reached && outcome.recall == 1.0, "{outcome:?}");
+        let outcome =
+            calibrated(&f, 0.95, None, 2).expect("calibrated");
+        assert!(
+            outcome.reached && outcome.recall == 1.0,
+            "{outcome:?}"
+        );
     }
 
     #[test]
     fn vectors_whose_square_overflows_do_not_break_the_calibration() {
-        let mut vectors = tk::mixture(&spec(16, 5), 700, 0, 0x0F).vectors;
+        let mut vectors =
+            tk::mixture(&spec(16, 5), 700, 0, 0x0F).vectors;
         for v in vectors.iter_mut().step_by(25) {
             v.iter_mut().for_each(|x| *x *= 1e20);
         }
@@ -1432,18 +1750,26 @@ mod tests {
         assert!(calibrated(&f, 0.95, None, 2).is_some());
     }
 
-    /// A NaN with its sign bit set (x86's default NaN) or without (aarch64's).
+    /// A NaN with its sign bit set (x86's default NaN) or without
+    /// (aarch64's).
     fn nan(negative: bool) -> f32 {
-        f32::from_bits(if negative { 0xFFC0_0000 } else { 0x7FC0_0000 })
+        f32::from_bits(if negative {
+            0xFFC0_0000
+        } else {
+            0x7FC0_0000
+        })
     }
 
-    /// `total_cmp` puts a NaN with the sign bit set before every number: the truth must rank it
-    /// last, as the scan does, or an overflowing row is the true neighbour of every sample query.
+    /// `total_cmp` puts a NaN with the sign bit set before every
+    /// number: the truth must rank it last, as the scan does, or
+    /// an overflowing row is the true neighbour of every sample
+    /// query.
     #[test]
     fn the_truth_ranks_a_nan_after_every_number_whatever_its_sign() {
         let mut nearest = Nearest::default();
         let finite = |row: u32| (row as f32, row);
-        let mut offers: Vec<(f32, u32)> = (0..40).map(finite).collect();
+        let mut offers: Vec<(f32, u32)> =
+            (0..40).map(finite).collect();
         offers.push((f32::NEG_INFINITY, 40));
         offers.push((f32::INFINITY, 41));
         offers.extend((42..45).map(|row| (nan(true), row)));
@@ -1456,15 +1782,25 @@ mod tests {
             }
             nearest = Nearest::default();
             offers.iter().for_each(|&(d, row)| nearest.offer(d, row));
-            let rows: Vec<u32> = nearest.kept.iter().map(|e| e.1).collect();
-            let want: Vec<u32> = std::iter::once(40).chain(0..=30).collect();
+            let rows: Vec<u32> =
+                nearest.kept.iter().map(|e| e.1).collect();
+            let want: Vec<u32> =
+                std::iter::once(40).chain(0..=30).collect();
             assert_eq!(rows, want, "round {round}");
-            assert!(nearest.kept.iter().all(|e| !e.0.is_nan()), "round {round}");
+            assert!(
+                nearest.kept.iter().all(|e| !e.0.is_nan()),
+                "round {round}"
+            );
         }
-        // The tenth is the 8.0 of row 8: the infinity below it and rows 0..=8 are the neighbours.
-        assert_eq!(nearest.neighbours(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 40]);
+        // The tenth is the 8.0 of row 8: the infinity below it and
+        // rows 0..=8 are the neighbours.
+        assert_eq!(
+            nearest.neighbours(),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 40]
+        );
 
-        // With fewer numbers than the cap the NaNs follow them, a negative one before a positive.
+        // With fewer numbers than the cap the NaNs follow them, a
+        // negative one before a positive.
         let mut few = Nearest::default();
         for (d, row) in [
             (nan(false), 3),
@@ -1480,45 +1816,73 @@ mod tests {
         );
     }
 
-    /// Rows whose distance to every query is a NaN of either sign (appended, so the other rows
-    /// keep their numbers) are nobody's neighbours: the truth is what it is without them, for
-    /// every metric. The NaN comes from the components, so its sign is the one built here (the
-    /// inner product's key is the negated dot product, which flips it).
+    /// Rows whose distance to every query is a NaN of either sign
+    /// (appended, so the other rows keep their numbers) are
+    /// nobody's neighbours: the truth is what it is without them, for
+    /// every metric. The NaN comes from the components, so its sign
+    /// is the one built here (the inner product's key is the
+    /// negated dot product, which flips it).
     #[test]
-    fn rows_with_a_nan_distance_are_nobodys_neighbours_whatever_its_sign() {
+    fn rows_with_a_nan_distance_are_nobodys_neighbours_whatever_its_sign()
+     {
         let clean = tk::mixture(&spec(16, 5), 400, 0, 0x6C).vectors;
-        let clean_refs: Vec<&[f32]> = clean.iter().map(Vec::as_slice).collect();
+        let clean_refs: Vec<&[f32]> =
+            clean.iter().map(Vec::as_slice).collect();
         let sample = sample_rows(clean.len(), 40, 3);
         let mut wrong = Vec::new();
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
-            let want = exact_neighbours(&clean_refs, metric, &sample, 2, &|| {});
+            let want = exact_neighbours(
+                &clean_refs,
+                metric,
+                &sample,
+                2,
+                &|| {},
+            );
             for negative in [false, true] {
-                let component = nan(negative != (metric == Metric::Ip));
+                let component =
+                    nan(negative != (metric == Metric::Ip));
                 let mut vectors = clean.clone();
                 vectors.extend((0..12).map(|_| vec![component; 16]));
-                let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
-                let d = exact_distance(metric, &vectors[0], &vectors[clean.len()]);
+                let refs: Vec<&[f32]> =
+                    vectors.iter().map(Vec::as_slice).collect();
+                let d = exact_distance(
+                    metric,
+                    &vectors[0],
+                    &vectors[clean.len()],
+                );
                 assert!(
                     d.is_nan() && d.is_sign_negative() == negative,
-                    "{metric:?}: premise, a distance that is a NaN of the sign asked for: {d:?}"
+                    "{metric:?}: premise, a distance that is a NaN \
+                     of the sign asked for: {d:?}"
                 );
                 for workers in [0, 3] {
-                    let got = exact_neighbours(&refs, metric, &sample, workers, &|| {});
+                    let got = exact_neighbours(
+                        &refs,
+                        metric,
+                        &sample,
+                        workers,
+                        &|| {},
+                    );
                     if got != want {
                         wrong.push(format!(
-                            "{metric:?}, negative NaN {negative}, {workers} workers"
+                            "{metric:?}, negative NaN {negative}, \
+                             {workers} workers"
                         ));
                     }
                 }
             }
         }
-        assert!(wrong.is_empty(), "NaN rows became neighbours: {wrong:?}");
+        assert!(
+            wrong.is_empty(),
+            "NaN rows became neighbours: {wrong:?}"
+        );
     }
 
     #[test]
     fn the_interrupt_hook_runs_between_phases() {
         let f = mixture_fixture(16, 800, 28, Metric::L2);
-        let refs: Vec<&[f32]> = f.vectors.iter().map(Vec::as_slice).collect();
+        let refs: Vec<&[f32]> =
+            f.vectors.iter().map(Vec::as_slice).collect();
         let built = Built {
             metric: f.metric,
             seed: f.seed,
@@ -1537,7 +1901,8 @@ mod tests {
             pinned_pool: None,
             workers: 2,
         };
-        calibrate(&built, &settings, &|| calls.set(calls.get() + 1)).expect("calibrated");
+        calibrate(&built, &settings, &|| calls.set(calls.get() + 1))
+            .expect("calibrated");
         assert!(calls.get() >= 2, "{} calls", calls.get());
     }
 
@@ -1549,10 +1914,15 @@ mod tests {
         interrupt: &dyn Fn(),
     ) -> Vec<Vec<u32>> {
         let queries = sample_queries(vectors, sample);
-        exact_neighbours_of(vectors, metric, &queries, workers, interrupt)
+        exact_neighbours_of(
+            vectors, metric, &queries, workers, interrupt,
+        )
     }
 
-    fn sample_query<'a>(refs: &[&'a [f32]], row: u32) -> Query<'a> {
+    fn sample_query<'a>(
+        refs: &[&'a [f32]],
+        row: u32,
+    ) -> Query<'a> {
         Query {
             vector: refs[row as usize],
             leave_out: Some(row),
@@ -1563,7 +1933,10 @@ mod tests {
         f.vectors.iter().map(Vec::as_slice).collect()
     }
 
-    fn built_of<'a>(f: &'a Fixture, refs: &'a [&'a [f32]]) -> Built<'a> {
+    fn built_of<'a>(
+        f: &'a Fixture,
+        refs: &'a [&'a [f32]],
+    ) -> Built<'a> {
         Built {
             metric: f.metric,
             seed: f.seed,
@@ -1579,7 +1952,10 @@ mod tests {
     }
 
     /// `f` with `row` removed and the rows after it moved up by one.
-    fn without_row(f: &Fixture, row: u32) -> Fixture {
+    fn without_row(
+        f: &Fixture,
+        row: u32,
+    ) -> Fixture {
         let code_bytes = f.codes.len() / f.vectors.len();
         let at = row as usize;
         let mut codes = f.codes.clone();
@@ -1601,7 +1977,13 @@ mod tests {
                 .map(|list| {
                     list.iter()
                         .filter(|&&r| r != row)
-                        .map(|&r| if r > row { r - 1 } else { r })
+                        .map(|&r| {
+                            if r > row {
+                                r - 1
+                            } else {
+                                r
+                            }
+                        })
                         .collect()
                 })
                 .collect(),
@@ -1621,39 +2003,52 @@ mod tests {
             let refs = refs_of(&f);
             let built = built_of(&f, &refs);
             let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
-            let truth = exact_neighbours(&refs, metric, &sample, 2, &|| {});
+            let truth =
+                exact_neighbours(&refs, metric, &sample, 2, &|| {});
             let engine = Engine::new(&built);
             for (&row, truth) in sample.iter().zip(truth) {
                 assert!(
                     !truth.contains(&row),
                     "{metric:?}: row {row} in its own truth"
                 );
-                assert!(truth.len() >= TOP_K, "{metric:?}: row {row}: {truth:?}");
-                let mut scan = QueryScan::new(&engine, sample_query(&refs, row), truth);
+                assert!(
+                    truth.len() >= TOP_K,
+                    "{metric:?}: row {row}: {truth:?}"
+                );
+                let mut scan = QueryScan::new(
+                    &engine,
+                    sample_query(&refs, row),
+                    truth,
+                );
                 scan.hits(&engine, f.centroids.len(), &[300], 2_000);
                 assert_eq!(
                     scan.best.len(),
                     refs.len() - 1,
-                    "{metric:?}: every list probed, every other row a candidate"
+                    "{metric:?}: every list probed, every other row \
+                     a candidate"
                 );
                 assert!(
                     scan.best.iter().all(|&(_, r)| r != row),
-                    "{metric:?}: row {row} is a candidate of its own search"
+                    "{metric:?}: row {row} is a candidate of its \
+                     own search"
                 );
             }
         }
     }
 
     #[test]
-    fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_row() {
+    fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_row()
+     {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1200, 35, metric);
             let refs = refs_of(&f);
             let built = built_of(&f, &refs);
             let engine = Engine::new(&built);
             let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
-            let truth = exact_neighbours(&refs, metric, &sample, 2, &|| {});
-            // pools of 10 and 12 notice a row that stays among the candidates: it takes a slot
+            let truth =
+                exact_neighbours(&refs, metric, &sample, 2, &|| {});
+            // pools of 10 and 12 notice a row that stays among the
+            // candidates: it takes a slot
             let pools = [10u32, 12, 100, 300];
             let probe_counts = [1usize, 3, 8, 20, 35];
             let mut imperfect = 0;
@@ -1665,33 +2060,68 @@ mod tests {
                     vector: &f.vectors[row as usize],
                     leave_out: None,
                 };
-                let truth_out = exact_neighbours_of(&held_refs, metric, &[outside], 2, &|| {});
-                let truth_out = truth_out.into_iter().next().expect("one query");
+                let truth_out = exact_neighbours_of(
+                    &held_refs,
+                    metric,
+                    &[outside],
+                    2,
+                    &|| {},
+                );
+                let truth_out =
+                    truth_out.into_iter().next().expect("one query");
                 let shifted: Vec<u32> = truth_in
                     .iter()
-                    .map(|&r| if r > row { r - 1 } else { r })
+                    .map(|&r| {
+                        if r > row {
+                            r - 1
+                        } else {
+                            r
+                        }
+                    })
                     .collect();
-                assert_eq!(shifted, truth_out, "{metric:?}: truth of row {row}");
+                assert_eq!(
+                    shifted, truth_out,
+                    "{metric:?}: truth of row {row}"
+                );
 
                 let held_engine = Engine::new(&held_built);
-                let mut left_out = QueryScan::new(&engine, sample_query(&refs, row), truth_in);
-                let mut outside = QueryScan::new(&held_engine, outside, truth_out);
+                let mut left_out = QueryScan::new(
+                    &engine,
+                    sample_query(&refs, row),
+                    truth_in,
+                );
+                let mut outside =
+                    QueryScan::new(&held_engine, outside, truth_out);
                 for nprobe in probe_counts {
-                    let a = left_out.hits(&engine, nprobe, &pools, 300);
-                    let b = outside.hits(&held_engine, nprobe, &pools, 300);
-                    assert_eq!(a, b, "{metric:?}: row {row}, {nprobe} lists");
-                    imperfect += a.iter().filter(|&&h| usize::from(h) < TOP_K).count();
+                    let a =
+                        left_out.hits(&engine, nprobe, &pools, 300);
+                    let b = outside.hits(
+                        &held_engine,
+                        nprobe,
+                        &pools,
+                        300,
+                    );
+                    assert_eq!(
+                        a, b,
+                        "{metric:?}: row {row}, {nprobe} lists"
+                    );
+                    imperfect += a
+                        .iter()
+                        .filter(|&&h| usize::from(h) < TOP_K)
+                        .count();
                 }
             }
             assert!(
                 imperfect > 10,
-                "{metric:?}: premise: the settings differ in recall ({imperfect} misses)"
+                "{metric:?}: premise: the settings differ in recall \
+                 ({imperfect} misses)"
             );
         }
     }
 
     #[test]
-    fn the_goal_is_the_target_plus_the_offset_and_never_more_than_halfway_to_perfect_recall() {
+    fn the_goal_is_the_target_plus_the_offset_and_never_more_than_halfway_to_perfect_recall()
+     {
         assert_eq!(CALIB_OFFSET, 0.01);
         for (target, want) in [
             (0.5, 0.51),
@@ -1709,7 +2139,10 @@ mod tests {
         }
         for thousandth in 500..=999 {
             let target = f64::from(thousandth) / 1000.0;
-            assert!(goal(target) > target && goal(target) < 1.0, "{target}");
+            assert!(
+                goal(target) > target && goal(target) < 1.0,
+                "{target}"
+            );
         }
         assert_eq!(
             Aim::of(0.95),
@@ -1721,35 +2154,69 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_that_reaches_the_target_but_not_the_offset_makes_way_for_one_that_does() {
+    fn a_pair_that_reaches_the_target_but_not_the_offset_makes_way_for_one_that_does()
+     {
         let recall = |nprobe: u32, _pool: u32| match nprobe {
             8 => 940,
             12 => 960,
             _ => 975,
         };
         let levels = [8, 12, 16, 25];
-        let (without, _) = run_search_for(plain(0.95), &levels, &[100], 1000.0, recall);
+        let (without, _) = run_search_for(
+            plain(0.95),
+            &levels,
+            &[100],
+            1000.0,
+            recall,
+        );
         assert_eq!((without.nprobe, without.reached), (12, true));
-        let (chosen, scanned) = run_search_for(Aim::of(0.95), &levels, &[100], 1000.0, recall);
+        let (chosen, scanned) = run_search_for(
+            Aim::of(0.95),
+            &levels,
+            &[100],
+            1000.0,
+            recall,
+        );
         assert_eq!(
-            (chosen.nprobe, chosen.level, chosen.reached, chosen.held_to),
+            (
+                chosen.nprobe,
+                chosen.level,
+                chosen.reached,
+                chosen.held_to
+            ),
             (16, 2, true, Some(goal(0.95)))
         );
-        assert_eq!(scanned, [8, 12, 16], "25 lists cannot cost less than 16");
+        assert_eq!(
+            scanned,
+            [8, 12, 16],
+            "25 lists cannot cost less than 16"
+        );
         assert!(chosen.stats.lower_bound() >= goal(0.95));
     }
 
     #[test]
-    fn with_no_pair_at_the_goal_the_cheapest_at_the_target_wins_after_every_level() {
+    fn with_no_pair_at_the_goal_the_cheapest_at_the_target_wins_after_every_level()
+     {
         let recall = |nprobe: u32, pool: u32| match (nprobe, pool) {
             (8, _) => 940,
             (12, 100) => 960,
             _ => 962,
         };
         let levels = [8, 12, 16, 25];
-        let (chosen, scanned) = run_search_for(Aim::of(0.95), &levels, &[100, 200], 1000.0, recall);
+        let (chosen, scanned) = run_search_for(
+            Aim::of(0.95),
+            &levels,
+            &[100, 200],
+            1000.0,
+            recall,
+        );
         assert_eq!(
-            (chosen.nprobe, chosen.pool, chosen.reached, chosen.held_to),
+            (
+                chosen.nprobe,
+                chosen.pool,
+                chosen.reached,
+                chosen.held_to
+            ),
             (12, 100, true, Some(0.95))
         );
         assert_eq!(chosen.level, 1);
@@ -1760,10 +2227,22 @@ mod tests {
     }
 
     #[test]
-    fn a_target_nothing_reaches_stays_a_best_effort_with_the_offset_too() {
-        let recall = |nprobe: u32, _pool: u32| if nprobe >= 16 { 900 } else { 800 };
-        let (chosen, scanned) =
-            run_search_for(Aim::of(0.95), &[8, 12, 16, 25], &[100], 1000.0, recall);
+    fn a_target_nothing_reaches_stays_a_best_effort_with_the_offset_too()
+     {
+        let recall = |nprobe: u32, _pool: u32| {
+            if nprobe >= 16 {
+                900
+            } else {
+                800
+            }
+        };
+        let (chosen, scanned) = run_search_for(
+            Aim::of(0.95),
+            &[8, 12, 16, 25],
+            &[100],
+            1000.0,
+            recall,
+        );
         assert_eq!(
             (chosen.nprobe, chosen.reached, chosen.held_to),
             (16, false, None)
@@ -1772,37 +2251,60 @@ mod tests {
     }
 
     #[test]
-    fn refinement_finds_the_smallest_reaching_probe_count_of_a_bracket_in_at_most_four_probes() {
+    fn refinement_finds_the_smallest_reaching_probe_count_of_a_bracket_in_at_most_four_probes()
+     {
         let (reaching, missing) = (stats_at(980), stats_at(900));
-        for (lo, hi) in [(8u32, 12u32), (12, 16), (16, 25), (25, 37), (37, 50)] {
+        for (lo, hi) in
+            [(8u32, 12u32), (12, 16), (16, 25), (25, 37), (37, 50)]
+        {
             for first in lo + 1..=hi {
                 let mut probed = Vec::new();
                 let refined = refine(lo, hi, reaching, 0.95, |m| {
                     probed.push(m);
-                    if m >= first { reaching } else { missing }
+                    if m >= first {
+                        reaching
+                    } else {
+                        missing
+                    }
                 });
                 assert_eq!(
                     refined.nprobe, first,
-                    "({lo}, {hi}], first reaching {first}: {probed:?}"
+                    "({lo}, {hi}], first reaching {first}: \
+                     {probed:?}"
                 );
                 assert_eq!(refined.evaluations, probed.len());
-                assert!(probed.len() <= REFINE_EVALUATIONS, "{probed:?}");
-                assert!(probed.iter().all(|&m| lo < m && m < hi), "{probed:?}");
+                assert!(
+                    probed.len() <= REFINE_EVALUATIONS,
+                    "{probed:?}"
+                );
+                assert!(
+                    probed.iter().all(|&m| lo < m && m < hi),
+                    "{probed:?}"
+                );
                 let mut distinct = probed.clone();
                 distinct.sort_unstable();
                 distinct.dedup();
-                assert_eq!(distinct.len(), probed.len(), "{probed:?}");
+                assert_eq!(
+                    distinct.len(),
+                    probed.len(),
+                    "{probed:?}"
+                );
             }
         }
     }
 
     #[test]
-    fn a_bracket_too_wide_for_four_probes_ends_within_a_sixteenth_of_its_width_of_the_smallest() {
+    fn a_bracket_too_wide_for_four_probes_ends_within_a_sixteenth_of_its_width_of_the_smallest()
+     {
         let (reaching, missing) = (stats_at(980), stats_at(900));
         for (lo, hi) in [(50u32, 75u32), (100, 150), (200, 300)] {
             for first in lo + 1..=hi {
                 let refined = refine(lo, hi, reaching, 0.95, |m| {
-                    if m >= first { reaching } else { missing }
+                    if m >= first {
+                        reaching
+                    } else {
+                        missing
+                    }
                 });
                 assert!(
                     refined.nprobe >= first,
@@ -1818,7 +2320,8 @@ mod tests {
     }
 
     #[test]
-    fn refinement_returns_a_count_it_saw_reach_even_when_recall_wobbles() {
+    fn refinement_returns_a_count_it_saw_reach_even_when_recall_wobbles()
+     {
         let (reaching, missing) = (stats_at(980), stats_at(900));
         let wobble = |m: u32| (m * 7 + 3) % 5 < 2;
         for (lo, hi) in [(8u32, 12u32), (16, 25), (25, 37)] {
@@ -1831,17 +2334,24 @@ mod tests {
                     missing
                 }
             });
-            assert!(refined.evaluations >= 1, "({lo}, {hi}]: nothing probed");
+            assert!(
+                refined.evaluations >= 1,
+                "({lo}, {hi}]: nothing probed"
+            );
             assert!(
                 seen_reaching.contains(&refined.nprobe),
                 "({lo}, {hi}]: {refined:?}"
             );
-            assert_eq!(refined.nprobe, *seen_reaching.iter().min().unwrap());
+            assert_eq!(
+                refined.nprobe,
+                *seen_reaching.iter().min().unwrap()
+            );
         }
     }
 
     #[test]
-    fn refinement_holds_a_probe_count_to_the_margin_and_not_to_the_mean() {
+    fn refinement_holds_a_probe_count_to_the_margin_and_not_to_the_mean()
+     {
         let noisy = {
             let mut hits = vec![10u8; 88];
             hits.resize(100, 6);
@@ -1851,22 +2361,31 @@ mod tests {
         let refined = refine(8, 12, stats_at(980), 0.95, |_| noisy);
         assert_eq!(refined.nprobe, 12, "no probe passed the margin");
         assert_eq!(refined.stats, stats_at(980));
-        assert_eq!(refined.evaluations, 2, "10 and 11 were probed and rejected");
+        assert_eq!(
+            refined.evaluations, 2,
+            "10 and 11 were probed and rejected"
+        );
     }
 
     #[test]
     fn a_bracket_without_room_costs_no_probes() {
         let reaching = stats_at(980);
         for (lo, hi) in [(11u32, 12u32), (12, 12), (13, 12)] {
-            let refined = refine(lo, hi, reaching, 0.95, |m| panic!("probed {m}"));
-            assert_eq!((refined.nprobe, refined.evaluations), (hi, 0));
+            let refined = refine(lo, hi, reaching, 0.95, |m| {
+                panic!("probed {m}")
+            });
+            assert_eq!(
+                (refined.nprobe, refined.evaluations),
+                (hi, 0)
+            );
         }
     }
 
     #[test]
     fn a_first_level_that_reaches_the_goal_is_kept_without_probes() {
         let f = mixture_fixture(32, 1500, 40, Metric::L2);
-        let outcome = calibrated(&f, 0.5, None, 2).expect("calibrated");
+        let outcome =
+            calibrated(&f, 0.5, None, 2).expect("calibrated");
         assert_eq!(
             (
                 outcome.nprobe,
@@ -1879,69 +2398,120 @@ mod tests {
     }
 
     #[test]
-    fn the_calibrated_probe_count_is_the_smallest_in_its_bracket_that_a_naive_scan_reaches() {
-        // weak clusters: recall climbs slowly with the probe count, so the grid steps cross the bar
+    fn the_calibrated_probe_count_is_the_smallest_in_its_bracket_that_a_naive_scan_reaches()
+     {
+        // weak clusters: recall climbs slowly with the probe count,
+        // so the grid steps cross the bar
         let weak = MixtureSpec {
             noise_norm: 2.0,
             ..spec(32, 40)
         };
         let data = tk::mixture(&weak, 1_200, 0, 0x5CA7);
         let f = fixture_of(data.vectors, Vec::new(), 35, Metric::L2);
-        let sample = sample_rows(f.vectors.len(), sample_size(f.vectors.len()), f.seed);
+        let sample = sample_rows(
+            f.vectors.len(),
+            sample_size(f.vectors.len()),
+            f.seed,
+        );
         let naive = |nprobe: usize| -> Stats {
             let hits: Vec<u8> = sample
                 .iter()
-                .map(|&s| naive_hits(&f, &f.vectors[s as usize], Some(s), nprobe, 100) as u8)
+                .map(|&s| {
+                    naive_hits(
+                        &f,
+                        &f.vectors[s as usize],
+                        Some(s),
+                        nprobe,
+                        100,
+                    ) as u8
+                })
                 .collect();
             Stats::of_hits(&hits)
         };
         let levels = nprobe_levels(35);
         let bound: Vec<f64> = (0..=35)
-            .map(|m| if m == 0 { 0.0 } else { naive(m).lower_bound() })
+            .map(|m| {
+                if m == 0 {
+                    0.0
+                } else {
+                    naive(m).lower_bound()
+                }
+            })
             .collect();
-        // every grid step wide enough to bisect that gains at least 0.02 and rises steadily: a bar
-        // in the middle of the gain is crossed inside the step, and no earlier level reaches it
+        // every grid step wide enough to bisect that gains at least
+        // 0.02 and rises steadily: a bar in the middle of the
+        // gain is crossed inside the step, and no earlier level
+        // reaches it
         let mut brackets = 0;
         for pair in levels.windows(2) {
             let (lo, hi) = (pair[0] as usize, pair[1] as usize);
             let bar = (bound[lo] + bound[hi]) / 2.0;
             let rises = (lo..hi).all(|m| bound[m] <= bound[m + 1]);
-            if hi - lo < 3 || bound[hi] - bound[lo] < 0.02 || bar > 0.98 || !rises {
+            if hi - lo < 3
+                || bound[hi] - bound[lo] < 0.02
+                || bar > 0.98
+                || !rises
+            {
                 continue;
             }
             let smallest = (lo + 1..=hi)
                 .find(|&m| bound[m] >= bar)
                 .expect("hi reaches");
-            let outcome = calibrated(&f, bar - CALIB_OFFSET, None, 2).expect("calibrated");
+            let outcome = calibrated(&f, bar - CALIB_OFFSET, None, 2)
+                .expect("calibrated");
             assert_eq!(
-                (outcome.nprobe as usize, outcome.pool, outcome.reached),
+                (
+                    outcome.nprobe as usize,
+                    outcome.pool,
+                    outcome.reached
+                ),
                 (smallest, 100, true),
                 "bracket ({lo}, {hi}], bar {bar}: {outcome:?}"
             );
             assert!(
-                (usize::from(smallest < hi)..=REFINE_EVALUATIONS).contains(&outcome.refine_probes),
+                (usize::from(smallest < hi)..=REFINE_EVALUATIONS)
+                    .contains(&outcome.refine_probes),
                 "bracket ({lo}, {hi}]: {outcome:?}"
             );
             assert_eq!(outcome.recall, naive(smallest).mean());
             brackets += 1;
         }
-        assert!(brackets >= 2, "premise: {brackets} brackets in {bound:?}");
+        assert!(
+            brackets >= 2,
+            "premise: {brackets} brackets in {bound:?}"
+        );
     }
 
     #[test]
-    fn a_calibrated_pair_reaches_the_target_plus_the_offset_on_the_sample() {
+    fn a_calibrated_pair_reaches_the_target_plus_the_offset_on_the_sample()
+     {
         for metric in [Metric::L2, Metric::Cosine] {
             let f = mixture_fixture(32, 2000, 45, metric);
-            let outcome = calibrated(&f, 0.95, None, 2).expect("calibrated");
-            let sample = sample_rows(f.vectors.len(), outcome.samples as usize, f.seed);
-            let (nprobe, pool) = (outcome.nprobe as usize, outcome.pool as usize);
+            let outcome =
+                calibrated(&f, 0.95, None, 2).expect("calibrated");
+            let sample = sample_rows(
+                f.vectors.len(),
+                outcome.samples as usize,
+                f.seed,
+            );
+            let (nprobe, pool) =
+                (outcome.nprobe as usize, outcome.pool as usize);
             let hits: Vec<u8> = sample
                 .iter()
-                .map(|&s| naive_hits(&f, &f.vectors[s as usize], Some(s), nprobe, pool) as u8)
+                .map(|&s| {
+                    naive_hits(
+                        &f,
+                        &f.vectors[s as usize],
+                        Some(s),
+                        nprobe,
+                        pool,
+                    ) as u8
+                })
                 .collect();
             let stats = Stats::of_hits(&hits);
             assert!(
-                outcome.reached && stats.lower_bound() >= 0.95 + CALIB_OFFSET,
+                outcome.reached
+                    && stats.lower_bound() >= 0.95 + CALIB_OFFSET,
                 "{metric:?}: {outcome:?}, bound {}",
                 stats.lower_bound()
             );
@@ -1960,7 +2530,8 @@ mod tests {
     ) -> Option<Outcome> {
         let refs = refs_of(f);
         let built = built_of(f, &refs);
-        let queries: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
+        let queries: Vec<&[f32]> =
+            queries.iter().map(Vec::as_slice).collect();
         calibrate_on(
             &built,
             &Settings {
@@ -1973,44 +2544,80 @@ mod tests {
         )
     }
 
-    /// Hits of `queries` at a pair, none of them left out: what a fresh query set would read.
-    fn fresh_recall(f: &Fixture, queries: &[Vec<f32>], nprobe: u32, pool: u32) -> f64 {
+    /// Hits of `queries` at a pair, none of them left out: what a
+    /// fresh query set would read.
+    fn fresh_recall(
+        f: &Fixture,
+        queries: &[Vec<f32>],
+        nprobe: u32,
+        pool: u32,
+    ) -> f64 {
         let hits: usize = queries
             .iter()
-            .map(|q| naive_hits(f, q, None, nprobe as usize, pool as usize))
+            .map(|q| {
+                naive_hits(f, q, None, nprobe as usize, pool as usize)
+            })
             .sum();
         hits as f64 / (TOP_K * queries.len()) as f64
     }
 
     #[test]
-    fn external_queries_have_the_exact_top_ten_of_the_whole_table_as_truth() {
+    fn external_queries_have_the_exact_top_ten_of_the_whole_table_as_truth()
+     {
         let mut rng = tk::Rng::new(11);
-        for (rows, dims, values) in [(700usize, 5usize, 3usize), (600, 12, 40)] {
+        for (rows, dims, values) in
+            [(700usize, 5usize, 3usize), (600, 12, 40)]
+        {
             let vectors: Vec<Vec<f32>> = (0..rows)
-                .map(|_| (0..dims).map(|_| rng.below(values) as f32).collect())
+                .map(|_| {
+                    (0..dims)
+                        .map(|_| rng.below(values) as f32)
+                        .collect()
+                })
                 .collect();
-            let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+            let refs: Vec<&[f32]> =
+                vectors.iter().map(Vec::as_slice).collect();
             let mut queries: Vec<Vec<f32>> = (0..40)
-                .map(|_| (0..dims).map(|_| rng.below(values) as f32 + 0.5).collect())
+                .map(|_| {
+                    (0..dims)
+                        .map(|_| rng.below(values) as f32 + 0.5)
+                        .collect()
+                })
                 .collect();
             queries.extend(vectors[..10].iter().cloned());
             for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
                 let want: Vec<Vec<u32>> = queries
                     .iter()
-                    .map(|q| brute_neighbours(&vectors, metric, q, None))
+                    .map(|q| {
+                        brute_neighbours(&vectors, metric, q, None)
+                    })
                     .collect();
-                let vector_refs: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
+                let vector_refs: Vec<&[f32]> =
+                    queries.iter().map(Vec::as_slice).collect();
                 let external = external_queries(&vector_refs);
-                assert!(external.iter().all(|q| q.leave_out.is_none()));
+                assert!(
+                    external.iter().all(|q| q.leave_out.is_none())
+                );
                 for workers in [0, 1, 4] {
-                    let got = exact_neighbours_of(&refs, metric, &external, workers, &|| {});
-                    assert_eq!(got, want, "{metric:?}, {rows} rows, {workers} workers");
+                    let got = exact_neighbours_of(
+                        &refs,
+                        metric,
+                        &external,
+                        workers,
+                        &|| {},
+                    );
+                    assert_eq!(
+                        got, want,
+                        "{metric:?}, {rows} rows, {workers} workers"
+                    );
                 }
                 if metric == Metric::L2 {
-                    for (row, truth) in want[40..].iter().enumerate() {
+                    for (row, truth) in want[40..].iter().enumerate()
+                    {
                         assert!(
                             truth.contains(&(row as u32)),
-                            "a query equal to row {row} finds it: {truth:?}"
+                            "a query equal to row {row} finds it: \
+                             {truth:?}"
                         );
                     }
                 }
@@ -2019,17 +2626,28 @@ mod tests {
     }
 
     #[test]
-    fn calibrating_on_queries_is_what_a_naive_scan_of_those_queries_gets() {
+    fn calibrating_on_queries_is_what_a_naive_scan_of_those_queries_gets()
+     {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let f = mixture_fixture(32, 1500, 40, metric);
-            // Fresh draws plus copies of table rows: a row-copy is its own nearest neighbour here.
+            // Fresh draws plus copies of table rows: a row-copy is
+            // its own nearest neighbour here.
             let mut queries: Vec<Vec<f32>> = f.queries.clone();
             queries.extend(f.vectors[..20].iter().cloned());
-            let outcome = calibrated_on(&f, &queries, 0.95, None, 3).expect("calibrated");
+            let outcome = calibrated_on(&f, &queries, 0.95, None, 3)
+                .expect("calibrated");
             assert_eq!(outcome.samples as usize, queries.len());
             let hits: usize = queries
                 .iter()
-                .map(|q| naive_hits(&f, q, None, outcome.nprobe as usize, outcome.pool as usize))
+                .map(|q| {
+                    naive_hits(
+                        &f,
+                        q,
+                        None,
+                        outcome.nprobe as usize,
+                        outcome.pool as usize,
+                    )
+                })
                 .sum();
             assert_eq!(
                 outcome.recall,
@@ -2040,9 +2658,11 @@ mod tests {
     }
 
     #[test]
-    fn calibrating_on_queries_gives_one_outcome_for_any_worker_count() {
+    fn calibrating_on_queries_gives_one_outcome_for_any_worker_count()
+    {
         let f = mixture_fixture(32, 1200, 30, Metric::L2);
-        let first = calibrated_on(&f, &f.queries, 0.95, None, 0).expect("calibrated");
+        let first = calibrated_on(&f, &f.queries, 0.95, None, 0)
+            .expect("calibrated");
         for workers in [1, 2, 5, 16] {
             assert_eq!(
                 calibrated_on(&f, &f.queries, 0.95, None, workers),
@@ -2053,16 +2673,23 @@ mod tests {
     }
 
     #[test]
-    fn a_table_below_the_minimum_or_no_queries_is_not_calibrated_on_queries() {
+    fn a_table_below_the_minimum_or_no_queries_is_not_calibrated_on_queries()
+     {
         let small = mixture_fixture(16, MIN_ROWS - 1, 8, Metric::L2);
-        assert_eq!(calibrated_on(&small, &small.queries, 0.95, None, 2), None);
+        assert_eq!(
+            calibrated_on(&small, &small.queries, 0.95, None, 2),
+            None
+        );
         let f = mixture_fixture(16, MIN_ROWS, 8, Metric::L2);
         assert_eq!(calibrated_on(&f, &[], 0.95, None, 2), None);
-        assert!(calibrated_on(&f, &f.queries, 0.95, None, 2).is_some());
+        assert!(
+            calibrated_on(&f, &f.queries, 0.95, None, 2).is_some()
+        );
     }
 
     #[test]
-    fn the_query_sample_is_up_to_200_within_the_exact_pass_budget_and_never_below_50() {
+    fn the_query_sample_is_up_to_200_within_the_exact_pass_budget_and_never_below_50()
+     {
         for (rows, want) in [
             (0, 200),
             (500, 200),
@@ -2079,7 +2706,8 @@ mod tests {
         assert!(
             (500..5_000_000)
                 .step_by(997)
-                .all(|rows| query_sample_size(rows) >= sample_size(rows))
+                .all(|rows| query_sample_size(rows)
+                    >= sample_size(rows))
         );
         assert_eq!(
             [500, 10_000, 1_000_000].map(sample_size),
@@ -2088,11 +2716,14 @@ mod tests {
         );
     }
 
-    /// Queries that are not like the rows (here every query is a fresh draw moved by one fixed
-    /// offset, the way a question embedding sits apart from the passages it retrieves) are what the
-    /// table rows cannot stand in for: the rows read 0.98 and fresh shifted queries 0.89.
+    /// Queries that are not like the rows (here every query is a
+    /// fresh draw moved by one fixed offset, the way a question
+    /// embedding sits apart from the passages it retrieves) are what
+    /// the table rows cannot stand in for: the rows read 0.98 and
+    /// fresh shifted queries 0.89.
     #[test]
-    fn queries_unlike_the_rows_make_calibration_probe_more_lists_and_reach_the_target() {
+    fn queries_unlike_the_rows_make_calibration_probe_more_lists_and_reach_the_target()
+     {
         let (dim, rows, lists) = (32, 4_000, 100);
         let mut sp = spec(dim, 20);
         sp.noise_norm = 1.0;
@@ -2105,30 +2736,56 @@ mod tests {
         let shifted: Vec<Vec<f32>> = data
             .queries
             .iter()
-            .map(|q| q.iter().zip(&offset).map(|(a, b)| a + b).collect())
+            .map(|q| {
+                q.iter().zip(&offset).map(|(a, b)| a + b).collect()
+            })
             .collect();
         let (calibration, held_out) = shifted.split_at(200);
-        let f = fixture_of(data.vectors, Vec::new(), lists, Metric::L2);
+        let f =
+            fixture_of(data.vectors, Vec::new(), lists, Metric::L2);
 
-        let from_rows = calibrated(&f, 0.95, None, 3).expect("calibrated on rows");
-        let from_queries = calibrated_on(&f, calibration, 0.95, None, 3).expect("calibrated");
-        let fresh_rows = fresh_recall(&f, held_out, from_rows.nprobe, from_rows.pool);
-        let fresh_queries = fresh_recall(&f, held_out, from_queries.nprobe, from_queries.pool);
+        let from_rows = calibrated(&f, 0.95, None, 3)
+            .expect("calibrated on rows");
+        let from_queries =
+            calibrated_on(&f, calibration, 0.95, None, 3)
+                .expect("calibrated");
+        let fresh_rows = fresh_recall(
+            &f,
+            held_out,
+            from_rows.nprobe,
+            from_rows.pool,
+        );
+        let fresh_queries = fresh_recall(
+            &f,
+            held_out,
+            from_queries.nprobe,
+            from_queries.pool,
+        );
 
-        assert!(from_rows.reached && from_rows.recall >= 0.95 + CALIB_OFFSET);
+        assert!(
+            from_rows.reached
+                && from_rows.recall >= 0.95 + CALIB_OFFSET
+        );
         assert!(
             fresh_rows < 0.93,
-            "premise: the row sample's pair {from_rows:?} reads {fresh_rows:.3} on shifted queries"
+            "premise: the row sample's pair {from_rows:?} reads \
+             {fresh_rows:.3} on shifted queries"
         );
         assert!(
             from_queries.nprobe > from_rows.nprobe,
             "rows {from_rows:?}, queries {from_queries:?}"
         );
-        assert!(from_queries.reached && from_queries.recall >= 0.95 + CALIB_OFFSET);
-        // 0.964 here; the bound leaves room for another CPU's kernels ranking a tie differently.
         assert!(
-            fresh_queries >= 0.945 && fresh_queries > fresh_rows + 0.04,
-            "{from_queries:?} reads {fresh_queries:.3} on held-out shifted queries ({fresh_rows:.3} for rows)"
+            from_queries.reached
+                && from_queries.recall >= 0.95 + CALIB_OFFSET
+        );
+        // 0.964 here; the bound leaves room for another CPU's kernels
+        // ranking a tie differently.
+        assert!(
+            fresh_queries >= 0.945
+                && fresh_queries > fresh_rows + 0.04,
+            "{from_queries:?} reads {fresh_queries:.3} on held-out \
+             shifted queries ({fresh_rows:.3} for rows)"
         );
     }
 }

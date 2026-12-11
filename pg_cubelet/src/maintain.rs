@@ -1,65 +1,72 @@
-//! Worker-driven maintenance for the native engine, with evidence-gated
-//! re-cluster. CIC/RIC stays rejected (see `local::vacuum`'s own "CIC/RIC
-//! decision" section) — the rebuild path here is plain, blocking
-//! `REINDEX INDEX`, never `CONCURRENTLY`.
+//! Worker-driven maintenance for the native engine, with
+//! evidence-gated re-cluster. CIC/RIC stays rejected (see
+//! `local::vacuum`'s own "CIC/RIC decision" section) — the rebuild
+//! path here is plain, blocking `REINDEX INDEX`, never
+//! `CONCURRENTLY`.
 //!
 //! ## The schedule table
 //! [`cubelet.index_maintenance`] is a tiny registry keyed by the
-//! pg_cubelet-AM **index's own oid**, evaluated by the background worker
-//! (`worker.rs`'s per-database loop calls [`run_round`] once per round).
+//! pg_cubelet-AM **index's own oid**, evaluated by the background
+//! worker (`worker.rs`'s per-database loop calls [`run_round`] once
+//! per round).
 //!
 //! ## The drift metric
 //! [`index_drift`] is read-only and free-standing — it works on ANY
 //! pg_cubelet index, scheduled or not. It reads the metapage's
-//! `total_vectors` (frozen at build time) and `inserted_since_build` (fresh,
-//! uncached — `metapage::read_inserted_count_fresh`, which bypasses the
-//! per-backend `rd_amcache` since inserts never invalidate it). `total` is
-//! the CURRENT effective row count (`total_vectors + inserted_since_build`),
-//! and `drift_fraction = inserted_since_build / total` — e.g. a build of
-//! 1000 rows with 300 further inserts reports `(300, 1300, 0.2308)`.
+//! `total_vectors` (frozen at build time) and `inserted_since_build`
+//! (fresh, uncached — `metapage::read_inserted_count_fresh`, which
+//! bypasses the per-backend `rd_amcache` since inserts never
+//! invalidate it). `total` is the CURRENT effective row count
+//! (`total_vectors + inserted_since_build`), and `drift_fraction =
+//! inserted_since_build / total` — e.g. a build of 1000 rows with 300
+//! further inserts reports `(300, 1300, 0.2308)`.
 //!
 //! ## Counter reconciliation (considered, resolved as-is)
-//! `inserted_since_build` can OVERCOUNT: an aborted transaction's `aminsert`
-//! bump survives the rollback (GenericXLog page writes are non-transactional
-//! — `local::insert`'s "Aborted transactions overcount permanently" note),
-//! and a crash between bump and append leaves it one high. Both err in the
-//! conservative direction (drift looks worse than it is → maintenance fires
-//! sooner, mode selection prefers exact — never a recall cost), and the
-//! maintenance REINDEX this module triggers IS the reconciliation: `ambuild`
+//! `inserted_since_build` can OVERCOUNT: an aborted transaction's
+//! `aminsert` bump survives the rollback (GenericXLog page writes are
+//! non-transactional — `local::insert`'s "Aborted transactions
+//! overcount permanently" note), and a crash between bump and append
+//! leaves it one high. Both err in the conservative direction (drift
+//! looks worse than it is → maintenance fires sooner, mode selection
+//! prefers exact — never a recall cost), and the maintenance REINDEX
+//! this module triggers IS the reconciliation: `ambuild`
 //! recounts everything and writes a fresh metapage with
-//! `inserted_since_build = 0`, so accumulated aborted-txn overcount is
-//! bounded by one maintenance cadence at the operator's own threshold. No
-//! separate reconciliation pass (e.g. a VACUUM-time recount) is built — it
-//! would add a metapage write to every VACUUM to shave a bias that already
-//! self-corrects in the safe direction.
+//! `inserted_since_build = 0`, so accumulated aborted-txn overcount
+//! is bounded by one maintenance cadence at the operator's own
+//! threshold. No separate reconciliation pass (e.g. a VACUUM-time
+//! recount) is built — it would add a metapage write to every VACUUM
+//! to shave a bias that already self-corrects in the safe direction.
 //!
 //! ## Failure handling (poison/parking)
-//! The entire "check drift, maybe REINDEX" sequence for one index runs
-//! inside [`cubelet._maintenance_attempt`], a plain (`SECURITY INVOKER`)
-//! plpgsql function whose `EXCEPTION WHEN OTHERS` clause is what makes a
-//! caught Postgres ERROR (a lock conflict, a permissions error, whatever)
-//! safe to continue past *within the same transaction*: a raw Rust-level
-//! `PgTryBuilder` catch of a DDL error leaves the rest of that transaction
-//! unusable for further SQL (confirmed elsewhere in this crate's own
-//! tests — see the note on the reloption-validation tests in `lib.rs`),
-//! which would strand this round's own bookkeeping update right after the
-//! catch; plpgsql's own internal subtransaction is what makes recovery safe.
-//! A consecutive-failure counter (`cubelet.maintenance_max_attempts`)
-//! parks the schedule after too many failures; re-running
-//! `cubelet.schedule_maintenance` on a parked index clears the park (no
-//! separate `..._retry` hatch — one enqueue path is enough surface).
-//! An index whose schedule outlives the index itself (dropped between
-//! `schedule_maintenance` and a later round) is purged with a `WARNING`.
+//! The entire "check drift, maybe REINDEX" sequence for one index
+//! runs inside [`cubelet._maintenance_attempt`], a plain (`SECURITY
+//! INVOKER`) plpgsql function whose `EXCEPTION WHEN OTHERS` clause is
+//! what makes a caught Postgres ERROR (a lock conflict, a permissions
+//! error, whatever) safe to continue past *within the same
+//! transaction*: a raw Rust-level `PgTryBuilder` catch of a DDL error
+//! leaves the rest of that transaction unusable for further SQL
+//! (confirmed elsewhere in this crate's own tests — see the note on
+//! the reloption-validation tests in `lib.rs`), which would strand
+//! this round's own bookkeeping update right after the
+//! catch; plpgsql's own internal subtransaction is what makes
+//! recovery safe. A consecutive-failure counter
+//! (`cubelet.maintenance_max_attempts`) parks the schedule after too
+//! many failures; re-running `cubelet.schedule_maintenance` on a
+//! parked index clears the park (no separate `..._retry` hatch — one
+//! enqueue path is enough surface). An index whose schedule outlives
+//! the index itself (dropped between `schedule_maintenance` and a
+//! later round) is purged with a `WARNING`.
 //!
 //! ## What this does NOT do (honest scope line for 0.6+/backlog)
-//! No `REINDEX CONCURRENTLY` (rejected — see module docstring above), no
-//! incremental per-list re-cluster/split-merge (a later optimization), no
-//! adaptive/self-tuning threshold. A maintenance REINDEX is a full rebuild: it
-//! takes the same locks as any
-//! `REINDEX` (blocks writes and reads-via-index for its duration) — this
-//! module's entire value is VISIBILITY (the drift metric) and
-//! EVIDENCE-GATED TRIGGERING (an operator-set threshold, off by default via
-//! `cubelet.auto_maintain`), not making the rebuild itself non-blocking.
+//! No `REINDEX CONCURRENTLY` (rejected — see module docstring above),
+//! no incremental per-list re-cluster/split-merge (a later
+//! optimization), no adaptive/self-tuning threshold. A maintenance
+//! REINDEX is a full rebuild: it takes the same locks as any
+//! `REINDEX` (blocks writes and reads-via-index for its duration) —
+//! this module's entire value is VISIBILITY (the drift metric) and
+//! EVIDENCE-GATED TRIGGERING (an operator-set threshold, off by
+//! default via `cubelet.auto_maintain`), not making the rebuild
+//! itself non-blocking.
 
 use std::panic::AssertUnwindSafe;
 
@@ -67,142 +74,169 @@ use pgrx::{PgRelation, prelude::*, spi::Spi};
 
 /// 42809: `idx` is not a pg_cubelet access-method index.
 fn not_am_index(message: String) -> ! {
-    errors::SqlError::new(PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, message)
-        .hint("CREATE INDEX ... USING cubelet first")
-        .raise()
+    errors::SqlError::new(
+        PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
+        message,
+    )
+    .hint("CREATE INDEX ... USING cubelet first")
+    .raise()
 }
 
 use crate::{errors, guard, local::metapage};
 
 extension_sql!(
     r#"
-    CREATE TABLE cubelet.index_maintenance (
-        index_relid regclass PRIMARY KEY,
-        drift_threshold double precision NOT NULL DEFAULT 0.2
-            CHECK (drift_threshold > 0 AND drift_threshold <= 1),
-        -- The role `cubelet.schedule_maintenance` verified as owning (or being
-        -- superuser over) the index's table at scheduling time — an audit trail
-        -- for who authorized this policy, independent of
-        -- `_maintenance_attempt`'s own choice of
-        -- which identity actually runs the REINDEX (see that function's
-        -- rustdoc: it re-resolves the CURRENT table owner fresh, every
-        -- round, rather than trusting this column not to have gone stale).
-        scheduled_by regrole NOT NULL,
-        queue_parked boolean NOT NULL DEFAULT false,
-        parked_reason text,
-        attempts int NOT NULL DEFAULT 0,
-        last_error text,
-        last_checked_at timestamptz,
-        last_maintained_at timestamptz,
-        last_drift_fraction double precision,
-        created_at timestamptz NOT NULL DEFAULT now()
-    );
-    REVOKE ALL ON cubelet.index_maintenance FROM PUBLIC;
-    -- State (an operator's standing maintenance policy per index): dumped.
-    SELECT pg_catalog.pg_extension_config_dump('cubelet.index_maintenance', '');
+        CREATE TABLE cubelet.index_maintenance (
+            index_relid regclass PRIMARY KEY,
+            drift_threshold double precision NOT NULL DEFAULT 0.2
+                CHECK (drift_threshold > 0 AND drift_threshold <= 1),
+            -- The role `cubelet.schedule_maintenance` verified as
+            -- owning (or being superuser over) the index's table at
+            -- scheduling time — an audit trail for who authorized
+            -- this policy, independent of `_maintenance_attempt`'s
+            -- own choice of which identity actually runs the REINDEX
+            -- (see that function's rustdoc: it re-resolves the
+            -- CURRENT table owner fresh, every round, rather than
+            -- trusting this column not to have gone stale).
+            scheduled_by regrole NOT NULL,
+            queue_parked boolean NOT NULL DEFAULT FALSE,
+            parked_reason text,
+            attempts int NOT NULL DEFAULT 0,
+            last_error text,
+            last_checked_at timestamptz,
+            last_maintained_at timestamptz,
+            last_drift_fraction double precision,
+            created_at timestamptz NOT NULL DEFAULT now()
+        );
+
+        REVOKE ALL ON cubelet.index_maintenance FROM PUBLIC;
+
+        -- State (an operator's standing maintenance policy per
+        -- index): dumped.
+        SELECT
+            pg_catalog.pg_extension_config_dump(
+                'cubelet.index_maintenance', '');
     "#,
     name = "pg_cubelet_index_maintenance",
     requires = [cubelet],
 );
 
-// The one risky step (`EXECUTE 'REINDEX INDEX ...'`) plus the drift read
-// that gates it, both wrapped in ONE plpgsql `EXCEPTION WHEN OTHERS` —
-// see this module's own docstring for why that (not a Rust-level
-// `PgTryBuilder`) is what keeps the calling transaction usable afterward.
-// `SECURITY INVOKER` (the default — no explicit clause): this function
-// itself still runs as the background worker's OWN identity (whatever
-// privilege it already has on `cubelet._maintenance_attempt`/`pg_cubelet.
-// index_maintenance` — no separate grant needed per scheduled index, unlike
-// the alternative of switching identity BEFORE this call, which would force
-// every prospective index owner to hold their own `EXECUTE` grant on this
-// internal function just for their own index to be maintainable).
-// **The REINDEX line alone** runs under a temporary `SET ROLE` to the
-// table's CURRENT owner — resolved fresh
-// every attempt (not the possibly-stale role `cubelet.schedule_maintenance`
-// recorded), so the REINDEX itself goes through Postgres's own ordinary
-// ownership check as if the real owner ran it, never rubber-stamped by the
-// worker's own (typically superuser) identity; `RESET ROLE` restores the
-// worker's identity immediately after, and — since plpgsql wraps this WHOLE
-// body in an implicit subtransaction — a REINDEX failure's `EXCEPTION WHEN
-// OTHERS` catch itself rolls back the `SET ROLE` GUC change too, so the
-// explicit `RESET ROLE` below only needs to cover the success path. `SET
-// search_path` (the function's own option, below) pins name resolution to
-// `pg_catalog`/`pg_temp` for the ENTIRE call, including while switched —
-// closing the same search_path-shadowing hole `am::SecurityDefinerGuard`'s
-// own `RestrictSearchPath` call exists for, and (unlike a plain in-body
-// `SET search_path`) guaranteed by Postgres itself to restore on any exit
-// path, success or error alike.
+// The one risky step (`EXECUTE 'REINDEX INDEX ...'`) plus the drift
+// read that gates it, both wrapped in ONE plpgsql `EXCEPTION WHEN
+// OTHERS` — see this module's own docstring for why that (not a
+// Rust-level `PgTryBuilder`) is what keeps the calling transaction
+// usable afterward. `SECURITY INVOKER` (the default — no explicit
+// clause): this function itself still runs as the background worker's
+// OWN identity (whatever privilege it already has on
+// `cubelet._maintenance_attempt`/`pg_cubelet. index_maintenance` — no
+// separate grant needed per scheduled index, unlike the alternative
+// of switching identity BEFORE this call, which would force
+// every prospective index owner to hold their own `EXECUTE` grant on
+// this internal function just for their own index to be
+// maintainable). **The REINDEX line alone** runs under a temporary
+// `SET ROLE` to the table's CURRENT owner — resolved fresh
+// every attempt (not the possibly-stale role
+// `cubelet.schedule_maintenance` recorded), so the REINDEX itself
+// goes through Postgres's own ordinary ownership check as if the real
+// owner ran it, never rubber-stamped by the worker's own (typically
+// superuser) identity; `RESET ROLE` restores the worker's identity
+// immediately after, and — since plpgsql wraps this WHOLE body in an
+// implicit subtransaction — a REINDEX failure's `EXCEPTION WHEN
+// OTHERS` catch itself rolls back the `SET ROLE` GUC change too, so
+// the explicit `RESET ROLE` below only needs to cover the success
+// path. `SET search_path` (the function's own option, below) pins
+// name resolution to `pg_catalog`/`pg_temp` for the ENTIRE call,
+// including while switched — closing the same search_path-shadowing
+// hole `am::SecurityDefinerGuard`'s own `RestrictSearchPath` call
+// exists for, and (unlike a plain in-body `SET search_path`)
+// guaranteed by Postgres itself to restore on any exit path, success
+// or error alike.
 extension_sql!(
     r#"
-    CREATE FUNCTION cubelet._maintenance_attempt(
-        p_index_relid oid,
-        p_drift_threshold double precision,
-        OUT reindexed boolean,
-        OUT drift_fraction double precision,
-        OUT gone boolean,
-        OUT error text
-    )
-    LANGUAGE plpgsql
-    SET search_path = pg_catalog, pg_temp
-    AS $$
-    DECLARE
-        d record;
-        v_schema name;
-        v_index name;
-        v_owner name;
-    BEGIN
-        reindexed := false;
-        gone := false;
-        error := NULL;
-        drift_fraction := NULL;
+        CREATE FUNCTION cubelet._maintenance_attempt (p_index_relid
+            oid, p_drift_threshold double precision, OUT reindexed
+            boolean, OUT drift_fraction double precision, OUT gone
+            boolean, OUT error text)
+        LANGUAGE plpgsql
+        SET search_path = pg_catalog, pg_temp
+        AS $$
+        DECLARE
+            d record;
+            v_schema name;
+            v_index name;
+            v_owner name;
+        BEGIN
+            reindexed := FALSE;
+            gone := FALSE;
+            error := NULL;
+            drift_fraction := NULL;
+            -- Resolves the CURRENT schema-qualified name AND the
+            -- underlying table's CURRENT owner straight from the
+            -- catalogs rather than `p_index_relid::regclass::text`
+            -- (whose rendering depends on the CALLER's `search_path`,
+            -- unqualified whenever the index's schema happens to be
+            -- on it) or the `scheduled_by` column (which can go stale
+            -- if ownership changes after scheduling) — `%I.%I`/`%I`
+            -- below are always unambiguous, and this doubles as the
+            -- existence check `_maintenance_attempt` needs anyway.
+            SELECT
+                n.nspname,
+                c.relname,
+                pg_catalog.pg_get_userbyid(t.relowner)
+            INTO
+                v_schema,
+                v_index,
+                v_owner
+            FROM
+                pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid =
+                    c.relnamespace
+                JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
+                JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+            WHERE
+                c.oid = p_index_relid;
+            IF v_schema IS NULL THEN
+                gone := TRUE;
+                RETURN;
+            END IF;
+            SELECT
+                *
+            INTO
+                d
+            FROM
+                cubelet.index_drift (p_index_relid::regclass);
+            drift_fraction := d.drift_fraction;
+            IF drift_fraction >= p_drift_threshold THEN
+                EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
+                EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
+                    v_schema, v_index);
+                RESET ROLE;
+                reindexed := TRUE;
+            END IF;
+        EXCEPTION
+            WHEN OTHERS THEN
+                error := SQLERRM;
+        END;
 
-        -- Resolves the CURRENT schema-qualified name AND the underlying
-        -- table's CURRENT owner straight from the catalogs rather than
-        -- `p_index_relid::regclass::text` (whose rendering depends on the
-        -- CALLER's `search_path`,
-        -- unqualified whenever the index's schema happens to be on it) or
-        -- the `scheduled_by` column (which can go stale if ownership
-        -- changes after scheduling) — `%I.%I`/`%I` below are always
-        -- unambiguous, and this doubles as the existence check
-        -- `_maintenance_attempt` needs anyway.
-        SELECT n.nspname, c.relname, pg_catalog.pg_get_userbyid(t.relowner)
-          INTO v_schema, v_index, v_owner
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
-        JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
-        WHERE c.oid = p_index_relid;
+        $$;
 
-        IF v_schema IS NULL THEN
-            gone := true;
-            RETURN;
-        END IF;
-
-        SELECT * INTO d FROM cubelet.index_drift(p_index_relid::regclass);
-        drift_fraction := d.drift_fraction;
-
-        IF drift_fraction >= p_drift_threshold THEN
-            EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
-            EXECUTE pg_catalog.format('REINDEX INDEX %I.%I', v_schema, v_index);
-            RESET ROLE;
-            reindexed := true;
-        END IF;
-    EXCEPTION WHEN OTHERS THEN
-        error := SQLERRM;
-    END;
-    $$;
-    REVOKE EXECUTE ON FUNCTION cubelet._maintenance_attempt(oid, double precision) FROM PUBLIC;
+        REVOKE EXECUTE ON FUNCTION cubelet._maintenance_attempt (oid,
+            double precision) FROM PUBLIC;
     "#,
     name = "pg_cubelet_maintenance_attempt",
     requires = [cubelet, "pg_cubelet_index_maintenance", index_drift],
 );
 
 /// Errors clearly (naming `func`) unless `idx` is a native pg_cubelet
-/// access-method index — the one precondition both [`index_drift`] and
-/// [`schedule_maintenance`] share. A plain pgvector/other-AM index, or one the
-/// removed remote engine built (no per-record storage here, hence no drift),
-/// both error here rather than silently no-op.
-fn require_native_index(idx: &PgRelation, func: &'static str) -> metapage::MetaPage {
+/// access-method index — the one precondition both [`index_drift`]
+/// and [`schedule_maintenance`] share. A plain pgvector/other-AM
+/// index, or one the removed remote engine built (no per-record
+/// storage here, hence no drift), both error here rather than
+/// silently no-op.
+fn require_native_index(
+    idx: &PgRelation,
+    func: &'static str,
+) -> metapage::MetaPage {
     if !is_pg_cubelet_am_index(idx) {
         not_am_index(format!(
             "{func}: \"{}\" is not a pg_cubelet access-method index",
@@ -217,17 +251,29 @@ fn require_native_index(idx: &PgRelation, func: &'static str) -> metapage::MetaP
     meta
 }
 
-/// A native index below format 3 is offline until REINDEX: the drift readers and the scheduler
-/// still answer (the counters sit at the same place in every format) but say so with a WARNING,
-/// the maintenance worker's REINDEX being one way out. Once per backend, index and `site`: the
-/// worker asks every round, and one line in its log says it.
-fn warn_if_offline(idx: &PgRelation, meta: &metapage::MetaPage, site: &'static str) {
+/// A native index below format 3 is offline until REINDEX: the drift
+/// readers and the scheduler still answer (the counters sit at the
+/// same place in every format) but say so with a WARNING,
+/// the maintenance worker's REINDEX being one way out. Once per
+/// backend, index and `site`: the worker asks every round, and one
+/// line in its log says it.
+fn warn_if_offline(
+    idx: &PgRelation,
+    meta: &metapage::MetaPage,
+    site: &'static str,
+) {
     use std::{cell::RefCell, collections::HashSet};
     thread_local! {
-        static WARNED: RefCell<HashSet<(u32, &'static str)>> = RefCell::new(HashSet::new());
+        static WARNED: RefCell<HashSet<(u32, &'static str)>> =
+            RefCell::new(HashSet::new());
     }
-    if meta.needs_reindex() && WARNED.with_borrow_mut(|w| w.insert((idx.oid().to_u32(), site))) {
-        unsafe { metapage::warn_old_format(idx.as_ptr(), meta.stored()) };
+    if meta.needs_reindex()
+        && WARNED
+            .with_borrow_mut(|w| w.insert((idx.oid().to_u32(), site)))
+    {
+        unsafe {
+            metapage::warn_old_format(idx.as_ptr(), meta.stored())
+        };
     }
 }
 
@@ -236,8 +282,16 @@ pub(crate) fn is_pg_cubelet_am_index(idx: &PgRelation) -> bool {
         return false;
     }
     Spi::get_one_with_args::<bool>(
-        "SELECT COALESCE((SELECT a.amname = 'cubelet' FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_am a ON a.oid = c.relam WHERE c.oid = $1::oid), false)",
+        r#"
+            SELECT
+                COALESCE((
+                    SELECT
+                        a.amname = 'cubelet'
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_am a ON a.oid = c.relam
+                    WHERE
+                        c.oid = $1::oid), FALSE)
+        "#,
         &[idx.oid().into()],
     )
     .expect("pg_cubelet: maintenance AM-check query failed")
@@ -248,28 +302,38 @@ pub(crate) fn is_pg_cubelet_am_index(idx: &PgRelation) -> bool {
 // Ownership/ACL gating
 // ---------------------------------------------------------------------------
 
-/// Requires the calling role to own `idx`'s underlying TABLE — or be a
-/// member of the owning role, or superuser — mirroring EXACTLY what
-/// Postgres's own `REINDEX INDEX`/`REINDEX TABLE` permission check requires
-/// (`object_ownercheck` against the TABLE, not the index itself: an index's
-/// own `relowner` need not match its table's, e.g. when a more-privileged
-/// role created it). Without this, any role with `EXECUTE` on
-/// `cubelet.schedule_maintenance` (PUBLIC by default, like any plain
-/// `#[pg_extern]`) could register someone ELSE's index for maintenance; once
-/// `cubelet.auto_maintain` is on, the background worker — which runs with its
-/// OWN identity, not the scheduling caller's — would eventually REINDEX it.
-/// See `_maintenance_attempt`'s own `SET ROLE` for the complementary half:
-/// even with this check, the REINDEX itself is kept from ever running with
-/// the worker's own (typically superuser) privilege.
-fn require_table_owner(idx: &PgRelation, func: &str) {
-    let table_relid = unsafe { pg_sys::IndexGetRelation(idx.oid(), false) };
+/// Requires the calling role to own `idx`'s underlying TABLE — or be
+/// a member of the owning role, or superuser — mirroring EXACTLY what
+/// Postgres's own `REINDEX INDEX`/`REINDEX TABLE` permission check
+/// requires (`object_ownercheck` against the TABLE, not the index
+/// itself: an index's own `relowner` need not match its table's, e.g.
+/// when a more-privileged role created it). Without this, any role
+/// with `EXECUTE` on `cubelet.schedule_maintenance` (PUBLIC by
+/// default, like any plain `#[pg_extern]`) could register someone
+/// ELSE's index for maintenance; once `cubelet.auto_maintain` is on,
+/// the background worker — which runs with its OWN identity, not the
+/// scheduling caller's — would eventually REINDEX it.
+/// See `_maintenance_attempt`'s own `SET ROLE` for the complementary
+/// half: even with this check, the REINDEX itself is kept from ever
+/// running with the worker's own (typically superuser) privilege.
+fn require_table_owner(
+    idx: &PgRelation,
+    func: &str,
+) {
+    let table_relid =
+        unsafe { pg_sys::IndexGetRelation(idx.oid(), false) };
     let caller = unsafe { pg_sys::GetUserId() };
-    let owns =
-        unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, table_relid, caller) };
+    let owns = unsafe {
+        pg_sys::object_ownercheck(
+            pg_sys::RelationRelationId,
+            table_relid,
+            caller,
+        )
+    };
     if !owns {
         errors::no_privilege(format!(
-            "{func}: must own \"{}\"'s underlying table (or be superuser) to schedule \
-             maintenance on it",
+            "{func}: must own \"{}\"'s underlying table (or be \
+             superuser) to schedule maintenance on it",
             idx.name()
         ))
         .hint("run it as the table's owner or a superuser")
@@ -277,21 +341,28 @@ fn require_table_owner(idx: &PgRelation, func: &str) {
     }
 }
 
-/// Requires the calling role to have `SELECT` on `idx`'s underlying table —
-/// the read-only counterpart of [`require_table_owner`], for surfaces that
-/// only ever REPORT information (never trigger a REINDEX): [`index_drift`]
-/// computes its `(inserted_since_build, total, drift_fraction)` straight
-/// from the index's own metapage buffer, entirely outside SQL/the executor,
-/// so — unlike a plain `SELECT count(*) FROM tbl`, which the executor's own
-/// ACL check would already gate — nothing stopped an arbitrary caller with
-/// `EXECUTE` on `cubelet.index_drift` (PUBLIC by default) from learning a
-/// table's approximate row count regardless of whether they could actually
-/// read the table. `SELECT`, not ownership, is the right bar here.
-fn require_readable(idx: &PgRelation, func: &str) {
-    let table_relid = unsafe { pg_sys::IndexGetRelation(idx.oid(), false) };
+/// Requires the calling role to have `SELECT` on `idx`'s underlying
+/// table — the read-only counterpart of [`require_table_owner`], for
+/// surfaces that only ever REPORT information (never trigger a
+/// REINDEX): [`index_drift`] computes its `(inserted_since_build,
+/// total, drift_fraction)` straight from the index's own metapage
+/// buffer, entirely outside SQL/the executor, so — unlike a plain
+/// `SELECT count(*) FROM tbl`, which the executor's own
+/// ACL check would already gate — nothing stopped an arbitrary caller
+/// with `EXECUTE` on `cubelet.index_drift` (PUBLIC by default) from
+/// learning a table's approximate row count regardless of whether
+/// they could actually read the table. `SELECT`, not ownership, is
+/// the right bar here.
+fn require_readable(
+    idx: &PgRelation,
+    func: &str,
+) {
+    let table_relid =
+        unsafe { pg_sys::IndexGetRelation(idx.oid(), false) };
     if !crate::catalog::has_select_privilege(table_relid) {
         errors::no_privilege(format!(
-            "{func}: insufficient privilege — SELECT on \"{}\"'s underlying table is required",
+            "{func}: insufficient privilege — SELECT on \"{}\"'s \
+             underlying table is required",
             idx.name()
         ))
         .hint("GRANT SELECT on the underlying table to this role")
@@ -299,14 +370,18 @@ fn require_readable(idx: &PgRelation, func: &str) {
     }
 }
 
-/// Pure drift arithmetic — factored out so it's plain-`#[test]`-able (no
-/// Postgres needed), the same "pure decision function, unit-tested directly"
+/// Pure drift arithmetic — factored out so it's plain-`#[test]`-able
+/// (no Postgres needed), the same "pure decision function,
+/// unit-tested directly"
 /// pattern `local::insert::should_warn_flat_growth`/
 /// `worker::parse_databases_list` already use. `total` is the CURRENT
 /// effective row count (`total_vectors` — frozen at build time — plus
-/// `inserted_since_build`), so e.g. a build of 1000 rows with 300 further
-/// inserts reports `(300, 1300, 300/1300)`.
-fn drift_from_counts(total_vectors: u32, inserted_since_build: u32) -> (i64, i64, f64) {
+/// `inserted_since_build`), so e.g. a build of 1000 rows with 300
+/// further inserts reports `(300, 1300, 300/1300)`.
+fn drift_from_counts(
+    total_vectors: u32,
+    inserted_since_build: u32,
+) -> (i64, i64, f64) {
     let inserted = inserted_since_build as i64;
     let total = total_vectors as i64 + inserted;
     let drift_fraction = if total == 0 {
@@ -318,18 +393,23 @@ fn drift_from_counts(total_vectors: u32, inserted_since_build: u32) -> (i64, i64
 }
 
 /// Core drift computation, once `idx` is already known to be a native
-/// pg_cubelet index (both this module's own callers and [`index_drift`] itself
-/// funnel through [`require_native_index`] first).
-fn compute_drift(idx: &PgRelation, meta: &metapage::MetaPage) -> (i64, i64, f64) {
-    let inserted = unsafe { metapage::read_inserted_count_fresh(idx.as_ptr()) };
+/// pg_cubelet index (both this module's own callers and
+/// [`index_drift`] itself funnel through [`require_native_index`]
+/// first).
+fn compute_drift(
+    idx: &PgRelation,
+    meta: &metapage::MetaPage,
+) -> (i64, i64, f64) {
+    let inserted =
+        unsafe { metapage::read_inserted_count_fresh(idx.as_ptr()) };
     drift_from_counts(meta.total_vectors, inserted)
 }
 
 /// Implements `cubelet.index_drift`: `(inserted_since_build, total,
-/// drift_fraction)` for `idx`, a native pg_cubelet access-method index.
-/// Requires `SELECT` on `idx`'s underlying table — read-only, but it would
-/// otherwise leak an approximate row count to any caller with bare `EXECUTE`,
-/// bypassing the table's own ACL entirely
+/// drift_fraction)` for `idx`, a native pg_cubelet access-method
+/// index. Requires `SELECT` on `idx`'s underlying table — read-only,
+/// but it would otherwise leak an approximate row count to any caller
+/// with bare `EXECUTE`, bypassing the table's own ACL entirely
 /// (see [`require_readable`]'s own rustdoc).
 pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
     let meta = require_native_index(&idx, "cubelet.index_drift");
@@ -337,19 +417,26 @@ pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
     compute_drift(&idx, &meta)
 }
 
-/// Implements `cubelet.index_format`: `(format_version, readable)` of `idx`, any pg_cubelet
-/// access-method index (one the remote engine built included). Reads block 0 fresh and never
-/// refuses (`metapage::peek`), so it can diagnose the index every other call rejects; holds
-/// `AccessShareLock`, so a REINDEX finishes first.
+/// Implements `cubelet.index_format`: `(format_version, readable)` of
+/// `idx`, any pg_cubelet access-method index (one the remote engine
+/// built included). Reads block 0 fresh and never
+/// refuses (`metapage::peek`), so it can diagnose the index every
+/// other call rejects; holds `AccessShareLock`, so a REINDEX finishes
+/// first.
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
     if !is_pg_cubelet_am_index(&idx) {
         not_am_index(format!(
-            "cubelet.index_format: \"{}\" is not a pg_cubelet access-method index",
+            "cubelet.index_format: \"{}\" is not a pg_cubelet \
+             access-method index",
             idx.name()
         ));
     }
-    let idx =
-        unsafe { PgRelation::with_lock(idx.oid(), pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+    let idx = unsafe {
+        PgRelation::with_lock(
+            idx.oid(),
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        )
+    };
     metapage::describe_format(unsafe { metapage::peek(idx.as_ptr()) })
 }
 
@@ -359,7 +446,8 @@ pub(crate) enum Reindexed {
     /// Below this build's format (a dry run says no more).
     Stale,
     Rebuilt,
-    /// Gone since the listing (dropped, renamed, or its schema dropped).
+    /// Gone since the listing (dropped, renamed, or its schema
+    /// dropped).
     Skipped,
 }
 
@@ -373,13 +461,16 @@ impl Reindexed {
     }
 }
 
-/// Implements `cubelet.index_calibration`: what the build calibrated for `idx`, any pg_cubelet
-/// access-method index (nothing, for one the remote engine built), and the probe count and pool
-/// its scans use by default (`metapage::MetaPage::calibration_report`). Needs `SELECT` on the
-/// underlying table, like [`index_drift`]: the numbers describe its data.
+/// Implements `cubelet.index_calibration`: what the build calibrated
+/// for `idx`, any pg_cubelet access-method index (nothing, for one
+/// the remote engine built), and the probe count and pool
+/// its scans use by default
+/// (`metapage::MetaPage::calibration_report`). Needs `SELECT` on the
+/// underlying table, like [`index_drift`]: the numbers describe its
+/// data.
 #[allow(clippy::type_complexity)]
 pub(crate) fn index_calibration(
-    idx: PgRelation,
+    idx: PgRelation
 ) -> (
     Option<i32>,
     Option<i32>,
@@ -394,13 +485,18 @@ pub(crate) fn index_calibration(
 ) {
     if !is_pg_cubelet_am_index(&idx) {
         not_am_index(format!(
-            "cubelet.index_calibration: \"{}\" is not a pg_cubelet access-method index",
+            "cubelet.index_calibration: \"{}\" is not a pg_cubelet \
+             access-method index",
             idx.name()
         ));
     }
     require_readable(&idx, "cubelet.index_calibration");
-    let idx =
-        unsafe { PgRelation::with_lock(idx.oid(), pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+    let idx = unsafe {
+        PgRelation::with_lock(
+            idx.oid(),
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        )
+    };
     let report = metapage::read(idx.as_ptr()).calibration_report();
     (
         report.nprobe,
@@ -416,62 +512,108 @@ pub(crate) fn index_calibration(
     )
 }
 
-/// Implements `cubelet.reindex_native_indexes`: the native pg_cubelet indexes the calling role
-/// can REINDEX (it owns their table, or is superuser or a member of the owner) that are below this
-/// build's format, `REINDEX INDEX` each (unless `dry_run`), each with its outcome. An index the
-/// remote engine built is never listed (`cubelet.doctor()` names it); a second call finds
-/// nothing. Runs as the caller (no privilege change): each statement is the REINDEX the caller
-/// could type.
-pub(crate) fn reindex_native_indexes(dry_run: bool) -> Vec<(String, Reindexed)> {
+/// Implements `cubelet.reindex_native_indexes`: the native pg_cubelet
+/// indexes the calling role can REINDEX (it owns their table, or is
+/// superuser or a member of the owner) that are below this
+/// build's format, `REINDEX INDEX` each (unless `dry_run`), each with
+/// its outcome. An index the remote engine built is never listed
+/// (`cubelet.doctor()` names it); a second call finds nothing. Runs
+/// as the caller (no privilege change): each statement is the REINDEX
+/// the caller could type.
+pub(crate) fn reindex_native_indexes(
+    dry_run: bool
+) -> Vec<(String, Reindexed)> {
     rebuild_native_indexes(stale_native_indexes(), dry_run)
 }
 
-/// The schema-qualified names of the native indexes the caller could REINDEX that are below this
-/// build's format, in name order. The listing is the first half of [`reindex_native_indexes`];
-/// the rebuilds follow it by minutes, so an index can be gone by then.
+/// The schema-qualified names of the native indexes the caller could
+/// REINDEX that are below this build's format, in name order. The
+/// listing is the first half of [`reindex_native_indexes`];
+/// the rebuilds follow it by minutes, so an index can be gone by
+/// then.
 pub(crate) fn stale_native_indexes() -> Vec<String> {
-    let candidates: Vec<(pg_sys::Oid, String)> = Spi::connect(|client| {
-        client
-            .select(
-                "SELECT c.oid, pg_catalog.quote_ident(n.nspname) || '.' \
-                     || pg_catalog.quote_ident(c.relname) AS name \
-                 FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 JOIN pg_catalog.pg_am a ON a.oid = c.relam \
-                 WHERE a.amname = 'cubelet' AND c.relkind = 'i' \
-                 ORDER BY n.nspname, c.relname",
-                None,
-                &[],
-            )
-            .expect("pg_cubelet: reindex_native_indexes catalog query failed")
-            .map(|row| {
-                (
-                    row.get_by_name::<pg_sys::Oid, _>("oid")
-                        .expect("pg_cubelet: reindex_native_indexes oid read failed")
-                        .expect("pg_cubelet: pg_class.oid is never NULL"),
-                    row.get_by_name::<String, _>("name")
-                        .expect("pg_cubelet: reindex_native_indexes name read failed")
-                        .expect("pg_cubelet: a quoted name is never NULL"),
+    let candidates: Vec<(pg_sys::Oid, String)> =
+        Spi::connect(|client| {
+            client
+                .select(
+                    r#"
+                        SELECT
+                            c.oid,
+                            pg_catalog.quote_ident(n.nspname) || '.'
+                                || pg_catalog.quote_ident(c.relname)
+                                AS name
+                        FROM
+                            pg_catalog.pg_class c
+                            JOIN pg_catalog.pg_namespace n ON n.oid =
+                                c.relnamespace
+                            JOIN pg_catalog.pg_am a ON a.oid = c.relam
+                        WHERE
+                            a.amname = 'cubelet'
+                            AND c.relkind = 'i'
+                        ORDER BY
+                            n.nspname,
+                            c.relname
+                    "#,
+                    None,
+                    &[],
                 )
-            })
-            .collect()
-    });
+                .expect(
+                    "pg_cubelet: reindex_native_indexes catalog \
+                     query failed",
+                )
+                .map(|row| {
+                    (
+                        row.get_by_name::<pg_sys::Oid, _>("oid")
+                            .expect(
+                                "pg_cubelet: reindex_native_indexes \
+                                 oid read failed",
+                            )
+                            .expect(
+                                "pg_cubelet: pg_class.oid is never \
+                                 NULL",
+                            ),
+                        row.get_by_name::<String, _>("name")
+                            .expect(
+                                "pg_cubelet: reindex_native_indexes \
+                                 name read failed",
+                            )
+                            .expect(
+                                "pg_cubelet: a quoted name is never \
+                                 NULL",
+                            ),
+                    )
+                })
+                .collect()
+        });
 
     let caller = unsafe { pg_sys::GetUserId() };
     let mut listed = Vec::new();
     for (oid, name) in candidates {
-        // Same bar as REINDEX itself: ownership of the table, not of the index.
+        // Same bar as REINDEX itself: ownership of the table, not of
+        // the index.
         let table = unsafe { pg_sys::IndexGetRelation(oid, true) };
         if table == pg_sys::Oid::INVALID
-            || !unsafe { pg_sys::object_ownercheck(pg_sys::RelationRelationId, table, caller) }
+            || !unsafe {
+                pg_sys::object_ownercheck(
+                    pg_sys::RelationRelationId,
+                    table,
+                    caller,
+                )
+            }
         {
             continue;
         }
-        // The peek holds `AccessShareLock` for its own length only; REINDEX takes its own locks.
+        // The peek holds `AccessShareLock` for its own length only;
+        // REINDEX takes its own locks.
         let stale = {
-            let idx =
-                unsafe { PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
-            unsafe { metapage::stale_native_format(idx.as_ptr()) }.is_some()
+            let idx = unsafe {
+                PgRelation::with_lock(
+                    oid,
+                    pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+                )
+            };
+            unsafe { metapage::stale_native_format(idx.as_ptr()) }
+                .is_some()
         };
         if stale {
             listed.push(name);
@@ -480,12 +622,15 @@ pub(crate) fn stale_native_indexes() -> Vec<String> {
     listed
 }
 
-/// The second half of [`reindex_native_indexes`]: rebuilds `names` in order. Each REINDEX runs in a
-/// subtransaction of its own, so an index that is gone (a missing relation or schema) is reported
-/// `skipped` and costs only itself; any other error aborts the call, with its own SQLSTATE. The
-/// subtransactions keep the rebuilds: Postgres holds the locks of a committed one until the
-/// statement's transaction ends, so every rebuilt index stays locked until the call returns
-/// (`REINDEX INDEX` per statement releases each as it finishes).
+/// The second half of [`reindex_native_indexes`]: rebuilds `names` in
+/// order. Each REINDEX runs in a subtransaction of its own, so an
+/// index that is gone (a missing relation or schema) is reported
+/// `skipped` and costs only itself; any other error aborts the call,
+/// with its own SQLSTATE. The subtransactions keep the rebuilds:
+/// Postgres holds the locks of a committed one until the statement's
+/// transaction ends, so every rebuilt index stays locked until the
+/// call returns (`REINDEX INDEX` per statement releases each as it
+/// finishes).
 pub(crate) fn rebuild_native_indexes(
     names: Vec<String>,
     dry_run: bool,
@@ -501,13 +646,19 @@ pub(crate) fn rebuild_native_indexes(
             Ok(Ok(())) => Reindexed::Rebuilt,
             Ok(Err(e)) => {
                 // internal
-                error!("cubelet.reindex_native_indexes: REINDEX INDEX {name} failed: {e}")
+                error!(
+                    "cubelet.reindex_native_indexes: REINDEX INDEX \
+                     {name} failed: {e}"
+                )
             }
-            Err(gone) if gone.names_a_missing_relation() => Reindexed::Skipped,
+            Err(gone) if gone.names_a_missing_relation() => {
+                Reindexed::Skipped
+            }
             Err(caught) => errors::error_with_code(
                 caught.code,
                 format!(
-                    "cubelet.reindex_native_indexes: REINDEX INDEX {name} failed: {}",
+                    "cubelet.reindex_native_indexes: REINDEX INDEX \
+                     {name} failed: {}",
                     caught.message
                 ),
                 None,
@@ -525,32 +676,45 @@ pub(crate) fn rebuild_native_indexes(
 }
 
 /// Implements `cubelet.schedule_maintenance`: upserts `idx`'s
-/// `cubelet.index_maintenance` row. Re-running this on an already-scheduled
-/// index updates its threshold and clears any prior park — the poison-escape
-/// hatch (see this module's own docstring); there is no separate
-/// `..._retry` function. Requires the caller to own `idx`'s underlying table —
-/// without this, an unprivileged caller could enqueue a REINDEX-triggering
-/// schedule against an index they don't
-/// own; `scheduled_by` records exactly who this check passed
-/// for, for audit.
-pub(crate) fn schedule_maintenance(idx: PgRelation, drift_threshold: f64) {
+/// `cubelet.index_maintenance` row. Re-running this on an
+/// already-scheduled index updates its threshold and clears any prior
+/// park — the poison-escape hatch (see this module's own docstring);
+/// there is no separate `..._retry` function. Requires the caller to
+/// own `idx`'s underlying table — without this, an unprivileged
+/// caller could enqueue a REINDEX-triggering schedule against an
+/// index they don't own; `scheduled_by` records exactly who this
+/// check passed for, for audit.
+pub(crate) fn schedule_maintenance(
+    idx: PgRelation,
+    drift_threshold: f64,
+) {
     require_native_index(&idx, "cubelet.schedule_maintenance");
     require_table_owner(&idx, "cubelet.schedule_maintenance");
     if !(drift_threshold > 0.0 && drift_threshold <= 1.0) {
         errors::invalid(format!(
-            "cubelet.schedule_maintenance: drift_threshold must be in the range (0, 1], got \
-             {drift_threshold}"
+            "cubelet.schedule_maintenance: drift_threshold must be \
+             in the range (0, 1], got {drift_threshold}"
         ))
-        .hint("pass a drift_threshold between 0 (exclusive) and 1, e.g. 0.2")
+        .hint(
+            "pass a drift_threshold between 0 (exclusive) and 1, \
+             e.g. 0.2",
+        )
         .raise();
     }
     Spi::run_with_args(
-        "INSERT INTO cubelet.index_maintenance (index_relid, drift_threshold, scheduled_by) \
-         VALUES ($1::oid::regclass, $2, current_user::regrole) \
-         ON CONFLICT (index_relid) DO UPDATE SET \
-             drift_threshold = EXCLUDED.drift_threshold, \
-             scheduled_by = EXCLUDED.scheduled_by, \
-             queue_parked = false, parked_reason = NULL, attempts = 0, last_error = NULL",
+        r#"
+            INSERT INTO cubelet.index_maintenance (index_relid,
+                drift_threshold, scheduled_by)
+                VALUES ($1::oid::regclass, $2, CURRENT_USER::regrole)
+            ON CONFLICT (index_relid)
+                DO UPDATE SET
+                    drift_threshold = EXCLUDED.drift_threshold,
+                    scheduled_by = EXCLUDED.scheduled_by,
+                    queue_parked = FALSE,
+                    parked_reason = NULL,
+                    attempts = 0,
+                    last_error = NULL
+        "#,
         &[idx.oid().into(), drift_threshold.into()],
     )
     .expect("pg_cubelet: schedule_maintenance upsert failed");
@@ -558,9 +722,10 @@ pub(crate) fn schedule_maintenance(idx: PgRelation, drift_threshold: f64) {
 
 /// Current value of the `cubelet.auto_maintain` GUC — default OFF
 /// (auto-REINDEX is opt-in). [`run_round`] is a complete no-op
-/// while this is off, regardless of how stale any scheduled index's drift
-/// is — scheduling alone only buys visibility (`cubelet.index_drift`/
-/// `cubelet.maintenance_status`), never an unannounced blocking REINDEX.
+/// while this is off, regardless of how stale any scheduled index's
+/// drift is — scheduling alone only buys visibility
+/// (`cubelet.index_drift`/ `cubelet.maintenance_status`), never an
+/// unannounced blocking REINDEX.
 fn auto_maintain_enabled() -> bool {
     crate::AUTO_MAINTAIN.get()
 }
@@ -574,8 +739,15 @@ fn candidates() -> Vec<Candidate> {
     Spi::connect(|client| {
         client
             .select(
-                "SELECT index_relid::oid AS index_relid, drift_threshold \
-                 FROM cubelet.index_maintenance WHERE NOT queue_parked",
+                r#"
+                    SELECT
+                        index_relid::oid AS index_relid,
+                        drift_threshold
+                    FROM
+                        cubelet.index_maintenance
+                    WHERE
+                        NOT queue_parked
+                "#,
                 None,
                 &[],
             )
@@ -583,12 +755,24 @@ fn candidates() -> Vec<Candidate> {
             .map(|row| Candidate {
                 index_relid: row
                     .get_by_name::<pg_sys::Oid, _>("index_relid")
-                    .expect("pg_cubelet: maintenance candidate index_relid query failed")
-                    .expect("pg_cubelet: maintenance candidate index_relid unexpectedly NULL"),
+                    .expect(
+                        "pg_cubelet: maintenance candidate \
+                         index_relid query failed",
+                    )
+                    .expect(
+                        "pg_cubelet: maintenance candidate \
+                         index_relid unexpectedly NULL",
+                    ),
                 drift_threshold: row
                     .get_by_name::<f64, _>("drift_threshold")
-                    .expect("pg_cubelet: maintenance candidate drift_threshold query failed")
-                    .expect("pg_cubelet: maintenance candidate drift_threshold unexpectedly NULL"),
+                    .expect(
+                        "pg_cubelet: maintenance candidate \
+                         drift_threshold query failed",
+                    )
+                    .expect(
+                        "pg_cubelet: maintenance candidate \
+                         drift_threshold unexpectedly NULL",
+                    ),
             })
             .collect()
     })
@@ -601,10 +785,12 @@ struct AttemptResult {
     error: Option<String>,
 }
 
-/// Whether `index_relid` is a native index below this build's format, offline until REINDEX. An
-/// index that is gone is not: the attempt reports it.
+/// Whether `index_relid` is a native index below this build's format,
+/// offline until REINDEX. An index that is gone is not: the attempt
+/// reports it.
 fn is_offline(index_relid: pg_sys::Oid) -> bool {
-    const LOCK: pg_sys::LOCKMODE = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+    const LOCK: pg_sys::LOCKMODE =
+        pg_sys::AccessShareLock as pg_sys::LOCKMODE;
     unsafe {
         let index = pg_sys::try_relation_open(index_relid, LOCK);
         if index.is_null() {
@@ -616,9 +802,13 @@ fn is_offline(index_relid: pg_sys::Oid) -> bool {
     }
 }
 
-fn attempt(index_relid: pg_sys::Oid, drift_threshold: f64) -> AttemptResult {
-    // An offline index counts as drift 1.0, which reaches any threshold: the rebuild is
-    // the only way back, and the attempt would otherwise leave it offline until it had drifted.
+fn attempt(
+    index_relid: pg_sys::Oid,
+    drift_threshold: f64,
+) -> AttemptResult {
+    // An offline index counts as drift 1.0, which reaches any
+    // threshold: the rebuild is the only way back, and the
+    // attempt would otherwise leave it offline until it had drifted.
     let drift_threshold = if is_offline(index_relid) {
         0.0
     } else {
@@ -627,29 +817,50 @@ fn attempt(index_relid: pg_sys::Oid, drift_threshold: f64) -> AttemptResult {
     Spi::connect(|client| {
         let mut rows = client
             .select(
-                "SELECT * FROM cubelet._maintenance_attempt($1, $2)",
+                r#"
+                    SELECT
+                        *
+                    FROM
+                        cubelet._maintenance_attempt ($1, $2)
+                "#,
                 None,
                 &[index_relid.into(), drift_threshold.into()],
             )
             .expect("pg_cubelet: _maintenance_attempt call failed");
-        let row = rows
-            .next()
-            .expect("pg_cubelet: _maintenance_attempt unexpectedly returned no rows");
+        let row = rows.next().expect(
+            "pg_cubelet: _maintenance_attempt unexpectedly returned \
+             no rows",
+        );
         AttemptResult {
             reindexed: row
                 .get_by_name::<bool, _>("reindexed")
-                .expect("pg_cubelet: maintenance attempt reindexed query failed")
-                .expect("pg_cubelet: maintenance attempt reindexed unexpectedly NULL"),
+                .expect(
+                    "pg_cubelet: maintenance attempt reindexed \
+                     query failed",
+                )
+                .expect(
+                    "pg_cubelet: maintenance attempt reindexed \
+                     unexpectedly NULL",
+                ),
             drift_fraction: row
                 .get_by_name::<f64, _>("drift_fraction")
-                .expect("pg_cubelet: maintenance attempt drift_fraction query failed"),
+                .expect(
+                    "pg_cubelet: maintenance attempt drift_fraction \
+                     query failed",
+                ),
             gone: row
                 .get_by_name::<bool, _>("gone")
-                .expect("pg_cubelet: maintenance attempt gone query failed")
-                .expect("pg_cubelet: maintenance attempt gone unexpectedly NULL"),
-            error: row
-                .get_by_name::<String, _>("error")
-                .expect("pg_cubelet: maintenance attempt error query failed"),
+                .expect(
+                    "pg_cubelet: maintenance attempt gone query \
+                     failed",
+                )
+                .expect(
+                    "pg_cubelet: maintenance attempt gone \
+                     unexpectedly NULL",
+                ),
+            error: row.get_by_name::<String, _>("error").expect(
+                "pg_cubelet: maintenance attempt error query failed",
+            ),
         }
     })
 }
@@ -658,62 +869,122 @@ fn attempt(index_relid: pg_sys::Oid, drift_threshold: f64) -> AttemptResult {
 /// `schedule_maintenance` and this round).
 fn purge_gone(index_relid: pg_sys::Oid) {
     let deleted = Spi::get_one_with_args::<i64>(
-        "WITH d AS (DELETE FROM cubelet.index_maintenance WHERE index_relid::oid = $1::oid \
-         RETURNING 1) SELECT count(*) FROM d",
+        r#"
+            WITH d AS (
+                DELETE FROM cubelet.index_maintenance
+                WHERE index_relid::oid = $1::oid
+                RETURNING
+                    1
+            )
+            SELECT
+                count(*)
+            FROM
+                d
+        "#,
         &[index_relid.into()],
     )
     .expect("pg_cubelet: maintenance purge failed")
-    .expect("pg_cubelet: maintenance purge count(*) unexpectedly NULL");
+    .expect(
+        "pg_cubelet: maintenance purge count(*) unexpectedly NULL",
+    );
     if deleted > 0 {
         warning!(
-            "pg_cubelet: maintenance schedule for index oid {index_relid} purged — the index no \
-             longer exists"
+            "pg_cubelet: maintenance schedule for index oid \
+             {index_relid} purged — the index no longer exists"
         );
     }
 }
 
-/// Records a failed attempt: increments `attempts`, sets `last_error`, and —
-/// past `cubelet.maintenance_max_attempts` consecutive failures — parks the
-/// schedule.
-fn record_failure(index_relid: pg_sys::Oid, message: &str) {
+/// Records a failed attempt: increments `attempts`, sets
+/// `last_error`, and — past `cubelet.maintenance_max_attempts`
+/// consecutive failures — parks the schedule.
+fn record_failure(
+    index_relid: pg_sys::Oid,
+    message: &str,
+) {
     let attempts = Spi::get_one_with_args::<i32>(
-        "UPDATE cubelet.index_maintenance SET attempts = attempts + 1, last_error = $2, \
-         last_checked_at = now() WHERE index_relid::oid = $1::oid RETURNING attempts",
+        r#"
+            UPDATE
+                cubelet.index_maintenance
+            SET
+                attempts = attempts + 1,
+                last_error = $2,
+                last_checked_at = now()
+            WHERE
+                index_relid::oid = $1::oid
+            RETURNING
+                attempts
+        "#,
         &[index_relid.into(), message.into()],
     )
     .expect("pg_cubelet: maintenance failure record update failed")
-    .expect("pg_cubelet: maintenance failure record RETURNING attempts unexpectedly NULL");
+    .expect(
+        "pg_cubelet: maintenance failure record RETURNING attempts \
+         unexpectedly NULL",
+    );
 
     if attempts >= crate::MAINTENANCE_MAX_ATTEMPTS.get() {
         Spi::run_with_args(
-            "UPDATE cubelet.index_maintenance SET queue_parked = true, parked_reason = $2 \
-             WHERE index_relid::oid = $1::oid",
+            r#"
+                UPDATE
+                    cubelet.index_maintenance
+                SET
+                    queue_parked = TRUE,
+                    parked_reason = $2
+                WHERE
+                    index_relid::oid = $1::oid
+            "#,
             &[index_relid.into(), message.into()],
         )
         .expect("pg_cubelet: maintenance park update failed");
     }
 }
 
-/// Records a successful attempt (whether or not it actually REINDEXed) —
-/// resets the failure counter, and records the drift fraction observed
-/// (`0.0` post-REINDEX, since the rebuild resets the underlying counters).
-fn record_success(index_relid: pg_sys::Oid, reindexed: bool, drift_fraction: f64) {
-    let drift_fraction = if reindexed { 0.0 } else { drift_fraction };
+/// Records a successful attempt (whether or not it actually
+/// REINDEXed) — resets the failure counter, and records the drift
+/// fraction observed (`0.0` post-REINDEX, since the rebuild resets
+/// the underlying counters).
+fn record_success(
+    index_relid: pg_sys::Oid,
+    reindexed: bool,
+    drift_fraction: f64,
+) {
+    let drift_fraction = if reindexed {
+        0.0
+    } else {
+        drift_fraction
+    };
     Spi::run_with_args(
-        "UPDATE cubelet.index_maintenance SET attempts = 0, last_error = NULL, \
-         last_checked_at = now(), last_drift_fraction = $2, \
-         last_maintained_at = CASE WHEN $3 THEN now() ELSE last_maintained_at END \
-         WHERE index_relid::oid = $1::oid",
-        &[index_relid.into(), drift_fraction.into(), reindexed.into()],
+        r#"
+            UPDATE
+                cubelet.index_maintenance
+            SET
+                attempts = 0,
+                last_error = NULL,
+                last_checked_at = now(),
+                last_drift_fraction = $2,
+                last_maintained_at = CASE WHEN $3 THEN
+                    now()
+                ELSE
+                    last_maintained_at
+                END
+            WHERE
+                index_relid::oid = $1::oid
+        "#,
+        &[
+            index_relid.into(),
+            drift_fraction.into(),
+            reindexed.into(),
+        ],
     )
     .expect("pg_cubelet: maintenance success record update failed");
 }
 
-/// The worker's per-round maintenance entry point (`worker.rs` calls this
-/// once per round) — also called directly, Rust-internal, by tests (no SQL
-/// surface). A complete no-op while
-/// `cubelet.auto_maintain` is off. Returns how many indexes were actually
-/// REINDEXed this round, for test assertions.
+/// The worker's per-round maintenance entry point (`worker.rs` calls
+/// this once per round) — also called directly, Rust-internal, by
+/// tests (no SQL surface). A complete no-op while
+/// `cubelet.auto_maintain` is off. Returns how many indexes were
+/// actually REINDEXed this round, for test assertions.
 pub(crate) fn run_round() -> u32 {
     if !auto_maintain_enabled() {
         return 0;
@@ -761,20 +1032,30 @@ struct ScheduleRow {
     last_maintained_at: Option<TimestampWithTimeZone>,
 }
 
-/// Implements `cubelet.maintenance_status`: one row per index registered via
-/// `cubelet.schedule_maintenance`, with a FRESH (not stored) drift read —
-/// cheap, since this table is expected to hold at most a handful of rows
-/// (an operator-scheduled maintenance policy per index, not a per-write
-/// queue). An index dropped since it was scheduled shows
-/// `index_name = '<dropped:OID>'` and `NULL` drift columns, same convention
-/// `status::status` uses for a dropped tracked table — never errors.
+/// Implements `cubelet.maintenance_status`: one row per index
+/// registered via `cubelet.schedule_maintenance`, with a FRESH (not
+/// stored) drift read — cheap, since this table is expected to hold
+/// at most a handful of rows (an operator-scheduled maintenance
+/// policy per index, not a per-write queue). An index dropped since
+/// it was scheduled shows `index_name = '<dropped:OID>'` and `NULL`
+/// drift columns, same convention `status::status` uses for a dropped
+/// tracked table — never errors.
 pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
     let rows: Vec<ScheduleRow> = Spi::connect(|client| {
         client
             .select(
-                "SELECT index_relid::oid AS index_relid, drift_threshold, queue_parked, \
-                 last_error, last_maintained_at \
-                 FROM cubelet.index_maintenance ORDER BY index_relid::oid",
+                r#"
+                    SELECT
+                        index_relid::oid AS index_relid,
+                        drift_threshold,
+                        queue_parked,
+                        last_error,
+                        last_maintained_at
+                    FROM
+                        cubelet.index_maintenance
+                    ORDER BY
+                        index_relid::oid
+                "#,
                 None,
                 &[],
             )
@@ -782,22 +1063,48 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
             .map(|row| ScheduleRow {
                 index_relid: row
                     .get_by_name::<pg_sys::Oid, _>("index_relid")
-                    .expect("pg_cubelet: maintenance_status index_relid query failed")
-                    .expect("pg_cubelet: maintenance_status index_relid unexpectedly NULL"),
+                    .expect(
+                        "pg_cubelet: maintenance_status index_relid \
+                         query failed",
+                    )
+                    .expect(
+                        "pg_cubelet: maintenance_status index_relid \
+                         unexpectedly NULL",
+                    ),
                 drift_threshold: row
                     .get_by_name::<f64, _>("drift_threshold")
-                    .expect("pg_cubelet: maintenance_status drift_threshold query failed")
-                    .expect("pg_cubelet: maintenance_status drift_threshold unexpectedly NULL"),
+                    .expect(
+                        "pg_cubelet: maintenance_status \
+                         drift_threshold query failed",
+                    )
+                    .expect(
+                        "pg_cubelet: maintenance_status \
+                         drift_threshold unexpectedly NULL",
+                    ),
                 queue_parked: row
                     .get_by_name::<bool, _>("queue_parked")
-                    .expect("pg_cubelet: maintenance_status queue_parked query failed")
-                    .expect("pg_cubelet: maintenance_status queue_parked unexpectedly NULL"),
+                    .expect(
+                        "pg_cubelet: maintenance_status \
+                         queue_parked query failed",
+                    )
+                    .expect(
+                        "pg_cubelet: maintenance_status \
+                         queue_parked unexpectedly NULL",
+                    ),
                 last_error: row
                     .get_by_name::<String, _>("last_error")
-                    .expect("pg_cubelet: maintenance_status last_error query failed"),
+                    .expect(
+                        "pg_cubelet: maintenance_status last_error \
+                         query failed",
+                    ),
                 last_maintained_at: row
-                    .get_by_name::<TimestampWithTimeZone, _>("last_maintained_at")
-                    .expect("pg_cubelet: maintenance_status last_maintained_at query failed"),
+                    .get_by_name::<TimestampWithTimeZone, _>(
+                        "last_maintained_at",
+                    )
+                    .expect(
+                        "pg_cubelet: maintenance_status \
+                         last_maintained_at query failed",
+                    ),
             })
             .collect()
     });
@@ -821,9 +1128,20 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
 
 /// `(index_name, drift)` for `index_relid` — `drift = None` (and a
 /// `'<dropped:OID>'` name) if it no longer resolves.
-fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<(i64, i64, f64)>) {
+fn live_drift(
+    index_relid: pg_sys::Oid
+) -> (String, Option<(i64, i64, f64)>) {
     let exists = Spi::get_one_with_args::<bool>(
-        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE oid = $1::oid)",
+        r#"
+            SELECT
+                EXISTS (
+                    SELECT
+                        1
+                    FROM
+                        pg_catalog.pg_class
+                    WHERE
+                        oid = $1::oid)
+        "#,
         &[index_relid.into()],
     )
     .expect("pg_cubelet: maintenance_status existence query failed")
@@ -831,8 +1149,12 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<(i64, i64, f64)>) {
     if !exists {
         return (format!("<dropped:{index_relid}>"), None);
     }
-    let idx =
-        unsafe { PgRelation::with_lock(index_relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+    let idx = unsafe {
+        PgRelation::with_lock(
+            index_relid,
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        )
+    };
     let name = idx.name().to_string();
     let meta = metapage::read(idx.as_ptr());
     warn_if_offline(&idx, &meta, "maintenance_status");
@@ -843,10 +1165,13 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<(i64, i64, f64)>) {
 pub(crate) fn init_gucs() {
     pgrx::guc::GucRegistry::define_bool_guc(
         c"cubelet.auto_maintain",
-        c"Whether the pg_cubelet background worker automatically REINDEXes a pg_cubelet \
-          index once cubelet.schedule_maintenance's drift threshold is reached. A maintenance \
-          REINDEX is a plain, blocking rebuild (same locks as any REINDEX) — off by default so \
-          it never fires unannounced; schedule_maintenance/index_drift/maintenance_status work \
+        c"Whether the pg_cubelet background worker automatically \
+          REINDEXes a pg_cubelet index once \
+          cubelet.schedule_maintenance's drift threshold is reached. \
+          A maintenance REINDEX is a plain, blocking rebuild (same \
+          locks as any REINDEX) — off by default so it never fires \
+          unannounced; \
+          schedule_maintenance/index_drift/maintenance_status work \
           regardless of this GUC.",
         c"",
         &crate::AUTO_MAINTAIN,
@@ -855,16 +1180,17 @@ pub(crate) fn init_gucs() {
     );
 }
 
-// Pure-Rust (no pgrx/pg dependency), unlike this crate's `#[pg_test]`s — runs
-// under plain `cargo test`/`cargo pgrx test` alike (same split `worker.rs`'s
-// own `mod tests` uses).
+// Pure-Rust (no pgrx/pg dependency), unlike this crate's
+// `#[pg_test]`s — runs under plain `cargo test`/`cargo pgrx test`
+// alike (same split `worker.rs`'s own `mod tests` uses).
 #[cfg(test)]
 mod tests {
     use super::drift_from_counts;
 
     #[test]
     fn drift_from_counts_build_1000_insert_300() {
-        let (inserted, total, drift_fraction) = drift_from_counts(1000, 300);
+        let (inserted, total, drift_fraction) =
+            drift_from_counts(1000, 300);
         assert_eq!(inserted, 300);
         assert_eq!(total, 1300);
         assert!(
@@ -882,16 +1208,18 @@ mod tests {
 
     #[test]
     fn drift_from_counts_empty_index_is_zero_drift_not_nan() {
-        // total_vectors == 0 and inserted_since_build == 0 (a freshly built,
-        // still-empty index) must never divide by zero.
+        // total_vectors == 0 and inserted_since_build == 0 (a freshly
+        // built, still-empty index) must never divide by
+        // zero.
         assert_eq!(drift_from_counts(0, 0), (0, 0, 0.0));
     }
 
     #[test]
     fn drift_from_counts_all_inserted_is_full_drift() {
         // A flat/bootstrap index built with zero rows, then populated
-        // entirely via aminsert: total_vectors stays 0 forever (build-frozen),
-        // so drift_fraction must still read 1.0, not divide-by-zero.
+        // entirely via aminsert: total_vectors stays 0 forever
+        // (build-frozen), so drift_fraction must still read
+        // 1.0, not divide-by-zero.
         assert_eq!(drift_from_counts(0, 500), (500, 500, 1.0));
     }
 }

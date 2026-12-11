@@ -1,7 +1,8 @@
 use pgrx::{PgSqlErrorCode, pg_sys};
 
-/// A Postgres ERROR with a real SQLSTATE: the message says what is wrong, the HINT the next SQL to
-/// run. `error!()` (XX000) is for can't-happen internal errors only.
+/// A Postgres ERROR with a real SQLSTATE: the message says what is
+/// wrong, the HINT the next SQL to run. `error!()` (XX000) is for
+/// can't-happen internal errors only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SqlError {
     pub(crate) code: PgSqlErrorCode,
@@ -11,7 +12,10 @@ pub(crate) struct SqlError {
 }
 
 impl SqlError {
-    pub(crate) fn new(code: PgSqlErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        code: PgSqlErrorCode,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             code,
             message: message.into(),
@@ -20,7 +24,10 @@ impl SqlError {
         }
     }
 
-    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
+    pub(crate) fn hint(
+        mut self,
+        hint: impl Into<String>,
+    ) -> Self {
         self.hint = Some(hint.into());
         self
     }
@@ -47,7 +54,8 @@ macro_rules! shorthand {
 shorthand! {
     /// 22023: bad argument value, shape or unknown name.
     invalid => ERRCODE_INVALID_PARAMETER_VALUE,
-    /// 22000: vector content (non-finite component, dimension mismatch).
+    /// 22000: vector content (non-finite component, dimension
+    /// mismatch).
     bad_data => ERRCODE_DATA_EXCEPTION,
     /// 55000: indexed, but in the wrong state.
     wrong_state => ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -61,16 +69,24 @@ shorthand! {
     corrupt_index => ERRCODE_INDEX_CORRUPTED,
 }
 
-/// `REINDEX INDEX <name>` for `index`, the HINT of every unreadable-index error.
+/// `REINDEX INDEX <name>` for `index`, the HINT of every
+/// unreadable-index error.
 pub(crate) fn reindex_hint(index: pg_sys::Relation) -> String {
-    // SAFETY: the caller holds `index` open; only its relname is read.
+    // SAFETY: the caller holds `index` open; only its relname is
+    // read.
     let rel = unsafe { pgrx::PgRelation::from_pg(index) };
-    let name = pgrx::spi::quote_qualified_identifier(rel.namespace(), rel.name());
+    let name = pgrx::spi::quote_qualified_identifier(
+        rel.namespace(),
+        rel.name(),
+    );
     format!("REINDEX INDEX {name}")
 }
 
 /// XX002 for a native index page the reader cannot trust.
-pub(crate) fn corrupt_index_error(index: pg_sys::Relation, message: String) -> ! {
+pub(crate) fn corrupt_index_error(
+    index: pg_sys::Relation,
+    message: String,
+) -> ! {
     corrupt_index(message).hint(reindex_hint(index)).raise()
 }
 
@@ -81,16 +97,20 @@ macro_rules! corrupt {
 }
 pub(crate) use corrupt;
 
-/// Raises a Postgres ERROR with an explicit SQLSTATE and optional DETAIL/HINT; see [`SqlError`]:
-/// `error!()` is always XX000, and `ereport!()` takes a DETAIL but no HINT.
+/// Raises a Postgres ERROR with an explicit SQLSTATE and optional
+/// DETAIL/HINT; see [`SqlError`]: `error!()` is always XX000, and
+/// `ereport!()` takes a DETAIL but no HINT.
 pub(crate) fn error_with_code(
     code: PgSqlErrorCode,
     message: impl Into<String>,
     detail: Option<&str>,
     hint: Option<&str>,
 ) -> ! {
-    let mut report =
-        pgrx::pg_sys::panic::ErrorReport::new(code, message.into(), pgrx::function_name!());
+    let mut report = pgrx::pg_sys::panic::ErrorReport::new(
+        code,
+        message.into(),
+        pgrx::function_name!(),
+    );
     if let Some(detail) = detail {
         report = report.set_detail(detail);
     }

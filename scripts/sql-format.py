@@ -4,7 +4,11 @@
 arguments (and RETURNS TABLE columns) go one per line, each with the comments that followed it on its line
 (pgrx's Rust type), aligned in one column per statement; RETURNS, LANGUAGE and AS start lines, comments on the
 return type's and the language's lines staying there. Other comments inside a statement go above it, in order:
-the deparser would attach them to other nodes (a parameter has no location to attach to).
+the deparser would attach them to other nodes (a parameter has no location to attach to). A '...' constant
+past 70 columns (a COMMENT ON text) is split into adjacent constants, one per line; a CHECK (...) that does
+not fit on its line goes on a line of its own, 4 deeper. Elsewhere a FUNCTION name(...) reference's argument
+types go on one line of their own between the parentheses. A CREATE [EVENT] TRIGGER's ON clause starts a
+line, and so does its EXECUTE when the two do not fit on one.
 `--tree` prints the parse tree and the comments instead (JSON), to check a format changed nothing else.
 Calls the shared libpg_query through ctypes: LIBPG_QUERY is its install prefix (lib/libpg_query.{so,dylib}).
   sql-format.py [--tree] [FILE]   (stdin without FILE)
@@ -495,6 +499,117 @@ def tree(sql: bytes) -> bytes:
     return out
 
 
+def break_function_refs(d: bytes) -> bytes:
+    """d with the argument types of each FUNCTION name(...) reference (COMMENT ON, REVOKE ... ON) on a line of
+    their own, 4 deeper than the reference's line, and the ')' back at that line's indent. No arguments: as is."""
+    t = scan(d)
+    out = bytearray()
+    done = 0
+    for i, token in enumerate(t):
+        if token.kind != "FUNCTION":
+            continue
+        open = i + 1
+        while open < len(t) and t[open].kind != OPEN and not is_comment(t[open].kind):
+            if t[open].kind in (COMMA, CLOSE) or d[t[open].start : t[open].end] in (b";",):
+                break
+            open += 1
+        if kind(t, open) != OPEN or open == i + 1 or kind(t, open + 1) == CLOSE:
+            continue
+        close = list_end(t, open)
+        if close == len(t) or any(is_comment(t[j].kind) for j in range(open, close)):
+            continue
+        args = bytearray()
+        for j in range(open + 1, close):
+            if j > open + 1 and t[j].start > t[j - 1].end:
+                args += b" "
+            args += d[t[j].start : t[j].end]
+        indent = b" " * line_indent(d, token.start)
+        out += d[done : t[open].end] + b"\n" + indent + b"    " + args + b"\n" + indent + b")"
+        done = t[close].end
+    return bytes(out + d[done:])
+
+
+def break_trigger(d: bytes) -> bytes:
+    """A CREATE [EVENT] TRIGGER with its ON clause on a line of its own, 4 deep, the rest rejoined after it
+    (one space where the deparser had a break), and EXECUTE on one more line if that runs past 70 columns."""
+    t = scan(d)
+    if len(t) < 3 or t[0].kind != "CREATE" or "TRIGGER" not in (t[1].kind, t[2].kind):
+        return d
+    on = next((i for i, x in enumerate(t) if x.kind == "ON"), None)
+    if on is None or any(is_comment(x.kind) for x in t):
+        return d
+    lines = [bytearray(b"    ")]
+    for j in range(on, len(t)):
+        if t[j].kind == "EXECUTE":
+            lines.append(bytearray(b"    "))
+        elif j > on and t[j].start > t[j - 1].end:
+            lines[-1] += b" "
+        lines[-1] += d[t[j].start : t[j].end]
+    if len(lines) == 2 and len((lines[0] + b" " + lines[1][4:]).decode()) + 1 <= 70:
+        lines = [lines[0] + b" " + lines[1][4:]]
+    return d[: t[on].start].rstrip(WS) + b"\n" + b"\n".join(lines) + d[t[-1].end :]
+
+
+def break_checks(d: bytes) -> bytes:
+    """d with each CHECK (...) that does not fit on its line moved to a line of its own, 4 deeper than the
+    line it was on, its expression rejoined on that line (one space where the deparser had a break)."""
+    t = scan(d)
+    out = bytearray()
+    done = 0
+    i = 0
+    while i < len(t):
+        if t[i].kind != "CHECK" or kind(t, i + 1) != OPEN:
+            i += 1
+            continue
+        close = list_end(t, i + 1)
+        if close == len(t) or any(is_comment(t[j].kind) for j in range(i, close)):
+            i += 1
+            continue
+        line = d.rfind(b"\n", 0, t[i].start) + 1
+        line_end = d.find(b"\n", t[close].end)
+        line_end = len(d) if line_end < 0 else line_end
+        fits = b"\n" not in d[t[i].start : t[close].end] and len(d[line:line_end].decode()) <= 70
+        if fits or not d[line : t[i].start].strip():
+            i = close + 1
+            continue
+        text = bytearray(d[t[i].start : t[i].end])
+        for j in range(i + 1, close + 1):
+            if t[j].start > t[j - 1].end:
+                text += b" "
+            text += d[t[j].start : t[j].end]
+        out += d[done : t[i].start].rstrip(b" ") + b"\n" + b" " * (line_indent(d, t[i].start) + 4) + text
+        done = t[close].end
+        i = close + 1
+    return bytes(out + d[done:])
+
+
+def wrap_constants(d: bytes) -> bytes:
+    """d with each '...' constant that runs past 70 columns moved to its own line, 4 deeper, and split after
+    spaces into adjacent constants, one per line: Postgres joins constants separated by a newline."""
+    out = bytearray()
+    done = 0
+    for tok in scan(d):
+        if tok.kind != "SCONST" or d[tok.start : tok.start + 1] != b"'":
+            continue
+        line = d.rfind(b"\n", 0, tok.start) + 1
+        if len(d[line : tok.end].decode()) + 1 <= 70:  # + 1: the statement's ';'
+            continue
+        indent = b" " * (line_indent(d, tok.start) + 4)
+        room = 70 - len(indent) - 2  # the two quotes
+        words = d[tok.start + 1 : tok.end - 1].split(b" ")
+        pieces = [words[0]]
+        for w in words[1:]:
+            if len((pieces[-1] + b" " + w).decode()) + 1 <= room:  # + 1: a trailing ',' or ';'
+                pieces[-1] += b" " + w
+            else:
+                pieces[-1] += b" "
+                pieces.append(w)
+        out += d[done : tok.start].rstrip(b" ") + b"\n" + indent
+        out += (b"'\n" + indent + b"'").join(pieces).join([b"'", b"'"])
+        done = tok.end
+    return bytes(out + d[done:])
+
+
 def format_statement(stmt: bytes) -> bytes:
     """One statement without its ';': the comments no argument takes, then the deparsed statement."""
     parsed = LIB.pg_query_parse_protobuf(stmt)
@@ -514,7 +629,10 @@ def format_statement(stmt: bytes) -> bytes:
     deparsed = LIB.pg_query_deparse_protobuf_opts(parsed.parse_tree, opts)
     check(deparsed, "deparse")
     query = deparsed.query
-    out += lay_out_function(query, notes, counts, returns, language) if opens else query
+    laid_out = (
+        lay_out_function(query, notes, counts, returns, language) if opens else break_function_refs(query)
+    )
+    out += wrap_constants(break_checks(break_trigger(laid_out)))
     LIB.pg_query_free_deparse_result(deparsed)
     LIB.pg_query_free_protobuf_parse_result(parsed)
     return bytes(out + b";\n")

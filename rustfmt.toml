@@ -1,2 +1,20 @@
 edition = "2024"
 style_edition = "2024"
+
+# Stable
+max_width = 70                       # ColumnLimit
+tab_spaces = 4                       # IndentWidth, ContinuationIndentWidth
+hard_tabs = false
+fn_params_layout = "Vertical"        # BinPackParameters: OnePerLine
+single_line_if_else_max_width = 0    # AllowShortIfStatementsOnASingleLine: Never
+reorder_imports = false              # SortIncludes: Enabled: false
+reorder_modules = false
+
+# Nightly only (stable rustfmt warns and ignores these)
+brace_style = "AlwaysNextLine"       # WebKit + AfterStruct: brace under fn/struct/impl
+control_brace_style = "AlwaysSameLine"  # same-line braces for if/match/loops (default)
+blank_lines_upper_bound = 2          # MaxEmptyLinesToKeep: keeps 2, never inserts
+fn_single_line = false               # AllowShortFunctionsOnASingleLine: None (default)
+comment_width = 70
+wrap_comments = true
+format_strings = true                # split long string literals with "\" continuations

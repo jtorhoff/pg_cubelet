@@ -2,32 +2,79 @@
 
 -- finalize
 
--- diagnostics
-COMMENT ON FUNCTION cubelet.doctor() IS 'Setup and health check, one row per check with status ok, warn or fail and a hint. Example: SELECT * FROM cubelet.doctor()';
+        -- diagnostics
+COMMENT ON FUNCTION cubelet.doctor() IS
+    'Setup and health check, one row per check with status ok, warn '
+    'or fail and a hint. Example: SELECT * FROM cubelet.doctor()';
 
-COMMENT ON FUNCTION cubelet.worker_version() IS 'The library version (compiled) against the catalog version (installed) and whether the worker idles because they differ; then run ALTER EXTENSION pg_cubelet UPDATE.';
+COMMENT ON FUNCTION cubelet.worker_version() IS
+    'The library version (compiled) against the catalog version '
+    '(installed) and whether the worker idles because they differ; '
+    'then run ALTER EXTENSION pg_cubelet UPDATE.';
 
 -- indexes
-COMMENT ON FUNCTION cubelet.create_index(regclass, text, text, text, text) IS 'Creates a native USING cubelet index on a vector column, with an optional filter column. Example: SELECT cubelet.create_index(''items'', ''embedding'')';
+COMMENT ON FUNCTION cubelet.create_index(
+    regclass, text, text, text, text
+) IS
+    'Creates a native USING cubelet index on a vector column, with '
+    'an optional filter column. Example: SELECT '
+    'cubelet.create_index(''items'', ''embedding'')';
 
-COMMENT ON FUNCTION cubelet.index_drift(regclass) IS 'Rows inserted into a native index since its last build, as a count and a fraction of the total. Example: SELECT * FROM cubelet.index_drift(''items_embedding_cubelet_idx'')';
+COMMENT ON FUNCTION cubelet.index_drift(
+    regclass
+) IS
+    'Rows inserted into a native index since its last build, as a '
+    'count and a fraction of the total. Example: SELECT * FROM '
+    'cubelet.index_drift(''items_embedding_cubelet_idx'')';
 
-COMMENT ON FUNCTION cubelet.index_format(regclass) IS 'The on-disk format version of a cubelet index and whether this build reads it. Example: SELECT * FROM cubelet.index_format(''items_embedding_cubelet_idx'')';
+COMMENT ON FUNCTION cubelet.index_format(
+    regclass
+) IS
+    'The on-disk format version of a cubelet index and whether this '
+    'build reads it. Example: SELECT * FROM '
+    'cubelet.index_format(''items_embedding_cubelet_idx'')';
 
-COMMENT ON FUNCTION cubelet.index_calibration(regclass) IS 'The probe count and rescore pool a native index calibrated at build time, and the defaults its scans use. Example: SELECT * FROM cubelet.index_calibration(''items_embedding_cubelet_idx'')';
+COMMENT ON FUNCTION cubelet.index_calibration(
+    regclass
+) IS
+    'The probe count and rescore pool a native index calibrated at '
+    'build time, and the defaults its scans use. Example: SELECT * '
+    'FROM cubelet.index_calibration(''items_embedding_cubelet_idx'')';
 
-COMMENT ON FUNCTION cubelet.reindex_native_indexes(boolean) IS 'Rebuilds every native index below the current on-disk format, or only lists them with dry_run => true. Example: SELECT * FROM cubelet.reindex_native_indexes(true)';
+COMMENT ON FUNCTION cubelet.reindex_native_indexes(
+    boolean
+) IS
+    'Rebuilds every native index below the current on-disk format, '
+    'or only lists them with dry_run => true. Example: SELECT * FROM '
+    'cubelet.reindex_native_indexes(true)';
 
-COMMENT ON FUNCTION cubelet.schedule_maintenance(regclass, double precision) IS 'Registers a native index for automatic REINDEX by the worker once its drift reaches drift_threshold (needs cubelet.auto_maintain = on). Example: SELECT cubelet.schedule_maintenance(''items_embedding_cubelet_idx'')';
+COMMENT ON FUNCTION cubelet.schedule_maintenance(
+    regclass, double precision
+) IS
+    'Registers a native index for automatic REINDEX by the worker '
+    'once its drift reaches drift_threshold (needs '
+    'cubelet.auto_maintain = on). Example: SELECT '
+    'cubelet.schedule_maintenance(''items_embedding_cubelet_idx'')';
 
-COMMENT ON FUNCTION cubelet.maintenance_status() IS 'One row per index registered with cubelet.schedule_maintenance, with its current drift and last error. Example: SELECT * FROM cubelet.maintenance_status()';
+COMMENT ON FUNCTION cubelet.maintenance_status() IS
+    'One row per index registered with cubelet.schedule_maintenance, '
+    'with its current drift and last error. Example: SELECT * FROM '
+    'cubelet.maintenance_status()';
 
-COMMENT ON FUNCTION cubelet.last_scan_mode() IS 'Which scan path the last pg_cubelet index scan of this session took (flat, h or l; none before the first scan of the session); for tuning and tests.';
+COMMENT ON FUNCTION cubelet.last_scan_mode() IS
+    'Which scan path the last pg_cubelet index scan of this session '
+    'took (flat, h or l; none before the first scan of the session); '
+    'for tuning and tests.';
 
-COMMENT ON FUNCTION cubelet.last_scan_stats() IS 'Counters of the last pg_cubelet index scan of this session: batches, rows rescored, whether it was capped or deepened.';
+COMMENT ON FUNCTION cubelet.last_scan_stats() IS
+    'Counters of the last pg_cubelet index scan of this session: '
+    'batches, rows rescored, whether it was capped or deepened.';
 
 -- tables
-COMMENT ON TABLE cubelet.index_maintenance IS 'The native indexes registered with cubelet.schedule_maintenance and their drift threshold. Read it through cubelet.maintenance_status().';
+COMMENT ON TABLE cubelet.index_maintenance IS
+    'The native indexes registered with cubelet.schedule_maintenance '
+    'and their drift threshold. Read it through '
+    'cubelet.maintenance_status().';
 
 -- pg_cubelet::am::am_handler
 CREATE FUNCTION cubelet._am_handler(
@@ -204,17 +251,18 @@ AS $$MODULE_PATHNAME$$, $$worker_version_wrapper$$;
 
 -- requires:
 --   cubelet
--- The role `cubelet.schedule_maintenance` verified as owning (or being
--- superuser over) the index's table at scheduling time — an audit trail
--- for who authorized this policy, independent of
--- `_maintenance_attempt`'s own choice of
--- which identity actually runs the REINDEX (see that function's
--- rustdoc: it re-resolves the CURRENT table owner fresh, every
--- round, rather than trusting this column not to have gone stale).
+-- The role `cubelet.schedule_maintenance` verified as
+-- owning (or being superuser over) the index's table at
+-- scheduling time — an audit trail for who authorized
+-- this policy, independent of `_maintenance_attempt`'s
+-- own choice of which identity actually runs the REINDEX
+-- (see that function's rustdoc: it re-resolves the
+-- CURRENT table owner fresh, every round, rather than
+-- trusting this column not to have gone stale).
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
-    drift_threshold double precision NOT NULL DEFAULT 0.2 CHECK (drift_threshold > 0
-    AND drift_threshold <= 1),
+    drift_threshold double precision NOT NULL DEFAULT 0.2
+        CHECK (drift_threshold > 0 AND drift_threshold <= 1),
     scheduled_by regrole NOT NULL,
     queue_parked boolean NOT NULL DEFAULT false,
     parked_reason text,
@@ -228,13 +276,18 @@ CREATE TABLE cubelet.index_maintenance (
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;
 
--- State (an operator's standing maintenance policy per index): dumped.
-SELECT pg_catalog.pg_extension_config_dump('cubelet.index_maintenance', '');
+-- State (an operator's standing maintenance policy per
+        -- index): dumped.
+SELECT pg_catalog.pg_extension_config_dump(
+    'cubelet.index_maintenance',
+    '');
 
 -- requires:
 --   cubelet
 --   _debug_local_list_pages
-REVOKE execute ON FUNCTION cubelet._debug_local_list_pages(regclass) FROM public;
+REVOKE execute ON FUNCTION cubelet._debug_local_list_pages(
+    regclass
+) FROM public;
 
 -- requires:
 --   cubelet
@@ -249,27 +302,51 @@ CREATE FUNCTION cubelet._on_create_vector()
 RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog, pg_temp
 AS $$
-    DECLARE
-        v_schema text;
-    BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands()
-                       WHERE command_tag = 'CREATE EXTENSION' AND object_identity = 'vector') THEN
-            RETURN;
-        END IF;
-        SELECT n.nspname INTO v_schema FROM pg_extension e
-            JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_cubelet';
-        PERFORM set_config('search_path', quote_ident(v_schema) || ', pg_temp', true);
+        DECLARE
+            v_schema text;
         BEGIN
-            PERFORM cubelet._install_opclasses();
-        EXCEPTION WHEN others THEN
-            RAISE WARNING 'pg_cubelet: could not create the access method opclasses (%) - run SELECT cubelet._install_opclasses() as a superuser', SQLERRM;
+            IF NOT EXISTS (
+                SELECT
+                    1
+                FROM
+                    pg_event_trigger_ddl_commands ()
+                WHERE
+                    command_tag = 'CREATE EXTENSION'
+                    AND object_identity = 'vector') THEN
+                RETURN;
+            END IF;
+            SELECT
+                n.nspname
+            INTO
+                v_schema
+            FROM
+                pg_extension e
+                JOIN pg_namespace n ON n.oid = e.extnamespace
+            WHERE
+                e.extname = 'pg_cubelet';
+            PERFORM
+                set_config('search_path', quote_ident(v_schema) ||
+                    ', pg_temp', TRUE);
+            BEGIN
+                PERFORM
+                    cubelet._install_opclasses ();
+            EXCEPTION
+                WHEN OTHERS THEN
+                    RAISE WARNING
+                        'pg_cubelet: could not create the access '
+                        'method opclasses (%) - run SELECT '
+                        'cubelet._install_opclasses() as a superuser',
+                        SQLERRM;
+            END;
         END;
-    END;
-    $$;
+
+        $$;
 
 REVOKE execute ON FUNCTION cubelet._on_create_vector() FROM public;
 
-CREATE EVENT TRIGGER pg_cubelet_on_create_vector ON ddl_command_end WHEN tag IN ('CREATE EXTENSION') EXECUTE FUNCTION cubelet._on_create_vector();
+CREATE EVENT TRIGGER pg_cubelet_on_create_vector
+    ON ddl_command_end WHEN tag IN ('CREATE EXTENSION')
+    EXECUTE FUNCTION cubelet._on_create_vector();
 
 -- requires:
 --   cubelet
@@ -285,54 +362,69 @@ CREATE FUNCTION cubelet._maintenance_attempt(
 )
 LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
 AS $$
-    DECLARE
-        d record;
-        v_schema name;
-        v_index name;
-        v_owner name;
-    BEGIN
-        reindexed := false;
-        gone := false;
-        error := NULL;
-        drift_fraction := NULL;
+        DECLARE
+            d record;
+            v_schema name;
+            v_index name;
+            v_owner name;
+        BEGIN
+            reindexed := FALSE;
+            gone := FALSE;
+            error := NULL;
+            drift_fraction := NULL;
+            -- Resolves the CURRENT schema-qualified name AND the
+            -- underlying table's CURRENT owner straight from the
+            -- catalogs rather than `p_index_relid::regclass::text`
+            -- (whose rendering depends on the CALLER's `search_path`,
+            -- unqualified whenever the index's schema happens to be
+            -- on it) or the `scheduled_by` column (which can go stale
+            -- if ownership changes after scheduling) — `%I.%I`/`%I`
+            -- below are always unambiguous, and this doubles as the
+            -- existence check `_maintenance_attempt` needs anyway.
+            SELECT
+                n.nspname,
+                c.relname,
+                pg_catalog.pg_get_userbyid(t.relowner)
+            INTO
+                v_schema,
+                v_index,
+                v_owner
+            FROM
+                pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid =
+                    c.relnamespace
+                JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
+                JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+            WHERE
+                c.oid = p_index_relid;
+            IF v_schema IS NULL THEN
+                gone := TRUE;
+                RETURN;
+            END IF;
+            SELECT
+                *
+            INTO
+                d
+            FROM
+                cubelet.index_drift (p_index_relid::regclass);
+            drift_fraction := d.drift_fraction;
+            IF drift_fraction >= p_drift_threshold THEN
+                EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
+                EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
+                    v_schema, v_index);
+                RESET ROLE;
+                reindexed := TRUE;
+            END IF;
+        EXCEPTION
+            WHEN OTHERS THEN
+                error := SQLERRM;
+        END;
 
-        -- Resolves the CURRENT schema-qualified name AND the underlying
-        -- table's CURRENT owner straight from the catalogs rather than
-        -- `p_index_relid::regclass::text` (whose rendering depends on the
-        -- CALLER's `search_path`,
-        -- unqualified whenever the index's schema happens to be on it) or
-        -- the `scheduled_by` column (which can go stale if ownership
-        -- changes after scheduling) — `%I.%I`/`%I` below are always
-        -- unambiguous, and this doubles as the existence check
-        -- `_maintenance_attempt` needs anyway.
-        SELECT n.nspname, c.relname, pg_catalog.pg_get_userbyid(t.relowner)
-          INTO v_schema, v_index, v_owner
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
-        JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
-        WHERE c.oid = p_index_relid;
+        $$;
 
-        IF v_schema IS NULL THEN
-            gone := true;
-            RETURN;
-        END IF;
-
-        SELECT * INTO d FROM cubelet.index_drift(p_index_relid::regclass);
-        drift_fraction := d.drift_fraction;
-
-        IF drift_fraction >= p_drift_threshold THEN
-            EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
-            EXECUTE pg_catalog.format('REINDEX INDEX %I.%I', v_schema, v_index);
-            RESET ROLE;
-            reindexed := true;
-        END IF;
-    EXCEPTION WHEN OTHERS THEN
-        error := SQLERRM;
-    END;
-    $$;
-
-REVOKE execute ON FUNCTION cubelet._maintenance_attempt(oid, double precision) FROM public;
+REVOKE execute ON FUNCTION cubelet._maintenance_attempt(
+    oid, double precision
+) FROM public;
 
 CREATE SCHEMA IF NOT EXISTS cubelet;
 
