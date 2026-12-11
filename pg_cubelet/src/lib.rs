@@ -1,9 +1,4 @@
-use std::ffi::CString;
-
-use pgrx::{
-    guc::{GucContext, GucFlags, GucRegistry, GucSetting},
-    prelude::*,
-};
+use pgrx::prelude::*;
 
 mod am;
 mod catalog;
@@ -12,6 +7,7 @@ mod create_index;
 mod doctor;
 mod errors;
 mod guard;
+mod gucs;
 mod local;
 mod maintain;
 mod pg;
@@ -20,92 +16,11 @@ mod worker;
 
 ::pgrx::pg_module_magic!(name, version);
 
-/// Consecutive failed maintenance attempts an index's schedule
-/// tolerates before it parks (`maintain::record_failure`).
-pub(crate) static MAINTENANCE_MAX_ATTEMPTS: GucSetting<i32> =
-    GucSetting::<i32>::new(10);
-
-/// Whether the launcher spawns per-database workers at all — `Sighup`
-/// (not `Userset`): this is a cluster-wide toggle for a background
-/// process, not a per-session setting, so it's changed via `ALTER
-/// SYSTEM SET` + `pg_reload_conf()`/`SIGHUP`, never plain `SET`.
-/// `pg_test`'s `postgresql_conf_options` boots this `off`, so the
-/// deterministic test suite's own `#[pg_test]`s never race a real
-/// worker reindexing their fixture indexes out from under them.
-pub(crate) static WORKER_ENABLED: GucSetting<bool> =
-    GucSetting::<bool>::new(true);
-
-/// Milliseconds the launcher and every per-database worker sleep
-/// between rounds. `Sighup` for the same reason as `WORKER_ENABLED`.
-pub(crate) static WORKER_NAPTIME_MS: GucSetting<i32> =
-    GucSetting::<i32>::new(2000);
-
-/// CSV list of database names the launcher spawns per-database
-/// workers for; empty (the default) means "scan `pg_database`".
-/// `Sighup` for the same reason as `WORKER_ENABLED`.
-pub(crate) static WORKER_DATABASES: GucSetting<Option<CString>> =
-    GucSetting::<Option<CString>>::new(Some(c""));
-
-/// `cubelet.auto_maintain`'s backing GUC — see
-/// `maintain::init_gucs`'s registration for its full doc; default OFF
-/// (auto-REINDEX is opt-in).
-pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
-    GucSetting::<bool>::new(false);
-
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     local::cache::init();
-    GucRegistry::define_int_guc(
-        c"cubelet.maintenance_max_attempts",
-        c"Consecutive failed maintenance attempts an index's \
-          schedule tolerates before it parks.",
-        c"",
-        &MAINTENANCE_MAX_ATTEMPTS,
-        1,
-        i32::MAX,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_bool_guc(
-        c"cubelet.worker_enabled",
-        c"Whether the pg_cubelet launcher spawns per-database \
-          background workers to run index maintenance \
-          (cubelet.auto_maintain).",
-        c"",
-        &WORKER_ENABLED,
-        GucContext::Sighup,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_int_guc(
-        c"cubelet.worker_naptime_ms",
-        c"Milliseconds the pg_cubelet launcher and per-database \
-          workers sleep between rounds.",
-        c"",
-        &WORKER_NAPTIME_MS,
-        100,
-        i32::MAX,
-        GucContext::Sighup,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_string_guc(
-        c"cubelet.databases",
-        c"CSV list of databases the pg_cubelet launcher spawns \
-          workers for; empty scans pg_database.",
-        c"",
-        &WORKER_DATABASES,
-        GucContext::Sighup,
-        GucFlags::default(),
-    );
-
-    am::init_gucs();
-    maintain::init_gucs();
-
-    // Reject `SET cubelet.<typo> = ...` instead of silently creating
-    // a placeholder GUC.
-    pg::reserve_guc_prefix();
+    local::options::init();
+    gucs::init();
 
     // Background workers can only be registered while
     // shared_preload_libraries is being processed — a `CREATE

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pgrx::prelude::*;
 
-use crate::am::{IterativeScan, iterative_scan, max_scan_tuples};
-
+use crate::am::{iterative_scan, max_scan_tuples};
+use crate::gucs::IterativeScan;
 use crate::local::{
     blockscan::{
         self, CandBuf, Candidate, Plan, ScanCounters, Scoring,

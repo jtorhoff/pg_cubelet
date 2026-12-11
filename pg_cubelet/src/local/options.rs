@@ -11,27 +11,20 @@
 //!
 //! `mode` is accepted and ignored: see [`Mode`].
 //!
-//! One knob here is a GUC, not a reloption: [`build_parallelism`]'s
-//! backing `cubelet.build_parallelism` (registered in [`init`]
-//! alongside the reloptions, since that's the one local-engine init
-//! hook `am::init_gucs` already calls — see [`init`]'s own rustdoc
-//! for why the GUC lives here rather than beside `am.rs`'s other
-//! GUCs). Unlike `n_lists`/`k_bits`/ `seed`, a build's thread count
-//! leaves no trace in the on-disk format or query behavior at all —
-//! it's a pure CPU-budget knob for the one statement currently
-//! running, the same role `cubelet.rescore_multiplier` (`scan`)
-//! plays for its own build-time-fixed counterpart — so a session
-//! `SET` (no `REINDEX`, no permanent reloption) is the right surface,
-//! including for the parallel-vs-serial determinism cross-check this
-//! knob exists to enable (`build.rs`'s parallel k-means/assign
-//! phases).
+//! One knob here reads a GUC, not a reloption: [`build_parallelism`]
+//! (`cubelet.build_parallelism`, defined in `gucs`). Unlike
+//! `n_lists`/`k_bits`/ `seed`, a build's thread count leaves no trace
+//! in the on-disk format or query behavior at all — it's a pure
+//! CPU-budget knob for the one statement currently running, the same
+//! role `cubelet.rescore_multiplier` plays for its own
+//! build-time-fixed counterpart — so a session `SET` (no `REINDEX`,
+//! no permanent reloption) is the right surface, including for the
+//! parallel-vs-serial determinism cross-check this knob exists to
+//! enable (`build.rs`'s parallel k-means/assign phases).
 
 use std::sync::OnceLock;
 
-use pgrx::{
-    guc::{GucContext, GucFlags, GucRegistry, GucSetting},
-    prelude::*,
-};
+use pgrx::prelude::*;
 
 use super::buffer::Index;
 
@@ -142,45 +135,12 @@ fn probe_count(
         .clamp(1, n_lists.max(1))
 }
 
-/// `SHOW cubelet.build_parallelism`'s default — `-1` ("auto": `min(8,
-/// cores / 2)`, resolved lazily by [`build_parallelism`] since
-/// `cores` isn't a compile-time constant a `static` initializer can
-/// compute). `cores / 2` leaves the other half of the box for
-/// concurrent backends/autovacuum during a foreground `CREATE
-/// INDEX`/`REINDEX` (this is NOT a `maintenance_work_mem`-style
-/// background job with a dedicated window). The `8` cap is MEASURED,
-/// not guessed (ad-hoc release-mode timings, 200k x 768d, this
-/// development machine — see the parbuild report): speedup over
-/// serial was 1.86x/3.39x/4.63x/5.95x/7.40x at 2/4/6/8/12 threads
-/// respectively (efficiency 93%/85%/77%/74%/62%) — clearly still a
-/// net win at 8 (not "marginal" — a real ~6x), with the knee bending
-/// noticeably harder past that point as the parallel assign/update
-/// loops' memory- bandwidth-bound nature (streaming reads over the
-/// collected `Vec<f32>` data) starts to dominate over added threads.
-/// `8` sits just past that knee: enough to make a credible dent in
-/// the 1M x 768d build-time bar this GUC exists to close, without
-/// defaulting to a thread count this module has no measurements past
-/// (raise it explicitly via `SET` for a dedicated maintenance window
-/// — measurements above 12 threads on a bigger box are exactly the
-/// kind of thing worth re-sweeping there). `0` is its own distinct,
-/// explicit value ("serial fallback"), never reused as the
-/// auto sentinel: `local::kmeans`/`local::build`'s determinism
-/// contract depends on a caller being able to force strictly-serial
-/// execution on demand (the byte-identical-index cross-check
-/// `am_local_build_parallelism_is_byte_identical_to_serial` in
-/// `tests/build_parallelism.rs` relies on exactly this), so `0` must
-/// always mean that, never "whatever auto happens to resolve to".
-static BUILD_PARALLELISM: GucSetting<i32> =
-    GucSetting::<i32>::new(-1);
-
 static RELOPT_KIND: OnceLock<pg_sys::relopt_kind::Type> =
     OnceLock::new();
 
 /// Registers `pg_cubelet`'s AM reloptions kind and fields — called
-/// once from `am::init_gucs` (in turn called from `_PG_init`),
-/// matching the shared_preload_libraries-time requirement
-/// `add_reloption_kind`/ `add_*_reloption` share with GUC
-/// registration (`GucRegistry::define_*`).
+/// once from `_PG_init`, as `add_reloption_kind`/`add_*_reloption`
+/// require.
 pub(crate) fn init() {
     // SAFETY: registration at preload with static or leaked strings,
     // as `add_*_reloption` requires.
@@ -192,8 +152,8 @@ pub(crate) fn init() {
         // it on every subsequent `CREATE INDEX`/relcache-load
         // `amoptions` call, so it must outlive all of them; a
         // `'static` leak is the standard way C extensions
-        // provide that (this mirrors how the GUC statics above
-        // are similarly leaked for the process's life).
+        // provide that (as the `gucs` statics live for the
+        // process's life).
         let members: &'static mut [pg_sys::relopt_enum_elt_def] =
             Box::leak(Box::new([
                 pg_sys::relopt_enum_elt_def {
@@ -313,22 +273,6 @@ pub(crate) fn init() {
             )
         });
     }
-
-    GucRegistry::define_int_guc(
-        c"cubelet.build_parallelism",
-        c"Worker-thread count for a pg_cubelet index build's k-means \
-          training and final centroid-assignment phases (-1 = auto: \
-          min(8, cores/2); 0 = fully serial, for determinism \
-          cross-checks; all values, including auto's resolved count, \
-          produce byte-identical index pages for the same (seed, \
-          data)).",
-        c"",
-        &BUILD_PARALLELISM,
-        -1,
-        1024,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
 }
 
 /// The resolved worker-thread count
@@ -337,10 +281,10 @@ pub(crate) fn init() {
 /// sentinel; resolved here, not stored back into the GUC, since
 /// `SHOW` should keep surfacing "auto" rather than whatever core
 /// count happened to be detected). `0` passes through unchanged — see
-/// [`BUILD_PARALLELISM`]'s own rustdoc for why that value is never
-/// auto-resolved away.
+/// [`crate::gucs::BUILD_PARALLELISM`]'s own rustdoc for why that
+/// value is never auto-resolved away.
 pub(crate) fn build_parallelism() -> usize {
-    let configured = BUILD_PARALLELISM.get();
+    let configured = crate::gucs::BUILD_PARALLELISM.get();
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);

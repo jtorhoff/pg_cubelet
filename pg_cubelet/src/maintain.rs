@@ -668,7 +668,7 @@ pub(crate) fn schedule_maintenance(
 /// (`cubelet.index_drift`/ `cubelet.maintenance_status`), never an
 /// unannounced blocking REINDEX.
 fn auto_maintain_enabled() -> bool {
-    crate::AUTO_MAINTAIN.get()
+    crate::gucs::AUTO_MAINTAIN.get()
 }
 
 struct Candidate {
@@ -850,7 +850,7 @@ fn record_failure(
          unexpectedly NULL",
     );
 
-    if attempts >= crate::MAINTENANCE_MAX_ATTEMPTS.get() {
+    if attempts >= crate::gucs::MAINTENANCE_MAX_ATTEMPTS.get() {
         Spi::run_with_args(
             r#"
                 UPDATE cubelet.index_maintenance
@@ -1075,25 +1075,6 @@ fn live_drift(
     let meta = metapage::read(index);
     warn_if_offline(index, &meta, "maintenance_status");
     (index.name(), Some(compute_drift(index, &meta)))
-}
-
-/// Registers this module's GUC — called from the crate's `_PG_init`.
-pub(crate) fn init_gucs() {
-    pgrx::guc::GucRegistry::define_bool_guc(
-        c"cubelet.auto_maintain",
-        c"Whether the pg_cubelet background worker automatically \
-          REINDEXes a pg_cubelet index once \
-          cubelet.schedule_maintenance's drift threshold is reached. \
-          A maintenance REINDEX is a plain, blocking rebuild (same \
-          locks as any REINDEX) — off by default so it never fires \
-          unannounced; \
-          schedule_maintenance/index_drift/maintenance_status work \
-          regardless of this GUC.",
-        c"",
-        &crate::AUTO_MAINTAIN,
-        pgrx::guc::GucContext::Userset,
-        pgrx::guc::GucFlags::default(),
-    );
 }
 
 // Pure-Rust (no pgrx/pg dependency), unlike this crate's

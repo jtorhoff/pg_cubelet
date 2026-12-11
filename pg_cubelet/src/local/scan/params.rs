@@ -2,14 +2,14 @@
 //! build's calibrated defaults, and the 0.9.0 values a pushed key or
 //! an iterative scan keeps.
 
-use crate::am::IterativeScan;
-
+use crate::gucs::{
+    IterativeScan, RESCORE_MULTIPLIER_OVERRIDE,
+    SCAN_FRACTION_OVERRIDE,
+};
 use crate::local::{
     metapage::MetaPage,
     options::{FALLBACK_POOL, legacy_nprobe},
 };
-
-use super::{RESCORE_MULTIPLIER_OVERRIDE, SCAN_FRACTION_OVERRIDE};
 
 /// Whether a batch stops its rescore early
 /// ([`crate::local::blockscan::rescore_progressive`]): the first

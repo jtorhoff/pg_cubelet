@@ -7,7 +7,6 @@ use std::ffi::c_void;
 
 use pgrx::{
     PgBox, PgMemoryContexts,
-    guc::{GucContext, GucFlags, GucRegistry, GucSetting},
     prelude::*,
     spi::{Spi, quote_identifier, quote_qualified_identifier},
 };
@@ -20,92 +19,16 @@ use crate::local::{
 use crate::{
     catalog,
     errors::{self, SqlError},
+    gucs::{self, IterativeScan},
 };
 
-/// `SHOW cubelet.am_enabled`'s default — the AM planner-visibility
-/// kill switch: when off, [`amcostestimate`] reports
-/// [`pg_sys::disable_cost`] so the planner never picks a
-/// `pg_cubelet`-AM index.
-static AM_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
-
-/// `cubelet.iterative_scan`: keep fetching past the first batch (the
-/// next lists, `local::scan`) while the executor wants more rows.
-/// `strict_order` drops rows that would arrive out of distance
-/// order (so it may return fewer rows), `relaxed_order` keeps them.
-/// `auto` (the boot value) returns `off`'s first batch and goes on as
-/// `relaxed_order` only if the executor asks for more.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PostgresGucEnum)]
-pub(crate) enum IterativeScan {
-    #[name = c"auto"]
-    Auto,
-    #[name = c"off"]
-    Off,
-    #[name = c"relaxed_order"]
-    RelaxedOrder,
-    #[name = c"strict_order"]
-    StrictOrder,
-}
-static ITERATIVE_SCAN: GucSetting<IterativeScan> =
-    GucSetting::<IterativeScan>::new(IterativeScan::Auto);
-
-/// `SHOW cubelet.max_scan_tuples`'s default — the most exact-rescored
-/// rows an iterative scan fetches before it ends quietly (see
-/// `local::scan`).
-static MAX_SCAN_TUPLES: GucSetting<i32> =
-    GucSetting::<i32>::new(20_000);
-
 pub(crate) fn iterative_scan() -> IterativeScan {
-    ITERATIVE_SCAN.get()
+    gucs::ITERATIVE_SCAN.get()
 }
 
 /// `cubelet.max_scan_tuples`, always >= 1.
 pub(crate) fn max_scan_tuples() -> u64 {
-    MAX_SCAN_TUPLES.get() as u64
-}
-
-/// Registers this module's GUCs — called from the crate's `_PG_init`.
-pub(crate) fn init_gucs() {
-    GucRegistry::define_bool_guc(
-        c"cubelet.am_enabled",
-        c"Whether the planner may pick a pg_cubelet access-method \
-          index. When off, amcostestimate reports disable_cost so \
-          plans always fall back to a seqscan.",
-        c"",
-        &AM_ENABLED,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-    GucRegistry::define_enum_guc(
-        c"cubelet.iterative_scan",
-        c"Whether a pg_cubelet index scan keeps fetching past its \
-          first batch while the executor still wants rows: auto \
-          (returns off's first batch with the early stop and then \
-          goes on as relaxed_order), off (one batch), relaxed_order \
-          (ordered per batch) or strict_order (ordered, but may \
-          return fewer rows).",
-        c"Prefer relaxed_order and re-sort its few rows in a CTE for \
-          exact order: strict_order drops every row closer than the \
-          last one it returned and can rescore up to max_scan_tuples \
-          rows for a handful of results.",
-        &ITERATIVE_SCAN,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-    GucRegistry::define_int_guc(
-        c"cubelet.max_scan_tuples",
-        c"Exact-rescored rows an iterative pg_cubelet index scan may \
-          fetch before it ends quietly: the first batch is never \
-          cut, a later slice is cut to what the cap leaves.",
-        c"",
-        &MAX_SCAN_TUPLES,
-        1,
-        i32::MAX,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    crate::local::options::init();
-    crate::local::scan::init_gucs();
+    gucs::MAX_SCAN_TUPLES.get() as u64
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,7 +1214,8 @@ unsafe extern "C-unwind" fn amcostestimate(
                     (*path).path.disabled_nodes += 1;
                 }
             };
-        if !AM_ENABLED.get() || (*path).indexorderbys.is_null() {
+        if !gucs::AM_ENABLED.get() || (*path).indexorderbys.is_null()
+        {
             disable(index_startup_cost, index_total_cost);
             return;
         }

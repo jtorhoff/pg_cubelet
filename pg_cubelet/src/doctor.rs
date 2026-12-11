@@ -6,7 +6,11 @@
 
 use pgrx::{pg_sys, spi::Spi};
 
-use crate::{AUTO_MAINTAIN, WORKER_ENABLED, local::metapage, worker};
+use crate::{
+    gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
+    local::metapage,
+    worker,
+};
 
 /// `(check_name, status, detail, hint)`.
 pub(crate) type DoctorRow = (String, String, String, Option<String>);

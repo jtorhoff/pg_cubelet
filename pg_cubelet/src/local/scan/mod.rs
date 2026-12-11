@@ -188,10 +188,7 @@ pub(crate) use self::{
 #[cfg(feature = "pg_test")]
 pub(crate) use self::directory::test_corrupt_directory_n_entries;
 
-use pgrx::{
-    guc::{GucContext, GucFlags, GucRegistry, GucSetting},
-    prelude::*,
-};
+use pgrx::prelude::*;
 
 use crate::local::{
     blockscan::Candidate, buffer::Index, heap::Heap, metapage,
@@ -206,121 +203,8 @@ use self::last_scan::{
 };
 use self::mode::{ScanMode, choose_filtered_mode};
 
-/// `SHOW cubelet.rescore_multiplier`'s default (`0` = no override) —
-/// scan-time overrides for the two knobs the build fixes (the pool
-/// and the probe count). Both default to a sentinel meaning "no
-/// override, use what the build put in the metapage/reloptions";
-/// setting either lets `SET` (session-, or even query-scoped via `SET
-/// LOCAL`) sweep the knob across a whole benchmark run with zero
-/// `REINDEX`s. Not a substitute for real `LIMIT` propagation (no such
-/// `IndexAmRoutine` hook exists — see `ASSUMED_TOP_K`'s own rustdoc).
-static RESCORE_MULTIPLIER_OVERRIDE: GucSetting<i32> =
-    GucSetting::<i32>::new(0);
-/// `SHOW cubelet.scan_fraction`'s default — overrides the probe count
-/// the index calibrated at build (`MetaPage::default_nprobe`), at
-/// SCAN time: `0.0` means "use the index's own", any value in `(0.0,
-/// 1.0]` recomputes `nprobe = clamp(ceil(fraction * n_lists), 1,
-/// n_lists)` fresh, per scan, from the CURRENT directory size —
-/// letting a sweep vary this without rebuilding the list pages the
-/// fraction has no other effect on.
-static SCAN_FRACTION_OVERRIDE: GucSetting<f64> =
-    GucSetting::<f64>::new(0.0);
-/// `SHOW cubelet.scan_prune`'s default: whether the first batch of an
-/// `auto` native scan stops rescoring once the error bound shows that
-/// no remaining candidate can enter the top rows
-/// (`blockscan::rescore_progressive`).
-static SCAN_PRUNE: GucSetting<bool> = GucSetting::<bool>::new(true);
-/// `SHOW cubelet.mode_l_threshold`'s default — the two-mode filtered
-/// scan's selectivity boundary (module docstring): estimated
-/// qualifying fraction at or below this runs mode L (filter-first
-/// exact), above it mode H (IVF probe + in-loop filter). 0.01: mode
-/// L's cost grows with the matching rows (1M x 768-d: 76 ms at 1%,
-/// 137 ms at 2%; mode H about 20 ms), and below 1% mode H's recall
-/// fell to 0.914 on a correlated key.
-static MODE_L_THRESHOLD: GucSetting<f64> =
-    GucSetting::<f64>::new(0.01);
-/// `SHOW cubelet.force_scan_mode`'s default — `'auto'` (use the
-/// estimator + threshold), `'l'`, or `'h'`. The documented fallback
-/// if the stats sketch proves unsound for some corpus (see
-/// `super::stats`'s accuracy-limits section), and the lever the
-/// mode-boundary sweeps drive directly.
-static FORCE_SCAN_MODE: GucSetting<Option<std::ffi::CString>> =
-    GucSetting::<Option<std::ffi::CString>>::new(Some(c"auto"));
-
-/// Registers this module's scan-time GUCs — called from
-/// `am::init_gucs`.
-pub(crate) fn init_gucs() {
-    GucRegistry::define_int_guc(
-        c"cubelet.rescore_multiplier",
-        c"Overrides every pg_cubelet index's rescore pool (this \
-          times 100 rows) for scans in this session (0 = no \
-          override: each index's own rescore_multiplier reloption, \
-          else the pool its build calibrated).",
-        c"",
-        &RESCORE_MULTIPLIER_OVERRIDE,
-        0,
-        1000,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-    GucRegistry::define_float_guc(
-        c"cubelet.scan_fraction",
-        c"Overrides every pg_cubelet index's IVF probe fraction \
-          (nprobe / n_lists) for scans in this session (0.0 = no \
-          override: unfiltered scans use each index's own calibrated \
-          nprobe, iterative scans 4 / sqrt(n_lists), and FILTERED \
-          mode-H scans an automatically ramped fraction — min(0.5, \
-          16 / sqrt(n_lists)), already 0.5 up to about 1000 lists, \
-          so a pushed key gains here only above 0.5 — since in-loop \
-          filtering makes extra probed lists nearly free; any \
-          explicit value here wins).",
-        c"",
-        &SCAN_FRACTION_OVERRIDE,
-        0.0,
-        1.0,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-    GucRegistry::define_bool_guc(
-        c"cubelet.scan_prune",
-        c"Whether the first batch of an auto native scan stops \
-          rescoring once the estimator's error bound shows that no \
-          remaining candidate can enter the top rows of the pool \
-          (on); off rescores the whole pool (rescore_multiplier x \
-          100 rows), as pg_pinecone 0.9 did. An explicit \
-          iterative_scan = off always rescores the whole pool.",
-        c"",
-        &SCAN_PRUNE,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-    GucRegistry::define_float_guc(
-        c"cubelet.mode_l_threshold",
-        c"Estimated filter selectivity at or below which a filtered \
-          pg_cubelet scan uses mode L (filter-first exact scan, \
-          recall 1.0) instead of mode H (IVF probe with in-loop \
-          filtering).",
-        c"",
-        &MODE_L_THRESHOLD,
-        0.0,
-        1.0,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-    GucRegistry::define_string_guc(
-        c"cubelet.force_scan_mode",
-        c"Forces every filtered pg_cubelet scan's mode: 'auto' \
-          (selectivity estimate vs cubelet.mode_l_threshold), 'l', \
-          or 'h'.",
-        c"",
-        &FORCE_SCAN_MODE,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-}
-
 pub(crate) fn scan_prune() -> bool {
-    SCAN_PRUNE.get()
+    crate::gucs::SCAN_PRUNE.get()
 }
 
 impl LocalScanState {

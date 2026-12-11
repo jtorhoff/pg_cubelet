@@ -60,7 +60,8 @@ use pgrx::{
 };
 
 use crate::{
-    WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS, catalog,
+    catalog,
+    gucs::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS},
 };
 
 /// First key of the per-database worker's session advisory lock

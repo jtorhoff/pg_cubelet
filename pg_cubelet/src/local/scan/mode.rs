@@ -8,7 +8,7 @@ use crate::local::{
 };
 
 use super::filter::Predicate;
-use super::{FORCE_SCAN_MODE, MODE_L_THRESHOLD};
+use crate::gucs::{FORCE_SCAN_MODE, MODE_L_THRESHOLD};
 
 pub(super) enum ScanMode {
     L,
