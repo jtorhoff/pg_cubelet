@@ -293,8 +293,10 @@ index. The refusals below guard the next format change; the older formats themse
   was built by the remote engine, which this version cannot serve`, the planner walks away from it and
   `VACUUM` skips it, each with a WARNING, and `index_format` answers `readable = false`.
 - **A native index of an older page layout** (format 3, layout 0: built by a pg_pinecone 0.10 development snapshot
-  before the code blocks; none was released) is refused like one of an older format, with
-  `pg_cubelet index '...' has format version 3 with page layout 0 (this build reads layout 1): REINDEX it`;
+  before the code blocks; layout 1, whose list pages pack each array to the page's record count: what
+  pg_pinecone 0.10 to 0.13 and pg_cubelet's development builds before 0.1.0 wrote) is refused like one of an
+  older format, with
+  `pg_cubelet index '...' has format version 3 with page layout 1 (this build reads layout 2): REINDEX it`;
   `index_format` reports `(3, false)`. The layout is the second byte of the format word, so the layout
   changes of a format that has not shipped need no new format number.
 - **A native index below 3** (every one pg_pinecone 0.9.0 built) holds sketch codes this build cannot score, so it is
@@ -342,7 +344,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
 | 55000 | `pg_cubelet index '...' has format version N (this build reads up to M): REINDEX it` | An index a newer release built, after a downgrade. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
-| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout 0 (this build reads layout 1): REINDEX it`) | A native index built before pg_pinecone 0.10 (its sketch codes), or by a development snapshot of pg_pinecone 0.10 before the code blocks: offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout 1 (this build reads layout 2): REINDEX it`) | A native index of an older format or page layout: built before pg_pinecone 0.10 (its sketch codes), by pg_pinecone 0.10 to 0.13 or a development build of pg_cubelet before 0.1.0 (layout 1), or by a development snapshot of pg_pinecone 0.10 before the code blocks (layout 0): offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
 | 22000 | `pg_cubelet: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |
 | 22000 | `pg_cubelet: heap tuple (b,o) of ... has vector dimension N, the index M` | A scan's heap fetch met a row whose vector has another dimension than the index: a corrupt row, since the column's `vector(n)` forbids it. `REINDEX` cannot fix it. | `inspect the row (its ctid as of this statement; an update since moves it): SELECT * FROM ... WHERE ctid = '(b,o)'`; fix or delete it. A row updated since has another ctid: find it by its key, or run the failing query again for the current one. |
 | 22004 | `<function>: <arg> must not be NULL` / `<arg>[N] is NULL` | A required argument (or array element) was `NULL`. | Pass a non-`NULL` value, or omit the argument to use its default. |

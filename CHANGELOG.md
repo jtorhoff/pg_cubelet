@@ -7,9 +7,9 @@ pg_pinecone's history.
 
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
-  `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names and the on-disk
-  format are unchanged, but there is no `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and build the
-  indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at 0.1.0;
+  `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged, and
+  so is the on-disk format but for the list page layout (below). There is no `ALTER EXTENSION UPDATE` from
+  pg_pinecone: drop it and build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at 0.1.0;
   the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see NOTICE.
 - **Only the native engine.** pg_cubelet is the `cubelet` index access method (IVF lists of RaBitQ codes,
   built and queried in-process) and its maintenance. Not carried over from pg_pinecone: the remote engine
@@ -36,6 +36,13 @@ pg_pinecone's history.
   (XX000).** A relcache invalidation arriving mid-insert, such as one queued by a concurrent `VACUUM` or
   `ANALYZE` and processed when the insert decodes a TOASTed vector, freed the index's cached metapage. The insert
   now reads the metapage again.
+- **An insert logs its record, not its page.** A list page now gives each of its arrays a full page's slots
+  (page layout 2), so an insert writes its record in place and WAL logs those bytes; before, it rewrote the
+  page and logged an image of it. At 768 dimensions an insert writes about 4 KB of WAL instead of 10 KB, heap
+  row included (between checkpoints the index's share falls from about 7 KB to under 1 KB). An index of
+  layout 1 (pg_pinecone 0.10 to 0.13, and pg_cubelet's development builds) is refused with `has format
+  version 3 with page layout 1 (this build reads layout 2): REINDEX it`; pg_pinecone's indexes are dropped
+  with it anyway (above).
 - **Clearer errors.** A heap vector whose dimension differs from the index's is 22000 (was XX002) and its
   HINT names the row; an unknown mode, metric or filter-kind byte in the metapage is XX002 with a `REINDEX` hint
   (was XX000); `create_index`'s missing-column errors and `CREATE INDEX` on a non-vector column get a HINT.

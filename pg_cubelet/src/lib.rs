@@ -8706,7 +8706,8 @@ mod tests {
     /// `(next_block u32, n u32)`, padding up to byte 40, then the arrays `codes (blocks of `lanes`
     /// records, byte-interleaved: byte j of record r of block b is at b * lanes * D/8 + j * lanes +
     /// r, the last block zero-padded), rnorm f32, dot f32, rc f32, pb u16 (the code's popcount),
-    /// tids (block u32 + offset u16), [fvals i64, fnulls u8]`, each `n` long. The directory is
+    /// tids (block u32 + offset u16), [fvals i64, fnulls u8]`, each with room for a full page's records
+    /// (page layout 2), `n` of them live. The directory is
     /// unchanged: `(next, n)` then per entry `dim` f32, `list_head u32`, `list_count u32`.
     fn rq_decode(index: &str, filtered: bool) -> RqPages {
         rq_assert_format_3(index);
@@ -8727,7 +8728,7 @@ mod tests {
         let u32_at = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
         let f32_at = |p: &[u8], at: usize| f32::from_le_bytes(p[at..at + 4].try_into().unwrap());
         let code_bytes = tk::padded(dim) / 8;
-        let (lanes, _) = rq_block_geometry(code_bytes, filtered);
+        let (lanes, capacity) = rq_block_geometry(code_bytes, filtered);
         assert!(code_bytes.is_multiple_of(8) && (24 + RQ_CODES_AT).is_multiple_of(64));
 
         let (mut centroids, mut heads) = (Vec::new(), Vec::new());
@@ -8759,13 +8760,15 @@ mod tests {
                     let (next, n) = (u32_at(body, 0), u32_at(body, 4) as usize);
                     assert!(n > 0, "a list page is written with a record");
                     let block_bytes = lanes * code_bytes;
-                    let rnorm_at = RQ_CODES_AT + n.div_ceil(lanes) * block_bytes;
-                    let dot_at = rnorm_at + 4 * n;
-                    let rc_at = dot_at + 4 * n;
-                    let pb_at = rc_at + 4 * n;
-                    let tid_at = pb_at + 2 * n;
-                    let fval_at = tid_at + 6 * n;
-                    let fnull_at = fval_at + 8 * n;
+                    // Page layout 2: each array has room for `capacity` records.
+                    let c = capacity;
+                    let rnorm_at = RQ_CODES_AT + c.div_ceil(lanes) * block_bytes;
+                    let dot_at = rnorm_at + 4 * c;
+                    let rc_at = dot_at + 4 * c;
+                    let pb_at = rc_at + 4 * c;
+                    let tid_at = pb_at + 2 * c;
+                    let fval_at = tid_at + 6 * c;
+                    let fnull_at = fval_at + 8 * c;
                     assert!(
                         body[8..RQ_CODES_AT].iter().all(|b| *b == 0),
                         "padding before the first block"
@@ -12733,6 +12736,115 @@ mod tests {
             pg_sys::RelationClose(rel);
         }
         assert_eq!(records(), before + 1, "the insert landed its record");
+    }
+
+    /// An insert into a tail page that already holds records writes the record's slots in place
+    /// (page layout 2): it logs about a record's bytes for the list page, not an image of it.
+    #[pg_test]
+    fn an_insert_into_a_tail_page_logs_its_record_not_the_page() {
+        let (dim, built, tries) = (100usize, 100usize, 3usize);
+        let spec = tk::MixtureSpec {
+            dim,
+            components: 14,
+            centre_norm: 2.0,
+            offset_norm: 3.0,
+            offset_components: 0,
+            rank: 8,
+            factor_std: 0.4,
+            noise_norm: 0.8,
+            scale_range: None,
+        };
+        let data = tk::mixture(&spec, built + tries, 10, 0x1A5E);
+        rq_table("wal_ins", dim, "");
+        rq_load("wal_ins", 1, &data.vectors[..built], None);
+        let index = rq_index(
+            "wal_ins",
+            RQ_L2,
+            "",
+            "n_lists = 1, small_n_threshold = 10, seed = 7",
+        );
+        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_walinspect").expect("pg_walinspect");
+        let scalar = |sql: &str| -> String {
+            Spi::get_one::<String>(sql)
+                .expect("a query")
+                .expect("a value")
+        };
+        // The list page's own WAL, data and full images apart: only this index's blocks past the
+        // metapage, so neither the heap row nor another backend's WAL counts. A checkpoint between
+        // two changes of a page logs a full image of it, whatever the layout: then try again.
+        let mut logged = Vec::new();
+        for try_no in 0..tries {
+            let id = built + 1 + try_no;
+            let start = scalar("SELECT pg_current_wal_insert_lsn()::text");
+            rq_load("wal_ins", id as i64, &data.vectors[id - 1..id], None);
+            // Flushes the WAL so far: pg_walinspect reads up to the flush position.
+            Spi::run("SELECT pg_switch_wal()").expect("switch wal");
+            let (data_bytes, image_bytes): (i64, i64) = {
+                let row = scalar(&format!(
+                    "SELECT coalesce(sum(block_data_length), 0) || ',' || coalesce(sum(block_fpi_length), 0) \
+                     FROM pg_get_wal_block_info('{start}', pg_current_wal_flush_lsn(), false) \
+                     WHERE relfilenode = pg_relation_filenode('{index}') AND relblocknumber <> 0"
+                ));
+                let (d, i) = row.split_once(',').expect("two sums");
+                (d.parse().expect("bytes"), i.parse().expect("bytes"))
+            };
+            logged.push((data_bytes, image_bytes));
+            if image_bytes == 0 {
+                break;
+            }
+        }
+        let counts: Vec<i32> = Spi::get_one(&format!(
+            "SELECT array_agg(n_records ORDER BY blkno) FROM cubelet._debug_local_list_pages('{index}')"
+        ))
+        .expect("page counts")
+        .expect("pages");
+        assert_eq!(
+            counts,
+            vec![(built + logged.len()) as i32],
+            "every row on the one list page"
+        );
+        // An image of the page would be ~8 KB (its arrays span the page); the record's slots, its
+        // code's 32 bytes 32 apart in their block, take a few hundred.
+        let &(data_bytes, image_bytes) = logged.last().expect("an insert");
+        assert!(
+            image_bytes == 0 && data_bytes < 1024,
+            "inserts into a page of {built} records logged (data, image) bytes {logged:?}"
+        );
+    }
+
+    /// An in-place append refuses a list page whose `pd_lower` ends before its arrays: generic WAL
+    /// would zero the record's slots above it, so the row would be lost with no error.
+    #[pg_test]
+    fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_index() {
+        let dim = 8usize;
+        rq_table("short_lower", dim, "");
+        let rows: Vec<Vec<f32>> = (0..40)
+            .map(|i| (0..dim).map(|j| ((i * 7 + j * 3) % 11) as f32).collect())
+            .collect();
+        rq_load("short_lower", 1, &rows, None);
+        let index = rq_index(
+            "short_lower",
+            RQ_L2,
+            "",
+            "n_lists = 1, small_n_threshold = 10, seed = 7",
+        );
+        let block: i64 = Spi::get_one(&format!(
+            "SELECT blkno::bigint FROM cubelet._debug_local_list_pages('{index}')"
+        ))
+        .expect("the list page")
+        .expect("a block");
+        unsafe {
+            let rel = pg_sys::RelationIdGetRelation(am_format_oid(&index));
+            // The page header and the list header only.
+            crate::local::insert::test_set_pd_lower(rel, block as u32, 24 + 8);
+            pg_sys::RelationClose(rel);
+        }
+        let error = sql_error(&format!(
+            "INSERT INTO short_lower VALUES (41, '{}')",
+            rq_literal(&rows[0])
+        ));
+        assert_sql_error(&error, "XX002", &["pd_lower 32 ends before its arrays"]);
+        assert_sql_hint(&error, "REINDEX INDEX");
     }
 
     /// The whole scan against a record-major model: the pages decoded, every record scored with the
