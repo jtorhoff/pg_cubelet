@@ -10,7 +10,7 @@
 /// fail at `CREATE INDEX` time with an explicit, remedy-naming
 /// error — never build a wrong index silently.
 #[pg_test]
-fn am_local_filtered_ddl_validation_errors() {
+fn am_filtered_ddl_validation_errors() {
     install_am_opclasses();
     let table = "am_filtered_ddl";
     Spi::run(&format!(
@@ -81,7 +81,7 @@ fn am_local_filtered_ddl_validation_errors() {
 /// gate: (1) the deterministic ("C-collation-accepts") case
 /// already runs end to end through real `CREATE INDEX` DDL in
 /// every other text-filter test in this file
-/// (e.g. `am_local_filtered_text_filter_matches_exactly_with_recheck`,
+/// (e.g. `am_filtered_text_filter_matches_exactly_with_recheck`,
 /// which uses `text`'s default — deterministic — collation and
 /// must keep succeeding); (2) this test drives the rejection
 /// function directly with a synthetic `is_deterministic`
@@ -145,7 +145,7 @@ fn the_filter_check_reads_the_column_collation() {
 /// keeps working with zero REINDEX and the unfiltered path
 /// can't drift). Filtered builds get v3.
 #[pg_test]
-fn am_local_filtered_metapage_version_split() {
+fn am_filtered_metapage_version_split() {
     install_am_opclasses();
     let table = "am_filtered_meta_ver";
     Spi::run(&format!(
@@ -207,7 +207,7 @@ fn am_local_filtered_metapage_version_split() {
 /// the filter-first exact mode must win. Also covers the
 /// cross-type scankey path (`int4` column, `::int8` literal).
 #[pg_test]
-fn am_local_filtered_mode_l_is_exact_at_low_selectivity() {
+fn am_filtered_mode_l_is_exact_at_low_selectivity() {
     install_am_opclasses();
     let table = "am_filtered_mode_l";
     let dim = 24;
@@ -300,7 +300,7 @@ fn am_local_filtered_mode_l_is_exact_at_low_selectivity() {
 /// 20%+ on easy data), correlated construction (each tenant =
 /// 4 whole clusters).
 #[pg_test]
-fn am_local_filtered_mode_h_recall_at_mid_selectivity() {
+fn am_filtered_mode_h_recall_at_mid_selectivity() {
     install_am_opclasses();
     let table = "am_filtered_mode_h";
     let dim = 24;
@@ -392,7 +392,7 @@ fn am_local_filtered_mode_h_recall_at_mid_selectivity() {
 /// end. `tenant` is a plain round-robin tag here, uncorrelated
 /// with vector value — enough to reach mode H, nothing more.
 #[pg_test]
-fn am_local_filtered_scan_fraction_ramp_improves_recall() {
+fn am_filtered_scan_fraction_ramp_improves_recall() {
     install_am_opclasses();
     let table = "am_fraction_ramp";
     let dim = 24;
@@ -511,7 +511,7 @@ fn am_local_filtered_scan_fraction_ramp_improves_recall() {
 /// (the documented fallback if the stats sketch misleads) —
 /// both observable via `cubelet.last_scan_mode()`.
 #[pg_test]
-fn am_local_filtered_mode_boundary_and_force_override() {
+fn am_filtered_mode_boundary_and_force_override() {
     install_am_opclasses();
     let table = "am_filtered_boundary";
     let dim = 16;
@@ -604,7 +604,7 @@ fn am_local_filtered_mode_boundary_and_force_override() {
 /// recheck must pass everything through unchanged and never
 /// leak a wrong-tenant row.
 #[pg_test]
-fn am_local_filtered_text_filter_matches_exactly_with_recheck() {
+fn am_filtered_text_filter_matches_exactly_with_recheck() {
     install_am_opclasses();
     let table = "am_filtered_text";
     let dim = 16;
@@ -693,7 +693,7 @@ fn am_local_filtered_text_filter_matches_exactly_with_recheck() {
 /// semantics), but the rows stay fully indexed and searchable
 /// without a filter.
 #[pg_test]
-fn am_local_filtered_null_filter_values() {
+fn am_filtered_null_filter_values() {
     install_am_opclasses();
     let table = "am_filtered_nulls";
     let dim = 16;
@@ -768,7 +768,7 @@ fn am_local_filtered_null_filter_values() {
 /// construction (it reads the filter column straight off live
 /// heap tuples), reported as mode 'flat'.
 #[pg_test]
-fn am_local_filtered_flat_bootstrap_is_exact() {
+fn am_filtered_flat_bootstrap_is_exact() {
     install_am_opclasses();
     let table = "am_filtered_flat";
     let dim = 12;
@@ -825,7 +825,7 @@ fn am_local_filtered_flat_bootstrap_is_exact() {
 /// would silently misfilter every later scan), dead records
 /// must stop matching.
 #[pg_test]
-fn am_local_filtered_vacuum_sweep_preserves_filter_values() {
+fn am_filtered_vacuum_sweep_preserves_filter_values() {
     install_am_opclasses();
     let table = "am_filtered_vacuum";
     let dim = 16;
@@ -859,7 +859,7 @@ fn am_local_filtered_vacuum_sweep_preserves_filter_values() {
     // Mark every 100th row dead (ids 1, 101, ...), WITHOUT
     // deleting the heap rows — isolating the index's own
     // purge exactly like
-    // `am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages`.
+    // `am_vacuum_sweep_removes_marked_dead_entries_from_list_pages`.
     let dead_ids: Vec<i64> = (1..=n as i64).step_by(100).collect();
     let ctids = ctid_map(table);
     let dead_set: std::collections::HashSet<(
@@ -897,7 +897,7 @@ fn am_local_filtered_vacuum_sweep_preserves_filter_values() {
             meta.has_filter(),
             "fixture sanity: filtered index required"
         );
-        let stats = crate::engine::vacuum::ambulkdelete_local(
+        let stats = crate::engine::vacuum::bulk_delete(
             index,
             &meta,
             crate::engine::vacuum::dead_set_predicate(dead_set),
@@ -1032,7 +1032,7 @@ fn am_filtered_keys_only_query_never_uses_the_pg_cubelet_index() {
 /// never read, and recall matches the unfiltered baseline on
 /// the same data/seed.
 #[pg_test]
-fn am_local_filtered_index_unfiltered_scan_matches_plain_index() {
+fn am_filtered_index_unfiltered_scan_matches_plain_index() {
     install_am_opclasses();
     let dim = 24;
     let n = 5_000;

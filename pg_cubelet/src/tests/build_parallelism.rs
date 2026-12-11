@@ -50,11 +50,11 @@ fn build_parallelism_guc_rejects_out_of_range_values() {
 /// than the raw page: `pd_lsn`/`pd_checksum` legitimately differ
 /// between separate `CREATE INDEX` WAL sequences even when the
 /// indexed content itself is identical (the same offset-24
-/// convention `am_local_bad_k_bits_reloption_errors`'s neighbor
+/// convention `am_bad_k_bits_reloption_errors`'s neighbor
 /// test uses elsewhere in this file), so comparing raw header
 /// bytes would manufacture a false failure.
 #[pg_test]
-fn am_local_build_parallelism_is_byte_identical_to_serial() {
+fn am_build_parallelism_is_byte_identical_to_serial() {
     install_am_opclasses();
     let table = "am_parbuild_determinism";
     let dim = 48;
@@ -148,13 +148,13 @@ fn am_local_build_parallelism_is_byte_identical_to_serial() {
 /// Cheaper companion to the byte-identical-pages proof above: the
 /// parallel build must still be a CORRECT index, not merely a
 /// deterministic one — same recall bar as
-/// `am_local_build_and_scan_recall_smoke`, built at
+/// `am_build_and_scan_recall_smoke`, built at
 /// `cubelet.build_parallelism = 4` explicitly (rather than
 /// whatever this machine's `auto` resolves to) so the
 /// parallel code path is what's actually under test regardless of
 /// core count.
 #[pg_test]
-fn am_local_parallel_build_recall_smoke() {
+fn am_parallel_build_recall_smoke() {
     install_am_opclasses();
     let table = "am_parbuild_recall_smoke";
     let dim = 64;
@@ -174,7 +174,7 @@ fn am_local_parallel_build_recall_smoke() {
 
     Spi::run("SET cubelet.build_parallelism = 4")
         .expect("force parallel build");
-    // See `am_local_build_and_scan_recall_smoke`: tight clusters
+    // See `am_build_and_scan_recall_smoke`: tight clusters
     // need the 0.9.0 pool.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \

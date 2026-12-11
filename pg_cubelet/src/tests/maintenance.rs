@@ -9,7 +9,7 @@
 fn maintenance_index_drift_build_1000_insert_300() {
     install_am_opclasses();
     let table = "maint_drift_basic";
-    build_local_index_with_drift(table, 1, 1000, 300);
+    build_index_with_drift(table, 1, 1000, 300);
 
     let (inserted, total, drift_fraction) =
         drift_of(&format!("{table}_idx"));
@@ -263,7 +263,7 @@ fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
  {
     install_am_opclasses();
     let table = "maint_round_reindex";
-    build_local_index_with_drift(table, 2, 1000, 300);
+    build_index_with_drift(table, 2, 1000, 300);
 
     Spi::run(&format!(
         "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
@@ -297,7 +297,7 @@ fn maintenance_threshold_not_reached_skips_reindex() {
     install_am_opclasses();
     let table = "maint_threshold_not_met";
     // drift ~0.2308
-    build_local_index_with_drift(table, 4, 1000, 300);
+    build_index_with_drift(table, 4, 1000, 300);
 
     // Threshold ABOVE the actual drift — must not fire.
     Spi::run(&format!(
@@ -329,7 +329,7 @@ fn maintenance_auto_maintain_rebuilds_an_offline_index_far_below_its_threshold()
     install_am_opclasses();
     let table = "maint_offline";
     // drift ~0.2308
-    build_local_index_with_drift(table, 7, 1000, 300);
+    build_index_with_drift(table, 7, 1000, 300);
     let index = format!("{table}_idx");
     Spi::run(&format!(
         "SELECT cubelet.schedule_maintenance('{index}', 0.5)"
@@ -371,7 +371,7 @@ fn maintenance_auto_maintain_off_never_fires() {
     install_am_opclasses();
     let table = "maint_auto_off";
     // drift ~0.2308
-    build_local_index_with_drift(table, 5, 1000, 300);
+    build_index_with_drift(table, 5, 1000, 300);
 
     // Threshold well below the actual drift — would fire if
     // enabled.
@@ -543,7 +543,7 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
 fn maintenance_status_reports_scheduled_indexes() {
     install_am_opclasses();
     let table = "maint_status_case";
-    build_local_index_with_drift(table, 7, 1000, 300);
+    build_index_with_drift(table, 7, 1000, 300);
     Spi::run(&format!(
         "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
     ))

@@ -148,7 +148,7 @@ fn worker_version_guard_skips_maintenance_while_the_versions_differ()
 {
     install_am_opclasses();
     let table = "wvg_skip";
-    build_local_index_with_drift(table, 1, 1000, 300);
+    build_index_with_drift(table, 1, 1000, 300);
     let index = format!("{table}_idx");
     Spi::run(&format!(
         "SELECT cubelet.schedule_maintenance('{index}', 0.1)"

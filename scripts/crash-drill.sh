@@ -40,7 +40,7 @@
 #                            force constant chain extensions: exercises the
 #                            relation-extension serialization (ExtendBufferedRel WITHOUT
 #                            EB_SKIP_EXTENSION_LOCK). Asserts full chain
-#                            integrity via cubelet._debug_local_list_pages:
+#                            integrity via cubelet._debug_list_pages:
 #                            no block in two chains, chain TIDs exactly ==
 #                            heap ctids (both directions, duplicates
 #                            included), total record count, plus sampled
@@ -955,7 +955,7 @@ drill_insert_batch() {
 
     # ALL committed rows (base build + every committed insert) must be
     # structurally present in the index chains -- asserted via the
-    # cubelet._debug_local_list_pages walker, not by sampling: every visible
+    # cubelet._debug_list_pages walker, not by sampling: every visible
     # heap ctid must appear in some chain. (The REVERSE containment is
     # deliberately not asserted: the one insert possibly in flight at kill
     # time may have gotten its index append into WAL without its heap commit
@@ -963,7 +963,7 @@ drill_insert_batch() {
     # since the exact rescore's heap fetch is snapshot-checked, and the next
     # VACUUM sweep reclaims it.)
     local missing
-    missing="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_local_list_pages('${table}_idx'))
+    missing="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_list_pages('${table}_idx'))
                         SELECT count(*) FROM (SELECT ctid::text FROM $table EXCEPT ALL SELECT t FROM chain) x" | tail -n1)"
     if [ "$missing" != "0" ]; then
         record D7_INSERT FAIL "$missing committed row(s) missing from the index chains after replay"
@@ -1020,7 +1020,7 @@ drill_insert_batch() {
 # handed the same new block => one backend's committed record erased +
 # cross-linked chains). (Before 0.10 a `k_bits = 4096` list held 15 records
 # a page; the codes are D bits now, so the width comes from the column.)
-# Integrity is asserted STRUCTURALLY via cubelet._debug_local_list_pages, not
+# Integrity is asserted STRUCTURALLY via cubelet._debug_list_pages, not
 # by sampling: every chain page listed once (no block in two chains), and
 # the multiset of chain TIDs exactly equals the heap's ctids (EXCEPT ALL in
 # both directions, so duplicates count too).
@@ -1066,14 +1066,14 @@ drill_concurrent_inserts() {
 
     # (a) No block appears in two chains (or twice in one).
     local dup_blocks
-    dup_blocks="$(db -tAc "SELECT count(*) - count(DISTINCT blkno) FROM cubelet._debug_local_list_pages('${table}_idx')" | tail -n1)"
+    dup_blocks="$(db -tAc "SELECT count(*) - count(DISTINCT blkno) FROM cubelet._debug_list_pages('${table}_idx')" | tail -n1)"
     if [ "$dup_blocks" != "0" ]; then
         record D8_CONCURRENT FAIL "$dup_blocks chain page(s) appear in more than one chain position -- cross-linked chains"
         return
     fi
     # (b) Chain record count == heap count.
     local chain_records
-    chain_records="$(db -tAc "SELECT coalesce(sum(n_records), 0) FROM cubelet._debug_local_list_pages('${table}_idx')" | tail -n1)"
+    chain_records="$(db -tAc "SELECT coalesce(sum(n_records), 0) FROM cubelet._debug_list_pages('${table}_idx')" | tail -n1)"
     if [ "$chain_records" != "$total" ]; then
         record D8_CONCURRENT FAIL "chain record count $chain_records != heap count $total (lost or duplicated inserts)"
         return
@@ -1082,7 +1082,7 @@ drill_concurrent_inserts() {
     # (EXCEPT ALL keeps duplicates, so a TID stored twice is caught even
     # though the counts in (b) would balance).
     local tid_diff
-    tid_diff="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_local_list_pages('${table}_idx')),
+    tid_diff="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_list_pages('${table}_idx')),
                               heap AS (SELECT ctid::text AS t FROM $table)
                          SELECT (SELECT count(*) FROM (SELECT t FROM chain EXCEPT ALL SELECT t FROM heap) x)
                               + (SELECT count(*) FROM (SELECT t FROM heap EXCEPT ALL SELECT t FROM chain) y)" | tail -n1)"

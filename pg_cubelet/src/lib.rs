@@ -132,7 +132,7 @@ mod cubelet {
     /// for support triage — hence a permanent `_`-prefixed function,
     /// not a test-only one.
     #[pg_extern]
-    fn _debug_local_list_pages(
+    fn _debug_list_pages(
         index: PgRelation
     ) -> TableIterator<
         'static,
@@ -167,8 +167,8 @@ mod cubelet {
             crate::errors::SqlError::new(
                 PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
                 format!(
-                    "pg_cubelet: _debug_local_list_pages: \"{}\" is \
-                     not a pg_cubelet access-method index",
+                    "pg_cubelet: _debug_list_pages: \"{}\" is not a \
+                     pg_cubelet access-method index",
                     index.name()
                 ),
             )
@@ -399,17 +399,17 @@ mod cubelet {
 }
 
 // House pattern for `_`-prefixed internals (`opclass.rs`'s
-// `_on_create_vector`): `_debug_local_list_pages` walks every list
+// `_on_create_vector`): `_debug_list_pages` walks every list
 // page of an index — read-only, but it exposes per-record TIDs
 // (row-existence metadata) for ANY pg_cubelet index in the
 // database regardless of the caller's privileges on the indexed
 // table, so it must not ride the default PUBLIC EXECUTE grant.
 // Support/triage roles get an explicit GRANT.
 extension_sql!(
-    "REVOKE EXECUTE ON FUNCTION cubelet._debug_local_list_pages \
+    "REVOKE EXECUTE ON FUNCTION cubelet._debug_list_pages \
      (regclass) FROM PUBLIC;",
     name = "pg_cubelet_debug_list_pages_revoke",
-    requires = [cubelet, _debug_local_list_pages],
+    requires = [cubelet, _debug_list_pages],
 );
 
 // `#[pg_schema]` takes only an inline `mod {}`, and pgrx runs each

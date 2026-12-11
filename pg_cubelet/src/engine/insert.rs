@@ -141,13 +141,13 @@ use super::{
     scan,
 };
 
-/// Local-mode `aminsert` (see module docstring). `decode` reads the
+/// `aminsert` (see module docstring). `decode` reads the
 /// row's vector and filter value (`None` for NULL or no filter
 /// column); it runs only for a clustered index, so a flat insert
 /// never detoasts. The vector is already known non-NULL
 /// (`am::aminsert` skips NULL vectors before routing here, mirroring
 /// the build's collect callback).
-pub(crate) fn aminsert_local(
+pub(crate) fn insert_row(
     idx: Index,
     decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),

@@ -117,7 +117,7 @@ fn am_handler(
 // ambuild / ambuildempty
 // ---------------------------------------------------------------------------
 
-/// Builds a native index (`engine::build::ambuild_local`) after
+/// Builds a native index (`engine::build::build_index`) after
 /// checking the shape `CREATE INDEX` asked for: one vector column of
 /// declared dimension, then at most one filter column.
 #[pg_guard]
@@ -145,7 +145,7 @@ unsafe extern "C-unwind" fn ambuild(
         let opts =
             crate::engine::options::effective(Index::from_raw(index));
         let (heap_tuples, index_tuples) =
-            crate::engine::build::ambuild_local(
+            crate::engine::build::build_index(
                 heap,
                 index,
                 index_info,
@@ -224,7 +224,7 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
 // ---------------------------------------------------------------------------
 
 /// Appends the tuple to the index's own pages —
-/// `engine::insert::aminsert_local` (nearest-centroid append for a
+/// `engine::insert::insert_row` (nearest-centroid append for a
 /// clustered index; counter-only for the flat bootstrap, whose scan
 /// path reads the heap directly). A `NULL` vector is a no-op: there
 /// is no index record for this TID to store or, later, to delete —
@@ -265,7 +265,7 @@ unsafe extern "C-unwind" fn aminsert(
                 });
             (vector, filter)
         };
-        crate::engine::insert::aminsert_local(
+        crate::engine::insert::insert_row(
             idx,
             decode,
             pgrx::itemptr::item_pointer_get_both(*heap_tid),
@@ -292,7 +292,7 @@ fn refuse_unservable(
 // ambulkdelete / amvacuumcleanup
 // ---------------------------------------------------------------------------
 
-/// Dead-tuple purge: `engine::vacuum::ambulkdelete_local` sweeps the
+/// Dead-tuple purge: `engine::vacuum::bulk_delete` sweeps the
 /// list pages (see `engine::vacuum`'s module docstring for the "stale
 /// TID + heap truncation -> permanent ERROR" hazard this closes). An
 /// index below format 3 is skipped with a WARNING (autovacuum must
@@ -323,7 +323,7 @@ unsafe extern "C-unwind" fn ambulkdelete(
         let Some(callback_fn) = callback else {
             return stats;
         };
-        let sweep = crate::engine::vacuum::ambulkdelete_local(
+        let sweep = crate::engine::vacuum::bulk_delete(
             index,
             &meta,
             guarded_callback(callback_fn, callback_state),
@@ -555,7 +555,7 @@ unsafe extern "C-unwind" fn amcostestimate(
             (*indexinfo).pages as f64,
             root,
         );
-        let inputs = crate::engine::cost::local_inputs(
+        let inputs = crate::engine::cost::inputs(
             &meta,
             planner_rows,
             heap_pages,
@@ -564,7 +564,7 @@ unsafe extern "C-unwind" fn amcostestimate(
             nprobe,
         );
         let (startup, total, pages) =
-            crate::engine::cost::local_cost(&inputs, &costs);
+            crate::engine::cost::estimate(&inputs, &costs);
         *index_startup_cost = startup;
         *index_total_cost = total;
         *index_pages = pages;
@@ -704,7 +704,7 @@ unsafe extern "C-unwind" fn ambeginscan(
         // it must not also free this.
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext
             .leak_and_drop_on_delete(
-                crate::engine::scan::LocalScanState::new(),
+                crate::engine::scan::ScanState::new(),
             ) as *mut c_void;
         scan
     }
@@ -741,8 +741,7 @@ unsafe extern "C-unwind" fn amrescan(
                 (*scan).numberOfOrderBys as usize,
             );
         }
-        (*((*scan).opaque
-            as *mut crate::engine::scan::LocalScanState))
+        (*((*scan).opaque as *mut crate::engine::scan::ScanState))
             .reset();
     }
 }
@@ -753,10 +752,10 @@ unsafe extern "C-unwind" fn amgettuple(
     _direction: pg_sys::ScanDirection::Type,
 ) -> bool {
     // SAFETY: the scan `ambeginscan` made, whose `opaque` is its
-    // `LocalScanState`.
+    // `ScanState`.
     unsafe {
         let st = &mut *((*scan).opaque
-            as *mut crate::engine::scan::LocalScanState);
+            as *mut crate::engine::scan::ScanState);
         let view = crate::engine::scan::Scan::from_raw(scan);
         let Some(tid) = crate::engine::scan::amgettuple(&view, st)
         else {

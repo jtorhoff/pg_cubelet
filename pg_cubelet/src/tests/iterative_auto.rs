@@ -1582,7 +1582,7 @@ fn am_iterative_scan_survives_an_index_sweep_between_fetches() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        let stats = crate::engine::vacuum::ambulkdelete_local(
+        let stats = crate::engine::vacuum::bulk_delete(
             index,
             &meta,
             crate::engine::vacuum::dead_set_predicate(dead),
@@ -1690,7 +1690,7 @@ fn recovers_from_an_error_mid_continuation(
             SELECT
                 p.blkno,
                 p.next_blkno
-            FROM cubelet._debug_local_list_pages(
+            FROM cubelet._debug_list_pages(
                 '{table}_idx'::REGCLASS) AS p
             WHERE
                 (

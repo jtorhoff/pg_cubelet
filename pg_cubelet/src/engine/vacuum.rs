@@ -31,7 +31,7 @@
 //! store no per-vector data of their own at all
 //! (`engine::scan::exact::exact_scan_all` reads straight from the
 //! heap every time), so there is nothing for VACUUM to ever make
-//! stale — [`ambulkdelete_local`] is a true no-op for them,
+//! stale — [`bulk_delete`] is a true no-op for them,
 //! correctly.
 //!
 //! ## `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` — the decision
@@ -43,7 +43,7 @@
 //! this module's entry point — with a callback that always returns
 //! `false` ("not dead") and just records every TID it's shown into a
 //! tuplesort, to diff against the heap and find rows the concurrent
-//! build's snapshot window missed. [`ambulkdelete_local`]'s sweep
+//! build's snapshot window missed. [`bulk_delete`]'s sweep
 //! already visits and reports every live TID to its callback
 //! unconditionally, so a clustered (non-flat) local-mode
 //! index's enumeration half of that protocol works for free, and
@@ -87,7 +87,7 @@ use super::{
     pages::{self, ListBody, ListPage},
 };
 
-/// [`ambulkdelete_local`]'s result — folded into
+/// [`bulk_delete`]'s result — folded into
 /// `IndexBulkDeleteResult` by its caller (`am::ambulkdelete`).
 pub(crate) struct SweepStats {
     /// Records that survived the sweep, across every list.
@@ -96,13 +96,13 @@ pub(crate) struct SweepStats {
     pub(crate) dead: u64,
 }
 
-/// Local-mode `ambulkdelete`'s body — see module docstring for the
+/// `ambulkdelete`'s body — see module docstring for the
 /// sweep's shape and the CIC/RIC decision this leans on. `is_dead`
 /// mirrors Postgres's own `IndexBulkDeleteCallback` (`ItemPointer ->
 /// bool`), just as a safe Rust closure — `am::ambulkdelete` wraps the
 /// real C callback; `#[pg_test]`s can substitute a plain predicate
 /// over TIDs directly.
-pub(crate) fn ambulkdelete_local(
+pub(crate) fn bulk_delete(
     index: Index,
     meta: &MetaPage,
     mut is_dead: impl FnMut(pg_sys::ItemPointerData) -> bool,
@@ -159,7 +159,7 @@ pub(crate) fn ambulkdelete_local(
 }
 
 /// Reads just the `list_head` column of every centroid directory
-/// entry — everything [`ambulkdelete_local`] (and `scan`'s mode-L
+/// entry — everything [`bulk_delete`] (and `scan`'s mode-L
 /// filtered scan, which walks every list the same way) needs from the
 /// directory (unlike `scan::read_directory`, no use for the centroids
 /// themselves, so this skips allocating `n_lists * dim` floats the
@@ -297,7 +297,7 @@ fn sweep_page(
     next_block
 }
 
-/// Testable, TID-only core used by [`ambulkdelete_local`]'s
+/// Testable, TID-only core used by [`bulk_delete`]'s
 /// `#[pg_test]`s to build a `is_dead` predicate straight from a set
 /// of TIDs: a plain closure over ids, not a real Postgres callback.
 #[cfg(feature = "pg_test")]
@@ -318,7 +318,7 @@ pub(crate) type DebugListPage = (i32, i64, i64, i32, Vec<String>);
 
 /// Walks EVERY list chain read-only (share locks, one page at a time)
 /// and reports each page — the chain-integrity primitive behind
-/// `cubelet._debug_local_list_pages` (added for the concurrent-insert
+/// `cubelet._debug_list_pages` (added for the concurrent-insert
 /// drill's assertions: no block in two chains, chain TIDs == heap
 /// TIDs). Flat indexes report zero rows (they have no list pages at
 /// all).

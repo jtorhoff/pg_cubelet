@@ -84,7 +84,7 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
     let lists = Spi::get_one::<i64>(&format!(
         r#"
             SELECT COUNT(DISTINCT list_idx)
-            FROM cubelet._debug_local_list_pages(
+            FROM cubelet._debug_list_pages(
                 '{table}_idx'::REGCLASS)
         "#
     ))
@@ -731,7 +731,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
 
 /// Test 8: the first batch is exactly what `off` returns, so a
 /// plain `ORDER BY .. LIMIT` is unchanged (see also
-/// `am_local_scan_results_are_sorted_by_true_distance`, which
+/// `am_scan_results_are_sorted_by_true_distance`, which
 /// runs under the default `auto`, whose first batch is
 /// `off`'s whatever the lists).
 #[pg_test]

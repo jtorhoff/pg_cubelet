@@ -544,7 +544,7 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
 /// append — both used `partial_cmp().expect("NaN distance")`
 /// before this fix.
 #[pg_test]
-fn am_local_build_and_insert_tolerate_inf_overflow_vectors() {
+fn am_build_and_insert_tolerate_inf_overflow_vectors() {
     install_am_opclasses();
     let table = "am_nan_build";
     let dim = 4;

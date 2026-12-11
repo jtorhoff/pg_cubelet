@@ -187,7 +187,7 @@ fn defaults_against_the_090_defaults(
 }
 
 #[pg_test]
-fn am_local_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at_768d_cosine()
+fn am_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at_768d_cosine()
  {
     let (new, _old) = defaults_against_the_090_defaults(
         "am_defaults_768",
@@ -204,7 +204,7 @@ fn am_local_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at
 }
 
 #[pg_test]
-fn am_local_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at_128d_l2()
+fn am_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at_128d_l2()
  {
     let (new, _old) = defaults_against_the_090_defaults(
         "am_defaults_128",
@@ -246,7 +246,7 @@ fn recall_over(
 /// with a pushed key: it keeps the 0.9.0 pool, so its answers
 /// are exactly the ones `rescore_multiplier = 10` gives.
 #[pg_test]
-fn am_local_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
+fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
     install_am_opclasses();
     let (n, n_queries, components, dim) = (20_000, 40, 100, 128);
     let all = gaussian_mixture(
@@ -342,7 +342,7 @@ fn am_local_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
 /// 0.9.0 probe count. The pool needs no such care, because the
 /// scan deepens until the executor is satisfied.
 #[pg_test]
-fn am_local_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()
+fn am_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()
  {
     install_am_opclasses();
     let (n, n_queries, components, dim) = (20_000, 30, 100, 128);
@@ -448,7 +448,7 @@ fn plain_storage_notices(
         .collect()
 }
 
-fn create_local_index_notices(
+fn create_index_notices(
     table: &str,
     dim: usize,
     storage: Option<&str>,
@@ -481,10 +481,10 @@ fn create_local_index_notices(
 }
 
 #[pg_test]
-fn am_local_build_notices_that_plain_storage_would_keep_the_vector_inline()
- {
+fn am_build_notices_that_plain_storage_would_keep_the_vector_inline()
+{
     let table = "am_plain_notice";
-    let reports = create_local_index_notices(table, 768, None);
+    let reports = create_index_notices(table, 768, None);
     let notices = plain_storage_notices(&reports);
     assert_eq!(notices.len(), 1, "one notice, once per build");
     let notice = notices[0];
@@ -515,8 +515,8 @@ fn am_local_build_notices_that_plain_storage_would_keep_the_vector_inline()
 }
 
 #[pg_test]
-fn am_local_build_notice_names_extended_storage_too() {
-    let reports = create_local_index_notices(
+fn am_build_notice_names_extended_storage_too() {
+    let reports = create_index_notices(
         "am_plain_notice_x",
         1536,
         Some("EXTENDED"),
@@ -531,13 +531,12 @@ fn am_local_build_notice_names_extended_storage_too() {
 }
 
 #[pg_test]
-fn am_local_build_notice_is_silent_when_the_column_is_already_plain_or_main()
+fn am_build_notice_is_silent_when_the_column_is_already_plain_or_main()
  {
     for (table, storage) in
         [("am_plain_quiet_p", "PLAIN"), ("am_plain_quiet_m", "MAIN")]
     {
-        let reports =
-            create_local_index_notices(table, 768, Some(storage));
+        let reports = create_index_notices(table, 768, Some(storage));
         assert!(
             plain_storage_notices(&reports).is_empty(),
             "{storage}: {reports:?}",
@@ -550,14 +549,14 @@ fn am_local_build_notice_is_silent_when_the_column_is_already_plain_or_main()
 }
 
 #[pg_test]
-fn am_local_build_notice_is_silent_when_the_row_is_inline_anyway_or_cannot_be()
+fn am_build_notice_is_silent_when_the_row_is_inline_anyway_or_cannot_be()
  {
     for (table, dim) in [
         ("am_plain_quiet_128", 128),
         ("am_plain_quiet_500", 500),
         ("am_plain_quiet_2000", 2000),
     ] {
-        let reports = create_local_index_notices(table, dim, None);
+        let reports = create_index_notices(table, dim, None);
         assert!(
             plain_storage_notices(&reports).is_empty(),
             "dim {dim}: {:?}",
@@ -779,7 +778,7 @@ fn am_mode_reloption_refuses_an_unknown_value() {
 #[pg_test]
 fn reindex_after_the_advised_statement_is_silent() {
     let table = "am_plain_notice_reindex";
-    let reports = create_local_index_notices(table, 768, None);
+    let reports = create_index_notices(table, 768, None);
     assert_eq!(plain_storage_notices(&reports).len(), 1);
     Spi::run(&format!(
         "ALTER TABLE public.{table} ALTER COLUMN embedding SET \

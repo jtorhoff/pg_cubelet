@@ -48,9 +48,9 @@ fn dblink_exec(
 }
 
 #[pg_test]
-fn am_local_build_and_scan_recall_smoke() {
+fn am_build_and_scan_recall_smoke() {
     install_am_opclasses();
-    let table = "am_local_recall_smoke";
+    let table = "am_recall_smoke";
     let dim = 64;
     let n = 10_000;
 
@@ -103,9 +103,9 @@ fn am_local_build_and_scan_recall_smoke() {
 }
 
 #[pg_test]
-fn am_local_scan_results_are_sorted_by_true_distance() {
+fn am_scan_results_are_sorted_by_true_distance() {
     install_am_opclasses();
-    let table = "am_local_order_by_correctness";
+    let table = "am_order_by_correctness";
     let dim = 32;
     let n = 5_000;
 
@@ -186,9 +186,9 @@ fn am_local_scan_results_are_sorted_by_true_distance() {
 }
 
 #[pg_test]
-fn am_local_small_n_bootstrap_is_exact() {
+fn am_small_n_bootstrap_is_exact() {
     install_am_opclasses();
-    let table = "am_local_small_n_exact";
+    let table = "am_small_n_exact";
     let dim = 16;
     let n = 500; // below the default small_n_threshold (10_000)
 
@@ -221,9 +221,9 @@ fn am_local_small_n_bootstrap_is_exact() {
 }
 
 #[pg_test]
-fn am_local_empty_table_scan_returns_nothing() {
+fn am_empty_table_scan_returns_nothing() {
     install_am_opclasses();
-    let table = "am_local_empty";
+    let table = "am_empty";
     Spi::run(&format!(
         r#"
             CREATE TABLE {table} (
@@ -256,9 +256,9 @@ fn am_local_empty_table_scan_returns_nothing() {
 }
 
 #[pg_test]
-fn am_local_null_vectors_are_skipped() {
+fn am_null_vectors_are_skipped() {
     install_am_opclasses();
-    let table = "am_local_null_vectors";
+    let table = "am_null_vectors";
     let dim = 8;
     Spi::run(&format!(
         r#"
@@ -299,9 +299,9 @@ fn am_local_null_vectors_are_skipped() {
 }
 
 #[pg_test]
-fn am_local_reindex_rebuilds_and_still_scans_correctly() {
+fn am_reindex_rebuilds_and_still_scans_correctly() {
     install_am_opclasses();
-    let table = "am_local_reindex";
+    let table = "am_reindex";
     let dim = 16;
     let n = 2_000;
     Spi::run(&format!(
@@ -351,9 +351,9 @@ fn am_local_reindex_rebuilds_and_still_scans_correctly() {
 /// clustered path is the one with fixed-size per-record buffers a
 /// mismatched query could actually overrun.
 #[pg_test]
-fn am_local_query_dimension_mismatch_errors() {
+fn am_query_dimension_mismatch_errors() {
     install_am_opclasses();
-    let table = "am_local_query_dim_mismatch";
+    let table = "am_query_dim_mismatch";
     let dim = 8;
     let n = 200;
     Spi::run(&format!(
@@ -424,7 +424,7 @@ fn am_local_query_dimension_mismatch_errors() {
 /// rescored), so "correct" is equality with the seqscan ground
 /// truth, not a recall band.
 #[pg_test]
-fn am_local_dir_cache_reindex_staleness_canary() {
+fn am_dir_cache_reindex_staleness_canary() {
     install_am_opclasses();
     let table = "am_dir_cache_canary";
     let dim = 16;
@@ -502,9 +502,9 @@ fn am_local_dir_cache_reindex_staleness_canary() {
 /// this same in-session check — so this is a regression guard for
 /// the code path, not a substitute for the crash drill.
 #[pg_test]
-fn am_local_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
+fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     install_am_opclasses();
-    let table = "am_local_unlogged_init_fork";
+    let table = "am_unlogged_init_fork";
     let dim = 8;
     Spi::run(&format!(
         r#"
@@ -559,10 +559,10 @@ fn am_local_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
 }
 
 /// `engine::vacuum`: direct, deterministic proof that
-/// `ambulkdelete_local`'s list-page sweep actually removes
+/// `bulk_delete`'s list-page sweep actually removes
 /// entries from the index's own pages — not just that heap-level
 /// visibility hides them (the old no-op's accidental safety net).
-/// This calls `engine::vacuum::ambulkdelete_local` straight from
+/// This calls `engine::vacuum::bulk_delete` straight from
 /// Rust with a synthetic "these TIDs are dead" predicate,
 /// deliberately WITHOUT ever deleting the underlying heap rows —
 /// isolating "did the index purge its own on-disk entries" from
@@ -574,10 +574,9 @@ fn am_local_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
 /// a recall statistic), while a forced seqscan over the
 /// still-fully-live heap still finds it.
 #[pg_test]
-fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
-{
+fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
     install_am_opclasses();
-    let table = "am_local_vacuum_sweep";
+    let table = "am_vacuum_sweep";
     let dim = 24;
     let n = 3_000;
 
@@ -654,7 +653,7 @@ fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
             !meta.is_flat,
             "fixture sanity: must be the clustered IVF path"
         );
-        let stats = crate::engine::vacuum::ambulkdelete_local(
+        let stats = crate::engine::vacuum::bulk_delete(
             index,
             &meta,
             crate::engine::vacuum::dead_set_predicate(dead_set),
@@ -715,7 +714,7 @@ fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
 /// connection — needed because a `#[pg_test]`'s own enclosing
 /// transaction can never see its own deletes as reclaimable),
 /// proving the wiring from `am::ambulkdelete` through to
-/// `engine::vacuum::ambulkdelete_local` works when POSTGRES ITSELF
+/// `engine::vacuum::bulk_delete` works when POSTGRES ITSELF
 /// decides which TIDs are dead, not a synthetic predicate. Also
 /// attempts the heap-truncation case (`VACUUM (TRUNCATE true)`
 /// after deleting the physically-last rows): pre-fix, a stale TID
@@ -739,7 +738,7 @@ fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
 /// leaving them in the shared test database for the rest of that
 /// `cargo pgrx test` invocation. Run in
 /// isolation: `cargo pgrx test pg17
-/// am_local_vacuum_after_tail_delete_keeps_scans_working --
+/// am_vacuum_after_tail_delete_keeps_scans_working --
 /// --ignored --test-threads=1`. The synthetic sweep test
 /// above it is the always-run regression guard for this same
 /// fix; this one is the real, end-to-end confirmation on demand.
@@ -748,9 +747,9 @@ fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
             commit, staying in the shared test database for the rest \
             of the suite run — see this test's own rustdoc; run \
             standalone with --ignored --test-threads=1"]
-fn am_local_vacuum_after_tail_delete_keeps_scans_working() {
+fn am_vacuum_after_tail_delete_keeps_scans_working() {
     let conninfo = dblink_conninfo();
-    let table = "am_local_vacuum_truncate";
+    let table = "am_vacuum_truncate";
     let dim = 8;
     let n = 2_000usize;
 
@@ -901,9 +900,9 @@ fn am_local_vacuum_after_tail_delete_keeps_scans_working() {
 // file (e.g. `am_ambuild_dimension_mismatch_errors`) follows the
 // same catch-assert-end pattern for the same reason.
 #[pg_test]
-fn am_local_invalid_mode_reloption_errors() {
+fn am_invalid_mode_reloption_errors() {
     install_am_opclasses();
-    let table = "am_local_bad_mode";
+    let table = "am_bad_mode";
     Spi::run(&format!(
         r#"
             CREATE TABLE {table} (
@@ -935,9 +934,9 @@ fn am_local_invalid_mode_reloption_errors() {
 }
 
 #[pg_test]
-fn am_local_bad_k_bits_reloption_errors() {
+fn am_bad_k_bits_reloption_errors() {
     install_am_opclasses();
-    let table = "am_local_bad_k_bits";
+    let table = "am_bad_k_bits";
     Spi::run(&format!(
         r#"
             CREATE TABLE {table} (
@@ -977,7 +976,7 @@ fn am_local_bad_k_bits_reloption_errors() {
 /// (header) + 20 = 44) reads 256 for a 128-d column, 768 for a
 /// 768-d one, and still 768 when `k_bits = 256` is given.
 #[pg_test]
-fn am_local_code_bits_follow_the_dimension_and_ignore_k_bits() {
+fn am_code_bits_follow_the_dimension_and_ignore_k_bits() {
     install_am_opclasses();
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
@@ -1074,7 +1073,7 @@ fn am_local_code_bits_follow_the_dimension_and_ignore_k_bits() {
 
 /// Part A quick win #3: the centroid-directory dimension cap is
 /// now validated at `ambuild` entry REGARDLESS of row count —
-/// see `engine::build::ambuild_local`'s entry check and
+/// see `engine::build::build_index`'s entry check and
 /// `engine::pages::max_centroid_dimension`'s docs for the actual
 /// page-format-derived cap this asserts against (not a hardcoded
 /// "~2000"). This fixture is only 5 rows — far below the default
@@ -1084,7 +1083,7 @@ fn am_local_code_bits_follow_the_dimension_and_ignore_k_bits() {
 /// a >cap-dim table that starts flat would only discover the
 /// cap on some future REINDEX at scale).
 #[pg_test]
-fn am_local_dim_cap_rejected_even_for_a_flat_size_table() {
+fn am_dim_cap_rejected_even_for_a_flat_size_table() {
     install_am_opclasses();
     let cap = crate::engine::pages::max_centroid_dimension();
     let dim = cap + 1;
@@ -1131,7 +1130,7 @@ fn am_local_dim_cap_rejected_even_for_a_flat_size_table() {
 /// change that silently moves the boundary fails a test instead
 /// of only drifting the docs.
 #[pg_test]
-fn am_local_dim_cap_exact_boundary() {
+fn am_dim_cap_exact_boundary() {
     install_am_opclasses();
     let cap = crate::engine::pages::max_centroid_dimension();
     assert_eq!(cap, 2038, "documented cap on 8KB pages");

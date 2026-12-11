@@ -31,7 +31,7 @@ use super::last_scan::{
     record_lists_probed, record_scan_batch, record_scan_counters,
     record_scan_deepened,
 };
-use super::{LocalScanState, Restart, scan_prune};
+use super::{ScanState, Restart, scan_prune};
 use super::params::{
     ASSUMED_TOP_K, early_stop, effective_nprobe, effective_pool,
 };
@@ -696,7 +696,7 @@ impl IvfCont {
 /// [`super::next_iterative_batch`], unless the batch fetched every
 /// record of every list.
 pub(super) fn ivf_first_batch(
-    state: &mut LocalScanState,
+    state: &mut ScanState,
     index: Index,
     heap: Heap,
     meta: &MetaPage,

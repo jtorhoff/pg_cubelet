@@ -257,7 +257,7 @@ fn native_calib_min_code_width_stored_codes_are_256_bits_up_to_256_dimensions()
         let first_page = Spi::get_one::<i32>(&format!(
             r#"
                 SELECT n_records
-                FROM cubelet._debug_local_list_pages(
+                FROM cubelet._debug_list_pages(
                     '{table}_idx')
                 ORDER BY blkno
                 LIMIT 1

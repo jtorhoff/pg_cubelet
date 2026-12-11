@@ -207,7 +207,7 @@ pub(crate) fn scan_prune() -> bool {
     crate::gucs::SCAN_PRUNE.get()
 }
 
-impl LocalScanState {
+impl ScanState {
     /// Whether the executor must recheck the rows this scan returns:
     /// text-hash filters are candidate tests, not proofs (module
     /// docstring); int filters and unfiltered scans are exact.
@@ -216,7 +216,7 @@ impl LocalScanState {
     }
 }
 
-pub(crate) struct LocalScanState {
+pub(crate) struct ScanState {
     /// `(heap TID, exact distance)`, sorted ascending — the current
     /// batch: the entire answer (every path but an iterative
     /// mode-H scan), else the latest of its batches. First
@@ -248,9 +248,9 @@ struct Restart {
     fetched: Vec<Candidate>,
 }
 
-impl LocalScanState {
+impl ScanState {
     pub(crate) fn new() -> Self {
-        LocalScanState {
+        ScanState {
             results: None,
             cursor: 0,
             recheck: false,
@@ -327,10 +327,10 @@ impl Scan<'_> {
 /// compute-then-stream design, the two-mode filtered dispatch and the
 /// iterative continuation.
 /// Returns the next heap TID, `None` when the scan is over; whether
-/// the executor must recheck it is [`LocalScanState::recheck`].
+/// the executor must recheck it is [`ScanState::recheck`].
 pub(crate) fn amgettuple(
     scan: &Scan<'_>,
-    state: &mut LocalScanState,
+    state: &mut ScanState,
 ) -> Option<pg_sys::ItemPointerData> {
     if state.results.is_none() {
         state.cont = None;
@@ -450,7 +450,7 @@ pub(crate) fn amgettuple(
 /// ([`restart_relaxed`]).
 fn next_iterative_batch(
     scan: &Scan<'_>,
-    state: &mut LocalScanState,
+    state: &mut ScanState,
 ) -> Option<Vec<(pg_sys::ItemPointerData, f32)>> {
     // `auto`: the executor drained the first batch (`off`'s) and
     // wants more.

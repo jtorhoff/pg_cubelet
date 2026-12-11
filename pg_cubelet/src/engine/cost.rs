@@ -104,9 +104,9 @@ pub(crate) struct PlannerCosts {
     pub(crate) cpu_operator: f64,
 }
 
-/// Everything the pure local cost math needs, pre-resolved by the
+/// Everything the pure cost math needs, pre-resolved by the
 /// caller (`am::amcostestimate`) from the metapage + planner state.
-pub(crate) struct LocalCostInputs {
+pub(crate) struct CostInputs {
     /// Planner's row estimate for the heap (falls back to the
     /// metapage's `total_vectors` when the planner has none).
     pub(crate) rows: f64,
@@ -145,7 +145,7 @@ pub(crate) fn rescore_pool(
 /// Records on one list page: the layout's own capacity (blocks of
 /// codes, then the per-record arrays); a bytes-per-record quotient
 /// overstated it by 12 to 17 %.
-fn records_per_page(inputs: &LocalCostInputs) -> f64 {
+fn records_per_page(inputs: &CostInputs) -> f64 {
     let code_bytes = inputs.code_bits as usize / 8;
     let usable = inputs.usable_page_bytes as usize;
     Geometry::within(code_bytes, inputs.has_filter, usable)
@@ -153,10 +153,10 @@ fn records_per_page(inputs: &LocalCostInputs) -> f64 {
         .max(1) as f64
 }
 
-/// `(startup_cost, total_cost, index_pages)` for a LOCAL-mode scan —
+/// `(startup_cost, total_cost, index_pages)` for a scan —
 /// see the module docstring for the model, term by term.
-pub(crate) fn local_cost(
-    inputs: &LocalCostInputs,
+pub(crate) fn estimate(
+    inputs: &CostInputs,
     costs: &PlannerCosts,
 ) -> (f64, f64, f64) {
     if inputs.is_flat {
@@ -201,25 +201,25 @@ pub(crate) fn local_cost(
     (startup, total, dir_pages + probed_list_pages)
 }
 
-/// Resolves [`LocalCostInputs`] from the metapage + planner numbers —
+/// Resolves [`CostInputs`] from the metapage + planner numbers —
 /// thin, kept beside the math so the two field lists can't drift.
 /// `pool` and `nprobe` are what the scan
 /// will use ([`super::scan::planned_pool_and_nprobe`]): they depend
 /// on a pushed key.
-pub(crate) fn local_inputs(
+pub(crate) fn inputs(
     meta: &MetaPage,
     planner_rows: f64,
     heap_pages: f64,
     rescore_pages_fetched: f64,
     pool: u32,
     nprobe: u32,
-) -> LocalCostInputs {
+) -> CostInputs {
     let rows = if planner_rows > 0.0 {
         planner_rows
     } else {
         meta.total_vectors as f64 + meta.inserted_since_build as f64
     };
-    LocalCostInputs {
+    CostInputs {
         rows,
         heap_pages,
         is_flat: meta.is_flat,
@@ -289,7 +289,7 @@ mod tests {
         // 50k rows x 16d, rm=2 — the planner test's own fixture
         // shape.
         let costs = default_costs();
-        let inputs = LocalCostInputs {
+        let inputs = CostInputs {
             rows: 50_000.0,
             heap_pages: 620.0,
             is_flat: false,
@@ -303,7 +303,7 @@ mod tests {
             rescore_pages_fetched: 180.0,
             usable_page_bytes: 8168.0,
         };
-        let (_startup, total, _pages) = local_cost(&inputs, &costs);
+        let (_startup, total, _pages) = estimate(&inputs, &costs);
         let seq = seqscan_equivalent(
             inputs.rows,
             inputs.heap_pages,
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn flat_index_loses_to_seqscan_by_design() {
         let costs = default_costs();
-        let inputs = LocalCostInputs {
+        let inputs = CostInputs {
             rows: 500.0,
             heap_pages: 7.0,
             is_flat: true,
@@ -332,7 +332,7 @@ mod tests {
             rescore_pages_fetched: 0.0,
             usable_page_bytes: 8168.0,
         };
-        let (_startup, total, _pages) = local_cost(&inputs, &costs);
+        let (_startup, total, _pages) = estimate(&inputs, &costs);
         let seq = seqscan_equivalent(
             inputs.rows,
             inputs.heap_pages,
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn toast_multiplier_prices_wide_dims_higher() {
         let costs = default_costs();
-        let mk = |dim: u32| LocalCostInputs {
+        let mk = |dim: u32| CostInputs {
             rows: 100_000.0,
             heap_pages: 5_000.0,
             is_flat: false,
@@ -361,8 +361,8 @@ mod tests {
             rescore_pages_fetched: 900.0,
             usable_page_bytes: 8168.0,
         };
-        let (_, narrow, _) = local_cost(&mk(128), &costs);
-        let (_, wide, _) = local_cost(&mk(768), &costs);
+        let (_, narrow, _) = estimate(&mk(128), &costs);
+        let (_, wide, _) = estimate(&mk(768), &costs);
         assert!(
             wide > narrow,
             "a TOASTed (768d) rescore pool must cost more than an \
@@ -373,9 +373,9 @@ mod tests {
     fn million_by_768(
         nprobe: u32,
         pool: u32,
-    ) -> LocalCostInputs {
+    ) -> CostInputs {
         let pooled = rescore_pool(pool, 1_000_000.0);
-        LocalCostInputs {
+        CostInputs {
             rows: 1_000_000.0,
             heap_pages: 7_600.0,
             is_flat: false,
@@ -397,9 +397,9 @@ mod tests {
         let new = million_by_768(16, 200);
         let old = million_by_768(legacy_nprobe(1000), FALLBACK_POOL);
         let (new_startup, new_total, new_pages) =
-            local_cost(&new, &costs);
+            estimate(&new, &costs);
         let (old_startup, old_total, old_pages) =
-            local_cost(&old, &costs);
+            estimate(&old, &costs);
         assert!(
             new_total < 0.5 * old_total,
             "new={new_total:.0} old={old_total:.0}"
@@ -424,7 +424,7 @@ mod tests {
             (2.0 * heap_pages * n / (2.0 * heap_pages + n))
                 .min(heap_pages)
         };
-        let keyed = LocalCostInputs {
+        let keyed = CostInputs {
             has_filter: true,
             rescore_pages_fetched: fetched(10_000.0),
             ..million_by_768(1000, 10_000)
@@ -435,7 +435,7 @@ mod tests {
             10_000.0,
             &costs,
         );
-        let mode_l = local_cost(&keyed, &costs).1;
+        let mode_l = estimate(&keyed, &costs).1;
         assert!(
             mode_l > seqscan,
             "mode L {mode_l:.0}, seqscan {seqscan:.0}"
@@ -446,7 +446,7 @@ mod tests {
     fn cost_grows_with_the_probe_count_and_with_the_pool() {
         let costs = default_costs();
         let at = |nprobe, pool| {
-            local_cost(&million_by_768(nprobe, pool), &costs).1
+            estimate(&million_by_768(nprobe, pool), &costs).1
         };
         assert!(at(26, 300) < at(52, 300));
         assert!(at(26, 300) < at(26, 600));
@@ -467,7 +467,7 @@ mod tests {
         for dim in [768u32, 1024] {
             let code_bits = padded_dim(dim as usize) as u32;
             for has_filter in [false, true] {
-                let inputs = LocalCostInputs {
+                let inputs = CostInputs {
                     dim,
                     code_bits,
                     has_filter,
@@ -486,7 +486,7 @@ mod tests {
                 // The probed pages the estimate reports are the
                 // layout's, too.
                 let (_, _, pages) =
-                    local_cost(&inputs, &default_costs());
+                    estimate(&inputs, &default_costs());
                 let probed = inputs.rows * f64::from(inputs.nprobe)
                     / f64::from(inputs.n_lists);
                 let dir = (f64::from(inputs.n_lists)

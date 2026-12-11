@@ -721,7 +721,7 @@ fn native_block_layout_65_and_1000_records() {
             let counts: Vec<i32> = Spi::get_one(&format!(
                 r#"
                     SELECT ARRAY_AGG(n_records ORDER BY blkno)
-                    FROM cubelet._debug_local_list_pages(
+                    FROM cubelet._debug_list_pages(
                         '{index}')
                 "#
             ))
@@ -785,7 +785,7 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
             r#"
                 SELECT ARRAY_AGG(n_records ORDER BY list_idx,
                     blkno)
-                FROM cubelet._debug_local_list_pages('{index}')
+                FROM cubelet._debug_list_pages('{index}')
             "#
         ))
         .expect("page counts")
@@ -840,7 +840,7 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
             let rel_open = open_index_oid(am_format_oid(&index));
             let rel = rel_open.index();
             let meta = crate::engine::metapage::read(rel);
-            let stats = crate::engine::vacuum::ambulkdelete_local(
+            let stats = crate::engine::vacuum::bulk_delete(
                 rel,
                 &meta,
                 crate::engine::vacuum::dead_set_predicate(dead_set),
@@ -966,7 +966,7 @@ fn native_block_insert_into_the_tail_block() {
             let counts: Vec<i32> = Spi::get_one(&format!(
                 r#"
                     SELECT ARRAY_AGG(n_records ORDER BY blkno)
-                    FROM cubelet._debug_local_list_pages(
+                    FROM cubelet._debug_list_pages(
                         '{index}')
                 "#
             ))
@@ -1071,7 +1071,7 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
         Spi::get_one(&format!(
             r#"
                 SELECT SUM(n_records)::BIGINT
-                FROM cubelet._debug_local_list_pages('{index}')
+                FROM cubelet._debug_list_pages('{index}')
             "#
         ))
         .expect("record count")
@@ -1105,7 +1105,7 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
         !crate::engine::cache::is_cached(rel.oid()),
         "the invalidation evicted the cache"
     );
-    crate::engine::insert::aminsert_local(
+    crate::engine::insert::insert_row(
         rel,
         || (rows[0].clone(), None),
         (block as u32, offset as u16),
@@ -1191,7 +1191,7 @@ fn an_insert_into_a_tail_page_logs_its_record_not_the_page() {
     let counts: Vec<i32> = Spi::get_one(&format!(
         r#"
             SELECT ARRAY_AGG(n_records ORDER BY blkno)
-            FROM cubelet._debug_local_list_pages('{index}')
+            FROM cubelet._debug_list_pages('{index}')
         "#
     ))
     .expect("page counts")
@@ -1236,7 +1236,7 @@ fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_i
     let block: i64 = Spi::get_one(&format!(
         r#"
             SELECT blkno::BIGINT
-            FROM cubelet._debug_local_list_pages('{index}')
+            FROM cubelet._debug_list_pages('{index}')
         "#
     ))
     .expect("the list page")
@@ -1291,7 +1291,7 @@ fn a_logged_edit_above_pd_lower_is_refused_not_lost() {
     let block: i64 = Spi::get_one(&format!(
         r#"
             SELECT blkno::BIGINT
-            FROM cubelet._debug_local_list_pages('{index}')
+            FROM cubelet._debug_list_pages('{index}')
         "#
     ))
     .expect("the list page")
@@ -1356,7 +1356,7 @@ fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
     let (block, n): (i64, i32) = Spi::get_two(&format!(
         r#"
             SELECT blkno::BIGINT, n_records
-            FROM cubelet._debug_local_list_pages('{index}')
+            FROM cubelet._debug_list_pages('{index}')
         "#
     ))
     .map(|(b, n)| (b.expect("a block"), n.expect("a count")))
@@ -1427,9 +1427,7 @@ fn an_error_in_the_bulk_delete_callback_unwinds_through_the_sweep() {
                     std::ptr::null_mut(),
                 )
             };
-            crate::engine::vacuum::ambulkdelete_local(
-                idx, &meta, is_dead,
-            );
+            crate::engine::vacuum::bulk_delete(idx, &meta, is_dead);
         }),
     );
     let message = outcome
@@ -1692,7 +1690,7 @@ fn native_block_wide_codes_use_narrower_blocks() {
         let max_page: i32 = Spi::get_one(&format!(
             r#"
                 SELECT MAX(n_records)
-                FROM cubelet._debug_local_list_pages('{index}')
+                FROM cubelet._debug_list_pages('{index}')
             "#
         ))
         .expect("page counts")

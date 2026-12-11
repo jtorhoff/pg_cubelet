@@ -124,7 +124,7 @@ fn derive_seed(index_relid: pg_sys::Oid) -> u64 {
 /// `IndexBuildResult`.
 // one arg per ambuild-resolved build input
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn ambuild_local(
+pub(crate) unsafe fn build_index(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,
@@ -826,7 +826,7 @@ fn write_list_pages(
         let start = page_idx * capacity;
         let end = (start + capacity).min(rows.len());
         // This list's own pages are allocated sequentially starting
-        // at `head_block` (guaranteed by `ambuild_local`'s
+        // at `head_block` (guaranteed by `build_index`'s
         // block-layout plan and `Index::extend_unshared`'s sequential
         // allocation — see module docstring), so the next
         // page's block number is pure arithmetic, computed

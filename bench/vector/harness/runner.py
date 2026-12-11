@@ -672,7 +672,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             # pg_cubelet_native only: whether THIS build resolved to the small-N
             # exact bootstrap (`am.rs`'s `is_flat`) -- `small_n_threshold`
             # defaults to `engine::options::DEFAULT_SMALL_N_THRESHOLD` (10000)
-            # when the config doesn't override it, matching `ambuild_local`'s
+            # when the config doesn't override it, matching `build_index`'s
             # own default resolution exactly (see `System.pg_cubelet_native_expected_mode`).
             pg_cubelet_is_flat = (system.kind == "pg_cubelet_native"
                               and n_rows <= system.build_params.get("small_n_threshold", 10_000))

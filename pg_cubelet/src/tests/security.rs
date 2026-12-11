@@ -1,7 +1,7 @@
 // =========================================================================
 // Security: schedule_maintenance
 // ownership, cached_directory/read_list_heads corruption bounds,
-// chain cycle guards, index_drift/_debug_local_list_pages
+// chain cycle guards, index_drift/_debug_list_pages
 // infoleak, NaN poisoning.
 // =========================================================================
 
@@ -9,7 +9,7 @@
 /// on an index — a non-owner's attempt must error. NOTE: nothing
 /// (not even a catalog probe) runs after the `PgTryBuilder` catch
 /// — see the reloption-validation tests' shared note on why
-/// (`am_local_invalid_mode_reloption_errors` et al.) — so the
+/// (`am_invalid_mode_reloption_errors` et al.) — so the
 /// `SET ROLE` happens BEFORE entering the try, and the test ends
 /// right after asserting on the message.
 #[pg_test]
@@ -221,7 +221,7 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     assert_eq!(drift_fraction, 0.0);
 }
 
-/// `_debug_local_list_pages` used to read
+/// `_debug_list_pages` used to read
 /// block 0 of WHATEVER relation it was pointed at and interpret
 /// it as a metapage — for a non-pg_cubelet relation that's a
 /// plain heap page, producing an "unknown version N" error
@@ -229,7 +229,7 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
 /// It must now reject any non-pg_cubelet-AM
 /// relation outright, before ever reading a page.
 #[pg_test]
-fn debug_local_list_pages_rejects_non_pg_cubelet_relation() {
+fn debug_list_pages_rejects_non_pg_cubelet_relation() {
     let table = "debug_pages_non_pg_cubelet_guard";
     Spi::run(&format!(
         r#"
@@ -252,7 +252,7 @@ fn debug_local_list_pages_rejects_non_pg_cubelet_relation() {
         Spi::run(&format!(
             r#"
                 SELECT *
-                FROM cubelet._debug_local_list_pages('{table}')
+                FROM cubelet._debug_list_pages('{table}')
             "#
         ))
         .expect("should raise ERROR");

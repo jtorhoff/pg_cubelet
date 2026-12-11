@@ -678,7 +678,7 @@ fn rabitq_vacuum_sweep_keeps_the_page_arrays_aligned() {
         let rel_open = open_index_oid(am_format_oid(&index));
         let rel = rel_open.index();
         let meta = crate::engine::metapage::read(rel);
-        let stats = crate::engine::vacuum::ambulkdelete_local(
+        let stats = crate::engine::vacuum::bulk_delete(
             rel,
             &meta,
             crate::engine::vacuum::dead_set_predicate(

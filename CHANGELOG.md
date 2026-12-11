@@ -23,6 +23,7 @@ pg_pinecone's history.
     `partition_column` too).
   - `cubelet.doctor()` takes no argument and checks the install, the operator classes, indexes this build
     cannot read, the worker and parked maintenance.
+  - `pinecone._debug_local_list_pages` is now `cubelet._debug_list_pages`.
   - `pinecone.outbox_max_attempts` is now `cubelet.maintenance_max_attempts`. No counterpart for
     `pinecone.api_key`, `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`,
     `am_min_topk`, `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.

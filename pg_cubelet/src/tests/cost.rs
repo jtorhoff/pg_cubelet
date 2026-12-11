@@ -15,7 +15,7 @@
 /// fetches for the pool) sits well under the 50k-row seqscan +
 /// top-N sort estimate.
 #[pg_test]
-fn am_costestimate_planner_picks_clustered_local_index_at_enable_seqscan_on()
+fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
  {
     install_am_opclasses();
     let table = "am_cost_realistic";

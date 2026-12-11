@@ -105,7 +105,7 @@ impl KMeans {
     /// `build.rs`'s `small_n_threshold` gate).
     ///
     /// Generic over `V: AsRef<[f32]>` rather than requiring
-    /// `&[Vec<f32>]` specifically: `build::ambuild_local` used to
+    /// `&[Vec<f32>]` specifically: `build::build_index` used to
     /// `.clone()` its entire `collected` row set into a fresh
     /// `Vec<Vec<f32>>` just to satisfy this signature — an O(N * dim)
     /// copy of the whole table on every build, wholly wasted, since
@@ -616,7 +616,7 @@ mod tests {
     /// (no `#[pg_test]`/Postgres needed), the cheap first line of
     /// defense before `tests/build_parallelism.rs`'s full end-to-end,
     /// byte-identical-index proof
-    /// (`am_local_build_parallelism_is_byte_identical_to_serial`).
+    /// (`am_build_parallelism_is_byte_identical_to_serial`).
     fn make_larger_clustered_data(seed: u64) -> Vec<Vec<f32>> {
         let mut rng = SplitMix64::new(seed);
         let n_clusters = 16;
@@ -643,7 +643,7 @@ mod tests {
 
     /// **The core parbuild determinism contract, at the
     /// `KMeans::train` level** (`tests/build_parallelism.rs`'s
-    /// `am_local_build_parallelism_is_byte_identical_to_serial`
+    /// `am_build_parallelism_is_byte_identical_to_serial`
     /// re-proves this end-to-end through a real index build):
     /// `parallelism` must never change the trained centroids for the
     /// same `(seed, data)`. Compares serial (`0`) against several

@@ -211,7 +211,7 @@ fn run_sql(sql: &str) {
 /// elsewhere in this file, whereas a PL/pgSQL `EXCEPTION` clause
 /// opens its own internal subtransaction and doesn't poison
 /// the caller). The one test that can trigger this:
-/// `am_local_vacuum_after_tail_delete_keeps_scans_working`'s
+/// `am_vacuum_after_tail_delete_keeps_scans_working`'s
 /// `dblink` connection genuinely commits its own
 /// opclass install (needed so a SEPARATE, real connection can see
 /// it), unlike every other test's own call here.
@@ -901,10 +901,10 @@ fn scan_stats() -> ScanStats {
 /// below the default `small_n_threshold` of 10_000) local
 /// pg_cubelet index on `table` with `n_build` rows, then
 /// inserts `n_extra` more via ordinary `INSERT` (exercising
-/// `aminsert_local`'s `inserted_since_build` bump,
+/// `insert_row`'s `inserted_since_build` bump,
 /// unlike `ambuild`'s own collect scan). Returns every vector, in
 /// insertion/id order.
-fn build_local_index_with_drift(
+fn build_index_with_drift(
     table: &str,
     seed: u64,
     n_build: usize,

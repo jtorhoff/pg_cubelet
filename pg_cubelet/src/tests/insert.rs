@@ -46,7 +46,7 @@ fn meta_inserted_since_build(index: &str) -> i64 {
 /// query at its own vector). Also asserts the stats-staleness
 /// counter advanced by exactly the inserted row count.
 #[pg_test]
-fn am_local_insert_then_scan_finds_inserted_rows() {
+fn am_insert_then_scan_finds_inserted_rows() {
     install_am_opclasses();
     let table = "am_insert_clustered";
     let dim = 24;
@@ -139,7 +139,7 @@ fn am_local_insert_then_scan_finds_inserted_rows() {
 /// matching the build path's own NULL handling), with no
 /// error and no counter bump; scans keep working.
 #[pg_test]
-fn am_local_insert_null_vector_skipped() {
+fn am_insert_null_vector_skipped() {
     install_am_opclasses();
     let table = "am_insert_null_vec";
     let dim = 8;
@@ -187,7 +187,7 @@ fn am_local_insert_null_vector_skipped() {
 /// unit-tested in `engine::insert::tests` — warnings aren't
 /// capturable from a `#[pg_test]`.)
 #[pg_test]
-fn am_local_insert_flat_mode_and_reindex_transition() {
+fn am_insert_flat_mode_and_reindex_transition() {
     install_am_opclasses();
     let table = "am_insert_flat";
     let dim = 8;
@@ -282,7 +282,7 @@ fn am_local_insert_flat_mode_and_reindex_transition() {
 /// 40 + 5 x 1,024 + 150 x 20 <= 8,168), so 100 build rows + 700
 /// inserts (800 records, six pages) guarantees five extensions.
 #[pg_test]
-fn am_local_insert_chain_extension_stays_exact() {
+fn am_insert_chain_extension_stays_exact() {
     install_am_opclasses();
     let table = "am_insert_chain";
     let dim = 8;
@@ -367,7 +367,7 @@ fn am_local_insert_chain_extension_stays_exact() {
 /// filters in both scan modes, and a NULL-filter-value insert
 /// appears unfiltered but never matches an equality scankey.
 #[pg_test]
-fn am_local_insert_filtered_v3_pages() {
+fn am_insert_filtered_v3_pages() {
     install_am_opclasses();
     let table = "am_insert_filtered";
     let dim = 16;
@@ -488,7 +488,7 @@ fn am_local_insert_filtered_v3_pages() {
 /// exactly like build-time ones, and surviving inserted
 /// records must keep scanning.
 #[pg_test]
-fn am_local_insert_then_vacuum_sweep_interop() {
+fn am_insert_then_vacuum_sweep_interop() {
     install_am_opclasses();
     let table = "am_insert_vacuum";
     let dim = 16;
@@ -555,7 +555,7 @@ fn am_local_insert_then_vacuum_sweep_interop() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        let stats = crate::engine::vacuum::ambulkdelete_local(
+        let stats = crate::engine::vacuum::bulk_delete(
             index,
             &meta,
             crate::engine::vacuum::dead_set_predicate(dead_set),
@@ -604,7 +604,7 @@ fn am_local_insert_then_vacuum_sweep_interop() {
 /// estimate — the conservative, exactness-preserving
 /// direction (`stats.rs`'s documented drift bound).
 #[pg_test]
-fn am_local_insert_staleness_biases_mode_selection_toward_l() {
+fn am_insert_staleness_biases_mode_selection_toward_l() {
     install_am_opclasses();
     let table = "am_insert_staleness";
     let dim = 8;
@@ -682,7 +682,7 @@ fn am_local_insert_staleness_biases_mode_selection_toward_l() {
 /// lists BEFORE `take(nprobe)`, so a probe slot is never wasted
 /// on a list with no records — pre-fix, an empty list whose
 /// centroid ranked strictly first would eat the whole budget at
-/// nprobe=1 and return NOTHING; (2) `aminsert_local` redirects an
+/// nprobe=1 and return NOTHING; (2) `insert_row` redirects an
 /// insert whose nearest centroid heads an empty list to the
 /// nearest NON-empty list, and the redirected record is findable.
 /// The empty-list state is synthesized via
@@ -694,8 +694,7 @@ fn am_local_insert_staleness_biases_mode_selection_toward_l() {
 /// former records, so every assertion below queries near the
 /// synthetic centroid only.
 #[pg_test]
-fn am_local_empty_list_never_wastes_probe_slots_and_redirects_inserts()
- {
+fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
     install_am_opclasses();
     let table = "am_empty_list";
     let dim = 8;
