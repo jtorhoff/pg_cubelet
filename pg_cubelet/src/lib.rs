@@ -12669,6 +12669,75 @@ mod tests {
         }
     }
 
+    /// A relcache invalidation between `aminsert`'s metapage read and its directory read frees
+    /// `rd_amcache` (a TOAST fetch takes its lock afresh and processes pending invalidations, so
+    /// decoding a TOASTed vector there can): the insert reads block 0 again and lands its record.
+    #[pg_test]
+    fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
+        let dim = 8usize;
+        rq_table("amcache_freed", dim, "");
+        let rows: Vec<Vec<f32>> = (0..40)
+            .map(|i| (0..dim).map(|j| ((i * 7 + j * 3) % 11) as f32).collect())
+            .collect();
+        rq_load("amcache_freed", 1, &rows, None);
+        let index = rq_index(
+            "amcache_freed",
+            RQ_L2,
+            "",
+            "n_lists = 2, small_n_threshold = 10, seed = 7",
+        );
+        let records = || -> i64 {
+            Spi::get_one(&format!(
+                "SELECT sum(n_records)::bigint FROM cubelet._debug_local_list_pages('{index}')"
+            ))
+            .expect("record count")
+            .expect("records")
+        };
+        let before = records();
+        let (block, offset): (i64, i64) = {
+            let ctid: String = Spi::get_one("SELECT ctid::text FROM amcache_freed WHERE id = 1")
+                .expect("ctid")
+                .expect("a ctid");
+            let (b, o) = ctid
+                .trim_matches(|c| c == '(' || c == ')')
+                .split_once(',')
+                .expect("(block,offset)");
+            (b.parse().expect("block"), o.parse().expect("offset"))
+        };
+        unsafe {
+            let rel = pg_sys::RelationIdGetRelation(am_format_oid(&index));
+            let meta = crate::local::metapage::read(rel);
+            assert!(!meta.is_flat, "a clustered index reads the directory");
+            pg_sys::CacheInvalidateRelcache(rel);
+            pg_sys::CommandCounterIncrement();
+            assert!(
+                (*rel).rd_amcache.is_null(),
+                "the invalidation freed the cache"
+            );
+
+            // pgvector's varlena: 4-byte header, dim i16, unused i16, then the floats.
+            let size = 8 + 4 * dim;
+            let vector = pg_sys::palloc0(size) as *mut u8;
+            *(vector as *mut u32) = (size as u32) << 2;
+            *(vector.add(4) as *mut i16) = dim as i16;
+            for (j, x) in rows[0].iter().enumerate() {
+                *(vector.add(8 + 4 * j) as *mut f32) = *x;
+            }
+            let mut values = [pg_sys::Datum::from(vector), pg_sys::Datum::from(0)];
+            let mut isnull = [false, true];
+            let mut tid = crate::local::scan::tid_of((block as u32, offset as u16));
+            crate::local::insert::aminsert_local(
+                rel,
+                values.as_mut_ptr(),
+                isnull.as_mut_ptr(),
+                &mut tid,
+                &meta,
+            );
+            pg_sys::RelationClose(rel);
+        }
+        assert_eq!(records(), before + 1, "the insert landed its record");
+    }
+
     /// An insert into a tail page that already holds records writes the record's slots in place
     /// (page layout 2): it logs about a record's bytes for the list page, not an image of it.
     #[pg_test]
