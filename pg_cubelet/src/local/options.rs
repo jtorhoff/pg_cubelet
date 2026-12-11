@@ -168,8 +168,8 @@ fn probe_count(
 /// contract depends on a caller being able to force strictly-serial
 /// execution on demand (the byte-identical-index cross-check
 /// `am_local_build_parallelism_is_byte_identical_to_serial` in
-/// `lib.rs` relies on exactly this), so `0` must always mean that,
-/// never "whatever auto happens to resolve to".
+/// `tests/build_parallelism.rs` relies on exactly this), so `0` must
+/// always mean that, never "whatever auto happens to resolve to".
 static BUILD_PARALLELISM: GucSetting<i32> =
     GucSetting::<i32>::new(-1);
 
@@ -354,9 +354,10 @@ pub(crate) fn build_parallelism() -> usize {
         // scheduler churn to a foreground CREATE INDEX. Output is
         // unaffected either way: the parbuild design is
         // byte-identical across ANY thread count (the determinism
-        // matrix in lib.rs), so this cap is purely a resource guard.
-        // `0` (the explicit serial fallback) passes through unchanged
-        // (`0 < cores` always).
+        // matrix in `tests/build_parallelism.rs`), so this cap is
+        // purely a resource guard. `0` (the explicit serial
+        // fallback) passes through unchanged (`0 < cores`
+        // always).
         (configured as usize).min(cores)
     }
 }

@@ -245,7 +245,7 @@ gen_insert_batch() {
 }
 
 # `n` rows of `dim` dims clustered around `nclust` well-separated random
-# centers (jitter range << center range, same ratio lib.rs's own
+# centers (jitter range << center range, same ratio the pg_tests'
 # `deterministic_clustered_vectors` test fixture uses) -- generated entirely
 # in SQL so no client-side vector formatting is needed for 200k-row tables.
 # NOTE the `GROUP BY c` aggregate form for the centers, not a bare `ARRAY(

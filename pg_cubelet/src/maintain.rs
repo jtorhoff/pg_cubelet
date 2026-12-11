@@ -46,8 +46,8 @@
 //! transaction*: a raw Rust-level `PgTryBuilder` catch of a DDL error
 //! leaves the rest of that transaction unusable for further SQL
 //! (confirmed elsewhere in this crate's own tests — see the note on
-//! the reloption-validation tests in `lib.rs`), which would strand
-//! this round's own bookkeeping update right after the
+//! the reloption-validation tests in `tests/engine.rs`), which would
+//! strand this round's own bookkeeping update right after the
 //! catch; plpgsql's own internal subtransaction is what makes
 //! recovery safe. A consecutive-failure counter
 //! (`cubelet.maintenance_max_attempts`) parks the schedule after too

@@ -27,6 +27,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo +nightly-2026-12-10 fmt --all -- --check
+      # The pg_test files are include!d, which cargo fmt does not follow.
+      - run: rustfmt +nightly-2026-12-10 --edition 2024 --check pg_cubelet/src/tests/*.rs
       # The bench crate is outside the workspace, so --all skips it.
       - run: cargo +nightly-2026-12-10 fmt --manifest-path bench/vector/kernels/Cargo.toml -- --check
       # Clippy needs a pgrx environment ($PGRX_HOME) to compile the extension; it runs in pgrx-tests.

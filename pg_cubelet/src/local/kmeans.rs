@@ -41,7 +41,8 @@ pub(crate) const MAX_ITERATIONS: usize = 10;
 /// (`update_step`) — a SIZE, not a per-run chunk COUNT, and
 /// independent of `parallelism` entirely. This is the crux of the
 /// parbuild determinism contract (`options::build_parallelism`'s own
-/// rustdoc; the byte-identical- index test in `lib.rs`):
+/// rustdoc; the byte-identical- index test in
+/// `tests/build_parallelism.rs`):
 /// floating-point addition isn't associative, so summing the same
 /// points in a different grouping produces a different
 /// (still correct, but bit-different) result. If the
@@ -613,7 +614,7 @@ mod tests {
     /// by construction (all tiny fixtures). Used only by the
     /// parallelism-determinism tests below — a plain, fast `#[test]`
     /// (no `#[pg_test]`/Postgres needed), the cheap first line of
-    /// defense before `lib.rs`'s full end-to-end,
+    /// defense before `tests/build_parallelism.rs`'s full end-to-end,
     /// byte-identical-index proof
     /// (`am_local_build_parallelism_is_byte_identical_to_serial`).
     fn make_larger_clustered_data(seed: u64) -> Vec<Vec<f32>> {
@@ -641,7 +642,7 @@ mod tests {
     }
 
     /// **The core parbuild determinism contract, at the
-    /// `KMeans::train` level** (`lib.rs`'s
+    /// `KMeans::train` level** (`tests/build_parallelism.rs`'s
     /// `am_local_build_parallelism_is_byte_identical_to_serial`
     /// re-proves this end-to-end through a real index build):
     /// `parallelism` must never change the trained centroids for the

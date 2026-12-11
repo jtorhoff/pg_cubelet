@@ -22,6 +22,7 @@ Before pushing, run what CI runs:
 
 ```bash
 cargo +nightly-2026-12-10 fmt --all -- --check   # rustfmt.toml uses nightly options; the CI pin
+rustfmt +nightly-2026-12-10 --edition 2024 --check pg_cubelet/src/tests/*.rs   # include!d, so cargo fmt skips them
 python3 scripts/check-error-macros.py
 cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg19 -- -D warnings
 cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg19,pg_cubelet/pg_test -- -D warnings
