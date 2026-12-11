@@ -73,6 +73,36 @@ pub(crate) fn column_type(
     unsafe { pg_sys::get_atttype(relid, attnum) }
 }
 
+/// Column `attnum` of `relid`'s collation; Postgres raises if there
+/// is no such column.
+pub(crate) fn column_collation(
+    relid: pg_sys::Oid,
+    attnum: i16,
+) -> pg_sys::Oid {
+    let (mut typid, mut typmod, mut collation) =
+        (pg_sys::InvalidOid, 0, pg_sys::InvalidOid);
+    // SAFETY: a syscache lookup into three locals.
+    unsafe {
+        pg_sys::get_atttypetypmodcoll(
+            relid,
+            attnum,
+            &mut typid,
+            &mut typmod,
+            &mut collation,
+        )
+    };
+    collation
+}
+
+/// Whether `collation` compares by bytes; Postgres raises for an
+/// unknown OID.
+pub(crate) fn collation_is_deterministic(
+    collation: pg_sys::Oid
+) -> bool {
+    // SAFETY: a syscache lookup by OID.
+    unsafe { pg_sys::get_collation_isdeterministic(collation) }
+}
+
 /// The OID of schema `name`, `None` if none (or the name holds a
 /// NUL).
 pub(crate) fn schema_oid(name: &str) -> Option<pg_sys::Oid> {

@@ -1390,13 +1390,17 @@ pub(crate) fn write(
 /// very reason to `smgrimmedsync` (the write never
 /// touched shared_buffers, so nothing else would ever flush it)
 /// doesn't apply here.
+///
+/// # Safety
+/// Only from `ambuildempty`, whose exclusive lock stands in for the
+/// skipped extension lock.
 pub(crate) unsafe fn write_init_fork_direct(
-    index: pg_sys::Relation,
+    index: Index,
     meta: &MetaPage,
 ) {
     unsafe {
         let bmr = pg_sys::BufferManagerRelation {
-            rel: index,
+            rel: index.into(),
             smgr: std::ptr::null_mut(),
             relpersistence: 0,
         };

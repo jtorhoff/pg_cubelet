@@ -1243,8 +1243,26 @@ pub(crate) fn cached_directory(
             meta.n_lists
         );
     }
-    let mut directory =
-        Directory::with_capacity(dim, padded, n_lists);
+    let Ok(mut directory) =
+        Directory::try_with_capacity(dim, padded, n_lists)
+    else {
+        crate::errors::SqlError::new(
+            pgrx::PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
+            format!(
+                "pg_cubelet: out of memory for the centroid \
+                 directory of index \"{}\" ({} lists of {dim} \
+                 dimensions)",
+                index.name(),
+                meta.n_lists
+            ),
+        )
+        .hint(format!(
+            "free memory, or lower n_lists (ALTER INDEX ... SET \
+             (n_lists = ...)) and run {}",
+            crate::errors::reindex_hint(index)
+        ))
+        .raise()
+    };
     // `P^T c` for every entry, once per relcache lifetime: a rebuild
     // with another seed is a new relfilenode, which drops the cache.
     let rotation = Rotation::new(meta.seed, dim);

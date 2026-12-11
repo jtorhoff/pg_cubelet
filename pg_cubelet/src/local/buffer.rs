@@ -271,6 +271,22 @@ impl PageBuf {
         }
     }
 
+    /// Sets `pd_lower` with no WAL record, as on-disk damage would:
+    /// a logged write zeroes the bytes it cuts off.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn damage_lower(
+        &mut self,
+        lower: u16,
+    ) {
+        assert_eq!(self.lock, Lock::Exclusive);
+        // SAFETY: a pinned buffer, locked exclusively.
+        unsafe {
+            (*(self.page() as *mut pg_sys::PageHeaderData))
+                .pd_lower = lower;
+            pg_sys::MarkBufferDirty(self.buffer);
+        }
+    }
+
     pub(crate) fn block(&self) -> pg_sys::BlockNumber {
         // SAFETY: a pinned buffer.
         unsafe { pg_sys::BufferGetBlockNumber(self.buffer) }

@@ -471,6 +471,17 @@ fn append_to_chain(
         // `_bt_allocbuf` pattern and cannot deadlock here: an
         // extension-lock holder only ever touches its own fresh
         // (unshared) buffer, never another backend's tail.
+        // The link word must lie below `pd_lower` (generic WAL
+        // zeroes the hole above it).
+        let lower = tail.lower();
+        if lower < pages::CONTENTS_OFFSET + 4 {
+            drop(tail);
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt list page at block {block} — \
+                 pd_lower {lower} ends inside its header"
+            );
+        }
         let mut fresh = index.extend();
         let fresh_block = fresh.block();
         let mut single =

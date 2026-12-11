@@ -12,7 +12,10 @@ use pgrx::{
     spi::{Spi, quote_identifier, quote_qualified_identifier},
 };
 
-use crate::local::metapage::{self, MetaPage};
+use crate::local::{
+    buffer::{Index, OpenIndex},
+    metapage::{self, MetaPage},
+};
 use crate::{
     catalog,
     errors::{self, SqlError},
@@ -655,86 +658,76 @@ pub(crate) fn reject_nondeterministic_filter_collation(
 /// The optional filter key (index column 2) of the index being built,
 /// validated at DDL time with the exact failure named: a plain column
 /// (no expression) of a supported equality-filterable type.
-unsafe fn validate_filter_column(
-    heap: pg_sys::Relation,
-    index_info: *mut pg_sys::IndexInfo,
+/// `f_attnum` is its heap attnum (`Some(0)` for an expression),
+/// `None` for an index without one.
+fn validate_filter_column(
+    heap_relid: pg_sys::Oid,
+    f_attnum: Option<i16>,
     columns: &[catalog::ColumnCatalog],
     display: &str,
 ) -> Option<crate::local::build::FilterSpec> {
-    unsafe {
-        if (*index_info).ii_NumIndexKeyAttrs != 2 {
-            return None;
-        }
-        let f_attnum = (*index_info).ii_IndexAttrNumbers[1];
-        if f_attnum <= 0 {
-            errors::unsupported(
-                "pg_cubelet: a pg_cubelet filter column must be a \
-                 plain column, not an expression",
-            )
-            .hint("index a plain column, not an expression")
-            .raise();
-        }
-        let fcol = columns
-            .iter()
-            .find(|c| c.attnum == f_attnum)
-            .unwrap_or_else(|| {
-                // internal
-                error!(
-                    "pg_cubelet: filter column not found on \
-                     {display}"
-                )
-            });
-        let kind = match fcol.type_name.as_str() {
-            "int2" => metapage::FilterKind::Int2,
-            "int4" => metapage::FilterKind::Int4,
-            "int8" => metapage::FilterKind::Int8,
-            "text" | "varchar" => {
-                // A pg_cubelet filter column's stored value
-                // is a hash of its exact bytes (`pages::fnv1a64`),
-                // checked for equality against another hash. A
-                // *nondeterministic* collation (ICU's `deterministic
-                // = false`, e.g. case/accent-insensitive) can make
-                // SQL `=` true for two byte-different strings —
-                // semantics no byte hash can ever honor — so mode L's
-                // "recall 1.0 by construction" guarantee and mode
-                // H's in-loop filter would both silently drop rows
-                // Postgres considers matches. Rejected here, at
-                // CREATE INDEX time, rather than discovered as a
-                // missing row later.
-                let tupdesc = (*heap).rd_att;
-                let atts = tupdesc_attrs(tupdesc);
-                let attcollation =
-                    atts[(f_attnum - 1) as usize].attcollation;
-                let is_deterministic =
-                    pg_sys::get_collation_isdeterministic(
-                        attcollation,
-                    );
-                reject_nondeterministic_filter_collation(
-                    is_deterministic,
-                    &fcol.name,
-                    display,
-                );
-                metapage::FilterKind::Text
-            }
-            other => SqlError::new(
-                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                format!(
-                    "pg_cubelet: filter column \"{}\" of {display} \
-                     has type {other}",
-                    fcol.name
-                ),
-            )
-            .hint(
-                "a pg_cubelet filter column must be smallint, \
-                 integer, bigint, text, or varchar",
-            )
-            .raise(),
-        };
-        Some(crate::local::build::FilterSpec {
-            heap_attnum: f_attnum,
-            kind,
-        })
+    let f_attnum = f_attnum?;
+    if f_attnum <= 0 {
+        errors::unsupported(
+            "pg_cubelet: a pg_cubelet filter column must be a plain \
+             column, not an expression",
+        )
+        .hint("index a plain column, not an expression")
+        .raise();
     }
+    let fcol = columns
+        .iter()
+        .find(|c| c.attnum == f_attnum)
+        .unwrap_or_else(|| {
+            // internal
+            error!("pg_cubelet: filter column not found on {display}")
+        });
+    let kind = match fcol.type_name.as_str() {
+        "int2" => metapage::FilterKind::Int2,
+        "int4" => metapage::FilterKind::Int4,
+        "int8" => metapage::FilterKind::Int8,
+        "text" | "varchar" => {
+            // A pg_cubelet filter column's stored value
+            // is a hash of its exact bytes (`pages::fnv1a64`),
+            // checked for equality against another hash. A
+            // *nondeterministic* collation (ICU's `deterministic
+            // = false`, e.g. case/accent-insensitive) can make
+            // SQL `=` true for two byte-different strings —
+            // semantics no byte hash can ever honor — so mode L's
+            // "recall 1.0 by construction" guarantee and mode
+            // H's in-loop filter would both silently drop rows
+            // Postgres considers matches. Rejected here, at
+            // CREATE INDEX time, rather than discovered as a
+            // missing row later.
+            let is_deterministic =
+                crate::pg::collation_is_deterministic(
+                    crate::pg::column_collation(heap_relid, f_attnum),
+                );
+            reject_nondeterministic_filter_collation(
+                is_deterministic,
+                &fcol.name,
+                display,
+            );
+            metapage::FilterKind::Text
+        }
+        other => SqlError::new(
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            format!(
+                "pg_cubelet: filter column \"{}\" of {display} has \
+                 type {other}",
+                fcol.name
+            ),
+        )
+        .hint(
+            "a pg_cubelet filter column must be smallint, integer, \
+             bigint, text, or varchar",
+        )
+        .raise(),
+    };
+    Some(crate::local::build::FilterSpec {
+        heap_attnum: f_attnum,
+        kind,
+    })
 }
 
 const VECTOR_DATUM_HEADER_BYTES: usize = 8;
@@ -964,7 +957,11 @@ unsafe extern "C-unwind" fn ambuild(
         }
         // The optional filter key column: validated at DDL time.
         let filter = validate_filter_column(
-            heap, index_info, &columns, &display,
+            heap_relid,
+            (n_key_atts == 2)
+                .then(|| (*index_info).ii_IndexAttrNumbers[1]),
+            &columns,
+            &display,
         );
         notice_if_plain_storage_would_help(
             heap_relid,
@@ -973,9 +970,8 @@ unsafe extern "C-unwind" fn ambuild(
             &column.name,
             dimension as usize,
         );
-        let opts = crate::local::options::effective(
-            crate::local::buffer::Index::from_raw(index),
-        );
+        let opts =
+            crate::local::options::effective(Index::from_raw(index));
         let (heap_tuples, index_tuples) =
             crate::local::build::ambuild_local(
                 heap,
@@ -1027,11 +1023,10 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
         // back over `MAIN_FORKNUM`, so it only needs to look like "
         // freshly built, empty", never to carry real cluster/list
         // data of its own.
-        let meta = metapage::read(
-            crate::local::buffer::Index::from_raw(index),
-        );
+        let idx = Index::from_raw(index);
+        let meta = metapage::read(idx);
         metapage::write_init_fork_direct(
-            index,
+            idx,
             &MetaPage {
                 is_flat: true, // reset to the trivial empty state
                 n_lists: 0,
@@ -1081,10 +1076,9 @@ unsafe extern "C-unwind" fn aminsert(
         if *isnull {
             return false;
         }
-        let meta = metapage::read(
-            crate::local::buffer::Index::from_raw(index),
-        );
-        refuse_unservable(index, &meta);
+        let idx = Index::from_raw(index);
+        let meta = metapage::read(idx);
+        refuse_unservable(idx, &meta);
         let decode = || {
             let vector = parse_vector(*values);
             let filter =
@@ -1094,7 +1088,7 @@ unsafe extern "C-unwind" fn aminsert(
             (vector, filter)
         };
         crate::local::insert::aminsert_local(
-            crate::local::buffer::Index::from_raw(index),
+            idx,
             decode,
             pgrx::itemptr::item_pointer_get_both(*heap_tid),
             &meta,
@@ -1107,35 +1101,12 @@ unsafe extern "C-unwind" fn aminsert(
 /// cannot extend (writes to its table fail until REINDEX: the
 /// runbook's "native indexes are offline from the restart until
 /// REINDEX").
-unsafe fn refuse_unservable(
-    index: pg_sys::Relation,
+fn refuse_unservable(
+    index: Index,
     meta: &MetaPage,
 ) {
-    unsafe {
-        if meta.needs_reindex() {
-            metapage::refuse_old_format(
-                crate::local::buffer::Index::from_raw(index),
-                meta.stored(),
-            );
-        }
-    }
-}
-
-/// `tupdesc`'s `FormData_pg_attribute` array; behind `compact_attrs`
-/// since PG18.
-unsafe fn tupdesc_attrs<'a>(
-    tupdesc: pg_sys::TupleDesc
-) -> &'a [pg_sys::FormData_pg_attribute] {
-    unsafe {
-        let natts = (*tupdesc).natts as usize;
-        #[cfg(not(any(feature = "pg18", feature = "pg19")))]
-        let attrs = (*tupdesc).attrs.as_slice(natts);
-        #[cfg(any(feature = "pg18", feature = "pg19"))]
-        let attrs = std::slice::from_raw_parts(
-            (*tupdesc).compact_attrs.as_ptr().add(natts).cast(),
-            natts,
-        );
-        attrs
+    if meta.needs_reindex() {
+        metapage::refuse_old_format(index, meta.stored());
     }
 }
 
@@ -1158,15 +1129,10 @@ unsafe extern "C-unwind" fn ambulkdelete(
 ) -> *mut pg_sys::IndexBulkDeleteResult {
     unsafe {
         let stats = ensure_stats(stats);
-        let index = (*info).index;
-        let meta = metapage::read(
-            crate::local::buffer::Index::from_raw(index),
-        );
+        let index = Index::from_raw((*info).index);
+        let meta = metapage::read(index);
         if meta.needs_reindex() {
-            metapage::warn_old_format(
-                crate::local::buffer::Index::from_raw(index),
-                meta.stored(),
-            );
+            metapage::warn_old_format(index, meta.stored());
             return stats;
         }
         // Should be unreachable in practice (Postgres always supplies
@@ -1178,7 +1144,7 @@ unsafe extern "C-unwind" fn ambulkdelete(
             return stats;
         };
         let sweep = crate::local::vacuum::ambulkdelete_local(
-            crate::local::buffer::Index::from_raw(index),
+            index,
             &meta,
             guarded_callback(callback_fn, callback_state),
         );
@@ -1189,8 +1155,9 @@ unsafe extern "C-unwind" fn ambulkdelete(
 }
 
 /// Postgres's bulk-delete `callback` as the sweep calls it: through
-/// pgrx's FFI guard, so an ERROR inside unwinds through the sweep,
-/// releasing its page, rather than longjmp-ing past it.
+/// pgrx's FFI guard, so an ERROR inside unwinds through the sweep
+/// rather than longjmp-ing past its frames; the abort releases the
+/// page it holds.
 ///
 /// # Safety
 /// `callback` and `state` are what Postgres handed `ambulkdelete`.
@@ -1217,13 +1184,9 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
         // Cleanup does nothing for any index but must say, once per
         // VACUUM, that it skips a native index below format 3
         // (never raising: `peek` reads block 0 without refusing).
-        if let Some(format) = metapage::stale_native_format(
-            crate::local::buffer::Index::from_raw((*info).index),
-        ) {
-            metapage::warn_old_format(
-                crate::local::buffer::Index::from_raw((*info).index),
-                format,
-            );
+        let index = Index::from_raw((*info).index);
+        if let Some(format) = metapage::stale_native_format(index) {
+            metapage::warn_old_format(index, format);
         }
         ensure_stats(stats)
     }
@@ -1250,8 +1213,8 @@ unsafe fn ensure_stats(
 /// The planner's WARNING for an index this build cannot read (one
 /// below format 3): once per backend and index (the planner asks for
 /// a cost many times per statement).
-unsafe fn warn_unservable_once(
-    index: pg_sys::Relation,
+fn warn_unservable_once(
+    index: Index,
     meta: &MetaPage,
 ) {
     use std::{cell::RefCell, collections::HashSet};
@@ -1260,15 +1223,10 @@ unsafe fn warn_unservable_once(
             RefCell::new(HashSet::new());
     }
     let first = WARNED.with_borrow_mut(|warned| {
-        warned.insert(unsafe { (*index).rd_id }.to_u32())
+        warned.insert(index.oid().to_u32())
     });
     if first {
-        unsafe {
-            metapage::warn_old_format(
-                crate::local::buffer::Index::from_raw(index),
-                meta.stored(),
-            )
-        }
+        metapage::warn_old_format(index, meta.stored())
     }
 }
 
@@ -1335,27 +1293,21 @@ unsafe extern "C-unwind" fn amcostestimate(
 
         let indexinfo = (*path).indexinfo;
         let index_relid = (*indexinfo).indexoid;
-        let index_rel = pg_sys::index_open(
+        let Some(open) = OpenIndex::open(
             index_relid,
             pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-        );
-        let index_blocks = pg_sys::RelationGetNumberOfBlocksInFork(
-            index_rel,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-        );
-        if index_blocks == 0 {
+        ) else {
+            disable(index_startup_cost, index_total_cost);
+            return;
+        };
+        let index = open.index();
+        if index.n_blocks() == 0 {
             // No metapage to read (e.g. a mid-DDL state) — never
             // guess.
-            pg_sys::index_close(
-                index_rel,
-                pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-            );
             disable(index_startup_cost, index_total_cost);
             return;
         }
-        let meta = metapage::read(
-            crate::local::buffer::Index::from_raw(index_rel),
-        );
+        let meta = metapage::read(index);
         // An index this build cannot read cannot serve a scan: the
         // disabled cost sends the planner to another path (a
         // seqscan), with one WARNING per backend and index. Only the
@@ -1363,11 +1315,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         // count, so `enable_seqscan = off` still reaches
         // `ambeginscan` and its `55000`, as on PG17.
         if meta.needs_reindex() {
-            warn_unservable_once(index_rel, &meta);
-            pg_sys::index_close(
-                index_rel,
-                pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-            );
+            warn_unservable_once(index, &meta);
             *index_startup_cost = pg_sys::disable_cost;
             *index_total_cost = pg_sys::disable_cost;
             return;
@@ -1375,22 +1323,16 @@ unsafe extern "C-unwind" fn amcostestimate(
         // A pushed key (an `indexclauses` entry) scans with the 0.9.0
         // pool and the ramped lists.
         let pushed_key = !(*path).indexclauses.is_null();
-        let planned = (pushed_key
-            && meta.has_filter()
-            && !meta.is_flat)
-            .then(|| planned_key_value(path))
-            .flatten()
-            .map(|value| {
-                crate::local::scan::planned_filtered_mode(
-                    crate::local::buffer::Index::from_raw(index_rel),
-                    &meta,
-                    value,
-                )
-            });
-        pg_sys::index_close(
-            index_rel,
-            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-        );
+        let planned =
+            (pushed_key && meta.has_filter() && !meta.is_flat)
+                .then(|| planned_key_value(path))
+                .flatten()
+                .map(|value| {
+                    crate::local::scan::planned_filtered_mode(
+                        index, &meta, value,
+                    )
+                });
+        drop(open);
 
         let costs = crate::local::cost::PlannerCosts::current();
         let rel = (*indexinfo).rel;
@@ -1557,12 +1499,8 @@ unsafe extern "C-unwind" fn ambeginscan(
             pg_sys::RelationGetIndexScan(index, nkeys, norderbys);
         // Forced or chosen, a scan of an index this build cannot read
         // is an error, not a wrong answer.
-        refuse_unservable(
-            index,
-            &metapage::read(crate::local::buffer::Index::from_raw(
-                index,
-            )),
-        );
+        let idx = Index::from_raw(index);
+        refuse_unservable(idx, &metapage::read(idx));
         // A plain `Box::into_raw` would be invisible to Postgres's
         // memory-context machinery: a scan that errors out mid-way
         // rather than reaching `amendscan` would leak the

@@ -3811,6 +3811,31 @@ mod tests {
         );
     }
 
+    /// The filter check reads the column's own collation from the
+    /// catalog, the one the byte hash must honor.
+    #[pg_test]
+    fn the_filter_check_reads_the_column_collation() {
+        Spi::run(
+            r#"
+                CREATE TABLE coll_t (
+                    plain TEXT,
+                    c TEXT COLLATE "C"
+                )
+            "#,
+        )
+        .expect("create table");
+        let relid = Spi::get_one::<pg_sys::Oid>(
+            "SELECT 'coll_t'::regclass::oid",
+        )
+        .expect("oid")
+        .expect("an oid");
+        let collation =
+            |attnum| crate::pg::column_collation(relid, attnum);
+        assert_eq!(collation(1), pg_sys::DEFAULT_COLLATION_OID);
+        assert_eq!(collation(2), pg_sys::C_COLLATION_OID);
+        assert!(crate::pg::collation_is_deterministic(collation(2)));
+    }
+
     /// Unfiltered indexes must keep writing metapage v2 —
     /// byte-compatibility with earlier indexes is a live-format
     /// guarantee, not a fossil-reader one (v2 IS still what
@@ -17947,6 +17972,75 @@ mod tests {
             "message = {message}"
         );
         drop(open);
+    }
+
+    /// An insert that extends a full tail whose `pd_lower` ends
+    /// inside its header is a corrupt-index error, not an internal
+    /// one: the link word it would write lies above `pd_lower`.
+    #[pg_test]
+    fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
+        let dim = 8usize;
+        rq_table("full_tail", dim, "");
+        let row = |i: usize| -> Vec<f32> {
+            (0..dim).map(|j| ((i * 5 + j * 3) % 13) as f32).collect()
+        };
+        rq_load(
+            "full_tail",
+            1,
+            &(0..40).map(row).collect::<Vec<_>>(),
+            None,
+        );
+        let index = rq_index(
+            "full_tail",
+            RQ_L2,
+            "",
+            "n_lists = 1, small_n_threshold = 10, seed = 7",
+        );
+        let open = open_index_oid(am_format_oid(&index));
+        let idx = open.index();
+        let meta = crate::local::metapage::read(idx);
+        let capacity = crate::local::pages::Geometry::new(
+            meta.code_bytes(),
+            false,
+        )
+        .capacity;
+        // Fill the single list's tail to capacity.
+        let held = 40usize;
+        assert!(held < capacity, "premise: one page holds the build");
+        let more: Vec<Vec<f32>> = (held..capacity).map(row).collect();
+        rq_load("full_tail", held as i64 + 1, &more, None);
+        let (block, n): (i64, i32) = Spi::get_two(&format!(
+            r#"
+                SELECT blkno::BIGINT, n_records
+                FROM cubelet._debug_local_list_pages('{index}')
+            "#
+        ))
+        .map(|(b, n)| (b.expect("a block"), n.expect("a count")))
+        .expect("the list page");
+        assert_eq!(n as usize, capacity, "premise: the tail is full");
+        idx.read(block as u32, crate::local::buffer::Lock::Exclusive)
+            .damage_lower(24 + 2);
+        drop(open);
+
+        let caught = crate::guard::rolled_back_caught(|| {
+            Spi::run(&format!(
+                "INSERT INTO full_tail VALUES ({}, '{}')",
+                capacity + 1,
+                vector_literal(&row(capacity))
+            ))
+        })
+        .expect_err("the insert must refuse the tail");
+        assert_eq!(
+            caught.code,
+            PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED,
+            "message = {}",
+            caught.message
+        );
+        assert!(
+            caught.message.contains("ends inside its header"),
+            "message = {}",
+            caught.message
+        );
     }
 
     /// An ERROR inside VACUUM's bulk-delete callback (C code, which

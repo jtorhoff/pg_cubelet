@@ -39,18 +39,24 @@ pub(crate) struct Directory {
 
 impl Directory {
     /// An empty directory of room for `n` entries.
-    pub(crate) fn with_capacity(
+    /// Room for `n` entries; `Err` rather than an abort when the
+    /// allocator refuses.
+    pub(crate) fn try_with_capacity(
         dim: usize,
         padded: usize,
         n: usize,
-    ) -> Self {
-        Directory {
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let mut directory = Directory {
             dim,
             padded,
-            centroids: Vec::with_capacity(n * dim),
-            heads: Vec::with_capacity(n),
-            rotated: Vec::with_capacity(n * padded),
-        }
+            centroids: Vec::new(),
+            heads: Vec::new(),
+            rotated: Vec::new(),
+        };
+        directory.centroids.try_reserve_exact(n * dim)?;
+        directory.heads.try_reserve_exact(n)?;
+        directory.rotated.try_reserve_exact(n * padded)?;
+        Ok(directory)
     }
 
     pub(crate) fn push(
@@ -209,18 +215,36 @@ unsafe extern "C-unwind" fn evict(
     _arg: pg_sys::Datum,
     relid: pg_sys::Oid,
 ) {
-    let evicted = CACHE.with(|cache| match cache.try_borrow_mut() {
-        Ok(mut cache) => {
-            if relid == pg_sys::InvalidOid {
-                cache.clear();
-            } else {
-                cache.remove(&relid);
+    // `try_with`: past the thread-locals' teardown at exit there is
+    // nothing left to evict, and a panic here would abort.
+    let evicted =
+        CACHE.try_with(|cache| match cache.try_borrow_mut() {
+            Ok(mut cache) => {
+                if relid == pg_sys::InvalidOid {
+                    cache.clear();
+                } else {
+                    cache.remove(&relid);
+                }
+                true
             }
-            true
-        }
-        Err(_) => false,
-    });
-    if !evicted {
-        FLUSH.set(true);
+            Err(_) => false,
+        });
+    if evicted == Ok(false) {
+        let _ = FLUSH.try_with(|flush| flush.set(true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Directory;
+
+    #[test]
+    fn a_directory_too_large_to_allocate_is_an_error() {
+        // 2^60 floats: past `isize::MAX` bytes, refused up front.
+        assert!(
+            Directory::try_with_capacity(1 << 20, 1 << 20, 1 << 40)
+                .is_err()
+        );
+        assert!(Directory::try_with_capacity(8, 64, 4).is_ok());
     }
 }
