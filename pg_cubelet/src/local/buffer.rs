@@ -6,7 +6,8 @@
 //! the relation (the access-method callbacks, the SQL functions);
 //! everything below reads and writes pages through it without
 //! `unsafe`. A [`PageBuf`] is a pinned, locked page that unlocks and
-//! unpins on drop, error unwinding included. [`write`] and
+//! unpins on drop; an error leaves it to the transaction abort, as
+//! for C code. [`write`] and
 //! [`try_write`] change pages through one GenericXLog record: the
 //! closure edits the pages' working copies, which are applied and
 //! logged together when it returns (`Ok`), and discarded on `Err` or
@@ -16,7 +17,7 @@ use std::marker::PhantomData;
 
 use pgrx::pg_sys;
 
-use super::metapage;
+use super::{metapage, pages};
 
 /// An open index relation the caller holds a lock on.
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +72,32 @@ impl Index {
     /// concurrent extenders (inserts into different lists) never get
     /// the same block.
     pub(crate) fn extend(self) -> PageBuf {
+        // SAFETY: the extension lock serializes extenders.
+        unsafe { self.extend_with(0) }
+    }
+
+    /// As [`extend`](Self::extend) without the extension lock, as
+    /// `P_NEW` does: for `ambuild`, which writes every page in block
+    /// order.
+    ///
+    /// # Safety
+    /// No other backend extends the relation meanwhile: the caller's
+    /// lock excludes them (`CREATE INDEX` on a new relation).
+    pub(crate) unsafe fn extend_unshared(self) -> PageBuf {
+        unsafe {
+            self.extend_with(
+                pg_sys::ExtendBufferedFlags::EB_SKIP_EXTENSION_LOCK,
+            )
+        }
+    }
+
+    /// # Safety
+    /// As [`extend_unshared`](Self::extend_unshared) if `flags` skips
+    /// the extension lock.
+    unsafe fn extend_with(
+        self,
+        flags: pg_sys::ExtendBufferedFlags::Type,
+    ) -> PageBuf {
         // SAFETY: an open relation (`from_raw`); `EB_LOCK_FIRST`
         // returns the buffer pinned and exclusively locked.
         unsafe {
@@ -83,7 +110,7 @@ impl Index {
                 bmr,
                 pg_sys::ForkNumber::MAIN_FORKNUM,
                 std::ptr::null_mut(),
-                pg_sys::ExtendBufferedFlags::EB_LOCK_FIRST,
+                pg_sys::ExtendBufferedFlags::EB_LOCK_FIRST | flags,
             );
             PageBuf::new(buffer, Lock::Exclusive)
         }
@@ -123,9 +150,10 @@ impl Lock {
 }
 
 /// A pinned, locked page of an [`Index`]; unlocked and unpinned on
-/// drop. Drop it before raising a corrupt-index error: the error's
-/// HINT reads the catalogs, which may wait on a lock, and must not
-/// do so under a buffer lock.
+/// drop, but for unwinding from an error, when the (sub)transaction
+/// abort releases it. Drop it before raising a corrupt-index error:
+/// the error's HINT reads the catalogs, which may wait on a lock, and
+/// must not do so under a buffer lock.
 pub(crate) struct PageBuf {
     buffer: pg_sys::Buffer,
     lock: Lock,
@@ -175,6 +203,11 @@ impl PageBuf {
 
 impl Drop for PageBuf {
     fn drop(&mut self) {
+        // A Postgres ERROR has reset the interrupt holdoff the
+        // release would resume (an assertion, or an underflow).
+        if std::thread::panicking() {
+            return;
+        }
         // SAFETY: pinned and locked since `new`.
         unsafe { pg_sys::UnlockReleaseBuffer(self.buffer) }
     }
@@ -196,8 +229,15 @@ pub(crate) struct PageImage {
 }
 
 impl PageImage {
-    /// The working copy's body, as [`PageBuf::contents`].
+    /// The working copy's body up to `pd_lower`: the record zeroes
+    /// the bytes above it, so an edit there would vanish unreported.
     pub(crate) fn contents_mut(&mut self) -> &mut [u8] {
+        let used =
+            self.lower().saturating_sub(pages::CONTENTS_OFFSET);
+        &mut self.whole_mut()[..used]
+    }
+
+    fn whole_mut(&mut self) -> &mut [u8] {
         // SAFETY: the copy lives until the record finishes or
         // aborts, after the closure that borrows `self` returns.
         unsafe { contents_of_mut(self.page) }
@@ -218,7 +258,7 @@ impl PageImage {
         unsafe {
             pg_sys::PageInit(self.page, pg_sys::BLCKSZ as usize, 0);
         }
-        self.contents_mut()[..body.len()].copy_from_slice(body);
+        self.whole_mut()[..body.len()].copy_from_slice(body);
         let lower = self.lower() + body.len();
         self.set_lower(lower);
     }

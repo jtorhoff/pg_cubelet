@@ -1406,7 +1406,9 @@ pub(crate) fn write(
     meta: &MetaPage,
 ) {
     let payload = payload_of(meta);
-    let mut page = index.extend();
+    // SAFETY: `ambuild` is the only caller, under `CREATE INDEX`'s
+    // exclusive lock on the new relation.
+    let mut page = unsafe { index.extend_unshared() };
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(&payload)
     });

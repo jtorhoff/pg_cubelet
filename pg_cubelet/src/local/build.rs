@@ -9,9 +9,9 @@
 //! - remaining blocks: each list's page chain, lists in order
 //!   `0..n_lists`, empty lists contributing zero pages.
 //!
-//! This relies on `Index::extend` handing out strictly sequential
-//! block numbers for a relation with no concurrent writers — true
-//! here (its extension lock is never contended): `ambuild` runs under
+//! This relies on `Index::extend_unshared` handing out strictly
+//! sequential block numbers for a relation with no concurrent
+//! writers — true here: `ambuild` runs under
 //! the exclusive lock `CREATE INDEX`/`REINDEX` already holds on a
 //! brand-new (zero-page) index relation. That determinism is what
 //! lets the centroid directory's `list_head` pointers be computed
@@ -865,7 +865,7 @@ fn write_list_pages(
         let end = (start + capacity).min(rows.len());
         // This list's own pages are allocated sequentially starting
         // at `head_block` (guaranteed by `ambuild_local`'s
-        // block-layout plan and `Index::extend`'s sequential
+        // block-layout plan and `Index::extend_unshared`'s sequential
         // allocation — see module docstring), so the next
         // page's block number is pure arithmetic, computed
         // before either page is actually written.
@@ -896,7 +896,9 @@ fn write_page(
     index: Index,
     body: &[u8],
 ) {
-    let mut page = index.extend();
+    // SAFETY: only `ambuild` writes pages here, under `CREATE
+    // INDEX`'s exclusive lock on the new relation.
+    let mut page = unsafe { index.extend_unshared() };
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(body)
     });

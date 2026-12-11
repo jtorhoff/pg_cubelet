@@ -1155,14 +1155,31 @@ unsafe extern "C-unwind" fn ambulkdelete(
         let sweep = crate::local::vacuum::ambulkdelete_local(
             crate::local::buffer::Index::from_raw(index),
             &meta,
-            |tid| {
-                let mut tid = tid;
-                callback_fn(&mut tid, callback_state)
-            },
+            guarded_callback(callback_fn, callback_state),
         );
         (*stats).num_index_tuples = sweep.live as f64;
         (*stats).tuples_removed = sweep.dead as f64;
         stats
+    }
+}
+
+/// Postgres's bulk-delete `callback` as the sweep calls it: through
+/// pgrx's FFI guard, so an ERROR inside unwinds through the sweep,
+/// releasing its page, rather than longjmp-ing past it.
+///
+/// # Safety
+/// `callback` and `state` are what Postgres handed `ambulkdelete`.
+pub(crate) unsafe fn guarded_callback(
+    callback: unsafe extern "C-unwind" fn(
+        pg_sys::ItemPointer,
+        *mut std::ffi::c_void,
+    ) -> bool,
+    state: *mut std::ffi::c_void,
+) -> impl FnMut(pg_sys::ItemPointerData) -> bool {
+    move |mut tid| unsafe {
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            callback(&mut tid, state)
+        })
     }
 }
 

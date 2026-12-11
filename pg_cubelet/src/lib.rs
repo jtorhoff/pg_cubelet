@@ -17857,6 +17857,124 @@ mod tests {
         assert_sql_hint(&error, "REINDEX INDEX");
     }
 
+    /// A logged edit above a page's `pd_lower` is refused: generic
+    /// WAL zeroes those bytes when the record finishes, so the
+    /// edit would vanish with no error. Here the first array
+    /// bytes of a list page whose `pd_lower` ends at its header.
+    #[pg_test]
+    fn a_logged_edit_above_pd_lower_is_refused_not_lost() {
+        let dim = 8usize;
+        rq_table("edit_lower", dim, "");
+        let rows: Vec<Vec<f32>> = (0..40)
+            .map(|i| {
+                (0..dim)
+                    .map(|j| ((i * 5 + j * 3) % 13) as f32)
+                    .collect()
+            })
+            .collect();
+        rq_load("edit_lower", 1, &rows, None);
+        let index = rq_index(
+            "edit_lower",
+            RQ_L2,
+            "",
+            "n_lists = 1, small_n_threshold = 10, seed = 7",
+        );
+        let block: i64 = Spi::get_one(&format!(
+            r#"
+                SELECT blkno::BIGINT
+                FROM cubelet._debug_local_list_pages('{index}')
+            "#
+        ))
+        .expect("the list page")
+        .expect("a block");
+        let block = block as u32;
+        let idx = unsafe {
+            crate::local::buffer::Index::from_raw(
+                pg_sys::RelationIdGetRelation(am_format_oid(&index)),
+            )
+        };
+        // The page header and the list header only.
+        crate::local::insert::test_set_pd_lower(idx, block, 24 + 8);
+
+        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+            use crate::local::buffer::{self, Image, Lock};
+            let mut page = idx.read(block, Lock::Exclusive);
+            buffer::write(
+                idx,
+                [(&mut page, Image::Delta)],
+                |[image]| image.contents_mut()[8..12].fill(0xAB),
+            );
+            Ok(())
+        })
+        .catch_others(|caught| Err(error_message(caught)))
+        .execute();
+        let message = outcome
+            .expect_err("an edit above pd_lower must not pass");
+        assert!(
+            message.contains("out of range for slice of length 8"),
+            "message = {message}"
+        );
+        unsafe { pg_sys::RelationClose(idx.into()) };
+    }
+
+    /// An ERROR inside VACUUM's bulk-delete callback (C code, which
+    /// longjmps) unwinds through the sweep, which holds a page
+    /// exclusively: the error is caught here rather than jumping
+    /// past these frames, and the held page is left to the abort,
+    /// not released after Postgres reset the interrupt holdoff.
+    #[pg_test]
+    fn an_error_in_the_bulk_delete_callback_unwinds_through_the_sweep()
+     {
+        unsafe extern "C-unwind" {
+            // Declared here, unguarded, unlike `pg_sys::palloc`: its
+            // ERROR longjmps, as a C callback's would.
+            #[link_name = "palloc"]
+            fn raw_palloc(size: usize) -> *mut std::ffi::c_void;
+        }
+        unsafe extern "C-unwind" fn failing(
+            _: pg_sys::ItemPointer,
+            _: *mut std::ffi::c_void,
+        ) -> bool {
+            // Above `MaxAllocSize`: "invalid memory alloc request
+            // size".
+            unsafe { raw_palloc(usize::MAX) };
+            false
+        }
+
+        am_format_native("bulk_cb_error", false);
+        let rel = unsafe {
+            pg_sys::RelationIdGetRelation(am_format_oid(
+                "bulk_cb_error_idx",
+            ))
+        };
+        let idx =
+            unsafe { crate::local::buffer::Index::from_raw(rel) };
+        let meta = crate::local::metapage::read(rel);
+
+        let outcome: Result<(), String> =
+            PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+                let is_dead = unsafe {
+                    crate::am::guarded_callback(
+                        failing,
+                        std::ptr::null_mut(),
+                    )
+                };
+                crate::local::vacuum::ambulkdelete_local(
+                    idx, &meta, is_dead,
+                );
+                Ok(())
+            }))
+            .catch_others(|caught| Err(error_message(caught)))
+            .execute();
+        let message =
+            outcome.expect_err("the callback's ERROR must surface");
+        assert!(
+            message.contains("invalid memory alloc request size"),
+            "message = {message}"
+        );
+        unsafe { pg_sys::RelationClose(rel) };
+    }
+
     /// The whole scan against a record-major model: the pages
     /// decoded, every record scored with the calibration's
     /// scorer, the best `pool` of the nearest lists rescored with
