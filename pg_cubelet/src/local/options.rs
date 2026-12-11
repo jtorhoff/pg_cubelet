@@ -117,7 +117,7 @@ const DEFAULT_SMALL_N_THRESHOLD: i32 = 10_000;
 const DEFAULT_SEED: i32 = 0; // auto-derive
 
 /// `n_lists`'s reloption ceiling — shared with
-/// `metapage::validate_untrusted_ fields`'s own defense-in-depth
+/// `metapage::validate_untrusted_fields`'s own defense-in-depth
 /// bound so the two can never silently drift apart: a corrupt on-disk
 /// metapage claiming more lists than any `CREATE INDEX` could ever
 /// legitimately request is exactly the signal that bound exists to
@@ -168,7 +168,7 @@ fn probe_count(
 /// auto sentinel: `local::kmeans`/`local::build`'s determinism
 /// contract depends on a caller being able to force strictly-serial
 /// execution on demand (the byte-identical-index cross-check
-/// `am_local_build_parallelism_ is_byte_identical_to_serial` in
+/// `am_local_build_parallelism_is_byte_identical_to_serial` in
 /// `lib.rs` relies on exactly this), so `0` must always mean that,
 /// never "whatever auto happens to resolve to".
 static BUILD_PARALLELISM: GucSetting<i32> =

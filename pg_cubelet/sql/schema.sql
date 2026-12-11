@@ -2,7 +2,7 @@
 
 -- finalize
 
-        -- diagnostics
+-- diagnostics
 COMMENT ON FUNCTION cubelet.doctor() IS
     'Setup and health check, one row per check with status ok, warn '
     'or fail and a hint. Example: SELECT * FROM cubelet.doctor()';
@@ -277,7 +277,7 @@ CREATE TABLE cubelet.index_maintenance (
 REVOKE ALL ON cubelet.index_maintenance FROM public;
 
 -- State (an operator's standing maintenance policy per
-        -- index): dumped.
+-- index): dumped.
 SELECT pg_catalog.pg_extension_config_dump(
     'cubelet.index_maintenance',
     '');

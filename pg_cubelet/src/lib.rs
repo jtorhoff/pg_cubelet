@@ -1377,7 +1377,7 @@ mod tests {
     /// elsewhere in this file, whereas a PL/pgSQL `EXCEPTION` clause
     /// opens its own internal subtransaction and doesn't poison
     /// the caller). The one test that can trigger this:
-    /// `am_local_vacuum_after_tail_delete_ keeps_scans_working`'s
+    /// `am_local_vacuum_after_tail_delete_keeps_scans_working`'s
     /// `dblink` connection genuinely commits its own
     /// opclass install (needed so a SEPARATE, real connection can see
     /// it), unlike every other test's own call here.
@@ -2033,7 +2033,7 @@ mod tests {
     /// empty` must populate an unlogged index's `INIT_FORKNUM` with a
     /// real, byte-correct v2 metapage — not a zero/garbage page —
     /// because that's the only thing `ResetUnloggedRelations`
-    /// copies back over `MAIN_ FORKNUM` after a crash restart. A
+    /// copies back over `MAIN_FORKNUM` after a crash restart. A
     /// live `#[pg_test]` can't reproduce the crash itself (that's
     /// the kill-drill's territory — see this function's own
     /// module docstring), but it CAN prove the write actually
@@ -2282,7 +2282,7 @@ mod tests {
     /// (`VACUUM (TRUNCATE true)` after deleting the physically-last
     /// rows): pre-fix, a stale TID surviving into a truncated
     /// heap makes any scan that later probes it raise a hard
-    /// `ERROR` from `table_index_fetch_ tuple` ("could not read
+    /// `ERROR` from `table_index_fetch_tuple` ("could not read
     /// block... it is out of range") — this asserts queries keep
     /// working (and keep excluding the deleted rows) after a real
     /// `VACUUM`, which is the property that actually matters —
@@ -2301,7 +2301,7 @@ mod tests {
     /// leaving them in the shared test database for the rest of that
     /// `cargo pgrx test` invocation. Run in
     /// isolation: `cargo pgrx test pg17
-    /// am_local_vacuum_after_tail_delete_ keeps_scans_working --
+    /// am_local_vacuum_after_tail_delete_keeps_scans_working --
     /// --ignored --test-threads=1`. The synthetic sweep test
     /// above it is the always-run regression guard for this same
     /// fix; this one is the real, end-to-end confirmation on demand.
@@ -2460,7 +2460,7 @@ mod tests {
         // TABLE` at this point would need `AccessExclusiveLock` and
         // block waiting for a lock this very session can't
         // release until this function returns, which can't
-        // happen until the blocked `dblink_ exec` call itself
+        // happen until the blocked `dblink_exec` call itself
         // returns: a genuine self-deadlock (confirmed
         // empirically: this hung indefinitely with the drop left in).
         // The table is dropped defensively at the TOP of this
@@ -11538,7 +11538,7 @@ mod tests {
     /// (parbuild spec).** The SAME heap data — one table, `DROP
     /// INDEX` + rebuild in place so heap TIDs can never be a
     /// source of difference — indexed three times under the SAME
-    /// seed but different `cubelet.build_ parallelism` settings
+    /// seed but different `cubelet.build_parallelism` settings
     /// (`0` = serial fallback, `2`, `4`), must produce
     /// BYTE-IDENTICAL index pages: `local::kmeans`'s chunked
     /// reduction and `local::build`'s parallel row-assignment
@@ -11656,7 +11656,7 @@ mod tests {
     /// Cheaper companion to the byte-identical-pages proof above: the
     /// parallel build must still be a CORRECT index, not merely a
     /// deterministic one — same recall bar as
-    /// `am_local_build_and_scan_ recall_smoke`, built at
+    /// `am_local_build_and_scan_recall_smoke`, built at
     /// `cubelet.build_parallelism = 4` explicitly (rather than
     /// whatever this machine's `auto` resolves to) so the
     /// parallel code path is what's actually under test regardless of

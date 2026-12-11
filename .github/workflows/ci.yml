@@ -21,6 +21,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
+      # The bench crate is outside the workspace, so --all skips it.
+      - run: cargo fmt --manifest-path bench/vector/kernels/Cargo.toml -- --check
       # Clippy needs a pgrx environment ($PGRX_HOME) to compile the extension; it runs in pgrx-tests.
 
       # error!() (XX000) is for marked internal errors only; see docs/contributing.md#errors.

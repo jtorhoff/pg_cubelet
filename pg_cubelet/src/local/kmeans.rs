@@ -36,7 +36,7 @@ pub(crate) const MAX_SAMPLE_SIZE: usize = 100_000;
 pub(crate) const MAX_ITERATIONS: usize = 10;
 
 /// Fixed chunk size for the update phase's parallel reduction
-/// (`update_ step`) — a SIZE, not a per-run chunk COUNT, and
+/// (`update_step`) — a SIZE, not a per-run chunk COUNT, and
 /// independent of `parallelism` entirely. This is the crux of the
 /// parbuild determinism contract (`options::build_parallelism`'s own
 /// rustdoc; the byte-identical- index test in `lib.rs`):
@@ -72,8 +72,8 @@ pub(crate) struct KMeans {
 }
 
 /// `n_lists` (`u32`, straight from the `n_lists` reloption or
-/// `default_n_ lists`) clamped against `sample_size`
-/// (`vectors.len().min(MAX_SAMPLE_ SIZE)`), NOT `vectors.len()` —
+/// `default_n_lists`) clamped against `sample_size`
+/// (`vectors.len().min(MAX_SAMPLE_SIZE)`), NOT `vectors.len()` —
 /// initialization below picks `n_lists` DISTINCT points out of
 /// `sample_idx[..n_lists]`, which only has `sample_size` entries.
 /// Clamping against `vectors.len()` alone (the old code) let
@@ -650,7 +650,7 @@ mod tests {
 
     /// **The core parbuild determinism contract, at the
     /// `KMeans::train` level** (`lib.rs`'s
-    /// `am_local_build_parallelism_is_byte_identical_ to_serial`
+    /// `am_local_build_parallelism_is_byte_identical_to_serial`
     /// re-proves this end-to-end through a real index build):
     /// `parallelism` must never change the trained centroids for the
     /// same `(seed, data)`. Compares serial (`0`) against several

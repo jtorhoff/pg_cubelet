@@ -5,7 +5,7 @@
 //! candidates [that a heap fetch] naturally drops"). That was wrong
 //! in one specific, serious way: **VACUUM doesn't just mark heap
 //! tuples dead, it can also physically truncate trailing all-dead
-//! heap pages** (`lazy_truncate_ heap` in vacuumlazy.c). A stale
+//! heap pages** (`lazy_truncate_heap` in vacuumlazy.c). A stale
 //! index-resident TID pointing at a now-truncated-away block makes
 //! `table_index_fetch_tuple` — `local::scan`'s `fetch_vector_by_tid`
 //! — raise a hard `ERROR` ("could not read block N in file... it is

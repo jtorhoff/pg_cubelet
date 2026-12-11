@@ -217,8 +217,11 @@ def skip_comments(s: bytes, i: int, end: int) -> int:
 
 
 def trimmed_line(s: bytes) -> bytes:
-    """s without the whitespace around it, then a newline; nothing if that leaves nothing."""
+    """s without the whitespace around it and with its -- lines unindented, then a newline; nothing if that
+    leaves nothing."""
     s = s.strip(WS)
+    lines = s.split(b"\n")
+    s = b"\n".join(line.lstrip(b" \t") if line.lstrip(b" \t").startswith(b"--") else line for line in lines)
     return s + b"\n" if s else b""
 
 
@@ -499,41 +502,62 @@ def tree(sql: bytes) -> bytes:
     return out
 
 
+DOT = "ASCII_46"
+
+
+def name_open(t: list[Token], j: int) -> int | None:
+    """The '(' after a (dotted) name starting at token j, or None if no name and '(' follow."""
+    k = j
+    while k < len(t) and (t[k].kind == DOT or not t[k].kind.startswith("ASCII_")) and not is_comment(
+        t[k].kind
+    ) and t[k].kind not in ("SCONST", "ICONST", "FCONST"):
+        k += 1
+    return k if k > j and kind(t, k) == OPEN else None
+
+
 def break_function_refs(d: bytes) -> bytes:
-    """d with the argument types of each FUNCTION name(...) reference (COMMENT ON, REVOKE ... ON) on a line of
-    their own, 4 deeper than the reference's line, and the ')' back at that line's indent. No arguments: as is."""
+    """d with the argument types of each FUNCTION name(...) reference (COMMENT ON, REVOKE ... ON a(x), b(y),
+    an opclass's FUNCTION n (types) name(...)) on a line of their own, 4 deeper than the line FUNCTION is on,
+    and the ')' back at that indent. No arguments: as is."""
     t = scan(d)
     out = bytearray()
     done = 0
     for i, token in enumerate(t):
         if token.kind != "FUNCTION":
             continue
-        open = i + 1
-        while open < len(t) and t[open].kind != OPEN and not is_comment(t[open].kind):
-            if t[open].kind in (COMMA, CLOSE) or d[t[open].start : t[open].end] in (b";",):
-                break
-            open += 1
-        if kind(t, open) != OPEN or open == i + 1 or kind(t, open + 1) == CLOSE:
-            continue
-        close = list_end(t, open)
-        if close == len(t) or any(is_comment(t[j].kind) for j in range(open, close)):
-            continue
-        args = bytearray()
-        for j in range(open + 1, close):
-            if j > open + 1 and t[j].start > t[j - 1].end:
-                args += b" "
-            args += d[t[j].start : t[j].end]
         indent = b" " * line_indent(d, token.start)
-        out += d[done : t[open].end] + b"\n" + indent + b"    " + args + b"\n" + indent + b")"
-        done = t[close].end
+        j = i + 1
+        if kind(t, j) == "ICONST":  # a support function's number
+            j += 1
+        if kind(t, j) == OPEN:  # and its (lefttype, righttype)
+            j = list_end(t, j) + 1
+        while (open := name_open(t, j)) is not None:
+            close = list_end(t, open)
+            if close == len(t):
+                break
+            if close > open + 1 and not any(is_comment(t[k].kind) for k in range(open, close)):
+                args = bytearray()
+                for k in range(open + 1, close):
+                    if k > open + 1 and t[k].start > t[k - 1].end:
+                        args += b" "
+                    args += d[t[k].start : t[k].end]
+                out += d[done : t[open].end] + b"\n" + indent + b"    " + args + b"\n" + indent + b")"
+                done = t[close].end
+            if kind(t, close + 1) != COMMA:
+                break
+            j = close + 2
     return bytes(out + d[done:])
 
 
 def break_trigger(d: bytes) -> bytes:
-    """A CREATE [EVENT] TRIGGER with its ON clause on a line of its own, 4 deep, the rest rejoined after it
-    (one space where the deparser had a break), and EXECUTE on one more line if that runs past 70 columns."""
+    """A CREATE [OR REPLACE] [CONSTRAINT | EVENT] TRIGGER with its ON clause on a line of its own, 4 deep, the
+    rest rejoined after it (one space where the deparser had a break), and EXECUTE on one more line if that runs
+    past 70 columns."""
     t = scan(d)
-    if len(t) < 3 or t[0].kind != "CREATE" or "TRIGGER" not in (t[1].kind, t[2].kind):
+    k = 1
+    while kind(t, k) in ("OR", "REPLACE", "CONSTRAINT", "EVENT"):
+        k += 1
+    if kind(t, 0) != "CREATE" or kind(t, k) != "TRIGGER":
         return d
     on = next((i for i, x in enumerate(t) if x.kind == "ON"), None)
     if on is None or any(is_comment(x.kind) for x in t):
