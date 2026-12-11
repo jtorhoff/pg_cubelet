@@ -87,12 +87,6 @@ AS $$MODULE_PATHNAME$$, $$am_handler_wrapper$$;
 
 CREATE ACCESS METHOD cubelet TYPE INDEX HANDLER cubelet._am_handler;
 
--- pg_cubelet::am::install_opclasses
-CREATE FUNCTION cubelet._install_opclasses()
-RETURNS void
-LANGUAGE c
-AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
-
 -- pg_cubelet::cubelet::_debug_local_list_pages
 CREATE FUNCTION cubelet._debug_local_list_pages(
     index regclass     /* PgRelation */
@@ -248,6 +242,12 @@ RETURNS TABLE (
 RETURNS NULL ON NULL INPUT STABLE
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$worker_version_wrapper$$;
+
+-- pg_cubelet::opclass::install_opclasses
+CREATE FUNCTION cubelet._install_opclasses()
+RETURNS void
+LANGUAGE c
+AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 
 -- requires:
 --   cubelet

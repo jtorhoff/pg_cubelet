@@ -66,7 +66,7 @@ fn am_local_filtered_ddl_validation_errors() {
     );
 }
 
-/// `am::reject_nondeterministic_filter_collation`: a
+/// `build_checks::reject_nondeterministic_filter_collation`: a
 /// text/varchar filter column's collation must be deterministic,
 /// because the stored value is a hash of its exact bytes
 /// (`pages::fnv1a64`) — see the function's own rustdoc for
@@ -90,14 +90,14 @@ fn am_local_filtered_ddl_validation_errors() {
 #[pg_test]
 fn am_ambuild_rejects_nondeterministic_filter_collation() {
     // The accepting (deterministic) case must not raise.
-    crate::am::reject_nondeterministic_filter_collation(
+    crate::build_checks::reject_nondeterministic_filter_collation(
         true, "tenant", "public.t",
     );
 
     // The rejecting (nondeterministic) case must raise, naming
     // the column and the reason.
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        crate::am::reject_nondeterministic_filter_collation(
+        crate::build_checks::reject_nondeterministic_filter_collation(
             false, "tenant", "public.t",
         );
         Ok(())

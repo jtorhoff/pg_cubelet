@@ -5,11 +5,7 @@
 
 use std::ffi::c_void;
 
-use pgrx::{
-    PgBox, PgMemoryContexts,
-    prelude::*,
-    spi::{Spi, quote_identifier, quote_qualified_identifier},
-};
+use pgrx::{PgBox, PgMemoryContexts, prelude::*};
 
 use crate::engine::{
     buffer::{Index, OpenIndex},
@@ -17,8 +13,7 @@ use crate::engine::{
     metapage::{self, MetaPage},
 };
 use crate::{
-    catalog,
-    errors::{self, SqlError},
+    build_checks, errors,
     gucs::{self, IterativeScan},
 };
 
@@ -32,7 +27,7 @@ pub(crate) fn max_scan_tuples() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Handler + DDL
+// Handler
 // ---------------------------------------------------------------------------
 
 // The handler takes a bare `internal` argument pgrx can't derive SQL
@@ -67,7 +62,7 @@ fn am_handler(
     // tenant_id)`; `ambuild` validates the shape (vector column
     // first, at most ONE filter column, of a supported type).
     // `amstrategies` stays 0 ("flexible" per the AM docs); the filter
-    // opclasses in [`install_opclasses`] define strategy 1 =
+    // opclasses in `opclass::install_opclasses` define strategy 1 =
     // equality, the only search strategy the AM understands.
     r.amstrategies = 0;
     r.amsupport = 0;
@@ -118,588 +113,9 @@ fn am_handler(
     r.into_pg_boxed()
 }
 
-/// Creates the AM-scoped `vector_{cosine,l2,ip}_ops` opclasses, plus
-/// the DEFAULT equality opclasses for the one optional FILTER key
-/// column a composite `USING cubelet (embedding <opclass>,
-/// tenant_id)` index carries: `int2_ops`/`int4_ops`/`int8_ops` (one
-/// shared `integer_ops` operator family, with the six cross-type `=`
-/// operators added loose — btree's own pattern — so `int8col = 5` (an
-/// `int4` literal) still matches an index qual) and `text_ops`
-/// (`varchar` columns resolve to it too, via binary coercibility,
-/// exactly as they do to btree's `text_ops`). All are DEFAULT
-/// for their types under this AM, so the filter column needs no
-/// explicit opclass in the `CREATE INDEX`. Strategy 1 = equality is
-/// the only member — range strategies are out of scope and the scan
-/// errors loudly on any other strategy number reaching it.
-///
-/// The vector opclasses' `FOR TYPE`/operator references must be
-/// schema-qualified with wherever pgvector is actually installed
-/// (`catalog::pgvector_namespace`) — unknown until install time, so
-/// this runs as a plain SQL statement invoked from `extension_sql!`
-/// (below) rather than being baked into a static DDL string.
-///
-/// Schema-qualified via custom `sql` (like [`am_handler`]) rather
-/// than nesting inside the `pg_cubelet` `#[pg_schema] mod {}` in
-/// `lib.rs`: that attribute only applies to an inline `mod {}`
-/// physically present at its declaration site (a rustc limitation —
-/// see the `pg_cubelet` module's own rustdoc), which this file, being
-/// its own module, isn't.
-///
-/// `CREATE EXTENSION pg_cubelet` does not require pgvector (the
-/// control file names no dependency), and this
-/// `extension_sql!`-invoked call runs unconditionally during it, so a
-/// missing pgvector degrades to a `WARNING` and a no-op (skipping
-/// opclass creation), never an `ERROR` — otherwise installing
-/// `pg_cubelet` before `vector` would become impossible. The remedy
-/// (`CREATE EXTENSION vector; SELECT cubelet._install_opclasses();`)
-/// is repeatable on demand once vector is installed, and an event
-/// trigger runs it when `vector` is created after pg_cubelet (the
-/// order `pg_restore` creates them in). Only what is missing is
-/// created, so a second call is a no-op. What a call creates outside
-/// the extension's own script joins the extension: a dump leaves it
-/// out and a restore creates it again.
-#[pg_extern(
-    sql = "CREATE FUNCTION cubelet._install_opclasses() RETURNS void \
-           LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';",
-    requires = [cubelet, am_handler]
-)]
-fn install_opclasses() {
-    let mut made: Vec<&str> = Vec::new();
-    let Ok(ns) = catalog::pgvector_namespace() else {
-        warning!(
-            "pg_cubelet: pgvector is not installed — the pg_cubelet \
-             access method's opclasses were not created; once it \
-             is, run CREATE EXTENSION vector; SELECT \
-             cubelet._install_opclasses(); before CREATE INDEX ... \
-             USING cubelet"
-        );
-        return;
-    };
-    let vector_type =
-        quote_qualified_identifier(ns.as_str(), "vector");
-    let ns_ident = quote_identifier(&ns);
-
-    for (opclass, op) in [
-        ("vector_cosine_ops", "<=>"),
-        ("vector_l2_ops", "<->"),
-        ("vector_ip_ops", "<#>"),
-    ] {
-        if opclass_exists(opclass) {
-            continue;
-        }
-        Spi::run(&format!(
-            "CREATE OPERATOR CLASS {opclass} FOR TYPE {vector_type} \
-             USING cubelet AS OPERATOR 1 {ns_ident}.{op} \
-             ({vector_type}, {vector_type}) FOR ORDER BY float_ops"
-        ))
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to create operator class \
-                 {opclass}: {e}"
-            )
-        });
-        made.push(opclass);
-    }
-
-    // Filter-column opclasses — pg_catalog types/operators only, no
-    // pgvector qualification needed. One family for the three int
-    // widths so the cross-type `=` operators below are usable as
-    // index quals.
-    let new_family = !opfamily_exists("integer_ops");
-    if new_family {
-        Spi::run("CREATE OPERATOR FAMILY integer_ops USING cubelet")
-            .unwrap_or_else(|e| {
-                // internal
-                error!(
-                    "pg_cubelet: failed to create operator family \
-                     integer_ops: {e}"
-                )
-            });
-        made.push("integer_ops");
-    }
-    for (opclass, ty) in [
-        ("int2_ops", "int2"),
-        ("int4_ops", "int4"),
-        ("int8_ops", "int8"),
-    ] {
-        if opclass_exists(opclass) {
-            continue;
-        }
-        Spi::run(&format!(
-            "CREATE OPERATOR CLASS {opclass} DEFAULT FOR TYPE {ty} \
-             USING cubelet FAMILY integer_ops AS OPERATOR 1 = \
-             ({ty}, {ty})"
-        ))
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to create operator class \
-                 {opclass}: {e}"
-            )
-        });
-        made.push(opclass);
-    }
-    if new_family {
-        Spi::run(
-            "ALTER OPERATOR FAMILY integer_ops USING cubelet ADD \
-             OPERATOR 1 = (int2, int4), OPERATOR 1 = (int2, int8), \
-             OPERATOR 1 = (int4, int2), OPERATOR 1 = (int4, int8), \
-             OPERATOR 1 = (int8, int2), OPERATOR 1 = (int8, int4)",
-        )
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to add cross-type integer \
-                 operators: {e}"
-            )
-        });
-    }
-    if !opclass_exists("text_ops") {
-        Spi::run(
-            "CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text \
-             USING cubelet AS OPERATOR 1 = (text, text)",
-        )
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to create operator class \
-                 text_ops: {e}"
-            )
-        });
-        made.push("text_ops");
-    }
-    join_extension(&made);
-}
-
-fn opclass_exists(name: &str) -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM
-                    pg_catalog.pg_opclass AS c
-                JOIN
-                    pg_catalog.pg_am AS a
-                    ON a.oid = c.opcmethod
-                WHERE
-                    a.amname = 'cubelet'
-                    AND c.opcname = $1
-                    AND pg_catalog.pg_opclass_is_visible(c.oid)
-            )
-        "#,
-        &[name.into()],
-    )
-    .expect("pg_cubelet: operator class lookup failed")
-    .unwrap_or(false)
-}
-
-fn opfamily_exists(name: &str) -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM
-                    pg_catalog.pg_opfamily AS f
-                JOIN
-                    pg_catalog.pg_am AS a
-                    ON a.oid = f.opfmethod
-                WHERE
-                    a.amname = 'cubelet'
-                    AND f.opfname = $1
-                    AND pg_catalog.pg_opfamily_is_visible(f.oid)
-            )
-        "#,
-        &[name.into()],
-    )
-    .expect("pg_cubelet: operator family lookup failed")
-    .unwrap_or(false)
-}
-
-/// Makes the operator classes and families named `names` members of
-/// the extension. The extension's own script does that for what it
-/// creates; a call from anywhere else (the event trigger, the remedy
-/// by hand) has to, or a dump would carry them and a restore would
-/// meet them twice.
-fn join_extension(names: &[&str]) {
-    if names.is_empty() || crate::pg::creating_extension() {
-        return;
-    }
-    let names: Vec<String> =
-        names.iter().map(|name| name.to_string()).collect();
-    let loose: Vec<(String, String, String)> = Spi::connect(
-        |client| {
-            client
-                .select(
-                    r#"
-                        SELECT
-                            'OPERATOR CLASS' AS kind,
-                            n.nspname::TEXT AS schema,
-                            c.opcname::TEXT AS name
-                        FROM
-                            pg_catalog.pg_opclass AS c
-                        JOIN
-                            pg_catalog.pg_am AS a
-                            ON a.oid = c.opcmethod
-                        JOIN
-                            pg_catalog.pg_namespace AS n
-                            ON n.oid = c.opcnamespace
-                        WHERE
-                            a.amname = 'cubelet'
-                            AND c.opcname = ANY ($1)
-                            AND pg_catalog.pg_opclass_is_visible(
-                                c.oid)
-                            AND NOT EXISTS (
-                                    SELECT 1
-                                    FROM pg_catalog.pg_depend AS d
-                                    WHERE
-                                        d.classid =
-                                        'pg_catalog.pg_opclass'::REGCLASS
-                                        AND d.objid = c.oid
-                                        AND d.deptype = 'e'
-                                )
-                        UNION ALL
-                        SELECT
-                            'OPERATOR FAMILY',
-                            n.nspname::TEXT,
-                            f.opfname::TEXT
-                        FROM
-                            pg_catalog.pg_opfamily AS f
-                        JOIN
-                            pg_catalog.pg_am AS a
-                            ON a.oid = f.opfmethod
-                        JOIN
-                            pg_catalog.pg_namespace AS n
-                            ON n.oid = f.opfnamespace
-                        WHERE
-                            a.amname = 'cubelet'
-                            AND f.opfname = ANY ($1)
-                            AND pg_catalog.pg_opfamily_is_visible(
-                                f.oid)
-                            AND NOT EXISTS (
-                                    SELECT 1
-                                    FROM pg_catalog.pg_depend AS d
-                                    WHERE
-                                        d.classid =
-                                        'pg_catalog.pg_opfamily'::REGCLASS
-                                        AND d.objid = f.oid
-                                        AND d.deptype = 'e'
-                                )
-                    "#,
-                    None,
-                    &[names.into()],
-                )
-                .expect(
-                    "pg_cubelet: operator class membership query \
-                     failed",
-                )
-                .map(|row| {
-                    let text = |column: &str| {
-                        row.get_by_name::<String, _>(column)
-                            .expect(
-                                "pg_cubelet: operator class \
-                                 membership column",
-                            )
-                            .expect(
-                                "pg_cubelet: operator class \
-                                 membership column is NOT NULL",
-                            )
-                    };
-                    (text("kind"), text("schema"), text("name"))
-                })
-                .collect()
-        },
-    );
-    for (kind, schema, name) in loose {
-        let object = quote_qualified_identifier(&schema, &name);
-        Spi::run(&format!(
-            "ALTER EXTENSION pg_cubelet ADD {kind} {object} USING \
-             cubelet"
-        ))
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to add {kind} {object} to the \
-                 extension: {e}"
-            )
-        });
-    }
-}
-
-// An event trigger runs the opclass installation when `vector` is
-// created after pg_cubelet, the order `pg_restore` uses (extensions
-// in name order): the dump leaves the opclasses out (they
-// are extension members) and the restore of an index that names one
-// fails without them. `SECURITY DEFINER` because `CREATE EXTENSION
-// vector` is open to a database owner and `CREATE OPERATOR CLASS` is
-// not; a failure is a WARNING, never a failed `CREATE EXTENSION
-// vector`. The opclasses go where `CREATE EXTENSION pg_cubelet` put
-// them: its own schema.
-extension_sql!(
-    r#"
-        CREATE FUNCTION cubelet._on_create_vector ()
-            RETURNS event_trigger
-            LANGUAGE plpgsql
-            SECURITY DEFINER
-            SET search_path = pg_catalog, pg_temp
-            AS $$
-        DECLARE
-            v_schema text;
-        BEGIN
-            IF NOT EXISTS (
-                SELECT
-                    1
-                FROM
-                    pg_event_trigger_ddl_commands ()
-                WHERE
-                    command_tag = 'CREATE EXTENSION'
-                    AND object_identity = 'vector') THEN
-                RETURN;
-            END IF;
-            SELECT
-                n.nspname
-            INTO
-                v_schema
-            FROM
-                pg_extension e
-                JOIN pg_namespace n ON n.oid = e.extnamespace
-            WHERE
-                e.extname = 'pg_cubelet';
-            PERFORM
-                set_config('search_path', quote_ident(v_schema) ||
-                    ', pg_temp', TRUE);
-            BEGIN
-                PERFORM
-                    cubelet._install_opclasses ();
-            EXCEPTION
-                WHEN OTHERS THEN
-                    RAISE WARNING
-                        'pg_cubelet: could not create the access '
-                        'method opclasses (%) - run SELECT '
-                        'cubelet._install_opclasses() as a superuser',
-                        SQLERRM;
-            END;
-        END;
-
-        $$;
-
-        REVOKE EXECUTE ON FUNCTION cubelet._on_create_vector () FROM
-            PUBLIC;
-
-        CREATE EVENT TRIGGER pg_cubelet_on_create_vector ON
-            ddl_command_end
-            WHEN TAG IN ('CREATE EXTENSION')
-                EXECUTE FUNCTION cubelet._on_create_vector ();
-    "#,
-    name = "pg_cubelet_am_create_vector",
-    requires = [cubelet, install_opclasses],
-);
-
-extension_sql!(
-    "SELECT cubelet._install_opclasses();",
-    name = "pg_cubelet_am_opclasses",
-    requires = [cubelet, am_handler, install_opclasses],
-);
-
 // ---------------------------------------------------------------------------
 // ambuild / ambuildempty
 // ---------------------------------------------------------------------------
-
-/// Maps the exact opclass a `CREATE INDEX ... USING cubelet (col
-/// <opclass>)` statement named to a metric
-/// (`catalog::index_first_opclass_name`).
-fn metric_for_opclass(
-    opclass: &str
-) -> crate::engine::metric::Metric {
-    let metric = match opclass {
-        "vector_cosine_ops" => "cosine",
-        "vector_l2_ops" => "l2",
-        "vector_ip_ops" => "ip",
-        other => errors::unsupported(format!(
-            "pg_cubelet: operator class '{other}' is not supported \
-             by the pg_cubelet access method"
-        ))
-        .hint(
-            "use vector_cosine_ops, vector_l2_ops, or vector_ip_ops",
-        )
-        .raise(),
-    };
-    crate::engine::metric::Metric::from_opclass_metric(metric)
-}
-
-/// Rejects a text/varchar filter column whose collation is
-/// nondeterministic (`is_deterministic = false`, from
-/// `pg_sys::get_collation_isdeterministic`) — see the call site in
-/// [`ambuild`] for why. Split out as a plain, pg_sys-free function so
-/// a `#[pg_test]` can drive both outcomes directly with a synthetic
-/// bool: this machine's Postgres build is configured `--without-icu`
-/// (`pg_config --configure`), and nondeterministic collations are an
-/// ICU-only feature (confirmed by hand: `CREATE COLLATION ...
-/// (provider = libc, deterministic = false)` raises "nondeterministic
-/// collations not supported with this provider" on this build) — so
-/// no real nondeterministic collation can be created here to exercise
-/// `get_collation_isdeterministic` end to end. The DDL-time code path
-/// that calls this (`ambuild`) is instead covered end to end for the
-/// deterministic (default-collation) case, which every existing
-/// text-filter test already exercises.
-pub(crate) fn reject_nondeterministic_filter_collation(
-    is_deterministic: bool,
-    column: &str,
-    display: &str,
-) {
-    if !is_deterministic {
-        errors::unsupported(format!(
-            "pg_cubelet: filter column \"{column}\" of {display} \
-             uses a nondeterministic collation"
-        ))
-        .hint(
-            "a pg_cubelet filter column's stored value is a hash of \
-             its exact bytes, and nondeterministic collation \
-             equality (\"equal but not byte-identical\", e.g. ICU \
-             case/accent-insensitive) can never be honored by a \
-             byte hash; use a deterministic collation (the default, \
-             or any COLLATE without ICU's deterministic=false)",
-        )
-        .raise();
-    }
-}
-
-/// The optional filter key (index column 2) of the index being built,
-/// validated at DDL time with the exact failure named: a plain column
-/// (no expression) of a supported equality-filterable type.
-/// `f_attnum` is its heap attnum (`Some(0)` for an expression),
-/// `None` for an index without one.
-fn validate_filter_column(
-    heap_relid: pg_sys::Oid,
-    f_attnum: Option<i16>,
-    columns: &[catalog::ColumnCatalog],
-    display: &str,
-) -> Option<crate::engine::build::FilterSpec> {
-    let f_attnum = f_attnum?;
-    if f_attnum <= 0 {
-        errors::unsupported(
-            "pg_cubelet: a pg_cubelet filter column must be a plain \
-             column, not an expression",
-        )
-        .hint("index a plain column, not an expression")
-        .raise();
-    }
-    let fcol = columns
-        .iter()
-        .find(|c| c.attnum == f_attnum)
-        .unwrap_or_else(|| {
-            // internal
-            error!("pg_cubelet: filter column not found on {display}")
-        });
-    let kind = match fcol.type_name.as_str() {
-        "int2" => FilterKind::Int2,
-        "int4" => FilterKind::Int4,
-        "int8" => FilterKind::Int8,
-        "text" | "varchar" => {
-            // A pg_cubelet filter column's stored value
-            // is a hash of its exact bytes (`pages::fnv1a64`),
-            // checked for equality against another hash. A
-            // *nondeterministic* collation (ICU's `deterministic
-            // = false`, e.g. case/accent-insensitive) can make
-            // SQL `=` true for two byte-different strings —
-            // semantics no byte hash can ever honor — so mode L's
-            // "recall 1.0 by construction" guarantee and mode
-            // H's in-loop filter would both silently drop rows
-            // Postgres considers matches. Rejected here, at
-            // CREATE INDEX time, rather than discovered as a
-            // missing row later.
-            let is_deterministic =
-                crate::pg::collation_is_deterministic(
-                    crate::pg::column_collation(heap_relid, f_attnum),
-                );
-            reject_nondeterministic_filter_collation(
-                is_deterministic,
-                &fcol.name,
-                display,
-            );
-            FilterKind::Text
-        }
-        other => SqlError::new(
-            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-            format!(
-                "pg_cubelet: filter column \"{}\" of {display} has \
-                 type {other}",
-                fcol.name
-            ),
-        )
-        .hint(
-            "a pg_cubelet filter column must be smallint, integer, \
-             bigint, text, or varchar",
-        )
-        .raise(),
-    };
-    Some(crate::engine::build::FilterSpec {
-        heap_attnum: f_attnum,
-        kind,
-    })
-}
-
-const VECTOR_DATUM_HEADER_BYTES: usize = 8;
-const PLAIN_ROW_BUDGET_BYTES: usize = 8_000;
-
-/// The storage name to put in the notice when `STORAGE PLAIN` would
-/// keep a `vector(dim)` column inline: the column is allowed out of
-/// line (EXTENDED or EXTERNAL, pgvector's default), the datum is wide
-/// enough to be moved there, and a PLAIN row still fits one page.
-/// MAIN stays inline already.
-fn plain_storage_advice(
-    storage: char,
-    dim: usize,
-) -> Option<&'static str> {
-    let name = match storage {
-        'x' => "EXTENDED",
-        'e' => "EXTERNAL",
-        _ => return None,
-    };
-    let datum_bytes = VECTOR_DATUM_HEADER_BYTES + 4 * dim;
-    (dim > crate::engine::cost::TOAST_DIM_THRESHOLD as usize
-        && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
-        .then_some(name)
-}
-
-fn notice_if_plain_storage_would_help(
-    relid: pg_sys::Oid,
-    schema: &str,
-    table: &str,
-    column: &str,
-    dimension: usize,
-) {
-    let Some(storage) = catalog::column_storage(relid, column)
-        .and_then(|storage| plain_storage_advice(storage, dimension))
-    else {
-        return;
-    };
-    let table = pgrx::spi::quote_qualified_identifier(schema, table);
-    let column = pgrx::spi::quote_identifier(column);
-    pgrx::pg_sys::panic::ErrorReport::new(
-        PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-        format!(
-            "pg_cubelet: {table}.{column} is stored out of line \
-             (STORAGE {storage}), so every rescored row costs a \
-             TOAST fetch; keep the {}-byte vector inline with: \
-             ALTER TABLE {table} ALTER COLUMN {column} SET STORAGE \
-             PLAIN",
-            VECTOR_DATUM_HEADER_BYTES + 4 * dimension
-        ),
-        pgrx::function_name!(),
-    )
-    .set_detail(
-        "measured on an r6id.4xlarge at 1M x 768d: about 0.65 ms \
-         less per 200-row rescore (2.96 to 2.29 ms per query at 20 \
-         lists)",
-    )
-    .set_hint(format!(
-        "existing rows move inline when the table is rewritten: \
-         VACUUM FULL {table}. A row must fit one 8 KB page: about \
-         2,000 dimensions at most, fewer next to other wide columns."
-    ))
-    .report(pgrx::PgLogLevel::NOTICE);
-}
 
 /// Builds a native index (`engine::build::ambuild_local`) after
 /// checking the shape `CREATE INDEX` asked for: one vector column of
@@ -713,173 +129,18 @@ unsafe extern "C-unwind" fn ambuild(
     // SAFETY: Postgres hands `ambuild` the open, locked table and
     // index and their `IndexInfo`.
     unsafe {
-        let heap_relid = (*heap).rd_id;
-        let index_relid = (*index).rd_id;
-
-        // Composite-key shape: one vector column, then AT MOST one
-        // filter column (`amcanmulticol`). `ii_NumIndexAttrs` equals
-        // `ii_NumIndexKeyAttrs` here (`amcaninclude = false` rejects
-        // INCLUDE columns before ambuild ever runs).
-        let n_key_atts = (*index_info).ii_NumIndexKeyAttrs;
-        if !(1..=2).contains(&n_key_atts) {
-            errors::invalid(format!(
-                "pg_cubelet: the pg_cubelet access method supports \
-                 one vector column plus at most one filter column, \
-                 got {n_key_atts} columns"
-            ))
-            .hint(
-                "CREATE INDEX ... USING cubelet (embedding \
-                 <opclass>[, filter_column])",
-            )
-            .raise();
-        }
-        let attnum = (*index_info).ii_IndexAttrNumbers[0];
-        if attnum <= 0 {
-            errors::unsupported(
-                "pg_cubelet: the pg_cubelet access method only \
-                 supports a plain indexed column, not an expression",
-            )
-            .hint("index a plain column, not an expression")
-            .raise();
-        }
-        // Partial indexes: `ii_Predicate` is never evaluated — the
-        // build and `aminsert` index every row regardless of
-        // any `WHERE` clause — so a `CREATE INDEX ... WHERE
-        // ...` would silently behave as a full index while
-        // looking like a partial one. Rejected at DDL time.
-        if !(*index_info).ii_Predicate.is_null() {
-            errors::unsupported(
-                "pg_cubelet: partial indexes (CREATE INDEX ... \
-                 WHERE ...) are not supported by the pg_cubelet \
-                 access method",
-            )
-            .hint(
-                "drop the WHERE clause: the predicate would never \
-                 actually be evaluated",
-            )
-            .raise();
-        }
-
-        let (schema, table) = catalog::resolve_table_name(heap_relid)
-            .unwrap_or_else(|| {
-                // internal
-                error!(
-                    "pg_cubelet: could not resolve the indexed \
-                     table's name"
-                )
-            });
-        let display = format!("{schema}.{table}");
-
-        let columns = catalog::all_columns(heap_relid);
-        let column = columns
-            .iter()
-            .find(|c| c.attnum == attnum)
-            .unwrap_or_else(|| {
-                // internal
-                error!(
-                    "pg_cubelet: indexed column not found on \
-                     {display}"
-                )
-            });
-        if column.type_name != "vector" {
-            // The column-order hint only when the vector column is
-            // the second one; a domain over vector, say,
-            // is first and gets the general hint.
-            let second_is_vector = n_key_atts == 2 && {
-                let second = (*index_info).ii_IndexAttrNumbers[1];
-                columns.iter().any(|c| {
-                    c.attnum == second && c.type_name == "vector"
-                })
-            };
-            if second_is_vector {
-                SqlError::new(
-                    PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                    format!(
-                        "pg_cubelet: column \"{}\" of {display} has \
-                         type {}, not vector",
-                        column.name, column.type_name
-                    ),
-                )
-                .hint(
-                    "a pg_cubelet index's FIRST column must be the \
-                     vector column; the filter column comes second",
-                )
-                .raise();
-            }
-            SqlError::new(
-                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                format!(
-                    "pg_cubelet: column \"{}\" of {display} has \
-                     type {}, not vector",
-                    column.name, column.type_name
-                ),
-            )
-            .hint(
-                "index a vector(n) column, or ALTER TABLE ... ALTER \
-                 COLUMN ... TYPE vector(n) first",
-            )
-            .raise();
-        }
-        let dimension =
-            catalog::vector_dimension(heap_relid, &column.name);
-        if dimension <= 0 {
-            SqlError::new(
-                PgSqlErrorCode::ERRCODE_INVALID_TABLE_DEFINITION,
-                format!(
-                    "pg_cubelet: column \"{}\" of {display} has an \
-                     undeclared vector dimension",
-                    column.name
-                ),
-            )
-            .hint("declare it as vector(n), e.g. vector(1536)")
-            .raise();
-        }
-
-        let opclass = catalog::index_first_opclass_name(index_relid)
-            .unwrap_or_else(|| {
-                // internal
-                error!(
-                    "pg_cubelet: could not resolve {display}'s \
-                     operator class"
-                )
-            });
-        let metric = metric_for_opclass(&opclass);
-
-        // `CREATE INDEX CONCURRENTLY`/`REINDEX ... CONCURRENTLY`
-        // stays rejected — see `engine::vacuum`'s module docstring
-        // ("the CIC/RIC decision") for the full verdict; briefly: (1)
-        // a FLAT index stores no TIDs, so `validate_index`'s
-        // enumerate-and-diff protocol degenerates — it would see zero
-        // index TIDs, believe every heap row is missing, and
-        // "re-insert" all of them (correct results only by accident
-        // of the flat scan reading the heap, with the staleness
-        // counter inflated to the whole table); (2) the
-        // snapshot-window interplay between the k-means training set
-        // and the catch-up inserts is unvalidated. Honest rejection
-        // beats subtle corruption.
-        if (*index_info).ii_Concurrent {
-            errors::unsupported(
-                "pg_cubelet: CREATE INDEX CONCURRENTLY / REINDEX \
-                 CONCURRENTLY is not supported for a pg_cubelet \
-                 index",
-            )
-            .hint("use a plain CREATE INDEX/REINDEX instead")
-            .raise();
-        }
-        // The optional filter key column: validated at DDL time.
-        let filter = validate_filter_column(
-            heap_relid,
-            (n_key_atts == 2)
-                .then(|| (*index_info).ii_IndexAttrNumbers[1]),
-            &columns,
-            &display,
-        );
-        notice_if_plain_storage_would_help(
-            heap_relid,
-            &schema,
-            &table,
-            &column.name,
-            dimension as usize,
+        let info = &*index_info;
+        let n_key_atts =
+            usize::try_from(info.ii_NumIndexKeyAttrs).unwrap_or(0);
+        let checked = build_checks::check(
+            (*heap).rd_id,
+            (*index).rd_id,
+            &build_checks::Shape {
+                key_columns: &info.ii_IndexAttrNumbers[..n_key_atts
+                    .min(info.ii_IndexAttrNumbers.len())],
+                partial: !info.ii_Predicate.is_null(),
+                concurrent: info.ii_Concurrent,
+            },
         );
         let opts =
             crate::engine::options::effective(Index::from_raw(index));
@@ -888,11 +149,11 @@ unsafe extern "C-unwind" fn ambuild(
                 heap,
                 index,
                 index_info,
-                attnum,
-                dimension as u32,
-                metric,
+                checked.attnum,
+                checked.dimension,
+                checked.metric,
                 &opts,
-                filter,
+                checked.filter,
             );
         let res = pg_sys::palloc0(std::mem::size_of::<
             pg_sys::IndexBuildResult,
@@ -908,20 +169,16 @@ unsafe extern "C-unwind" fn ambuild(
 /// to reset the index after a crash restart) — `index.c`'s
 /// `index_build` already `smgrcreate`s/`log_smgrcreate`s that fork
 /// before calling this, exactly mirroring how it drives `ambuild`'s
-/// own `MAIN_FORKNUM` write. Writing to `MAIN_FORKNUM` here (as this
-/// used to, unconditionally) would leave an unlogged pg_cubelet-AM
-/// index with an empty `INIT_FORKNUM`, so `CREATE INDEX` itself would
-/// look fine but the index would silently revert to zero pages on the
-/// next crash restart. Matches contrib/bloom's own `blbuildempty` ->
-/// `BloomInitMetapage(index, INIT_FORKNUM)`.
+/// own `MAIN_FORKNUM` write. Writing to `MAIN_FORKNUM` here would
+/// leave an unlogged index with an empty `INIT_FORKNUM`, reverting it
+/// to zero pages on the next crash restart. Matches contrib/bloom's
+/// own `blbuildempty` -> `BloomInitMetapage(index, INIT_FORKNUM)`.
 ///
 /// Goes through [`metapage::write_init_fork_direct`], **never**
-/// [`metapage::write`] — that function's own docstring is the
-/// fix for a real bug this used to have: routing this write through
-/// `GenericXLog` (as `write` does, for `MAIN_FORKNUM`) silently drops
-/// its WAL record for exactly the unlogged relations `ambuildempty`
-/// exists to serve, which corrupts every such index across the very
-/// first crash after it's created.
+/// [`metapage::write`]: `GenericXLog` (as `write` uses, for
+/// `MAIN_FORKNUM`) drops the WAL record of an unlogged relation, the
+/// only kind `ambuildempty` serves, so the index would be corrupt
+/// after the first crash.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     // SAFETY: Postgres hands `ambuildempty` the new index, open and
@@ -1524,34 +781,3 @@ unsafe extern "C-unwind" fn amgettuple(
 /// callback later fires on the ordinary (non-error) path too.
 #[pg_guard]
 unsafe extern "C-unwind" fn amendscan(_scan: pg_sys::IndexScanDesc) {}
-
-#[cfg(test)]
-mod tests {
-    use super::plain_storage_advice;
-
-    #[test]
-    fn external_and_extended_vectors_of_toasted_width_get_advice() {
-        assert_eq!(plain_storage_advice('e', 768), Some("EXTERNAL"));
-        assert_eq!(plain_storage_advice('x', 1536), Some("EXTENDED"));
-    }
-
-    #[test]
-    fn plain_and_main_columns_get_none() {
-        assert_eq!(plain_storage_advice('p', 768), None);
-        assert_eq!(plain_storage_advice('m', 768), None);
-    }
-
-    #[test]
-    fn a_vector_below_the_toast_threshold_is_inline_anyway() {
-        assert_eq!(plain_storage_advice('e', 128), None);
-        assert_eq!(plain_storage_advice('e', 500), None);
-        assert_eq!(plain_storage_advice('e', 501), Some("EXTERNAL"));
-    }
-
-    #[test]
-    fn a_vector_that_cannot_share_a_page_with_a_row_gets_none() {
-        assert_eq!(plain_storage_advice('e', 1997), Some("EXTERNAL"));
-        assert_eq!(plain_storage_advice('e', 1998), None);
-        assert_eq!(plain_storage_advice('e', 3072), None);
-    }
-}

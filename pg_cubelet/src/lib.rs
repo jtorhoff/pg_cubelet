@@ -1,6 +1,7 @@
 use pgrx::prelude::*;
 
 mod am;
+mod build_checks;
 mod catalog;
 mod comments;
 mod create_index;
@@ -10,6 +11,7 @@ mod errors;
 mod guard;
 mod gucs;
 mod maintain;
+mod opclass;
 mod pg;
 mod vector;
 mod worker;
@@ -396,7 +398,7 @@ mod cubelet {
     }
 }
 
-// House pattern for `_`-prefixed internals (`am.rs`'s
+// House pattern for `_`-prefixed internals (`opclass.rs`'s
 // `_on_create_vector`): `_debug_local_list_pages` walks every list
 // page of an index — read-only, but it exposes per-record TIDs
 // (row-existence metadata) for ANY pg_cubelet index in the

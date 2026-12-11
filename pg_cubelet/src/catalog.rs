@@ -123,8 +123,8 @@ pub(crate) fn vector_dimension(
 
 /// The opclass name attached to `index_relid`'s first (and, for
 /// `pg_cubelet` access-method indexes, only) key column — used by
-/// `am::ambuild` to derive the metric from the exact opclass the
-/// `CREATE INDEX ... USING cubelet (col <opclass>)` statement
+/// `build_checks::check` to derive the metric from the exact opclass
+/// the `CREATE INDEX ... USING cubelet (col <opclass>)` statement
 /// specified, keyed by the index's own oid, so it's unambiguous for
 /// the one index `ambuild` is actually building.
 pub(crate) fn index_first_opclass_name(

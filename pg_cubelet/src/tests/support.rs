@@ -191,7 +191,7 @@ fn run_sql(sql: &str) {
 }
 
 /// `cubelet._install_opclasses` only creates the AM's opclasses
-/// once pgvector is actually present (`am::install_opclasses`'s
+/// once pgvector is actually present (`opclass::install_opclasses`'s
 /// rustdoc — it's a `WARNING`-and-skip no-op at `CREATE EXTENSION
 /// pg_cubelet` time otherwise, unlike this test binary's shared,
 /// one-time extension bootstrap, which necessarily runs before

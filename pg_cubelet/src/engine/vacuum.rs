@@ -64,10 +64,11 @@
 //!    fine, IVF assignment is approximate anyway, but "plausibly"
 //!    isn't a crash matrix).
 //!
-//! `am::ambuild` therefore rejects `index_info->ii_Concurrent` up
-//! front, with a clear error naming the remedy (plain `CREATE
-//! INDEX`/`REINDEX`, which take the required exclusive lock instead).
-//! Honest rejection beats subtle corruption.
+//! `build_checks::check` therefore rejects
+//! `index_info->ii_Concurrent` up front, with a clear error naming
+//! the remedy (plain `CREATE INDEX`/`REINDEX`, which take the
+//! required exclusive lock instead). Honest rejection beats subtle
+//! corruption.
 
 #![forbid(unsafe_code)]
 
