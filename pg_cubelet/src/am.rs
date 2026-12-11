@@ -129,6 +129,7 @@ CREATE ACCESS METHOD cubelet TYPE INDEX HANDLER cubelet._am_handler;
 fn am_handler(
     _fcinfo: pg_sys::FunctionCallInfo
 ) -> PgBox<pg_sys::IndexAmRoutine> {
+    // SAFETY: a node of the size and tag Postgres expects.
     let mut r = unsafe {
         PgBox::<pg_sys::IndexAmRoutine>::alloc_node(
             pg_sys::NodeTag::T_IndexAmRoutine,
@@ -583,6 +584,8 @@ extension_sql!(
 /// Parses a pgvector `vector` datum: varlena header (4B), int16 dim,
 /// int16 unused, then `dim` `f32`s.
 pub(crate) unsafe fn parse_vector(d: pg_sys::Datum) -> Vec<f32> {
+    // SAFETY: the caller's: `d` is a non-NULL `vector` datum, whose
+    // detoasted form holds `dim` floats after its 8-byte header.
     unsafe {
         let v = pg_sys::pg_detoast_datum(
             d.cast_mut_ptr::<pg_sys::varlena>(),
@@ -801,6 +804,8 @@ unsafe extern "C-unwind" fn ambuild(
     index: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,
 ) -> *mut pg_sys::IndexBuildResult {
+    // SAFETY: Postgres hands `ambuild` the open, locked table and
+    // index and their `IndexInfo`.
     unsafe {
         let heap_relid = (*heap).rd_id;
         let index_relid = (*index).rd_id;
@@ -1013,6 +1018,8 @@ unsafe extern "C-unwind" fn ambuild(
 /// first crash after it's created.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
+    // SAFETY: Postgres hands `ambuildempty` the new index, open and
+    // exclusively locked.
     unsafe {
         // Mirrors whatever `ambuild` just wrote to `MAIN_FORKNUM`
         // (mode, metric, dimension, heap attnum — and the filter
@@ -1072,6 +1079,8 @@ unsafe extern "C-unwind" fn aminsert(
     _index_unchanged: bool,
     _index_info: *mut pg_sys::IndexInfo,
 ) -> bool {
+    // SAFETY: Postgres hands `aminsert` the open index and one value
+    // and null flag per index column.
     unsafe {
         if *isnull {
             return false;
@@ -1127,6 +1136,8 @@ unsafe extern "C-unwind" fn ambulkdelete(
     callback: pg_sys::IndexBulkDeleteCallback,
     callback_state: *mut c_void,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
+    // SAFETY: Postgres hands `ambulkdelete` its vacuum info, its
+    // stats or NULL, and its callback with that callback's state.
     unsafe {
         let stats = ensure_stats(stats);
         let index = Index::from_raw((*info).index);
@@ -1168,6 +1179,8 @@ pub(crate) unsafe fn guarded_callback(
     ) -> bool,
     state: *mut std::ffi::c_void,
 ) -> impl FnMut(pg_sys::ItemPointerData) -> bool {
+    // SAFETY: the caller's: `callback` and `state` are Postgres's
+    // pair.
     move |mut tid| unsafe {
         pg_sys::ffi::pg_guard_ffi_boundary(|| {
             callback(&mut tid, state)
@@ -1180,6 +1193,8 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
     info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
+    // SAFETY: Postgres hands `amvacuumcleanup` its vacuum info and
+    // its stats or NULL.
     unsafe {
         // Cleanup does nothing for any index but must say, once per
         // VACUUM, that it skips a native index below format 3
@@ -1196,6 +1211,7 @@ unsafe fn ensure_stats(
     stats: *mut pg_sys::IndexBulkDeleteResult
 ) -> *mut pg_sys::IndexBulkDeleteResult {
     if stats.is_null() {
+        // SAFETY: a zeroed allocation of the struct's size.
         unsafe {
             pg_sys::palloc0(std::mem::size_of::<
                 pg_sys::IndexBulkDeleteResult,
@@ -1269,6 +1285,8 @@ unsafe extern "C-unwind" fn amcostestimate(
     index_correlation: *mut f64,
     index_pages: *mut f64,
 ) {
+    // SAFETY: Postgres hands `amcostestimate` its planner state and
+    // output pointers.
     unsafe {
         *index_selectivity = 1.0;
         *index_correlation = 0.0;
@@ -1394,9 +1412,11 @@ unsafe fn planned_key_value(
     use pg_sys::NodeTag::{T_Const, T_OpExpr, T_RelabelType};
     use pg_sys::PgNode;
     use pgrx::PgList;
+    // SAFETY: `node` comes from the planner's clause lists.
     let is_a = |node: *mut pg_sys::Node, tag| unsafe {
         pg_sys::Node::is_a_ptr(node, tag)
     };
+    // SAFETY: the caller's: `path` is the planner's index path.
     unsafe {
         let mut value = None;
         for clause in PgList::<pg_sys::IndexClause>::from_pg(
@@ -1453,6 +1473,7 @@ unsafe extern "C-unwind" fn amoptions(
     reloptions: pg_sys::Datum,
     validate: bool,
 ) -> *mut pg_sys::bytea {
+    // SAFETY: what Postgres handed `amoptions`.
     unsafe { crate::local::options::amoptions(reloptions, validate) }
 }
 
@@ -1473,6 +1494,7 @@ unsafe extern "C-unwind" fn ambeginscan(
     nkeys: std::ffi::c_int,
     norderbys: std::ffi::c_int,
 ) -> pg_sys::IndexScanDesc {
+    // SAFETY: Postgres hands `ambeginscan` the open, locked index.
     unsafe {
         // Exactly one ORDER BY operator, always — the vector
         // opclasses define a single ordering operator, and
@@ -1527,6 +1549,8 @@ unsafe extern "C-unwind" fn amrescan(
     orderbys: pg_sys::ScanKey,
     _norderbys: std::ffi::c_int,
 ) {
+    // SAFETY: Postgres hands `amrescan` the scan `ambeginscan` made
+    // and key arrays as long as its key counts.
     unsafe {
         // The filter-column equality scankey arrives here — copied
         // into the scan's own keyData exactly like the orderbys
@@ -1558,6 +1582,8 @@ unsafe extern "C-unwind" fn amgettuple(
     scan: pg_sys::IndexScanDesc,
     _direction: pg_sys::ScanDirection::Type,
 ) -> bool {
+    // SAFETY: the scan `ambeginscan` made, whose `opaque` is its
+    // `LocalScanState`.
     unsafe {
         let st = &mut *((*scan).opaque
             as *mut crate::local::scan::LocalScanState);

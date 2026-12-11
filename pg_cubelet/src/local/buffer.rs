@@ -133,6 +133,8 @@ impl<'rel> Index<'rel> {
     /// No other backend extends the relation meanwhile: the caller's
     /// lock excludes them (`CREATE INDEX` on a new relation).
     pub(crate) unsafe fn extend_unshared(self) -> PageBuf {
+        // SAFETY: the caller's: no other backend extends the
+        // relation.
         unsafe {
             self.extend_with(
                 pg_sys::ExtendBufferedFlags::EB_SKIP_EXTENSION_LOCK,
@@ -482,6 +484,8 @@ pub(crate) fn try_write<const N: usize, T, E>(
 /// # Safety
 /// `page` is a whole page that stays valid while the slice is used.
 unsafe fn contents_of<'a>(page: pg_sys::Page) -> &'a [u8] {
+    // SAFETY: the caller's: a whole page, valid while the slice
+    // lives; its body is that many bytes.
     unsafe {
         std::slice::from_raw_parts(
             pg_sys::PageGetContents(page) as *const u8,
@@ -494,6 +498,7 @@ unsafe fn contents_of<'a>(page: pg_sys::Page) -> &'a [u8] {
 /// As [`contents_of`], and nothing else refers to the page's body
 /// while the slice is used.
 unsafe fn contents_of_mut<'a>(page: pg_sys::Page) -> &'a mut [u8] {
+    // SAFETY: as `contents_of`, and the caller's exclusive access.
     unsafe {
         std::slice::from_raw_parts_mut(
             pg_sys::PageGetContents(page) as *mut u8,

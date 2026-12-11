@@ -2,6 +2,8 @@
 //! check. Runs as the caller and never raises for something it can
 //! report; what the caller cannot see is a `warn`, not a `fail`.
 
+#![forbid(unsafe_code)]
+
 use pgrx::{pg_sys, spi::Spi};
 
 use crate::{AUTO_MAINTAIN, WORKER_ENABLED, local::metapage, worker};

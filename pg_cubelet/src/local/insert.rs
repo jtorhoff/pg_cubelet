@@ -125,6 +125,8 @@
 //! bulk INSERT (e.g. caching it keyed by `(seed, dim)`)
 //! is a later optimization; correctness first.
 
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 
 use pgrx::prelude::*;

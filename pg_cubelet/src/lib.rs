@@ -713,6 +713,7 @@ mod tests {
         }
         // SAFETY: a backend global, on this thread.
         let restore = Restore(unsafe { pg_sys::emit_log_hook });
+        // SAFETY: as above.
         unsafe { pg_sys::emit_log_hook = Some(hook) };
         let result = f();
         drop(restore);
@@ -10035,6 +10036,8 @@ mod tests {
         }
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::RowExclusiveLock as pg_sys::LOCKMODE;
+        // SAFETY: opened and closed here under one lock; `info` is
+        // zeroed but for the fields `index_bulk_delete` reads.
         unsafe {
             let index_rel =
                 pg_sys::index_open(am_format_oid(index), LOCK);
@@ -17946,6 +17949,8 @@ mod tests {
         ) -> bool {
             // Above `MaxAllocSize`: "invalid memory alloc request
             // size".
+            // SAFETY: deliberately raises: a request above
+            // `MaxAllocSize` never allocates.
             unsafe { raw_palloc(usize::MAX) };
             false
         }
@@ -17958,6 +17963,7 @@ mod tests {
         // The rollback releases the page the unwind leaves locked.
         let outcome = crate::guard::rolled_back_caught(
             std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `failing` ignores its state.
                 let is_dead = unsafe {
                     crate::am::guarded_callback(
                         failing,

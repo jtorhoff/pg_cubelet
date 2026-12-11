@@ -37,6 +37,8 @@
 //! layout. The sums are the same, in the same order, as the per-block
 //! definition above, so the results are bit-identical to it.
 
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 
 use super::rng::{SplitMix64, domain};

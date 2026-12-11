@@ -68,6 +68,8 @@
 //! default via `cubelet.auto_maintain`), not making the rebuild
 //! itself non-blocking.
 
+#![forbid(unsafe_code)]
+
 use std::panic::AssertUnwindSafe;
 
 use pgrx::{PgRelation, prelude::*, spi::Spi};

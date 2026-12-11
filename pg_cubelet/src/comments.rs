@@ -8,6 +8,8 @@
 //! checks comments. `tests::public_objects_carry_a_comment` fails on
 //! an uncommented new object.
 
+#![forbid(unsafe_code)]
+
 use pgrx::prelude::*;
 
 extension_sql!(

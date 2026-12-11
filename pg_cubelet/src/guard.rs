@@ -82,6 +82,8 @@ struct Frame {
 /// Starts a subtransaction like plpgsql does for a `BEGIN ...
 /// EXCEPTION` block.
 fn begin() -> Frame {
+    // SAFETY: backend globals, and a subtransaction `end` closes on
+    // this thread.
     unsafe {
         let frame = Frame {
             context: pg_sys::CurrentMemoryContext,
@@ -99,6 +101,8 @@ fn end(
     frame: Frame,
     commit: bool,
 ) {
+    // SAFETY: closes the subtransaction `begin` opened, restoring its
+    // context and resource owner.
     unsafe {
         if commit {
             pg_sys::ReleaseCurrentSubTransaction();

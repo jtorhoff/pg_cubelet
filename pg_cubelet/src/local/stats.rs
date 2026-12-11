@@ -79,6 +79,8 @@
 //! count: u32] * n_entries`. Capacity: 24-byte fixed head + 12
 //! bytes/entry; 256 entries = 3096 bytes, always a single page.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 
 use pgrx::prelude::*;

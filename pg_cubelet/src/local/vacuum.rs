@@ -68,6 +68,8 @@
 //! INDEX`/`REINDEX`, which take the required exclusive lock instead).
 //! Honest rejection beats subtle corruption.
 
+#![forbid(unsafe_code)]
+
 // `pg_test`-only (its sole callers are `lib.rs`'s `#[pg_test]`s,
 // which are themselves feature-gated) — `any(test, ...)` would leave
 // it dead, and warned-on, under a plain `cargo clippy --all-targets`

@@ -845,6 +845,7 @@ impl Scan<'_> {
     pub(crate) unsafe fn from_raw(
         scan: pg_sys::IndexScanDesc
     ) -> Self {
+        // SAFETY: the caller's.
         unsafe {
             let nkeys = (*scan).numberOfKeys as usize;
             Scan {

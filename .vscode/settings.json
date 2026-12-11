@@ -1,0 +1,6 @@
+{
+  "rust-analyzer.cargo.extraEnv": { "CLANG_NO_DEFAULT_CONFIG": "1" },
+  "rust-analyzer.check.extraEnv": { "CLANG_NO_DEFAULT_CONFIG": "1" },
+  "rust-analyzer.cargo.noDefaultFeatures": true,
+  "rust-analyzer.cargo.features": ["pg19", "pg_test"]
+}

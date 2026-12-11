@@ -4,6 +4,7 @@
 //! error statistics. Pure functions only: plain `#[test]`s link
 //! without Postgres.
 
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 use super::{

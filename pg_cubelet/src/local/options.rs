@@ -182,6 +182,8 @@ static RELOPT_KIND: OnceLock<pg_sys::relopt_kind::Type> =
 /// `add_reloption_kind`/ `add_*_reloption` share with GUC
 /// registration (`GucRegistry::define_*`).
 pub(crate) fn init() {
+    // SAFETY: registration at preload with static or leaked strings,
+    // as `add_*_reloption` requires.
     unsafe {
         let kind = pg_sys::add_reloption_kind();
 
@@ -372,6 +374,7 @@ unsafe extern "C-unwind" fn validate_calibration_queries(
         return;
     }
     let text =
+        // SAFETY: Postgres passes a NUL-terminated option value.
         unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy();
     if !text.trim().is_empty()
         && let Err(problem) = super::queries::parse(&text)
@@ -389,6 +392,8 @@ unsafe fn string_option(
     if offset <= 0 {
         return None;
     }
+    // SAFETY: the caller's: `base` is a `build_reloptions` struct,
+    // whose string options are NUL-terminated at their offsets.
     let text = unsafe {
         std::ffi::CStr::from_ptr(base.add(offset as usize).cast())
     }
@@ -486,6 +491,8 @@ pub(crate) unsafe fn amoptions(
         },
     ];
 
+    // SAFETY: what Postgres handed `amoptions`; `TAB` describes
+    // `PgCubeletOptionsRaw`, and `result` is NULL or that struct.
     unsafe {
         let kind = *RELOPT_KIND
             .get()

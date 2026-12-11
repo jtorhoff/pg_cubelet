@@ -174,6 +174,8 @@ impl FilterKind {
         self,
         d: pg_sys::Datum,
     ) -> i64 {
+        // SAFETY: the caller's: `d` is a non-NULL datum of this
+        // kind's type.
         unsafe {
             match self {
                 FilterKind::None => {
@@ -207,6 +209,8 @@ impl FilterKind {
 /// immediately rather than left for context reset (a large build
 /// hashes one of these per row).
 unsafe fn hash_text_datum(d: pg_sys::Datum) -> i64 {
+    // SAFETY: the caller's: `d` is a non-NULL text or varchar datum;
+    // the C string is freed after its last use.
     unsafe {
         let detoasted = pg_sys::pg_detoast_datum(
             d.cast_mut_ptr::<pg_sys::varlena>(),
@@ -1503,6 +1507,9 @@ pub(crate) unsafe fn write_init_fork_direct(
     index: Index,
     meta: &MetaPage,
 ) {
+    // SAFETY: the caller's (`ambuildempty`'s lock); the page is
+    // pinned and locked from `ExtendBufferedRel` to
+    // `UnlockReleaseBuffer`, and the payload fits its body.
     unsafe {
         let bmr = pg_sys::BufferManagerRelation {
             rel: index.into(),

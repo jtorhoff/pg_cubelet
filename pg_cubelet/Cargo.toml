@@ -22,3 +22,7 @@ pgrx = "=0.20.1"
 
 [dev-dependencies]
 pgrx-tests = "=0.20.1"
+
+[lints.clippy]
+# Every unsafe block states why it is sound.
+undocumented_unsafe_blocks = "warn"

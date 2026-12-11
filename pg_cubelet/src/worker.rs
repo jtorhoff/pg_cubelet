@@ -560,6 +560,8 @@ pub(crate) fn register_launcher() {
 fn spawn_worker(
     dboid: pg_sys::Oid
 ) -> Result<DynamicBackgroundWorker, ()> {
+    // SAFETY: the closure only builds and registers the worker; the
+    // switch is undone on return.
     unsafe {
         PgMemoryContexts::TopMemoryContext.switch_to(|_cxt| {
             BackgroundWorkerBuilder::new(&format!(

@@ -25,6 +25,8 @@
 //! *magnitude* of a centroid carry no information for a metric that's
 //! defined to ignore magnitude entirely.
 
+#![forbid(unsafe_code)]
+
 use std::thread;
 
 use super::{

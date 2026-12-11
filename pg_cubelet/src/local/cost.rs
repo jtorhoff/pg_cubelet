@@ -66,6 +66,8 @@
 //! dominating. This module's cost outputs are scan-side only; insert
 //! cost is not part of `amcostestimate`'s contract.
 
+#![forbid(unsafe_code)]
+
 use super::{metapage::MetaPage, pages::Geometry};
 
 /// Fraction of one `cpu_operator_cost` a single code estimate costs

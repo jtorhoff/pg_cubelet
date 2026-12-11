@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use pgrx::PgSqlErrorCode;
 
 use crate::local::buffer::Index;

@@ -820,6 +820,8 @@ fn read(
             ) else {
                 continue;
             };
+            // SAFETY: a non-NULL value of the indexed column's type,
+            // `vector` (checked above).
             let vector = unsafe { crate::am::parse_vector(datum) };
             if let Err(problem) =
                 check_vector(table, &vector, dim as usize)
