@@ -48,8 +48,9 @@ impl<'rel> Index<'rel> {
         unsafe { (*self.rel).rd_locator.relNumber }
     }
 
-    /// The index's schema name.
-    pub(crate) fn schema(self) -> String {
+    /// The index's schema name; `None` for a schema dropped
+    /// meanwhile.
+    pub(crate) fn schema(self) -> Option<String> {
         // SAFETY: an open relation's `rd_rel`; `get_namespace_name`
         // returns a palloc'd copy, or NULL for a schema dropped
         // meanwhile.
@@ -58,13 +59,13 @@ impl<'rel> Index<'rel> {
                 (*(*self.rel).rd_rel).relnamespace,
             );
             if name.is_null() {
-                return String::new();
+                return None;
             }
             let copy = std::ffi::CStr::from_ptr(name)
                 .to_string_lossy()
                 .into_owned();
             pg_sys::pfree(name.cast());
-            copy
+            Some(copy)
         }
     }
 
@@ -190,24 +191,27 @@ pub(crate) struct OpenIndex {
 }
 
 impl OpenIndex {
-    /// Opens `oid` under `lock`: `None` if no such relation exists or
-    /// it is an index of another access method. Postgres raises if it
-    /// is not an index.
+    /// Opens `oid` under `lock`: `None` unless it is a `cubelet`
+    /// index (a dropped index's OID may name a table now).
     pub(crate) fn open(
         oid: pg_sys::Oid,
         lock: pg_sys::LOCKMODE,
     ) -> Option<Self> {
-        // SAFETY: `try_index_open` takes any OID; an open relation's
-        // `rd_rel` is valid.
+        // SAFETY: `try_relation_open` takes any OID; an open
+        // relation's `rd_rel` is valid.
         unsafe {
-            let rel = pg_sys::try_index_open(oid, lock);
+            let rel = pg_sys::try_relation_open(oid, lock);
             if rel.is_null() {
                 return None;
             }
             let opened = OpenIndex { rel, lock };
             let cubelet =
                 pg_sys::get_am_oid(c"cubelet".as_ptr(), false);
-            ((*(*rel).rd_rel).relam == cubelet).then_some(opened)
+            let form = *(*rel).rd_rel;
+            (form.relkind
+                == pg_sys::RELKIND_INDEX as std::ffi::c_char
+                && form.relam == cubelet)
+                .then_some(opened)
         }
     }
 
@@ -224,7 +228,7 @@ impl Drop for OpenIndex {
             return;
         }
         // SAFETY: opened by `open`.
-        unsafe { pg_sys::index_close(self.rel, self.lock) }
+        unsafe { pg_sys::relation_close(self.rel, self.lock) }
     }
 }
 
@@ -283,6 +287,15 @@ impl PageBuf {
         // SAFETY: the buffer stays pinned and locked while `self` is
         // borrowed, and the body is that many bytes of the page.
         unsafe { contents_of(self.page()) }
+    }
+
+    /// [`contents`](Self::contents) up to `pd_lower`: the bytes a
+    /// [`PageImage::contents_mut`] edit can reach.
+    pub(crate) fn used_contents(&self) -> &[u8] {
+        let used =
+            self.lower().saturating_sub(pages::CONTENTS_OFFSET);
+        let contents = self.contents();
+        &contents[..used.min(contents.len())]
     }
 
     /// The header's `pd_lower`: where the page's used bytes end.

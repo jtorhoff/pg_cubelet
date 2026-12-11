@@ -33,6 +33,8 @@ use pgrx::{
     prelude::*,
 };
 
+use super::buffer::Index;
+
 /// `mode`'s reloption values, both the native engine: kept so `WITH
 /// (mode = 'local')` in existing DDL and dumps still runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,9 +533,12 @@ pub(crate) unsafe fn amoptions(
 /// if `rd_options` is somehow null (defensive: [`amoptions`] never
 /// itself returns null, but this doesn't otherwise depend on that
 /// holding).
-pub(crate) fn effective(index: pg_sys::Relation) -> Options {
+pub(crate) fn effective(index: Index) -> Options {
+    let rel = pg_sys::Relation::from(index);
+    // SAFETY: an open relation (`Index`); `rd_options` is null or the
+    // struct `amoptions` built.
     unsafe {
-        let ptr = (*index).rd_options as *const PgCubeletOptionsRaw;
+        let ptr = (*rel).rd_options as *const PgCubeletOptionsRaw;
         if ptr.is_null() {
             return Options {
                 n_lists: DEFAULT_N_LISTS as u32,

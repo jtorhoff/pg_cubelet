@@ -691,11 +691,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
             break;
         }
         if BackgroundWorker::sighup_received() {
-            unsafe {
-                pg_sys::ProcessConfigFile(
-                    pg_sys::GucContext::PGC_SIGHUP,
-                )
-            };
+            crate::pg::reload_config();
         }
     }
 }
@@ -748,9 +744,7 @@ fn pause(duration: Duration) -> bool {
         return false;
     }
     if BackgroundWorker::sighup_received() {
-        unsafe {
-            pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP)
-        };
+        crate::pg::reload_config();
     }
     true
 }

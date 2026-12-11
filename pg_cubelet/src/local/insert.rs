@@ -139,174 +139,156 @@ use super::{
     scan,
 };
 
-/// Local-mode `aminsert` (see module docstring). `values`/`isnull`
-/// are the index-column arrays Postgres hands `aminsert` (0 = vector,
-/// 1 = optional filter column); the vector is already known non-NULL
+/// Local-mode `aminsert` (see module docstring). `decode` reads the
+/// row's vector and filter value (`None` for NULL or no filter
+/// column); it runs only for a clustered index, so a flat insert
+/// never detoasts. The vector is already known non-NULL
 /// (`am::aminsert` skips NULL vectors before routing here, mirroring
 /// the build's collect callback).
-pub(crate) unsafe fn aminsert_local(
-    index: pg_sys::Relation,
-    values: *mut pg_sys::Datum,
-    isnull: *mut bool,
-    heap_tid: pg_sys::ItemPointer,
+pub(crate) fn aminsert_local(
+    idx: Index,
+    decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
+    heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
 ) {
-    // SAFETY: Postgres holds the index open and locked for the whole
-    // `aminsert` call.
-    let idx = unsafe { Index::from_raw(index) };
-    unsafe {
-        if meta.is_flat {
-            // Flat mode's whole insert IS the counter bump (module
-            // docstring) — nothing to validate first.
-            let effective_total = bump_inserted_count(idx, meta);
-            if should_warn_flat_growth(
-                effective_total,
+    if meta.is_flat {
+        // Flat mode's whole insert IS the counter bump (module
+        // docstring) — nothing to validate first.
+        let effective_total = bump_inserted_count(idx, meta);
+        if should_warn_flat_growth(
+            effective_total,
+            meta.small_n_threshold,
+        ) {
+            warning!(
+                "pg_cubelet: index \"{}\" bootstrapped as a flat \
+                 (exact) index below small_n_threshold = {} rows \
+                 and has now grown to ~{} rows via inserts — scans \
+                 remain exact but pay a full heap scan per query; \
+                 REINDEX it to build the IVF structure",
+                idx.name(),
                 meta.small_n_threshold,
-            ) {
-                warning!(
-                    "pg_cubelet: index \"{}\" bootstrapped as a \
-                     flat (exact) index below small_n_threshold = \
-                     {} rows and has now grown to ~{} rows via \
-                     inserts — scans remain exact but pay a full \
-                     heap scan per query; REINDEX it to build the \
-                     IVF structure",
-                    relation_name(index),
-                    meta.small_n_threshold,
-                    effective_total,
-                );
-            }
-            // A flat index stores no per-record data at all — the
-            // heap scan path sees the new row with no
-            // index write (module docstring).
-            return;
-        }
-
-        // Everything fallible/derivable runs BEFORE the counter bump:
-        // a validation ERROR after the bump would leave a
-        // permanent +1 behind (GenericXLog writes are
-        // non-transactional — see the module docstring's
-        // overcount note), so raise before touching any page.
-        // The bump still strictly precedes the APPEND, which
-        // is the ordering the staleness bound actually needs.
-        let vector = crate::am::parse_vector(*values);
-        // Defensive dim check, mirroring the scan path's check: the
-        // column's typmod already enforces this for any column
-        // ambuild accepted (it requires a declared
-        // vector(n)), but the page math below would silently
-        // mis-size on a mismatch, so check loudly.
-        if vector.len() != meta.dim as usize {
-            crate::errors::bad_data(format!(
-                "pg_cubelet: different vector dimensions {} and {}",
-                meta.dim,
-                vector.len()
-            ))
-            .hint(format!("insert a vector of {} elements", meta.dim))
-            .raise();
-        }
-
-        if let Some(at) = first_non_finite(&vector) {
-            crate::errors::bad_data(format!(
-                "pg_cubelet: cannot index a vector with a \
-                 non-finite value (NaN or Infinity) in component \
-                 {}: the native engine cannot encode it",
-                at + 1
-            ))
-            .hint(
-                "replace the NaN/Infinity component with a finite \
-                 value",
-            )
-            .raise();
-        }
-
-        let (fval, fnull) = if meta.has_filter() {
-            if *isnull.add(1) {
-                (0i64, true)
-            } else {
-                (
-                    meta.filter_kind.datum_to_value(*values.add(1)),
-                    false,
-                )
-            }
-        } else {
-            (0i64, false)
-        };
-
-        // Nearest centroid WITH a non-empty list (the empty-list rule
-        // — module docstring).
-        let directory = scan::cached_directory(idx, meta);
-        let mut best: Option<(usize, pg_sys::BlockNumber, f32)> =
-            None;
-        for i in 0..directory.n_entries() {
-            let head = directory.list_head(i);
-            if head == INVALID_BLOCK {
-                continue;
-            }
-            let dist = super::metric::exact_distance(
-                meta.metric.partition(),
-                &vector,
-                directory.centroid(i),
+                effective_total,
             );
-            // `total_cmp` ordering (same reasoning as
-            // `kmeans::nearest_centroid`): a NaN distance (finite
-            // inputs can overflow to Inf - Inf) must neither win the
-            // assignment (bare `<` would let a first-slot NaN stick,
-            // since nothing compares less than it) nor panic the
-            // INSERT.
-            if best.is_none_or(|(_, _, d)| {
-                dist.total_cmp(&d) == std::cmp::Ordering::Less
-            }) {
-                best = Some((i, head, dist));
-            }
         }
-        // Unreachable for any real clustered build: k-means only
-        // produces centroids from actual data, so at least
-        // one list is non-empty, and the sweep never removes
-        // a chain (module docstring).
-        let Some((entry, head, _)) = best else {
-            // internal
-            error!(
-                "pg_cubelet: clustered local index has no non-empty \
-                 list to insert into"
-            );
-        };
-
-        // The code is relative to the centroid of the list the record
-        // lands in; a cosine index encodes the unit vector,
-        // as the build does.
-        let rotation = Rotation::new(meta.seed, meta.dim as usize);
-        let mut unit = Vec::new();
-        let x: &[f32] = if meta.metric == Metric::Cosine {
-            normalise_into(&vector, &mut unit);
-            &unit
-        } else {
-            &vector
-        };
-        let code =
-            rabitq::encode(&rotation, x, directory.centroid(entry));
-        let code_bytes: Vec<u8> =
-            code.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let record = ListRecord {
-            code: Cow::Borrowed(&code_bytes),
-            rnorm: code.rnorm,
-            dot: code.dot,
-            rc: code.rc,
-            tid: pgrx::itemptr::item_pointer_get_both(*heap_tid),
-            fval,
-            fnull,
-        };
-
-        // Counter bump — after validation, before the append (module
-        // docstring's staleness ordering).
-        bump_inserted_count(idx, meta);
-
-        append_to_chain(
-            idx,
-            head,
-            meta.code_bytes(),
-            meta.has_filter(),
-            &record,
-        );
+        // A flat index stores no per-record data at all — the
+        // heap scan path sees the new row with no
+        // index write (module docstring).
+        return;
     }
+
+    // Everything fallible/derivable runs BEFORE the counter bump:
+    // a validation ERROR after the bump would leave a
+    // permanent +1 behind (GenericXLog writes are
+    // non-transactional — see the module docstring's
+    // overcount note), so raise before touching any page.
+    // The bump still strictly precedes the APPEND, which
+    // is the ordering the staleness bound actually needs.
+    let (vector, filter) = decode();
+    // Defensive dim check, mirroring the scan path's check: the
+    // column's typmod already enforces this for any column
+    // ambuild accepted (it requires a declared
+    // vector(n)), but the page math below would silently
+    // mis-size on a mismatch, so check loudly.
+    if vector.len() != meta.dim as usize {
+        crate::errors::bad_data(format!(
+            "pg_cubelet: different vector dimensions {} and {}",
+            meta.dim,
+            vector.len()
+        ))
+        .hint(format!("insert a vector of {} elements", meta.dim))
+        .raise();
+    }
+
+    if let Some(at) = first_non_finite(&vector) {
+        crate::errors::bad_data(format!(
+            "pg_cubelet: cannot index a vector with a non-finite \
+             value (NaN or Infinity) in component {}: the native \
+             engine cannot encode it",
+            at + 1
+        ))
+        .hint(
+            "replace the NaN/Infinity component with a finite value",
+        )
+        .raise();
+    }
+
+    let fnull = meta.has_filter() && filter.is_none();
+    let fval = filter.unwrap_or(0);
+
+    // Nearest centroid WITH a non-empty list (the empty-list rule
+    // — module docstring).
+    let directory = scan::cached_directory(idx, meta);
+    let mut best: Option<(usize, pg_sys::BlockNumber, f32)> = None;
+    for i in 0..directory.n_entries() {
+        let head = directory.list_head(i);
+        if head == INVALID_BLOCK {
+            continue;
+        }
+        let dist = super::metric::exact_distance(
+            meta.metric.partition(),
+            &vector,
+            directory.centroid(i),
+        );
+        // `total_cmp` ordering (same reasoning as
+        // `kmeans::nearest_centroid`): a NaN distance (finite
+        // inputs can overflow to Inf - Inf) must neither win the
+        // assignment (bare `<` would let a first-slot NaN stick,
+        // since nothing compares less than it) nor panic the
+        // INSERT.
+        if best.is_none_or(|(_, _, d)| {
+            dist.total_cmp(&d) == std::cmp::Ordering::Less
+        }) {
+            best = Some((i, head, dist));
+        }
+    }
+    // Unreachable for any real clustered build: k-means only
+    // produces centroids from actual data, so at least
+    // one list is non-empty, and the sweep never removes
+    // a chain (module docstring).
+    let Some((entry, head, _)) = best else {
+        // internal
+        error!(
+            "pg_cubelet: clustered local index has no non-empty \
+             list to insert into"
+        );
+    };
+
+    // The code is relative to the centroid of the list the record
+    // lands in; a cosine index encodes the unit vector,
+    // as the build does.
+    let rotation = Rotation::new(meta.seed, meta.dim as usize);
+    let mut unit = Vec::new();
+    let x: &[f32] = if meta.metric == Metric::Cosine {
+        normalise_into(&vector, &mut unit);
+        &unit
+    } else {
+        &vector
+    };
+    let code =
+        rabitq::encode(&rotation, x, directory.centroid(entry));
+    let code_bytes: Vec<u8> =
+        code.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let record = ListRecord {
+        code: Cow::Borrowed(&code_bytes),
+        rnorm: code.rnorm,
+        dot: code.dot,
+        rc: code.rc,
+        tid: heap_tid,
+        fval,
+        fnull,
+    };
+
+    // Counter bump — after validation, before the append (module
+    // docstring's staleness ordering).
+    bump_inserted_count(idx, meta);
+
+    append_to_chain(
+        idx,
+        head,
+        meta.code_bytes(),
+        meta.has_filter(),
+        &record,
+    );
 }
 
 /// Bumps `inserted_since_build` on block 0 through its own one-page
@@ -321,11 +303,21 @@ fn bump_inserted_count(
     meta: &MetaPage,
 ) -> u64 {
     let mut page = index.read(0, Lock::Exclusive);
+    let at = match metapage::counter_offset(page.used_contents()) {
+        Ok(at) => at,
+        Err(problem) => {
+            drop(page);
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt metapage — {problem}"
+            )
+        }
+    };
     let new_count = buffer::write(
         index,
         [(&mut page, Image::Delta)],
         |[image]| {
-            metapage::bump_inserted_on_page(image.contents_mut())
+            metapage::bump_inserted_on_page(image.contents_mut(), at)
         },
     );
     meta.total_vectors as u64 + new_count as u64
@@ -345,20 +337,6 @@ fn should_warn_flat_growth(
     threshold > 0
         && effective_total >= 2 * threshold
         && effective_total.is_multiple_of(threshold)
-}
-
-/// `index`'s relation name, for the transition warning's message.
-unsafe fn relation_name(index: pg_sys::Relation) -> String {
-    unsafe {
-        let name = pg_sys::get_rel_name((*index).rd_id);
-        if name.is_null() {
-            format!("{:?}", (*index).rd_id)
-        } else {
-            std::ffi::CStr::from_ptr(name)
-                .to_string_lossy()
-                .into_owned()
-        }
-    }
 }
 
 /// Walks `head`'s chain to the current tail and appends one record

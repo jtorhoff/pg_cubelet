@@ -973,7 +973,9 @@ unsafe extern "C-unwind" fn ambuild(
             &column.name,
             dimension as usize,
         );
-        let opts = crate::local::options::effective(index);
+        let opts = crate::local::options::effective(
+            crate::local::buffer::Index::from_raw(index),
+        );
         let (heap_tuples, index_tuples) =
             crate::local::build::ambuild_local(
                 heap,
@@ -1083,8 +1085,19 @@ unsafe extern "C-unwind" fn aminsert(
             crate::local::buffer::Index::from_raw(index),
         );
         refuse_unservable(index, &meta);
+        let decode = || {
+            let vector = parse_vector(*values);
+            let filter =
+                (meta.has_filter() && !*isnull.add(1)).then(|| {
+                    meta.filter_kind.datum_to_value(*values.add(1))
+                });
+            (vector, filter)
+        };
         crate::local::insert::aminsert_local(
-            index, values, isnull, heap_tid, &meta,
+            crate::local::buffer::Index::from_raw(index),
+            decode,
+            pgrx::itemptr::item_pointer_get_both(*heap_tid),
+            &meta,
         );
         false
     }

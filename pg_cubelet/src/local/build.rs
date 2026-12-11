@@ -180,6 +180,8 @@ pub(crate) unsafe fn ambuild_local(
     opts: &Options,
     filter: Option<FilterSpec>,
 ) -> (f64, f64) {
+    // SAFETY: `ambuild` holds the new index open and locked.
+    let idx = unsafe { Index::from_raw(index) };
     // Dim-cap validation (Part A quick win #3) — REGARDLESS of row
     // count, unlike the pre-existing check this replaces (which only
     // ran once the build had already decided NOT to go flat, i.e.
@@ -223,8 +225,10 @@ pub(crate) unsafe fn ambuild_local(
     // through it, nor a TRUNCATE of a table created in the same
     // transaction), and the concurrent forms are refused for a
     // native index before this runs.
-    let rebuild =
-        unsafe { pg_sys::ReindexIsProcessingIndex((*index).rd_id) };
+    let rebuild = crate::pg::reindex_is_processing(idx.oid());
+    // SAFETY: `ambuild` holds the table open.
+    let (heap_id, owner) =
+        unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
 
     let mut state = CollectState {
         rows: Vec::new(),
@@ -275,44 +279,42 @@ pub(crate) unsafe fn ambuild_local(
         // page either: its scan path reads the filter column
         // straight off live heap tuples (`scan.rs`'s flat
         // path), exact by construction.
-        unsafe {
-            metapage::write(
-                Index::from_raw(index),
-                &MetaPage {
-                    metric,
-                    is_flat: true,
-                    heap_attnum,
-                    dim,
-                    n_lists: 0,
-                    format: metapage::FORMAT_VERSION,
-                    layout: metapage::LAYOUT_VERSION,
-                    rotation_rounds,
-                    bq_bits,
-                    code_bits,
-                    rescore_multiplier: opts.rescore_multiplier,
-                    small_n_threshold: opts.small_n_threshold,
-                    calib_nprobe: 0,
-                    calib_pool: 0,
-                    calib_samples: 0,
-                    calib_reached: false,
-                    calib_recall: 0.0,
-                    calib_queries: QueriesSource::Rows,
-                    target_recall: 0.0,
-                    total_vectors: total as u32,
-                    seed: 0,
-                    centroid_dir_start: INVALID_BLOCK,
-                    filter_kind,
-                    filter_heap_attnum,
-                    stats_start: INVALID_BLOCK,
-                    inserted_since_build: 0,
-                },
-            );
-        }
+        metapage::write(
+            idx,
+            &MetaPage {
+                metric,
+                is_flat: true,
+                heap_attnum,
+                dim,
+                n_lists: 0,
+                format: metapage::FORMAT_VERSION,
+                layout: metapage::LAYOUT_VERSION,
+                rotation_rounds,
+                bq_bits,
+                code_bits,
+                rescore_multiplier: opts.rescore_multiplier,
+                small_n_threshold: opts.small_n_threshold,
+                calib_nprobe: 0,
+                calib_pool: 0,
+                calib_samples: 0,
+                calib_reached: false,
+                calib_recall: 0.0,
+                calib_queries: QueriesSource::Rows,
+                target_recall: 0.0,
+                total_vectors: total as u32,
+                seed: 0,
+                centroid_dir_start: INVALID_BLOCK,
+                filter_kind,
+                filter_heap_attnum,
+                stats_start: INVALID_BLOCK,
+                inserted_since_build: 0,
+            },
+        );
         return (total as f64, total as f64);
     }
 
     let seed = if opts.seed == 0 {
-        derive_seed(unsafe { (*index).rd_id })
+        derive_seed(idx.oid())
     } else {
         opts.seed as u64
     };
@@ -331,7 +333,8 @@ pub(crate) unsafe fn ambuild_local(
     } else {
         match queries::draw(
             opts.calibration_queries.as_deref(),
-            heap,
+            heap_id,
+            owner,
             heap_attnum,
             dim,
             seed,
@@ -456,77 +459,70 @@ pub(crate) unsafe fn ambuild_local(
         None => (0, 0, 0, false, 0.0, QueriesSource::Rows),
     };
 
-    unsafe {
-        metapage::write(
-            Index::from_raw(index),
-            &MetaPage {
-                metric,
-                is_flat: false,
-                heap_attnum,
-                dim,
-                n_lists: n_lists as u32,
-                format: metapage::FORMAT_VERSION,
-                layout: metapage::LAYOUT_VERSION,
-                rotation_rounds,
-                bq_bits,
-                code_bits,
-                rescore_multiplier: opts.rescore_multiplier,
-                small_n_threshold: opts.small_n_threshold,
-                calib_nprobe,
-                calib_pool,
-                calib_samples,
-                calib_reached,
-                calib_recall,
-                calib_queries,
-                target_recall: opts.target_recall as f32,
-                total_vectors: total as u32,
-                seed,
-                centroid_dir_start: dir_start,
-                filter_kind,
-                filter_heap_attnum,
-                stats_start: if has_filter {
-                    1
-                } else {
-                    INVALID_BLOCK
-                },
-                inserted_since_build: 0,
+    metapage::write(
+        idx,
+        &MetaPage {
+            metric,
+            is_flat: false,
+            heap_attnum,
+            dim,
+            n_lists: n_lists as u32,
+            format: metapage::FORMAT_VERSION,
+            layout: metapage::LAYOUT_VERSION,
+            rotation_rounds,
+            bq_bits,
+            code_bits,
+            rescore_multiplier: opts.rescore_multiplier,
+            small_n_threshold: opts.small_n_threshold,
+            calib_nprobe,
+            calib_pool,
+            calib_samples,
+            calib_reached,
+            calib_recall,
+            calib_queries,
+            target_recall: opts.target_recall as f32,
+            total_vectors: total as u32,
+            seed,
+            centroid_dir_start: dir_start,
+            filter_kind,
+            filter_heap_attnum,
+            stats_start: if has_filter {
+                1
+            } else {
+                INVALID_BLOCK
             },
+            inserted_since_build: 0,
+        },
+    );
+
+    if has_filter {
+        let stats = FilterStats::compute(
+            collected.iter().map(|r| (r.fval, r.fnull)),
         );
+        write_page(idx, &stats.page_body());
+    }
 
-        if has_filter {
-            let stats = FilterStats::compute(
-                collected.iter().map(|r| (r.fval, r.fnull)),
-            );
-            write_page(Index::from_raw(index), &stats.page_body());
+    write_dir_pages(
+        idx,
+        dim as usize,
+        &km.centroids,
+        &list_heads,
+        &list_counts,
+        d_pages,
+        dir_start,
+    );
+
+    let source = ListSource {
+        collected: &collected,
+        assigned: &assigned,
+        code_bytes,
+        has_filter,
+    };
+    for (i, rows) in lists.iter().enumerate() {
+        if rows.is_empty() {
+            continue;
         }
-
-        write_dir_pages(
-            Index::from_raw(index),
-            dim as usize,
-            &km.centroids,
-            &list_heads,
-            &list_counts,
-            d_pages,
-            dir_start,
-        );
-
-        let source = ListSource {
-            collected: &collected,
-            assigned: &assigned,
-            code_bytes,
-            has_filter,
-        };
-        for (i, rows) in lists.iter().enumerate() {
-            if rows.is_empty() {
-                continue;
-            }
-            write_list_pages(
-                Index::from_raw(index),
-                &source,
-                list_heads[i],
-                rows,
-            );
-        }
+        write_list_pages(idx, &source, list_heads[i], rows);
     }
 
     (total as f64, total as f64)

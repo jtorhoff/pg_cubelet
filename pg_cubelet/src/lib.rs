@@ -16242,8 +16242,9 @@ mod tests {
             "calq_lonely_t",
         )
         .expect("heap");
+        let owner = unsafe { (*(*heap.as_ptr()).rd_rel).relowner };
         let call = |raw: Option<&str>, rebuild: bool| {
-            draw(raw, heap.as_ptr(), 2, 8, 7, 200, rebuild)
+            draw(raw, heap.oid(), owner, 2, 8, 7, 200, rebuild)
         };
         let (fell_back, warnings) = capture_warnings(|| {
             matches!(
@@ -16447,9 +16448,11 @@ mod tests {
             "calq_wide",
         )
         .expect("heap");
+        let owner = unsafe { (*(*heap.as_ptr()).rd_rel).relowner };
         let drawn = match draw(
             Some("public.calq_wide_q"),
-            heap.as_ptr(),
+            heap.oid(),
+            owner,
             2,
             dim as u32,
             7,
@@ -17708,47 +17711,26 @@ mod tests {
                 .expect("(block,offset)");
             (b.parse().expect("block"), o.parse().expect("offset"))
         };
-        unsafe {
-            let rel_open = open_index_oid(am_format_oid(&index));
-            let rel = rel_open.index();
-            let meta = crate::local::metapage::read(rel);
-            assert!(
-                !meta.is_flat,
-                "a clustered index reads the directory"
-            );
-            let raw = pg_sys::Relation::from(rel);
-            pg_sys::CacheInvalidateRelcache(raw);
-            pg_sys::CommandCounterIncrement();
-            assert!(
-                !crate::local::cache::is_cached(rel.oid()),
-                "the invalidation evicted the cache"
-            );
-
-            // pgvector's varlena: 4-byte header, dim i16, unused i16,
-            // then the floats.
-            let size = 8 + 4 * dim;
-            let vector = pg_sys::palloc0(size) as *mut u8;
-            *(vector as *mut u32) = (size as u32) << 2;
-            *(vector.add(4) as *mut i16) = dim as i16;
-            for (j, x) in rows[0].iter().enumerate() {
-                *(vector.add(8 + 4 * j) as *mut f32) = *x;
-            }
-            let mut values =
-                [pg_sys::Datum::from(vector), pg_sys::Datum::from(0)];
-            let mut isnull = [false, true];
-            let mut tid = crate::local::scan::tid_of((
-                block as u32,
-                offset as u16,
-            ));
-            crate::local::insert::aminsert_local(
-                raw,
-                values.as_mut_ptr(),
-                isnull.as_mut_ptr(),
-                &mut tid,
-                &meta,
-            );
-            drop(rel_open);
-        }
+        let rel_open = open_index_oid(am_format_oid(&index));
+        let rel = rel_open.index();
+        let meta = crate::local::metapage::read(rel);
+        assert!(
+            !meta.is_flat,
+            "a clustered index reads the directory"
+        );
+        rel.invalidate_relcache();
+        unsafe { pg_sys::CommandCounterIncrement() };
+        assert!(
+            !crate::local::cache::is_cached(rel.oid()),
+            "the invalidation evicted the cache"
+        );
+        crate::local::insert::aminsert_local(
+            rel,
+            || (rows[0].clone(), None),
+            (block as u32, offset as u16),
+            &meta,
+        );
+        drop(rel_open);
         assert_eq!(
             records(),
             before + 1,
@@ -17947,7 +17929,8 @@ mod tests {
         // The page header and the list header only.
         crate::local::insert::test_set_pd_lower(idx, block, 24 + 8);
 
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        // The rollback releases the page the unwind leaves locked.
+        let outcome = crate::guard::rolled_back_caught(|| {
             use crate::local::buffer::{self, Image, Lock};
             let mut page = idx.read(block, Lock::Exclusive);
             buffer::write(
@@ -17955,12 +17938,10 @@ mod tests {
                 [(&mut page, Image::Delta)],
                 |[image]| image.contents_mut()[8..12].fill(0xAB),
             );
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
+        });
         let message = outcome
-            .expect_err("an edit above pd_lower must not pass");
+            .expect_err("an edit above pd_lower must not pass")
+            .message;
         assert!(
             message.contains("out of range for slice of length 8"),
             "message = {message}"
@@ -17997,8 +17978,9 @@ mod tests {
         let idx = open.index();
         let meta = crate::local::metapage::read(idx);
 
-        let outcome: Result<(), String> =
-            PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+        // The rollback releases the page the unwind leaves locked.
+        let outcome = crate::guard::rolled_back_caught(
+            std::panic::AssertUnwindSafe(|| {
                 let is_dead = unsafe {
                     crate::am::guarded_callback(
                         failing,
@@ -18008,17 +17990,86 @@ mod tests {
                 crate::local::vacuum::ambulkdelete_local(
                     idx, &meta, is_dead,
                 );
-                Ok(())
-            }))
-            .catch_others(|caught| Err(error_message(caught)))
-            .execute();
-        let message =
-            outcome.expect_err("the callback's ERROR must surface");
+            }),
+        );
+        let message = outcome
+            .expect_err("the callback's ERROR must surface")
+            .message;
         assert!(
             message.contains("invalid memory alloc request size"),
             "message = {message}"
         );
         drop(open);
+    }
+
+    /// An insert whose metapage ends before its insert counter is a
+    /// corrupt-index error naming the REINDEX, not an internal
+    /// error raised with the metapage locked.
+    #[pg_test]
+    fn an_insert_past_a_short_metapage_is_a_corrupt_index_error() {
+        am_format_native("short_meta", false);
+        let open = open_index_oid(am_format_oid("short_meta_idx"));
+        // Cached before the damage, so the insert gets as far as the
+        // counter: the record zeroes the payload above `pd_lower`.
+        crate::local::metapage::read(open.index());
+        // The page header and the version tag only.
+        crate::local::insert::test_set_pd_lower(
+            open.index(),
+            0,
+            24 + 4,
+        );
+        drop(open);
+        let caught = crate::guard::rolled_back_caught(|| {
+            Spi::run(
+                "INSERT INTO short_meta VALUES (100000, '[1,2,3,4]')",
+            )
+        })
+        .expect_err("the insert must refuse the metapage");
+        assert_eq!(
+            caught.code,
+            PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED,
+            "message = {}",
+            caught.message
+        );
+        assert!(
+            caught.message.contains("before its insert counter"),
+            "message = {}",
+            caught.message
+        );
+    }
+
+    /// A table's OID (a dropped index's, reused) opens as no
+    /// cubelet index rather than raising.
+    #[pg_test]
+    fn a_table_opens_as_no_index() {
+        Spi::run("CREATE TABLE open_not_index (id int)")
+            .expect("create table");
+        let oid = Spi::get_one::<pg_sys::Oid>(
+            "SELECT 'open_not_index'::regclass::oid",
+        )
+        .expect("oid")
+        .expect("an oid");
+        assert!(
+            crate::local::buffer::OpenIndex::open(
+                oid,
+                pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+            )
+            .is_none()
+        );
+    }
+
+    /// The REINDEX hint names an index whose schema is gone without
+    /// an empty qualifier.
+    #[pg_test]
+    fn the_reindex_hint_survives_a_missing_schema() {
+        assert_eq!(
+            crate::errors::reindex_command(Some("s"), "Idx"),
+            r#"REINDEX INDEX s."Idx""#
+        );
+        assert_eq!(
+            crate::errors::reindex_command(None, "Idx"),
+            r#"REINDEX INDEX "Idx""#
+        );
     }
 
     /// The whole scan against a record-major model: the pages

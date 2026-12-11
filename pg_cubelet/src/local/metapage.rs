@@ -1538,38 +1538,57 @@ fn test_write_bytes(
 // counter)
 // ---------------------------------------------------------------------------
 
-/// Increments `inserted_since_build` directly on `contents` — the
-/// body of a **GenericXLog working copy** the caller has already
-/// registered (delta: only this one word changes) while holding the
-/// metapage buffer's exclusive lock. Read-modify-write on the page
-/// bytes themselves, NEVER through the cached [`MetaPage`]:
-/// the cache is per-backend and frozen at fill time, so counting
-/// through it would silently collapse any number of inserts into
-/// "cached value + 1". The exclusive buffer lock is what makes
-/// concurrent inserters' increments serialize correctly. Returns the
-/// NEW count (the caller's flat-mode transition warning needs it).
-///
-/// Version-dispatched like [`read`]: v2 and v3 store the field at
-/// different offsets (the raw structs above).
-pub(crate) fn bump_inserted_on_page(contents: &mut [u8]) -> u32 {
-    let word = |at: usize| -> [u8; 4] {
-        contents[at..at + 4].try_into().expect("four bytes") // internal
-    };
-    let at = match u32::from_ne_bytes(word(0)) {
-        META_VERSION_V2 => {
+/// Where `inserted_since_build` sits in a metapage body cut at
+/// `pd_lower` (`PageBuf::used_contents`), or what is wrong
+/// with the page. Version-dispatched like [`read`]: v2 and v3 store
+/// the field at different offsets (the raw structs above).
+pub(crate) fn counter_offset(
+    contents: &[u8]
+) -> Result<usize, String> {
+    let tag = contents.get(..4).map(|w| {
+        u32::from_ne_bytes(w.try_into().expect("four bytes"))
+    });
+    let at = match tag {
+        Some(META_VERSION_V2) => {
             std::mem::offset_of!(MetaPageV2Raw, inserted_since_build)
         }
-        META_VERSION_V3 => {
+        Some(META_VERSION_V3) => {
             std::mem::offset_of!(MetaPageV3Raw, inserted_since_build)
         }
-        // internal
-        other => error!(
-            "pg_cubelet: cannot bump insert counter on metapage \
-             version {other} — should be unreachable from aminsert"
-        ),
+        Some(other) => {
+            return Err(format!("unknown metapage version {other}"));
+        }
+        None => return Err("the metapage is empty".into()),
     };
-    let count = u32::from_ne_bytes(word(at)).saturating_add(1);
-    contents[at..at + 4].copy_from_slice(&count.to_ne_bytes());
+    if contents.len() < at + 4 {
+        return Err(format!(
+            "the metapage ends at byte {} before its insert counter",
+            contents.len()
+        ));
+    }
+    Ok(at)
+}
+
+/// Increments `inserted_since_build`, at `at` ([`counter_offset`]),
+/// directly on `contents` — the body of a **GenericXLog working
+/// copy** the caller has already registered (delta: only this one
+/// word changes) while holding the metapage buffer's exclusive lock.
+/// Read-modify-write on the page bytes themselves, NEVER through the
+/// cached [`MetaPage`]: the cache is per-backend and frozen at fill
+/// time, so counting through it would silently collapse any number
+/// of inserts into "cached value + 1". The exclusive buffer lock is
+/// what makes concurrent inserters' increments serialize correctly.
+/// Returns the NEW count (the caller's flat-mode transition warning
+/// needs it).
+pub(crate) fn bump_inserted_on_page(
+    contents: &mut [u8],
+    at: usize,
+) -> u32 {
+    let word = &mut contents[at..at + 4];
+    let count =
+        u32::from_ne_bytes((&*word).try_into().expect("four bytes"))
+            .saturating_add(1);
+    word.copy_from_slice(&count.to_ne_bytes());
     count
 }
 

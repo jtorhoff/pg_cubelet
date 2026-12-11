@@ -433,12 +433,15 @@ fn is_interruption(caught: &Caught) -> bool {
 }
 
 /// Reads up to `limit` distinct queries of the table `raw` names, as
-/// the owner of `heap` would. A problem is an ERROR at CREATE INDEX
-/// and, at a rebuild, a WARNING and [`Draw::Fallback`]; an
-/// interruption is raised either way.
+/// `owner`, the owner of the indexed table `heap_id`, would. A
+/// problem is an ERROR at CREATE INDEX and, at a rebuild, a WARNING
+/// and [`Draw::Fallback`]; an interruption is raised either way.
+// one arg per ambuild-resolved build input
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(
     raw: Option<&str>,
-    heap: pg_sys::Relation,
+    heap_id: pg_sys::Oid,
+    owner: pg_sys::Oid,
     heap_attnum: i16,
     dim: u32,
     seed: u64,
@@ -456,8 +459,6 @@ pub(crate) fn draw(
             return Draw::Fallback;
         }
     };
-    let (heap_id, owner) =
-        unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
     let indexed_type = crate::pg::column_type(heap_id, heap_attnum);
     let attempt = guard::rolled_back_caught(AssertUnwindSafe(|| {
         fetch(&spec, owner, heap_id, indexed_type, dim, seed, limit)

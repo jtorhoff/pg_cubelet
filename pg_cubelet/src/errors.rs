@@ -74,11 +74,21 @@ shorthand! {
 /// `REINDEX INDEX <name>` for `index`, the HINT of every
 /// unreadable-index error.
 pub(crate) fn reindex_hint(index: Index) -> String {
-    let name = pgrx::spi::quote_qualified_identifier(
-        index.schema(),
-        index.name(),
-    );
-    format!("REINDEX INDEX {name}")
+    reindex_command(index.schema().as_deref(), &index.name())
+}
+
+/// `REINDEX INDEX` of `name`, qualified unless the schema is gone.
+pub(crate) fn reindex_command(
+    schema: Option<&str>,
+    name: &str,
+) -> String {
+    let target = match schema {
+        Some(schema) => {
+            pgrx::spi::quote_qualified_identifier(schema, name)
+        }
+        None => pgrx::spi::quote_identifier(name),
+    };
+    format!("REINDEX INDEX {target}")
 }
 
 /// XX002 for a native index page the reader cannot trust.

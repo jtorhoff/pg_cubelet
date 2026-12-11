@@ -32,6 +32,13 @@ pub(crate) fn index_table(index: pg_sys::Oid) -> pg_sys::Oid {
     unsafe { pg_sys::IndexGetRelation(index, false) }
 }
 
+/// Whether `reindex_index` is rebuilding `index` (REINDEX, VACUUM
+/// FULL, CLUSTER, TRUNCATE).
+pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
+    // SAFETY: reads backend state.
+    unsafe { pg_sys::ReindexIsProcessingIndex(index) }
+}
+
 /// [`index_table`], `None` for an OID that is not an index.
 pub(crate) fn try_index_table(
     index: pg_sys::Oid
@@ -104,4 +111,22 @@ pub(crate) fn try_lock_relation(
 ) -> bool {
     // SAFETY: a lock-manager call by OID.
     unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
+}
+
+/// Releases a lock [`try_lock_relation`] took.
+pub(crate) fn unlock_relation(
+    relid: pg_sys::Oid,
+    lock: pg_sys::LOCKMODE,
+) {
+    // SAFETY: a lock-manager call by OID; Postgres warns about a lock
+    // not held.
+    unsafe { pg_sys::UnlockRelationOid(relid, lock) }
+}
+
+/// Rereads the configuration files, as on SIGHUP.
+pub(crate) fn reload_config() {
+    // SAFETY: takes no pointers; a process's main loop runs it.
+    unsafe {
+        pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP)
+    }
 }

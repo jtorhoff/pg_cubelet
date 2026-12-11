@@ -306,35 +306,26 @@ impl Indexes {
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::AccessShareLock as pg_sys::LOCKMODE;
         for (oid, name) in listed {
-            unsafe {
-                if !pg_sys::ConditionalLockRelationOid(oid, LOCK) {
-                    indexes.busy.push(name);
-                    continue;
-                }
-                // Dropped since the listing: not an index of this
-                // database any more.
-                let rel = pg_sys::try_relation_open(
-                    oid,
-                    pg_sys::NoLock as pg_sys::LOCKMODE,
-                );
-                if rel.is_null() {
-                    pg_sys::UnlockRelationOid(oid, LOCK);
-                    continue;
-                }
-                let peeked = metapage::peek(
-                    crate::local::buffer::Index::from_raw(rel),
-                );
-                pg_sys::relation_close(
-                    rel,
-                    pg_sys::NoLock as pg_sys::LOCKMODE,
-                );
-                indexes.total += 1;
-                if peeked.is_some_and(|(stored, _)| stored.is_older())
-                {
-                    indexes.stale.push(name)
-                } else if !metapage::describe_format(peeked).1 {
-                    indexes.unreadable.push(name)
-                }
+            if !crate::pg::try_lock_relation(oid, LOCK) {
+                indexes.busy.push(name);
+                continue;
+            }
+            // Dropped since the listing: not an index of this
+            // database any more.
+            let Some(open) = crate::local::buffer::OpenIndex::open(
+                oid,
+                pg_sys::NoLock as pg_sys::LOCKMODE,
+            ) else {
+                crate::pg::unlock_relation(oid, LOCK);
+                continue;
+            };
+            let peeked = metapage::peek(open.index());
+            drop(open);
+            indexes.total += 1;
+            if peeked.is_some_and(|(stored, _)| stored.is_older()) {
+                indexes.stale.push(name)
+            } else if !metapage::describe_format(peeked).1 {
+                indexes.unreadable.push(name)
             }
         }
         indexes
