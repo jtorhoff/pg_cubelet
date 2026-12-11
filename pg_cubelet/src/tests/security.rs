@@ -30,7 +30,7 @@ fn maintenance_schedule_maintenance_requires_table_ownership() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -80,8 +80,7 @@ fn am_ambuild_rejects_partial_index() {
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local') WHERE \
-             id > 10"
+             (embedding vector_l2_ops) WHERE id > 10"
         ))
         .expect("should raise ERROR");
         Ok(())
@@ -121,7 +120,7 @@ fn maintenance_index_drift_requires_select_privilege() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -177,7 +176,7 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -293,8 +292,8 @@ fn metapage_read_rejects_corrupt_n_lists() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 83)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
+         seed = 83)"
     ))
     .expect("create clustered local pg_cubelet index");
 

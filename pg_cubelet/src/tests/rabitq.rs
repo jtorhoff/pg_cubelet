@@ -817,8 +817,8 @@ fn rabitq_k_bits_reloption_is_accepted_with_a_notice_and_ignored() {
     let (_, notices) = capture_notices(|| {
         Spi::run(
             "CREATE INDEX rq_kbits_idx ON rq_kbits USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local', \
-             small_n_threshold = 100, seed = 61, k_bits = 512)",
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = 61, k_bits = 512)",
         )
         .expect("k_bits is still accepted at CREATE INDEX");
     });

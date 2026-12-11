@@ -80,8 +80,8 @@ fn calq_create_sql(
         .unwrap_or_default();
     format!(
         "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         vector_l2_ops) WITH (mode = 'local', seed = 7, \
-         small_n_threshold = 100{option})"
+         vector_l2_ops) WITH (seed = 7, small_n_threshold = \
+         100{option})"
     )
 }
 
@@ -244,7 +244,7 @@ fn native_calib_queries_name_forms_and_the_default_column() {
     }
     Spi::run(
         "CREATE INDEX calq_forms_bare ON calq_forms USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', seed = 7, \
+         (embedding vector_l2_ops) WITH (seed = 7, \
          small_n_threshold = 100, calibration_queries = \
          public.calq_forms_q)",
     )
@@ -852,9 +852,8 @@ fn native_calib_queries_source_columns_alter_index_and_flat_or_tiny_tables()
 
     let (_, notices) = capture_notices(|| {
         let sql = "CREATE INDEX calq_alt_flat ON calq_alt USING \
-                   cubelet (embedding vector_l2_ops) WITH (mode = \
-                   'local', seed = 7, calibration_queries = \
-                   'public.calq_alt_q')";
+                   cubelet (embedding vector_l2_ops) WITH (seed = \
+                   7, calibration_queries = 'public.calq_alt_q')";
         Spi::run(sql).expect("a flat index");
     });
     assert!(

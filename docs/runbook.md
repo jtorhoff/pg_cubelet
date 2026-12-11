@@ -302,7 +302,7 @@ access method and go with it. From pg_pinecone 0.13.0 or earlier, first keep wha
    in `shared_preload_libraries`, rename the `pinecone.*` settings in `postgresql.conf` or `ALTER SYSTEM`
    to `cubelet.*`, and restart Postgres.
 3. **`CREATE EXTENSION pg_cubelet;`** in each database, then build each index again (`cubelet.create_index(tbl,
-   col)`, or `CREATE INDEX ... USING cubelet`) and schedule its maintenance again (`cubelet.schedule_maintenance`).
+   col)`, or `CREATE INDEX ... USING cubelet`, without pg_pinecone's `mode` reloption) and schedule its maintenance again (`cubelet.schedule_maintenance`).
    `cubelet.doctor()` should report no failure.
 
 Queries need no change: they use pgvector's operators, not the index name. Code that calls `pinecone.*`

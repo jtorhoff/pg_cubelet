@@ -806,8 +806,8 @@ fn build_residual_table(
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 100, {index_with})"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         {index_with})"
     ))
     .expect("create local index");
 }
@@ -929,7 +929,7 @@ fn build_index_with_drift(
     bulk_insert_vectors(table, &vectors[..n_build]);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index");
     insert_more_vectors(table, &vectors, n_build, n_build + n_extra);
@@ -1080,8 +1080,8 @@ fn am_format_native(
     };
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops{key}) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 91)"
+         (embedding vector_l2_ops{key}) WITH (small_n_threshold = \
+         10, seed = 91)"
     ))
     .expect("create native pg_cubelet index");
     vectors
@@ -1233,9 +1233,14 @@ fn rq_index(
     options: &str,
 ) -> String {
     let index = format!("{table}_idx");
+    let with = if options.is_empty() {
+        String::new()
+    } else {
+        format!(" WITH ({options})")
+    };
     Spi::run(&format!(
         "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         {}{key}) WITH (mode = 'local', {options})",
+         {}{key}){with}",
         metric.opclass
     ))
     .expect("create native pg_cubelet index");

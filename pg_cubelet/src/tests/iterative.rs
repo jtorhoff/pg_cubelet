@@ -74,8 +74,8 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 23)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 23)"
     ))
     .expect("create filtered local index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -376,8 +376,8 @@ fn am_iterative_scan_rescan_starts_fresh() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 205)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 205)"
     ))
     .expect("create filtered local index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -528,9 +528,8 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
     // the default pool of 300 the first half alone takes two.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 206, rescore_multiplier = \
-         10)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 206, rescore_multiplier = 10)"
     ))
     .expect("create text-filtered local index");
     Spi::run("SET cubelet.force_scan_mode = 'h'").expect("force h");
@@ -662,8 +661,8 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 21)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 21)"
     ))
     .expect("create filtered local index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -712,7 +711,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create flat local index");
     let exact =

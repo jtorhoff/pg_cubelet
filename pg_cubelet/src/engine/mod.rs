@@ -6,7 +6,7 @@
 //! Module map:
 //! - [`metapage`]: block 0's on-disk format + version-gated
 //!   read/write.
-//! - [`options`]: `WITH (mode=..., ...)` reloptions.
+//! - [`options`]: `WITH (...)` reloptions.
 //! - [`metric`]: exact distance math.
 //! - [`distance`]: the SIMD f32 kernels (L2, dot, cosine) `metric`
 //!   calls.

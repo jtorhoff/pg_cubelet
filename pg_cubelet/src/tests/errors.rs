@@ -19,15 +19,14 @@ fn am_errors_carry_sqlstate_and_hint() {
 
     let error = sql_error(
         "CREATE INDEX err_am_partial ON err_am USING cubelet ( \
-         embedding vector_l2_ops) WITH (mode = 'local') WHERE id > 0",
+         embedding vector_l2_ops) WHERE id > 0",
     );
     assert_sql_error(&error, "0A000", &["partial indexes"]);
     assert_sql_hint(&error, "WHERE");
 
     let error = sql_error(
         "CREATE INDEX err_am_bits ON err_am USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', k_bits = \
-         100)",
+         (embedding vector_l2_ops) WITH (k_bits = 100)",
     );
     assert_sql_error(&error, "22023", &["multiple of 8"]);
     assert_sql_hint(&error, "multiple of 8");
@@ -48,7 +47,7 @@ fn native_index_errors_carry_sqlstate_and_hint() {
     .expect("create table");
     let error = sql_error(
         "CREATE INDEX err_native_wide_idx ON err_native_wide USING \
-         cubelet (embedding vector_l2_ops) WITH (mode = 'local')",
+         cubelet (embedding vector_l2_ops)",
     );
     assert_sql_error(&error, "54000", &["supports at most"]);
     assert_sql_hint(&error, "reduce the dimension");
@@ -65,7 +64,7 @@ fn maintain_errors_carry_sqlstate_and_hint() {
             );
 
             CREATE INDEX err_maint_idx ON err_maint USING cubelet
-                (embedding vector_l2_ops) WITH (mode = 'local')
+                (embedding vector_l2_ops)
         "#,
     )
     .expect("create a local index");

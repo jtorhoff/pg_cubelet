@@ -194,7 +194,7 @@ CREATE TABLE fx.t_dflt (id bigint PRIMARY KEY, embedding vector(8));
 INSERT INTO fx.t_dflt
   SELECT g, (SELECT array_agg(((g*17 + k*7) % 23 - 11)::float4 + 0.01*k) FROM generate_series(1,8) k)::vector
   FROM generate_series(1,200) g;
-CREATE INDEX t_nat_idx ON fx.t_nat USING cubelet (embedding vector_cosine_ops, tenant_id int4_ops) WITH (mode = 'local', small_n_threshold = 50);
+CREATE INDEX t_nat_idx ON fx.t_nat USING cubelet (embedding vector_cosine_ops, tenant_id int4_ops) WITH (small_n_threshold = 50);
 SELECT cubelet.schedule_maintenance('fx.t_nat_idx', 0.2);
 SELECT cubelet.create_index('fx.t_dflt', 'embedding');
 SQL

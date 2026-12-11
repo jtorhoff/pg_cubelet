@@ -114,7 +114,7 @@ fn defaults_against_the_090_defaults(
     insert_in_chunks(table, "id, embedding", rows, |_| String::new());
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding {opclass}) WITH (mode = 'local', seed = 42)"
+         (embedding {opclass}) WITH (seed = 42)"
     ))
     .expect("create local index");
 
@@ -278,8 +278,7 @@ fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
         );
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops, tenant) WITH (mode = \
-             'local', seed = 11)"
+             (embedding vector_l2_ops, tenant) WITH (seed = 11)"
         ))
         .expect("create filtered local index");
         let meta = index_meta(&format!("{table}_idx"));
@@ -370,7 +369,7 @@ fn am_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', seed = 13)"
+         (embedding vector_l2_ops) WITH (seed = 13)"
     ))
     .expect("create local index");
     let meta = index_meta(&format!("{table}_idx"));
@@ -473,7 +472,7 @@ fn create_index_notices(
     let (_, reports) = capture_notice_reports(|| {
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_cosine_ops) WITH (mode = 'local')"
+             (embedding vector_cosine_ops)"
         ))
         .expect("create local index");
     });
@@ -751,27 +750,23 @@ fn create_index_missing_column_hint_quotes_the_table() {
     }
 }
 
-/// `mode` takes `auto` and `local` only: anything else is 22023.
+/// `mode` is not a reloption: DDL that still names it fails with
+/// Postgres's own 22023.
 #[pg_test]
-fn am_mode_reloption_refuses_an_unknown_value() {
+fn am_mode_is_not_a_reloption() {
     install_am_opclasses();
-    Spi::run(
-        r#"
-            CREATE TABLE am_mode_unknown (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(4)
-            )
-        "#,
-    )
-    .expect("create table");
+    run_sql(
+        "CREATE TABLE am_no_mode (id BIGINT PRIMARY KEY, embedding \
+         VECTOR(4))",
+    );
     let error = sql_error(
-        "CREATE INDEX ON am_mode_unknown USING cubelet (embedding \
-         vector_l2_ops) WITH (mode = 'ivf')",
+        "CREATE INDEX ON am_no_mode USING cubelet (embedding \
+         vector_l2_ops) WITH (mode = 'local')",
     );
     assert_sql_error(
         &error,
         "22023",
-        &["invalid value for enum option \"mode\": ivf"],
+        &["unrecognized parameter \"mode\""],
     );
 }
 

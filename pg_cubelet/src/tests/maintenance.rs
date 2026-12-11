@@ -429,7 +429,7 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
     bulk_insert_vectors(&table, &vectors[..1000]);
     Spi::run(&format!(
         "CREATE INDEX maint_park_case_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index");
     insert_more_vectors(&table, &vectors, 1000, 1300);

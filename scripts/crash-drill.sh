@@ -430,14 +430,14 @@ drill_ambuild() {
     # time one serial build of this table first and kill at 40 % of it.
     local pilot_start pilot_end build_ms
     pilot_start="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-    if ! db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)" >/dev/null 2>&1; then
+    if ! db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 42)" >/dev/null 2>&1; then
         record D1_AMBUILD FAIL "the pilot build failed"
         return
     fi
     pilot_end="$(python3 -c 'import time; print(int(time.time() * 1000))')"
     build_ms=$((pilot_end - pilot_start))
     db -c "DROP INDEX ${table}_idx" >/dev/null
-    db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)" \
+    db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 42)" \
         >"$outfile" 2>&1 &
     local bgpid=$!
 
@@ -484,7 +484,7 @@ drill_ambuild() {
         record D1_AMBUILD FAIL "heap table lost rows across the crash: expected $n, got $rowcount"
         return
     fi
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 42)"; then
         record D1_AMBUILD FAIL "CREATE INDEX did not succeed on retry after the crash"
         return
     fi
@@ -513,7 +513,7 @@ drill_post_build_crash() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 7)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 7)"; then
         record D2_POST_BUILD FAIL "CREATE INDEX itself failed before we ever got to crash it"
         return
     fi
@@ -566,7 +566,7 @@ drill_mid_scan() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 5, small_n_threshold = 1000)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 5, small_n_threshold = 1000)"; then
         record D3_MIDSCAN FAIL "CREATE INDEX failed before the scan drill could start"
         return
     fi
@@ -636,7 +636,7 @@ drill_unlogged() {
            GROUP BY c"
     insert_clustered_rows "$table" "$n" "$nclust"
 
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 3)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 3)"; then
         record D4_UNLOGGED FAIL "CREATE INDEX on the unlogged table failed before we ever crashed it"
         return
     fi
@@ -722,7 +722,7 @@ drill_vacuum_sweep() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 11)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 11)"; then
         record D5_VACUUM FAIL "CREATE INDEX failed before the VACUUM drill could start"
         return
     fi
@@ -883,7 +883,7 @@ drill_insert_batch() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 13)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 13)"; then
         record D7_INSERT FAIL "CREATE INDEX failed before the insert drill could start"
         return
     fi
@@ -892,7 +892,7 @@ drill_insert_batch() {
     # local-mode rejection, and the INVALID index a failed CIC leaves behind
     # must drop cleanly.
     local cic_out
-    cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local')" 2>&1)"
+    cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops)" 2>&1)"
     if [ $? -eq 0 ]; then
         record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY unexpectedly SUCCEEDED against local mode (the documented rejection is gone)"
         return
@@ -1032,7 +1032,7 @@ drill_concurrent_inserts() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 21)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 21)"; then
         record D8_CONCURRENT FAIL "CREATE INDEX failed before the concurrency drill could start"
         return
     fi

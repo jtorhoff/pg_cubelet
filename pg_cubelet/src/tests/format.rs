@@ -97,7 +97,7 @@ fn am_format_fresh_indexes_report_3() {
     .expect("create unlogged table");
     Spi::run(
         "CREATE INDEX am_fmt_unlogged_idx ON am_fmt_unlogged USING \
-         cubelet (embedding vector_l2_ops) WITH (mode = 'local')",
+         cubelet (embedding vector_l2_ops)",
     )
     .expect("create unlogged index");
     assert_eq!(
@@ -313,8 +313,8 @@ fn scan_cached_directory_rejects_oversized_n_entries() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 81)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
+         seed = 81)"
     ))
     .expect("create clustered local pg_cubelet index");
 
@@ -390,8 +390,8 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 82)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 10, seed = 82)"
     ))
     .expect("create filtered clustered local index");
 
@@ -474,8 +474,8 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 84, n_lists = 1)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
+         seed = 84, n_lists = 1)"
     ))
     .expect("create single-list clustered local pg_cubelet index");
 
@@ -575,8 +575,8 @@ fn am_build_and_insert_tolerate_inf_overflow_vectors() {
     // over EVERY row, the poison one included — panicked pre-fix.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_cosine_ops) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 23)"
+         (embedding vector_cosine_ops) WITH (small_n_threshold = \
+         10, seed = 23)"
     ))
     .expect(
         "clustered build over an Inf-overflow row must not panic",
@@ -638,8 +638,8 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 85)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
+         seed = 85)"
     ))
     .expect("create clustered local pg_cubelet index");
 
@@ -817,7 +817,7 @@ fn native_format_old_flat_index_is_refused_too() {
     let index = format!("{table}_idx");
     Spi::run(&format!(
         "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         vector_l2_ops) WITH (mode = 'local', seed = 77)"
+         vector_l2_ops) WITH (seed = 77)"
     ))
     .expect("create flat native index");
     let is_flat = {
@@ -894,8 +894,8 @@ fn native_format_planner_walks_away_from_an_old_index_where_it_would_win()
     let index = format!("{table}_idx");
     Spi::run(&format!(
         "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         vector_l2_ops) WITH (mode = 'local', small_n_threshold = \
-         1000, rescore_multiplier = 2)"
+         vector_l2_ops) WITH (small_n_threshold = 1000, \
+         rescore_multiplier = 2)"
     ))
     .expect("create clustered native index");
     Spi::run(&format!("ANALYZE {table}")).expect("analyze");

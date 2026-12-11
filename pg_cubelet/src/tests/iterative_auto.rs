@@ -27,8 +27,7 @@ fn auto_table(
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         {index_with})"
+         (embedding vector_l2_ops) WITH ({index_with})"
     ))
     .expect("create local index");
 }
@@ -978,9 +977,8 @@ fn am_iterative_scan_deepens_under_a_pushed_key() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 207, rescore_multiplier = \
-         1)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 207, rescore_multiplier = 1)"
     ))
     .expect("create filtered local index");
     set_iterative_scan("relaxed_order");
@@ -1347,8 +1345,8 @@ fn am_iterative_scan_walks_past_probe_steps_the_pushed_key_empties() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 208)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 208)"
     ))
     .expect("create filtered local index");
     Spi::run("SET cubelet.scan_fraction = 0.1")

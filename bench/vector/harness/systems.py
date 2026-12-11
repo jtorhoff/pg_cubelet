@@ -243,12 +243,13 @@ class System:
             bp = self.build_params
             filter_col = bp.get("filter_column")
             key_cols = f"{column} {opclass}" + (f", {filter_col}" if filter_col else "")
-            opts = ["mode = 'local'"]
+            opts = []
             for name, cast in _PG_CUBELET_NATIVE_RELOPTIONS.items():
                 if bp.get(name) is not None:
                     opts.append(f"{name} = {cast(bp[name])}")
-            return (f"CREATE INDEX {idx} ON {table} USING cubelet ({key_cols}) "
-                    f"WITH ({', '.join(opts)})")
+            with_clause = f" WITH ({', '.join(opts)})" if opts else ""
+            return (f"CREATE INDEX {idx} ON {table} USING cubelet ({key_cols})"
+                    f"{with_clause}")
         raise ValueError(f"unknown system kind {self.kind!r}")
 
     def query_sql(self, table: str, column: str, op: str, where_clause: str,

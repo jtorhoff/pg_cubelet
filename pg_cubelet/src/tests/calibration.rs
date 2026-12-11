@@ -245,8 +245,8 @@ fn native_calib_min_code_width_stored_codes_are_256_bits_up_to_256_dimensions()
         );
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local', \
-             small_n_threshold = 100, seed = 5, n_lists = 1)"
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = 5, n_lists = 1)"
         ))
         .expect("create index");
         assert_eq!(
@@ -302,8 +302,8 @@ fn native_calib_is_deterministic_and_identical_for_any_build_parallelism()
     let build = |index: &str| {
         Spi::run(&format!(
             "CREATE INDEX {index} ON calib_det USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local', seed = \
-             42, small_n_threshold = 100)"
+             (embedding vector_l2_ops) WITH (seed = 42, \
+             small_n_threshold = 100)"
         ))
         .expect("create index");
         calib_of(index)
@@ -387,8 +387,8 @@ fn native_calib_samples_follow_the_rule_and_cost_less_than_the_build_at_300k_row
     let (_, notices) = capture_notices(|| {
         Spi::run(
             "CREATE INDEX calib_300k_idx ON calib_300k USING \
-             cubelet (embedding vector_l2_ops) WITH (mode = \
-             'local', seed = 5, n_lists = 128, target_recall = 0.5)",
+             cubelet (embedding vector_l2_ops) WITH (seed = 5, \
+             n_lists = 128, target_recall = 0.5)",
         )
         .expect("create index");
     });
@@ -501,7 +501,7 @@ fn native_calib_session_settings_and_the_reloption_win_over_the_calibration()
     Spi::run("DROP INDEX calib_ovr_idx").expect("drop");
     Spi::run(
         "CREATE INDEX calib_ovr_pinned ON calib_ovr USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', seed = 9, \
+         (embedding vector_l2_ops) WITH (seed = 9, \
          small_n_threshold = 100, rescore_multiplier = 4)",
     )
     .expect("create the pinned index");
@@ -690,9 +690,8 @@ fn native_calib_target_recall_is_validated_and_reported() {
     let create = |value: &str| {
         format!(
             "CREATE INDEX calib_tv_idx ON calib_tv USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local', \
-             small_n_threshold = 100, seed = 2, target_recall = \
-             {value})"
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = 2, target_recall = {value})"
         )
     };
     for bad in
@@ -737,9 +736,8 @@ fn native_calib_a_higher_target_costs_more_probes_and_rows() {
     for target in ["0.80", "0.95", "0.99"] {
         Spi::run(&format!(
             "CREATE INDEX calib_tm_idx ON calib_tm USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local', \
-             small_n_threshold = 100, seed = 11, target_recall = \
-             {target})"
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = 11, target_recall = {target})"
         ))
         .expect("create index");
         let row = calib_of("calib_tm_idx");
@@ -827,8 +825,8 @@ fn native_calib_a_pushed_key_rescores_the_090_pool_and_an_unfiltered_scan_the_ca
     Spi::run("DROP INDEX calib_key_idx").expect("drop");
     Spi::run(
         "CREATE INDEX calib_key_pinned ON calib_key USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         seed = 21, rescore_multiplier = 3)",
+         (embedding vector_l2_ops, tenant) WITH (seed = 21, \
+         rescore_multiplier = 3)",
     )
     .expect("create the pinned index");
     let (_, rescored) =
@@ -966,9 +964,9 @@ fn native_calib_reports_a_target_the_pinned_pool_cannot_reach() {
     let (_, notices) = capture_notices(|| {
         Spi::run(
             "CREATE INDEX calib_hard_idx ON calib_hard USING \
-             cubelet (embedding vector_l2_ops) WITH (mode = \
-             'local', small_n_threshold = 100, seed = 4, \
-             rescore_multiplier = 1, target_recall = 0.999)",
+             cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100, seed = 4, rescore_multiplier \
+             = 1, target_recall = 0.999)",
         )
         .expect("create index");
     });

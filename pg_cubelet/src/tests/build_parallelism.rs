@@ -100,8 +100,8 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     // (parallelism is the ONLY variable across builds) explicit.
     let create_index_sql = format!(
         "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         vector_l2_ops) WITH (mode = 'local', small_n_threshold = \
-         100, seed = 909, n_lists = 41)"
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 909, \
+         n_lists = 41)"
     );
 
     let mut digests = Vec::new();
@@ -178,7 +178,7 @@ fn am_parallel_build_recall_smoke() {
     // need the 0.9.0 pool.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', seed = 43, \
+         (embedding vector_l2_ops) WITH (seed = 43, \
          rescore_multiplier = 10)"
     ))
     .expect("create local pg_cubelet index");

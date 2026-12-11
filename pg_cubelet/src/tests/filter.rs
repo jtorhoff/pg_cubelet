@@ -30,8 +30,7 @@ fn am_filtered_ddl_validation_errors() {
     expect_ddl_error(
         &format!(
             "CREATE INDEX {table}_i1 ON {table} USING cubelet \
-             (embedding vector_l2_ops, tenant, region) WITH (mode = \
-             'local')"
+             (embedding vector_l2_ops, tenant, region)"
         ),
         "at most one filter column",
     );
@@ -39,7 +38,7 @@ fn am_filtered_ddl_validation_errors() {
     expect_ddl_error(
         &format!(
             "CREATE INDEX {table}_i2 ON {table} USING cubelet \
-             (tenant, embedding vector_l2_ops) WITH (mode = 'local')"
+             (tenant, embedding vector_l2_ops)"
         ),
         "FIRST column must be the vector column",
     );
@@ -47,8 +46,7 @@ fn am_filtered_ddl_validation_errors() {
     expect_ddl_error(
         &format!(
             "CREATE INDEX {table}_i3 ON {table} USING cubelet \
-             (embedding vector_l2_ops, (tenant + 1)) WITH (mode = \
-             'local')"
+             (embedding vector_l2_ops, (tenant + 1))"
         ),
         "not an expression",
     );
@@ -60,7 +58,7 @@ fn am_filtered_ddl_validation_errors() {
     expect_ddl_error(
         &format!(
             "CREATE INDEX {table}_i4 ON {table} USING cubelet \
-             (embedding vector_l2_ops, flag) WITH (mode = 'local')"
+             (embedding vector_l2_ops, flag)"
         ),
         "no default operator class",
     );
@@ -165,12 +163,12 @@ fn am_filtered_metapage_version_split() {
 
     Spi::run(&format!(
         "CREATE INDEX {table}_plain ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create unfiltered index");
     Spi::run(&format!(
         "CREATE INDEX {table}_filt ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local')"
+         (embedding vector_l2_ops, tenant)"
     ))
     .expect("create filtered index");
 
@@ -232,8 +230,8 @@ fn am_filtered_mode_l_is_exact_at_low_selectivity() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 21)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 21)"
     ))
     .expect("create filtered local index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -325,8 +323,8 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 33)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 33)"
     ))
     .expect("create filtered local index");
 
@@ -427,8 +425,8 @@ fn am_filtered_scan_fraction_ramp_improves_recall() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 101, n_lists = {n_lists})"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 101, n_lists = {n_lists})"
     ))
     .expect("create filtered local index");
 
@@ -534,8 +532,8 @@ fn am_filtered_mode_boundary_and_force_override() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 44)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 44)"
     ))
     .expect("create filtered local index");
 
@@ -628,8 +626,8 @@ fn am_filtered_text_filter_matches_exactly_with_recheck() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 55)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 55)"
     ))
     .expect("create text-filtered local index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -722,8 +720,8 @@ fn am_filtered_null_filter_values() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 66)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 66)"
     ))
     .expect("create filtered local index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -794,7 +792,7 @@ fn am_filtered_flat_bootstrap_is_exact() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local')"
+         (embedding vector_l2_ops, tenant)"
     ))
     .expect("create flat filtered local index");
 
@@ -849,8 +847,8 @@ fn am_filtered_vacuum_sweep_preserves_filter_values() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 88)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 88)"
     ))
     .expect("create filtered local index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -978,8 +976,8 @@ fn am_filtered_keys_only_query_never_uses_the_pg_cubelet_index() {
     .expect("insert null-vector row");
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 99)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 99)"
     ))
     .expect("create filtered local index");
 
@@ -1059,8 +1057,7 @@ fn am_filtered_index_unfiltered_scan_matches_plain_index() {
         };
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             {cols} WITH (mode = 'local', small_n_threshold = 100, \
-             seed = 111)"
+             {cols} WITH (small_n_threshold = 100, seed = 111)"
         ))
         .expect("create local index");
     };

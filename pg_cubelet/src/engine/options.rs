@@ -1,5 +1,5 @@
 //! `CREATE INDEX ... USING cubelet (...) WITH (...)` reloptions — the
-//! `mode`/engine-param surface. Goes through Postgres's own
+//! engine-param surface. Goes through Postgres's own
 //! reloptions catalog (`add_reloption_kind`/`add_enum_reloption`/
 //! `add_int_reloption` + `build_reloptions`, registered once from
 //! `_PG_init` — same mechanism contrib/bloom and pgvector's own
@@ -8,8 +8,6 @@
 //! each field's type/bounds and produces the clear "unrecognized
 //! parameter"/ "value ... out of range" errors itself (this module's
 //! job is just to register the fields and their bounds).
-//!
-//! `mode` is accepted and ignored: see [`Mode`].
 //!
 //! One knob here reads a GUC, not a reloption: [`build_parallelism`]
 //! (`cubelet.build_parallelism`, defined in `gucs`). Unlike
@@ -27,14 +25,6 @@ use std::sync::OnceLock;
 use pgrx::prelude::*;
 
 use super::buffer::Index;
-
-/// `mode`'s reloption values, both the native engine: kept so `WITH
-/// (mode = 'local')` in existing DDL and dumps still runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    Auto = 0,
-    Local = 1,
-}
 
 /// The parsed, defaulted reloptions view every build and scan reads —
 /// [`effective`] is the only public entry point;
@@ -80,9 +70,6 @@ pub(crate) struct Options {
 #[derive(Clone, Copy)]
 struct PgCubeletOptionsRaw {
     vl_len_: i32,
-    /// Parsed for the reloption, never read ([`Mode`]).
-    #[allow(dead_code)]
-    mode: i32,
     n_lists: i32,
     k_bits: i32,
     rescore_multiplier: i32,
@@ -147,42 +134,6 @@ pub(crate) fn init() {
     unsafe {
         let kind = pg_sys::add_reloption_kind();
 
-        // Leaked once, for the process's lifetime — Postgres retains
-        // this pointer in its reloptions catalog and consults
-        // it on every subsequent `CREATE INDEX`/relcache-load
-        // `amoptions` call, so it must outlive all of them; a
-        // `'static` leak is the standard way C extensions
-        // provide that (as the `gucs` statics live for the
-        // process's life).
-        let members: &'static mut [pg_sys::relopt_enum_elt_def] =
-            Box::leak(Box::new([
-                pg_sys::relopt_enum_elt_def {
-                    string_val: c"auto".as_ptr(),
-                    symbol_val: Mode::Auto as i32,
-                },
-                pg_sys::relopt_enum_elt_def {
-                    string_val: c"local".as_ptr(),
-                    symbol_val: Mode::Local as i32,
-                },
-                // Sentinel: reloptions.c's enum parser walks this
-                // array until `string_val == NULL`.
-                pg_sys::relopt_enum_elt_def {
-                    string_val: std::ptr::null(),
-                    symbol_val: 0,
-                },
-            ]));
-
-        pg_sys::add_enum_reloption(
-            kind,
-            c"mode".as_ptr(),
-            c"Storage engine of this index: 'auto' or 'local', both \
-              the native engine (accepted for existing DDL)."
-                .as_ptr(),
-            members.as_mut_ptr(),
-            Mode::Auto as i32,
-            c"Valid values are \"auto\" and \"local\".".as_ptr(),
-            pg_sys::AccessExclusiveLock as i32,
-        );
         pg_sys::add_int_reloption(
             kind,
             c"n_lists".as_ptr(),
@@ -362,14 +313,6 @@ pub(crate) unsafe fn amoptions(
     validate: bool,
 ) -> *mut pg_sys::bytea {
     const TAB: &[pg_sys::relopt_parse_elt] = &[
-        pg_sys::relopt_parse_elt {
-            optname: c"mode".as_ptr(),
-            opttype: pg_sys::relopt_type::RELOPT_TYPE_ENUM,
-            offset: std::mem::offset_of!(PgCubeletOptionsRaw, mode)
-                as i32,
-            #[cfg(feature = "pg18")]
-            isset_offset: 0,
-        },
         pg_sys::relopt_parse_elt {
             optname: c"n_lists".as_ptr(),
             opttype: pg_sys::relopt_type::RELOPT_TYPE_INT,

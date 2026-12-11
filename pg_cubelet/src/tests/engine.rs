@@ -80,7 +80,7 @@ fn am_build_and_scan_recall_smoke() {
     // the default 3 this fixture's recall@10 is 0.805.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', seed = 42, \
+         (embedding vector_l2_ops) WITH (seed = 42, \
          rescore_multiplier = 10)"
     ))
     .expect("create local pg_cubelet index");
@@ -128,8 +128,8 @@ fn am_scan_results_are_sorted_by_true_distance() {
     // `engine::scan`'s full-pool rescore).
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 7)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         seed = 7)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -205,7 +205,7 @@ fn am_small_n_bootstrap_is_exact() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -235,7 +235,7 @@ fn am_empty_table_scan_returns_nothing() {
     .expect("create table");
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index on an empty table");
 
@@ -287,7 +287,7 @@ fn am_null_vectors_are_skipped() {
 
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -317,7 +317,7 @@ fn am_reindex_rebuilds_and_still_scans_correctly() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -369,8 +369,7 @@ fn am_query_dimension_mismatch_errors() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 10)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -442,9 +441,8 @@ fn am_dir_cache_reindex_staleness_canary() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 7, rescore_multiplier = \
-         100)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         seed = 7, rescore_multiplier = 100)"
     ))
     .expect("create clustered local index");
 
@@ -517,7 +515,7 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     .expect("create unlogged table");
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create local pg_cubelet index on an unlogged table");
 
@@ -597,8 +595,8 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
     // `engine::vacuum`'s own module docstring).
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 17)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         seed = 17)"
     ))
     .expect("create local pg_cubelet index");
 
@@ -814,8 +812,8 @@ fn am_vacuum_after_tail_delete_keeps_scans_working() {
         &conninfo,
         &format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local', \
-             small_n_threshold = 100, seed = 5)"
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = 5)"
         ),
     );
 
@@ -890,7 +888,7 @@ fn am_vacuum_after_tail_delete_keeps_scans_working() {
     // stay idempotent without ever taking this lock ordering.
 }
 
-// NOTE for both reloption-validation tests below: nothing (not
+// NOTE for the reloption-validation test below: nothing (not
 // even a catalog probe) runs after the `PgTryBuilder` catch —
 // pgrx's `PgTryBuilder` (0.19, `pg_try.rs`) catches the error and
 // `FlushErrorState()`s but opens NO subtransaction, so the
@@ -899,40 +897,6 @@ fn am_vacuum_after_tail_delete_keeps_scans_working() {
 // becomes invisible). Every pre-existing error-shape test in this
 // file (e.g. `am_ambuild_dimension_mismatch_errors`) follows the
 // same catch-assert-end pattern for the same reason.
-#[pg_test]
-fn am_invalid_mode_reloption_errors() {
-    install_am_opclasses();
-    let table = "am_bad_mode";
-    Spi::run(&format!(
-        r#"
-            CREATE TABLE {table} (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(8)
-            )
-        "#
-    ))
-    .expect("create table");
-
-    let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = \
-             'not_a_real_mode')"
-        ))
-        .expect("should raise ERROR");
-        Ok(())
-    })
-    .catch_others(|caught| Err(error_message(caught)))
-    .execute();
-    let message = outcome.expect_err(
-        "an invalid mode value must be rejected at DDL time",
-    );
-    assert!(
-        message.contains("invalid value") && message.contains("mode"),
-        "message = {message}"
-    );
-}
-
 #[pg_test]
 fn am_bad_k_bits_reloption_errors() {
     install_am_opclasses();
@@ -956,8 +920,7 @@ fn am_bad_k_bits_reloption_errors() {
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local', k_bits \
-             = 100)"
+             (embedding vector_l2_ops) WITH (k_bits = 100)"
         ))
         .expect("should raise ERROR");
         Ok(())
@@ -1010,8 +973,8 @@ fn am_code_bits_follow_the_dimension_and_ignore_k_bits() {
     bulk_insert_vectors(table_low, &vectors_low);
     Spi::run(&format!(
         "CREATE INDEX {table_low}_idx ON {table_low} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 71)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
+         seed = 71)"
     ))
     .expect("create low-dim index");
     assert_eq!(
@@ -1036,8 +999,8 @@ fn am_code_bits_follow_the_dimension_and_ignore_k_bits() {
     bulk_insert_vectors(table_high, &vectors_high);
     Spi::run(&format!(
         "CREATE INDEX {table_high}_idx ON {table_high} USING \
-         cubelet (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 72)"
+         cubelet (embedding vector_l2_ops) WITH (small_n_threshold \
+         = 10, seed = 72)"
     ))
     .expect("create high-dim index");
     assert_eq!(
@@ -1060,8 +1023,8 @@ fn am_code_bits_follow_the_dimension_and_ignore_k_bits() {
     bulk_insert_vectors(table_explicit, &vectors_high);
     Spi::run(&format!(
         "CREATE INDEX {table_explicit}_idx ON {table_explicit} \
-         USING cubelet (embedding vector_l2_ops) WITH (mode = \
-         'local', small_n_threshold = 10, seed = 72, k_bits = 256)"
+         USING cubelet (embedding vector_l2_ops) WITH \
+         (small_n_threshold = 10, seed = 72, k_bits = 256)"
     ))
     .expect("create explicit-k_bits index");
     assert_eq!(
@@ -1103,7 +1066,7 @@ fn am_dim_cap_rejected_even_for_a_flat_size_table() {
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local')"
+             (embedding vector_l2_ops)"
         ))
         .expect("should raise ERROR");
         Ok(())
@@ -1153,8 +1116,8 @@ fn am_dim_cap_exact_boundary() {
     // centroids at all.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 10, seed = 92)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
+         seed = 92)"
     ))
     .expect("a cap-dim column must build a clustered index");
     let top1 = nearest_ids(table, &vectors[3], 1, false);
@@ -1176,7 +1139,7 @@ fn am_dim_cap_exact_boundary() {
     expect_ddl_error(
         &format!(
             "CREATE INDEX {table2}_idx ON {table2} USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'local')"
+             (embedding vector_l2_ops)"
         ),
         &format!("supports at most {cap} dimensions"),
     );

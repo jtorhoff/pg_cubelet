@@ -31,8 +31,8 @@ fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
     insert_random_vectors(table, 50_000, 16);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local', \
-         small_n_threshold = 1000, rescore_multiplier = 2)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 1000, \
+         rescore_multiplier = 2)"
     ))
     .expect("create clustered local index");
     Spi::run(&format!("ANALYZE {table}")).expect("analyze");
@@ -94,7 +94,7 @@ fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
     // Default small_n_threshold (10_000) -> 500 rows build FLAT.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (mode = 'local')"
+         (embedding vector_l2_ops)"
     ))
     .expect("create flat local index");
     Spi::run(&format!("ANALYZE {table}")).expect("analyze");
@@ -168,8 +168,8 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 100, seed = 311)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 100, seed = 311)"
     ))
     .expect("create filtered native index");
     Spi::run(&format!("ANALYZE {table}")).expect("analyze");
@@ -253,9 +253,8 @@ fn am_costestimate_prices_a_constant_key_by_its_selectivity() {
     });
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (mode = 'local', \
-         small_n_threshold = 1000, rescore_multiplier = 2, seed = \
-         57)"
+         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
+         = 1000, rescore_multiplier = 2, seed = 57)"
     ))
     .expect("create filtered native index");
     Spi::run(&format!("ANALYZE {table}")).expect("analyze");

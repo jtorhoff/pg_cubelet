@@ -1,7 +1,7 @@
 # pg_cubelet/pgvector ANN benchmark harness
 
 What it measures: filtered and unfiltered ANN search of pgvector (hnsw, ivfflat, forced exact seqscan) against
-pg_cubelet's native engine (`pg_cubelet_native` = `CREATE INDEX ... USING cubelet ... WITH (mode = 'local')`), on synthetic
+pg_cubelet's native engine (`pg_cubelet_native` = `CREATE INDEX ... USING cubelet`), on synthetic
 clustered data and on real embeddings (SIFT1M 128d, wiki_dpr 768d): tie-aware recall against exact ground truth, latency
 percentiles, QPS under concurrency, build time and size, churn. The harness runs its **own throwaway Postgres**
 (`harness/pgctl.py`); it never touches a shared instance.
@@ -310,7 +310,7 @@ denominators for the filtered-search claims).
 
 **`pg_cubelet_native` (`harness/systems.py`'s `System(kind="pg_cubelet_native")`):**
 `CREATE INDEX ... USING cubelet (embedding <opclass>[, filter_column]) WITH
-(mode = 'local', ...)` -- the native engine.
+(...)` -- the native engine.
 
 - *Install first, separately.* This harness never builds/installs pg_cubelet --
   it assumes the extension is already installed into the Postgres install
