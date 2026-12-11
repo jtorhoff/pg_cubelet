@@ -185,6 +185,7 @@ use super::{
         self, CandBuf, Candidate, Plan, ScanCounters, Scoring,
         nan_last,
     },
+    buffer::{Index, Lock},
     kernel::{self, Kernel},
     metapage::{self, FilterKind, INVALID_BLOCK, MetaPage},
     metric::{
@@ -1124,8 +1125,11 @@ unsafe fn estimate_fraction(
         // stats-page read this branch already pays.
         let inserted =
             unsafe { metapage::read_inserted_count_fresh(index) };
-        unsafe { stats::read(index, meta.stats_start) }
-            .estimate_fraction(value, inserted)
+        stats::read(
+            unsafe { Index::from_raw(index) },
+            meta.stats_start,
+        )
+        .estimate_fraction(value, inserted)
     } else {
         // The sketch only knows equality: a wider interval is assumed
         // unselective, like a missing stats page.
@@ -1412,7 +1416,8 @@ pub(crate) unsafe fn cached_directory(
         let mut out = (fresh as *mut u8).add(header);
         let mut n_entries: usize = 0;
 
-        let max_hops = metapage::max_chain_hops(index);
+        let idx = Index::from_raw(index);
+        let max_hops = metapage::max_chain_hops(idx);
         let mut hops = 0u64;
         let mut block = meta.centroid_dir_start;
         while block != INVALID_BLOCK {
@@ -1420,61 +1425,40 @@ pub(crate) unsafe fn cached_directory(
             hops += 1;
             if hops > max_hops {
                 crate::errors::corrupt!(
-                    index,
+                    idx,
                     "pg_cubelet: centroid directory chain exceeds \
                      the relation's own block count — cyclic or \
                      corrupt chain"
                 );
             }
-            let buffer = pg_sys::ReadBufferExtended(
-                index,
-                pg_sys::ForkNumber::MAIN_FORKNUM,
-                block,
-                pg_sys::ReadBufferMode::RBM_NORMAL,
-                std::ptr::null_mut(),
-            );
-            pg_sys::LockBuffer(
-                buffer,
-                pg_sys::BUFFER_LOCK_SHARE as _,
-            );
-            let page = pg_sys::BufferGetPage(buffer);
-            let contents = pg_sys::PageGetContents(page) as *const u8;
-            let buf = std::slice::from_raw_parts(
-                contents,
-                metapage::usable_page_bytes(),
-            );
-
-            let dir_page = match pages::DirPage::parse(buf, dim) {
-                Ok(dir_page) => dir_page,
-                Err(problem) => {
-                    // Unlock/release BEFORE erroring (matches
-                    // `metapage::read`'s own unknown-version branch):
-                    // an `error!()` raised while holding this
-                    // buffer's lock/pin leaves it for the resource
-                    // owner to force-release at abort instead.
-                    pg_sys::UnlockReleaseBuffer(buffer);
-                    crate::errors::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt directory page at \
-                         block {block} — {problem}"
-                    );
-                }
-            };
-            let next_block = dir_page.next_block;
+            let page = idx.read(block, Lock::Share);
+            let dir_page =
+                match pages::DirPage::parse(page.contents(), dim) {
+                    Ok(dir_page) => dir_page,
+                    Err(problem) => {
+                        drop(page);
+                        crate::errors::corrupt!(
+                            idx,
+                            "pg_cubelet: corrupt directory page at \
+                             block {block} — {problem}"
+                        )
+                    }
+                };
+            if n_entries + dir_page.n_entries > meta.n_lists as usize
+            {
+                drop(page);
+                crate::errors::corrupt!(
+                    idx,
+                    "pg_cubelet: corrupt centroid directory — more \
+                     entries across its pages than the metapage's \
+                     n_lists ({})",
+                    meta.n_lists
+                );
+            }
             for i in 0..dir_page.n_entries {
-                if n_entries >= meta.n_lists as usize {
-                    pg_sys::UnlockReleaseBuffer(buffer);
-                    crate::errors::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt centroid directory — \
-                         more entries across its pages than the \
-                         metapage's n_lists ({})",
-                        meta.n_lists
-                    );
-                }
                 // The on-page entry leads with exactly the flat
-                // layout's bytes (centroid f32s +
-                // list head) — one contiguous copy.
+                // layout's bytes (centroid f32s + list head) — one
+                // contiguous copy.
                 std::ptr::copy_nonoverlapping(
                     dir_page.entry(i).as_ptr(),
                     out,
@@ -1483,9 +1467,7 @@ pub(crate) unsafe fn cached_directory(
                 out = out.add(stride);
                 n_entries += 1;
             }
-
-            pg_sys::UnlockReleaseBuffer(buffer);
-            block = next_block;
+            block = dir_page.next_block;
         }
 
         // `P^T c` for every entry, once per relcache lifetime: a
@@ -1690,8 +1672,8 @@ pub(crate) fn kernel_for_scan() -> Kernel {
 /// block none of whose records passes is not scored at all). When
 /// `None`, the filter arrays are never read (an unfiltered scan pays
 /// nothing for them, whether or not they exist).
-unsafe fn scan_list(
-    index: pg_sys::Relation,
+fn scan_list(
+    index: Index,
     head_block: pg_sys::BlockNumber,
     meta: &MetaPage,
     scoring: &Scoring<'_>,
@@ -1699,79 +1681,54 @@ unsafe fn scan_list(
     buf: &mut CandBuf,
     counters: &mut ScanCounters,
 ) {
-    unsafe {
-        // Worked out once per list: every page of an index has the
-        // same geometry. A width the metapage validation let
-        // through cannot fail it.
-        let geometry = match Geometry::checked(
-            meta.code_bytes(),
-            meta.has_filter(),
-        ) {
+    // Worked out once per list: every page of an index has the same
+    // geometry. A width the metapage validation let through cannot
+    // fail it.
+    let geometry =
+        match Geometry::checked(meta.code_bytes(), meta.has_filter())
+        {
             Ok(geometry) => geometry,
-            Err(problem) => {
-                crate::errors::corrupt!(
-                    index,
-                    "pg_cubelet: corrupt metapage — {problem}"
-                )
-            }
-        };
-        let max_hops = metapage::max_chain_hops(index);
-        let mut hops = 0u64;
-        let mut block = head_block;
-        while block != INVALID_BLOCK {
-            // A corrupt/cyclic chain must ERROR, not spin the backend
-            // forever inside an uninterruptible loop —
-            // `check_for_interrupts()` keeps a long (bounded, but
-            // possibly slow against a huge index) walk cancellable,
-            // and the hop count itself is the hard backstop for an
-            // actually-cyclic chain.
-            pgrx::check_for_interrupts();
-            hops += 1;
-            if hops > max_hops {
-                crate::errors::corrupt!(
-                    index,
-                    "pg_cubelet: list page chain exceeds the \
-                     relation's own block count — cyclic or corrupt \
-                     chain"
-                );
-            }
-            let buffer = pg_sys::ReadBufferExtended(
+            Err(problem) => crate::errors::corrupt!(
                 index,
-                pg_sys::ForkNumber::MAIN_FORKNUM,
-                block,
-                pg_sys::ReadBufferMode::RBM_NORMAL,
-                std::ptr::null_mut(),
+                "pg_cubelet: corrupt metapage — {problem}"
+            ),
+        };
+    let max_hops = metapage::max_chain_hops(index);
+    let mut hops = 0u64;
+    let mut block = head_block;
+    while block != INVALID_BLOCK {
+        // A corrupt/cyclic chain must ERROR, not spin the backend
+        // forever inside an uninterruptible loop —
+        // `check_for_interrupts()` keeps a long (bounded, but
+        // possibly slow against a huge index) walk cancellable, and
+        // the hop count itself is the hard backstop for an
+        // actually-cyclic chain.
+        pgrx::check_for_interrupts();
+        hops += 1;
+        if hops > max_hops {
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: list page chain exceeds the relation's \
+                 own block count — cyclic or corrupt chain"
             );
-            pg_sys::LockBuffer(
-                buffer,
-                pg_sys::BUFFER_LOCK_SHARE as _,
-            );
-            let page = pg_sys::BufferGetPage(buffer);
-            let contents = pg_sys::PageGetContents(page) as *const u8;
-            let bytes = std::slice::from_raw_parts(
-                contents,
-                metapage::usable_page_bytes(),
-            );
-
-            let list_page =
-                match ListPage::parse_with(bytes, &geometry) {
-                    Ok(list_page) => list_page,
-                    Err(problem) => {
-                        pg_sys::UnlockReleaseBuffer(buffer);
-                        crate::errors::corrupt!(
-                            index,
-                            "pg_cubelet: corrupt list page at block \
-                             {block} — {problem}"
-                        );
-                    }
-                };
-            let next_block = list_page.next_block;
-            blockscan::scan_page(
-                &list_page, scoring, filter, buf, counters,
-            );
-            pg_sys::UnlockReleaseBuffer(buffer);
-            block = next_block;
         }
+        let page = index.read(block, Lock::Share);
+        let list_page =
+            match ListPage::parse_with(page.contents(), &geometry) {
+                Ok(list_page) => list_page,
+                Err(problem) => {
+                    drop(page);
+                    crate::errors::corrupt!(
+                        index,
+                        "pg_cubelet: corrupt list page at block \
+                         {block} — {problem}"
+                    )
+                }
+            };
+        blockscan::scan_page(
+            &list_page, scoring, filter, buf, counters,
+        );
+        block = list_page.next_block;
     }
 }
 
@@ -2218,7 +2175,7 @@ impl IvfCont {
                 let scoring =
                     self.scorer.scoring(self.prune && self.bounded);
                 scan_list(
-                    index,
+                    Index::from_raw(index),
                     head,
                     &self.meta,
                     &scoring,
@@ -2462,78 +2419,12 @@ unsafe fn mode_l_scan(
     pred: &Predicate,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
     unsafe {
-        let code_bytes = meta.code_bytes();
-        let mut matches: Vec<pg_sys::ItemPointerData> = Vec::new();
-        let max_hops = metapage::max_chain_hops(index);
-
-        let heads = super::vacuum::read_list_heads(index, meta);
+        let idx = Index::from_raw(index);
+        let heads = super::vacuum::read_list_heads(idx, meta);
         record_lists_probed(
             heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
         );
-        for head in heads {
-            let mut block = head;
-            let mut hops = 0u64;
-            while block != INVALID_BLOCK {
-                // See `scan_list`'s identical guard for the
-                // rationale.
-                pgrx::check_for_interrupts();
-                hops += 1;
-                if hops > max_hops {
-                    crate::errors::corrupt!(
-                        index,
-                        "pg_cubelet: list page chain exceeds the \
-                         relation's own block count — cyclic or \
-                         corrupt chain"
-                    );
-                }
-                let buffer = pg_sys::ReadBufferExtended(
-                    index,
-                    pg_sys::ForkNumber::MAIN_FORKNUM,
-                    block,
-                    pg_sys::ReadBufferMode::RBM_NORMAL,
-                    std::ptr::null_mut(),
-                );
-                pg_sys::LockBuffer(
-                    buffer,
-                    pg_sys::BUFFER_LOCK_SHARE as _,
-                );
-                let page = pg_sys::BufferGetPage(buffer);
-                let contents =
-                    pg_sys::PageGetContents(page) as *const u8;
-                let buf = std::slice::from_raw_parts(
-                    contents,
-                    metapage::usable_page_bytes(),
-                );
-
-                let list_page = match ListPage::parse(
-                    buf,
-                    code_bytes,
-                    meta.has_filter(),
-                ) {
-                    Ok(list_page) => list_page,
-                    Err(problem) => {
-                        pg_sys::UnlockReleaseBuffer(buffer);
-                        crate::errors::corrupt!(
-                            index,
-                            "pg_cubelet: corrupt list page at block \
-                             {block} — {problem}"
-                        );
-                    }
-                };
-                for i in 0..list_page.n {
-                    if !list_page.fnull(i)
-                        && pred.matches(list_page.fval(i))
-                    {
-                        matches.push(tid_of(list_page.tid(i)));
-                    }
-                }
-                let next_block = list_page.next_block;
-
-                pg_sys::UnlockReleaseBuffer(buffer);
-                block = next_block;
-            }
-        }
-
+        let matches = matching_tids(idx, meta, pred, &heads);
         rescore_and_sort(
             heap,
             snapshot,
@@ -2542,6 +2433,60 @@ unsafe fn mode_l_scan(
             matches.into_iter(),
         )
     }
+}
+
+/// The TIDs of `heads`' lists whose stored filter value `pred`
+/// matches, in chain order: mode L's candidate set.
+fn matching_tids(
+    index: Index,
+    meta: &MetaPage,
+    pred: &Predicate,
+    heads: &[pg_sys::BlockNumber],
+) -> Vec<pg_sys::ItemPointerData> {
+    let max_hops = metapage::max_chain_hops(index);
+    let mut matches = Vec::new();
+    for &head in heads {
+        let mut block = head;
+        let mut hops = 0u64;
+        while block != INVALID_BLOCK {
+            // See `scan_list`'s identical guard for the rationale.
+            pgrx::check_for_interrupts();
+            hops += 1;
+            if hops > max_hops {
+                crate::errors::corrupt!(
+                    index,
+                    "pg_cubelet: list page chain exceeds the \
+                     relation's own block count — cyclic or corrupt \
+                     chain"
+                );
+            }
+            let page = index.read(block, Lock::Share);
+            let list_page = match ListPage::parse(
+                page.contents(),
+                meta.code_bytes(),
+                meta.has_filter(),
+            ) {
+                Ok(list_page) => list_page,
+                Err(problem) => {
+                    drop(page);
+                    crate::errors::corrupt!(
+                        index,
+                        "pg_cubelet: corrupt list page at block \
+                         {block} — {problem}"
+                    )
+                }
+            };
+            for i in 0..list_page.n {
+                if !list_page.fnull(i)
+                    && pred.matches(list_page.fval(i))
+                {
+                    matches.push(tid_of(list_page.tid(i)));
+                }
+            }
+            block = list_page.next_block;
+        }
+    }
+    matches
 }
 
 /// TEST-ONLY (`#[cfg(feature = "pg_test")]` — never in a release
@@ -2553,40 +2498,25 @@ unsafe fn mode_l_scan(
 /// `build::test_overwrite_directory_entry` already uses for a
 /// different field of the same page kind.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_corrupt_directory_n_entries(
-    index: pg_sys::Relation,
+pub(crate) fn test_corrupt_directory_n_entries(
+    index: Index,
     block: pg_sys::BlockNumber,
     n_entries: u32,
 ) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            block,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+    let mut page = index.read(block, Lock::Exclusive);
+    super::buffer::write(
+        index,
+        [(&mut page, super::buffer::Image::Delta)],
         // `n_entries` is the directory page header's second `u32`
         // (right after `next_block`) — see
         // `pages::DIR_HEADER_SIZE`/module docs.
-        std::ptr::copy_nonoverlapping(
-            n_entries.to_le_bytes().as_ptr(),
-            contents.add(4),
-            4,
-        );
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-
-        pg_sys::CacheInvalidateRelcacheByRelid((*index).rd_id);
-    }
+        |[image]| {
+            image.contents_mut()[4..8]
+                .copy_from_slice(&n_entries.to_le_bytes())
+        },
+    );
+    drop(page);
+    index.invalidate_relcache();
 }
 
 #[cfg(test)]

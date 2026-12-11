@@ -9,10 +9,10 @@
 //! - remaining blocks: each list's page chain, lists in order
 //!   `0..n_lists`, empty lists contributing zero pages.
 //!
-//! This relies on `ReadBufferExtended(index, forknum, P_NEW, ...)`
-//! handing out strictly sequential block numbers for a relation with
-//! no concurrent writers — true here: `ambuild` runs under the
-//! exclusive lock `CREATE INDEX`/`REINDEX` already holds on a
+//! This relies on `Index::extend` handing out strictly sequential
+//! block numbers for a relation with no concurrent writers — true
+//! here (its extension lock is never contended): `ambuild` runs under
+//! the exclusive lock `CREATE INDEX`/`REINDEX` already holds on a
 //! brand-new (zero-page) index relation. That determinism is what
 //! lets the centroid directory's `list_head` pointers be computed
 //! once, arithmetically, before any list page exists — no second "
@@ -44,6 +44,7 @@ use super::{
     metapage::{
         self, FilterKind, INVALID_BLOCK, MetaPage, QueriesSource,
     },
+    buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
     options::Options,
     pages::{self, ListBody, ListRecord},
@@ -53,8 +54,6 @@ use super::{
     scan::ASSUMED_TOP_K,
     stats::FilterStats,
 };
-
-const P_NEW: pg_sys::BlockNumber = 0xFFFFFFFF;
 
 /// The one optional filter key column a composite index carries
 /// (`CREATE INDEX ... USING cubelet (embedding <opclass>,
@@ -498,11 +497,11 @@ pub(crate) unsafe fn ambuild_local(
             let stats = FilterStats::compute(
                 collected.iter().map(|r| (r.fval, r.fnull)),
             );
-            write_page(index, &stats.page_body());
+            write_page(Index::from_raw(index), &stats.page_body());
         }
 
         write_dir_pages(
-            index,
+            Index::from_raw(index),
             dim as usize,
             &km.centroids,
             &list_heads,
@@ -521,7 +520,12 @@ pub(crate) unsafe fn ambuild_local(
             if rows.is_empty() {
                 continue;
             }
-            write_list_pages(index, &source, list_heads[i], rows);
+            write_list_pages(
+                Index::from_raw(index),
+                &source,
+                list_heads[i],
+                rows,
+            );
         }
     }
 
@@ -795,8 +799,8 @@ impl ListSource<'_> {
 
 /// Writes the `d_pages`-page centroid directory (blocks
 /// `dir_start..dir_start + d_pages`).
-unsafe fn write_dir_pages(
-    index: pg_sys::Relation,
+fn write_dir_pages(
+    index: Index,
     dim: usize,
     centroids: &[Vec<f32>],
     list_heads: &[u32],
@@ -832,9 +836,7 @@ unsafe fn write_dir_pages(
             );
         }
 
-        unsafe {
-            write_page(index, &body);
-        }
+        write_page(index, &body);
     }
 }
 
@@ -842,8 +844,8 @@ unsafe fn write_dir_pages(
 /// `source`, in build order; columnar codes/scalars/tids — plus
 /// fvals/fnulls for a filtered index — per page; see `pages.rs`'s
 /// documented layout).
-unsafe fn write_list_pages(
-    index: pg_sys::Relation,
+fn write_list_pages(
+    index: Index,
     source: &ListSource<'_>,
     head_block: pg_sys::BlockNumber,
     rows: &[u32],
@@ -863,10 +865,10 @@ unsafe fn write_list_pages(
         let end = (start + capacity).min(rows.len());
         // This list's own pages are allocated sequentially starting
         // at `head_block` (guaranteed by `ambuild_local`'s
-        // block-layout plan and P_NEW's sequential allocation
-        // — see module docstring), so the next page's block
-        // number is pure arithmetic, computed before
-        // either page is actually written.
+        // block-layout plan and `Index::extend`'s sequential
+        // allocation — see module docstring), so the next
+        // page's block number is pure arithmetic, computed
+        // before either page is actually written.
         let next = if page_idx + 1 < n_pages {
             head_block + page_idx as u32 + 1
         } else {
@@ -881,57 +883,23 @@ unsafe fn write_list_pages(
         for &row in &rows[start..end] {
             body.push(&source.record(row as usize));
         }
-        unsafe {
-            write_page(index, &body.finish(next));
-        }
+        write_page(index, &body.finish(next));
     }
 }
 
-/// Allocates a fresh page (`P_NEW`) and writes `body` starting at
-/// `PageGetContents` — the same `ReadBufferExtended ->
-/// GenericXLogStart -> RegisterBuffer -> PageInit -> memcpy -> Finish
-/// -> UnlockReleaseBuffer` sequence `metapage::write` uses.
-/// Chained-page `next_block` fields are baked directly into `body`
-/// from the up-front block plan (blocks are handed out sequentially,
-/// so a page's true "next" block is known before writing it) — no
-/// page is ever written twice.
-unsafe fn write_page(
-    index: pg_sys::Relation,
+/// Appends a page holding `body` at the start of its contents, as
+/// one full-image WAL record. Chained-page `next_block` fields are
+/// baked directly into `body` from the up-front block plan (blocks
+/// are handed out sequentially, so a page's true "next" block is
+/// known before writing it) — no page is ever written twice.
+fn write_page(
+    index: Index,
     body: &[u8],
 ) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            P_NEW,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-
-        let state = pg_sys::GenericXLogStart(index);
-        let page = pg_sys::GenericXLogRegisterBuffer(
-            state,
-            buffer,
-            pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
-        );
-        pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
-
-        let dest = pg_sys::PageGetContents(page) as *mut u8;
-        std::ptr::copy_nonoverlapping(
-            body.as_ptr(),
-            dest,
-            body.len(),
-        );
-        let header = page as *mut pg_sys::PageHeaderData;
-        (*header).pd_lower += body.len() as u16;
-
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-    }
+    let mut page = index.extend();
+    buffer::write(index, [(&mut page, Image::Full)], |[image]| {
+        image.write_body(body)
+    });
 }
 
 /// TEST-ONLY directory surgery (`#[cfg(feature = "pg_test")]` — never
@@ -948,60 +916,39 @@ unsafe fn write_page(
 /// (unreachable, not corrupt) — callers must not assert on rows that
 /// lived in that list.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_overwrite_directory_entry(
-    index: pg_sys::Relation,
+pub(crate) fn test_overwrite_directory_entry(
+    index: Index,
     meta: &MetaPage,
     entry_idx: usize,
     centroid: &[f32],
     list_head: u32,
 ) {
-    unsafe {
-        assert!(
-            !meta.is_flat,
-            "directory surgery needs a clustered index"
-        );
-        assert_eq!(
-            centroid.len(),
-            meta.dim as usize,
-            "centroid dim mismatch"
-        );
-        let dim = meta.dim as usize;
-        let capacity = pages::dir_entries_per_page(dim);
-        let block =
-            meta.centroid_dir_start + (entry_idx / capacity) as u32;
-        let offset = pages::DIR_HEADER_SIZE
-            + (entry_idx % capacity) * pages::dir_entry_size(dim);
-
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            block,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+    assert!(
+        !meta.is_flat,
+        "directory surgery needs a clustered index"
+    );
+    assert_eq!(
+        centroid.len(),
+        meta.dim as usize,
+        "centroid dim mismatch"
+    );
+    let dim = meta.dim as usize;
+    let capacity = pages::dir_entries_per_page(dim);
+    let block =
+        meta.centroid_dir_start + (entry_idx / capacity) as u32;
+    let offset = pages::DIR_HEADER_SIZE
+        + (entry_idx % capacity) * pages::dir_entry_size(dim);
+    let mut page = index.read(block, buffer::Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        let contents = image.contents_mut();
         for (i, &f) in centroid.iter().enumerate() {
-            std::ptr::copy_nonoverlapping(
-                f.to_le_bytes().as_ptr(),
-                contents.add(offset + i * 4),
-                4,
-            );
+            let at = offset + i * 4;
+            contents[at..at + 4].copy_from_slice(&f.to_le_bytes());
         }
-        std::ptr::copy_nonoverlapping(
-            list_head.to_le_bytes().as_ptr(),
-            contents.add(offset + dim * 4),
-            4,
-        );
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-
-        pg_sys::CacheInvalidateRelcacheByRelid((*index).rd_id);
-    }
+        let at = offset + dim * 4;
+        contents[at..at + 4]
+            .copy_from_slice(&list_head.to_le_bytes());
+    });
+    drop(page);
+    index.invalidate_relcache();
 }

@@ -46,11 +46,10 @@
 //! on that tail's exclusive lock; the loser re-reads `next` and walks
 //! into the winner's fresh page. Two backends extending DIFFERENT
 //! lists' tails serialize on the relation extension lock inside
-//! `ExtendBufferedRel` (never `P_NEW`'s skip-extension-lock compat
-//! path — see the fix comment at the call site), so each is handed a
-//! distinct fresh block. Lock ordering vs the metapage: the counter
-//! bump (below) locks block 0 alone and releases it BEFORE the
-//! chain walk begins — no path in this module
+//! `ExtendBufferedRel` (see `buffer::Index::extend`), so each is
+//! handed a distinct fresh block. Lock ordering vs the metapage: the
+//! counter bump (below) locks block 0 alone and releases it BEFORE
+//! the chain walk begins — no path in this module
 //! (or scan/sweep, which lock one page at a time) ever holds two of
 //! these locks at once except the tail+fresh-page pair, whose fresh
 //! page is brand-new and thus unreachable by any other backend until
@@ -131,6 +130,7 @@ use std::borrow::Cow;
 use pgrx::prelude::*;
 
 use super::{
+    buffer::{self, Image, Index, Lock},
     metapage::{self, INVALID_BLOCK, MetaPage},
     metric::{Metric, first_non_finite, normalise_into},
     pages::{self, ListBody, ListPage, ListRecord},
@@ -151,11 +151,14 @@ pub(crate) unsafe fn aminsert_local(
     heap_tid: pg_sys::ItemPointer,
     meta: &MetaPage,
 ) {
+    // SAFETY: Postgres holds the index open and locked for the whole
+    // `aminsert` call.
+    let idx = unsafe { Index::from_raw(index) };
     unsafe {
         if meta.is_flat {
             // Flat mode's whole insert IS the counter bump (module
             // docstring) — nothing to validate first.
-            let effective_total = bump_inserted_count(index, meta);
+            let effective_total = bump_inserted_count(idx, meta);
             if should_warn_flat_growth(
                 effective_total,
                 meta.small_n_threshold,
@@ -294,10 +297,10 @@ pub(crate) unsafe fn aminsert_local(
 
         // Counter bump — after validation, before the append (module
         // docstring's staleness ordering).
-        bump_inserted_count(index, meta);
+        bump_inserted_count(idx, meta);
 
         append_to_chain(
-            index,
+            idx,
             head,
             meta.code_bytes(),
             meta.has_filter(),
@@ -313,30 +316,19 @@ pub(crate) unsafe fn aminsert_local(
 /// `meta.total_vectors` is build-frozen and safe to read from the
 /// cached view; the counter itself is read-modify-written on the page
 /// under the exclusive buffer lock.
-unsafe fn bump_inserted_count(
-    index: pg_sys::Relation,
+fn bump_inserted_count(
+    index: Index,
     meta: &MetaPage,
 ) -> u64 {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            0,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let new_count = metapage::bump_inserted_on_page(page);
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-        meta.total_vectors as u64 + new_count as u64
-    }
+    let mut page = index.read(0, Lock::Exclusive);
+    let new_count = buffer::write(
+        index,
+        [(&mut page, Image::Delta)],
+        |[image]| {
+            metapage::bump_inserted_on_page(image.contents_mut())
+        },
+    );
+    meta.total_vectors as u64 + new_count as u64
 }
 
 /// The flat→IVF transition warning's trigger (module docstring):
@@ -373,272 +365,178 @@ unsafe fn relation_name(index: pg_sys::Relation) -> String {
 /// there — in place if the tail has room (one page, delta: the
 /// record's slots), else by extending the chain (two pages, one
 /// record: the old tail's `next_block` word — delta — plus the fresh
-/// `P_NEW` page). See the module docstring's concurrency section for
-/// the locking discipline.
-unsafe fn append_to_chain(
-    index: pg_sys::Relation,
+/// `Index::extend` page). See the module docstring's concurrency
+/// section for the locking discipline.
+fn append_to_chain(
+    index: Index,
     head: pg_sys::BlockNumber,
     code_bytes: usize,
     has_filter: bool,
     record: &ListRecord<'_>,
 ) {
-    unsafe {
-        let geometry = pages::Geometry::new(code_bytes, has_filter);
-        let capacity = geometry.capacity;
-        let max_hops = metapage::max_chain_hops(index);
-        let mut hops = 0u64;
-        let mut block = head;
-        loop {
-            // Same rationale as `scan::scan_list`'s identical guard —
-            // a corrupt/cyclic chain must ERROR here, not hold this
-            // record's exclusive page locks in an uninterruptible
-            // spin.
-            pgrx::check_for_interrupts();
-            hops += 1;
-            if hops > max_hops {
+    let geometry = pages::Geometry::new(code_bytes, has_filter);
+    let capacity = geometry.capacity;
+    let max_hops = metapage::max_chain_hops(index);
+    let mut hops = 0u64;
+    let mut block = head;
+    loop {
+        // Same rationale as `scan::scan_list`'s identical guard — a
+        // corrupt/cyclic chain must ERROR here, not hold this
+        // record's exclusive page locks in an uninterruptible spin.
+        pgrx::check_for_interrupts();
+        hops += 1;
+        if hops > max_hops {
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: list page chain exceeds the relation's \
+                 own block count — cyclic or corrupt chain"
+            );
+        }
+        let mut tail = index.read(block, Lock::Exclusive);
+        let list_page = match ListPage::parse(
+            tail.contents(),
+            code_bytes,
+            has_filter,
+        ) {
+            Ok(list_page) => list_page,
+            Err(problem) => {
+                drop(tail);
                 crate::errors::corrupt!(
                     index,
-                    "pg_cubelet: list page chain exceeds the \
-                     relation's own block count — cyclic or corrupt \
-                     chain"
+                    "pg_cubelet: corrupt list page at block {block} \
+                     — {problem}"
+                )
+            }
+        };
+        // Re-checked under the exclusive lock — a concurrent extender
+        // may have linked a fresh tail since this walk read the
+        // previous page (next_block only ever goes INVALID -> valid).
+        let next_block = list_page.next_block;
+        if next_block != INVALID_BLOCK {
+            block = next_block;
+            continue;
+        }
+        let n = list_page.n;
+
+        if n > 0 && n < capacity {
+            // In-place append: the arrays sit at fixed offsets (page
+            // layout 2), so only the new record's slots and the count
+            // change: a delta record, not a page image. The slots
+            // must lie below `pd_lower`: generic WAL zeroes the hole
+            // above it, which would drop the record with no error.
+            let lower = tail.lower();
+            let needed =
+                pages::CONTENTS_OFFSET + geometry.layout(n + 1).end;
+            if lower < needed {
+                drop(tail);
+                crate::errors::corrupt!(
+                    index,
+                    "pg_cubelet: corrupt list page at block {block} \
+                     — pd_lower {lower} ends before its arrays \
+                     ({needed})"
                 );
             }
-            let buffer = pg_sys::ReadBufferExtended(
+            if let Err(problem) = buffer::try_write(
                 index,
-                pg_sys::ForkNumber::MAIN_FORKNUM,
-                block,
-                pg_sys::ReadBufferMode::RBM_NORMAL,
-                std::ptr::null_mut(),
-            );
-            pg_sys::LockBuffer(
-                buffer,
-                pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-            );
-            let page = pg_sys::BufferGetPage(buffer);
-            let contents = pg_sys::PageGetContents(page) as *const u8;
-            let buf = std::slice::from_raw_parts(
-                contents,
-                metapage::usable_page_bytes(),
-            );
-
-            let list_page =
-                match ListPage::parse(buf, code_bytes, has_filter) {
-                    Ok(list_page) => list_page,
-                    Err(problem) => {
-                        pg_sys::UnlockReleaseBuffer(buffer);
-                        crate::errors::corrupt!(
-                            index,
-                            "pg_cubelet: corrupt list page at block \
-                             {block} — {problem}"
-                        );
-                    }
-                };
-            // Re-checked under the exclusive lock — a concurrent
-            // extender may have linked a fresh tail since
-            // this walk read the previous
-            // page (next_block only ever goes INVALID -> valid).
-            let next_block = list_page.next_block;
-            if next_block != INVALID_BLOCK {
-                pg_sys::UnlockReleaseBuffer(buffer);
-                block = next_block;
-                continue;
+                [(&mut tail, Image::Delta)],
+                |[image]| {
+                    pages::append_in_place(
+                        image.contents_mut(),
+                        &geometry,
+                        record,
+                    )
+                },
+            ) {
+                drop(tail);
+                crate::errors::corrupt!(
+                    index,
+                    "pg_cubelet: corrupt list page at block {block} \
+                     — {problem}"
+                );
             }
-
-            if list_page.n > 0 && list_page.n < capacity {
-                // In-place append: the arrays sit at fixed offsets
-                // (page layout 2), so only the new record's slots and
-                // the count change: a delta record, not a page image.
-                // The slots must lie below `pd_lower`: generic WAL
-                // zeroes the hole above it, which would drop the
-                // record with no error.
-                let lower = (*(page as *const pg_sys::PageHeaderData))
-                    .pd_lower as usize;
-                let needed = pages::CONTENTS_OFFSET
-                    + geometry.layout(list_page.n + 1).end;
-                if lower < needed {
-                    pg_sys::UnlockReleaseBuffer(buffer);
-                    crate::errors::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt list page at block \
-                         {block} — pd_lower {lower} ends before its \
-                         arrays ({needed})"
-                    );
-                }
-                let state = pg_sys::GenericXLogStart(index);
-                let new_page = pg_sys::GenericXLogRegisterBuffer(
-                    state, buffer, 0,
-                );
-                let contents = std::slice::from_raw_parts_mut(
-                    pg_sys::PageGetContents(new_page) as *mut u8,
-                    metapage::usable_page_bytes(),
-                );
-                if let Err(problem) = pages::append_in_place(
-                    contents, &geometry, record,
-                ) {
-                    pg_sys::GenericXLogAbort(state);
-                    pg_sys::UnlockReleaseBuffer(buffer);
-                    crate::errors::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt list page at block \
-                         {block} — {problem}"
-                    );
-                }
-                pg_sys::GenericXLogFinish(state);
-                pg_sys::UnlockReleaseBuffer(buffer);
-                return;
-            }
-
-            if list_page.n < capacity {
-                // An empty tail (VACUUM emptied it): its arrays are
-                // not laid out yet, so write the page whole, as
-                // `vacuum::sweep_page`'s compaction rewrite does.
-                let mut appended = ListBody::with_capacity(
-                    has_filter,
-                    code_bytes,
-                    list_page.n + 1,
-                );
-                for i in 0..list_page.n {
-                    appended.push(&list_page.record(i));
-                }
-                appended.push(record);
-                let body = appended.finish(next_block);
-                let state = pg_sys::GenericXLogStart(index);
-                let new_page = pg_sys::GenericXLogRegisterBuffer(
-                    state,
-                    buffer,
-                    pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
-                );
-                write_body(new_page, &body);
-                pg_sys::GenericXLogFinish(state);
-                pg_sys::UnlockReleaseBuffer(buffer);
-                return;
-            }
-
-            // Tail is full: extend the chain. The fresh page is
-            // allocated while still holding the tail's exclusive
-            // lock, so the link (tail.next = fresh) and the fresh
-            // page's contents commit as ONE record — a concurrent
-            // walker can never observe the link without the linked
-            // page's contents (GenericXLogFinish applies both working
-            // copies before releasing anything).
-            //
-            // **Allocation goes through `ExtendBufferedRel` WITHOUT
-            // `EB_SKIP_EXTENSION_LOCK`**: the first cut used
-            // `ReadBufferExtended(P_NEW)`, whose PG16+ compat path
-            // passes `EB_SKIP_EXTENSION_LOCK` — preserving the OLD
-            // `P_NEW` contract that the CALLER already holds the
-            // relation extension lock (or is the relation's only
-            // possible extender: new rel, AEL, recovery). `aminsert`
-            // runs under RowExclusiveLock, so none of that holds: two
-            // backends extending DIFFERENT lists' full tails could
-            // both compute the same new block number (`smgrnblocks`
-            // raced), one full-image `PageInit` erasing the other's
-            // just-committed record and both tails linking the same
-            // block — cross-linked chains. Dropping the skip flag
-            // makes `ExtendBufferedRel` take the relation extension
-            // heavyweight lock around the block-number assignment
-            // itself (released before it returns); `EB_LOCK_FIRST`
-            // hands the page back already exclusively locked. Holding
-            // the TAIL's buffer lock while acquiring the extension
-            // lock is nbtree's own `_bt_split` -> `_bt_allocbuf`
-            // pattern and cannot deadlock here: an extension-lock
-            // holder only ever touches its own fresh (unshared)
-            // buffer, never another backend's tail.
-            let bmr = pg_sys::BufferManagerRelation {
-                rel: index,
-                smgr: std::ptr::null_mut(),
-                relpersistence: 0,
-            };
-            let fresh = pg_sys::ExtendBufferedRel(
-                bmr,
-                pg_sys::ForkNumber::MAIN_FORKNUM,
-                std::ptr::null_mut(),
-                pg_sys::ExtendBufferedFlags::EB_LOCK_FIRST,
-            );
-            let fresh_block = pg_sys::BufferGetBlockNumber(fresh);
-
-            let mut single =
-                ListBody::with_capacity(has_filter, code_bytes, 1);
-            single.push(record);
-            let body = single.finish(INVALID_BLOCK);
-
-            let state = pg_sys::GenericXLogStart(index);
-            // The old tail: delta mode — only its next_block word
-            // changes.
-            let tail_page =
-                pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-            let tail_contents =
-                pg_sys::PageGetContents(tail_page) as *mut u8;
-            std::ptr::copy_nonoverlapping(
-                fresh_block.to_le_bytes().as_ptr(),
-                tail_contents,
-                4,
-            );
-            // The fresh page: full image.
-            let fresh_page = pg_sys::GenericXLogRegisterBuffer(
-                state,
-                fresh,
-                pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
-            );
-            write_body(fresh_page, &body);
-            pg_sys::GenericXLogFinish(state);
-            pg_sys::UnlockReleaseBuffer(fresh);
-            pg_sys::UnlockReleaseBuffer(buffer);
             return;
         }
+
+        if n < capacity {
+            // An empty tail (VACUUM emptied it): its arrays are not
+            // laid out yet, so write the page whole, as
+            // `vacuum::sweep_page`'s compaction rewrite does.
+            let mut appended = ListBody::with_capacity(
+                has_filter,
+                code_bytes,
+                n + 1,
+            );
+            for i in 0..n {
+                appended.push(&list_page.record(i));
+            }
+            appended.push(record);
+            let body = appended.finish(next_block);
+            write_whole(index, &mut tail, &body);
+            return;
+        }
+
+        // Tail is full: extend the chain. The fresh page is allocated
+        // while still holding the tail's exclusive lock, so the link
+        // (tail.next = fresh) and the fresh page's contents commit as
+        // ONE record — a concurrent walker can never observe the link
+        // without the linked page's contents (GenericXLogFinish
+        // applies both working copies before releasing anything).
+        //
+        // `Index::extend` takes the relation extension lock around
+        // the block-number assignment: `aminsert` runs under
+        // RowExclusiveLock, so two backends extending DIFFERENT
+        // lists' full tails could otherwise both compute the same new
+        // block number, one full-image `PageInit` erasing the other's
+        // just-committed record and both tails linking the same block
+        // — cross-linked chains. Holding the TAIL's buffer lock while
+        // acquiring the extension lock is nbtree's own `_bt_split` ->
+        // `_bt_allocbuf` pattern and cannot deadlock here: an
+        // extension-lock holder only ever touches its own fresh
+        // (unshared) buffer, never another backend's tail.
+        let mut fresh = index.extend();
+        let fresh_block = fresh.block();
+        let mut single =
+            ListBody::with_capacity(has_filter, code_bytes, 1);
+        single.push(record);
+        let body = single.finish(INVALID_BLOCK);
+        buffer::write(
+            index,
+            [(&mut tail, Image::Delta), (&mut fresh, Image::Full)],
+            |[tail, fresh]| {
+                // The old tail: only its next_block word changes.
+                tail.contents_mut()[..4]
+                    .copy_from_slice(&fresh_block.to_le_bytes());
+                fresh.write_body(&body);
+            },
+        );
+        return;
     }
 }
 
-/// `PageInit` + body copy into a GenericXLog working page — the same
-/// sequence `build::write_page`/`vacuum::sweep_page` use, on an
-/// already-registered working copy.
-unsafe fn write_body(
-    page: pg_sys::Page,
+/// Rewrites `page` whole with `body`: the same sequence
+/// `build::write_page`/`vacuum::sweep_page` use.
+fn write_whole(
+    index: Index,
+    page: &mut buffer::PageBuf,
     body: &[u8],
 ) {
-    unsafe {
-        pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
-        let dest = pg_sys::PageGetContents(page) as *mut u8;
-        std::ptr::copy_nonoverlapping(
-            body.as_ptr(),
-            dest,
-            body.len(),
-        );
-        let header = page as *mut pg_sys::PageHeaderData;
-        (*header).pd_lower += body.len() as u16;
-    }
+    buffer::write(index, [(page, Image::Full)], |[image]| {
+        image.write_body(body)
+    });
 }
 
 /// Sets the `pd_lower` of page `block` (WAL-logged): lets a test give
 /// a list page a header that ends before its arrays.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_set_pd_lower(
-    index: pg_sys::Relation,
+pub(crate) fn test_set_pd_lower(
+    index: Index,
     block: pg_sys::BlockNumber,
     lower: u16,
 ) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            block,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page = pg_sys::GenericXLogRegisterBuffer(
-            state,
-            buffer,
-            pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
-        );
-        (*(page as *mut pg_sys::PageHeaderData)).pd_lower = lower;
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-    }
+    let mut page = index.read(block, Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Full)], |[image]| {
+        image.set_lower(lower as usize)
+    });
 }
 
 #[cfg(test)]

@@ -261,7 +261,10 @@ mod cubelet {
             };
         }
         let pages = unsafe {
-            crate::local::vacuum::debug_list_pages(rel, &meta)
+            crate::local::vacuum::debug_list_pages(
+                crate::local::buffer::Index::from_raw(rel),
+                &meta,
+            )
         };
         TableIterator::new(pages)
     }
@@ -2135,7 +2138,7 @@ mod tests {
                 "fixture sanity: must be the clustered IVF path"
             );
             let stats = crate::local::vacuum::ambulkdelete_local(
-                index,
+                crate::local::buffer::Index::from_raw(index),
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
@@ -3278,7 +3281,7 @@ mod tests {
             let index = pg_sys::RelationIdGetRelation(index_oid);
             let meta = crate::local::metapage::read(index);
             let stats = crate::local::vacuum::ambulkdelete_local(
-                index,
+                crate::local::buffer::Index::from_raw(index),
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
@@ -3466,7 +3469,7 @@ mod tests {
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             assert_eq!(meta.n_lists, 2, "fixture sanity: two lists");
             crate::local::build::test_overwrite_directory_entry(
-                index,
+                crate::local::buffer::Index::from_raw(index),
                 &meta,
                 1,
                 &q,
@@ -4633,7 +4636,7 @@ mod tests {
                 "fixture sanity: filtered index required"
             );
             let stats = crate::local::vacuum::ambulkdelete_local(
-                index,
+                crate::local::buffer::Index::from_raw(index),
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
@@ -6595,7 +6598,10 @@ mod tests {
             let hash = crate::local::pages::fnv1a64(b"lbl-1");
             assert!(
                 crate::local::vacuum::test_overwrite_filter_value(
-                    index, &meta, tid, hash
+                    crate::local::buffer::Index::from_raw(index),
+                    &meta,
+                    tid,
+                    hash
                 )
             );
             pg_sys::RelationClose(index);
@@ -8579,7 +8585,7 @@ mod tests {
             let index = pg_sys::RelationIdGetRelation(index_oid);
             let meta = crate::local::metapage::read(index);
             let stats = crate::local::vacuum::ambulkdelete_local(
-                index,
+                crate::local::buffer::Index::from_raw(index),
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead),
             );
@@ -8718,7 +8724,9 @@ mod tests {
         let poke = |to: u32| unsafe {
             let index = pg_sys::RelationIdGetRelation(index_oid);
             crate::local::vacuum::test_set_next_block(
-                index, blkno, to,
+                crate::local::buffer::Index::from_raw(index),
+                blkno,
+                to,
             );
             pg_sys::RelationClose(index);
         };
@@ -9183,7 +9191,7 @@ mod tests {
                 pg_sys::RelationIdGetRelation(am_format_oid(&index));
             let meta = crate::local::metapage::read(rel);
             assert!(crate::local::vacuum::test_overwrite_tid(
-                rel,
+                crate::local::buffer::Index::from_raw(rel),
                 &meta,
                 tid_of(&ctid(1)),
                 tid_of(&root)
@@ -10411,7 +10419,7 @@ mod tests {
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             crate::local::scan::test_corrupt_directory_n_entries(
-                index,
+                crate::local::buffer::Index::from_raw(index),
                 meta.centroid_dir_start,
                 u32::MAX / 2,
             );
@@ -10494,7 +10502,7 @@ mod tests {
                 "fixture sanity: a filtered index has a stats page"
             );
             crate::local::stats::test_corrupt_n_entries(
-                index,
+                crate::local::buffer::Index::from_raw(index),
                 meta.stats_start,
                 u32::MAX,
             );
@@ -10574,8 +10582,10 @@ mod tests {
             let index = pg_sys::RelationIdGetRelation(index_oid);
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
-            let heads =
-                crate::local::vacuum::read_list_heads(index, &meta);
+            let heads = crate::local::vacuum::read_list_heads(
+                crate::local::buffer::Index::from_raw(index),
+                &meta,
+            );
             let head = heads[0];
             assert_ne!(
                 head,
@@ -10585,7 +10595,9 @@ mod tests {
             // Self-loop: the list's own (only) page points its
             // `next_block` back at itself.
             crate::local::vacuum::test_set_next_block(
-                index, head, head,
+                crate::local::buffer::Index::from_raw(index),
+                head,
+                head,
             );
             pg_sys::RelationClose(index);
         }
@@ -12951,7 +12963,7 @@ mod tests {
                 pg_sys::RelationIdGetRelation(am_format_oid(&index));
             let meta = crate::local::metapage::read(rel);
             let stats = crate::local::vacuum::ambulkdelete_local(
-                rel,
+                crate::local::buffer::Index::from_raw(rel),
                 &meta,
                 crate::local::vacuum::dead_set_predicate(
                     dead_set.clone(),
@@ -13309,9 +13321,10 @@ mod tests {
             let rel =
                 pg_sys::RelationIdGetRelation(am_format_oid(&index));
             let meta = crate::local::metapage::read(rel);
-            for head in
-                crate::local::vacuum::read_list_heads(rel, &meta)
-            {
+            for head in crate::local::vacuum::read_list_heads(
+                crate::local::buffer::Index::from_raw(rel),
+                &meta,
+            ) {
                 if head == crate::local::metapage::INVALID_BLOCK {
                     continue;
                 }
@@ -17425,7 +17438,7 @@ mod tests {
                 );
                 let meta = crate::local::metapage::read(rel);
                 let stats = crate::local::vacuum::ambulkdelete_local(
-                    rel,
+                    crate::local::buffer::Index::from_raw(rel),
                     &meta,
                     crate::local::vacuum::dead_set_predicate(
                         dead_set,
@@ -17829,7 +17842,7 @@ mod tests {
                 pg_sys::RelationIdGetRelation(am_format_oid(&index));
             // The page header and the list header only.
             crate::local::insert::test_set_pd_lower(
-                rel,
+                crate::local::buffer::Index::from_raw(rel),
                 block as u32,
                 24 + 8,
             );

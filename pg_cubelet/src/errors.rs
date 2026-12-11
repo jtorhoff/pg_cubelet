@@ -71,10 +71,12 @@ shorthand! {
 
 /// `REINDEX INDEX <name>` for `index`, the HINT of every
 /// unreadable-index error.
-pub(crate) fn reindex_hint(index: pg_sys::Relation) -> String {
+pub(crate) fn reindex_hint(
+    index: impl Into<pg_sys::Relation>
+) -> String {
     // SAFETY: the caller holds `index` open; only its relname is
     // read.
-    let rel = unsafe { pgrx::PgRelation::from_pg(index) };
+    let rel = unsafe { pgrx::PgRelation::from_pg(index.into()) };
     let name = pgrx::spi::quote_qualified_identifier(
         rel.namespace(),
         rel.name(),
@@ -84,7 +86,7 @@ pub(crate) fn reindex_hint(index: pg_sys::Relation) -> String {
 
 /// XX002 for a native index page the reader cannot trust.
 pub(crate) fn corrupt_index_error(
-    index: pg_sys::Relation,
+    index: impl Into<pg_sys::Relation>,
     message: String,
 ) -> ! {
     corrupt_index(message).hint(reindex_hint(index)).raise()

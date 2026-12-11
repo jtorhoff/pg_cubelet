@@ -1153,7 +1153,7 @@ unsafe extern "C-unwind" fn ambulkdelete(
             return stats;
         };
         let sweep = crate::local::vacuum::ambulkdelete_local(
-            index,
+            crate::local::buffer::Index::from_raw(index),
             &meta,
             |tid| {
                 let mut tid = tid;

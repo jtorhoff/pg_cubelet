@@ -1315,14 +1315,8 @@ pub(crate) fn describe_format(
 /// corrupt/cyclic `next_block` chain must raise a clear `ERROR`, not
 /// spin forever, and no acyclic chain built by this crate can ever
 /// legitimately have more links than the relation has blocks.
-pub(crate) unsafe fn max_chain_hops(index: pg_sys::Relation) -> u64 {
-    unsafe {
-        pg_sys::RelationGetNumberOfBlocksInFork(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-        ) as u64
-            + 1
-    }
+pub(crate) fn max_chain_hops(index: super::buffer::Index) -> u64 {
+    index.n_blocks() as u64 + 1
 }
 
 /// Builds a fresh metapage's raw bytes (`PageInit` + payload)
@@ -1709,59 +1703,39 @@ unsafe fn test_write_bytes(
 // counter)
 // ---------------------------------------------------------------------------
 
-/// Increments `inserted_since_build` directly on `page` — a
-/// **GenericXLog working copy** the caller has already registered
-/// (flag `0`, delta mode: only this one word changes) while holding
-/// the metapage buffer's exclusive lock. Read-modify-write on the
-/// page bytes themselves, NEVER through the `rd_amcache`d
-/// [`MetaPage`]: the cache is per-backend and frozen at fill time, so
-/// counting through it would silently collapse any number of inserts
-/// into "cached value + 1". The exclusive buffer lock is what makes
+/// Increments `inserted_since_build` directly on `contents` — the
+/// body of a **GenericXLog working copy** the caller has already
+/// registered (delta: only this one word changes) while holding the
+/// metapage buffer's exclusive lock. Read-modify-write on the page
+/// bytes themselves, NEVER through the `rd_amcache`d [`MetaPage`]:
+/// the cache is per-backend and frozen at fill time, so counting
+/// through it would silently collapse any number of inserts into
+/// "cached value + 1". The exclusive buffer lock is what makes
 /// concurrent inserters' increments serialize correctly. Returns the
 /// NEW count (the caller's flat-mode transition warning needs it).
 ///
 /// Version-dispatched like [`read`]: v2 and v3 store the field at
 /// different offsets (the raw structs above).
-pub(crate) unsafe fn bump_inserted_on_page(
-    page: pg_sys::Page
-) -> u32 {
-    unsafe {
-        let contents = pg_sys::PageGetContents(page);
-        let version =
-            std::ptr::read_unaligned(contents as *const u32);
-        match version {
-            META_VERSION_V2 => {
-                let mut raw = std::ptr::read_unaligned(
-                    contents as *const MetaPageV2Raw,
-                );
-                raw.inserted_since_build =
-                    raw.inserted_since_build.saturating_add(1);
-                std::ptr::write_unaligned(
-                    contents as *mut MetaPageV2Raw,
-                    raw,
-                );
-                raw.inserted_since_build
-            }
-            META_VERSION_V3 => {
-                let mut raw = std::ptr::read_unaligned(
-                    contents as *const MetaPageV3Raw,
-                );
-                raw.inserted_since_build =
-                    raw.inserted_since_build.saturating_add(1);
-                std::ptr::write_unaligned(
-                    contents as *mut MetaPageV3Raw,
-                    raw,
-                );
-                raw.inserted_since_build
-            }
-            // internal
-            other => error!(
-                "pg_cubelet: cannot bump insert counter on metapage \
-                 version {other} — should be unreachable from \
-                 aminsert"
-            ),
+pub(crate) fn bump_inserted_on_page(contents: &mut [u8]) -> u32 {
+    let word = |at: usize| -> [u8; 4] {
+        contents[at..at + 4].try_into().expect("four bytes") // internal
+    };
+    let at = match u32::from_ne_bytes(word(0)) {
+        META_VERSION_V2 => {
+            std::mem::offset_of!(MetaPageV2Raw, inserted_since_build)
         }
-    }
+        META_VERSION_V3 => {
+            std::mem::offset_of!(MetaPageV3Raw, inserted_since_build)
+        }
+        // internal
+        other => error!(
+            "pg_cubelet: cannot bump insert counter on metapage \
+             version {other} — should be unreachable from aminsert"
+        ),
+    };
+    let count = u32::from_ne_bytes(word(at)).saturating_add(1);
+    contents[at..at + 4].copy_from_slice(&count.to_ne_bytes());
+    count
 }
 
 /// The CURRENT on-disk `inserted_since_build` — one buffered block-0

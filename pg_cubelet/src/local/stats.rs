@@ -83,7 +83,12 @@ use std::collections::HashMap;
 
 use pgrx::prelude::*;
 
-use super::{metapage, pages};
+#[cfg(feature = "pg_test")]
+use super::buffer::{self, Image};
+use super::{
+    buffer::{Index, Lock},
+    pages,
+};
 
 /// Top-N cutoff. See the module docstring's residual-skew bound for
 /// why 256 is enough for mode selection (not a general-purpose
@@ -256,39 +261,20 @@ impl FilterStats {
 /// Reads the stats page back — `scan.rs`'s mode selection, once per
 /// filtered scan (a single buffered page read; not worth an
 /// `rd_amcache`-style cache until profiling says otherwise).
-pub(crate) unsafe fn read(
-    index: pg_sys::Relation,
+pub(crate) fn read(
+    index: Index,
     block: pg_sys::BlockNumber,
 ) -> FilterStats {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            block,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
-        let page = pg_sys::BufferGetPage(buffer);
-        let contents = pg_sys::PageGetContents(page) as *const u8;
-        let buf = std::slice::from_raw_parts(
-            contents,
-            metapage::usable_page_bytes(),
-        );
-
-        let parsed = FilterStats::parse(buf);
-        // Released before erroring (like the directory and list
-        // readers): an `error!()` raised while holding the
-        // lock would leave the buffer for the resource owner to
-        // release at abort.
-        pg_sys::UnlockReleaseBuffer(buffer);
-        match parsed {
-            Ok(stats) => stats,
-            Err(problem) => crate::errors::corrupt!(
+    let page = index.read(block, Lock::Share);
+    match FilterStats::parse(page.contents()) {
+        Ok(stats) => stats,
+        Err(problem) => {
+            drop(page);
+            crate::errors::corrupt!(
                 index,
                 "pg_cubelet: corrupt stats page at block {block} — \
                  {problem}"
-            ),
+            )
         }
     }
 }
@@ -298,40 +284,22 @@ pub(crate) unsafe fn read(
 /// catch (same technique as
 /// `scan::test_corrupt_directory_n_entries`).
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_corrupt_n_entries(
-    index: pg_sys::Relation,
+pub(crate) fn test_corrupt_n_entries(
+    index: Index,
     block: pg_sys::BlockNumber,
     n_entries: u32,
 ) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            block,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
-        std::ptr::copy_nonoverlapping(
-            n_entries.to_le_bytes().as_ptr(),
-            contents,
-            4,
-        );
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-    }
+    let mut page = index.read(block, Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        image.contents_mut()[..4]
+            .copy_from_slice(&n_entries.to_le_bytes())
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::metapage;
     use crate::local::testkit::Rng;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
