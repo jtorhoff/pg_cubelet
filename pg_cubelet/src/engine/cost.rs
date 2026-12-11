@@ -47,7 +47,7 @@
 //! records** (the `inserted_since_build` bump on block 0, then the
 //! list append) plus **one exclusive block-0 buffer lock acquisition
 //! per insert** — block 0 is a cluster-wide serialization point under
-//! concurrent insert load (see `local::insert`'s module docstring,
+//! concurrent insert load (see `engine::insert`'s module docstring,
 //! "Price of the separate bump record"). **Measured baseline: ~5k
 //! inserts/s at 2 concurrent backends** (the crash-drill matrix's
 //! concurrent-insert leg, cassert build — relative baseline, not a
@@ -239,9 +239,9 @@ pub(crate) fn local_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::options::{FALLBACK_POOL, legacy_nprobe};
-    use crate::local::pages::list_entries_per_page;
-    use crate::local::rotation::padded_dim;
+    use crate::engine::options::{FALLBACK_POOL, legacy_nprobe};
+    use crate::engine::pages::list_entries_per_page;
+    use crate::engine::rotation::padded_dim;
 
     fn default_costs() -> PlannerCosts {
         PlannerCosts {

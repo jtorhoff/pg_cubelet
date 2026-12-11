@@ -162,7 +162,7 @@ fn defaults_against_the_090_defaults(
     assert_eq!(new.lists_probed as u32, meta.calib_nprobe);
     assert_eq!(
         old.lists_probed as u32,
-        crate::local::options::legacy_nprobe(meta.n_lists)
+        crate::engine::options::legacy_nprobe(meta.n_lists)
     );
     assert!(
         new.rescored <= i64::from(meta.calib_pool),
@@ -172,11 +172,11 @@ fn defaults_against_the_090_defaults(
     assert_eq!(old.rescored, 1000);
     let per_list = 20_000.0 / f64::from(meta.n_lists);
     assert!(
-        crate::local::calibrate::pair_cost(
+        crate::engine::calibrate::pair_cost(
             meta.calib_nprobe,
             meta.calib_pool,
             per_list
-        ) < crate::local::calibrate::pair_cost(
+        ) < crate::engine::calibrate::pair_cost(
             old.lists_probed as u32,
             1000,
             per_list
@@ -388,7 +388,7 @@ fn am_local_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()
     let first_batch_lists = scan_stats().lists_probed as u32;
     assert_eq!(
         first_batch_lists,
-        crate::local::options::legacy_nprobe(meta.n_lists),
+        crate::engine::options::legacy_nprobe(meta.n_lists),
         "the first batch probes the 0.9.0 count of lists"
     );
 

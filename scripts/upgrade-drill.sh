@@ -205,11 +205,11 @@ fixture_schema() {
     python3 "$UPGRADE_DIR/normalize-dump.py" "$1.raw" > "$1"
 }
 
-# The access method's metapage format word (local/metapage/layout.rs FORMAT_OFFSET): the last word of the payload,
+# The access method's metapage format word (engine/metapage/layout.rs FORMAT_OFFSET): the last word of the payload,
 # after the 24-byte page header.
 FORMAT_WORD_AT=108
 # What a build by this tree writes there: format 3 in the low byte and the list page layout (2) in the next
-# (local/metapage/mod.rs Stored::CURRENT), 3 + 2 * 256.
+# (engine/metapage/mod.rs Stored::CURRENT), 3 + 2 * 256.
 HEAD_FORMAT_WORD=515
 NATIVE_INDEXES="fx.t_nat_idx fx.t_dflt_embedding_cubelet_idx"
 

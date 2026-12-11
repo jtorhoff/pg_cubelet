@@ -1,11 +1,11 @@
 // =========================================================================
-// Local aminsert (`local::insert`).
+// Local aminsert (`engine::insert`).
 // =========================================================================
 
 /// The metapage's `inserted_since_build` counter, read raw off
 /// block 0 via `pageinspect` (24-byte page header + the field's
 /// offset within the version's raw struct: 52 for v2, 60 for v3 —
-/// `local::metapage`'s `MetaPageV2Raw`/ `MetaPageV3Raw`).
+/// `engine::metapage`'s `MetaPageV2Raw`/ `MetaPageV3Raw`).
 fn meta_inserted_since_build(index: &str) -> i64 {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
@@ -184,7 +184,7 @@ fn am_local_insert_null_vector_skipped() {
 /// counter still advances, and REINDEX past the threshold
 /// converts to the clustered engine with the counter reset.
 /// (The 2x-threshold WARNING's trigger arithmetic is
-/// unit-tested in `local::insert::tests` — warnings aren't
+/// unit-tested in `engine::insert::tests` — warnings aren't
 /// capturable from a `#[pg_test]`.)
 #[pg_test]
 fn am_local_insert_flat_mode_and_reindex_transition() {
@@ -554,11 +554,11 @@ fn am_local_insert_then_vacuum_sweep_interop() {
     let sweep = {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
-        let stats = crate::local::vacuum::ambulkdelete_local(
+        let meta = crate::engine::metapage::read(index);
+        let stats = crate::engine::vacuum::ambulkdelete_local(
             index,
             &meta,
-            crate::local::vacuum::dead_set_predicate(dead_set),
+            crate::engine::vacuum::dead_set_predicate(dead_set),
         );
         drop(index_open);
         stats
@@ -730,15 +730,15 @@ fn am_local_empty_list_never_wastes_probe_slots_and_redirects_inserts()
     {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
+        let meta = crate::engine::metapage::read(index);
         assert!(!meta.is_flat, "fixture sanity: clustered build");
         assert_eq!(meta.n_lists, 2, "fixture sanity: two lists");
-        crate::local::build::test_overwrite_directory_entry(
+        crate::engine::build::test_overwrite_directory_entry(
             index,
             &meta,
             1,
             &q,
-            crate::local::metapage::INVALID_BLOCK,
+            crate::engine::metapage::INVALID_BLOCK,
         );
         drop(index_open);
     }

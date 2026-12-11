@@ -190,7 +190,7 @@ pub(crate) use self::directory::test_corrupt_directory_n_entries;
 
 use pgrx::prelude::*;
 
-use crate::local::{
+use crate::engine::{
     blockscan::Candidate, buffer::Index, heap::Heap, metapage,
 };
 

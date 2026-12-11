@@ -6,13 +6,13 @@ use crate::gucs::{
     IterativeScan, RESCORE_MULTIPLIER_OVERRIDE,
     SCAN_FRACTION_OVERRIDE,
 };
-use crate::local::{
+use crate::engine::{
     metapage::MetaPage,
     options::{FALLBACK_POOL, legacy_nprobe},
 };
 
 /// Whether a batch stops its rescore early
-/// ([`crate::local::blockscan::rescore_progressive`]): the first
+/// ([`crate::engine::blockscan::rescore_progressive`]): the first
 /// batch of an `auto` scan, with `cubelet.scan_prune` on. An explicit
 /// `off` is the whole rescored pool and nothing more (the index
 /// cannot see a residual `WHERE` that filters it), and an iterative

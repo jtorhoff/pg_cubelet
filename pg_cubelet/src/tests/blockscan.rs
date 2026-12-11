@@ -839,11 +839,11 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
         let sweep = {
             let rel_open = open_index_oid(am_format_oid(&index));
             let rel = rel_open.index();
-            let meta = crate::local::metapage::read(rel);
-            let stats = crate::local::vacuum::ambulkdelete_local(
+            let meta = crate::engine::metapage::read(rel);
+            let stats = crate::engine::vacuum::ambulkdelete_local(
                 rel,
                 &meta,
-                crate::local::vacuum::dead_set_predicate(dead_set),
+                crate::engine::vacuum::dead_set_predicate(dead_set),
             );
             drop(rel_open);
             stats
@@ -1020,18 +1020,18 @@ fn a_held_directory_outlives_an_invalidation() {
     am_format_native("dir_held", false);
     let open = open_index_oid(am_format_oid("dir_held_idx"));
     let index = open.index();
-    let meta = crate::local::metapage::read(index);
+    let meta = crate::engine::metapage::read(index);
     assert!(!meta.is_flat, "fixture sanity: clustered build");
-    let held = crate::local::scan::cached_directory(index, &meta);
+    let held = crate::engine::scan::cached_directory(index, &meta);
 
     index.invalidate_relcache();
     crate::pg::command_counter_increment();
     assert!(
-        !crate::local::cache::is_cached(index.oid()),
+        !crate::engine::cache::is_cached(index.oid()),
         "the invalidation evicted the cache"
     );
 
-    let fresh = crate::local::scan::cached_directory(index, &meta);
+    let fresh = crate::engine::scan::cached_directory(index, &meta);
     assert!(!std::rc::Rc::ptr_eq(&held, &fresh), "a new read");
     assert_eq!(held.n_entries(), fresh.n_entries());
     for i in 0..held.n_entries() {
@@ -1097,15 +1097,15 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
     };
     let rel_open = open_index_oid(am_format_oid(&index));
     let rel = rel_open.index();
-    let meta = crate::local::metapage::read(rel);
+    let meta = crate::engine::metapage::read(rel);
     assert!(!meta.is_flat, "a clustered index reads the directory");
     rel.invalidate_relcache();
     crate::pg::command_counter_increment();
     assert!(
-        !crate::local::cache::is_cached(rel.oid()),
+        !crate::engine::cache::is_cached(rel.oid()),
         "the invalidation evicted the cache"
     );
-    crate::local::insert::aminsert_local(
+    crate::engine::insert::aminsert_local(
         rel,
         || (rows[0].clone(), None),
         (block as u32, offset as u16),
@@ -1245,7 +1245,7 @@ fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_i
         let rel_open = open_index_oid(am_format_oid(&index));
         let rel = rel_open.index();
         // The page header and the list header only.
-        crate::local::insert::test_set_pd_lower(
+        crate::engine::insert::test_set_pd_lower(
             rel,
             block as u32,
             24 + 8,
@@ -1300,11 +1300,11 @@ fn a_logged_edit_above_pd_lower_is_refused_not_lost() {
     let open = open_index_oid(am_format_oid(&index));
     let idx = open.index();
     // The page header and the list header only.
-    crate::local::insert::test_set_pd_lower(idx, block, 24 + 8);
+    crate::engine::insert::test_set_pd_lower(idx, block, 24 + 8);
 
     // The rollback releases the page the unwind leaves locked.
     let outcome = crate::guard::rolled_back_caught(|| {
-        use crate::local::buffer::{self, Image, Lock};
+        use crate::engine::buffer::{self, Image, Lock};
         let mut page = idx.read(block, Lock::Exclusive);
         buffer::write(idx, [(&mut page, Image::Delta)], |[image]| {
             image.contents_mut()[8..12].fill(0xAB)
@@ -1344,9 +1344,9 @@ fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
     );
     let open = open_index_oid(am_format_oid(&index));
     let idx = open.index();
-    let meta = crate::local::metapage::read(idx);
+    let meta = crate::engine::metapage::read(idx);
     let capacity =
-        crate::local::pages::Geometry::new(meta.code_bytes(), false)
+        crate::engine::pages::Geometry::new(meta.code_bytes(), false)
             .capacity;
     // Fill the single list's tail to capacity.
     let held = 40usize;
@@ -1362,7 +1362,7 @@ fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
     .map(|(b, n)| (b.expect("a block"), n.expect("a count")))
     .expect("the list page");
     assert_eq!(n as usize, capacity, "premise: the tail is full");
-    idx.read(block as u32, crate::local::buffer::Lock::Exclusive)
+    idx.read(block as u32, crate::engine::buffer::Lock::Exclusive)
         .damage_lower(24 + 2);
     drop(open);
 
@@ -1415,7 +1415,7 @@ fn an_error_in_the_bulk_delete_callback_unwinds_through_the_sweep() {
     am_format_native("bulk_cb_error", false);
     let open = open_index_oid(am_format_oid("bulk_cb_error_idx"));
     let idx = open.index();
-    let meta = crate::local::metapage::read(idx);
+    let meta = crate::engine::metapage::read(idx);
 
     // The rollback releases the page the unwind leaves locked.
     let outcome = crate::guard::rolled_back_caught(
@@ -1427,7 +1427,7 @@ fn an_error_in_the_bulk_delete_callback_unwinds_through_the_sweep() {
                     std::ptr::null_mut(),
                 )
             };
-            crate::local::vacuum::ambulkdelete_local(
+            crate::engine::vacuum::ambulkdelete_local(
                 idx, &meta, is_dead,
             );
         }),
@@ -1451,9 +1451,9 @@ fn an_insert_past_a_short_metapage_is_a_corrupt_index_error() {
     let open = open_index_oid(am_format_oid("short_meta_idx"));
     // Cached before the damage, so the insert gets as far as the
     // counter: the record zeroes the payload above `pd_lower`.
-    crate::local::metapage::read(open.index());
+    crate::engine::metapage::read(open.index());
     // The page header and the version tag only.
-    crate::local::insert::test_set_pd_lower(open.index(), 0, 24 + 4);
+    crate::engine::insert::test_set_pd_lower(open.index(), 0, 24 + 4);
     drop(open);
     let caught = crate::guard::rolled_back_caught(|| {
         Spi::run(
@@ -1483,15 +1483,15 @@ fn an_insert_past_a_metapage_lower_beyond_the_page_counts() {
     let open = open_index_oid(am_format_oid("long_meta_idx"));
     let idx = open.index();
     let before =
-        crate::local::metapage::read_inserted_count_fresh(idx);
-    idx.read(0, crate::local::buffer::Lock::Exclusive)
+        crate::engine::metapage::read_inserted_count_fresh(idx);
+    idx.read(0, crate::engine::buffer::Lock::Exclusive)
         .damage_lower(9000);
     drop(open);
     Spi::run("INSERT INTO long_meta VALUES (100000, '[1,2,3,4]')")
         .expect("the insert");
     let open = open_index_oid(am_format_oid("long_meta_idx"));
     assert_eq!(
-        crate::local::metapage::read_inserted_count_fresh(
+        crate::engine::metapage::read_inserted_count_fresh(
             open.index()
         ),
         before + 1
@@ -1510,7 +1510,7 @@ fn a_table_opens_as_no_index() {
     .expect("oid")
     .expect("an oid");
     assert!(
-        crate::local::buffer::OpenIndex::open(
+        crate::engine::buffer::OpenIndex::open(
             oid,
             pg_sys::AccessShareLock as pg_sys::LOCKMODE,
         )
@@ -1538,7 +1538,7 @@ fn the_reindex_hint_survives_a_missing_schema() {
 /// exact distances.
 #[pg_test]
 fn native_block_scan_matches_the_record_major_reference() {
-    use crate::local::{
+    use crate::engine::{
         kernel::Kernel, metric::exact_distance, rotation::Rotation,
         scan::Scorer,
     };
@@ -1586,7 +1586,7 @@ fn native_block_scan_matches_the_record_major_reference() {
                         (
                             l,
                             exact_distance(
-                                case.metric.local,
+                                case.metric.engine,
                                 q,
                                 &pages.centroids[l],
                             ),
@@ -1595,7 +1595,7 @@ fn native_block_scan_matches_the_record_major_reference() {
                     .collect();
             ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
             let mut scorer = Scorer::build(
-                case.metric.local,
+                case.metric.engine,
                 pages.seed,
                 Kernel::detect(),
                 &rotation,
@@ -1623,7 +1623,7 @@ fn native_block_scan_matches_the_record_major_reference() {
                     let id = tids[tid];
                     (
                         exact_distance(
-                            case.metric.local,
+                            case.metric.engine,
                             q,
                             &data.vectors[id as usize - 1],
                         ),

@@ -9,7 +9,7 @@ use pgrx::{PgRelation, PgSqlErrorCode, prelude::*, spi::Spi};
 use crate::{
     catalog,
     errors::{SqlError, invalid},
-    local::filter::FilterKind,
+    engine::filter::FilterKind,
 };
 
 fn opclass_for_metric(metric: &str) -> &'static str {

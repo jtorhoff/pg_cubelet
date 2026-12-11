@@ -5,10 +5,10 @@ mod catalog;
 mod comments;
 mod create_index;
 mod doctor;
+mod engine;
 mod errors;
 mod guard;
 mod gucs;
-mod local;
 mod maintain;
 mod pg;
 mod vector;
@@ -18,8 +18,8 @@ mod worker;
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
-    local::cache::init();
-    local::options::init();
+    engine::cache::init();
+    engine::options::init();
     gucs::init();
 
     // Background workers can only be registered while
@@ -74,7 +74,7 @@ mod cubelet {
     /// `DEBUG1` with the selectivity estimate that drove it.
     #[pg_extern]
     fn last_scan_mode() -> String {
-        crate::local::scan::last_scan_mode_name().to_string()
+        crate::engine::scan::last_scan_mode_name().to_string()
     }
 
     /// What the most recent pg_cubelet index scan in THIS backend
@@ -105,7 +105,7 @@ mod cubelet {
             name!(blocks_skipped, i64),
         ),
     > {
-        let stats = crate::local::scan::last_scan_stats();
+        let stats = crate::engine::scan::last_scan_stats();
         TableIterator::once((
             stats.batches as i32,
             stats.rescored as i64,
@@ -155,7 +155,7 @@ mod cubelet {
         let open = index
             .is_index()
             .then(|| {
-                crate::local::buffer::OpenIndex::open(
+                crate::engine::buffer::OpenIndex::open(
                     index.oid(),
                     pg_sys::AccessShareLock as pg_sys::LOCKMODE,
                 )
@@ -173,14 +173,14 @@ mod cubelet {
             .hint("CREATE INDEX ... USING cubelet first")
             .raise();
         };
-        let meta = crate::local::metapage::read(open.index());
+        let meta = crate::engine::metapage::read(open.index());
         if meta.needs_reindex() {
-            crate::local::metapage::refuse_old_format(
+            crate::engine::metapage::refuse_old_format(
                 open.index(),
                 meta.stored(),
             );
         }
-        let pages = crate::local::vacuum::debug_list_pages(
+        let pages = crate::engine::vacuum::debug_list_pages(
             open.index(),
             &meta,
         );
@@ -318,7 +318,7 @@ mod cubelet {
     /// on, the background worker REINDEXes it whenever
     /// `cubelet.index_drift(idx)`'s `drift_fraction` reaches
     /// `drift_threshold`. A plain, BLOCKING `REINDEX INDEX` — no
-    /// `CONCURRENTLY` (`local::vacuum`'s own "CIC/RIC decision"
+    /// `CONCURRENTLY` (`engine::vacuum`'s own "CIC/RIC decision"
     /// applies here too) — so it takes the same locks as any REINDEX;
     /// run it in a maintenance window. Re-running this on an
     /// already-scheduled index updates its threshold and clears any

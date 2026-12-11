@@ -143,7 +143,7 @@ fn native_calib_queries_are_drawn_from_the_named_table() {
     let from_rows = calib_of("calq_basic_rows");
     assert_eq!(
         from_rows.calib_samples as usize,
-        crate::local::calibrate::sample_size(1_500)
+        crate::engine::calibrate::sample_size(1_500)
     );
 
     let (_, notices) = capture_notices(|| {
@@ -661,7 +661,7 @@ fn native_calib_queries_a_rebuild_falls_back_to_rows_with_a_warning()
     calq_create("calq_fb_idx", "calq_fb", Some("public.calq_fb_q"));
     calq_is("calq_fb_idx", "table", 100);
     let rows_samples =
-        crate::local::calibrate::sample_size(1_200) as i32;
+        crate::engine::calibrate::sample_size(1_200) as i32;
     let reindexed = |why: &str, want_warning: &str| {
         let (_, warnings) = capture_warnings(|| {
             Spi::run("REINDEX INDEX calq_fb_idx")
@@ -1118,7 +1118,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
 #[pg_test]
 fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
  {
-    use crate::local::queries::{Draw, draw};
+    use crate::engine::queries::{Draw, draw};
     install_am_opclasses();
     Spi::run("CREATE ROLE calq_lonely").expect("create role");
     let data = tk::mixture(&calq_spec(8), 700, 80, 0xCA);
@@ -1290,7 +1290,7 @@ fn native_calib_queries_repeated_queries_count_once() {
 #[pg_test]
 fn native_calib_queries_vectors_arrive_intact_and_the_lock_ends_with_the_read()
  {
-    use crate::local::queries::{Draw, draw};
+    use crate::engine::queries::{Draw, draw};
     let dim = 1_024;
     let data = tk::mixture(&calq_spec(dim), 10, 120, 0xCD);
     rq_table("calq_wide", dim, "");

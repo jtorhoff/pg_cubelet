@@ -176,7 +176,7 @@ it in its next round, whatever its threshold.
 
 **The blocking-REINDEX caveat (read this before turning `auto_maintain` on).** There is no
 `REINDEX CONCURRENTLY` here — the build has real reasons to reject it (see
-`local/vacuum.rs`'s "CIC/RIC decision": a flat/bootstrap index has no TIDs to enumerate, and the k-means
+`engine/vacuum.rs`'s "CIC/RIC decision": a flat/bootstrap index has no TIDs to enumerate, and the k-means
 snapshot/catch-up-insert interplay is unvalidated). A maintenance REINDEX therefore takes the
 **same locks as any plain `REINDEX INDEX`** — it blocks writes to the table and blocks reads that
 would use this index for the whole rebuild. Turning `cubelet.auto_maintain` on means the worker can

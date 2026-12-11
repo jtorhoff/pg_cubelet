@@ -899,7 +899,7 @@ fn bounds<const M: u8>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::{
+    use crate::engine::{
         kernel,
         rotation::{Rotation, padded_dim},
         testkit::{
@@ -2812,7 +2812,7 @@ mod tests {
 #[cfg(test)]
 mod hot_path_tests {
     use super::*;
-    use crate::local::{
+    use crate::engine::{
         kernel::Isa,
         rotation::{Rotation, padded_dim},
         testkit::{Rng, norm64, to_f32, to_f64},

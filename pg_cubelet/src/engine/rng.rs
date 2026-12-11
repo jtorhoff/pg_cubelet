@@ -1,8 +1,8 @@
 //! A tiny, dependency-free, deterministic PRNG used everywhere the
 //! local engine needs reproducible randomness (the RaBitQ rotation's
-//! signs and permutations — [`crate::local::rotation`] — the query
-//! rounding offsets — [`crate::local::rabitq`] — and k-means
-//! sampling/initialization — [`crate::local::kmeans`]): each must
+//! signs and permutations — [`crate::engine::rotation`] — the query
+//! rounding offsets — [`crate::engine::rabitq`] — and k-means
+//! sampling/initialization — [`crate::engine::kmeans`]): each must
 //! regenerate *exactly* the same sequence of "random" values on every
 //! call given the same `seed`, since neither the rotation nor the
 //! build's sample selection is persisted to disk — a codes page is

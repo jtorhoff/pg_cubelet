@@ -3,7 +3,7 @@
 
 use pgrx::prelude::*;
 
-use crate::local::{
+use crate::engine::{
     buffer::{Index, Lock},
     heap::Heap,
     metapage::{self, INVALID_BLOCK, MetaPage},
@@ -82,7 +82,7 @@ pub(super) fn mode_l_scan(
     pred: &Predicate,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
     let idx = index;
-    let heads = crate::local::vacuum::read_list_heads(idx, meta);
+    let heads = crate::engine::vacuum::read_list_heads(idx, meta);
     record_lists_probed(
         heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
     );

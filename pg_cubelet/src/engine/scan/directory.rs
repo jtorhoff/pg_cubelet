@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::local::{
+use crate::engine::{
     buffer::{Index, Lock},
     cache::{self, Directory},
     metapage::{self, INVALID_BLOCK, MetaPage},
@@ -13,7 +13,7 @@ use crate::local::{
 
 /// The centroid directory, read from its page chain on the first
 /// clustered scan per relcache lifetime and cached
-/// ([`crate::local::cache`]): at 1M x 768d it is ~3MB of locked page
+/// ([`crate::engine::cache`]): at 1M x 768d it is ~3MB of locked page
 /// reads.
 pub(crate) fn cached_directory(
     index: Index,
@@ -132,9 +132,9 @@ pub(crate) fn test_corrupt_directory_n_entries(
     n_entries: u32,
 ) {
     let mut page = index.read(block, Lock::Exclusive);
-    crate::local::buffer::write(
+    crate::engine::buffer::write(
         index,
-        [(&mut page, crate::local::buffer::Image::Delta)],
+        [(&mut page, crate::engine::buffer::Image::Delta)],
         // `n_entries` is the directory page header's second `u32`
         // (right after `next_block`) — see
         // `pages::DIR_HEADER_SIZE`/module docs.

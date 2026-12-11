@@ -17,7 +17,7 @@
 #                            never an ERROR; repopulating via plain INSERTs
 #                            (aminsert, flat mode) + REINDEX then makes
 #                            it a functional clustered index again.
-#   D5 mid-VACUUM sweep   -- the O(churn) list-page sweep (local::vacuum) is
+#   D5 mid-VACUUM sweep   -- the O(churn) list-page sweep (engine::vacuum) is
 #                            one GenericXLog record per *changed* page; a
 #                            torn sweep must still leave every page valid.
 #   D6 streaming replica  -- nice-to-have, not gate (SKIPs with a reason if
@@ -32,7 +32,7 @@
 #                            must work over the insert-written pages. Also
 #                            asserts CREATE INDEX CONCURRENTLY stays
 #                            rejected (the documented CIC verdict --
-#                            local::vacuum's docstring) -- checked here, not
+#                            engine::vacuum's docstring) -- checked here, not
 #                            in a #[pg_test], because CIC can't run inside
 #                            the test harness's enclosing transaction.
 #   D8 concurrent inserts -- two parallel backends inserting through

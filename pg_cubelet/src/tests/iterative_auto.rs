@@ -1581,11 +1581,11 @@ fn am_iterative_scan_survives_an_index_sweep_between_fetches() {
     let swept = {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
-        let stats = crate::local::vacuum::ambulkdelete_local(
+        let meta = crate::engine::metapage::read(index);
+        let stats = crate::engine::vacuum::ambulkdelete_local(
             index,
             &meta,
-            crate::local::vacuum::dead_set_predicate(dead),
+            crate::engine::vacuum::dead_set_predicate(dead),
         );
         drop(index_open);
         stats
@@ -1705,7 +1705,7 @@ fn recovers_from_an_error_mid_continuation(
     let (blkno, next) =
         (blkno.expect("page") as u32, next.expect("next"));
     let next = if next < 0 {
-        crate::local::metapage::INVALID_BLOCK
+        crate::engine::metapage::INVALID_BLOCK
     } else {
         next as u32
     };
@@ -1717,7 +1717,7 @@ fn recovers_from_an_error_mid_continuation(
     let poke = |to: u32| {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        crate::local::vacuum::test_set_next_block(index, blkno, to);
+        crate::engine::vacuum::test_set_next_block(index, blkno, to);
         drop(index_open);
     };
     poke(blkno);

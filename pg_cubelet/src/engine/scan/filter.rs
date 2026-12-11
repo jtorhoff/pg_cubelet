@@ -2,7 +2,7 @@
 
 use pgrx::prelude::*;
 
-use crate::local::{
+use crate::engine::{
     filter::{FilterKind, kind_for_subtype},
     metapage::MetaPage,
 };

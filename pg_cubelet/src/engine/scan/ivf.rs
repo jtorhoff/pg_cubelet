@@ -7,7 +7,7 @@ use pgrx::prelude::*;
 
 use crate::am::{iterative_scan, max_scan_tuples};
 use crate::gucs::IterativeScan;
-use crate::local::{
+use crate::engine::{
     blockscan::{
         self, CandBuf, Candidate, Plan, ScanCounters, Scoring,
         nan_last,

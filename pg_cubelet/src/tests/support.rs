@@ -3,8 +3,8 @@
 /// Opens a `cubelet` index for a test, by OID.
 fn open_index_oid(
     oid: pg_sys::Oid
-) -> crate::local::buffer::OpenIndex {
-    crate::local::buffer::OpenIndex::open(
+) -> crate::engine::buffer::OpenIndex {
+    crate::engine::buffer::OpenIndex::open(
         oid,
         pg_sys::AccessShareLock as pg_sys::LOCKMODE,
     )
@@ -295,7 +295,7 @@ fn vector_literal(v: &[f32]) -> String {
 /// `n` vectors of `dim` dimensions, clustered around `n_clusters`
 /// random centers with small jitter — an "easy" synthetic
 /// dataset (well- separated clusters), generated entirely
-/// from `crate::local::rng::SplitMix64::new(seed)` so the
+/// from `crate::engine::rng::SplitMix64::new(seed)` so the
 /// whole fixture is reproducible independent of Postgres's
 /// own `random()`/`setseed()`.
 fn deterministic_clustered_vectors(
@@ -304,7 +304,7 @@ fn deterministic_clustered_vectors(
     dim: usize,
     n_clusters: usize,
 ) -> Vec<Vec<f32>> {
-    let mut rng = crate::local::rng::SplitMix64::new(seed);
+    let mut rng = crate::engine::rng::SplitMix64::new(seed);
     let centers: Vec<Vec<f32>> = (0..n_clusters)
         .map(|_| {
             (0..dim).map(|_| rng.next_f32() * 20.0 - 10.0).collect()
@@ -581,7 +581,7 @@ fn uniform_random_vectors(
     n: usize,
     dim: usize,
 ) -> Vec<Vec<f32>> {
-    let mut rng = crate::local::rng::SplitMix64::new(seed);
+    let mut rng = crate::engine::rng::SplitMix64::new(seed);
     (0..n)
         .map(|_| {
             (0..dim).map(|_| rng.next_f32() * 20.0 - 10.0).collect()
@@ -592,7 +592,7 @@ fn uniform_random_vectors(
 const SEPARATION_768D: f32 = 0.4;
 const SEPARATION_128D: f32 = 0.57;
 
-struct GaussianNoise(crate::local::rng::SplitMix64);
+struct GaussianNoise(crate::engine::rng::SplitMix64);
 
 impl GaussianNoise {
     fn next(&mut self) -> f32 {
@@ -613,7 +613,7 @@ fn gaussian_mixture(
     separation: f32,
 ) -> Vec<Vec<f32>> {
     let mut noise =
-        GaussianNoise(crate::local::rng::SplitMix64::new(seed));
+        GaussianNoise(crate::engine::rng::SplitMix64::new(seed));
     let centers: Vec<Vec<f32>> = (0..components)
         .map(|_| {
             (0..dim).map(|_| noise.next() * separation).collect()
@@ -659,7 +659,7 @@ fn insert_in_chunks(
     }
 }
 
-fn index_meta(index_name: &str) -> crate::local::metapage::MetaPage {
+fn index_meta(index_name: &str) -> crate::engine::metapage::MetaPage {
     let oid = Spi::get_one::<pg_sys::Oid>(&format!(
         "SELECT '{index_name}'::REGCLASS::OID"
     ))
@@ -668,7 +668,7 @@ fn index_meta(index_name: &str) -> crate::local::metapage::MetaPage {
     {
         let index_open = open_index_oid(oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
+        let meta = crate::engine::metapage::read(index);
         drop(index_open);
         meta
     }
@@ -994,7 +994,7 @@ fn drift_of(index_name: &str) -> (i64, i64, f64) {
 /// The format word a build of this version writes: the format in
 /// its low byte, the page layout in the next.
 fn current_format_word() -> i64 {
-    i64::from(crate::local::metapage::Stored::CURRENT.word())
+    i64::from(crate::engine::metapage::Stored::CURRENT.word())
 }
 
 /// `cubelet.index_format(index)` as `(format_version, readable)`.
@@ -1029,7 +1029,7 @@ fn am_format_write(
     {
         let rel_open = open_index_oid(am_format_oid(index));
         let rel = rel_open.index();
-        crate::local::metapage::test_write_u32(rel, offset, value);
+        crate::engine::metapage::test_write_u32(rel, offset, value);
         drop(rel_open);
     }
 }
@@ -1041,7 +1041,7 @@ fn am_format_set(
 ) {
     am_format_write(
         index,
-        crate::local::metapage::FORMAT_OFFSET,
+        crate::engine::metapage::FORMAT_OFFSET,
         value,
     );
 }
@@ -1138,27 +1138,27 @@ fn vector_of(
     })
 }
 
-use crate::local::testkit as tk;
+use crate::engine::testkit as tk;
 
 #[derive(Clone, Copy)]
 struct RqMetric {
-    local: crate::local::metric::Metric,
+    engine: crate::engine::metric::Metric,
     op: &'static str,
     opclass: &'static str,
 }
 
 const RQ_L2: RqMetric = RqMetric {
-    local: crate::local::metric::Metric::L2,
+    engine: crate::engine::metric::Metric::L2,
     op: "<->",
     opclass: "vector_l2_ops",
 };
 const RQ_COSINE: RqMetric = RqMetric {
-    local: crate::local::metric::Metric::Cosine,
+    engine: crate::engine::metric::Metric::Cosine,
     op: "<=>",
     opclass: "vector_cosine_ops",
 };
 const RQ_IP: RqMetric = RqMetric {
-    local: crate::local::metric::Metric::Ip,
+    engine: crate::engine::metric::Metric::Ip,
     op: "<#>",
     opclass: "vector_ip_ops",
 };
@@ -1497,7 +1497,7 @@ const RQ_CODES_AT: usize = 40;
 
 /// The block width of a list page: the widest of 64, 32 and 16
 /// records whose page holds the most records, found by trying
-/// every record count against the layout of `local::pages`'
+/// every record count against the layout of `engine::pages`'
 /// module docs (this is a second implementation of the rule,
 /// so the engine's cannot drift unseen).
 fn rq_block_geometry(
@@ -1551,7 +1551,7 @@ fn rq_decode(
     let (dim, seed, directory, flat) = {
         let rel_open = open_index_oid(am_format_oid(index));
         let rel = rel_open.index();
-        let meta = crate::local::metapage::read(rel);
+        let meta = crate::engine::metapage::read(rel);
         drop(rel_open);
         (
             meta.dim as usize,
@@ -1563,7 +1563,7 @@ fn rq_decode(
     assert!(!flat, "{index}: decoding needs a clustered index");
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
-    let invalid = crate::local::metapage::INVALID_BLOCK;
+    let invalid = crate::engine::metapage::INVALID_BLOCK;
     let u32_at = |p: &[u8], at: usize| {
         u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
     };
@@ -1799,12 +1799,13 @@ fn rq_assert_pages_hold_reference_codes(
         let id = tids[&record.tid];
         let stored =
             vector_of(table, id, "embedding").expect("stored vector");
-        let x =
-            if metric.local == crate::local::metric::Metric::Cosine {
-                tk::unit_f32(&stored)
-            } else {
-                stored
-            };
+        let x = if metric.engine
+            == crate::engine::metric::Metric::Cosine
+        {
+            tk::unit_f32(&stored)
+        } else {
+            stored
+        };
         let want =
             tk::oracle_encode(&oracle, &x, &pages.centroids[list]);
         let label = format!("{index}: list {list}, id {id}");
@@ -1864,17 +1865,17 @@ fn rq_native_table(
         dim,
         components: 14,
         centre_norm: 2.0,
-        offset_norm: match metric.local {
-            crate::local::metric::Metric::Ip => 10.0,
-            crate::local::metric::Metric::Cosine
-            | crate::local::metric::Metric::L2 => 3.0,
+        offset_norm: match metric.engine {
+            crate::engine::metric::Metric::Ip => 10.0,
+            crate::engine::metric::Metric::Cosine
+            | crate::engine::metric::Metric::L2 => 3.0,
         },
         offset_components: 0,
         rank: 8,
         factor_std: 0.4,
         noise_norm: 0.8,
-        scale_range: if metric.local
-            == crate::local::metric::Metric::Cosine
+        scale_range: if metric.engine
+            == crate::engine::metric::Metric::Cosine
         {
             Some((0.05, 20.0))
         } else {

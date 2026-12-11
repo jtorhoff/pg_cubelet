@@ -9,7 +9,7 @@ fn am_format_stored(
 ) -> i64 {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
-    let at = 24 + crate::local::metapage::FORMAT_OFFSET;
+    let at = 24 + crate::engine::metapage::FORMAT_OFFSET;
     Spi::get_one::<i64>(&format!(
         r#"
             SELECT get_byte(p, {at})::BIGINT + (get_byte(p,
@@ -111,7 +111,7 @@ fn am_format_fresh_indexes_report_3() {
 /// are the old sketch). REINDEX stamps the new format.
 #[pg_test]
 fn am_format_zero_is_format_1_and_a_native_one_is_refused() {
-    use crate::local::metapage::FORMAT_OFFSET;
+    use crate::engine::metapage::FORMAT_OFFSET;
     for (table, filtered) in
         [("am_fmt_zero", false), ("am_fmt_zero_f", true)]
     {
@@ -326,9 +326,9 @@ fn scan_cached_directory_rejects_oversized_n_entries() {
     {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
+        let meta = crate::engine::metapage::read(index);
         assert!(!meta.is_flat, "fixture sanity: clustered build");
-        crate::local::scan::test_corrupt_directory_n_entries(
+        crate::engine::scan::test_corrupt_directory_n_entries(
             index,
             meta.centroid_dir_start,
             u32::MAX / 2,
@@ -403,14 +403,14 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
     {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
+        let meta = crate::engine::metapage::read(index);
         assert!(!meta.is_flat, "fixture sanity: clustered build");
         assert_ne!(
             meta.stats_start,
-            crate::local::metapage::INVALID_BLOCK,
+            crate::engine::metapage::INVALID_BLOCK,
             "fixture sanity: a filtered index has a stats page"
         );
-        crate::local::stats::test_corrupt_n_entries(
+        crate::engine::stats::test_corrupt_n_entries(
             index,
             meta.stats_start,
             u32::MAX,
@@ -487,19 +487,19 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
     {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
+        let meta = crate::engine::metapage::read(index);
         assert!(!meta.is_flat, "fixture sanity: clustered build");
         let heads =
-            crate::local::vacuum::read_list_heads(index, &meta);
+            crate::engine::vacuum::read_list_heads(index, &meta);
         let head = heads[0];
         assert_ne!(
             head,
-            crate::local::metapage::INVALID_BLOCK,
+            crate::engine::metapage::INVALID_BLOCK,
             "fixture sanity: the single list must have records"
         );
         // Self-loop: the list's own (only) page points its
         // `next_block` back at itself.
-        crate::local::vacuum::test_set_next_block(index, head, head);
+        crate::engine::vacuum::test_set_next_block(index, head, head);
         drop(index_open);
     }
 
@@ -823,7 +823,7 @@ fn native_format_old_flat_index_is_refused_too() {
     let is_flat = {
         let rel_open = open_index_oid(am_format_oid(&index));
         let rel = rel_open.index();
-        let flat = crate::local::metapage::read(rel).is_flat;
+        let flat = crate::engine::metapage::read(rel).is_flat;
         drop(rel_open);
         flat
     };

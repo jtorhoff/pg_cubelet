@@ -1,6 +1,6 @@
 //! Worker-driven maintenance for the native engine, with
 //! evidence-gated re-cluster. CIC/RIC stays rejected (see
-//! `local::vacuum`'s own "CIC/RIC decision" section) — the rebuild
+//! `engine::vacuum`'s own "CIC/RIC decision" section) — the rebuild
 //! path here is plain, blocking `REINDEX INDEX`, never
 //! `CONCURRENTLY`.
 //!
@@ -24,7 +24,7 @@
 //! ## Counter reconciliation (considered, resolved as-is)
 //! `inserted_since_build` can OVERCOUNT: an aborted transaction's
 //! `aminsert` bump survives the rollback (GenericXLog page writes are
-//! non-transactional — `local::insert`'s "Aborted transactions
+//! non-transactional — `engine::insert`'s "Aborted transactions
 //! overcount permanently" note), and a crash between bump and append
 //! leaves it one high. Both err in the conservative direction (drift
 //! looks worse than it is → maintenance fires sooner, mode selection
@@ -75,7 +75,7 @@ use std::panic::AssertUnwindSafe;
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
 use crate::{
-    local::buffer::{Index, OpenIndex},
+    engine::buffer::{Index, OpenIndex},
     pg,
 };
 
@@ -89,7 +89,7 @@ fn not_am_index(message: String) -> ! {
     .raise()
 }
 
-use crate::{errors, guard, local::metapage};
+use crate::{errors, guard, engine::metapage};
 
 extension_sql!(
     r#"
@@ -357,7 +357,7 @@ fn require_readable(
 /// Pure drift arithmetic — factored out so it's plain-`#[test]`-able
 /// (no Postgres needed), the same "pure decision function,
 /// unit-tested directly"
-/// pattern `local::insert::should_warn_flat_growth`/
+/// pattern `engine::insert::should_warn_flat_growth`/
 /// `worker::parse_databases_list` already use. `total` is the CURRENT
 /// effective row count (`total_vectors` — frozen at build time — plus
 /// `inserted_since_build`), so e.g. a build of 1000 rows with 300

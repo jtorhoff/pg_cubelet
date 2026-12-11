@@ -1,5 +1,5 @@
 // =========================================================================
-// The native engine (`local::*`).
+// The native engine (`engine::*`).
 // =========================================================================
 
 /// A `dblink` conninfo string pointing back at this same test
@@ -69,7 +69,7 @@ fn am_local_build_and_scan_recall_smoke() {
 
     // `seed` pinned: with the reloption's `0`/auto default the
     // projector/ k-means seed derives from wall clock +
-    // index oid (`local::build::derive_seed`), which
+    // index oid (`engine::build::derive_seed`), which
     // would make this recall bar re-roll per run.
     // n = 10_000 == the default small_n_threshold, so this build
     // takes the IVF path (`total < threshold` is false),
@@ -125,7 +125,7 @@ fn am_local_scan_results_are_sorted_by_true_distance() {
     // default 10k threshold would route this through the
     // trivially-sorted exact bootstrap instead, and this test
     // exists precisely to pin the IVF path's ordering guarantee —
-    // `local::scan`'s full-pool rescore).
+    // `engine::scan`'s full-pool rescore).
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (mode = 'local', \
@@ -150,7 +150,7 @@ fn am_local_scan_results_are_sorted_by_true_distance() {
     // estimate — `am::amcostestimate`'s own rustdoc: "tiny tables
     // still seqscan") happily serves this via a plain seqscan +
     // sort instead, which is trivially, vacuously "sorted by true
-    // distance" regardless of whether `local::scan`'s IVF-mode
+    // distance" regardless of whether `engine::scan`'s IVF-mode
     // rescore logic (the actual thing under test) has any bugs at
     // all — this test would keep passing even if that logic were
     // completely broken. Verified via `EXPLAIN` that the
@@ -408,8 +408,8 @@ fn am_local_query_dimension_mismatch_errors() {
     );
 }
 
-/// Perf-fix regression guard (`local::scan::cached_directory` —
-/// the centroid directory now lives in `local::cache` and is
+/// Perf-fix regression guard (`engine::scan::cached_directory` —
+/// the centroid directory now lives in `engine::cache` and is
 /// read from pages only once per relcache lifetime): a stale
 /// cache would be INDISTINGUISHABLE from a fresh one if the
 /// data never changed (same seed -> byte-identical rebuild),
@@ -486,7 +486,7 @@ fn am_local_dir_cache_reindex_staleness_canary() {
         .expect("reset scan_fraction");
 }
 
-/// `local::metapage::write_init_fork_direct`: `ambuild- empty`
+/// `engine::metapage::write_init_fork_direct`: `ambuild- empty`
 /// must populate an unlogged index's `INIT_FORKNUM` with a real,
 /// byte-correct v2 metapage — not a zero/garbage page — because
 /// that's the only thing `ResetUnloggedRelations` copies back
@@ -558,11 +558,11 @@ fn am_local_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     );
 }
 
-/// `local::vacuum`: direct, deterministic proof that
+/// `engine::vacuum`: direct, deterministic proof that
 /// `ambulkdelete_local`'s list-page sweep actually removes
 /// entries from the index's own pages — not just that heap-level
 /// visibility hides them (the old no-op's accidental safety net).
-/// This calls `local::vacuum::ambulkdelete_local` straight from
+/// This calls `engine::vacuum::ambulkdelete_local` straight from
 /// Rust with a synthetic "these TIDs are dead" predicate,
 /// deliberately WITHOUT ever deleting the underlying heap rows —
 /// isolating "did the index purge its own on-disk entries" from
@@ -595,7 +595,7 @@ fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
     // `small_n_threshold` forced well below `n` so this is the
     // clustered IVF path (list pages exist at all) — the
     // flat bootstrap has none to sweep (see
-    // `local::vacuum`'s own module docstring).
+    // `engine::vacuum`'s own module docstring).
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (mode = 'local', \
@@ -649,15 +649,15 @@ fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
     let sweep = {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
+        let meta = crate::engine::metapage::read(index);
         assert!(
             !meta.is_flat,
             "fixture sanity: must be the clustered IVF path"
         );
-        let stats = crate::local::vacuum::ambulkdelete_local(
+        let stats = crate::engine::vacuum::ambulkdelete_local(
             index,
             &meta,
-            crate::local::vacuum::dead_set_predicate(dead_set),
+            crate::engine::vacuum::dead_set_predicate(dead_set),
         );
         drop(index_open);
         stats
@@ -715,7 +715,7 @@ fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
 /// connection — needed because a `#[pg_test]`'s own enclosing
 /// transaction can never see its own deletes as reclaimable),
 /// proving the wiring from `am::ambulkdelete` through to
-/// `local::vacuum::ambulkdelete_local` works when POSTGRES ITSELF
+/// `engine::vacuum::ambulkdelete_local` works when POSTGRES ITSELF
 /// decides which TIDs are dead, not a synthetic predicate. Also
 /// attempts the heap-truncation case (`VACUUM (TRUNCATE true)`
 /// after deleting the physically-last rows): pre-fix, a stale TID
@@ -951,7 +951,7 @@ fn am_local_bad_k_bits_reloption_errors() {
     // k_bits = 100 passes the reloption's own min/max bounds
     // (0..4096, 0 reserved for "auto") but violates the
     // byte-packing multiple-of-8 rule enforced by
-    // `local::options::amoptions`'s validate pass (a bare `k_bits
+    // `engine::options::amoptions`'s validate pass (a bare `k_bits
     // = 7` would instead hit Postgres's own out-of-bounds
     // check first).
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
@@ -1074,8 +1074,8 @@ fn am_local_code_bits_follow_the_dimension_and_ignore_k_bits() {
 
 /// Part A quick win #3: the centroid-directory dimension cap is
 /// now validated at `ambuild` entry REGARDLESS of row count —
-/// see `local::build::ambuild_local`'s entry check and
-/// `local::pages::max_centroid_dimension`'s docs for the actual
+/// see `engine::build::ambuild_local`'s entry check and
+/// `engine::pages::max_centroid_dimension`'s docs for the actual
 /// page-format-derived cap this asserts against (not a hardcoded
 /// "~2000"). This fixture is only 5 rows — far below the default
 /// `small_n_threshold` (10,000), so pre-fix it would have
@@ -1086,7 +1086,7 @@ fn am_local_code_bits_follow_the_dimension_and_ignore_k_bits() {
 #[pg_test]
 fn am_local_dim_cap_rejected_even_for_a_flat_size_table() {
     install_am_opclasses();
-    let cap = crate::local::pages::max_centroid_dimension();
+    let cap = crate::engine::pages::max_centroid_dimension();
     let dim = cap + 1;
     let table = "am_dim_cap_flat";
     Spi::run(&format!(
@@ -1133,7 +1133,7 @@ fn am_local_dim_cap_rejected_even_for_a_flat_size_table() {
 #[pg_test]
 fn am_local_dim_cap_exact_boundary() {
     install_am_opclasses();
-    let cap = crate::local::pages::max_centroid_dimension();
+    let cap = crate::engine::pages::max_centroid_dimension();
     assert_eq!(cap, 2038, "documented cap on 8KB pages");
 
     let table = "am_dim_cap_exact";

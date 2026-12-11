@@ -1,6 +1,6 @@
 //! `pg_cubelet` the access method: `CREATE INDEX ... USING cubelet
 //! (col vector_cosine_ops[, filter_column])` builds a native RaBitQ
-//! index (`local::*`) that serves `ORDER BY col <=> $1 LIMIT k`
+//! index (`engine::*`) that serves `ORDER BY col <=> $1 LIMIT k`
 //! plans, filtered by equality on the optional second key column.
 
 use std::ffi::c_void;
@@ -11,7 +11,7 @@ use pgrx::{
     spi::{Spi, quote_identifier, quote_qualified_identifier},
 };
 
-use crate::local::{
+use crate::engine::{
     buffer::{Index, OpenIndex},
     filter::FilterKind,
     metapage::{self, MetaPage},
@@ -508,7 +508,9 @@ extension_sql!(
 /// Maps the exact opclass a `CREATE INDEX ... USING cubelet (col
 /// <opclass>)` statement named to a metric
 /// (`catalog::index_first_opclass_name`).
-fn metric_for_opclass(opclass: &str) -> crate::local::metric::Metric {
+fn metric_for_opclass(
+    opclass: &str
+) -> crate::engine::metric::Metric {
     let metric = match opclass {
         "vector_cosine_ops" => "cosine",
         "vector_l2_ops" => "l2",
@@ -522,7 +524,7 @@ fn metric_for_opclass(opclass: &str) -> crate::local::metric::Metric {
         )
         .raise(),
     };
-    crate::local::metric::Metric::from_opclass_metric(metric)
+    crate::engine::metric::Metric::from_opclass_metric(metric)
 }
 
 /// Rejects a text/varchar filter column whose collation is
@@ -572,7 +574,7 @@ fn validate_filter_column(
     f_attnum: Option<i16>,
     columns: &[catalog::ColumnCatalog],
     display: &str,
-) -> Option<crate::local::build::FilterSpec> {
+) -> Option<crate::engine::build::FilterSpec> {
     let f_attnum = f_attnum?;
     if f_attnum <= 0 {
         errors::unsupported(
@@ -631,7 +633,7 @@ fn validate_filter_column(
         )
         .raise(),
     };
-    Some(crate::local::build::FilterSpec {
+    Some(crate::engine::build::FilterSpec {
         heap_attnum: f_attnum,
         kind,
     })
@@ -655,7 +657,7 @@ fn plain_storage_advice(
         _ => return None,
     };
     let datum_bytes = VECTOR_DATUM_HEADER_BYTES + 4 * dim;
-    (dim > crate::local::cost::TOAST_DIM_THRESHOLD as usize
+    (dim > crate::engine::cost::TOAST_DIM_THRESHOLD as usize
         && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
         .then_some(name)
 }
@@ -699,7 +701,7 @@ fn notice_if_plain_storage_would_help(
     .report(pgrx::PgLogLevel::NOTICE);
 }
 
-/// Builds a native index (`local::build::ambuild_local`) after
+/// Builds a native index (`engine::build::ambuild_local`) after
 /// checking the shape `CREATE INDEX` asked for: one vector column of
 /// declared dimension, then at most one filter column.
 #[pg_guard]
@@ -844,7 +846,7 @@ unsafe extern "C-unwind" fn ambuild(
         let metric = metric_for_opclass(&opclass);
 
         // `CREATE INDEX CONCURRENTLY`/`REINDEX ... CONCURRENTLY`
-        // stays rejected — see `local::vacuum`'s module docstring
+        // stays rejected — see `engine::vacuum`'s module docstring
         // ("the CIC/RIC decision") for the full verdict; briefly: (1)
         // a FLAT index stores no TIDs, so `validate_index`'s
         // enumerate-and-diff protocol degenerates — it would see zero
@@ -880,9 +882,9 @@ unsafe extern "C-unwind" fn ambuild(
             dimension as usize,
         );
         let opts =
-            crate::local::options::effective(Index::from_raw(index));
+            crate::engine::options::effective(Index::from_raw(index));
         let (heap_tuples, index_tuples) =
-            crate::local::build::ambuild_local(
+            crate::engine::build::ambuild_local(
                 heap,
                 index,
                 index_info,
@@ -965,7 +967,7 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
 // ---------------------------------------------------------------------------
 
 /// Appends the tuple to the index's own pages —
-/// `local::insert::aminsert_local` (nearest-centroid append for a
+/// `engine::insert::aminsert_local` (nearest-centroid append for a
 /// clustered index; counter-only for the flat bootstrap, whose scan
 /// path reads the heap directly). A `NULL` vector is a no-op: there
 /// is no index record for this TID to store or, later, to delete —
@@ -1006,7 +1008,7 @@ unsafe extern "C-unwind" fn aminsert(
                 });
             (vector, filter)
         };
-        crate::local::insert::aminsert_local(
+        crate::engine::insert::aminsert_local(
             idx,
             decode,
             pgrx::itemptr::item_pointer_get_both(*heap_tid),
@@ -1033,8 +1035,8 @@ fn refuse_unservable(
 // ambulkdelete / amvacuumcleanup
 // ---------------------------------------------------------------------------
 
-/// Dead-tuple purge: `local::vacuum::ambulkdelete_local` sweeps the
-/// list pages (see `local::vacuum`'s module docstring for the "stale
+/// Dead-tuple purge: `engine::vacuum::ambulkdelete_local` sweeps the
+/// list pages (see `engine::vacuum`'s module docstring for the "stale
 /// TID + heap truncation -> permanent ERROR" hazard this closes). An
 /// index below format 3 is skipped with a WARNING (autovacuum must
 /// not fail on it; REINDEX rebuilds it from the heap). A corrupt
@@ -1064,7 +1066,7 @@ unsafe extern "C-unwind" fn ambulkdelete(
         let Some(callback_fn) = callback else {
             return stats;
         };
-        let sweep = crate::local::vacuum::ambulkdelete_local(
+        let sweep = crate::engine::vacuum::ambulkdelete_local(
             index,
             &meta,
             guarded_callback(callback_fn, callback_state),
@@ -1156,11 +1158,11 @@ fn warn_unservable_once(
     }
 }
 
-/// Cost estimate from `local::cost`'s model: the measured cost
+/// Cost estimate from `engine::cost`'s model: the measured cost
 /// structure (probe pages + near-free Hamming + the dominant
 /// rescore-pool heap fetches, Mackert–Lohman-estimated). Flat
 /// (small-N) indexes are deliberately priced ABOVE the equivalent
-/// seqscan (see `local::cost`'s module docs) so tiny tables keep
+/// seqscan (see `engine::cost`'s module docs) so tiny tables keep
 /// seqscanning at `enable_seqscan = on` — the correct plan —
 /// while a realistic clustered index wins the comparison on its own.
 ///
@@ -1181,7 +1183,7 @@ fn warn_unservable_once(
 /// Opens the index relation by oid to reach its metapage — the same
 /// pattern pgvector's own `ivfflatcostestimate` uses to read its
 /// `lists` count; cheap after the first call per relcache lifetime
-/// (`local::cache`).
+/// (`engine::cache`).
 #[pg_guard]
 // Postgres's amcostestimate_function C signature, not ours to shrink
 #[allow(clippy::too_many_arguments)]
@@ -1257,7 +1259,7 @@ unsafe extern "C-unwind" fn amcostestimate(
                 .then(|| planned_key_value(path))
                 .flatten()
                 .map(|value| {
-                    crate::local::scan::planned_filtered_mode(
+                    crate::engine::scan::planned_filtered_mode(
                         index, &meta, value,
                     )
                 });
@@ -1278,14 +1280,14 @@ unsafe extern "C-unwind" fn amcostestimate(
             Some((true, fraction)) => {
                 ((fraction * rows).ceil() as u32, meta.n_lists)
             }
-            _ => crate::local::scan::planned_pool_and_nprobe(
+            _ => crate::engine::scan::planned_pool_and_nprobe(
                 &meta, pushed_key,
             ),
         };
         if let Some((_, fraction)) = planned {
             *index_selectivity = fraction.clamp(0.0, 1.0);
         }
-        let pool = crate::local::cost::rescore_pool(pool_rows, rows);
+        let pool = crate::engine::cost::rescore_pool(pool_rows, rows);
         // The planner's own Mackert–Lohman estimator — how many
         // physical page reads `pool` random heap fetches actually
         // cost, given cache effects (the same call
@@ -1296,7 +1298,7 @@ unsafe extern "C-unwind" fn amcostestimate(
             (*indexinfo).pages as f64,
             root,
         );
-        let inputs = crate::local::cost::local_inputs(
+        let inputs = crate::engine::cost::local_inputs(
             &meta,
             planner_rows,
             heap_pages,
@@ -1305,7 +1307,7 @@ unsafe extern "C-unwind" fn amcostestimate(
             nprobe,
         );
         let (startup, total, pages) =
-            crate::local::cost::local_cost(&inputs, &costs);
+            crate::engine::cost::local_cost(&inputs, &costs);
         *index_startup_cost = startup;
         *index_total_cost = total;
         *index_pages = pages;
@@ -1384,7 +1386,7 @@ unsafe extern "C-unwind" fn amoptions(
     validate: bool,
 ) -> *mut pg_sys::bytea {
     // SAFETY: what Postgres handed `amoptions`.
-    unsafe { crate::local::options::amoptions(reloptions, validate) }
+    unsafe { crate::engine::options::amoptions(reloptions, validate) }
 }
 
 #[pg_guard]
@@ -1445,7 +1447,7 @@ unsafe extern "C-unwind" fn ambeginscan(
         // it must not also free this.
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext
             .leak_and_drop_on_delete(
-                crate::local::scan::LocalScanState::new(),
+                crate::engine::scan::LocalScanState::new(),
             ) as *mut c_void;
         scan
     }
@@ -1465,8 +1467,9 @@ unsafe extern "C-unwind" fn amrescan(
         // The filter-column equality scankey arrives here — copied
         // into the scan's own keyData exactly like the orderbys
         // below, so a nested-loop rescan with fresh parameter values
-        // re-filters correctly; `local::scan::filter::extract_filter`
-        // decodes it on the next amgettuple.
+        // re-filters correctly;
+        // `engine::scan::filter::extract_filter` decodes it
+        // on the next amgettuple.
         if !keys.is_null() && (*scan).numberOfKeys > 0 {
             std::ptr::copy(
                 keys,
@@ -1482,7 +1485,7 @@ unsafe extern "C-unwind" fn amrescan(
             );
         }
         (*((*scan).opaque
-            as *mut crate::local::scan::LocalScanState))
+            as *mut crate::engine::scan::LocalScanState))
             .reset();
     }
 }
@@ -1496,9 +1499,9 @@ unsafe extern "C-unwind" fn amgettuple(
     // `LocalScanState`.
     unsafe {
         let st = &mut *((*scan).opaque
-            as *mut crate::local::scan::LocalScanState);
-        let view = crate::local::scan::Scan::from_raw(scan);
-        let Some(tid) = crate::local::scan::amgettuple(&view, st)
+            as *mut crate::engine::scan::LocalScanState);
+        let view = crate::engine::scan::Scan::from_raw(scan);
+        let Some(tid) = crate::engine::scan::amgettuple(&view, st)
         else {
             return false;
         };
@@ -1506,7 +1509,7 @@ unsafe extern "C-unwind" fn amgettuple(
         (*scan).xs_recheck = st.recheck();
         // The scan never hands Postgres an order-by value to reorder
         // against: its own sort is exact for whatever subset it
-        // returns (`local::scan`'s module docstring).
+        // returns (`engine::scan`'s module docstring).
         (*scan).xs_recheckorderby = false;
         true
     }

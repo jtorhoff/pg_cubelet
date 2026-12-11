@@ -59,7 +59,7 @@
 //! 64 and to at least 256), `rotation_rounds` (4) and `bq_bits` (4,
 //! bits per query coordinate), carved out of `_reserved`.
 //!
-//! It also carries the build's calibration (`local::calibrate`): the
+//! It also carries the build's calibration (`engine::calibrate`): the
 //! probe count in the slot `nprobe` had (a page below format 3 still
 //! holds 0.9.0's probe count there, which [`read`] ignores), and from
 //! the reserved words the pool, the sample count, whether the target
@@ -215,7 +215,7 @@ pub(crate) struct MetaPage {
     /// The `rescore_multiplier` reloption as given: `0` = not set.
     pub(crate) rescore_multiplier: u32,
     pub(crate) small_n_threshold: u32,
-    /// What the build's calibration found (`local::calibrate`): the
+    /// What the build's calibration found (`engine::calibrate`): the
     /// probe count, the pool in rows, the number of sample
     /// queries and their recall@10, and the `target_recall` it aimed
     /// at. All zero for a flat index, a table too small to
@@ -246,7 +246,7 @@ pub(crate) struct MetaPage {
     /// **Advisory through this struct**: the cached copy is
     /// frozen at cache-fill time and inserts never invalidate
     /// the relcache, so readers needing the current value
-    /// ([`crate::local::scan`]'s mode selection, the flat-mode
+    /// ([`crate::engine::scan`]'s mode selection, the flat-mode
     /// transition warning) must go through
     /// [`read_inserted_count_fresh`]/[`bump_inserted_on_page`]'s
     /// return value instead.
@@ -1015,8 +1015,8 @@ fn payload_of(meta: &MetaPage) -> Payload {
 /// `BloomInitMetapage` sequence (`GenericXLogStart ->
 /// RegisterBuffer -> PageInit -> GenericXLogFinish`). Always extends
 /// the relation, so callers must invoke this as the *first* page
-/// write of a fresh build — see `local::build`'s module docstring for
-/// why that determinism (metapage = block 0, later pages in write
+/// write of a fresh build — see `engine::build`'s module docstring
+/// for why that determinism (metapage = block 0, later pages in write
 /// order) matters.
 ///
 /// **`MAIN_FORKNUM` only** — `INIT_FORKNUM` (unlogged-relation reset

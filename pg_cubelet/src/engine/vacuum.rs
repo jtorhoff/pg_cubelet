@@ -7,7 +7,7 @@
 //! truncate trailing all-dead heap pages** (`lazy_truncate_heap` in
 //! vacuumlazy.c). A stale index-resident TID pointing at a
 //! now-truncated-away block makes `table_index_fetch_tuple` —
-//! `local::scan`'s `fetch_vector_by_tid` — raise a hard `ERROR`
+//! `engine::scan`'s `fetch_vector_by_tid` — raise a hard `ERROR`
 //! ("could not read block N in file... it is out of range"), not just
 //! return "not found": once that happens, EVERY subsequent scan that
 //! happens to probe the list containing that stale TID breaks,
@@ -29,9 +29,10 @@
 //!
 //! Small-N exact-bootstrap ("flat") indexes need none of this: they
 //! store no per-vector data of their own at all
-//! (`local::scan::exact::exact_scan_all` reads straight from the heap
-//! every time), so there is nothing for VACUUM to ever make stale —
-//! [`ambulkdelete_local`] is a true no-op for them, correctly.
+//! (`engine::scan::exact::exact_scan_all` reads straight from the
+//! heap every time), so there is nothing for VACUUM to ever make
+//! stale — [`ambulkdelete_local`] is a true no-op for them,
+//! correctly.
 //!
 //! ## `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` — the decision
 //!
@@ -269,7 +270,7 @@ fn sweep_page(
 
     let keep: Vec<usize> = (0..n_in_page)
         .filter(|&i| {
-            !is_dead(crate::local::scan::tid_of(list_page.tid(i)))
+            !is_dead(crate::engine::scan::tid_of(list_page.tid(i)))
         })
         .collect();
     let dropped = n_in_page - keep.len();

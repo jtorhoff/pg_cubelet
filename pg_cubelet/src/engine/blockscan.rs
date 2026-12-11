@@ -405,7 +405,7 @@ pub(crate) fn rescore_progressive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::{
+    use crate::engine::{
         kernel::Kernel,
         pages::{Geometry, ListBody, ListRecord, SCALAR_SIZE},
         rabitq::{
@@ -1061,8 +1061,8 @@ mod tests {
         (buf.into_candidates(), counters)
     }
 
-    use crate::local::pages::ListPage;
-    use crate::local::rabitq;
+    use crate::engine::pages::ListPage;
+    use crate::engine::rabitq;
 
     #[test]
     fn scanning_pages_scores_every_record_like_the_record_major_path()

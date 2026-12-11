@@ -226,7 +226,7 @@ fn hadamard_stages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::testkit::{
+    use crate::engine::testkit::{
         Rng, dot64, norm64, oracle_rotation, structured_unit_vectors,
         to_f32, to_f64,
     };
@@ -650,7 +650,7 @@ mod tests {
 #[cfg(test)]
 mod hot_path_tests {
     use super::*;
-    use crate::local::testkit::{Rng, to_f32};
+    use crate::engine::testkit::{Rng, to_f32};
     use std::panic::catch_unwind;
 
     /// The construction of the module docs block by block, in f32

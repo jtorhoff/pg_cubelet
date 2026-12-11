@@ -41,7 +41,7 @@ pub(super) struct MetaPageV2Raw {
     pub(super) rescore_multiplier: u32,
     pub(super) small_n_threshold: u32,
     /// Format 3: the probe count the build calibrated
-    /// (`local::calibrate`), 0 when it did not.
+    /// (`engine::calibrate`), 0 when it did not.
     pub(super) calib_nprobe: u32,
     pub(super) total_vectors: u32,
     pub(super) seed: u64,
@@ -115,7 +115,7 @@ pub(super) struct MetaPageV3Raw {
     /// 2).
     pub(super) filter_heap_attnum: i32,
     /// Block of the single filter-stats page
-    /// ([`crate::local::stats`]), or
+    /// ([`crate::engine::stats`]), or
     /// [`INVALID_BLOCK`](super::INVALID_BLOCK) for a
     /// flat (small-N bootstrap) filtered index, which has no
     /// list pages to mode-select over and therefore no stats.

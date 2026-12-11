@@ -8,7 +8,7 @@ use pgrx::{pg_sys, spi::Spi};
 
 use crate::{
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
-    local::metapage,
+    engine::metapage,
     worker,
 };
 
@@ -318,7 +318,7 @@ impl Indexes {
             }
             // Dropped since the listing: not an index of this
             // database any more.
-            let Some(open) = crate::local::buffer::OpenIndex::open(
+            let Some(open) = crate::engine::buffer::OpenIndex::open(
                 oid,
                 pg_sys::NoLock as pg_sys::LOCKMODE,
             ) else {

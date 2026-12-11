@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 
-use crate::local::blockscan::ScanCounters;
+use crate::engine::blockscan::ScanCounters;
 
 /// The path a scan ran.
 #[derive(Clone, Copy)]

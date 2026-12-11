@@ -336,7 +336,7 @@ denominators for the filtered-search claims).
   a different `pg_cubelet_native` system entry (a different build) in the config,
   same as sweeping `m`/`ef_construction` would for hnsw.
 - *Protocol constraints, encoded as assertions:*
-  - Query `k <= 100` (`workloads.run_sweep_point`): `local/scan.rs`'s
+  - Query `k <= 100` (`workloads.run_sweep_point`): `engine/scan`'s
     `ASSUMED_TOP_K=100` fixes the exact-rescore pool size (no real `LIMIT`
     propagation into the AM), so a larger `k` doesn't error inside the
     engine -- it silently under-returns. The harness asserts this instead of
@@ -365,7 +365,7 @@ denominators for the filtered-search claims).
   an HONEST comparability difference, documented at the call site
   (`harness/churn.py:run_churn_pg_cubelet_native`), not a like-for-like
   substitute. (Stale since 0.8.0: the engine now has an incremental `aminsert`,
-  `local/insert.rs`; the protocol below was written for an earlier engine
+  `engine/insert`; the protocol below was written for an earlier engine
   and was not re-validated.)
   Local mode's `aminsert` is a hard-stub `ERROR` (no
   incremental insert yet), so ANY `INSERT`/vector-column `UPDATE` raises

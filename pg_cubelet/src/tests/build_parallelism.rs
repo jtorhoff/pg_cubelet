@@ -1,5 +1,5 @@
 // ---- C7 parbuild: cubelet.build_parallelism
-// (local::kmeans/local::build) ----
+// (engine::kmeans/engine::build) ----
 
 #[pg_test]
 fn build_parallelism_guc_defaults_to_auto() {
@@ -42,7 +42,7 @@ fn build_parallelism_guc_rejects_out_of_range_values() {
 /// of difference — indexed three times under the SAME seed but
 /// different `cubelet.build_parallelism` settings (`0` = serial
 /// fallback, `2`, `4`), must produce BYTE-IDENTICAL index pages:
-/// `local::kmeans`'s chunked reduction and `local::build`'s
+/// `engine::kmeans`'s chunked reduction and `engine::build`'s
 /// parallel row-assignment pass are both required to be invariant
 /// under worker count (their own rustdocs). Compares every page's
 /// CONTENT — bytes 25.. in 1-indexed `substring` terms, i.e.

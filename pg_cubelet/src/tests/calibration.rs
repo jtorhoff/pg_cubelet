@@ -31,13 +31,13 @@ fn calib_assert_reaches_target(
     let (nprobe, pool) = (row.calib_nprobe, row.calib_pool);
     assert_eq!(
         row.calib_samples as usize,
-        crate::local::calibrate::sample_size(rows),
+        crate::engine::calibrate::sample_size(rows),
         "{label}: {row:?}"
     );
     assert_eq!(row.calib_reached, Some(true), "{label}: {row:?}");
     assert!(
         f64::from(row.calib_recall.expect("calibrated"))
-            >= 0.95 + crate::local::calibrate::CALIB_OFFSET,
+            >= 0.95 + crate::engine::calibrate::CALIB_OFFSET,
         "{label}: the sample reaches the target plus the offset: \
          {row:?}"
     );
@@ -396,7 +396,7 @@ fn native_calib_samples_follow_the_rule_and_cost_less_than_the_build_at_300k_row
     let row = calib_of("calib_300k_idx");
     assert_eq!(
         row.calib_samples as usize,
-        crate::local::calibrate::sample_size(300_000)
+        crate::engine::calibrate::sample_size(300_000)
     );
     assert_eq!(row.calib_samples, 200);
     let notice = notices
@@ -581,7 +581,7 @@ fn native_calib_metapage_round_trip_sql_columns_and_what_recalibrates()
     let built = calib_assert_matches_sql(&index, false);
     assert_eq!(
         built.calib_samples as usize,
-        crate::local::calibrate::sample_size(3_000)
+        crate::engine::calibrate::sample_size(3_000)
     );
 
     rq_load("calib_mp", 3_001, &data.vectors[3_000..], None);
@@ -594,7 +594,7 @@ fn native_calib_metapage_round_trip_sql_columns_and_what_recalibrates()
     let rebuilt = calib_assert_matches_sql(&index, false);
     assert_eq!(
         rebuilt.calib_samples as usize,
-        crate::local::calibrate::sample_size(6_000)
+        crate::engine::calibrate::sample_size(6_000)
     );
     assert_ne!(
         rebuilt.calib_samples, built.calib_samples,
@@ -666,7 +666,7 @@ fn native_calib_flat_and_tiny_indexes_skip_and_report_the_090_constants()
     assert!(!meta.is_flat);
     let row = calib_of(&tiny);
     let legacy =
-        crate::local::options::legacy_nprobe(meta.n_lists) as i32;
+        crate::engine::options::legacy_nprobe(meta.n_lists) as i32;
     assert_eq!(
         (row.calib_samples, row.calib_nprobe, row.calib_pool),
         (0, None, None)
@@ -745,7 +745,7 @@ fn native_calib_a_higher_target_costs_more_probes_and_rows() {
         let row = calib_of("calib_tm_idx");
         let per_list =
             n as f64 / f64::from(index_meta("calib_tm_idx").n_lists);
-        let cost = crate::local::calibrate::pair_cost(
+        let cost = crate::engine::calibrate::pair_cost(
             row.calib_nprobe.unwrap() as u32,
             row.calib_pool.unwrap() as u32,
             per_list,
@@ -850,7 +850,8 @@ fn native_calib_iterative_scans_keep_the_090_list_count() {
     );
     let row = calib_of(&index);
     let n_lists = index_meta(&index).n_lists;
-    let legacy = crate::local::options::legacy_nprobe(n_lists) as i32;
+    let legacy =
+        crate::engine::options::legacy_nprobe(n_lists) as i32;
     let nprobe = row.calib_nprobe.unwrap();
     assert!(
         nprobe < legacy,
@@ -894,7 +895,7 @@ fn native_calib_sample_recall_is_the_recall_of_a_real_scan_of_the_same_rows()
     let (nprobe, pool) =
         (row.calib_nprobe.unwrap(), row.calib_pool.unwrap());
     let n_lists = index_meta(&index).n_lists;
-    let sample = crate::local::calibrate::sample_rows(
+    let sample = crate::engine::calibrate::sample_rows(
         n,
         row.calib_samples as usize,
         77,
@@ -1128,7 +1129,7 @@ fn calib_assert_seed_sweep(
     assert!(
         runs.iter().all(|r| r.row.calib_reached == Some(true)
             && f64::from(r.row.calib_recall.unwrap())
-                >= 0.95 + crate::local::calibrate::CALIB_OFFSET),
+                >= 0.95 + crate::engine::calibrate::CALIB_OFFSET),
         "{label}: every build reaches the target plus the offset on \
          its sample:{report}"
     );

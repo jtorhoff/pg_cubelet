@@ -307,7 +307,7 @@ fn metapage_read_rejects_corrupt_n_lists() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         // Well above MAX_N_LISTS (1_000_000).
-        crate::local::metapage::test_corrupt_n_lists(
+        crate::engine::metapage::test_corrupt_n_lists(
             index, 5_000_000,
         );
         drop(index_open);

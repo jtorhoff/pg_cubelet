@@ -970,7 +970,7 @@ fn calibrate_queries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::{
+    use crate::engine::{
         kmeans::KMeans,
         metric::{exact_distance, normalise_into},
         options::legacy_nprobe,

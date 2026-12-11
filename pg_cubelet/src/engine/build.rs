@@ -323,7 +323,7 @@ pub(crate) unsafe fn ambuild_local(
     // per build; see `options::build_parallelism`'s own rustdoc
     // for the default/bounds and why it's a session GUC, not a
     // persisted reloption.
-    let parallelism = crate::local::options::build_parallelism();
+    let parallelism = crate::engine::options::build_parallelism();
 
     // Borrowed slices into `collected`'s own `Vec<f32>`s — NOT a
     // clone of the underlying float data (this used to be
@@ -352,7 +352,7 @@ pub(crate) unsafe fn ambuild_local(
     // centroid, in parallel (`assign_rows_parallel`) — each row's
     // (cluster, code, rnorm, dot, rc) is a pure function of that
     // row's own vector plus the now-fixed `km`/`rotation` state,
-    // so this needs none of `local::kmeans::update_step`'s
+    // so this needs none of `engine::kmeans::update_step`'s
     // fixed-chunk-order care: computing it out of order is fine,
     // since nothing is summed across rows here. What DOES have to
     // stay in order is which row lands at which OFFSET within its

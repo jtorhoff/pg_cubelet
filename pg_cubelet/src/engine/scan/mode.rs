@@ -1,7 +1,7 @@
 //! Choosing between mode L (filter first, exact) and mode H (the IVF
 //! probe with an in-loop filter) for a filtered scan.
 
-use crate::local::{
+use crate::engine::{
     buffer::Index,
     metapage::{self, INVALID_BLOCK, MetaPage},
     stats,

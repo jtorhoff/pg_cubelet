@@ -42,26 +42,26 @@ enum Mode {
 /// format.
 pub(crate) struct Options {
     /// `0` means "auto: `ceil(sqrt(row_count))`" — resolved by
-    /// `local::build`, which is the only place that knows
+    /// `engine::build`, which is the only place that knows
     /// `row_count`.
     pub(crate) n_lists: u32,
     /// Accepted and ignored since 0.10 (the codes are `D` bits, the
     /// dimension padded to a multiple of 64): kept so existing
     /// `WITH (k_bits = ...)` clauses and scripts still run.
-    /// `local::build` says so with a NOTICE when it is non-zero.
+    /// `engine::build` says so with a NOTICE when it is non-zero.
     pub(crate) k_bits: u32,
     /// `0` = not set: the build calibrates the pool
-    /// (`local::calibrate`).
+    /// (`engine::calibrate`).
     pub(crate) rescore_multiplier: u32,
     pub(crate) small_n_threshold: u32,
-    /// `0` means "auto-derive at build time" — see `local::build`'s
+    /// `0` means "auto-derive at build time" — see `engine::build`'s
     /// seed resolution.
     pub(crate) seed: u32,
     /// The recall@10 the build calibrates the probe count and pool
     /// for.
     pub(crate) target_recall: f64,
     /// `schema.table` or `schema.table(column)`: real queries to
-    /// calibrate on instead of table rows (`local::queries`);
+    /// calibrate on instead of table rows (`engine::queries`);
     /// `None` when not set.
     pub(crate) calibration_queries: Option<String>,
 }
@@ -268,7 +268,7 @@ pub(crate) fn init() {
         RELOPT_KIND.set(kind).unwrap_or_else(|_| {
             // internal
             error!(
-                "pg_cubelet: local::options::init called more than \
+                "pg_cubelet: engine::options::init called more than \
                  once"
             )
         });
@@ -276,7 +276,7 @@ pub(crate) fn init() {
 }
 
 /// The resolved worker-thread count
-/// [`crate::local::build`]/[`crate::local::kmeans`] should use for
+/// [`crate::engine::build`]/[`crate::engine::kmeans`] should use for
 /// one ambuild — never `-1` (the raw GUC's own auto
 /// sentinel; resolved here, not stored back into the GUC, since
 /// `SHOW` should keep surfacing "auto" rather than whatever core
@@ -441,7 +441,7 @@ pub(crate) unsafe fn amoptions(
     unsafe {
         let kind = *RELOPT_KIND
             .get()
-            .expect("pg_cubelet: local::options::init not called");
+            .expect("pg_cubelet: engine::options::init not called");
         let result = pg_sys::build_reloptions(
             reloptions,
             validate,
@@ -521,7 +521,7 @@ pub(crate) fn effective(index: Index) -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::scan::ASSUMED_TOP_K;
+    use crate::engine::scan::ASSUMED_TOP_K;
 
     #[test]
     fn legacy_probe_count_is_the_090_expression_bit_for_bit() {

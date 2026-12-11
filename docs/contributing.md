@@ -59,7 +59,7 @@ has to follow the restart immediately. Within a cycle:
 - **Data migrations are idempotent `DO $$ ... $$` blocks**: the script may run on a database that had
   part of it applied by hand.
 - **An on-disk layout change bumps the index format version.** The access-method metapage carries
-  `format_version` (`FORMAT_VERSION` in `local/metapage/mod.rs`; pg_pinecone 0.9 pages hold zero there, read as 1; pg_pinecone 0.10
+  `format_version` (`FORMAT_VERSION` in `engine/metapage/mod.rs`; pg_pinecone 0.9 pages hold zero there, read as 1; pg_pinecone 0.10
   writes 3). A change to the layout of any index page bumps it and adds a reader branch for the old
   format or a refusal, per entry point: a build meeting a newer format raises 55000 `REINDEX it` rather
   than misread it; an older native format (pg_pinecone 0.10 refuses 1 and 2: the sketch codes) is refused by
@@ -154,7 +154,7 @@ on it; the fix, which used to follow ` — `, is the HINT.
 ## Unsafe code
 
 Unsafe code lives at the Postgres boundary: the `am.rs` callbacks and the safe wrappers in `pg.rs`,
-`local/buffer.rs`, `local/heap.rs`, `local/cache.rs`, `vector.rs` and `guard.rs`, plus the SIMD kernels. Everything else
+`engine/buffer.rs`, `engine/heap.rs`, `engine/cache.rs`, `vector.rs` and `guard.rs`, plus the SIMD kernels. Everything else
 uses those wrappers. A module with no unsafe code says `#![forbid(unsafe_code)]`; keep it there. Every
 `unsafe` block carries a `// SAFETY:` comment that says why it is sound (clippy's
 `undocumented_unsafe_blocks`, which the `lint` job denies).
@@ -162,8 +162,8 @@ uses those wrappers. A module with no unsafe code says `#![forbid(unsafe_code)]`
 ## Provenance
 
 The quantiser and scan algorithms are implemented from their published papers, not from anyone's code. A
-module that implements a published algorithm names the paper in its header (`local/rotation.rs`,
-`local/rabitq.rs` and `local/kernel.rs` cite Gao and Long's RaBitQ, SIGMOD 2024, the fast Walsh-Hadamard
+module that implements a published algorithm names the paper in its header (`engine/rotation.rs`,
+`engine/rabitq.rs` and `engine/kernel.rs` cite Gao and Long's RaBitQ, SIGMOD 2024, the fast Walsh-Hadamard
 literature and the byte-lookup popcount paper) and carries the line "Clean-room from the papers: no code
 from any proprietary or third-party implementation". When you add such a module:
 
@@ -172,5 +172,5 @@ from any proprietary or third-party implementation". When you add such a module:
 - Do not copy or translate code from another implementation (proprietary or third-party, e.g. pgvector,
   pgvectorscale, FAISS). Reading a paper's pseudocode is fine; transcribing someone's source is not. If code from a
   third party is needed, review its licence first and attribute it in the file and in `LICENSE`'s notices.
-- Test the math against an independent evaluation (the f64 oracle in `local/testkit.rs` is written from the
+- Test the math against an independent evaluation (the f64 oracle in `engine/testkit.rs` is written from the
   formulas, with no code shared with the implementation), not against the implementation's own output.

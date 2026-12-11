@@ -27,29 +27,29 @@ fn maintenance_index_drift_build_1000_insert_300() {
 /// XX000.
 #[pg_test]
 fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
-    type Write = fn(crate::local::buffer::Index, u8);
+    type Write = fn(crate::engine::buffer::Index, u8);
     let cases: [(&str, Write, u8, &str); 4] = [
         (
             "meta_bad_mode",
-            crate::local::metapage::test_write_mode,
+            crate::engine::metapage::test_write_mode,
             9,
             "unknown mode code 9",
         ),
         (
             "meta_bad_mode_1",
-            crate::local::metapage::test_write_mode,
+            crate::engine::metapage::test_write_mode,
             1,
             "unknown mode code 1",
         ),
         (
             "meta_bad_metric",
-            crate::local::metapage::test_write_metric,
+            crate::engine::metapage::test_write_metric,
             9,
             "unknown metric code 9",
         ),
         (
             "meta_bad_filter",
-            crate::local::metapage::test_write_filter_kind,
+            crate::engine::metapage::test_write_filter_kind,
             9,
             "unknown filter kind 9",
         ),
@@ -168,7 +168,7 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
             .trim_matches(|c| c == '(' || c == ')')
             .split_once(',')
             .expect("(block,offset)");
-        crate::local::scan::tid_of((
+        crate::engine::scan::tid_of((
             block.parse().unwrap(),
             offset.parse().unwrap(),
         ))
@@ -176,8 +176,8 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
     {
         let rel_open = open_index_oid(am_format_oid(&index));
         let rel = rel_open.index();
-        let meta = crate::local::metapage::read(rel);
-        assert!(crate::local::vacuum::test_overwrite_tid(
+        let meta = crate::engine::metapage::read(rel);
+        assert!(crate::engine::vacuum::test_overwrite_tid(
             rel,
             &meta,
             tid_of(&ctid(1)),

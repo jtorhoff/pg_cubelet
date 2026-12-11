@@ -568,7 +568,7 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
             (b.parse::<u32>().unwrap(), o.parse::<u16>().unwrap())
         })
         .expect("block:offset");
-    let tid = crate::local::scan::tid_of((block, offset));
+    let tid = crate::engine::scan::tid_of((block, offset));
     let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
         "SELECT '{table}_idx'::REGCLASS::OID"
     ))
@@ -577,9 +577,9 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
     {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
-        let hash = crate::local::pages::fnv1a64(b"lbl-1");
-        assert!(crate::local::vacuum::test_overwrite_filter_value(
+        let meta = crate::engine::metapage::read(index);
+        let hash = crate::engine::pages::fnv1a64(b"lbl-1");
+        assert!(crate::engine::vacuum::test_overwrite_filter_value(
             index, &meta, tid, hash
         ));
         drop(index_open);

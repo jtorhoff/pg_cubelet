@@ -888,7 +888,7 @@ fn am_local_filtered_vacuum_sweep_preserves_filter_values() {
     let sweep = {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
-        let meta = crate::local::metapage::read(index);
+        let meta = crate::engine::metapage::read(index);
         assert!(
             !meta.is_flat,
             "fixture sanity: clustered path required"
@@ -897,10 +897,10 @@ fn am_local_filtered_vacuum_sweep_preserves_filter_values() {
             meta.has_filter(),
             "fixture sanity: filtered index required"
         );
-        let stats = crate::local::vacuum::ambulkdelete_local(
+        let stats = crate::engine::vacuum::ambulkdelete_local(
             index,
             &meta,
-            crate::local::vacuum::dead_set_predicate(dead_set),
+            crate::engine::vacuum::dead_set_predicate(dead_set),
         );
         drop(index_open);
         stats

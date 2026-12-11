@@ -11,7 +11,7 @@
 //! **Centroid directory page**: `DirPageHeader` (`next_block`,
 //! `n_entries`) followed by `n_entries` fixed-size entries, each
 //! `[f32; dim]` (the centroid) + `list_head: u32` (that list's first
-//! list-page block, or [`crate::local::metapage::INVALID_BLOCK`] for
+//! list-page block, or [`crate::engine::metapage::INVALID_BLOCK`] for
 //! an empty list) + `list_count: u32` (informational — the list's
 //! total live vector count).
 //!
@@ -1012,7 +1012,7 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::testkit::Rng;
+    use crate::engine::testkit::Rng;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const CONTENTS: usize =

@@ -53,7 +53,7 @@ pub(crate) static AM_ENABLED: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 
 /// `cubelet.iterative_scan`: keep fetching past the first batch (the
-/// next lists, `local::scan`) while the executor wants more rows.
+/// next lists, `engine::scan`) while the executor wants more rows.
 /// `strict_order` drops rows that would arrive out of distance
 /// order (so it may return fewer rows), `relaxed_order` keeps them.
 /// `auto` (the boot value) returns `off`'s first batch and goes on as
@@ -74,7 +74,7 @@ pub(crate) static ITERATIVE_SCAN: GucSetting<IterativeScan> =
 
 /// `SHOW cubelet.max_scan_tuples`'s default — the most exact-rescored
 /// rows an iterative scan fetches before it ends quietly (see
-/// `local::scan`).
+/// `engine::scan`).
 pub(crate) static MAX_SCAN_TUPLES: GucSetting<i32> =
     GucSetting::<i32>::new(20_000);
 
@@ -102,7 +102,7 @@ pub(crate) static SCAN_FRACTION_OVERRIDE: GucSetting<f64> =
 /// `SHOW cubelet.scan_prune`'s default: whether the first batch of an
 /// `auto` native scan stops rescoring once the error bound shows that
 /// no remaining candidate can enter the top rows
-/// (`local::blockscan::rescore_progressive`).
+/// (`engine::blockscan::rescore_progressive`).
 pub(crate) static SCAN_PRUNE: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 /// `SHOW cubelet.mode_l_threshold`'s default — the two-mode filtered
@@ -117,7 +117,7 @@ pub(crate) static MODE_L_THRESHOLD: GucSetting<f64> =
 /// `SHOW cubelet.force_scan_mode`'s default — `'auto'` (use the
 /// estimator + threshold), `'l'`, or `'h'`. The documented fallback
 /// if the stats sketch proves unsound for some corpus (see
-/// `local::stats`'s accuracy-limits section), and the lever the
+/// `engine::stats`'s accuracy-limits section), and the lever the
 /// mode-boundary sweeps drive directly.
 pub(crate) static FORCE_SCAN_MODE: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c"auto"));

@@ -1277,7 +1277,7 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::testkit::Rng;
+    use crate::engine::testkit::Rng;
 
     const ALL: [Isa; 4] =
         [Isa::Scalar, Isa::Avx2, Isa::Avx512, Isa::Neon];
@@ -1492,7 +1492,7 @@ mod tests {
 #[cfg(test)]
 mod hot_path_tests {
     use super::*;
-    use crate::local::testkit::Rng;
+    use crate::engine::testkit::Rng;
     use std::panic::catch_unwind;
 
     const ALL: [Isa; 4] =
@@ -1629,7 +1629,7 @@ mod hot_path_tests {
 #[cfg(test)]
 mod block_tests {
     use super::*;
-    use crate::local::testkit::Rng;
+    use crate::engine::testkit::Rng;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const ALL: [Isa; 4] =

@@ -36,7 +36,7 @@ fn am_errors_carry_sqlstate_and_hint() {
 #[pg_test]
 fn native_index_errors_carry_sqlstate_and_hint() {
     install_am_opclasses();
-    let dim = crate::local::pages::max_centroid_dimension() + 1;
+    let dim = crate::engine::pages::max_centroid_dimension() + 1;
     Spi::run(&format!(
         r#"
             CREATE TABLE err_native_wide (

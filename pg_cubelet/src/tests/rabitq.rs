@@ -1,7 +1,7 @@
 // =========================================================================
 // RaBitQ quantiser: recall, on-disk codes and format refusal. The
-// math these pin lives in `local::{rotation, rabitq,
-// kernel}`, the f64 oracle in `local::testkit`.
+// math these pin lives in `engine::{rotation, rabitq,
+// kernel}`, the f64 oracle in `engine::testkit`.
 // =========================================================================
 
 /// Recall of the index at pool 200 and 1,000 against the exact
@@ -201,8 +201,8 @@ fn rq_pages_case(
         dim: 100,
         components: 12,
         centre_norm: 2.0,
-        offset_norm: if metric.local
-            == crate::local::metric::Metric::Ip
+        offset_norm: if metric.engine
+            == crate::engine::metric::Metric::Ip
         {
             10.0
         } else {
@@ -677,11 +677,11 @@ fn rabitq_vacuum_sweep_keeps_the_page_arrays_aligned() {
     let sweep = {
         let rel_open = open_index_oid(am_format_oid(&index));
         let rel = rel_open.index();
-        let meta = crate::local::metapage::read(rel);
-        let stats = crate::local::vacuum::ambulkdelete_local(
+        let meta = crate::engine::metapage::read(rel);
+        let stats = crate::engine::vacuum::ambulkdelete_local(
             rel,
             &meta,
-            crate::local::vacuum::dead_set_predicate(
+            crate::engine::vacuum::dead_set_predicate(
                 dead_set.clone(),
             ),
         );
@@ -928,7 +928,7 @@ fn rabitq_reindex_with_a_new_seed_refreshes_the_cached_rotation_state()
 #[pg_test]
 fn rabitq_max_dimension_builds_and_scans() {
     install_am_opclasses();
-    let dim = crate::local::pages::max_centroid_dimension();
+    let dim = crate::engine::pages::max_centroid_dimension();
     assert!(
         dim > 2000,
         "the page-derived cap this test is named after: {dim}"
@@ -1027,17 +1027,17 @@ fn rabitq_list_pages_hand_out_their_codes_in_place() {
     {
         let rel_open = open_index_oid(am_format_oid(&index));
         let rel = rel_open.index();
-        let meta = crate::local::metapage::read(rel);
+        let meta = crate::engine::metapage::read(rel);
         let idx = rel;
-        for head in crate::local::vacuum::read_list_heads(idx, &meta)
+        for head in crate::engine::vacuum::read_list_heads(idx, &meta)
         {
-            if head == crate::local::metapage::INVALID_BLOCK {
+            if head == crate::engine::metapage::INVALID_BLOCK {
                 continue;
             }
             let held =
-                idx.read(head, crate::local::buffer::Lock::Share);
+                idx.read(head, crate::engine::buffer::Lock::Share);
             let buf = held.contents();
-            let page = crate::local::pages::ListPage::parse(
+            let page = crate::engine::pages::ListPage::parse(
                 buf,
                 meta.code_bytes(),
                 meta.has_filter(),

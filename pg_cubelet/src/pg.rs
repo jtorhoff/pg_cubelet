@@ -192,10 +192,10 @@ pub(crate) fn vacuum_delay() {
 }
 
 /// The planner's cost GUCs.
-pub(crate) fn planner_costs() -> crate::local::cost::PlannerCosts {
+pub(crate) fn planner_costs() -> crate::engine::cost::PlannerCosts {
     // SAFETY: reads backend globals.
     unsafe {
-        crate::local::cost::PlannerCosts {
+        crate::engine::cost::PlannerCosts {
             seq_page: pg_sys::seq_page_cost,
             random_page: pg_sys::random_page_cost,
             cpu_tuple: pg_sys::cpu_tuple_cost,

@@ -78,7 +78,7 @@ fn doctor_names_unreadable_indexes() {
         let rel_open =
             open_index_oid(am_format_oid("doctor_mode_idx"));
         let rel = rel_open.index();
-        crate::local::metapage::test_write_mode(rel, 1);
+        crate::engine::metapage::test_write_mode(rel, 1);
         drop(rel_open);
     }
     let (status, detail, hint) =

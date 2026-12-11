@@ -1,5 +1,5 @@
 // =========================================================================
-// Mode-aware amcostestimate (`local/cost.rs`) — the crutch
+// Mode-aware amcostestimate (`engine/cost.rs`) — the crutch
 // removal. These are the two planner-behavior assertions:
 // a realistic clustered local index wins at enable_seqscan = ON
 // (no crutch), and a tiny (flat) table still seqscans — correct
@@ -76,7 +76,7 @@ fn am_costestimate_planner_picks_clustered_local_index_at_enable_seqscan_on()
 /// bootstrap) table keeps seqscanning at `enable_seqscan = on` —
 /// the flat scan duplicates the seqscan's own work with no
 /// early-exit advantage, so the correct plan is the seqscan, and
-/// `local::cost` prices the flat path above it by construction.
+/// `engine::cost` prices the flat path above it by construction.
 #[pg_test]
 fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
     install_am_opclasses();
@@ -176,7 +176,7 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
 
     let meta = index_meta(&format!("{table}_idx"));
     assert!(
-        meta.default_pool() < crate::local::options::FALLBACK_POOL,
+        meta.default_pool() < crate::engine::options::FALLBACK_POOL,
         "premise: the calibrated pool ({}) is below the 0.9.0 pool \
          a pushed key keeps",
         meta.default_pool()

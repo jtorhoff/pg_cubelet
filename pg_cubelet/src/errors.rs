@@ -2,7 +2,7 @@
 
 use pgrx::PgSqlErrorCode;
 
-use crate::local::buffer::Index;
+use crate::engine::buffer::Index;
 
 /// A Postgres ERROR with a real SQLSTATE: the message says what is
 /// wrong, the HINT the next SQL to run. `error!()` (XX000) is for

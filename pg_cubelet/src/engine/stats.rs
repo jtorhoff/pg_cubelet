@@ -31,7 +31,7 @@
 //!   recall. The counter can also PERMANENTLY overcount by aborted
 //!   transactions' inserts (GenericXLog page writes are
 //!   non-transactional — a ROLLBACK'd INSERT's bump survives;
-//!   `local::insert`'s module docstring) — same conservative
+//!   `engine::insert`'s module docstring) — same conservative
 //!   direction, and a REINDEX reconciles it to zero. **Deletes**:
 //!   VACUUM can shrink the data, so the stored fraction can drift
 //!   from the table's CURRENT true fraction in either direction —
@@ -301,8 +301,8 @@ pub(crate) fn test_corrupt_n_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::metapage;
-    use crate::local::testkit::Rng;
+    use crate::engine::metapage;
+    use crate::engine::testkit::Rng;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
