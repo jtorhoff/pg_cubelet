@@ -248,8 +248,11 @@ fn opclass_check(
 #[derive(Default)]
 struct Indexes {
     total: usize,
-    /// An index of another format or page layout (or an
-    /// unknown block 0): offline until REINDEX.
+    /// Below this build's format or page layout: what
+    /// `cubelet.reindex_native_indexes()` rebuilds.
+    stale: Vec<String>,
+    /// Any other block 0 this build cannot read (a newer format, an
+    /// unknown layout tag or mode byte): offline until REINDEX.
     unreadable: Vec<String>,
     busy: Vec<String>,
 }
@@ -324,7 +327,10 @@ impl Indexes {
                     pg_sys::NoLock as pg_sys::LOCKMODE,
                 );
                 indexes.total += 1;
-                if !metapage::describe_format(peeked).1 {
+                if peeked.is_some_and(|(stored, _)| stored.is_older())
+                {
+                    indexes.stale.push(name)
+                } else if !metapage::describe_format(peeked).1 {
                     indexes.unreadable.push(name)
                 }
             }
@@ -334,16 +340,32 @@ impl Indexes {
 }
 
 fn index_format_check(indexes: &Indexes) -> DoctorRow {
-    if !indexes.unreadable.is_empty() {
+    if !indexes.stale.is_empty() || !indexes.unreadable.is_empty() {
+        let mut detail = Vec::new();
+        let mut hint = Vec::new();
+        if !indexes.stale.is_empty() {
+            detail.push(format!(
+                "offline until REINDEX (an older format or page \
+                 layout): {}",
+                indexes.stale.join(", ")
+            ));
+            hint.push(
+                "SELECT * FROM cubelet.reindex_native_indexes() \
+                 rebuilds the older ones (runbook: Upgrading)",
+            );
+        }
+        if !indexes.unreadable.is_empty() {
+            detail.push(format!(
+                "offline until REINDEX (a block 0 this build cannot \
+                 read): {}",
+                indexes.unreadable.join(", ")
+            ));
+            hint.push("REINDEX INDEX each unreadable one");
+        }
         return fail(
             "index_format",
-            format!(
-                "offline until REINDEX (another format or page \
-                 layout): {}",
-                indexes.unreadable.join(", ")
-            ),
-            "SELECT * FROM cubelet.reindex_native_indexes() \
-             rebuilds them (runbook: Upgrading)",
+            detail.join("; "),
+            &hint.join("; "),
         );
     }
     if !indexes.busy.is_empty() {
@@ -606,13 +628,32 @@ mod tests {
         assert_eq!(status_of(&index_format_check(&healthy)), "ok");
 
         let stale = Indexes {
-            unreadable: vec!["public.a".into()],
+            stale: vec!["public.a".into()],
             busy: vec!["public.b".into()],
             ..Indexes::default()
         };
         let row = index_format_check(&stale);
         assert_eq!(status_of(&row), "fail");
-        assert!(row.3.unwrap().contains("reindex_native_indexes"));
+        let hint = row.3.unwrap();
+        assert!(
+            hint.contains("reindex_native_indexes")
+                && !hint.contains("REINDEX INDEX"),
+            "{hint}"
+        );
+
+        let unreadable = Indexes {
+            unreadable: vec!["public.c".into()],
+            ..Indexes::default()
+        };
+        let row = index_format_check(&unreadable);
+        assert_eq!(status_of(&row), "fail");
+        assert!(row.2.contains("public.c"));
+        let hint = row.3.unwrap();
+        assert!(
+            hint.contains("REINDEX INDEX")
+                && !hint.contains("reindex_native_indexes"),
+            "{hint}"
+        );
 
         let busy = Indexes {
             busy: vec!["public.b".into()],

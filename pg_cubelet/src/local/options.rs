@@ -328,7 +328,7 @@ pub(crate) fn init() {
 }
 
 /// The resolved worker-thread count
-/// [`crate::local::build`]/[`crate::local:: kmeans`] should use for
+/// [`crate::local::build`]/[`crate::local::kmeans`] should use for
 /// one ambuild — never `-1` (the raw GUC's own auto
 /// sentinel; resolved here, not stored back into the GUC, since
 /// `SHOW` should keep surfacing "auto" rather than whatever core

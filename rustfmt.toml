@@ -10,7 +10,7 @@ reorder_imports = false              # SortIncludes: Enabled: false
 reorder_modules = false
 
 # Nightly only (stable rustfmt warns and ignores these): format with
-# `cargo +nightly fmt`, as CI checks.
+# `cargo +nightly-2026-12-10 fmt`, the nightly CI pins.
 blank_lines_upper_bound = 2          # MaxEmptyLinesToKeep: keeps 2, never inserts
 comment_width = 70
 wrap_comments = true

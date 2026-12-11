@@ -35,15 +35,15 @@
 //! the width that fits the most records on a page; 64 up to 832
 //! dimensions) and is byte-interleaved: byte `j` of record `r` of
 //! block `b` is at `codes[b * lanes * D/8 + j * lanes + r]`, so one
-//! vector load reads byte `j` of every record of the block (`kernel.
-//! rs`, FastScan). The last block is zero-padded: its dead lanes are
-//! not counted in `n_in_page`, which counts live records only, and
-//! hold the zero code. The codes start at [`CODES_OFFSET`], where
-//! every row of a 64-lane block is one cache line of a page-aligned
-//! buffer. Page layout 2: each array has room for a full page's
-//! records, at offsets that do not depend on `n_in_page` (the unused
-//! slots are zero), so an insert writes its record's slots in place
-//! and WAL logs those bytes rather than the page.
+//! vector load reads byte `j` of every record of the block
+//! (`kernel.rs`, FastScan). The last block is zero-padded: its dead
+//! lanes are not counted in `n_in_page`, which counts live records
+//! only, and hold the zero code. The codes start at [`CODES_OFFSET`],
+//! where every row of a 64-lane block is one cache line of a
+//! page-aligned buffer. Page layout 2: each array has room for a full
+//! page's records, at offsets that do not depend on `n_in_page` (the
+//! unused slots are zero), so an insert writes its record's slots in
+//! place and WAL logs those bytes rather than the page.
 //! VACUUM compacts every array together and rebuilds the blocks.
 //!
 //! The filter value lives *alongside* the code on the same page — not

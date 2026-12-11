@@ -3,18 +3,18 @@
 //! `shared_preload_libraries`) that spawns one dynamic per-database
 //! worker per eligible database, and the per-database worker itself.
 //!
-//! Launcher: connects to the `postgres` database (`BackgroundWorker::
-//! connect_worker_to_spi(Some("postgres"), None)` — SPI needs a real,
-//! initialized database context to function at all; connecting with
-//! no database (`None, None`, "shared catalogs only") looks like it
-//! should be enough for a plain `pg_database` scan, since that's a
-//! shared catalog, but it isn't: SPI's underlying executor/relcache
-//! machinery assumes a valid `MyDatabaseId` unconditionally, and
-//! crashed outright when this was tried — `postgres` is the one
-//! database `initdb` always creates, so it's the anchor every
-//! discovery scan runs from regardless of which databases
-//! `cubelet.databases`/the scan itself ultimately targets), discovers
-//! target databases every [`naptime`], and spawns a
+//! Launcher: connects to the `postgres` database
+//! (`BackgroundWorker::connect_worker_to_spi(Some("postgres"), None)`
+//! — SPI needs a real, initialized database context to function at
+//! all; connecting with no database (`None, None`, "shared catalogs
+//! only") looks like it should be enough for a plain `pg_database`
+//! scan, since that's a shared catalog, but it isn't: SPI's
+//! underlying executor/relcache machinery assumes a valid
+//! `MyDatabaseId` unconditionally, and crashed outright when this was
+//! tried — `postgres` is the one database `initdb` always creates, so
+//! it's the anchor every discovery scan runs from regardless of which
+//! databases `cubelet.databases`/the scan itself ultimately targets),
+//! discovers target databases every [`naptime`], and spawns a
 //! [`DynamicBackgroundWorker`] for any that doesn't already have one
 //! it's tracking, isn't inside its own post-exit [`RespawnCooldown`]
 //! window, or that the per-database advisory

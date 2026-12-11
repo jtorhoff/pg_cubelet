@@ -826,8 +826,8 @@ mod tests {
     }
 
     /// The index check names what this build cannot serve: an index
-    /// of an older format and one with a mode byte no build wrote,
-    /// with the way out.
+    /// of an older format (`reindex_native_indexes` rebuilds it) and
+    /// one with a mode byte no build wrote (`REINDEX INDEX` it).
     #[pg_test]
     fn doctor_names_unreadable_indexes() {
         am_format_native("doctor_old", false);
@@ -848,9 +848,11 @@ mod tests {
                 && detail.contains("public.doctor_mode_idx"),
             "{detail}"
         );
+        let hint = hint.unwrap_or_default();
         assert!(
-            hint.unwrap_or_default()
-                .contains("reindex_native_indexes")
+            hint.contains("reindex_native_indexes")
+                && hint.contains("REINDEX INDEX"),
+            "{hint}"
         );
     }
 
@@ -1536,7 +1538,7 @@ mod tests {
 
         // `seed` pinned: with the reloption's `0`/auto default the
         // projector/ k-means seed derives from wall clock +
-        // index oid (`local::build:: derive_seed`), which
+        // index oid (`local::build::derive_seed`), which
         // would make this recall bar re-roll per run.
         // n = 10_000 == the default small_n_threshold, so this build
         // takes the IVF path (`total < threshold` is false),
@@ -5745,6 +5747,30 @@ mod tests {
                 "\\d public.\"CI Items\" lists its columns",
             );
         }
+    }
+
+    /// `mode` takes `auto` and `local` only: anything else is 22023.
+    #[pg_test]
+    fn am_mode_reloption_refuses_an_unknown_value() {
+        install_am_opclasses();
+        Spi::run(
+            r#"
+                CREATE TABLE am_mode_unknown (
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4)
+                )
+            "#,
+        )
+        .expect("create table");
+        let error = sql_error(
+            "CREATE INDEX ON am_mode_unknown USING cubelet \
+             (embedding vector_l2_ops) WITH (mode = 'ivf')",
+        );
+        assert_sql_error(
+            &error,
+            "22023",
+            &["invalid value for enum option \"mode\": ivf"],
+        );
     }
 
     #[pg_test]
@@ -11142,7 +11168,7 @@ mod tests {
     /// than the raw page: `pd_lsn`/`pd_checksum` legitimately differ
     /// between separate `CREATE INDEX` WAL sequences even when the
     /// indexed content itself is identical (the same offset-24
-    /// convention `am_local_bad_ k_bits_reloption_errors`'s neighbor
+    /// convention `am_local_bad_k_bits_reloption_errors`'s neighbor
     /// test uses elsewhere in this file), so comparing raw header
     /// bytes would manufacture a false failure.
     #[pg_test]

@@ -662,6 +662,7 @@ def break_checks(d: bytes) -> bytes:
 def split_constant(body: str, first: int, rest: int) -> list[str]:
     """body (a '...' constant's text) in pieces: the first within first columns, the others within rest,
     broken after spaces, or inside a word too long for a line, never inside a '' pair."""
+    first, rest = max(first, 2), max(rest, 2)  # each cut makes progress, even past the column
     pieces = [""]
     room = first
     for word in body.split(" "):
@@ -675,11 +676,9 @@ def split_constant(body: str, first: int, rest: int) -> list[str]:
             room = rest
         while len(word) > room:
             cut = room
-            while cut > 1 and len(word[:cut]) - len(word[:cut].rstrip("'")) % 2 == 1:
-                cut -= 1  # keep each '' together
             run = len(word[:cut]) - len(word[:cut].rstrip("'"))
-            if run % 2:
-                cut -= 1
+            if run % 2:  # keep each '' together
+                cut = cut - 1 if cut > 1 else cut + 1
             pieces[-1] = word[:cut]
             pieces.append("")
             word = word[cut:]
@@ -707,7 +706,7 @@ def wrap_constants(d: bytes) -> bytes:
         indent = " " * (line_indent(d, tok.start) + (0 if starts_line else 4))
         room = 70 - len(indent) - 2  # the two quotes
         pieces = split_constant(d[tok.start + 1 : tok.end - 1].decode(), room, room)
-        if len(pieces[-1]) + tail > room and " " in pieces[-1].strip():
+        if len(pieces[-1]) + tail > room and room - tail >= 2 and " " in pieces[-1].strip():
             last = pieces.pop()
             pieces += split_constant(last, room - tail, room - tail)
         out += d[done : (line if starts_line else tok.start)].rstrip(b" ")

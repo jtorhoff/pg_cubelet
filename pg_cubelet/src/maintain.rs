@@ -128,7 +128,7 @@ extension_sql!(
 // usable afterward. `SECURITY INVOKER` (the default — no explicit
 // clause): this function itself still runs as the background worker's
 // OWN identity (whatever privilege it already has on
-// `cubelet._maintenance_attempt`/`pg_cubelet. index_maintenance` — no
+// `cubelet._maintenance_attempt`/`pg_cubelet.index_maintenance` — no
 // separate grant needed per scheduled index, unlike the alternative
 // of switching identity BEFORE this call, which would force every
 // prospective index owner to hold their own `EXECUTE` grant on this

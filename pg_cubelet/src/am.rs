@@ -1126,9 +1126,9 @@ unsafe fn tupdesc_attrs<'a>(
 /// Dead-tuple purge: `local::vacuum::ambulkdelete_local` sweeps the
 /// list pages (see `local::vacuum`'s module docstring for the "stale
 /// TID + heap truncation -> permanent ERROR" hazard this closes). An
-/// index this build cannot read is skipped with a WARNING: autovacuum
-/// must not fail on it: one below format 3 is rebuilt from the heap
-/// by REINDEX.
+/// index below format 3 is skipped with a WARNING (autovacuum must
+/// not fail on it; REINDEX rebuilds it from the heap). A corrupt
+/// metapage raises XX002, as for any corrupt index.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambulkdelete(
     info: *mut pg_sys::IndexVacuumInfo,

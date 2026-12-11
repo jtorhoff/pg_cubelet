@@ -371,14 +371,15 @@ fn accumulate_chunk<V: AsRef<[f32]>>(
 /// sum/count of every assigned point, mean-ready for the caller to
 /// divide through.
 ///
-/// THE determinism-sensitive half of this module (`options::build_
-/// parallelism`'s own rustdoc; `UPDATE_CHUNK_SIZE`'s rustdoc for the
-/// mechanism in full): floating-point addition isn't associative, so
-/// the grouping in which per-point contributions are summed can
-/// change the result's last few bits. This function fixes that
-/// grouping independent of `parallelism` — `assignment`/`sample_idx`
-/// are always split into `UPDATE_CHUNK_SIZE`-sized chunks (a SIZE, so
-/// the chunk grid's shape is a pure function of `assignment.len()`,
+/// THE determinism-sensitive half of this module
+/// (`options::build_parallelism`'s own rustdoc; `UPDATE_CHUNK_SIZE`'s
+/// rustdoc for the mechanism in full): floating-point addition isn't
+/// associative, so the grouping in which per-point contributions are
+/// summed can change the result's last few bits. This function fixes
+/// that grouping independent of `parallelism` —
+/// `assignment`/`sample_idx` are always split into
+/// `UPDATE_CHUNK_SIZE`-sized chunks (a SIZE, so the chunk grid's
+/// shape is a pure function of `assignment.len()`,
 /// never of `parallelism`), each chunk's partial sums/counts are
 /// computed in isolation ([`accumulate_chunk`]), and the chunks are
 /// always combined in ASCENDING chunk-index order below — regardless
@@ -612,7 +613,7 @@ mod tests {
     /// (no `#[pg_test]`/Postgres needed), the cheap first line of
     /// defense before `lib.rs`'s full end-to-end,
     /// byte-identical-index proof
-    /// (`am_local_build_parallelism_is_byte_ identical_to_serial`).
+    /// (`am_local_build_parallelism_is_byte_identical_to_serial`).
     fn make_larger_clustered_data(seed: u64) -> Vec<Vec<f32>> {
         let mut rng = SplitMix64::new(seed);
         let n_clusters = 16;

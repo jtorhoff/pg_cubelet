@@ -800,7 +800,7 @@ pub(crate) struct AmCache {
 
 /// Reads and validates block 0 of `index`'s `MAIN_FORKNUM` — see this
 /// module's docstring for the version-dispatch rules. Cached in
-/// `index-> rd_amcache` after the first call per relcache lifetime
+/// `index->rd_amcache` after the first call per relcache lifetime
 /// (every `amgettuple`/`aminsert`/`ambulkdelete` call used to re-read
 /// and re-lock block 0 from scratch, once per call, for data that
 /// never changes without a rebuild). Safe because `rd_amcache` is
