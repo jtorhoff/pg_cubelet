@@ -439,6 +439,7 @@ mod tests {
     include!("tests/calibration_queries.rs");
     include!("tests/blockscan.rs");
     include!("tests/errors.rs");
+    include!("tests/catalog.rs");
 }
 
 /// This module is required by `cargo pgrx test` invocations.

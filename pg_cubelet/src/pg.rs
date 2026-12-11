@@ -127,6 +127,212 @@ pub(crate) fn relation_oid(
     (oid != pg_sys::InvalidOid).then_some(oid)
 }
 
+/// A live (not dropped) user column, from the `pg_attribute`
+/// syscache.
+pub(crate) struct Attribute {
+    pub(crate) name: String,
+    pub(crate) attnum: i16,
+    pub(crate) type_oid: pg_sys::Oid,
+    pub(crate) typmod: i32,
+    /// `attstorage`: `p` plain, `e` external, `m` main, `x`
+    /// extended.
+    pub(crate) storage: char,
+}
+
+/// A `NameData` as text.
+fn name_of(name: &pg_sys::NameData) -> String {
+    let bytes = name.data.map(|c| c as u8);
+    std::ffi::CStr::from_bytes_until_nul(&bytes)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The attribute a `pg_attribute` syscache tuple holds, `None` for
+/// no tuple, a dropped column or a system column; releases the tuple.
+///
+/// # Safety
+/// `tuple` is null or a `pg_attribute` syscache tuple.
+unsafe fn attribute_of(
+    tuple: pg_sys::HeapTuple
+) -> Option<Attribute> {
+    if tuple.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's: a `pg_attribute` tuple, released after
+    // its fields are copied.
+    unsafe {
+        let form = &*pg_sys::GETSTRUCT!(tuple)
+            .get()
+            .cast::<pg_sys::FormData_pg_attribute>();
+        let attribute =
+            (!form.attisdropped && form.attnum > 0).then(|| {
+                Attribute {
+                    name: name_of(&form.attname),
+                    attnum: form.attnum,
+                    type_oid: form.atttypid,
+                    typmod: form.atttypmod,
+                    storage: form.attstorage as u8 as char,
+                }
+            });
+        pg_sys::ReleaseSysCache(tuple);
+        attribute
+    }
+}
+
+/// Column `name` of `relid`, `None` if it has none (or the name holds
+/// a NUL).
+pub(crate) fn attribute_by_name(
+    relid: pg_sys::Oid,
+    name: &str,
+) -> Option<Attribute> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: a syscache lookup with a NUL-terminated name.
+    unsafe {
+        attribute_of(pg_sys::SearchSysCacheAttName(
+            relid,
+            name.as_ptr(),
+        ))
+    }
+}
+
+/// Every live user column of `relid`, in `attnum` order.
+pub(crate) fn attributes(relid: pg_sys::Oid) -> Vec<Attribute> {
+    let mut out = Vec::new();
+    for attnum in 1..=i16::MAX {
+        // SAFETY: a syscache lookup by (relid, attnum); the tuple is
+        // checked for null before it is read.
+        let tuple = unsafe {
+            pg_sys::SearchSysCache2(
+                pg_sys::SysCacheIdentifier::ATTNUM as _,
+                pg_sys::Datum::from(relid),
+                pg_sys::Datum::from(attnum),
+            )
+        };
+        // A dropped column keeps its row; the first missing number is
+        // past the last column.
+        if tuple.is_null() {
+            break;
+        }
+        // SAFETY: a `pg_attribute` syscache tuple.
+        out.extend(unsafe { attribute_of(tuple) });
+    }
+    out
+}
+
+/// The `typname` of type `oid`, `None` if none.
+pub(crate) fn type_name(oid: pg_sys::Oid) -> Option<String> {
+    // SAFETY: a syscache lookup by OID; the name is copied before the
+    // tuple is released.
+    unsafe {
+        let tuple = pg_sys::SearchSysCache1(
+            pg_sys::SysCacheIdentifier::TYPEOID as _,
+            pg_sys::Datum::from(oid),
+        );
+        if tuple.is_null() {
+            return None;
+        }
+        let form = &*pg_sys::GETSTRUCT!(tuple)
+            .get()
+            .cast::<pg_sys::FormData_pg_type>();
+        let name = name_of(&form.typname);
+        pg_sys::ReleaseSysCache(tuple);
+        Some(name)
+    }
+}
+
+/// The name of the operator class of index `index`'s first column,
+/// `None` if `index` is not an index.
+pub(crate) fn first_index_opclass_name(
+    index: pg_sys::Oid
+) -> Option<String> {
+    // SAFETY: syscache lookups by OID, column 1 (every index has
+    // one); the name is copied before the tuple is released.
+    unsafe {
+        let opclass = pg_sys::get_index_column_opclass(index, 1);
+        let tuple = pg_sys::SearchSysCache1(
+            pg_sys::SysCacheIdentifier::CLAOID as _,
+            pg_sys::Datum::from(opclass),
+        );
+        if tuple.is_null() {
+            return None;
+        }
+        let form = &*pg_sys::GETSTRUCT!(tuple)
+            .get()
+            .cast::<pg_sys::FormData_pg_opclass>();
+        let name = name_of(&form.opcname);
+        pg_sys::ReleaseSysCache(tuple);
+        Some(name)
+    }
+}
+
+/// A palloc'd C string as text, freed; `None` for null.
+///
+/// # Safety
+/// `name` is null or a palloc'd NUL-terminated string.
+unsafe fn take_cstring(
+    name: *mut std::ffi::c_char
+) -> Option<String> {
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's.
+    unsafe {
+        let copy = std::ffi::CStr::from_ptr(name)
+            .to_string_lossy()
+            .into_owned();
+        pg_sys::pfree(name.cast());
+        Some(copy)
+    }
+}
+
+/// The name of schema `namespace`, `None` if none.
+pub(crate) fn schema_name(namespace: pg_sys::Oid) -> Option<String> {
+    // SAFETY: a syscache lookup by OID returning a palloc'd copy or
+    // null.
+    unsafe { take_cstring(pg_sys::get_namespace_name(namespace)) }
+}
+
+/// `relid`'s `(schema, name)`, `None` for a relation dropped
+/// meanwhile.
+pub(crate) fn relation_name(
+    relid: pg_sys::Oid
+) -> Option<(String, String)> {
+    // SAFETY: syscache lookups by OID returning a palloc'd copy or
+    // null.
+    let name = unsafe { take_cstring(pg_sys::get_rel_name(relid)) }?;
+    // SAFETY: a syscache lookup by OID.
+    let namespace = unsafe { pg_sys::get_rel_namespace(relid) };
+    Some((schema_name(namespace)?, name))
+}
+
+/// The schema extension `name` is installed in, `None` if it is not
+/// installed (or the name holds a NUL).
+pub(crate) fn extension_schema(name: &str) -> Option<pg_sys::Oid> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: a NUL-terminated name; `missing_ok`.
+    let extension =
+        unsafe { pg_sys::get_extension_oid(name.as_ptr(), true) };
+    if extension == pg_sys::InvalidOid {
+        return None;
+    }
+    // SAFETY: a catalog lookup by OID.
+    let schema = unsafe { pg_sys::get_extension_schema(extension) };
+    (schema != pg_sys::InvalidOid).then_some(schema)
+}
+
+/// Whether the calling role may `SELECT` from `relid`; Postgres
+/// raises if there is no such relation.
+pub(crate) fn can_select(relid: pg_sys::Oid) -> bool {
+    // SAFETY: an ACL check by OID.
+    unsafe {
+        pg_sys::pg_class_aclcheck(
+            relid,
+            pg_sys::GetUserId(),
+            pg_sys::ACL_SELECT as pg_sys::AclMode,
+        ) == pg_sys::AclResult::ACLCHECK_OK
+    }
+}
+
 /// The `relkind` of `relid` (`'\0'` if none).
 pub(crate) fn relation_kind(relid: pg_sys::Oid) -> char {
     // SAFETY: a syscache lookup by OID.
@@ -163,19 +369,9 @@ pub(crate) fn reload_config() {
 
 /// `role`'s name, `None` for a role dropped meanwhile.
 pub(crate) fn role_name(role: pg_sys::Oid) -> Option<String> {
-    // SAFETY: a syscache lookup with `noerr`; the name is a palloc'd
-    // NUL-terminated copy.
-    unsafe {
-        let name = pg_sys::GetUserNameFromId(role, true);
-        if name.is_null() {
-            return None;
-        }
-        let copy = std::ffi::CStr::from_ptr(name)
-            .to_string_lossy()
-            .into_owned();
-        pg_sys::pfree(name.cast());
-        Some(copy)
-    }
+    // SAFETY: a syscache lookup with `noerr`, returning a palloc'd
+    // copy or null.
+    unsafe { take_cstring(pg_sys::GetUserNameFromId(role, true)) }
 }
 
 /// `vacuum_delay_point()`: sleeps when `vacuum_cost_delay` is set and
