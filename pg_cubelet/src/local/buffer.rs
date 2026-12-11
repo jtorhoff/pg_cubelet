@@ -165,8 +165,8 @@ impl<'rel> Index<'rel> {
     }
 
     /// TEST-ONLY: makes every backend drop its relcache entry (and so
-    /// its `rd_amcache`) for this index: after a page edit the
-    /// cached metapage or directory would not show.
+    /// its cached metapage and directory) for this index: after a
+    /// page edit the cached copy would not show it.
     #[cfg(feature = "pg_test")]
     pub(crate) fn invalidate_relcache(self) {
         // SAFETY: an open relation (`from_raw`).

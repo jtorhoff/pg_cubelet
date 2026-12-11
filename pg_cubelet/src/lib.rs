@@ -1904,7 +1904,7 @@ mod tests {
     }
 
     /// Perf-fix regression guard (`local::scan::cached_directory` —
-    /// the centroid directory now lives in `rd_amcache` and is
+    /// the centroid directory now lives in `local::cache` and is
     /// read from pages only once per relcache lifetime): a stale
     /// cache would be INDISTINGUISHABLE from a fresh one if the
     /// data never changed (same seed -> byte-identical rebuild),
@@ -1975,7 +1975,7 @@ mod tests {
         assert_eq!(
             r3, exact_after,
             "post-REINDEX scan must serve the NEW index (stale \
-             rd_amcache directory?)"
+             cached directory?)"
         );
 
         Spi::run("RESET cubelet.scan_fraction")

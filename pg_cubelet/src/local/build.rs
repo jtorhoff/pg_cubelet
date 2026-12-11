@@ -907,7 +907,7 @@ fn write_page(
 /// TEST-ONLY directory surgery (`#[cfg(feature = "pg_test")]` — never
 /// in a release build): overwrites directory entry `entry_idx`'s
 /// centroid and list head in place, then queues a relcache
-/// invalidation so no backend serves a stale `rd_amcache` copy of the
+/// invalidation so no backend serves a stale cached copy of the
 /// old entry. Exists to synthesize the one directory state a
 /// black-box fixture can't deterministically produce: an EMPTY list
 /// (`list_head == INVALID_BLOCK`) whose centroid is STRICTLY nearest

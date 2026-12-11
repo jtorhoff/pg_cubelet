@@ -260,7 +260,7 @@ impl FilterStats {
 
 /// Reads the stats page back — `scan.rs`'s mode selection, once per
 /// filtered scan (a single buffered page read; not worth an
-/// `rd_amcache`-style cache until profiling says otherwise).
+/// cache until profiling says otherwise).
 pub(crate) fn read(
     index: Index,
     block: pg_sys::BlockNumber,

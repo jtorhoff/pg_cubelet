@@ -1284,7 +1284,7 @@ unsafe fn warn_unservable_once(
 /// Opens the index relation by oid to reach its metapage — the same
 /// pattern pgvector's own `ivfflatcostestimate` uses to read its
 /// `lists` count; cheap after the first call per relcache lifetime
-/// (`rd_amcache`).
+/// (`local::cache`).
 #[pg_guard]
 // Postgres's amcostestimate_function C signature, not ours to shrink
 #[allow(clippy::too_many_arguments)]
@@ -1362,15 +1362,18 @@ unsafe extern "C-unwind" fn amcostestimate(
         // A pushed key (an `indexclauses` entry) scans with the 0.9.0
         // pool and the ramped lists.
         let pushed_key = !(*path).indexclauses.is_null();
-        let planned =
-            (pushed_key && meta.has_filter() && !meta.is_flat)
-                .then(|| planned_key_value(path))
-                .flatten()
-                .map(|value| {
-                    crate::local::scan::planned_filtered_mode(
-                        index_rel, &meta, value,
-                    )
-                });
+        let planned = (pushed_key
+            && meta.has_filter()
+            && !meta.is_flat)
+            .then(|| planned_key_value(path))
+            .flatten()
+            .map(|value| {
+                crate::local::scan::planned_filtered_mode(
+                    crate::local::buffer::Index::from_raw(index_rel),
+                    &meta,
+                    value,
+                )
+            });
         pg_sys::index_close(
             index_rel,
             pg_sys::AccessShareLock as pg_sys::LOCKMODE,

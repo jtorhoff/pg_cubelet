@@ -15,7 +15,7 @@
 //! pg_cubelet index, scheduled or not. It reads the metapage's
 //! `total_vectors` (frozen at build time) and `inserted_since_build`
 //! (fresh, uncached — `metapage::read_inserted_count_fresh`, which
-//! bypasses the per-backend `rd_amcache` since inserts never
+//! bypasses the per-backend cache since inserts never
 //! invalidate it). `total` is the CURRENT effective row count
 //! (`total_vectors + inserted_since_build`), and `drift_fraction =
 //! inserted_since_build / total` — e.g. a build of 1000 rows with 300

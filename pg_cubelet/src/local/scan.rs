@@ -846,14 +846,12 @@ pub(crate) unsafe fn amgettuple(
                 Vec::new()
             } else {
                 let query = crate::am::parse_vector(ob.sk_argument);
-                let index = (*scan).indexRelation;
+                let index = Index::from_raw((*scan).indexRelation);
                 let heap = Heap::from_raw(
                     (*scan).heapRelation,
                     (*scan).xs_snapshot,
                 );
-                let meta = metapage::read(
-                    crate::local::buffer::Index::from_raw(index),
-                );
+                let meta = metapage::read(index);
                 // Every path below indexes into per-record data sized
                 // by `meta.dim` (the rotation's padding, the exact-
                 // distance loops, the flat bootstrap's heap vectors)
@@ -984,7 +982,7 @@ unsafe fn next_iterative_batch(
             && let Some(restart) = state.restart.take()
         {
             state.cont = Some(Box::new(restart_relaxed(
-                (*scan).indexRelation,
+                Index::from_raw((*scan).indexRelation),
                 *restart,
             )));
         }
@@ -1012,8 +1010,11 @@ unsafe fn next_iterative_batch(
         let step = cont.nprobe.max(1);
         let heap =
             Heap::from_raw((*scan).heapRelation, (*scan).xs_snapshot);
-        let mut batch =
-            cont.next_batch((*scan).indexRelation, heap, step);
+        let mut batch = cont.next_batch(
+            Index::from_raw((*scan).indexRelation),
+            heap,
+            step,
+        );
         cont.settle(&mut batch);
         pgrx::debug1!(
             "pg_cubelet: iterative scan batch: {} rows, {} rescored \
@@ -1071,7 +1072,7 @@ fn forced_scan_mode() -> Option<ScanMode> {
 /// a plan run under `client_min_messages = debug1` shows which mode
 /// served it.
 fn choose_filtered_mode(
-    index: pg_sys::Relation,
+    index: Index,
     meta: &MetaPage,
     pred: &Predicate,
 ) -> ScanMode {
@@ -1086,7 +1087,7 @@ fn choose_filtered_mode(
         );
         return forced;
     }
-    let est = unsafe { estimate_fraction(index, meta, pred.point()) };
+    let est = estimate_fraction(index, meta, pred.point());
     let threshold = MODE_L_THRESHOLD.get();
     let mode = if est <= threshold {
         ScanMode::L
@@ -1109,8 +1110,8 @@ fn choose_filtered_mode(
 ///
 /// # Safety
 /// `index` is an open, filtered, clustered index of `meta`.
-unsafe fn estimate_fraction(
-    index: pg_sys::Relation,
+fn estimate_fraction(
+    index: Index,
     meta: &MetaPage,
     point: Option<i64>,
 ) -> f64 {
@@ -1120,7 +1121,7 @@ unsafe fn estimate_fraction(
         // unselective, the mode that degrades gracefully.
         1.0
     } else if let Some(value) = point {
-        // The CURRENT on-disk insert counter, not the rd_amcache'd
+        // The CURRENT on-disk insert counter, not the cached
         // copy — a long-lived backend's cache never learns
         // about other backends' (or its own) inserts, and the
         // staleness correction must be monotone in the true
@@ -1128,14 +1129,9 @@ unsafe fn estimate_fraction(
         // guarantee (`stats.rs`'s insert-staleness bound). One extra
         // buffered block-0 read per FILTERED scan only, alongside the
         // stats-page read this branch already pays.
-        let inserted = metapage::read_inserted_count_fresh(unsafe {
-            Index::from_raw(index)
-        });
-        stats::read(
-            unsafe { Index::from_raw(index) },
-            meta.stats_start,
-        )
-        .estimate_fraction(value, inserted)
+        let inserted = metapage::read_inserted_count_fresh(index);
+        stats::read(index, meta.stats_start)
+            .estimate_fraction(value, inserted)
     } else {
         // The sketch only knows equality: a wider interval is assumed
         // unselective, like a missing stats page.
@@ -1149,12 +1145,12 @@ unsafe fn estimate_fraction(
 ///
 /// # Safety
 /// As [`estimate_fraction`].
-pub(crate) unsafe fn planned_filtered_mode(
-    index: pg_sys::Relation,
+pub(crate) fn planned_filtered_mode(
+    index: Index,
     meta: &MetaPage,
     value: i64,
 ) -> (bool, f64) {
-    let est = unsafe { estimate_fraction(index, meta, Some(value)) };
+    let est = estimate_fraction(index, meta, Some(value));
     let mode = match parse_forced_scan_mode() {
         Ok(Some(forced)) => forced,
         _ if est <= MODE_L_THRESHOLD.get() => ScanMode::L,
@@ -1204,17 +1200,16 @@ fn exact_scan_all(
         }
     }
 
-    // `total_cmp`, not `partial_cmp().expect(...)`: a NaN
-    // distance — reachable from an engineered query vector
-    // containing `Inf`/`-Inf` (finite `f32` inputs can still
-    // combine into a NaN distance, e.g. `Inf - Inf` inside a
-    // squared-L2 sum) — must never abort the whole scan.
-    // `total_cmp` gives every `f32` a real total order (NaN sorts
-    // as the single largest value, per IEEE 754's totalOrder
-    // predicate), so a NaN-scored row simply sorts last — never
-    // higher-ranked than a genuinely-scored one, and trivially
-    // dropped by any `LIMIT`/rescore-pool cut same as an ordinary
-    // low-ranked candidate.
+    // `total_cmp`, not `partial_cmp().expect(...)`: a NaN distance —
+    // reachable from an engineered query vector containing
+    // `Inf`/`-Inf` (finite `f32` inputs can still combine into a NaN
+    // distance, e.g. `Inf - Inf` inside a squared-L2 sum) — must
+    // never abort the whole scan. `total_cmp` gives every `f32` a
+    // real total order (NaN sorts as the single largest value, per
+    // IEEE 754's totalOrder predicate), so a NaN-scored row simply
+    // sorts last — never higher-ranked than a genuinely-scored one,
+    // and trivially dropped by any `LIMIT`/rescore-pool cut same as
+    // an ordinary low-ranked candidate.
     out.sort_by(|a, b| a.1.total_cmp(&b.1));
     out
 }
@@ -1642,9 +1637,8 @@ fn rescore_candidates(
 /// What an iterative mode-H scan carries between `amgettuple` calls:
 /// the lists ranked once on the first call, the position of the next
 /// unprobed one, the probed lists' candidates not yet rescored, and
-/// everything a batch needs. All OWNED: nothing points into the
-/// relcache directory (`rd_amcache` can be reset between calls) and
-/// no buffer stays pinned (`scan_list` releases per page).
+/// everything a batch needs. All OWNED: no buffer stays pinned
+/// (`scan_list` releases per page).
 struct IvfCont {
     meta: MetaPage,
     query: Vec<f32>,
@@ -1704,160 +1698,150 @@ impl IvfCont {
     /// rotates the query and ranks the lists, ready for
     /// [`IvfCont::next_batch`]. `prune` is [`early_stop`] for the
     /// setting `mode` was resolved from.
-    unsafe fn begin(
-        index: pg_sys::Relation,
+    fn begin(
+        index: Index,
         meta: &MetaPage,
         query: Vec<f32>,
         pred: Option<Predicate>,
         mode: IterativeScan,
         prune: bool,
     ) -> Self {
-        unsafe {
-            debug_assert_ne!(
-                mode,
-                IterativeScan::Auto,
-                "the caller resolves `auto`"
-            );
-            // The query's rotation (`P^T q`), the kernel and the prep
-            // buffers: once per scan — never recomputed
-            // per candidate or per list.
-            let scorer = Scorer::new(meta, &query);
+        debug_assert_ne!(
+            mode,
+            IterativeScan::Auto,
+            "the caller resolves `auto`"
+        );
+        // The query's rotation (`P^T q`), the kernel and the prep
+        // buffers: once per scan — never recomputed
+        // per candidate or per list.
+        let scorer = Scorer::new(meta, &query);
 
-            let directory =
-                cached_directory(Index::from_raw(index), meta);
+        let directory = cached_directory(index, meta);
 
-            // Score ALL centroids exactly — cheap: n_lists is
-            // O(sqrt(row count)), never the full dataset. Empty lists
-            // (`list_head == INVALID_BLOCK`, from build-time k-means
-            // leaving a centroid memberless) are filtered out BEFORE
-            // ranking: they used to be ranked and could consume
-            // `take(nprobe)` slots while contributing zero candidates
-            // — at nprobe=1 an empty list whose centroid happened to
-            // rank first would eat the entire probe budget and return
-            // NOTHING. Filtering first means every probe slot goes to
-            // a list that actually holds records — strictly better
-            // coverage at identical cost. (`nprobe` itself stays a
-            // fraction of the TOTAL directory size, so the probed
-            // FRACTION of real data can only grow.)
-            let mut ranked_lists: Vec<(usize, f32)> = (0..directory
-                .n_entries())
-                .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
-                .map(|i| {
-                    (
-                        i,
-                        exact_distance(
-                            meta.metric,
-                            &query,
-                            directory.centroid(i),
-                        ),
-                    )
-                })
-                .collect();
-            // `total_cmp` (see `exact_scan_all`'s comment): a NaN
-            // centroid distance ranks that centroid last for probing
-            // rather than aborting the scan outright.
-            ranked_lists.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // Score ALL centroids exactly — cheap: n_lists is O(sqrt(row
+        // count)), never the full dataset. Empty lists (`list_head ==
+        // INVALID_BLOCK`, from build-time k-means leaving a centroid
+        // memberless) are filtered out BEFORE ranking: they used to
+        // be ranked and could consume `take(nprobe)` slots while
+        // contributing zero candidates — at nprobe=1 an empty list
+        // whose centroid happened to rank first would eat the entire
+        // probe budget and return NOTHING. Filtering first means
+        // every probe slot goes to a list that actually holds records
+        // — strictly better coverage at identical cost. (`nprobe`
+        // itself stays a fraction of the TOTAL directory size, so the
+        // probed FRACTION of real data can only grow.)
+        let mut ranked_lists: Vec<(usize, f32)> = (0..directory
+            .n_entries())
+            .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
+            .map(|i| {
+                (
+                    i,
+                    exact_distance(
+                        meta.metric,
+                        &query,
+                        directory.centroid(i),
+                    ),
+                )
+            })
+            .collect();
+        // `total_cmp` (see `exact_scan_all`'s comment): a NaN
+        // centroid distance ranks that centroid last for probing
+        // rather than aborting the scan outright.
+        ranked_lists.sort_by(|a, b| a.1.total_cmp(&b.1));
 
-            let nprobe = effective_nprobe(
-                meta,
-                directory.n_entries(),
-                pred.is_some(),
-                mode != IterativeScan::Off,
-            );
-            // `off` never probes past the first `nprobe` lists.
-            let keep = if mode == IterativeScan::Off {
-                nprobe
-            } else {
-                ranked_lists.len()
-            };
-            let heads = ranked_lists
-                .iter()
-                .take(keep)
-                .map(|&(i, _)| (i as u32, directory.list_head(i)))
-                .collect();
-            IvfCont {
-                meta: *meta,
-                query,
-                scorer,
-                heads,
-                next: 0,
-                n_lists: ranked_lists.len(),
-                kept_all: true,
-                nprobe,
-                pred,
-                pool: effective_pool(meta, pred.is_some()),
-                cap: max_scan_tuples(),
-                rescored: 0,
-                past_first: false,
-                cands: Vec::new(),
-                rescored_upto: 0,
-                strict: mode == IterativeScan::StrictOrder,
-                last_dist: f32::NEG_INFINITY,
-                bounded: mode == IterativeScan::Off,
-                prune,
-                skip: Vec::new(),
-            }
+        let nprobe = effective_nprobe(
+            meta,
+            directory.n_entries(),
+            pred.is_some(),
+            mode != IterativeScan::Off,
+        );
+        // `off` never probes past the first `nprobe` lists.
+        let keep = if mode == IterativeScan::Off {
+            nprobe
+        } else {
+            ranked_lists.len()
+        };
+        let heads = ranked_lists
+            .iter()
+            .take(keep)
+            .map(|&(i, _)| (i as u32, directory.list_head(i)))
+            .collect();
+        IvfCont {
+            meta: *meta,
+            query,
+            scorer,
+            heads,
+            next: 0,
+            n_lists: ranked_lists.len(),
+            kept_all: true,
+            nprobe,
+            pred,
+            pool: effective_pool(meta, pred.is_some()),
+            cap: max_scan_tuples(),
+            rescored: 0,
+            past_first: false,
+            cands: Vec::new(),
+            rescored_upto: 0,
+            strict: mode == IterativeScan::StrictOrder,
+            last_dist: f32::NEG_INFINITY,
+            bounded: mode == IterativeScan::Off,
+            prune,
+            skip: Vec::new(),
         }
     }
 
     /// Probes the next `n_lists` lists (RaBitQ-estimated candidates,
     /// with the optional in-loop filter intersection) into
-    /// `cands`. The directory view is fetched afresh here (a
-    /// later `amgettuple` may find `rd_amcache` rebuilt): each list's
+    /// `cands`. The directory is fetched from the cache here (a later
+    /// `amgettuple` may find it evicted and read again): each list's
     /// prep needs its centroid and the cached `P^T c`.
-    unsafe fn probe(
+    fn probe(
         &mut self,
-        index: pg_sys::Relation,
+        index: Index,
         n_lists: usize,
     ) {
-        unsafe {
-            debug_assert!(
-                self.cands.is_empty() && self.rescored_upto == 0
+        debug_assert!(
+            self.cands.is_empty() && self.rescored_upto == 0
+        );
+        let end =
+            self.next.saturating_add(n_lists).min(self.heads.len());
+        let directory = cached_directory(index, &self.meta);
+        let mut buf = if self.bounded {
+            CandBuf::best(self.pool)
+        } else {
+            CandBuf::unbounded()
+        };
+        let mut counters = ScanCounters::default();
+        let filter = self.pred.map(|p| (p.lo, p.hi));
+        for &(list, head) in &self.heads[self.next..end] {
+            debug_assert_ne!(
+                head, INVALID_BLOCK,
+                "empty lists filtered before ranking"
             );
-            let end = self
-                .next
-                .saturating_add(n_lists)
-                .min(self.heads.len());
-            let directory =
-                cached_directory(Index::from_raw(index), &self.meta);
-            let mut buf = if self.bounded {
-                CandBuf::best(self.pool)
-            } else {
-                CandBuf::unbounded()
-            };
-            let mut counters = ScanCounters::default();
-            let filter = self.pred.map(|p| (p.lo, p.hi));
-            for &(list, head) in &self.heads[self.next..end] {
-                debug_assert_ne!(
-                    head, INVALID_BLOCK,
-                    "empty lists filtered before ranking"
-                );
-                let entry = list as usize;
-                self.scorer.prepare(
-                    list,
-                    directory.centroid(entry),
-                    directory.rotated(entry),
-                );
-                let scoring =
-                    self.scorer.scoring(self.prune && self.bounded);
-                scan_list(
-                    Index::from_raw(index),
-                    head,
-                    &self.meta,
-                    &scoring,
-                    filter,
-                    &mut buf,
-                    &mut counters,
-                );
-            }
-            self.cands = buf.into_candidates();
-            self.kept_all =
-                self.cands.len() as u64 == counters.scanned;
-            drop_seen(&mut self.cands, &self.skip);
-            record_scan_counters(&counters);
-            record_lists_probed(end - self.next);
-            self.next = end;
+            let entry = list as usize;
+            self.scorer.prepare(
+                list,
+                directory.centroid(entry),
+                directory.rotated(entry),
+            );
+            let scoring =
+                self.scorer.scoring(self.prune && self.bounded);
+            scan_list(
+                index,
+                head,
+                &self.meta,
+                &scoring,
+                filter,
+                &mut buf,
+                &mut counters,
+            );
         }
+        self.cands = buf.into_candidates();
+        self.kept_all = self.cands.len() as u64 == counters.scanned;
+        drop_seen(&mut self.cands, &self.skip);
+        record_scan_counters(&counters);
+        record_lists_probed(end - self.next);
+        self.next = end;
     }
 
     /// Every candidate rescored and every list probed.
@@ -1870,86 +1854,82 @@ impl IvfCont {
     /// candidates of the probed lists by sketch distance
     /// (deepen), or once none are left the best `pool` of the
     /// next `n_lists` lists (widen).
-    unsafe fn next_batch(
+    fn next_batch(
         &mut self,
-        index: pg_sys::Relation,
+        index: Index,
         heap: Heap,
         n_lists: usize,
     ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-        unsafe {
-            if self.rescored_upto < self.cands.len() {
-                record_scan_deepened();
-            } else {
-                self.probe(index, n_lists);
-            }
-
-            let from = self.rescored_upto;
-            let left = self.cands.len() - from;
-            let mut take = left.min(self.pool);
-            // The first batch is never cut by the cap; a later slice
-            // stops at it.
-            if self.past_first {
-                take = take
-                    .min(self.cap.saturating_sub(self.rescored)
-                        as usize);
-            }
-            self.past_first = true;
-            // Only the slice's membership matters (it is rescored and
-            // re-sorted below), so partition in O(n) rather than
-            // sort. `nan_last`: a NaN estimate lands on the worse
-            // side instead of panicking.
-            if take > 0 && take < left {
-                self.cands[from..]
-                    .select_nth_unstable_by(take - 1, |a, b| {
-                        nan_last(a.est, b.est)
-                    });
-            }
-            // `auto`'s first batch stops its rescore early (module
-            // docs of `blockscan`); `off` and an
-            // iterative scan rescore every slice whole.
-            let prune = self.prune && self.bounded;
-            // An empty probe step (a pushed key rejected every
-            // record) opens no heap fetch.
-            let rows = if take == 0 {
-                record_scan_batch(0);
-                Vec::new()
-            } else {
-                let slice = &mut self.cands[from..from + take];
-                // The early stop walks the slice best estimate first;
-                // a whole slice needs no order.
-                if prune {
-                    slice.sort_by(|a, b| nan_last(a.est, b.est));
-                }
-                let plan = Plan::for_pool(self.pool, ASSUMED_TOP_K);
-                let (outcome, rows) = rescore_candidates(
-                    heap,
-                    &self.meta,
-                    &self.query,
-                    slice,
-                    &plan,
-                    prune,
-                );
-                // The fetched candidates go to the front, in order:
-                // what is left of the slice is what a
-                // deeper batch rescores first.
-                for (to, &at) in outcome.fetched.iter().enumerate() {
-                    slice.swap(to, at);
-                }
-                self.rescored_upto = from + outcome.fetched.len();
-                self.rescored += outcome.fetched.len() as u64;
-                record_scan_batch(outcome.fetched.len() as u64);
-                rows
-            };
-            // A bounded (`off`) batch is the first and only one, and
-            // an `auto` scan carries the candidates it
-            // fetched over to its restart.
-            if !self.bounded && self.rescored_upto == self.cands.len()
-            {
-                self.cands = Vec::new();
-                self.rescored_upto = 0;
-            }
-            rows
+        if self.rescored_upto < self.cands.len() {
+            record_scan_deepened();
+        } else {
+            self.probe(index, n_lists);
         }
+
+        let from = self.rescored_upto;
+        let left = self.cands.len() - from;
+        let mut take = left.min(self.pool);
+        // The first batch is never cut by the cap; a later slice
+        // stops at it.
+        if self.past_first {
+            take = take
+                .min(self.cap.saturating_sub(self.rescored) as usize);
+        }
+        self.past_first = true;
+        // Only the slice's membership matters (it is rescored and
+        // re-sorted below), so partition in O(n) rather than
+        // sort. `nan_last`: a NaN estimate lands on the worse
+        // side instead of panicking.
+        if take > 0 && take < left {
+            self.cands[from..]
+                .select_nth_unstable_by(take - 1, |a, b| {
+                    nan_last(a.est, b.est)
+                });
+        }
+        // `auto`'s first batch stops its rescore early (module
+        // docs of `blockscan`); `off` and an
+        // iterative scan rescore every slice whole.
+        let prune = self.prune && self.bounded;
+        // An empty probe step (a pushed key rejected every
+        // record) opens no heap fetch.
+        let rows = if take == 0 {
+            record_scan_batch(0);
+            Vec::new()
+        } else {
+            let slice = &mut self.cands[from..from + take];
+            // The early stop walks the slice best estimate first;
+            // a whole slice needs no order.
+            if prune {
+                slice.sort_by(|a, b| nan_last(a.est, b.est));
+            }
+            let plan = Plan::for_pool(self.pool, ASSUMED_TOP_K);
+            let (outcome, rows) = rescore_candidates(
+                heap,
+                &self.meta,
+                &self.query,
+                slice,
+                &plan,
+                prune,
+            );
+            // The fetched candidates go to the front, in order:
+            // what is left of the slice is what a
+            // deeper batch rescores first.
+            for (to, &at) in outcome.fetched.iter().enumerate() {
+                slice.swap(to, at);
+            }
+            self.rescored_upto = from + outcome.fetched.len();
+            self.rescored += outcome.fetched.len() as u64;
+            record_scan_batch(outcome.fetched.len() as u64);
+            rows
+        };
+        // A bounded (`off`) batch is the first and only one, and
+        // an `auto` scan carries the candidates it
+        // fetched over to its restart.
+        if !self.bounded && self.rescored_upto == self.cands.len() {
+            self.cands = Vec::new();
+            self.rescored_upto = 0;
+        }
+        rows
     }
 
     /// `strict_order`: drops the rows of a freshly sorted batch that
@@ -1985,46 +1965,43 @@ impl IvfCont {
 /// [`Restart`]; one that drains it starts the `relaxed_order` scan in
 /// [`next_iterative_batch`], unless the batch fetched every record of
 /// every list.
-unsafe fn ivf_first_batch(
+fn ivf_first_batch(
     state: &mut LocalScanState,
-    index: pg_sys::Relation,
+    index: Index,
     heap: Heap,
     meta: &MetaPage,
     query: Vec<f32>,
     pred: Option<Predicate>,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    unsafe {
-        let setting = iterative_scan();
-        let mode = match setting {
-            IterativeScan::Auto => IterativeScan::Off,
-            explicit => explicit,
-        };
-        let prune = early_stop(setting, scan_prune());
-        let mut cont =
-            IvfCont::begin(index, meta, query, pred, mode, prune);
-        let mut first = cont.next_batch(index, heap, cont.nprobe);
-        if setting == IterativeScan::Auto {
-            // Every record of every list fetched: a restart would
-            // find only the rows returned.
-            let whole = cont.next >= cont.n_lists
-                && cont.kept_all
-                && cont.rescored_upto == cont.cands.len();
-            if !whole {
-                // The candidates the batch fetched sit first in
-                // `cands`.
-                cont.cands.truncate(cont.rescored_upto);
-                state.restart = Some(Box::new(Restart {
-                    query: cont.query,
-                    pred,
-                    fetched: cont.cands,
-                }));
-            }
-        } else if mode != IterativeScan::Off && !cont.exhausted() {
-            cont.settle(&mut first);
-            state.cont = Some(Box::new(cont));
+    let setting = iterative_scan();
+    let mode = match setting {
+        IterativeScan::Auto => IterativeScan::Off,
+        explicit => explicit,
+    };
+    let prune = early_stop(setting, scan_prune());
+    let mut cont =
+        IvfCont::begin(index, meta, query, pred, mode, prune);
+    let mut first = cont.next_batch(index, heap, cont.nprobe);
+    if setting == IterativeScan::Auto {
+        // Every record of every list fetched: a restart would
+        // find only the rows returned.
+        let whole = cont.next >= cont.n_lists
+            && cont.kept_all
+            && cont.rescored_upto == cont.cands.len();
+        if !whole {
+            // The candidates the batch fetched sit first in `cands`.
+            cont.cands.truncate(cont.rescored_upto);
+            state.restart = Some(Box::new(Restart {
+                query: cont.query,
+                pred,
+                fetched: cont.cands,
+            }));
         }
-        first
+    } else if mode != IterativeScan::Off && !cont.exhausted() {
+        cont.settle(&mut first);
+        state.cont = Some(Box::new(cont));
     }
+    first
 }
 
 /// The `relaxed_order` scan an `auto` scan goes on as once the
@@ -2032,28 +2009,24 @@ unsafe fn ivf_first_batch(
 /// the nearest lists again (the first batch kept only its best
 /// candidates), leaves out the candidates the batch fetched, and
 /// counts them against `cubelet.max_scan_tuples`.
-unsafe fn restart_relaxed(
-    index: pg_sys::Relation,
+fn restart_relaxed(
+    index: Index,
     restart: Restart,
 ) -> IvfCont {
-    unsafe {
-        let meta = metapage::read(
-            crate::local::buffer::Index::from_raw(index),
-        );
-        let mut cont = IvfCont::begin(
-            index,
-            &meta,
-            restart.query,
-            restart.pred,
-            IterativeScan::RelaxedOrder,
-            false,
-        );
-        cont.rescored = restart.fetched.len() as u64;
-        cont.past_first = true;
-        cont.skip = restart.fetched.iter().map(|c| c.tid).collect();
-        cont.skip.sort_unstable();
-        cont
-    }
+    let meta = metapage::read(index);
+    let mut cont = IvfCont::begin(
+        index,
+        &meta,
+        restart.query,
+        restart.pred,
+        IterativeScan::RelaxedOrder,
+        false,
+    );
+    cont.rescored = restart.fetched.len() as u64;
+    cont.past_first = true;
+    cont.skip = restart.fetched.iter().map(|c| c.tid).collect();
+    cont.skip.sort_unstable();
+    cont
 }
 
 /// Removes the candidates whose TID is in `seen` (sorted).
@@ -2074,22 +2047,20 @@ fn drop_seen(
 /// cap: the match set is small by the very selectivity estimate that
 /// routed the scan here, and capping it would forfeit the mode's
 /// exactness guarantee.
-unsafe fn mode_l_scan(
-    index: pg_sys::Relation,
+fn mode_l_scan(
+    index: Index,
     heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     pred: &Predicate,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    unsafe {
-        let idx = Index::from_raw(index);
-        let heads = super::vacuum::read_list_heads(idx, meta);
-        record_lists_probed(
-            heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
-        );
-        let matches = matching_tids(idx, meta, pred, &heads);
-        rescore_and_sort(heap, meta, query, matches.into_iter())
-    }
+    let idx = index;
+    let heads = super::vacuum::read_list_heads(idx, meta);
+    record_lists_probed(
+        heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
+    );
+    let matches = matching_tids(idx, meta, pred, &heads);
+    rescore_and_sort(heap, meta, query, matches.into_iter())
 }
 
 /// The TIDs of `heads`' lists whose stored filter value `pred`

@@ -4,7 +4,7 @@
 //!
 //! ## Clustered (IVF) insert
 //! Assign the new tuple to the nearest centroid (the
-//! `rd_amcache`-cached directory — same cache the scan path uses,
+//! cached directory — same cache the scan path uses,
 //! `scan::cached_directory`) and encode it (RaBitQ, relative to THAT
 //! centroid; the unit vector for cosine) plus its filter value, for a
 //! filtered index — exactly what `build.rs` would have stored; append
@@ -20,21 +20,21 @@
 //! **The empty-list rule (directory immutability).** A list that was
 //! empty at build time has `list_head == INVALID_BLOCK` in the
 //! centroid directory. Appending to it would mean updating the
-//! directory page — and the directory is cached per-backend in
-//! `rd_amcache` with a staleness argument that rests on "the
-//! directory can only change through a full rebuild"
-//! (`metapage::AmCache`). Rather than invent cross-backend directory
-//! invalidation, an insert whose nearest centroid heads an empty list
-//! goes to the nearest centroid WITH a non-empty list instead. This
-//! is recall-benign: IVF assignment is approximate by construction,
-//! the record lands in a list whose centroid ranks immediately after
-//! (so probes that would find the ideal list overwhelmingly probe
-//! this one too), and the exact heap rescore fixes final ordering
-//! regardless. Empty-at-build lists simply stay empty for the life of
-//! the physical index; a REINDEX redistributes everything. (Lists
-//! never BECOME headless later: the VACUUM sweep rewrites pages in
-//! place and keeps even fully-emptied pages in the chain —
-//! `vacuum::sweep_page` — so a once-headed list keeps its head.)
+//! directory page — and the directory is cached per-backend with a
+//! staleness argument that rests on "the directory can only change
+//! through a full rebuild" (`cache`). Rather than invent
+//! cross-backend directory invalidation, an insert whose nearest
+//! centroid heads an empty list goes to the nearest centroid WITH a
+//! non-empty list instead. This is recall-benign: IVF assignment is
+//! approximate by construction, the record lands in a list whose
+//! centroid ranks immediately after (so probes that would find the
+//! ideal list overwhelmingly probe this one too), and the exact heap
+//! rescore fixes final ordering regardless. Empty-at-build lists
+//! simply stay empty for the life of the physical index; a REINDEX
+//! redistributes everything. (Lists never BECOME headless later: the
+//! VACUUM sweep rewrites pages in place and keeps even fully-emptied
+//! pages in the chain — `vacuum::sweep_page` — so a once-headed list
+//! keeps its head.)
 //!
 //! ## Concurrency (buffer locking discipline)
 //! The chain walk locks ONE page at a time, exclusively, and
@@ -66,7 +66,7 @@
 //! `stats::estimate_fraction`). The bump is a read-modify-write on
 //! the page bytes under the buffer's exclusive lock
 //! (`metapage::bump_inserted_on_page`), never through the
-//! `rd_amcache`d view. **Drift bound**: the build-time stats page's
+//! cached view. **Drift bound**: the build-time stats page's
 //! per-value counts can understate a value's true count by at most
 //! `inserted_since_build` (every insert is uncounted there), so mode
 //! selection divides by `total + inserted_since_build` — the true
@@ -122,7 +122,7 @@
 //! `Rotation::new` (signs and permutations, about 6 us at 768
 //! dimensions) is rebuilt per insert, exactly as the scan path
 //! rebuilds it per scan — same accepted cost. Amortizing it across a
-//! bulk INSERT (e.g. caching in `rd_amcache` keyed by `(seed, dim)`)
+//! bulk INSERT (e.g. caching it keyed by `(seed, dim)`)
 //! is a later optimization; correctness first.
 
 use std::borrow::Cow;
