@@ -1,6 +1,6 @@
-//! Safe access to an index's pages. List, directory and stats pages
-//! are pinned, locked and WAL-logged only here; the metapage paths in
-//! `metapage.rs` still do it themselves.
+//! Safe access to an index's pages: the one module that pins, locks
+//! and WAL-logs them, but for `metapage::write_init_fork_direct`,
+//! whose init-fork page must bypass GenericXLog.
 //!
 //! An [`Index`] is made once, `unsafe`ly, where Postgres hands over
 //! the relation (the access-method callbacks, the SQL functions);

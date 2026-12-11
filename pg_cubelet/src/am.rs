@@ -1175,9 +1175,9 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
         // Cleanup does nothing for any index but must say, once per
         // VACUUM, that it skips a native index below format 3
         // (never raising: `peek` reads block 0 without refusing).
-        if let Some(format) =
-            metapage::stale_native_format((*info).index)
-        {
+        if let Some(format) = metapage::stale_native_format(
+            crate::local::buffer::Index::from_raw((*info).index),
+        ) {
             metapage::warn_old_format((*info).index, format);
         }
         ensure_stats(stats)

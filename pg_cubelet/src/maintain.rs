@@ -395,8 +395,9 @@ fn compute_drift(
     idx: &PgRelation,
     meta: &metapage::MetaPage,
 ) -> (i64, i64, f64) {
-    let inserted =
-        unsafe { metapage::read_inserted_count_fresh(idx.as_ptr()) };
+    let inserted = metapage::read_inserted_count_fresh(unsafe {
+        crate::local::buffer::Index::from_raw(idx.as_ptr())
+    });
     drift_from_counts(meta.total_vectors, inserted)
 }
 
@@ -431,7 +432,9 @@ pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
             pg_sys::AccessShareLock as pg_sys::LOCKMODE,
         )
     };
-    metapage::describe_format(unsafe { metapage::peek(idx.as_ptr()) })
+    metapage::describe_format(metapage::peek(unsafe {
+        crate::local::buffer::Index::from_raw(idx.as_ptr())
+    }))
 }
 
 /// What `cubelet.reindex_native_indexes` did with one index.
@@ -604,8 +607,10 @@ pub(crate) fn stale_native_indexes() -> Vec<String> {
                     pg_sys::AccessShareLock as pg_sys::LOCKMODE,
                 )
             };
-            unsafe { metapage::stale_native_format(idx.as_ptr()) }
-                .is_some()
+            metapage::stale_native_format(unsafe {
+                crate::local::buffer::Index::from_raw(idx.as_ptr())
+            })
+            .is_some()
         };
         if stale {
             listed.push(name);
@@ -784,7 +789,10 @@ fn is_offline(index_relid: pg_sys::Oid) -> bool {
         if index.is_null() {
             return false;
         }
-        let offline = metapage::stale_native_format(index).is_some();
+        let offline = metapage::stale_native_format(
+            crate::local::buffer::Index::from_raw(index),
+        )
+        .is_some();
         pg_sys::relation_close(index, LOCK);
         offline
     }

@@ -321,7 +321,9 @@ impl Indexes {
                     pg_sys::UnlockRelationOid(oid, LOCK);
                     continue;
                 }
-                let peeked = metapage::peek(rel);
+                let peeked = metapage::peek(
+                    crate::local::buffer::Index::from_raw(rel),
+                );
                 pg_sys::relation_close(
                     rel,
                     pg_sys::NoLock as pg_sys::LOCKMODE,

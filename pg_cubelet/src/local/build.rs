@@ -277,7 +277,7 @@ pub(crate) unsafe fn ambuild_local(
         // path), exact by construction.
         unsafe {
             metapage::write(
-                index,
+                Index::from_raw(index),
                 &MetaPage {
                     metric,
                     is_flat: true,
@@ -458,7 +458,7 @@ pub(crate) unsafe fn ambuild_local(
 
     unsafe {
         metapage::write(
-            index,
+            Index::from_raw(index),
             &MetaPage {
                 metric,
                 is_flat: false,

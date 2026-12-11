@@ -840,7 +840,10 @@ mod tests {
             let rel = pg_sys::RelationIdGetRelation(am_format_oid(
                 "doctor_mode_idx",
             ));
-            crate::local::metapage::test_write_mode(rel, 1);
+            crate::local::metapage::test_write_mode(
+                crate::local::buffer::Index::from_raw(rel),
+                1,
+            );
             pg_sys::RelationClose(rel);
         }
         let (status, detail, hint) =
@@ -9037,7 +9040,7 @@ mod tests {
     #[pg_test]
     fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint()
      {
-        type Write = unsafe fn(pg_sys::Relation, u8);
+        type Write = fn(crate::local::buffer::Index, u8);
         let cases: [(&str, Write, u8, &str); 4] = [
             (
                 "meta_bad_mode",
@@ -9071,7 +9074,10 @@ mod tests {
                 let rel = pg_sys::RelationIdGetRelation(
                     am_format_oid(&index),
                 );
-                write(rel, byte);
+                write(
+                    crate::local::buffer::Index::from_raw(rel),
+                    byte,
+                );
                 pg_sys::RelationClose(rel);
             }
             let error = sql_error(&format!(
@@ -9948,7 +9954,8 @@ mod tests {
             let index = pg_sys::RelationIdGetRelation(index_oid);
             // Well above MAX_N_LISTS (1_000_000).
             crate::local::metapage::test_corrupt_n_lists(
-                index, 5_000_000,
+                crate::local::buffer::Index::from_raw(index),
+                5_000_000,
             );
             pg_sys::RelationClose(index);
         }
@@ -10040,7 +10047,9 @@ mod tests {
             let rel =
                 pg_sys::RelationIdGetRelation(am_format_oid(index));
             crate::local::metapage::test_write_u32(
-                rel, offset, value,
+                crate::local::buffer::Index::from_raw(rel),
+                offset,
+                value,
             );
             pg_sys::RelationClose(rel);
         }
@@ -13321,31 +13330,16 @@ mod tests {
             let rel =
                 pg_sys::RelationIdGetRelation(am_format_oid(&index));
             let meta = crate::local::metapage::read(rel);
-            for head in crate::local::vacuum::read_list_heads(
-                crate::local::buffer::Index::from_raw(rel),
-                &meta,
-            ) {
+            let idx = crate::local::buffer::Index::from_raw(rel);
+            for head in
+                crate::local::vacuum::read_list_heads(idx, &meta)
+            {
                 if head == crate::local::metapage::INVALID_BLOCK {
                     continue;
                 }
-                let buffer = pg_sys::ReadBufferExtended(
-                    rel,
-                    pg_sys::ForkNumber::MAIN_FORKNUM,
-                    head,
-                    pg_sys::ReadBufferMode::RBM_NORMAL,
-                    std::ptr::null_mut(),
-                );
-                pg_sys::LockBuffer(
-                    buffer,
-                    pg_sys::BUFFER_LOCK_SHARE as _,
-                );
-                let contents = pg_sys::PageGetContents(
-                    pg_sys::BufferGetPage(buffer),
-                ) as *const u8;
-                let buf = std::slice::from_raw_parts(
-                    contents,
-                    crate::local::metapage::usable_page_bytes(),
-                );
+                let held =
+                    idx.read(head, crate::local::buffer::Lock::Share);
+                let buf = held.contents();
                 let page = crate::local::pages::ListPage::parse(
                     buf,
                     meta.code_bytes(),
@@ -13371,7 +13365,6 @@ mod tests {
                          buffer"
                     );
                 }
-                pg_sys::UnlockReleaseBuffer(buffer);
                 seen += 1;
             }
             pg_sys::RelationClose(rel);

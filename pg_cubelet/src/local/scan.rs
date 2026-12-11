@@ -1123,8 +1123,9 @@ unsafe fn estimate_fraction(
         // guarantee (`stats.rs`'s insert-staleness bound). One extra
         // buffered block-0 read per FILTERED scan only, alongside the
         // stats-page read this branch already pays.
-        let inserted =
-            unsafe { metapage::read_inserted_count_fresh(index) };
+        let inserted = metapage::read_inserted_count_fresh(unsafe {
+            Index::from_raw(index)
+        });
         stats::read(
             unsafe { Index::from_raw(index) },
             meta.stats_start,
