@@ -102,13 +102,13 @@
 //!
 //! ## Flat (small-N bootstrap) insert, and the flat→IVF transition
 //! A flat index stores NO per-record data — its scan path reads live
-//! heap tuples directly (`scan::exact_scan_all`), so an inserted row
-//! is visible to flat scans with zero index maintenance. Flat
-//! `aminsert` is therefore just the counter bump plus the TRANSITION
-//! POLICY, which for 0.5 is the honest v1 (per the funded plan):
-//! **keep appending flat and WARN advising REINDEX** once the index
-//! outgrows its threshold — never auto-rebuild inside `aminsert` (a
-//! multi-second k-means build firing mid-INSERT inside
+//! heap tuples directly (`scan::exact::exact_scan_all`), so an
+//! inserted row is visible to flat scans with zero index maintenance.
+//! Flat `aminsert` is therefore just the counter bump plus the
+//! TRANSITION POLICY, which for 0.5 is the honest v1 (per the funded
+//! plan): **keep appending flat and WARN advising REINDEX** once the
+//! index outgrows its threshold — never auto-rebuild inside
+//! `aminsert` (a multi-second k-means build firing mid-INSERT inside
 //! a user's transaction, taking locks they never asked for, is worse
 //! than a warning). The warning fires when `total_vectors +
 //! inserted_since_build` reaches 2x `small_n_threshold` and again at
@@ -360,9 +360,10 @@ fn append_to_chain(
     let mut hops = 0u64;
     let mut block = head;
     loop {
-        // Same rationale as `scan::scan_list`'s identical guard — a
-        // corrupt/cyclic chain must ERROR here, not hold this
-        // record's exclusive page locks in an uninterruptible spin.
+        // Same rationale as `scan::ivf::scan_list`'s identical guard
+        // — a corrupt/cyclic chain must ERROR here, not hold
+        // this record's exclusive page locks in an
+        // uninterruptible spin.
         pgrx::check_for_interrupts();
         hops += 1;
         if hops > max_hops {

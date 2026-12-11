@@ -29,8 +29,8 @@
 //!
 //! Small-N exact-bootstrap ("flat") indexes need none of this: they
 //! store no per-vector data of their own at all
-//! (`local::scan::exact_scan_all` reads straight from the heap every
-//! time), so there is nothing for VACUUM to ever make stale —
+//! (`local::scan::exact::exact_scan_all` reads straight from the heap
+//! every time), so there is nothing for VACUUM to ever make stale —
 //! [`ambulkdelete_local`] is a true no-op for them, correctly.
 //!
 //! ## `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` — the decision
@@ -127,7 +127,8 @@ pub(crate) fn ambulkdelete_local(
         let mut block = head;
         let mut hops = 0u64;
         while block != INVALID_BLOCK {
-            // Same rationale as `scan::scan_list`'s identical guard.
+            // Same rationale as `scan::ivf::scan_list`'s identical
+            // guard.
             pgrx::check_for_interrupts();
             // Between pages, with no buffer held: honour
             // vacuum_cost_delay like core's index AMs.
@@ -171,8 +172,8 @@ pub(crate) fn read_list_heads(
     let mut hops = 0u64;
     let mut block = meta.centroid_dir_start;
     while block != INVALID_BLOCK {
-        // Same rationale as `scan::scan_list`'s identical guard —
-        // this walks the SAME centroid-directory page chain
+        // Same rationale as `scan::ivf::scan_list`'s identical guard
+        // — this walks the SAME centroid-directory page chain
         // `scan::cached_directory` does.
         pgrx::check_for_interrupts();
         hops += 1;

@@ -372,7 +372,7 @@ fn am_local_filtered_mode_h_recall_at_mid_selectivity() {
     );
 }
 
-/// `scan::effective_nprobe`: a filtered mode-H scan's DEFAULT
+/// `scan::params::effective_nprobe`: a filtered mode-H scan's DEFAULT
 /// probe fraction (no `cubelet.scan_fraction` override at all)
 /// now ramps above the unfiltered `4/sqrt(n_lists)` baseline.
 /// Compares recall at the OLD fraction (reproduced via an

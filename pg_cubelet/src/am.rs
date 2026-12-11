@@ -1555,8 +1555,8 @@ unsafe extern "C-unwind" fn amrescan(
         // The filter-column equality scankey arrives here — copied
         // into the scan's own keyData exactly like the orderbys
         // below, so a nested-loop rescan with fresh parameter values
-        // re-filters correctly; `local::scan::extract_filter` decodes
-        // it on the next amgettuple.
+        // re-filters correctly; `local::scan::filter::extract_filter`
+        // decodes it on the next amgettuple.
         if !keys.is_null() && (*scan).numberOfKeys > 0 {
             std::ptr::copy(
                 keys,
