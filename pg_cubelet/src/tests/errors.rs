@@ -90,3 +90,48 @@ fn maintain_errors_carry_sqlstate_and_hint() {
     assert_sql_error(&error, "22023", &["drift_threshold"]);
     assert_sql_hint(&error, "between 0");
 }
+
+/// A `vector` datum whose dimension its length does not hold is
+/// refused, not read past the allocation, by both readers.
+#[pg_test]
+fn a_malformed_vector_datum_is_refused() {
+    let datum = |dim: i16| {
+        // SAFETY: a palloc'd, 4-byte-header varlena of three `f32`s
+        // after its dimension and unused words.
+        unsafe {
+            let len = 4 + 4 + 3 * 4;
+            let v = pg_sys::palloc0(len) as *mut pg_sys::varlena;
+            pg_sys::SET_VARSIZE!(v, len as i32);
+            (v as *mut u8).add(4).cast::<i16>().write(dim);
+            pg_sys::Datum::from(v)
+        }
+    };
+    // SAFETY: varlena datums (above).
+    unsafe {
+        assert_eq!(crate::vector::parse(datum(3)).unwrap(), [0.0; 3]);
+        for dim in [4, 2, 0, -1, i16::MAX] {
+            let malformed = crate::vector::parse(datum(dim))
+                .expect_err("a malformed vector parses");
+            assert!(
+                malformed
+                    .message("v")
+                    .contains(&format!("dimension {dim}")),
+                "{malformed:?}"
+            );
+            assert!(
+                crate::vector::with_components(datum(dim), |_| ())
+                    .is_err()
+            );
+        }
+        let error = error_of(|| {
+            let _ = crate::vector::parse(datum(4))
+                .unwrap_or_else(|m| m.raise("the vector", "fix it"));
+        });
+        assert_sql_error(
+            &error,
+            "22000",
+            &["the vector is malformed"],
+        );
+        assert_sql_hint(&error, "fix it");
+    }
+}

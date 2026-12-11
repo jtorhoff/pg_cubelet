@@ -15,6 +15,7 @@ mod guard;
 mod local;
 mod maintain;
 mod pg;
+mod vector;
 mod worker;
 
 ::pgrx::pg_module_magic!(name, version);

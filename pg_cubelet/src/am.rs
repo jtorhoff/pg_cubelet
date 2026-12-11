@@ -579,26 +579,6 @@ extension_sql!(
 );
 
 // ---------------------------------------------------------------------------
-// pgvector `vector` datum <-> Vec<f32>
-// ---------------------------------------------------------------------------
-
-/// Parses a pgvector `vector` datum: varlena header (4B), int16 dim,
-/// int16 unused, then `dim` `f32`s.
-pub(crate) unsafe fn parse_vector(d: pg_sys::Datum) -> Vec<f32> {
-    // SAFETY: the caller's: `d` is a non-NULL `vector` datum, whose
-    // detoasted form holds `dim` floats after its 8-byte header.
-    unsafe {
-        let v = pg_sys::pg_detoast_datum(
-            d.cast_mut_ptr::<pg_sys::varlena>(),
-        );
-        let base = v as *const u8;
-        let dim = *(base.add(4) as *const i16) as usize;
-        let data = base.add(8) as *const f32;
-        (0..dim).map(|i| *data.add(i)).collect()
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ambuild / ambuildempty
 // ---------------------------------------------------------------------------
 
@@ -1090,7 +1070,13 @@ unsafe extern "C-unwind" fn aminsert(
         let meta = metapage::read(idx);
         refuse_unservable(idx, &meta);
         let decode = || {
-            let vector = parse_vector(*values);
+            let vector = crate::vector::parse(*values)
+                .unwrap_or_else(|malformed| {
+                    malformed.raise(
+                        "the inserted vector",
+                        "insert a value of pgvector's vector type",
+                    )
+                });
             let filter =
                 (meta.has_filter() && !*isnull.add(1)).then(|| {
                     meta.filter_kind.datum_to_value(*values.add(1))

@@ -421,10 +421,19 @@ impl Scan<'_> {
     /// The query vector, `None` for NULL (which matches nothing).
     fn query(&self) -> Option<Vec<f32>> {
         (self.order_by.sk_flags & pg_sys::SK_ISNULL as i32 == 0).then(
-            // SAFETY: the opclass's ordering operator takes a
-            // `vector`.
-            || unsafe {
-                crate::am::parse_vector(self.order_by.sk_argument)
+            || {
+                // SAFETY: the opclass's ordering operator takes a
+                // `vector`.
+                unsafe {
+                    crate::vector::parse(self.order_by.sk_argument)
+                }
+                .unwrap_or_else(|malformed| {
+                    malformed.raise(
+                        "the query vector",
+                        "pass the query as a vector, e.g. \
+                         '[1,2,3]'::vector",
+                    )
+                })
             },
         )
     }

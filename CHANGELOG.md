@@ -76,6 +76,9 @@ pg_pinecone's history.
   SQLSTATE or the prefix instead; [reference.md](docs/reference.md#errors) lists them. No catalog change.
 - **`COMMENT ON` the public SQL API.** Every public function and table in schema `cubelet` has a one-line
   comment with an example call, so `\df+`, `\dt+` and `obj_description()` describe it.
+- **A malformed `vector` value is refused.** A value whose dimension its length does not hold (corrupt
+  data, or another type's datum) raised no error and was read past its end; it is now `22000`
+  naming the row, the query vector or the inserted vector.
 
 ## 0.13.0 — 2026-11-16
 

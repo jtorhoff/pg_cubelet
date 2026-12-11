@@ -153,47 +153,49 @@ impl Fetch<'_> {
             if isnull {
                 return false;
             }
-            let orig = datum.cast_mut_ptr::<pg_sys::varlena>();
-            let v = pg_sys::pg_detoast_datum(orig);
-            let base = v as *const u8;
-            // pgvector's layout: varlena header (4B), int16 dim,
-            // int16 unused, then dim f32s.
-            let dim =
-                std::ptr::read_unaligned(base.add(4) as *const i16)
-                    as usize;
-            if dim != out.len() {
-                self.wrong_dimension(found_tid, dim, out.len());
-            }
-            std::ptr::copy_nonoverlapping(
-                base.add(8),
-                out.as_mut_ptr() as *mut u8,
-                out.len() * 4,
-            );
-            if !std::ptr::eq(v, orig) {
-                pg_sys::pfree(v as *mut std::ffi::c_void);
-            }
+            crate::vector::with_components(datum, |components| {
+                if components.dim() != out.len() {
+                    self.bad_row(found_tid, |row| {
+                        format!(
+                            "pg_cubelet: {row} has vector dimension \
+                             {}, the index {}",
+                            components.dim(),
+                            out.len()
+                        )
+                    });
+                }
+                components.copy_to(out);
+            })
+            .unwrap_or_else(|malformed| {
+                self.bad_row(found_tid, |row| {
+                    format!(
+                        "pg_cubelet: {}",
+                        malformed
+                            .message(&format!("the vector of {row}"))
+                    )
+                })
+            });
         }
         true
     }
 
-    /// A same-column heap value can't legitimately differ from the
-    /// index's dimension (typmod-enforced): corrupt data, not a
-    /// deleted row. The row is at fault, not the index, so the hint
-    /// names the row: the version found, not the HOT chain's root,
-    /// whose ctid may name no row.
-    fn wrong_dimension(
+    /// 22000 for a heap vector no index could hold: a dimension
+    /// other than the index's (typmod-enforced) or a malformed value
+    /// is corrupt data, not a deleted row. `message` gets the row's
+    /// name. The row is at fault, not the index, so the hint names
+    /// the row: the version found, not the HOT chain's root, whose
+    /// ctid may name no row.
+    fn bad_row(
         &self,
         found: pg_sys::ItemPointerData,
-        dim: usize,
-        expected: usize,
+        message: impl FnOnce(&str) -> String,
     ) -> ! {
         let table = self.heap.qualified_name();
         let (block, offset) =
             pgrx::itemptr::item_pointer_get_both(found);
-        crate::errors::bad_data(format!(
-            "pg_cubelet: heap tuple ({block},{offset}) of {table} \
-             has vector dimension {dim}, the index {expected}"
-        ))
+        crate::errors::bad_data(message(&format!(
+            "heap tuple ({block},{offset}) of {table}"
+        )))
         .hint(format!(
             "inspect the row (its ctid as of this statement; an \
              update since moves it): SELECT * FROM {table} WHERE \
@@ -288,9 +290,13 @@ impl Row<'_> {
         &self,
         attnum: i16,
     ) -> Option<Vec<f32>> {
-        // SAFETY: the vector column holds a `vector` (module docs).
-        self.attr(attnum)
-            .map(|datum| unsafe { crate::am::parse_vector(datum) })
+        self.attr(attnum).map(|datum| {
+            // SAFETY: the vector column holds a `vector` (module
+            // docs).
+            unsafe { crate::vector::parse(datum) }.unwrap_or_else(
+                |malformed| malformed_at(self.tid(), malformed),
+            )
+        })
     }
 
     /// The filter column (`attnum`, of `kind`) as the index stores
@@ -328,9 +334,12 @@ impl BuildRow<'_> {
 
     /// The vector, `None` if NULL.
     pub(crate) fn vector(&self) -> Option<Vec<f32>> {
-        // SAFETY: index column 1 is a `vector` (`am::ambuild`).
-        self.column(0)
-            .map(|datum| unsafe { crate::am::parse_vector(datum) })
+        self.column(0).map(|datum| {
+            // SAFETY: index column 1 is a `vector` (`am::ambuild`).
+            unsafe { crate::vector::parse(datum) }.unwrap_or_else(
+                |malformed| malformed_at(self.tid, malformed),
+            )
+        })
     }
 
     /// The filter column (of `kind`) as the index stores it, `None`
@@ -343,6 +352,18 @@ impl BuildRow<'_> {
         self.column(1)
             .map(|datum| unsafe { kind.datum_to_value(datum) })
     }
+}
+
+/// 22000 for a malformed vector in the row at `tid`.
+fn malformed_at(
+    tid: pg_sys::ItemPointerData,
+    malformed: crate::vector::Malformed,
+) -> ! {
+    let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
+    malformed.raise(
+        &format!("the vector at heap tuple ({block},{offset})"),
+        format!("fix or delete the row at ({block},{offset})"),
+    )
 }
 
 type EachRow<'a> = &'a mut dyn FnMut(BuildRow<'_>);

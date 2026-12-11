@@ -822,7 +822,20 @@ fn read(
             };
             // SAFETY: a non-NULL value of the indexed column's type,
             // `vector` (checked above).
-            let vector = unsafe { crate::am::parse_vector(datum) };
+            let vector = match unsafe { crate::vector::parse(datum) }
+            {
+                Ok(vector) => vector,
+                Err(malformed) => {
+                    rejected = Some(Problem::new(
+                        PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+                        malformed.message(&format!(
+                            "a query in \"{table}\""
+                        )),
+                        "Remove the row, or re-embed it.",
+                    ));
+                    return;
+                }
+            };
             if let Err(problem) =
                 check_vector(table, &vector, dim as usize)
             {
