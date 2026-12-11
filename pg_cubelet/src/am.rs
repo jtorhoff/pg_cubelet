@@ -1,8 +1,7 @@
 //! `pg_cubelet` the access method: `CREATE INDEX ... USING cubelet
 //! (col vector_cosine_ops[, filter_column])` builds a native RaBitQ
-//! index (`local::*`) that serves `ORDER BY col <=> $1
-//! LIMIT k` plans, filtered by equality on the optional second key
-//! column.
+//! index (`local::*`) that serves `ORDER BY col <=> $1 LIMIT k`
+//! plans, filtered by equality on the optional second key column.
 //!
 //! An index pg_pinecone's remote engine built still opens: the
 //! planner walks away from it, VACUUM skips it, and a scan or an
@@ -138,16 +137,15 @@ fn am_handler(
         )
     };
 
-    // Flags:
-    // `amcanorderbyop` + `amoptionalkey` is what lets a bare `ORDER
-    // BY col <=> $1 LIMIT k` (no WHERE at all) pick this AM up,
-    // first try. `amcanmulticol = true`: the composite filter key
+    // Flags: `amcanorderbyop` + `amoptionalkey` is what lets a bare
+    // `ORDER BY col <=> $1 LIMIT k` (no WHERE at all) pick this AM
+    // up, first try. `amcanmulticol = true`: the composite filter key
     // — `CREATE INDEX ... USING cubelet (embedding <opclass>,
     // tenant_id)`; `ambuild` validates the shape (vector column
     // first, at most ONE filter column, of a supported type).
-    // `amstrategies` stays 0 ("flexible" per the AM docs);
-    // the filter opclasses in [`install_opclasses`] define strategy 1
-    // = equality, the only search strategy the AM understands.
+    // `amstrategies` stays 0 ("flexible" per the AM docs); the filter
+    // opclasses in [`install_opclasses`] define strategy 1 =
+    // equality, the only search strategy the AM understands.
     r.amstrategies = 0;
     r.amsupport = 0;
     r.amoptsprocnum = 0;
@@ -287,19 +285,14 @@ fn install_opclasses() {
     // index quals.
     let new_family = !opfamily_exists("integer_ops");
     if new_family {
-        Spi::run(
-            r#"
-                CREATE OPERATOR FAMILY integer_ops
-                    USING cubelet
-            "#,
-        )
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to create operator family \
+        Spi::run("CREATE OPERATOR FAMILY integer_ops USING cubelet")
+            .unwrap_or_else(|e| {
+                // internal
+                error!(
+                    "pg_cubelet: failed to create operator family \
                      integer_ops: {e}"
-            )
-        });
+                )
+            });
         made.push("integer_ops");
     }
     for (opclass, ty) in [
@@ -326,16 +319,10 @@ fn install_opclasses() {
     }
     if new_family {
         Spi::run(
-            r#"
-                ALTER OPERATOR FAMILY integer_ops
-                    USING cubelet
-                        ADD OPERATOR 1 = (int2, int4),
-                        OPERATOR 1 = (int2, int8),
-                        OPERATOR 1 = (int4, int2),
-                        OPERATOR 1 = (int4, int8),
-                        OPERATOR 1 = (int8, int2),
-                        OPERATOR 1 = (int8, int4)
-            "#,
+            "ALTER OPERATOR FAMILY integer_ops USING cubelet ADD \
+             OPERATOR 1 = (int2, int4), OPERATOR 1 = (int2, int8), \
+             OPERATOR 1 = (int4, int2), OPERATOR 1 = (int4, int8), \
+             OPERATOR 1 = (int8, int2), OPERATOR 1 = (int8, int4)",
         )
         .unwrap_or_else(|e| {
             // internal
@@ -365,17 +352,18 @@ fn install_opclasses() {
 fn opclass_exists(name: &str) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
-            SELECT
-                EXISTS (
-                    SELECT
-                        1
-                    FROM
-                        pg_catalog.pg_opclass c
-                        JOIN pg_catalog.pg_am a ON a.oid = c.opcmethod
-                    WHERE
-                        a.amname = 'cubelet'
-                        AND c.opcname = $1
-                        AND pg_catalog.pg_opclass_is_visible(c.oid))
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    pg_catalog.pg_opclass AS c
+                JOIN
+                    pg_catalog.pg_am AS a
+                    ON a.oid = c.opcmethod
+                WHERE
+                    a.amname = 'cubelet'
+                    AND c.opcname = $1
+                    AND pg_catalog.pg_opclass_is_visible(c.oid)
+            )
         "#,
         &[name.into()],
     )
@@ -386,17 +374,18 @@ fn opclass_exists(name: &str) -> bool {
 fn opfamily_exists(name: &str) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
-            SELECT
-                EXISTS (
-                    SELECT
-                        1
-                    FROM
-                        pg_catalog.pg_opfamily f
-                        JOIN pg_catalog.pg_am a ON a.oid = f.opfmethod
-                    WHERE
-                        a.amname = 'cubelet'
-                        AND f.opfname = $1
-                        AND pg_catalog.pg_opfamily_is_visible(f.oid))
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    pg_catalog.pg_opfamily AS f
+                JOIN
+                    pg_catalog.pg_am AS a
+                    ON a.oid = f.opfmethod
+                WHERE
+                    a.amname = 'cubelet'
+                    AND f.opfname = $1
+                    AND pg_catalog.pg_opfamily_is_visible(f.oid)
+            )
         "#,
         &[name.into()],
     )
@@ -415,62 +404,64 @@ fn join_extension(names: &[&str]) {
     }
     let names: Vec<String> =
         names.iter().map(|name| name.to_string()).collect();
-    let loose: Vec<(String, String, String)> =
-        Spi::connect(|client| {
+    let loose: Vec<(String, String, String)> = Spi::connect(
+        |client| {
             client
                 .select(
                     r#"
                         SELECT
                             'OPERATOR CLASS' AS kind,
-                            n.nspname::text AS schema,
-                            c.opcname::text AS name
+                            n.nspname::TEXT AS schema,
+                            c.opcname::TEXT AS name
                         FROM
-                            pg_catalog.pg_opclass c
-                            JOIN pg_catalog.pg_am a ON a.oid =
-                                c.opcmethod
-                            JOIN pg_catalog.pg_namespace n ON n.oid =
-                                c.opcnamespace
+                            pg_catalog.pg_opclass AS c
+                        JOIN
+                            pg_catalog.pg_am AS a
+                            ON a.oid = c.opcmethod
+                        JOIN
+                            pg_catalog.pg_namespace AS n
+                            ON n.oid = c.opcnamespace
                         WHERE
                             a.amname = 'cubelet'
                             AND c.opcname = ANY ($1)
                             AND pg_catalog.pg_opclass_is_visible(
                                 c.oid)
                             AND NOT EXISTS (
-                                SELECT
-                                    1
-                                FROM
-                                    pg_catalog.pg_depend d
-                                WHERE
-                                    d.classid =
-                                    'pg_catalog.pg_opclass'::regclass
-                                    AND d.objid = c.oid
-                                    AND d.deptype = 'e')
+                                    SELECT 1
+                                    FROM pg_catalog.pg_depend AS d
+                                    WHERE
+                                        d.classid =
+                                        'pg_catalog.pg_opclass'::REGCLASS
+                                        AND d.objid = c.oid
+                                        AND d.deptype = 'e'
+                                )
                         UNION ALL
                         SELECT
                             'OPERATOR FAMILY',
-                            n.nspname::text,
-                            f.opfname::text
+                            n.nspname::TEXT,
+                            f.opfname::TEXT
                         FROM
-                            pg_catalog.pg_opfamily f
-                            JOIN pg_catalog.pg_am a ON a.oid =
-                                f.opfmethod
-                            JOIN pg_catalog.pg_namespace n ON n.oid =
-                                f.opfnamespace
+                            pg_catalog.pg_opfamily AS f
+                        JOIN
+                            pg_catalog.pg_am AS a
+                            ON a.oid = f.opfmethod
+                        JOIN
+                            pg_catalog.pg_namespace AS n
+                            ON n.oid = f.opfnamespace
                         WHERE
                             a.amname = 'cubelet'
                             AND f.opfname = ANY ($1)
                             AND pg_catalog.pg_opfamily_is_visible(
                                 f.oid)
                             AND NOT EXISTS (
-                                SELECT
-                                    1
-                                FROM
-                                    pg_catalog.pg_depend d
-                                WHERE
-                                    d.classid =
-                                    'pg_catalog.pg_opfamily'::regclass
-                                    AND d.objid = f.oid
-                                    AND d.deptype = 'e')
+                                    SELECT 1
+                                    FROM pg_catalog.pg_depend AS d
+                                    WHERE
+                                        d.classid =
+                                        'pg_catalog.pg_opfamily'::REGCLASS
+                                        AND d.objid = f.oid
+                                        AND d.deptype = 'e'
+                                )
                     "#,
                     None,
                     &[names.into()],
@@ -494,7 +485,8 @@ fn join_extension(names: &[&str]) {
                     (text("kind"), text("schema"), text("name"))
                 })
                 .collect()
-        });
+        },
+    );
     for (kind, schema, name) in loose {
         let object = quote_qualified_identifier(&schema, &name);
         Spi::run(&format!(
@@ -581,10 +573,7 @@ extension_sql!(
 );
 
 extension_sql!(
-    r#"
-        SELECT
-            cubelet._install_opclasses ();
-    "#,
+    "SELECT cubelet._install_opclasses();",
     name = "pg_cubelet_am_opclasses",
     requires = [cubelet, am_handler, install_opclasses],
 );
@@ -958,18 +947,17 @@ unsafe extern "C-unwind" fn ambuild(
         let metric = metric_for_opclass(&opclass);
 
         // `CREATE INDEX CONCURRENTLY`/`REINDEX ... CONCURRENTLY`
-        // stays rejected — see `local::vacuum`'s module
-        // docstring ("the CIC/RIC decision") for the full
-        // verdict; briefly: (1) a FLAT index stores
-        // no TIDs, so `validate_index`'s enumerate-and-diff protocol
-        // degenerates — it would see zero index TIDs, believe every
-        // heap row is missing, and "re-insert" all of them
-        // (correct results only by accident of the flat scan
-        // reading the heap, with the staleness
+        // stays rejected — see `local::vacuum`'s module docstring
+        // ("the CIC/RIC decision") for the full verdict; briefly: (1)
+        // a FLAT index stores no TIDs, so `validate_index`'s
+        // enumerate-and-diff protocol degenerates — it would see zero
+        // index TIDs, believe every heap row is missing, and
+        // "re-insert" all of them (correct results only by accident
+        // of the flat scan reading the heap, with the staleness
         // counter inflated to the whole table); (2) the
-        // snapshot-window interplay between the k-means
-        // training set and the catch-up inserts is
-        // unvalidated. Honest rejection beats subtle corruption.
+        // snapshot-window interplay between the k-means training set
+        // and the catch-up inserts is unvalidated. Honest rejection
+        // beats subtle corruption.
         if (*index_info).ii_Concurrent {
             errors::unsupported(
                 "pg_cubelet: CREATE INDEX CONCURRENTLY / REINDEX \
@@ -1034,13 +1022,12 @@ unsafe extern "C-unwind" fn ambuild(
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     unsafe {
         // Mirrors whatever `ambuild` just wrote to `MAIN_FORKNUM`
-        // (mode, metric, dimension, heap attnum — and the
-        // filter column's identity: the reset image must
-        // remember WHICH column filters this index even
-        // though, being flat, it stores no per-record data) but
-        // reset to empty — an unlogged relation's `INIT_FORKNUM` is
-        // what a crash restart copies back over
-        // `MAIN_FORKNUM`, so it only needs to look like "
+        // (mode, metric, dimension, heap attnum — and the filter
+        // column's identity: the reset image must remember WHICH
+        // column filters this index even though, being flat, it
+        // stores no per-record data) but reset to empty — an unlogged
+        // relation's `INIT_FORKNUM` is what a crash restart copies
+        // back over `MAIN_FORKNUM`, so it only needs to look like "
         // freshly built, empty", never to carry real cluster/list
         // data of its own.
         let meta = metapage::read(index);
@@ -1305,9 +1292,8 @@ unsafe extern "C-unwind" fn amcostestimate(
                 *startup = pg_sys::disable_cost;
                 *total = pg_sys::disable_cost;
                 // PG18 no longer adds `disable_cost` for `enable_* =
-                // off`: it counts disabled nodes
-                // ahead of cost, so only this keeps the path behind a
-                // disabled seqscan.
+                // off`: it counts disabled nodes ahead of cost, so
+                // only this keeps the path behind a disabled seqscan.
                 #[cfg(any(feature = "pg18", feature = "pg19"))]
                 {
                     (*path).path.disabled_nodes += 1;
@@ -1514,13 +1500,12 @@ unsafe extern "C-unwind" fn ambeginscan(
     unsafe {
         // Exactly one ORDER BY operator, always — the vector
         // opclasses define a single ordering operator, and
-        // `amcostestimate` disables every orderby-less path
-        // (see its rustdoc: a keys-only scan would
-        // silently drop NULL-vector rows), so the planner should
-        // never build a scan that trips this. Checked here,
-        // once, at scan setup, rather than lazily on the
-        // first `amgettuple` call — the loud backstop if
-        // a plan with every alternative disabled picks this index
+        // `amcostestimate` disables every orderby-less path (see its
+        // rustdoc: a keys-only scan would silently drop NULL-vector
+        // rows), so the planner should never build a scan that trips
+        // this. Checked here, once, at scan setup, rather than lazily
+        // on the first `amgettuple` call — the loud backstop if a
+        // plan with every alternative disabled picks this index
         // anyway.
         if norderbys != 1 {
             errors::unsupported(format!(
@@ -1568,10 +1553,9 @@ unsafe extern "C-unwind" fn amrescan(
     unsafe {
         // The filter-column equality scankey arrives here — copied
         // into the scan's own keyData exactly like the orderbys
-        // below, so a nested-loop rescan with fresh parameter
-        // values re-filters correctly;
-        // `local::scan::extract_filter` decodes it on the next
-        // amgettuple.
+        // below, so a nested-loop rescan with fresh parameter values
+        // re-filters correctly; `local::scan::extract_filter` decodes
+        // it on the next amgettuple.
         if !keys.is_null() && (*scan).numberOfKeys > 0 {
             std::ptr::copy(
                 keys,

@@ -12,11 +12,10 @@
 //! when the last one is full. The append is ONE GenericXLog record
 //! touching at most TWO pages (the plan's design claim, verified
 //! here: in-place append registers only the last page — delta, since
-//! the arrays sit at fixed offsets (page layout 2) and only the
-//! new record's slots change; chain extension
-//! registers the old last page — delta, only its `next_block` word
-//! changes — plus the fresh page), comfortably inside
-//! `MAX_GENERIC_XLOG_PAGES` (4).
+//! the arrays sit at fixed offsets (page layout 2) and only the new
+//! record's slots change; chain extension registers the old last page
+//! — delta, only its `next_block` word changes — plus the fresh
+//! page), comfortably inside `MAX_GENERIC_XLOG_PAGES` (4).
 //!
 //! **The empty-list rule (directory immutability).** A list that was
 //! empty at build time has `list_head == INVALID_BLOCK` in the
@@ -34,9 +33,8 @@
 //! regardless. Empty-at-build lists simply stay empty for the life of
 //! the physical index; a REINDEX redistributes everything. (Lists
 //! never BECOME headless later: the VACUUM sweep rewrites pages in
-//! place and keeps even fully-emptied pages in the
-//! chain — `vacuum::sweep_page` — so a once-headed list keeps its
-//! head.)
+//! place and keeps even fully-emptied pages in the chain —
+//! `vacuum::sweep_page` — so a once-headed list keeps its head.)
 //!
 //! ## Concurrency (buffer locking discipline)
 //! The chain walk locks ONE page at a time, exclusively, and
@@ -86,16 +84,15 @@
 //! every `ambuild`/REINDEX, which recounts everything.
 //!
 //! ## Price of the separate bump record (measured, not
-//! restructured)
-//! Keeping the bump its OWN GenericXLog record costs, per clustered
-//! insert: one extra exclusive block-0 buffer lock acquisition
-//! (brief, but every concurrent inserter serializes through it —
-//! block 0 is a cluster-wide point of contention under insert-heavy
-//! load) and one extra WAL record (a one-u32 delta plus
+//! restructured) Keeping the bump its OWN GenericXLog record costs,
+//! per clustered insert: one extra exclusive block-0 buffer lock
+//! acquisition (brief, but every concurrent inserter serializes
+//! through it — block 0 is a cluster-wide point of contention under
+//! insert-heavy load) and one extra WAL record (a one-u32 delta plus
 //! GenericXLog/XLog record headers, ~100 bytes) on top of the
-//! append's own record — i.e. 2 WAL records/insert instead of 1.
-//! The alternative — folding the bump into the append's record (block
-//! 0 + tail [+ fresh] = at most 3 registered pages, still inside
+//! append's own record — i.e. 2 WAL records/insert instead of 1. The
+//! alternative — folding the bump into the append's record (block 0 +
+//! tail [+ fresh] = at most 3 registered pages, still inside
 //! `MAX_GENERIC_XLOG_PAGES` = 4) — would halve the record count and
 //! close the crash-overcount window entirely (bump+append become
 //! atomic), at the cost of holding block 0's exclusive lock for the
@@ -248,10 +245,9 @@ pub(crate) unsafe fn aminsert_local(
             );
             // `total_cmp` ordering (same reasoning as
             // `kmeans::nearest_centroid`): a NaN distance (finite
-            // inputs can overflow to Inf - Inf) must
-            // neither win the assignment (bare
-            // `<` would let a first-slot NaN stick, since nothing
-            // compares less than it) nor panic the
+            // inputs can overflow to Inf - Inf) must neither win the
+            // assignment (bare `<` would let a first-slot NaN stick,
+            // since nothing compares less than it) nor panic the
             // INSERT.
             if best.is_none_or(|(_, _, d)| {
                 dist.total_cmp(&d) == std::cmp::Ordering::Less
@@ -393,11 +389,10 @@ unsafe fn append_to_chain(
         let mut hops = 0u64;
         let mut block = head;
         loop {
-            // Same rationale as
-            // `scan::scan_list`'s identical guard — a corrupt/cyclic
-            // chain must ERROR here, not hold this
-            // record's exclusive page locks
-            // in an uninterruptible spin.
+            // Same rationale as `scan::scan_list`'s identical guard —
+            // a corrupt/cyclic chain must ERROR here, not hold this
+            // record's exclusive page locks in an uninterruptible
+            // spin.
             pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
@@ -451,11 +446,10 @@ unsafe fn append_to_chain(
 
             if list_page.n > 0 && list_page.n < capacity {
                 // In-place append: the arrays sit at fixed offsets
-                // (page layout 2), so only the new
-                // record's slots and the count change: a delta
-                // record, not a page image. The slots
-                // must lie below `pd_lower`: generic WAL zeroes the
-                // hole above it, which would drop the
+                // (page layout 2), so only the new record's slots and
+                // the count change: a delta record, not a page image.
+                // The slots must lie below `pd_lower`: generic WAL
+                // zeroes the hole above it, which would drop the
                 // record with no error.
                 let lower = (*(page as *const pg_sys::PageHeaderData))
                     .pd_lower as usize;
@@ -496,9 +490,8 @@ unsafe fn append_to_chain(
 
             if list_page.n < capacity {
                 // An empty tail (VACUUM emptied it): its arrays are
-                // not laid out yet, so write the page
-                // whole, as `vacuum::sweep_page`'s compaction rewrite
-                // does.
+                // not laid out yet, so write the page whole, as
+                // `vacuum::sweep_page`'s compaction rewrite does.
                 let mut appended = ListBody::with_capacity(
                     has_filter,
                     code_bytes,
@@ -522,40 +515,35 @@ unsafe fn append_to_chain(
             }
 
             // Tail is full: extend the chain. The fresh page is
-            // allocated while still holding the tail's
-            // exclusive lock, so the link (tail.next =
-            // fresh) and the fresh page's contents commit
-            // as ONE record — a concurrent walker can never observe
-            // the link without the linked page's contents
-            // (GenericXLogFinish applies both working
+            // allocated while still holding the tail's exclusive
+            // lock, so the link (tail.next = fresh) and the fresh
+            // page's contents commit as ONE record — a concurrent
+            // walker can never observe the link without the linked
+            // page's contents (GenericXLogFinish applies both working
             // copies before releasing anything).
             //
             // **Allocation goes through `ExtendBufferedRel` WITHOUT
-            // `EB_SKIP_EXTENSION_LOCK`**: the first
-            // cut used `ReadBufferExtended(P_NEW)`, whose PG16+
-            // compat path passes `EB_SKIP_EXTENSION_LOCK`
-            // — preserving the OLD `P_NEW` contract that
-            // the CALLER already holds the relation extension
-            // lock (or is the relation's only possible extender: new
-            // rel, AEL, recovery). `aminsert` runs under
-            // RowExclusiveLock, so none of that holds:
-            // two backends extending DIFFERENT lists'
-            // full tails could both compute the same new block number
-            // (`smgrnblocks` raced), one full-image `PageInit`
-            // erasing the other's just-committed record
-            // and both tails linking the same
+            // `EB_SKIP_EXTENSION_LOCK`**: the first cut used
+            // `ReadBufferExtended(P_NEW)`, whose PG16+ compat path
+            // passes `EB_SKIP_EXTENSION_LOCK` — preserving the OLD
+            // `P_NEW` contract that the CALLER already holds the
+            // relation extension lock (or is the relation's only
+            // possible extender: new rel, AEL, recovery). `aminsert`
+            // runs under RowExclusiveLock, so none of that holds: two
+            // backends extending DIFFERENT lists' full tails could
+            // both compute the same new block number (`smgrnblocks`
+            // raced), one full-image `PageInit` erasing the other's
+            // just-committed record and both tails linking the same
             // block — cross-linked chains. Dropping the skip flag
-            // makes `ExtendBufferedRel` take the relation
-            // extension heavyweight lock around the
-            // block-number assignment itself (released
-            // before it returns); `EB_LOCK_FIRST` hands the page back
-            // already exclusively locked. Holding the TAIL's buffer
-            // lock while acquiring the extension lock is
-            // nbtree's own `_bt_split` -> `_bt_allocbuf`
-            // pattern and cannot deadlock
-            // here: an extension-lock holder only ever touches its
-            // own fresh (unshared) buffer, never another
-            // backend's tail.
+            // makes `ExtendBufferedRel` take the relation extension
+            // heavyweight lock around the block-number assignment
+            // itself (released before it returns); `EB_LOCK_FIRST`
+            // hands the page back already exclusively locked. Holding
+            // the TAIL's buffer lock while acquiring the extension
+            // lock is nbtree's own `_bt_split` -> `_bt_allocbuf`
+            // pattern and cannot deadlock here: an extension-lock
+            // holder only ever touches its own fresh (unshared)
+            // buffer, never another backend's tail.
             let bmr = pg_sys::BufferManagerRelation {
                 rel: index,
                 smgr: std::ptr::null_mut(),

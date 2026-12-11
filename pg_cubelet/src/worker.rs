@@ -125,18 +125,16 @@ pub(crate) fn worker_lock_held() -> bool {
 pub(crate) fn worker_lock_held_for(dbid: pg_sys::Oid) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
-            SELECT
-                EXISTS (
-                    SELECT
-                        1
-                    FROM
-                        pg_catalog.pg_locks
-                    WHERE
-                        locktype = 'advisory'
-                        AND granted
-                        AND objsubid = 2
-                        AND classid = $1
-                        AND objid = $2::int4)
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_locks
+                WHERE
+                    locktype = 'advisory'
+                    AND granted
+                    AND objsubid = 2
+                    AND classid = $1
+                    AND objid = $2::INTEGER
+            )
         "#,
         &[WORKER_LOCK_MAGIC.into(), dbid.into()],
     )
@@ -151,18 +149,16 @@ pub(crate) fn worker_lock_held_for(dbid: pg_sys::Oid) -> bool {
 pub(crate) fn launcher_lock_held() -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
-            SELECT
-                EXISTS (
-                    SELECT
-                        1
-                    FROM
-                        pg_catalog.pg_locks
-                    WHERE
-                        locktype = 'advisory'
-                        AND granted
-                        AND objsubid = 2
-                        AND classid = $1
-                        AND objid = 0)
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_locks
+                WHERE
+                    locktype = 'advisory'
+                    AND granted
+                    AND objsubid = 2
+                    AND classid = $1
+                    AND objid = 0
+            )
         "#,
         &[LAUNCHER_LOCK_MAGIC.into()],
     )
@@ -255,18 +251,17 @@ impl DiscoveryCache {
     }
 }
 
-/// [`Launcher`]'s per-dboid respawn cooldown: once a
-/// database's worker exits (idle timeout, crash, disabled GUC,
-/// dropped extension — anything `reap_dead` observes), the launcher
-/// won't spawn it a fresh one again until `naptime *
-/// NEGATIVE_SCAN_TTL_ROUNDS` has passed. Without this, a worker that
-/// exits on its own idle timeout (`IDLE_EXIT_ROUNDS`) gets respawned
-/// on literally the very next launcher tick — constant spawn/exit
-/// churn that defeats the whole point of the idle exit (freeing the
-/// `max_worker_processes` slot). The trade-off: a scheduled index's
-/// drift is re-checked about every cooldown window while the database
-/// is otherwise idle, which is fine for a threshold meant to
-/// trip at 20-30% drift.
+/// [`Launcher`]'s per-dboid respawn cooldown: once a database's
+/// worker exits (idle timeout, crash, disabled GUC, dropped extension
+/// — anything `reap_dead` observes), the launcher won't spawn it a
+/// fresh one again until `naptime * NEGATIVE_SCAN_TTL_ROUNDS` has
+/// passed. Without this, a worker that exits on its own idle timeout
+/// (`IDLE_EXIT_ROUNDS`) gets respawned on literally the very next
+/// launcher tick — constant spawn/exit churn that defeats the whole
+/// point of the idle exit (freeing the `max_worker_processes` slot).
+/// The trade-off: a scheduled index's drift is re-checked about every
+/// cooldown window while the database is otherwise idle, which is
+/// fine for a threshold meant to trip at 20-30% drift.
 struct RespawnCooldown {
     exited_at: HashMap<pg_sys::Oid, Instant>,
 }
@@ -334,10 +329,8 @@ fn scan_all_databases() -> Vec<pg_sys::Oid> {
         client
             .select(
                 r#"
-                    SELECT
-                        oid::oid AS oid
-                    FROM
-                        pg_catalog.pg_database
+                    SELECT oid::OID AS oid
+                    FROM pg_catalog.pg_database
                     WHERE
                         datallowconn
                         AND NOT datistemplate
@@ -366,10 +359,8 @@ fn explicit_databases(names: &[String]) -> Vec<pg_sys::Oid> {
         client
             .select(
                 r#"
-                    SELECT
-                        oid::oid AS oid
-                    FROM
-                        pg_catalog.pg_database
+                    SELECT oid::OID AS oid
+                    FROM pg_catalog.pg_database
                     WHERE
                         datname = ANY ($1)
                         AND datallowconn
@@ -419,10 +410,7 @@ pub(crate) fn try_take_singleton_lock() -> bool {
         return false;
     }
     Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT
-                pg_catalog.pg_try_advisory_lock($1, $2::int4)
-        "#,
+        "SELECT pg_catalog.pg_try_advisory_lock($1, $2::INTEGER)",
         &[
             WORKER_LOCK_MAGIC.into(),
             unsafe { pg_sys::MyDatabaseId }.into(),
@@ -723,10 +711,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
 /// [`release_launcher_liveness_lock`] releases exactly one.
 fn try_take_launcher_liveness_lock() -> bool {
     Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT
-                pg_catalog.pg_try_advisory_lock($1, 0)
-        "#,
+        "SELECT pg_catalog.pg_try_advisory_lock($1, 0)",
         &[LAUNCHER_LOCK_MAGIC.into()],
     )
     .expect("pg_cubelet: launcher liveness lock attempt failed")
@@ -740,10 +725,7 @@ fn try_take_launcher_liveness_lock() -> bool {
 /// never does; it keeps ticking, disabled, until postmaster shutdown.
 fn release_launcher_liveness_lock() {
     Spi::run_with_args(
-        r#"
-            SELECT
-                pg_catalog.pg_advisory_unlock($1, 0)
-        "#,
+        "SELECT pg_catalog.pg_advisory_unlock($1, 0)",
         &[LAUNCHER_LOCK_MAGIC.into()],
     )
     .expect("pg_cubelet: launcher liveness lock release failed");

@@ -130,36 +130,35 @@ extension_sql!(
 // OWN identity (whatever privilege it already has on
 // `cubelet._maintenance_attempt`/`pg_cubelet. index_maintenance` — no
 // separate grant needed per scheduled index, unlike the alternative
-// of switching identity BEFORE this call, which would force
-// every prospective index owner to hold their own `EXECUTE` grant on
-// this internal function just for their own index to be
-// maintainable). **The REINDEX line alone** runs under a temporary
-// `SET ROLE` to the table's CURRENT owner — resolved fresh
-// every attempt (not the possibly-stale role
-// `cubelet.schedule_maintenance` recorded), so the REINDEX itself
-// goes through Postgres's own ordinary ownership check as if the real
-// owner ran it, never rubber-stamped by the worker's own (typically
-// superuser) identity; `RESET ROLE` restores the worker's identity
-// immediately after, and — since plpgsql wraps this WHOLE body in an
-// implicit subtransaction — a REINDEX failure's `EXCEPTION WHEN
-// OTHERS` catch itself rolls back the `SET ROLE` GUC change too, so
-// the explicit `RESET ROLE` below only needs to cover the success
-// path. `SET search_path` (the function's own option, below) pins
-// name resolution to `pg_catalog`/`pg_temp` for the ENTIRE call,
-// including while switched — closing the same search_path-shadowing
-// hole `am::SecurityDefinerGuard`'s own `RestrictSearchPath` call
-// exists for, and (unlike a plain in-body `SET search_path`)
-// guaranteed by Postgres itself to restore on any exit path, success
-// or error alike.
+// of switching identity BEFORE this call, which would force every
+// prospective index owner to hold their own `EXECUTE` grant on this
+// internal function just for their own index to be maintainable).
+// **The REINDEX line alone** runs under a temporary `SET ROLE` to the
+// table's CURRENT owner — resolved fresh every attempt (not the
+// possibly-stale role `cubelet.schedule_maintenance` recorded), so
+// the REINDEX itself goes through Postgres's own ordinary ownership
+// check as if the real owner ran it, never rubber-stamped by the
+// worker's own (typically superuser) identity; `RESET ROLE` restores
+// the worker's identity immediately after, and — since plpgsql wraps
+// this WHOLE body in an implicit subtransaction — a REINDEX failure's
+// `EXCEPTION WHEN OTHERS` catch itself rolls back the `SET ROLE` GUC
+// change too, so the explicit `RESET ROLE` below only needs to cover
+// the success path. `SET search_path` (the function's own option,
+// below) pins name resolution to `pg_catalog`/`pg_temp` for the
+// ENTIRE call, including while switched — closing the same
+// search_path-shadowing hole `am::SecurityDefinerGuard`'s own
+// `RestrictSearchPath` call exists for, and (unlike a plain in-body
+// `SET search_path`) guaranteed by Postgres itself to restore on any
+// exit path, success or error alike.
 extension_sql!(
     r#"
-        CREATE FUNCTION cubelet._maintenance_attempt (p_index_relid
+        CREATE FUNCTION cubelet._maintenance_attempt(p_index_relid
             oid, p_drift_threshold double precision, OUT reindexed
             boolean, OUT drift_fraction double precision, OUT gone
             boolean, OUT error text)
-        LANGUAGE plpgsql
-        SET search_path = pg_catalog, pg_temp
-        AS $$
+            LANGUAGE plpgsql
+            SET search_path = pg_catalog, pg_temp
+            AS $$
         DECLARE
             d record;
             v_schema name;
@@ -217,7 +216,6 @@ extension_sql!(
             WHEN OTHERS THEN
                 error := SQLERRM;
         END;
-
         $$;
 
         REVOKE EXECUTE ON FUNCTION cubelet._maintenance_attempt (oid,
@@ -283,14 +281,16 @@ pub(crate) fn is_pg_cubelet_am_index(idx: &PgRelation) -> bool {
     }
     Spi::get_one_with_args::<bool>(
         r#"
-            SELECT
-                COALESCE((
-                    SELECT
-                        a.amname = 'cubelet'
-                    FROM pg_catalog.pg_class c
-                    JOIN pg_catalog.pg_am a ON a.oid = c.relam
-                    WHERE
-                        c.oid = $1::oid), FALSE)
+            SELECT COALESCE((
+                SELECT a.amname = 'cubelet'
+                FROM
+                    pg_catalog.pg_class AS c
+                JOIN
+                    pg_catalog.pg_am AS a
+                    ON a.oid = c.relam
+                WHERE
+                    c.oid = $1::OID
+            ), FALSE)
         "#,
         &[idx.oid().into()],
     )
@@ -419,10 +419,9 @@ pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
 
 /// Implements `cubelet.index_format`: `(format_version, readable)` of
 /// `idx`, any pg_cubelet access-method index (one the remote engine
-/// built included). Reads block 0 fresh and never
-/// refuses (`metapage::peek`), so it can diagnose the index every
-/// other call rejects; holds `AccessShareLock`, so a REINDEX finishes
-/// first.
+/// built included). Reads block 0 fresh and never refuses
+/// (`metapage::peek`), so it can diagnose the index every other call
+/// rejects; holds `AccessShareLock`, so a REINDEX finishes first.
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
     if !is_pg_cubelet_am_index(&idx) {
         not_am_index(format!(
@@ -463,11 +462,10 @@ impl Reindexed {
 
 /// Implements `cubelet.index_calibration`: what the build calibrated
 /// for `idx`, any pg_cubelet access-method index (nothing, for one
-/// the remote engine built), and the probe count and pool
-/// its scans use by default
-/// (`metapage::MetaPage::calibration_report`). Needs `SELECT` on the
-/// underlying table, like [`index_drift`]: the numbers describe its
-/// data.
+/// the remote engine built), and the probe count and pool its scans
+/// use by default (`metapage::MetaPage::calibration_report`). Needs
+/// `SELECT` on the underlying table, like [`index_drift`]: the
+/// numbers describe its data.
 #[allow(clippy::type_complexity)]
 pub(crate) fn index_calibration(
     idx: PgRelation
@@ -528,9 +526,8 @@ pub(crate) fn reindex_native_indexes(
 
 /// The schema-qualified names of the native indexes the caller could
 /// REINDEX that are below this build's format, in name order. The
-/// listing is the first half of [`reindex_native_indexes`];
-/// the rebuilds follow it by minutes, so an index can be gone by
-/// then.
+/// listing is the first half of [`reindex_native_indexes`]; the
+/// rebuilds follow it by minutes, so an index can be gone by then.
 pub(crate) fn stale_native_indexes() -> Vec<String> {
     let candidates: Vec<(pg_sys::Oid, String)> =
         Spi::connect(|client| {
@@ -543,16 +540,17 @@ pub(crate) fn stale_native_indexes() -> Vec<String> {
                                 || pg_catalog.quote_ident(c.relname)
                                 AS name
                         FROM
-                            pg_catalog.pg_class c
-                            JOIN pg_catalog.pg_namespace n ON n.oid =
-                                c.relnamespace
-                            JOIN pg_catalog.pg_am a ON a.oid = c.relam
+                            pg_catalog.pg_class AS c
+                        JOIN
+                            pg_catalog.pg_namespace AS n
+                            ON n.oid = c.relnamespace
+                        JOIN
+                            pg_catalog.pg_am AS a
+                            ON a.oid = c.relam
                         WHERE
                             a.amname = 'cubelet'
                             AND c.relkind = 'i'
-                        ORDER BY
-                            n.nspname,
-                            c.relname
+                        ORDER BY n.nspname, c.relname
                     "#,
                     None,
                     &[],
@@ -705,15 +703,12 @@ pub(crate) fn schedule_maintenance(
         r#"
             INSERT INTO cubelet.index_maintenance (index_relid,
                 drift_threshold, scheduled_by)
-                VALUES ($1::oid::regclass, $2, CURRENT_USER::regrole)
-            ON CONFLICT (index_relid)
-                DO UPDATE SET
-                    drift_threshold = EXCLUDED.drift_threshold,
-                    scheduled_by = EXCLUDED.scheduled_by,
-                    queue_parked = FALSE,
-                    parked_reason = NULL,
-                    attempts = 0,
-                    last_error = NULL
+            VALUES
+                ($1::OID::REGCLASS, $2, CURRENT_USER::REGROLE)
+            ON CONFLICT (index_relid) DO UPDATE SET drift_threshold =
+                EXCLUDED.drift_threshold, scheduled_by =
+                EXCLUDED.scheduled_by, queue_parked = FALSE,
+                parked_reason = NULL, attempts = 0, last_error = NULL
         "#,
         &[idx.oid().into(), drift_threshold.into()],
     )
@@ -741,10 +736,9 @@ fn candidates() -> Vec<Candidate> {
             .select(
                 r#"
                     SELECT
-                        index_relid::oid AS index_relid,
+                        index_relid::OID AS index_relid,
                         drift_threshold
-                    FROM
-                        cubelet.index_maintenance
+                    FROM cubelet.index_maintenance
                     WHERE
                         NOT queue_parked
                 "#,
@@ -818,10 +812,8 @@ fn attempt(
         let mut rows = client
             .select(
                 r#"
-                    SELECT
-                        *
-                    FROM
-                        cubelet._maintenance_attempt ($1, $2)
+                    SELECT *
+                    FROM cubelet._maintenance_attempt($1, $2)
                 "#,
                 None,
                 &[index_relid.into(), drift_threshold.into()],
@@ -872,14 +864,13 @@ fn purge_gone(index_relid: pg_sys::Oid) {
         r#"
             WITH d AS (
                 DELETE FROM cubelet.index_maintenance
-                WHERE index_relid::oid = $1::oid
-                RETURNING
-                    1
+                WHERE
+                    index_relid::OID = $1::OID
+                RETURNING 1
             )
-            SELECT
-                count(*)
-            FROM
-                d
+
+            SELECT COUNT(*)
+            FROM d
         "#,
         &[index_relid.into()],
     )
@@ -904,16 +895,14 @@ fn record_failure(
 ) {
     let attempts = Spi::get_one_with_args::<i32>(
         r#"
-            UPDATE
-                cubelet.index_maintenance
+            UPDATE cubelet.index_maintenance
             SET
                 attempts = attempts + 1,
                 last_error = $2,
-                last_checked_at = now()
+                last_checked_at = NOW()
             WHERE
-                index_relid::oid = $1::oid
-            RETURNING
-                attempts
+                index_relid::OID = $1::OID
+            RETURNING attempts
         "#,
         &[index_relid.into(), message.into()],
     )
@@ -926,13 +915,12 @@ fn record_failure(
     if attempts >= crate::MAINTENANCE_MAX_ATTEMPTS.get() {
         Spi::run_with_args(
             r#"
-                UPDATE
-                    cubelet.index_maintenance
+                UPDATE cubelet.index_maintenance
                 SET
                     queue_parked = TRUE,
                     parked_reason = $2
                 WHERE
-                    index_relid::oid = $1::oid
+                    index_relid::OID = $1::OID
             "#,
             &[index_relid.into(), message.into()],
         )
@@ -956,20 +944,16 @@ fn record_success(
     };
     Spi::run_with_args(
         r#"
-            UPDATE
-                cubelet.index_maintenance
+            UPDATE cubelet.index_maintenance
             SET
                 attempts = 0,
                 last_error = NULL,
-                last_checked_at = now(),
+                last_checked_at = NOW(),
                 last_drift_fraction = $2,
-                last_maintained_at = CASE WHEN $3 THEN
-                    now()
-                ELSE
-                    last_maintained_at
-                END
+                last_maintained_at = CASE WHEN $3 THEN NOW() ELSE
+                    last_maintained_at END
             WHERE
-                index_relid::oid = $1::oid
+                index_relid::OID = $1::OID
         "#,
         &[
             index_relid.into(),
@@ -1046,15 +1030,13 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
             .select(
                 r#"
                     SELECT
-                        index_relid::oid AS index_relid,
+                        index_relid::OID AS index_relid,
                         drift_threshold,
                         queue_parked,
                         last_error,
                         last_maintained_at
-                    FROM
-                        cubelet.index_maintenance
-                    ORDER BY
-                        index_relid::oid
+                    FROM cubelet.index_maintenance
+                    ORDER BY index_relid::OID
                 "#,
                 None,
                 &[],
@@ -1133,14 +1115,12 @@ fn live_drift(
 ) -> (String, Option<(i64, i64, f64)>) {
     let exists = Spi::get_one_with_args::<bool>(
         r#"
-            SELECT
-                EXISTS (
-                    SELECT
-                        1
-                    FROM
-                        pg_catalog.pg_class
-                    WHERE
-                        oid = $1::oid)
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_class
+                WHERE
+                    oid = $1::OID
+            )
         "#,
         &[index_relid.into()],
     )
@@ -1209,8 +1189,7 @@ mod tests {
     #[test]
     fn drift_from_counts_empty_index_is_zero_drift_not_nan() {
         // total_vectors == 0 and inserted_since_build == 0 (a freshly
-        // built, still-empty index) must never divide by
-        // zero.
+        // built, still-empty index) must never divide by zero.
         assert_eq!(drift_from_counts(0, 0), (0, 0, 0.0));
     }
 

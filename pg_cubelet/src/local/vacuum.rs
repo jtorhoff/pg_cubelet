@@ -1,20 +1,19 @@
-//! `ambulkdelete`'s body (maintenance = O(churn) by
-//! construction). Before this module existed, `ambulkdelete` was a
-//! documented no-op (`am.rs`'s old rustdoc: "a no-op is safe... stale
-//! list-page entries just become
-//! candidates [that a heap fetch] naturally drops"). That was wrong
-//! in one specific, serious way: **VACUUM doesn't just mark heap
-//! tuples dead, it can also physically truncate trailing all-dead
-//! heap pages** (`lazy_truncate_heap` in vacuumlazy.c). A stale
-//! index-resident TID pointing at a now-truncated-away block makes
-//! `table_index_fetch_tuple` — `local::scan`'s `fetch_vector_by_tid`
-//! — raise a hard `ERROR` ("could not read block N in file... it is
-//! out of range"), not just return "not found": once that
-//! happens, EVERY subsequent scan that happens to probe the list
-//! containing that stale TID breaks, permanently, until a `REINDEX`
-//! clears it. A no-op `ambulkdelete` guarantees this eventually
-//! happens on any table with both ongoing churn and enough deletes to
-//! make VACUUM's truncation path fire.
+//! `ambulkdelete`'s body (maintenance = O(churn) by construction).
+//! Before this module existed, `ambulkdelete` was a documented no-op
+//! (`am.rs`'s old rustdoc: "a no-op is safe... stale list-page
+//! entries just become candidates [that a heap fetch] naturally
+//! drops"). That was wrong in one specific, serious way: **VACUUM
+//! doesn't just mark heap tuples dead, it can also physically
+//! truncate trailing all-dead heap pages** (`lazy_truncate_heap` in
+//! vacuumlazy.c). A stale index-resident TID pointing at a
+//! now-truncated-away block makes `table_index_fetch_tuple` —
+//! `local::scan`'s `fetch_vector_by_tid` — raise a hard `ERROR`
+//! ("could not read block N in file... it is out of range"), not just
+//! return "not found": once that happens, EVERY subsequent scan that
+//! happens to probe the list containing that stale TID breaks,
+//! permanently, until a `REINDEX` clears it. A no-op `ambulkdelete`
+//! guarantees this eventually happens on any table with both ongoing
+//! churn and enough deletes to make VACUUM's truncation path fire.
 //!
 //! The fix: an O(churn) **linear list-page sweep**. Every list page
 //! gets visited exactly once per `VACUUM` (unavoidable — a dead TID
@@ -186,9 +185,8 @@ pub(crate) unsafe fn read_list_heads(
         let mut hops = 0u64;
         let mut block = meta.centroid_dir_start;
         while block != INVALID_BLOCK {
-            // Same rationale as
-            // `scan::scan_list`'s identical guard — this walks the
-            // SAME centroid-directory page chain
+            // Same rationale as `scan::scan_list`'s identical guard —
+            // this walks the SAME centroid-directory page chain
             // `scan::cached_directory` does.
             pgrx::check_for_interrupts();
             hops += 1;
@@ -222,8 +220,7 @@ pub(crate) unsafe fn read_list_heads(
                 Ok(dir_page) => dir_page,
                 Err(problem) => {
                     // Unlock/release before erroring — see
-                    // `scan::cached_directory`'s identical
-                    // comment.
+                    // `scan::cached_directory`'s identical comment.
                     pg_sys::UnlockReleaseBuffer(buffer);
                     crate::errors::corrupt!(
                         index,
@@ -264,9 +261,8 @@ pub(crate) unsafe fn read_list_heads(
 /// so callers can walk the chain without re-reading anything already
 /// extracted here. A filtered (format v3) page's per-record filter
 /// value/null arrays are compacted right along with the codes/norms/
-/// TIDs — a surviving record's filter value must survive the
-/// sweep byte-identical, or every later filtered scan silently
-/// misfilters.
+/// TIDs — a surviving record's filter value must survive the sweep
+/// byte-identical, or every later filtered scan silently misfilters.
 unsafe fn sweep_page(
     index: pg_sys::Relation,
     block: pg_sys::BlockNumber,
@@ -285,19 +281,17 @@ unsafe fn sweep_page(
             std::ptr::null_mut(),
         );
         // Exclusive from the start (not share-then-upgrade): this may
-        // need to rewrite the page it just read. Local
-        // `aminsert` is a real concurrent writer (VACUUM's
-        // ShareUpdateExclusiveLock does NOT
-        // block RowExclusiveLock inserts): the per-page exclusive
-        // buffer lock is what serializes the two — each page
-        // rewrite (this sweep's compaction, insert's tail
-        // append) is atomic under its lock, insert
-        // never unlinks or relinks existing pages (chains are
-        // append-only: `next_block` only ever goes INVALID ->
-        // valid, at the tail), and a record appended behind
-        // the sweep's position is by definition a
-        // freshly-inserted, live tuple — missed by THIS sweep,
-        // collected by the next, exactly like any AM whose
+        // need to rewrite the page it just read. Local `aminsert` is
+        // a real concurrent writer (VACUUM's ShareUpdateExclusiveLock
+        // does NOT block RowExclusiveLock inserts): the per-page
+        // exclusive buffer lock is what serializes the two — each
+        // page rewrite (this sweep's compaction, insert's tail
+        // append) is atomic under its lock, insert never unlinks or
+        // relinks existing pages (chains are append-only:
+        // `next_block` only ever goes INVALID -> valid, at the tail),
+        // and a record appended behind the sweep's position is by
+        // definition a freshly-inserted, live tuple — missed by THIS
+        // sweep, collected by the next, exactly like any AM whose
         // inserts race a VACUUM.
         pg_sys::LockBuffer(
             buffer,
@@ -425,14 +419,12 @@ pub(crate) unsafe fn debug_list_pages(
             let mut hops: u64 = 0;
             while block != INVALID_BLOCK {
                 // Defensive cycle guard: a corrupt chain must produce
-                // an ERROR here, not an unkillable
-                // infinite loop inside a diagnostic
-                // whose whole purpose is inspecting corruption —
-                // bounded by the relation's own block count, not the
-                // much
-                // looser `u64::from(INVALID_BLOCK)` this used to use,
-                // and cancellable via
-                // `check_for_interrupts()` besides.
+                // an ERROR here, not an unkillable infinite loop
+                // inside a diagnostic whose whole purpose is
+                // inspecting corruption — bounded by the relation's
+                // own block count, not the much looser
+                // `u64::from(INVALID_BLOCK)` this used to use, and
+                // cancellable via `check_for_interrupts()` besides.
                 pgrx::check_for_interrupts();
                 hops += 1;
                 if hops > max_hops {

@@ -10,11 +10,10 @@
 //! Walsh-Hadamard transform (Ailon & Chazelle, the fast
 //! Johnson-Lindenstrauss transform, STOC 2006), repeated with fresh
 //! signs (the `HD1 HD2 HD3` blocks of Yu et al., Orthogonal random
-//! features, NeurIPS 2016), with a permutation between rounds
-//! (Le, Sarlos & Smola, Fastfood, ICML 2013) and `H_64` per 64-block
-//! so that `D` need not be a power of two. Orthonormal by
-//! construction; that it spreads structured inputs is what the tests
-//! check.
+//! features, NeurIPS 2016), with a permutation between rounds (Le,
+//! Sarlos & Smola, Fastfood, ICML 2013) and `H_64` per 64-block so
+//! that `D` need not be a power of two. Orthonormal by construction;
+//! that it spreads structured inputs is what the tests check.
 //!
 //! The construction is on-disk format (never stored, regenerated from
 //! the metapage seed, pinned by the golden tests): scalar f32, fixed

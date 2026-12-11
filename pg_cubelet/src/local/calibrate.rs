@@ -9,10 +9,9 @@
 //! the rescore's own `exact_distance`; each probe count is scanned
 //! once with the scan's `Scorer`, which serves every pool because the
 //! rescore is exact. A pair must reach the target plus
-//! [`CALIB_OFFSET`], and the winner's probe count is then
-//! bisected toward the grid value below it. Counts stay integers
-//! until the last comparison, so the result is the same for any
-//! worker count.
+//! [`CALIB_OFFSET`], and the winner's probe count is then bisected
+//! toward the grid value below it. Counts stay integers until the
+//! last comparison, so the result is the same for any worker count.
 
 use std::{collections::BTreeSet, sync::OnceLock, thread};
 
@@ -1761,9 +1760,8 @@ mod tests {
     }
 
     /// `total_cmp` puts a NaN with the sign bit set before every
-    /// number: the truth must rank it last, as the scan does, or
-    /// an overflowing row is the true neighbour of every sample
-    /// query.
+    /// number: the truth must rank it last, as the scan does, or an
+    /// overflowing row is the true neighbour of every sample query.
     #[test]
     fn the_truth_ranks_a_nan_after_every_number_whatever_its_sign() {
         let mut nearest = Nearest::default();

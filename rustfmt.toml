@@ -9,8 +9,8 @@ single_line_if_else_max_width = 0    # AllowShortIfStatementsOnASingleLine: Neve
 reorder_imports = false              # SortIncludes: Enabled: false
 reorder_modules = false
 
-# Nightly only (stable rustfmt warns and ignores these). The tree is
-# formatted to match them; CI checks with stable.
+# Nightly only (stable rustfmt warns and ignores these): format with
+# `cargo +nightly fmt`, as CI checks.
 blank_lines_upper_bound = 2          # MaxEmptyLinesToKeep: keeps 2, never inserts
 comment_width = 70
 wrap_comments = true

@@ -1860,9 +1860,8 @@ mod block_tests {
         for lanes in [16usize, 32, 64] {
             for rows in [2usize, 32, 256, 510, 512, 514, 1030, 1536] {
                 // Entry 0 of every table is 0, the others 63: a zero
-                // byte adds nothing, so the lanes
-                // that hold none sum to 0 next to the ones that hold
-                // only 0xFF.
+                // byte adds nothing, so the lanes that hold none sum
+                // to 0 next to the ones that hold only 0xFF.
                 let lut: Vec<u8> = (0..rows * 32)
                     .map(|i| {
                         if i % 16 == 0 {

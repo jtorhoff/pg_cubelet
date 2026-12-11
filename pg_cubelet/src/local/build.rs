@@ -96,11 +96,10 @@ unsafe extern "C-unwind" fn collect_build_callback(
 ) {
     unsafe {
         // NULL vectors are skipped entirely — nothing to cluster or
-        // score them against (matches `am::aminsert`'s own
-        // NULL handling). A NULL FILTER value is the
-        // opposite: the row is fully indexed (it must
-        // appear in unfiltered scans) and merely never matches an
-        // equality scankey (`fnull` below).
+        // score them against (matches `am::aminsert`'s own NULL
+        // handling). A NULL FILTER value is the opposite: the row is
+        // fully indexed (it must appear in unfiltered scans) and
+        // merely never matches an equality scankey (`fnull` below).
         if *isnull {
             return;
         }
@@ -184,20 +183,19 @@ pub(crate) unsafe fn ambuild_local(
     filter: Option<FilterSpec>,
 ) -> (f64, f64) {
     // Dim-cap validation (Part A quick win #3) — REGARDLESS of row
-    // count, unlike the pre-existing check this replaces (which
-    // only ran once the build had already decided NOT to go flat,
-    // i.e. only for tables at or above `small_n_threshold`). A
-    // small table that starts flat today can still cross into IVF
-    // mode on a later `REINDEX` once it grows past that
-    // threshold, and that future build would hit this exact
-    // page-layout constraint then — surfacing it here, at CREATE
-    // INDEX time, on every build regardless of size, means the
-    // error is discoverable up front instead of on some future
-    // maintenance REINDEX. Checked before the (potentially large)
-    // heap scan below, too, so a doomed build fails
-    // without paying for it. See `pages::max_centroid_dimension`'s
-    // own docs for the exact page-format constraint this
-    // enforces.
+    // count, unlike the pre-existing check this replaces (which only
+    // ran once the build had already decided NOT to go flat, i.e.
+    // only for tables at or above `small_n_threshold`). A small table
+    // that starts flat today can still cross into IVF mode on a later
+    // `REINDEX` once it grows past that threshold, and that future
+    // build would hit this exact page-layout constraint then —
+    // surfacing it here, at CREATE INDEX time, on every build
+    // regardless of size, means the error is discoverable up front
+    // instead of on some future maintenance REINDEX. Checked before
+    // the (potentially large) heap scan below, too, so a doomed build
+    // fails without paying for it. See
+    // `pages::max_centroid_dimension`'s own docs for the exact
+    // page-format constraint this enforces.
     if pages::dir_entries_per_page(dim as usize) == 0 {
         crate::errors::limit(format!(
             "pg_cubelet: local mode supports at most {} dimensions \
@@ -753,9 +751,8 @@ fn assign_rows_parallel(
             })
             .collect();
         // Ascending chunk order (`.chunks` + a same-order `.map`
-        // above) — reproduces `collected`'s own row order
-        // exactly, regardless of `parallelism`/thread
-        // scheduling.
+        // above) — reproduces `collected`'s own row order exactly,
+        // regardless of `parallelism`/thread scheduling.
         let mut all = Assigned::with_capacity(
             collected.len(),
             pages::code_bytes(rotation.dim()),

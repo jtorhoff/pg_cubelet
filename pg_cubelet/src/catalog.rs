@@ -33,16 +33,16 @@ pub(crate) fn pgvector_namespace() -> Result<String, String> {
     // `Spi::get_one` reports as an `InvalidPosition` error.
     Spi::get_one::<String>(
         r#"
-            SELECT
-                (
-                    SELECT
-                        n.nspname::text
-                    FROM
-                        pg_catalog.pg_extension e
-                        JOIN pg_catalog.pg_namespace n ON n.oid =
-                            e.extnamespace
-                    WHERE
-                        e.extname = 'vector')
+            SELECT (
+                SELECT n.nspname::TEXT
+                FROM
+                    pg_catalog.pg_extension AS e
+                JOIN
+                    pg_catalog.pg_namespace AS n
+                    ON n.oid = e.extnamespace
+                WHERE
+                    e.extname = 'vector'
+            )
         "#,
     )
     .expect("pg_cubelet: pgvector namespace query failed")
@@ -63,14 +63,12 @@ pub(crate) fn pgvector_namespace() -> Result<String, String> {
 pub(crate) fn extension_version(name: &str) -> Option<String> {
     Spi::get_one_with_args::<String>(
         r#"
-            SELECT
-                (
-                    SELECT
-                        e.extversion::text
-                    FROM
-                        pg_catalog.pg_extension e
-                    WHERE
-                        e.extname = $1)
+            SELECT (
+                SELECT e.extversion::TEXT
+                FROM pg_catalog.pg_extension AS e
+                WHERE
+                    e.extname = $1
+            )
         "#,
         &[name.into()],
     )
@@ -84,19 +82,19 @@ pub(crate) fn all_columns(relid: pg_sys::Oid) -> Vec<ColumnCatalog> {
             .select(
                 r#"
                     SELECT
-                        a.attname::text AS name,
+                        a.attname::TEXT AS name,
                         a.attnum,
-                        t.typname::text AS type_name
+                        t.typname::TEXT AS type_name
                     FROM
-                        pg_catalog.pg_attribute a
-                        JOIN pg_catalog.pg_type t ON t.oid =
-                            a.atttypid
+                        pg_catalog.pg_attribute AS a
+                    JOIN
+                        pg_catalog.pg_type AS t
+                        ON t.oid = a.atttypid
                     WHERE
-                        a.attrelid = $1::oid
+                        a.attrelid = $1::OID
                         AND a.attnum > 0
                         AND NOT a.attisdropped
-                    ORDER BY
-                        a.attnum
+                    ORDER BY a.attnum
                 "#,
                 None,
                 &[relid.into()],
@@ -123,19 +121,19 @@ pub(crate) fn column_type(
 ) -> Option<String> {
     Spi::get_one_with_args::<String>(
         r#"
-            SELECT
-                (
-                    SELECT
-                        t.typname::text
-                    FROM
-                        pg_catalog.pg_attribute a
-                        JOIN pg_catalog.pg_type t ON t.oid =
-                            a.atttypid
-                    WHERE
-                        a.attrelid = $1::oid
-                        AND a.attname = $2
-                        AND a.attnum > 0
-                        AND NOT a.attisdropped)
+            SELECT (
+                SELECT t.typname::TEXT
+                FROM
+                    pg_catalog.pg_attribute AS a
+                JOIN
+                    pg_catalog.pg_type AS t
+                    ON t.oid = a.atttypid
+                WHERE
+                    a.attrelid = $1::OID
+                    AND a.attname = $2
+                    AND a.attnum > 0
+                    AND NOT a.attisdropped
+            )
         "#,
         &[relid.into(), column.into()],
     )
@@ -150,17 +148,15 @@ pub(crate) fn column_storage(
 ) -> Option<char> {
     Spi::get_one_with_args::<String>(
         r#"
-            SELECT
-                (
-                    SELECT
-                        a.attstorage::text
-                    FROM
-                        pg_catalog.pg_attribute a
-                    WHERE
-                        a.attrelid = $1::oid
-                        AND a.attname = $2
-                        AND a.attnum > 0
-                        AND NOT a.attisdropped)
+            SELECT (
+                SELECT a.attstorage::TEXT
+                FROM pg_catalog.pg_attribute AS a
+                WHERE
+                    a.attrelid = $1::OID
+                    AND a.attname = $2
+                    AND a.attnum > 0
+                    AND NOT a.attisdropped
+            )
         "#,
         &[relid.into(), column.into()],
     )
@@ -178,12 +174,10 @@ pub(crate) fn vector_dimension(
 ) -> i32 {
     Spi::get_one_with_args::<i32>(
         r#"
-            SELECT
-                a.atttypmod
-            FROM
-                pg_catalog.pg_attribute a
+            SELECT a.atttypmod
+            FROM pg_catalog.pg_attribute AS a
             WHERE
-                a.attrelid = $1::oid
+                a.attrelid = $1::OID
                 AND a.attname = $2
                 AND a.attnum > 0
                 AND NOT a.attisdropped
@@ -247,14 +241,15 @@ pub(crate) fn resolve_table_name(
             .select(
                 r#"
                     SELECT
-                        n.nspname::text AS schema_name,
-                        c.relname::text AS table_name
+                        n.nspname::TEXT AS schema_name,
+                        c.relname::TEXT AS table_name
                     FROM
-                        pg_catalog.pg_class c
-                        JOIN pg_catalog.pg_namespace n ON n.oid =
-                            c.relnamespace
+                        pg_catalog.pg_class AS c
+                    JOIN
+                        pg_catalog.pg_namespace AS n
+                        ON n.oid = c.relnamespace
                     WHERE
-                        c.oid = $1::oid
+                        c.oid = $1::OID
                 "#,
                 None,
                 &[relid.into()],
@@ -273,11 +268,8 @@ pub(crate) fn resolve_table_name(
 /// outside the executor's ACL check.
 pub(crate) fn has_select_privilege(relid: pg_sys::Oid) -> bool {
     Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT
-                pg_catalog.has_table_privilege(CURRENT_USER, $1::oid,
-                    'SELECT')
-        "#,
+        "SELECT pg_catalog.has_table_privilege(CURRENT_USER, \
+         $1::OID, 'SELECT')",
         &[relid.into()],
     )
     .expect("pg_cubelet: has_table_privilege query failed")

@@ -38,16 +38,15 @@
 //!
 //! `amgettuple` has no visibility into the query's `LIMIT`. Growing
 //! anything mid-scan — probing more lists, or exact-rescoring further
-//! down an already-ranked pool —
-//! risks discovering a candidate whose *true* distance undercuts a
-//! row already handed to the executor, silently breaking the "results
-//! actually sorted by true distance" guarantee (once a tuple is
-//! returned, it can never be un-returned). The only way to guarantee
-//! that never happens is to fix the candidate pool *once* (this
-//! module's `nprobe`, resolved at build time and stored in the
-//! metapage — never widened mid-scan) and fully resolve true
-//! distances for the portion of it this scan will ever return
-//! before returning the first row.
+//! down an already-ranked pool — risks discovering a candidate whose
+//! *true* distance undercuts a row already handed to the executor,
+//! silently breaking the "results actually sorted by true distance"
+//! guarantee (once a tuple is returned, it can never be un-returned).
+//! The only way to guarantee that never happens is to fix the
+//! candidate pool *once* (this module's `nprobe`, resolved at build
+//! time and stored in the metapage — never widened mid-scan) and
+//! fully resolve true distances for the portion of it this scan will
+//! ever return before returning the first row.
 //!
 //! Concretely: `nprobe` lists are probed once; every candidate in
 //! them is scored by its RaBitQ estimate (one rotation of the query,
@@ -204,10 +203,9 @@ use super::{
 /// and the probe count). Both default to a sentinel meaning "no
 /// override, use what the build put in the metapage/reloptions";
 /// setting either lets `SET` (session-, or even query-scoped via `SET
-/// LOCAL`) sweep the knob across a whole benchmark run
-/// with zero `REINDEX`s. Not a substitute for real `LIMIT`
-/// propagation (no such `IndexAmRoutine` hook exists — see
-/// `ASSUMED_TOP_K`'s own rustdoc).
+/// LOCAL`) sweep the knob across a whole benchmark run with zero
+/// `REINDEX`s. Not a substitute for real `LIMIT` propagation (no such
+/// `IndexAmRoutine` hook exists — see `ASSUMED_TOP_K`'s own rustdoc).
 static RESCORE_MULTIPLIER_OVERRIDE: GucSetting<i32> =
     GucSetting::<i32>::new(0);
 /// `SHOW cubelet.scan_fraction`'s default — overrides the probe count
@@ -669,8 +667,7 @@ enum FilterState {
     /// index with no filter column).
     None,
     /// `filter_col = <value>`: match records whose stored filter
-    /// value satisfies the predicate (`recheck`: see
-    /// [`Predicate`]).
+    /// value satisfies the predicate (`recheck`: see [`Predicate`]).
     Match(Predicate),
     /// Structurally unsatisfiable keys (`= NULL`, or two conflicting
     /// equalities) — return nothing, exactly.
@@ -788,9 +785,8 @@ pub(crate) struct LocalScanState {
     /// Boxed: it dwarfs the rest of the state.
     cont: Option<Box<IvfCont>>,
     /// `auto`: what the scan needs to go on as `relaxed_order` once
-    /// the executor drains the first batch (`off`'s); `None`
-    /// under every other setting, on the complete paths and once
-    /// started.
+    /// the executor drains the first batch (`off`'s); `None` under
+    /// every other setting, on the complete paths and once started.
     restart: Option<Box<Restart>>,
 }
 
@@ -848,23 +844,20 @@ pub(crate) unsafe fn amgettuple(
                 let heap = (*scan).heapRelation;
                 let snapshot = (*scan).xs_snapshot;
                 let meta = metapage::read(index);
-                // Every path below indexes into per-record data
-                // sized by `meta.dim` (the rotation's padding, the
-                // exact- distance loops, the flat
-                // bootstrap's heap vectors) with no
-                // bounds check of its own — in a release build,
-                // the distance kernels' `debug_assert_eq!(a.len(),
-                // b.len())` compiles out entirely, so
-                // a mismatched query would either
-                // panic (debug) or silently truncate to the shorter
-                // length and score garbage (release), neither of
-                // which is an error a caller could
-                // act on. Checked once, here, before any
-                // scan path runs — mirrors pgvector's own
-                // `vector_l2_ops` etc. distance
-                // functions, which raise exactly this message
-                // (`vector.c`) for a query vector of the wrong
-                // dimension.
+                // Every path below indexes into per-record data sized
+                // by `meta.dim` (the rotation's padding, the exact-
+                // distance loops, the flat bootstrap's heap vectors)
+                // with no bounds check of its own — in a release
+                // build, the distance kernels'
+                // `debug_assert_eq!(a.len(), b.len())` compiles out
+                // entirely, so a mismatched query would either panic
+                // (debug) or silently truncate to the shorter length
+                // and score garbage (release), neither of which is an
+                // error a caller could act on. Checked once, here,
+                // before any scan path runs — mirrors pgvector's own
+                // `vector_l2_ops` etc. distance functions, which
+                // raise exactly this message (`vector.c`) for a query
+                // vector of the wrong dimension.
                 if query.len() != meta.dim as usize {
                     crate::errors::bad_data(format!(
                         "pg_cubelet: different vector dimensions {} \
@@ -902,9 +895,8 @@ pub(crate) unsafe fn amgettuple(
                     }
                     (FilterState::MatchNothing, false) => {
                         // Trivially exact: nothing can match.
-                        // Recorded as L
-                        // (the exact mode) for the observability
-                        // helper.
+                        // Recorded as L (the exact mode) for the
+                        // observability helper.
                         record_scan_mode(MODE_L);
                         Vec::new()
                     }
@@ -949,9 +941,8 @@ pub(crate) unsafe fn amgettuple(
                 // int filters and unfiltered scans are exact.
                 (*scan).xs_recheck = state.recheck;
                 // See module docstring: the scan never hands Postgres
-                // an order-by value to reorder
-                // against — our own sort is already
-                // exact for whatever subset we return.
+                // an order-by value to reorder against — our own sort
+                // is already exact for whatever subset we return.
                 (*scan).xs_recheckorderby = false;
                 return true;
             }
@@ -1244,17 +1235,16 @@ unsafe fn exact_scan_all(
         pg_sys::table_endscan(sscan);
 
         // `total_cmp`, not `partial_cmp().expect(...)`: a NaN
-        // distance — reachable from an engineered query
-        // vector containing `Inf`/`-Inf` (finite `f32` inputs
-        // can still combine into a NaN distance, e.g.
-        // `Inf - Inf` inside a squared-L2 sum) — must never abort the
-        // whole scan. `total_cmp` gives every `f32` a real
-        // total order (NaN sorts as the single largest value,
-        // per IEEE 754's totalOrder predicate), so a NaN-scored row
-        // simply sorts last — never higher-ranked than a
-        // genuinely-scored one, and trivially dropped by any
-        // `LIMIT`/rescore-pool cut same as an
-        // ordinary low-ranked candidate.
+        // distance — reachable from an engineered query vector
+        // containing `Inf`/`-Inf` (finite `f32` inputs can still
+        // combine into a NaN distance, e.g. `Inf - Inf` inside a
+        // squared-L2 sum) — must never abort the whole scan.
+        // `total_cmp` gives every `f32` a real total order (NaN sorts
+        // as the single largest value, per IEEE 754's totalOrder
+        // predicate), so a NaN-scored row simply sorts last — never
+        // higher-ranked than a genuinely-scored one, and trivially
+        // dropped by any `LIMIT`/rescore-pool cut same as an ordinary
+        // low-ranked candidate.
         out.sort_by(|a, b| a.1.total_cmp(&b.1));
         out
     }
@@ -1294,10 +1284,9 @@ pub(crate) struct CachedDirectory {
 
 impl CachedDirectory {
     /// Entry `i`'s centroid. Alignment: the payload base is
-    /// MAXALIGN'd (`MemoryContextAlloc`) plus
-    /// `size_of::<AmCache>()` (a multiple of 8 — `MetaPage` holds
-    /// a `u64`), and the stride is a multiple of 4, so
-    /// every centroid span is f32-aligned.
+    /// MAXALIGN'd (`MemoryContextAlloc`) plus `size_of::<AmCache>()`
+    /// (a multiple of 8 — `MetaPage` holds a `u64`), and the stride
+    /// is a multiple of 4, so every centroid span is f32-aligned.
     pub(crate) unsafe fn centroid(
         &self,
         i: usize,
@@ -1360,15 +1349,13 @@ pub(crate) unsafe fn cached_directory(
         let stride = cached_dir_stride(dim);
         // checked_mul/checked_add, not a plain `*`/`+`:
         // `meta.n_lists` is bounded by `metapage::read`'s own
-        // validation by the time it reaches here, but this
-        // allocation is the one place a bound miss anywhere
-        // upstream would turn straight into
-        // an out-of-bounds/wildly-oversized `palloc` — fail with a
-        // clear corruption error instead of wrapping into an
-        // undersized buffer (or panicking with a generic
-        // overflow message) on any platform/build.
-        // The rotated centroids sit after the directory entries, at a
-        // fixed offset.
+        // validation by the time it reaches here, but this allocation
+        // is the one place a bound miss anywhere upstream would turn
+        // straight into an out-of-bounds/wildly-oversized `palloc` —
+        // fail with a clear corruption error instead of wrapping into
+        // an undersized buffer (or panicking with a generic overflow
+        // message) on any platform/build. The rotated centroids sit
+        // after the directory entries, at a fixed offset.
         let overflow = || -> ! {
             crate::errors::corrupt!(
                 index,
@@ -1452,11 +1439,10 @@ pub(crate) unsafe fn cached_directory(
                 Ok(dir_page) => dir_page,
                 Err(problem) => {
                     // Unlock/release BEFORE erroring (matches
-                    // `metapage::read`'s own unknown-version
-                    // branch): an `error!()` raised while holding
-                    // this buffer's lock/pin leaves it
-                    // for the resource owner to force-release at
-                    // abort instead.
+                    // `metapage::read`'s own unknown-version branch):
+                    // an `error!()` raised while holding this
+                    // buffer's lock/pin leaves it for the resource
+                    // owner to force-release at abort instead.
                     pg_sys::UnlockReleaseBuffer(buffer);
                     crate::errors::corrupt!(
                         index,
@@ -1536,10 +1522,9 @@ pub(crate) unsafe fn cached_directory(
 
 /// The estimator's per-scan state: the query as the metric scores it,
 /// its rotation, the kernel and one reusable [`QueryPrep`]. Built
-/// once per scan; [`prepare`](Self::prepare) refills the
-/// prep for each probed list. Owned (nothing points into the
-/// relcache), so an iterative scan can keep it between `amgettuple`
-/// calls.
+/// once per scan; [`prepare`](Self::prepare) refills the prep for
+/// each probed list. Owned (nothing points into the relcache), so an
+/// iterative scan can keep it between `amgettuple` calls.
 pub(crate) struct Scorer {
     metric: Metric,
     seed: u64,
@@ -1725,14 +1710,12 @@ unsafe fn scan_list(
         let mut hops = 0u64;
         let mut block = head_block;
         while block != INVALID_BLOCK {
-            // A corrupt/cyclic chain must
-            // ERROR, not spin the backend forever inside an
-            // uninterruptible
-            // loop — `check_for_interrupts()` keeps a long (bounded,
-            // but possibly slow against a huge index)
-            // walk cancellable, and the hop count itself
-            // is the hard backstop for an actually-cyclic
-            // chain.
+            // A corrupt/cyclic chain must ERROR, not spin the backend
+            // forever inside an uninterruptible loop —
+            // `check_for_interrupts()` keeps a long (bounded, but
+            // possibly slow against a huge index) walk cancellable,
+            // and the hop count itself is the hard backstop for an
+            // actually-cyclic chain.
             pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
@@ -1873,12 +1856,11 @@ unsafe fn fetch_vector_into(
             as usize;
         if vdim != out.len() {
             // A same-column heap value can't legitimately differ from
-            // the index's dimension (typmod-enforced) —
-            // corrupt data deserves an error, not a
-            // silent skip that reads as "deleted row". The row is
-            // at fault, not the index, so the hint names the row: the
-            // version found (`tid_mut`), not the HOT
-            // chain's root, whose ctid may name no row.
+            // the index's dimension (typmod-enforced) — corrupt data
+            // deserves an error, not a silent skip that reads as
+            // "deleted row". The row is at fault, not the index, so
+            // the hint names the row: the version found (`tid_mut`),
+            // not the HOT chain's root, whose ctid may name no row.
             let heap = pgrx::PgRelation::from_pg((*fetch).rel);
             let table = pgrx::spi::quote_qualified_identifier(
                 heap.namespace(),
@@ -2013,11 +1995,10 @@ unsafe fn rescore_candidates(
             })
             .collect();
         // `nan_last`, never `partial_cmp().expect(...)`: a NaN exact
-        // distance sorts last (whatever its sign), not an
-        // aborted scan. Equal distances (f32 repeats at this scale)
-        // go by TID, so the order does not depend on the
-        // order the candidates were fetched in (the early stop
-        // changes it).
+        // distance sorts last (whatever its sign), not an aborted
+        // scan. Equal distances (f32 repeats at this scale) go by
+        // TID, so the order does not depend on the order the
+        // candidates were fetched in (the early stop changes it).
         rows.sort_by(|a, b| {
             nan_last(a.1, b.1).then_with(|| {
                 pgrx::itemptr::item_pointer_get_both(a.0)
@@ -2057,8 +2038,7 @@ struct IvfCont {
     /// Rows exact-rescored per batch ([`effective_pool`]).
     pool: usize,
     /// `cubelet.max_scan_tuples`: no batch starts once this many
-    /// rows have been rescored, and a slice is cut to what is
-    /// left.
+    /// rows have been rescored, and a slice is cut to what is left.
     cap: u64,
     rescored: u64,
     /// A batch was served: every later slice is cut to what the cap
@@ -2118,18 +2098,16 @@ impl IvfCont {
             // Score ALL centroids exactly — cheap: n_lists is
             // O(sqrt(row count)), never the full dataset. Empty lists
             // (`list_head == INVALID_BLOCK`, from build-time k-means
-            // leaving a centroid memberless) are filtered
-            // out BEFORE ranking: they used to be ranked
-            // and could consume `take(nprobe)` slots while
-            // contributing zero candidates — at nprobe=1 an empty
-            // list whose centroid happened to rank first
-            // would eat the entire probe budget and
-            // return NOTHING. Filtering first means every
-            // probe slot goes to a list that actually holds records —
-            // strictly better coverage at identical cost.
-            // (`nprobe` itself stays a fraction of the
-            // TOTAL directory size, so the probed FRACTION of
-            // real data can only grow.)
+            // leaving a centroid memberless) are filtered out BEFORE
+            // ranking: they used to be ranked and could consume
+            // `take(nprobe)` slots while contributing zero candidates
+            // — at nprobe=1 an empty list whose centroid happened to
+            // rank first would eat the entire probe budget and return
+            // NOTHING. Filtering first means every probe slot goes to
+            // a list that actually holds records — strictly better
+            // coverage at identical cost. (`nprobe` itself stays a
+            // fraction of the TOTAL directory size, so the probed
+            // FRACTION of real data can only grow.)
             let mut ranked_lists: Vec<(usize, f32)> = (0..directory
                 .n_entries)
                 .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
@@ -2145,9 +2123,8 @@ impl IvfCont {
                 })
                 .collect();
             // `total_cmp` (see `exact_scan_all`'s comment): a NaN
-            // centroid distance ranks that centroid last
-            // for probing rather than aborting the scan
-            // outright.
+            // centroid distance ranks that centroid last for probing
+            // rather than aborting the scan outright.
             ranked_lists.sort_by(|a, b| a.1.total_cmp(&b.1));
 
             let nprobe = effective_nprobe(
@@ -2290,10 +2267,9 @@ impl IvfCont {
             }
             self.past_first = true;
             // Only the slice's membership matters (it is rescored and
-            // re-sorted below), so partition in O(n)
-            // rather than sort. `nan_last`: a
-            // NaN estimate lands on the worse side instead of
-            // panicking.
+            // re-sorted below), so partition in O(n) rather than
+            // sort. `nan_last`: a NaN estimate lands on the worse
+            // side instead of panicking.
             if take > 0 && take < left {
                 self.cands[from..]
                     .select_nth_unstable_by(take - 1, |a, b| {

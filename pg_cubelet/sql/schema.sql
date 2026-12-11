@@ -419,7 +419,6 @@ AS $$
             WHEN OTHERS THEN
                 error := SQLERRM;
         END;
-
         $$;
 
 REVOKE execute ON FUNCTION cubelet._maintenance_attempt(

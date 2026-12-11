@@ -552,11 +552,8 @@ fn fetch(
         return Err(missing());
     }
     let may_use_schema = Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT
-                pg_catalog.has_schema_privilege($1::oid, $2::oid,
-                    'USAGE')
-        "#,
+        "SELECT pg_catalog.has_schema_privilege($1::OID, $2::OID, \
+         'USAGE')",
         &[owner.into(), namespace.into()],
     )
     .expect("pg_cubelet: has_schema_privilege failed")
@@ -618,12 +615,10 @@ fn fetch(
     }
     let rows = Spi::get_one_with_args::<f32>(
         r#"
-            SELECT
-                c.reltuples
-            FROM
-                pg_catalog.pg_class c
+            SELECT c.reltuples
+            FROM pg_catalog.pg_class AS c
             WHERE
-                c.oid = $1::oid
+                c.oid = $1::OID
         "#,
         &[relid.into()],
     )
@@ -648,11 +643,8 @@ fn fetch(
     let column =
         choose_column(&name, &columns, spec.column.as_deref(), dim)?;
     let may_select = Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT
-                pg_catalog.has_column_privilege($1::oid, $2::oid, $3,
-                    'SELECT')
-        "#,
+        "SELECT pg_catalog.has_column_privilege($1::OID, $2::OID, \
+         $3, 'SELECT')",
         &[owner.into(), relid.into(), column.name.as_str().into()],
     )
     .expect("pg_cubelet: has_column_privilege failed")
@@ -673,16 +665,11 @@ fn fetch(
     // with it.
     Spi::run(&format!(
         r#"
-            SELECT
-                pg_catalog.set_config('lock_timeout', (
-                        CASE WHEN s.setting::int = 0
-                            OR s.setting::int > {LOCK_WAIT_MS} THEN
-                            {LOCK_WAIT_MS}
-                        ELSE
-                            s.setting::int
-                        END)::text, TRUE)
-            FROM
-                pg_catalog.pg_settings s
+            SELECT pg_catalog.set_config('lock_timeout', (CASE WHEN
+                s.setting::INTEGER = 0 OR s.setting::INTEGER >
+                {LOCK_WAIT_MS} THEN {LOCK_WAIT_MS} ELSE
+                s.setting::INTEGER END)::TEXT, TRUE)
+            FROM pg_catalog.pg_settings AS s
             WHERE
                 s.name = 'lock_timeout'
         "#
@@ -725,16 +712,14 @@ fn count_past_cap(
 ) -> bool {
     let counted = Spi::get_one::<i64>(&format!(
         r#"
-            SELECT
-                pg_catalog.count(*)
+            SELECT pg_catalog.count(*)
             FROM (
-                SELECT
-                    1
-                FROM
-                    {table}
+                SELECT 1
+                FROM {table}
                 WHERE
                     {col} IS NOT NULL
-                LIMIT {cap}) s
+                LIMIT {cap}
+            ) AS s
         "#,
         col = quote_identifier(column),
         cap = MAX_ROWS as i64 + 1,
@@ -753,19 +738,17 @@ fn columns_of(
             .select(
                 r#"
                     SELECT
-                        a.attname::text AS name,
+                        a.attname::TEXT AS name,
                         pg_catalog.format_type(a.atttypid, NULL) AS
                             type_name,
                         a.atttypmod AS typmod,
-                        a.atttypid = $2::oid AS is_vector
-                    FROM
-                        pg_catalog.pg_attribute a
+                        a.atttypid = $2::OID AS is_vector
+                    FROM pg_catalog.pg_attribute AS a
                     WHERE
-                        a.attrelid = $1::oid
+                        a.attrelid = $1::OID
                         AND a.attnum > 0
                         AND NOT a.attisdropped
-                    ORDER BY
-                        a.attnum
+                    ORDER BY a.attnum
                 "#,
                 None,
                 &[relid.into(), indexed_type.into()],
@@ -811,24 +794,23 @@ fn read(
     let col = quote_identifier(column);
     let sql = format!(
         r#"
-            SELECT
-                d.q
-            FROM ( SELECT DISTINCT ON (s.h)
+            SELECT d.q
+            FROM (
+                SELECT DISTINCT ON (s.h)
                     s.q,
                     s.h
                 FROM (
                     SELECT
                         {col} AS q,
                         pg_catalog.hashtextextended(
-                            {col}::pg_catalog.text, $1) AS h
-                    FROM
-                        {table}
+                            {col}::PG_CATALOG.TEXT, $1) AS h
+                    FROM {table}
                     WHERE
-                        {col} IS NOT NULL) s
-                ORDER BY
-                    s.h) d
-            ORDER BY
-                d.h
+                        {col} IS NOT NULL
+                ) AS s
+                ORDER BY s.h
+            ) AS d
+            ORDER BY d.h
             LIMIT {limit}
         "#
     );

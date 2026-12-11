@@ -198,12 +198,11 @@ impl FilterKind {
     }
 
     /// Converts one non-NULL datum OF THIS KIND'S OWN TYPE to the
-    /// stored `i64` filter value — used at build time
-    /// (`build.rs`'s collect callback) and by the flat scan
-    /// path's live-heap filter check; the scankey side (whose
-    /// right-hand type can differ cross-type — e.g. `int8col =
-    /// 5::int4`) goes through `scan.rs`'s own subtype-aware
-    /// conversion instead.
+    /// stored `i64` filter value — used at build time (`build.rs`'s
+    /// collect callback) and by the flat scan path's live-heap filter
+    /// check; the scankey side (whose right-hand type can differ
+    /// cross-type — e.g. `int8col = 5::int4`) goes through
+    /// `scan.rs`'s own subtype-aware conversion instead.
     ///
     /// # Safety
     /// `d` must be a valid, non-NULL datum of the Postgres type this
@@ -257,8 +256,7 @@ unsafe fn hash_text_datum(d: pg_sys::Datum) -> i64 {
         );
         pg_sys::pfree(cstr as *mut std::ffi::c_void);
         // If detoasting made a fresh copy, free that too (matches how
-        // core code pairs PG_DETOAST_DATUM with
-        // PG_FREE_IF_COPY).
+        // core code pairs PG_DETOAST_DATUM with PG_FREE_IF_COPY).
         if detoasted != d.cast_mut_ptr::<pg_sys::varlena>() {
             pg_sys::pfree(detoasted as *mut std::ffi::c_void);
         }
@@ -371,8 +369,7 @@ struct MetaPageV2Raw {
     _pad0: u8,
     /// Which `heap`'s attribute number holds the indexed vector
     /// column — needed at scan time (exact-rescore, small-N
-    /// bootstrap) to pull the raw vector back out of a heap
-    /// tuple.
+    /// bootstrap) to pull the raw vector back out of a heap tuple.
     heap_attnum: i32,
     dim: u32,
     n_lists: u32,
@@ -392,11 +389,10 @@ struct MetaPageV2Raw {
     /// [`INVALID_BLOCK`] when `is_flat` (no clustering at all).
     centroid_dir_start: u32,
     /// Rows appended by local `aminsert` since the last `ambuild` —
-    /// the stats-staleness counter (the "appended-since-build"
-    /// drift metric). Updated in place via
-    /// [`bump_inserted_on_page`], read fresh
-    /// via [`read_inserted_count_fresh`] — never maintained through
-    /// the `rd_amcache`d view, which goes stale the moment
+    /// the stats-staleness counter (the "appended-since-build" drift
+    /// metric). Updated in place via [`bump_inserted_on_page`], read
+    /// fresh via [`read_inserted_count_fresh`] — never maintained
+    /// through the `rd_amcache`d view, which goes stale the moment
     /// anyone inserts.
     inserted_since_build: u32,
     /// Format 3: the RaBitQ rotation's round count (0 below format 3
@@ -414,11 +410,10 @@ struct MetaPageV2Raw {
     calib_recall_bits: u32,
     target_recall_bits: u32,
     /// Sized so the struct has NO tail padding (56 param bytes, 28
-    /// reserved and the 4-byte `format_version` make 88, a
-    /// multiple of the u64-driven 8-byte alignment): `write`
-    /// copies the whole struct into a WAL-logged page, and tail
-    /// padding would be uninitialized stack bytes leaking to
-    /// disk.
+    /// reserved and the 4-byte `format_version` make 88, a multiple
+    /// of the u64-driven 8-byte alignment): `write` copies the whole
+    /// struct into a WAL-logged page, and tail padding would be
+    /// uninitialized stack bytes leaking to disk.
     _reserved: [u32; 2],
     /// The index format (module docs): zero in a 0.9 page, which
     /// reads as 1.
@@ -902,12 +897,11 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
         let page = pg_sys::BufferGetPage(buffer);
         let contents = pg_sys::PageGetContents(page);
         // `read_unaligned` throughout (matching `write`'s
-        // `write_unaligned`) rather than a direct
-        // dereference: nothing here actually depends on
-        // `contents` being 8-byte aligned (it always is, in practice,
-        // since `PageHeaderData` is 24 bytes and buffers are
-        // MAXALIGN'd), but nor should correctness silently
-        // ride on that fact holding forever.
+        // `write_unaligned`) rather than a direct dereference:
+        // nothing here actually depends on `contents` being 8-byte
+        // aligned (it always is, in practice, since `PageHeaderData`
+        // is 24 bytes and buffers are MAXALIGN'd), but nor should
+        // correctness silently ride on that fact holding forever.
         let version =
             std::ptr::read_unaligned(contents as *const u32);
 
@@ -929,10 +923,9 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                 MetaPage {
                     mode: Mode::Remote,
                     // Never read: an index the remote engine built is
-                    // refused before its metric
-                    // matters — `Metric::L2` is an inert
-                    // placeholder, not a semantically meaningful
-                    // default.
+                    // refused before its metric matters —
+                    // `Metric::L2` is an inert placeholder, not a
+                    // semantically meaningful default.
                     metric: Metric::L2,
                     is_flat: false,
                     heap_attnum: 0,
@@ -1103,31 +1096,28 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
         // downstream consumer of `dim`/`n_lists`/`code_bits`
         // (`scan::cached_directory`'s allocation and copy loop,
         // `vacuum::read_list_heads`, the page readers' code-byte
-        // sizing, etc.) trusts these fields to be exactly
-        // what `ambuild` would have written — a bit-flipped
-        // or otherwise corrupted page could claim, say,
-        // `n_lists = u32::MAX`, which would then drive a
-        // wildly out-of-bounds allocation or copy somewhere
-        // downstream instead of erroring HERE, at the one
-        // place every reader already funnels through. Bounded
-        // by the same ceilings the `n_lists`
-        // reloption enforces at CREATE INDEX time (see
-        // `options::MAX_N_LISTS`'s own rustdoc), by
-        // `pages::max_centroid_dimension`'s page-format-derived cap
-        // and, for a format-3 native index, by the codec this
-        // build writes — a value outside these was never
-        // legitimately written by this build, regardless of
+        // sizing, etc.) trusts these fields to be exactly what
+        // `ambuild` would have written — a bit-flipped or otherwise
+        // corrupted page could claim, say, `n_lists = u32::MAX`,
+        // which would then drive a wildly out-of-bounds allocation or
+        // copy somewhere downstream instead of erroring HERE, at the
+        // one place every reader already funnels through. Bounded by
+        // the same ceilings the `n_lists` reloption enforces at
+        // CREATE INDEX time (see `options::MAX_N_LISTS`'s own
+        // rustdoc), by `pages::max_centroid_dimension`'s
+        // page-format-derived cap and, for a format-3 native index,
+        // by the codec this build writes — a value outside these was
+        // never legitimately written by this build, regardless of
         // version.
         validate_untrusted_fields(index, &result);
 
         // `rd_indexcxt`: the index relcache entry's own long-lived
-        // context, specifically earmarked for exactly this
-        // kind of AM-private build-time cache (and, like
-        // `rd_amcache` itself, cleared whenever the entry is
-        // invalidated — see this function's own rustdoc).
-        // Directory starts uncached (`dir_entries = 0`);
-        // `scan::cached_directory` upgrades the payload in place on
-        // the first clustered scan.
+        // context, specifically earmarked for exactly this kind of
+        // AM-private build-time cache (and, like `rd_amcache` itself,
+        // cleared whenever the entry is invalidated — see this
+        // function's own rustdoc). Directory starts uncached
+        // (`dir_entries = 0`); `scan::cached_directory` upgrades the
+        // payload in place on the first clustered scan.
         let cached = pg_sys::MemoryContextAlloc(
             (*index).rd_indexcxt,
             std::mem::size_of::<AmCache>(),
@@ -1328,11 +1318,10 @@ pub(crate) fn old_format_message(
     }
 }
 
-const OLD_FORMAT_HINT: &str = "native indexes built by an older \
-                               format or page layout are offline \
-                               until REINDEX; \
-                               cubelet.reindex_native_indexes() \
-                               rebuilds them all";
+const OLD_FORMAT_HINT: &str =
+    "native indexes built by an older format or page layout are \
+     offline until REINDEX; cubelet.reindex_native_indexes() \
+     rebuilds them all";
 
 /// Raises `55000` for a native index older than this build reads: its
 /// codes are in a layout this build cannot score (scans, inserts and
@@ -1884,11 +1873,10 @@ unsafe fn test_write_bytes(
 /// the metapage buffer's exclusive lock. Read-modify-write on the
 /// page bytes themselves, NEVER through the `rd_amcache`d
 /// [`MetaPage`]: the cache is per-backend and frozen at fill time, so
-/// counting through it would silently collapse any number of
-/// inserts into "cached value + 1". The exclusive buffer lock is what
-/// makes concurrent inserters' increments serialize correctly.
-/// Returns the NEW count (the caller's flat-mode transition warning
-/// needs it).
+/// counting through it would silently collapse any number of inserts
+/// into "cached value + 1". The exclusive buffer lock is what makes
+/// concurrent inserters' increments serialize correctly. Returns the
+/// NEW count (the caller's flat-mode transition warning needs it).
 ///
 /// Version-dispatched like [`read`]: v2 and v3 store the field at
 /// different offsets (the raw structs above), and a v1 page can never

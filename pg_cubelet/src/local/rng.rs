@@ -144,8 +144,7 @@ mod tests {
     #[test]
     fn domain_separation_decorrelates_same_seed() {
         // The exact bug scenario: consumers fed the SAME metapage
-        // `seed` value — must no longer draw identical
-        // sequences.
+        // `seed` value — must no longer draw identical sequences.
         let draws = |domain: u64| -> Vec<u64> {
             let mut rng = SplitMix64::for_domain(42, domain);
             (0..10).map(|_| rng.next_u64()).collect()

@@ -104,31 +104,29 @@ impl KMeans {
     /// Generic over `V: AsRef<[f32]>` rather than requiring
     /// `&[Vec<f32>]` specifically: `build::ambuild_local` used to
     /// `.clone()` its entire `collected` row set into a fresh
-    /// `Vec<Vec<f32>>` just to satisfy this signature — an O(N *
-    /// dim) copy of the whole table on every build,
-    /// wholly wasted, since [`KMeans::train`] never needed to OWN the
-    /// vectors, only to borrow them. Its caller now passes a
-    /// `&[&[f32]]` of borrows straight into `collected` instead —
-    /// `&[f32]` trivially satisfies `AsRef<[f32]>` too, so
-    /// `train`'s own tests (`&[Vec<f32>]`) keep working
-    /// unchanged. Also requires `V: Sync` (new
-    /// with `parallelism`): the assign/update phases below share
-    /// `vectors` read-only across scoped worker threads
+    /// `Vec<Vec<f32>>` just to satisfy this signature — an O(N * dim)
+    /// copy of the whole table on every build, wholly wasted, since
+    /// [`KMeans::train`] never needed to OWN the vectors, only to
+    /// borrow them. Its caller now passes a `&[&[f32]]` of borrows
+    /// straight into `collected` instead — `&[f32]` trivially
+    /// satisfies `AsRef<[f32]>` too, so `train`'s own tests
+    /// (`&[Vec<f32>]`) keep working unchanged. Also requires `V:
+    /// Sync` (new with `parallelism`): the assign/update phases below
+    /// share `vectors` read-only across scoped worker threads
     /// (`options::build_parallelism`'s own rustdoc) — trivially
     /// satisfied by both `&[f32]` and `Vec<f32>`.
     ///
     /// `parallelism` (`0` = strictly serial; `N` = up to `N` scoped
     /// `std::thread` workers — see [`assign_step`]/[`update_step`])
-    /// is a pure CPU-budget knob: it must NEVER change the
-    /// trained centroids for a fixed `(seed, vectors, dim,
-    /// n_lists, metric)` — see `UPDATE_CHUNK_SIZE`'s own rustdoc
-    /// for the mechanism that guarantees this (fixed-size
-    /// chunking + fixed chunk-order reduction, independent
-    /// of `parallelism` itself). Every Postgres call
-    /// (`palloc`/`elog`/SPI) stays on the CALLER's thread;
-    /// nothing in [`assign_step`]/ [`update_step`]'s worker
-    /// closures ever touches `pg_sys` — required for spawning
-    /// bare OS threads safely from inside a Postgres backend (see
+    /// is a pure CPU-budget knob: it must NEVER change the trained
+    /// centroids for a fixed `(seed, vectors, dim, n_lists, metric)`
+    /// — see `UPDATE_CHUNK_SIZE`'s own rustdoc for the mechanism that
+    /// guarantees this (fixed-size chunking + fixed chunk-order
+    /// reduction, independent of `parallelism` itself). Every
+    /// Postgres call (`palloc`/`elog`/SPI) stays on the CALLER's
+    /// thread; nothing in [`assign_step`]/ [`update_step`]'s worker
+    /// closures ever touches `pg_sys` — required for spawning bare OS
+    /// threads safely from inside a Postgres backend (see
     /// `build.rs`'s module docs for why that's the hard constraint).
     pub(crate) fn train<V: AsRef<[f32]> + Sync>(
         vectors: &[V],
@@ -143,8 +141,7 @@ impl KMeans {
             "pg_cubelet: k-means needs at least one vector"
         );
         // Sample (without replacement, via a partial Fisher-Yates
-        // over indices) at most MAX_SAMPLE_SIZE training
-        // points.
+        // over indices) at most MAX_SAMPLE_SIZE training points.
         let sample_size = vectors.len().min(MAX_SAMPLE_SIZE);
         let mut indices: Vec<usize> = (0..vectors.len()).collect();
         // `for_domain`, not `new` — see `rng::domain`'s own rustdoc:
@@ -159,10 +156,9 @@ impl KMeans {
         let n_lists = clamp_n_lists(n_lists, sample_size);
 
         // Random-subset initialization: pick n_lists distinct sample
-        // points. (These `n_lists` — O(sqrt(N)) — copies are
-        // the only ones this function makes; seeding
-        // centroids necessarily needs owned storage to mutate
-        // in place below.)
+        // points. (These `n_lists` — O(sqrt(N)) — copies are the only
+        // ones this function makes; seeding centroids necessarily
+        // needs owned storage to mutate in place below.)
         let mut centroids: Vec<Vec<f32>> = sample_idx[..n_lists]
             .iter()
             .map(|&i| vectors[i].as_ref().to_vec())
@@ -200,16 +196,14 @@ impl KMeans {
             {
                 if count == 0 {
                     // Empty cluster: reinitialize to a fresh random
-                    // sample point rather than
-                    // leaving a dead, never-probeable
-                    // centroid (standard Lloyd's-algorithm degeneracy
-                    // fix). Always sequential, on
-                    // the caller's own thread — this
+                    // sample point rather than leaving a dead,
+                    // never-probeable centroid (standard
+                    // Lloyd's-algorithm degeneracy fix). Always
+                    // sequential, on the caller's own thread — this
                     // reads the RNG's single, already-serial stream
-                    // and the just-merged
-                    // (parallelism-invariant) `counts`, so it
-                    // stays deterministic regardless of `parallelism`
-                    // too.
+                    // and the just-merged (parallelism-invariant)
+                    // `counts`, so it stays deterministic regardless
+                    // of `parallelism` too.
                     let idx = sample_idx[rng
                         .next_bounded(sample_size as u32)
                         as usize];
@@ -249,12 +243,11 @@ fn nearest_centroid(
         .enumerate()
         .map(|(i, c)| (i, exact_distance(metric, v, c)))
         // `total_cmp`, never `partial_cmp().expect` (the build-path
-        // completion of the scan-path fix): a
-        // large-magnitude — still finite, pgvector-accepted — vector
-        // can overflow to Inf inside the distance arithmetic
-        // and produce NaN (e.g. Inf - Inf in squared-L2), and
-        // a panic here aborts the whole CREATE INDEX. IEEE
-        // totalOrder sorts NaN last, so a poisoned
+        // completion of the scan-path fix): a large-magnitude — still
+        // finite, pgvector-accepted — vector can overflow to Inf
+        // inside the distance arithmetic and produce NaN (e.g. Inf -
+        // Inf in squared-L2), and a panic here aborts the whole
+        // CREATE INDEX. IEEE totalOrder sorts NaN last, so a poisoned
         // distance never wins the assignment and never errors the
         // build.
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
@@ -299,10 +292,9 @@ fn partial_shuffle(
 /// across threads, each slot's value is identical to what a
 /// single-threaded pass would have written there. `parallelism <= 1`
 /// (including the `0` "serial fallback" case) skips `thread::scope`
-/// entirely — not just an optimization: it's what makes the
-/// serial path trivially, definitionally consistent with any parallel
-/// one (same loop body, same order, just not handed to worker
-/// threads).
+/// entirely — not just an optimization: it's what makes the serial
+/// path trivially, definitionally consistent with any parallel one
+/// (same loop body, same order, just not handed to worker threads).
 fn assign_step<V: AsRef<[f32]> + Sync>(
     assignment: &mut [usize],
     sample_idx: &[usize],
@@ -587,13 +579,12 @@ mod tests {
         assert_eq!(km.centroids.len(), 2);
     }
 
-    /// The bug this replaced, at the scale that actually
-    /// triggers it: `vectors.len() > MAX_SAMPLE_SIZE` (so
-    /// `sample_size < vectors.len()`) with a requested `n_lists`
-    /// in between the two — running `KMeans::train` itself at
-    /// this scale is far too slow for a test, so this exercises
-    /// the clamp arithmetic directly instead (see
-    /// `clamp_n_lists`'s own rustdoc).
+    /// The bug this replaced, at the scale that actually triggers it:
+    /// `vectors.len() > MAX_SAMPLE_SIZE` (so `sample_size <
+    /// vectors.len()`) with a requested `n_lists` in between the two
+    /// — running `KMeans::train` itself at this scale is far too slow
+    /// for a test, so this exercises the clamp arithmetic directly
+    /// instead (see `clamp_n_lists`'s own rustdoc).
     #[test]
     fn clamp_n_lists_bounds_to_sample_size_not_vector_count() {
         assert_eq!(
@@ -613,17 +604,15 @@ mod tests {
     }
 
     /// A larger fixture than [`make_clustered_data`] — big enough
-    /// (well past [`UPDATE_CHUNK_SIZE`]'s 2048) that
-    /// `update_step` actually exercises multiple chunks and a
-    /// real combine, not the trivial single-chunk case every
-    /// other test in this file hits by construction
-    /// (all tiny fixtures). Used only by the parallelism-determinism
-    /// tests below — a plain, fast `#[test]` (no
-    /// `#[pg_test]`/Postgres needed), the cheap first line of
+    /// (well past [`UPDATE_CHUNK_SIZE`]'s 2048) that `update_step`
+    /// actually exercises multiple chunks and a real combine, not the
+    /// trivial single-chunk case every other test in this file hits
+    /// by construction (all tiny fixtures). Used only by the
+    /// parallelism-determinism tests below — a plain, fast `#[test]`
+    /// (no `#[pg_test]`/Postgres needed), the cheap first line of
     /// defense before `lib.rs`'s full end-to-end,
     /// byte-identical-index proof
-    /// (`am_local_build_parallelism_is_byte_
-    /// identical_to_serial`).
+    /// (`am_local_build_parallelism_is_byte_ identical_to_serial`).
     fn make_larger_clustered_data(seed: u64) -> Vec<Vec<f32>> {
         let mut rng = SplitMix64::new(seed);
         let n_clusters = 16;
@@ -694,12 +683,11 @@ mod tests {
     }
 
     /// `update_step`/`assign_step`'s own unit-level check, isolated
-    /// from `KMeans::train`'s iteration loop: a fixed
-    /// `assignment` reduced at `parallelism = 0` vs `4` must
-    /// yield byte-identical `(sums, counts)` —
-    /// the exact mechanism `UPDATE_CHUNK_SIZE`'s rustdoc describes,
-    /// pinned directly rather than only observed transitively
-    /// through converged centroids.
+    /// from `KMeans::train`'s iteration loop: a fixed `assignment`
+    /// reduced at `parallelism = 0` vs `4` must yield byte-identical
+    /// `(sums, counts)` — the exact mechanism `UPDATE_CHUNK_SIZE`'s
+    /// rustdoc describes, pinned directly rather than only observed
+    /// transitively through converged centroids.
     #[test]
     fn update_step_reduction_is_parallelism_invariant() {
         let data = make_larger_clustered_data(99);

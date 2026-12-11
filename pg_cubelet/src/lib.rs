@@ -207,15 +207,14 @@ mod cubelet {
     /// Diagnostic: every list page of a clustered pg_cubelet index —
     /// `(list_idx, blkno, next_blkno, n_records, tids)`, one row per
     /// page, `tids` rendered exactly like `ctid::text`
-    /// (`'(block,offset)'`) so chain contents can be
-    /// joined/EXCEPTed against the heap's own ctids in plain SQL.
-    /// `next_blkno = -1` marks a chain tail. Read-only (share
-    /// locks); a flat index reports zero rows (it stores no list
-    /// pages). Added for the concurrent-insert drill's
-    /// chain-integrity assertions (no block in two chains, chain
-    /// TIDs == heap TIDs) and generally useful for support triage
-    /// — hence a permanent `_`-prefixed function, not a test-only
-    /// one.
+    /// (`'(block,offset)'`) so chain contents can be joined/EXCEPTed
+    /// against the heap's own ctids in plain SQL. `next_blkno = -1`
+    /// marks a chain tail. Read-only (share locks); a flat index
+    /// reports zero rows (it stores no list pages). Added for the
+    /// concurrent-insert drill's chain-integrity assertions (no block
+    /// in two chains, chain TIDs == heap TIDs) and generally useful
+    /// for support triage — hence a permanent `_`-prefixed function,
+    /// not a test-only one.
     #[pg_extern]
     fn _debug_local_list_pages(
         index: PgRelation
@@ -229,18 +228,16 @@ mod cubelet {
             name!(tids, Vec<String>),
         ),
     > {
-        // Without this, `index` could be ANY
-        // relation the caller can name (regclass needs no privilege
-        // beyond knowing the name/oid — `pg_class` rows are
-        // publicly visible by default) — `metapage::read`
-        // would happily interpret block 0 of a plain heap
-        // table/other-AM index as a metapage, and its
+        // Without this, `index` could be ANY relation the caller can
+        // name (regclass needs no privilege beyond knowing the
+        // name/oid — `pg_class` rows are publicly visible by default)
+        // — `metapage::read` would happily interpret block 0 of a
+        // plain heap table/other-AM index as a metapage, and its
         // unknown-version error path used to echo the raw 4 bytes it
-        // found there back to the caller. Checking the AM
-        // first means that path is now only ever reachable
-        // against a genuine (corrupt) pg_cubelet index, never
-        // an arbitrary relation this caller may have no read access
-        // to at all.
+        // found there back to the caller. Checking the AM first means
+        // that path is now only ever reachable against a genuine
+        // (corrupt) pg_cubelet index, never an arbitrary relation
+        // this caller may have no read access to at all.
         if !crate::maintain::is_pg_cubelet_am_index(&index) {
             crate::errors::SqlError::new(
                 PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
@@ -374,19 +371,18 @@ mod cubelet {
     }
 
     /// Rebuilds the pg_cubelet indexes below this build's on-disk
-    /// format (every index built by pg_pinecone 0.9.0 or earlier:
-    /// its 0.10 RaBitQ codes are format 3) and returns each with its
-    /// outcome: `rebuilt`, or `skipped` if the index was dropped
-    /// or renamed since the listing (a rebuild takes minutes, so
-    /// one can be). Those indexes are offline (scans and inserts
-    /// raise 55000 `REINDEX it`, the planner avoids them) until
-    /// rebuilt; this runs the `REINDEX INDEX` for each, as the
-    /// caller, for the indexes whose table the caller owns (or any,
-    /// for a superuser). `dry_run => true` only lists them,
-    /// outcome `stale`. A second call returns no rows. A
-    /// blocking, plain REINDEX per index: about 4 minutes per million
-    /// 768-d rows. One transaction: the rebuilt indexes stay
-    /// locked until the call returns.
+    /// format (every index built by pg_pinecone 0.9.0 or earlier: its
+    /// 0.10 RaBitQ codes are format 3) and returns each with its
+    /// outcome: `rebuilt`, or `skipped` if the index was dropped or
+    /// renamed since the listing (a rebuild takes minutes, so one can
+    /// be). Those indexes are offline (scans and inserts raise 55000
+    /// `REINDEX it`, the planner avoids them) until rebuilt; this
+    /// runs the `REINDEX INDEX` for each, as the caller, for the
+    /// indexes whose table the caller owns (or any, for a superuser).
+    /// `dry_run => true` only lists them, outcome `stale`. A second
+    /// call returns no rows. A blocking, plain REINDEX per index:
+    /// about 4 minutes per million 768-d rows. One transaction: the
+    /// rebuilt indexes stay locked until the call returns.
     #[pg_extern]
     fn reindex_native_indexes(
         dry_run: default!(bool, false)
@@ -420,12 +416,11 @@ mod cubelet {
     }
 
     /// Builds a pg_cubelet index on `tbl.col`: `CREATE INDEX ...
-    /// USING cubelet (col <opclass>)`, the operator class picked
-    /// from `metric` (`cosine`, `l2` or `ip`). `filter_column` makes
-    /// the index `(col, filter_column)`: `smallint`, `integer`,
-    /// `bigint`, `text` or `varchar`, the one equality key a scan
-    /// pushes down. `index_name` defaults to
-    /// `<table>_<col>_cubelet_idx`.
+    /// USING cubelet (col <opclass>)`, the operator class picked from
+    /// `metric` (`cosine`, `l2` or `ip`). `filter_column` makes the
+    /// index `(col, filter_column)`: `smallint`, `integer`, `bigint`,
+    /// `text` or `varchar`, the one equality key a scan pushes down.
+    /// `index_name` defaults to `<table>_<col>_cubelet_idx`.
     #[pg_extern]
     fn create_index(
         tbl: PgRelation,
@@ -516,41 +511,39 @@ mod tests {
             client
                 .select(
                     r#"
-                        SELECT
-                            kind || ' ' || name AS object
+                        SELECT kind || ' ' || name AS object
                         FROM (
                             SELECT
                                 'function' AS kind,
-                                p.oid::regprocedure::text AS name,
+                                p.oid::REGPROCEDURE::TEXT AS name,
                                 obj_description(p.oid, 'pg_proc') AS
                                     comment
                             FROM
-                                pg_catalog.pg_proc p
-                                JOIN pg_catalog.pg_namespace n ON
-                                    n.oid = p.pronamespace
+                                pg_catalog.pg_proc AS p
+                            JOIN
+                                pg_catalog.pg_namespace AS n
+                                ON n.oid = p.pronamespace
                             WHERE
                                 n.nspname = 'cubelet'
-                                AND
-                            LEFT (p.proname,
-                                1) <> '_'
-                        UNION ALL
-                        SELECT
-                            'relation',
-                            c.relname::text,
-                            obj_description(c.oid, 'pg_class')
-                        FROM
-                            pg_catalog.pg_class c
-                            JOIN pg_catalog.pg_namespace n ON n.oid =
-                                c.relnamespace
+                                AND LEFT(p.proname, 1) <> '_'
+                            UNION ALL
+                            SELECT
+                                'relation',
+                                c.relname::TEXT,
+                                obj_description(c.oid, 'pg_class')
+                            FROM
+                                pg_catalog.pg_class AS c
+                            JOIN
+                                pg_catalog.pg_namespace AS n
+                                ON n.oid = c.relnamespace
+                            WHERE
+                                n.nspname = 'cubelet'
+                                AND c.relkind IN ('r', 'v', 'm')
+                                AND LEFT(c.relname, 1) <> '_'
+                        ) AS o
                         WHERE
-                            n.nspname = 'cubelet'
-                            AND c.relkind IN ('r', 'v', 'm')
-                            AND
-                            LEFT (c.relname,
-                                1) <> '_') o
-                        WHERE
-                            coalesce(btrim(comment), '') = '' ORDER BY
-                                1
+                            COALESCE(btrim(comment), '') = ''
+                        ORDER BY 1
                     "#,
                     None,
                     &[],
@@ -569,11 +562,8 @@ mod tests {
              comments.rs and the upgrade script): {missing:?}"
         );
         let doctor = Spi::get_one::<String>(
-            r#"
-                SELECT
-                    obj_description('cubelet.doctor()'::regprocedure,
-                        'pg_proc')
-            "#,
+            "SELECT obj_description('cubelet.doctor()'\
+             ::REGPROCEDURE, 'pg_proc')",
         )
         .expect("obj_description")
         .expect("doctor has a comment");
@@ -583,15 +573,16 @@ mod tests {
         );
         let commented = Spi::get_one::<i64>(
             r#"
-                SELECT
-                    count(*)
+                SELECT COUNT(*)
                 FROM
-                    pg_catalog.pg_description d
-                    JOIN pg_catalog.pg_proc p ON p.oid = d.objoid
-                        AND d.classoid =
-                            'pg_catalog.pg_proc'::regclass
-                    JOIN pg_catalog.pg_namespace n ON n.oid =
-                        p.pronamespace
+                    pg_catalog.pg_description AS d
+                JOIN
+                    pg_catalog.pg_proc AS p
+                    ON p.oid = d.objoid
+                    AND d.classoid = 'pg_catalog.pg_proc'::REGCLASS
+                JOIN
+                    pg_catalog.pg_namespace AS n
+                    ON n.oid = p.pronamespace
                 WHERE
                     n.nspname = 'cubelet'
             "#,
@@ -654,9 +645,8 @@ mod tests {
 
     /// Installs a temporary `emit_log_hook` for the duration of `f`,
     /// so a `WARNING` raised deep inside it (e.g. the planner's
-    /// REINDEX warning) can be asserted on — unlike an
-    /// `error!()`, a `WARNING` leaves no trace in `Spi`'s own return
-    /// value.
+    /// REINDEX warning) can be asserted on — unlike an `error!()`, a
+    /// `WARNING` leaves no trace in `Spi`'s own return value.
     fn capture_warnings<T>(
         f: impl FnOnce() -> T
     ) -> (T, Vec<String>) {
@@ -776,10 +766,8 @@ mod tests {
             client
                 .select(
                     r#"
-                        SELECT
-                            *
-                        FROM
-                            cubelet.doctor ()
+                        SELECT *
+                        FROM cubelet.doctor()
                     "#,
                     None,
                     &[],
@@ -884,10 +872,7 @@ mod tests {
      {
         am_format_native("doctor_maint", false);
         Spi::run(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('doctor_maint_idx')
-            "#,
+            "SELECT cubelet.schedule_maintenance('doctor_maint_idx')",
         )
         .expect("schedule");
         let (status, _, _) = doctor_check(&doctor_rows(), "worker");
@@ -911,8 +896,7 @@ mod tests {
 
         Spi::run(
             r#"
-                UPDATE
-                    cubelet.index_maintenance
+                UPDATE cubelet.index_maintenance
                 SET
                     queue_parked = TRUE
             "#,
@@ -931,41 +915,35 @@ mod tests {
     // the *same* cluster-wide
     // `worker::WORKER_LOCK_MAGIC`/`worker::LAUNCHER_LOCK_MAGIC`
     // advisory locks this crate's real code uses to detect "is a
-    // worker/ launcher running". `cargo pgrx test` runs
-    // `#[pg_test]`s in parallel by default, and each one is its
-    // own separate Postgres backend *process* — so a plain
-    // in-process `std::sync::Mutex` can't serialize these tests
-    // against each other; only a lock Postgres's own (genuinely
-    // cross-process) lock manager understands can.
-    // `TestSerializeGuard` is exactly that: a separate, dedicated
-    // advisory lock all of them hold for their entire
-    // lock-touching section, so at most one ever runs that section at
-    // a time.
+    // worker/ launcher running". `cargo pgrx test` runs `#[pg_test]`s
+    // in parallel by default, and each one is its own separate
+    // Postgres backend *process* — so a plain in-process
+    // `std::sync::Mutex` can't serialize these tests against each
+    // other; only a lock Postgres's own (genuinely cross-process)
+    // lock manager understands can. `TestSerializeGuard` is exactly
+    // that: a separate, dedicated advisory lock all of them hold for
+    // their entire lock-touching section, so at most one ever runs
+    // that section at a time.
 
     /// Dedicated advisory-lock key for [`TestSerializeGuard`] —
     /// distinct from `worker::WORKER_LOCK_MAGIC` itself (the lock
     /// being tested/simulated here), so acquiring this one never
-    /// contends with whatever a test is about to do to *that*
-    /// lock.
+    /// contends with whatever a test is about to do to *that* lock.
     const TEST_SERIALIZE_LOCK_MAGIC: i64 = 0x4342_5453; // b"CBTS"
 
     /// RAII guard for [`TEST_SERIALIZE_LOCK_MAGIC`]: blocks (a plain,
     /// session-scoped `pg_advisory_lock` — not
-    /// `pg_try_advisory_lock`) until no other guard-holding test
-    /// is mid-flight, and releases on every exit path via `Drop`
-    /// (which still runs during a panic's unwind), rather
-    /// than only after every assertion in the guarded section happens
-    /// to pass.
+    /// `pg_try_advisory_lock`) until no other guard-holding test is
+    /// mid-flight, and releases on every exit path via `Drop` (which
+    /// still runs during a panic's unwind), rather than only after
+    /// every assertion in the guarded section happens to pass.
     struct TestSerializeGuard;
 
     impl TestSerializeGuard {
         fn acquire() -> Self {
             Spi::run(&format!(
-                r#"
-                    SELECT
-                        pg_catalog.pg_advisory_lock(
-                            {TEST_SERIALIZE_LOCK_MAGIC})
-                "#
+                "SELECT pg_catalog.\
+                 pg_advisory_lock({TEST_SERIALIZE_LOCK_MAGIC})"
             ))
             .expect("acquire test-serialize lock");
             Self
@@ -975,14 +953,10 @@ mod tests {
     impl Drop for TestSerializeGuard {
         fn drop(&mut self) {
             // Best-effort: a failure releasing this must never mask
-            // whatever the test itself was already
-            // panicking about.
+            // whatever the test itself was already panicking about.
             let _ = Spi::run(&format!(
-                r#"
-                    SELECT
-                        pg_catalog.pg_advisory_unlock(
-                            {TEST_SERIALIZE_LOCK_MAGIC})
-                "#
+                "SELECT pg_catalog.\
+                 pg_advisory_unlock({TEST_SERIALIZE_LOCK_MAGIC})"
             ));
         }
     }
@@ -1005,14 +979,12 @@ mod tests {
         fn acquire() -> Self {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        pg_catalog.pg_advisory_lock({}, (
-                                SELECT
-                                    oid::int4
-                                FROM pg_catalog.pg_database
-                                WHERE
-                                    datname =
-                                    pg_catalog.current_database()))
+                    SELECT pg_catalog.pg_advisory_lock({}, (
+                        SELECT oid::INTEGER
+                        FROM pg_catalog.pg_database
+                        WHERE
+                            datname = pg_catalog.current_database()
+                    ))
                 "#,
                 crate::worker::WORKER_LOCK_MAGIC
             ))
@@ -1025,24 +997,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = Spi::run(&format!(
                 r#"
-                    SELECT
-                        pg_catalog.pg_advisory_unlock({}, (
-                                SELECT
-                                    oid::int4
-                                FROM pg_catalog.pg_database
-                                WHERE
-                                    datname =
-                                    pg_catalog.current_database()))
+                    SELECT pg_catalog.pg_advisory_unlock({}, (
+                        SELECT oid::INTEGER
+                        FROM pg_catalog.pg_database
+                        WHERE
+                            datname = pg_catalog.current_database()
+                    ))
                 "#,
                 crate::worker::WORKER_LOCK_MAGIC
             ));
         }
     }
 
-    /// Single-worker guard: simulates another worker
-    /// already holding this database's advisory lock by taking it in
-    /// this same session first (see
-    /// `worker::try_take_singleton_lock`'s rustdoc
+    /// Single-worker guard: simulates another worker already holding
+    /// this database's advisory lock by taking it in this same
+    /// session first (see `worker::try_take_singleton_lock`'s rustdoc
     /// for why a probe-then-acquire shape, not a bare re-acquire
     /// attempt, is what makes this deterministic from one
     /// `#[pg_test]` connection), then asserts the worker's own
@@ -1093,10 +1062,7 @@ mod tests {
         build_local_index_with_drift(table, 1, 1000, 300);
         let index = format!("{table}_idx");
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{index}', 0.1)
-            "#
+            "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
         ))
         .expect("schedule_maintenance");
         Spi::run("SET cubelet.auto_maintain = on")
@@ -1145,8 +1111,7 @@ mod tests {
                         compiled,
                         installed,
                         idle
-                    FROM
-                        cubelet.worker_version ()
+                    FROM cubelet.worker_version()
                 "#,
             )
             .expect("worker_version");
@@ -1162,10 +1127,8 @@ mod tests {
 
         let extversion = Spi::get_one::<String>(
             r#"
-                SELECT
-                    extversion::text
-                FROM
-                    pg_catalog.pg_extension
+                SELECT extversion::TEXT
+                FROM pg_catalog.pg_extension
                 WHERE
                     extname = 'pg_cubelet'
             "#,
@@ -1177,12 +1140,11 @@ mod tests {
             Spi::get_two::<String, bool>(
                 r#"
                     SELECT
-                        provolatile::text,
+                        provolatile::TEXT,
                         proacl IS NULL
-                    FROM
-                        pg_catalog.pg_proc
+                    FROM pg_catalog.pg_proc
                     WHERE
-                        oid = 'cubelet.worker_version()'::regprocedure
+                        oid = 'cubelet.worker_version()'::REGPROCEDURE
                 "#,
             )
             .expect("pg_proc");
@@ -1196,36 +1158,27 @@ mod tests {
     /// and closes it. Needed because `pgrx-tests` wraps an
     /// *entire* `#[pg_test]` body in one transaction
     /// that's always rolled back client-side (win or lose) — so
-    /// nothing a test does through its own
-    /// `Spi::run`/`Spi::get_one` calls is *ever* visible to
-    /// another backend, e.g. a real, separately-spawned worker
-    /// process. Routing setup through `dblink_exec` instead gives
-    /// genuinely committed, cross-backend-visible state, and also
-    /// sidesteps `ALTER SYSTEM cannot run inside a transaction block`
-    /// (a `dblink_exec` call isn't inside one, from its own
-    /// connection's point of view).
+    /// nothing a test does through its own `Spi::run`/`Spi::get_one`
+    /// calls is *ever* visible to another backend, e.g. a real,
+    /// separately-spawned worker process. Routing setup through
+    /// `dblink_exec` instead gives genuinely committed,
+    /// cross-backend-visible state, and also sidesteps `ALTER SYSTEM
+    /// cannot run inside a transaction block` (a `dblink_exec` call
+    /// isn't inside one, from its own connection's point of view).
     fn dblink_conninfo() -> String {
         Spi::run("CREATE EXTENSION IF NOT EXISTS dblink")
             .expect("create dblink");
         let port = Spi::get_one::<String>("SHOW port")
             .expect("show port")
             .unwrap();
-        let dbname = Spi::get_one::<String>(
-            r#"
-                SELECT
-                    current_database()::text
-            "#,
-        )
-        .expect("current_database")
-        .unwrap();
-        let user = Spi::get_one::<String>(
-            r#"
-                SELECT
-                    CURRENT_USER::text
-            "#,
-        )
-        .expect("current_user")
-        .unwrap();
+        let dbname =
+            Spi::get_one::<String>("SELECT current_database()::TEXT")
+                .expect("current_database")
+                .unwrap();
+        let user =
+            Spi::get_one::<String>("SELECT CURRENT_USER::TEXT")
+                .expect("current_user")
+                .unwrap();
         format!(
             "host=127.0.0.1 port={port} dbname={dbname} user={user}"
         )
@@ -1354,19 +1307,17 @@ mod tests {
         Spi::run(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
 
-    /// `cubelet._install_opclasses` only creates the AM's
-    /// opclasses once pgvector is actually present
-    /// (`am::install_opclasses`'s rustdoc — it's a
-    /// `WARNING`-and-skip no-op at `CREATE EXTENSION pg_cubelet`
-    /// time otherwise, unlike this test binary's shared, one-time
-    /// extension bootstrap, which necessarily runs before any test's
-    /// own `CREATE EXTENSION vector`). Every test that runs
-    /// `CREATE INDEX ... USING cubelet` must therefore install
-    /// them itself, same as a real deployment's remedy —
-    /// ordinarily harmless to repeat per test since
-    /// each `#[pg_test]` rolls back its whole transaction, undoing
-    /// both this and `create_extension_vector`'s `CREATE
-    /// EXTENSION vector`.
+    /// `cubelet._install_opclasses` only creates the AM's opclasses
+    /// once pgvector is actually present (`am::install_opclasses`'s
+    /// rustdoc — it's a `WARNING`-and-skip no-op at `CREATE EXTENSION
+    /// pg_cubelet` time otherwise, unlike this test binary's shared,
+    /// one-time extension bootstrap, which necessarily runs before
+    /// any test's own `CREATE EXTENSION vector`). Every test that
+    /// runs `CREATE INDEX ... USING cubelet` must therefore install
+    /// them itself, same as a real deployment's remedy — ordinarily
+    /// harmless to repeat per test since each `#[pg_test]` rolls back
+    /// its whole transaction, undoing both this and
+    /// `create_extension_vector`'s `CREATE EXTENSION vector`.
     ///
     /// Tolerates the opclasses already being permanently (not
     /// rolled-back) installed — via a `DO` block's own
@@ -1401,10 +1352,9 @@ mod tests {
                     &format!(
                         r#"
                             SELECT
-                                id::text AS id,
-                                ctid::text AS ctid
-                            FROM
-                                {table}
+                                id::TEXT AS id,
+                                ctid::TEXT AS ctid
+                            FROM {table}
                         "#
                     ),
                     None,
@@ -1531,10 +1481,9 @@ mod tests {
     ) -> Vec<i64> {
         // A tiny test table can be cheaper to seqscan than to pay the
         // pg_cubelet AM's constant startup-cost estimate —
-        // `enable_seqscan` (not just `cubelet.am_enabled`)
-        // forces the intended path either way, so a
-        // small fixture doesn't silently exercise the wrong code path
-        // in either direction.
+        // `enable_seqscan` (not just `cubelet.am_enabled`) forces the
+        // intended path either way, so a small fixture doesn't
+        // silently exercise the wrong code path in either direction.
         Spi::run(if exact {
             "SET enable_seqscan = on"
         } else {
@@ -1552,12 +1501,9 @@ mod tests {
                 .select(
                     &format!(
                         r#"
-                            SELECT
-                                id
-                            FROM
-                                {table}
-                            ORDER BY
-                                embedding <-> '{}'::vector
+                            SELECT id
+                            FROM {table}
+                            ORDER BY embedding <-> '{}'::VECTOR
                             LIMIT {k}
                         "#,
                         vector_literal(query)
@@ -1588,8 +1534,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -1644,20 +1591,20 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
         let vectors = deterministic_clustered_vectors(7, n, dim, 15);
         bulk_insert_vectors(table, &vectors);
         // `small_n_threshold = 100` forces the IVF +
-        // calibrated-Hamming + exact-rescore path at n = 5000
-        // (the default 10k threshold would route this through
-        // the trivially-sorted exact bootstrap instead,
-        // and this test exists precisely to pin the IVF path's
-        // ordering guarantee — `local::scan`'s full-pool
-        // rescore).
+        // calibrated-Hamming + exact-rescore path at n = 5000 (the
+        // default 10k threshold would route this through the
+        // trivially-sorted exact bootstrap instead, and this test
+        // exists precisely to pin the IVF path's ordering guarantee —
+        // `local::scan`'s full-pool rescore).
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
              (embedding vector_l2_ops) WITH (mode = 'local', \
@@ -1668,31 +1615,26 @@ mod tests {
         let query = &vectors[123];
         let sql = format!(
             r#"
-                SELECT
-                    (embedding <-> '{}'::vector) AS d
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{}'::vector
+                SELECT (embedding <-> '{}'::VECTOR) AS d
+                FROM {table}
+                ORDER BY embedding <-> '{}'::VECTOR
                 LIMIT 50
             "#,
             vector_literal(query),
             vector_literal(query)
         );
 
-        // `enable_seqscan = off` — without this, the
-        // planner's own cost model (a tiny table vs. the AM's
-        // constant startup-cost estimate —
-        // `am::amcostestimate`'s own rustdoc: "tiny
-        // tables still seqscan") happily serves this via a plain
-        // seqscan + sort instead, which is trivially,
-        // vacuously "sorted by true distance" regardless of
-        // whether `local::scan`'s IVF-mode rescore logic (the
-        // actual thing under test) has any bugs at all — this
-        // test would keep passing even if that logic were completely
-        // broken. Verified via `EXPLAIN` that the pg_cubelet-AM index
-        // path is the one actually exercised, not just
-        // assumed.
+        // `enable_seqscan = off` — without this, the planner's own
+        // cost model (a tiny table vs. the AM's constant startup-cost
+        // estimate — `am::amcostestimate`'s own rustdoc: "tiny tables
+        // still seqscan") happily serves this via a plain seqscan +
+        // sort instead, which is trivially, vacuously "sorted by true
+        // distance" regardless of whether `local::scan`'s IVF-mode
+        // rescore logic (the actual thing under test) has any bugs at
+        // all — this test would keep passing even if that logic were
+        // completely broken. Verified via `EXPLAIN` that the
+        // pg_cubelet-AM index path is the one actually exercised, not
+        // just assumed.
         Spi::run("SET enable_seqscan = OFF")
             .expect("SET enable_seqscan = off");
         let plan = explain_lines(&sql).join("\n");
@@ -1732,8 +1674,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -1763,8 +1706,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (8))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8)
+                )
             "#
         ))
         .expect("create table");
@@ -1776,16 +1720,13 @@ mod tests {
 
         let count = Spi::get_one::<i64>(&format!(
             r#"
-                SELECT
-                    count(*)
+                SELECT COUNT(*)
                 FROM (
-                    SELECT
-                        id
-                    FROM
-                        {table}
-                    ORDER BY
-                        embedding <-> '[0,0,0,0,0,0,0,0]'::vector
-                    LIMIT 10) s
+                    SELECT id
+                    FROM {table}
+                    ORDER BY embedding <-> '[0,0,0,0,0,0,0,0]'::VECTOR
+                    LIMIT 10
+                ) AS s
             "#
         ))
         .expect("empty-table scan query")
@@ -1801,8 +1742,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -1810,8 +1752,7 @@ mod tests {
         let vectors = deterministic_clustered_vectors(5, 50, dim, 4);
         bulk_insert_vectors(table, &vectors);
         // A handful of NULL-embedding rows interspersed — must not
-        // crash the build, and must never appear in a scan's
-        // results.
+        // crash the build, and must never appear in a scan's results.
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
@@ -1845,8 +1786,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -1874,22 +1816,21 @@ mod tests {
         assert_eq!(exact, approx);
     }
 
-    /// A query vector of the wrong dimension must raise a
-    /// clear error at scan time, not silently score garbage
-    /// (the distance kernels' `debug_assert_eq!(a.len(), b.len())`
-    /// compiles out in a release build, so the mismatch would
-    /// otherwise truncate to the shorter length) or panic deep in
-    /// the projector's fixed-size padding. Mirrors pgvector's own
-    /// distance functions, which raise the identical wording for
-    /// this exact mistake (confirmed against this machine's
-    /// installed `vector.dylib`: `strings vector.dylib | grep
-    /// "different vector dim"` -> `"different vector dimensions
-    /// %d and %d"`). `small_n_threshold` is set below `n` so this
-    /// exercises the clustered (`ivf_scan`) path, not just the
-    /// flat bootstrap — the dimension check sits above both in
-    /// `amgettuple`, but the clustered path is the one
-    /// with fixed-size per-record buffers a mismatched query could
-    /// actually overrun.
+    /// A query vector of the wrong dimension must raise a clear error
+    /// at scan time, not silently score garbage (the distance
+    /// kernels' `debug_assert_eq!(a.len(), b.len())` compiles out in
+    /// a release build, so the mismatch would otherwise truncate to
+    /// the shorter length) or panic deep in the projector's
+    /// fixed-size padding. Mirrors pgvector's own distance functions,
+    /// which raise the identical wording for this exact mistake
+    /// (confirmed against this machine's installed `vector.dylib`:
+    /// `strings vector.dylib | grep "different vector dim"` ->
+    /// `"different vector dimensions %d and %d"`).
+    /// `small_n_threshold` is set below `n` so this exercises the
+    /// clustered (`ivf_scan`) path, not just the flat bootstrap — the
+    /// dimension check sits above both in `amgettuple`, but the
+    /// clustered path is the one with fixed-size per-record buffers a
+    /// mismatched query could actually overrun.
     #[pg_test]
     fn am_local_query_dimension_mismatch_errors() {
         install_am_opclasses();
@@ -1899,8 +1840,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -1921,12 +1863,9 @@ mod tests {
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        id
-                    FROM
-                        {table}
-                    ORDER BY
-                        embedding <-> '[0.1, 0.2, 0.3]'::vector
+                    SELECT id
+                    FROM {table}
+                    ORDER BY embedding <-> '[0.1, 0.2, 0.3]'::VECTOR
                     LIMIT 5
                 "#
             ))
@@ -1976,8 +1915,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -2010,7 +1950,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 DELETE FROM {table}
-                WHERE id % 3 = 0
+                WHERE
+                    id % 3 = 0
             "#
         ))
         .expect("delete a third");
@@ -2029,24 +1970,21 @@ mod tests {
             .expect("reset scan_fraction");
     }
 
-    /// `local::metapage::write_init_fork_direct`: `ambuild-
-    /// empty` must populate an unlogged index's `INIT_FORKNUM` with a
-    /// real, byte-correct v2 metapage — not a zero/garbage page —
-    /// because that's the only thing `ResetUnloggedRelations`
-    /// copies back over `MAIN_FORKNUM` after a crash restart. A
-    /// live `#[pg_test]` can't reproduce the crash itself (that's
-    /// the kill-drill's territory — see this function's own
-    /// module docstring), but it CAN prove the write actually
-    /// lands a full, correctly-tagged page via the direct
-    /// `ExtendBufferedRel`/ `MarkBufferDirty`/
-    /// `log_newpage_buffer` path (`write_init_fork_direct`'s
-    /// actual implementation; not an
-    /// `smgrwrite`/`smgrimmedsync` path),
+    /// `local::metapage::write_init_fork_direct`: `ambuild- empty`
+    /// must populate an unlogged index's `INIT_FORKNUM` with a real,
+    /// byte-correct v2 metapage — not a zero/garbage page — because
+    /// that's the only thing `ResetUnloggedRelations` copies back
+    /// over `MAIN_FORKNUM` after a crash restart. A live `#[pg_test]`
+    /// can't reproduce the crash itself (that's the kill-drill's
+    /// territory — see this function's own module docstring), but it
+    /// CAN prove the write actually lands a full, correctly-tagged
+    /// page via the direct `ExtendBufferedRel`/ `MarkBufferDirty`/
+    /// `log_newpage_buffer` path (`write_init_fork_direct`'s actual
+    /// implementation; not an `smgrwrite`/`smgrimmedsync` path),
     /// which is what a `GenericXLog`-routed write (the bug) would
-    /// have skipped the WAL-durability half of while still
-    /// passing this same in-session check — so this is a
-    /// regression guard for the code path, not a substitute for
-    /// the crash drill.
+    /// have skipped the WAL-durability half of while still passing
+    /// this same in-session check — so this is a regression guard for
+    /// the code path, not a substitute for the crash drill.
     #[pg_test]
     fn am_local_ambuildempty_writes_valid_init_fork_for_unlogged_table()
      {
@@ -2056,8 +1994,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE UNLOGGED TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create unlogged table");
@@ -2068,10 +2007,8 @@ mod tests {
         .expect("create local pg_cubelet index on an unlogged table");
 
         let init_size = Spi::get_one::<i64>(&format!(
-            r#"
-                SELECT
-                    pg_relation_size('{table}_idx'::regclass, 'init')
-            "#
+            "SELECT pg_relation_size('{table}_idx'::REGCLASS, \
+             'init')"
         ))
         .expect("init fork size query")
         .expect(
@@ -2087,19 +2024,16 @@ mod tests {
             .expect("create pageinspect");
         // The metapage's `version: u32` field sits immediately after
         // `PageHeaderData` (24 bytes — `metapage::read`'s own rustdoc
-        // notes this same constant), little-endian — decoding
-        // it by hand here (rather than trusting a
-        // higher-level accessor) is the point: it proves the
-        // exact bytes on disk, not just that some Rust-side
-        // struct happened to parse successfully.
+        // notes this same constant), little-endian — decoding it by
+        // hand here (rather than trusting a higher-level accessor) is
+        // the point: it proves the exact bytes on disk, not just that
+        // some Rust-side struct happened to parse successfully.
         let version_tag = Spi::get_one::<i64>(&format!(
             r#"
-                SELECT
-                    get_byte(p, 24)::bigint + (get_byte(p, 25)::bigint
-                        << 8) + (get_byte(p, 26)::bigint << 16) + (
-                        get_byte(p, 27)::bigint << 24)
-                FROM
-                    get_raw_page ('{table}_idx', 'init', 0) p
+                SELECT get_byte(p, 24)::BIGINT + (get_byte(p,
+                    25)::BIGINT << 8) + (get_byte(p, 26)::BIGINT <<
+                    16) + (get_byte(p, 27)::BIGINT << 24)
+                FROM get_raw_page('{table}_idx', 'init', 0) AS p
             "#
         ))
         .expect("version tag query")
@@ -2113,21 +2047,19 @@ mod tests {
 
     /// `local::vacuum`: direct, deterministic proof that
     /// `ambulkdelete_local`'s list-page sweep actually removes
-    /// entries from the index's own pages — not just that
-    /// heap-level visibility hides them (the old no-op's
-    /// accidental safety net). This calls
-    /// `local::vacuum::ambulkdelete_local` straight from Rust with a
-    /// synthetic "these TIDs are dead" predicate, deliberately
-    /// WITHOUT ever deleting the underlying heap rows — isolating
-    /// "did the index purge its own on-disk entries" from
+    /// entries from the index's own pages — not just that heap-level
+    /// visibility hides them (the old no-op's accidental safety net).
+    /// This calls `local::vacuum::ambulkdelete_local` straight from
+    /// Rust with a synthetic "these TIDs are dead" predicate,
+    /// deliberately WITHOUT ever deleting the underlying heap rows —
+    /// isolating "did the index purge its own on-disk entries" from
     /// Postgres's own (unrelated, and already-covered-elsewhere)
-    /// dead-tuple determination. Proof it worked:
-    /// after the sweep, querying with a "dead"-marked row's own
-    /// vector as the search query no longer finds that row via
-    /// the local-mode AM (structurally impossible if its
-    /// list-page entry is gone — not a recall statistic), while a
-    /// forced seqscan over the still-fully-live heap still finds
-    /// it.
+    /// dead-tuple determination. Proof it worked: after the sweep,
+    /// querying with a "dead"-marked row's own vector as the search
+    /// query no longer finds that row via the local-mode AM
+    /// (structurally impossible if its list-page entry is gone — not
+    /// a recall statistic), while a forced seqscan over the
+    /// still-fully-live heap still finds it.
     #[pg_test]
     fn am_local_vacuum_sweep_removes_marked_dead_entries_from_list_pages()
      {
@@ -2139,8 +2071,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -2198,10 +2131,7 @@ mod tests {
         let expected_dead = dead_set.len() as u64;
 
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -2276,22 +2206,21 @@ mod tests {
     /// connection — needed because a `#[pg_test]`'s own enclosing
     /// transaction can never see its own deletes as reclaimable),
     /// proving the wiring from `am::ambulkdelete` through to
-    /// `local::vacuum::ambulkdelete_local` works when POSTGRES
-    /// ITSELF decides which TIDs are dead, not a
-    /// synthetic predicate. Also attempts the heap-truncation case
-    /// (`VACUUM (TRUNCATE true)` after deleting the physically-last
-    /// rows): pre-fix, a stale TID surviving into a truncated
-    /// heap makes any scan that later probes it raise a hard
-    /// `ERROR` from `table_index_fetch_tuple` ("could not read
-    /// block... it is out of range") — this asserts queries keep
-    /// working (and keep excluding the deleted rows) after a real
-    /// `VACUUM`, which is the property that actually matters —
-    /// whether truncation itself actually happened isn't asserted
-    /// (opportunistic/ lock-timing sensitive in general, and this
-    /// test's own session must avoid opening the table at all
-    /// before `VACUUM` runs — see the in-line comment on that
-    /// below — which also rules out an easy before/after
-    /// `pg_relation_size` comparison from here).
+    /// `local::vacuum::ambulkdelete_local` works when POSTGRES ITSELF
+    /// decides which TIDs are dead, not a synthetic predicate. Also
+    /// attempts the heap-truncation case (`VACUUM (TRUNCATE true)`
+    /// after deleting the physically-last rows): pre-fix, a stale TID
+    /// surviving into a truncated heap makes any scan that later
+    /// probes it raise a hard `ERROR` from `table_index_fetch_tuple`
+    /// ("could not read block... it is out of range") — this asserts
+    /// queries keep working (and keep excluding the deleted rows)
+    /// after a real `VACUUM`, which is the property that actually
+    /// matters — whether truncation itself actually happened isn't
+    /// asserted (opportunistic/ lock-timing sensitive in general, and
+    /// this test's own session must avoid opening the table at all
+    /// before `VACUUM` runs — see the in-line comment on that below —
+    /// which also rules out an easy before/after `pg_relation_size`
+    /// comparison from here).
     ///
     /// `#[ignore]`d because a `dblink`-based real-VACUUM test has
     /// side effects a rolled-back `#[pg_test]` never has: unlike
@@ -2322,36 +2251,33 @@ mod tests {
             "CREATE EXTENSION IF NOT EXISTS vector",
         );
         // NOT `dblink_perform(&conninfo,
-        // "cubelet._install_opclasses()")` (the other
-        // `dblink`-based AM tests' usual one-liner): unlike
-        // every OTHER `#[pg_test]`'s in-session
-        // `install_am_opclasses()` call (rolled back with the
-        // rest of that test's transaction, so it
-        // never outlives it), a `dblink` call genuinely COMMITS —
+        // "cubelet._install_opclasses()")` (the other `dblink`-based
+        // AM tests' usual one-liner): unlike every OTHER
+        // `#[pg_test]`'s in-session `install_am_opclasses()` call
+        // (rolled back with the rest of that test's transaction, so
+        // it never outlives it), a `dblink` call genuinely COMMITS —
         // `cubelet._install_opclasses()`'s own rustdoc already
-        // documents that it errors if called a second time
-        // (`CREATE OPERATOR CLASS` has no `IF NOT EXISTS`).
-        // Calling it unconditionally here DID (confirmed
-        // empirically, running the full suite) permanently install
-        // the opclasses in the shared test database on this
-        // test's first run, breaking every OTHER test that
-        // runs later in the same `cargo pgrx test` invocation
-        // and calls `install_am_opclasses()` in its own
-        // (never-committing) session. Swallowing exactly
-        // `duplicate_object` makes this idempotent regardless
-        // of run order — including a later re-run of this
-        // very test against a reused cluster.
+        // documents that it errors if called a second time (`CREATE
+        // OPERATOR CLASS` has no `IF NOT EXISTS`). Calling it
+        // unconditionally here DID (confirmed empirically, running
+        // the full suite) permanently install the opclasses in the
+        // shared test database on this test's first run, breaking
+        // every OTHER test that runs later in the same `cargo pgrx
+        // test` invocation and calls `install_am_opclasses()` in its
+        // own (never-committing) session. Swallowing exactly
+        // `duplicate_object` makes this idempotent regardless of run
+        // order — including a later re-run of this very test against
+        // a reused cluster.
         dblink_exec(
             &conninfo,
             "DO $pv$ BEGIN PERFORM cubelet._install_opclasses(); \
              EXCEPTION WHEN duplicate_object THEN NULL; END $pv$",
         );
         // Defensive, not routine: cleans up a leftover from a
-        // previous run against a reused test cluster (see
-        // this test's trailing comment for why cleanup does
-        // NOT happen at the end instead). Runs before
-        // this session has touched `table` at all, so it can never
-        // hit the same lock-ordering hazard.
+        // previous run against a reused test cluster (see this test's
+        // trailing comment for why cleanup does NOT happen at the end
+        // instead). Runs before this session has touched `table` at
+        // all, so it can never hit the same lock-ordering hazard.
         dblink_exec(
             &conninfo,
             &format!("DROP TABLE IF EXISTS {table}"),
@@ -2361,8 +2287,9 @@ mod tests {
             &format!(
                 r#"
                     CREATE TABLE {table} (
-                        id bigint PRIMARY KEY,
-                        embedding vector ({dim}))
+                        id BIGINT PRIMARY KEY,
+                        embedding VECTOR({dim})
+                    )
                 "#
             ),
         );
@@ -2401,34 +2328,28 @@ mod tests {
             &format!(
                 r#"
                     DELETE FROM {table}
-                    WHERE id >= {tail_start}
+                    WHERE
+                        id >= {tail_start}
                 "#
             ),
         );
 
         // Refresh this session's own MVCC snapshot — without this,
-        // this long-running test transaction's own snapshot
-        // could still block VACUUM from reclaiming the rows
-        // just deleted on a different connection.
-        // Deliberately NOT reading `pg_relation_size`/anything
-        // else that would open the table from THIS session before the
-        // `dblink` VACUUM below: doing so takes a lock that's held
-        // for the rest of this test's (long-lived,
-        // pgrx-tests-wrapped) transaction — long enough to
-        // make `VACUUM (TRUNCATE true)`'s own brief
+        // this long-running test transaction's own snapshot could
+        // still block VACUUM from reclaiming the rows just deleted on
+        // a different connection. Deliberately NOT reading
+        // `pg_relation_size`/anything else that would open the table
+        // from THIS session before the `dblink` VACUUM below: doing
+        // so takes a lock that's held for the rest of this test's
+        // (long-lived, pgrx-tests-wrapped) transaction — long enough
+        // to make `VACUUM (TRUNCATE true)`'s own brief
         // `AccessExclusiveLock` bid for the truncation step block
         // indefinitely (confirmed empirically: this test hung for
-        // minutes until the pre-VACUUM size read was
-        // removed). Every table access this test needs before
-        // VACUUM completes goes through `dblink`'s
-        // own separate connection instead.
-        Spi::run(
-            r#"
-                SELECT
-                    1
-            "#,
-        )
-        .expect("refresh this session's own MVCC snapshot");
+        // minutes until the pre-VACUUM size read was removed). Every
+        // table access this test needs before VACUUM completes goes
+        // through `dblink`'s own separate connection instead.
+        Spi::run("SELECT 1")
+            .expect("refresh this session's own MVCC snapshot");
         dblink_exec(
             &conninfo,
             &format!("VACUUM ( TRUNCATE TRUE) {table}"),
@@ -2453,33 +2374,30 @@ mod tests {
         }
 
         // Deliberately no `DROP TABLE` cleanup here: this session's
-        // own `nearest_ids` queries just above hold
-        // `AccessShareLock` on `table` for the rest of this
-        // test's (pgrx-tests-wrapped, never committed until
-        // rollback) transaction — a `dblink_exec` `DROP
-        // TABLE` at this point would need `AccessExclusiveLock` and
-        // block waiting for a lock this very session can't
-        // release until this function returns, which can't
-        // happen until the blocked `dblink_exec` call itself
-        // returns: a genuine self-deadlock (confirmed
+        // own `nearest_ids` queries just above hold `AccessShareLock`
+        // on `table` for the rest of this test's (pgrx-tests-wrapped,
+        // never committed until rollback) transaction — a
+        // `dblink_exec` `DROP TABLE` at this point would need
+        // `AccessExclusiveLock` and block waiting for a lock this
+        // very session can't release until this function returns,
+        // which can't happen until the blocked `dblink_exec` call
+        // itself returns: a genuine self-deadlock (confirmed
         // empirically: this hung indefinitely with the drop left in).
-        // The table is dropped defensively at the TOP of this
-        // test instead (`DROP TABLE IF EXISTS`, before this
-        // session ever touches it), so repeated runs against
-        // a reused test cluster stay idempotent without ever
-        // taking this lock ordering.
+        // The table is dropped defensively at the TOP of this test
+        // instead (`DROP TABLE IF EXISTS`, before this session ever
+        // touches it), so repeated runs against a reused test cluster
+        // stay idempotent without ever taking this lock ordering.
     }
 
     // NOTE for both reloption-validation tests below: nothing (not
     // even a catalog probe) runs after the `PgTryBuilder` catch —
-    // pgrx's `PgTryBuilder` (0.19, `pg_try.rs`) catches the error
-    // and `FlushErrorState()`s but opens NO subtransaction, so
-    // the enclosing test transaction's state after a caught DDL
-    // error is unusable for further SQL (empirically: earlier
-    // uncommitted work becomes invisible). Every pre-existing
-    // error-shape test in this file (e.g.
-    // `am_ambuild_dimension_mismatch_errors`) follows the same
-    // catch-assert-end pattern for the same reason.
+    // pgrx's `PgTryBuilder` (0.19, `pg_try.rs`) catches the error and
+    // `FlushErrorState()`s but opens NO subtransaction, so the
+    // enclosing test transaction's state after a caught DDL error is
+    // unusable for further SQL (empirically: earlier uncommitted work
+    // becomes invisible). Every pre-existing error-shape test in this
+    // file (e.g. `am_ambuild_dimension_mismatch_errors`) follows the
+    // same catch-assert-end pattern for the same reason.
     #[pg_test]
     fn am_local_invalid_mode_reloption_errors() {
         install_am_opclasses();
@@ -2487,8 +2405,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (8))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8)
+                )
             "#
         ))
         .expect("create table");
@@ -2521,8 +2440,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (8))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8)
+                )
             "#
         ))
         .expect("create table");
@@ -2554,12 +2474,11 @@ mod tests {
     }
 
     /// Since 0.10 the code width follows the dimension (RaBitQ: `D`
-    /// bits, the dimension padded to a multiple of 64, at
-    /// least 256) and the `k_bits` reloption is ignored: the
-    /// metapage's `code_bits` field (the slot `k_bits` had: page
-    /// offset 24 (header) + 20 = 44) reads 256 for a 128-d column,
-    /// 768 for a 768-d one, and still 768 when `k_bits = 256` is
-    /// given.
+    /// bits, the dimension padded to a multiple of 64, at least 256)
+    /// and the `k_bits` reloption is ignored: the metapage's
+    /// `code_bits` field (the slot `k_bits` had: page offset 24
+    /// (header) + 20 = 44) reads 256 for a 128-d column, 768 for a
+    /// 768-d one, and still 768 when `k_bits = 256` is given.
     #[pg_test]
     fn am_local_code_bits_follow_the_dimension_and_ignore_k_bits() {
         install_am_opclasses();
@@ -2569,13 +2488,10 @@ mod tests {
         let meta_code_bits = |index: &str| -> i64 {
             Spi::get_one::<i64>(&format!(
                 r#"
-                    SELECT
-                        get_byte(p, 44)::bigint + (get_byte(p,
-                            45)::bigint << 8) + (get_byte(p,
-                            46)::bigint << 16) + (get_byte(p,
-                            47)::bigint << 24)
-                    FROM
-                        get_raw_page ('{index}', 'main', 0) p
+                    SELECT get_byte(p, 44)::BIGINT + (get_byte(p,
+                        45)::BIGINT << 8) + (get_byte(p, 46)::BIGINT
+                        << 16) + (get_byte(p, 47)::BIGINT << 24)
+                    FROM get_raw_page('{index}', 'main', 0) AS p
                 "#
             ))
             .expect("code_bits query")
@@ -2587,8 +2503,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table_low} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim_low}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim_low})
+                )
             "#
         ))
         .expect("create low-dim table");
@@ -2612,8 +2529,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table_high} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim_high}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim_high})
+                )
             "#
         ))
         .expect("create high-dim table");
@@ -2637,8 +2555,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table_explicit} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim_high}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim_high})
+                )
             "#
         ))
         .expect("create explicit-k_bits table");
@@ -2677,8 +2596,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -2724,8 +2644,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({cap}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({cap})
+                )
             "#
         ))
         .expect("create cap-dim table");
@@ -2758,8 +2679,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table2} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({})
+                )
             "#,
             cap + 1
         ))
@@ -2779,19 +2701,16 @@ mod tests {
     // =========================================================================
 
     /// The metapage's `inserted_since_build` counter, read raw off
-    /// block 0 via `pageinspect` (24-byte page header + the
-    /// field's offset within the version's raw struct: 52 for v2,
-    /// 60 for v3 — `local::metapage`'s `MetaPageV2Raw`/
-    /// `MetaPageV3Raw`).
+    /// block 0 via `pageinspect` (24-byte page header + the field's
+    /// offset within the version's raw struct: 52 for v2, 60 for v3 —
+    /// `local::metapage`'s `MetaPageV2Raw`/ `MetaPageV3Raw`).
     fn meta_inserted_since_build(index: &str) -> i64 {
         Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
             .expect("create pageinspect");
         let version = Spi::get_one::<i64>(&format!(
             r#"
-                SELECT
-                    get_byte(p, 24)::bigint
-                FROM
-                    get_raw_page ('{index}', 'main', 0) p
+                SELECT get_byte(p, 24)::BIGINT
+                FROM get_raw_page('{index}', 'main', 0) AS p
             "#
         ))
         .expect("version query")
@@ -2804,13 +2723,10 @@ mod tests {
             };
         Spi::get_one::<i64>(&format!(
             r#"
-                SELECT
-                    get_byte(p, {off})::bigint + (get_byte(p,
-                        {o1})::bigint << 8) + (get_byte(p,
-                        {o2})::bigint << 16) + (get_byte(p,
-                        {o3})::bigint << 24)
-                FROM
-                    get_raw_page ('{index}', 'main', 0) p
+                SELECT get_byte(p, {off})::BIGINT + (get_byte(p,
+                    {o1})::BIGINT << 8) + (get_byte(p, {o2})::BIGINT
+                    << 16) + (get_byte(p, {o3})::BIGINT << 24)
+                FROM get_raw_page('{index}', 'main', 0) AS p
             "#,
             o1 = off + 1,
             o2 = off + 2,
@@ -2839,15 +2755,15 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
         // One deterministic pool; rows 0..n build the index, rows
-        // n..n+extra are inserted AFTER it exists (same
-        // generator, so each inserted vector belongs to a
-        // real cluster).
+        // n..n+extra are inserted AFTER it exists (same generator, so
+        // each inserted vector belongs to a real cluster).
         let vectors = deterministic_clustered_vectors(
             61,
             n + n_extra,
@@ -2870,7 +2786,8 @@ mod tests {
             Spi::run(&format!(
                 r#"
                     INSERT INTO {table} (id, embedding)
-                        VALUES ({}, '{}'::vector)
+                    VALUES
+                        ({}, '{}'::VECTOR)
                 "#,
                 n + i + 1,
                 vector_literal(v)
@@ -2935,8 +2852,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -2953,7 +2871,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (100000, NULL)
+                VALUES
+                    (100000, NULL)
             "#
         ))
         .expect("NULL-vector insert must not error");
@@ -2987,8 +2906,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -3005,10 +2925,8 @@ mod tests {
         let is_flat = |index: &str| -> i64 {
             Spi::get_one::<i64>(&format!(
                 r#"
-                    SELECT
-                        get_byte(p, 30)::bigint
-                    FROM
-                        get_raw_page ('{index}', 'main', 0) p
+                    SELECT get_byte(p, 30)::BIGINT
+                    FROM get_raw_page('{index}', 'main', 0) AS p
                 "#
             ))
             .expect("is_flat query")
@@ -3095,8 +3013,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -3116,10 +3035,7 @@ mod tests {
 
         let blocks = |index: &str| -> i64 {
             Spi::get_one::<i64>(&format!(
-                r#"
-                    SELECT
-                        pg_relation_size('{index}') / 8192
-                "#
+                "SELECT pg_relation_size('{index}') / 8192"
             ))
             .expect("size query")
             .expect("not null")
@@ -3170,10 +3086,9 @@ mod tests {
     }
 
     /// Filtered (metapage v3) insert: the appended record carries the
-    /// filter value and NULL flag — inserted rows must honor
-    /// equality filters in both scan modes, and a
-    /// NULL-filter-value insert appears unfiltered
-    /// but never matches an equality scankey.
+    /// filter value and NULL flag — inserted rows must honor equality
+    /// filters in both scan modes, and a NULL-filter-value insert
+    /// appears unfiltered but never matches an equality scankey.
     #[pg_test]
     fn am_local_insert_filtered_v3_pages() {
         install_am_opclasses();
@@ -3184,9 +3099,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int4)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant INTEGER
+                )
             "#
         ))
         .expect("create table");
@@ -3213,7 +3129,8 @@ mod tests {
             Spi::run(&format!(
                 r#"
                     INSERT INTO {table} (id, embedding, tenant)
-                        VALUES ({}, '{}'::vector, {})
+                    VALUES
+                        ({}, '{}'::VECTOR, {})
                 "#,
                 n + 1 + offset,
                 vector_literal(&vectors[n + offset]),
@@ -3226,11 +3143,10 @@ mod tests {
         let id_null = (n + 3) as i64;
 
         // Both scan modes must find each insert under its own filter
-        // (each queried at its OWN vector, so mode H's probe
-        // reaches its list — querying a tenant-8 row with a
-        // tenant-7 row's vector would test probe coverage,
-        // not filter storage) and never leak it under the
-        // other tenant's filter.
+        // (each queried at its OWN vector, so mode H's probe reaches
+        // its list — querying a tenant-8 row with a tenant-7 row's
+        // vector would test probe coverage, not filter storage) and
+        // never leak it under the other tenant's filter.
         for force in ["l", "h"] {
             Spi::run(&format!(
                 "SET cubelet.force_scan_mode = '{force}'"
@@ -3311,8 +3227,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -3329,7 +3246,8 @@ mod tests {
             Spi::run(&format!(
                 r#"
                     INSERT INTO {table} (id, embedding)
-                        VALUES ({}, '{}'::vector)
+                    VALUES
+                        ({}, '{}'::VECTOR)
                 "#,
                 n + i + 1,
                 vector_literal(v)
@@ -3360,10 +3278,7 @@ mod tests {
         let expected_dead = dead_set.len() as u64;
 
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -3427,9 +3342,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -3503,22 +3419,21 @@ mod tests {
         );
     }
 
-    /// Empty-list handling, both halves: (1) `ivf_scan`
-    /// filters empty lists BEFORE `take(nprobe)`, so a probe slot is
-    /// never wasted on a list with no records — pre-fix, an empty
-    /// list whose centroid ranked strictly first would eat the
-    /// whole budget at nprobe=1 and return NOTHING; (2)
-    /// `aminsert_local` redirects an insert whose
-    /// nearest centroid heads an empty list to the nearest NON-empty
-    /// list, and the redirected record is findable. The
-    /// empty-list state is synthesized via
-    /// `build::test_overwrite_directory_entry` (directory
-    /// surgery): k-means only leaves a centroid memberless on
+    /// Empty-list handling, both halves: (1) `ivf_scan` filters empty
+    /// lists BEFORE `take(nprobe)`, so a probe slot is never wasted
+    /// on a list with no records — pre-fix, an empty list whose
+    /// centroid ranked strictly first would eat the whole budget at
+    /// nprobe=1 and return NOTHING; (2) `aminsert_local` redirects an
+    /// insert whose nearest centroid heads an empty list to the
+    /// nearest NON-empty list, and the redirected record is findable.
+    /// The empty-list state is synthesized via
+    /// `build::test_overwrite_directory_entry` (directory surgery):
+    /// k-means only leaves a centroid memberless on
     /// degenerate/tie-heavy inputs, and ties rank the non-empty twin
-    /// first — no black-box fixture makes the empty entry
-    /// STRICTLY nearest deterministically. The surgery orphans
-    /// entry 1's former records, so every assertion below queries
-    /// near the synthetic centroid only.
+    /// first — no black-box fixture makes the empty entry STRICTLY
+    /// nearest deterministically. The surgery orphans entry 1's
+    /// former records, so every assertion below queries near the
+    /// synthetic centroid only.
     #[pg_test]
     fn am_local_empty_list_never_wastes_probe_slots_and_redirects_inserts()
      {
@@ -3529,8 +3444,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -3548,10 +3464,7 @@ mod tests {
         // strictly nearest for any query at Q.
         let q = vec![100.0f32; dim];
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -3591,7 +3504,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (9001, '{}'::vector)
+                VALUES
+                    (9001, '{}'::VECTOR)
             "#,
             vector_literal(&q)
         ))
@@ -3616,16 +3530,15 @@ mod tests {
     // =========================================================================
 
     /// Runs `sql` (a statement expected to FAIL) inside a plpgsql
-    /// `DO` block and asserts the raised message contains
-    /// `needle`. plpgsql's `EXCEPTION` clause runs the block body
-    /// in its own subtransaction, so — unlike a Rust-side
-    /// `PgTryBuilder` catch of a DDL error (see
-    /// `install_am_opclasses`' rustdoc on transaction poisoning) —
-    /// the caller's transaction stays fully usable afterward,
-    /// letting one test assert several DDL failures in sequence.
-    /// The sentinel `RAISE EXCEPTION` (errcode `raise_exception`,
-    /// which no real DDL failure uses) distinguishes "didn't
-    /// error at all" from "errored wrong".
+    /// `DO` block and asserts the raised message contains `needle`.
+    /// plpgsql's `EXCEPTION` clause runs the block body in its own
+    /// subtransaction, so — unlike a Rust-side `PgTryBuilder` catch
+    /// of a DDL error (see `install_am_opclasses`' rustdoc on
+    /// transaction poisoning) — the caller's transaction stays fully
+    /// usable afterward, letting one test assert several DDL failures
+    /// in sequence. The sentinel `RAISE EXCEPTION` (errcode
+    /// `raise_exception`, which no real DDL failure uses)
+    /// distinguishes "didn't error at all" from "errored wrong".
     fn expect_ddl_error(
         sql: &str,
         needle: &str,
@@ -3649,14 +3562,9 @@ mod tests {
     /// `cubelet.last_scan_mode()` — which local scan path the most
     /// recent scan in this backend ran ('none'/'flat'/'h'/'l').
     fn last_scan_mode() -> String {
-        Spi::get_one::<String>(
-            r#"
-                SELECT
-                    cubelet.last_scan_mode ()
-            "#,
-        )
-        .expect("last_scan_mode query")
-        .expect("last_scan_mode is never NULL")
+        Spi::get_one::<String>("SELECT cubelet.last_scan_mode()")
+            .expect("last_scan_mode query")
+            .expect("last_scan_mode is never NULL")
     }
 
     /// Bulk-inserts `(1-based id, vector, tenant)` rows into
@@ -3686,12 +3594,11 @@ mod tests {
     }
 
     /// [`nearest_ids`]'s filtered sibling: the `id`s of `table`'s `k`
-    /// nearest neighbors of `query` among rows satisfying
-    /// `where_sql` — `exact = true` is the brute-force seqscan
-    /// ground truth, `exact = false` the pg_cubelet-AM index path
-    /// (which the caller should EXPLAIN-gate via
-    /// [`assert_filtered_plan_uses_index`] at least once per
-    /// fixture).
+    /// nearest neighbors of `query` among rows satisfying `where_sql`
+    /// — `exact = true` is the brute-force seqscan ground truth,
+    /// `exact = false` the pg_cubelet-AM index path (which the caller
+    /// should EXPLAIN-gate via [`assert_filtered_plan_uses_index`] at
+    /// least once per fixture).
     fn filtered_nearest_ids(
         table: &str,
         where_sql: &str,
@@ -3716,14 +3623,11 @@ mod tests {
                 .select(
                     &format!(
                         r#"
-                            SELECT
-                                id
-                            FROM
-                                {table}
+                            SELECT id
+                            FROM {table}
                             WHERE
                                 {where_sql}
-                            ORDER BY
-                                embedding <-> '{}'::vector
+                            ORDER BY embedding <-> '{}'::VECTOR
                             LIMIT {k}
                         "#,
                         vector_literal(query)
@@ -3758,14 +3662,11 @@ mod tests {
             .expect("set enable_seqscan off");
         let plan = explain_lines(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
+                SELECT id
+                FROM {table}
                 WHERE
                     {where_sql}
-                ORDER BY
-                    embedding <-> '{}'::vector
+                ORDER BY embedding <-> '{}'::VECTOR
                 LIMIT {k}
             "#,
             vector_literal(query)
@@ -3794,11 +3695,12 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (8),
-                    tenant int8,
-                    region int4,
-                    flag bool)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8),
+                    tenant BIGINT,
+                    region INTEGER,
+                    flag BOOLEAN
+                )
             "#
         ))
         .expect("create table");
@@ -3907,9 +3809,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (8),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -3934,13 +3837,10 @@ mod tests {
         let version_of = |index: &str| -> i64 {
             Spi::get_one::<i64>(&format!(
                 r#"
-                    SELECT
-                        get_byte(p, 24)::bigint + (get_byte(p,
-                            25)::bigint << 8) + (get_byte(p,
-                            26)::bigint << 16) + (get_byte(p,
-                            27)::bigint << 24)
-                    FROM
-                        get_raw_page ('{index}', 'main', 0) p
+                    SELECT get_byte(p, 24)::BIGINT + (get_byte(p,
+                        25)::BIGINT << 8) + (get_byte(p, 26)::BIGINT
+                        << 16) + (get_byte(p, 27)::BIGINT << 24)
+                    FROM get_raw_page('{index}', 'main', 0) AS p
                 "#
             ))
             .expect("version tag query")
@@ -3958,13 +3858,12 @@ mod tests {
         );
     }
 
-    /// Mode L end-to-end (recall 1.0 by construction
-    /// at ~1% selectivity), on the HARD correlated construction:
-    /// tenant == generator cluster, so each tenant's rows live in
-    /// exactly one vector cluster — the case where graph/probe
-    /// engines strand and the filter-first exact mode must win.
-    /// Also covers the cross-type scankey path (`int4`
-    /// column, `::int8` literal).
+    /// Mode L end-to-end (recall 1.0 by construction at ~1%
+    /// selectivity), on the HARD correlated construction: tenant ==
+    /// generator cluster, so each tenant's rows live in exactly one
+    /// vector cluster — the case where graph/probe engines strand and
+    /// the filter-first exact mode must win. Also covers the
+    /// cross-type scankey path (`int4` column, `::int8` literal).
     #[pg_test]
     fn am_local_filtered_mode_l_is_exact_at_low_selectivity() {
         install_am_opclasses();
@@ -3977,9 +3876,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int4)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant INTEGER
+                )
             "#
         ))
         .expect("create table");
@@ -4071,9 +3971,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -4172,52 +4073,51 @@ mod tests {
     }
 
     /// `scan::effective_nprobe`: a filtered mode-H scan's DEFAULT
-    /// probe fraction (no `cubelet.scan_fraction` override at
-    /// all) now ramps above the unfiltered `4/sqrt(n_lists)`
-    /// baseline. Compares recall at the OLD fraction (reproduced
-    /// via an explicit `cubelet.scan_fraction` override —
-    /// the pre-fix behavior) against the actual shipped default (no
-    /// override) on the identical fixture/query set: the new default
-    /// must never recall worse, and — on this fixture —
-    /// measurably better.
+    /// probe fraction (no `cubelet.scan_fraction` override at all)
+    /// now ramps above the unfiltered `4/sqrt(n_lists)` baseline.
+    /// Compares recall at the OLD fraction (reproduced via an
+    /// explicit `cubelet.scan_fraction` override — the pre-fix
+    /// behavior) against the actual shipped default (no override) on
+    /// the identical fixture/query set: the new default must never
+    /// recall worse, and — on this fixture — measurably better.
     ///
     /// Uses [`uniform_random_vectors`], not the "correlated"
-    /// generator ([`deterministic_clustered_vectors`]) every
-    /// other filtered test in this file shares — see that
-    /// function's own docs for why: this test is exercising the
-    /// nprobe/recall CURVE itself (a property of how spread-out
-    /// true nearest neighbors are relative to probed lists), not
-    /// the filter-pushdown/selectivity story the correlated fixture
-    /// exists for and the other filtered tests already cover end
-    /// to end. `tenant` is a plain round-robin tag here,
-    /// uncorrelated with vector value — enough to reach mode H,
-    /// nothing more.
+    /// generator ([`deterministic_clustered_vectors`]) every other
+    /// filtered test in this file shares — see that function's own
+    /// docs for why: this test is exercising the nprobe/recall CURVE
+    /// itself (a property of how spread-out true nearest neighbors
+    /// are relative to probed lists), not the
+    /// filter-pushdown/selectivity story the correlated fixture
+    /// exists for and the other filtered tests already cover end to
+    /// end. `tenant` is a plain round-robin tag here, uncorrelated
+    /// with vector value — enough to reach mode H, nothing more.
     #[pg_test]
     fn am_local_filtered_scan_fraction_ramp_improves_recall() {
         install_am_opclasses();
         let table = "am_fraction_ramp";
         let dim = 24;
         let n = 4_000;
-        // 20% selectivity per tenant -> mode H, round-robin (uncorrelated
+        // 20% selectivity per tenant -> mode H, round-robin
+        // (uncorrelated
         let n_tenants = 5;
         // with vector value — see uniform_random_vectors' own docs
-        // for why this fixture needs no cluster/tenant
-        // correlation to be meaningful: it's exercising the
-        // nprobe/recall curve itself, not the filter pushdown
-        // story the OTHER filtered tests already cover).
-        // An explicit `n_lists`, well above
-        // `kmeans::default_n_lists`'s `ceil(sqrt(4000))`
-        // (~63) auto value — a finer partition than the
-        // auto default is what the C1 production-scale sweep this
-        // ramp is based on actually used.
+        // for why this fixture needs no cluster/tenant correlation to
+        // be meaningful: it's exercising the nprobe/recall curve
+        // itself, not the filter pushdown story the OTHER filtered
+        // tests already cover). An explicit `n_lists`, well above
+        // `kmeans::default_n_lists`'s `ceil(sqrt(4000))` (~63) auto
+        // value — a finer partition than the auto default is what the
+        // C1 production-scale sweep this ramp is based on actually
+        // used.
         let n_lists: u32 = 400;
 
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -4240,8 +4140,7 @@ mod tests {
 
         // Force H so the comparison is apples-to-apples regardless of
         // the selectivity estimator's exact fraction (20% is
-        // comfortably above the 0.01 default threshold
-        // anyway).
+        // comfortably above the 0.01 default threshold anyway).
         Spi::run("SET cubelet.force_scan_mode = 'h'")
             .expect("force h");
 
@@ -4324,9 +4223,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -4428,9 +4328,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant text)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant TEXT
+                )
             "#
         ))
         .expect("create table");
@@ -4494,10 +4395,8 @@ mod tests {
         for id in &approx {
             let tenant: String = Spi::get_one::<String>(&format!(
                 r#"
-                    SELECT
-                        tenant
-                    FROM
-                        {table}
+                    SELECT tenant
+                    FROM {table}
                     WHERE
                         id = {id}
                 "#
@@ -4525,9 +4424,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -4617,9 +4517,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -4676,9 +4577,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -4723,10 +4625,7 @@ mod tests {
         let expected_dead = dead_set.len() as u64;
 
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -4800,9 +4699,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (8),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -4815,7 +4715,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding, tenant)
-                    VALUES (9001, NULL, 3)
+                VALUES
+                    (9001, NULL, 3)
             "#
         ))
         .expect("insert null-vector row");
@@ -4830,10 +4731,8 @@ mod tests {
             .expect("set enable_seqscan off");
         let plan = explain_lines(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
+                SELECT id
+                FROM {table}
                 WHERE
                     tenant = 3
             "#
@@ -4849,14 +4748,11 @@ mod tests {
                 .select(
                     &format!(
                         r#"
-                            SELECT
-                                id
-                            FROM
-                                {table}
+                            SELECT id
+                            FROM {table}
                             WHERE
                                 tenant = 3
-                            ORDER BY
-                                id
+                            ORDER BY id
                         "#
                     ),
                     None,
@@ -4893,9 +4789,10 @@ mod tests {
             Spi::run(&format!(
                 r#"
                     CREATE TABLE {table} (
-                        id bigint PRIMARY KEY,
-                        embedding vector ({dim}),
-                        tenant int8)
+                        id BIGINT PRIMARY KEY,
+                        embedding VECTOR({dim}),
+                        tenant BIGINT
+                    )
                 "#
             ))
             .expect("create table");
@@ -5024,10 +4921,7 @@ mod tests {
         index_name: &str
     ) -> crate::local::metapage::MetaPage {
         let oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{index_name}'::regclass::oid
-            "#
+            "SELECT '{index_name}'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -5139,8 +5033,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -5303,9 +5198,10 @@ mod tests {
             Spi::run(&format!(
                 r#"
                     CREATE TABLE {table} (
-                        id bigint PRIMARY KEY,
-                        embedding vector ({dim}),
-                        tenant int8)
+                        id BIGINT PRIMARY KEY,
+                        embedding VECTOR({dim}),
+                        tenant BIGINT
+                    )
                 "#
             ))
             .expect("create table");
@@ -5401,9 +5297,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    grp int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    grp BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -5550,17 +5447,16 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
         if let Some(storage) = storage {
             Spi::run(&format!(
-                r#"
-                    ALTER TABLE {table}
-                        ALTER COLUMN embedding SET STORAGE {storage}
-                "#
+                "ALTER TABLE {table} ALTER COLUMN embedding SET \
+                 STORAGE {storage}"
             ))
             .expect("set storage");
         }
@@ -5675,17 +5571,15 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (1024))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(1024)
+                )
             "#
         ))
         .expect("create table");
         let (_, reports) = capture_notice_reports(|| {
             Spi::run(&format!(
-                r#"
-                    SELECT
-                        cubelet.create_index ('{table}', 'embedding')
-                "#
+                "SELECT cubelet.create_index('{table}', 'embedding')"
             ))
             .expect("create_index");
         });
@@ -5699,15 +5593,16 @@ mod tests {
             Spi::get_two::<String, String>(&format!(
                 r#"
                     SELECT
-                        o.opcname::text,
+                        o.opcname::TEXT,
                         pg_catalog.pg_get_indexdef(i.indexrelid, 2,
                             TRUE)
                     FROM
-                        pg_catalog.pg_index i
-                        JOIN pg_catalog.pg_opclass o ON o.oid =
-                            i.indclass[0]
+                        pg_catalog.pg_index AS i
+                    JOIN
+                        pg_catalog.pg_opclass AS o
+                        ON o.oid = i.indclass[0]
                     WHERE
-                        i.indexrelid = '{index}'::regclass
+                        i.indexrelid = '{index}'::REGCLASS
                 "#
             ))
             .expect("index shape query");
@@ -5718,9 +5613,8 @@ mod tests {
     }
 
     /// `cubelet.create_index(tbl, col)` builds a native cosine index
-    /// named `<table>_<col>_cubelet_idx`; `metric` picks the
-    /// opclass, `index_name` the name and `filter_column` the
-    /// second key.
+    /// named `<table>_<col>_cubelet_idx`; `metric` picks the opclass,
+    /// `index_name` the name and `filter_column` the second key.
     #[pg_test]
     fn create_index_builds_a_native_index_with_the_metric_opclass_and_filter_key()
      {
@@ -5728,9 +5622,10 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE ci_t (
-                    id bigint PRIMARY KEY,
-                    embedding vector (4),
-                    tenant int4)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4),
+                    tenant INTEGER
+                )
             "#,
         )
         .expect("create table");
@@ -5739,13 +5634,8 @@ mod tests {
             &deterministic_clustered_vectors(5, 50, 4, 2),
         );
 
-        Spi::run(
-            r#"
-                SELECT
-                    cubelet.create_index ('ci_t', 'embedding')
-            "#,
-        )
-        .expect("defaults");
+        Spi::run("SELECT cubelet.create_index('ci_t', 'embedding')")
+            .expect("defaults");
         assert_eq!(
             create_index_shape("ci_t_embedding_cubelet_idx"),
             ("vector_cosine_ops".to_string(), None)
@@ -5756,11 +5646,8 @@ mod tests {
         );
 
         Spi::run(
-            r#"
-                SELECT
-                    cubelet.create_index ('ci_t', 'embedding', 'l2',
-                        'ci_l2')
-            "#,
+            "SELECT cubelet.create_index('ci_t', 'embedding', 'l2', \
+             'ci_l2')",
         )
         .expect("l2");
         assert_eq!(
@@ -5769,12 +5656,9 @@ mod tests {
         );
 
         Spi::run(
-            r#"
-                SELECT
-                    cubelet.create_index ('ci_t', 'embedding', metric
-                        => 'ip', index_name => 'ci_ip', filter_column
-                        => 'tenant')
-            "#,
+            "SELECT cubelet.create_index('ci_t', 'embedding', \
+             metric => 'ip', index_name => 'ci_ip', filter_column \
+             => 'tenant')",
         )
         .expect("ip with a filter column");
         assert_eq!(
@@ -5792,9 +5676,10 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE ci_bad (
-                    id bigint PRIMARY KEY,
-                    embedding vector (4),
-                    note jsonb)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4),
+                    note JSONB
+                )
             "#,
         )
         .expect("create table");
@@ -5848,21 +5733,16 @@ mod tests {
         run_sql(
             r#"
                 CREATE TABLE "CI Items" (
-                    id bigint,
-                    embedding vector (4),
-                    tenant int4)
+                    id BIGINT,
+                    embedding VECTOR(4),
+                    tenant INTEGER
+                )
             "#,
         );
         for sql in [
-            r#"
-                SELECT
-                    cubelet.create_index ('"CI Items"', 'missing')
-            "#,
-            r#"
-                SELECT
-                    cubelet.create_index ('"CI Items"', 'embedding',
-                        filter_column => 'missing')
-            "#,
+            "SELECT cubelet.create_index('\"CI Items\"', 'missing')",
+            "SELECT cubelet.create_index('\"CI Items\"', \
+             'embedding', filter_column => 'missing')",
         ] {
             let error = sql_error(sql);
             assert_sql_error(
@@ -5885,8 +5765,9 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE am_mode_remote (
-                    id bigint PRIMARY KEY,
-                    embedding vector (4))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4)
+                )
             "#,
         )
         .expect("create table");
@@ -5907,10 +5788,8 @@ mod tests {
         let reports = create_local_index_notices(table, 768, None);
         assert_eq!(plain_storage_notices(&reports).len(), 1);
         Spi::run(&format!(
-            r#"
-                ALTER TABLE public.{table}
-                    ALTER COLUMN embedding SET STORAGE PLAIN
-            "#
+            "ALTER TABLE public.{table} ALTER COLUMN embedding SET \
+             STORAGE PLAIN"
         ))
         .expect("advised statement");
         let (_, reports) = capture_notice_reports(|| {
@@ -5941,8 +5820,7 @@ mod tests {
                         batches,
                         rescored,
                         capped
-                    FROM
-                        cubelet.last_scan_stats ()
+                    FROM cubelet.last_scan_stats()
                 "#,
             )
             .expect("last_scan_stats query");
@@ -6021,9 +5899,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -6041,11 +5920,9 @@ mod tests {
 
         let lists = Spi::get_one::<i64>(&format!(
             r#"
-                SELECT
-                    count(DISTINCT list_idx)
-                FROM
-                    cubelet._debug_local_list_pages (
-                        '{table}_idx'::regclass)
+                SELECT COUNT(DISTINCT list_idx)
+                FROM cubelet._debug_local_list_pages(
+                    '{table}_idx'::REGCLASS)
             "#
         ))
         .expect("list count query")
@@ -6113,13 +5990,11 @@ mod tests {
                         r#"
                             SELECT
                                 id,
-                                (embedding <-> '{q}'::vector) AS d
-                            FROM
-                                {table}
+                                (embedding <-> '{q}'::VECTOR) AS d
+                            FROM {table}
                             WHERE
                                 {where_sql}
-                            ORDER BY
-                                embedding <-> '{q}'::vector
+                            ORDER BY embedding <-> '{q}'::VECTOR
                             LIMIT {k}
                         "#
                     ),
@@ -6175,9 +6050,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -6205,14 +6081,11 @@ mod tests {
             .expect("set enable_seqscan off");
         let plan = explain_lines(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
+                SELECT id
+                FROM {table}
                 WHERE
                     {where_sql}
-                ORDER BY
-                    embedding <-> '{}'::vector
+                ORDER BY embedding <-> '{}'::VECTOR
                 LIMIT {k}
             "#,
             vector_literal(query)
@@ -6492,10 +6365,11 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (24),
-                    tenant int8,
-                    grp int8 GENERATED ALWAYS AS (id % 50) STORED)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(24),
+                    tenant BIGINT,
+                    grp BIGINT GENERATED ALWAYS AS (id % 50) STORED
+                )
             "#
         ))
         .expect("create table");
@@ -6582,20 +6456,20 @@ mod tests {
                 SELECT
                     p.tenant AS k,
                     ARRAY (
-                        SELECT
-                            t.id
-                        FROM
-                            {table} t
-                        WHERE
-                            t.tenant = p.tenant
-                        ORDER BY
-                            t.embedding <-> '{q}'::vector
-                        LIMIT 200) AS ids
+                    SELECT t.id
+                    FROM {table} AS t
+                    WHERE
+                        t.tenant = p.tenant
+                    ORDER BY t.embedding <-> '{q}'::VECTOR
+                    LIMIT 200
+                ) AS ids
                 FROM (
-                    VALUES (0::int8),
-                        (7::int8),
-                        (0::int8),
-                        (7::int8)) AS p (tenant)
+                    VALUES
+                        (0::BIGINT),
+                        (7::BIGINT),
+                        (0::BIGINT),
+                        (7::BIGINT)
+                ) AS p(tenant)
             "#
         ));
         let got: Vec<&Vec<i64>> =
@@ -6612,21 +6486,17 @@ mod tests {
                 SELECT
                     q.id AS k,
                     ARRAY (
-                        SELECT
-                            t.id
-                        FROM
-                            {table} t
-                        WHERE
-                            t.grp = 3
-                        ORDER BY
-                            t.embedding <-> q.embedding
-                        LIMIT 10) AS ids
-                FROM
-                    {table} q
+                    SELECT t.id
+                    FROM {table} AS t
+                    WHERE
+                        t.grp = 3
+                    ORDER BY t.embedding <-> q.embedding
+                    LIMIT 10
+                ) AS ids
+                FROM {table} AS q
                 WHERE
                     q.id IN (43, 2001, 4003)
-                ORDER BY
-                    q.id
+                ORDER BY q.id
             "#
         ));
         assert_eq!(rows.len(), 3);
@@ -6643,10 +6513,9 @@ mod tests {
     }
 
     /// Test 6: a text key (hash match + executor recheck) with a
-    /// residual qual. A record whose stored hash collides with
-    /// the wanted label sits in a continuation batch; the
-    /// executor recheck must still drop it, and NULL labels never
-    /// match.
+    /// residual qual. A record whose stored hash collides with the
+    /// wanted label sits in a continuation batch; the executor
+    /// recheck must still drop it, and NULL labels never match.
     #[pg_test]
     fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
         install_am_opclasses();
@@ -6664,11 +6533,12 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant text,
-                    grp int8 GENERATED ALWAYS AS (((id - 1) / 5) % 25)
-                        STORED)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant TEXT,
+                    grp BIGINT GENERATED ALWAYS AS (((id - 1) / 5) %
+                        25) STORED
+                )
             "#
         ))
         .expect("create table");
@@ -6699,9 +6569,8 @@ mod tests {
             .collect();
 
         // The row the index will claim is a 'lbl-1': it satisfies the
-        // residual but its heap label is 'lbl-2', and it is
-        // the farthest such row, so it lives in the lists
-        // probed last.
+        // residual but its heap label is 'lbl-2', and it is the
+        // farthest such row, so it lives in the lists probed last.
         let sq_dist = |a: &[f32]| {
             a.iter()
                 .zip(query)
@@ -6725,10 +6594,7 @@ mod tests {
             .expect("block:offset");
         let tid = crate::local::scan::tid_of((block, offset));
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -6809,9 +6675,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int4)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant INTEGER
+                )
             "#
         ))
         .expect("create table");
@@ -6860,9 +6727,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (16),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(16),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -6921,12 +6789,9 @@ mod tests {
             .expect("set enable_seqscan off");
         let plan = explain_lines(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{}'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{}'::VECTOR
                 LIMIT 50
             "#,
             vector_literal(query)
@@ -6985,8 +6850,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -7079,13 +6945,12 @@ mod tests {
     }
 
     /// A query the first batch satisfies is what it was: the
-    /// default's first batch is `off`'s, so ids, distances and
-    /// the scan counters equal `off`'s (the pool is pinned to the
-    /// 100-row floor, where the early stop saves nothing, so
-    /// `rescored` agrees too), and it reads the calibrated lists,
-    /// not the 0.9.0 count an explicit `relaxed_order` starts with
-    /// (which costs a `LIMIT 10` about three times the time on
-    /// this set).
+    /// default's first batch is `off`'s, so ids, distances and the
+    /// scan counters equal `off`'s (the pool is pinned to the 100-row
+    /// floor, where the early stop saves nothing, so `rescored`
+    /// agrees too), and it reads the calibrated lists, not the 0.9.0
+    /// count an explicit `relaxed_order` starts with (which costs a
+    /// `LIMIT 10` about three times the time on this set).
     #[pg_test]
     fn am_iterative_scan_auto_limit_10_is_what_off_returns() {
         install_am_opclasses();
@@ -7217,9 +7082,8 @@ mod tests {
         assert_eq!(last_scan_mode(), "h");
 
         // A `LIMIT 10` the first batch satisfies is `off`'s top rows
-        // from the same lists, scan phase included; the early
-        // stop only rescores fewer of the pool (`off` rescores all of
-        // it).
+        // from the same lists, scan phase included; the early stop
+        // only rescores fewer of the pool (`off` rescores all of it).
         let limit_10 = |query: &String| {
             let ids = rq_ids(&rq_query_sql(
                 table,
@@ -7351,8 +7215,7 @@ mod tests {
     /// The continuation leaves out every candidate the first batch
     /// fetched, found or not: a row whose heap tuple is dead
     /// (deleted, index entry not yet vacuumed) is not fetched again,
-    /// and does not count twice against
-    /// `cubelet.max_scan_tuples`.
+    /// and does not count twice against `cubelet.max_scan_tuples`.
     #[pg_test]
     fn am_iterative_scan_auto_does_not_fetch_a_dead_candidate_of_the_first_batch_again()
      {
@@ -7375,7 +7238,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 DELETE FROM {table}
-                WHERE id = ANY (ARRAY[{}])
+                WHERE
+                    id = ANY (ARRAY[{}])
             "#,
             list.join(",")
         ))
@@ -7425,8 +7289,7 @@ mod tests {
     /// A first batch that admits nothing (the pushed key has no rows
     /// in the nearest lists) does not exempt the next slice from
     /// `cubelet.max_scan_tuples`: the first slice that finds rows is
-    /// cut to the cap, under `auto` and the explicit iterative
-    /// modes.
+    /// cut to the cap, under `auto` and the explicit iterative modes.
     #[pg_test]
     fn am_iterative_scan_cap_holds_after_an_empty_first_batch() {
         let table = "am_iter_empty_first";
@@ -7683,19 +7546,15 @@ mod tests {
                     SELECT
                         q.id AS k,
                         ARRAY (
-                            SELECT
-                                t.id
-                            FROM
-                                {table} t
-                            ORDER BY
-                                t.embedding <-> q.embedding
-                            LIMIT {limit}) AS ids
-                    FROM
-                        {table} q
+                        SELECT t.id
+                        FROM {table} AS t
+                        ORDER BY t.embedding <-> q.embedding
+                        LIMIT {limit}
+                    ) AS ids
+                    FROM {table} AS q
                     WHERE
                         q.id IN (4, 1001, 2002, 3003)
-                    ORDER BY
-                        q.id
+                    ORDER BY q.id
                 "#
             );
             let plan = explain_lines(&sql).join("\n");
@@ -7764,8 +7623,7 @@ mod tests {
                             capped,
                             deepened,
                             lists_probed
-                        FROM
-                            cubelet.last_scan_stats ()
+                        FROM cubelet.last_scan_stats()
                     "#,
                     None,
                     &[],
@@ -8056,9 +7914,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (16),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(16),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -8156,19 +8015,15 @@ mod tests {
                 SELECT
                     q.id AS k,
                     ARRAY (
-                        SELECT
-                            t.id
-                        FROM
-                            {table} t
-                        ORDER BY
-                            t.embedding <-> q.embedding
-                        LIMIT 150) AS ids
-                FROM
-                    {table} q
+                    SELECT t.id
+                    FROM {table} AS t
+                    ORDER BY t.embedding <-> q.embedding
+                    LIMIT 150
+                ) AS ids
+                FROM {table} AS q
                 WHERE
                     q.id IN (4, 1001, 3001)
-                ORDER BY
-                    q.id
+                ORDER BY q.id
             "#
         );
         let plan = explain_lines(&sql).join("\n");
@@ -8209,8 +8064,7 @@ mod tests {
     }
 
     /// m1, widen path: a pool as large as the first set makes batch 2
-    /// a freshly probed set. The cap cuts it to the rows it
-    /// leaves.
+    /// a freshly probed set. The cap cuts it to the rows it leaves.
     #[pg_test]
     fn am_iterative_scan_cap_cuts_a_widened_batch_to_the_rows_left() {
         install_am_opclasses();
@@ -8337,12 +8191,9 @@ mod tests {
             r#"
                 SELECT
                     id,
-                    embedding <-> '{q}'::vector AS d
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{q}'::vector,
-                    id
+                    embedding <-> '{q}'::VECTOR AS d
+                FROM {table}
+                ORDER BY embedding <-> '{q}'::VECTOR, id
                 LIMIT 250
             "#
         );
@@ -8469,9 +8320,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -8569,23 +8421,22 @@ mod tests {
                 SELECT
                     o.id AS k,
                     x.id AS id
-                FROM (
+                FROM
+                    (
                     SELECT
                         id,
                         embedding
-                    FROM
-                        {outer}
-                    ORDER BY
-                        embedding <-> '{lit_outer}'::vector
-                    LIMIT 3) o
-                    CROSS JOIN LATERAL (
-                        SELECT
-                            i.id
-                        FROM
-                            {inner} i
-                        ORDER BY
-                            i.embedding <-> o.embedding
-                        LIMIT 150) x
+                    FROM {outer}
+                    ORDER BY embedding <-> '{lit_outer}'::VECTOR
+                    LIMIT 3
+                ) AS o
+                CROSS JOIN
+                    LATERAL (
+                    SELECT i.id
+                    FROM {inner} AS i
+                    ORDER BY i.embedding <-> o.embedding
+                    LIMIT 150
+                ) AS x
             "#
         );
         assert_eq!(run(&nested), 3 * 150);
@@ -8613,24 +8464,20 @@ mod tests {
                 SELECT
                     o.id AS id,
                     (
-                        SELECT
-                            count(*)
-                        FROM (
-                            SELECT
-                                i.id
-                            FROM
-                                {inner} i
-                            ORDER BY
-                                i.embedding <-> '{lit_inner}'::vector
-                            LIMIT 150) s) AS n
+                    SELECT COUNT(*)
+                    FROM (
+                        SELECT i.id
+                        FROM {inner} AS i
+                        ORDER BY i.embedding <-> '{lit_inner}'::VECTOR
+                        LIMIT 150
+                    ) AS s
+                ) AS n
                 FROM (
-                    SELECT
-                        id
-                    FROM
-                        {outer}
-                    ORDER BY
-                        embedding <-> '{lit_outer}'::vector
-                    LIMIT 150) o
+                    SELECT id
+                    FROM {outer}
+                    ORDER BY embedding <-> '{lit_outer}'::VECTOR
+                    LIMIT 150
+                ) AS o
             "#
         );
         assert_eq!(run(&interleaved), 150);
@@ -8693,12 +8540,9 @@ mod tests {
             .expect("set enable_seqscan off");
         let sql = format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{}'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{}'::VECTOR
             "#,
             vector_literal(query)
         );
@@ -8730,15 +8574,13 @@ mod tests {
         Spi::run(&format!(
             r#"
                 DELETE FROM {table}
-                WHERE id % 5 = 0
+                WHERE
+                    id % 5 = 0
             "#
         ))
         .expect("delete");
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -8814,10 +8656,15 @@ mod tests {
         // (1) The qual raises on a row served from batch 2.
         let boom_id = baseline[120].0;
         Spi::run(
-            "CREATE FUNCTION am_iter_boom(bigint, bigint) RETURNS \
-             boolean LANGUAGE plpgsql AS $f$ BEGIN IF $1 = $2 THEN \
-             RAISE EXCEPTION 'am_iter_boom'; END IF; RETURN true; \
-             END $f$",
+            r#"
+                CREATE FUNCTION am_iter_boom(bigint, bigint) RETURNS
+                    BOOLEAN
+                    LANGUAGE plpgsql
+                    AS $f$
+                BEGIN IF $1 = $2 THEN RAISE EXCEPTION 'am_iter_boom';
+                    END IF; RETURN true; END
+                $f$
+            "#,
         )
         .expect("create function");
         assert_residual_plan_uses_index(
@@ -8846,24 +8693,22 @@ mod tests {
         }
 
         // (2) The AM raises: a row of the second set lives on a page
-        // whose chain loops back to itself, so the widen step
-        // fails.
+        // whose chain loops back to itself, so the widen step fails.
         let row_in_second_set = baseline[c + 10].0;
         let (blkno, next) = Spi::get_two::<i64, i64>(&format!(
             r#"
                 SELECT
                     p.blkno,
                     p.next_blkno
-                FROM
-                    cubelet._debug_local_list_pages (
-                        '{table}_idx'::regclass) p
-                WHERE (
-                    SELECT
-                        ctid::text
-                    FROM
-                        {table}
-                    WHERE
-                        id = {row_in_second_set}) = ANY (p.tids)
+                FROM cubelet._debug_local_list_pages(
+                    '{table}_idx'::REGCLASS) AS p
+                WHERE
+                    (
+                        SELECT ctid::TEXT
+                        FROM {table}
+                        WHERE
+                            id = {row_in_second_set}
+                    ) = ANY (p.tids)
             "#
         ))
         .expect("page query");
@@ -8875,10 +8720,7 @@ mod tests {
             next as u32
         };
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -8993,8 +8835,7 @@ mod tests {
         Spi::run("SET cubelet.scan_fraction = 0.1")
             .expect("set scan_fraction");
         // `auto` serves the same stream through its continuation (the
-        // first batch, then a relaxed_order scan that leaves
-        // it out).
+        // first batch, then a relaxed_order scan that leaves it out).
         for mode in ["relaxed_order", "auto"] {
             set_iterative_scan(mode);
             let plain = ids_of(&ranked_rows(
@@ -9006,12 +8847,9 @@ mod tests {
                 .expect("set enable_seqscan off");
             let sql = format!(
                 r#"
-                    SELECT
-                        id
-                    FROM
-                        {table}
-                    ORDER BY
-                        embedding <-> '{}'::vector
+                    SELECT id
+                    FROM {table}
+                    ORDER BY embedding <-> '{}'::VECTOR
                 "#,
                 vector_literal(query)
             );
@@ -9094,8 +8932,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -9153,11 +8992,9 @@ mod tests {
                 .select(
                     &format!(
                         r#"
-                            SELECT
-                                *
-                            FROM
-                                cubelet.index_drift (
-                                    '{index_name}'::regclass)
+                            SELECT *
+                            FROM cubelet.index_drift(
+                                '{index_name}'::REGCLASS)
                         "#
                     ),
                     None,
@@ -9203,10 +9040,8 @@ mod tests {
 
         let error = sql_error(&format!(
             r#"
-                SELECT
-                    *
-                FROM
-                    cubelet.index_drift ('{table}_idx')
+                SELECT *
+                FROM cubelet.index_drift('{table}_idx')
             "#
         ));
         assert_sql_error(
@@ -9252,10 +9087,8 @@ mod tests {
             }
             let error = sql_error(&format!(
                 r#"
-                    SELECT
-                        *
-                    FROM
-                        cubelet.index_drift ('{index}')
+                    SELECT *
+                    FROM cubelet.index_drift('{index}')
                 "#
             ));
             assert_sql_error(&error, "XX002", &[message]);
@@ -9281,10 +9114,8 @@ mod tests {
         }
         let error = sql_error(&format!(
             r#"
-                SELECT
-                    *
-                FROM
-                    cubelet.index_drift ('{index}')
+                SELECT *
+                FROM cubelet.index_drift('{index}')
             "#
         ));
         assert_sql_error(
@@ -9305,10 +9136,8 @@ mod tests {
         let ctid = |id: i64| -> String {
             Spi::get_one::<String>(&format!(
                 r#"
-                    SELECT
-                        ctid::text
-                    FROM
-                        {table}
+                    SELECT ctid::TEXT
+                    FROM {table}
                     WHERE
                         id = {id}
                 "#
@@ -9317,12 +9146,7 @@ mod tests {
             .expect("row exists")
         };
         let index = format!("{table}_idx");
-        run_sql(&format!(
-            r#"
-                ALTER TABLE {table}
-                    ADD COLUMN note text
-            "#
-        ));
+        run_sql(&format!("ALTER TABLE {table} ADD COLUMN note text"));
         // Inserts leave half of each page free, so the HOT update
         // below fits beside the row.
         run_sql(&format!(
@@ -9333,39 +9157,37 @@ mod tests {
         // inserts lets the row past `aminsert`'s own dimension check.
         run_sql(&format!(
             r#"
-                UPDATE
-                    pg_attribute
+                UPDATE pg_attribute
                 SET
-                    atttypmod = -1
+                    atttypmod = - 1
                 WHERE
-                    attrelid = '{table}'::regclass
+                    attrelid = '{table}'::REGCLASS
                     AND attname = 'embedding'
             "#
         ));
         run_sql(&format!(
             r#"
-                UPDATE
-                    pg_index
+                UPDATE pg_index
                 SET
                     indisready = FALSE
                 WHERE
-                    indexrelid = '{index}'::regclass
+                    indexrelid = '{index}'::REGCLASS
             "#
         ));
         run_sql(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (100000, '[1,2,3]')
+                VALUES
+                    (100000, '[1,2,3]')
             "#
         ));
         run_sql(&format!(
             r#"
-                UPDATE
-                    pg_index
+                UPDATE pg_index
                 SET
                     indisready = TRUE
                 WHERE
-                    indexrelid = '{index}'::regclass
+                    indexrelid = '{index}'::REGCLASS
             "#
         ));
         let root = ctid(100000);
@@ -9374,8 +9196,7 @@ mod tests {
         PgTryBuilder::new(|| {
             run_sql(&format!(
                 r#"
-                    UPDATE
-                        {table}
+                    UPDATE {table}
                     SET
                         note = 'moved'
                     WHERE
@@ -9421,12 +9242,9 @@ mod tests {
             .expect("set enable_seqscan off");
         let error = sql_error(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{}'
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{}'
                 LIMIT 1
             "#,
             vector_literal(&vectors[0])
@@ -9440,10 +9258,8 @@ mod tests {
         assert_sql_hint(&error, &format!("ctid = '({live_tid})'"));
         let found = Spi::get_one::<i64>(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
+                SELECT id
+                FROM {table}
                 WHERE
                     ctid = '{live}'
             "#
@@ -9460,13 +9276,14 @@ mod tests {
     #[pg_test]
     fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
         install_am_opclasses();
-        run_sql("CREATE DOMAIN ambuild_vec AS vector (4)");
+        run_sql("CREATE DOMAIN ambuild_vec AS VECTOR(4)");
         run_sql(
             r#"
                 CREATE TABLE ambuild_domain (
-                    id bigint,
-                    embedding ambuild_vec,
-                    tenant int4)
+                    id BIGINT,
+                    embedding AMBUILD_VEC,
+                    tenant INTEGER
+                )
             "#,
         );
         // With a filter column too: the domain is already first, so
@@ -9501,10 +9318,7 @@ mod tests {
         am_format_mark_remote(&format!("{table}_idx"));
 
         let error = sql_error(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{table}_idx')
-            "#
+            "SELECT cubelet.schedule_maintenance('{table}_idx')"
         ));
         assert_sql_error(
             &error,
@@ -9515,10 +9329,8 @@ mod tests {
 
         let scheduled = Spi::get_one::<i64>(
             r#"
-                SELECT
-                    count(*)
-                FROM
-                    cubelet.index_maintenance
+                SELECT COUNT(*)
+                FROM cubelet.index_maintenance
             "#,
         )
         .expect("count query")
@@ -9534,10 +9346,7 @@ mod tests {
         build_local_index_with_drift(table, 2, 1000, 300);
 
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{table}_idx', 0.2)
-            "#
+            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
         ))
         .expect("schedule_maintenance");
         Spi::run("SET cubelet.auto_maintain = on")
@@ -9572,10 +9381,7 @@ mod tests {
 
         // Threshold ABOVE the actual drift — must not fire.
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{table}_idx', 0.5)
-            "#
+            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.5)"
         ))
         .expect("schedule_maintenance");
         Spi::run("SET cubelet.auto_maintain = on")
@@ -9606,10 +9412,7 @@ mod tests {
         build_local_index_with_drift(table, 7, 1000, 300);
         let index = format!("{table}_idx");
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{index}', 0.5)
-            "#
+            "SELECT cubelet.schedule_maintenance('{index}', 0.5)"
         ))
         .expect("schedule_maintenance");
         Spi::run("SET cubelet.auto_maintain = on")
@@ -9632,12 +9435,10 @@ mod tests {
         assert_eq!(inserted, 0, "the rebuild reset the counter");
         let parked = Spi::get_one::<bool>(&format!(
             r#"
-                SELECT
-                    queue_parked
-                FROM
-                    cubelet.index_maintenance
+                SELECT queue_parked
+                FROM cubelet.index_maintenance
                 WHERE
-                    index_relid = '{index}'::regclass
+                    index_relid = '{index}'::REGCLASS
             "#
         ))
         .expect("read the schedule")
@@ -9655,10 +9456,7 @@ mod tests {
         // Threshold well below the actual drift — would fire if
         // enabled.
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{table}_idx', 0.1)
-            "#
+            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
         ))
         .expect("schedule_maintenance");
         // `cubelet.auto_maintain` is left at its coded default (off)
@@ -9685,19 +9483,17 @@ mod tests {
         let table = format!("{schema}.maint_park_case");
         let owner_role = "maint_park_owner";
 
-        // `_maintenance_attempt`'s REINDEX line
-        // now always runs under a `SET ROLE` to the table's CURRENT
-        // OWNER (never the caller of `run_round`/the worker's
-        // own identity) — so the only way to make a real (not
-        // simulated) REINDEX attempt genuinely fail here is
-        // for the OWNER itself to lack some privilege
+        // `_maintenance_attempt`'s REINDEX line now always runs under
+        // a `SET ROLE` to the table's CURRENT OWNER (never the caller
+        // of `run_round`/the worker's own identity) — so the only way
+        // to make a real (not simulated) REINDEX attempt genuinely
+        // fail here is for the OWNER itself to lack some privilege
         // the rebuild needs. A schema-qualified `REINDEX INDEX
-        // schema.idx` needs `USAGE` on `schema` to even
-        // resolve the name — a SEPARATE ACL check from owning
-        // the table itself — so an owner with no grant on a
-        // freshly-created schema (no `PUBLIC` default here,
-        // unlike `public`) hits a genuine "permission denied for
-        // schema" error every attempt.
+        // schema.idx` needs `USAGE` on `schema` to even resolve the
+        // name — a SEPARATE ACL check from owning the table itself —
+        // so an owner with no grant on a freshly-created schema (no
+        // `PUBLIC` default here, unlike `public`) hits a genuine
+        // "permission denied for schema" error every attempt.
         Spi::run(&format!("CREATE SCHEMA {schema}"))
             .expect("create schema");
         Spi::run(&format!("CREATE ROLE {owner_role}"))
@@ -9706,8 +9502,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (4))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4)
+                )
             "#
         ))
         .expect("create table");
@@ -9732,21 +9529,15 @@ mod tests {
         // bypasses for superuser, same as REINDEX's
         // own rule), only who the REINDEX actually runs as.
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{index}', 0.1)
-            "#
+            "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
         ))
         .expect("schedule_maintenance");
         Spi::run("SET cubelet.auto_maintain = on")
             .expect("enable auto_maintain");
 
         let max_attempts = Spi::get_one::<i32>(
-            r#"
-                SELECT
-                    current_setting(
-                        'cubelet.maintenance_max_attempts')::int
-            "#,
+            "SELECT current_setting('cubelet.\
+             maintenance_max_attempts')::INTEGER",
         )
         .expect("read maintenance_max_attempts")
         .expect("maintenance_max_attempts is never NULL");
@@ -9770,10 +9561,9 @@ mod tests {
                                     attempts,
                                     queue_parked,
                                     last_error
-                                FROM
-                                    cubelet.index_maintenance
+                                FROM cubelet.index_maintenance
                                 WHERE
-                                    index_relid = '{index}'::regclass
+                                    index_relid = '{index}'::REGCLASS
                             "#
                         ),
                         None,
@@ -9824,10 +9614,7 @@ mod tests {
             "grant schema usage — fixes the real underlying problem",
         );
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{index}', 0.1)
-            "#
+            "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
         ))
         .expect("re-schedule clears the park");
         let reindexed = crate::maintain::run_round();
@@ -9849,10 +9636,7 @@ mod tests {
         let table = "maint_status_case";
         build_local_index_with_drift(table, 7, 1000, 300);
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{table}_idx', 0.2)
-            "#
+            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
         ))
         .expect("schedule_maintenance");
 
@@ -9867,10 +9651,8 @@ mod tests {
             let mut rows = client
                 .select(
                     r#"
-                        SELECT
-                            *
-                        FROM
-                            cubelet.maintenance_status ()
+                        SELECT *
+                        FROM cubelet.maintenance_status()
                     "#,
                     None,
                     &[],
@@ -9913,14 +9695,13 @@ mod tests {
     // infoleak, NaN poisoning.
     // =========================================================================
 
-    /// Only the table owner (or a superuser)
-    /// may schedule maintenance on an index — a non-owner's attempt
-    /// must error. NOTE: nothing (not even a catalog probe) runs
-    /// after the `PgTryBuilder` catch — see the
-    /// reloption-validation tests' shared note
-    /// on why (`am_local_invalid_mode_reloption_errors` et al.) — so
-    /// the `SET ROLE` happens BEFORE entering the try, and the
-    /// test ends right after asserting on the message.
+    /// Only the table owner (or a superuser) may schedule maintenance
+    /// on an index — a non-owner's attempt must error. NOTE: nothing
+    /// (not even a catalog probe) runs after the `PgTryBuilder` catch
+    /// — see the reloption-validation tests' shared note on why
+    /// (`am_local_invalid_mode_reloption_errors` et al.) — so the
+    /// `SET ROLE` happens BEFORE entering the try, and the test ends
+    /// right after asserting on the message.
     #[pg_test]
     fn maintenance_schedule_maintenance_requires_table_ownership() {
         install_am_opclasses();
@@ -9929,8 +9710,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -9952,10 +9734,7 @@ mod tests {
         Spi::run(&format!("SET ROLE {role}")).expect("SET ROLE");
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
-                r#"
-                    SELECT
-                        cubelet.schedule_maintenance ('{table}_idx')
-                "#
+                "SELECT cubelet.schedule_maintenance('{table}_idx')"
             ))
             .expect("should raise ERROR");
             Ok(())
@@ -9969,11 +9748,10 @@ mod tests {
         assert!(message.contains("must own"), "message = {message}");
     }
 
-    /// Neither engine evaluates `ii_Predicate`
-    /// anywhere, so a partial pg_cubelet index would silently behave
-    /// as a full one — rejected outright at `CREATE INDEX` time.
-    /// NOTE: nothing runs after the `PgTryBuilder` catch (see the
-    /// note above).
+    /// Neither engine evaluates `ii_Predicate` anywhere, so a partial
+    /// pg_cubelet index would silently behave as a full one —
+    /// rejected outright at `CREATE INDEX` time. NOTE: nothing runs
+    /// after the `PgTryBuilder` catch (see the note above).
     #[pg_test]
     fn am_ambuild_rejects_partial_index() {
         install_am_opclasses();
@@ -9982,8 +9760,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -9992,13 +9771,9 @@ mod tests {
 
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
-                r#"
-                    CREATE INDEX {table}_idx ON {table} USING cubelet
-                        (embedding vector_l2_ops) WITH (mode =
-                        'local')
-                    WHERE
-                        id > 10
-                "#
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (mode = 'local') \
+                 WHERE id > 10"
             ))
             .expect("should raise ERROR");
             Ok(())
@@ -10032,8 +9807,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -10057,10 +9833,8 @@ mod tests {
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        *
-                    FROM
-                        cubelet.index_drift ('{table}_idx')
+                    SELECT *
+                    FROM cubelet.index_drift('{table}_idx')
                 "#
             ))
             .expect("should raise ERROR");
@@ -10091,8 +9865,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -10120,11 +9895,9 @@ mod tests {
                     .select(
                         &format!(
                             r#"
-                                SELECT
-                                    *
-                                FROM
-                                    cubelet.index_drift (
-                                        '{table}_idx')
+                                SELECT *
+                                FROM cubelet.index_drift(
+                                    '{table}_idx')
                             "#
                         ),
                         None,
@@ -10168,14 +9941,16 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY)
+                    id BIGINT PRIMARY KEY
+                )
             "#
         ))
         .expect("create table");
         Spi::run(&format!(
             r#"
                 INSERT INTO {table}
-                    VALUES (1)
+                VALUES
+                    (1)
             "#
         ))
         .expect("insert one row");
@@ -10183,10 +9958,8 @@ mod tests {
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        *
-                    FROM
-                        cubelet._debug_local_list_pages ('{table}')
+                    SELECT *
+                    FROM cubelet._debug_local_list_pages('{table}')
                 "#
             ))
             .expect("should raise ERROR");
@@ -10218,8 +9991,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -10233,10 +10007,7 @@ mod tests {
         .expect("create clustered local pg_cubelet index");
 
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -10252,10 +10023,8 @@ mod tests {
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        *
-                    FROM
-                        cubelet.index_drift ('{table}_idx')
+                    SELECT *
+                    FROM cubelet.index_drift('{table}_idx')
                 "#
             ))
             .expect("should raise ERROR");
@@ -10292,12 +10061,10 @@ mod tests {
         let at = 24 + crate::local::metapage::FORMAT_OFFSET;
         Spi::get_one::<i64>(&format!(
             r#"
-                SELECT
-                    get_byte(p, {at})::bigint + (get_byte(p,
-                        {})::bigint << 8) + (get_byte(p, {})::bigint
-                        << 16) + (get_byte(p, {})::bigint << 24)
-                FROM
-                    get_raw_page ('{index}', '{fork}', 0) p
+                SELECT get_byte(p, {at})::BIGINT + (get_byte(p,
+                    {})::BIGINT << 8) + (get_byte(p, {})::BIGINT <<
+                    16) + (get_byte(p, {})::BIGINT << 24)
+                FROM get_raw_page('{index}', '{fork}', 0) AS p
             "#,
             at + 1,
             at + 2,
@@ -10314,8 +10081,7 @@ mod tests {
                 SELECT
                     format_version,
                     readable
-                FROM
-                    cubelet.index_format ('{index}')
+                FROM cubelet.index_format('{index}')
             "#
         ))
         .expect("index_format query");
@@ -10324,10 +10090,7 @@ mod tests {
 
     fn am_format_oid(relation: &str) -> pg_sys::Oid {
         Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{relation}'::regclass::oid
-            "#
+            "SELECT '{relation}'::REGCLASS::OID"
         ))
         .expect("oid query")
         .expect("oid not null")
@@ -10476,8 +10239,9 @@ mod tests {
         Spi::run(
             r#"
                 CREATE UNLOGGED TABLE am_fmt_unlogged (
-                    id bigint PRIMARY KEY,
-                    embedding vector (4))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4)
+                )
             "#,
         )
         .expect("create unlogged table");
@@ -10557,12 +10321,9 @@ mod tests {
                 .expect("force the index");
             let error = sql_error(&format!(
                 r#"
-                    SELECT
-                        id
-                    FROM
-                        {table}
-                    ORDER BY
-                        embedding <-> '{}'::vector
+                    SELECT id
+                    FROM {table}
+                    ORDER BY embedding <-> '{}'::VECTOR
                     LIMIT 3
                 "#,
                 vector_literal(query)
@@ -10596,9 +10357,8 @@ mod tests {
     }
 
     /// A newer format (4) is refused on scan, insert, vacuum and the
-    /// drift readers with 55000 and the REINDEX hint,
-    /// `index_format` still reports it, and REINDEX repairs the
-    /// index.
+    /// drift readers with 55000 and the REINDEX hint, `index_format`
+    /// still reports it, and REINDEX repairs the index.
     #[pg_test]
     fn am_format_newer_native_index_is_refused_until_reindex() {
         let table = "am_fmt_newer";
@@ -10607,10 +10367,7 @@ mod tests {
         let query = vector_literal(&vectors[7]);
         let before = nearest_ids(table, &vectors[7], 10, false);
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{index}')
-            "#
+            "SELECT cubelet.schedule_maintenance('{index}')"
         ))
         .expect("schedule maintenance");
 
@@ -10631,12 +10388,9 @@ mod tests {
             .expect("force the index");
         refused(sql_error(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{query}'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{query}'::VECTOR
                 LIMIT 3
             "#
         )));
@@ -10645,24 +10399,21 @@ mod tests {
         refused(sql_error(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (9000, '{query}'::vector)
+                VALUES
+                    (9000, '{query}'::VECTOR)
             "#
         )));
         refused(error_of(|| am_format_bulk_delete(&index, table)));
         refused(sql_error(&format!(
             r#"
-                SELECT
-                    *
-                FROM
-                    cubelet.index_drift ('{index}')
+                SELECT *
+                FROM cubelet.index_drift('{index}')
             "#
         )));
         refused(sql_error(
             r#"
-                SELECT
-                    *
-                FROM
-                    cubelet.maintenance_status ()
+                SELECT *
+                FROM cubelet.maintenance_status()
             "#,
         ));
 
@@ -10675,7 +10426,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (9000, '{query}'::vector)
+                VALUES
+                    (9000, '{query}'::VECTOR)
             "#
         ))
         .expect("insert after REINDEX");
@@ -10690,10 +10442,8 @@ mod tests {
         for relation in ["am_fmt_misc", "am_fmt_misc_pkey"] {
             let error = sql_error(&format!(
                 r#"
-                    SELECT
-                        *
-                    FROM
-                        cubelet.index_format ('{relation}')
+                    SELECT *
+                    FROM cubelet.index_format('{relation}')
                 "#
             ));
             assert!(
@@ -10722,8 +10472,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -10737,10 +10488,7 @@ mod tests {
         .expect("create clustered local pg_cubelet index");
 
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -10764,12 +10512,9 @@ mod tests {
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        id
-                    FROM
-                        {table}
-                    ORDER BY
-                        embedding <-> '[0.1,0.2,0.3,0.4]'::vector
+                    SELECT id
+                    FROM {table}
+                    ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'::VECTOR
                     LIMIT 5
                 "#
             ))
@@ -10801,9 +10546,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -10820,10 +10566,7 @@ mod tests {
         .expect("create filtered clustered local index");
 
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -10852,14 +10595,11 @@ mod tests {
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        id
-                    FROM
-                        {table}
+                    SELECT id
+                    FROM {table}
                     WHERE
                         tenant = 3
-                    ORDER BY
-                        embedding <-> '[0.1,0.2,0.3,0.4]'::vector
+                    ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'::VECTOR
                     LIMIT 5
                 "#
             ))
@@ -10882,10 +10622,9 @@ mod tests {
         );
     }
 
-    /// A cyclic list-page chain (crafted by
-    /// pointing a single-page list's `next_block` back at itself)
-    /// must raise a clean ERROR naming the corruption, never hang
-    /// the backend.
+    /// A cyclic list-page chain (crafted by pointing a single-page
+    /// list's `next_block` back at itself) must raise a clean ERROR
+    /// naming the corruption, never hang the backend.
     #[pg_test]
     fn scan_list_chain_cycle_errors_cleanly_not_hang() {
         install_am_opclasses();
@@ -10895,8 +10634,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -10912,10 +10652,7 @@ mod tests {
         );
 
         let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-            r#"
-                SELECT
-                    '{table}_idx'::regclass::oid
-            "#
+            "SELECT '{table}_idx'::REGCLASS::OID"
         ))
         .expect("index oid query")
         .expect("index oid not null");
@@ -10947,12 +10684,9 @@ mod tests {
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        id
-                    FROM
-                        {table}
-                    ORDER BY
-                        embedding <-> '[0.1,0.2,0.3,0.4]'::vector
+                    SELECT id
+                    FROM {table}
+                    ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'::VECTOR
                     LIMIT 5
                 "#
             ))
@@ -10977,14 +10711,13 @@ mod tests {
     }
 
     /// The BUILD/INSERT-path completion of the scan-path fix: a
-    /// stored vector whose finite,
-    /// pgvector-accepted 1e20-magnitude components overflow to Inf
-    /// inside our own arithmetic (cosine: `Inf/Inf = NaN` in the
-    /// similarity) must abort neither the clustered `CREATE
-    /// INDEX` (k-means/final-assign `nearest_centroid`) nor a
-    /// later `INSERT`'s nearest-centroid append —
-    /// both used `partial_cmp().expect("NaN distance")` before this
-    /// fix.
+    /// stored vector whose finite, pgvector-accepted 1e20-magnitude
+    /// components overflow to Inf inside our own arithmetic (cosine:
+    /// `Inf/Inf = NaN` in the similarity) must abort neither the
+    /// clustered `CREATE INDEX` (k-means/final-assign
+    /// `nearest_centroid`) nor a later `INSERT`'s nearest-centroid
+    /// append — both used `partial_cmp().expect("NaN distance")`
+    /// before this fix.
     #[pg_test]
     fn am_local_build_and_insert_tolerate_inf_overflow_vectors() {
         install_am_opclasses();
@@ -10993,8 +10726,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -11007,14 +10741,14 @@ mod tests {
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (9001, '[1e20,1e20,1e20,1e20]')
+                VALUES
+                    (9001, '[1e20,1e20,1e20,1e20]')
             "#
         ))
         .expect("insert overflow row");
 
         // Clustered COSINE build: final assign runs nearest_centroid
-        // over EVERY row, the poison one included — panicked
-        // pre-fix.
+        // over EVERY row, the poison one included — panicked pre-fix.
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
              (embedding vector_cosine_ops) WITH (mode = 'local', \
@@ -11029,7 +10763,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (9002, '[-1e20,1e20,-1e20,1e20]')
+                VALUES
+                    (9002, '[-1e20,1e20,-1e20,1e20]')
             "#
         ))
         .expect("aminsert of an Inf-overflow row must not panic");
@@ -11038,16 +10773,13 @@ mod tests {
         Spi::run("SET enable_seqscan = OFF").expect("seqscan off");
         let n: i64 = Spi::get_one(&format!(
             r#"
-                SELECT
-                    count(*)
+                SELECT COUNT(*)
                 FROM (
-                    SELECT
-                        id
-                    FROM
-                        {table}
-                    ORDER BY
-                        embedding <=> '{}'::vector
-                    LIMIT 10) s
+                    SELECT id
+                    FROM {table}
+                    ORDER BY embedding <=> '{}'::VECTOR
+                    LIMIT 10
+                ) AS s
             "#,
             vector_literal(&vectors[0])
         ))
@@ -11075,8 +10807,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -11105,12 +10838,10 @@ mod tests {
                 .select(
                     &format!(
                         r#"
-                            SELECT
-                                id
-                            FROM
-                                {table}
-                            ORDER BY
-                                embedding <-> '[1e20,0,0,0]'::vector
+                            SELECT id
+                            FROM {table}
+                            ORDER BY embedding <->
+                                '[1e20,0,0,0]'::VECTOR
                             LIMIT 5
                         "#
                     ),
@@ -11155,27 +10886,23 @@ mod tests {
                 SELECT
                     i,
                     ('[' || (
-                            SELECT
-                                string_agg(random()::text, ',')
-                            FROM
-                                generate_series(1, {dim})) ||
-                                    ']')::vector
-                FROM
-                    generate_series(1, {n}) AS i
+                           SELECT STRING_AGG(random()::TEXT, ',')
+                           FROM GENERATE_SERIES(1, {dim})
+                       ) || ']')::VECTOR
+                FROM GENERATE_SERIES(1, {n}) AS i
             "#
         ))
         .expect("insert random vectors");
     }
 
     /// The costing headline: on a realistic clustered table, the
-    /// planner picks the local pg_cubelet index at
-    /// `enable_seqscan = on` — the `enable_seqscan = off` crutch
-    /// every earlier local test needed is gone for this plan
-    /// shape. 50k x 16d with a modest rescore pool
-    /// (rescore_multiplier = 2 -> pool 200): the index's dominant
-    /// cost term (Mackert-Lohman-priced random fetches for the
-    /// pool) sits well under the 50k-row seqscan + top-N sort
-    /// estimate.
+    /// planner picks the local pg_cubelet index at `enable_seqscan =
+    /// on` — the `enable_seqscan = off` crutch every earlier local
+    /// test needed is gone for this plan shape. 50k x 16d with a
+    /// modest rescore pool (rescore_multiplier = 2 -> pool 200): the
+    /// index's dominant cost term (Mackert-Lohman-priced random
+    /// fetches for the pool) sits well under the 50k-row seqscan +
+    /// top-N sort estimate.
     #[pg_test]
     fn am_costestimate_planner_picks_clustered_local_index_at_enable_seqscan_on()
      {
@@ -11184,8 +10911,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (16))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(16)
+                )
             "#
         ))
         .expect("create table");
@@ -11202,12 +10930,9 @@ mod tests {
         // test.
         let explain = format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '[{}]'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '[{}]'::VECTOR
                 LIMIT 10
             "#,
             vec!["0.5"; 16].join(",")
@@ -11237,11 +10962,10 @@ mod tests {
     }
 
     /// The other half of the same contract: a tiny (flat/small-N
-    /// bootstrap) table keeps seqscanning at `enable_seqscan =
-    /// on` — the flat scan duplicates the seqscan's own work with
-    /// no early-exit advantage, so the correct plan is the
-    /// seqscan, and `local::cost` prices the flat path above it
-    /// by construction.
+    /// bootstrap) table keeps seqscanning at `enable_seqscan = on` —
+    /// the flat scan duplicates the seqscan's own work with no
+    /// early-exit advantage, so the correct plan is the seqscan, and
+    /// `local::cost` prices the flat path above it by construction.
     #[pg_test]
     fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
         install_am_opclasses();
@@ -11249,8 +10973,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (16))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(16)
+                )
             "#
         ))
         .expect("create table");
@@ -11265,12 +10990,9 @@ mod tests {
 
         let plan = explain_lines(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '[{}]'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '[{}]'::VECTOR
                 LIMIT 10
             "#,
             vec!["0.5"; 16].join(",")
@@ -11322,9 +11044,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -11357,25 +11080,19 @@ mod tests {
         let q = vector_literal(&vectors[7]);
         let plain = explain_lines(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{q}'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{q}'::VECTOR
                 LIMIT 10
             "#
         ));
         let keyed = explain_lines(&format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
+                SELECT id
+                FROM {table}
                 WHERE
                     tenant = 7
-                ORDER BY
-                    embedding <-> '{q}'::vector
+                ORDER BY embedding <-> '{q}'::VECTOR
                 LIMIT 10
             "#
         ));
@@ -11410,9 +11127,10 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}),
-                    tenant int8)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim}),
+                    tenant BIGINT
+                )
             "#
         ))
         .expect("create table");
@@ -11440,14 +11158,11 @@ mod tests {
         let plan = |tenant: &str| {
             explain_lines(&format!(
                 r#"
-                    SELECT
-                        id
-                    FROM
-                        {table}
+                    SELECT id
+                    FROM {table}
                     WHERE
                         tenant = {tenant}
-                    ORDER BY
-                        embedding <-> '{q}'::vector
+                    ORDER BY embedding <-> '{q}'::VECTOR
                     LIMIT 10
                 "#
             ))
@@ -11469,18 +11184,9 @@ mod tests {
         Spi::run("SET plan_cache_mode = force_generic_plan")
             .expect("keep the parameter");
         Spi::run(&format!(
-            r#"
-                PREPARE am_cost_selectivity_q (int8) AS
-                SELECT
-                    id
-                FROM
-                    {table}
-                WHERE
-                    tenant = $1
-                ORDER BY
-                    embedding <-> '{q}'::vector
-                LIMIT 10
-            "#
+            "PREPARE am_cost_selectivity_q (int8) AS SELECT id FROM \
+             {table} WHERE tenant = $1 ORDER BY embedding <-> \
+             '{q}'::vector LIMIT 10"
         ))
         .expect("prepare");
         let generic =
@@ -11536,23 +11242,21 @@ mod tests {
 
     /// **THE determinism proof for `cubelet.build_parallelism`
     /// (parbuild spec).** The SAME heap data — one table, `DROP
-    /// INDEX` + rebuild in place so heap TIDs can never be a
-    /// source of difference — indexed three times under the SAME
-    /// seed but different `cubelet.build_parallelism` settings
-    /// (`0` = serial fallback, `2`, `4`), must produce
-    /// BYTE-IDENTICAL index pages: `local::kmeans`'s chunked
-    /// reduction and `local::build`'s parallel row-assignment
-    /// pass are both required to be invariant under worker count
-    /// (their own rustdocs). Compares every page's CONTENT —
-    /// bytes 25.. in 1-indexed `substring` terms, i.e.
+    /// INDEX` + rebuild in place so heap TIDs can never be a source
+    /// of difference — indexed three times under the SAME seed but
+    /// different `cubelet.build_parallelism` settings (`0` = serial
+    /// fallback, `2`, `4`), must produce BYTE-IDENTICAL index pages:
+    /// `local::kmeans`'s chunked reduction and `local::build`'s
+    /// parallel row-assignment pass are both required to be invariant
+    /// under worker count (their own rustdocs). Compares every page's
+    /// CONTENT — bytes 25.. in 1-indexed `substring` terms, i.e.
     /// skipping the standard 24-byte Postgres page header — rather
-    /// than the raw page: `pd_lsn`/`pd_checksum` legitimately
-    /// differ between separate `CREATE INDEX` WAL sequences even
-    /// when the indexed content itself is identical (the same
-    /// offset-24 convention `am_local_bad_
-    /// k_bits_reloption_errors`'s neighbor test uses elsewhere in
-    /// this file), so comparing raw header bytes would
-    /// manufacture a false failure.
+    /// than the raw page: `pd_lsn`/`pd_checksum` legitimately differ
+    /// between separate `CREATE INDEX` WAL sequences even when the
+    /// indexed content itself is identical (the same offset-24
+    /// convention `am_local_bad_ k_bits_reloption_errors`'s neighbor
+    /// test uses elsewhere in this file), so comparing raw header
+    /// bytes would manufacture a false failure.
     #[pg_test]
     fn am_local_build_parallelism_is_byte_identical_to_serial() {
         install_am_opclasses();
@@ -11562,8 +11266,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -11575,10 +11280,7 @@ mod tests {
 
         let blocks = |index: &str| -> i64 {
             Spi::get_one::<i64>(&format!(
-                r#"
-                    SELECT
-                        pg_relation_size('{index}') / 8192
-                "#
+                "SELECT pg_relation_size('{index}') / 8192"
             ))
             .expect("size query")
             .expect("not null")
@@ -11586,11 +11288,9 @@ mod tests {
         let content_digest = |index: &str, nblocks: i64| -> String {
             Spi::get_one::<String>(&format!(
                 r#"
-                    SELECT
-                        md5(string_agg(substring(get_raw_page (
-                            '{index}', b::int), 25), '' ORDER BY b))
-                    FROM
-                        generate_series(0, {nblocks} - 1) AS b
+                    SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
+                        '{index}', b::INTEGER), 25), '' ORDER BY b))
+                    FROM GENERATE_SERIES(0, {nblocks} - 1) AS b
                 "#
             ))
             .expect("digest query")
@@ -11599,11 +11299,10 @@ mod tests {
 
         let index = format!("{table}_idx");
         // n_lists pinned (not left auto) so every build below
-        // clusters into the exact same number of lists
-        // regardless of parallelism — n_lists's own default
-        // is a pure function of row count anyway, but pinning
-        // it keeps this test's intent (parallelism is the ONLY
-        // variable across builds) explicit.
+        // clusters into the exact same number of lists regardless of
+        // parallelism — n_lists's own default is a pure function of
+        // row count anyway, but pinning it keeps this test's intent
+        // (parallelism is the ONLY variable across builds) explicit.
         let create_index_sql = format!(
             "CREATE INDEX {index} ON {table} USING cubelet \
              (embedding vector_l2_ops) WITH (mode = 'local', \
@@ -11611,11 +11310,10 @@ mod tests {
         );
 
         let mut digests = Vec::new();
-        // `1` included: one scoped worker thread is
-        // its own code path (the parallel harness with a single chunk
-        // owner, distinct from `0`'s serial fallback that
-        // never spawns at all) and must land byte-identical
-        // too.
+        // `1` included: one scoped worker thread is its own code path
+        // (the parallel harness with a single chunk owner, distinct
+        // from `0`'s serial fallback that never spawns at all) and
+        // must land byte-identical too.
         for (i, parallelism) in [0, 1, 2, 4].into_iter().enumerate() {
             Spi::run(&format!(
                 "SET cubelet.build_parallelism = {parallelism}"
@@ -11671,8 +11369,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -11722,10 +11421,8 @@ mod tests {
         Spi::get_one_with_args::<Vec<Option<f32>>>(
             &format!(
                 r#"
-                    SELECT
-                        {col}::real[]
-                    FROM
-                        {table}
+                    SELECT {col}::REAL[]
+                    FROM {table}
                     WHERE
                         id = $1
                 "#
@@ -11756,9 +11453,10 @@ mod tests {
         run_sql(
             r#"
                 CREATE TABLE part_c7_restore (
-                    id bigint PRIMARY KEY,
-                    tenant_id bigint NOT NULL,
-                    embedding vector (2))
+                    id BIGINT PRIMARY KEY,
+                    tenant_id BIGINT NOT NULL,
+                    embedding VECTOR(2)
+                )
             "#,
         );
         for opclass in
@@ -11771,22 +11469,22 @@ mod tests {
         }
         let loose = Spi::get_one::<i64>(
             r#"
-                SELECT
-                    count(*)
+                SELECT COUNT(*)
                 FROM
-                    pg_opclass c
-                    JOIN pg_am a ON a.oid = c.opcmethod
+                    pg_opclass AS c
+                JOIN
+                    pg_am AS a
+                    ON a.oid = c.opcmethod
                 WHERE
                     a.amname = 'cubelet'
                     AND NOT EXISTS (
-                        SELECT
-                            1
-                        FROM
-                            pg_depend d
-                        WHERE
-                            d.classid = 'pg_opclass'::regclass
-                            AND d.objid = c.oid
-                            AND d.deptype = 'e')
+                            SELECT 1
+                            FROM pg_depend AS d
+                            WHERE
+                                d.classid = 'pg_opclass'::REGCLASS
+                                AND d.objid = c.oid
+                                AND d.deptype = 'e'
+                        )
             "#,
         );
         assert_eq!(
@@ -11807,28 +11505,29 @@ mod tests {
         let catalog = || {
             Spi::get_one::<String>(
                 r#"
-                    SELECT
-                        string_agg(k, ',' ORDER BY k)
+                    SELECT STRING_AGG(k, ',' ORDER BY k)
                     FROM (
-                        SELECT
-                            format('c:%s:%s.%s', c.oid,
-                                c.opcnamespace::regnamespace,
-                                c.opcname) AS k
+                        SELECT FORMAT('c:%s:%s.%s', c.oid,
+                            c.opcnamespace::REGNAMESPACE, c.opcname)
+                            AS k
                         FROM
-                            pg_opclass c
-                            JOIN pg_am a ON a.oid = c.opcmethod
+                            pg_opclass AS c
+                        JOIN
+                            pg_am AS a
+                            ON a.oid = c.opcmethod
                         WHERE
                             a.amname = 'cubelet'
                         UNION ALL
-                        SELECT
-                            format('f:%s:%s.%s', f.oid,
-                                f.opfnamespace::regnamespace,
-                                f.opfname)
+                        SELECT FORMAT('f:%s:%s.%s', f.oid,
+                            f.opfnamespace::REGNAMESPACE, f.opfname)
                         FROM
-                            pg_opfamily f
-                            JOIN pg_am a ON a.oid = f.opfmethod
+                            pg_opfamily AS f
+                        JOIN
+                            pg_am AS a
+                            ON a.oid = f.opfmethod
                         WHERE
-                            a.amname = 'cubelet') s
+                            a.amname = 'cubelet'
+                    ) AS s
                 "#,
             )
             .expect("read the cubelet opclasses")
@@ -11843,35 +11542,17 @@ mod tests {
         };
         let before = catalog();
         run_sql(
-            r#"
-                ALTER EXTENSION pg_cubelet
-                    DROP OPERATOR CLASS vector_l2_ops
-                        USING cubelet
-            "#,
+            "ALTER EXTENSION pg_cubelet DROP OPERATOR CLASS \
+             vector_l2_ops USING cubelet",
         );
-        run_sql(
-            r#"
-                DROP OPERATOR CLASS vector_l2_ops
-                    USING cubelet
-            "#,
-        );
+        run_sql("DROP OPERATOR CLASS vector_l2_ops USING cubelet");
         assert!(!has_l2_opclass(&catalog()), "dropped");
 
-        run_sql(
-            r#"
-                SELECT
-                    cubelet._install_opclasses ()
-            "#,
-        );
+        run_sql("SELECT cubelet._install_opclasses()");
         let once = catalog();
         assert!(has_l2_opclass(&once), "re-created: {once}");
         assert_ne!(once, before, "re-created under a new OID");
-        run_sql(
-            r#"
-                SELECT
-                    cubelet._install_opclasses ()
-            "#,
-        );
+        run_sql("SELECT cubelet._install_opclasses()");
         assert_eq!(
             catalog(),
             once,
@@ -11930,10 +11611,8 @@ mod tests {
         ))
         .expect("create table");
         Spi::run(&format!(
-            r#"
-                ALTER TABLE {table}
-                    ALTER COLUMN embedding SET STORAGE PLAIN
-            "#
+            "ALTER TABLE {table} ALTER COLUMN embedding SET STORAGE \
+             PLAIN"
         ))
         .expect("keep vectors inline");
     }
@@ -12132,8 +11811,7 @@ mod tests {
     /// Datasets for the recall tests: Gaussian mixtures with latent
     /// factors and noise, at 20,000 rows. A common offset (all
     /// components) makes the data anisotropic, as unnormalised
-    /// embeddings are; `offset_cluster` has it on one component
-    /// only.
+    /// embeddings are; `offset_cluster` has it on one component only.
     fn rq_case(name: &str) -> RqCase {
         let spec = |dim,
                     components,
@@ -12427,10 +12105,7 @@ mod tests {
         block: u32,
     ) -> Vec<u8> {
         Spi::get_one::<Vec<u8>>(&format!(
-            r#"
-                SELECT
-                    get_raw_page ('{index}', 'main', {block})
-            "#
+            "SELECT get_raw_page('{index}', 'main', {block})"
         ))
         .expect("get_raw_page")
         .expect("page is not NULL")
@@ -12479,16 +12154,15 @@ mod tests {
     }
 
     /// Reads a format-3 clustered index's directory and list pages. A
-    /// list page is a header `(next_block u32, n u32)`, padding
-    /// up to byte 40, then the arrays `codes (blocks of `lanes`
-    /// records, byte-interleaved: byte j of record r of block b is at
-    /// b * lanes * D/8 + j * lanes + r, the last block
-    /// zero-padded), rnorm f32, dot f32, rc f32, pb u16 (the code's
-    /// popcount), tids (block u32 + offset u16), [fvals i64,
-    /// fnulls u8]`, each with room for a full page's records
-    /// (page layout 2), `n` of them live. The directory is
-    /// unchanged: `(next, n)` then per entry `dim` f32, `list_head
-    /// u32`, `list_count u32`.
+    /// list page is a header `(next_block u32, n u32)`, padding up to
+    /// byte 40, then the arrays `codes (blocks of `lanes` records,
+    /// byte-interleaved: byte j of record r of block b is at b *
+    /// lanes * D/8 + j * lanes + r, the last block zero-padded),
+    /// rnorm f32, dot f32, rc f32, pb u16 (the code's popcount), tids
+    /// (block u32 + offset u16), [fvals i64, fnulls u8]`, each with
+    /// room for a full page's records (page layout 2), `n` of them
+    /// live. The directory is unchanged: `(next, n)` then per entry
+    /// `dim` f32, `list_head u32`, `list_count u32`.
     fn rq_decode(
         index: &str,
         filtered: bool,
@@ -12656,10 +12330,9 @@ mod tests {
                     &format!(
                         r#"
                             SELECT
-                                ctid::text AS ctid,
+                                ctid::TEXT AS ctid,
                                 id
-                            FROM
-                                {table}
+                            FROM {table}
                         "#
                     ),
                     None,
@@ -13024,9 +12697,8 @@ mod tests {
     }
 
     /// Rows inserted into an inner-product index land in their
-    /// L2-nearest list (`Metric::partition`),
-    /// not the largest-norm one: an f64 oracle over the stored
-    /// centroids.
+    /// L2-nearest list (`Metric::partition`), not the largest-norm
+    /// one: an f64 oracle over the stored centroids.
     #[pg_test]
     fn rabitq_inserts_into_an_ip_index_take_the_l2_nearest_list() {
         let (built, total) = (9_000usize, 12_000usize);
@@ -13440,20 +13112,15 @@ mod tests {
             .expect("create pageinspect");
         let digest = |index: &str| -> (i64, String) {
             let blocks = Spi::get_one::<i64>(&format!(
-                r#"
-                    SELECT
-                        pg_relation_size('{index}') / 8192
-                "#
+                "SELECT pg_relation_size('{index}') / 8192"
             ))
             .expect("size")
             .expect("not null");
             let md5 = Spi::get_one::<String>(&format!(
                 r#"
-                    SELECT
-                        md5(string_agg(substring(get_raw_page (
-                            '{index}', b::int), 25), '' ORDER BY b))
-                    FROM
-                        generate_series(0, {blocks} - 1) AS b
+                    SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
+                        '{index}', b::INTEGER), 25), '' ORDER BY b))
+                    FROM GENERATE_SERIES(0, {blocks} - 1) AS b
                 "#
             ))
             .expect("digest")
@@ -13639,8 +13306,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -13869,10 +13537,7 @@ mod tests {
         let before = nearest_ids(table, &vectors[7], 10, false);
         assert_eq!(am_format_of(&index), (Some(3), true));
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('{index}')
-            "#
+            "SELECT cubelet.schedule_maintenance('{index}')"
         ))
         .expect("schedule maintenance");
 
@@ -13885,12 +13550,9 @@ mod tests {
 
         let sql = format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{query}'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{query}'::VECTOR
                 LIMIT 3
             "#
         );
@@ -13907,7 +13569,8 @@ mod tests {
             sql_error(&format!(
                 r#"
                     INSERT INTO {table} (id, embedding)
-                        VALUES (9000, '{query}'::vector)
+                    VALUES
+                        (9000, '{query}'::VECTOR)
                 "#
             )),
             &index,
@@ -13920,20 +13583,16 @@ mod tests {
 
         Spi::run(
             r#"
-                SELECT
-                    *
-                FROM
-                    cubelet.maintenance_status ()
+                SELECT *
+                FROM cubelet.maintenance_status()
             "#,
         )
         .expect("maintenance_status skips an unreadable index");
         let (drift, warnings) = capture_warnings(|| {
             Spi::run(&format!(
                 r#"
-                    SELECT
-                        *
-                    FROM
-                        cubelet.index_drift ('{index}')
+                    SELECT *
+                    FROM cubelet.index_drift('{index}')
                 "#
             ))
         });
@@ -13949,7 +13608,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (9000, '{query}'::vector)
+                VALUES
+                    (9000, '{query}'::VECTOR)
             "#
         ))
         .expect("insert after REINDEX");
@@ -13962,8 +13622,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (4))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4)
+                )
             "#
         ))
         .expect("create table");
@@ -13998,12 +13659,9 @@ mod tests {
         let query = vector_literal(&vectors[3]);
         let sql = format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{query}'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{query}'::VECTOR
                 LIMIT 3
             "#
         );
@@ -14018,7 +13676,8 @@ mod tests {
             sql_error(&format!(
                 r#"
                     INSERT INTO {table} (id, embedding)
-                        VALUES (9000, '{query}'::vector)
+                    VALUES
+                        (9000, '{query}'::VECTOR)
                 "#
             )),
             &index,
@@ -14046,8 +13705,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {table} (
-                    id bigint PRIMARY KEY,
-                    embedding vector (16))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(16)
+                )
             "#
         ))
         .expect("create table");
@@ -14063,12 +13723,9 @@ mod tests {
         assert_eq!(am_format_of(&index), (Some(3), true));
         let sql = format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '[{}]'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '[{}]'::VECTOR
                 LIMIT 10
             "#,
             vec!["0.5"; 16].join(",")
@@ -14120,12 +13777,9 @@ mod tests {
         };
         let sql = format!(
             r#"
-                SELECT
-                    id
-                FROM
-                    {table}
-                ORDER BY
-                    embedding <-> '{query}'::vector
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{query}'::VECTOR
                 LIMIT 3
             "#
         );
@@ -14142,7 +13796,8 @@ mod tests {
         refused(sql_error(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (9000, '{query}'::vector)
+                VALUES
+                    (9000, '{query}'::VECTOR)
             "#
         )));
         let (_, warnings) =
@@ -14166,18 +13821,16 @@ mod tests {
 
         Spi::run(&format!("DROP INDEX {index}")).expect("DROP INDEX");
         Spi::run(&format!(
-            r#"
-                SELECT
-                    cubelet.create_index ('{table}', 'embedding',
-                        'l2', '{index}')
-            "#
+            "SELECT cubelet.create_index('{table}', 'embedding', \
+             'l2', '{index}')"
         ))
         .expect("create_index");
         assert_eq!(am_format_of(&index), (Some(3), true));
         Spi::run(&format!(
             r#"
                 INSERT INTO {table} (id, embedding)
-                    VALUES (9000, '{query}'::vector)
+                VALUES
+                    (9000, '{query}'::VECTOR)
             "#
         ))
         .expect("insert into the native index");
@@ -14279,9 +13932,8 @@ mod tests {
                             SELECT
                                 index_name,
                                 outcome
-                            FROM
-                                cubelet.reindex_native_indexes (
-                                    {dry_run})
+                            FROM cubelet.reindex_native_indexes(
+                                {dry_run})
                         "#
                     ),
                     None,
@@ -14353,7 +14005,8 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE nf_not_an_index (
-                    id int)
+                    id INTEGER
+                )
             "#,
         )
         .expect("create table");
@@ -14396,19 +14049,15 @@ mod tests {
             .expect("become a stranger to the table");
         let listed = Spi::get_one::<i64>(
             r#"
-                SELECT
-                    count(*)
-                FROM
-                    cubelet.reindex_native_indexes (TRUE)
+                SELECT COUNT(*)
+                FROM cubelet.reindex_native_indexes(TRUE)
             "#,
         )
         .expect("the stranger's dry run");
         let rebuilt = Spi::get_one::<i64>(
             r#"
-                SELECT
-                    count(*)
-                FROM
-                    cubelet.reindex_native_indexes ()
+                SELECT COUNT(*)
+                FROM cubelet.reindex_native_indexes()
             "#,
         )
         .expect("the stranger's call");
@@ -14434,13 +14083,8 @@ mod tests {
             (Some(2), false),
             "a dry run rebuilds nothing"
         );
-        Spi::run(
-            r#"
-                SELECT
-                    cubelet.reindex_native_indexes ()
-            "#,
-        )
-        .expect("the owner rebuilds");
+        Spi::run("SELECT cubelet.reindex_native_indexes()")
+            .expect("the owner rebuilds");
         assert_eq!(am_format_of(&index), (Some(3), true));
     }
 
@@ -14464,10 +14108,8 @@ mod tests {
                 .select(
                     &format!(
                         r#"
-                            SELECT
-                                *
-                            FROM
-                                cubelet.index_calibration ('{index}')
+                            SELECT *
+                            FROM cubelet.index_calibration('{index}')
                         "#
                     ),
                     None,
@@ -14686,10 +14328,8 @@ mod tests {
         Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
             .expect("create pageinspect");
         let bytes: Vec<u8> = Spi::get_one::<Vec<u8>>(&format!(
-            r#"
-                SELECT
-                    substr(get_raw_page ('{index}', 'main', 0), {}, 4)
-            "#,
+            "SELECT SUBSTR(get_raw_page('{index}', 'main', 0), {}, \
+             4)",
             offset + 1
         ))
         .expect("raw page bytes")
@@ -14748,8 +14388,9 @@ mod tests {
             Spi::run(&format!(
                 r#"
                     CREATE TABLE {table} (
-                        id bigint PRIMARY KEY,
-                        embedding vector ({dim}))
+                        id BIGINT PRIMARY KEY,
+                        embedding VECTOR({dim})
+                    )
                 "#
             ))
             .expect("create table");
@@ -14770,13 +14411,10 @@ mod tests {
             );
             let first_page = Spi::get_one::<i32>(&format!(
                 r#"
-                    SELECT
-                        n_records
-                    FROM
-                        cubelet._debug_local_list_pages (
-                            '{table}_idx')
-                    ORDER BY
-                        blkno
+                    SELECT n_records
+                    FROM cubelet._debug_local_list_pages(
+                        '{table}_idx')
+                    ORDER BY blkno
                     LIMIT 1
                 "#
             ))
@@ -14848,11 +14486,8 @@ mod tests {
             .expect("create pageinspect");
         let payload = |index: &str| {
             Spi::get_one::<Vec<u8>>(&format!(
-                r#"
-                    SELECT
-                        substr(get_raw_page ('{index}', 'main', 0),
-                            {}, 88)
-                "#,
+                "SELECT SUBSTR(get_raw_page('{index}', 'main', 0), \
+                 {}, 88)",
                 PAGE_HEADER + 1
             ))
             .expect("page")
@@ -14872,18 +14507,13 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calib_300k (
-                    id bigint PRIMARY KEY,
-                    embedding vector (8))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8)
+                )
             "#,
         )
         .expect("create table");
-        Spi::run(
-            r#"
-                SELECT
-                    setseed(0.42)
-            "#,
-        )
-        .expect("seed random()");
+        Spi::run("SELECT setseed(0.42)").expect("seed random()");
         Spi::run(
             r#"
                 INSERT INTO calib_300k
@@ -14892,15 +14522,16 @@ mod tests {
                     ARRAY[c.x + random(), c.x - random(), c.y +
                         random(), c.y - random(), c.z + random(), c.z
                         - random(), c.w + random(), c.w -
-                        random()]::real[]::vector
+                        random()]::REAL[]::VECTOR
                 FROM
-                    generate_series(1, 300000) g,
+                    GENERATE_SERIES(1, 300000) AS g,
                     LATERAL (
-                        SELECT
-                            (g % 50) * 10.0 AS x,
-                            ((g % 50) * 7 % 50) * 10.0 AS y,
-                            ((g % 50) * 13 % 50) * 10.0 AS z,
-                            ((g % 50) * 17 % 50) * 10.0 AS w) c
+                    SELECT
+                        (g % 50) * 10.0 AS x,
+                        ((g % 50) * 7 % 50) * 10.0 AS y,
+                        ((g % 50) * 13 % 50) * 10.0 AS z,
+                        ((g % 50) * 17 % 50) * 10.0 AS w
+                ) AS c
             "#,
         )
         .expect("load 300k rows");
@@ -15578,10 +15209,8 @@ mod tests {
 
         let error = sql_error(
             r#"
-                SELECT
-                    *
-                FROM
-                    cubelet.index_calibration ('calib_acl_pkey')
+                SELECT *
+                FROM cubelet.index_calibration('calib_acl_pkey')
             "#,
         );
         assert!(
@@ -15598,10 +15227,8 @@ mod tests {
             .expect("become a stranger to the table");
         let error = sql_error(&format!(
             r#"
-                SELECT
-                    *
-                FROM
-                    cubelet.index_calibration ('{index}')
+                SELECT *
+                FROM cubelet.index_calibration('{index}')
             "#
         ));
         Spi::run("RESET ROLE").expect("back to the owner");
@@ -15637,8 +15264,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE {name} (
-                    id serial PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id SERIAL PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create the queries table");
@@ -15708,8 +15336,7 @@ mod tests {
                             SELECT
                                 queries_source,
                                 queries_count
-                            FROM
-                                cubelet.index_calibration ('{index}')
+                            FROM cubelet.index_calibration('{index}')
                         "#
                     ),
                     None,
@@ -15862,8 +15489,9 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE "Calq Mixed" (
-                    "Id" serial PRIMARY KEY,
-                    "Emb" vector (16))
+                    "Id" SERIAL PRIMARY KEY,
+                    "Emb" VECTOR(16)
+                )
             "#,
         )
         .expect("create a mixed-case table");
@@ -15891,10 +15519,11 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_two (
-                    id serial PRIMARY KEY,
-                    a vector (16),
-                    b vector (16),
-                    c vector (8))
+                    id SERIAL PRIMARY KEY,
+                    a VECTOR(16),
+                    b VECTOR(16),
+                    c VECTOR(8)
+                )
             "#,
         )
         .expect("create a table with two matching columns");
@@ -15988,8 +15617,9 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_err_text (
-                    id serial PRIMARY KEY,
-                    body text)
+                    id SERIAL PRIMARY KEY,
+                    body TEXT
+                )
             "#,
         )
         .expect("table");
@@ -16006,8 +15636,9 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_err_arr (
-                    id serial PRIMARY KEY,
-                    embedding real[])
+                    id SERIAL PRIMARY KEY,
+                    embedding REAL[]
+                )
             "#,
         )
         .expect("table");
@@ -16020,8 +15651,9 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_err_dim (
-                    id serial PRIMARY KEY,
-                    embedding vector (8))
+                    id SERIAL PRIMARY KEY,
+                    embedding VECTOR(8)
+                )
             "#,
         )
         .expect("table");
@@ -16045,7 +15677,8 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_err_empty (
-                    embedding vector (16))
+                    embedding VECTOR(16)
+                )
             "#,
         )
         .expect("table");
@@ -16057,17 +15690,16 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_err_nulls (
-                    embedding vector (16))
+                    embedding VECTOR(16)
+                )
             "#,
         )
         .expect("table");
         Spi::run(
             r#"
                 INSERT INTO calq_err_nulls
-                SELECT
-                    NULL
-                FROM
-                    generate_series(1, 90)
+                SELECT NULL
+                FROM GENERATE_SERIES(1, 90)
             "#,
         )
         .expect("rows of NULL");
@@ -16080,7 +15712,8 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_err_mixed (
-                    embedding vector)
+                    embedding VECTOR
+                )
             "#,
         )
         .expect("table");
@@ -16096,7 +15729,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 INSERT INTO calq_err_mixed
-                    VALUES ('{}')
+                VALUES
+                    ('{}')
             "#,
             rq_literal(&data.queries[0][..8])
         ))
@@ -16115,10 +15749,8 @@ mod tests {
         Spi::run(
             r#"
                 CREATE VIEW calq_err_view AS
-                SELECT
-                    embedding
-                FROM
-                    calq_err_q
+                SELECT embedding
+                FROM calq_err_q
                 WHERE
                     id > 10
             "#,
@@ -16142,12 +15774,11 @@ mod tests {
         calq_queries_table("calq_err_big", 16, &data.queries[..60]);
         Spi::run(
             r#"
-                UPDATE
-                    pg_class
+                UPDATE pg_class
                 SET
                     reltuples = 250000
                 WHERE
-                    oid = 'public.calq_err_big'::regclass
+                    oid = 'public.calq_err_big'::REGCLASS
             "#,
         )
         .expect("pretend the table is large");
@@ -16159,29 +15790,27 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_err_fresh (
-                    embedding vector (16))
+                    embedding VECTOR(16)
+                )
             "#,
         )
         .expect("table");
         Spi::run(
             r#"
                 INSERT INTO calq_err_fresh
-                SELECT
-                    pg_catalog.array_fill(i::real, ARRAY[16])::vector
-                FROM
-                    generate_series(1, 100001) i
+                SELECT pg_catalog.array_fill(i::REAL,
+                    ARRAY[16])::VECTOR
+                FROM GENERATE_SERIES(1, 100001) AS i
             "#,
         )
         .expect("load past the cap");
         assert_eq!(
             Spi::get_one::<f32>(
                 r#"
-                    SELECT
-                        reltuples
-                    FROM
-                        pg_class
+                    SELECT reltuples
+                    FROM pg_class
                     WHERE
-                        oid = 'public.calq_err_fresh'::regclass
+                        oid = 'public.calq_err_fresh'::REGCLASS
                 "#
             ),
             Ok(Some(-1.0)),
@@ -16198,17 +15827,17 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_err_stale (
-                    embedding vector (16))
+                    embedding VECTOR(16)
+                )
             "#,
         )
         .expect("table");
         Spi::run(
             r#"
                 INSERT INTO calq_err_stale
-                SELECT
-                    pg_catalog.array_fill(i::real, ARRAY[16])::vector
-                FROM
-                    generate_series(1, 10) i
+                SELECT pg_catalog.array_fill(i::REAL,
+                    ARRAY[16])::VECTOR
+                FROM GENERATE_SERIES(1, 10) AS i
             "#,
         )
         .expect("a few rows");
@@ -16216,22 +15845,19 @@ mod tests {
         Spi::run(
             r#"
                 INSERT INTO calq_err_stale
-                SELECT
-                    pg_catalog.array_fill(i::real, ARRAY[16])::vector
-                FROM
-                    generate_series(11, 100001) i
+                SELECT pg_catalog.array_fill(i::REAL,
+                    ARRAY[16])::VECTOR
+                FROM GENERATE_SERIES(11, 100001) AS i
             "#,
         )
         .expect("load past the cap");
         assert_eq!(
             Spi::get_one::<f32>(
                 r#"
-                    SELECT
-                        reltuples
-                    FROM
-                        pg_class
+                    SELECT reltuples
+                    FROM pg_class
                     WHERE
-                        oid = 'public.calq_err_stale'::regclass
+                        oid = 'public.calq_err_stale'::REGCLASS
                 "#
             ),
             Ok(Some(10.0)),
@@ -16254,7 +15880,8 @@ mod tests {
         Spi::run(
             r#"
                 CREATE FOREIGN TABLE calq_err_foreign (
-                    embedding vector (16))
+                    embedding VECTOR(16)
+                )
                 SERVER calq_err_srv
             "#,
         )
@@ -16338,13 +15965,7 @@ mod tests {
             .expect("rename back");
 
         Spi::run(
-            r#"
-                CREATE TABLE calq_fb_side AS
-                SELECT
-                    *
-                FROM
-                    calq_fb_q
-            "#,
+            "CREATE TABLE calq_fb_side AS SELECT * FROM calq_fb_q",
         )
         .expect("copy");
         Spi::run("DELETE FROM calq_fb_q").expect("empty");
@@ -16352,10 +15973,8 @@ mod tests {
         Spi::run(
             r#"
                 INSERT INTO calq_fb_q (embedding)
-                SELECT
-                    embedding
-                FROM
-                    calq_fb_side
+                SELECT embedding
+                FROM calq_fb_side
                 LIMIT 20
             "#,
         )
@@ -16365,10 +15984,8 @@ mod tests {
         Spi::run(
             r#"
                 INSERT INTO calq_fb_q (embedding)
-                SELECT
-                    embedding
-                FROM
-                    calq_fb_side
+                SELECT embedding
+                FROM calq_fb_side
             "#,
         )
         .expect("restored");
@@ -16379,13 +15996,8 @@ mod tests {
         // holds.
         Spi::run("DROP TABLE calq_fb_q").expect("drop");
         let (_, warnings) = capture_warnings(|| {
-            Spi::run(
-                r#"
-                    CLUSTER calq_fb
-                    USING calq_fb_pkey
-                "#,
-            )
-            .expect("CLUSTER never fails for this");
+            Spi::run("CLUSTER calq_fb USING calq_fb_pkey")
+                .expect("CLUSTER never fails for this");
         });
         assert!(
             warnings.iter().any(|w| w.contains("does not exist")),
@@ -16420,18 +16032,21 @@ mod tests {
         // is the owner's, and goes to the server log.
         calq_queries_table("calq_fb_q", 16, &queries);
         Spi::run(
-            "CREATE FUNCTION calq_fb_boom(v vector) RETURNS vector \
-             LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION \
-             'SECRET-TEXT-FROM-VIEW'; END $$",
+            r#"
+                CREATE FUNCTION calq_fb_boom(v vector) RETURNS VECTOR
+                    LANGUAGE plpgsql
+                    AS $$
+                BEGIN RAISE EXCEPTION 'SECRET-TEXT-FROM-VIEW'; END
+                $$
+            "#,
         )
         .expect("function");
         Spi::run(
             r#"
                 CREATE VIEW calq_fb_view AS
-                SELECT
-                    calq_fb_boom (embedding)::vector (16) AS embedding
-                FROM
-                    calq_fb_q
+                SELECT calq_fb_boom(embedding)::VECTOR(16) AS
+                    embedding
+                FROM calq_fb_q
             "#,
         )
         .expect("view");
@@ -16477,10 +16092,8 @@ mod tests {
         calq_is("calq_alt_idx", "rows", 0);
         let options = Spi::get_one::<String>(
             r#"
-                SELECT
-                    array_to_string(reloptions, ',')
-                FROM
-                    pg_class
+                SELECT array_to_string(reloptions, ',')
+                FROM pg_class
                 WHERE
                     relname = 'calq_alt_idx'
             "#,
@@ -16568,10 +16181,7 @@ mod tests {
             Some("public.calq_dump_q(embedding)"),
         );
         let definition = Spi::get_one::<String>(
-            r#"
-                SELECT
-                    pg_get_indexdef('calq_dump_idx'::regclass)
-            "#,
+            "SELECT pg_get_indexdef('calq_dump_idx'::REGCLASS)",
         )
         .expect("indexdef")
         .expect("not NULL");
@@ -16705,11 +16315,8 @@ mod tests {
         let more = tk::mixture(&calq_spec(8), 400, 0, 0xC9).vectors;
         rq_load("calq_own.t", 701, &more, None);
         Spi::run(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance ('calq_own.t_idx',
-                        0.1)
-            "#,
+            "SELECT cubelet.schedule_maintenance('calq_own.t_idx', \
+             0.1)",
         )
         .expect("schedule");
         Spi::run("SET cubelet.auto_maintain = on")
@@ -16737,11 +16344,8 @@ mod tests {
         )
         .expect("rls");
         Spi::run(
-            r#"
-                CREATE POLICY calq_few ON public.calq_acl_q
-                    FOR SELECT
-                    USING (id <= 30)
-            "#,
+            "CREATE POLICY calq_few ON public.calq_acl_q FOR SELECT \
+             USING (id <= 30)",
         )
         .expect("policy");
         let error = sql_error(&calq_create_sql(
@@ -16757,7 +16361,8 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE calq_hidden.q (
-                    embedding vector (8))
+                    embedding VECTOR(8)
+                )
             "#,
         )
         .expect("table");
@@ -16793,10 +16398,7 @@ mod tests {
             .expect("owner");
         calq_queries_table("calq_lonely_q", 8, &data.queries);
         let session = Spi::get_one::<bool>(
-            r#"
-                SELECT
-                    current_setting('is_superuser') = 'on'
-            "#,
+            "SELECT current_setting('is_superuser') = 'on'",
         )
         .expect("is_superuser")
         .expect("not NULL");
@@ -16860,42 +16462,40 @@ mod tests {
      {
         calq_tables("calq_evil", 16, 600, 10, 0xCB);
         Spi::run("CREATE SCHEMA evil_int").expect("schema");
-        Spi::run("CREATE DOMAIN evil_int.vector AS int4")
+        Spi::run("CREATE DOMAIN evil_int.vector AS INTEGER")
             .expect("domain over int4");
         Spi::run(
             r#"
                 CREATE TABLE evil_int.q (
-                    embedding evil_int.vector)
+                    embedding EVIL_INT.VECTOR
+                )
             "#,
         )
         .expect("table");
         Spi::run(
             r#"
                 INSERT INTO evil_int.q
-                SELECT
-                    g
-                FROM
-                    generate_series(1, 120) g
+                SELECT g
+                FROM GENERATE_SERIES(1, 120) AS g
             "#,
         )
         .expect("rows");
         Spi::run("CREATE SCHEMA evil_bytea").expect("schema");
-        Spi::run("CREATE DOMAIN evil_bytea.vector AS bytea")
+        Spi::run("CREATE DOMAIN evil_bytea.vector AS BYTEA")
             .expect("domain over bytea");
         Spi::run(
             r#"
                 CREATE TABLE evil_bytea.q (
-                    embedding evil_bytea.vector)
+                    embedding EVIL_BYTEA.VECTOR
+                )
             "#,
         )
         .expect("table");
         Spi::run(
             r#"
                 INSERT INTO evil_bytea.q
-                SELECT
-                    '\x0400000008000000'::bytea
-                FROM
-                    generate_series(1, 120)
+                SELECT '\x0400000008000000'::BYTEA
+                FROM GENERATE_SERIES(1, 120)
             "#,
         )
         .expect("rows");
@@ -16974,7 +16574,8 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE calq_wide_q (
-                    embedding vector ({dim}))
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("table");
@@ -16992,12 +16593,10 @@ mod tests {
         let share_locks = || {
             Spi::get_one::<i64>(
                 r#"
-                    SELECT
-                        count(*)
-                    FROM
-                        pg_locks
+                    SELECT COUNT(*)
+                    FROM pg_locks
                     WHERE
-                        relation = 'calq_wide_q'::regclass
+                        relation = 'calq_wide_q'::REGCLASS
                         AND pid = pg_backend_pid()
                         AND mode = 'AccessShareLock'
                 "#,
@@ -17039,10 +16638,8 @@ mod tests {
             client
                 .select(
                     r#"
-                        SELECT
-                            embedding::real[] AS v
-                        FROM
-                            calq_wide_q
+                        SELECT embedding::REAL[] AS v
+                        FROM calq_wide_q
                     "#,
                     None,
                     &[],
@@ -17062,12 +16659,8 @@ mod tests {
         assert_eq!(got.len(), 120);
         assert_eq!(got, want, "all 120 queries, bit for bit");
         let toasted = Spi::get_one::<bool>(
-            r#"
-                SELECT
-                    pg_total_relation_size('calq_wide_q'::regclass) >
-                        pg_relation_size('calq_wide_q'::regclass) +
-                        8192
-            "#,
+            "SELECT pg_total_relation_size('calq_wide_q'::REGCLASS) \
+             > pg_relation_size('calq_wide_q'::REGCLASS) + 8192",
         )
         .expect("size")
         .expect("not NULL");
@@ -17086,8 +16679,7 @@ mod tests {
                             scanned,
                             admitted,
                             blocks_skipped
-                        FROM
-                            cubelet.last_scan_stats ()
+                        FROM cubelet.last_scan_stats()
                     "#,
                     None,
                     &[],
@@ -17526,9 +17118,8 @@ mod tests {
     }
 
     /// At a pool of 300 `auto` and `off` return the same `LIMIT 10`
-    /// ids (the certified top 30 agree), `auto` rescoring fewer
-    /// rows; `off` serves `LIMIT 100` from all 300, not a pruned
-    /// subset.
+    /// ids (the certified top 30 agree), `auto` rescoring fewer rows;
+    /// `off` serves `LIMIT 100` from all 300, not a pruned subset.
     #[pg_test]
     fn native_prune_auto_stops_early_with_offs_top_10_and_off_serves_limit_100_from_the_pool()
      {
@@ -17708,7 +17299,8 @@ mod tests {
         Spi::run(
             r#"
                 DELETE FROM prune_dead
-                WHERE id % 2 = 0
+                WHERE
+                    id % 2 = 0
             "#,
         )
         .expect("delete half the rows");
@@ -17887,11 +17479,9 @@ mod tests {
                 rq_assert_format_3(&index);
                 let counts: Vec<i32> = Spi::get_one(&format!(
                     r#"
-                        SELECT
-                            array_agg(n_records ORDER BY blkno)
-                        FROM
-                            cubelet._debug_local_list_pages (
-                                '{index}')
+                        SELECT ARRAY_AGG(n_records ORDER BY blkno)
+                        FROM cubelet._debug_local_list_pages(
+                            '{index}')
                     "#
                 ))
                 .expect("page counts")
@@ -17956,10 +17546,9 @@ mod tests {
         let page_counts = || -> Vec<i32> {
             Spi::get_one(&format!(
                 r#"
-                    SELECT
-                        array_agg(n_records ORDER BY list_idx, blkno)
-                    FROM
-                        cubelet._debug_local_list_pages ('{index}')
+                    SELECT ARRAY_AGG(n_records ORDER BY list_idx,
+                        blkno)
+                    FROM cubelet._debug_local_list_pages('{index}')
                 "#
             ))
             .expect("page counts")
@@ -17975,10 +17564,8 @@ mod tests {
                     .select(
                         &format!(
                             r#"
-                                SELECT
-                                    id
-                                FROM
-                                    blk_vac
+                                SELECT id
+                                FROM blk_vac
                                 WHERE
                                     {predicate}
                             "#
@@ -18009,7 +17596,8 @@ mod tests {
             Spi::run(&format!(
                 r#"
                     DELETE FROM blk_vac
-                    WHERE {predicate}
+                    WHERE
+                        {predicate}
                 "#
             ))
             .expect("delete");
@@ -18066,10 +17654,8 @@ mod tests {
         );
         let remaining = live(
             r#"
-                SELECT
-                    count(*)
-                FROM
-                    blk_vac
+                SELECT COUNT(*)
+                FROM blk_vac
             "#,
         );
         assert_eq!(
@@ -18148,11 +17734,9 @@ mod tests {
             {
                 let counts: Vec<i32> = Spi::get_one(&format!(
                     r#"
-                        SELECT
-                            array_agg(n_records ORDER BY blkno)
-                        FROM
-                            cubelet._debug_local_list_pages (
-                                '{index}')
+                        SELECT ARRAY_AGG(n_records ORDER BY blkno)
+                        FROM cubelet._debug_local_list_pages(
+                            '{index}')
                     "#
                 ))
                 .expect("page counts")
@@ -18237,12 +17821,8 @@ mod tests {
         let mut logged = Vec::new();
         for try_no in 0..tries {
             let id = built + 1 + try_no;
-            let start = scalar(
-                r#"
-                    SELECT
-                        pg_current_wal_insert_lsn ()::text
-                "#,
-            );
+            let start =
+                scalar("SELECT pg_current_wal_insert_lsn()::TEXT");
             rq_load(
                 "wal_ins",
                 id as i64,
@@ -18251,22 +17831,14 @@ mod tests {
             );
             // Flushes the WAL so far: pg_walinspect reads up to the
             // flush position.
-            Spi::run(
-                r#"
-                    SELECT
-                        pg_switch_wal ()
-                "#,
-            )
-            .expect("switch wal");
+            Spi::run("SELECT pg_switch_wal()").expect("switch wal");
             let (data_bytes, image_bytes): (i64, i64) = {
                 let row = scalar(&format!(
                     r#"
-                        SELECT
-                            coalesce(sum(block_data_length), 0) || ','
-                                || coalesce(sum(block_fpi_length), 0)
-                        FROM
-                            pg_get_wal_block_info ('{start}',
-                                pg_current_wal_flush_lsn (), FALSE)
+                        SELECT COALESCE(SUM(block_data_length), 0) ||
+                            ',' || COALESCE(SUM(block_fpi_length), 0)
+                        FROM pg_get_wal_block_info('{start}',
+                            pg_current_wal_flush_lsn(), FALSE)
                         WHERE
                             relfilenode = pg_relation_filenode(
                                 '{index}')
@@ -18283,10 +17855,8 @@ mod tests {
         }
         let counts: Vec<i32> = Spi::get_one(&format!(
             r#"
-                SELECT
-                    array_agg(n_records ORDER BY blkno)
-                FROM
-                    cubelet._debug_local_list_pages ('{index}')
+                SELECT ARRAY_AGG(n_records ORDER BY blkno)
+                FROM cubelet._debug_local_list_pages('{index}')
             "#
         ))
         .expect("page counts")
@@ -18332,10 +17902,8 @@ mod tests {
         );
         let block: i64 = Spi::get_one(&format!(
             r#"
-                SELECT
-                    blkno::bigint
-                FROM
-                    cubelet._debug_local_list_pages ('{index}')
+                SELECT blkno::BIGINT
+                FROM cubelet._debug_local_list_pages('{index}')
             "#
         ))
         .expect("the list page")
@@ -18354,7 +17922,8 @@ mod tests {
         let error = sql_error(&format!(
             r#"
                 INSERT INTO short_lower
-                    VALUES (41, '{}')
+                VALUES
+                    (41, '{}')
             "#,
             rq_literal(&rows[0])
         ));
@@ -18526,10 +18095,8 @@ mod tests {
             rq_assert_format_3(&index);
             let max_page: i32 = Spi::get_one(&format!(
                 r#"
-                    SELECT
-                        max(n_records)
-                    FROM
-                        cubelet._debug_local_list_pages ('{index}')
+                    SELECT MAX(n_records)
+                    FROM cubelet._debug_local_list_pages('{index}')
                 "#
             ))
             .expect("page counts")
@@ -18715,19 +18282,17 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE err_am (
-                    id bigint PRIMARY KEY,
-                    embedding vector (2))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(2)
+                )
             "#,
         )
         .expect("create table");
 
         let error = sql_error(
-            r#"
-                CREATE INDEX err_am_partial ON err_am USING cubelet (
-                    embedding vector_l2_ops) WITH (mode = 'local')
-                WHERE
-                    id > 0
-            "#,
+            "CREATE INDEX err_am_partial ON err_am USING cubelet ( \
+             embedding vector_l2_ops) WITH (mode = 'local') WHERE \
+             id > 0",
         );
         assert_sql_error(&error, "0A000", &["partial indexes"]);
         assert_sql_hint(&error, "WHERE");
@@ -18748,8 +18313,9 @@ mod tests {
         Spi::run(&format!(
             r#"
                 CREATE TABLE err_native_wide (
-                    id bigint PRIMARY KEY,
-                    embedding vector ({dim}))
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR({dim})
+                )
             "#
         ))
         .expect("create table");
@@ -18768,8 +18334,8 @@ mod tests {
         Spi::run(
             r#"
                 CREATE TABLE err_maint (
-                    id bigint PRIMARY KEY,
-                    embedding vector (2)
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(2)
                 );
 
                 CREATE INDEX err_maint_idx ON err_maint USING cubelet
@@ -18780,10 +18346,8 @@ mod tests {
 
         let error = sql_error(
             r#"
-                SELECT
-                    *
-                FROM
-                    cubelet.index_drift ('err_maint_pkey'::regclass)
+                SELECT *
+                FROM cubelet.index_drift('err_maint_pkey'::REGCLASS)
             "#,
         );
         assert_sql_error(
@@ -18794,12 +18358,8 @@ mod tests {
         assert_sql_hint(&error, "USING cubelet");
 
         let error = sql_error(
-            r#"
-                SELECT
-                    cubelet.schedule_maintenance (
-                        'err_maint_idx'::regclass, drift_threshold =>
-                        2)
-            "#,
+            "SELECT cubelet.schedule_maintenance('err_maint_idx'\
+             ::REGCLASS, drift_threshold => 2)",
         );
         assert_sql_error(&error, "22023", &["drift_threshold"]);
         assert_sql_hint(&error, "between 0");
@@ -18815,12 +18375,11 @@ pub mod pg_test {
     #[must_use]
     pub fn postgresql_conf_options() -> Vec<&'static str> {
         // Custom GUCs must be registered before backends start, so
-        // the extension has to be preloaded rather than
-        // lazily loaded via CREATE EXTENSION. `worker_enabled
-        // = off`: preloading also starts the real launcher BGW
-        // in this test cluster, so this keeps it idle — otherwise it
-        // would race the deterministic `#[pg_test]`s' own
-        // maintenance fixtures.
+        // the extension has to be preloaded rather than lazily loaded
+        // via CREATE EXTENSION. `worker_enabled = off`: preloading
+        // also starts the real launcher BGW in this test cluster, so
+        // this keeps it idle — otherwise it would race the
+        // deterministic `#[pg_test]`s' own maintenance fixtures.
         let mut opts = vec![
             "shared_preload_libraries = 'pg_cubelet'",
             "cubelet.worker_enabled = off",

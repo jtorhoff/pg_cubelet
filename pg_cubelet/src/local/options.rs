@@ -307,8 +307,8 @@ pub(crate) fn init() {
         RELOPT_KIND.set(kind).unwrap_or_else(|_| {
             // internal
             error!(
-                "pg_cubelet: local::options::init called more \
-                     than once"
+                "pg_cubelet: local::options::init called more than \
+                 once"
             )
         });
     }
@@ -347,16 +347,15 @@ pub(crate) fn build_parallelism() -> usize {
         (cores / 2).min(8)
     } else {
         // Cap an EXPLICIT setting at the actual core count too: the
-        // GUC's upper bound is a sanity rail, not a promise
-        // that 64 scoped threads help on a 10-core box —
-        // oversubscribing the memory-bandwidth-bound
-        // assign/update loops only adds scheduler
-        // churn to a foreground CREATE INDEX. Output is unaffected
-        // either way: the parbuild design is byte-identical
-        // across ANY thread count (the determinism matrix in
-        // lib.rs), so this cap is purely a resource guard.
-        // `0` (the explicit serial fallback) passes through
-        // unchanged (`0 < cores` always).
+        // GUC's upper bound is a sanity rail, not a promise that 64
+        // scoped threads help on a 10-core box — oversubscribing the
+        // memory-bandwidth-bound assign/update loops only adds
+        // scheduler churn to a foreground CREATE INDEX. Output is
+        // unaffected either way: the parbuild design is
+        // byte-identical across ANY thread count (the determinism
+        // matrix in lib.rs), so this cap is purely a resource guard.
+        // `0` (the explicit serial fallback) passes through unchanged
+        // (`0 < cores` always).
         (configured as usize).min(cores)
     }
 }
@@ -502,13 +501,12 @@ pub(crate) unsafe fn amoptions(
         ) as *mut pg_sys::bytea;
 
         // `k_bits % 8 == 0` isn't expressible as an
-        // `add_int_reloption` min/max bound, so it's
-        // checked here instead, on the `validate = true` pass DDL
-        // time always makes (`am::amoptions`'s own rustdoc).
-        // It stays although the value is ignored: a
-        // `k_bits` that was never valid is still a typo worth
-        // refusing. `0` (not given) trivially passes this
-        // check (`0 % 8 == 0`) without special-casing it.
+        // `add_int_reloption` min/max bound, so it's checked here
+        // instead, on the `validate = true` pass DDL time always
+        // makes (`am::amoptions`'s own rustdoc). It stays although
+        // the value is ignored: a `k_bits` that was never valid is
+        // still a typo worth refusing. `0` (not given) trivially
+        // passes this check (`0 % 8 == 0`) without special-casing it.
         if validate && !result.is_null() {
             let raw = std::ptr::read_unaligned(
                 result as *const PgCubeletOptionsRaw,

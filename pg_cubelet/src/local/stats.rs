@@ -74,11 +74,10 @@
 //! outright — the documented fallback.
 //!
 //! ## Page layout (block `stats_start`, one page, same raw-bytes style as
-//! `pages.rs`)
-//! `n_entries: u32 | null_count: u32 | residual_distinct: u32 |
-//! total: u32 | residual_count: u64 | entries: [value: i64, count:
-//! u32] * n_entries`. Capacity: 24-byte fixed head + 12 bytes/entry;
-//! 256 entries = 3096 bytes, always a single page.
+//! `pages.rs`) `n_entries: u32 | null_count: u32 | residual_distinct:
+//! u32 | total: u32 | residual_count: u64 | entries: [value: i64,
+//! count: u32] * n_entries`. Capacity: 24-byte fixed head + 12
+//! bytes/entry; 256 entries = 3096 bytes, always a single page.
 
 use std::collections::HashMap;
 
@@ -154,14 +153,13 @@ impl FilterStats {
     }
 
     /// Estimated fraction of the index's records matching `value` —
-    /// see the module docstring for the estimator and its
-    /// documented limits. `uncounted_inserts` is the metapage's
-    /// `inserted_since_build` counter: rows appended since the
-    /// build, invisible to these frozen counts. Folding them into
-    /// the DENOMINATOR yields the true fraction's lower bound,
-    /// which biases mode selection toward L (exact) — the
-    /// conservative direction (module docstring's insert-staleness
-    /// bound).
+    /// see the module docstring for the estimator and its documented
+    /// limits. `uncounted_inserts` is the metapage's
+    /// `inserted_since_build` counter: rows appended since the build,
+    /// invisible to these frozen counts. Folding them into the
+    /// DENOMINATOR yields the true fraction's lower bound, which
+    /// biases mode selection toward L (exact) — the conservative
+    /// direction (module docstring's insert-staleness bound).
     pub(crate) fn estimate_fraction(
         &self,
         value: i64,
@@ -211,10 +209,9 @@ impl FilterStats {
     }
 
     /// The page contents back into stats, the inverse of
-    /// [`page_body`](Self::page_body). The count is checked
-    /// before anything is sized from it, so a corrupt page can
-    /// neither make the scan allocate gigabytes nor read past its
-    /// buffer.
+    /// [`page_body`](Self::page_body). The count is checked before
+    /// anything is sized from it, so a corrupt page can neither make
+    /// the scan allocate gigabytes nor read past its buffer.
     pub(crate) fn parse(buf: &[u8]) -> Result<FilterStats, String> {
         if buf.len() < HEADER_SIZE {
             return Err(format!(

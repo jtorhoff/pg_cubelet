@@ -65,10 +65,8 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     // for a role without the grant.
     let preload = Spi::get_one::<String>(
         r#"
-            SELECT
-                setting
-            FROM
-                pg_catalog.pg_settings
+            SELECT setting
+            FROM pg_catalog.pg_settings
             WHERE
                 name = 'shared_preload_libraries'
         "#,
@@ -98,10 +96,8 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
 fn extension_version(name: &str) -> Option<String> {
     Spi::get_one_with_args::<String>(
         r#"
-            SELECT
-                extversion
-            FROM
-                pg_catalog.pg_extension
+            SELECT extversion
+            FROM pg_catalog.pg_extension
             WHERE
                 extname = $1
         "#,
@@ -199,11 +195,12 @@ fn missing_opclasses() -> Vec<String> {
         client
             .select(
                 r#"
-                    SELECT DISTINCT
-                        c.opcname::text AS name
+                    SELECT DISTINCT c.opcname::TEXT AS name
                     FROM
-                        pg_catalog.pg_opclass c
-                        JOIN pg_catalog.pg_am a ON a.oid = c.opcmethod
+                        pg_catalog.pg_opclass AS c
+                    JOIN
+                        pg_catalog.pg_am AS a
+                        ON a.oid = c.opcmethod
                     WHERE
                         a.amname = 'cubelet'
                 "#,
@@ -277,17 +274,17 @@ impl Indexes {
                                     '.' || pg_catalog.quote_ident(
                                     c.relname) AS name
                             FROM
-                                pg_catalog.pg_class c
-                                JOIN pg_catalog.pg_namespace n ON
-                                    n.oid = c.relnamespace
-                                JOIN pg_catalog.pg_am a ON a.oid =
-                                    c.relam
+                                pg_catalog.pg_class AS c
+                            JOIN
+                                pg_catalog.pg_namespace AS n
+                                ON n.oid = c.relnamespace
+                            JOIN
+                                pg_catalog.pg_am AS a
+                                ON a.oid = c.relam
                             WHERE
                                 a.amname = 'cubelet'
                                 AND c.relkind = 'i'
-                            ORDER BY
-                                n.nspname,
-                                c.relname
+                            ORDER BY n.nspname, c.relname
                         "#,
                         None,
                         &[],
@@ -458,11 +455,8 @@ struct Schedules {
 impl Schedules {
     fn read() -> Self {
         let readable = Spi::get_one::<bool>(
-            r#"
-                SELECT
-                    pg_catalog.has_table_privilege(
-                        'cubelet.index_maintenance', 'SELECT')
-            "#,
+            "SELECT pg_catalog.has_table_privilege('cubelet.\
+             index_maintenance', 'SELECT')",
         )
         .ok()
         .flatten()
@@ -472,10 +466,8 @@ impl Schedules {
         }
         let count = Spi::get_one::<i64>(
             r#"
-                SELECT
-                    count(*)
-                FROM
-                    cubelet.index_maintenance
+                SELECT COUNT(*)
+                FROM cubelet.index_maintenance
             "#,
         )
         .ok()
@@ -484,25 +476,19 @@ impl Schedules {
             client
                 .select(
                     r#"
-                        SELECT
-                            CASE WHEN EXISTS (
-                                SELECT
-                                    1
-                                FROM
-                                    pg_catalog.pg_class c
-                                WHERE
-                                    c.oid = m.index_relid) THEN
-                                m.index_relid::text
-                            ELSE
-                                '<dropped:' || m.index_relid::oid ||
-                                    '>'
-                            END AS name
-                        FROM
-                            cubelet.index_maintenance m
+                        SELECT CASE WHEN EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_class AS c
+                            WHERE
+                                c.oid = m.index_relid
+                        ) THEN m.index_relid::TEXT
+                             ELSE '<dropped:' || m.index_relid::OID ||
+                                 '>'
+                         END AS name
+                        FROM cubelet.index_maintenance AS m
                         WHERE
                             m.queue_parked
-                        ORDER BY
-                            1
+                        ORDER BY 1
                     "#,
                     None,
                     &[],

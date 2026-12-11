@@ -182,8 +182,7 @@ pub(crate) fn local_cost(
             + inputs.rows * (costs.cpu_operator + costs.cpu_tuple);
         let total = FLAT_OVERHEAD_MULT * seq_equivalent;
         // The whole candidate set is computed before the first tuple
-        // returns (top-k over the full heap), so startup ≈
-        // total.
+        // returns (top-k over the full heap), so startup ≈ total.
         return (total, total, 0.0);
     }
 

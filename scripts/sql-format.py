@@ -173,6 +173,7 @@ class Token(NamedTuple):
     start: int
     end: int
     kind: str  # pg_query_token_name's: "CREATE", "SQL_COMMENT", "ASCII_40" for '(' and so on
+    keyword: int = 0  # keyword_kind: 0 none, 1 unreserved, 2 col_name, 3 type_func_name, 4 reserved
 
 
 OPEN, CLOSE, COMMA = "ASCII_40", "ASCII_41", "ASCII_44"
@@ -187,7 +188,7 @@ def scan(s: bytes) -> list[Token]:
         t = result.tokens[i]
         if t.token not in _names:
             _names[t.token] = LIB.pg_query_token_name(t.token).decode()
-        tokens.append(Token(t.start, t.end, _names[t.token]))
+        tokens.append(Token(t.start, t.end, _names[t.token], t.keyword_kind))
     LIB.pg_query_free_scan_tokens_result(result)
     return tokens
 
@@ -217,11 +218,17 @@ def skip_comments(s: bytes, i: int, end: int) -> int:
 
 
 def trimmed_line(s: bytes) -> bytes:
-    """s without the whitespace around it and with its -- lines unindented, then a newline; nothing if that
-    leaves nothing."""
+    """s without the whitespace around it and with each -- comment that starts a line unindented, then a
+    newline; nothing if that leaves nothing. (A -- inside a /* */ comment is no comment of its own: kept.)"""
     s = s.strip(WS)
-    lines = s.split(b"\n")
-    s = b"\n".join(line.lstrip(b" \t") if line.lstrip(b" \t").startswith(b"--") else line for line in lines)
+    out = bytearray()
+    done = 0
+    for token in scan(s) if s else []:
+        line = s.rfind(b"\n", 0, token.start) + 1
+        if token.kind == "SQL_COMMENT" and line >= done and not s[line : token.start].strip():
+            out += s[done:line]
+            done = token.start
+    s = bytes(out + s[done:])
     return s + b"\n" if s else b""
 
 
@@ -503,23 +510,71 @@ def tree(sql: bytes) -> bytes:
 
 
 DOT = "ASCII_46"
+RESERVED = 4
+
+
+def width(b: bytes) -> int:
+    return len(b.decode())
+
+
+def can_break(t: list[Token], k: int) -> bool:
+    """May a line break go before token k? Not inside a dotted name, not after '(' or before ')' or ','."""
+    return (
+        t[k].start > t[k - 1].end
+        and t[k].kind not in (CLOSE, COMMA, DOT)
+        and t[k - 1].kind not in (OPEN, DOT)
+    )
+
+
+def wrap_tokens(d: bytes, t: list[Token], a: int, b: int, head: bytes, cont: bytes, limit: int = 70) -> bytes:
+    """Tokens a..b-1 after head (one space where the source had a gap), breaking before a token onto a new
+    line starting with cont when the line would pass limit."""
+    out = bytearray(head)
+    line = 0  # where the current line starts in out
+    for k in range(a, b):
+        piece = d[t[k].start : t[k].end]
+        sep = b" " if k > a and t[k].start > t[k - 1].end else b""
+        has_text = out[line:].strip() and len(out) - line > len(cont if line else head)
+        if k > a and has_text and can_break(t, k) and width(bytes(out[line:])) + len(sep) + width(piece) > limit:
+            out += b"\n"
+            line = len(out)
+            out += cont + piece
+        else:
+            out += sep + piece
+    return bytes(out)
+
+
+def is_trigger(t: list[Token]) -> int | None:
+    """The TRIGGER token of a CREATE [OR REPLACE] [CONSTRAINT | EVENT] TRIGGER, else None."""
+    k = 1
+    while kind(t, k) in ("OR", "REPLACE", "CONSTRAINT", "EVENT"):
+        k += 1
+    return k if kind(t, 0) == "CREATE" and kind(t, k) == "TRIGGER" else None
 
 
 def name_open(t: list[Token], j: int) -> int | None:
-    """The '(' after a (dotted) name starting at token j, or None if no name and '(' follow."""
+    """The '(' after a name starting at token j: words joined by '.', a word being an identifier or a keyword
+    that is not reserved. None if no such name and '(' follow."""
+
+    def word(k: int) -> bool:
+        return k < len(t) and (t[k].kind == "IDENT" or 0 < t[k].keyword < RESERVED)
+
     k = j
-    while k < len(t) and (t[k].kind == DOT or not t[k].kind.startswith("ASCII_")) and not is_comment(
-        t[k].kind
-    ) and t[k].kind not in ("SCONST", "ICONST", "FCONST"):
-        k += 1
-    return k if k > j and kind(t, k) == OPEN else None
+    if not word(k):
+        return None
+    k += 1
+    while kind(t, k) == DOT and word(k + 1):
+        k += 2
+    return k if kind(t, k) == OPEN else None
 
 
 def break_function_refs(d: bytes) -> bytes:
     """d with the argument types of each FUNCTION name(...) reference (COMMENT ON, REVOKE ... ON a(x), b(y),
     an opclass's FUNCTION n (types) name(...)) on a line of their own, 4 deeper than the line FUNCTION is on,
-    and the ')' back at that indent. No arguments: as is."""
+    and the ')' back at that indent. No arguments: as is. Triggers are break_trigger's."""
     t = scan(d)
+    if is_trigger(t) is not None:
+        return d
     out = bytearray()
     done = 0
     for i, token in enumerate(t):
@@ -527,6 +582,8 @@ def break_function_refs(d: bytes) -> bytes:
             continue
         indent = b" " * line_indent(d, token.start)
         j = i + 1
+        if kind(t, j) == "IF_P" and kind(t, j + 1) == "EXISTS":
+            j += 2
         if kind(t, j) == "ICONST":  # a support function's number
             j += 1
         if kind(t, j) == OPEN:  # and its (lefttype, righttype)
@@ -536,12 +593,8 @@ def break_function_refs(d: bytes) -> bytes:
             if close == len(t):
                 break
             if close > open + 1 and not any(is_comment(t[k].kind) for k in range(open, close)):
-                args = bytearray()
-                for k in range(open + 1, close):
-                    if k > open + 1 and t[k].start > t[k - 1].end:
-                        args += b" "
-                    args += d[t[k].start : t[k].end]
-                out += d[done : t[open].end] + b"\n" + indent + b"    " + args + b"\n" + indent + b")"
+                args = wrap_tokens(d, t, open + 1, close, indent + b"    ", indent + b"    ")
+                out += d[done : t[open].end] + b"\n" + args + b"\n" + indent + b")"
                 done = t[close].end
             if kind(t, close + 1) != COMMA:
                 break
@@ -550,33 +603,33 @@ def break_function_refs(d: bytes) -> bytes:
 
 
 def break_trigger(d: bytes) -> bytes:
-    """A CREATE [OR REPLACE] [CONSTRAINT | EVENT] TRIGGER with its ON clause on a line of its own, 4 deep, the
-    rest rejoined after it (one space where the deparser had a break), and EXECUTE on one more line if that runs
-    past 70 columns."""
+    """A CREATE [OR REPLACE] [CONSTRAINT | EVENT] TRIGGER with its ON clause starting a line, 4 deep, the rest
+    rejoined after it (one space where the deparser had a break); EXECUTE starts one more line unless both fit
+    on one, and a line past 70 columns wraps 8 deep."""
     t = scan(d)
-    k = 1
-    while kind(t, k) in ("OR", "REPLACE", "CONSTRAINT", "EVENT"):
-        k += 1
-    if kind(t, 0) != "CREATE" or kind(t, k) != "TRIGGER":
+    trigger = is_trigger(t)
+    if trigger is None or any(is_comment(x.kind) for x in t):
         return d
-    on = next((i for i, x in enumerate(t) if x.kind == "ON"), None)
-    if on is None or any(is_comment(x.kind) for x in t):
+    on = next((i for i in range(trigger, len(t)) if t[i].kind == "ON"), None)
+    if on is None:
         return d
-    lines = [bytearray(b"    ")]
-    for j in range(on, len(t)):
-        if t[j].kind == "EXECUTE":
-            lines.append(bytearray(b"    "))
-        elif j > on and t[j].start > t[j - 1].end:
-            lines[-1] += b" "
-        lines[-1] += d[t[j].start : t[j].end]
-    if len(lines) == 2 and len((lines[0] + b" " + lines[1][4:]).decode()) + 1 <= 70:
-        lines = [lines[0] + b" " + lines[1][4:]]
-    return d[: t[on].start].rstrip(WS) + b"\n" + b"\n".join(lines) + d[t[-1].end :]
+    execute = next((i for i in range(on, len(t)) if t[i].kind == "EXECUTE"), len(t))
+    one = wrap_tokens(d, t, on, len(t), b"    ", b"        ", 69)  # 69: the ';'
+    if execute == len(t) or b"\n" not in one:
+        body = one
+    else:
+        body = (
+            wrap_tokens(d, t, on, execute, b"    ", b"        ")
+            + b"\n"
+            + wrap_tokens(d, t, execute, len(t), b"    ", b"        ", 69)
+        )
+    return d[: t[on].start].rstrip(WS) + b"\n" + body + d[t[-1].end :]
 
 
 def break_checks(d: bytes) -> bytes:
     """d with each CHECK (...) that does not fit on its line moved to a line of its own, 4 deeper than the
-    line it was on, its expression rejoined on that line (one space where the deparser had a break)."""
+    line it was on (or left starting its line), its expression rejoined there (one space where the deparser
+    had a break) and wrapped 4 deeper again past 70 columns."""
     t = scan(d)
     out = bytearray()
     done = 0
@@ -592,44 +645,74 @@ def break_checks(d: bytes) -> bytes:
         line = d.rfind(b"\n", 0, t[i].start) + 1
         line_end = d.find(b"\n", t[close].end)
         line_end = len(d) if line_end < 0 else line_end
-        fits = b"\n" not in d[t[i].start : t[close].end] and len(d[line:line_end].decode()) <= 70
-        if fits or not d[line : t[i].start].strip():
+        if b"\n" not in d[t[i].start : t[close].end] and width(d[line:line_end]) <= 70:
             i = close + 1
             continue
-        text = bytearray(d[t[i].start : t[i].end])
-        for j in range(i + 1, close + 1):
-            if t[j].start > t[j - 1].end:
-                text += b" "
-            text += d[t[j].start : t[j].end]
-        out += d[done : t[i].start].rstrip(b" ") + b"\n" + b" " * (line_indent(d, t[i].start) + 4) + text
+        starts_line = not d[line : t[i].start].strip()
+        indent = b" " * (line_indent(d, t[i].start) + (0 if starts_line else 4))
+        after = width(d[t[close].end : line_end])
+        text = wrap_tokens(d, t, i, close + 1, indent, indent + b"    ", 70 - after)
+        out += d[done : (line if starts_line else t[i].start)].rstrip(b" ")
+        out += (b"" if starts_line else b"\n") + text
         done = t[close].end
         i = close + 1
     return bytes(out + d[done:])
 
 
+def split_constant(body: str, first: int, rest: int) -> list[str]:
+    """body (a '...' constant's text) in pieces: the first within first columns, the others within rest,
+    broken after spaces, or inside a word too long for a line, never inside a '' pair."""
+    pieces = [""]
+    room = first
+    for word in body.split(" "):
+        word_sep = (" " if pieces[-1] else "") + word
+        if len(pieces[-1]) + len(word_sep) + 1 <= room:  # + 1: the space a break leaves at the end
+            pieces[-1] += word_sep
+            continue
+        if pieces[-1]:
+            pieces[-1] += " "
+            pieces.append("")
+            room = rest
+        while len(word) > room:
+            cut = room
+            while cut > 1 and len(word[:cut]) - len(word[:cut].rstrip("'")) % 2 == 1:
+                cut -= 1  # keep each '' together
+            run = len(word[:cut]) - len(word[:cut].rstrip("'"))
+            if run % 2:
+                cut -= 1
+            pieces[-1] = word[:cut]
+            pieces.append("")
+            word = word[cut:]
+            room = rest
+        pieces[-1] = word
+    return pieces
+
+
 def wrap_constants(d: bytes) -> bytes:
-    """d with each '...' constant that runs past 70 columns moved to its own line, 4 deeper, and split after
-    spaces into adjacent constants, one per line: Postgres joins constants separated by a newline."""
+    """d with each '...' constant whose line runs past 70 columns moved to its own line, 4 deeper (or left
+    starting its line), and split into adjacent constants, one per line: Postgres joins constants separated by
+    a newline."""
     out = bytearray()
     done = 0
     for tok in scan(d):
         if tok.kind != "SCONST" or d[tok.start : tok.start + 1] != b"'":
             continue
         line = d.rfind(b"\n", 0, tok.start) + 1
-        if len(d[line : tok.end].decode()) + 1 <= 70:  # + 1: the statement's ';'
+        line_end = d.find(b"\n", tok.end)
+        line_end = len(d) if line_end < 0 else line_end
+        tail = width(d[tok.end : line_end]) + (line_end == len(d))  # what follows, and the statement's ';'
+        if width(d[line : tok.end]) + tail <= 70:
             continue
-        indent = b" " * (line_indent(d, tok.start) + 4)
+        starts_line = not d[line : tok.start].strip()
+        indent = " " * (line_indent(d, tok.start) + (0 if starts_line else 4))
         room = 70 - len(indent) - 2  # the two quotes
-        words = d[tok.start + 1 : tok.end - 1].split(b" ")
-        pieces = [words[0]]
-        for w in words[1:]:
-            if len((pieces[-1] + b" " + w).decode()) + 1 <= room:  # + 1: a trailing ',' or ';'
-                pieces[-1] += b" " + w
-            else:
-                pieces[-1] += b" "
-                pieces.append(w)
-        out += d[done : tok.start].rstrip(b" ") + b"\n" + indent
-        out += (b"'\n" + indent + b"'").join(pieces).join([b"'", b"'"])
+        pieces = split_constant(d[tok.start + 1 : tok.end - 1].decode(), room, room)
+        if len(pieces[-1]) + tail > room and " " in pieces[-1].strip():
+            last = pieces.pop()
+            pieces += split_constant(last, room - tail, room - tail)
+        out += d[done : (line if starts_line else tok.start)].rstrip(b" ")
+        out += (b"" if starts_line else b"\n") + indent.encode()
+        out += ("'\n" + indent + "'").join(pieces).join(["'", "'"]).encode()
         done = tok.end
     return bytes(out + d[done:])
 

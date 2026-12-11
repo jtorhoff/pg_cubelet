@@ -3,9 +3,8 @@
 //! verbatim): ns per code of `and_popcount_4` on every path this CPU
 //! has, record-major, and of `acc_block` on the block layout beside
 //! it, then the per-code estimate, the per-list query prep, the
-//! rotation and the encoder.
-//! `cargo run --release --bin and_popcount -- [--dim 768] [--cpu N]
-//! [--quick]` prints Markdown.
+//! rotation and the encoder. `cargo run --release --bin and_popcount
+//! -- [--dim 768] [--cpu N] [--quick]` prints Markdown.
 
 // The path attribute on the module keeps the nested ones relative to
 // src/bin: an inline module would add its own name as a directory
