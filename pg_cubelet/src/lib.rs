@@ -53,6 +53,7 @@ pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    local::cache::init();
     GucRegistry::define_int_guc(
         c"cubelet.maintenance_max_attempts",
         c"Consecutive failed maintenance attempts an index's \
@@ -17612,9 +17613,53 @@ mod tests {
         }
     }
 
+    /// A directory a scan holds stays readable across an
+    /// invalidation processed meanwhile: the invalidation evicts the
+    /// cache entry, the scan's reference keeps its directory, and the
+    /// next read builds an equal one.
+    #[pg_test]
+    fn a_held_directory_outlives_an_invalidation() {
+        am_format_native("dir_held", false);
+        let open = open_index_oid(am_format_oid("dir_held_idx"));
+        let index = open.index();
+        let meta = crate::local::metapage::read(index);
+        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        let held = crate::local::scan::cached_directory(index, &meta);
+
+        index.invalidate_relcache();
+        unsafe { pg_sys::CommandCounterIncrement() };
+        assert!(
+            !crate::local::cache::is_cached(index.oid()),
+            "the invalidation evicted the cache"
+        );
+
+        let fresh =
+            crate::local::scan::cached_directory(index, &meta);
+        assert!(!std::rc::Rc::ptr_eq(&held, &fresh), "a new read");
+        assert_eq!(held.n_entries(), fresh.n_entries());
+        for i in 0..held.n_entries() {
+            assert_eq!(
+                held.centroid(i),
+                fresh.centroid(i),
+                "entry {i}"
+            );
+            assert_eq!(
+                held.rotated(i),
+                fresh.rotated(i),
+                "entry {i}"
+            );
+            assert_eq!(
+                held.list_head(i),
+                fresh.list_head(i),
+                "entry {i}"
+            );
+        }
+        drop(open);
+    }
+
     /// A relcache invalidation between `aminsert`'s metapage read and
-    /// its directory read frees `rd_amcache` (a TOAST fetch takes
-    /// its lock afresh and processes pending invalidations, so
+    /// its directory read evicts the cached metapage (a TOAST fetch
+    /// takes its lock afresh and processes pending invalidations, so
     /// decoding a TOASTed vector there can): the insert reads block 0
     /// again and lands its record.
     #[pg_test]
@@ -17671,13 +17716,12 @@ mod tests {
                 !meta.is_flat,
                 "a clustered index reads the directory"
             );
-            // This test is about the raw relcache entry.
             let raw = pg_sys::Relation::from(rel);
             pg_sys::CacheInvalidateRelcache(raw);
             pg_sys::CommandCounterIncrement();
             assert!(
-                (*raw).rd_amcache.is_null(),
-                "the invalidation freed the cache"
+                !crate::local::cache::is_cached(rel.oid()),
+                "the invalidation evicted the cache"
             );
 
             // pgvector's varlena: 4-byte header, dim i16, unused i16,

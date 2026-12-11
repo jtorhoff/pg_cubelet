@@ -15,6 +15,8 @@
 //! - [`kmeans`]: sample-based IVF training.
 //! - [`buffer`]: safe page access — pinned, locked pages released on
 //!   drop, and GenericXLog records.
+//! - [`cache`]: the backend's refcounted cache of each index's
+//!   metapage and centroid directory.
 //! - [`heap`]: safe access to the indexed table's rows — fetches by
 //!   TID for the rescore, and a flat index's sequential scan.
 //! - [`pages`]: shared on-disk layout math for the centroid-directory
@@ -43,6 +45,7 @@
 pub(crate) mod blockscan;
 pub(crate) mod buffer;
 pub(crate) mod build;
+pub(crate) mod cache;
 pub(crate) mod calibrate;
 pub(crate) mod cost;
 pub(crate) mod distance;

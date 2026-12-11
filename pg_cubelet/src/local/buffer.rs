@@ -42,6 +42,12 @@ impl<'rel> Index<'rel> {
         unsafe { (*self.rel).rd_id }
     }
 
+    /// The index's current relfilenode: a rebuild changes it.
+    pub(crate) fn relfilenode(self) -> pg_sys::RelFileNumber {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe { (*self.rel).rd_locator.relNumber }
+    }
+
     /// The index's schema name.
     pub(crate) fn schema(self) -> String {
         // SAFETY: an open relation's `rd_rel`; `get_namespace_name`

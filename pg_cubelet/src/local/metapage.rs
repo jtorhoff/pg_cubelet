@@ -337,7 +337,7 @@ struct MetaPageV2Raw {
     /// the stats-staleness counter (the "appended-since-build" drift
     /// metric). Updated in place via [`bump_inserted_on_page`], read
     /// fresh via [`read_inserted_count_fresh`] — never maintained
-    /// through the `rd_amcache`d view, which goes stale the moment
+    /// through the cached view, which goes stale the moment
     /// anyone inserts.
     inserted_since_build: u32,
     /// Format 3: the RaBitQ rotation's round count (0 below format
@@ -467,7 +467,7 @@ fn read_payload(index: Index) -> Payload {
 }
 
 /// The parsed view [`read`] hands back — what every code path works
-/// with. `Copy` (every field already is) so [`read`]'s `rd_amcache`
+/// with. `Copy` (every field already is) so [`read`]'s cache
 /// fast path can return a plain value copy instead of a borrow tied
 /// to the cache's lifetime. Also the argument [`write`]/
 /// [`write_init_fork_direct`] take — one struct, one field list, no
@@ -523,7 +523,7 @@ pub(crate) struct MetaPage {
     pub(crate) filter_heap_attnum: i16,
     pub(crate) stats_start: pg_sys::BlockNumber,
     /// Rows appended by local `aminsert` since the last `ambuild`.
-    /// **Advisory through this struct**: the `rd_amcache`d copy is
+    /// **Advisory through this struct**: the cached copy is
     /// frozen at cache-fill time and inserts never invalidate
     /// the relcache, so readers needing the current value
     /// ([`crate::local::scan`]'s mode selection, the flat-mode
@@ -787,68 +787,13 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
     )
 }
 
-/// The `rd_amcache` payload: the parsed metapage plus, once a
-/// clustered scan has read it, a flat copy of the centroid directory
-/// (at 1M x 768d the directory is ~3MB across ~375 pages, and
-/// `ivf_scan` used to re-read and re-parse ALL of it — page locks,
-/// per-entry `Vec` allocations — on EVERY query; it is immutable for
-/// a given built index, so one flat copy per relcache lifetime serves
-/// every scan).
-///
-/// Layout: this struct, then `dir_entries` packed entries of
-/// `dim * 4` centroid-f32 bytes followed by a `u32` list-head block
-/// number (stride `dim * 4 + 4`), then, at offset `n_lists * stride`
-/// after the header, `dir_entries` rotated centroids `P^T c` of `D`
-/// f32 each (the RaBitQ rotation of the entry's centroid, filled with
-/// the directory and gone with it). `repr(C)` with `meta` first so
-/// the whole payload is reachable from the single `rd_amcache`
-/// pointer; the trailing bytes'
-/// base is `size_of::<AmCache>()`-aligned (a multiple of 8 —
-/// `MetaPage` holds a `u64`), which keeps every entry's f32 span
-/// 4-byte aligned (both regions' strides are multiples of 4).
-///
-/// Staleness safety is exactly [`read`]'s own argument: the directory
-/// can only change through a full rebuild (list-page VACUUM sweeps
-/// rewrite records in place, never centroids or list heads; local
-/// `aminsert` appends to existing list chains and NEVER touches the
-/// directory, by design: see `local::insert`'s module docstring for
-/// the empty-list rule that keeps this true), and every rebuild swaps
-/// the relfilenode, which invalidates the relcache entry, which
-/// resets `rd_amcache` to NULL. The one metapage field inserts DO
-/// change (`inserted_since_build`) is explicitly advisory through
-/// this cache — see its field docs. The rotated centroids depend on
-/// nothing but the seed and the directory, so the same argument
-/// covers them: a reseed is a rebuild.
-#[repr(C)]
-pub(crate) struct AmCache {
-    pub(crate) meta: MetaPage,
-    /// Entries in the flat directory payload trailing this struct
-    /// (`0` = directory not cached yet — [`read`] always starts it
-    /// at 0; `scan::cached_directory` fills it on the first
-    /// clustered scan).
-    pub(crate) dir_entries: u32,
-}
-
 /// Reads and validates block 0 of `index`'s `MAIN_FORKNUM` — see this
-/// module's docstring for the version-dispatch rules. Cached in
-/// `index->rd_amcache` after the first call per relcache lifetime
-/// (every `amgettuple`/`aminsert`/`ambulkdelete` call used to re-read
-/// and re-lock block 0 from scratch, once per call, for data that
-/// never changes without a rebuild). Safe because `rd_amcache` is
-/// reset to `NULL` by Postgres itself (`RelationInvalidateRelation`,
-/// relcache.c) whenever this relation's relcache entry is invalidated
-/// — which a `REINDEX`'s relfilenode swap always triggers — so this
-/// can never serve a stale metapage across a rebuild; the same
-/// assumption core btree/gin/gist already rely on for their own
-/// `rd_amcache` build-time caches.
+/// module's docstring for the version-dispatch rules. Cached after
+/// the first call per relcache lifetime ([`super::cache`]): the data
+/// never changes without a rebuild.
 pub(crate) fn read(index: Index) -> MetaPage {
-    let rel = pg_sys::Relation::from(index);
-    // SAFETY: a `cubelet` index's `rd_amcache` is null or the
-    // `AmCache` installed below.
-    if let Some(cached) =
-        unsafe { ((*rel).rd_amcache as *const AmCache).as_ref() }
-    {
-        return cached.meta;
+    if let Some(meta) = super::cache::meta(index) {
+        return meta;
     }
     {
         let payload = read_payload(index);
@@ -1013,30 +958,7 @@ pub(crate) fn read(index: Index) -> MetaPage {
         // version.
         validate_untrusted_fields(index, &result);
 
-        // `rd_indexcxt`: the index relcache entry's own long-lived
-        // context, specifically earmarked for exactly this kind of
-        // AM-private build-time cache (and, like `rd_amcache` itself,
-        // cleared whenever the entry is invalidated — see this
-        // function's own rustdoc). Directory starts uncached
-        // (`dir_entries = 0`); `scan::cached_directory` upgrades the
-        // payload in place on the first clustered scan.
-        // SAFETY: an open relation's `rd_indexcxt`; the allocation
-        // is `AmCache`-sized and MAXALIGN'd.
-        unsafe {
-            let cached = pg_sys::MemoryContextAlloc(
-                (*rel).rd_indexcxt,
-                std::mem::size_of::<AmCache>(),
-            ) as *mut AmCache;
-            std::ptr::write(
-                cached,
-                AmCache {
-                    meta: result,
-                    dir_entries: 0,
-                },
-            );
-            (*rel).rd_amcache = cached as *mut std::ffi::c_void;
-        }
-
+        super::cache::put_meta(index, result);
         result
     }
 }
@@ -1266,7 +1188,7 @@ pub(crate) fn stale_native_format(index: Index) -> Option<Stored> {
 }
 
 /// What block 0 of `index` says about its format, read fresh: no
-/// `rd_amcache`, no refusal (what `cubelet.index_format` reports):
+/// cache, no refusal (what `cubelet.index_format` reports):
 /// `(stored, native)`, `native` false for a mode byte no build wrote.
 /// `None`: no block 0, or a layout tag this build does not know.
 pub(crate) fn peek(index: Index) -> Option<(Stored, bool)> {
@@ -1620,7 +1542,7 @@ fn test_write_bytes(
 /// body of a **GenericXLog working copy** the caller has already
 /// registered (delta: only this one word changes) while holding the
 /// metapage buffer's exclusive lock. Read-modify-write on the page
-/// bytes themselves, NEVER through the `rd_amcache`d [`MetaPage`]:
+/// bytes themselves, NEVER through the cached [`MetaPage`]:
 /// the cache is per-backend and frozen at fill time, so counting
 /// through it would silently collapse any number of inserts into
 /// "cached value + 1". The exclusive buffer lock is what makes
@@ -1652,7 +1574,7 @@ pub(crate) fn bump_inserted_on_page(contents: &mut [u8]) -> u32 {
 }
 
 /// The CURRENT on-disk `inserted_since_build` — one buffered block-0
-/// read (share lock), deliberately bypassing `rd_amcache` (see
+/// read (share lock), deliberately bypassing the cache (see
 /// [`MetaPage::inserted_since_build`]'s own docs for why the cached
 /// copy can't serve this). Costs one page read per call; its only
 /// caller is the filtered scan's mode selection

@@ -233,10 +233,10 @@ pub(crate) unsafe fn aminsert_local(
 
         // Nearest centroid WITH a non-empty list (the empty-list rule
         // — module docstring).
-        let directory = scan::cached_directory(index, meta);
+        let directory = scan::cached_directory(idx, meta);
         let mut best: Option<(usize, pg_sys::BlockNumber, f32)> =
             None;
-        for i in 0..directory.n_entries {
+        for i in 0..directory.n_entries() {
             let head = directory.list_head(i);
             if head == INVALID_BLOCK {
                 continue;

@@ -169,8 +169,11 @@
 //! arrays are never read (the layout math skips over them), so the
 //! plain path's behavior is unchanged.
 
-use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering,
+use std::{
+    rc::Rc,
+    sync::atomic::{
+        AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering,
+    },
 };
 
 use pgrx::{
@@ -186,6 +189,7 @@ use super::{
         nan_last,
     },
     buffer::{Index, Lock},
+    cache::{self, Directory},
     heap::Heap,
     kernel::{self, Kernel},
     metapage::{self, FilterKind, INVALID_BLOCK, MetaPage},
@@ -1219,259 +1223,92 @@ fn exact_scan_all(
 // Clustered scans (mode H / mode L)
 // ---------------------------------------------------------------------------
 
-/// The flat per-entry stride of the cached directory payload
-/// (`metapage::AmCache`'s trailing bytes): `dim` centroid f32s + a
-/// `u32` list-head block number. Deliberately EXCLUDES the on-page
-/// entry's trailing `list_count` (`pages::dir_entry_size` = this +
-/// 4), which no scan path reads — and the on-page layout leads with
-/// exactly these `stride` bytes, so the fill path copies each entry
-/// contiguously.
-fn cached_dir_stride(dim: usize) -> usize {
-    dim * 4 + 4
-}
-
-/// A borrowed view over the `rd_amcache` flat directory payload — see
-/// [`metapage::AmCache`] for the layout and the staleness-safety
-/// argument. The pointers stay valid until this backend next
-/// processes invalidations: the first lock it takes on a relation in
-/// its transaction, a TOAST fetch included, can free `rd_amcache`.
-/// Use the view before any such step and call [`cached_directory`]
-/// again after one.
-pub(crate) struct CachedDirectory {
-    base: *const u8,
-    /// The rotated centroids: `n_lists` slots of `padded` f32, the
-    /// first `n_entries` filled.
-    rotated: *const f32,
-    pub(crate) n_entries: usize,
-    dim: usize,
-    padded: usize,
-}
-
-impl CachedDirectory {
-    /// Entry `i`'s centroid. Alignment: the payload base is
-    /// MAXALIGN'd (`MemoryContextAlloc`) plus `size_of::<AmCache>()`
-    /// (a multiple of 8 — `MetaPage` holds a `u64`), and the stride
-    /// is a multiple of 4, so every centroid span is f32-aligned.
-    pub(crate) unsafe fn centroid(
-        &self,
-        i: usize,
-    ) -> &[f32] {
-        debug_assert!(i < self.n_entries);
-        unsafe {
-            std::slice::from_raw_parts(
-                self.base.add(i * cached_dir_stride(self.dim))
-                    as *const f32,
-                self.dim,
-            )
-        }
-    }
-
-    /// Entry `i`'s rotated centroid `P^T c`, `D` floats: what the
-    /// per-list query prep subtracts.
-    pub(crate) unsafe fn rotated(
-        &self,
-        i: usize,
-    ) -> &[f32] {
-        debug_assert!(i < self.n_entries);
-        unsafe {
-            std::slice::from_raw_parts(
-                self.rotated.add(i * self.padded),
-                self.padded,
-            )
-        }
-    }
-
-    pub(crate) unsafe fn list_head(
-        &self,
-        i: usize,
-    ) -> pg_sys::BlockNumber {
-        unsafe {
-            std::ptr::read_unaligned(
-                self.base.add(
-                    i * cached_dir_stride(self.dim) + self.dim * 4,
-                ) as *const u32,
-            )
-        }
-    }
-}
-
-/// Returns the centroid directory as a flat, backend-cached view —
-/// reading and parsing the directory's page chain only on the FIRST
-/// clustered scan per relcache lifetime (this used to happen on EVERY
-/// query — at 1M x 768d that's ~3MB of locked page reads plus one
-/// `Vec` allocation per centroid, per query). The fill path replaces
-/// the metapage-only `rd_amcache` payload `metapage::read` installed
-/// with a combined metapage+directory allocation (same `rd_indexcxt`
-/// context) and frees the old one.
-pub(crate) unsafe fn cached_directory(
-    index: pg_sys::Relation,
+/// The centroid directory, read from its page chain on the first
+/// clustered scan per relcache lifetime and cached
+/// ([`super::cache`]); this used to happen on every query: at 1M x
+/// 768d that's ~3MB of locked page reads per query.
+pub(crate) fn cached_directory(
+    index: Index,
     meta: &MetaPage,
-) -> CachedDirectory {
-    unsafe {
-        let dim = meta.dim as usize;
-        let padded = rotation::padded_dim(dim);
-        let header = std::mem::size_of::<metapage::AmCache>();
-        let stride = cached_dir_stride(dim);
-        // checked_mul/checked_add, not a plain `*`/`+`:
-        // `meta.n_lists` is bounded by `metapage::read`'s own
-        // validation by the time it reaches here, but this allocation
-        // is the one place a bound miss anywhere upstream would turn
-        // straight into an out-of-bounds/wildly-oversized `palloc` —
-        // fail with a clear corruption error instead of wrapping into
-        // an undersized buffer (or panicking with a generic overflow
-        // message) on any platform/build. The rotated centroids sit
-        // after the directory entries, at a fixed offset.
-        let overflow = || -> ! {
-            crate::errors::corrupt!(
-                Index::from_raw(index),
-                "pg_cubelet: corrupt metapage — directory \
-                 allocation size overflows (n_lists {}, dim {dim})",
-                meta.n_lists
-            )
-        };
-        let n_lists = meta.n_lists as usize;
-        let rotated_off = n_lists
-            .checked_mul(stride)
-            .and_then(|body| body.checked_add(header))
-            .unwrap_or_else(|| overflow());
-        let total = n_lists
-            .checked_mul(padded * 4)
-            .and_then(|rotated| rotated.checked_add(rotated_off))
-            .unwrap_or_else(|| overflow());
-
-        // A relcache invalidation frees `rd_amcache`, and the first
-        // lock this backend takes on a relation in its transaction
-        // processes pending ones: `aminsert` decoding a TOASTed
-        // vector between its `metapage::read` and here is one. Read
-        // block 0 again rather than assume the cache survived.
-        // Nothing it holds changes without a rebuild, which our lock
-        // rules out.
-        let mut cache = (*index).rd_amcache as *mut metapage::AmCache;
-        if cache.is_null() {
-            metapage::read(crate::local::buffer::Index::from_raw(
-                index,
-            ));
-            cache = (*index).rd_amcache as *mut metapage::AmCache;
-        }
-        assert!(
-            !cache.is_null(),
-            "pg_cubelet: metapage cache missing after a metapage \
-             read"
-        ); // internal
-        if (*cache).dir_entries > 0 {
-            return CachedDirectory {
-                base: (cache as *const u8).add(header),
-                rotated: (cache as *const u8).add(rotated_off)
-                    as *const f32,
-                n_entries: (*cache).dir_entries as usize,
-                dim,
-                padded,
-            };
-        }
-
-        // Huge: the rotated centroids make the payload `n_lists *
-        // (dim + D)` floats, which a very large directory can
-        // push past `MaxAllocSize` (1 GB).
-        let fresh = pg_sys::MemoryContextAllocHuge(
-            (*index).rd_indexcxt,
-            total,
-        ) as *mut metapage::AmCache;
-        let mut out = (fresh as *mut u8).add(header);
-        let mut n_entries: usize = 0;
-
-        let idx = Index::from_raw(index);
-        let max_hops = metapage::max_chain_hops(idx);
-        let mut hops = 0u64;
-        let mut block = meta.centroid_dir_start;
-        while block != INVALID_BLOCK {
-            pgrx::check_for_interrupts();
-            hops += 1;
-            if hops > max_hops {
-                crate::errors::corrupt!(
-                    idx,
-                    "pg_cubelet: centroid directory chain exceeds \
-                     the relation's own block count — cyclic or \
-                     corrupt chain"
-                );
-            }
-            let page = idx.read(block, Lock::Share);
-            let dir_page =
-                match pages::DirPage::parse(page.contents(), dim) {
-                    Ok(dir_page) => dir_page,
-                    Err(problem) => {
-                        drop(page);
-                        crate::errors::corrupt!(
-                            idx,
-                            "pg_cubelet: corrupt directory page at \
-                             block {block} — {problem}"
-                        )
-                    }
-                };
-            if n_entries + dir_page.n_entries > meta.n_lists as usize
-            {
-                drop(page);
-                crate::errors::corrupt!(
-                    idx,
-                    "pg_cubelet: corrupt centroid directory — more \
-                     entries across its pages than the metapage's \
-                     n_lists ({})",
-                    meta.n_lists
-                );
-            }
-            for i in 0..dir_page.n_entries {
-                // The on-page entry leads with exactly the flat
-                // layout's bytes (centroid f32s + list head) — one
-                // contiguous copy.
-                std::ptr::copy_nonoverlapping(
-                    dir_page.entry(i).as_ptr(),
-                    out,
-                    stride,
-                );
-                out = out.add(stride);
-                n_entries += 1;
-            }
-            block = dir_page.next_block;
-        }
-
-        // `P^T c` for every entry, once per relcache lifetime: a
-        // rebuild with another seed is a new relfilenode,
-        // which resets this cache (module docs of
-        // `metapage::AmCache`). The region is zeroed first so
-        // every f32 slice handed out below is initialised.
-        let rotated = (fresh as *mut u8).add(rotated_off) as *mut f32;
-        std::ptr::write_bytes(rotated, 0, n_lists * padded);
-        let rotation = Rotation::new(meta.seed, dim);
-        let entries = (fresh as *const u8).add(header);
-        for i in 0..n_entries {
-            let centroid = std::slice::from_raw_parts(
-                entries.add(i * stride) as *const f32,
-                dim,
-            );
-            let target = std::slice::from_raw_parts_mut(
-                rotated.add(i * padded),
-                padded,
-            );
-            rotation.apply_into(centroid, target);
-        }
-
-        std::ptr::write(
-            fresh,
-            metapage::AmCache {
-                meta: (*cache).meta,
-                dir_entries: n_entries as u32,
-            },
-        );
-        pg_sys::pfree(cache as *mut std::ffi::c_void);
-        (*index).rd_amcache = fresh as *mut std::ffi::c_void;
-
-        CachedDirectory {
-            base: (fresh as *const u8).add(header),
-            rotated: rotated as *const f32,
-            n_entries,
-            dim,
-            padded,
-        }
+) -> Rc<Directory> {
+    if let Some(directory) = cache::directory(index) {
+        return directory;
     }
+    let dim = meta.dim as usize;
+    let padded = rotation::padded_dim(dim);
+    // Bounded by `metapage::read`'s validation, but the one place a
+    // bound missed upstream would turn into a wildly oversized
+    // allocation: a clear corruption error instead.
+    let n_lists = meta.n_lists as usize;
+    if n_lists.checked_mul(dim + padded).is_none() {
+        crate::errors::corrupt!(
+            index,
+            "pg_cubelet: corrupt metapage — directory allocation \
+             size overflows (n_lists {}, dim {dim})",
+            meta.n_lists
+        );
+    }
+    let mut directory =
+        Directory::with_capacity(dim, padded, n_lists);
+    // `P^T c` for every entry, once per relcache lifetime: a rebuild
+    // with another seed is a new relfilenode, which drops the cache.
+    let rotation = Rotation::new(meta.seed, dim);
+
+    let max_hops = metapage::max_chain_hops(index);
+    let mut hops = 0u64;
+    let mut block = meta.centroid_dir_start;
+    while block != INVALID_BLOCK {
+        pgrx::check_for_interrupts();
+        hops += 1;
+        if hops > max_hops {
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: centroid directory chain exceeds the \
+                 relation's own block count — cyclic or corrupt \
+                 chain"
+            );
+        }
+        let page = index.read(block, Lock::Share);
+        let dir_page =
+            match pages::DirPage::parse(page.contents(), dim) {
+                Ok(dir_page) => dir_page,
+                Err(problem) => {
+                    drop(page);
+                    crate::errors::corrupt!(
+                        index,
+                        "pg_cubelet: corrupt directory page at \
+                         block {block} — {problem}"
+                    )
+                }
+            };
+        if directory.n_entries() + dir_page.n_entries > n_lists {
+            drop(page);
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt centroid directory — more \
+                 entries across its pages than the metapage's \
+                 n_lists ({})",
+                meta.n_lists
+            );
+        }
+        for i in 0..dir_page.n_entries {
+            let entry = dir_page.entry(i);
+            directory.push(
+                entry[..dim * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&f| f32::from_le_bytes(f)),
+                dir_page.list_head(i),
+                |centroid, out| rotation.apply_into(centroid, out),
+            );
+        }
+        block = dir_page.next_block;
+    }
+
+    let directory = Rc::new(directory);
+    cache::put_directory(index, directory.clone());
+    directory
 }
 
 /// The estimator's per-scan state: the query as the metric scores it,
@@ -1886,7 +1723,8 @@ impl IvfCont {
             // per candidate or per list.
             let scorer = Scorer::new(meta, &query);
 
-            let directory = cached_directory(index, meta);
+            let directory =
+                cached_directory(Index::from_raw(index), meta);
 
             // Score ALL centroids exactly — cheap: n_lists is
             // O(sqrt(row count)), never the full dataset. Empty lists
@@ -1902,7 +1740,7 @@ impl IvfCont {
             // fraction of the TOTAL directory size, so the probed
             // FRACTION of real data can only grow.)
             let mut ranked_lists: Vec<(usize, f32)> = (0..directory
-                .n_entries)
+                .n_entries())
                 .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
                 .map(|i| {
                     (
@@ -1922,7 +1760,7 @@ impl IvfCont {
 
             let nprobe = effective_nprobe(
                 meta,
-                directory.n_entries,
+                directory.n_entries(),
                 pred.is_some(),
                 mode != IterativeScan::Off,
             );
@@ -1980,7 +1818,8 @@ impl IvfCont {
                 .next
                 .saturating_add(n_lists)
                 .min(self.heads.len());
-            let directory = cached_directory(index, &self.meta);
+            let directory =
+                cached_directory(Index::from_raw(index), &self.meta);
             let mut buf = if self.bounded {
                 CandBuf::best(self.pool)
             } else {
