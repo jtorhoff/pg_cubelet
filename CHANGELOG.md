@@ -26,6 +26,8 @@ pg_pinecone's history.
   - `pinecone._debug_local_list_pages` is now `cubelet._debug_list_pages`.
   - No `mode` reloption: drop `WITH (mode = 'local')` (or `'auto'`) from `CREATE INDEX`; naming it is
     `22023 unrecognized parameter "mode"`.
+  - No `k_bits` reloption (ignored since pg_pinecone 0.10): drop `WITH (k_bits = ...)`; naming it is
+    `22023 unrecognized parameter "k_bits"`.
   - `pinecone.outbox_max_attempts` is now `cubelet.maintenance_max_attempts`. No counterpart for
     `pinecone.api_key`, `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`,
     `am_min_topk`, `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.

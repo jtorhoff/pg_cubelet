@@ -48,7 +48,7 @@ systems:
   # Criterion 6 floor on the hard corpus: unfiltered only.
   - name: pnat_floor
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 1024}
+    build_params: {seed: 42}
     sweep_param: rescore_multiplier
     sweep_values: [1, 2, 4, 8, 12]
 
@@ -63,17 +63,17 @@ sift1m:
   sift_systems:
     - name: pnat_sift_k64
       type: pg_cubelet_native
-      build_params: {seed: 42, k_bits: 64}
+      build_params: {seed: 42}
       sweep_param: rescore_multiplier
       sweep_values: [1, 2, 3, 4, 10]
     - name: pnat_sift_k128
       type: pg_cubelet_native
-      build_params: {seed: 42, k_bits: 128}
+      build_params: {seed: 42}
       sweep_param: rescore_multiplier
       sweep_values: [1, 2, 3, 4, 10]
     - name: pnat_sift_k256
       type: pg_cubelet_native
-      build_params: {seed: 42, k_bits: 256}
+      build_params: {seed: 42}
       sweep_param: rescore_multiplier
       sweep_values: [1, 2, 3, 4, 10]
     # The 1.2ms bar can't afford the default 12.6% probe fraction if the
@@ -81,6 +81,6 @@ sift1m:
     # pool (rm=2 -> 200 fetches) on the widest-code build.
     - name: pnat_sift_k256_frac
       type: pg_cubelet_native
-      build_params: {seed: 42, k_bits: 256, rescore_multiplier: 2}
+      build_params: {seed: 42, rescore_multiplier: 2}
       sweep_param: scan_fraction
       sweep_values: [0.02, 0.04, 0.08, 0.126]

@@ -164,14 +164,6 @@ pub(crate) unsafe fn build_index(
 
     let (rotation_rounds, bq_bits, code_bits) =
         metapage::native_codec(dim);
-    if opts.k_bits != 0 {
-        notice!(
-            "pg_cubelet: the k_bits reloption ({}) is ignored: \
-             codes are D bits, the dimension padded up to a \
-             multiple of 64 ({code_bits} for this column)",
-            opts.k_bits
-        );
-    }
 
     // REINDEX, VACUUM FULL, CLUSTER and TRUNCATE rebuild through
     // `reindex_index`, which marks the index; CREATE INDEX does

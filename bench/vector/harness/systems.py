@@ -390,10 +390,10 @@ class System:
 
 
 # Build-time reloptions (`engine/options`'s `PgCubeletOptionsRaw`) `build_sql`
-# passes through from `build_params` when present, name -> type; `mode`/
-# `filter_column` are handled separately above. `target_recall` (0.10+) is a
+# passes through from `build_params` when present, name -> type;
+# `filter_column` is handled separately above. `target_recall` (0.10+) is a
 # real reloption, bounded like `engine/options`'s MIN/MAX_TARGET_RECALL.
-_PG_CUBELET_NATIVE_RELOPTIONS = {"seed": int, "k_bits": int, "rescore_multiplier": int,
+_PG_CUBELET_NATIVE_RELOPTIONS = {"seed": int, "rescore_multiplier": int,
                                "small_n_threshold": int, "n_lists": int, "target_recall": float}
 _PG_CUBELET_NATIVE_TARGET_RECALL = (0.5, 0.999)
 

@@ -1,7 +1,7 @@
 //! `CREATE INDEX ... USING cubelet (...) WITH (...)` reloptions — the
 //! engine-param surface. Goes through Postgres's own
-//! reloptions catalog (`add_reloption_kind`/`add_enum_reloption`/
-//! `add_int_reloption` + `build_reloptions`, registered once from
+//! reloptions catalog (`add_reloption_kind`/`add_*_reloption` +
+//! `build_reloptions`, registered once from
 //! `_PG_init` — same mechanism contrib/bloom and pgvector's own
 //! `ivfflat`/`hnsw` use for their reloptions) rather than
 //! hand-parsing the raw `WITH (...)` text: Postgres validates
@@ -11,7 +11,7 @@
 //!
 //! One knob here reads a GUC, not a reloption: [`build_parallelism`]
 //! (`cubelet.build_parallelism`, defined in `gucs`). Unlike
-//! `n_lists`/`k_bits`/ `seed`, a build's thread count leaves no trace
+//! `n_lists`/`seed`, a build's thread count leaves no trace
 //! in the on-disk format or query behavior at all — it's a pure
 //! CPU-budget knob for the one statement currently running, the same
 //! role `cubelet.rescore_multiplier` plays for its own
@@ -35,11 +35,6 @@ pub(crate) struct Options {
     /// `engine::build`, which is the only place that knows
     /// `row_count`.
     pub(crate) n_lists: u32,
-    /// Accepted and ignored since 0.10 (the codes are `D` bits, the
-    /// dimension padded to a multiple of 64): kept so existing
-    /// `WITH (k_bits = ...)` clauses and scripts still run.
-    /// `engine::build` says so with a NOTICE when it is non-zero.
-    pub(crate) k_bits: u32,
     /// `0` = not set: the build calibrates the pool
     /// (`engine::calibrate`).
     pub(crate) rescore_multiplier: u32,
@@ -59,10 +54,10 @@ pub(crate) struct Options {
 /// `build_reloptions`'s wire struct — `repr(C)`, `vl_len_` first (the
 /// same varlena-header-first convention `rd_options: *mut bytea`
 /// itself requires; matches pgvector's own
-/// `IvfflatOptions`/`HnswOptions` shape). Every field here is a plain
-/// `int`/enum (`RELOPT_TYPE_INT`/`RELOPT_TYPE_ENUM`) rather
-/// than `RELOPT_TYPE_STRING` specifically to avoid
-/// `RELOPT_TYPE_STRING`'s offset-into-trailing-bytes indirection.
+/// `IvfflatOptions`/`HnswOptions` shape). The fields are plain
+/// `int`s and one `real` (`RELOPT_TYPE_INT`/`RELOPT_TYPE_REAL`),
+/// avoiding `RELOPT_TYPE_STRING`'s offset-into-trailing-bytes
+/// indirection where they can.
 /// `calibration_queries` is the one text option: its field holds the
 /// offset of the string (0 = not set), which `build_reloptions`
 /// appends after the struct ([`string_option`]).
@@ -71,7 +66,6 @@ pub(crate) struct Options {
 struct PgCubeletOptionsRaw {
     vl_len_: i32,
     n_lists: i32,
-    k_bits: i32,
     rescore_multiplier: i32,
     small_n_threshold: i32,
     seed: i32,
@@ -80,9 +74,6 @@ struct PgCubeletOptionsRaw {
 }
 
 const DEFAULT_N_LISTS: i32 = 0; // auto
-/// `0` = not given: `k_bits` has no effect since 0.10 (see
-/// [`Options::k_bits`]).
-const DEFAULT_K_BITS: i32 = 0;
 /// `0` = not set: the pool is calibrated at build time, or
 /// [`FALLBACK_POOL`] when it is not.
 const DEFAULT_RESCORE_MULTIPLIER: i32 = 0;
@@ -102,10 +93,6 @@ const DEFAULT_SEED: i32 = 0; // auto-derive
 /// legitimately request is exactly the signal that bound exists to
 /// catch.
 pub(crate) const MAX_N_LISTS: u32 = 1_000_000;
-/// `k_bits`'s reloption ceiling — and the loose bound the metapage
-/// check keeps on the code width of an index below format 3 (same
-/// sharing rationale as [`MAX_N_LISTS`]).
-pub(crate) const MAX_K_BITS: u32 = 4096;
 
 /// The 0.9.0 policy, `ceil(4 * sqrt(n_lists))` lists: what iterative
 /// scans probe and what an index without a calibration falls back to.
@@ -143,19 +130,6 @@ pub(crate) fn init() {
             DEFAULT_N_LISTS,
             0,
             MAX_N_LISTS as i32,
-            pg_sys::AccessExclusiveLock as i32,
-        );
-        pg_sys::add_int_reloption(
-            kind,
-            c"k_bits".as_ptr(),
-            c"Ignored since pg_pinecone 0.10 (codes are D bits, the \
-              dimension padded to a multiple of 64); accepted so \
-              existing indexes and scripts keep working. Must be a \
-              multiple of 8."
-                .as_ptr(),
-            DEFAULT_K_BITS,
-            0,
-            MAX_K_BITS as i32,
             pg_sys::AccessExclusiveLock as i32,
         );
         pg_sys::add_int_reloption(
@@ -322,14 +296,6 @@ pub(crate) unsafe fn amoptions(
             isset_offset: 0,
         },
         pg_sys::relopt_parse_elt {
-            optname: c"k_bits".as_ptr(),
-            opttype: pg_sys::relopt_type::RELOPT_TYPE_INT,
-            offset: std::mem::offset_of!(PgCubeletOptionsRaw, k_bits)
-                as i32,
-            #[cfg(feature = "pg18")]
-            isset_offset: 0,
-        },
-        pg_sys::relopt_parse_elt {
             optname: c"rescore_multiplier".as_ptr(),
             opttype: pg_sys::relopt_type::RELOPT_TYPE_INT,
             offset: std::mem::offset_of!(
@@ -379,46 +345,20 @@ pub(crate) unsafe fn amoptions(
         },
     ];
 
+    let kind = *RELOPT_KIND
+        .get()
+        .expect("pg_cubelet: engine::options::init not called");
     // SAFETY: what Postgres handed `amoptions`; `TAB` describes
-    // `PgCubeletOptionsRaw`, and `result` is NULL or that struct.
+    // `PgCubeletOptionsRaw`.
     unsafe {
-        let kind = *RELOPT_KIND
-            .get()
-            .expect("pg_cubelet: engine::options::init not called");
-        let result = pg_sys::build_reloptions(
+        pg_sys::build_reloptions(
             reloptions,
             validate,
             kind,
             std::mem::size_of::<PgCubeletOptionsRaw>(),
             TAB.as_ptr(),
             TAB.len() as i32,
-        ) as *mut pg_sys::bytea;
-
-        // `k_bits % 8 == 0` isn't expressible as an
-        // `add_int_reloption` min/max bound, so it's checked here
-        // instead, on the `validate = true` pass DDL time always
-        // makes (`am::amoptions`'s own rustdoc). It stays although
-        // the value is ignored: a `k_bits` that was never valid is
-        // still a typo worth refusing. `0` (not given) trivially
-        // passes this check (`0 % 8 == 0`) without special-casing it.
-        if validate && !result.is_null() {
-            let raw = std::ptr::read_unaligned(
-                result as *const PgCubeletOptionsRaw,
-            );
-            if raw.k_bits % 8 != 0 {
-                crate::errors::invalid(format!(
-                    "pg_cubelet: k_bits ({}) must be a multiple of 8",
-                    raw.k_bits
-                ))
-                .hint(
-                    "pass a multiple of 8, or omit k_bits (the \
-                     reloption is ignored since 0.10, but a value \
-                     that was never valid is still refused)",
-                )
-                .raise();
-            }
-        }
-        result
+        ) as *mut pg_sys::bytea
     }
 }
 
@@ -437,7 +377,6 @@ pub(crate) fn effective(index: Index) -> Options {
         if ptr.is_null() {
             return Options {
                 n_lists: DEFAULT_N_LISTS as u32,
-                k_bits: DEFAULT_K_BITS as u32,
                 rescore_multiplier: DEFAULT_RESCORE_MULTIPLIER as u32,
                 small_n_threshold: DEFAULT_SMALL_N_THRESHOLD as u32,
                 seed: DEFAULT_SEED as u32,
@@ -448,7 +387,6 @@ pub(crate) fn effective(index: Index) -> Options {
         let raw = std::ptr::read_unaligned(ptr);
         Options {
             n_lists: raw.n_lists as u32,
-            k_bits: raw.k_bits as u32,
             rescore_multiplier: raw.rescore_multiplier as u32,
             small_n_threshold: raw.small_n_threshold as u32,
             seed: raw.seed as u32,

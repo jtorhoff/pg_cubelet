@@ -84,6 +84,10 @@ use self::layout::{
     PAYLOAD_LEN, Payload, tag_of, word_at,
 };
 
+/// The widest code a format 1 or 2 index holds: the old `k_bits`
+/// reloption's ceiling, the bound the corruption check keeps.
+const MAX_FJLT_CODE_BITS: u32 = 4096;
+
 /// The metapage's `mode` byte: every build writes 0 (the native
 /// engine); any other value is a byte no build wrote.
 const MODE_NATIVE: u8 = 0;
@@ -729,13 +733,12 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
                 meta.dim
             ));
         }
-    } else if meta.code_bits > super::options::MAX_K_BITS
+    } else if meta.code_bits > MAX_FJLT_CODE_BITS
         || !meta.code_bits.is_multiple_of(8)
     {
         return Some(format!(
             "code_bits {} is invalid (a multiple of 8, at most {})",
-            meta.code_bits,
-            super::options::MAX_K_BITS
+            meta.code_bits, MAX_FJLT_CODE_BITS
         ));
     }
     calibration_problem(meta)

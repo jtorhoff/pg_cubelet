@@ -49,7 +49,7 @@ systems:
   # Unfiltered build: plain IVF path (mode H; n > small_n_threshold, so not the flat bootstrap).
   - name: pg_cubelet_native_unfilt
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 512, small_n_threshold: 1000, rescore_multiplier: 10}
+    build_params: {seed: 42, small_n_threshold: 1000, rescore_multiplier: 10}
     sweep_param: rescore_multiplier
     sweep_values: [4, 10, 20]
 
@@ -59,7 +59,6 @@ systems:
     type: pg_cubelet_native
     build_params:
       seed: 42
-      k_bits: 512
       small_n_threshold: 1000
       rescore_multiplier: 10
       mode_l_threshold: 0.005

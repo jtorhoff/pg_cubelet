@@ -888,58 +888,12 @@ fn am_vacuum_after_tail_delete_keeps_scans_working() {
     // stay idempotent without ever taking this lock ordering.
 }
 
-// NOTE for the reloption-validation test below: nothing (not
-// even a catalog probe) runs after the `PgTryBuilder` catch —
-// pgrx's `PgTryBuilder` (0.19, `pg_try.rs`) catches the error and
-// `FlushErrorState()`s but opens NO subtransaction, so the
-// enclosing test transaction's state after a caught DDL error is
-// unusable for further SQL (empirically: earlier uncommitted work
-// becomes invisible). Every pre-existing error-shape test in this
-// file (e.g. `am_ambuild_dimension_mismatch_errors`) follows the
-// same catch-assert-end pattern for the same reason.
-#[pg_test]
-fn am_bad_k_bits_reloption_errors() {
-    install_am_opclasses();
-    let table = "am_bad_k_bits";
-    Spi::run(&format!(
-        r#"
-            CREATE TABLE {table} (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(8)
-            )
-        "#
-    ))
-    .expect("create table");
-
-    // k_bits = 100 passes the reloption's own min/max bounds
-    // (0..4096, 0 reserved for "auto") but violates the
-    // byte-packing multiple-of-8 rule enforced by
-    // `engine::options::amoptions`'s validate pass (a bare `k_bits
-    // = 7` would instead hit Postgres's own out-of-bounds
-    // check first).
-    let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (k_bits = 100)"
-        ))
-        .expect("should raise ERROR");
-        Ok(())
-    })
-    .catch_others(|caught| Err(error_message(caught)))
-    .execute();
-    let message = outcome
-        .expect_err("k_bits not a multiple of 8 must be rejected");
-    assert!(message.contains("multiple of 8"), "message = {message}");
-}
-
 /// Since 0.10 the code width follows the dimension (RaBitQ: `D`
-/// bits, the dimension padded to a multiple of 64, at least 256)
-/// and the `k_bits` reloption is ignored: the metapage's
-/// `code_bits` field (the slot `k_bits` had: page offset 24
-/// (header) + 20 = 44) reads 256 for a 128-d column, 768 for a
-/// 768-d one, and still 768 when `k_bits = 256` is given.
+/// bits, the dimension padded to a multiple of 64, at least 256):
+/// the metapage's `code_bits` field (page offset 24 (header) + 20
+/// = 44) reads 256 for a 128-d column, 768 for a 768-d one.
 #[pg_test]
-fn am_code_bits_follow_the_dimension_and_ignore_k_bits() {
+fn am_code_bits_follow_the_dimension() {
     install_am_opclasses();
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
@@ -1007,30 +961,6 @@ fn am_code_bits_follow_the_dimension_and_ignore_k_bits() {
         meta_code_bits(&format!("{table_high}_idx")),
         768,
         "768d codes are 768 bits"
-    );
-
-    // An explicit `k_bits` is accepted and changes nothing.
-    let table_explicit = "am_code_bits_explicit";
-    Spi::run(&format!(
-        r#"
-            CREATE TABLE {table_explicit} (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim_high})
-            )
-        "#
-    ))
-    .expect("create explicit-k_bits table");
-    bulk_insert_vectors(table_explicit, &vectors_high);
-    Spi::run(&format!(
-        "CREATE INDEX {table_explicit}_idx ON {table_explicit} \
-         USING cubelet (embedding vector_l2_ops) WITH \
-         (small_n_threshold = 10, seed = 72, k_bits = 256)"
-    ))
-    .expect("create explicit-k_bits index");
-    assert_eq!(
-        meta_code_bits(&format!("{table_explicit}_idx")),
-        768,
-        "k_bits is ignored: the codes are D bits"
     );
 }
 

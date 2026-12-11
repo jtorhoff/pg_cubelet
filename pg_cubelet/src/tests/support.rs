@@ -141,7 +141,9 @@ struct SqlError {
 /// Runs `f` in a subtransaction that is always rolled back and
 /// returns the ERROR it raised
 /// (like [`run_in_subtransaction_expecting_error`], but with
-/// SQLSTATE, DETAIL and HINT).
+/// SQLSTATE, DETAIL and HINT). Not a bare `PgTryBuilder`: that
+/// catches the error but opens no subtransaction, so the rest of
+/// the test's transaction is unusable for further SQL.
 fn error_of(f: impl FnOnce() + std::panic::UnwindSafe) -> SqlError {
     let caught = crate::guard::rolled_back_caught(f).expect_err(
         "expected the statement to raise an ERROR, but it succeeded",
@@ -204,8 +206,8 @@ fn run_sql(sql: &str) {
 ///
 /// Tolerates the opclasses already being permanently (not
 /// rolled-back) installed — via a `DO` block's own
-/// `EXCEPTION`, not a Rust-level `PgTryBuilder` (see the
-/// reloption-validation tests' shared note on why: catching a
+/// `EXCEPTION`, not a Rust-level `PgTryBuilder` (see
+/// [`error_of`] on why: catching a
 /// DDL error that way leaves the rest of THIS transaction
 /// unusable for further SQL, empirically confirmed
 /// elsewhere in this file, whereas a PL/pgSQL `EXCEPTION` clause

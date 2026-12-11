@@ -8,8 +8,7 @@
 /// Only the table owner (or a superuser) may schedule maintenance
 /// on an index — a non-owner's attempt must error. NOTE: nothing
 /// (not even a catalog probe) runs after the `PgTryBuilder` catch
-/// — see the reloption-validation tests' shared note on why
-/// (`am_invalid_mode_reloption_errors` et al.) — so the
+/// — it opens no subtransaction (see `error_of`) — so the
 /// `SET ROLE` happens BEFORE entering the try, and the test ends
 /// right after asserting on the message.
 #[pg_test]

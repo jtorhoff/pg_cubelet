@@ -24,12 +24,16 @@ fn am_errors_carry_sqlstate_and_hint() {
     assert_sql_error(&error, "0A000", &["partial indexes"]);
     assert_sql_hint(&error, "WHERE");
 
+    // `k_bits` is not a reloption since 0.1.0.
     let error = sql_error(
         "CREATE INDEX err_am_bits ON err_am USING cubelet \
-         (embedding vector_l2_ops) WITH (k_bits = 100)",
+         (embedding vector_l2_ops) WITH (k_bits = 512)",
     );
-    assert_sql_error(&error, "22023", &["multiple of 8"]);
-    assert_sql_hint(&error, "multiple of 8");
+    assert_sql_error(
+        &error,
+        "22023",
+        &["unrecognized parameter \"k_bits\""],
+    );
 }
 
 #[pg_test]

@@ -353,9 +353,9 @@ denominators for the filtered-search claims).
   - Sweep knobs are session GUCs (`cubelet.rescore_multiplier <= 1000`,
     `cubelet.scan_fraction`/`cubelet.mode_l_threshold` in `[0, 1]`,
     `_assert_and_set_pg_cubelet_guc` bounds-checks every one before `SET`) --
-    `System.sweep_param` must name one of the three; `k_bits`/`seed`/etc.
+    `System.sweep_param` must name one of the three; `n_lists`/`seed`/etc.
     are build-time reloptions and can never be `sweep_param` (that would
-    silently rebuild mid-sweep). A `k_bits` sweep is multiple `pg_cubelet_native`
+    silently rebuild mid-sweep). An `n_lists` sweep is multiple `pg_cubelet_native`
     system entries (multiple builds), each sweeping a GUC -- same pattern
     as sweeping hnsw's `m` via multiple systems. `target_recall` (0.10+, a real
     in `[0.5, 0.999]`) passes through `build_params` the same way; every native

@@ -51,11 +51,11 @@ sift1m:
   sift_systems:
     - name: pnat_sift_k512
       type: pg_cubelet_native
-      build_params: {seed: 42, k_bits: 512}
+      build_params: {seed: 42}
       sweep_param: rescore_multiplier
       sweep_values: [1, 2, 3, 4, 10]
     - name: pnat_sift_k512_frac
       type: pg_cubelet_native
-      build_params: {seed: 42, k_bits: 512, rescore_multiplier: 2}
+      build_params: {seed: 42, rescore_multiplier: 2}
       sweep_param: scan_fraction
       sweep_values: [0.02, 0.04, 0.08]

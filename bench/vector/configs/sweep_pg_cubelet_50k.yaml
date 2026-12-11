@@ -43,22 +43,22 @@ systems:
   # signal; k_bits is a build-time reloption, so one system per value) ---
   - name: pnat_k256
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 256, small_n_threshold: 1000}
+    build_params: {seed: 42, small_n_threshold: 1000}
     sweep_param: rescore_multiplier
     sweep_values: [4, 8, 12, 16, 20]
   - name: pnat_k512
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 512, small_n_threshold: 1000}
+    build_params: {seed: 42, small_n_threshold: 1000}
     sweep_param: rescore_multiplier
     sweep_values: [4, 8, 12, 16, 20]
   - name: pnat_k768
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 768, small_n_threshold: 1000}
+    build_params: {seed: 42, small_n_threshold: 1000}
     sweep_param: rescore_multiplier
     sweep_values: [4, 8, 12, 16, 20]
   - name: pnat_k1024
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 1024, small_n_threshold: 1000}
+    build_params: {seed: 42, small_n_threshold: 1000}
     sweep_param: rescore_multiplier
     sweep_values: [4, 8, 12, 16, 20]
 
@@ -67,7 +67,7 @@ systems:
   # sweep brackets it) ---
   - name: pnat_k512_scanfrac
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 512, rescore_multiplier: 10, small_n_threshold: 1000}
+    build_params: {seed: 42, rescore_multiplier: 10, small_n_threshold: 1000}
     sweep_param: scan_fraction
     sweep_values: [0.05, 0.10, 0.15, 0.20, 0.267]
 
@@ -77,13 +77,13 @@ systems:
   # at the boundary would make the assertion itself flaky) ---
   - name: pnat_boundary_1pct
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 512, rescore_multiplier: 10, small_n_threshold: 1000,
+    build_params: {seed: 42, rescore_multiplier: 10, small_n_threshold: 1000,
                    filter_column: filt_correlated_0010_eq}
     sweep_param: mode_l_threshold
     sweep_values: [0.005, 0.02, 0.05]
   - name: pnat_boundary_10pct
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 512, rescore_multiplier: 10, small_n_threshold: 1000,
+    build_params: {seed: 42, rescore_multiplier: 10, small_n_threshold: 1000,
                    filter_column: filt_correlated_0100_eq}
     sweep_param: mode_l_threshold
     sweep_values: [0.05, 0.15, 0.30]
@@ -100,7 +100,7 @@ churn:
   delete_reinsert_pct: 0.05
   vacuum_after_each_cycle: true
   system: {name: pnat_churn, type: pg_cubelet_native,
-           build_params: {seed: 42, k_bits: 512, rescore_multiplier: 10, small_n_threshold: 1000},
+           build_params: {seed: 42, rescore_multiplier: 10, small_n_threshold: 1000},
            sweep_param: rescore_multiplier, sweep_values: [10]}
   sweep_value: 10
 

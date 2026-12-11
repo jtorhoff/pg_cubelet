@@ -50,8 +50,8 @@ fn build_parallelism_guc_rejects_out_of_range_values() {
 /// than the raw page: `pd_lsn`/`pd_checksum` legitimately differ
 /// between separate `CREATE INDEX` WAL sequences even when the
 /// indexed content itself is identical (the same offset-24
-/// convention `am_bad_k_bits_reloption_errors`'s neighbor
-/// test uses elsewhere in this file), so comparing raw header
+/// convention `am_code_bits_follow_the_dimension` uses in
+/// `tests/engine.rs`), so comparing raw header
 /// bytes would manufacture a false failure.
 #[pg_test]
 fn am_build_parallelism_is_byte_identical_to_serial() {
