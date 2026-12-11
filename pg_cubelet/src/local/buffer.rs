@@ -354,10 +354,14 @@ pub(crate) struct PageImage {
 impl PageImage {
     /// The working copy's body up to `pd_lower`: the record zeroes
     /// the bytes above it, so an edit there would vanish unreported.
+    /// A damaged `pd_lower` past the page's end reaches the whole
+    /// body (the record then logs the page whole).
     pub(crate) fn contents_mut(&mut self) -> &mut [u8] {
         let used =
             self.lower().saturating_sub(pages::CONTENTS_OFFSET);
-        &mut self.whole_mut()[..used]
+        let whole = self.whole_mut();
+        let used = used.min(whole.len());
+        &mut whole[..used]
     }
 
     fn whole_mut(&mut self) -> &mut [u8] {

@@ -34,7 +34,7 @@
 //! the bar here.
 
 use std::borrow::Cow;
-use std::{ffi::c_void, thread};
+use std::thread;
 
 use pgrx::prelude::*;
 
@@ -76,51 +76,6 @@ struct CollectedRow {
     vector: Vec<f32>,
     fval: i64,
     fnull: bool,
-}
-
-struct CollectState {
-    rows: Vec<CollectedRow>,
-    filter_kind: Option<FilterKind>,
-}
-
-#[pg_guard]
-unsafe extern "C-unwind" fn collect_build_callback(
-    _index: pg_sys::Relation,
-    tid: pg_sys::ItemPointer,
-    values: *mut pg_sys::Datum,
-    isnull: *mut bool,
-    _tuple_is_alive: bool,
-    state: *mut c_void,
-) {
-    unsafe {
-        // NULL vectors are skipped entirely — nothing to cluster or
-        // score them against (matches `am::aminsert`'s own NULL
-        // handling). A NULL FILTER value is the opposite: the row is
-        // fully indexed (it must appear in unfiltered scans) and
-        // merely never matches an equality scankey (`fnull` below).
-        if *isnull {
-            return;
-        }
-        let state = &mut *(state as *mut CollectState);
-        let vector = crate::am::parse_vector(*values);
-        reject_non_finite(&vector, *tid);
-        let (fval, fnull) = match state.filter_kind {
-            None => (0, false),
-            Some(kind) => {
-                if *isnull.add(1) {
-                    (0, true)
-                } else {
-                    (kind.datum_to_value(*values.add(1)), false)
-                }
-            }
-        };
-        state.rows.push(CollectedRow {
-            tid: *tid,
-            vector,
-            fval,
-            fnull,
-        });
-    }
 }
 
 /// Raises for a vector with a NaN or infinite component, which the
@@ -230,23 +185,35 @@ pub(crate) unsafe fn ambuild_local(
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
 
-    let mut state = CollectState {
-        rows: Vec::new(),
-        filter_kind: filter.as_ref().map(|f| f.kind),
-    };
+    // NULL vectors are skipped entirely — nothing to cluster or
+    // score them against (matches `am::aminsert`'s own NULL
+    // handling). A NULL FILTER value is the opposite: the row is
+    // fully indexed (it must appear in unfiltered scans) and merely
+    // never matches an equality scankey (`fnull` below).
+    let filter_kind = filter.as_ref().map(|f| f.kind);
+    let mut collected = Vec::new();
+    // SAFETY: what `ambuild` was handed.
     unsafe {
-        pg_sys::table_index_build_scan(
-            heap,
-            index,
-            index_info,
-            true,
-            true,
-            Some(collect_build_callback),
-            &mut state as *mut CollectState as *mut c_void,
-            std::ptr::null_mut(),
-        );
+        super::heap::build_scan(heap, index, index_info, |row| {
+            let Some(vector) = row.vector() else {
+                return;
+            };
+            reject_non_finite(&vector, row.tid());
+            let (fval, fnull) = match filter_kind {
+                None => (0, false),
+                Some(kind) => match row.filter_value(kind) {
+                    Some(value) => (value, false),
+                    None => (0, true),
+                },
+            };
+            collected.push(CollectedRow {
+                tid: row.tid(),
+                vector,
+                fval,
+                fnull,
+            });
+        });
     }
-    let collected = state.rows;
 
     let total = collected.len();
     if u32::try_from(total).is_err() {

@@ -129,7 +129,7 @@ pub(crate) fn ambulkdelete_local(
             pgrx::check_for_interrupts();
             // Between pages, with no buffer held: honour
             // vacuum_cost_delay like core's index AMs.
-            vacuum_delay();
+            crate::pg::vacuum_delay();
             hops += 1;
             if hops > max_hops {
                 crate::errors::corrupt!(
@@ -151,18 +151,6 @@ pub(crate) fn ambulkdelete_local(
         }
     }
     SweepStats { live, dead }
-}
-
-/// `vacuum_delay_point()`: sleeps when `vacuum_cost_delay` is set and
-/// the cost of the pages read and dirtied so far reaches
-/// `vacuum_cost_limit` (a no-op outside VACUUM).
-fn vacuum_delay() {
-    unsafe {
-        #[cfg(not(any(feature = "pg18", feature = "pg19")))]
-        pg_sys::vacuum_delay_point();
-        #[cfg(any(feature = "pg18", feature = "pg19"))]
-        pg_sys::vacuum_delay_point(false);
-    }
 }
 
 /// Reads just the `list_head` column of every centroid directory

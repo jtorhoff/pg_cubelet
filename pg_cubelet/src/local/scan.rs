@@ -711,68 +711,72 @@ pub(crate) fn kind_for_subtype(
 /// [`FilterState`]. The AM only ever advertises equality (strategy 1)
 /// on key column 2, so anything else here is a planner-contract
 /// violation worth a loud error, not a silent skip.
-unsafe fn extract_filter(
-    scan: pg_sys::IndexScanDesc,
+fn extract_filter(
+    keys: &[pg_sys::ScanKeyData],
     meta: &MetaPage,
 ) -> FilterState {
-    unsafe {
-        let nkeys = (*scan).numberOfKeys as usize;
-        if nkeys == 0 {
-            return FilterState::None;
-        }
-        if !meta.has_filter() {
+    if keys.is_empty() {
+        return FilterState::None;
+    }
+    if !meta.has_filter() {
+        // internal
+        error!(
+            "pg_cubelet: scan keys supplied for a pg_cubelet index \
+             with no filter column — should be unreachable"
+        );
+    }
+    let mut pred: Option<Predicate> = None;
+    for key in keys {
+        if key.sk_attno != 2 || key.sk_strategy != 1 {
             // internal
             error!(
-                "pg_cubelet: scan keys supplied for a pg_cubelet \
-                 index with no filter column — should be unreachable"
+                "pg_cubelet: unexpected scan key (attno {}, \
+                 strategy {}) — the pg_cubelet access method only \
+                 supports equality on its filter column",
+                key.sk_attno, key.sk_strategy
             );
         }
-        let keys = std::slice::from_raw_parts((*scan).keyData, nkeys);
-        let mut pred: Option<Predicate> = None;
-        for key in keys {
-            if key.sk_attno != 2 || key.sk_strategy != 1 {
-                // internal
-                error!(
-                    "pg_cubelet: unexpected scan key (attno {}, \
-                     strategy {}) — the pg_cubelet access method \
-                     only supports equality on its filter column",
-                    key.sk_attno, key.sk_strategy
-                );
-            }
-            if key.sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
-                // `col = NULL` is never true — normally folded away
-                // by the planner before it ever
-                // reaches an AM, handled here for the
-                // paths (e.g. prepared-statement params) that aren't.
-                return FilterState::MatchNothing;
-            }
-            let kind =
-                kind_for_subtype(key.sk_subtype, meta.filter_kind);
-            let v = kind.datum_to_value(key.sk_argument);
-            let key_pred = Predicate::eq(
-                v,
-                meta.filter_kind == FilterKind::Text,
-            );
-            pred = match pred {
-                None => Some(key_pred),
-                // Two equality keys with different values (`x = 1 AND
-                // x = 2`) can both be pushed; their
-                // conjunction matches nothing.
-                Some(prev) => match prev.intersect(key_pred) {
-                    Some(both) => Some(both),
-                    None => return FilterState::MatchNothing,
-                },
-            };
+        if key.sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
+            // `col = NULL` is never true — normally folded away
+            // by the planner before it ever
+            // reaches an AM, handled here for the
+            // paths (e.g. prepared-statement params) that aren't.
+            return FilterState::MatchNothing;
         }
-        FilterState::Match(
-            pred.expect("nkeys > 0 always sets a predicate"),
-        )
+        let kind = kind_for_subtype(key.sk_subtype, meta.filter_kind);
+        // SAFETY: a key's argument is of its subtype, which
+        // `kind_for_subtype` mapped (the opfamily's operators).
+        let v = unsafe { kind.datum_to_value(key.sk_argument) };
+        let key_pred =
+            Predicate::eq(v, meta.filter_kind == FilterKind::Text);
+        pred = match pred {
+            None => Some(key_pred),
+            // Two equality keys with different values (`x = 1 AND
+            // x = 2`) can both be pushed; their
+            // conjunction matches nothing.
+            Some(prev) => match prev.intersect(key_pred) {
+                Some(both) => Some(both),
+                None => return FilterState::MatchNothing,
+            },
+        };
     }
+    FilterState::Match(
+        pred.expect("nkeys > 0 always sets a predicate"),
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Scan state + amgettuple
 // ---------------------------------------------------------------------------
+
+impl LocalScanState {
+    /// Whether the executor must recheck the rows this scan returns:
+    /// text-hash filters are candidate tests, not proofs (module
+    /// docstring); int filters and unfiltered scans are exact.
+    pub(crate) fn recheck(&self) -> bool {
+        self.recheck
+    }
+}
 
 pub(crate) struct LocalScanState {
     /// `(heap TID, exact distance)`, sorted ascending — the current
@@ -826,31 +830,69 @@ impl LocalScanState {
     }
 }
 
+/// The scan descriptor `amgettuple` gets, as safe views.
+pub(crate) struct Scan<'a> {
+    index: Index<'a>,
+    heap: Heap<'a>,
+    keys: &'a [pg_sys::ScanKeyData],
+    order_by: &'a pg_sys::ScanKeyData,
+}
+
+impl Scan<'_> {
+    /// # Safety
+    /// `scan` is the descriptor Postgres handed `amgettuple`, with
+    /// the one ORDER BY key `ambeginscan` requires.
+    pub(crate) unsafe fn from_raw(
+        scan: pg_sys::IndexScanDesc
+    ) -> Self {
+        unsafe {
+            let nkeys = (*scan).numberOfKeys as usize;
+            Scan {
+                index: Index::from_raw((*scan).indexRelation),
+                heap: Heap::from_raw(
+                    (*scan).heapRelation,
+                    (*scan).xs_snapshot,
+                ),
+                keys: if nkeys == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts((*scan).keyData, nkeys)
+                },
+                order_by: &*(*scan).orderByData,
+            }
+        }
+    }
+
+    /// The query vector, `None` for NULL (which matches nothing).
+    fn query(&self) -> Option<Vec<f32>> {
+        (self.order_by.sk_flags & pg_sys::SK_ISNULL as i32 == 0).then(
+            // SAFETY: the opclass's ordering operator takes a
+            // `vector`.
+            || unsafe {
+                crate::am::parse_vector(self.order_by.sk_argument)
+            },
+        )
+    }
+}
+
 /// The `amgettuple` body — see module docstring for the
 /// compute-then-stream design, the two-mode filtered dispatch and the
 /// iterative continuation.
-pub(crate) unsafe fn amgettuple(
-    scan: pg_sys::IndexScanDesc,
+/// Returns the next heap TID, `None` when the scan is over; whether
+/// the executor must recheck it is [`LocalScanState::recheck`].
+pub(crate) fn amgettuple(
+    scan: &Scan<'_>,
     state: &mut LocalScanState,
-) -> bool {
-    unsafe {
-        if state.results.is_none() {
-            state.cont = None;
-            state.restart = None;
-            reset_scan_stats();
-            let ob = &*(*scan).orderByData;
-            let results = if ob.sk_flags & pg_sys::SK_ISNULL as i32
-                != 0
-            {
-                // A NULL query vector matches nothing.
-                Vec::new()
-            } else {
-                let query = crate::am::parse_vector(ob.sk_argument);
-                let index = Index::from_raw((*scan).indexRelation);
-                let heap = Heap::from_raw(
-                    (*scan).heapRelation,
-                    (*scan).xs_snapshot,
-                );
+) -> Option<pg_sys::ItemPointerData> {
+    if state.results.is_none() {
+        state.cont = None;
+        state.restart = None;
+        reset_scan_stats();
+        let results = match scan.query() {
+            // A NULL query vector matches nothing.
+            None => Vec::new(),
+            Some(query) => {
+                let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
                 // Every path below indexes into per-record data sized
                 // by `meta.dim` (the rotation's padding, the exact-
@@ -879,7 +921,7 @@ pub(crate) unsafe fn amgettuple(
                     ))
                     .raise();
                 }
-                let filter = extract_filter(scan, &meta);
+                let filter = extract_filter(scan.keys, &meta);
                 state.recheck = matches!(
                     filter,
                     FilterState::Match(p) if p.recheck
@@ -929,39 +971,26 @@ pub(crate) unsafe fn amgettuple(
                         }
                     }
                 }
-            };
-            state.results = Some(results);
-            state.cursor = 0;
-        }
-
-        loop {
-            let results =
-                state.results.as_ref().expect("just populated above");
-            if state.cursor < results.len() {
-                let (tid, _dist) = results[state.cursor];
-                state.cursor += 1;
-                (*scan).xs_heaptid = tid;
-                // Text-hash filters are candidate tests, not proofs —
-                // the executor rechecks the original
-                // qual per tuple (module docstring);
-                // int filters and unfiltered scans are exact.
-                (*scan).xs_recheck = state.recheck;
-                // See module docstring: the scan never hands Postgres
-                // an order-by value to reorder against — our own sort
-                // is already exact for whatever subset we return.
-                (*scan).xs_recheckorderby = false;
-                return true;
             }
-            // The executor drained the batch and still wants rows. An
-            // iterative scan probes more lists (a batch may come back
-            // empty: keep going); anything else is over.
-            let Some(batch) = next_iterative_batch(scan, state)
-            else {
-                return false;
-            };
-            state.results = Some(batch);
-            state.cursor = 0;
+        };
+        state.results = Some(results);
+        state.cursor = 0;
+    }
+
+    loop {
+        let results =
+            state.results.as_ref().expect("just populated above");
+        if state.cursor < results.len() {
+            let (tid, _dist) = results[state.cursor];
+            state.cursor += 1;
+            return Some(tid);
         }
+        // The executor drained the batch and still wants rows. An
+        // iterative scan probes more lists (a batch may come back
+        // empty: keep going); anything else is over.
+        let batch = next_iterative_batch(scan, state)?;
+        state.results = Some(batch);
+        state.cursor = 0;
     }
 }
 
@@ -971,62 +1000,51 @@ pub(crate) unsafe fn amgettuple(
 /// recorded for `cubelet.last_scan_stats()`). The first call of an
 /// `auto` scan starts the `relaxed_order` scan it goes on as
 /// ([`restart_relaxed`]).
-unsafe fn next_iterative_batch(
-    scan: pg_sys::IndexScanDesc,
+fn next_iterative_batch(
+    scan: &Scan<'_>,
     state: &mut LocalScanState,
 ) -> Option<Vec<(pg_sys::ItemPointerData, f32)>> {
-    unsafe {
-        // `auto`: the executor drained the first batch (`off`'s) and
-        // wants more.
-        if state.cont.is_none()
-            && let Some(restart) = state.restart.take()
-        {
-            state.cont = Some(Box::new(restart_relaxed(
-                Index::from_raw((*scan).indexRelation),
-                *restart,
-            )));
-        }
-        let cont = state.cont.as_mut()?;
-        if cont.exhausted() {
-            state.cont = None;
-            return None;
-        }
-        let left = cont.cands.len() - cont.rescored_upto;
-        if cont.rescored >= cont.cap {
-            record_scan_capped();
-            pgrx::debug1!(
-                "pg_cubelet: iterative scan stopped by \
-                 cubelet.max_scan_tuples ({}): {} rows rescored, \
-                 {left} candidates and {} of {} lists unprobed",
-                cont.cap,
-                cont.rescored,
-                cont.heads.len() - cont.next,
-                cont.heads.len()
-            );
-            state.cont = None;
-            return None;
-        }
-        pgrx::check_for_interrupts();
-        let step = cont.nprobe.max(1);
-        let heap =
-            Heap::from_raw((*scan).heapRelation, (*scan).xs_snapshot);
-        let mut batch = cont.next_batch(
-            Index::from_raw((*scan).indexRelation),
-            heap,
-            step,
-        );
-        cont.settle(&mut batch);
+    // `auto`: the executor drained the first batch (`off`'s) and
+    // wants more.
+    if state.cont.is_none()
+        && let Some(restart) = state.restart.take()
+    {
+        state.cont =
+            Some(Box::new(restart_relaxed(scan.index, *restart)));
+    }
+    let cont = state.cont.as_mut()?;
+    if cont.exhausted() {
+        state.cont = None;
+        return None;
+    }
+    let left = cont.cands.len() - cont.rescored_upto;
+    if cont.rescored >= cont.cap {
+        record_scan_capped();
         pgrx::debug1!(
-            "pg_cubelet: iterative scan batch: {} rows, {} rescored \
-             so far, {left} candidates were left, {} of {} lists \
-             probed",
-            batch.len(),
+            "pg_cubelet: iterative scan stopped by \
+             cubelet.max_scan_tuples ({}): {} rows rescored, {left} \
+             candidates and {} of {} lists unprobed",
+            cont.cap,
             cont.rescored,
-            cont.next,
+            cont.heads.len() - cont.next,
             cont.heads.len()
         );
-        Some(batch)
+        state.cont = None;
+        return None;
     }
+    pgrx::check_for_interrupts();
+    let step = cont.nprobe.max(1);
+    let mut batch = cont.next_batch(scan.index, scan.heap, step);
+    cont.settle(&mut batch);
+    pgrx::debug1!(
+        "pg_cubelet: iterative scan batch: {} rows, {} rescored so \
+         far, {left} candidates were left, {} of {} lists probed",
+        batch.len(),
+        cont.rescored,
+        cont.next,
+        cont.heads.len()
+    );
+    Some(batch)
 }
 
 // ---------------------------------------------------------------------------

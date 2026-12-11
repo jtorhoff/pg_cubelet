@@ -160,3 +160,67 @@ pub(crate) fn reload_config() {
         pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP)
     }
 }
+
+/// `role`'s name, `None` for a role dropped meanwhile.
+pub(crate) fn role_name(role: pg_sys::Oid) -> Option<String> {
+    // SAFETY: a syscache lookup with `noerr`; the name is a palloc'd
+    // NUL-terminated copy.
+    unsafe {
+        let name = pg_sys::GetUserNameFromId(role, true);
+        if name.is_null() {
+            return None;
+        }
+        let copy = std::ffi::CStr::from_ptr(name)
+            .to_string_lossy()
+            .into_owned();
+        pg_sys::pfree(name.cast());
+        Some(copy)
+    }
+}
+
+/// `vacuum_delay_point()`: sleeps when `vacuum_cost_delay` is set and
+/// the cost of the pages read and dirtied so far reaches
+/// `vacuum_cost_limit` (a no-op outside VACUUM).
+pub(crate) fn vacuum_delay() {
+    // SAFETY: checks backend globals; may sleep or raise on cancel.
+    unsafe {
+        #[cfg(not(any(feature = "pg18", feature = "pg19")))]
+        pg_sys::vacuum_delay_point();
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
+        pg_sys::vacuum_delay_point(false);
+    }
+}
+
+/// The planner's cost GUCs.
+pub(crate) fn planner_costs() -> crate::local::cost::PlannerCosts {
+    // SAFETY: reads backend globals.
+    unsafe {
+        crate::local::cost::PlannerCosts {
+            seq_page: pg_sys::seq_page_cost,
+            random_page: pg_sys::random_page_cost,
+            cpu_tuple: pg_sys::cpu_tuple_cost,
+            cpu_index_tuple: pg_sys::cpu_index_tuple_cost,
+            cpu_operator: pg_sys::cpu_operator_cost,
+        }
+    }
+}
+
+/// Reserves the `cubelet.` GUC prefix: `SET cubelet.<typo>` raises
+/// instead of creating a placeholder.
+pub(crate) fn reserve_guc_prefix() {
+    // SAFETY: a static NUL-terminated prefix.
+    unsafe { pg_sys::MarkGUCPrefixReserved(c"cubelet".as_ptr()) }
+}
+
+/// Whether `shared_preload_libraries` is being loaded.
+pub(crate) fn preloading() -> bool {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::process_shared_preload_libraries_in_progress }
+}
+
+/// Makes this transaction's earlier commands visible to later ones.
+#[cfg(feature = "pg_test")]
+pub(crate) fn command_counter_increment() {
+    // SAFETY: what each statement boundary runs.
+    unsafe { pg_sys::CommandCounterIncrement() }
+}

@@ -20,6 +20,8 @@ pub(crate) struct Caught {
     /// changing anything.
     pub(crate) transient: bool,
     pub(crate) code: PgSqlErrorCode,
+    #[cfg(feature = "pg_test")]
+    pub(crate) hint: Option<String>,
 }
 
 /// The five-character SQLSTATE of `code`.
@@ -56,6 +58,8 @@ impl Caught {
                 report.sql_error_code(),
             )),
             code: report.sql_error_code(),
+            #[cfg(feature = "pg_test")]
+            hint: report.hint().map(str::to_string),
         }
     }
 
@@ -161,6 +165,8 @@ mod tests {
             message: String::new(),
             transient: false,
             code,
+            #[cfg(feature = "pg_test")]
+            hint: None,
         };
         for missing in [
             PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE,

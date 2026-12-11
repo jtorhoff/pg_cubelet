@@ -499,17 +499,6 @@ pub(crate) fn draw(
     }
 }
 
-fn role_name(role: pg_sys::Oid) -> Option<String> {
-    unsafe {
-        let name = pg_sys::GetUserNameFromId(role, true);
-        (!name.is_null()).then(|| {
-            std::ffi::CStr::from_ptr(name)
-                .to_string_lossy()
-                .into_owned()
-        })
-    }
-}
-
 fn grant_hint(
     grant: &str,
     role: &Option<String>,
@@ -533,7 +522,7 @@ fn fetch(
 ) -> Result<Drawn, Problem> {
     let heap_name = crate::catalog::display_name_of(heap_id);
     let name = quote_qualified_identifier(&spec.schema, &spec.table);
-    let role = role_name(owner);
+    let role = crate::pg::role_name(owner);
     let who = role.as_deref().unwrap_or("an unknown role");
     let missing = || {
         Problem::new(

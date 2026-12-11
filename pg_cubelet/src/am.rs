@@ -1334,7 +1334,7 @@ unsafe extern "C-unwind" fn amcostestimate(
                 });
         drop(open);
 
-        let costs = crate::local::cost::PlannerCosts::current();
+        let costs = crate::pg::planner_costs();
         let rel = (*indexinfo).rel;
         let planner_rows = (*rel).tuples;
         let heap_pages = (*rel).pages as f64;
@@ -1561,7 +1561,18 @@ unsafe extern "C-unwind" fn amgettuple(
     unsafe {
         let st = &mut *((*scan).opaque
             as *mut crate::local::scan::LocalScanState);
-        crate::local::scan::amgettuple(scan, st)
+        let view = crate::local::scan::Scan::from_raw(scan);
+        let Some(tid) = crate::local::scan::amgettuple(&view, st)
+        else {
+            return false;
+        };
+        (*scan).xs_heaptid = tid;
+        (*scan).xs_recheck = st.recheck();
+        // The scan never hands Postgres an order-by value to reorder
+        // against: its own sort is exact for whatever subset it
+        // returns (`local::scan`'s module docstring).
+        (*scan).xs_recheckorderby = false;
+        true
     }
 }
 

@@ -307,6 +307,7 @@ impl Stored {
 /// build", which is true, with no version bump and no REINDEX.
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct MetaPageV2Raw {
     version: u32,
     mode: u8,
@@ -374,6 +375,7 @@ struct MetaPageV2Raw {
 /// tail-padding-free total.
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct MetaPageV3Raw {
     version: u32,
     mode: u8,
@@ -437,25 +439,128 @@ const _: () = {
 const PAYLOAD_LEN: usize = FORMAT_OFFSET + 4;
 type Payload = [u8; PAYLOAD_LEN];
 
-/// # Safety
-/// A payload layout: `repr(C)`, `PAYLOAD_LEN` bytes, integer fields
-/// and no implicit padding, so its bytes and its values convert both
-/// ways.
-unsafe trait Raw: Copy {}
-unsafe impl Raw for MetaPageV2Raw {}
-unsafe impl Raw for MetaPageV3Raw {}
-
-fn from_payload<T: Raw>(payload: &Payload) -> T {
-    const { assert!(std::mem::size_of::<T>() == PAYLOAD_LEN) };
-    // SAFETY: any `PAYLOAD_LEN` bytes are a `T` (`Raw`).
-    unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) }
+/// A payload field's native-endian bytes (the layouts are what a
+/// `repr(C)` struct held in memory).
+trait Field: Sized {
+    fn get(bytes: &[u8]) -> Self;
+    fn put(
+        &self,
+        bytes: &mut [u8],
+    );
 }
 
-fn to_payload<T: Raw>(raw: &T) -> Payload {
-    const { assert!(std::mem::size_of::<T>() == PAYLOAD_LEN) };
-    // SAFETY: a `T` is `PAYLOAD_LEN` initialized bytes (`Raw`).
-    unsafe { std::ptr::read_unaligned((raw as *const T).cast()) }
+macro_rules! int_field {
+    ($($ty:ty),*) => {$(
+        impl Field for $ty {
+            fn get(bytes: &[u8]) -> Self {
+                const N: usize = std::mem::size_of::<$ty>();
+                <$ty>::from_ne_bytes(
+                    bytes[..N].try_into().expect("field bytes"),
+                )
+            }
+            fn put(&self, bytes: &mut [u8]) {
+                bytes[..std::mem::size_of::<$ty>()]
+                    .copy_from_slice(&self.to_ne_bytes());
+            }
+        }
+    )*};
 }
+int_field!(u8, u32, i32, u64);
+
+impl<const N: usize> Field for [u32; N] {
+    fn get(bytes: &[u8]) -> Self {
+        std::array::from_fn(|i| u32::get(&bytes[4 * i..]))
+    }
+    fn put(
+        &self,
+        bytes: &mut [u8],
+    ) {
+        for (i, word) in self.iter().enumerate() {
+            word.put(&mut bytes[4 * i..]);
+        }
+    }
+}
+
+/// `decode`/`encode` between a payload layout and its bytes, field by
+/// field at each field's `repr(C)` offset; every field is named, as
+/// `decode`'s struct literal enforces.
+macro_rules! payload_codec {
+    ($ty:ident { $($field:ident),* $(,)? }) => {
+        impl $ty {
+            fn decode(payload: &Payload) -> Self {
+                const {
+                    assert!(std::mem::size_of::<$ty>() == PAYLOAD_LEN)
+                };
+                Self {
+                    $($field: Field::get(
+                        &payload[std::mem::offset_of!($ty, $field)..],
+                    ),)*
+                }
+            }
+
+            fn encode(&self) -> Payload {
+                let mut payload = [0u8; PAYLOAD_LEN];
+                $(self.$field.put(
+                    &mut payload[std::mem::offset_of!($ty, $field)..],
+                );)*
+                payload
+            }
+        }
+    };
+}
+
+payload_codec!(MetaPageV2Raw {
+    version,
+    mode,
+    metric,
+    is_flat,
+    _pad0,
+    heap_attnum,
+    dim,
+    n_lists,
+    code_bits,
+    rescore_multiplier,
+    small_n_threshold,
+    calib_nprobe,
+    total_vectors,
+    seed,
+    centroid_dir_start,
+    inserted_since_build,
+    rotation_rounds,
+    bq_bits,
+    calib_pool_samples,
+    calib_recall_bits,
+    target_recall_bits,
+    _reserved,
+    format_version,
+});
+
+payload_codec!(MetaPageV3Raw {
+    version,
+    mode,
+    metric,
+    is_flat,
+    filter_kind,
+    heap_attnum,
+    dim,
+    n_lists,
+    code_bits,
+    rescore_multiplier,
+    small_n_threshold,
+    calib_nprobe,
+    total_vectors,
+    seed,
+    centroid_dir_start,
+    filter_heap_attnum,
+    stats_start,
+    inserted_since_build,
+    rotation_rounds,
+    bq_bits,
+    calib_pool_samples,
+    calib_recall_bits,
+    target_recall_bits,
+    format_version,
+});
 
 /// Block 0's payload, copied under a share lock, so that parsing it,
 /// and any error that raises, runs with the buffer released.
@@ -810,7 +915,7 @@ pub(crate) fn read(index: Index) -> MetaPage {
 
         let result = match version {
             META_VERSION_V2 => {
-                let raw = from_payload::<MetaPageV2Raw>(&payload);
+                let raw = MetaPageV2Raw::decode(&payload);
                 let (
                     calib_nprobe,
                     calib_pool,
@@ -865,7 +970,7 @@ pub(crate) fn read(index: Index) -> MetaPage {
                 }
             }
             META_VERSION_V3 => {
-                let raw = from_payload::<MetaPageV3Raw>(&payload);
+                let raw = MetaPageV3Raw::decode(&payload);
                 let (
                     calib_nprobe,
                     calib_pool,
@@ -1273,7 +1378,7 @@ fn payload_of(meta: &MetaPage) -> Payload {
             target_recall_bits: calibration[2],
             format_version: Stored::CURRENT.word(),
         };
-        to_payload(&raw)
+        raw.encode()
     } else {
         let raw = MetaPageV2Raw {
             version: META_VERSION_V2,
@@ -1300,7 +1405,7 @@ fn payload_of(meta: &MetaPage) -> Payload {
             _reserved: [0; 2],
             format_version: Stored::CURRENT.word(),
         };
-        to_payload(&raw)
+        raw.encode()
     }
 }
 
@@ -1608,12 +1713,10 @@ pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
     let payload = read_payload(index);
     match tag_of(&payload) {
         META_VERSION_V2 => {
-            from_payload::<MetaPageV2Raw>(&payload)
-                .inserted_since_build
+            MetaPageV2Raw::decode(&payload).inserted_since_build
         }
         META_VERSION_V3 => {
-            from_payload::<MetaPageV3Raw>(&payload)
-                .inserted_since_build
+            MetaPageV3Raw::decode(&payload).inserted_since_build
         }
         // Any other tag would have already errored in `read` before
         // any caller got this far.
@@ -1624,6 +1727,64 @@ pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every v3 field at its hand-counted `repr(C)` offset, and back.
+    #[test]
+    fn the_v3_codec_puts_each_field_at_its_offset() {
+        let raw = MetaPageV3Raw {
+            version: META_VERSION_V3,
+            mode: 1,
+            metric: 2,
+            is_flat: 3,
+            filter_kind: 4,
+            heap_attnum: -5,
+            dim: 6,
+            n_lists: 7,
+            code_bits: 8,
+            rescore_multiplier: 9,
+            small_n_threshold: 10,
+            calib_nprobe: 11,
+            total_vectors: 12,
+            seed: 0x0102_0304_0506_0708,
+            centroid_dir_start: 13,
+            filter_heap_attnum: 14,
+            stats_start: 15,
+            inserted_since_build: 16,
+            rotation_rounds: 17,
+            bq_bits: 18,
+            calib_pool_samples: 19,
+            calib_recall_bits: 20,
+            target_recall_bits: 21,
+            format_version: 22,
+        };
+        let bytes = raw.encode();
+        let word = |at: usize| word_at(&bytes, at);
+        assert_eq!(word(0), META_VERSION_V3);
+        assert_eq!(bytes[4..8], [1, 2, 3, 4]);
+        assert_eq!(word(8) as i32, -5);
+        let words = [12, 16, 20, 24, 28, 32, 36];
+        for (at, want) in words.into_iter().zip(6..) {
+            assert_eq!(word(at), want, "offset {at}");
+        }
+        assert_eq!(
+            u64::from_ne_bytes(bytes[40..48].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+        for (at, want) in (48..=84).step_by(4).zip(13..) {
+            assert_eq!(word(at), want, "offset {at}");
+        }
+        assert_eq!(MetaPageV3Raw::decode(&bytes), raw);
+    }
+
+    /// The v2 codec writes the reserved words and reads them back.
+    #[test]
+    fn the_v2_codec_round_trips() {
+        let mut bytes = [0u8; PAYLOAD_LEN];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        assert_eq!(MetaPageV2Raw::decode(&bytes).encode(), bytes);
+    }
 
     fn payload(
         tag: u32,

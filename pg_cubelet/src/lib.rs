@@ -104,18 +104,14 @@ pub extern "C-unwind" fn _PG_init() {
 
     // Reject `SET cubelet.<typo> = ...` instead of silently creating
     // a placeholder GUC.
-    unsafe {
-        pg_sys::MarkGUCPrefixReserved(c"cubelet".as_ptr());
-    }
+    pg::reserve_guc_prefix();
 
     // Background workers can only be registered while
     // shared_preload_libraries is being processed — a `CREATE
     // EXTENSION pg_cubelet` with no preload never reaches this
     // branch, so indexes work but nothing runs scheduled maintenance
     // (`cubelet.doctor()` says so).
-    if worker::should_register_launcher(unsafe {
-        pg_sys::process_shared_preload_libraries_in_progress
-    }) {
+    if worker::should_register_launcher(pg::preloading()) {
         worker::register_launcher();
     }
 }
@@ -659,57 +655,93 @@ mod tests {
         }
     }
 
-    /// Installs a temporary `emit_log_hook` for the duration of `f`,
-    /// so a `WARNING` raised deep inside it (e.g. the planner's
-    /// REINDEX warning) can be asserted on — unlike an `error!()`, a
-    /// `WARNING` leaves no trace in `Spi`'s own return value.
-    fn capture_warnings<T>(
+    /// One report `emit_log_hook` saw.
+    struct LogReport {
+        elevel: i32,
+        message: String,
+        detail: String,
+        hint: String,
+    }
+
+    type NoticeReport = LogReport;
+
+    /// Installs a temporary `emit_log_hook` for the duration of `f`
+    /// and returns every report raised inside it — unlike an
+    /// `error!()`, a `WARNING` or `NOTICE` leaves no trace in `Spi`'s
+    /// own return value.
+    fn capture_reports<T>(
         f: impl FnOnce() -> T
-    ) -> (T, Vec<String>) {
-        static CAPTURED: Mutex<Vec<(i32, String)>> =
+    ) -> (T, Vec<LogReport>) {
+        static CAPTURED: Mutex<Vec<LogReport>> =
             Mutex::new(Vec::new());
 
         unsafe extern "C-unwind" fn hook(
             edata: *mut pg_sys::ErrorData
         ) {
-            let entry = unsafe {
-                let elevel = (*edata).elevel;
-                let message = if (*edata).message.is_null() {
+            let text = |p: *const std::ffi::c_char| {
+                if p.is_null() {
                     String::new()
                 } else {
-                    std::ffi::CStr::from_ptr((*edata).message)
+                    // SAFETY: Postgres's NUL-terminated report text.
+                    unsafe { std::ffi::CStr::from_ptr(p) }
                         .to_string_lossy()
                         .into_owned()
-                };
-                (elevel, message)
+                }
+            };
+            // SAFETY: the report Postgres is emitting.
+            let edata = unsafe { &*edata };
+            let report = LogReport {
+                elevel: edata.elevel,
+                message: text(edata.message),
+                detail: text(edata.detail),
+                hint: text(edata.hint),
             };
             CAPTURED
                 .lock()
-                .expect("captured-warnings lock poisoned")
-                .push(entry);
+                .expect("captured lock poisoned")
+                .push(report);
         }
 
-        CAPTURED
-            .lock()
-            .expect("captured-warnings lock poisoned")
-            .clear();
-        let previous = unsafe { pg_sys::emit_log_hook };
-        unsafe {
-            pg_sys::emit_log_hook = Some(hook);
+        CAPTURED.lock().expect("captured lock poisoned").clear();
+        /// Puts the previous hook back, on an ERROR too.
+        struct Restore(pg_sys::emit_log_hook_type);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: a backend global, on this thread.
+                unsafe { pg_sys::emit_log_hook = self.0 };
+            }
         }
+        // SAFETY: a backend global, on this thread.
+        let restore = Restore(unsafe { pg_sys::emit_log_hook });
+        unsafe { pg_sys::emit_log_hook = Some(hook) };
         let result = f();
-        unsafe {
-            pg_sys::emit_log_hook = previous;
-        }
+        drop(restore);
+        let reports = std::mem::take(
+            &mut *CAPTURED.lock().expect("captured lock poisoned"),
+        );
+        (result, reports)
+    }
 
-        let warnings = CAPTURED
-            .lock()
-            .expect("captured-warnings lock poisoned")
-            .iter()
-            .filter(|(elevel, _)| *elevel == pg_sys::WARNING as i32)
-            .map(|(_, message)| message.clone())
+    /// The messages of the reports at `elevel` raised inside `f`.
+    fn capture_level<T>(
+        elevel: u32,
+        f: impl FnOnce() -> T,
+    ) -> (T, Vec<String>) {
+        let (result, reports) = capture_reports(f);
+        let messages = reports
+            .into_iter()
+            .filter(|r| r.elevel == elevel as i32)
+            .map(|r| r.message)
             .collect();
-        (result, warnings)
+        (result, messages)
+    }
+
+    /// The `WARNING`s raised inside `f` (e.g. the planner's REINDEX
+    /// warning).
+    fn capture_warnings<T>(
+        f: impl FnOnce() -> T
+    ) -> (T, Vec<String>) {
+        capture_level(pg_sys::WARNING, f)
     }
 
     /// Like [`capture_warnings`], but for `NOTICE`s — used by
@@ -725,50 +757,16 @@ mod tests {
     /// ... EXCEPTION ... END`) is the only way to get this same
     /// rollback shape from a single `Spi::run` call.
     fn capture_notices<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
-        static CAPTURED: Mutex<Vec<(i32, String)>> =
-            Mutex::new(Vec::new());
+        capture_level(pg_sys::NOTICE, f)
+    }
 
-        unsafe extern "C-unwind" fn hook(
-            edata: *mut pg_sys::ErrorData
-        ) {
-            let entry = unsafe {
-                let elevel = (*edata).elevel;
-                let message = if (*edata).message.is_null() {
-                    String::new()
-                } else {
-                    std::ffi::CStr::from_ptr((*edata).message)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                (elevel, message)
-            };
-            CAPTURED
-                .lock()
-                .expect("captured-notices lock poisoned")
-                .push(entry);
-        }
-
-        CAPTURED
-            .lock()
-            .expect("captured-notices lock poisoned")
-            .clear();
-        let previous = unsafe { pg_sys::emit_log_hook };
-        unsafe {
-            pg_sys::emit_log_hook = Some(hook);
-        }
-        let result = f();
-        unsafe {
-            pg_sys::emit_log_hook = previous;
-        }
-
-        let notices = CAPTURED
-            .lock()
-            .expect("captured-notices lock poisoned")
-            .iter()
-            .filter(|(elevel, _)| *elevel == pg_sys::NOTICE as i32)
-            .map(|(_, message)| message.clone())
-            .collect();
-        (result, notices)
+    fn table_owner(relid: pg_sys::Oid) -> pg_sys::Oid {
+        Spi::get_one_with_args::<pg_sys::Oid>(
+            "SELECT relowner FROM pg_catalog.pg_class WHERE oid = $1",
+            &[relid.into()],
+        )
+        .expect("relowner")
+        .expect("a table")
     }
 
     fn create_extension_vector() {
@@ -1220,29 +1218,6 @@ mod tests {
         sqlstate: String,
     }
 
-    /// The five-character SQLSTATE of `code` (the inverse of
-    /// `MAKE_SQLSTATE`).
-    fn sqlstate_of(code: PgSqlErrorCode) -> String {
-        let packed = code as i32;
-        let digit = |i: u32| {
-            (((packed >> (6 * i)) & 0x3F) as u8 + b'0') as char
-        };
-        (0..5).map(digit).collect()
-    }
-
-    fn sql_error_of_caught(caught: CaughtError) -> SqlError {
-        let report = match caught {
-            CaughtError::PostgresError(e)
-            | CaughtError::ErrorReport(e) => e,
-            CaughtError::RustPanic { ereport, .. } => ereport,
-        };
-        SqlError {
-            message: report.message().to_string(),
-            hint: report.hint().map(str::to_string),
-            sqlstate: sqlstate_of(report.sql_error_code()),
-        }
-    }
-
     /// Runs `f` in a subtransaction that is always rolled back and
     /// returns the ERROR it raised
     /// (like [`run_in_subtransaction_expecting_error`], but with
@@ -1250,29 +1225,14 @@ mod tests {
     fn error_of(
         f: impl FnOnce() + std::panic::UnwindSafe
     ) -> SqlError {
-        let oldcontext = unsafe { pg_sys::CurrentMemoryContext };
-        let oldowner = unsafe { pg_sys::CurrentResourceOwner };
-        unsafe {
-            pg_sys::BeginInternalSubTransaction(std::ptr::null());
-            pg_sys::MemoryContextSwitchTo(oldcontext);
-        }
-        let outcome: Result<(), SqlError> = PgTryBuilder::new(|| {
-            f();
-            Ok(())
-        })
-        .catch_others(|caught| Err(sql_error_of_caught(caught)))
-        .execute();
-        unsafe {
-            pg_sys::RollbackAndReleaseCurrentSubTransaction();
-            pg_sys::MemoryContextSwitchTo(oldcontext);
-            pg_sys::CurrentResourceOwner = oldowner;
-        }
-        match outcome {
-            Err(error) => error,
-            Ok(()) => panic!(
-                "expected the statement to raise an ERROR, but it \
-                 succeeded"
-            ),
+        let caught = crate::guard::rolled_back_caught(f).expect_err(
+            "expected the statement to raise an ERROR, but it \
+             succeeded",
+        );
+        SqlError {
+            message: caught.message,
+            hint: caught.hint,
+            sqlstate: crate::guard::sqlstate(caught.code),
         }
     }
 
@@ -5414,61 +5374,15 @@ mod tests {
         );
     }
 
-    struct NoticeReport {
-        message: String,
-        detail: String,
-        hint: String,
-    }
-
     fn capture_notice_reports<T>(
         f: impl FnOnce() -> T
     ) -> (T, Vec<NoticeReport>) {
-        static CAPTURED: Mutex<Vec<(i32, String, String, String)>> =
-            Mutex::new(Vec::new());
-
-        unsafe extern "C-unwind" fn hook(
-            edata: *mut pg_sys::ErrorData
-        ) {
-            let text = |p: *const std::ffi::c_char| {
-                if p.is_null() {
-                    String::new()
-                } else {
-                    unsafe { std::ffi::CStr::from_ptr(p) }
-                        .to_string_lossy()
-                        .into_owned()
-                }
-            };
-            let entry = unsafe {
-                (
-                    (*edata).elevel,
-                    text((*edata).message),
-                    text((*edata).detail),
-                    text((*edata).hint),
-                )
-            };
-            CAPTURED
-                .lock()
-                .expect("captured lock poisoned")
-                .push(entry);
-        }
-
-        CAPTURED.lock().expect("captured lock poisoned").clear();
-        let previous = unsafe { pg_sys::emit_log_hook };
-        unsafe { pg_sys::emit_log_hook = Some(hook) };
-        let result = f();
-        unsafe { pg_sys::emit_log_hook = previous };
-        let reports = CAPTURED
-            .lock()
-            .expect("captured lock poisoned")
-            .iter()
-            .filter(|(elevel, ..)| *elevel == pg_sys::NOTICE as i32)
-            .map(|(_, message, detail, hint)| NoticeReport {
-                message: message.clone(),
-                detail: detail.clone(),
-                hint: hint.clone(),
-            })
+        let (result, reports) = capture_reports(f);
+        let notices = reports
+            .into_iter()
+            .filter(|r| r.elevel == pg_sys::NOTICE as i32)
             .collect();
-        (result, reports)
+        (result, notices)
     }
 
     fn plain_storage_notices(
@@ -9212,8 +9126,8 @@ mod tests {
         .catch_others(|caught| {
             panic!(
                 "fixture: the update must be HOT, with room on the \
-                 page: {:?}",
-                sql_error_of_caught(caught)
+                 page: {}",
+                error_message(caught)
             )
         })
         .execute();
@@ -10105,10 +10019,13 @@ mod tests {
 
     /// One `ambulkdelete` pass over `index` through Postgres's own
     /// entry point (a real `VACUUM` cannot run in a test's
-    /// transaction), with a callback that kills nothing.
-    fn am_format_bulk_delete(
+    /// transaction), with a callback that kills nothing; with
+    /// `cleanup`, an `amvacuumcleanup` pass after it, as each cycle
+    /// of an autovacuum does.
+    fn vacuum_pass(
         index: &str,
         heap: &str,
+        cleanup: bool,
     ) {
         unsafe extern "C-unwind" fn keep(
             _tid: *mut pg_sys::ItemPointerData,
@@ -10128,12 +10045,15 @@ mod tests {
             info.index = index_rel;
             info.heaprel = heap_rel;
             info.message_level = pg_sys::DEBUG1 as i32;
-            pg_sys::index_bulk_delete(
+            let stats = pg_sys::index_bulk_delete(
                 &mut info,
                 std::ptr::null_mut(),
                 Some(keep),
                 std::ptr::null_mut(),
             );
+            if cleanup {
+                pg_sys::index_vacuum_cleanup(&mut info, stats);
+            }
             pg_sys::table_close(heap_rel, LOCK);
             pg_sys::index_close(index_rel, LOCK);
         }
@@ -10257,7 +10177,7 @@ mod tests {
                 "#
             ))
             .expect("insert into a format-3 index");
-            am_format_bulk_delete(&index, table);
+            vacuum_pass(&index, table, false);
             let before = nearest_ids(table, query, 10, false);
             assert!(!before.is_empty(), "{table}");
 
@@ -10370,7 +10290,7 @@ mod tests {
                     (9000, '{query}'::VECTOR)
             "#
         )));
-        refused(error_of(|| am_format_bulk_delete(&index, table)));
+        refused(error_of(|| vacuum_pass(&index, table, false)));
         refused(sql_error(&format!(
             r#"
                 SELECT *
@@ -13410,43 +13330,6 @@ mod tests {
     // ---- format 3, and what a build that reads 3 does with older
     // native indexes ----
 
-    /// One `ambulkdelete` and one `amvacuumcleanup` pass through
-    /// Postgres's own entry points, with a callback that kills
-    /// nothing: what each cycle of an autovacuum does to the index.
-    fn nf_vacuum_cycle(
-        index: &str,
-        heap: &str,
-    ) {
-        unsafe extern "C-unwind" fn keep(
-            _tid: *mut pg_sys::ItemPointerData,
-            _state: *mut std::ffi::c_void,
-        ) -> bool {
-            false
-        }
-        const LOCK: pg_sys::LOCKMODE =
-            pg_sys::RowExclusiveLock as pg_sys::LOCKMODE;
-        unsafe {
-            let index_rel =
-                pg_sys::index_open(am_format_oid(index), LOCK);
-            let heap_rel =
-                pg_sys::table_open(am_format_oid(heap), LOCK);
-            let mut info: pg_sys::IndexVacuumInfo =
-                std::mem::zeroed();
-            info.index = index_rel;
-            info.heaprel = heap_rel;
-            info.message_level = pg_sys::DEBUG1 as i32;
-            let stats = pg_sys::index_bulk_delete(
-                &mut info,
-                std::ptr::null_mut(),
-                Some(keep),
-                std::ptr::null_mut(),
-            );
-            pg_sys::index_vacuum_cleanup(&mut info, stats);
-            pg_sys::table_close(heap_rel, LOCK);
-            pg_sys::index_close(index_rel, LOCK);
-        }
-    }
-
     fn nf_warns_to_reindex(
         warnings: &[String],
         index: &str,
@@ -13533,7 +13416,7 @@ mod tests {
         );
 
         let (_, warnings) =
-            capture_warnings(|| nf_vacuum_cycle(&index, table));
+            capture_warnings(|| vacuum_pass(&index, table, true));
         nf_warns_to_reindex(&warnings, &index, "VACUUM");
 
         Spi::run(
@@ -16267,7 +16150,7 @@ mod tests {
             "calq_lonely_t",
         )
         .expect("heap");
-        let owner = unsafe { (*(*heap.as_ptr()).rd_rel).relowner };
+        let owner = table_owner(heap.oid());
         let call = |raw: Option<&str>, rebuild: bool| {
             draw(raw, heap.oid(), owner, 2, 8, 7, 200, rebuild)
         };
@@ -16473,7 +16356,7 @@ mod tests {
             "calq_wide",
         )
         .expect("heap");
-        let owner = unsafe { (*(*heap.as_ptr()).rd_rel).relowner };
+        let owner = table_owner(heap.oid());
         let drawn = match draw(
             Some("public.calq_wide_q"),
             heap.oid(),
@@ -17655,7 +17538,7 @@ mod tests {
         let held = crate::local::scan::cached_directory(index, &meta);
 
         index.invalidate_relcache();
-        unsafe { pg_sys::CommandCounterIncrement() };
+        crate::pg::command_counter_increment();
         assert!(
             !crate::local::cache::is_cached(index.oid()),
             "the invalidation evicted the cache"
@@ -17744,7 +17627,7 @@ mod tests {
             "a clustered index reads the directory"
         );
         rel.invalidate_relcache();
-        unsafe { pg_sys::CommandCounterIncrement() };
+        crate::pg::command_counter_increment();
         assert!(
             !crate::local::cache::is_cached(rel.oid()),
             "the invalidation evicted the cache"
@@ -18129,6 +18012,32 @@ mod tests {
             caught.message.contains("before its insert counter"),
             "message = {}",
             caught.message
+        );
+    }
+
+    /// A metapage whose `pd_lower` points past the page still takes
+    /// an insert: the edit reaches the whole body rather than
+    /// slicing past it.
+    #[pg_test]
+    fn an_insert_past_a_metapage_lower_beyond_the_page_counts() {
+        am_format_native("long_meta", false);
+        let open = open_index_oid(am_format_oid("long_meta_idx"));
+        let idx = open.index();
+        let before =
+            crate::local::metapage::read_inserted_count_fresh(idx);
+        idx.read(0, crate::local::buffer::Lock::Exclusive)
+            .damage_lower(9000);
+        drop(open);
+        Spi::run(
+            "INSERT INTO long_meta VALUES (100000, '[1,2,3,4]')",
+        )
+        .expect("the insert");
+        let open = open_index_oid(am_format_oid("long_meta_idx"));
+        assert_eq!(
+            crate::local::metapage::read_inserted_count_fresh(
+                open.index()
+            ),
+            before + 1
         );
     }
 

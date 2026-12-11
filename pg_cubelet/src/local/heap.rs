@@ -1,5 +1,6 @@
 //! Safe access to the indexed table's rows: fetches by TID (the
-//! rescore) and a sequential scan (a flat index's exact scan). A
+//! rescore), a sequential scan (a flat index's exact scan) and the
+//! build's scan ([`build_scan`]). A
 //! [`Heap`] is made `unsafe`ly where Postgres hands over the scan;
 //! [`Fetch`] and [`SeqScan`] end their scan and drop their slot on
 //! drop, but for unwinding from an error, when the transaction abort
@@ -302,5 +303,108 @@ impl Row<'_> {
         // SAFETY: the filter column is of `kind` (module docs).
         self.attr(attnum)
             .map(|datum| unsafe { kind.datum_to_value(datum) })
+    }
+}
+
+/// One row the build's scan hands over: the index columns' values,
+/// the vector first, then the optional filter column.
+pub(crate) struct BuildRow<'a> {
+    tid: pg_sys::ItemPointerData,
+    values: &'a [pg_sys::Datum],
+    isnull: &'a [bool],
+}
+
+impl BuildRow<'_> {
+    pub(crate) fn tid(&self) -> pg_sys::ItemPointerData {
+        self.tid
+    }
+
+    fn column(
+        &self,
+        at: usize,
+    ) -> Option<pg_sys::Datum> {
+        (!self.isnull[at]).then(|| self.values[at])
+    }
+
+    /// The vector, `None` if NULL.
+    pub(crate) fn vector(&self) -> Option<Vec<f32>> {
+        // SAFETY: index column 1 is a `vector` (`am::ambuild`).
+        self.column(0)
+            .map(|datum| unsafe { crate::am::parse_vector(datum) })
+    }
+
+    /// The filter column (of `kind`) as the index stores it, `None`
+    /// if NULL.
+    pub(crate) fn filter_value(
+        &self,
+        kind: FilterKind,
+    ) -> Option<i64> {
+        // SAFETY: index column 2 is of `kind` (`am::ambuild`).
+        self.column(1)
+            .map(|datum| unsafe { kind.datum_to_value(datum) })
+    }
+}
+
+type EachRow<'a> = &'a mut dyn FnMut(BuildRow<'_>);
+
+/// Runs the build's heap scan (`table_index_build_scan`), handing
+/// each live row to `each`.
+///
+/// # Safety
+/// `heap`, `index` and `info` are what Postgres handed `ambuild`.
+pub(crate) unsafe fn build_scan(
+    heap: pg_sys::Relation,
+    index: pg_sys::Relation,
+    info: *mut pg_sys::IndexInfo,
+    mut each: impl FnMut(BuildRow<'_>),
+) {
+    struct State<'a> {
+        each: EachRow<'a>,
+        columns: usize,
+    }
+
+    #[pgrx::pg_guard]
+    unsafe extern "C-unwind" fn callback(
+        _index: pg_sys::Relation,
+        tid: pg_sys::ItemPointer,
+        values: *mut pg_sys::Datum,
+        isnull: *mut bool,
+        _tuple_is_alive: bool,
+        state: *mut std::ffi::c_void,
+    ) {
+        // SAFETY: `state` is the `State` below; Postgres passes one
+        // value and null flag per index column.
+        unsafe {
+            let state = &mut *(state as *mut State<'_>);
+            (state.each)(BuildRow {
+                tid: *tid,
+                values: std::slice::from_raw_parts(
+                    values,
+                    state.columns,
+                ),
+                isnull: std::slice::from_raw_parts(
+                    isnull,
+                    state.columns,
+                ),
+            });
+        }
+    }
+
+    // SAFETY: the caller's; `state` outlives the scan.
+    unsafe {
+        let mut state = State {
+            each: &mut each,
+            columns: (*info).ii_NumIndexAttrs as usize,
+        };
+        pg_sys::table_index_build_scan(
+            heap,
+            index,
+            info,
+            true,
+            true,
+            Some(callback),
+            &mut state as *mut State<'_> as *mut std::ffi::c_void,
+            std::ptr::null_mut(),
+        );
     }
 }
