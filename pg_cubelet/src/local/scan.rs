@@ -1058,10 +1058,9 @@ fn cached_dir_stride(dim: usize) -> usize {
 
 /// A borrowed view over the `rd_amcache` flat directory payload — see
 /// [`metapage::AmCache`] for the layout and the staleness-safety argument.
-/// The pointer stays valid for the current scan (or the current
-/// `aminsert` call — `local::insert` assigns new records against this same
-/// cache): `rd_amcache` only resets on relcache invalidation, which cannot
-/// happen mid-call under the caller's own relation lock.
+/// The pointers stay valid until this backend next processes invalidations: the first lock it
+/// takes on a relation in its transaction, a TOAST fetch included, can free `rd_amcache`. Use the
+/// view before any such step and call [`cached_directory`] again after one.
 pub(crate) struct CachedDirectory {
     base: *const u8,
     /// The rotated centroids: `n_lists` slots of `padded` f32, the first `n_entries` filled.
@@ -1143,13 +1142,19 @@ pub(crate) unsafe fn cached_directory(index: pg_sys::Relation, meta: &MetaPage) 
             .and_then(|rotated| rotated.checked_add(rotated_off))
             .unwrap_or_else(|| overflow());
 
-        let cache = (*index).rd_amcache as *mut metapage::AmCache;
-        // `metapage::read` always runs before any scan path, so the cache
-        // pointer itself can't be NULL here.
+        // A relcache invalidation frees `rd_amcache`, and the first lock this backend takes on a
+        // relation in its transaction processes pending ones: `aminsert` decoding a TOASTed vector
+        // between its `metapage::read` and here is one. Read block 0 again rather than assume the
+        // cache survived. Nothing it holds changes without a rebuild, which our lock rules out.
+        let mut cache = (*index).rd_amcache as *mut metapage::AmCache;
+        if cache.is_null() {
+            metapage::read(index);
+            cache = (*index).rd_amcache as *mut metapage::AmCache;
+        }
         assert!(
             !cache.is_null(),
-            "pg_cubelet: metapage cache missing before directory read"
-        );
+            "pg_cubelet: metapage cache missing after a metapage read"
+        ); // internal
         if (*cache).dir_entries > 0 {
             return CachedDirectory {
                 base: (cache as *const u8).add(header),
@@ -1782,8 +1787,6 @@ impl IvfCont {
         unsafe {
             debug_assert!(self.cands.is_empty() && self.rescored_upto == 0);
             let end = self.next.saturating_add(n_lists).min(self.heads.len());
-            // Refills `rd_amcache` first if a relcache reset dropped it.
-            metapage::read(index);
             let directory = cached_directory(index, &self.meta);
             let mut buf = if self.bounded {
                 CandBuf::best(self.pool)
