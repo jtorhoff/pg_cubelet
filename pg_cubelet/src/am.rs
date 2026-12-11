@@ -2,11 +2,6 @@
 //! (col vector_cosine_ops[, filter_column])` builds a native RaBitQ
 //! index (`local::*`) that serves `ORDER BY col <=> $1 LIMIT k`
 //! plans, filtered by equality on the optional second key column.
-//!
-//! An index pg_pinecone's remote engine built still opens: the
-//! planner walks away from it, VACUUM skips it, and a scan or an
-//! insert refuses it by name
-//! ([`crate::local::metapage::refuse_remote`]) until it is dropped.
 
 use std::ffi::c_void;
 
@@ -1091,19 +1086,15 @@ unsafe extern "C-unwind" fn aminsert(
     }
 }
 
-/// Raises `55000` for an index this build cannot read or extend: one
-/// the removed remote engine built, or a native one below format 3,
-/// whose codes this build cannot extend (writes to its table
-/// fail until REINDEX: the runbook's "native indexes are offline from
-/// the restart until REINDEX").
+/// Raises `55000` for an index below format 3, whose codes this build
+/// cannot extend (writes to its table fail until REINDEX: the
+/// runbook's "native indexes are offline from the restart until
+/// REINDEX").
 unsafe fn refuse_unservable(
     index: pg_sys::Relation,
     meta: &MetaPage,
 ) {
     unsafe {
-        if !meta.mode.is_native() {
-            metapage::refuse_remote(index);
-        }
         if meta.needs_reindex() {
             metapage::refuse_old_format(index, meta.stored());
         }
@@ -1136,9 +1127,8 @@ unsafe fn tupdesc_attrs<'a>(
 /// list pages (see `local::vacuum`'s module docstring for the "stale
 /// TID + heap truncation -> permanent ERROR" hazard this closes). An
 /// index this build cannot read is skipped with a WARNING: autovacuum
-/// must not fail on it. A native one below format 3 is rebuilt from
-/// the heap by REINDEX; one the remote engine built keeps no TIDs
-/// here at all.
+/// must not fail on it: one below format 3 is rebuilt from the heap
+/// by REINDEX.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambulkdelete(
     info: *mut pg_sys::IndexVacuumInfo,
@@ -1150,10 +1140,6 @@ unsafe extern "C-unwind" fn ambulkdelete(
         let stats = ensure_stats(stats);
         let index = (*info).index;
         let meta = metapage::read(index);
-        if !meta.mode.is_native() {
-            metapage::warn_remote(index);
-            return stats;
-        }
         if meta.needs_reindex() {
             metapage::warn_old_format(index, meta.stored());
             return stats;
@@ -1216,10 +1202,9 @@ unsafe fn ensure_stats(
 // amcostestimate / amoptions / amvalidate
 // ---------------------------------------------------------------------------
 
-/// The planner's WARNING for an index this build cannot read (one the
-/// remote engine built, or a native one below format 3): once per
-/// backend and index (the planner asks for a cost many times
-/// per statement).
+/// The planner's WARNING for an index this build cannot read (one
+/// below format 3): once per backend and index (the planner asks for
+/// a cost many times per statement).
 unsafe fn warn_unservable_once(
     index: pg_sys::Relation,
     meta: &MetaPage,
@@ -1233,13 +1218,7 @@ unsafe fn warn_unservable_once(
         warned.insert(unsafe { (*index).rd_id }.to_u32())
     });
     if first {
-        unsafe {
-            if meta.mode.is_native() {
-                metapage::warn_old_format(index, meta.stored());
-            } else {
-                metapage::warn_remote(index);
-            }
-        }
+        unsafe { metapage::warn_old_format(index, meta.stored()) }
     }
 }
 
@@ -1331,7 +1310,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         // cost is disabled, not a PG18 `disabled_nodes`
         // count, so `enable_seqscan = off` still reaches
         // `ambeginscan` and its `55000`, as on PG17.
-        if !meta.mode.is_native() || meta.needs_reindex() {
+        if meta.needs_reindex() {
             warn_unservable_once(index_rel, &meta);
             pg_sys::index_close(
                 index_rel,

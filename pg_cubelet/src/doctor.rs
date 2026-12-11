@@ -4,11 +4,7 @@
 
 use pgrx::{pg_sys, spi::Spi};
 
-use crate::{
-    AUTO_MAINTAIN, WORKER_ENABLED,
-    local::metapage::{self, Mode},
-    worker,
-};
+use crate::{AUTO_MAINTAIN, WORKER_ENABLED, local::metapage, worker};
 
 /// `(check_name, status, detail, hint)`.
 pub(crate) type DoctorRow = (String, String, String, Option<String>);
@@ -82,7 +78,6 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
 
     let indexes = Indexes::read();
     rows.push(index_format_check(&indexes));
-    rows.push(remote_index_check(&indexes));
     rows.push(worker_check(
         worker::launcher_lock_held(),
         WORKER_ENABLED.get(),
@@ -253,11 +248,9 @@ fn opclass_check(
 #[derive(Default)]
 struct Indexes {
     total: usize,
-    /// A native index of another format or page layout (or an
+    /// An index of another format or page layout (or an
     /// unknown block 0): offline until REINDEX.
     unreadable: Vec<String>,
-    /// Built by pg_pinecone's remote engine: refused until dropped.
-    remote: Vec<String>,
     busy: Vec<String>,
 }
 
@@ -331,16 +324,8 @@ impl Indexes {
                     pg_sys::NoLock as pg_sys::LOCKMODE,
                 );
                 indexes.total += 1;
-                match peeked {
-                    Some((_, Some(Mode::Remote))) => {
-                        indexes.remote.push(name)
-                    }
-                    peeked
-                        if !metapage::describe_format(peeked).1 =>
-                    {
-                        indexes.unreadable.push(name)
-                    }
-                    _ => {}
+                if !metapage::describe_format(peeked).1 {
+                    indexes.unreadable.push(name)
                 }
             }
         }
@@ -378,22 +363,6 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
             "{} pg_cubelet index(es), all readable",
             indexes.total
         ),
-    )
-}
-
-fn remote_index_check(indexes: &Indexes) -> DoctorRow {
-    if indexes.remote.is_empty() {
-        return ok("remote_indexes", "none");
-    }
-    fail(
-        "remote_indexes",
-        format!(
-            "built by the remote engine, which this version \
-             removed: {}",
-            indexes.remote.join(", ")
-        ),
-        "DROP INDEX each, then cubelet.create_index(tbl, col) \
-         builds a native one (runbook: Moving from pg_pinecone)",
     )
 }
 
@@ -635,7 +604,6 @@ mod tests {
             ..Indexes::default()
         };
         assert_eq!(status_of(&index_format_check(&healthy)), "ok");
-        assert_eq!(status_of(&remote_index_check(&healthy)), "ok");
 
         let stale = Indexes {
             unreadable: vec!["public.a".into()],
@@ -651,17 +619,6 @@ mod tests {
             ..Indexes::default()
         };
         assert_eq!(status_of(&index_format_check(&busy)), "warn");
-
-        let remote = Indexes {
-            remote: vec!["public.r".into()],
-            ..Indexes::default()
-        };
-        let row = remote_index_check(&remote);
-        assert_eq!(status_of(&row), "fail");
-        assert!(
-            row.2.contains("public.r")
-                && row.3.unwrap().contains("DROP INDEX")
-        );
     }
 
     #[test]

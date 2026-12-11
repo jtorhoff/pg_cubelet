@@ -228,9 +228,7 @@ extension_sql!(
 /// Errors clearly (naming `func`) unless `idx` is a native pg_cubelet
 /// access-method index — the one precondition both [`index_drift`]
 /// and [`schedule_maintenance`] share. A plain pgvector/other-AM
-/// index, or one the removed remote engine built (no per-record
-/// storage here, hence no drift), both error here rather than
-/// silently no-op.
+/// index errors here rather than silently no-op.
 fn require_native_index(
     idx: &PgRelation,
     func: &'static str,
@@ -242,9 +240,6 @@ fn require_native_index(
         ));
     }
     let meta = metapage::read(idx.as_ptr());
-    if !meta.mode.is_native() {
-        unsafe { metapage::refuse_remote(idx.as_ptr()) };
-    }
     warn_if_offline(idx, &meta, func);
     meta
 }
@@ -418,10 +413,10 @@ pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
 }
 
 /// Implements `cubelet.index_format`: `(format_version, readable)` of
-/// `idx`, any pg_cubelet access-method index (one the remote engine
-/// built included). Reads block 0 fresh and never refuses
-/// (`metapage::peek`), so it can diagnose the index every other call
-/// rejects; holds `AccessShareLock`, so a REINDEX finishes first.
+/// `idx`, any pg_cubelet access-method index. Reads block 0 fresh and
+/// never refuses (`metapage::peek`), so it can diagnose the index
+/// every other call rejects; holds `AccessShareLock`, so a REINDEX
+/// finishes first.
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
     if !is_pg_cubelet_am_index(&idx) {
         not_am_index(format!(
@@ -461,11 +456,11 @@ impl Reindexed {
 }
 
 /// Implements `cubelet.index_calibration`: what the build calibrated
-/// for `idx`, any pg_cubelet access-method index (nothing, for one
-/// the remote engine built), and the probe count and pool its scans
-/// use by default (`metapage::MetaPage::calibration_report`). Needs
-/// `SELECT` on the underlying table, like [`index_drift`]: the
-/// numbers describe its data.
+/// for `idx`, any pg_cubelet access-method index, and the probe count
+/// and pool its scans use by default
+/// (`metapage::MetaPage::calibration_report`). Needs `SELECT` on the
+/// underlying table, like [`index_drift`]: the numbers describe its
+/// data.
 #[allow(clippy::type_complexity)]
 pub(crate) fn index_calibration(
     idx: PgRelation
@@ -514,8 +509,7 @@ pub(crate) fn index_calibration(
 /// indexes the calling role can REINDEX (it owns their table, or is
 /// superuser or a member of the owner) that are below this
 /// build's format, `REINDEX INDEX` each (unless `dry_run`), each with
-/// its outcome. An index the remote engine built is never listed
-/// (`cubelet.doctor()` names it); a second call finds nothing. Runs
+/// its outcome; a second call finds nothing. Runs
 /// as the caller (no privilege change): each statement is the REINDEX
 /// the caller could type.
 pub(crate) fn reindex_native_indexes(

@@ -38,7 +38,7 @@ REVOKE EXECUTE ON FUNCTION demo.plain_c(regclass) FROM PUBLIC;
 
     CREATE TABLE demo.tables (
         relid regclass PRIMARY KEY,
-        mode text NOT NULL DEFAULT 'local' CHECK (mode IN ('local', 'remote', 'promoting')),
+        mode text NOT NULL DEFAULT 'local' CHECK (mode IN ('local', 'flat', 'ivf')),
         -- a note
         note text DEFAULT 'n/a',
         retries int DEFAULT 3,

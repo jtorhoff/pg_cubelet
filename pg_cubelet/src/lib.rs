@@ -252,9 +252,6 @@ mod cubelet {
         }
         let rel = index.as_ptr();
         let meta = crate::local::metapage::read(rel);
-        if !meta.mode.is_native() {
-            unsafe { crate::local::metapage::refuse_remote(rel) };
-        }
         if meta.needs_reindex() {
             unsafe {
                 crate::local::metapage::refuse_old_format(
@@ -310,15 +307,14 @@ mod cubelet {
     }
 
     /// The on-disk format of pg_cubelet access-method index `index`
-    /// and whether this build reads it: `format_version` is 1 for
-    /// an index built by pg_pinecone 0.9, 3 for one built (or
-    /// REINDEXed) by this release. A newer one, one below 3 (its
-    /// codes are the old sketch: see `reindex_native_indexes`),
-    /// and one the remote engine of pg_pinecone 0.13.0 or earlier
-    /// built have `readable = false`: every scan and insert fails
-    /// until it is rebuilt. `NULL` `format_version`: block 0 is
-    /// not a metapage this build knows. Errors if `index` is not a
-    /// pg_cubelet access-method index.
+    /// and whether this build reads it: `format_version` is 1 for an
+    /// index built by pg_pinecone 0.9, 3 for one built (or REINDEXed)
+    /// by this release. A newer one, one below 3 (its codes are the
+    /// old sketch: see `reindex_native_indexes`), and one whose
+    /// metapage this build does not know have `readable = false`:
+    /// every scan and insert fails until it is rebuilt. `NULL`
+    /// `format_version`: block 0 is not a metapage this build knows.
+    /// Errors if `index` is not a pg_cubelet access-method index.
     #[pg_extern(stable)]
     fn index_format(
         index: PgRelation
@@ -820,7 +816,6 @@ mod tests {
                 "pgvector",
                 "operator_classes",
                 "index_format",
-                "remote_indexes",
                 "worker",
                 "maintenance",
             ]
@@ -830,38 +825,33 @@ mod tests {
         }
     }
 
-    /// The index checks name what this build cannot serve: a native
-    /// index of an older format, and one the remote engine built,
-    /// each with its way out.
+    /// The index check names what this build cannot serve: an index
+    /// of an older format and one with a mode byte no build wrote,
+    /// with the way out.
     #[pg_test]
-    fn doctor_names_old_and_remote_engine_indexes() {
+    fn doctor_names_unreadable_indexes() {
         am_format_native("doctor_old", false);
-        am_format_native("doctor_remote", false);
+        am_format_native("doctor_mode", false);
         am_format_set("doctor_old_idx", 2);
-        am_format_mark_remote("doctor_remote_idx");
-        let rows = doctor_rows();
-
+        unsafe {
+            let rel = pg_sys::RelationIdGetRelation(am_format_oid(
+                "doctor_mode_idx",
+            ));
+            crate::local::metapage::test_write_mode(rel, 1);
+            pg_sys::RelationClose(rel);
+        }
         let (status, detail, hint) =
-            doctor_check(&rows, "index_format");
+            doctor_check(&doctor_rows(), "index_format");
         assert_eq!(status, "fail", "{detail}");
         assert!(
             detail.contains("public.doctor_old_idx")
-                && !detail.contains("doctor_remote_idx"),
+                && detail.contains("public.doctor_mode_idx"),
             "{detail}"
         );
         assert!(
             hint.unwrap_or_default()
                 .contains("reindex_native_indexes")
         );
-
-        let (status, detail, hint) =
-            doctor_check(&rows, "remote_indexes");
-        assert_eq!(status, "fail", "{detail}");
-        assert!(
-            detail.contains("public.doctor_remote_idx"),
-            "{detail}"
-        );
-        assert!(hint.unwrap_or_default().contains("DROP INDEX"));
     }
 
     /// With `cubelet.auto_maintain` on and an index scheduled, a
@@ -5757,31 +5747,6 @@ mod tests {
         }
     }
 
-    /// The remote engine is gone: `mode = 'remote'` is not a value of
-    /// the reloption any more.
-    #[pg_test]
-    fn am_mode_remote_reloption_is_refused() {
-        install_am_opclasses();
-        Spi::run(
-            r#"
-                CREATE TABLE am_mode_remote (
-                    id BIGINT PRIMARY KEY,
-                    embedding VECTOR(4)
-                )
-            "#,
-        )
-        .expect("create table");
-        let error = sql_error(
-            "CREATE INDEX ON am_mode_remote USING cubelet \
-             (embedding vector_l2_ops) WITH (mode = 'remote')",
-        );
-        assert_sql_error(
-            &error,
-            "22023",
-            &["invalid value for enum option \"mode\": remote"],
-        );
-    }
-
     #[pg_test]
     fn reindex_after_the_advised_statement_is_silent() {
         let table = "am_plain_notice_reindex";
@@ -9032,25 +8997,6 @@ mod tests {
         assert!((drift_fraction - 0.230769).abs() < 1e-5);
     }
 
-    #[pg_test]
-    fn maintenance_index_drift_refuses_a_remote_engine_index() {
-        let table = "maint_drift_remote_guard";
-        am_format_native(table, false);
-        am_format_mark_remote(&format!("{table}_idx"));
-
-        let error = sql_error(&format!(
-            r#"
-                SELECT *
-                FROM cubelet.index_drift('{table}_idx')
-            "#
-        ));
-        assert_sql_error(
-            &error,
-            "55000",
-            &["was built by the remote engine"],
-        );
-    }
-
     /// A metapage byte no build wrote (mode, metric, filter kind) is
     /// a corrupt index: XX002 with the REINDEX hint, never a bare
     /// XX000.
@@ -9058,31 +9004,40 @@ mod tests {
     fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint()
      {
         type Write = unsafe fn(pg_sys::Relation, u8);
-        let cases: [(&str, Write, &str); 3] = [
+        let cases: [(&str, Write, u8, &str); 4] = [
             (
                 "meta_bad_mode",
                 crate::local::metapage::test_write_mode,
+                9,
                 "unknown mode code 9",
+            ),
+            (
+                "meta_bad_mode_1",
+                crate::local::metapage::test_write_mode,
+                1,
+                "unknown mode code 1",
             ),
             (
                 "meta_bad_metric",
                 crate::local::metapage::test_write_metric,
+                9,
                 "unknown metric code 9",
             ),
             (
                 "meta_bad_filter",
                 crate::local::metapage::test_write_filter_kind,
+                9,
                 "unknown filter kind 9",
             ),
         ];
-        for (table, write, message) in cases {
+        for (table, write, byte, message) in cases {
             am_format_native(table, true);
             let index = format!("{table}_idx");
             unsafe {
                 let rel = pg_sys::RelationIdGetRelation(
                     am_format_oid(&index),
                 );
-                write(rel, 9);
+                write(rel, byte);
                 pg_sys::RelationClose(rel);
             }
             let error = sql_error(&format!(
@@ -9095,34 +9050,6 @@ mod tests {
             assert_sql_hint(&error, "REINDEX INDEX");
             assert_sql_hint(&error, &index);
         }
-    }
-
-    /// A remote-built index is refused by name whatever its metric
-    /// byte holds: the byte is never decoded for it.
-    #[pg_test]
-    fn a_remote_index_with_an_unknown_metric_byte_is_still_refused_by_name()
-     {
-        let table = "meta_remote_bad_metric";
-        am_format_native(table, false);
-        let index = format!("{table}_idx");
-        am_format_mark_remote(&index);
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
-            crate::local::metapage::test_write_metric(rel, 9);
-            pg_sys::RelationClose(rel);
-        }
-        let error = sql_error(&format!(
-            r#"
-                SELECT *
-                FROM cubelet.index_drift('{index}')
-            "#
-        ));
-        assert_sql_error(
-            &error,
-            "55000",
-            &["was built by the remote engine"],
-        );
     }
 
     /// A heap row whose vector has another dimension than the index
@@ -9308,34 +9235,6 @@ mod tests {
                 "{key:?}: {error:?}"
             );
         }
-    }
-
-    #[pg_test]
-    fn maintenance_schedule_maintenance_refuses_a_remote_engine_index_and_schedules_nothing()
-     {
-        let table = "maint_schedule_remote_guard";
-        am_format_native(table, false);
-        am_format_mark_remote(&format!("{table}_idx"));
-
-        let error = sql_error(&format!(
-            "SELECT cubelet.schedule_maintenance('{table}_idx')"
-        ));
-        assert_sql_error(
-            &error,
-            "55000",
-            &["was built by the remote engine"],
-        );
-        assert_sql_hint(&error, "DROP INDEX");
-
-        let scheduled = Spi::get_one::<i64>(
-            r#"
-                SELECT COUNT(*)
-                FROM cubelet.index_maintenance
-            "#,
-        )
-        .expect("count query")
-        .expect("count(*) is never NULL");
-        assert_eq!(scheduled, 0);
     }
 
     #[pg_test]
@@ -10123,17 +10022,6 @@ mod tests {
             crate::local::metapage::FORMAT_OFFSET,
             value,
         );
-    }
-
-    /// Sets `index`'s mode byte to 1: what an index the remote engine
-    /// built carries.
-    fn am_format_mark_remote(index: &str) {
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(index));
-            crate::local::metapage::test_write_mode(rel, 1);
-            pg_sys::RelationClose(rel);
-        }
     }
 
     /// One `ambulkdelete` pass over `index` through Postgres's own
@@ -13752,90 +13640,6 @@ mod tests {
         );
     }
 
-    /// An index the remote engine built (mode byte 1, forced here) is
-    /// refused by name: the planner walks away with one WARNING,
-    /// scans and inserts raise 55000 with the way out, VACUUM warns
-    /// and completes, `index_format` reports it unreadable
-    /// without raising, and so is a 0.3 (v1) page. DROP INDEX and
-    /// `cubelet.create_index` give a native index on the same column.
-    #[pg_test]
-    fn native_format_remote_engine_index_is_refused_by_name() {
-        let table = "nf_remote";
-        let vectors = am_format_native(table, false);
-        let index = format!("{table}_idx");
-        let query = vector_literal(&vectors[7]);
-        am_format_mark_remote(&index);
-        assert_eq!(am_format_of(&index), (Some(3), false));
-
-        let named = format!(
-            "pg_cubelet index '{index}' was built by the remote \
-             engine"
-        );
-        let refused = |error: SqlError| {
-            assert_sql_error(&error, "55000", &[&named]);
-            assert_sql_hint(&error, "DROP INDEX");
-        };
-        let sql = format!(
-            r#"
-                SELECT id
-                FROM {table}
-                ORDER BY embedding <-> '{query}'::VECTOR
-                LIMIT 3
-            "#
-        );
-        let (_, warnings) = capture_warnings(|| explain_lines(&sql));
-        assert!(
-            warnings.iter().any(|w| w.contains(&named)),
-            "the planner: {warnings:?}"
-        );
-        Spi::run("SET enable_seqscan = OFF")
-            .expect("force the index");
-        refused(sql_error(&sql));
-        Spi::run("SET enable_seqscan = on")
-            .expect("restore enable_seqscan");
-        refused(sql_error(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    (9000, '{query}'::VECTOR)
-            "#
-        )));
-        let (_, warnings) =
-            capture_warnings(|| nf_vacuum_cycle(&index, table));
-        assert!(
-            warnings.iter().any(|w| w.contains(&named)),
-            "VACUUM: {warnings:?}"
-        );
-
-        am_format_write(&index, 0, 1);
-        assert_eq!(
-            am_format_of(&index),
-            (Some(1), false),
-            "a 0.3 (v1) page is a remote index too"
-        );
-        Spi::run("SET enable_seqscan = OFF")
-            .expect("force the index");
-        refused(sql_error(&sql));
-        Spi::run("SET enable_seqscan = on")
-            .expect("restore enable_seqscan");
-
-        Spi::run(&format!("DROP INDEX {index}")).expect("DROP INDEX");
-        Spi::run(&format!(
-            "SELECT cubelet.create_index('{table}', 'embedding', \
-             'l2', '{index}')"
-        ))
-        .expect("create_index");
-        assert_eq!(am_format_of(&index), (Some(3), true));
-        Spi::run(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    (9000, '{query}'::VECTOR)
-            "#
-        ))
-        .expect("insert into the native index");
-    }
-
     /// `cubelet.reindex_native_indexes()` (shipped in the upgrade
     /// script) rebuilds every native-mode pg_cubelet index that
     /// is below format 3 and leaves the rest alone.
@@ -13844,18 +13648,12 @@ mod tests {
      {
         let plain = am_format_native("nf_fix_plain", false);
         let filtered = am_format_native("nf_fix_filtered", true);
-        am_format_native("nf_fix_remote", false);
-        am_format_mark_remote("nf_fix_remote_idx");
         let before_plain =
             nearest_ids("nf_fix_plain", &plain[5], 10, false);
         let before_filtered =
             nearest_ids("nf_fix_filtered", &filtered[5], 10, false);
 
-        for index in [
-            "nf_fix_plain_idx",
-            "nf_fix_filtered_idx",
-            "nf_fix_remote_idx",
-        ] {
+        for index in ["nf_fix_plain_idx", "nf_fix_filtered_idx"] {
             am_format_set(index, 2);
         }
         assert_eq!(
@@ -13879,8 +13677,7 @@ mod tests {
                     "stale".to_string()
                 ),
             ],
-            "a dry run lists the two native indexes, not the remote \
-             one"
+            "a dry run lists the two old indexes"
         );
         assert_eq!(
             reindex_rows(false),
@@ -13899,11 +13696,6 @@ mod tests {
         assert_eq!(
             am_format_of("nf_fix_filtered_idx"),
             (Some(3), true)
-        );
-        assert_eq!(
-            am_format_of("nf_fix_remote_idx"),
-            (Some(2), false),
-            "a remote-engine index is not touched"
         );
         assert_eq!(
             nearest_ids("nf_fix_plain", &plain[5], 10, false),

@@ -68,7 +68,7 @@ All of it runs on the build's data in memory, before the first page is written:
 4. **Refine.** The winner's probe count is bisected back toward the grid value below it (at most four more scans of the sample, each held to the same margin), so the default can sit between grid values: 14 lists rather than 16.
 
 - **`target_recall`**: reloption, default `0.95`, `0.5` to `0.999` (a value outside is refused with SQLSTATE 22023). It applies at the next `CREATE INDEX` or `REINDEX`; `ALTER INDEX .. SET` alone changes nothing.
-- **`calibration_queries`**: reloption, text, default empty: `'schema.table'` or `'schema.table(column)'`, a table, view or materialized view of real queries to calibrate on instead of rows of the indexed table (below); a foreign table is refused (a remote that does not answer would stall the build), and a view over the indexed table passes the check but calibrates on its own rows (do not). The schema is required (a build runs with a restricted `search_path`, which the functions a view calls see too); the column defaults to the one `vector` column of the indexed dimension (name it when several match or the column is a bare `vector`); identifiers fold to lower case unless double-quoted. Like `target_recall` it applies at the next `CREATE INDEX` or `REINDEX` (`ALTER INDEX .. SET (calibration_queries = '..')` alone changes nothing; `RESET` drops it). It is ignored by a flat index and a table below 500 rows, which are not calibrated (a NOTICE says so).
+- **`calibration_queries`**: reloption, text, default empty: `'schema.table'` or `'schema.table(column)'`, a table, view or materialized view of real queries to calibrate on instead of rows of the indexed table (below); a foreign table is refused (a foreign server that does not answer would stall the build), and a view over the indexed table passes the check but calibrates on its own rows (do not). The schema is required (a build runs with a restricted `search_path`, which the functions a view calls see too); the column defaults to the one `vector` column of the indexed dimension (name it when several match or the column is a bare `vector`); identifiers fold to lower case unless double-quoted. Like `target_recall` it applies at the next `CREATE INDEX` or `REINDEX` (`ALTER INDEX .. SET (calibration_queries = '..')` alone changes nothing; `RESET` drops it). It is ignored by a flat index and a table below 500 rows, which are not calibrated (a NOTICE says so).
 - **`cubelet.index_calibration(index)`**: one row: `nprobe` and `pool`, what an unfiltered scan uses by default; `calib_nprobe`, `calib_pool`, `calib_recall` (the sample's mean recall@10 at that pair; a table row is left out of its own search), `calib_samples`, `calib_reached` and `target_recall`, what the build measured; `queries_source`, what the sample was made of (`rows` of the table, `table` for a `calibration_queries` sample, `fallback` when that table could not be read at the last rebuild and rows were used; `NULL` when nothing was measured) and `queries_count`, the queries drawn from the table (`calib_samples` when `queries_source` is `table`, else 0). Needs `SELECT` on the table; works on any `pg_cubelet` index.
 
 ```sql
@@ -265,7 +265,7 @@ All live in schema `cubelet`.
 | `worker_version()` | `(compiled, installed, idle)` of the background worker's version guard; any role, see [Limits](#limits) |
 
 `index_drift`, `schedule_maintenance` and `maintenance_status()` answer for an index below format 3
-with a WARNING, and refuse an index the removed remote engine built (SQLSTATE 55000).
+with a WARNING.
 
 ### `create_index`
 
@@ -288,10 +288,6 @@ the format pg_pinecone 0.10 introduced; pg_pinecone 0.9 indexes read as format 1
 `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION pg_cubelet UPDATE` rewrites no
 index. The refusals below guard the next format change; the older formats themselves were pg_pinecone's:
 
-- **An index marked as built by a remote engine** (pg_pinecone's `mode = 'remote'`, which pg_cubelet never
-  writes) is refused whatever its format: a scan and an `INSERT` raise SQLSTATE 55000, `pg_cubelet index '...'
-  was built by the remote engine, which this version cannot serve`, the planner walks away from it and
-  `VACUUM` skips it, each with a WARNING, and `index_format` answers `readable = false`.
 - **A native index of an older page layout** (format 3, layout 0: built by a pg_pinecone 0.10 development snapshot
   before the code blocks; layout 1, whose list pages pack each array to the page's record count: what
   pg_pinecone 0.10 to 0.13 and pg_cubelet's development builds before 0.1.0 wrote) is refused like one of an
@@ -330,8 +326,7 @@ index. The refusals below guard the next format change; the older formats themse
 | `shared_preload_libraries` | whether it names `pg_cubelet` | `warn`: it does not while scheduled maintenance needs the worker, or the role may not read the setting |
 | `pgvector` | `CREATE EXTENSION vector` in this database | `fail`: not installed |
 | `operator_classes` | the access method's operator classes for pgvector's `vector` | `fail`: one is missing (the hint names `cubelet._install_opclasses()`, or `CREATE EXTENSION vector` first) |
-| `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of another format or page layout, offline until `REINDEX`; `warn`: an index locked by a running `REINDEX` or DDL, not checked |
-| `remote_indexes` | the same, for indexes the removed remote engine built | `fail`: any (`DROP INDEX` each, then `cubelet.create_index(...)`) |
+| `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of another format or page layout (or a block 0 this build does not know), offline until `REINDEX`; `warn`: an index locked by a running `REINDEX` or DDL, not checked |
 | `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down) while `cubelet.auto_maintain` is on and an index is scheduled |
 | `maintenance` | `cubelet.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table |
 
@@ -355,9 +350,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 22023 | `value ... out of bounds for option "target_recall"` | `target_recall` outside 0.5 to 0.999, at `CREATE INDEX` or `ALTER INDEX .. SET`. | Pass a value in range; see [Calibrated defaults](#native-engine-calibrated-defaults). |
 | see cause | `pg_cubelet: calibration_queries: ...` (SQLSTATE 22023 for a name that is not `schema.table` or `schema.table(column)` or a table with fewer than 50 distinct queries, 42P01 no such table, 42703 no such or no `vector` column, 42804 a column that is not a `vector` of the indexed dimension or a query of another dimension, 42702 two candidate columns, 42809 not a table or view, or a foreign table, 42501 the owner of the indexed table cannot read it, 55P03 the table is locked, 22000 a non-finite value) | `CREATE INDEX .. WITH (calibration_queries = ..)`, or `ALTER INDEX .. SET` for the name's shape. At a rebuild the same problems are a WARNING (`calibrating on table rows instead`) and `queries_source` reads `fallback`; an error raised while reading (a view's function) is reported by its SQLSTATE, its text in the server log. | Name `schema.table` or `schema.table(column)` of 50 or more queries of the indexed dimension that the owner of the indexed table can `SELECT`; `ALTER INDEX .. RESET (calibration_queries)` drops the setting; see [Calibrated defaults](#native-engine-calibrated-defaults). |
 | - | `pg_cubelet worker ... idle: extension is ... — restart Postgres to load the new worker` (WARNING, once per database and change) | The preloaded library and the installed extension differ, between an upgrade's restart and its `ALTER EXTENSION pg_cubelet UPDATE` (or after an update that came before the restart): the worker skips every round, so no scheduled maintenance runs. | Run the update if `compiled` is newer, restart if it is older (`cubelet.worker_version()`); see the [runbook](runbook.md#after-alter-extension-pg_cubelet-update). |
-| 55000 | `pg_cubelet index '...' was built by the remote engine, which this version cannot serve` (an error on a scan, an `INSERT` and the maintenance functions, a WARNING from the planner and `VACUUM`) | An index marked as built by pg_pinecone's remote engine, which pg_cubelet never writes. | `DROP INDEX` it, then `cubelet.create_index(...)` builds a native one; see the [runbook](runbook.md#moving-from-pg_pinecone). |
 | 22023 / 42703 / 42804 / 42804 | `cubelet.create_index: metric '...' is not supported` / `column "..." not found` / `... has type ..., not vector` / `filter column "..." of ... has type ...` | A metric other than `cosine`, `l2` or `ip`, or a column that is missing, not a `vector`, or (the filter column) not `smallint`, `integer`, `bigint`, `text` or `varchar`. | Fix the argument. |
-| 22023 | `invalid value for enum option "mode": remote` | `CREATE INDEX ... USING cubelet WITH (mode = 'remote')`: the remote engine is gone. | Leave `mode` out (or `'local'`). |
 
 ## Limits
 

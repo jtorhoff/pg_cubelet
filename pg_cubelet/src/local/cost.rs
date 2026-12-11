@@ -1,7 +1,6 @@
-//! `amcostestimate`'s model — replaces `am.rs`'s original constant (a
-//! flat `10_000 * cpu_operator_cost`, one remote HTTP round trip,
-//! which forced every native-index test/benchmark to lean on the
-//! `enable_seqscan = off` crutch).
+//! `amcostestimate`'s model — replaces `am.rs`'s original flat
+//! `10_000 * cpu_operator_cost`, which forced every native-index
+//! test/benchmark to lean on the `enable_seqscan = off` crutch.
 //!
 //! ## The model (local, clustered)
 //! Derived from the measured 768-d cost structure (`p50 ≈ 1ms +

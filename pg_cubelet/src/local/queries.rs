@@ -599,8 +599,8 @@ fn fetch(
         return Err(Problem::new(
             PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
             format!(
-                "\"{name}\" is a foreign table: a remote that does \
-                 not answer would stall the build"
+                "\"{name}\" is a foreign table: a foreign server \
+                 that does not answer would stall the build"
             ),
             "Copy the queries into a local table or a materialized \
              view.",

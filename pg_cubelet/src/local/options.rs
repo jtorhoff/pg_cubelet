@@ -34,10 +34,7 @@ use pgrx::{
 };
 
 /// `mode`'s reloption values, both the native engine: kept so `WITH
-/// (mode = 'local')` in existing DDL and dumps still runs. `remote`
-/// went with the remote engine in 0.14.0: `CREATE INDEX` refuses
-/// it, and a relcache load of an old index that names it reads the
-/// default.
+/// (mode = 'local')` in existing DDL and dumps still runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Auto = 0,

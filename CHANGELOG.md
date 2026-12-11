@@ -12,11 +12,8 @@ pg_pinecone's history.
   pg_pinecone: drop it and build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at 0.1.0;
   the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see NOTICE.
 - **Only the native engine.** pg_cubelet is the `cubelet` index access method (IVF lists of RaBitQ codes,
-  built and queried in-process) and its maintenance. Not carried over from pg_pinecone: the remote engine
-  (Pinecone serverless: `promote`, `demote`, `sync`, the outbox, `flush`, `outbox_retry`/`outbox_discard`,
-  `promote_index`/`demote_index`, `CREATE INDEX ... WITH (mode = 'remote')`, attached indexes, partition
-  columns, `recover_from_remote`, `repoint`, `backup_readiness`, `detach_storage`/`attach_storage`), the
-  document lane (`track_docs`, `search_docs`, `headline`, the ad-hoc document API and the rest),
+  built and queried in-process) and its maintenance. Not carried over from pg_pinecone: the document lane
+  (`track_docs`, `search_docs`, `headline`, the ad-hoc document API and the rest),
   `embed`/`embed_batch`/`rerank`, `set_api_key`/`clear_api_key`, `user_agent()`, the `pgvector` engine
   (`create_index(engine => 'pgvector')`, `set_engine`) and `track`/`topk`/`untrack`/`status`. The
   `pg_pinecone-client` crate goes with them, and so do its dependencies (`ureq`, `tokio`, `serde_json`,
@@ -25,7 +22,7 @@ pg_pinecone's history.
     (pg_pinecone's had `engine`, `pinecone_index`, `pinecone_namespace`, `attach_unchecked` and
     `partition_column` too).
   - `cubelet.doctor()` takes no argument and checks the install, the operator classes, indexes this build
-    cannot read (an index pg_pinecone's remote engine built is named), the worker and parked maintenance.
+    cannot read, the worker and parked maintenance.
   - `pinecone.outbox_max_attempts` is now `cubelet.maintenance_max_attempts`. No counterpart for
     `pinecone.api_key`, `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`,
     `am_min_topk`, `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.

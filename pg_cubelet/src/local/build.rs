@@ -42,8 +42,7 @@ use super::{
     calibrate,
     kmeans::{self, KMeans},
     metapage::{
-        self, FilterKind, INVALID_BLOCK, MetaPage, Mode,
-        QueriesSource,
+        self, FilterKind, INVALID_BLOCK, MetaPage, QueriesSource,
     },
     metric::{Metric, normalise_into},
     options::Options,
@@ -281,7 +280,6 @@ pub(crate) unsafe fn ambuild_local(
             metapage::write(
                 index,
                 &MetaPage {
-                    mode: Mode::Local,
                     metric,
                     is_flat: true,
                     heap_attnum,
@@ -463,7 +461,6 @@ pub(crate) unsafe fn ambuild_local(
         metapage::write(
             index,
             &MetaPage {
-                mode: Mode::Local,
                 metric,
                 is_flat: false,
                 heap_attnum,

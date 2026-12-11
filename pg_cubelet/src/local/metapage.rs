@@ -1,17 +1,10 @@
 //! Metapage v2/v3: block 0 of every pg_cubelet-AM index relation,
-//! extended from pg_pinecone 0.3's placeholder (`am.rs`'s old
-//! `PgPineconeMetaPageData { version, reserved }`) to carry the mode
-//! discriminator + engine params, and (v3) the filter-column metadata
-//! the two-mode filtered scan needs.
+//! carrying the engine params and (v3) the filter-column metadata the
+//! two-mode filtered scan needs.
 //!
 //! **Version read-path validation is the whole compatibility story**:
 //! a metapage's first 4 bytes are always a `u32` version tag, checked
 //! before anything else is interpreted.
-//! - `version == 1`: a pre-0.5 (0.3-built) index — [`MetaPageV1`] is
-//!   `{version, reserved}` and carries no mode field at all, because
-//!   0.3 had only the remote engine. It maps to [`Mode::Remote`]: an
-//!   index the removed remote engine built, refused by name until it
-//!   is dropped.
 //! - `version == 2`: [`MetaPageV2Raw`] below, read in full. **Still
 //!   the live write format for every UNFILTERED index** — v2 is not a
 //!   fossil: an index with no filter column gets the same bytes
@@ -45,12 +38,10 @@
 //! ([`MetaPage::needs_reindex`]) and each entry point decides: the
 //! planner walks away, scans and inserts raise `55000`, VACUUM and
 //! the maintenance readers warn ([`refuse_old_format`],
-//! [`warn_old_format`]), until REINDEX writes format 3. An index the
-//! removed remote engine built gets the same treatment whatever its
-//! format ([`refuse_remote`], [`warn_remote`]), until it is
-//! dropped. Only a build (`CREATE INDEX`, `REINDEX`) stamps the word:
-//! the in-place page update ([`bump_inserted_on_page`]) keeps what it
-//! read, so an upgrade rewrites no index. No separate magic: the tag,
+//! [`warn_old_format`]), until REINDEX writes format 3. Only a build
+//! (`CREATE INDEX`, `REINDEX`) stamps the word: the in-place page
+//! update ([`bump_inserted_on_page`]) keeps what it read, so an
+//! upgrade rewrites no index. No separate magic: the tag,
 //! checked first, is the page's type tag.
 //!
 //! Within format 3 the word's second byte is the **list page layout**
@@ -65,8 +56,7 @@
 //! Format 3 adds the codec fields: `code_bits` (in the slot `k_bits`
 //! had: the width of a code, now always `D`, the dimension padded to
 //! 64 and to at least 256), `rotation_rounds` (4) and `bq_bits` (4,
-//! bits per query coordinate), carved out of `_reserved`. Zero in a
-//! page the remote engine wrote, which has no codes.
+//! bits per query coordinate), carved out of `_reserved`.
 //!
 //! It also carries the build's calibration (`local::calibrate`): the
 //! probe count in the slot `nprobe` had (a page below format 3 still
@@ -83,59 +73,28 @@ use pgrx::prelude::*;
 
 use super::metric::Metric;
 
-/// One byte on disk (metapage v2's `mode` field). This build writes
-/// only `Local` (0): the native engine. Bytes 1 to 4 are the states
-/// of pg_pinecone's remote engine (remote, promoting,
-/// detached, demoting), all read as `Remote`: an index this build
-/// refuses by name until it is dropped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Local = 0,
-    Remote = 1,
-}
+/// The metapage's `mode` byte: every build writes 0 (the native
+/// engine); any other value is a byte no build wrote.
+const MODE_NATIVE: u8 = 0;
 
-impl Mode {
-    /// `None` for a byte no build ever wrote (what [`peek`] reports
-    /// without raising).
-    fn try_from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Mode::Local),
-            1..=4 => Some(Mode::Remote),
-            _ => None,
-        }
-    }
-
-    fn from_u8(
-        index: pg_sys::Relation,
-        v: u8,
-    ) -> Self {
-        Self::try_from_u8(v).unwrap_or_else(|| {
-            crate::errors::corrupt!(
-                index,
-                "pg_cubelet: corrupt metapage — unknown mode code \
-                 {v}"
-            )
-        })
-    }
-
-    /// Whether this build serves the index: one the native engine
-    /// built.
-    pub(crate) fn is_native(self) -> bool {
-        self == Mode::Local
+/// Raises a corrupt index for a `mode` byte no build wrote.
+fn check_mode(
+    index: pg_sys::Relation,
+    v: u8,
+) {
+    if v != MODE_NATIVE {
+        crate::errors::corrupt!(
+            index,
+            "pg_cubelet: corrupt metapage — unknown mode code {v}"
+        );
     }
 }
 
 /// The metric byte, raised as a corrupt index when no build wrote it.
-/// A remote-built index's is never read (it is refused by name
-/// first): `Metric::L2` is an inert placeholder, as for format 1.
 fn metric_of(
     index: pg_sys::Relation,
-    mode: Mode,
     v: u8,
 ) -> Metric {
-    if !mode.is_native() {
-        return Metric::L2;
-    }
     Metric::try_from_u8(v).unwrap_or_else(|| {
         crate::errors::corrupt!(
             index,
@@ -274,7 +233,6 @@ const P_NEW: pg_sys::BlockNumber = 0xFFFFFFFF;
 /// `centroid_dir_start`/`stats_start`/list-chain `next_block`.
 pub(crate) const INVALID_BLOCK: u32 = 0xFFFFFFFF;
 
-const META_VERSION_V1: u32 = 1;
 const META_VERSION_V2: u32 = 2;
 const META_VERSION_V3: u32 = 3;
 
@@ -339,16 +297,6 @@ impl Stored {
     }
 }
 
-/// pg_pinecone 0.3's original metapage payload — read-only from 0.5
-/// onward (see this module's docstring). Byte-for-byte identical to
-/// `am.rs`'s old `PgPineconeMetaPageData`.
-#[repr(C)]
-struct MetaPageV1 {
-    version: u32,
-    #[allow(dead_code)]
-    reserved: u32,
-}
-
 /// The v2 on-disk payload, `repr(C)` for a stable byte layout — still
 /// the live write format for unfiltered indexes (module docstring).
 /// `_reserved` gives headroom to add fields without a version bump as
@@ -375,8 +323,7 @@ struct MetaPageV2Raw {
     n_lists: u32,
     /// Formats 1 and 2: the FJLT code width (the `k_bits` reloption,
     /// resolved). Format 3: `D`, the RaBitQ code width (the
-    /// dimension padded to 64, at least 256); zero in a
-    /// remote-engine page.
+    /// dimension padded to 64, at least 256).
     code_bits: u32,
     rescore_multiplier: u32,
     small_n_threshold: u32,
@@ -395,11 +342,11 @@ struct MetaPageV2Raw {
     /// through the `rd_amcache`d view, which goes stale the moment
     /// anyone inserts.
     inserted_since_build: u32,
-    /// Format 3: the RaBitQ rotation's round count (0 below format 3
-    /// and in a remote-engine page).
+    /// Format 3: the RaBitQ rotation's round count (0 below format
+    /// 3).
     rotation_rounds: u32,
     /// Format 3: bits per query coordinate of the estimator (0 below
-    /// format 3 and in a remote-engine page).
+    /// format 3).
     bq_bits: u32,
     /// Format 3, from `calib_pool_samples` on: the calibration's
     /// pool (low 16 bits), sample count (the next 13), queries
@@ -489,15 +436,13 @@ const _: () = {
 };
 
 /// The parsed view [`read`] hands back — what every code path works
-/// with (and, for an index the remote engine built, what refuses it).
-/// `Copy` (every field already is) so [`read`]'s `rd_amcache` fast
-/// path can return a plain value copy instead of a borrow tied to the
-/// cache's lifetime. Also the argument [`write`]/
+/// with. `Copy` (every field already is) so [`read`]'s `rd_amcache`
+/// fast path can return a plain value copy instead of a borrow tied
+/// to the cache's lifetime. Also the argument [`write`]/
 /// [`write_init_fork_direct`] take — one struct, one field list, no
 /// 14-positional-argument drift between writers and readers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MetaPage {
-    pub(crate) mode: Mode,
     pub(crate) metric: Metric,
     pub(crate) is_flat: bool,
     pub(crate) heap_attnum: i16,
@@ -511,9 +456,8 @@ pub(crate) struct MetaPage {
     /// second byte; module docs).
     pub(crate) layout: u32,
     /// RaBitQ codec of a format-3 native index: `rotation_rounds`
-    /// (4), `bq_bits` (4) and `code_bits` (`D`). Zero in a
-    /// remote-engine page; below format 3, `code_bits` is the old
-    /// FJLT width and the other two are zero.
+    /// (4), `bq_bits` (4) and `code_bits` (`D`). Below format 3,
+    /// `code_bits` is the old FJLT width and the other two are zero.
     pub(crate) rotation_rounds: u32,
     pub(crate) bq_bits: u32,
     pub(crate) code_bits: u32,
@@ -542,7 +486,7 @@ pub(crate) struct MetaPage {
     pub(crate) total_vectors: u32,
     pub(crate) seed: u64,
     pub(crate) centroid_dir_start: pg_sys::BlockNumber,
-    /// [`FilterKind::None`] for an unfiltered index (v1/v2 metapages
+    /// [`FilterKind::None`] for an unfiltered index (v2 metapages
     /// always read back as `None`).
     pub(crate) filter_kind: FilterKind,
     pub(crate) filter_heap_attnum: i16,
@@ -565,10 +509,9 @@ impl MetaPage {
 
     /// A native index built below [`FORMAT_VERSION`]: its list pages
     /// hold codes this build cannot score, so it is offline until
-    /// REINDEX. An index the remote engine built is refused whatever
-    /// its format ([`refuse_remote`]), so it never counts here.
+    /// REINDEX.
     pub(crate) fn needs_reindex(&self) -> bool {
-        format_needs_reindex(self.stored(), Some(self.mode))
+        self.stored().is_older()
     }
 
     pub(crate) fn stored(&self) -> Stored {
@@ -749,9 +692,8 @@ impl MetaPage {
 
 /// What `cubelet.index_calibration` reports. `nprobe` and `pool` are
 /// the defaults a scan uses (`None` where none apply: a flat index,
-/// one the remote engine built, a native one below format 3); the
-/// `calib_` fields are what the build measured, `None` and a zero
-/// sample count when it measured nothing.
+/// one below format 3); the `calib_` fields are what the build
+/// measured, `None` and a zero sample count when it measured nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CalibrationReport {
     pub(crate) nprobe: Option<i32>,
@@ -772,9 +714,7 @@ pub(crate) struct CalibrationReport {
 
 impl MetaPage {
     pub(crate) fn calibration_report(&self) -> CalibrationReport {
-        let serves_defaults = self.mode.is_native()
-            && !self.is_flat
-            && !self.needs_reindex();
+        let serves_defaults = !self.is_flat && !self.needs_reindex();
         let measured = serves_defaults && self.calibrated();
         CalibrationReport {
             nprobe: serves_defaults
@@ -814,16 +754,6 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
         super::rabitq::QUERY_BITS,
         super::pages::code_bits(dim as usize) as u32,
     )
-}
-
-/// Whether an index of this `format` and `mode` is a native one below
-/// the current format. An unknown mode byte is not classifiable
-/// (`None`) and counts as needing it.
-fn format_needs_reindex(
-    stored: Stored,
-    mode: Option<Mode>,
-) -> bool {
-    stored.is_older() && mode.is_none_or(Mode::is_native)
 }
 
 /// The `rd_amcache` payload: the parsed metapage plus, once a
@@ -916,44 +846,6 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
         }
 
         let result = match version {
-            META_VERSION_V1 => {
-                let _v1 = std::ptr::read_unaligned(
-                    contents as *const MetaPageV1,
-                );
-                MetaPage {
-                    mode: Mode::Remote,
-                    // Never read: an index the remote engine built is
-                    // refused before its metric matters —
-                    // `Metric::L2` is an inert placeholder, not a
-                    // semantically meaningful default.
-                    metric: Metric::L2,
-                    is_flat: false,
-                    heap_attnum: 0,
-                    dim: 0,
-                    n_lists: 0,
-                    format,
-                    layout: stored.layout,
-                    rotation_rounds: 0,
-                    bq_bits: 0,
-                    code_bits: 0,
-                    rescore_multiplier: 0,
-                    small_n_threshold: 0,
-                    calib_nprobe: 0,
-                    calib_pool: 0,
-                    calib_samples: 0,
-                    calib_reached: false,
-                    calib_recall: 0.0,
-                    calib_queries: QueriesSource::Rows,
-                    target_recall: 0.0,
-                    total_vectors: 0,
-                    seed: 0,
-                    centroid_dir_start: INVALID_BLOCK,
-                    filter_kind: FilterKind::None,
-                    filter_heap_attnum: 0,
-                    stats_start: INVALID_BLOCK,
-                    inserted_since_build: 0,
-                }
-            }
             META_VERSION_V2 => {
                 let raw = std::ptr::read_unaligned(
                     contents as *const MetaPageV2Raw,
@@ -974,10 +866,9 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                         raw.target_recall_bits,
                     ],
                 );
-                let mode = Mode::from_u8(index, raw.mode);
+                check_mode(index, raw.mode);
                 MetaPage {
-                    mode,
-                    metric: metric_of(index, mode, raw.metric),
+                    metric: metric_of(index, raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
                     dim: raw.dim,
@@ -1032,10 +923,9 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                         raw.target_recall_bits,
                     ],
                 );
-                let mode = Mode::from_u8(index, raw.mode);
+                check_mode(index, raw.mode);
                 MetaPage {
-                    mode,
-                    metric: metric_of(index, mode, raw.metric),
+                    metric: metric_of(index, raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
                     dim: raw.dim,
@@ -1088,7 +978,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
             }
         };
         pg_sys::UnlockReleaseBuffer(buffer);
-        if result.mode.is_native() && stored.is_newer() {
+        if stored.is_newer() {
             refuse_format(index, stored);
         }
 
@@ -1136,10 +1026,9 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
 }
 
 /// [`read`]'s own defense-in-depth bound check — see its call site's
-/// comment for why this exists. `dim == 0`/`n_lists == 0` (a v1
-/// remote-engine metapage, or any legitimately degenerate value)
-/// trivially pass every bound here, so this never rejects a
-/// genuinely-valid metapage of any version.
+/// comment for why this exists. `dim == 0`/`n_lists == 0` (any
+/// legitimately degenerate value) trivially pass every bound here, so
+/// this never rejects a genuinely-valid metapage of any version.
 fn validate_untrusted_fields(
     index: pg_sys::Relation,
     meta: &MetaPage,
@@ -1171,7 +1060,7 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
     // A format-3 native index has the codec this build writes:
     // anything else would have the page readers slice codes of
     // the wrong width.
-    if meta.format >= 3 && meta.mode.is_native() {
+    if meta.format >= 3 {
         let want = native_codec(meta.dim);
         let have =
             (meta.rotation_rounds, meta.bq_bits, meta.code_bits);
@@ -1228,15 +1117,13 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
 }
 
 /// The format and page layout of a metapage whose layout tag is `tag`
-/// and payload `contents`: a v1 (0.3) page has no format word and is
-/// format 1, a v2/v3 page's word is [`Stored::from_word`]. `None` for
-/// a tag this build does not know.
+/// and payload `contents`: a v2/v3 page's word is
+/// [`Stored::from_word`]. `None` for a tag this build does not know.
 unsafe fn stored_of(
     contents: *const u8,
     tag: u32,
 ) -> Option<Stored> {
     match tag {
-        META_VERSION_V1 => Some(Stored::from_word(1)),
         META_VERSION_V2 | META_VERSION_V3 => {
             let word = unsafe {
                 std::ptr::read_unaligned(
@@ -1355,45 +1242,6 @@ pub(crate) unsafe fn warn_old_format(
     .report(PgLogLevel::WARNING);
 }
 
-const REMOTE_HINT: &str = "pg_cubelet has no remote engine: DROP \
-                           INDEX it, then cubelet.create_index(...) \
-                           builds a native index on the same column";
-
-/// The refusal text of an index the removed remote engine built, as
-/// an error and as a warning.
-pub(crate) fn remote_message(name: &str) -> String {
-    format!(
-        "pg_cubelet index '{name}' was built by the remote engine, \
-         which this version cannot serve"
-    )
-}
-
-/// Raises `55000` for an index marked as built by pg_pinecone's
-/// remote engine (its vectors live in Pinecone's service, which
-/// pg_cubelet never calls; scans and inserts refuse it).
-pub(crate) unsafe fn refuse_remote(index: pg_sys::Relation) -> ! {
-    let name = unsafe { relation_name(index) };
-    crate::errors::error_with_code(
-        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        remote_message(&name),
-        None,
-        Some(REMOTE_HINT),
-    )
-}
-
-/// The same as a `WARNING`, for the callers that skip the index
-/// instead of failing (VACUUM, the maintenance readers, the planner).
-pub(crate) unsafe fn warn_remote(index: pg_sys::Relation) {
-    let name = unsafe { relation_name(index) };
-    pgrx::pg_sys::panic::ErrorReport::new(
-        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        remote_message(&name),
-        pgrx::function_name!(),
-    )
-    .set_hint(REMOTE_HINT)
-    .report(PgLogLevel::WARNING);
-}
-
 /// The stored format and layout of `index` if block 0 says it is a
 /// native index older than this build reads, else `None`, without
 /// raising (what VACUUM's cleanup pass asks, which must never fail on
@@ -1401,18 +1249,17 @@ pub(crate) unsafe fn warn_remote(index: pg_sys::Relation) {
 pub(crate) unsafe fn stale_native_format(
     index: pg_sys::Relation
 ) -> Option<Stored> {
-    let (stored, mode) = unsafe { peek(index) }?;
-    format_needs_reindex(stored, mode).then_some(stored)
+    let (stored, _) = unsafe { peek(index) }?;
+    stored.is_older().then_some(stored)
 }
 
 /// What block 0 of `index` says about its format, read fresh: no
 /// `rd_amcache`, no refusal (what `cubelet.index_format` reports):
-/// `(stored, mode)`, the mode `None` for a byte this build never
-/// wrote. `None`: no block 0, or a layout tag this build does not
-/// know.
+/// `(stored, native)`, `native` false for a mode byte no build wrote.
+/// `None`: no block 0, or a layout tag this build does not know.
 pub(crate) unsafe fn peek(
     index: pg_sys::Relation
-) -> Option<(Stored, Option<Mode>)> {
+) -> Option<(Stored, bool)> {
     unsafe {
         if pg_sys::RelationGetNumberOfBlocksInFork(
             index,
@@ -1434,14 +1281,11 @@ pub(crate) unsafe fn peek(
         let tag = std::ptr::read_unaligned(contents as *const u32);
         let peeked =
             stored_of(contents as *const u8, tag).map(|stored| {
-                let mode = match tag {
-                    META_VERSION_V1 => Some(Mode::Remote),
-                    // The mode byte sits at offset 4 of both layouts.
-                    _ => Mode::try_from_u8(std::ptr::read_unaligned(
-                        contents.cast::<u8>().add(4),
-                    )),
-                };
-                (stored, mode)
+                // The mode byte sits at offset 4 of both layouts.
+                let mode = std::ptr::read_unaligned(
+                    contents.cast::<u8>().add(4),
+                );
+                (stored, mode == MODE_NATIVE)
             });
         pg_sys::UnlockReleaseBuffer(buffer);
         peeked
@@ -1449,18 +1293,16 @@ pub(crate) unsafe fn peek(
 }
 
 /// `(format_version, readable)` as `cubelet.index_format` reports a
-/// [`peek`] result: readable only for a native index of this build's
-/// format and page layout — not for an older or newer one, one
-/// the remote engine built, or a mode byte no build wrote.
+/// [`peek`] result: readable only for an index of this build's format
+/// and page layout — not for an older or newer one, or a mode byte no
+/// build wrote.
 pub(crate) fn describe_format(
-    peeked: Option<(Stored, Option<Mode>)>
+    peeked: Option<(Stored, bool)>
 ) -> (Option<i32>, bool) {
     match peeked {
-        Some((stored, mode)) => (
+        Some((stored, native)) => (
             Some(i32::try_from(stored.format).unwrap_or(i32::MAX)),
-            mode == Some(Mode::Local)
-                && !stored.is_older()
-                && !stored.is_newer(),
+            native && !stored.is_older() && !stored.is_newer(),
         ),
         None => (None, false),
     }
@@ -1513,7 +1355,7 @@ unsafe fn init_meta_page(
         if meta.has_filter() {
             let raw = MetaPageV3Raw {
                 version: META_VERSION_V3,
-                mode: meta.mode as u8,
+                mode: MODE_NATIVE,
                 metric: meta.metric.as_u8(),
                 is_flat: meta.is_flat as u8,
                 filter_kind: meta.filter_kind.as_u8(),
@@ -1546,7 +1388,7 @@ unsafe fn init_meta_page(
         } else {
             let raw = MetaPageV2Raw {
                 version: META_VERSION_V2,
-                mode: meta.mode as u8,
+                mode: MODE_NATIVE,
                 metric: meta.metric.as_u8(),
                 is_flat: meta.is_flat as u8,
                 _pad0: 0,
@@ -1781,7 +1623,7 @@ pub(crate) unsafe fn test_write_u32(
 }
 
 /// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the
-/// mode byte (1: an index the remote engine built).
+/// mode byte (0 is the only one a build writes).
 #[cfg(feature = "pg_test")]
 pub(crate) unsafe fn test_write_mode(
     index: pg_sys::Relation,
@@ -1879,9 +1721,7 @@ unsafe fn test_write_bytes(
 /// NEW count (the caller's flat-mode transition warning needs it).
 ///
 /// Version-dispatched like [`read`]: v2 and v3 store the field at
-/// different offsets (the raw structs above), and a v1 page can never
-/// reach here (v1 is an index the remote engine built, and `aminsert`
-/// refuses it first).
+/// different offsets (the raw structs above).
 pub(crate) unsafe fn bump_inserted_on_page(
     page: pg_sys::Page
 ) -> u32 {
@@ -1961,9 +1801,8 @@ pub(crate) unsafe fn read_inserted_count_fresh(
                 )
                 .inserted_since_build
             }
-            // v1 (remote engine) has no counter; anything else would
-            // have already errored in `read` before any
-            // caller got this far.
+            // Any other tag would have already errored in `read`
+            // before any caller got this far.
             _ => 0,
         };
         pg_sys::UnlockReleaseBuffer(buffer);
@@ -2007,11 +1846,8 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_page_is_format_1_whatever_follows_and_an_unknown_tag_has_none()
-     {
-        let page = payload(1, 7);
-        assert_eq!(unsafe { format_of(page.as_ptr(), 1) }, Some(1));
-        for tag in [0, 4, u32::MAX] {
+    fn an_unknown_tag_has_no_format() {
+        for tag in [0, 1, 4, u32::MAX] {
             let page = payload(tag, 2);
             assert_eq!(
                 unsafe { format_of(page.as_ptr(), tag) },
@@ -2033,30 +1869,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_native_index_below_this_format_needs_a_reindex() {
-        assert!(
-            format_needs_reindex(at(1, 0), Some(Mode::Local)),
-            "at 1"
-        );
-        assert!(
-            format_needs_reindex(at(2, 0), Some(Mode::Local)),
-            "at 2"
-        );
-        assert!(!format_needs_reindex(
-            Stored::CURRENT,
-            Some(Mode::Local)
-        ));
-        for stored in [at(1, 0), at(2, 0), at(3, 0), Stored::CURRENT]
-        {
-            assert!(
-                !format_needs_reindex(stored, Some(Mode::Remote)),
-                "remote at {stored:?}"
-            );
-        }
-        assert!(
-            format_needs_reindex(at(2, 0), None),
-            "an unknown mode is not served"
-        );
+    fn only_an_index_below_this_format_needs_a_reindex() {
+        assert!(at(1, 0).is_older(), "at 1");
+        assert!(at(2, 0).is_older(), "at 2");
+        assert!(!Stored::CURRENT.is_older());
     }
 
     #[test]
@@ -2093,14 +1909,6 @@ mod tests {
         // record count.
         for old_layout in [at(3, 0), at(3, 1)] {
             assert!(old_layout.is_older() && !old_layout.is_newer());
-            assert!(format_needs_reindex(
-                old_layout,
-                Some(Mode::Local)
-            ));
-            assert!(!format_needs_reindex(
-                old_layout,
-                Some(Mode::Remote)
-            ));
         }
         assert!(at(3, 3).is_newer() && !at(3, 3).is_older());
         assert!(
@@ -2108,18 +1916,11 @@ mod tests {
                 && !at(3, 2).is_newer()
                 && !at(3, 2).is_older()
         );
-        assert!(!meta(Mode::Local, 3, 8).needs_reindex());
+        assert!(!meta(3, 8).needs_reindex());
         assert!(
             MetaPage {
                 layout: 0,
-                ..meta(Mode::Local, 3, 8)
-            }
-            .needs_reindex()
-        );
-        assert!(
-            !MetaPage {
-                layout: 0,
-                ..meta(Mode::Remote, 3, 8)
+                ..meta(3, 8)
             }
             .needs_reindex()
         );
@@ -2128,8 +1929,7 @@ mod tests {
     #[test]
     fn describe_format_reads_only_a_native_index_of_this_format_and_layout()
      {
-        let native = Some(Mode::Local);
-        let remote = Some(Mode::Remote);
+        let (native, unknown) = (true, false);
         let cur = Stored::CURRENT;
         assert_eq!(
             describe_format(Some((at(1, 0), native))),
@@ -2144,15 +1944,7 @@ mod tests {
             (Some(3), true)
         );
         assert_eq!(
-            describe_format(Some((at(1, 0), remote))),
-            (Some(1), false)
-        );
-        assert_eq!(
-            describe_format(Some((at(2, 0), remote))),
-            (Some(2), false)
-        );
-        assert_eq!(
-            describe_format(Some((cur, remote))),
+            describe_format(Some((cur, unknown))),
             (Some(3), false)
         );
         assert_eq!(
@@ -2160,15 +1952,7 @@ mod tests {
             (Some(4), false)
         );
         assert_eq!(
-            describe_format(Some((at(4, 0), remote))),
-            (Some(4), false)
-        );
-        assert_eq!(
-            describe_format(Some((cur, None))),
-            (Some(3), false)
-        );
-        assert_eq!(
-            describe_format(Some((at(u32::MAX, 0), remote))),
+            describe_format(Some((at(u32::MAX, 0), native))),
             (Some(i32::MAX), false)
         );
         assert_eq!(describe_format(None), (None, false));
@@ -2183,37 +1967,6 @@ mod tests {
         assert_eq!(
             describe_format(Some((at(3, 3), native))),
             (Some(3), false)
-        );
-        assert_eq!(
-            describe_format(Some((at(3, 0), remote))),
-            (Some(3), false)
-        );
-    }
-
-    #[test]
-    fn every_remote_engine_mode_byte_reads_as_remote_and_unknown_bytes_are_none()
-     {
-        assert_eq!(Mode::try_from_u8(0), Some(Mode::Local));
-        for byte in 1..=4 {
-            assert_eq!(
-                Mode::try_from_u8(byte),
-                Some(Mode::Remote),
-                "{byte}"
-            );
-        }
-        assert!(
-            Mode::try_from_u8(5).is_none()
-                && Mode::try_from_u8(255).is_none()
-        );
-        assert!(Mode::Local.is_native() && !Mode::Remote.is_native());
-    }
-
-    #[test]
-    fn the_remote_refusal_names_the_index() {
-        assert_eq!(
-            remote_message("docs_idx"),
-            "pg_cubelet index 'docs_idx' was built by the remote \
-             engine, which this version cannot serve"
         );
     }
 
@@ -2423,7 +2176,7 @@ mod tests {
     #[test]
     fn the_defaults_are_the_calibrated_pair_the_reloption_or_the_090_constants()
      {
-        let calibrated = meta(Mode::Local, 3, 128);
+        let calibrated = meta(3, 128);
         assert!(calibrated.calibrated());
         assert_eq!(
             (calibrated.default_nprobe(), calibrated.default_pool()),
@@ -2479,7 +2232,7 @@ mod tests {
     #[test]
     fn a_corrupt_calibration_is_refused_and_every_calibration_this_build_writes_passes()
      {
-        let good = meta(Mode::Local, 3, 128);
+        let good = meta(3, 128);
         assert_eq!(untrusted_field_problem(&good), None);
         let none = MetaPage {
             calib_nprobe: 0,
@@ -2522,13 +2275,11 @@ mod tests {
     }
 
     fn meta(
-        mode: Mode,
         format: u32,
         dim: u32,
     ) -> MetaPage {
         let (rotation_rounds, bq_bits, code_bits) = native_codec(dim);
         MetaPage {
-            mode,
             metric: Metric::L2,
             is_flat: false,
             heap_attnum: 1,
@@ -2565,7 +2316,7 @@ mod tests {
     #[test]
     fn a_format_3_native_page_must_carry_this_builds_codec() {
         for dim in [1, 8, 64, 65, 768, 2037] {
-            let good = meta(Mode::Local, 3, dim);
+            let good = meta(3, dim);
             assert_eq!(
                 untrusted_field_problem(&good),
                 None,
@@ -2591,15 +2342,15 @@ mod tests {
                 );
             }
         }
-        let mut no_dim = meta(Mode::Local, 3, 8);
+        let mut no_dim = meta(3, 8);
         no_dim.dim = 0;
         no_dim.code_bits = 0;
         assert!(untrusted_field_problem(&no_dim).is_some());
     }
 
     #[test]
-    fn older_and_remote_pages_keep_the_loose_code_width_bound() {
-        let mut old = meta(Mode::Local, 2, 128);
+    fn older_pages_keep_the_loose_code_width_bound() {
+        let mut old = meta(2, 128);
         (old.rotation_rounds, old.bq_bits, old.code_bits) =
             (0, 0, 512);
         assert_eq!(untrusted_field_problem(&old), None);
@@ -2613,20 +2364,16 @@ mod tests {
             untrusted_field_problem(&old).is_some(),
             "above the old maximum"
         );
-        let mut remote = meta(Mode::Remote, 3, 16);
-        (remote.rotation_rounds, remote.bq_bits, remote.code_bits) =
-            (0, 0, 0);
-        assert_eq!(untrusted_field_problem(&remote), None);
     }
 
     #[test]
     fn dimension_and_list_bounds_still_apply() {
-        let mut m = meta(Mode::Local, 3, 8);
+        let mut m = meta(3, 8);
         m.n_lists = super::super::options::MAX_N_LISTS + 1;
         assert!(
             untrusted_field_problem(&m).unwrap().contains("n_lists")
         );
-        let mut m = meta(Mode::Remote, 3, 8);
+        let mut m = meta(3, 8);
         m.dim =
             super::super::pages::max_centroid_dimension() as u32 + 1;
         assert!(untrusted_field_problem(&m).unwrap().contains("dim"));
@@ -2653,17 +2400,15 @@ mod tests {
     }
 
     #[test]
-    fn needs_reindex_follows_the_mode_and_the_stored_format() {
-        assert!(meta(Mode::Local, 2, 8).needs_reindex());
-        assert!(meta(Mode::Local, 1, 8).needs_reindex());
-        assert!(!meta(Mode::Local, 3, 8).needs_reindex());
-        assert!(!meta(Mode::Remote, 1, 8).needs_reindex());
-        assert!(!meta(Mode::Remote, 2, 8).needs_reindex());
+    fn needs_reindex_follows_the_stored_format() {
+        assert!(meta(2, 8).needs_reindex());
+        assert!(meta(1, 8).needs_reindex());
+        assert!(!meta(3, 8).needs_reindex());
     }
     #[test]
     fn the_report_shows_the_defaults_in_force_and_what_the_build_measured()
      {
-        let calibrated = meta(Mode::Local, 3, 128);
+        let calibrated = meta(3, 128);
         assert_eq!(
             calibrated.calibration_report(),
             CalibrationReport {
@@ -2731,7 +2476,7 @@ mod tests {
     #[test]
     fn the_report_names_where_the_queries_came_from_and_how_many_were_drawn()
      {
-        let calibrated = meta(Mode::Local, 3, 128);
+        let calibrated = meta(3, 128);
         for (source, label, count) in [
             (QueriesSource::Rows, "rows", 0),
             (QueriesSource::Table, "table", 100),
@@ -2771,7 +2516,7 @@ mod tests {
             calib_samples: 0,
             calib_reached: false,
             calib_recall: 0.0,
-            ..meta(Mode::Local, 3, 128)
+            ..meta(3, 128)
         };
         assert_eq!(untrusted_field_problem(&none), None);
         for source in [QueriesSource::Table, QueriesSource::Fallback]
@@ -2787,15 +2532,14 @@ mod tests {
         }
         let with_table = MetaPage {
             calib_queries: QueriesSource::Table,
-            ..meta(Mode::Local, 3, 128)
+            ..meta(3, 128)
         };
         assert_eq!(untrusted_field_problem(&with_table), None);
     }
 
     #[test]
-    fn the_report_is_empty_for_a_flat_a_remote_and_an_old_native_index()
-     {
-        let calibrated = meta(Mode::Local, 3, 128);
+    fn the_report_is_empty_for_a_flat_and_an_old_index() {
+        let calibrated = meta(3, 128);
         let empty = CalibrationReport {
             nprobe: None,
             pool: None,
@@ -2813,15 +2557,11 @@ mod tests {
             n_lists: 0,
             ..calibrated
         };
-        let remote = MetaPage {
-            mode: Mode::Remote,
-            ..calibrated
-        };
         let old = MetaPage {
             format: 2,
             ..calibrated
         };
-        for page in [flat, remote, old] {
+        for page in [flat, old] {
             assert_eq!(page.calibration_report(), empty, "{page:?}");
         }
     }

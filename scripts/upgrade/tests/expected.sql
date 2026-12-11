@@ -22,7 +22,7 @@ ALTER TABLE demo.outbox ADD CONSTRAINT outbox_op_check CHECK (op IN ('upsert', '
 
 -- CHECK BY HAND: demo.tables.mode: CHECK changed, existing rows are validated
 ALTER TABLE demo.tables DROP CONSTRAINT IF EXISTS tables_mode_check;
-ALTER TABLE demo.tables ADD CONSTRAINT tables_mode_check CHECK (mode IN ('local', 'remote', 'promoting'));
+ALTER TABLE demo.tables ADD CONSTRAINT tables_mode_check CHECK (mode IN ('local', 'flat', 'ivf'));
 -- CHECK BY HAND: demo.tables.note: default changed
 ALTER TABLE demo.tables ALTER COLUMN note SET DEFAULT 'n/a';
 -- CHECK BY HAND: demo.tables.retries: NOT NULL dropped
