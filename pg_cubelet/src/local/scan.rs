@@ -186,6 +186,7 @@ use super::{
         nan_last,
     },
     buffer::{Index, Lock},
+    heap::Heap,
     kernel::{self, Kernel},
     metapage::{self, FilterKind, INVALID_BLOCK, MetaPage},
     metric::{
@@ -842,8 +843,10 @@ pub(crate) unsafe fn amgettuple(
             } else {
                 let query = crate::am::parse_vector(ob.sk_argument);
                 let index = (*scan).indexRelation;
-                let heap = (*scan).heapRelation;
-                let snapshot = (*scan).xs_snapshot;
+                let heap = Heap::from_raw(
+                    (*scan).heapRelation,
+                    (*scan).xs_snapshot,
+                );
                 let meta = metapage::read(
                     crate::local::buffer::Index::from_raw(index),
                 );
@@ -884,7 +887,7 @@ pub(crate) unsafe fn amgettuple(
                     (_, true) => {
                         record_scan_mode(MODE_FLAT);
                         let rows = exact_scan_all(
-                            heap, snapshot, &meta, &query, &filter,
+                            heap, &meta, &query, &filter,
                         );
                         record_scan_batch(rows.len() as u64);
                         rows
@@ -892,8 +895,7 @@ pub(crate) unsafe fn amgettuple(
                     (FilterState::None, false) => {
                         record_scan_mode(MODE_H);
                         ivf_first_batch(
-                            state, index, heap, snapshot, &meta,
-                            query, None,
+                            state, index, heap, &meta, query, None,
                         )
                     }
                     (FilterState::MatchNothing, false) => {
@@ -909,8 +911,7 @@ pub(crate) unsafe fn amgettuple(
                             ScanMode::L => {
                                 record_scan_mode(MODE_L);
                                 let rows = mode_l_scan(
-                                    index, heap, snapshot, &meta,
-                                    &query, pred,
+                                    index, heap, &meta, &query, pred,
                                 );
                                 record_scan_batch(rows.len() as u64);
                                 rows
@@ -919,8 +920,8 @@ pub(crate) unsafe fn amgettuple(
                                 record_scan_mode(MODE_H);
                                 let pred = Some(*pred);
                                 ivf_first_batch(
-                                    state, index, heap, snapshot,
-                                    &meta, query, pred,
+                                    state, index, heap, &meta, query,
+                                    pred,
                                 )
                             }
                         }
@@ -1005,12 +1006,10 @@ unsafe fn next_iterative_batch(
         }
         pgrx::check_for_interrupts();
         let step = cont.nprobe.max(1);
-        let (index, heap, snapshot) = (
-            (*scan).indexRelation,
-            (*scan).heapRelation,
-            (*scan).xs_snapshot,
-        );
-        let mut batch = cont.next_batch(index, heap, snapshot, step);
+        let heap =
+            Heap::from_raw((*scan).heapRelation, (*scan).xs_snapshot);
+        let mut batch =
+            cont.next_batch((*scan).indexRelation, heap, step);
         cont.settle(&mut batch);
         pgrx::debug1!(
             "pg_cubelet: iterative scan batch: {} rows, {} rescored \
@@ -1172,89 +1171,48 @@ pub(crate) unsafe fn planned_filtered_mode(
 /// stores no per-record data at all): NULL filter values never match;
 /// text values compare by hash, with the executor recheck discarding
 /// any collision (module docstring).
-unsafe fn exact_scan_all(
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+fn exact_scan_all(
+    heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     filter: &FilterState,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    unsafe {
-        if matches!(filter, FilterState::MatchNothing) {
-            return Vec::new();
-        }
-        #[cfg(not(feature = "pg19"))]
-        let sscan = pg_sys::table_beginscan(
-            heap,
-            snapshot,
-            0,
-            std::ptr::null_mut(),
-        );
-        // PG19 adds a `ScanOptions` mask; `SO_NONE` keeps the pre-19
-        // behaviour.
-        #[cfg(feature = "pg19")]
-        let sscan = pg_sys::table_beginscan(
-            heap,
-            snapshot,
-            0,
-            std::ptr::null_mut(),
-            pg_sys::ScanOptions::SO_NONE,
-        );
-        let slot =
-            pg_sys::table_slot_create(heap, std::ptr::null_mut());
-
-        let mut out = Vec::new();
-        while pg_sys::table_scan_getnextslot(
-            sscan,
-            pg_sys::ScanDirection::ForwardScanDirection,
-            slot,
-        ) {
-            if let FilterState::Match(pred) = filter {
-                let mut fisnull = false;
-                let fdatum = pg_sys::slot_getattr(
-                    slot,
-                    meta.filter_heap_attnum as i32,
-                    &mut fisnull,
-                );
-                if fisnull
-                    || !pred.matches(
-                        meta.filter_kind.datum_to_value(fdatum),
-                    )
-                {
-                    continue;
-                }
-            }
-            let mut isnull = false;
-            let datum = pg_sys::slot_getattr(
-                slot,
-                meta.heap_attnum as i32,
-                &mut isnull,
-            );
-            if !isnull {
-                let vector = crate::am::parse_vector(datum);
-                let dist =
-                    exact_distance(meta.metric, query, &vector);
-                out.push(((*slot).tts_tid, dist));
-            }
-        }
-
-        pg_sys::ExecDropSingleTupleTableSlot(slot);
-        pg_sys::table_endscan(sscan);
-
-        // `total_cmp`, not `partial_cmp().expect(...)`: a NaN
-        // distance — reachable from an engineered query vector
-        // containing `Inf`/`-Inf` (finite `f32` inputs can still
-        // combine into a NaN distance, e.g. `Inf - Inf` inside a
-        // squared-L2 sum) — must never abort the whole scan.
-        // `total_cmp` gives every `f32` a real total order (NaN sorts
-        // as the single largest value, per IEEE 754's totalOrder
-        // predicate), so a NaN-scored row simply sorts last — never
-        // higher-ranked than a genuinely-scored one, and trivially
-        // dropped by any `LIMIT`/rescore-pool cut same as an ordinary
-        // low-ranked candidate.
-        out.sort_by(|a, b| a.1.total_cmp(&b.1));
-        out
+    if matches!(filter, FilterState::MatchNothing) {
+        return Vec::new();
     }
+    let mut scan = heap.seq_scan();
+    let mut out = Vec::new();
+    while let Some(row) = scan.next() {
+        if let FilterState::Match(pred) = filter {
+            let value = row.filter_value(
+                meta.filter_heap_attnum,
+                meta.filter_kind,
+            );
+            if !value.is_some_and(|value| pred.matches(value)) {
+                continue;
+            }
+        }
+        if let Some(vector) = row.vector(meta.heap_attnum) {
+            out.push((
+                row.tid(),
+                exact_distance(meta.metric, query, &vector),
+            ));
+        }
+    }
+
+    // `total_cmp`, not `partial_cmp().expect(...)`: a NaN
+    // distance — reachable from an engineered query vector
+    // containing `Inf`/`-Inf` (finite `f32` inputs can still
+    // combine into a NaN distance, e.g. `Inf - Inf` inside a
+    // squared-L2 sum) — must never abort the whole scan.
+    // `total_cmp` gives every `f32` a real total order (NaN sorts
+    // as the single largest value, per IEEE 754's totalOrder
+    // predicate), so a NaN-scored row simply sorts last — never
+    // higher-ranked than a genuinely-scored one, and trivially
+    // dropped by any `LIMIT`/rescore-pool cut same as an ordinary
+    // low-ranked candidate.
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1737,23 +1695,6 @@ fn scan_list(
     }
 }
 
-/// `table_index_fetch_begin`; PG19 adds a `ScanOptions` mask,
-/// `SO_NONE` keeps the pre-19 behaviour.
-unsafe fn index_fetch_begin(
-    heap: pg_sys::Relation
-) -> *mut pg_sys::IndexFetchTableData {
-    unsafe {
-        #[cfg(not(feature = "pg19"))]
-        let fetch = pg_sys::table_index_fetch_begin(heap);
-        #[cfg(feature = "pg19")]
-        let fetch = pg_sys::table_index_fetch_begin(
-            heap,
-            pg_sys::ScanOptions::SO_NONE,
-        );
-        fetch
-    }
-}
-
 /// A stored `(block, offset)` as the executor's TID.
 pub(crate) fn tid_of(
     (block, offset): (u32, u16)
@@ -1769,145 +1710,38 @@ pub(crate) fn tid_of(
     }
 }
 
-/// Fetches the indexed vector column of the heap tuple at `tid` (its
-/// currently-visible version under `snapshot`) into `out`, returning
-/// `false` if it's gone (concurrently deleted, or a stale/dead
-/// candidate — a stale index entry is simply dropped from the result
-/// set, exactly how a live index's own visibility check would
-/// behave).
-///
-/// The rescore loop is the scan's dominant cost (measured:
-/// ~27.6us per fetched candidate at 768d, linear in the pool size,
-/// dwarfing the code scan) — so this path allocates NOTHING per
-/// fetch: the vector is copied into the caller's reusable `out`
-/// scratch (replacing a fresh 3KB `Vec` per candidate via
-/// `parse_vector`), and a detoasted copy (768d vectors exceed the
-/// TOAST threshold, so most fetches decompress into a fresh palloc)
-/// is `pfree`d immediately instead of accumulating pool-size x 3KB of
-/// dead memory per query in the scan's context.
-unsafe fn fetch_vector_into(
-    fetch: *mut pg_sys::IndexFetchTableData,
-    slot: *mut pg_sys::TupleTableSlot,
-    snapshot: pg_sys::Snapshot,
-    tid: pg_sys::ItemPointerData,
-    heap_attnum: i16,
-    out: &mut [f32],
-) -> bool {
-    unsafe {
-        let mut tid_mut = tid;
-        let mut call_again = false;
-        let mut all_dead = false;
-        let found = pg_sys::table_index_fetch_tuple(
-            fetch,
-            &mut tid_mut,
-            snapshot,
-            slot,
-            &mut call_again,
-            &mut all_dead,
-        );
-        if !found {
-            return false;
-        }
-        let mut isnull = false;
-        let datum = pg_sys::slot_getattr(
-            slot,
-            heap_attnum as i32,
-            &mut isnull,
-        );
-        if isnull {
-            return false;
-        }
-        let orig = datum.cast_mut_ptr::<pg_sys::varlena>();
-        let v = pg_sys::pg_detoast_datum(orig);
-        let base = v as *const u8;
-        // Same pgvector `vector` layout as `am::parse_vector`:
-        // varlena header (4B), int16 dim, int16 unused, then
-        // dim f32s.
-        let vdim = std::ptr::read_unaligned(base.add(4) as *const i16)
-            as usize;
-        if vdim != out.len() {
-            // A same-column heap value can't legitimately differ from
-            // the index's dimension (typmod-enforced) — corrupt data
-            // deserves an error, not a silent skip that reads as
-            // "deleted row". The row is at fault, not the index, so
-            // the hint names the row: the version found (`tid_mut`),
-            // not the HOT chain's root, whose ctid may name no row.
-            let heap = pgrx::PgRelation::from_pg((*fetch).rel);
-            let table = pgrx::spi::quote_qualified_identifier(
-                heap.namespace(),
-                heap.name(),
-            );
-            let (block, offset) =
-                pgrx::itemptr::item_pointer_get_both(tid_mut);
-            crate::errors::bad_data(format!(
-                "pg_cubelet: heap tuple ({block},{offset}) of \
-                 {table} has vector dimension {vdim}, the index {}",
-                out.len()
-            ))
-            .hint(format!(
-                "inspect the row (its ctid as of this statement; an \
-                 update since moves it): SELECT * FROM {table} \
-                 WHERE ctid = '({block},{offset})'"
-            ))
-            .raise();
-        }
-        std::ptr::copy_nonoverlapping(
-            base.add(8),
-            out.as_mut_ptr() as *mut u8,
-            out.len() * 4,
-        );
-        if !std::ptr::eq(v, orig) {
-            pg_sys::pfree(v as *mut std::ffi::c_void);
-        }
-        true
-    }
-}
-
 /// Exact-rescores `tids` from the heap (visibility check included — a
 /// vanished tuple just drops out) and returns them sorted by true
 /// distance.
-unsafe fn rescore_and_sort(
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+fn rescore_and_sort(
+    heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     tids: impl Iterator<Item = pg_sys::ItemPointerData>,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    unsafe {
-        let fetch = index_fetch_begin(heap);
-        let slot =
-            pg_sys::table_slot_create(heap, std::ptr::null_mut());
-        // One scratch for the whole rescore (see
-        // `fetch_vector_into`).
-        let mut scratch = vec![0f32; meta.dim as usize];
-        let mut rescored = Vec::new();
-        for tid in tids {
-            // A batch is up to a pool of heap fetches, and an
-            // iterative scan runs several per
-            // `amgettuple`: stay cancellable.
-            pgrx::check_for_interrupts();
-            if fetch_vector_into(
-                fetch,
-                slot,
-                snapshot,
+    let mut fetch = heap.fetch();
+    // One scratch for the whole rescore: a fetch allocates nothing
+    // (`heap::Fetch::vector_into`).
+    let mut scratch = vec![0f32; meta.dim as usize];
+    let mut rescored = Vec::new();
+    for tid in tids {
+        // A batch is up to a pool of heap fetches, and an iterative
+        // scan runs several per `amgettuple`: stay cancellable.
+        pgrx::check_for_interrupts();
+        if fetch.vector_into(tid, meta.heap_attnum, &mut scratch) {
+            rescored.push((
                 tid,
-                meta.heap_attnum,
-                &mut scratch,
-            ) {
-                let dist =
-                    exact_distance(meta.metric, query, &scratch);
-                rescored.push((tid, dist));
-            }
+                exact_distance(meta.metric, query, &scratch),
+            ));
         }
-        pg_sys::ExecDropSingleTupleTableSlot(slot);
-        pg_sys::table_index_fetch_end(fetch);
-
-        // See `exact_scan_all`'s own comment: `total_cmp`, never
-        // `partial_cmp().expect(...)` — a NaN exact distance sorts
-        // last, not an aborted scan.
-        rescored.sort_by(|a, b| a.1.total_cmp(&b.1));
-        rescored
     }
+    drop(fetch);
+
+    // See `exact_scan_all`'s own comment: `total_cmp`, never
+    // `partial_cmp().expect(...)` — a NaN exact distance sorts
+    // last, not an aborted scan.
+    rescored.sort_by(|a, b| a.1.total_cmp(&b.1));
+    rescored
 }
 
 /// The progressive rescore of `cands` (sorted by estimate): the heap
@@ -1916,68 +1750,56 @@ unsafe fn rescore_and_sort(
 /// distances, nearest first. The early stop compares keys, which for
 /// L2 are squared distances (`exact_key`), so `tau` and a candidate's
 /// bound are in one unit.
-unsafe fn rescore_candidates(
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+fn rescore_candidates(
+    heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     cands: &[Candidate],
     plan: &Plan,
     prune: bool,
 ) -> (blockscan::Outcome, Vec<(pg_sys::ItemPointerData, f32)>) {
-    unsafe {
-        let fetch = index_fetch_begin(heap);
-        let slot =
-            pg_sys::table_slot_create(heap, std::ptr::null_mut());
-        // One scratch for the whole rescore (see
-        // `fetch_vector_into`).
-        let mut scratch = vec![0f32; meta.dim as usize];
-        let outcome = blockscan::rescore_progressive(
-            cands,
-            plan,
-            prune,
-            &mut |c| {
-                // A batch is up to a pool of heap fetches, and an
-                // iterative scan runs several per
-                // `amgettuple`: stay cancellable.
-                pgrx::check_for_interrupts();
-                fetch_vector_into(
-                    fetch,
-                    slot,
-                    snapshot,
+    let mut fetch = heap.fetch();
+    // One scratch for the whole rescore (`heap::Fetch::vector_into`).
+    let mut scratch = vec![0f32; meta.dim as usize];
+    let outcome = blockscan::rescore_progressive(
+        cands,
+        plan,
+        prune,
+        &mut |c| {
+            // A batch is up to a pool of heap fetches, and an
+            // iterative scan runs several per `amgettuple`: stay
+            // cancellable.
+            pgrx::check_for_interrupts();
+            fetch
+                .vector_into(
                     tid_of(c.tid),
                     meta.heap_attnum,
                     &mut scratch,
                 )
                 .then(|| exact_key(meta.metric, query, &scratch))
-            },
-        );
-        pg_sys::ExecDropSingleTupleTableSlot(slot);
-        pg_sys::table_index_fetch_end(fetch);
+        },
+    );
+    drop(fetch);
 
-        let mut rows: Vec<(pg_sys::ItemPointerData, f32)> = outcome
-            .found
-            .iter()
-            .map(|&(i, key)| {
-                (
-                    tid_of(cands[i].tid),
-                    key_to_distance(meta.metric, key),
-                )
-            })
-            .collect();
-        // `nan_last`, never `partial_cmp().expect(...)`: a NaN exact
-        // distance sorts last (whatever its sign), not an aborted
-        // scan. Equal distances (f32 repeats at this scale) go by
-        // TID, so the order does not depend on the order the
-        // candidates were fetched in (the early stop changes it).
-        rows.sort_by(|a, b| {
-            nan_last(a.1, b.1).then_with(|| {
-                pgrx::itemptr::item_pointer_get_both(a.0)
-                    .cmp(&pgrx::itemptr::item_pointer_get_both(b.0))
-            })
-        });
-        (outcome, rows)
-    }
+    let mut rows: Vec<(pg_sys::ItemPointerData, f32)> = outcome
+        .found
+        .iter()
+        .map(|&(i, key)| {
+            (tid_of(cands[i].tid), key_to_distance(meta.metric, key))
+        })
+        .collect();
+    // `nan_last`, never `partial_cmp().expect(...)`: a NaN exact
+    // distance sorts last (whatever its sign), not an aborted
+    // scan. Equal distances (f32 repeats at this scale) go by
+    // TID, so the order does not depend on the order the
+    // candidates were fetched in (the early stop changes it).
+    rows.sort_by(|a, b| {
+        nan_last(a.1, b.1).then_with(|| {
+            pgrx::itemptr::item_pointer_get_both(a.0)
+                .cmp(&pgrx::itemptr::item_pointer_get_both(b.0))
+        })
+    });
+    (outcome, rows)
 }
 
 /// What an iterative mode-H scan carries between `amgettuple` calls:
@@ -2212,8 +2034,7 @@ impl IvfCont {
     unsafe fn next_batch(
         &mut self,
         index: pg_sys::Relation,
-        heap: pg_sys::Relation,
-        snapshot: pg_sys::Snapshot,
+        heap: Heap,
         n_lists: usize,
     ) -> Vec<(pg_sys::ItemPointerData, f32)> {
         unsafe {
@@ -2263,7 +2084,6 @@ impl IvfCont {
                 let plan = Plan::for_pool(self.pool, ASSUMED_TOP_K);
                 let (outcome, rows) = rescore_candidates(
                     heap,
-                    snapshot,
                     &self.meta,
                     &self.query,
                     slice,
@@ -2329,8 +2149,7 @@ impl IvfCont {
 unsafe fn ivf_first_batch(
     state: &mut LocalScanState,
     index: pg_sys::Relation,
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+    heap: Heap,
     meta: &MetaPage,
     query: Vec<f32>,
     pred: Option<Predicate>,
@@ -2344,8 +2163,7 @@ unsafe fn ivf_first_batch(
         let prune = early_stop(setting, scan_prune());
         let mut cont =
             IvfCont::begin(index, meta, query, pred, mode, prune);
-        let mut first =
-            cont.next_batch(index, heap, snapshot, cont.nprobe);
+        let mut first = cont.next_batch(index, heap, cont.nprobe);
         if setting == IterativeScan::Auto {
             // Every record of every list fetched: a restart would
             // find only the rows returned.
@@ -2419,8 +2237,7 @@ fn drop_seen(
 /// exactness guarantee.
 unsafe fn mode_l_scan(
     index: pg_sys::Relation,
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+    heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     pred: &Predicate,
@@ -2432,13 +2249,7 @@ unsafe fn mode_l_scan(
             heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
         );
         let matches = matching_tids(idx, meta, pred, &heads);
-        rescore_and_sort(
-            heap,
-            snapshot,
-            meta,
-            query,
-            matches.into_iter(),
-        )
+        rescore_and_sort(heap, meta, query, matches.into_iter())
     }
 }
 
