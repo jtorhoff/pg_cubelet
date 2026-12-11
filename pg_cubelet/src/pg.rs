@@ -1,0 +1,226 @@
+//! Safe wrappers for the Postgres C functions and globals this crate
+//! uses that are sound for any argument: each takes plain values,
+//! raises on its own errors and returns no pointer into Postgres
+//! memory.
+
+use std::ffi::CString;
+
+use pgrx::pg_sys;
+
+/// The calling role (`GetUserId`).
+pub(crate) fn current_user() -> pg_sys::Oid {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::GetUserId() }
+}
+
+/// The current database (`MyDatabaseId`).
+pub(crate) fn current_database() -> pg_sys::Oid {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::MyDatabaseId }
+}
+
+/// Whether a `CREATE EXTENSION` or `ALTER EXTENSION UPDATE` script is
+/// running.
+pub(crate) fn creating_extension() -> bool {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::creating_extension }
+}
+
+/// The table `index` is on; Postgres raises if it is not an index.
+pub(crate) fn index_table(index: pg_sys::Oid) -> pg_sys::Oid {
+    // SAFETY: a syscache lookup by OID.
+    unsafe { pg_sys::IndexGetRelation(index, false) }
+}
+
+/// Whether `reindex_index` is rebuilding `index` (REINDEX, VACUUM
+/// FULL, CLUSTER, TRUNCATE).
+pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
+    // SAFETY: reads backend state.
+    unsafe { pg_sys::ReindexIsProcessingIndex(index) }
+}
+
+/// [`index_table`], `None` for an OID that is not an index.
+pub(crate) fn try_index_table(
+    index: pg_sys::Oid
+) -> Option<pg_sys::Oid> {
+    // SAFETY: a syscache lookup by OID.
+    let table = unsafe { pg_sys::IndexGetRelation(index, true) };
+    (table != pg_sys::InvalidOid).then_some(table)
+}
+
+/// Whether `role` owns relation `relid`, or is a member of its owner
+/// or superuser (`object_ownercheck`).
+pub(crate) fn owns_relation(
+    relid: pg_sys::Oid,
+    role: pg_sys::Oid,
+) -> bool {
+    // SAFETY: a syscache lookup by OIDs.
+    unsafe {
+        pg_sys::object_ownercheck(
+            pg_sys::RelationRelationId,
+            relid,
+            role,
+        )
+    }
+}
+
+/// The type of column `attnum` of `relid`, `InvalidOid` if none.
+pub(crate) fn column_type(
+    relid: pg_sys::Oid,
+    attnum: i16,
+) -> pg_sys::Oid {
+    // SAFETY: a syscache lookup.
+    unsafe { pg_sys::get_atttype(relid, attnum) }
+}
+
+/// Column `attnum` of `relid`'s collation; Postgres raises if there
+/// is no such column.
+pub(crate) fn column_collation(
+    relid: pg_sys::Oid,
+    attnum: i16,
+) -> pg_sys::Oid {
+    let (mut typid, mut typmod, mut collation) =
+        (pg_sys::InvalidOid, 0, pg_sys::InvalidOid);
+    // SAFETY: a syscache lookup into three locals.
+    unsafe {
+        pg_sys::get_atttypetypmodcoll(
+            relid,
+            attnum,
+            &mut typid,
+            &mut typmod,
+            &mut collation,
+        )
+    };
+    collation
+}
+
+/// Whether `collation` compares by bytes; Postgres raises for an
+/// unknown OID.
+pub(crate) fn collation_is_deterministic(
+    collation: pg_sys::Oid
+) -> bool {
+    // SAFETY: a syscache lookup by OID.
+    unsafe { pg_sys::get_collation_isdeterministic(collation) }
+}
+
+/// The OID of schema `name`, `None` if none (or the name holds a
+/// NUL).
+pub(crate) fn schema_oid(name: &str) -> Option<pg_sys::Oid> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: a NUL-terminated name; `missing_ok`.
+    let oid =
+        unsafe { pg_sys::get_namespace_oid(name.as_ptr(), true) };
+    (oid != pg_sys::InvalidOid).then_some(oid)
+}
+
+/// The OID of relation `name` in schema `namespace`, `None` if none
+/// (or the name holds a NUL).
+pub(crate) fn relation_oid(
+    name: &str,
+    namespace: pg_sys::Oid,
+) -> Option<pg_sys::Oid> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: a NUL-terminated name.
+    let oid = unsafe {
+        pg_sys::get_relname_relid(name.as_ptr(), namespace)
+    };
+    (oid != pg_sys::InvalidOid).then_some(oid)
+}
+
+/// The `relkind` of `relid` (`'\0'` if none).
+pub(crate) fn relation_kind(relid: pg_sys::Oid) -> char {
+    // SAFETY: a syscache lookup by OID.
+    unsafe { pg_sys::get_rel_relkind(relid) as u8 as char }
+}
+
+/// Takes `lock` on `relid` if it is free now (to the end of the
+/// transaction).
+pub(crate) fn try_lock_relation(
+    relid: pg_sys::Oid,
+    lock: pg_sys::LOCKMODE,
+) -> bool {
+    // SAFETY: a lock-manager call by OID.
+    unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
+}
+
+/// Releases a lock [`try_lock_relation`] took.
+pub(crate) fn unlock_relation(
+    relid: pg_sys::Oid,
+    lock: pg_sys::LOCKMODE,
+) {
+    // SAFETY: a lock-manager call by OID; Postgres warns about a lock
+    // not held.
+    unsafe { pg_sys::UnlockRelationOid(relid, lock) }
+}
+
+/// Rereads the configuration files, as on SIGHUP.
+pub(crate) fn reload_config() {
+    // SAFETY: takes no pointers; a process's main loop runs it.
+    unsafe {
+        pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP)
+    }
+}
+
+/// `role`'s name, `None` for a role dropped meanwhile.
+pub(crate) fn role_name(role: pg_sys::Oid) -> Option<String> {
+    // SAFETY: a syscache lookup with `noerr`; the name is a palloc'd
+    // NUL-terminated copy.
+    unsafe {
+        let name = pg_sys::GetUserNameFromId(role, true);
+        if name.is_null() {
+            return None;
+        }
+        let copy = std::ffi::CStr::from_ptr(name)
+            .to_string_lossy()
+            .into_owned();
+        pg_sys::pfree(name.cast());
+        Some(copy)
+    }
+}
+
+/// `vacuum_delay_point()`: sleeps when `vacuum_cost_delay` is set and
+/// the cost of the pages read and dirtied so far reaches
+/// `vacuum_cost_limit` (a no-op outside VACUUM).
+pub(crate) fn vacuum_delay() {
+    // SAFETY: checks backend globals; may sleep or raise on cancel.
+    unsafe {
+        #[cfg(not(any(feature = "pg18", feature = "pg19")))]
+        pg_sys::vacuum_delay_point();
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
+        pg_sys::vacuum_delay_point(false);
+    }
+}
+
+/// The planner's cost GUCs.
+pub(crate) fn planner_costs() -> crate::local::cost::PlannerCosts {
+    // SAFETY: reads backend globals.
+    unsafe {
+        crate::local::cost::PlannerCosts {
+            seq_page: pg_sys::seq_page_cost,
+            random_page: pg_sys::random_page_cost,
+            cpu_tuple: pg_sys::cpu_tuple_cost,
+            cpu_index_tuple: pg_sys::cpu_index_tuple_cost,
+            cpu_operator: pg_sys::cpu_operator_cost,
+        }
+    }
+}
+
+/// Reserves the `cubelet.` GUC prefix: `SET cubelet.<typo>` raises
+/// instead of creating a placeholder.
+pub(crate) fn reserve_guc_prefix() {
+    // SAFETY: a static NUL-terminated prefix.
+    unsafe { pg_sys::MarkGUCPrefixReserved(c"cubelet".as_ptr()) }
+}
+
+/// Whether `shared_preload_libraries` is being loaded.
+pub(crate) fn preloading() -> bool {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::process_shared_preload_libraries_in_progress }
+}
+
+/// Makes this transaction's earlier commands visible to later ones.
+#[cfg(feature = "pg_test")]
+pub(crate) fn command_counter_increment() {
+    // SAFETY: what each statement boundary runs.
+    unsafe { pg_sys::CommandCounterIncrement() }
+}

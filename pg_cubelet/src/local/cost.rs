@@ -66,7 +66,7 @@
 //! dominating. This module's cost outputs are scan-side only; insert
 //! cost is not part of `amcostestimate`'s contract.
 
-use pgrx::prelude::*;
+#![forbid(unsafe_code)]
 
 use super::{metapage::MetaPage, pages::Geometry};
 
@@ -102,21 +102,6 @@ pub(crate) struct PlannerCosts {
     pub(crate) cpu_tuple: f64,
     pub(crate) cpu_index_tuple: f64,
     pub(crate) cpu_operator: f64,
-}
-
-impl PlannerCosts {
-    /// Reads the live GUC values — only callable inside a backend.
-    pub(crate) fn current() -> Self {
-        unsafe {
-            Self {
-                seq_page: pg_sys::seq_page_cost,
-                random_page: pg_sys::random_page_cost,
-                cpu_tuple: pg_sys::cpu_tuple_cost,
-                cpu_index_tuple: pg_sys::cpu_index_tuple_cost,
-                cpu_operator: pg_sys::cpu_operator_cost,
-            }
-        }
-    }
 }
 
 /// Everything the pure local cost math needs, pre-resolved by the

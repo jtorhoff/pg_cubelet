@@ -13,6 +13,8 @@
 //! toward the grid value below it. Counts stay integers until the
 //! last comparison, so the result is the same for any worker count.
 
+#![forbid(unsafe_code)]
+
 use std::{collections::BTreeSet, sync::OnceLock, thread};
 
 use super::{

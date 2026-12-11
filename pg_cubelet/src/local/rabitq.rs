@@ -47,6 +47,8 @@
 //! each, `(byte + 1/2) / 256`: unbiased on average, and never 0 or 1,
 //! so the minimum always maps to level 0 and the maximum to 15.
 
+#![forbid(unsafe_code)]
+
 use super::{
     kernel::Kernel,
     metric::Metric,

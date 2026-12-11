@@ -54,6 +54,8 @@
 //! false` everywhere below); the per-record cost of a filter column
 //! is [`FILTER_VALUE_SIZE`]` + `[`FILTER_FLAG_SIZE`] = 9 bytes.
 
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 
 use super::{metapage, rotation::padded_dim};

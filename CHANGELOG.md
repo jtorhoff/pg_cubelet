@@ -33,6 +33,10 @@ pg_pinecone's history.
   (XX000).** A relcache invalidation arriving mid-insert, such as one queued by a concurrent `VACUUM` or
   `ANALYZE` and processed when the insert decodes a TOASTed vector, freed the index's cached metapage. The insert
   now reads the metapage again.
+- **Fixed: a corrupt-index error is raised with the page released.** An insert, scan or `VACUUM` that met a
+  corrupt page, or an index of an unknown format, raised the error while still holding the page's buffer
+  lock, where its catalog lookup could wait uncancellably. An ERROR inside `VACUUM`'s delete callback now
+  unwinds through the sweep instead of jumping past it.
 - **An insert logs its record, not its page.** A list page now gives each of its arrays a full page's slots
   (page layout 2), so an insert writes its record in place and WAL logs those bytes; before, it rewrote the
   page and logged an image of it. At 768 dimensions an insert writes about 4 KB of WAL instead of 10 KB, heap

@@ -169,8 +169,11 @@
 //! arrays are never read (the layout math skips over them), so the
 //! plain path's behavior is unchanged.
 
-use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering,
+use std::{
+    rc::Rc,
+    sync::atomic::{
+        AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering,
+    },
 };
 
 use pgrx::{
@@ -185,6 +188,9 @@ use super::{
         self, CandBuf, Candidate, Plan, ScanCounters, Scoring,
         nan_last,
     },
+    buffer::{Index, Lock},
+    cache::{self, Directory},
+    heap::Heap,
     kernel::{self, Kernel},
     metapage::{self, FilterKind, INVALID_BLOCK, MetaPage},
     metric::{
@@ -705,68 +711,72 @@ pub(crate) fn kind_for_subtype(
 /// [`FilterState`]. The AM only ever advertises equality (strategy 1)
 /// on key column 2, so anything else here is a planner-contract
 /// violation worth a loud error, not a silent skip.
-unsafe fn extract_filter(
-    scan: pg_sys::IndexScanDesc,
+fn extract_filter(
+    keys: &[pg_sys::ScanKeyData],
     meta: &MetaPage,
 ) -> FilterState {
-    unsafe {
-        let nkeys = (*scan).numberOfKeys as usize;
-        if nkeys == 0 {
-            return FilterState::None;
-        }
-        if !meta.has_filter() {
+    if keys.is_empty() {
+        return FilterState::None;
+    }
+    if !meta.has_filter() {
+        // internal
+        error!(
+            "pg_cubelet: scan keys supplied for a pg_cubelet index \
+             with no filter column — should be unreachable"
+        );
+    }
+    let mut pred: Option<Predicate> = None;
+    for key in keys {
+        if key.sk_attno != 2 || key.sk_strategy != 1 {
             // internal
             error!(
-                "pg_cubelet: scan keys supplied for a pg_cubelet \
-                 index with no filter column — should be unreachable"
+                "pg_cubelet: unexpected scan key (attno {}, \
+                 strategy {}) — the pg_cubelet access method only \
+                 supports equality on its filter column",
+                key.sk_attno, key.sk_strategy
             );
         }
-        let keys = std::slice::from_raw_parts((*scan).keyData, nkeys);
-        let mut pred: Option<Predicate> = None;
-        for key in keys {
-            if key.sk_attno != 2 || key.sk_strategy != 1 {
-                // internal
-                error!(
-                    "pg_cubelet: unexpected scan key (attno {}, \
-                     strategy {}) — the pg_cubelet access method \
-                     only supports equality on its filter column",
-                    key.sk_attno, key.sk_strategy
-                );
-            }
-            if key.sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
-                // `col = NULL` is never true — normally folded away
-                // by the planner before it ever
-                // reaches an AM, handled here for the
-                // paths (e.g. prepared-statement params) that aren't.
-                return FilterState::MatchNothing;
-            }
-            let kind =
-                kind_for_subtype(key.sk_subtype, meta.filter_kind);
-            let v = kind.datum_to_value(key.sk_argument);
-            let key_pred = Predicate::eq(
-                v,
-                meta.filter_kind == FilterKind::Text,
-            );
-            pred = match pred {
-                None => Some(key_pred),
-                // Two equality keys with different values (`x = 1 AND
-                // x = 2`) can both be pushed; their
-                // conjunction matches nothing.
-                Some(prev) => match prev.intersect(key_pred) {
-                    Some(both) => Some(both),
-                    None => return FilterState::MatchNothing,
-                },
-            };
+        if key.sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
+            // `col = NULL` is never true — normally folded away
+            // by the planner before it ever
+            // reaches an AM, handled here for the
+            // paths (e.g. prepared-statement params) that aren't.
+            return FilterState::MatchNothing;
         }
-        FilterState::Match(
-            pred.expect("nkeys > 0 always sets a predicate"),
-        )
+        let kind = kind_for_subtype(key.sk_subtype, meta.filter_kind);
+        // SAFETY: a key's argument is of its subtype, which
+        // `kind_for_subtype` mapped (the opfamily's operators).
+        let v = unsafe { kind.datum_to_value(key.sk_argument) };
+        let key_pred =
+            Predicate::eq(v, meta.filter_kind == FilterKind::Text);
+        pred = match pred {
+            None => Some(key_pred),
+            // Two equality keys with different values (`x = 1 AND
+            // x = 2`) can both be pushed; their
+            // conjunction matches nothing.
+            Some(prev) => match prev.intersect(key_pred) {
+                Some(both) => Some(both),
+                None => return FilterState::MatchNothing,
+            },
+        };
     }
+    FilterState::Match(
+        pred.expect("nkeys > 0 always sets a predicate"),
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Scan state + amgettuple
 // ---------------------------------------------------------------------------
+
+impl LocalScanState {
+    /// Whether the executor must recheck the rows this scan returns:
+    /// text-hash filters are candidate tests, not proofs (module
+    /// docstring); int filters and unfiltered scans are exact.
+    pub(crate) fn recheck(&self) -> bool {
+        self.recheck
+    }
+}
 
 pub(crate) struct LocalScanState {
     /// `(heap TID, exact distance)`, sorted ascending — the current
@@ -820,29 +830,70 @@ impl LocalScanState {
     }
 }
 
+/// The scan descriptor `amgettuple` gets, as safe views.
+pub(crate) struct Scan<'a> {
+    index: Index<'a>,
+    heap: Heap<'a>,
+    keys: &'a [pg_sys::ScanKeyData],
+    order_by: &'a pg_sys::ScanKeyData,
+}
+
+impl Scan<'_> {
+    /// # Safety
+    /// `scan` is the descriptor Postgres handed `amgettuple`, with
+    /// the one ORDER BY key `ambeginscan` requires.
+    pub(crate) unsafe fn from_raw(
+        scan: pg_sys::IndexScanDesc
+    ) -> Self {
+        // SAFETY: the caller's.
+        unsafe {
+            let nkeys = (*scan).numberOfKeys as usize;
+            Scan {
+                index: Index::from_raw((*scan).indexRelation),
+                heap: Heap::from_raw(
+                    (*scan).heapRelation,
+                    (*scan).xs_snapshot,
+                ),
+                keys: if nkeys == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts((*scan).keyData, nkeys)
+                },
+                order_by: &*(*scan).orderByData,
+            }
+        }
+    }
+
+    /// The query vector, `None` for NULL (which matches nothing).
+    fn query(&self) -> Option<Vec<f32>> {
+        (self.order_by.sk_flags & pg_sys::SK_ISNULL as i32 == 0).then(
+            // SAFETY: the opclass's ordering operator takes a
+            // `vector`.
+            || unsafe {
+                crate::am::parse_vector(self.order_by.sk_argument)
+            },
+        )
+    }
+}
+
 /// The `amgettuple` body — see module docstring for the
 /// compute-then-stream design, the two-mode filtered dispatch and the
 /// iterative continuation.
-pub(crate) unsafe fn amgettuple(
-    scan: pg_sys::IndexScanDesc,
+/// Returns the next heap TID, `None` when the scan is over; whether
+/// the executor must recheck it is [`LocalScanState::recheck`].
+pub(crate) fn amgettuple(
+    scan: &Scan<'_>,
     state: &mut LocalScanState,
-) -> bool {
-    unsafe {
-        if state.results.is_none() {
-            state.cont = None;
-            state.restart = None;
-            reset_scan_stats();
-            let ob = &*(*scan).orderByData;
-            let results = if ob.sk_flags & pg_sys::SK_ISNULL as i32
-                != 0
-            {
-                // A NULL query vector matches nothing.
-                Vec::new()
-            } else {
-                let query = crate::am::parse_vector(ob.sk_argument);
-                let index = (*scan).indexRelation;
-                let heap = (*scan).heapRelation;
-                let snapshot = (*scan).xs_snapshot;
+) -> Option<pg_sys::ItemPointerData> {
+    if state.results.is_none() {
+        state.cont = None;
+        state.restart = None;
+        reset_scan_stats();
+        let results = match scan.query() {
+            // A NULL query vector matches nothing.
+            None => Vec::new(),
+            Some(query) => {
+                let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
                 // Every path below indexes into per-record data sized
                 // by `meta.dim` (the rotation's padding, the exact-
@@ -871,7 +922,7 @@ pub(crate) unsafe fn amgettuple(
                     ))
                     .raise();
                 }
-                let filter = extract_filter(scan, &meta);
+                let filter = extract_filter(scan.keys, &meta);
                 state.recheck = matches!(
                     filter,
                     FilterState::Match(p) if p.recheck
@@ -881,7 +932,7 @@ pub(crate) unsafe fn amgettuple(
                     (_, true) => {
                         record_scan_mode(MODE_FLAT);
                         let rows = exact_scan_all(
-                            heap, snapshot, &meta, &query, &filter,
+                            heap, &meta, &query, &filter,
                         );
                         record_scan_batch(rows.len() as u64);
                         rows
@@ -889,8 +940,7 @@ pub(crate) unsafe fn amgettuple(
                     (FilterState::None, false) => {
                         record_scan_mode(MODE_H);
                         ivf_first_batch(
-                            state, index, heap, snapshot, &meta,
-                            query, None,
+                            state, index, heap, &meta, query, None,
                         )
                     }
                     (FilterState::MatchNothing, false) => {
@@ -906,8 +956,7 @@ pub(crate) unsafe fn amgettuple(
                             ScanMode::L => {
                                 record_scan_mode(MODE_L);
                                 let rows = mode_l_scan(
-                                    index, heap, snapshot, &meta,
-                                    &query, pred,
+                                    index, heap, &meta, &query, pred,
                                 );
                                 record_scan_batch(rows.len() as u64);
                                 rows
@@ -916,46 +965,33 @@ pub(crate) unsafe fn amgettuple(
                                 record_scan_mode(MODE_H);
                                 let pred = Some(*pred);
                                 ivf_first_batch(
-                                    state, index, heap, snapshot,
-                                    &meta, query, pred,
+                                    state, index, heap, &meta, query,
+                                    pred,
                                 )
                             }
                         }
                     }
                 }
-            };
-            state.results = Some(results);
-            state.cursor = 0;
-        }
-
-        loop {
-            let results =
-                state.results.as_ref().expect("just populated above");
-            if state.cursor < results.len() {
-                let (tid, _dist) = results[state.cursor];
-                state.cursor += 1;
-                (*scan).xs_heaptid = tid;
-                // Text-hash filters are candidate tests, not proofs —
-                // the executor rechecks the original
-                // qual per tuple (module docstring);
-                // int filters and unfiltered scans are exact.
-                (*scan).xs_recheck = state.recheck;
-                // See module docstring: the scan never hands Postgres
-                // an order-by value to reorder against — our own sort
-                // is already exact for whatever subset we return.
-                (*scan).xs_recheckorderby = false;
-                return true;
             }
-            // The executor drained the batch and still wants rows. An
-            // iterative scan probes more lists (a batch may come back
-            // empty: keep going); anything else is over.
-            let Some(batch) = next_iterative_batch(scan, state)
-            else {
-                return false;
-            };
-            state.results = Some(batch);
-            state.cursor = 0;
+        };
+        state.results = Some(results);
+        state.cursor = 0;
+    }
+
+    loop {
+        let results =
+            state.results.as_ref().expect("just populated above");
+        if state.cursor < results.len() {
+            let (tid, _dist) = results[state.cursor];
+            state.cursor += 1;
+            return Some(tid);
         }
+        // The executor drained the batch and still wants rows. An
+        // iterative scan probes more lists (a batch may come back
+        // empty: keep going); anything else is over.
+        let batch = next_iterative_batch(scan, state)?;
+        state.results = Some(batch);
+        state.cursor = 0;
     }
 }
 
@@ -965,61 +1001,51 @@ pub(crate) unsafe fn amgettuple(
 /// recorded for `cubelet.last_scan_stats()`). The first call of an
 /// `auto` scan starts the `relaxed_order` scan it goes on as
 /// ([`restart_relaxed`]).
-unsafe fn next_iterative_batch(
-    scan: pg_sys::IndexScanDesc,
+fn next_iterative_batch(
+    scan: &Scan<'_>,
     state: &mut LocalScanState,
 ) -> Option<Vec<(pg_sys::ItemPointerData, f32)>> {
-    unsafe {
-        // `auto`: the executor drained the first batch (`off`'s) and
-        // wants more.
-        if state.cont.is_none()
-            && let Some(restart) = state.restart.take()
-        {
-            state.cont = Some(Box::new(restart_relaxed(
-                (*scan).indexRelation,
-                *restart,
-            )));
-        }
-        let cont = state.cont.as_mut()?;
-        if cont.exhausted() {
-            state.cont = None;
-            return None;
-        }
-        let left = cont.cands.len() - cont.rescored_upto;
-        if cont.rescored >= cont.cap {
-            record_scan_capped();
-            pgrx::debug1!(
-                "pg_cubelet: iterative scan stopped by \
-                 cubelet.max_scan_tuples ({}): {} rows rescored, \
-                 {left} candidates and {} of {} lists unprobed",
-                cont.cap,
-                cont.rescored,
-                cont.heads.len() - cont.next,
-                cont.heads.len()
-            );
-            state.cont = None;
-            return None;
-        }
-        pgrx::check_for_interrupts();
-        let step = cont.nprobe.max(1);
-        let (index, heap, snapshot) = (
-            (*scan).indexRelation,
-            (*scan).heapRelation,
-            (*scan).xs_snapshot,
-        );
-        let mut batch = cont.next_batch(index, heap, snapshot, step);
-        cont.settle(&mut batch);
+    // `auto`: the executor drained the first batch (`off`'s) and
+    // wants more.
+    if state.cont.is_none()
+        && let Some(restart) = state.restart.take()
+    {
+        state.cont =
+            Some(Box::new(restart_relaxed(scan.index, *restart)));
+    }
+    let cont = state.cont.as_mut()?;
+    if cont.exhausted() {
+        state.cont = None;
+        return None;
+    }
+    let left = cont.cands.len() - cont.rescored_upto;
+    if cont.rescored >= cont.cap {
+        record_scan_capped();
         pgrx::debug1!(
-            "pg_cubelet: iterative scan batch: {} rows, {} rescored \
-             so far, {left} candidates were left, {} of {} lists \
-             probed",
-            batch.len(),
+            "pg_cubelet: iterative scan stopped by \
+             cubelet.max_scan_tuples ({}): {} rows rescored, {left} \
+             candidates and {} of {} lists unprobed",
+            cont.cap,
             cont.rescored,
-            cont.next,
+            cont.heads.len() - cont.next,
             cont.heads.len()
         );
-        Some(batch)
+        state.cont = None;
+        return None;
     }
+    pgrx::check_for_interrupts();
+    let step = cont.nprobe.max(1);
+    let mut batch = cont.next_batch(scan.index, scan.heap, step);
+    cont.settle(&mut batch);
+    pgrx::debug1!(
+        "pg_cubelet: iterative scan batch: {} rows, {} rescored so \
+         far, {left} candidates were left, {} of {} lists probed",
+        batch.len(),
+        cont.rescored,
+        cont.next,
+        cont.heads.len()
+    );
+    Some(batch)
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,7 +1091,7 @@ fn forced_scan_mode() -> Option<ScanMode> {
 /// a plan run under `client_min_messages = debug1` shows which mode
 /// served it.
 fn choose_filtered_mode(
-    index: pg_sys::Relation,
+    index: Index,
     meta: &MetaPage,
     pred: &Predicate,
 ) -> ScanMode {
@@ -1080,7 +1106,7 @@ fn choose_filtered_mode(
         );
         return forced;
     }
-    let est = unsafe { estimate_fraction(index, meta, pred.point()) };
+    let est = estimate_fraction(index, meta, pred.point());
     let threshold = MODE_L_THRESHOLD.get();
     let mode = if est <= threshold {
         ScanMode::L
@@ -1103,8 +1129,8 @@ fn choose_filtered_mode(
 ///
 /// # Safety
 /// `index` is an open, filtered, clustered index of `meta`.
-unsafe fn estimate_fraction(
-    index: pg_sys::Relation,
+fn estimate_fraction(
+    index: Index,
     meta: &MetaPage,
     point: Option<i64>,
 ) -> f64 {
@@ -1114,7 +1140,7 @@ unsafe fn estimate_fraction(
         // unselective, the mode that degrades gracefully.
         1.0
     } else if let Some(value) = point {
-        // The CURRENT on-disk insert counter, not the rd_amcache'd
+        // The CURRENT on-disk insert counter, not the cached
         // copy — a long-lived backend's cache never learns
         // about other backends' (or its own) inserts, and the
         // staleness correction must be monotone in the true
@@ -1122,9 +1148,8 @@ unsafe fn estimate_fraction(
         // guarantee (`stats.rs`'s insert-staleness bound). One extra
         // buffered block-0 read per FILTERED scan only, alongside the
         // stats-page read this branch already pays.
-        let inserted =
-            unsafe { metapage::read_inserted_count_fresh(index) };
-        unsafe { stats::read(index, meta.stats_start) }
+        let inserted = metapage::read_inserted_count_fresh(index);
+        stats::read(index, meta.stats_start)
             .estimate_fraction(value, inserted)
     } else {
         // The sketch only knows equality: a wider interval is assumed
@@ -1139,12 +1164,12 @@ unsafe fn estimate_fraction(
 ///
 /// # Safety
 /// As [`estimate_fraction`].
-pub(crate) unsafe fn planned_filtered_mode(
-    index: pg_sys::Relation,
+pub(crate) fn planned_filtered_mode(
+    index: Index,
     meta: &MetaPage,
     value: i64,
 ) -> (bool, f64) {
-    let est = unsafe { estimate_fraction(index, meta, Some(value)) };
+    let est = estimate_fraction(index, meta, Some(value));
     let mode = match parse_forced_scan_mode() {
         Ok(Some(forced)) => forced,
         _ if est <= MODE_L_THRESHOLD.get() => ScanMode::L,
@@ -1165,368 +1190,157 @@ pub(crate) unsafe fn planned_filtered_mode(
 /// stores no per-record data at all): NULL filter values never match;
 /// text values compare by hash, with the executor recheck discarding
 /// any collision (module docstring).
-unsafe fn exact_scan_all(
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+fn exact_scan_all(
+    heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     filter: &FilterState,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    unsafe {
-        if matches!(filter, FilterState::MatchNothing) {
-            return Vec::new();
-        }
-        #[cfg(not(feature = "pg19"))]
-        let sscan = pg_sys::table_beginscan(
-            heap,
-            snapshot,
-            0,
-            std::ptr::null_mut(),
-        );
-        // PG19 adds a `ScanOptions` mask; `SO_NONE` keeps the pre-19
-        // behaviour.
-        #[cfg(feature = "pg19")]
-        let sscan = pg_sys::table_beginscan(
-            heap,
-            snapshot,
-            0,
-            std::ptr::null_mut(),
-            pg_sys::ScanOptions::SO_NONE,
-        );
-        let slot =
-            pg_sys::table_slot_create(heap, std::ptr::null_mut());
-
-        let mut out = Vec::new();
-        while pg_sys::table_scan_getnextslot(
-            sscan,
-            pg_sys::ScanDirection::ForwardScanDirection,
-            slot,
-        ) {
-            if let FilterState::Match(pred) = filter {
-                let mut fisnull = false;
-                let fdatum = pg_sys::slot_getattr(
-                    slot,
-                    meta.filter_heap_attnum as i32,
-                    &mut fisnull,
-                );
-                if fisnull
-                    || !pred.matches(
-                        meta.filter_kind.datum_to_value(fdatum),
-                    )
-                {
-                    continue;
-                }
-            }
-            let mut isnull = false;
-            let datum = pg_sys::slot_getattr(
-                slot,
-                meta.heap_attnum as i32,
-                &mut isnull,
-            );
-            if !isnull {
-                let vector = crate::am::parse_vector(datum);
-                let dist =
-                    exact_distance(meta.metric, query, &vector);
-                out.push(((*slot).tts_tid, dist));
-            }
-        }
-
-        pg_sys::ExecDropSingleTupleTableSlot(slot);
-        pg_sys::table_endscan(sscan);
-
-        // `total_cmp`, not `partial_cmp().expect(...)`: a NaN
-        // distance — reachable from an engineered query vector
-        // containing `Inf`/`-Inf` (finite `f32` inputs can still
-        // combine into a NaN distance, e.g. `Inf - Inf` inside a
-        // squared-L2 sum) — must never abort the whole scan.
-        // `total_cmp` gives every `f32` a real total order (NaN sorts
-        // as the single largest value, per IEEE 754's totalOrder
-        // predicate), so a NaN-scored row simply sorts last — never
-        // higher-ranked than a genuinely-scored one, and trivially
-        // dropped by any `LIMIT`/rescore-pool cut same as an ordinary
-        // low-ranked candidate.
-        out.sort_by(|a, b| a.1.total_cmp(&b.1));
-        out
+    if matches!(filter, FilterState::MatchNothing) {
+        return Vec::new();
     }
+    let mut scan = heap.seq_scan();
+    let mut out = Vec::new();
+    while let Some(row) = scan.next() {
+        if let FilterState::Match(pred) = filter {
+            let value = row.filter_value(
+                meta.filter_heap_attnum,
+                meta.filter_kind,
+            );
+            if !value.is_some_and(|value| pred.matches(value)) {
+                continue;
+            }
+        }
+        if let Some(vector) = row.vector(meta.heap_attnum) {
+            out.push((
+                row.tid(),
+                exact_distance(meta.metric, query, &vector),
+            ));
+        }
+    }
+
+    // `total_cmp`, not `partial_cmp().expect(...)`: a NaN distance —
+    // reachable from an engineered query vector containing
+    // `Inf`/`-Inf` (finite `f32` inputs can still combine into a NaN
+    // distance, e.g. `Inf - Inf` inside a squared-L2 sum) — must
+    // never abort the whole scan. `total_cmp` gives every `f32` a
+    // real total order (NaN sorts as the single largest value, per
+    // IEEE 754's totalOrder predicate), so a NaN-scored row simply
+    // sorts last — never higher-ranked than a genuinely-scored one,
+    // and trivially dropped by any `LIMIT`/rescore-pool cut same as
+    // an ordinary low-ranked candidate.
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out
 }
 
 // ---------------------------------------------------------------------------
 // Clustered scans (mode H / mode L)
 // ---------------------------------------------------------------------------
 
-/// The flat per-entry stride of the cached directory payload
-/// (`metapage::AmCache`'s trailing bytes): `dim` centroid f32s + a
-/// `u32` list-head block number. Deliberately EXCLUDES the on-page
-/// entry's trailing `list_count` (`pages::dir_entry_size` = this +
-/// 4), which no scan path reads — and the on-page layout leads with
-/// exactly these `stride` bytes, so the fill path copies each entry
-/// contiguously.
-fn cached_dir_stride(dim: usize) -> usize {
-    dim * 4 + 4
-}
-
-/// A borrowed view over the `rd_amcache` flat directory payload — see
-/// [`metapage::AmCache`] for the layout and the staleness-safety
-/// argument. The pointers stay valid until this backend next
-/// processes invalidations: the first lock it takes on a relation in
-/// its transaction, a TOAST fetch included, can free `rd_amcache`.
-/// Use the view before any such step and call [`cached_directory`]
-/// again after one.
-pub(crate) struct CachedDirectory {
-    base: *const u8,
-    /// The rotated centroids: `n_lists` slots of `padded` f32, the
-    /// first `n_entries` filled.
-    rotated: *const f32,
-    pub(crate) n_entries: usize,
-    dim: usize,
-    padded: usize,
-}
-
-impl CachedDirectory {
-    /// Entry `i`'s centroid. Alignment: the payload base is
-    /// MAXALIGN'd (`MemoryContextAlloc`) plus `size_of::<AmCache>()`
-    /// (a multiple of 8 — `MetaPage` holds a `u64`), and the stride
-    /// is a multiple of 4, so every centroid span is f32-aligned.
-    pub(crate) unsafe fn centroid(
-        &self,
-        i: usize,
-    ) -> &[f32] {
-        debug_assert!(i < self.n_entries);
-        unsafe {
-            std::slice::from_raw_parts(
-                self.base.add(i * cached_dir_stride(self.dim))
-                    as *const f32,
-                self.dim,
-            )
-        }
-    }
-
-    /// Entry `i`'s rotated centroid `P^T c`, `D` floats: what the
-    /// per-list query prep subtracts.
-    pub(crate) unsafe fn rotated(
-        &self,
-        i: usize,
-    ) -> &[f32] {
-        debug_assert!(i < self.n_entries);
-        unsafe {
-            std::slice::from_raw_parts(
-                self.rotated.add(i * self.padded),
-                self.padded,
-            )
-        }
-    }
-
-    pub(crate) unsafe fn list_head(
-        &self,
-        i: usize,
-    ) -> pg_sys::BlockNumber {
-        unsafe {
-            std::ptr::read_unaligned(
-                self.base.add(
-                    i * cached_dir_stride(self.dim) + self.dim * 4,
-                ) as *const u32,
-            )
-        }
-    }
-}
-
-/// Returns the centroid directory as a flat, backend-cached view —
-/// reading and parsing the directory's page chain only on the FIRST
-/// clustered scan per relcache lifetime (this used to happen on EVERY
-/// query — at 1M x 768d that's ~3MB of locked page reads plus one
-/// `Vec` allocation per centroid, per query). The fill path replaces
-/// the metapage-only `rd_amcache` payload `metapage::read` installed
-/// with a combined metapage+directory allocation (same `rd_indexcxt`
-/// context) and frees the old one.
-pub(crate) unsafe fn cached_directory(
-    index: pg_sys::Relation,
+/// The centroid directory, read from its page chain on the first
+/// clustered scan per relcache lifetime and cached
+/// ([`super::cache`]); this used to happen on every query: at 1M x
+/// 768d that's ~3MB of locked page reads per query.
+pub(crate) fn cached_directory(
+    index: Index,
     meta: &MetaPage,
-) -> CachedDirectory {
-    unsafe {
-        let dim = meta.dim as usize;
-        let padded = rotation::padded_dim(dim);
-        let header = std::mem::size_of::<metapage::AmCache>();
-        let stride = cached_dir_stride(dim);
-        // checked_mul/checked_add, not a plain `*`/`+`:
-        // `meta.n_lists` is bounded by `metapage::read`'s own
-        // validation by the time it reaches here, but this allocation
-        // is the one place a bound miss anywhere upstream would turn
-        // straight into an out-of-bounds/wildly-oversized `palloc` —
-        // fail with a clear corruption error instead of wrapping into
-        // an undersized buffer (or panicking with a generic overflow
-        // message) on any platform/build. The rotated centroids sit
-        // after the directory entries, at a fixed offset.
-        let overflow = || -> ! {
+) -> Rc<Directory> {
+    if let Some(directory) = cache::directory(index) {
+        return directory;
+    }
+    let dim = meta.dim as usize;
+    let padded = rotation::padded_dim(dim);
+    // Bounded by `metapage::read`'s validation, but the one place a
+    // bound missed upstream would turn into a wildly oversized
+    // allocation: a clear corruption error instead.
+    let n_lists = meta.n_lists as usize;
+    if n_lists.checked_mul(dim + padded).is_none() {
+        crate::errors::corrupt!(
+            index,
+            "pg_cubelet: corrupt metapage — directory allocation \
+             size overflows (n_lists {}, dim {dim})",
+            meta.n_lists
+        );
+    }
+    let Ok(mut directory) =
+        Directory::try_with_capacity(dim, padded, n_lists)
+    else {
+        crate::errors::SqlError::new(
+            pgrx::PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
+            format!(
+                "pg_cubelet: out of memory for the centroid \
+                 directory of index \"{}\" ({} lists of {dim} \
+                 dimensions)",
+                index.name(),
+                meta.n_lists
+            ),
+        )
+        .hint(format!(
+            "free memory, or lower n_lists (ALTER INDEX ... SET \
+             (n_lists = ...)) and run {}",
+            crate::errors::reindex_hint(index)
+        ))
+        .raise()
+    };
+    // `P^T c` for every entry, once per relcache lifetime: a rebuild
+    // with another seed is a new relfilenode, which drops the cache.
+    let rotation = Rotation::new(meta.seed, dim);
+
+    let max_hops = metapage::max_chain_hops(index);
+    let mut hops = 0u64;
+    let mut block = meta.centroid_dir_start;
+    while block != INVALID_BLOCK {
+        pgrx::check_for_interrupts();
+        hops += 1;
+        if hops > max_hops {
             crate::errors::corrupt!(
                 index,
-                "pg_cubelet: corrupt metapage — directory \
-                 allocation size overflows (n_lists {}, dim {dim})",
-                meta.n_lists
-            )
-        };
-        let n_lists = meta.n_lists as usize;
-        let rotated_off = n_lists
-            .checked_mul(stride)
-            .and_then(|body| body.checked_add(header))
-            .unwrap_or_else(|| overflow());
-        let total = n_lists
-            .checked_mul(padded * 4)
-            .and_then(|rotated| rotated.checked_add(rotated_off))
-            .unwrap_or_else(|| overflow());
-
-        // A relcache invalidation frees `rd_amcache`, and the first
-        // lock this backend takes on a relation in its transaction
-        // processes pending ones: `aminsert` decoding a TOASTed
-        // vector between its `metapage::read` and here is one. Read
-        // block 0 again rather than assume the cache survived.
-        // Nothing it holds changes without a rebuild, which our lock
-        // rules out.
-        let mut cache = (*index).rd_amcache as *mut metapage::AmCache;
-        if cache.is_null() {
-            metapage::read(index);
-            cache = (*index).rd_amcache as *mut metapage::AmCache;
+                "pg_cubelet: centroid directory chain exceeds the \
+                 relation's own block count — cyclic or corrupt \
+                 chain"
+            );
         }
-        assert!(
-            !cache.is_null(),
-            "pg_cubelet: metapage cache missing after a metapage \
-             read"
-        ); // internal
-        if (*cache).dir_entries > 0 {
-            return CachedDirectory {
-                base: (cache as *const u8).add(header),
-                rotated: (cache as *const u8).add(rotated_off)
-                    as *const f32,
-                n_entries: (*cache).dir_entries as usize,
-                dim,
-                padded,
-            };
-        }
-
-        // Huge: the rotated centroids make the payload `n_lists *
-        // (dim + D)` floats, which a very large directory can
-        // push past `MaxAllocSize` (1 GB).
-        let fresh = pg_sys::MemoryContextAllocHuge(
-            (*index).rd_indexcxt,
-            total,
-        ) as *mut metapage::AmCache;
-        let mut out = (fresh as *mut u8).add(header);
-        let mut n_entries: usize = 0;
-
-        let max_hops = metapage::max_chain_hops(index);
-        let mut hops = 0u64;
-        let mut block = meta.centroid_dir_start;
-        while block != INVALID_BLOCK {
-            pgrx::check_for_interrupts();
-            hops += 1;
-            if hops > max_hops {
-                crate::errors::corrupt!(
-                    index,
-                    "pg_cubelet: centroid directory chain exceeds \
-                     the relation's own block count — cyclic or \
-                     corrupt chain"
-                );
-            }
-            let buffer = pg_sys::ReadBufferExtended(
-                index,
-                pg_sys::ForkNumber::MAIN_FORKNUM,
-                block,
-                pg_sys::ReadBufferMode::RBM_NORMAL,
-                std::ptr::null_mut(),
-            );
-            pg_sys::LockBuffer(
-                buffer,
-                pg_sys::BUFFER_LOCK_SHARE as _,
-            );
-            let page = pg_sys::BufferGetPage(buffer);
-            let contents = pg_sys::PageGetContents(page) as *const u8;
-            let buf = std::slice::from_raw_parts(
-                contents,
-                metapage::usable_page_bytes(),
-            );
-
-            let dir_page = match pages::DirPage::parse(buf, dim) {
+        let page = index.read(block, Lock::Share);
+        let dir_page =
+            match pages::DirPage::parse(page.contents(), dim) {
                 Ok(dir_page) => dir_page,
                 Err(problem) => {
-                    // Unlock/release BEFORE erroring (matches
-                    // `metapage::read`'s own unknown-version branch):
-                    // an `error!()` raised while holding this
-                    // buffer's lock/pin leaves it for the resource
-                    // owner to force-release at abort instead.
-                    pg_sys::UnlockReleaseBuffer(buffer);
+                    drop(page);
                     crate::errors::corrupt!(
                         index,
                         "pg_cubelet: corrupt directory page at \
                          block {block} — {problem}"
-                    );
+                    )
                 }
             };
-            let next_block = dir_page.next_block;
-            for i in 0..dir_page.n_entries {
-                if n_entries >= meta.n_lists as usize {
-                    pg_sys::UnlockReleaseBuffer(buffer);
-                    crate::errors::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt centroid directory — \
-                         more entries across its pages than the \
-                         metapage's n_lists ({})",
-                        meta.n_lists
-                    );
-                }
-                // The on-page entry leads with exactly the flat
-                // layout's bytes (centroid f32s +
-                // list head) — one contiguous copy.
-                std::ptr::copy_nonoverlapping(
-                    dir_page.entry(i).as_ptr(),
-                    out,
-                    stride,
-                );
-                out = out.add(stride);
-                n_entries += 1;
-            }
-
-            pg_sys::UnlockReleaseBuffer(buffer);
-            block = next_block;
-        }
-
-        // `P^T c` for every entry, once per relcache lifetime: a
-        // rebuild with another seed is a new relfilenode,
-        // which resets this cache (module docs of
-        // `metapage::AmCache`). The region is zeroed first so
-        // every f32 slice handed out below is initialised.
-        let rotated = (fresh as *mut u8).add(rotated_off) as *mut f32;
-        std::ptr::write_bytes(rotated, 0, n_lists * padded);
-        let rotation = Rotation::new(meta.seed, dim);
-        let entries = (fresh as *const u8).add(header);
-        for i in 0..n_entries {
-            let centroid = std::slice::from_raw_parts(
-                entries.add(i * stride) as *const f32,
-                dim,
+        if directory.n_entries() + dir_page.n_entries > n_lists {
+            drop(page);
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt centroid directory — more \
+                 entries across its pages than the metapage's \
+                 n_lists ({})",
+                meta.n_lists
             );
-            let target = std::slice::from_raw_parts_mut(
-                rotated.add(i * padded),
-                padded,
+        }
+        for i in 0..dir_page.n_entries {
+            let entry = dir_page.entry(i);
+            directory.push(
+                entry[..dim * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&f| f32::from_le_bytes(f)),
+                dir_page.list_head(i),
+                |centroid, out| rotation.apply_into(centroid, out),
             );
-            rotation.apply_into(centroid, target);
         }
-
-        std::ptr::write(
-            fresh,
-            metapage::AmCache {
-                meta: (*cache).meta,
-                dir_entries: n_entries as u32,
-            },
-        );
-        pg_sys::pfree(cache as *mut std::ffi::c_void);
-        (*index).rd_amcache = fresh as *mut std::ffi::c_void;
-
-        CachedDirectory {
-            base: (fresh as *const u8).add(header),
-            rotated: rotated as *const f32,
-            n_entries,
-            dim,
-            padded,
-        }
+        block = dir_page.next_block;
     }
+
+    let directory = Rc::new(directory);
+    cache::put_directory(index, directory.clone());
+    directory
 }
 
 /// The estimator's per-scan state: the query as the metric scores it,
@@ -1690,8 +1504,8 @@ pub(crate) fn kernel_for_scan() -> Kernel {
 /// block none of whose records passes is not scored at all). When
 /// `None`, the filter arrays are never read (an unfiltered scan pays
 /// nothing for them, whether or not they exist).
-unsafe fn scan_list(
-    index: pg_sys::Relation,
+fn scan_list(
+    index: Index,
     head_block: pg_sys::BlockNumber,
     meta: &MetaPage,
     scoring: &Scoring<'_>,
@@ -1699,96 +1513,54 @@ unsafe fn scan_list(
     buf: &mut CandBuf,
     counters: &mut ScanCounters,
 ) {
-    unsafe {
-        // Worked out once per list: every page of an index has the
-        // same geometry. A width the metapage validation let
-        // through cannot fail it.
-        let geometry = match Geometry::checked(
-            meta.code_bytes(),
-            meta.has_filter(),
-        ) {
+    // Worked out once per list: every page of an index has the same
+    // geometry. A width the metapage validation let through cannot
+    // fail it.
+    let geometry =
+        match Geometry::checked(meta.code_bytes(), meta.has_filter())
+        {
             Ok(geometry) => geometry,
-            Err(problem) => {
-                crate::errors::corrupt!(
-                    index,
-                    "pg_cubelet: corrupt metapage — {problem}"
-                )
-            }
-        };
-        let max_hops = metapage::max_chain_hops(index);
-        let mut hops = 0u64;
-        let mut block = head_block;
-        while block != INVALID_BLOCK {
-            // A corrupt/cyclic chain must ERROR, not spin the backend
-            // forever inside an uninterruptible loop —
-            // `check_for_interrupts()` keeps a long (bounded, but
-            // possibly slow against a huge index) walk cancellable,
-            // and the hop count itself is the hard backstop for an
-            // actually-cyclic chain.
-            pgrx::check_for_interrupts();
-            hops += 1;
-            if hops > max_hops {
-                crate::errors::corrupt!(
-                    index,
-                    "pg_cubelet: list page chain exceeds the \
-                     relation's own block count — cyclic or corrupt \
-                     chain"
-                );
-            }
-            let buffer = pg_sys::ReadBufferExtended(
+            Err(problem) => crate::errors::corrupt!(
                 index,
-                pg_sys::ForkNumber::MAIN_FORKNUM,
-                block,
-                pg_sys::ReadBufferMode::RBM_NORMAL,
-                std::ptr::null_mut(),
+                "pg_cubelet: corrupt metapage — {problem}"
+            ),
+        };
+    let max_hops = metapage::max_chain_hops(index);
+    let mut hops = 0u64;
+    let mut block = head_block;
+    while block != INVALID_BLOCK {
+        // A corrupt/cyclic chain must ERROR, not spin the backend
+        // forever inside an uninterruptible loop —
+        // `check_for_interrupts()` keeps a long (bounded, but
+        // possibly slow against a huge index) walk cancellable, and
+        // the hop count itself is the hard backstop for an
+        // actually-cyclic chain.
+        pgrx::check_for_interrupts();
+        hops += 1;
+        if hops > max_hops {
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: list page chain exceeds the relation's \
+                 own block count — cyclic or corrupt chain"
             );
-            pg_sys::LockBuffer(
-                buffer,
-                pg_sys::BUFFER_LOCK_SHARE as _,
-            );
-            let page = pg_sys::BufferGetPage(buffer);
-            let contents = pg_sys::PageGetContents(page) as *const u8;
-            let bytes = std::slice::from_raw_parts(
-                contents,
-                metapage::usable_page_bytes(),
-            );
-
-            let list_page =
-                match ListPage::parse_with(bytes, &geometry) {
-                    Ok(list_page) => list_page,
-                    Err(problem) => {
-                        pg_sys::UnlockReleaseBuffer(buffer);
-                        crate::errors::corrupt!(
-                            index,
-                            "pg_cubelet: corrupt list page at block \
-                             {block} — {problem}"
-                        );
-                    }
-                };
-            let next_block = list_page.next_block;
-            blockscan::scan_page(
-                &list_page, scoring, filter, buf, counters,
-            );
-            pg_sys::UnlockReleaseBuffer(buffer);
-            block = next_block;
         }
-    }
-}
-
-/// `table_index_fetch_begin`; PG19 adds a `ScanOptions` mask,
-/// `SO_NONE` keeps the pre-19 behaviour.
-unsafe fn index_fetch_begin(
-    heap: pg_sys::Relation
-) -> *mut pg_sys::IndexFetchTableData {
-    unsafe {
-        #[cfg(not(feature = "pg19"))]
-        let fetch = pg_sys::table_index_fetch_begin(heap);
-        #[cfg(feature = "pg19")]
-        let fetch = pg_sys::table_index_fetch_begin(
-            heap,
-            pg_sys::ScanOptions::SO_NONE,
+        let page = index.read(block, Lock::Share);
+        let list_page =
+            match ListPage::parse_with(page.contents(), &geometry) {
+                Ok(list_page) => list_page,
+                Err(problem) => {
+                    drop(page);
+                    crate::errors::corrupt!(
+                        index,
+                        "pg_cubelet: corrupt list page at block \
+                         {block} — {problem}"
+                    )
+                }
+            };
+        blockscan::scan_page(
+            &list_page, scoring, filter, buf, counters,
         );
-        fetch
+        block = list_page.next_block;
     }
 }
 
@@ -1807,145 +1579,38 @@ pub(crate) fn tid_of(
     }
 }
 
-/// Fetches the indexed vector column of the heap tuple at `tid` (its
-/// currently-visible version under `snapshot`) into `out`, returning
-/// `false` if it's gone (concurrently deleted, or a stale/dead
-/// candidate — a stale index entry is simply dropped from the result
-/// set, exactly how a live index's own visibility check would
-/// behave).
-///
-/// The rescore loop is the scan's dominant cost (measured:
-/// ~27.6us per fetched candidate at 768d, linear in the pool size,
-/// dwarfing the code scan) — so this path allocates NOTHING per
-/// fetch: the vector is copied into the caller's reusable `out`
-/// scratch (replacing a fresh 3KB `Vec` per candidate via
-/// `parse_vector`), and a detoasted copy (768d vectors exceed the
-/// TOAST threshold, so most fetches decompress into a fresh palloc)
-/// is `pfree`d immediately instead of accumulating pool-size x 3KB of
-/// dead memory per query in the scan's context.
-unsafe fn fetch_vector_into(
-    fetch: *mut pg_sys::IndexFetchTableData,
-    slot: *mut pg_sys::TupleTableSlot,
-    snapshot: pg_sys::Snapshot,
-    tid: pg_sys::ItemPointerData,
-    heap_attnum: i16,
-    out: &mut [f32],
-) -> bool {
-    unsafe {
-        let mut tid_mut = tid;
-        let mut call_again = false;
-        let mut all_dead = false;
-        let found = pg_sys::table_index_fetch_tuple(
-            fetch,
-            &mut tid_mut,
-            snapshot,
-            slot,
-            &mut call_again,
-            &mut all_dead,
-        );
-        if !found {
-            return false;
-        }
-        let mut isnull = false;
-        let datum = pg_sys::slot_getattr(
-            slot,
-            heap_attnum as i32,
-            &mut isnull,
-        );
-        if isnull {
-            return false;
-        }
-        let orig = datum.cast_mut_ptr::<pg_sys::varlena>();
-        let v = pg_sys::pg_detoast_datum(orig);
-        let base = v as *const u8;
-        // Same pgvector `vector` layout as `am::parse_vector`:
-        // varlena header (4B), int16 dim, int16 unused, then
-        // dim f32s.
-        let vdim = std::ptr::read_unaligned(base.add(4) as *const i16)
-            as usize;
-        if vdim != out.len() {
-            // A same-column heap value can't legitimately differ from
-            // the index's dimension (typmod-enforced) — corrupt data
-            // deserves an error, not a silent skip that reads as
-            // "deleted row". The row is at fault, not the index, so
-            // the hint names the row: the version found (`tid_mut`),
-            // not the HOT chain's root, whose ctid may name no row.
-            let heap = pgrx::PgRelation::from_pg((*fetch).rel);
-            let table = pgrx::spi::quote_qualified_identifier(
-                heap.namespace(),
-                heap.name(),
-            );
-            let (block, offset) =
-                pgrx::itemptr::item_pointer_get_both(tid_mut);
-            crate::errors::bad_data(format!(
-                "pg_cubelet: heap tuple ({block},{offset}) of \
-                 {table} has vector dimension {vdim}, the index {}",
-                out.len()
-            ))
-            .hint(format!(
-                "inspect the row (its ctid as of this statement; an \
-                 update since moves it): SELECT * FROM {table} \
-                 WHERE ctid = '({block},{offset})'"
-            ))
-            .raise();
-        }
-        std::ptr::copy_nonoverlapping(
-            base.add(8),
-            out.as_mut_ptr() as *mut u8,
-            out.len() * 4,
-        );
-        if !std::ptr::eq(v, orig) {
-            pg_sys::pfree(v as *mut std::ffi::c_void);
-        }
-        true
-    }
-}
-
 /// Exact-rescores `tids` from the heap (visibility check included — a
 /// vanished tuple just drops out) and returns them sorted by true
 /// distance.
-unsafe fn rescore_and_sort(
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+fn rescore_and_sort(
+    heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     tids: impl Iterator<Item = pg_sys::ItemPointerData>,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    unsafe {
-        let fetch = index_fetch_begin(heap);
-        let slot =
-            pg_sys::table_slot_create(heap, std::ptr::null_mut());
-        // One scratch for the whole rescore (see
-        // `fetch_vector_into`).
-        let mut scratch = vec![0f32; meta.dim as usize];
-        let mut rescored = Vec::new();
-        for tid in tids {
-            // A batch is up to a pool of heap fetches, and an
-            // iterative scan runs several per
-            // `amgettuple`: stay cancellable.
-            pgrx::check_for_interrupts();
-            if fetch_vector_into(
-                fetch,
-                slot,
-                snapshot,
+    let mut fetch = heap.fetch();
+    // One scratch for the whole rescore: a fetch allocates nothing
+    // (`heap::Fetch::vector_into`).
+    let mut scratch = vec![0f32; meta.dim as usize];
+    let mut rescored = Vec::new();
+    for tid in tids {
+        // A batch is up to a pool of heap fetches, and an iterative
+        // scan runs several per `amgettuple`: stay cancellable.
+        pgrx::check_for_interrupts();
+        if fetch.vector_into(tid, meta.heap_attnum, &mut scratch) {
+            rescored.push((
                 tid,
-                meta.heap_attnum,
-                &mut scratch,
-            ) {
-                let dist =
-                    exact_distance(meta.metric, query, &scratch);
-                rescored.push((tid, dist));
-            }
+                exact_distance(meta.metric, query, &scratch),
+            ));
         }
-        pg_sys::ExecDropSingleTupleTableSlot(slot);
-        pg_sys::table_index_fetch_end(fetch);
-
-        // See `exact_scan_all`'s own comment: `total_cmp`, never
-        // `partial_cmp().expect(...)` — a NaN exact distance sorts
-        // last, not an aborted scan.
-        rescored.sort_by(|a, b| a.1.total_cmp(&b.1));
-        rescored
     }
+    drop(fetch);
+
+    // See `exact_scan_all`'s own comment: `total_cmp`, never
+    // `partial_cmp().expect(...)` — a NaN exact distance sorts
+    // last, not an aborted scan.
+    rescored.sort_by(|a, b| a.1.total_cmp(&b.1));
+    rescored
 }
 
 /// The progressive rescore of `cands` (sorted by estimate): the heap
@@ -1954,76 +1619,63 @@ unsafe fn rescore_and_sort(
 /// distances, nearest first. The early stop compares keys, which for
 /// L2 are squared distances (`exact_key`), so `tau` and a candidate's
 /// bound are in one unit.
-unsafe fn rescore_candidates(
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+fn rescore_candidates(
+    heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     cands: &[Candidate],
     plan: &Plan,
     prune: bool,
 ) -> (blockscan::Outcome, Vec<(pg_sys::ItemPointerData, f32)>) {
-    unsafe {
-        let fetch = index_fetch_begin(heap);
-        let slot =
-            pg_sys::table_slot_create(heap, std::ptr::null_mut());
-        // One scratch for the whole rescore (see
-        // `fetch_vector_into`).
-        let mut scratch = vec![0f32; meta.dim as usize];
-        let outcome = blockscan::rescore_progressive(
-            cands,
-            plan,
-            prune,
-            &mut |c| {
-                // A batch is up to a pool of heap fetches, and an
-                // iterative scan runs several per
-                // `amgettuple`: stay cancellable.
-                pgrx::check_for_interrupts();
-                fetch_vector_into(
-                    fetch,
-                    slot,
-                    snapshot,
+    let mut fetch = heap.fetch();
+    // One scratch for the whole rescore (`heap::Fetch::vector_into`).
+    let mut scratch = vec![0f32; meta.dim as usize];
+    let outcome = blockscan::rescore_progressive(
+        cands,
+        plan,
+        prune,
+        &mut |c| {
+            // A batch is up to a pool of heap fetches, and an
+            // iterative scan runs several per `amgettuple`: stay
+            // cancellable.
+            pgrx::check_for_interrupts();
+            fetch
+                .vector_into(
                     tid_of(c.tid),
                     meta.heap_attnum,
                     &mut scratch,
                 )
                 .then(|| exact_key(meta.metric, query, &scratch))
-            },
-        );
-        pg_sys::ExecDropSingleTupleTableSlot(slot);
-        pg_sys::table_index_fetch_end(fetch);
+        },
+    );
+    drop(fetch);
 
-        let mut rows: Vec<(pg_sys::ItemPointerData, f32)> = outcome
-            .found
-            .iter()
-            .map(|&(i, key)| {
-                (
-                    tid_of(cands[i].tid),
-                    key_to_distance(meta.metric, key),
-                )
-            })
-            .collect();
-        // `nan_last`, never `partial_cmp().expect(...)`: a NaN exact
-        // distance sorts last (whatever its sign), not an aborted
-        // scan. Equal distances (f32 repeats at this scale) go by
-        // TID, so the order does not depend on the order the
-        // candidates were fetched in (the early stop changes it).
-        rows.sort_by(|a, b| {
-            nan_last(a.1, b.1).then_with(|| {
-                pgrx::itemptr::item_pointer_get_both(a.0)
-                    .cmp(&pgrx::itemptr::item_pointer_get_both(b.0))
-            })
-        });
-        (outcome, rows)
-    }
+    let mut rows: Vec<(pg_sys::ItemPointerData, f32)> = outcome
+        .found
+        .iter()
+        .map(|&(i, key)| {
+            (tid_of(cands[i].tid), key_to_distance(meta.metric, key))
+        })
+        .collect();
+    // `nan_last`, never `partial_cmp().expect(...)`: a NaN exact
+    // distance sorts last (whatever its sign), not an aborted
+    // scan. Equal distances (f32 repeats at this scale) go by
+    // TID, so the order does not depend on the order the
+    // candidates were fetched in (the early stop changes it).
+    rows.sort_by(|a, b| {
+        nan_last(a.1, b.1).then_with(|| {
+            pgrx::itemptr::item_pointer_get_both(a.0)
+                .cmp(&pgrx::itemptr::item_pointer_get_both(b.0))
+        })
+    });
+    (outcome, rows)
 }
 
 /// What an iterative mode-H scan carries between `amgettuple` calls:
 /// the lists ranked once on the first call, the position of the next
 /// unprobed one, the probed lists' candidates not yet rescored, and
-/// everything a batch needs. All OWNED: nothing points into the
-/// relcache directory (`rd_amcache` can be reset between calls) and
-/// no buffer stays pinned (`scan_list` releases per page).
+/// everything a batch needs. All OWNED: no buffer stays pinned
+/// (`scan_list` releases per page).
 struct IvfCont {
     meta: MetaPage,
     query: Vec<f32>,
@@ -2083,158 +1735,150 @@ impl IvfCont {
     /// rotates the query and ranks the lists, ready for
     /// [`IvfCont::next_batch`]. `prune` is [`early_stop`] for the
     /// setting `mode` was resolved from.
-    unsafe fn begin(
-        index: pg_sys::Relation,
+    fn begin(
+        index: Index,
         meta: &MetaPage,
         query: Vec<f32>,
         pred: Option<Predicate>,
         mode: IterativeScan,
         prune: bool,
     ) -> Self {
-        unsafe {
-            debug_assert_ne!(
-                mode,
-                IterativeScan::Auto,
-                "the caller resolves `auto`"
-            );
-            // The query's rotation (`P^T q`), the kernel and the prep
-            // buffers: once per scan — never recomputed
-            // per candidate or per list.
-            let scorer = Scorer::new(meta, &query);
+        debug_assert_ne!(
+            mode,
+            IterativeScan::Auto,
+            "the caller resolves `auto`"
+        );
+        // The query's rotation (`P^T q`), the kernel and the prep
+        // buffers: once per scan — never recomputed
+        // per candidate or per list.
+        let scorer = Scorer::new(meta, &query);
 
-            let directory = cached_directory(index, meta);
+        let directory = cached_directory(index, meta);
 
-            // Score ALL centroids exactly — cheap: n_lists is
-            // O(sqrt(row count)), never the full dataset. Empty lists
-            // (`list_head == INVALID_BLOCK`, from build-time k-means
-            // leaving a centroid memberless) are filtered out BEFORE
-            // ranking: they used to be ranked and could consume
-            // `take(nprobe)` slots while contributing zero candidates
-            // — at nprobe=1 an empty list whose centroid happened to
-            // rank first would eat the entire probe budget and return
-            // NOTHING. Filtering first means every probe slot goes to
-            // a list that actually holds records — strictly better
-            // coverage at identical cost. (`nprobe` itself stays a
-            // fraction of the TOTAL directory size, so the probed
-            // FRACTION of real data can only grow.)
-            let mut ranked_lists: Vec<(usize, f32)> = (0..directory
-                .n_entries)
-                .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
-                .map(|i| {
-                    (
-                        i,
-                        exact_distance(
-                            meta.metric,
-                            &query,
-                            directory.centroid(i),
-                        ),
-                    )
-                })
-                .collect();
-            // `total_cmp` (see `exact_scan_all`'s comment): a NaN
-            // centroid distance ranks that centroid last for probing
-            // rather than aborting the scan outright.
-            ranked_lists.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // Score ALL centroids exactly — cheap: n_lists is O(sqrt(row
+        // count)), never the full dataset. Empty lists (`list_head ==
+        // INVALID_BLOCK`, from build-time k-means leaving a centroid
+        // memberless) are filtered out BEFORE ranking: they used to
+        // be ranked and could consume `take(nprobe)` slots while
+        // contributing zero candidates — at nprobe=1 an empty list
+        // whose centroid happened to rank first would eat the entire
+        // probe budget and return NOTHING. Filtering first means
+        // every probe slot goes to a list that actually holds records
+        // — strictly better coverage at identical cost. (`nprobe`
+        // itself stays a fraction of the TOTAL directory size, so the
+        // probed FRACTION of real data can only grow.)
+        let mut ranked_lists: Vec<(usize, f32)> = (0..directory
+            .n_entries())
+            .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
+            .map(|i| {
+                (
+                    i,
+                    exact_distance(
+                        meta.metric,
+                        &query,
+                        directory.centroid(i),
+                    ),
+                )
+            })
+            .collect();
+        // `total_cmp` (see `exact_scan_all`'s comment): a NaN
+        // centroid distance ranks that centroid last for probing
+        // rather than aborting the scan outright.
+        ranked_lists.sort_by(|a, b| a.1.total_cmp(&b.1));
 
-            let nprobe = effective_nprobe(
-                meta,
-                directory.n_entries,
-                pred.is_some(),
-                mode != IterativeScan::Off,
-            );
-            // `off` never probes past the first `nprobe` lists.
-            let keep = if mode == IterativeScan::Off {
-                nprobe
-            } else {
-                ranked_lists.len()
-            };
-            let heads = ranked_lists
-                .iter()
-                .take(keep)
-                .map(|&(i, _)| (i as u32, directory.list_head(i)))
-                .collect();
-            IvfCont {
-                meta: *meta,
-                query,
-                scorer,
-                heads,
-                next: 0,
-                n_lists: ranked_lists.len(),
-                kept_all: true,
-                nprobe,
-                pred,
-                pool: effective_pool(meta, pred.is_some()),
-                cap: max_scan_tuples(),
-                rescored: 0,
-                past_first: false,
-                cands: Vec::new(),
-                rescored_upto: 0,
-                strict: mode == IterativeScan::StrictOrder,
-                last_dist: f32::NEG_INFINITY,
-                bounded: mode == IterativeScan::Off,
-                prune,
-                skip: Vec::new(),
-            }
+        let nprobe = effective_nprobe(
+            meta,
+            directory.n_entries(),
+            pred.is_some(),
+            mode != IterativeScan::Off,
+        );
+        // `off` never probes past the first `nprobe` lists.
+        let keep = if mode == IterativeScan::Off {
+            nprobe
+        } else {
+            ranked_lists.len()
+        };
+        let heads = ranked_lists
+            .iter()
+            .take(keep)
+            .map(|&(i, _)| (i as u32, directory.list_head(i)))
+            .collect();
+        IvfCont {
+            meta: *meta,
+            query,
+            scorer,
+            heads,
+            next: 0,
+            n_lists: ranked_lists.len(),
+            kept_all: true,
+            nprobe,
+            pred,
+            pool: effective_pool(meta, pred.is_some()),
+            cap: max_scan_tuples(),
+            rescored: 0,
+            past_first: false,
+            cands: Vec::new(),
+            rescored_upto: 0,
+            strict: mode == IterativeScan::StrictOrder,
+            last_dist: f32::NEG_INFINITY,
+            bounded: mode == IterativeScan::Off,
+            prune,
+            skip: Vec::new(),
         }
     }
 
     /// Probes the next `n_lists` lists (RaBitQ-estimated candidates,
     /// with the optional in-loop filter intersection) into
-    /// `cands`. The directory view is fetched afresh here (a
-    /// later `amgettuple` may find `rd_amcache` rebuilt): each list's
+    /// `cands`. The directory is fetched from the cache here (a later
+    /// `amgettuple` may find it evicted and read again): each list's
     /// prep needs its centroid and the cached `P^T c`.
-    unsafe fn probe(
+    fn probe(
         &mut self,
-        index: pg_sys::Relation,
+        index: Index,
         n_lists: usize,
     ) {
-        unsafe {
-            debug_assert!(
-                self.cands.is_empty() && self.rescored_upto == 0
+        debug_assert!(
+            self.cands.is_empty() && self.rescored_upto == 0
+        );
+        let end =
+            self.next.saturating_add(n_lists).min(self.heads.len());
+        let directory = cached_directory(index, &self.meta);
+        let mut buf = if self.bounded {
+            CandBuf::best(self.pool)
+        } else {
+            CandBuf::unbounded()
+        };
+        let mut counters = ScanCounters::default();
+        let filter = self.pred.map(|p| (p.lo, p.hi));
+        for &(list, head) in &self.heads[self.next..end] {
+            debug_assert_ne!(
+                head, INVALID_BLOCK,
+                "empty lists filtered before ranking"
             );
-            let end = self
-                .next
-                .saturating_add(n_lists)
-                .min(self.heads.len());
-            let directory = cached_directory(index, &self.meta);
-            let mut buf = if self.bounded {
-                CandBuf::best(self.pool)
-            } else {
-                CandBuf::unbounded()
-            };
-            let mut counters = ScanCounters::default();
-            let filter = self.pred.map(|p| (p.lo, p.hi));
-            for &(list, head) in &self.heads[self.next..end] {
-                debug_assert_ne!(
-                    head, INVALID_BLOCK,
-                    "empty lists filtered before ranking"
-                );
-                let entry = list as usize;
-                self.scorer.prepare(
-                    list,
-                    directory.centroid(entry),
-                    directory.rotated(entry),
-                );
-                let scoring =
-                    self.scorer.scoring(self.prune && self.bounded);
-                scan_list(
-                    index,
-                    head,
-                    &self.meta,
-                    &scoring,
-                    filter,
-                    &mut buf,
-                    &mut counters,
-                );
-            }
-            self.cands = buf.into_candidates();
-            self.kept_all =
-                self.cands.len() as u64 == counters.scanned;
-            drop_seen(&mut self.cands, &self.skip);
-            record_scan_counters(&counters);
-            record_lists_probed(end - self.next);
-            self.next = end;
+            let entry = list as usize;
+            self.scorer.prepare(
+                list,
+                directory.centroid(entry),
+                directory.rotated(entry),
+            );
+            let scoring =
+                self.scorer.scoring(self.prune && self.bounded);
+            scan_list(
+                index,
+                head,
+                &self.meta,
+                &scoring,
+                filter,
+                &mut buf,
+                &mut counters,
+            );
         }
+        self.cands = buf.into_candidates();
+        self.kept_all = self.cands.len() as u64 == counters.scanned;
+        drop_seen(&mut self.cands, &self.skip);
+        record_scan_counters(&counters);
+        record_lists_probed(end - self.next);
+        self.next = end;
     }
 
     /// Every candidate rescored and every list probed.
@@ -2247,88 +1891,82 @@ impl IvfCont {
     /// candidates of the probed lists by sketch distance
     /// (deepen), or once none are left the best `pool` of the
     /// next `n_lists` lists (widen).
-    unsafe fn next_batch(
+    fn next_batch(
         &mut self,
-        index: pg_sys::Relation,
-        heap: pg_sys::Relation,
-        snapshot: pg_sys::Snapshot,
+        index: Index,
+        heap: Heap,
         n_lists: usize,
     ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-        unsafe {
-            if self.rescored_upto < self.cands.len() {
-                record_scan_deepened();
-            } else {
-                self.probe(index, n_lists);
-            }
-
-            let from = self.rescored_upto;
-            let left = self.cands.len() - from;
-            let mut take = left.min(self.pool);
-            // The first batch is never cut by the cap; a later slice
-            // stops at it.
-            if self.past_first {
-                take = take
-                    .min(self.cap.saturating_sub(self.rescored)
-                        as usize);
-            }
-            self.past_first = true;
-            // Only the slice's membership matters (it is rescored and
-            // re-sorted below), so partition in O(n) rather than
-            // sort. `nan_last`: a NaN estimate lands on the worse
-            // side instead of panicking.
-            if take > 0 && take < left {
-                self.cands[from..]
-                    .select_nth_unstable_by(take - 1, |a, b| {
-                        nan_last(a.est, b.est)
-                    });
-            }
-            // `auto`'s first batch stops its rescore early (module
-            // docs of `blockscan`); `off` and an
-            // iterative scan rescore every slice whole.
-            let prune = self.prune && self.bounded;
-            // An empty probe step (a pushed key rejected every
-            // record) opens no heap fetch.
-            let rows = if take == 0 {
-                record_scan_batch(0);
-                Vec::new()
-            } else {
-                let slice = &mut self.cands[from..from + take];
-                // The early stop walks the slice best estimate first;
-                // a whole slice needs no order.
-                if prune {
-                    slice.sort_by(|a, b| nan_last(a.est, b.est));
-                }
-                let plan = Plan::for_pool(self.pool, ASSUMED_TOP_K);
-                let (outcome, rows) = rescore_candidates(
-                    heap,
-                    snapshot,
-                    &self.meta,
-                    &self.query,
-                    slice,
-                    &plan,
-                    prune,
-                );
-                // The fetched candidates go to the front, in order:
-                // what is left of the slice is what a
-                // deeper batch rescores first.
-                for (to, &at) in outcome.fetched.iter().enumerate() {
-                    slice.swap(to, at);
-                }
-                self.rescored_upto = from + outcome.fetched.len();
-                self.rescored += outcome.fetched.len() as u64;
-                record_scan_batch(outcome.fetched.len() as u64);
-                rows
-            };
-            // A bounded (`off`) batch is the first and only one, and
-            // an `auto` scan carries the candidates it
-            // fetched over to its restart.
-            if !self.bounded && self.rescored_upto == self.cands.len()
-            {
-                self.cands = Vec::new();
-                self.rescored_upto = 0;
-            }
-            rows
+        if self.rescored_upto < self.cands.len() {
+            record_scan_deepened();
+        } else {
+            self.probe(index, n_lists);
         }
+
+        let from = self.rescored_upto;
+        let left = self.cands.len() - from;
+        let mut take = left.min(self.pool);
+        // The first batch is never cut by the cap; a later slice
+        // stops at it.
+        if self.past_first {
+            take = take
+                .min(self.cap.saturating_sub(self.rescored) as usize);
+        }
+        self.past_first = true;
+        // Only the slice's membership matters (it is rescored and
+        // re-sorted below), so partition in O(n) rather than
+        // sort. `nan_last`: a NaN estimate lands on the worse
+        // side instead of panicking.
+        if take > 0 && take < left {
+            self.cands[from..]
+                .select_nth_unstable_by(take - 1, |a, b| {
+                    nan_last(a.est, b.est)
+                });
+        }
+        // `auto`'s first batch stops its rescore early (module
+        // docs of `blockscan`); `off` and an
+        // iterative scan rescore every slice whole.
+        let prune = self.prune && self.bounded;
+        // An empty probe step (a pushed key rejected every
+        // record) opens no heap fetch.
+        let rows = if take == 0 {
+            record_scan_batch(0);
+            Vec::new()
+        } else {
+            let slice = &mut self.cands[from..from + take];
+            // The early stop walks the slice best estimate first;
+            // a whole slice needs no order.
+            if prune {
+                slice.sort_by(|a, b| nan_last(a.est, b.est));
+            }
+            let plan = Plan::for_pool(self.pool, ASSUMED_TOP_K);
+            let (outcome, rows) = rescore_candidates(
+                heap,
+                &self.meta,
+                &self.query,
+                slice,
+                &plan,
+                prune,
+            );
+            // The fetched candidates go to the front, in order:
+            // what is left of the slice is what a
+            // deeper batch rescores first.
+            for (to, &at) in outcome.fetched.iter().enumerate() {
+                slice.swap(to, at);
+            }
+            self.rescored_upto = from + outcome.fetched.len();
+            self.rescored += outcome.fetched.len() as u64;
+            record_scan_batch(outcome.fetched.len() as u64);
+            rows
+        };
+        // A bounded (`off`) batch is the first and only one, and
+        // an `auto` scan carries the candidates it
+        // fetched over to its restart.
+        if !self.bounded && self.rescored_upto == self.cands.len() {
+            self.cands = Vec::new();
+            self.rescored_upto = 0;
+        }
+        rows
     }
 
     /// `strict_order`: drops the rows of a freshly sorted batch that
@@ -2364,48 +2002,43 @@ impl IvfCont {
 /// [`Restart`]; one that drains it starts the `relaxed_order` scan in
 /// [`next_iterative_batch`], unless the batch fetched every record of
 /// every list.
-unsafe fn ivf_first_batch(
+fn ivf_first_batch(
     state: &mut LocalScanState,
-    index: pg_sys::Relation,
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+    index: Index,
+    heap: Heap,
     meta: &MetaPage,
     query: Vec<f32>,
     pred: Option<Predicate>,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    unsafe {
-        let setting = iterative_scan();
-        let mode = match setting {
-            IterativeScan::Auto => IterativeScan::Off,
-            explicit => explicit,
-        };
-        let prune = early_stop(setting, scan_prune());
-        let mut cont =
-            IvfCont::begin(index, meta, query, pred, mode, prune);
-        let mut first =
-            cont.next_batch(index, heap, snapshot, cont.nprobe);
-        if setting == IterativeScan::Auto {
-            // Every record of every list fetched: a restart would
-            // find only the rows returned.
-            let whole = cont.next >= cont.n_lists
-                && cont.kept_all
-                && cont.rescored_upto == cont.cands.len();
-            if !whole {
-                // The candidates the batch fetched sit first in
-                // `cands`.
-                cont.cands.truncate(cont.rescored_upto);
-                state.restart = Some(Box::new(Restart {
-                    query: cont.query,
-                    pred,
-                    fetched: cont.cands,
-                }));
-            }
-        } else if mode != IterativeScan::Off && !cont.exhausted() {
-            cont.settle(&mut first);
-            state.cont = Some(Box::new(cont));
+    let setting = iterative_scan();
+    let mode = match setting {
+        IterativeScan::Auto => IterativeScan::Off,
+        explicit => explicit,
+    };
+    let prune = early_stop(setting, scan_prune());
+    let mut cont =
+        IvfCont::begin(index, meta, query, pred, mode, prune);
+    let mut first = cont.next_batch(index, heap, cont.nprobe);
+    if setting == IterativeScan::Auto {
+        // Every record of every list fetched: a restart would
+        // find only the rows returned.
+        let whole = cont.next >= cont.n_lists
+            && cont.kept_all
+            && cont.rescored_upto == cont.cands.len();
+        if !whole {
+            // The candidates the batch fetched sit first in `cands`.
+            cont.cands.truncate(cont.rescored_upto);
+            state.restart = Some(Box::new(Restart {
+                query: cont.query,
+                pred,
+                fetched: cont.cands,
+            }));
         }
-        first
+    } else if mode != IterativeScan::Off && !cont.exhausted() {
+        cont.settle(&mut first);
+        state.cont = Some(Box::new(cont));
     }
+    first
 }
 
 /// The `relaxed_order` scan an `auto` scan goes on as once the
@@ -2413,26 +2046,24 @@ unsafe fn ivf_first_batch(
 /// the nearest lists again (the first batch kept only its best
 /// candidates), leaves out the candidates the batch fetched, and
 /// counts them against `cubelet.max_scan_tuples`.
-unsafe fn restart_relaxed(
-    index: pg_sys::Relation,
+fn restart_relaxed(
+    index: Index,
     restart: Restart,
 ) -> IvfCont {
-    unsafe {
-        let meta = metapage::read(index);
-        let mut cont = IvfCont::begin(
-            index,
-            &meta,
-            restart.query,
-            restart.pred,
-            IterativeScan::RelaxedOrder,
-            false,
-        );
-        cont.rescored = restart.fetched.len() as u64;
-        cont.past_first = true;
-        cont.skip = restart.fetched.iter().map(|c| c.tid).collect();
-        cont.skip.sort_unstable();
-        cont
-    }
+    let meta = metapage::read(index);
+    let mut cont = IvfCont::begin(
+        index,
+        &meta,
+        restart.query,
+        restart.pred,
+        IterativeScan::RelaxedOrder,
+        false,
+    );
+    cont.rescored = restart.fetched.len() as u64;
+    cont.past_first = true;
+    cont.skip = restart.fetched.iter().map(|c| c.tid).collect();
+    cont.skip.sort_unstable();
+    cont
 }
 
 /// Removes the candidates whose TID is in `seen` (sorted).
@@ -2453,95 +2084,74 @@ fn drop_seen(
 /// cap: the match set is small by the very selectivity estimate that
 /// routed the scan here, and capping it would forfeit the mode's
 /// exactness guarantee.
-unsafe fn mode_l_scan(
-    index: pg_sys::Relation,
-    heap: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
+fn mode_l_scan(
+    index: Index,
+    heap: Heap,
     meta: &MetaPage,
     query: &[f32],
     pred: &Predicate,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    unsafe {
-        let code_bytes = meta.code_bytes();
-        let mut matches: Vec<pg_sys::ItemPointerData> = Vec::new();
-        let max_hops = metapage::max_chain_hops(index);
+    let idx = index;
+    let heads = super::vacuum::read_list_heads(idx, meta);
+    record_lists_probed(
+        heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
+    );
+    let matches = matching_tids(idx, meta, pred, &heads);
+    rescore_and_sort(heap, meta, query, matches.into_iter())
+}
 
-        let heads = super::vacuum::read_list_heads(index, meta);
-        record_lists_probed(
-            heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
-        );
-        for head in heads {
-            let mut block = head;
-            let mut hops = 0u64;
-            while block != INVALID_BLOCK {
-                // See `scan_list`'s identical guard for the
-                // rationale.
-                pgrx::check_for_interrupts();
-                hops += 1;
-                if hops > max_hops {
+/// The TIDs of `heads`' lists whose stored filter value `pred`
+/// matches, in chain order: mode L's candidate set.
+fn matching_tids(
+    index: Index,
+    meta: &MetaPage,
+    pred: &Predicate,
+    heads: &[pg_sys::BlockNumber],
+) -> Vec<pg_sys::ItemPointerData> {
+    let max_hops = metapage::max_chain_hops(index);
+    let mut matches = Vec::new();
+    for &head in heads {
+        let mut block = head;
+        let mut hops = 0u64;
+        while block != INVALID_BLOCK {
+            // See `scan_list`'s identical guard for the rationale.
+            pgrx::check_for_interrupts();
+            hops += 1;
+            if hops > max_hops {
+                crate::errors::corrupt!(
+                    index,
+                    "pg_cubelet: list page chain exceeds the \
+                     relation's own block count — cyclic or corrupt \
+                     chain"
+                );
+            }
+            let page = index.read(block, Lock::Share);
+            let list_page = match ListPage::parse(
+                page.contents(),
+                meta.code_bytes(),
+                meta.has_filter(),
+            ) {
+                Ok(list_page) => list_page,
+                Err(problem) => {
+                    drop(page);
                     crate::errors::corrupt!(
                         index,
-                        "pg_cubelet: list page chain exceeds the \
-                         relation's own block count — cyclic or \
-                         corrupt chain"
-                    );
+                        "pg_cubelet: corrupt list page at block \
+                         {block} — {problem}"
+                    )
                 }
-                let buffer = pg_sys::ReadBufferExtended(
-                    index,
-                    pg_sys::ForkNumber::MAIN_FORKNUM,
-                    block,
-                    pg_sys::ReadBufferMode::RBM_NORMAL,
-                    std::ptr::null_mut(),
-                );
-                pg_sys::LockBuffer(
-                    buffer,
-                    pg_sys::BUFFER_LOCK_SHARE as _,
-                );
-                let page = pg_sys::BufferGetPage(buffer);
-                let contents =
-                    pg_sys::PageGetContents(page) as *const u8;
-                let buf = std::slice::from_raw_parts(
-                    contents,
-                    metapage::usable_page_bytes(),
-                );
-
-                let list_page = match ListPage::parse(
-                    buf,
-                    code_bytes,
-                    meta.has_filter(),
-                ) {
-                    Ok(list_page) => list_page,
-                    Err(problem) => {
-                        pg_sys::UnlockReleaseBuffer(buffer);
-                        crate::errors::corrupt!(
-                            index,
-                            "pg_cubelet: corrupt list page at block \
-                             {block} — {problem}"
-                        );
-                    }
-                };
-                for i in 0..list_page.n {
-                    if !list_page.fnull(i)
-                        && pred.matches(list_page.fval(i))
-                    {
-                        matches.push(tid_of(list_page.tid(i)));
-                    }
+            };
+            for i in 0..list_page.n {
+                if !list_page.fnull(i)
+                    && pred.matches(list_page.fval(i))
+                {
+                    matches.push(tid_of(list_page.tid(i)));
                 }
-                let next_block = list_page.next_block;
-
-                pg_sys::UnlockReleaseBuffer(buffer);
-                block = next_block;
             }
+            block = list_page.next_block;
         }
-
-        rescore_and_sort(
-            heap,
-            snapshot,
-            meta,
-            query,
-            matches.into_iter(),
-        )
     }
+    matches
 }
 
 /// TEST-ONLY (`#[cfg(feature = "pg_test")]` — never in a release
@@ -2553,40 +2163,25 @@ unsafe fn mode_l_scan(
 /// `build::test_overwrite_directory_entry` already uses for a
 /// different field of the same page kind.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_corrupt_directory_n_entries(
-    index: pg_sys::Relation,
+pub(crate) fn test_corrupt_directory_n_entries(
+    index: Index,
     block: pg_sys::BlockNumber,
     n_entries: u32,
 ) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            block,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+    let mut page = index.read(block, Lock::Exclusive);
+    super::buffer::write(
+        index,
+        [(&mut page, super::buffer::Image::Delta)],
         // `n_entries` is the directory page header's second `u32`
         // (right after `next_block`) — see
         // `pages::DIR_HEADER_SIZE`/module docs.
-        std::ptr::copy_nonoverlapping(
-            n_entries.to_le_bytes().as_ptr(),
-            contents.add(4),
-            4,
-        );
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-
-        pg_sys::CacheInvalidateRelcacheByRelid((*index).rd_id);
-    }
+        |[image]| {
+            image.contents_mut()[4..8]
+                .copy_from_slice(&n_entries.to_le_bytes())
+        },
+    );
+    drop(page);
+    index.invalidate_relcache();
 }
 
 #[cfg(test)]

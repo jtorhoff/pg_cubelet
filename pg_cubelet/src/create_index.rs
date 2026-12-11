@@ -2,6 +2,8 @@
 //! call, with the operator class of the metric and the optional
 //! filter column.
 
+#![forbid(unsafe_code)]
+
 use pgrx::{PgRelation, PgSqlErrorCode, prelude::*, spi::Spi};
 
 use crate::{

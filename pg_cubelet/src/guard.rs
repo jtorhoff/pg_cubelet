@@ -20,6 +20,8 @@ pub(crate) struct Caught {
     /// changing anything.
     pub(crate) transient: bool,
     pub(crate) code: PgSqlErrorCode,
+    #[cfg(feature = "pg_test")]
+    pub(crate) hint: Option<String>,
 }
 
 /// The five-character SQLSTATE of `code`.
@@ -56,6 +58,8 @@ impl Caught {
                 report.sql_error_code(),
             )),
             code: report.sql_error_code(),
+            #[cfg(feature = "pg_test")]
+            hint: report.hint().map(str::to_string),
         }
     }
 
@@ -78,6 +82,8 @@ struct Frame {
 /// Starts a subtransaction like plpgsql does for a `BEGIN ...
 /// EXCEPTION` block.
 fn begin() -> Frame {
+    // SAFETY: backend globals, and a subtransaction `end` closes on
+    // this thread.
     unsafe {
         let frame = Frame {
             context: pg_sys::CurrentMemoryContext,
@@ -95,6 +101,8 @@ fn end(
     frame: Frame,
     commit: bool,
 ) {
+    // SAFETY: closes the subtransaction `begin` opened, restoring its
+    // context and resource owner.
     unsafe {
         if commit {
             pg_sys::ReleaseCurrentSubTransaction();
@@ -161,6 +169,8 @@ mod tests {
             message: String::new(),
             transient: false,
             code,
+            #[cfg(feature = "pg_test")]
+            hint: None,
         };
         for missing in [
             PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE,

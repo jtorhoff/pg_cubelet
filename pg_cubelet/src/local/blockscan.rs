@@ -28,6 +28,8 @@
 //! are the rows it fetched, in exact order. It ends at the latest
 //! when the buffer is spent (the cap).
 
+#![forbid(unsafe_code)]
+
 use super::{
     kernel::Kernel,
     metric::Metric,

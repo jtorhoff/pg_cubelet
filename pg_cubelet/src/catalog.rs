@@ -6,6 +6,8 @@
 //! a dynamic SQL string via
 //! `pgrx::spi::quote_identifier`/`quote_qualified_identifier`.
 
+#![forbid(unsafe_code)]
+
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
 /// One live (non-dropped) column of a table, as seen by

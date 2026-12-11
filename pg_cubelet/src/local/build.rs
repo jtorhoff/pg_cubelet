@@ -9,10 +9,10 @@
 //! - remaining blocks: each list's page chain, lists in order
 //!   `0..n_lists`, empty lists contributing zero pages.
 //!
-//! This relies on `ReadBufferExtended(index, forknum, P_NEW, ...)`
-//! handing out strictly sequential block numbers for a relation with
-//! no concurrent writers — true here: `ambuild` runs under the
-//! exclusive lock `CREATE INDEX`/`REINDEX` already holds on a
+//! This relies on `Index::extend_unshared` handing out strictly
+//! sequential block numbers for a relation with no concurrent
+//! writers — true here: `ambuild` runs under
+//! the exclusive lock `CREATE INDEX`/`REINDEX` already holds on a
 //! brand-new (zero-page) index relation. That determinism is what
 //! lets the centroid directory's `list_head` pointers be computed
 //! once, arithmetically, before any list page exists — no second "
@@ -34,7 +34,7 @@
 //! the bar here.
 
 use std::borrow::Cow;
-use std::{ffi::c_void, thread};
+use std::thread;
 
 use pgrx::prelude::*;
 
@@ -44,6 +44,7 @@ use super::{
     metapage::{
         self, FilterKind, INVALID_BLOCK, MetaPage, QueriesSource,
     },
+    buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
     options::Options,
     pages::{self, ListBody, ListRecord},
@@ -53,8 +54,6 @@ use super::{
     scan::ASSUMED_TOP_K,
     stats::FilterStats,
 };
-
-const P_NEW: pg_sys::BlockNumber = 0xFFFFFFFF;
 
 /// The one optional filter key column a composite index carries
 /// (`CREATE INDEX ... USING cubelet (embedding <opclass>,
@@ -77,51 +76,6 @@ struct CollectedRow {
     vector: Vec<f32>,
     fval: i64,
     fnull: bool,
-}
-
-struct CollectState {
-    rows: Vec<CollectedRow>,
-    filter_kind: Option<FilterKind>,
-}
-
-#[pg_guard]
-unsafe extern "C-unwind" fn collect_build_callback(
-    _index: pg_sys::Relation,
-    tid: pg_sys::ItemPointer,
-    values: *mut pg_sys::Datum,
-    isnull: *mut bool,
-    _tuple_is_alive: bool,
-    state: *mut c_void,
-) {
-    unsafe {
-        // NULL vectors are skipped entirely — nothing to cluster or
-        // score them against (matches `am::aminsert`'s own NULL
-        // handling). A NULL FILTER value is the opposite: the row is
-        // fully indexed (it must appear in unfiltered scans) and
-        // merely never matches an equality scankey (`fnull` below).
-        if *isnull {
-            return;
-        }
-        let state = &mut *(state as *mut CollectState);
-        let vector = crate::am::parse_vector(*values);
-        reject_non_finite(&vector, *tid);
-        let (fval, fnull) = match state.filter_kind {
-            None => (0, false),
-            Some(kind) => {
-                if *isnull.add(1) {
-                    (0, true)
-                } else {
-                    (kind.datum_to_value(*values.add(1)), false)
-                }
-            }
-        };
-        state.rows.push(CollectedRow {
-            tid: *tid,
-            vector,
-            fval,
-            fnull,
-        });
-    }
 }
 
 /// Raises for a vector with a NaN or infinite component, which the
@@ -181,6 +135,8 @@ pub(crate) unsafe fn ambuild_local(
     opts: &Options,
     filter: Option<FilterSpec>,
 ) -> (f64, f64) {
+    // SAFETY: `ambuild` holds the new index open and locked.
+    let idx = unsafe { Index::from_raw(index) };
     // Dim-cap validation (Part A quick win #3) — REGARDLESS of row
     // count, unlike the pre-existing check this replaces (which only
     // ran once the build had already decided NOT to go flat, i.e.
@@ -224,26 +180,40 @@ pub(crate) unsafe fn ambuild_local(
     // through it, nor a TRUNCATE of a table created in the same
     // transaction), and the concurrent forms are refused for a
     // native index before this runs.
-    let rebuild =
-        unsafe { pg_sys::ReindexIsProcessingIndex((*index).rd_id) };
+    let rebuild = crate::pg::reindex_is_processing(idx.oid());
+    // SAFETY: `ambuild` holds the table open.
+    let (heap_id, owner) =
+        unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
 
-    let mut state = CollectState {
-        rows: Vec::new(),
-        filter_kind: filter.as_ref().map(|f| f.kind),
-    };
+    // NULL vectors are skipped entirely — nothing to cluster or
+    // score them against (matches `am::aminsert`'s own NULL
+    // handling). A NULL FILTER value is the opposite: the row is
+    // fully indexed (it must appear in unfiltered scans) and merely
+    // never matches an equality scankey (`fnull` below).
+    let filter_kind = filter.as_ref().map(|f| f.kind);
+    let mut collected = Vec::new();
+    // SAFETY: what `ambuild` was handed.
     unsafe {
-        pg_sys::table_index_build_scan(
-            heap,
-            index,
-            index_info,
-            true,
-            true,
-            Some(collect_build_callback),
-            &mut state as *mut CollectState as *mut c_void,
-            std::ptr::null_mut(),
-        );
+        super::heap::build_scan(heap, index, index_info, |row| {
+            let Some(vector) = row.vector() else {
+                return;
+            };
+            reject_non_finite(&vector, row.tid());
+            let (fval, fnull) = match filter_kind {
+                None => (0, false),
+                Some(kind) => match row.filter_value(kind) {
+                    Some(value) => (value, false),
+                    None => (0, true),
+                },
+            };
+            collected.push(CollectedRow {
+                tid: row.tid(),
+                vector,
+                fval,
+                fnull,
+            });
+        });
     }
-    let collected = state.rows;
 
     let total = collected.len();
     if u32::try_from(total).is_err() {
@@ -276,44 +246,42 @@ pub(crate) unsafe fn ambuild_local(
         // page either: its scan path reads the filter column
         // straight off live heap tuples (`scan.rs`'s flat
         // path), exact by construction.
-        unsafe {
-            metapage::write(
-                index,
-                &MetaPage {
-                    metric,
-                    is_flat: true,
-                    heap_attnum,
-                    dim,
-                    n_lists: 0,
-                    format: metapage::FORMAT_VERSION,
-                    layout: metapage::LAYOUT_VERSION,
-                    rotation_rounds,
-                    bq_bits,
-                    code_bits,
-                    rescore_multiplier: opts.rescore_multiplier,
-                    small_n_threshold: opts.small_n_threshold,
-                    calib_nprobe: 0,
-                    calib_pool: 0,
-                    calib_samples: 0,
-                    calib_reached: false,
-                    calib_recall: 0.0,
-                    calib_queries: QueriesSource::Rows,
-                    target_recall: 0.0,
-                    total_vectors: total as u32,
-                    seed: 0,
-                    centroid_dir_start: INVALID_BLOCK,
-                    filter_kind,
-                    filter_heap_attnum,
-                    stats_start: INVALID_BLOCK,
-                    inserted_since_build: 0,
-                },
-            );
-        }
+        metapage::write(
+            idx,
+            &MetaPage {
+                metric,
+                is_flat: true,
+                heap_attnum,
+                dim,
+                n_lists: 0,
+                format: metapage::FORMAT_VERSION,
+                layout: metapage::LAYOUT_VERSION,
+                rotation_rounds,
+                bq_bits,
+                code_bits,
+                rescore_multiplier: opts.rescore_multiplier,
+                small_n_threshold: opts.small_n_threshold,
+                calib_nprobe: 0,
+                calib_pool: 0,
+                calib_samples: 0,
+                calib_reached: false,
+                calib_recall: 0.0,
+                calib_queries: QueriesSource::Rows,
+                target_recall: 0.0,
+                total_vectors: total as u32,
+                seed: 0,
+                centroid_dir_start: INVALID_BLOCK,
+                filter_kind,
+                filter_heap_attnum,
+                stats_start: INVALID_BLOCK,
+                inserted_since_build: 0,
+            },
+        );
         return (total as f64, total as f64);
     }
 
     let seed = if opts.seed == 0 {
-        derive_seed(unsafe { (*index).rd_id })
+        derive_seed(idx.oid())
     } else {
         opts.seed as u64
     };
@@ -332,7 +300,8 @@ pub(crate) unsafe fn ambuild_local(
     } else {
         match queries::draw(
             opts.calibration_queries.as_deref(),
-            heap,
+            heap_id,
+            owner,
             heap_attnum,
             dim,
             seed,
@@ -457,72 +426,70 @@ pub(crate) unsafe fn ambuild_local(
         None => (0, 0, 0, false, 0.0, QueriesSource::Rows),
     };
 
-    unsafe {
-        metapage::write(
-            index,
-            &MetaPage {
-                metric,
-                is_flat: false,
-                heap_attnum,
-                dim,
-                n_lists: n_lists as u32,
-                format: metapage::FORMAT_VERSION,
-                layout: metapage::LAYOUT_VERSION,
-                rotation_rounds,
-                bq_bits,
-                code_bits,
-                rescore_multiplier: opts.rescore_multiplier,
-                small_n_threshold: opts.small_n_threshold,
-                calib_nprobe,
-                calib_pool,
-                calib_samples,
-                calib_reached,
-                calib_recall,
-                calib_queries,
-                target_recall: opts.target_recall as f32,
-                total_vectors: total as u32,
-                seed,
-                centroid_dir_start: dir_start,
-                filter_kind,
-                filter_heap_attnum,
-                stats_start: if has_filter {
-                    1
-                } else {
-                    INVALID_BLOCK
-                },
-                inserted_since_build: 0,
+    metapage::write(
+        idx,
+        &MetaPage {
+            metric,
+            is_flat: false,
+            heap_attnum,
+            dim,
+            n_lists: n_lists as u32,
+            format: metapage::FORMAT_VERSION,
+            layout: metapage::LAYOUT_VERSION,
+            rotation_rounds,
+            bq_bits,
+            code_bits,
+            rescore_multiplier: opts.rescore_multiplier,
+            small_n_threshold: opts.small_n_threshold,
+            calib_nprobe,
+            calib_pool,
+            calib_samples,
+            calib_reached,
+            calib_recall,
+            calib_queries,
+            target_recall: opts.target_recall as f32,
+            total_vectors: total as u32,
+            seed,
+            centroid_dir_start: dir_start,
+            filter_kind,
+            filter_heap_attnum,
+            stats_start: if has_filter {
+                1
+            } else {
+                INVALID_BLOCK
             },
+            inserted_since_build: 0,
+        },
+    );
+
+    if has_filter {
+        let stats = FilterStats::compute(
+            collected.iter().map(|r| (r.fval, r.fnull)),
         );
+        write_page(idx, &stats.page_body());
+    }
 
-        if has_filter {
-            let stats = FilterStats::compute(
-                collected.iter().map(|r| (r.fval, r.fnull)),
-            );
-            write_page(index, &stats.page_body());
+    write_dir_pages(
+        idx,
+        dim as usize,
+        &km.centroids,
+        &list_heads,
+        &list_counts,
+        d_pages,
+        dir_start,
+    );
+
+    let source = ListSource {
+        collected: &collected,
+        assigned: &assigned,
+        code_bytes,
+        has_filter,
+    };
+    for (i, rows) in lists.iter().enumerate() {
+        if rows.is_empty() {
+            continue;
         }
-
-        write_dir_pages(
-            index,
-            dim as usize,
-            &km.centroids,
-            &list_heads,
-            &list_counts,
-            d_pages,
-            dir_start,
-        );
-
-        let source = ListSource {
-            collected: &collected,
-            assigned: &assigned,
-            code_bytes,
-            has_filter,
-        };
-        for (i, rows) in lists.iter().enumerate() {
-            if rows.is_empty() {
-                continue;
-            }
-            write_list_pages(index, &source, list_heads[i], rows);
-        }
+        write_list_pages(idx, &source, list_heads[i], rows);
     }
 
     (total as f64, total as f64)
@@ -795,8 +762,8 @@ impl ListSource<'_> {
 
 /// Writes the `d_pages`-page centroid directory (blocks
 /// `dir_start..dir_start + d_pages`).
-unsafe fn write_dir_pages(
-    index: pg_sys::Relation,
+fn write_dir_pages(
+    index: Index,
     dim: usize,
     centroids: &[Vec<f32>],
     list_heads: &[u32],
@@ -832,9 +799,7 @@ unsafe fn write_dir_pages(
             );
         }
 
-        unsafe {
-            write_page(index, &body);
-        }
+        write_page(index, &body);
     }
 }
 
@@ -842,8 +807,8 @@ unsafe fn write_dir_pages(
 /// `source`, in build order; columnar codes/scalars/tids — plus
 /// fvals/fnulls for a filtered index — per page; see `pages.rs`'s
 /// documented layout).
-unsafe fn write_list_pages(
-    index: pg_sys::Relation,
+fn write_list_pages(
+    index: Index,
     source: &ListSource<'_>,
     head_block: pg_sys::BlockNumber,
     rows: &[u32],
@@ -863,10 +828,10 @@ unsafe fn write_list_pages(
         let end = (start + capacity).min(rows.len());
         // This list's own pages are allocated sequentially starting
         // at `head_block` (guaranteed by `ambuild_local`'s
-        // block-layout plan and P_NEW's sequential allocation
-        // — see module docstring), so the next page's block
-        // number is pure arithmetic, computed before
-        // either page is actually written.
+        // block-layout plan and `Index::extend_unshared`'s sequential
+        // allocation — see module docstring), so the next
+        // page's block number is pure arithmetic, computed
+        // before either page is actually written.
         let next = if page_idx + 1 < n_pages {
             head_block + page_idx as u32 + 1
         } else {
@@ -881,63 +846,31 @@ unsafe fn write_list_pages(
         for &row in &rows[start..end] {
             body.push(&source.record(row as usize));
         }
-        unsafe {
-            write_page(index, &body.finish(next));
-        }
+        write_page(index, &body.finish(next));
     }
 }
 
-/// Allocates a fresh page (`P_NEW`) and writes `body` starting at
-/// `PageGetContents` — the same `ReadBufferExtended ->
-/// GenericXLogStart -> RegisterBuffer -> PageInit -> memcpy -> Finish
-/// -> UnlockReleaseBuffer` sequence `metapage::write` uses.
-/// Chained-page `next_block` fields are baked directly into `body`
-/// from the up-front block plan (blocks are handed out sequentially,
-/// so a page's true "next" block is known before writing it) — no
-/// page is ever written twice.
-unsafe fn write_page(
-    index: pg_sys::Relation,
+/// Appends a page holding `body` at the start of its contents, as
+/// one full-image WAL record. Chained-page `next_block` fields are
+/// baked directly into `body` from the up-front block plan (blocks
+/// are handed out sequentially, so a page's true "next" block is
+/// known before writing it) — no page is ever written twice.
+fn write_page(
+    index: Index,
     body: &[u8],
 ) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            P_NEW,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-
-        let state = pg_sys::GenericXLogStart(index);
-        let page = pg_sys::GenericXLogRegisterBuffer(
-            state,
-            buffer,
-            pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
-        );
-        pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
-
-        let dest = pg_sys::PageGetContents(page) as *mut u8;
-        std::ptr::copy_nonoverlapping(
-            body.as_ptr(),
-            dest,
-            body.len(),
-        );
-        let header = page as *mut pg_sys::PageHeaderData;
-        (*header).pd_lower += body.len() as u16;
-
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-    }
+    // SAFETY: only `ambuild` writes pages here, under `CREATE
+    // INDEX`'s exclusive lock on the new relation.
+    let mut page = unsafe { index.extend_unshared() };
+    buffer::write(index, [(&mut page, Image::Full)], |[image]| {
+        image.write_body(body)
+    });
 }
 
 /// TEST-ONLY directory surgery (`#[cfg(feature = "pg_test")]` — never
 /// in a release build): overwrites directory entry `entry_idx`'s
 /// centroid and list head in place, then queues a relcache
-/// invalidation so no backend serves a stale `rd_amcache` copy of the
+/// invalidation so no backend serves a stale cached copy of the
 /// old entry. Exists to synthesize the one directory state a
 /// black-box fixture can't deterministically produce: an EMPTY list
 /// (`list_head == INVALID_BLOCK`) whose centroid is STRICTLY nearest
@@ -948,60 +881,39 @@ unsafe fn write_page(
 /// (unreachable, not corrupt) — callers must not assert on rows that
 /// lived in that list.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_overwrite_directory_entry(
-    index: pg_sys::Relation,
+pub(crate) fn test_overwrite_directory_entry(
+    index: Index,
     meta: &MetaPage,
     entry_idx: usize,
     centroid: &[f32],
     list_head: u32,
 ) {
-    unsafe {
-        assert!(
-            !meta.is_flat,
-            "directory surgery needs a clustered index"
-        );
-        assert_eq!(
-            centroid.len(),
-            meta.dim as usize,
-            "centroid dim mismatch"
-        );
-        let dim = meta.dim as usize;
-        let capacity = pages::dir_entries_per_page(dim);
-        let block =
-            meta.centroid_dir_start + (entry_idx / capacity) as u32;
-        let offset = pages::DIR_HEADER_SIZE
-            + (entry_idx % capacity) * pages::dir_entry_size(dim);
-
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            block,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
+    assert!(
+        !meta.is_flat,
+        "directory surgery needs a clustered index"
+    );
+    assert_eq!(
+        centroid.len(),
+        meta.dim as usize,
+        "centroid dim mismatch"
+    );
+    let dim = meta.dim as usize;
+    let capacity = pages::dir_entries_per_page(dim);
+    let block =
+        meta.centroid_dir_start + (entry_idx / capacity) as u32;
+    let offset = pages::DIR_HEADER_SIZE
+        + (entry_idx % capacity) * pages::dir_entry_size(dim);
+    let mut page = index.read(block, buffer::Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        let contents = image.contents_mut();
         for (i, &f) in centroid.iter().enumerate() {
-            std::ptr::copy_nonoverlapping(
-                f.to_le_bytes().as_ptr(),
-                contents.add(offset + i * 4),
-                4,
-            );
+            let at = offset + i * 4;
+            contents[at..at + 4].copy_from_slice(&f.to_le_bytes());
         }
-        std::ptr::copy_nonoverlapping(
-            list_head.to_le_bytes().as_ptr(),
-            contents.add(offset + dim * 4),
-            4,
-        );
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-
-        pg_sys::CacheInvalidateRelcacheByRelid((*index).rd_id);
-    }
+        let at = offset + dim * 4;
+        contents[at..at + 4]
+            .copy_from_slice(&list_head.to_le_bytes());
+    });
+    drop(page);
+    index.invalidate_relcache();
 }

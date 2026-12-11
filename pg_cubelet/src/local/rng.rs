@@ -17,6 +17,8 @@
 //! standard, well-studied choice for exactly this kind of
 //! seeded-simulation use).
 
+#![forbid(unsafe_code)]
+
 /// Domain-separation constants for [`SplitMix64::for_domain`] — fixed
 /// before any real index existed to make it a build-format change:
 /// two consumers of the metapage's single `seed` used to call

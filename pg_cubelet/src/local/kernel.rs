@@ -583,6 +583,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn sum_lanes(lanes: [__m256i; 4]) -> [u32; 4] {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let pairs_01 = _mm256_hadd_epi32(lanes[0], lanes[1]);
             let pairs_23 = _mm256_hadd_epi32(lanes[2], lanes[3]);
@@ -605,6 +606,7 @@ mod x86 {
         code: &[u64],
         planes: [&[u64]; 4],
     ) -> [u32; 4] {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let zero = _mm256_setzero_si256();
             let mut totals = [zero; 4];
@@ -662,6 +664,7 @@ mod x86 {
     /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn popcount_avx2(code: &[u64]) -> u32 {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let zero = _mm256_setzero_si256();
             let mut total = zero;
@@ -726,6 +729,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2,avx512f")]
     unsafe fn sum_wide_lanes(wide: [__m512i; 4]) -> [u32; 4] {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             sum_lanes([
                 fold_wide(wide[0]),
@@ -744,6 +748,7 @@ mod x86 {
         code: &[u64],
         planes: [&[u64]; 4],
     ) -> [u32; 4] {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let mut wide = [_mm512_setzero_si512(); 4];
             let n = code.len();
@@ -785,6 +790,7 @@ mod x86 {
     /// The CPU must support `avx512f` and `avx512vpopcntdq`.
     #[target_feature(enable = "avx512f,avx512vpopcntdq")]
     pub(super) unsafe fn popcount_avx512(code: &[u64]) -> u32 {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let mut total = _mm512_setzero_si512();
             let n = code.len();
@@ -815,6 +821,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn table_avx2(p: *const u8) -> __m256i {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             _mm256_broadcastsi128_si256(_mm_loadu_si128(p.cast()))
         }
@@ -851,6 +858,7 @@ mod x86 {
         odd: __m256i,
         out: *mut u32,
     ) {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let even =
                 _mm256_sub_epi16(all, _mm256_slli_epi16::<8>(odd));
@@ -895,6 +903,7 @@ mod x86 {
         out: &mut [u32; 64],
     ) {
         const { assert!(V == 1 || V == 2) };
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let lanes = 32 * V;
             let mask = _mm256_set1_epi8(0x0f);
@@ -955,6 +964,7 @@ mod x86 {
         rows: &[u8],
         out: &mut [u32; 64],
     ) {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let mask = _mm256_set1_epi8(0x0f);
             let shifts = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
@@ -1027,6 +1037,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2,avx512f")]
     unsafe fn table_avx512(p: *const u8) -> __m512i {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(p.cast())) }
     }
 
@@ -1059,6 +1070,7 @@ mod x86 {
         rows: &[u8],
         out: &mut [u32; 64],
     ) {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let mask = _mm512_set1_epi8(0x0f);
             let (mut all, mut odd) =
@@ -1145,6 +1157,7 @@ mod neon {
         code: &[u64],
         planes: [&[u64]; 4],
     ) -> [u32; 4] {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let mut counts = [0u32; 4];
             let chunks = code.len() / 2;
@@ -1183,6 +1196,7 @@ mod neon {
     /// raw loads.
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn popcount(code: &[u64]) -> u32 {
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let mut total = 0u32;
             let chunks = code.len() / 2;
@@ -1217,6 +1231,7 @@ mod neon {
         out: &mut [u32; 64],
     ) {
         const { assert!(CHUNKS >= 1 && CHUNKS <= 4) };
+        // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let lanes = 16 * CHUNKS;
             let mask = vdupq_n_u8(0x0f);

@@ -71,7 +71,10 @@
 
 use pgrx::prelude::*;
 
-use super::metric::Metric;
+use super::{
+    buffer::{self, Image, Index, Lock},
+    metric::Metric,
+};
 
 /// The metapage's `mode` byte: every build writes 0 (the native
 /// engine); any other value is a byte no build wrote.
@@ -79,7 +82,7 @@ const MODE_NATIVE: u8 = 0;
 
 /// Raises a corrupt index for a `mode` byte no build wrote.
 fn check_mode(
-    index: pg_sys::Relation,
+    index: Index,
     v: u8,
 ) {
     if v != MODE_NATIVE {
@@ -92,7 +95,7 @@ fn check_mode(
 
 /// The metric byte, raised as a corrupt index when no build wrote it.
 fn metric_of(
-    index: pg_sys::Relation,
+    index: Index,
     v: u8,
 ) -> Metric {
     Metric::try_from_u8(v).unwrap_or_else(|| {
@@ -123,7 +126,7 @@ pub(crate) enum FilterKind {
 
 impl FilterKind {
     pub(crate) fn from_u8(
-        index: pg_sys::Relation,
+        index: Index,
         v: u8,
     ) -> Self {
         match v {
@@ -171,6 +174,8 @@ impl FilterKind {
         self,
         d: pg_sys::Datum,
     ) -> i64 {
+        // SAFETY: the caller's: `d` is a non-NULL datum of this
+        // kind's type.
         unsafe {
             match self {
                 FilterKind::None => {
@@ -204,6 +209,8 @@ impl FilterKind {
 /// immediately rather than left for context reset (a large build
 /// hashes one of these per row).
 unsafe fn hash_text_datum(d: pg_sys::Datum) -> i64 {
+    // SAFETY: the caller's: `d` is a non-NULL text or varchar datum;
+    // the C string is freed after its last use.
     unsafe {
         let detoasted = pg_sys::pg_detoast_datum(
             d.cast_mut_ptr::<pg_sys::varlena>(),
@@ -223,11 +230,6 @@ unsafe fn hash_text_datum(d: pg_sys::Datum) -> i64 {
     }
 }
 
-/// Postgres's `ReadBufferExtended` "extend the file" sentinel
-/// (`P_NEW`/`InvalidBlockNumber`) — see `am.rs`'s own `P_NEW` for why
-/// this is redefined locally rather than relying on bindgen's macro
-/// resolution.
-const P_NEW: pg_sys::BlockNumber = 0xFFFFFFFF;
 /// Matches `pg_sys::InvalidBlockNumber`'s value — used as the on-disk
 /// "no block" sentinel for
 /// `centroid_dir_start`/`stats_start`/list-chain `next_block`.
@@ -309,6 +311,7 @@ impl Stored {
 /// build", which is true, with no version bump and no REINDEX.
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct MetaPageV2Raw {
     version: u32,
     mode: u8,
@@ -339,7 +342,7 @@ struct MetaPageV2Raw {
     /// the stats-staleness counter (the "appended-since-build" drift
     /// metric). Updated in place via [`bump_inserted_on_page`], read
     /// fresh via [`read_inserted_count_fresh`] — never maintained
-    /// through the `rd_amcache`d view, which goes stale the moment
+    /// through the cached view, which goes stale the moment
     /// anyone inserts.
     inserted_since_build: u32,
     /// Format 3: the RaBitQ rotation's round count (0 below format
@@ -376,6 +379,7 @@ struct MetaPageV2Raw {
 /// tail-padding-free total.
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct MetaPageV3Raw {
     version: u32,
     mode: u8,
@@ -435,8 +439,144 @@ const _: () = {
     );
 };
 
+/// A metapage payload's bytes: both layouts are this long.
+const PAYLOAD_LEN: usize = FORMAT_OFFSET + 4;
+type Payload = [u8; PAYLOAD_LEN];
+
+/// A payload field's native-endian bytes (the layouts are what a
+/// `repr(C)` struct held in memory).
+trait Field: Sized {
+    fn get(bytes: &[u8]) -> Self;
+    fn put(
+        &self,
+        bytes: &mut [u8],
+    );
+}
+
+macro_rules! int_field {
+    ($($ty:ty),*) => {$(
+        impl Field for $ty {
+            fn get(bytes: &[u8]) -> Self {
+                const N: usize = std::mem::size_of::<$ty>();
+                <$ty>::from_ne_bytes(
+                    bytes[..N].try_into().expect("field bytes"),
+                )
+            }
+            fn put(&self, bytes: &mut [u8]) {
+                bytes[..std::mem::size_of::<$ty>()]
+                    .copy_from_slice(&self.to_ne_bytes());
+            }
+        }
+    )*};
+}
+int_field!(u8, u32, i32, u64);
+
+impl<const N: usize> Field for [u32; N] {
+    fn get(bytes: &[u8]) -> Self {
+        std::array::from_fn(|i| u32::get(&bytes[4 * i..]))
+    }
+    fn put(
+        &self,
+        bytes: &mut [u8],
+    ) {
+        for (i, word) in self.iter().enumerate() {
+            word.put(&mut bytes[4 * i..]);
+        }
+    }
+}
+
+/// `decode`/`encode` between a payload layout and its bytes, field by
+/// field at each field's `repr(C)` offset; every field is named, as
+/// `decode`'s struct literal enforces.
+macro_rules! payload_codec {
+    ($ty:ident { $($field:ident),* $(,)? }) => {
+        impl $ty {
+            fn decode(payload: &Payload) -> Self {
+                const {
+                    assert!(std::mem::size_of::<$ty>() == PAYLOAD_LEN)
+                };
+                Self {
+                    $($field: Field::get(
+                        &payload[std::mem::offset_of!($ty, $field)..],
+                    ),)*
+                }
+            }
+
+            fn encode(&self) -> Payload {
+                let mut payload = [0u8; PAYLOAD_LEN];
+                $(self.$field.put(
+                    &mut payload[std::mem::offset_of!($ty, $field)..],
+                );)*
+                payload
+            }
+        }
+    };
+}
+
+payload_codec!(MetaPageV2Raw {
+    version,
+    mode,
+    metric,
+    is_flat,
+    _pad0,
+    heap_attnum,
+    dim,
+    n_lists,
+    code_bits,
+    rescore_multiplier,
+    small_n_threshold,
+    calib_nprobe,
+    total_vectors,
+    seed,
+    centroid_dir_start,
+    inserted_since_build,
+    rotation_rounds,
+    bq_bits,
+    calib_pool_samples,
+    calib_recall_bits,
+    target_recall_bits,
+    _reserved,
+    format_version,
+});
+
+payload_codec!(MetaPageV3Raw {
+    version,
+    mode,
+    metric,
+    is_flat,
+    filter_kind,
+    heap_attnum,
+    dim,
+    n_lists,
+    code_bits,
+    rescore_multiplier,
+    small_n_threshold,
+    calib_nprobe,
+    total_vectors,
+    seed,
+    centroid_dir_start,
+    filter_heap_attnum,
+    stats_start,
+    inserted_since_build,
+    rotation_rounds,
+    bq_bits,
+    calib_pool_samples,
+    calib_recall_bits,
+    target_recall_bits,
+    format_version,
+});
+
+/// Block 0's payload, copied under a share lock, so that parsing it,
+/// and any error that raises, runs with the buffer released.
+fn read_payload(index: Index) -> Payload {
+    let page = index.read(0, Lock::Share);
+    page.contents()[..PAYLOAD_LEN]
+        .try_into()
+        .expect("a page holds a metapage payload") // internal
+}
+
 /// The parsed view [`read`] hands back — what every code path works
-/// with. `Copy` (every field already is) so [`read`]'s `rd_amcache`
+/// with. `Copy` (every field already is) so [`read`]'s cache
 /// fast path can return a plain value copy instead of a borrow tied
 /// to the cache's lifetime. Also the argument [`write`]/
 /// [`write_init_fork_direct`] take — one struct, one field list, no
@@ -492,7 +632,7 @@ pub(crate) struct MetaPage {
     pub(crate) filter_heap_attnum: i16,
     pub(crate) stats_start: pg_sys::BlockNumber,
     /// Rows appended by local `aminsert` since the last `ambuild`.
-    /// **Advisory through this struct**: the `rd_amcache`d copy is
+    /// **Advisory through this struct**: the cached copy is
     /// frozen at cache-fill time and inserts never invalidate
     /// the relcache, so readers needing the current value
     /// ([`crate::local::scan`]'s mode selection, the flat-mode
@@ -756,100 +896,30 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
     )
 }
 
-/// The `rd_amcache` payload: the parsed metapage plus, once a
-/// clustered scan has read it, a flat copy of the centroid directory
-/// (at 1M x 768d the directory is ~3MB across ~375 pages, and
-/// `ivf_scan` used to re-read and re-parse ALL of it — page locks,
-/// per-entry `Vec` allocations — on EVERY query; it is immutable for
-/// a given built index, so one flat copy per relcache lifetime serves
-/// every scan).
-///
-/// Layout: this struct, then `dir_entries` packed entries of
-/// `dim * 4` centroid-f32 bytes followed by a `u32` list-head block
-/// number (stride `dim * 4 + 4`), then, at offset `n_lists * stride`
-/// after the header, `dir_entries` rotated centroids `P^T c` of `D`
-/// f32 each (the RaBitQ rotation of the entry's centroid, filled with
-/// the directory and gone with it). `repr(C)` with `meta` first so
-/// the whole payload is reachable from the single `rd_amcache`
-/// pointer; the trailing bytes'
-/// base is `size_of::<AmCache>()`-aligned (a multiple of 8 —
-/// `MetaPage` holds a `u64`), which keeps every entry's f32 span
-/// 4-byte aligned (both regions' strides are multiples of 4).
-///
-/// Staleness safety is exactly [`read`]'s own argument: the directory
-/// can only change through a full rebuild (list-page VACUUM sweeps
-/// rewrite records in place, never centroids or list heads; local
-/// `aminsert` appends to existing list chains and NEVER touches the
-/// directory, by design: see `local::insert`'s module docstring for
-/// the empty-list rule that keeps this true), and every rebuild swaps
-/// the relfilenode, which invalidates the relcache entry, which
-/// resets `rd_amcache` to NULL. The one metapage field inserts DO
-/// change (`inserted_since_build`) is explicitly advisory through
-/// this cache — see its field docs. The rotated centroids depend on
-/// nothing but the seed and the directory, so the same argument
-/// covers them: a reseed is a rebuild.
-#[repr(C)]
-pub(crate) struct AmCache {
-    pub(crate) meta: MetaPage,
-    /// Entries in the flat directory payload trailing this struct
-    /// (`0` = directory not cached yet — [`read`] always starts it
-    /// at 0; `scan::cached_directory` fills it on the first
-    /// clustered scan).
-    pub(crate) dir_entries: u32,
-}
-
 /// Reads and validates block 0 of `index`'s `MAIN_FORKNUM` — see this
-/// module's docstring for the version-dispatch rules. Cached in
-/// `index->rd_amcache` after the first call per relcache lifetime
-/// (every `amgettuple`/`aminsert`/`ambulkdelete` call used to re-read
-/// and re-lock block 0 from scratch, once per call, for data that
-/// never changes without a rebuild). Safe because `rd_amcache` is
-/// reset to `NULL` by Postgres itself (`RelationInvalidateRelation`,
-/// relcache.c) whenever this relation's relcache entry is invalidated
-/// — which a `REINDEX`'s relfilenode swap always triggers — so this
-/// can never serve a stale metapage across a rebuild; the same
-/// assumption core btree/gin/gist already rely on for their own
-/// `rd_amcache` build-time caches.
-pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
-    unsafe {
-        if !(*index).rd_amcache.is_null() {
-            return (*((*index).rd_amcache as *const AmCache)).meta;
-        }
-
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            0,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
-        let page = pg_sys::BufferGetPage(buffer);
-        let contents = pg_sys::PageGetContents(page);
-        // `read_unaligned` throughout (matching `write`'s
-        // `write_unaligned`) rather than a direct dereference:
-        // nothing here actually depends on `contents` being 8-byte
-        // aligned (it always is, in practice, since `PageHeaderData`
-        // is 24 bytes and buffers are MAXALIGN'd), but nor should
-        // correctness silently ride on that fact holding forever.
-        let version =
-            std::ptr::read_unaligned(contents as *const u32);
+/// module's docstring for the version-dispatch rules. Cached after
+/// the first call per relcache lifetime ([`super::cache`]): the data
+/// never changes without a rebuild.
+pub(crate) fn read(index: Index) -> MetaPage {
+    if let Some(meta) = super::cache::meta(index) {
+        return meta;
+    }
+    {
+        let payload = read_payload(index);
+        let version = tag_of(&payload);
 
         // A newer format is refused before any other field is
         // interpreted.
-        let stored = stored_of(contents as *const u8, version)
+        let stored = stored_of(&payload, version)
             .unwrap_or(Stored::from_word(0));
         let format = stored.format;
         if format > FORMAT_VERSION {
-            pg_sys::UnlockReleaseBuffer(buffer);
             refuse_format(index, stored);
         }
 
         let result = match version {
             META_VERSION_V2 => {
-                let raw = std::ptr::read_unaligned(
-                    contents as *const MetaPageV2Raw,
-                );
+                let raw = MetaPageV2Raw::decode(&payload);
                 let (
                     calib_nprobe,
                     calib_pool,
@@ -904,9 +974,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                 }
             }
             META_VERSION_V3 => {
-                let raw = std::ptr::read_unaligned(
-                    contents as *const MetaPageV3Raw,
-                );
+                let raw = MetaPageV3Raw::decode(&payload);
                 let (
                     calib_nprobe,
                     calib_pool,
@@ -964,7 +1032,6 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                 }
             }
             other => {
-                pg_sys::UnlockReleaseBuffer(buffer);
                 crate::errors::wrong_state(format!(
                     "pg_cubelet: index metapage has unknown version \
                      {other}"
@@ -977,7 +1044,6 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
                 .raise();
             }
         };
-        pg_sys::UnlockReleaseBuffer(buffer);
         if stored.is_newer() {
             refuse_format(index, stored);
         }
@@ -1001,26 +1067,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
         // version.
         validate_untrusted_fields(index, &result);
 
-        // `rd_indexcxt`: the index relcache entry's own long-lived
-        // context, specifically earmarked for exactly this kind of
-        // AM-private build-time cache (and, like `rd_amcache` itself,
-        // cleared whenever the entry is invalidated — see this
-        // function's own rustdoc). Directory starts uncached
-        // (`dir_entries = 0`); `scan::cached_directory` upgrades the
-        // payload in place on the first clustered scan.
-        let cached = pg_sys::MemoryContextAlloc(
-            (*index).rd_indexcxt,
-            std::mem::size_of::<AmCache>(),
-        ) as *mut AmCache;
-        std::ptr::write(
-            cached,
-            AmCache {
-                meta: result,
-                dir_entries: 0,
-            },
-        );
-        (*index).rd_amcache = cached as *mut std::ffi::c_void;
-
+        super::cache::put_meta(index, result);
         result
     }
 }
@@ -1030,7 +1077,7 @@ pub(crate) fn read(index: pg_sys::Relation) -> MetaPage {
 /// legitimately degenerate value) trivially pass every bound here, so
 /// this never rejects a genuinely-valid metapage of any version.
 fn validate_untrusted_fields(
-    index: pg_sys::Relation,
+    index: Index,
     meta: &MetaPage,
 ) {
     if let Some(problem) = untrusted_field_problem(meta) {
@@ -1117,51 +1164,49 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
 }
 
 /// The format and page layout of a metapage whose layout tag is `tag`
-/// and payload `contents`: a v2/v3 page's word is
+/// and payload `payload`: a v2/v3 page's word is
 /// [`Stored::from_word`]. `None` for a tag this build does not know.
-unsafe fn stored_of(
-    contents: *const u8,
+fn stored_of(
+    payload: &Payload,
     tag: u32,
 ) -> Option<Stored> {
     match tag {
         META_VERSION_V2 | META_VERSION_V3 => {
-            let word = unsafe {
-                std::ptr::read_unaligned(
-                    contents.add(FORMAT_OFFSET) as *const u32
-                )
-            };
-            Some(Stored::from_word(word))
+            Some(Stored::from_word(word_at(payload, FORMAT_OFFSET)))
         }
         _ => None,
     }
 }
 
-#[cfg(test)]
-unsafe fn format_of(
-    contents: *const u8,
-    tag: u32,
-) -> Option<u32> {
-    unsafe { stored_of(contents, tag) }.map(|stored| stored.format)
+/// The payload's layout tag, its first word.
+fn tag_of(payload: &Payload) -> u32 {
+    word_at(payload, 0)
 }
 
-/// The relation's name, for a refusal message.
-unsafe fn relation_name(index: pg_sys::Relation) -> String {
-    unsafe {
-        std::ffi::CStr::from_ptr(
-            (*(*index).rd_rel).relname.data.as_ptr(),
-        )
-    }
-    .to_string_lossy()
-    .into_owned()
+fn word_at(
+    payload: &Payload,
+    at: usize,
+) -> u32 {
+    u32::from_ne_bytes(
+        payload[at..at + 4].try_into().expect("four bytes"), /* internal */
+    )
+}
+
+#[cfg(test)]
+fn format_of(
+    payload: &Payload,
+    tag: u32,
+) -> Option<u32> {
+    stored_of(payload, tag).map(|stored| stored.format)
 }
 
 /// Raises the `55000` refusal of an index in a format or page layout
 /// newer than this build's.
-unsafe fn refuse_format(
-    index: pg_sys::Relation,
+fn refuse_format(
+    index: Index,
     stored: Stored,
 ) -> ! {
-    let name = unsafe { relation_name(index) };
+    let name = index.name();
     let what = if stored.format > FORMAT_VERSION {
         format!(
             "format version {} (this build reads up to \
@@ -1213,11 +1258,11 @@ const OLD_FORMAT_HINT: &str =
 /// Raises `55000` for a native index older than this build reads: its
 /// codes are in a layout this build cannot score (scans, inserts and
 /// the engine switch refuse it). `stored` is [`MetaPage::stored`].
-pub(crate) unsafe fn refuse_old_format(
-    index: pg_sys::Relation,
+pub(crate) fn refuse_old_format(
+    index: Index,
     stored: Stored,
 ) -> ! {
-    let name = unsafe { relation_name(index) };
+    let name = index.name();
     crate::errors::error_with_code(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         old_format_message(&name, stored),
@@ -1228,11 +1273,11 @@ pub(crate) unsafe fn refuse_old_format(
 
 /// The same as a `WARNING`, for the callers that skip the index
 /// instead of failing (VACUUM, the maintenance readers, the planner).
-pub(crate) unsafe fn warn_old_format(
-    index: pg_sys::Relation,
+pub(crate) fn warn_old_format(
+    index: Index,
     stored: Stored,
 ) {
-    let name = unsafe { relation_name(index) };
+    let name = index.name();
     pgrx::pg_sys::panic::ErrorReport::new(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         old_format_message(&name, stored),
@@ -1246,50 +1291,24 @@ pub(crate) unsafe fn warn_old_format(
 /// native index older than this build reads, else `None`, without
 /// raising (what VACUUM's cleanup pass asks, which must never fail on
 /// an index it skips).
-pub(crate) unsafe fn stale_native_format(
-    index: pg_sys::Relation
-) -> Option<Stored> {
-    let (stored, _) = unsafe { peek(index) }?;
+pub(crate) fn stale_native_format(index: Index) -> Option<Stored> {
+    let (stored, _) = peek(index)?;
     stored.is_older().then_some(stored)
 }
 
 /// What block 0 of `index` says about its format, read fresh: no
-/// `rd_amcache`, no refusal (what `cubelet.index_format` reports):
+/// cache, no refusal (what `cubelet.index_format` reports):
 /// `(stored, native)`, `native` false for a mode byte no build wrote.
 /// `None`: no block 0, or a layout tag this build does not know.
-pub(crate) unsafe fn peek(
-    index: pg_sys::Relation
-) -> Option<(Stored, bool)> {
-    unsafe {
-        if pg_sys::RelationGetNumberOfBlocksInFork(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-        ) == 0
-        {
-            return None;
-        }
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            0,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
-        let contents =
-            pg_sys::PageGetContents(pg_sys::BufferGetPage(buffer));
-        let tag = std::ptr::read_unaligned(contents as *const u32);
-        let peeked =
-            stored_of(contents as *const u8, tag).map(|stored| {
-                // The mode byte sits at offset 4 of both layouts.
-                let mode = std::ptr::read_unaligned(
-                    contents.cast::<u8>().add(4),
-                );
-                (stored, mode == MODE_NATIVE)
-            });
-        pg_sys::UnlockReleaseBuffer(buffer);
-        peeked
+pub(crate) fn peek(index: Index) -> Option<(Stored, bool)> {
+    if index.n_blocks() == 0 {
+        return None;
     }
+    let payload = read_payload(index);
+    stored_of(&payload, tag_of(&payload)).map(|stored| {
+        // The mode byte sits at offset 4 of both layouts.
+        (stored, payload[4] == MODE_NATIVE)
+    })
 }
 
 /// `(format_version, readable)` as `cubelet.index_format` reports a
@@ -1315,109 +1334,82 @@ pub(crate) fn describe_format(
 /// corrupt/cyclic `next_block` chain must raise a clear `ERROR`, not
 /// spin forever, and no acyclic chain built by this crate can ever
 /// legitimately have more links than the relation has blocks.
-pub(crate) unsafe fn max_chain_hops(index: pg_sys::Relation) -> u64 {
-    unsafe {
-        pg_sys::RelationGetNumberOfBlocksInFork(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-        ) as u64
-            + 1
-    }
+pub(crate) fn max_chain_hops(index: super::buffer::Index) -> u64 {
+    index.n_blocks() as u64 + 1
 }
 
-/// Builds a fresh metapage's raw bytes (`PageInit` + payload)
-/// directly into `page` — a pointer to any BLCKSZ-sized page buffer,
-/// whether a buffer-cache page ([`write`]) or a bare `palloc`'d
-/// region ([`write_init_fork_direct`]). Factored out so both writers
-/// construct byte-identical payloads and can't drift. **Version
+/// A fresh metapage's payload, for both [`write`] and
+/// [`write_init_fork_direct`], so the two can't drift. **Version
 /// choice lives here**: v2 for an unfiltered `meta` (byte-identical
 /// to what earlier builds wrote — the module docstring's
 /// compatibility claim), v3 when a filter column exists.
-unsafe fn init_meta_page(
-    page: pg_sys::Page,
-    meta: &MetaPage,
-) {
-    unsafe {
-        pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
-        let contents = pg_sys::PageGetContents(page);
-        let header = page as *mut pg_sys::PageHeaderData;
-        let calibration = with_queries_source(
-            pack_calibration(
-                meta.calib_pool,
-                meta.calib_samples,
-                meta.calib_reached,
-                meta.calib_recall,
-                meta.target_recall,
-            ),
-            meta.calib_queries,
-        );
+fn payload_of(meta: &MetaPage) -> Payload {
+    let calibration = with_queries_source(
+        pack_calibration(
+            meta.calib_pool,
+            meta.calib_samples,
+            meta.calib_reached,
+            meta.calib_recall,
+            meta.target_recall,
+        ),
+        meta.calib_queries,
+    );
 
-        if meta.has_filter() {
-            let raw = MetaPageV3Raw {
-                version: META_VERSION_V3,
-                mode: MODE_NATIVE,
-                metric: meta.metric.as_u8(),
-                is_flat: meta.is_flat as u8,
-                filter_kind: meta.filter_kind.as_u8(),
-                heap_attnum: meta.heap_attnum as i32,
-                dim: meta.dim,
-                n_lists: meta.n_lists,
-                code_bits: meta.code_bits,
-                rescore_multiplier: meta.rescore_multiplier,
-                small_n_threshold: meta.small_n_threshold,
-                calib_nprobe: meta.calib_nprobe,
-                total_vectors: meta.total_vectors,
-                seed: meta.seed,
-                centroid_dir_start: meta.centroid_dir_start,
-                filter_heap_attnum: meta.filter_heap_attnum as i32,
-                stats_start: meta.stats_start,
-                inserted_since_build: meta.inserted_since_build,
-                rotation_rounds: meta.rotation_rounds,
-                bq_bits: meta.bq_bits,
-                calib_pool_samples: calibration[0],
-                calib_recall_bits: calibration[1],
-                target_recall_bits: calibration[2],
-                format_version: Stored::CURRENT.word(),
-            };
-            std::ptr::write_unaligned(
-                contents as *mut MetaPageV3Raw,
-                raw,
-            );
-            (*header).pd_lower +=
-                std::mem::size_of::<MetaPageV3Raw>() as u16;
-        } else {
-            let raw = MetaPageV2Raw {
-                version: META_VERSION_V2,
-                mode: MODE_NATIVE,
-                metric: meta.metric.as_u8(),
-                is_flat: meta.is_flat as u8,
-                _pad0: 0,
-                heap_attnum: meta.heap_attnum as i32,
-                dim: meta.dim,
-                n_lists: meta.n_lists,
-                code_bits: meta.code_bits,
-                rescore_multiplier: meta.rescore_multiplier,
-                small_n_threshold: meta.small_n_threshold,
-                calib_nprobe: meta.calib_nprobe,
-                total_vectors: meta.total_vectors,
-                seed: meta.seed,
-                centroid_dir_start: meta.centroid_dir_start,
-                inserted_since_build: meta.inserted_since_build,
-                rotation_rounds: meta.rotation_rounds,
-                bq_bits: meta.bq_bits,
-                calib_pool_samples: calibration[0],
-                calib_recall_bits: calibration[1],
-                target_recall_bits: calibration[2],
-                _reserved: [0; 2],
-                format_version: Stored::CURRENT.word(),
-            };
-            std::ptr::write_unaligned(
-                contents as *mut MetaPageV2Raw,
-                raw,
-            );
-            (*header).pd_lower +=
-                std::mem::size_of::<MetaPageV2Raw>() as u16;
-        }
+    if meta.has_filter() {
+        let raw = MetaPageV3Raw {
+            version: META_VERSION_V3,
+            mode: MODE_NATIVE,
+            metric: meta.metric.as_u8(),
+            is_flat: meta.is_flat as u8,
+            filter_kind: meta.filter_kind.as_u8(),
+            heap_attnum: meta.heap_attnum as i32,
+            dim: meta.dim,
+            n_lists: meta.n_lists,
+            code_bits: meta.code_bits,
+            rescore_multiplier: meta.rescore_multiplier,
+            small_n_threshold: meta.small_n_threshold,
+            calib_nprobe: meta.calib_nprobe,
+            total_vectors: meta.total_vectors,
+            seed: meta.seed,
+            centroid_dir_start: meta.centroid_dir_start,
+            filter_heap_attnum: meta.filter_heap_attnum as i32,
+            stats_start: meta.stats_start,
+            inserted_since_build: meta.inserted_since_build,
+            rotation_rounds: meta.rotation_rounds,
+            bq_bits: meta.bq_bits,
+            calib_pool_samples: calibration[0],
+            calib_recall_bits: calibration[1],
+            target_recall_bits: calibration[2],
+            format_version: Stored::CURRENT.word(),
+        };
+        raw.encode()
+    } else {
+        let raw = MetaPageV2Raw {
+            version: META_VERSION_V2,
+            mode: MODE_NATIVE,
+            metric: meta.metric.as_u8(),
+            is_flat: meta.is_flat as u8,
+            _pad0: 0,
+            heap_attnum: meta.heap_attnum as i32,
+            dim: meta.dim,
+            n_lists: meta.n_lists,
+            code_bits: meta.code_bits,
+            rescore_multiplier: meta.rescore_multiplier,
+            small_n_threshold: meta.small_n_threshold,
+            calib_nprobe: meta.calib_nprobe,
+            total_vectors: meta.total_vectors,
+            seed: meta.seed,
+            centroid_dir_start: meta.centroid_dir_start,
+            inserted_since_build: meta.inserted_since_build,
+            rotation_rounds: meta.rotation_rounds,
+            bq_bits: meta.bq_bits,
+            calib_pool_samples: calibration[0],
+            calib_recall_bits: calibration[1],
+            target_recall_bits: calibration[2],
+            _reserved: [0; 2],
+            format_version: Stored::CURRENT.word(),
+        };
+        raw.encode()
     }
 }
 
@@ -1426,7 +1418,7 @@ unsafe fn init_meta_page(
 /// `write_metapage`'s old rustdoc for the `GenericXLogStart ->
 /// RegisterBuffer -> PageInit -> GenericXLogFinish` sequence this
 /// follows, contrib/bloom's own `BloomInitMetapage` pattern). Always
-/// allocates via `P_NEW`, so callers must invoke this as the *first*
+/// extends the relation, so callers must invoke this as the *first*
 /// page write of a fresh build — see `local::build`'s module
 /// docstring for why that determinism (metapage = block 0, later
 /// pages in write order) matters.
@@ -1437,34 +1429,17 @@ unsafe fn init_meta_page(
 /// `INIT_FORKNUM` write through `GenericXLog` silently drops its WAL
 /// record for any unlogged relation, which is exactly the fork whose
 /// durability an unlogged table's crash-reset semantics depend on.
-pub(crate) unsafe fn write(
-    index: pg_sys::Relation,
+pub(crate) fn write(
+    index: Index,
     meta: &MetaPage,
 ) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            P_NEW,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-
-        let state = pg_sys::GenericXLogStart(index);
-        let page = pg_sys::GenericXLogRegisterBuffer(
-            state,
-            buffer,
-            pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
-        );
-        init_meta_page(page, meta);
-
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-    }
+    let payload = payload_of(meta);
+    // SAFETY: `ambuild` is the only caller, under `CREATE INDEX`'s
+    // exclusive lock on the new relation.
+    let mut page = unsafe { index.extend_unshared() };
+    buffer::write(index, [(&mut page, Image::Full)], |[image]| {
+        image.write_body(&payload)
+    });
 }
 
 /// Writes a fresh metapage to block 0 of `index`'s `INIT_FORKNUM` —
@@ -1524,16 +1499,26 @@ pub(crate) unsafe fn write(
 /// very reason to `smgrimmedsync` (the write never
 /// touched shared_buffers, so nothing else would ever flush it)
 /// doesn't apply here.
+///
+/// # Safety
+/// Only from `ambuildempty`, whose exclusive lock stands in for the
+/// skipped extension lock.
 pub(crate) unsafe fn write_init_fork_direct(
-    index: pg_sys::Relation,
+    index: Index,
     meta: &MetaPage,
 ) {
+    // SAFETY: the caller's (`ambuildempty`'s lock); the page is
+    // pinned and locked from `ExtendBufferedRel` to
+    // `UnlockReleaseBuffer`, and the payload fits its body.
     unsafe {
         let bmr = pg_sys::BufferManagerRelation {
-            rel: index,
+            rel: index.into(),
             smgr: std::ptr::null_mut(),
             relpersistence: 0,
         };
+        // Built before the buffer is locked: nothing that can panic
+        // runs while it is held unguarded.
+        let payload = payload_of(meta);
         let buffer = pg_sys::ExtendBufferedRel(
             bmr,
             pg_sys::ForkNumber::INIT_FORKNUM,
@@ -1542,7 +1527,14 @@ pub(crate) unsafe fn write_init_fork_direct(
                 | pg_sys::ExtendBufferedFlags::EB_SKIP_EXTENSION_LOCK,
         );
         let page = pg_sys::BufferGetPage(buffer);
-        init_meta_page(page, meta);
+        pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
+        std::ptr::copy_nonoverlapping(
+            payload.as_ptr(),
+            pg_sys::PageGetContents(page).cast::<u8>(),
+            PAYLOAD_LEN,
+        );
+        (*(page as *mut pg_sys::PageHeaderData)).pd_lower +=
+            PAYLOAD_LEN as u16;
 
         // Matches `ginbuildempty`'s own `START_CRIT_SECTION()`/
         // `END_CRIT_SECTION()` pair — no callable wrapper for those
@@ -1576,37 +1568,15 @@ pub(crate) fn usable_page_bytes() -> usize {
 /// silently drift from the actual on-disk layout if [`MetaPageV2Raw`]
 /// ever changes.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_corrupt_n_lists(
-    index: pg_sys::Relation,
+pub(crate) fn test_corrupt_n_lists(
+    index: Index,
     value: u32,
 ) {
-    unsafe {
-        let offset = std::mem::offset_of!(MetaPageV2Raw, n_lists);
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            0,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
-        std::ptr::copy_nonoverlapping(
-            value.to_le_bytes().as_ptr(),
-            contents.add(offset),
-            4,
-        );
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-
-        pg_sys::CacheInvalidateRelcacheByRelid((*index).rd_id);
-    }
+    test_write_bytes(
+        index,
+        std::mem::offset_of!(MetaPageV2Raw, n_lists),
+        &value.to_ne_bytes(),
+    )
 }
 
 /// TEST-ONLY (`#[cfg(feature = "pg_test")]`): overwrites the `u32` at
@@ -1614,94 +1584,69 @@ pub(crate) unsafe fn test_corrupt_n_lists(
 /// word, 0 for the layout tag) and invalidates the relcache so the
 /// next read sees it.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_write_u32(
-    index: pg_sys::Relation,
+pub(crate) fn test_write_u32(
+    index: Index,
     offset: usize,
     value: u32,
 ) {
-    unsafe { test_write_bytes(index, offset, &value.to_ne_bytes()) }
+    test_write_bytes(index, offset, &value.to_ne_bytes())
 }
 
 /// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the
 /// mode byte (0 is the only one a build writes).
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_write_mode(
-    index: pg_sys::Relation,
+pub(crate) fn test_write_mode(
+    index: Index,
     code: u8,
 ) {
-    unsafe {
-        test_write_bytes(
-            index,
-            std::mem::offset_of!(MetaPageV2Raw, mode),
-            &[code],
-        )
-    }
+    test_write_bytes(
+        index,
+        std::mem::offset_of!(MetaPageV2Raw, mode),
+        &[code],
+    )
 }
 
 /// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the
 /// metric byte.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_write_metric(
-    index: pg_sys::Relation,
+pub(crate) fn test_write_metric(
+    index: Index,
     code: u8,
 ) {
-    unsafe {
-        test_write_bytes(
-            index,
-            std::mem::offset_of!(MetaPageV2Raw, metric),
-            &[code],
-        )
-    }
+    test_write_bytes(
+        index,
+        std::mem::offset_of!(MetaPageV2Raw, metric),
+        &[code],
+    )
 }
 
 /// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as a
 /// filtered (v3) metapage's filter-kind byte.
 #[cfg(feature = "pg_test")]
-pub(crate) unsafe fn test_write_filter_kind(
-    index: pg_sys::Relation,
+pub(crate) fn test_write_filter_kind(
+    index: Index,
     code: u8,
 ) {
-    unsafe {
-        test_write_bytes(
-            index,
-            std::mem::offset_of!(MetaPageV3Raw, filter_kind),
-            &[code],
-        )
-    }
+    test_write_bytes(
+        index,
+        std::mem::offset_of!(MetaPageV3Raw, filter_kind),
+        &[code],
+    )
 }
 
 #[cfg(feature = "pg_test")]
-unsafe fn test_write_bytes(
-    index: pg_sys::Relation,
+fn test_write_bytes(
+    index: Index,
     offset: usize,
     bytes: &[u8],
 ) {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            0,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(
-            buffer,
-            pg_sys::BUFFER_LOCK_EXCLUSIVE as _,
-        );
-        let state = pg_sys::GenericXLogStart(index);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buffer, 0);
-        let contents = pg_sys::PageGetContents(page) as *mut u8;
-        std::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            contents.add(offset),
-            bytes.len(),
-        );
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buffer);
-
-        pg_sys::CacheInvalidateRelcacheByRelid((*index).rd_id);
-    }
+    let mut page = index.read(0, Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        image.contents_mut()[offset..offset + bytes.len()]
+            .copy_from_slice(bytes)
+    });
+    drop(page);
+    index.invalidate_relcache();
 }
 
 // ---------------------------------------------------------------------------
@@ -1709,110 +1654,144 @@ unsafe fn test_write_bytes(
 // counter)
 // ---------------------------------------------------------------------------
 
-/// Increments `inserted_since_build` directly on `page` — a
-/// **GenericXLog working copy** the caller has already registered
-/// (flag `0`, delta mode: only this one word changes) while holding
-/// the metapage buffer's exclusive lock. Read-modify-write on the
-/// page bytes themselves, NEVER through the `rd_amcache`d
-/// [`MetaPage`]: the cache is per-backend and frozen at fill time, so
-/// counting through it would silently collapse any number of inserts
-/// into "cached value + 1". The exclusive buffer lock is what makes
-/// concurrent inserters' increments serialize correctly. Returns the
-/// NEW count (the caller's flat-mode transition warning needs it).
-///
-/// Version-dispatched like [`read`]: v2 and v3 store the field at
-/// different offsets (the raw structs above).
-pub(crate) unsafe fn bump_inserted_on_page(
-    page: pg_sys::Page
-) -> u32 {
-    unsafe {
-        let contents = pg_sys::PageGetContents(page);
-        let version =
-            std::ptr::read_unaligned(contents as *const u32);
-        match version {
-            META_VERSION_V2 => {
-                let mut raw = std::ptr::read_unaligned(
-                    contents as *const MetaPageV2Raw,
-                );
-                raw.inserted_since_build =
-                    raw.inserted_since_build.saturating_add(1);
-                std::ptr::write_unaligned(
-                    contents as *mut MetaPageV2Raw,
-                    raw,
-                );
-                raw.inserted_since_build
-            }
-            META_VERSION_V3 => {
-                let mut raw = std::ptr::read_unaligned(
-                    contents as *const MetaPageV3Raw,
-                );
-                raw.inserted_since_build =
-                    raw.inserted_since_build.saturating_add(1);
-                std::ptr::write_unaligned(
-                    contents as *mut MetaPageV3Raw,
-                    raw,
-                );
-                raw.inserted_since_build
-            }
-            // internal
-            other => error!(
-                "pg_cubelet: cannot bump insert counter on metapage \
-                 version {other} — should be unreachable from \
-                 aminsert"
-            ),
+/// Where `inserted_since_build` sits in a metapage body cut at
+/// `pd_lower` (`PageBuf::used_contents`), or what is wrong
+/// with the page. Version-dispatched like [`read`]: v2 and v3 store
+/// the field at different offsets (the raw structs above).
+pub(crate) fn counter_offset(
+    contents: &[u8]
+) -> Result<usize, String> {
+    let tag = contents.get(..4).map(|w| {
+        u32::from_ne_bytes(w.try_into().expect("four bytes"))
+    });
+    let at = match tag {
+        Some(META_VERSION_V2) => {
+            std::mem::offset_of!(MetaPageV2Raw, inserted_since_build)
         }
+        Some(META_VERSION_V3) => {
+            std::mem::offset_of!(MetaPageV3Raw, inserted_since_build)
+        }
+        Some(other) => {
+            return Err(format!("unknown metapage version {other}"));
+        }
+        None => return Err("the metapage is empty".into()),
+    };
+    if contents.len() < at + 4 {
+        return Err(format!(
+            "the metapage ends at byte {} before its insert counter",
+            contents.len()
+        ));
     }
+    Ok(at)
+}
+
+/// Increments `inserted_since_build`, at `at` ([`counter_offset`]),
+/// directly on `contents` — the body of a **GenericXLog working
+/// copy** the caller has already registered (delta: only this one
+/// word changes) while holding the metapage buffer's exclusive lock.
+/// Read-modify-write on the page bytes themselves, NEVER through the
+/// cached [`MetaPage`]: the cache is per-backend and frozen at fill
+/// time, so counting through it would silently collapse any number
+/// of inserts into "cached value + 1". The exclusive buffer lock is
+/// what makes concurrent inserters' increments serialize correctly.
+/// Returns the NEW count (the caller's flat-mode transition warning
+/// needs it).
+pub(crate) fn bump_inserted_on_page(
+    contents: &mut [u8],
+    at: usize,
+) -> u32 {
+    let word = &mut contents[at..at + 4];
+    let count =
+        u32::from_ne_bytes((&*word).try_into().expect("four bytes"))
+            .saturating_add(1);
+    word.copy_from_slice(&count.to_ne_bytes());
+    count
 }
 
 /// The CURRENT on-disk `inserted_since_build` — one buffered block-0
-/// read (share lock), deliberately bypassing `rd_amcache` (see
+/// read (share lock), deliberately bypassing the cache (see
 /// [`MetaPage::inserted_since_build`]'s own docs for why the cached
 /// copy can't serve this). Costs one page read per call; its only
 /// caller is the filtered scan's mode selection
 /// (`scan::choose_filtered_mode`), which already pays an uncached
 /// stats-page read per filtered scan — unfiltered scans never call
 /// this.
-pub(crate) unsafe fn read_inserted_count_fresh(
-    index: pg_sys::Relation
-) -> u32 {
-    unsafe {
-        let buffer = pg_sys::ReadBufferExtended(
-            index,
-            pg_sys::ForkNumber::MAIN_FORKNUM,
-            0,
-            pg_sys::ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
-        );
-        pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as _);
-        let contents =
-            pg_sys::PageGetContents(pg_sys::BufferGetPage(buffer));
-        let version =
-            std::ptr::read_unaligned(contents as *const u32);
-        let count = match version {
-            META_VERSION_V2 => {
-                std::ptr::read_unaligned(
-                    contents as *const MetaPageV2Raw,
-                )
-                .inserted_since_build
-            }
-            META_VERSION_V3 => {
-                std::ptr::read_unaligned(
-                    contents as *const MetaPageV3Raw,
-                )
-                .inserted_since_build
-            }
-            // Any other tag would have already errored in `read`
-            // before any caller got this far.
-            _ => 0,
-        };
-        pg_sys::UnlockReleaseBuffer(buffer);
-        count
+pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
+    let payload = read_payload(index);
+    match tag_of(&payload) {
+        META_VERSION_V2 => {
+            MetaPageV2Raw::decode(&payload).inserted_since_build
+        }
+        META_VERSION_V3 => {
+            MetaPageV3Raw::decode(&payload).inserted_since_build
+        }
+        // Any other tag would have already errored in `read` before
+        // any caller got this far.
+        _ => 0,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every v3 field at its hand-counted `repr(C)` offset, and back.
+    #[test]
+    fn the_v3_codec_puts_each_field_at_its_offset() {
+        let raw = MetaPageV3Raw {
+            version: META_VERSION_V3,
+            mode: 1,
+            metric: 2,
+            is_flat: 3,
+            filter_kind: 4,
+            heap_attnum: -5,
+            dim: 6,
+            n_lists: 7,
+            code_bits: 8,
+            rescore_multiplier: 9,
+            small_n_threshold: 10,
+            calib_nprobe: 11,
+            total_vectors: 12,
+            seed: 0x0102_0304_0506_0708,
+            centroid_dir_start: 13,
+            filter_heap_attnum: 14,
+            stats_start: 15,
+            inserted_since_build: 16,
+            rotation_rounds: 17,
+            bq_bits: 18,
+            calib_pool_samples: 19,
+            calib_recall_bits: 20,
+            target_recall_bits: 21,
+            format_version: 22,
+        };
+        let bytes = raw.encode();
+        let word = |at: usize| word_at(&bytes, at);
+        assert_eq!(word(0), META_VERSION_V3);
+        assert_eq!(bytes[4..8], [1, 2, 3, 4]);
+        assert_eq!(word(8) as i32, -5);
+        let words = [12, 16, 20, 24, 28, 32, 36];
+        for (at, want) in words.into_iter().zip(6..) {
+            assert_eq!(word(at), want, "offset {at}");
+        }
+        assert_eq!(
+            u64::from_ne_bytes(bytes[40..48].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+        for (at, want) in (48..=84).step_by(4).zip(13..) {
+            assert_eq!(word(at), want, "offset {at}");
+        }
+        assert_eq!(MetaPageV3Raw::decode(&bytes), raw);
+    }
+
+    /// The v2 codec writes the reserved words and reads them back.
+    #[test]
+    fn the_v2_codec_round_trips() {
+        let mut bytes = [0u8; PAYLOAD_LEN];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        assert_eq!(MetaPageV2Raw::decode(&bytes).encode(), bytes);
+    }
 
     fn payload(
         tag: u32,
@@ -1837,10 +1816,7 @@ mod tests {
                 (u32::MAX, u32::MAX),
             ] {
                 let page = payload(tag, word);
-                assert_eq!(
-                    unsafe { format_of(page.as_ptr(), tag) },
-                    Some(format)
-                );
+                assert_eq!(format_of(&page, tag), Some(format));
             }
         }
     }
@@ -1849,10 +1825,7 @@ mod tests {
     fn an_unknown_tag_has_no_format() {
         for tag in [0, 1, 4, u32::MAX] {
             let page = payload(tag, 2);
-            assert_eq!(
-                unsafe { format_of(page.as_ptr(), tag) },
-                None
-            );
+            assert_eq!(format_of(&page, tag), None);
         }
     }
 

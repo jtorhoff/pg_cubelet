@@ -184,12 +184,16 @@ impl Kernel {
         debug_assert_eq!(a.len(), b.len());
         match self {
             Kernel::Scalar => scalar::sum::<true>(a, b),
+            // SAFETY: the caller checked `Kernel::supported`, as this
+            // function requires.
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => unsafe { x86::sum_avx2::<true>(a, b) },
+            // SAFETY: as above.
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512 => unsafe {
                 x86::sum_avx512::<true>(a, b)
             },
+            // SAFETY: as above.
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { neon::sum::<true>(a, b) },
         }
@@ -204,12 +208,16 @@ impl Kernel {
         debug_assert_eq!(a.len(), b.len());
         match self {
             Kernel::Scalar => scalar::sum::<false>(a, b),
+            // SAFETY: the caller checked `Kernel::supported`, as this
+            // function requires.
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => unsafe { x86::sum_avx2::<false>(a, b) },
+            // SAFETY: as above.
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512 => unsafe {
                 x86::sum_avx512::<false>(a, b)
             },
+            // SAFETY: as above.
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { neon::sum::<false>(a, b) },
         }
@@ -224,10 +232,14 @@ impl Kernel {
         debug_assert_eq!(a.len(), b.len());
         let (ab, aa, bb) = match self {
             Kernel::Scalar => scalar::dot3(a, b),
+            // SAFETY: the caller checked `Kernel::supported`, as this
+            // function requires.
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => unsafe { x86::dot3_avx2(a, b) },
+            // SAFETY: as above.
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512 => unsafe { x86::dot3_avx512(a, b) },
+            // SAFETY: as above.
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { neon::dot3(a, b) },
         };
@@ -383,6 +395,8 @@ mod x86 {
         a: &[f32],
         b: &[f32],
     ) -> f32 {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`, the shorter slice's length.
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -420,6 +434,8 @@ mod x86 {
         a: &[f32],
         b: &[f32],
     ) -> (f32, f32, f32) {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`, the shorter slice's length.
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -499,6 +515,8 @@ mod x86 {
         a: &[f32],
         b: &[f32],
     ) -> f32 {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`, the shorter slice's length.
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -536,6 +554,8 @@ mod x86 {
         a: &[f32],
         b: &[f32],
     ) -> (f32, f32, f32) {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`, the shorter slice's length.
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -627,6 +647,8 @@ mod neon {
         a: &[f32],
         b: &[f32],
     ) -> f32 {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`, the shorter slice's length.
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -668,6 +690,8 @@ mod neon {
         a: &[f32],
         b: &[f32],
     ) -> (f32, f32, f32) {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`, the shorter slice's length.
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());

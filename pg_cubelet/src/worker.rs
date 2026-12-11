@@ -413,7 +413,7 @@ pub(crate) fn try_take_singleton_lock() -> bool {
         "SELECT pg_catalog.pg_try_advisory_lock($1, $2::INTEGER)",
         &[
             WORKER_LOCK_MAGIC.into(),
-            unsafe { pg_sys::MyDatabaseId }.into(),
+            crate::pg::current_database().into(),
         ],
     )
     .expect("pg_cubelet: worker singleton lock attempt failed")
@@ -560,6 +560,8 @@ pub(crate) fn register_launcher() {
 fn spawn_worker(
     dboid: pg_sys::Oid
 ) -> Result<DynamicBackgroundWorker, ()> {
+    // SAFETY: the closure only builds and registers the worker; the
+    // switch is undone on return.
     unsafe {
         PgMemoryContexts::TopMemoryContext.switch_to(|_cxt| {
             BackgroundWorkerBuilder::new(&format!(
@@ -691,11 +693,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
             break;
         }
         if BackgroundWorker::sighup_received() {
-            unsafe {
-                pg_sys::ProcessConfigFile(
-                    pg_sys::GucContext::PGC_SIGHUP,
-                )
-            };
+            crate::pg::reload_config();
         }
     }
 }
@@ -748,9 +746,7 @@ fn pause(duration: Duration) -> bool {
         return false;
     }
     if BackgroundWorker::sighup_received() {
-        unsafe {
-            pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP)
-        };
+        crate::pg::reload_config();
     }
     true
 }

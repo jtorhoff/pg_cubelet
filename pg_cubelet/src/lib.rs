@@ -14,6 +14,7 @@ mod errors;
 mod guard;
 mod local;
 mod maintain;
+mod pg;
 mod worker;
 
 ::pgrx::pg_module_magic!(name, version);
@@ -52,6 +53,7 @@ pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    local::cache::init();
     GucRegistry::define_int_guc(
         c"cubelet.maintenance_max_attempts",
         c"Consecutive failed maintenance attempts an index's \
@@ -102,18 +104,14 @@ pub extern "C-unwind" fn _PG_init() {
 
     // Reject `SET cubelet.<typo> = ...` instead of silently creating
     // a placeholder GUC.
-    unsafe {
-        pg_sys::MarkGUCPrefixReserved(c"cubelet".as_ptr());
-    }
+    pg::reserve_guc_prefix();
 
     // Background workers can only be registered while
     // shared_preload_libraries is being processed — a `CREATE
     // EXTENSION pg_cubelet` with no preload never reaches this
     // branch, so indexes work but nothing runs scheduled maintenance
     // (`cubelet.doctor()` says so).
-    if worker::should_register_launcher(unsafe {
-        pg_sys::process_shared_preload_libraries_in_progress
-    }) {
+    if worker::should_register_launcher(pg::preloading()) {
         worker::register_launcher();
     }
 }
@@ -238,7 +236,16 @@ mod cubelet {
         // that path is now only ever reachable against a genuine
         // (corrupt) pg_cubelet index, never an arbitrary relation
         // this caller may have no read access to at all.
-        if !crate::maintain::is_pg_cubelet_am_index(&index) {
+        let open = index
+            .is_index()
+            .then(|| {
+                crate::local::buffer::OpenIndex::open(
+                    index.oid(),
+                    pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+                )
+            })
+            .flatten();
+        let Some(open) = open else {
             crate::errors::SqlError::new(
                 PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
                 format!(
@@ -249,20 +256,18 @@ mod cubelet {
             )
             .hint("CREATE INDEX ... USING cubelet first")
             .raise();
-        }
-        let rel = index.as_ptr();
-        let meta = crate::local::metapage::read(rel);
-        if meta.needs_reindex() {
-            unsafe {
-                crate::local::metapage::refuse_old_format(
-                    rel,
-                    meta.stored(),
-                )
-            };
-        }
-        let pages = unsafe {
-            crate::local::vacuum::debug_list_pages(rel, &meta)
         };
+        let meta = crate::local::metapage::read(open.index());
+        if meta.needs_reindex() {
+            crate::local::metapage::refuse_old_format(
+                open.index(),
+                meta.stored(),
+            );
+        }
+        let pages = crate::local::vacuum::debug_list_pages(
+            open.index(),
+            &meta,
+        );
         TableIterator::new(pages)
     }
 
@@ -495,6 +500,17 @@ extension_sql!(
 #[cfg(feature = "pg_test")]
 #[pg_schema]
 mod tests {
+    /// Opens a `cubelet` index for a test, by OID.
+    fn open_index_oid(
+        oid: pg_sys::Oid
+    ) -> crate::local::buffer::OpenIndex {
+        crate::local::buffer::OpenIndex::open(
+            oid,
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        )
+        .expect("a cubelet index")
+    }
+
     use std::sync::Mutex;
 
     use pgrx::{pg_sys::submodules::panic::CaughtError, prelude::*};
@@ -639,57 +655,94 @@ mod tests {
         }
     }
 
-    /// Installs a temporary `emit_log_hook` for the duration of `f`,
-    /// so a `WARNING` raised deep inside it (e.g. the planner's
-    /// REINDEX warning) can be asserted on — unlike an `error!()`, a
-    /// `WARNING` leaves no trace in `Spi`'s own return value.
-    fn capture_warnings<T>(
+    /// One report `emit_log_hook` saw.
+    struct LogReport {
+        elevel: i32,
+        message: String,
+        detail: String,
+        hint: String,
+    }
+
+    type NoticeReport = LogReport;
+
+    /// Installs a temporary `emit_log_hook` for the duration of `f`
+    /// and returns every report raised inside it — unlike an
+    /// `error!()`, a `WARNING` or `NOTICE` leaves no trace in `Spi`'s
+    /// own return value.
+    fn capture_reports<T>(
         f: impl FnOnce() -> T
-    ) -> (T, Vec<String>) {
-        static CAPTURED: Mutex<Vec<(i32, String)>> =
+    ) -> (T, Vec<LogReport>) {
+        static CAPTURED: Mutex<Vec<LogReport>> =
             Mutex::new(Vec::new());
 
         unsafe extern "C-unwind" fn hook(
             edata: *mut pg_sys::ErrorData
         ) {
-            let entry = unsafe {
-                let elevel = (*edata).elevel;
-                let message = if (*edata).message.is_null() {
+            let text = |p: *const std::ffi::c_char| {
+                if p.is_null() {
                     String::new()
                 } else {
-                    std::ffi::CStr::from_ptr((*edata).message)
+                    // SAFETY: Postgres's NUL-terminated report text.
+                    unsafe { std::ffi::CStr::from_ptr(p) }
                         .to_string_lossy()
                         .into_owned()
-                };
-                (elevel, message)
+                }
+            };
+            // SAFETY: the report Postgres is emitting.
+            let edata = unsafe { &*edata };
+            let report = LogReport {
+                elevel: edata.elevel,
+                message: text(edata.message),
+                detail: text(edata.detail),
+                hint: text(edata.hint),
             };
             CAPTURED
                 .lock()
-                .expect("captured-warnings lock poisoned")
-                .push(entry);
+                .expect("captured lock poisoned")
+                .push(report);
         }
 
-        CAPTURED
-            .lock()
-            .expect("captured-warnings lock poisoned")
-            .clear();
-        let previous = unsafe { pg_sys::emit_log_hook };
-        unsafe {
-            pg_sys::emit_log_hook = Some(hook);
+        CAPTURED.lock().expect("captured lock poisoned").clear();
+        /// Puts the previous hook back, on an ERROR too.
+        struct Restore(pg_sys::emit_log_hook_type);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: a backend global, on this thread.
+                unsafe { pg_sys::emit_log_hook = self.0 };
+            }
         }
+        // SAFETY: a backend global, on this thread.
+        let restore = Restore(unsafe { pg_sys::emit_log_hook });
+        // SAFETY: as above.
+        unsafe { pg_sys::emit_log_hook = Some(hook) };
         let result = f();
-        unsafe {
-            pg_sys::emit_log_hook = previous;
-        }
+        drop(restore);
+        let reports = std::mem::take(
+            &mut *CAPTURED.lock().expect("captured lock poisoned"),
+        );
+        (result, reports)
+    }
 
-        let warnings = CAPTURED
-            .lock()
-            .expect("captured-warnings lock poisoned")
-            .iter()
-            .filter(|(elevel, _)| *elevel == pg_sys::WARNING as i32)
-            .map(|(_, message)| message.clone())
+    /// The messages of the reports at `elevel` raised inside `f`.
+    fn capture_level<T>(
+        elevel: u32,
+        f: impl FnOnce() -> T,
+    ) -> (T, Vec<String>) {
+        let (result, reports) = capture_reports(f);
+        let messages = reports
+            .into_iter()
+            .filter(|r| r.elevel == elevel as i32)
+            .map(|r| r.message)
             .collect();
-        (result, warnings)
+        (result, messages)
+    }
+
+    /// The `WARNING`s raised inside `f` (e.g. the planner's REINDEX
+    /// warning).
+    fn capture_warnings<T>(
+        f: impl FnOnce() -> T
+    ) -> (T, Vec<String>) {
+        capture_level(pg_sys::WARNING, f)
     }
 
     /// Like [`capture_warnings`], but for `NOTICE`s — used by
@@ -705,50 +758,16 @@ mod tests {
     /// ... EXCEPTION ... END`) is the only way to get this same
     /// rollback shape from a single `Spi::run` call.
     fn capture_notices<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
-        static CAPTURED: Mutex<Vec<(i32, String)>> =
-            Mutex::new(Vec::new());
+        capture_level(pg_sys::NOTICE, f)
+    }
 
-        unsafe extern "C-unwind" fn hook(
-            edata: *mut pg_sys::ErrorData
-        ) {
-            let entry = unsafe {
-                let elevel = (*edata).elevel;
-                let message = if (*edata).message.is_null() {
-                    String::new()
-                } else {
-                    std::ffi::CStr::from_ptr((*edata).message)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                (elevel, message)
-            };
-            CAPTURED
-                .lock()
-                .expect("captured-notices lock poisoned")
-                .push(entry);
-        }
-
-        CAPTURED
-            .lock()
-            .expect("captured-notices lock poisoned")
-            .clear();
-        let previous = unsafe { pg_sys::emit_log_hook };
-        unsafe {
-            pg_sys::emit_log_hook = Some(hook);
-        }
-        let result = f();
-        unsafe {
-            pg_sys::emit_log_hook = previous;
-        }
-
-        let notices = CAPTURED
-            .lock()
-            .expect("captured-notices lock poisoned")
-            .iter()
-            .filter(|(elevel, _)| *elevel == pg_sys::NOTICE as i32)
-            .map(|(_, message)| message.clone())
-            .collect();
-        (result, notices)
+    fn table_owner(relid: pg_sys::Oid) -> pg_sys::Oid {
+        Spi::get_one_with_args::<pg_sys::Oid>(
+            "SELECT relowner FROM pg_catalog.pg_class WHERE oid = $1",
+            &[relid.into()],
+        )
+        .expect("relowner")
+        .expect("a table")
     }
 
     fn create_extension_vector() {
@@ -833,12 +852,12 @@ mod tests {
         am_format_native("doctor_old", false);
         am_format_native("doctor_mode", false);
         am_format_set("doctor_old_idx", 2);
-        unsafe {
-            let rel = pg_sys::RelationIdGetRelation(am_format_oid(
-                "doctor_mode_idx",
-            ));
+        {
+            let rel_open =
+                open_index_oid(am_format_oid("doctor_mode_idx"));
+            let rel = rel_open.index();
             crate::local::metapage::test_write_mode(rel, 1);
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
         let (status, detail, hint) =
             doctor_check(&doctor_rows(), "index_format");
@@ -1200,29 +1219,6 @@ mod tests {
         sqlstate: String,
     }
 
-    /// The five-character SQLSTATE of `code` (the inverse of
-    /// `MAKE_SQLSTATE`).
-    fn sqlstate_of(code: PgSqlErrorCode) -> String {
-        let packed = code as i32;
-        let digit = |i: u32| {
-            (((packed >> (6 * i)) & 0x3F) as u8 + b'0') as char
-        };
-        (0..5).map(digit).collect()
-    }
-
-    fn sql_error_of_caught(caught: CaughtError) -> SqlError {
-        let report = match caught {
-            CaughtError::PostgresError(e)
-            | CaughtError::ErrorReport(e) => e,
-            CaughtError::RustPanic { ereport, .. } => ereport,
-        };
-        SqlError {
-            message: report.message().to_string(),
-            hint: report.hint().map(str::to_string),
-            sqlstate: sqlstate_of(report.sql_error_code()),
-        }
-    }
-
     /// Runs `f` in a subtransaction that is always rolled back and
     /// returns the ERROR it raised
     /// (like [`run_in_subtransaction_expecting_error`], but with
@@ -1230,29 +1226,14 @@ mod tests {
     fn error_of(
         f: impl FnOnce() + std::panic::UnwindSafe
     ) -> SqlError {
-        let oldcontext = unsafe { pg_sys::CurrentMemoryContext };
-        let oldowner = unsafe { pg_sys::CurrentResourceOwner };
-        unsafe {
-            pg_sys::BeginInternalSubTransaction(std::ptr::null());
-            pg_sys::MemoryContextSwitchTo(oldcontext);
-        }
-        let outcome: Result<(), SqlError> = PgTryBuilder::new(|| {
-            f();
-            Ok(())
-        })
-        .catch_others(|caught| Err(sql_error_of_caught(caught)))
-        .execute();
-        unsafe {
-            pg_sys::RollbackAndReleaseCurrentSubTransaction();
-            pg_sys::MemoryContextSwitchTo(oldcontext);
-            pg_sys::CurrentResourceOwner = oldowner;
-        }
-        match outcome {
-            Err(error) => error,
-            Ok(()) => panic!(
-                "expected the statement to raise an ERROR, but it \
-                 succeeded"
-            ),
+        let caught = crate::guard::rolled_back_caught(f).expect_err(
+            "expected the statement to raise an ERROR, but it \
+             succeeded",
+        );
+        SqlError {
+            message: caught.message,
+            hint: caught.hint,
+            sqlstate: crate::guard::sqlstate(caught.code),
         }
     }
 
@@ -1884,7 +1865,7 @@ mod tests {
     }
 
     /// Perf-fix regression guard (`local::scan::cached_directory` —
-    /// the centroid directory now lives in `rd_amcache` and is
+    /// the centroid directory now lives in `local::cache` and is
     /// read from pages only once per relcache lifetime): a stale
     /// cache would be INDISTINGUISHABLE from a fresh one if the
     /// data never changed (same seed -> byte-identical rebuild),
@@ -1955,7 +1936,7 @@ mod tests {
         assert_eq!(
             r3, exact_after,
             "post-REINDEX scan must serve the NEW index (stale \
-             rd_amcache directory?)"
+             cached directory?)"
         );
 
         Spi::run("RESET cubelet.scan_fraction")
@@ -2127,8 +2108,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let sweep = unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let sweep = {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(
                 !meta.is_flat,
@@ -2139,7 +2121,7 @@ mod tests {
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
             stats
         };
         assert_eq!(
@@ -3274,15 +3256,16 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let sweep = unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let sweep = {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             let stats = crate::local::vacuum::ambulkdelete_local(
                 index,
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
             stats
         };
         assert_eq!(
@@ -3460,8 +3443,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             assert_eq!(meta.n_lists, 2, "fixture sanity: two lists");
@@ -3472,7 +3456,7 @@ mod tests {
                 &q,
                 crate::local::metapage::INVALID_BLOCK,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         // nprobe = 1 (ceil(0.0001 * 2) = 1): the single probe slot
@@ -3786,6 +3770,31 @@ mod tests {
             message.contains("nondeterministic collation"),
             "message = {message}"
         );
+    }
+
+    /// The filter check reads the column's own collation from the
+    /// catalog, the one the byte hash must honor.
+    #[pg_test]
+    fn the_filter_check_reads_the_column_collation() {
+        Spi::run(
+            r#"
+                CREATE TABLE coll_t (
+                    plain TEXT,
+                    c TEXT COLLATE "C"
+                )
+            "#,
+        )
+        .expect("create table");
+        let relid = Spi::get_one::<pg_sys::Oid>(
+            "SELECT 'coll_t'::regclass::oid",
+        )
+        .expect("oid")
+        .expect("an oid");
+        let collation =
+            |attnum| crate::pg::column_collation(relid, attnum);
+        assert_eq!(collation(1), pg_sys::DEFAULT_COLLATION_OID);
+        assert_eq!(collation(2), pg_sys::C_COLLATION_OID);
+        assert!(crate::pg::collation_is_deterministic(collation(2)));
     }
 
     /// Unfiltered indexes must keep writing metapage v2 —
@@ -4621,8 +4630,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let sweep = unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let sweep = {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(
                 !meta.is_flat,
@@ -4637,7 +4647,7 @@ mod tests {
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead_set),
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
             stats
         };
         assert_eq!(sweep.dead, expected_dead);
@@ -4917,10 +4927,11 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(oid);
+        {
+            let index_open = open_index_oid(oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
-            pg_sys::RelationClose(index);
+            drop(index_open);
             meta
         }
     }
@@ -5364,61 +5375,15 @@ mod tests {
         );
     }
 
-    struct NoticeReport {
-        message: String,
-        detail: String,
-        hint: String,
-    }
-
     fn capture_notice_reports<T>(
         f: impl FnOnce() -> T
     ) -> (T, Vec<NoticeReport>) {
-        static CAPTURED: Mutex<Vec<(i32, String, String, String)>> =
-            Mutex::new(Vec::new());
-
-        unsafe extern "C-unwind" fn hook(
-            edata: *mut pg_sys::ErrorData
-        ) {
-            let text = |p: *const std::ffi::c_char| {
-                if p.is_null() {
-                    String::new()
-                } else {
-                    unsafe { std::ffi::CStr::from_ptr(p) }
-                        .to_string_lossy()
-                        .into_owned()
-                }
-            };
-            let entry = unsafe {
-                (
-                    (*edata).elevel,
-                    text((*edata).message),
-                    text((*edata).detail),
-                    text((*edata).hint),
-                )
-            };
-            CAPTURED
-                .lock()
-                .expect("captured lock poisoned")
-                .push(entry);
-        }
-
-        CAPTURED.lock().expect("captured lock poisoned").clear();
-        let previous = unsafe { pg_sys::emit_log_hook };
-        unsafe { pg_sys::emit_log_hook = Some(hook) };
-        let result = f();
-        unsafe { pg_sys::emit_log_hook = previous };
-        let reports = CAPTURED
-            .lock()
-            .expect("captured lock poisoned")
-            .iter()
-            .filter(|(elevel, ..)| *elevel == pg_sys::NOTICE as i32)
-            .map(|(_, message, detail, hint)| NoticeReport {
-                message: message.clone(),
-                detail: detail.clone(),
-                hint: hint.clone(),
-            })
+        let (result, reports) = capture_reports(f);
+        let notices = reports
+            .into_iter()
+            .filter(|r| r.elevel == pg_sys::NOTICE as i32)
             .collect();
-        (result, reports)
+        (result, notices)
     }
 
     fn plain_storage_notices(
@@ -6589,8 +6554,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             let hash = crate::local::pages::fnv1a64(b"lbl-1");
             assert!(
@@ -6598,7 +6564,7 @@ mod tests {
                     index, &meta, tid, hash
                 )
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         let analyze = format!(
@@ -8575,15 +8541,16 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let swept = unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let swept = {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             let stats = crate::local::vacuum::ambulkdelete_local(
                 index,
                 &meta,
                 crate::local::vacuum::dead_set_predicate(dead),
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
             stats
         };
         assert_eq!(
@@ -8715,12 +8682,13 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        let poke = |to: u32| unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        let poke = |to: u32| {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             crate::local::vacuum::test_set_next_block(
                 index, blkno, to,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         };
         poke(blkno);
         let corrupt = format!(
@@ -9029,7 +8997,7 @@ mod tests {
     #[pg_test]
     fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint()
      {
-        type Write = unsafe fn(pg_sys::Relation, u8);
+        type Write = fn(crate::local::buffer::Index, u8);
         let cases: [(&str, Write, u8, &str); 4] = [
             (
                 "meta_bad_mode",
@@ -9059,12 +9027,11 @@ mod tests {
         for (table, write, byte, message) in cases {
             am_format_native(table, true);
             let index = format!("{table}_idx");
-            unsafe {
-                let rel = pg_sys::RelationIdGetRelation(
-                    am_format_oid(&index),
-                );
+            {
+                let rel_open = open_index_oid(am_format_oid(&index));
+                let rel = rel_open.index();
                 write(rel, byte);
-                pg_sys::RelationClose(rel);
+                drop(rel_open);
             }
             let error = sql_error(&format!(
                 r#"
@@ -9160,8 +9127,8 @@ mod tests {
         .catch_others(|caught| {
             panic!(
                 "fixture: the update must be HOT, with room on the \
-                 page: {:?}",
-                sql_error_of_caught(caught)
+                 page: {}",
+                error_message(caught)
             )
         })
         .execute();
@@ -9178,9 +9145,9 @@ mod tests {
                 offset.parse().unwrap(),
             ))
         };
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
             assert!(crate::local::vacuum::test_overwrite_tid(
                 rel,
@@ -9188,7 +9155,7 @@ mod tests {
                 tid_of(&ctid(1)),
                 tid_of(&root)
             ));
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
 
         Spi::run("SET enable_seqscan = OFF")
@@ -9936,13 +9903,14 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             // Well above MAX_N_LISTS (1_000_000).
             crate::local::metapage::test_corrupt_n_lists(
                 index, 5_000_000,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
@@ -10028,13 +9996,13 @@ mod tests {
         offset: usize,
         value: u32,
     ) {
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(index));
+        {
+            let rel_open = open_index_oid(am_format_oid(index));
+            let rel = rel_open.index();
             crate::local::metapage::test_write_u32(
                 rel, offset, value,
             );
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
     }
 
@@ -10052,10 +10020,13 @@ mod tests {
 
     /// One `ambulkdelete` pass over `index` through Postgres's own
     /// entry point (a real `VACUUM` cannot run in a test's
-    /// transaction), with a callback that kills nothing.
-    fn am_format_bulk_delete(
+    /// transaction), with a callback that kills nothing; with
+    /// `cleanup`, an `amvacuumcleanup` pass after it, as each cycle
+    /// of an autovacuum does.
+    fn vacuum_pass(
         index: &str,
         heap: &str,
+        cleanup: bool,
     ) {
         unsafe extern "C-unwind" fn keep(
             _tid: *mut pg_sys::ItemPointerData,
@@ -10065,6 +10036,8 @@ mod tests {
         }
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::RowExclusiveLock as pg_sys::LOCKMODE;
+        // SAFETY: opened and closed here under one lock; `info` is
+        // zeroed but for the fields `index_bulk_delete` reads.
         unsafe {
             let index_rel =
                 pg_sys::index_open(am_format_oid(index), LOCK);
@@ -10075,12 +10048,15 @@ mod tests {
             info.index = index_rel;
             info.heaprel = heap_rel;
             info.message_level = pg_sys::DEBUG1 as i32;
-            pg_sys::index_bulk_delete(
+            let stats = pg_sys::index_bulk_delete(
                 &mut info,
                 std::ptr::null_mut(),
                 Some(keep),
                 std::ptr::null_mut(),
             );
+            if cleanup {
+                pg_sys::index_vacuum_cleanup(&mut info, stats);
+            }
             pg_sys::table_close(heap_rel, LOCK);
             pg_sys::index_close(index_rel, LOCK);
         }
@@ -10204,7 +10180,7 @@ mod tests {
                 "#
             ))
             .expect("insert into a format-3 index");
-            am_format_bulk_delete(&index, table);
+            vacuum_pass(&index, table, false);
             let before = nearest_ids(table, query, 10, false);
             assert!(!before.is_empty(), "{table}");
 
@@ -10317,7 +10293,7 @@ mod tests {
                     (9000, '{query}'::VECTOR)
             "#
         )));
-        refused(error_of(|| am_format_bulk_delete(&index, table)));
+        refused(error_of(|| vacuum_pass(&index, table, false)));
         refused(sql_error(&format!(
             r#"
                 SELECT *
@@ -10406,8 +10382,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             crate::local::scan::test_corrupt_directory_n_entries(
@@ -10415,7 +10392,7 @@ mod tests {
                 meta.centroid_dir_start,
                 u32::MAX / 2,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         Spi::run("SET enable_seqscan = OFF")
@@ -10484,8 +10461,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             assert_ne!(
@@ -10498,7 +10476,7 @@ mod tests {
                 meta.stats_start,
                 u32::MAX,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         Spi::run("SET enable_seqscan = OFF")
@@ -10570,8 +10548,9 @@ mod tests {
         ))
         .expect("index oid query")
         .expect("index oid not null");
-        unsafe {
-            let index = pg_sys::RelationIdGetRelation(index_oid);
+        {
+            let index_open = open_index_oid(index_oid);
+            let index = index_open.index();
             let meta = crate::local::metapage::read(index);
             assert!(!meta.is_flat, "fixture sanity: clustered build");
             let heads =
@@ -10587,7 +10566,7 @@ mod tests {
             crate::local::vacuum::test_set_next_block(
                 index, head, head,
             );
-            pg_sys::RelationClose(index);
+            drop(index_open);
         }
 
         Spi::run("SET enable_seqscan = OFF")
@@ -12082,11 +12061,11 @@ mod tests {
         filtered: bool,
     ) -> RqPages {
         rq_assert_format_3(index);
-        let (dim, seed, directory, flat) = unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(index));
+        let (dim, seed, directory, flat) = {
+            let rel_open = open_index_oid(am_format_oid(index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
             (
                 meta.dim as usize,
                 meta.seed,
@@ -12946,9 +12925,9 @@ mod tests {
                 (block.parse().unwrap(), offset.parse().unwrap())
             })
             .collect();
-        let sweep = unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        let sweep = {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
             let stats = crate::local::vacuum::ambulkdelete_local(
                 rel,
@@ -12957,7 +12936,7 @@ mod tests {
                     dead_set.clone(),
                 ),
             );
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
             stats
         };
         assert_eq!(sweep.dead, dead_ids.len() as u64);
@@ -13305,34 +13284,20 @@ mod tests {
         );
         rq_assert_format_3(&index);
         let mut seen = 0;
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let meta = crate::local::metapage::read(rel);
+            let idx = rel;
             for head in
-                crate::local::vacuum::read_list_heads(rel, &meta)
+                crate::local::vacuum::read_list_heads(idx, &meta)
             {
                 if head == crate::local::metapage::INVALID_BLOCK {
                     continue;
                 }
-                let buffer = pg_sys::ReadBufferExtended(
-                    rel,
-                    pg_sys::ForkNumber::MAIN_FORKNUM,
-                    head,
-                    pg_sys::ReadBufferMode::RBM_NORMAL,
-                    std::ptr::null_mut(),
-                );
-                pg_sys::LockBuffer(
-                    buffer,
-                    pg_sys::BUFFER_LOCK_SHARE as _,
-                );
-                let contents = pg_sys::PageGetContents(
-                    pg_sys::BufferGetPage(buffer),
-                ) as *const u8;
-                let buf = std::slice::from_raw_parts(
-                    contents,
-                    crate::local::metapage::usable_page_bytes(),
-                );
+                let held =
+                    idx.read(head, crate::local::buffer::Lock::Share);
+                let buf = held.contents();
                 let page = crate::local::pages::ListPage::parse(
                     buf,
                     meta.code_bytes(),
@@ -13358,53 +13323,15 @@ mod tests {
                          buffer"
                     );
                 }
-                pg_sys::UnlockReleaseBuffer(buffer);
                 seen += 1;
             }
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
         assert!(seen > 10, "several lists were checked: {seen}");
     }
 
     // ---- format 3, and what a build that reads 3 does with older
     // native indexes ----
-
-    /// One `ambulkdelete` and one `amvacuumcleanup` pass through
-    /// Postgres's own entry points, with a callback that kills
-    /// nothing: what each cycle of an autovacuum does to the index.
-    fn nf_vacuum_cycle(
-        index: &str,
-        heap: &str,
-    ) {
-        unsafe extern "C-unwind" fn keep(
-            _tid: *mut pg_sys::ItemPointerData,
-            _state: *mut std::ffi::c_void,
-        ) -> bool {
-            false
-        }
-        const LOCK: pg_sys::LOCKMODE =
-            pg_sys::RowExclusiveLock as pg_sys::LOCKMODE;
-        unsafe {
-            let index_rel =
-                pg_sys::index_open(am_format_oid(index), LOCK);
-            let heap_rel =
-                pg_sys::table_open(am_format_oid(heap), LOCK);
-            let mut info: pg_sys::IndexVacuumInfo =
-                std::mem::zeroed();
-            info.index = index_rel;
-            info.heaprel = heap_rel;
-            info.message_level = pg_sys::DEBUG1 as i32;
-            let stats = pg_sys::index_bulk_delete(
-                &mut info,
-                std::ptr::null_mut(),
-                Some(keep),
-                std::ptr::null_mut(),
-            );
-            pg_sys::index_vacuum_cleanup(&mut info, stats);
-            pg_sys::table_close(heap_rel, LOCK);
-            pg_sys::index_close(index_rel, LOCK);
-        }
-    }
 
     fn nf_warns_to_reindex(
         warnings: &[String],
@@ -13492,7 +13419,7 @@ mod tests {
         );
 
         let (_, warnings) =
-            capture_warnings(|| nf_vacuum_cycle(&index, table));
+            capture_warnings(|| vacuum_pass(&index, table, true));
         nf_warns_to_reindex(&warnings, &index, "VACUUM");
 
         Spi::run(
@@ -13551,11 +13478,11 @@ mod tests {
              77)"
         ))
         .expect("create flat native index");
-        let is_flat = unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        let is_flat = {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             let flat = crate::local::metapage::read(rel).is_flat;
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
             flat
         };
         assert!(
@@ -16226,8 +16153,9 @@ mod tests {
             "calq_lonely_t",
         )
         .expect("heap");
+        let owner = table_owner(heap.oid());
         let call = |raw: Option<&str>, rebuild: bool| {
-            draw(raw, heap.as_ptr(), 2, 8, 7, 200, rebuild)
+            draw(raw, heap.oid(), owner, 2, 8, 7, 200, rebuild)
         };
         let (fell_back, warnings) = capture_warnings(|| {
             matches!(
@@ -16431,9 +16359,11 @@ mod tests {
             "calq_wide",
         )
         .expect("heap");
+        let owner = table_owner(heap.oid());
         let drawn = match draw(
             Some("public.calq_wide_q"),
-            heap.as_ptr(),
+            heap.oid(),
+            owner,
             2,
             dim as u32,
             7,
@@ -17419,10 +17349,9 @@ mod tests {
                 "#
             ))
             .expect("delete");
-            let sweep = unsafe {
-                let rel = pg_sys::RelationIdGetRelation(
-                    am_format_oid(&index),
-                );
+            let sweep = {
+                let rel_open = open_index_oid(am_format_oid(&index));
+                let rel = rel_open.index();
                 let meta = crate::local::metapage::read(rel);
                 let stats = crate::local::vacuum::ambulkdelete_local(
                     rel,
@@ -17431,7 +17360,7 @@ mod tests {
                         dead_set,
                     ),
                 );
-                pg_sys::RelationClose(rel);
+                drop(rel_open);
                 stats
             };
             assert_eq!(sweep.dead, ids.len() as u64);
@@ -17598,9 +17527,53 @@ mod tests {
         }
     }
 
+    /// A directory a scan holds stays readable across an
+    /// invalidation processed meanwhile: the invalidation evicts the
+    /// cache entry, the scan's reference keeps its directory, and the
+    /// next read builds an equal one.
+    #[pg_test]
+    fn a_held_directory_outlives_an_invalidation() {
+        am_format_native("dir_held", false);
+        let open = open_index_oid(am_format_oid("dir_held_idx"));
+        let index = open.index();
+        let meta = crate::local::metapage::read(index);
+        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        let held = crate::local::scan::cached_directory(index, &meta);
+
+        index.invalidate_relcache();
+        crate::pg::command_counter_increment();
+        assert!(
+            !crate::local::cache::is_cached(index.oid()),
+            "the invalidation evicted the cache"
+        );
+
+        let fresh =
+            crate::local::scan::cached_directory(index, &meta);
+        assert!(!std::rc::Rc::ptr_eq(&held, &fresh), "a new read");
+        assert_eq!(held.n_entries(), fresh.n_entries());
+        for i in 0..held.n_entries() {
+            assert_eq!(
+                held.centroid(i),
+                fresh.centroid(i),
+                "entry {i}"
+            );
+            assert_eq!(
+                held.rotated(i),
+                fresh.rotated(i),
+                "entry {i}"
+            );
+            assert_eq!(
+                held.list_head(i),
+                fresh.list_head(i),
+                "entry {i}"
+            );
+        }
+        drop(open);
+    }
+
     /// A relcache invalidation between `aminsert`'s metapage read and
-    /// its directory read frees `rd_amcache` (a TOAST fetch takes
-    /// its lock afresh and processes pending invalidations, so
+    /// its directory read evicts the cached metapage (a TOAST fetch
+    /// takes its lock afresh and processes pending invalidations, so
     /// decoding a TOASTed vector there can): the insert reads block 0
     /// again and lands its record.
     #[pg_test]
@@ -17649,46 +17622,26 @@ mod tests {
                 .expect("(block,offset)");
             (b.parse().expect("block"), o.parse().expect("offset"))
         };
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
-            let meta = crate::local::metapage::read(rel);
-            assert!(
-                !meta.is_flat,
-                "a clustered index reads the directory"
-            );
-            pg_sys::CacheInvalidateRelcache(rel);
-            pg_sys::CommandCounterIncrement();
-            assert!(
-                (*rel).rd_amcache.is_null(),
-                "the invalidation freed the cache"
-            );
-
-            // pgvector's varlena: 4-byte header, dim i16, unused i16,
-            // then the floats.
-            let size = 8 + 4 * dim;
-            let vector = pg_sys::palloc0(size) as *mut u8;
-            *(vector as *mut u32) = (size as u32) << 2;
-            *(vector.add(4) as *mut i16) = dim as i16;
-            for (j, x) in rows[0].iter().enumerate() {
-                *(vector.add(8 + 4 * j) as *mut f32) = *x;
-            }
-            let mut values =
-                [pg_sys::Datum::from(vector), pg_sys::Datum::from(0)];
-            let mut isnull = [false, true];
-            let mut tid = crate::local::scan::tid_of((
-                block as u32,
-                offset as u16,
-            ));
-            crate::local::insert::aminsert_local(
-                rel,
-                values.as_mut_ptr(),
-                isnull.as_mut_ptr(),
-                &mut tid,
-                &meta,
-            );
-            pg_sys::RelationClose(rel);
-        }
+        let rel_open = open_index_oid(am_format_oid(&index));
+        let rel = rel_open.index();
+        let meta = crate::local::metapage::read(rel);
+        assert!(
+            !meta.is_flat,
+            "a clustered index reads the directory"
+        );
+        rel.invalidate_relcache();
+        crate::pg::command_counter_increment();
+        assert!(
+            !crate::local::cache::is_cached(rel.oid()),
+            "the invalidation evicted the cache"
+        );
+        crate::local::insert::aminsert_local(
+            rel,
+            || (rows[0].clone(), None),
+            (block as u32, offset as u16),
+            &meta,
+        );
+        drop(rel_open);
         assert_eq!(
             records(),
             before + 1,
@@ -17824,16 +17777,16 @@ mod tests {
         ))
         .expect("the list page")
         .expect("a block");
-        unsafe {
-            let rel =
-                pg_sys::RelationIdGetRelation(am_format_oid(&index));
+        {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
             // The page header and the list header only.
             crate::local::insert::test_set_pd_lower(
                 rel,
                 block as u32,
                 24 + 8,
             );
-            pg_sys::RelationClose(rel);
+            drop(rel_open);
         }
         let error = sql_error(&format!(
             r#"
@@ -17849,6 +17802,283 @@ mod tests {
             &["pd_lower 32 ends before its arrays"],
         );
         assert_sql_hint(&error, "REINDEX INDEX");
+    }
+
+    /// A logged edit above a page's `pd_lower` is refused: generic
+    /// WAL zeroes those bytes when the record finishes, so the
+    /// edit would vanish with no error. Here the first array
+    /// bytes of a list page whose `pd_lower` ends at its header.
+    #[pg_test]
+    fn a_logged_edit_above_pd_lower_is_refused_not_lost() {
+        let dim = 8usize;
+        rq_table("edit_lower", dim, "");
+        let rows: Vec<Vec<f32>> = (0..40)
+            .map(|i| {
+                (0..dim)
+                    .map(|j| ((i * 5 + j * 3) % 13) as f32)
+                    .collect()
+            })
+            .collect();
+        rq_load("edit_lower", 1, &rows, None);
+        let index = rq_index(
+            "edit_lower",
+            RQ_L2,
+            "",
+            "n_lists = 1, small_n_threshold = 10, seed = 7",
+        );
+        let block: i64 = Spi::get_one(&format!(
+            r#"
+                SELECT blkno::BIGINT
+                FROM cubelet._debug_local_list_pages('{index}')
+            "#
+        ))
+        .expect("the list page")
+        .expect("a block");
+        let block = block as u32;
+        let open = open_index_oid(am_format_oid(&index));
+        let idx = open.index();
+        // The page header and the list header only.
+        crate::local::insert::test_set_pd_lower(idx, block, 24 + 8);
+
+        // The rollback releases the page the unwind leaves locked.
+        let outcome = crate::guard::rolled_back_caught(|| {
+            use crate::local::buffer::{self, Image, Lock};
+            let mut page = idx.read(block, Lock::Exclusive);
+            buffer::write(
+                idx,
+                [(&mut page, Image::Delta)],
+                |[image]| image.contents_mut()[8..12].fill(0xAB),
+            );
+        });
+        let message = outcome
+            .expect_err("an edit above pd_lower must not pass")
+            .message;
+        assert!(
+            message.contains("out of range for slice of length 8"),
+            "message = {message}"
+        );
+        drop(open);
+    }
+
+    /// An insert that extends a full tail whose `pd_lower` ends
+    /// inside its header is a corrupt-index error, not an internal
+    /// one: the link word it would write lies above `pd_lower`.
+    #[pg_test]
+    fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
+        let dim = 8usize;
+        rq_table("full_tail", dim, "");
+        let row = |i: usize| -> Vec<f32> {
+            (0..dim).map(|j| ((i * 5 + j * 3) % 13) as f32).collect()
+        };
+        rq_load(
+            "full_tail",
+            1,
+            &(0..40).map(row).collect::<Vec<_>>(),
+            None,
+        );
+        let index = rq_index(
+            "full_tail",
+            RQ_L2,
+            "",
+            "n_lists = 1, small_n_threshold = 10, seed = 7",
+        );
+        let open = open_index_oid(am_format_oid(&index));
+        let idx = open.index();
+        let meta = crate::local::metapage::read(idx);
+        let capacity = crate::local::pages::Geometry::new(
+            meta.code_bytes(),
+            false,
+        )
+        .capacity;
+        // Fill the single list's tail to capacity.
+        let held = 40usize;
+        assert!(held < capacity, "premise: one page holds the build");
+        let more: Vec<Vec<f32>> = (held..capacity).map(row).collect();
+        rq_load("full_tail", held as i64 + 1, &more, None);
+        let (block, n): (i64, i32) = Spi::get_two(&format!(
+            r#"
+                SELECT blkno::BIGINT, n_records
+                FROM cubelet._debug_local_list_pages('{index}')
+            "#
+        ))
+        .map(|(b, n)| (b.expect("a block"), n.expect("a count")))
+        .expect("the list page");
+        assert_eq!(n as usize, capacity, "premise: the tail is full");
+        idx.read(block as u32, crate::local::buffer::Lock::Exclusive)
+            .damage_lower(24 + 2);
+        drop(open);
+
+        let caught = crate::guard::rolled_back_caught(|| {
+            Spi::run(&format!(
+                "INSERT INTO full_tail VALUES ({}, '{}')",
+                capacity + 1,
+                vector_literal(&row(capacity))
+            ))
+        })
+        .expect_err("the insert must refuse the tail");
+        assert_eq!(
+            caught.code,
+            PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED,
+            "message = {}",
+            caught.message
+        );
+        assert!(
+            caught.message.contains("ends inside its header"),
+            "message = {}",
+            caught.message
+        );
+    }
+
+    /// An ERROR inside VACUUM's bulk-delete callback (C code, which
+    /// longjmps) unwinds through the sweep, which holds a page
+    /// exclusively: the error is caught here rather than jumping
+    /// past these frames, and the held page is left to the abort,
+    /// not released after Postgres reset the interrupt holdoff.
+    #[pg_test]
+    fn an_error_in_the_bulk_delete_callback_unwinds_through_the_sweep()
+     {
+        unsafe extern "C-unwind" {
+            // Declared here, unguarded, unlike `pg_sys::palloc`: its
+            // ERROR longjmps, as a C callback's would.
+            #[link_name = "palloc"]
+            fn raw_palloc(size: usize) -> *mut std::ffi::c_void;
+        }
+        unsafe extern "C-unwind" fn failing(
+            _: pg_sys::ItemPointer,
+            _: *mut std::ffi::c_void,
+        ) -> bool {
+            // Above `MaxAllocSize`: "invalid memory alloc request
+            // size".
+            // SAFETY: deliberately raises: a request above
+            // `MaxAllocSize` never allocates.
+            unsafe { raw_palloc(usize::MAX) };
+            false
+        }
+
+        am_format_native("bulk_cb_error", false);
+        let open = open_index_oid(am_format_oid("bulk_cb_error_idx"));
+        let idx = open.index();
+        let meta = crate::local::metapage::read(idx);
+
+        // The rollback releases the page the unwind leaves locked.
+        let outcome = crate::guard::rolled_back_caught(
+            std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `failing` ignores its state.
+                let is_dead = unsafe {
+                    crate::am::guarded_callback(
+                        failing,
+                        std::ptr::null_mut(),
+                    )
+                };
+                crate::local::vacuum::ambulkdelete_local(
+                    idx, &meta, is_dead,
+                );
+            }),
+        );
+        let message = outcome
+            .expect_err("the callback's ERROR must surface")
+            .message;
+        assert!(
+            message.contains("invalid memory alloc request size"),
+            "message = {message}"
+        );
+        drop(open);
+    }
+
+    /// An insert whose metapage ends before its insert counter is a
+    /// corrupt-index error naming the REINDEX, not an internal
+    /// error raised with the metapage locked.
+    #[pg_test]
+    fn an_insert_past_a_short_metapage_is_a_corrupt_index_error() {
+        am_format_native("short_meta", false);
+        let open = open_index_oid(am_format_oid("short_meta_idx"));
+        // Cached before the damage, so the insert gets as far as the
+        // counter: the record zeroes the payload above `pd_lower`.
+        crate::local::metapage::read(open.index());
+        // The page header and the version tag only.
+        crate::local::insert::test_set_pd_lower(
+            open.index(),
+            0,
+            24 + 4,
+        );
+        drop(open);
+        let caught = crate::guard::rolled_back_caught(|| {
+            Spi::run(
+                "INSERT INTO short_meta VALUES (100000, '[1,2,3,4]')",
+            )
+        })
+        .expect_err("the insert must refuse the metapage");
+        assert_eq!(
+            caught.code,
+            PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED,
+            "message = {}",
+            caught.message
+        );
+        assert!(
+            caught.message.contains("before its insert counter"),
+            "message = {}",
+            caught.message
+        );
+    }
+
+    /// A metapage whose `pd_lower` points past the page still takes
+    /// an insert: the edit reaches the whole body rather than
+    /// slicing past it.
+    #[pg_test]
+    fn an_insert_past_a_metapage_lower_beyond_the_page_counts() {
+        am_format_native("long_meta", false);
+        let open = open_index_oid(am_format_oid("long_meta_idx"));
+        let idx = open.index();
+        let before =
+            crate::local::metapage::read_inserted_count_fresh(idx);
+        idx.read(0, crate::local::buffer::Lock::Exclusive)
+            .damage_lower(9000);
+        drop(open);
+        Spi::run(
+            "INSERT INTO long_meta VALUES (100000, '[1,2,3,4]')",
+        )
+        .expect("the insert");
+        let open = open_index_oid(am_format_oid("long_meta_idx"));
+        assert_eq!(
+            crate::local::metapage::read_inserted_count_fresh(
+                open.index()
+            ),
+            before + 1
+        );
+    }
+
+    /// A table's OID (a dropped index's, reused) opens as no
+    /// cubelet index rather than raising.
+    #[pg_test]
+    fn a_table_opens_as_no_index() {
+        Spi::run("CREATE TABLE open_not_index (id int)")
+            .expect("create table");
+        let oid = Spi::get_one::<pg_sys::Oid>(
+            "SELECT 'open_not_index'::regclass::oid",
+        )
+        .expect("oid")
+        .expect("an oid");
+        assert!(
+            crate::local::buffer::OpenIndex::open(
+                oid,
+                pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+            )
+            .is_none()
+        );
+    }
+
+    /// The REINDEX hint names an index whose schema is gone without
+    /// an empty qualifier.
+    #[pg_test]
+    fn the_reindex_hint_survives_a_missing_schema() {
+        assert_eq!(
+            crate::errors::reindex_command(Some("s"), "Idx"),
+            r#"REINDEX INDEX s."Idx""#
+        );
+        assert_eq!(
+            crate::errors::reindex_command(None, "Idx"),
+            r#"REINDEX INDEX "Idx""#
+        );
     }
 
     /// The whole scan against a record-major model: the pages

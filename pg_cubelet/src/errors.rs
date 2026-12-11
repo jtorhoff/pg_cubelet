@@ -1,4 +1,8 @@
-use pgrx::{PgSqlErrorCode, pg_sys};
+#![forbid(unsafe_code)]
+
+use pgrx::PgSqlErrorCode;
+
+use crate::local::buffer::Index;
 
 /// A Postgres ERROR with a real SQLSTATE: the message says what is
 /// wrong, the HINT the next SQL to run. `error!()` (XX000) is for
@@ -71,20 +75,27 @@ shorthand! {
 
 /// `REINDEX INDEX <name>` for `index`, the HINT of every
 /// unreadable-index error.
-pub(crate) fn reindex_hint(index: pg_sys::Relation) -> String {
-    // SAFETY: the caller holds `index` open; only its relname is
-    // read.
-    let rel = unsafe { pgrx::PgRelation::from_pg(index) };
-    let name = pgrx::spi::quote_qualified_identifier(
-        rel.namespace(),
-        rel.name(),
-    );
-    format!("REINDEX INDEX {name}")
+pub(crate) fn reindex_hint(index: Index) -> String {
+    reindex_command(index.schema().as_deref(), &index.name())
+}
+
+/// `REINDEX INDEX` of `name`, qualified unless the schema is gone.
+pub(crate) fn reindex_command(
+    schema: Option<&str>,
+    name: &str,
+) -> String {
+    let target = match schema {
+        Some(schema) => {
+            pgrx::spi::quote_qualified_identifier(schema, name)
+        }
+        None => pgrx::spi::quote_identifier(name),
+    };
+    format!("REINDEX INDEX {target}")
 }
 
 /// XX002 for a native index page the reader cannot trust.
 pub(crate) fn corrupt_index_error(
-    index: pg_sys::Relation,
+    index: Index,
     message: String,
 ) -> ! {
     corrupt_index(message).hint(reindex_hint(index)).raise()

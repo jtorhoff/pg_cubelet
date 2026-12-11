@@ -15,7 +15,7 @@
 //! pg_cubelet index, scheduled or not. It reads the metapage's
 //! `total_vectors` (frozen at build time) and `inserted_since_build`
 //! (fresh, uncached — `metapage::read_inserted_count_fresh`, which
-//! bypasses the per-backend `rd_amcache` since inserts never
+//! bypasses the per-backend cache since inserts never
 //! invalidate it). `total` is the CURRENT effective row count
 //! (`total_vectors + inserted_since_build`), and `drift_fraction =
 //! inserted_since_build / total` — e.g. a build of 1000 rows with 300
@@ -68,9 +68,16 @@
 //! default via `cubelet.auto_maintain`), not making the rebuild
 //! itself non-blocking.
 
+#![forbid(unsafe_code)]
+
 use std::panic::AssertUnwindSafe;
 
 use pgrx::{PgRelation, prelude::*, spi::Spi};
+
+use crate::{
+    local::buffer::{Index, OpenIndex},
+    pg,
+};
 
 /// 42809: `idx` is not a pg_cubelet access-method index.
 fn not_am_index(message: String) -> ! {
@@ -225,23 +232,39 @@ extension_sql!(
     requires = [cubelet, "pg_cubelet_index_maintenance", index_drift],
 );
 
-/// Errors clearly (naming `func`) unless `idx` is a native pg_cubelet
-/// access-method index — the one precondition both [`index_drift`]
-/// and [`schedule_maintenance`] share. A plain pgvector/other-AM
-/// index errors here rather than silently no-op.
+const ACCESS_SHARE: pg_sys::LOCKMODE =
+    pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+
+/// `idx` opened under `AccessShareLock`; errors clearly (naming
+/// `func`) unless it is a pg_cubelet access-method index. A plain
+/// pgvector/other-AM index errors here rather than silently no-op.
+fn open_native(
+    idx: &PgRelation,
+    func: &str,
+) -> OpenIndex {
+    idx.is_index()
+        .then(|| OpenIndex::open(idx.oid(), ACCESS_SHARE))
+        .flatten()
+        .unwrap_or_else(|| {
+            not_am_index(format!(
+                "{func}: \"{}\" is not a pg_cubelet access-method \
+                 index",
+                idx.name()
+            ))
+        })
+}
+
+/// [`open_native`] and the metapage, warning once if it is offline
+/// — the one precondition both [`index_drift`] and
+/// [`schedule_maintenance`] share.
 fn require_native_index(
     idx: &PgRelation,
     func: &'static str,
-) -> metapage::MetaPage {
-    if !is_pg_cubelet_am_index(idx) {
-        not_am_index(format!(
-            "{func}: \"{}\" is not a pg_cubelet access-method index",
-            idx.name()
-        ));
-    }
-    let meta = metapage::read(idx.as_ptr());
-    warn_if_offline(idx, &meta, func);
-    meta
+) -> (OpenIndex, metapage::MetaPage) {
+    let open = open_native(idx, func);
+    let meta = metapage::read(open.index());
+    warn_if_offline(open.index(), &meta, func);
+    (open, meta)
 }
 
 /// A native index below format 3 is offline until REINDEX: the drift
@@ -251,7 +274,7 @@ fn require_native_index(
 /// backend, index and `site`: the worker asks every round, and one
 /// line in its log says it.
 fn warn_if_offline(
-    idx: &PgRelation,
+    index: Index,
     meta: &metapage::MetaPage,
     site: &'static str,
 ) {
@@ -261,36 +284,12 @@ fn warn_if_offline(
             RefCell::new(HashSet::new());
     }
     if meta.needs_reindex()
-        && WARNED
-            .with_borrow_mut(|w| w.insert((idx.oid().to_u32(), site)))
+        && WARNED.with_borrow_mut(|w| {
+            w.insert((index.oid().to_u32(), site))
+        })
     {
-        unsafe {
-            metapage::warn_old_format(idx.as_ptr(), meta.stored())
-        };
+        metapage::warn_old_format(index, meta.stored());
     }
-}
-
-pub(crate) fn is_pg_cubelet_am_index(idx: &PgRelation) -> bool {
-    if !idx.is_index() {
-        return false;
-    }
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT COALESCE((
-                SELECT a.amname = 'cubelet'
-                FROM
-                    pg_catalog.pg_class AS c
-                JOIN
-                    pg_catalog.pg_am AS a
-                    ON a.oid = c.relam
-                WHERE
-                    c.oid = $1::OID
-            ), FALSE)
-        "#,
-        &[idx.oid().into()],
-    )
-    .expect("pg_cubelet: maintenance AM-check query failed")
-    .expect("pg_cubelet: COALESCE(..., false) is never NULL")
 }
 
 // ---------------------------------------------------------------------------
@@ -315,17 +314,8 @@ fn require_table_owner(
     idx: &PgRelation,
     func: &str,
 ) {
-    let table_relid =
-        unsafe { pg_sys::IndexGetRelation(idx.oid(), false) };
-    let caller = unsafe { pg_sys::GetUserId() };
-    let owns = unsafe {
-        pg_sys::object_ownercheck(
-            pg_sys::RelationRelationId,
-            table_relid,
-            caller,
-        )
-    };
-    if !owns {
+    let table_relid = pg::index_table(idx.oid());
+    if !pg::owns_relation(table_relid, pg::current_user()) {
         errors::no_privilege(format!(
             "{func}: must own \"{}\"'s underlying table (or be \
              superuser) to schedule maintenance on it",
@@ -352,8 +342,7 @@ fn require_readable(
     idx: &PgRelation,
     func: &str,
 ) {
-    let table_relid =
-        unsafe { pg_sys::IndexGetRelation(idx.oid(), false) };
+    let table_relid = pg::index_table(idx.oid());
     if !crate::catalog::has_select_privilege(table_relid) {
         errors::no_privilege(format!(
             "{func}: insufficient privilege — SELECT on \"{}\"'s \
@@ -392,11 +381,10 @@ fn drift_from_counts(
 /// [`index_drift`] itself funnel through [`require_native_index`]
 /// first).
 fn compute_drift(
-    idx: &PgRelation,
+    index: Index,
     meta: &metapage::MetaPage,
 ) -> (i64, i64, f64) {
-    let inserted =
-        unsafe { metapage::read_inserted_count_fresh(idx.as_ptr()) };
+    let inserted = metapage::read_inserted_count_fresh(index);
     drift_from_counts(meta.total_vectors, inserted)
 }
 
@@ -407,9 +395,10 @@ fn compute_drift(
 /// with bare `EXECUTE`, bypassing the table's own ACL entirely
 /// (see [`require_readable`]'s own rustdoc).
 pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
-    let meta = require_native_index(&idx, "cubelet.index_drift");
+    let (open, meta) =
+        require_native_index(&idx, "cubelet.index_drift");
     require_readable(&idx, "cubelet.index_drift");
-    compute_drift(&idx, &meta)
+    compute_drift(open.index(), &meta)
 }
 
 /// Implements `cubelet.index_format`: `(format_version, readable)` of
@@ -418,20 +407,8 @@ pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
 /// every other call rejects; holds `AccessShareLock`, so a REINDEX
 /// finishes first.
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
-    if !is_pg_cubelet_am_index(&idx) {
-        not_am_index(format!(
-            "cubelet.index_format: \"{}\" is not a pg_cubelet \
-             access-method index",
-            idx.name()
-        ));
-    }
-    let idx = unsafe {
-        PgRelation::with_lock(
-            idx.oid(),
-            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-        )
-    };
-    metapage::describe_format(unsafe { metapage::peek(idx.as_ptr()) })
+    let open = open_native(&idx, "cubelet.index_format");
+    metapage::describe_format(metapage::peek(open.index()))
 }
 
 /// What `cubelet.reindex_native_indexes` did with one index.
@@ -476,21 +453,9 @@ pub(crate) fn index_calibration(
     Option<String>,
     i32,
 ) {
-    if !is_pg_cubelet_am_index(&idx) {
-        not_am_index(format!(
-            "cubelet.index_calibration: \"{}\" is not a pg_cubelet \
-             access-method index",
-            idx.name()
-        ));
-    }
+    let open = open_native(&idx, "cubelet.index_calibration");
     require_readable(&idx, "cubelet.index_calibration");
-    let idx = unsafe {
-        PgRelation::with_lock(
-            idx.oid(),
-            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-        )
-    };
-    let report = metapage::read(idx.as_ptr()).calibration_report();
+    let report = metapage::read(open.index()).calibration_report();
     (
         report.nprobe,
         report.pool,
@@ -578,35 +543,22 @@ pub(crate) fn stale_native_indexes() -> Vec<String> {
                 .collect()
         });
 
-    let caller = unsafe { pg_sys::GetUserId() };
+    let caller = pg::current_user();
     let mut listed = Vec::new();
     for (oid, name) in candidates {
         // Same bar as REINDEX itself: ownership of the table, not of
         // the index.
-        let table = unsafe { pg_sys::IndexGetRelation(oid, true) };
-        if table == pg_sys::Oid::INVALID
-            || !unsafe {
-                pg_sys::object_ownercheck(
-                    pg_sys::RelationRelationId,
-                    table,
-                    caller,
-                )
-            }
+        if !pg::try_index_table(oid)
+            .is_some_and(|table| pg::owns_relation(table, caller))
         {
             continue;
         }
         // The peek holds `AccessShareLock` for its own length only;
         // REINDEX takes its own locks.
-        let stale = {
-            let idx = unsafe {
-                PgRelation::with_lock(
-                    oid,
-                    pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-                )
-            };
-            unsafe { metapage::stale_native_format(idx.as_ptr()) }
-                .is_some()
-        };
+        let stale =
+            OpenIndex::open(oid, ACCESS_SHARE).is_some_and(|open| {
+                metapage::stale_native_format(open.index()).is_some()
+            });
         if stale {
             listed.push(name);
         }
@@ -777,17 +729,9 @@ struct AttemptResult {
 /// offline until REINDEX. An index that is gone is not: the attempt
 /// reports it.
 fn is_offline(index_relid: pg_sys::Oid) -> bool {
-    const LOCK: pg_sys::LOCKMODE =
-        pg_sys::AccessShareLock as pg_sys::LOCKMODE;
-    unsafe {
-        let index = pg_sys::try_relation_open(index_relid, LOCK);
-        if index.is_null() {
-            return false;
-        }
-        let offline = metapage::stale_native_format(index).is_some();
-        pg_sys::relation_close(index, LOCK);
-        offline
-    }
+    OpenIndex::open(index_relid, ACCESS_SHARE).is_some_and(|open| {
+        metapage::stale_native_format(open.index()).is_some()
+    })
 }
 
 fn attempt(
@@ -1123,16 +1067,14 @@ fn live_drift(
     if !exists {
         return (format!("<dropped:{index_relid}>"), None);
     }
-    let idx = unsafe {
-        PgRelation::with_lock(
-            index_relid,
-            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-        )
+    let Some(open) = OpenIndex::open(index_relid, ACCESS_SHARE)
+    else {
+        return (format!("<dropped:{index_relid}>"), None);
     };
-    let name = idx.name().to_string();
-    let meta = metapage::read(idx.as_ptr());
-    warn_if_offline(&idx, &meta, "maintenance_status");
-    (name, Some(compute_drift(&idx, &meta)))
+    let index = open.index();
+    let meta = metapage::read(index);
+    warn_if_offline(index, &meta, "maintenance_status");
+    (index.name(), Some(compute_drift(index, &meta)))
 }
 
 /// Registers this module's GUC — called from the crate's `_PG_init`.

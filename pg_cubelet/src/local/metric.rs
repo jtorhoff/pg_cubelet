@@ -12,6 +12,8 @@
 //!   pgvector's own choice, so that ascending order (closest first)
 //!   still means "smallest value first" like the other two.
 
+#![forbid(unsafe_code)]
+
 use super::distance;
 
 /// The three opclasses `am::metric_for_opclass` maps to — plain `u8`

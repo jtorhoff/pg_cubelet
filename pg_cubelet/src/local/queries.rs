@@ -16,7 +16,7 @@
 //! WARNING and the build calibrates on table rows instead: a REINDEX
 //! must not fail because a table the owner dropped is gone.
 
-use std::{ffi::CString, panic::AssertUnwindSafe};
+use std::panic::AssertUnwindSafe;
 
 use pgrx::{
     PgSqlErrorCode,
@@ -433,12 +433,15 @@ fn is_interruption(caught: &Caught) -> bool {
 }
 
 /// Reads up to `limit` distinct queries of the table `raw` names, as
-/// the owner of `heap` would. A problem is an ERROR at CREATE INDEX
-/// and, at a rebuild, a WARNING and [`Draw::Fallback`]; an
-/// interruption is raised either way.
+/// `owner`, the owner of the indexed table `heap_id`, would. A
+/// problem is an ERROR at CREATE INDEX and, at a rebuild, a WARNING
+/// and [`Draw::Fallback`]; an interruption is raised either way.
+// one arg per ambuild-resolved build input
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(
     raw: Option<&str>,
-    heap: pg_sys::Relation,
+    heap_id: pg_sys::Oid,
+    owner: pg_sys::Oid,
     heap_attnum: i16,
     dim: u32,
     seed: u64,
@@ -456,10 +459,7 @@ pub(crate) fn draw(
             return Draw::Fallback;
         }
     };
-    let (heap_id, owner) =
-        unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
-    let indexed_type =
-        unsafe { pg_sys::get_atttype(heap_id, heap_attnum) };
+    let indexed_type = crate::pg::column_type(heap_id, heap_attnum);
     let attempt = guard::rolled_back_caught(AssertUnwindSafe(|| {
         fetch(&spec, owner, heap_id, indexed_type, dim, seed, limit)
     }));
@@ -499,17 +499,6 @@ pub(crate) fn draw(
     }
 }
 
-fn role_name(role: pg_sys::Oid) -> Option<String> {
-    unsafe {
-        let name = pg_sys::GetUserNameFromId(role, true);
-        (!name.is_null()).then(|| {
-            std::ffi::CStr::from_ptr(name)
-                .to_string_lossy()
-                .into_owned()
-        })
-    }
-}
-
 fn grant_hint(
     grant: &str,
     role: &Option<String>,
@@ -533,7 +522,7 @@ fn fetch(
 ) -> Result<Drawn, Problem> {
     let heap_name = crate::catalog::display_name_of(heap_id);
     let name = quote_qualified_identifier(&spec.schema, &spec.table);
-    let role = role_name(owner);
+    let role = crate::pg::role_name(owner);
     let who = role.as_deref().unwrap_or("an unknown role");
     let missing = || {
         Problem::new(
@@ -542,15 +531,8 @@ fn fetch(
             "Create the table, or leave calibration_queries out.",
         )
     };
-    let schema =
-        CString::new(spec.schema.as_str()).map_err(|_| missing())?;
-    let table =
-        CString::new(spec.table.as_str()).map_err(|_| missing())?;
     let namespace =
-        unsafe { pg_sys::get_namespace_oid(schema.as_ptr(), true) };
-    if namespace == pg_sys::InvalidOid {
-        return Err(missing());
-    }
+        crate::pg::schema_oid(&spec.schema).ok_or_else(missing)?;
     let may_use_schema = Spi::get_one_with_args::<bool>(
         "SELECT pg_catalog.has_schema_privilege($1::OID, $2::OID, \
          'USAGE')",
@@ -575,12 +557,8 @@ fn fetch(
             ),
         });
     }
-    let relid = unsafe {
-        pg_sys::get_relname_relid(table.as_ptr(), namespace)
-    };
-    if relid == pg_sys::InvalidOid {
-        return Err(missing());
-    }
+    let relid = crate::pg::relation_oid(&spec.table, namespace)
+        .ok_or_else(missing)?;
     if relid == heap_id {
         return Err(Problem::new(
             PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
@@ -593,8 +571,7 @@ fn fetch(
              indexed table.",
         ));
     }
-    let kind =
-        unsafe { pg_sys::get_rel_relkind(relid) } as u8 as char;
+    let kind = crate::pg::relation_kind(relid);
     if kind == 'f' {
         return Err(Problem::new(
             PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
@@ -675,12 +652,10 @@ fn fetch(
         "#
     ))
     .expect("pg_cubelet: setting lock_timeout failed");
-    if !unsafe {
-        pg_sys::ConditionalLockRelationOid(
-            relid,
-            pg_sys::AccessShareLock as i32,
-        )
-    } {
+    if !crate::pg::try_lock_relation(
+        relid,
+        pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+    ) {
         return Err(Problem::new(
             PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
             format!(
@@ -691,8 +666,7 @@ fn fetch(
     }
     // A table dropped or renamed before the lock was granted is not
     // the one that was checked.
-    if unsafe { pg_sys::get_relname_relid(table.as_ptr(), namespace) }
-        != relid
+    if crate::pg::relation_oid(&spec.table, namespace) != Some(relid)
     {
         return Err(missing());
     }
@@ -846,6 +820,8 @@ fn read(
             ) else {
                 continue;
             };
+            // SAFETY: a non-NULL value of the indexed column's type,
+            // `vector` (checked above).
             let vector = unsafe { crate::am::parse_vector(datum) };
             if let Err(problem) =
                 check_vector(table, &vector, dim as usize)
