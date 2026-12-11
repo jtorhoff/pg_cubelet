@@ -41,9 +41,8 @@ use pgrx::prelude::*;
 use super::{
     calibrate,
     kmeans::{self, KMeans},
-    metapage::{
-        self, FilterKind, INVALID_BLOCK, MetaPage, QueriesSource,
-    },
+    filter::FilterKind,
+    metapage::{self, INVALID_BLOCK, MetaPage, QueriesSource},
     buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
     options::Options,
@@ -244,7 +243,7 @@ pub(crate) unsafe fn ambuild_local(
         // A flat (small-N bootstrap) index stores no per-record pages
         // at all — filtered or not — so it needs no stats
         // page either: its scan path reads the filter column
-        // straight off live heap tuples (`scan.rs`'s flat
+        // straight off live heap tuples (`scan`'s flat
         // path), exact by construction.
         metapage::write(
             idx,
@@ -357,7 +356,7 @@ pub(crate) unsafe fn ambuild_local(
     // fixed-chunk-order care: computing it out of order is fine,
     // since nothing is summed across rows here. What DOES have to
     // stay in order is which row lands at which OFFSET within its
-    // list's page chain — `scan.rs`'s rescore and `vacuum.rs`'s
+    // list's page chain — `scan`'s rescore and `vacuum.rs`'s
     // sweep don't care about intra-list order, but two builds
     // of the same data must still land identical bytes on disk (this
     // module's own determinism contract) — so the per-list row

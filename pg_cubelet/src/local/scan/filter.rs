@@ -2,7 +2,10 @@
 
 use pgrx::prelude::*;
 
-use crate::local::metapage::{FilterKind, MetaPage};
+use crate::local::{
+    filter::{FilterKind, kind_for_subtype},
+    metapage::MetaPage,
+};
 
 /// Inclusive `i64` interval over a record's stored filter value;
 /// equality is `lo == hi`. `recheck`: the stored value is a text
@@ -92,33 +95,6 @@ pub(super) enum FilterState {
     /// Structurally unsatisfiable keys (`= NULL`, or two conflicting
     /// equalities) — return nothing, exactly.
     MatchNothing,
-}
-
-/// Maps a scankey's right-hand type to the conversion its datum
-/// needs. The operator family's cross-type members mean an int8
-/// column's scankey can legitimately carry an int2/int4 right-hand
-/// side (e.g. `int8col = 5` parses as `=(int8, int4)`); every int
-/// width sign-extends into the same stored `i64` domain, so equality
-/// survives the width mix.
-pub(crate) fn kind_for_subtype(
-    subtype: pg_sys::Oid,
-    column_kind: FilterKind,
-) -> FilterKind {
-    if subtype == pg_sys::Oid::INVALID {
-        return column_kind;
-    }
-    match subtype {
-        pg_sys::INT2OID => FilterKind::Int2,
-        pg_sys::INT4OID => FilterKind::Int4,
-        pg_sys::INT8OID => FilterKind::Int8,
-        pg_sys::TEXTOID | pg_sys::VARCHAROID => FilterKind::Text,
-        // internal
-        other => error!(
-            "pg_cubelet: unsupported scankey right-hand type (oid \
-             {}) for a pg_cubelet filter column",
-            other.to_u32()
-        ),
-    }
 }
 
 /// Decodes the scan's filter scankeys (if any) into a

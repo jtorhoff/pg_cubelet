@@ -9,7 +9,7 @@ use pgrx::{PgRelation, PgSqlErrorCode, prelude::*, spi::Spi};
 use crate::{
     catalog,
     errors::{SqlError, invalid},
-    local::metapage,
+    local::filter::FilterKind,
 };
 
 fn opclass_for_metric(metric: &str) -> &'static str {
@@ -45,7 +45,7 @@ fn require_filter_column(
             .hint(format!("\\d {table_ident} lists its columns"))
             .raise()
         });
-    if metapage::FilterKind::from_typname(&column_type).is_none() {
+    if FilterKind::from_typname(&column_type).is_none() {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(

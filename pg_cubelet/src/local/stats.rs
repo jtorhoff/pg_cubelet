@@ -70,7 +70,7 @@
 //!   erring toward mode L / exactness).
 //!
 //! If benchmark sweeps show even this sketch misleads,
-//! `cubelet.force_scan_mode` (`scan.rs`) overrides the estimator
+//! `cubelet.force_scan_mode` (`scan`) overrides the estimator
 //! outright — the documented fallback.
 //!
 //! ## Page layout (block `stats_start`, one page, same raw-bytes style as
@@ -260,7 +260,7 @@ impl FilterStats {
     }
 }
 
-/// Reads the stats page back — `scan.rs`'s mode selection, once per
+/// Reads the stats page back — `scan`'s mode selection, once per
 /// filtered scan (a single buffered page read; not worth an
 /// cache until profiling says otherwise).
 pub(crate) fn read(

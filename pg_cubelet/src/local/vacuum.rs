@@ -157,7 +157,7 @@ pub(crate) fn ambulkdelete_local(
 }
 
 /// Reads just the `list_head` column of every centroid directory
-/// entry — everything [`ambulkdelete_local`] (and `scan.rs`'s mode-L
+/// entry — everything [`ambulkdelete_local`] (and `scan`'s mode-L
 /// filtered scan, which walks every list the same way) needs from the
 /// directory (unlike `scan::read_directory`, no use for the centroids
 /// themselves, so this skips allocating `n_lists * dim` floats the

@@ -14,6 +14,7 @@ use pgrx::{
 
 use crate::local::{
     buffer::{Index, OpenIndex},
+    filter::FilterKind,
     metapage::{self, MetaPage},
 };
 use crate::{
@@ -686,9 +687,9 @@ fn validate_filter_column(
             error!("pg_cubelet: filter column not found on {display}")
         });
     let kind = match fcol.type_name.as_str() {
-        "int2" => metapage::FilterKind::Int2,
-        "int4" => metapage::FilterKind::Int4,
-        "int8" => metapage::FilterKind::Int8,
+        "int2" => FilterKind::Int2,
+        "int4" => FilterKind::Int4,
+        "int8" => FilterKind::Int8,
         "text" | "varchar" => {
             // A pg_cubelet filter column's stored value
             // is a hash of its exact bytes (`pages::fnv1a64`),
@@ -711,7 +712,7 @@ fn validate_filter_column(
                 &fcol.name,
                 display,
             );
-            metapage::FilterKind::Text
+            FilterKind::Text
         }
         other => SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
@@ -1408,7 +1409,6 @@ unsafe extern "C-unwind" fn amcostestimate(
 unsafe fn planned_key_value(
     path: *mut pg_sys::IndexPath
 ) -> Option<i64> {
-    use crate::local::metapage::FilterKind;
     use pg_sys::NodeTag::{T_Const, T_OpExpr, T_RelabelType};
     use pg_sys::PgNode;
     use pgrx::PgList;

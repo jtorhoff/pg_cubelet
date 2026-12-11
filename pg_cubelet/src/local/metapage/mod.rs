@@ -5,13 +5,14 @@
 //! **Version read-path validation is the whole compatibility story**:
 //! a metapage's first 4 bytes are always a `u32` version tag, checked
 //! before anything else is interpreted.
-//! - `version == 2`: [`MetaPageV2Raw`] below, read in full. **Still
-//!   the live write format for every UNFILTERED index** — v2 is not a
-//!   fossil: an index with no filter column gets the same bytes
-//!   earlier builds wrote (bar the format word, below), metapage and
-//!   list pages alike, which is what makes the "unfiltered scans stay
-//!   byte-identical" claim literal rather than aspirational, and
-//!   keeps every earlier physical index readable with zero REINDEX.
+//! - `version == 2`: [`MetaPageV2Raw`] (`layout`), read in full.
+//!   **Still the live write format for every UNFILTERED index** — v2
+//!   is not a fossil: an index with no filter column gets the same
+//!   bytes earlier builds wrote (bar the format word, below),
+//!   metapage and list pages alike, which is what makes the
+//!   "unfiltered scans stay byte-identical" claim literal rather than
+//!   aspirational, and keeps every earlier physical index readable
+//!   with zero REINDEX.
 //! - `version == 3`: [`MetaPageV3Raw`] — v2's fields plus the filter
 //!   column's heap attnum, its [`FilterKind`], and the stats page's
 //!   block ([`MetaPage::stats_start`]). Written if and only if the
@@ -66,14 +67,21 @@
 //! came from ([`QueriesSource`]), the sample recall and the target.
 //! Zero when nothing was calibrated (a flat index, a table below
 //! `calibrate::MIN_ROWS`).
-//!
-//! [`ambuild`]: crate::am::ambuild
 
 use pgrx::prelude::*;
 
 use super::{
     buffer::{self, Image, Index, Lock},
+    filter::FilterKind,
     metric::Metric,
+};
+
+mod layout;
+
+pub(crate) use self::layout::{FORMAT_OFFSET, counter_offset};
+use self::layout::{
+    META_VERSION_V2, META_VERSION_V3, MetaPageV2Raw, MetaPageV3Raw,
+    PAYLOAD_LEN, Payload, tag_of, word_at,
 };
 
 /// The metapage's `mode` byte: every build writes 0 (the native
@@ -106,144 +114,14 @@ fn metric_of(
     })
 }
 
-/// One byte on disk (metapage v3's `filter_kind` field): what a
-/// filtered index's second key column stores per record. The int
-/// kinds all store the raw value sign-extended to `i64` (so
-/// cross-width equality is one integer compare), but the WIDTH is
-/// still recorded — the small-N/flat scan path reads the filter
-/// column back out of live heap tuples and must know how to
-/// decode that datum. `Text` stores `pages::fnv1a64` of the column's
-/// bytes; hash equality is a candidate test, not a proof, so
-/// text-filtered scans set `xs_recheck` (see `scan.rs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FilterKind {
-    None = 0,
-    Int2 = 1,
-    Int4 = 2,
-    Int8 = 3,
-    Text = 4,
-}
-
-impl FilterKind {
-    pub(crate) fn from_u8(
-        index: Index,
-        v: u8,
-    ) -> Self {
-        match v {
-            0 => FilterKind::None,
-            1 => FilterKind::Int2,
-            2 => FilterKind::Int4,
-            3 => FilterKind::Int8,
-            4 => FilterKind::Text,
-            other => crate::errors::corrupt!(
-                index,
-                "pg_cubelet: corrupt metapage — unknown filter kind \
-                 {other}"
-            ),
-        }
-    }
-
-    pub(crate) fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// The kind of a column of this `pg_type.typname`; `None` for a
-    /// type with no filter opclass.
-    pub(crate) fn from_typname(typname: &str) -> Option<Self> {
-        match typname {
-            "int2" => Some(FilterKind::Int2),
-            "int4" => Some(FilterKind::Int4),
-            "int8" => Some(FilterKind::Int8),
-            "text" | "varchar" => Some(FilterKind::Text),
-            _ => None,
-        }
-    }
-
-    /// Converts one non-NULL datum OF THIS KIND'S OWN TYPE to the
-    /// stored `i64` filter value — used at build time (`build.rs`'s
-    /// collect callback) and by the flat scan path's live-heap filter
-    /// check; the scankey side (whose right-hand type can differ
-    /// cross-type — e.g. `int8col = 5::int4`) goes through
-    /// `scan.rs`'s own subtype-aware conversion instead.
-    ///
-    /// # Safety
-    /// `d` must be a valid, non-NULL datum of the Postgres type this
-    /// kind was derived from (`am::ambuild`'s filter-column
-    /// validation).
-    pub(crate) unsafe fn datum_to_value(
-        self,
-        d: pg_sys::Datum,
-    ) -> i64 {
-        // SAFETY: the caller's: `d` is a non-NULL datum of this
-        // kind's type.
-        unsafe {
-            match self {
-                FilterKind::None => {
-                    // internal
-                    error!(
-                        "pg_cubelet: filter value requested with no \
-                         filter column — unreachable"
-                    )
-                }
-                FilterKind::Int2 => i16::from_datum(d, false).expect(
-                    "pg_cubelet: non-null int2 filter datum failed \
-                     to convert",
-                ) as i64,
-                FilterKind::Int4 => i32::from_datum(d, false).expect(
-                    "pg_cubelet: non-null int4 filter datum failed \
-                     to convert",
-                ) as i64,
-                FilterKind::Int8 => i64::from_datum(d, false).expect(
-                    "pg_cubelet: non-null int8 filter datum failed \
-                     to convert",
-                ),
-                FilterKind::Text => hash_text_datum(d),
-            }
-        }
-    }
-}
-
-/// `pages::fnv1a64` over a text/varchar datum's (detoasted) bytes.
-/// Postgres `text` cannot contain a NUL byte, so `text_to_cstring`'s
-/// C-string round trip is lossless; the palloc'd copy is freed
-/// immediately rather than left for context reset (a large build
-/// hashes one of these per row).
-unsafe fn hash_text_datum(d: pg_sys::Datum) -> i64 {
-    // SAFETY: the caller's: `d` is a non-NULL text or varchar datum;
-    // the C string is freed after its last use.
-    unsafe {
-        let detoasted = pg_sys::pg_detoast_datum(
-            d.cast_mut_ptr::<pg_sys::varlena>(),
-        );
-        let cstr =
-            pg_sys::text_to_cstring(detoasted as *const pg_sys::text);
-        let hash = super::pages::fnv1a64(
-            std::ffi::CStr::from_ptr(cstr).to_bytes(),
-        );
-        pg_sys::pfree(cstr as *mut std::ffi::c_void);
-        // If detoasting made a fresh copy, free that too (matches how
-        // core code pairs PG_DETOAST_DATUM with PG_FREE_IF_COPY).
-        if detoasted != d.cast_mut_ptr::<pg_sys::varlena>() {
-            pg_sys::pfree(detoasted as *mut std::ffi::c_void);
-        }
-        hash
-    }
-}
-
 /// Matches `pg_sys::InvalidBlockNumber`'s value — used as the on-disk
 /// "no block" sentinel for
 /// `centroid_dir_start`/`stats_start`/list-chain `next_block`.
 pub(crate) const INVALID_BLOCK: u32 = 0xFFFFFFFF;
 
-const META_VERSION_V2: u32 = 2;
-const META_VERSION_V3: u32 = 3;
-
 /// The index format this build writes and the newest it reads (module
 /// docs, "Format version").
 pub(crate) const FORMAT_VERSION: u32 = 3;
-/// Offset of the `format_version` word in the metapage payload: the
-/// last of its 88 bytes, in v2 and v3.
-pub(crate) const FORMAT_OFFSET: usize = 84;
 /// The list page layout this build writes and reads within format 3
 /// (module docs): the second byte of the format word.
 pub(crate) const LAYOUT_VERSION: u32 = 2;
@@ -298,273 +176,6 @@ impl Stored {
                 && self.layout > LAYOUT_VERSION)
     }
 }
-
-/// The v2 on-disk payload, `repr(C)` for a stable byte layout — still
-/// the live write format for unfiltered indexes (module docstring).
-/// `_reserved` gives headroom to add fields without a version bump as
-/// long as they fit in the padding AND change no other page's layout;
-/// filter support fails the second condition (list pages grow
-/// per-record arrays), hence v3. `inserted_since_build` is exactly
-/// such a padding-scavenged addition: one `u32` taken out of
-/// `_reserved`, which every earlier build wrote as zero — so an
-/// earlier physical index reads back as "zero inserts since
-/// build", which is true, with no version bump and no REINDEX.
-#[repr(C)]
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
-struct MetaPageV2Raw {
-    version: u32,
-    mode: u8,
-    metric: u8,
-    is_flat: u8,
-    _pad0: u8,
-    /// Which `heap`'s attribute number holds the indexed vector
-    /// column — needed at scan time (exact-rescore, small-N
-    /// bootstrap) to pull the raw vector back out of a heap tuple.
-    heap_attnum: i32,
-    dim: u32,
-    n_lists: u32,
-    /// Formats 1 and 2: the FJLT code width (the `k_bits` reloption,
-    /// resolved). Format 3: `D`, the RaBitQ code width (the
-    /// dimension padded to 64, at least 256).
-    code_bits: u32,
-    rescore_multiplier: u32,
-    small_n_threshold: u32,
-    /// Format 3: the probe count the build calibrated
-    /// (`local::calibrate`), 0 when it did not.
-    calib_nprobe: u32,
-    total_vectors: u32,
-    seed: u64,
-    /// First block of the centroid directory page chain, or
-    /// [`INVALID_BLOCK`] when `is_flat` (no clustering at all).
-    centroid_dir_start: u32,
-    /// Rows appended by local `aminsert` since the last `ambuild` —
-    /// the stats-staleness counter (the "appended-since-build" drift
-    /// metric). Updated in place via [`bump_inserted_on_page`], read
-    /// fresh via [`read_inserted_count_fresh`] — never maintained
-    /// through the cached view, which goes stale the moment
-    /// anyone inserts.
-    inserted_since_build: u32,
-    /// Format 3: the RaBitQ rotation's round count (0 below format
-    /// 3).
-    rotation_rounds: u32,
-    /// Format 3: bits per query coordinate of the estimator (0 below
-    /// format 3).
-    bq_bits: u32,
-    /// Format 3, from `calib_pool_samples` on: the calibration's
-    /// pool (low 16 bits), sample count (the next 13), queries
-    /// source (the two above, [`QueriesSource`]; the top bit is set
-    /// when the target was not reached), the sample recall and
-    /// the target as `f32` bits; zero when there is none.
-    calib_pool_samples: u32,
-    calib_recall_bits: u32,
-    target_recall_bits: u32,
-    /// Sized so the struct has NO tail padding (56 param bytes, 28
-    /// reserved and the 4-byte `format_version` make 88, a multiple
-    /// of the u64-driven 8-byte alignment): `write` copies the whole
-    /// struct into a WAL-logged page, and tail padding would be
-    /// uninitialized stack bytes leaking to disk.
-    _reserved: [u32; 2],
-    /// The index format (module docs): zero in a 0.9 page, which
-    /// reads as 1.
-    format_version: u32,
-}
-
-/// The v3 on-disk payload: v2's fields plus the filter column's
-/// metadata. Field-for-field identical to [`MetaPageV2Raw`] through
-/// `centroid_dir_start` except that v2's `_pad0` byte now carries
-/// `filter_kind` (safe: v2 always wrote it as `0`, which is
-/// `FilterKind::None`); the three new trailing fields take 12 bytes
-/// out of v2's reserved block, keeping the same 88-byte,
-/// tail-padding-free total.
-#[repr(C)]
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
-struct MetaPageV3Raw {
-    version: u32,
-    mode: u8,
-    metric: u8,
-    is_flat: u8,
-    filter_kind: u8,
-    heap_attnum: i32,
-    dim: u32,
-    n_lists: u32,
-    /// As [`MetaPageV2Raw::code_bits`].
-    code_bits: u32,
-    rescore_multiplier: u32,
-    small_n_threshold: u32,
-    calib_nprobe: u32,
-    total_vectors: u32,
-    seed: u64,
-    centroid_dir_start: u32,
-    /// The filter column's HEAP attribute number (index key column
-    /// 2).
-    filter_heap_attnum: i32,
-    /// Block of the single filter-stats page
-    /// ([`crate::local::stats`]), or [`INVALID_BLOCK`] for a
-    /// flat (small-N bootstrap) filtered index, which has no
-    /// list pages to mode-select over and therefore no stats.
-    stats_start: u32,
-    /// See [`MetaPageV2Raw::inserted_since_build`] — same
-    /// reserved-scavenged addition (earlier v3 builds wrote this
-    /// word as zero).
-    inserted_since_build: u32,
-    /// As [`MetaPageV2Raw::rotation_rounds`].
-    rotation_rounds: u32,
-    /// As [`MetaPageV2Raw::bq_bits`].
-    bq_bits: u32,
-    /// As [`MetaPageV2Raw::calib_pool_samples`] and the two words
-    /// after it.
-    calib_pool_samples: u32,
-    calib_recall_bits: u32,
-    target_recall_bits: u32,
-    /// As [`MetaPageV2Raw::format_version`], at the same offset.
-    format_version: u32,
-}
-
-const _: () = {
-    assert!(
-        std::mem::offset_of!(MetaPageV2Raw, format_version)
-            == FORMAT_OFFSET
-    );
-    assert!(
-        std::mem::offset_of!(MetaPageV3Raw, format_version)
-            == FORMAT_OFFSET
-    );
-    assert!(
-        std::mem::size_of::<MetaPageV2Raw>() == FORMAT_OFFSET + 4
-    );
-    assert!(
-        std::mem::size_of::<MetaPageV3Raw>() == FORMAT_OFFSET + 4
-    );
-};
-
-/// A metapage payload's bytes: both layouts are this long.
-const PAYLOAD_LEN: usize = FORMAT_OFFSET + 4;
-type Payload = [u8; PAYLOAD_LEN];
-
-/// A payload field's native-endian bytes (the layouts are what a
-/// `repr(C)` struct held in memory).
-trait Field: Sized {
-    fn get(bytes: &[u8]) -> Self;
-    fn put(
-        &self,
-        bytes: &mut [u8],
-    );
-}
-
-macro_rules! int_field {
-    ($($ty:ty),*) => {$(
-        impl Field for $ty {
-            fn get(bytes: &[u8]) -> Self {
-                const N: usize = std::mem::size_of::<$ty>();
-                <$ty>::from_ne_bytes(
-                    bytes[..N].try_into().expect("field bytes"),
-                )
-            }
-            fn put(&self, bytes: &mut [u8]) {
-                bytes[..std::mem::size_of::<$ty>()]
-                    .copy_from_slice(&self.to_ne_bytes());
-            }
-        }
-    )*};
-}
-int_field!(u8, u32, i32, u64);
-
-impl<const N: usize> Field for [u32; N] {
-    fn get(bytes: &[u8]) -> Self {
-        std::array::from_fn(|i| u32::get(&bytes[4 * i..]))
-    }
-    fn put(
-        &self,
-        bytes: &mut [u8],
-    ) {
-        for (i, word) in self.iter().enumerate() {
-            word.put(&mut bytes[4 * i..]);
-        }
-    }
-}
-
-/// `decode`/`encode` between a payload layout and its bytes, field by
-/// field at each field's `repr(C)` offset; every field is named, as
-/// `decode`'s struct literal enforces.
-macro_rules! payload_codec {
-    ($ty:ident { $($field:ident),* $(,)? }) => {
-        impl $ty {
-            fn decode(payload: &Payload) -> Self {
-                const {
-                    assert!(std::mem::size_of::<$ty>() == PAYLOAD_LEN)
-                };
-                Self {
-                    $($field: Field::get(
-                        &payload[std::mem::offset_of!($ty, $field)..],
-                    ),)*
-                }
-            }
-
-            fn encode(&self) -> Payload {
-                let mut payload = [0u8; PAYLOAD_LEN];
-                $(self.$field.put(
-                    &mut payload[std::mem::offset_of!($ty, $field)..],
-                );)*
-                payload
-            }
-        }
-    };
-}
-
-payload_codec!(MetaPageV2Raw {
-    version,
-    mode,
-    metric,
-    is_flat,
-    _pad0,
-    heap_attnum,
-    dim,
-    n_lists,
-    code_bits,
-    rescore_multiplier,
-    small_n_threshold,
-    calib_nprobe,
-    total_vectors,
-    seed,
-    centroid_dir_start,
-    inserted_since_build,
-    rotation_rounds,
-    bq_bits,
-    calib_pool_samples,
-    calib_recall_bits,
-    target_recall_bits,
-    _reserved,
-    format_version,
-});
-
-payload_codec!(MetaPageV3Raw {
-    version,
-    mode,
-    metric,
-    is_flat,
-    filter_kind,
-    heap_attnum,
-    dim,
-    n_lists,
-    code_bits,
-    rescore_multiplier,
-    small_n_threshold,
-    calib_nprobe,
-    total_vectors,
-    seed,
-    centroid_dir_start,
-    filter_heap_attnum,
-    stats_start,
-    inserted_since_build,
-    rotation_rounds,
-    bq_bits,
-    calib_pool_samples,
-    calib_recall_bits,
-    target_recall_bits,
-    format_version,
-});
 
 /// Block 0's payload, copied under a share lock, so that parsing it,
 /// and any error that raises, runs with the buffer released.
@@ -1178,20 +789,6 @@ fn stored_of(
     }
 }
 
-/// The payload's layout tag, its first word.
-fn tag_of(payload: &Payload) -> u32 {
-    word_at(payload, 0)
-}
-
-fn word_at(
-    payload: &Payload,
-    at: usize,
-) -> u32 {
-    u32::from_ne_bytes(
-        payload[at..at + 4].try_into().expect("four bytes"), /* internal */
-    )
-}
-
 #[cfg(test)]
 fn format_of(
     payload: &Payload,
@@ -1414,14 +1011,13 @@ fn payload_of(meta: &MetaPage) -> Payload {
 }
 
 /// Writes a fresh metapage to block 0 of `index`'s `MAIN_FORKNUM` —
-/// the first page `ambuild` writes (see `am.rs`'s
-/// `write_metapage`'s old rustdoc for the `GenericXLogStart ->
-/// RegisterBuffer -> PageInit -> GenericXLogFinish` sequence this
-/// follows, contrib/bloom's own `BloomInitMetapage` pattern). Always
-/// extends the relation, so callers must invoke this as the *first*
-/// page write of a fresh build — see `local::build`'s module
-/// docstring for why that determinism (metapage = block 0, later
-/// pages in write order) matters.
+/// the first page `ambuild` writes, by contrib/bloom's
+/// `BloomInitMetapage` sequence (`GenericXLogStart ->
+/// RegisterBuffer -> PageInit -> GenericXLogFinish`). Always extends
+/// the relation, so callers must invoke this as the *first* page
+/// write of a fresh build — see `local::build`'s module docstring for
+/// why that determinism (metapage = block 0, later pages in write
+/// order) matters.
 ///
 /// **`MAIN_FORKNUM` only** — `INIT_FORKNUM` (unlogged-relation reset
 /// images) must go through [`write_init_fork_direct`] instead, never
@@ -1654,37 +1250,6 @@ fn test_write_bytes(
 // counter)
 // ---------------------------------------------------------------------------
 
-/// Where `inserted_since_build` sits in a metapage body cut at
-/// `pd_lower` (`PageBuf::used_contents`), or what is wrong
-/// with the page. Version-dispatched like [`read`]: v2 and v3 store
-/// the field at different offsets (the raw structs above).
-pub(crate) fn counter_offset(
-    contents: &[u8]
-) -> Result<usize, String> {
-    let tag = contents.get(..4).map(|w| {
-        u32::from_ne_bytes(w.try_into().expect("four bytes"))
-    });
-    let at = match tag {
-        Some(META_VERSION_V2) => {
-            std::mem::offset_of!(MetaPageV2Raw, inserted_since_build)
-        }
-        Some(META_VERSION_V3) => {
-            std::mem::offset_of!(MetaPageV3Raw, inserted_since_build)
-        }
-        Some(other) => {
-            return Err(format!("unknown metapage version {other}"));
-        }
-        None => return Err("the metapage is empty".into()),
-    };
-    if contents.len() < at + 4 {
-        return Err(format!(
-            "the metapage ends at byte {} before its insert counter",
-            contents.len()
-        ));
-    }
-    Ok(at)
-}
-
 /// Increments `inserted_since_build`, at `at` ([`counter_offset`]),
 /// directly on `contents` — the body of a **GenericXLog working
 /// copy** the caller has already registered (delta: only this one
@@ -1734,64 +1299,6 @@ pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every v3 field at its hand-counted `repr(C)` offset, and back.
-    #[test]
-    fn the_v3_codec_puts_each_field_at_its_offset() {
-        let raw = MetaPageV3Raw {
-            version: META_VERSION_V3,
-            mode: 1,
-            metric: 2,
-            is_flat: 3,
-            filter_kind: 4,
-            heap_attnum: -5,
-            dim: 6,
-            n_lists: 7,
-            code_bits: 8,
-            rescore_multiplier: 9,
-            small_n_threshold: 10,
-            calib_nprobe: 11,
-            total_vectors: 12,
-            seed: 0x0102_0304_0506_0708,
-            centroid_dir_start: 13,
-            filter_heap_attnum: 14,
-            stats_start: 15,
-            inserted_since_build: 16,
-            rotation_rounds: 17,
-            bq_bits: 18,
-            calib_pool_samples: 19,
-            calib_recall_bits: 20,
-            target_recall_bits: 21,
-            format_version: 22,
-        };
-        let bytes = raw.encode();
-        let word = |at: usize| word_at(&bytes, at);
-        assert_eq!(word(0), META_VERSION_V3);
-        assert_eq!(bytes[4..8], [1, 2, 3, 4]);
-        assert_eq!(word(8) as i32, -5);
-        let words = [12, 16, 20, 24, 28, 32, 36];
-        for (at, want) in words.into_iter().zip(6..) {
-            assert_eq!(word(at), want, "offset {at}");
-        }
-        assert_eq!(
-            u64::from_ne_bytes(bytes[40..48].try_into().unwrap()),
-            0x0102_0304_0506_0708
-        );
-        for (at, want) in (48..=84).step_by(4).zip(13..) {
-            assert_eq!(word(at), want, "offset {at}");
-        }
-        assert_eq!(MetaPageV3Raw::decode(&bytes), raw);
-    }
-
-    /// The v2 codec writes the reserved words and reads them back.
-    #[test]
-    fn the_v2_codec_round_trips() {
-        let mut bytes = [0u8; PAYLOAD_LEN];
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = i as u8;
-        }
-        assert_eq!(MetaPageV2Raw::decode(&bytes).encode(), bytes);
-    }
 
     fn payload(
         tag: u32,
@@ -1940,87 +1447,6 @@ mod tests {
         assert_eq!(
             describe_format(Some((at(3, 3), native))),
             (Some(3), false)
-        );
-    }
-
-    #[test]
-    fn the_codec_fields_sit_in_reserved_space_and_the_old_code_width_slot()
-     {
-        // Both layouts keep their size and every old field's offset;
-        // `code_bits` is the old `k_bits` slot (offset 20 in
-        // both), the new rounds/bq words are the first reserved ones.
-        assert_eq!(std::mem::size_of::<MetaPageV2Raw>(), 88);
-        assert_eq!(std::mem::size_of::<MetaPageV3Raw>(), 88);
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV2Raw, code_bits),
-            20
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV3Raw, code_bits),
-            20
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV2Raw, inserted_since_build),
-            52
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV2Raw, rotation_rounds),
-            56
-        );
-        assert_eq!(std::mem::offset_of!(MetaPageV2Raw, bq_bits), 60);
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV3Raw, inserted_since_build),
-            60
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV3Raw, rotation_rounds),
-            64
-        );
-        assert_eq!(std::mem::offset_of!(MetaPageV3Raw, bq_bits), 68);
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV2Raw, format_version),
-            FORMAT_OFFSET
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV3Raw, format_version),
-            FORMAT_OFFSET
-        );
-    }
-
-    #[test]
-    fn the_calibration_sits_in_the_old_probe_count_slot_and_the_reserved_words()
-     {
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV2Raw, calib_nprobe),
-            32
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV3Raw, calib_nprobe),
-            32
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV2Raw, calib_pool_samples),
-            64
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV2Raw, calib_recall_bits),
-            68
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV2Raw, target_recall_bits),
-            72
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV3Raw, calib_pool_samples),
-            72
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV3Raw, calib_recall_bits),
-            76
-        );
-        assert_eq!(
-            std::mem::offset_of!(MetaPageV3Raw, target_recall_bits),
-            80
         );
     }
 

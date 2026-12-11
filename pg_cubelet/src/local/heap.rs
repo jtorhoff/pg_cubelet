@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 
 use pgrx::pg_sys;
 
-use super::metapage::FilterKind;
+use super::filter::FilterKind;
 
 /// The indexed table and the scan's snapshot, for `'scan`.
 #[derive(Clone, Copy)]

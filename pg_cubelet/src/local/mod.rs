@@ -49,6 +49,7 @@ pub(crate) mod cache;
 pub(crate) mod calibrate;
 pub(crate) mod cost;
 pub(crate) mod distance;
+pub(crate) mod filter;
 pub(crate) mod heap;
 pub(crate) mod insert;
 pub(crate) mod kernel;

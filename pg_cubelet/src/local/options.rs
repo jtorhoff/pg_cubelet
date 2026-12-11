@@ -19,7 +19,7 @@
 //! GUCs). Unlike `n_lists`/`k_bits`/ `seed`, a build's thread count
 //! leaves no trace in the on-disk format or query behavior at all —
 //! it's a pure CPU-budget knob for the one statement currently
-//! running, the same role `cubelet.rescore_multiplier` (`scan.rs`)
+//! running, the same role `cubelet.rescore_multiplier` (`scan`)
 //! plays for its own build-time-fixed counterpart — so a session
 //! `SET` (no `REINDEX`, no permanent reloption) is the right surface,
 //! including for the parallel-vs-serial determinism cross-check this

@@ -1,6 +1,6 @@
 //! The block scan of a list page and the error-bound early stop of
 //! the rescore, as plain functions over page bytes and numbers (no
-//! Postgres: `scan.rs` supplies the buffers and the heap).
+//! Postgres: `scan` supplies the buffers and the heap).
 //!
 //! Papers: André et al., Cache locality is not enough:
 //! high-performance nearest neighbor search with product quantization

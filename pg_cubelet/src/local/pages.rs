@@ -1,9 +1,9 @@
 //! On-disk layout math for the local engine's page kinds, shared by
 //! `build.rs` (writer), `insert.rs` and `vacuum.rs` (rewriters), and
-//! `scan.rs` (reader) so they can never disagree about offsets. No
+//! `scan` (reader) so they can never disagree about offsets. No
 //! page kind uses Postgres's line-pointer/ item mechanism
 //! (`PageAddItem`) — all are simple fixed-layout byte regions written
-//! directly into `PageGetContents`, the same style `metapage.rs` uses
+//! directly into `PageGetContents`, the same style `metapage` uses
 //! for block 0. `metapage::usable_page_bytes()` is the shared "how
 //! much room after `PageInit`" budget every capacity computation
 //! below starts from.
@@ -998,7 +998,7 @@ pub(crate) fn read_u64(
 /// wrote, forever. Not cryptographic, and doesn't need to be:
 /// collisions merely widen the candidate set, and the executor
 /// rechecks the original qual against the heap tuple for every
-/// text-filtered match (`xs_recheck = true` — see `scan.rs`), so a
+/// text-filtered match (`xs_recheck = true` — see `scan`), so a
 /// collision can never produce a wrong row, only a wasted heap fetch.
 pub(crate) fn fnv1a64(bytes: &[u8]) -> i64 {
     let mut hash: u64 = 0xcbf29ce484222325;
