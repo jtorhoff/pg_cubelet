@@ -1,6 +1,8 @@
-//! Test support for the RaBitQ quantiser: deterministic data, an f64 oracle written from the
-//! formulas alone (it shares no code with `rotation.rs`, `rabitq.rs` or `kernel.rs`), and the
-//! error statistics. Pure functions only: plain `#[test]`s link without Postgres.
+//! Test support for the RaBitQ quantiser: deterministic data, an f64
+//! oracle written from the formulas alone (it shares no code with
+//! `rotation.rs`, `rabitq.rs` or `kernel.rs`), and the
+//! error statistics. Pure functions only: plain `#[test]`s link
+//! without Postgres.
 
 #![allow(dead_code)]
 
@@ -31,7 +33,10 @@ impl Rng {
         (self.inner.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    pub(crate) fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(
+        &mut self,
+        n: usize,
+    ) -> usize {
         (self.uniform() * n as f64) as usize
     }
 
@@ -48,20 +53,33 @@ impl Rng {
         radius * angle.cos()
     }
 
-    pub(crate) fn normals(&mut self, n: usize) -> Vec<f64> {
+    pub(crate) fn normals(
+        &mut self,
+        n: usize,
+    ) -> Vec<f64> {
         (0..n).map(|_| self.normal()).collect()
     }
 
-    pub(crate) fn unit(&mut self, n: usize) -> Vec<f64> {
+    pub(crate) fn unit(
+        &mut self,
+        n: usize,
+    ) -> Vec<f64> {
         unit64(&self.normals(n))
     }
 
-    pub(crate) fn log_uniform(&mut self, lo: f64, hi: f64) -> f64 {
+    pub(crate) fn log_uniform(
+        &mut self,
+        lo: f64,
+        hi: f64,
+    ) -> f64 {
         (lo.ln() + self.uniform() * (hi.ln() - lo.ln())).exp()
     }
 }
 
-pub(crate) fn dot64(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn dot64(
+    a: &[f64],
+    b: &[f64],
+) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -74,8 +92,12 @@ pub(crate) fn unit64(a: &[f64]) -> Vec<f64> {
     a.iter().map(|x| x / n).collect()
 }
 
-/// Inner product of f32 vectors accumulated in f64, so rounding in the reference is negligible.
-pub(crate) fn dotf(a: &[f32], b: &[f32]) -> f64 {
+/// Inner product of f32 vectors accumulated in f64, so rounding in
+/// the reference is negligible.
+pub(crate) fn dotf(
+    a: &[f32],
+    b: &[f32],
+) -> f64 {
     a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum()
 }
 
@@ -102,15 +124,19 @@ pub(crate) fn mean(v: &[f64]) -> f64 {
 
 pub(crate) fn std_dev(v: &[f64]) -> f64 {
     let m = mean(v);
-    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (v.len() - 1) as f64).sqrt()
+    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>()
+        / (v.len() - 1) as f64)
+        .sqrt()
 }
 
 pub(crate) fn padded(d: usize) -> usize {
     (d.div_ceil(64) * 64).max(256)
 }
 
-/// The rotation of `rotation.rs`'s construction note with the block transform evaluated from its
-/// definition (`H[i][j] = (-1)^popcount(i & j)`), not by a butterfly, so the two cannot share a bug.
+/// The rotation of `rotation.rs`'s construction note with the block
+/// transform evaluated from its definition (`H[i][j] =
+/// (-1)^popcount(i & j)`), not by a butterfly, so the two cannot
+/// share a bug.
 pub(crate) struct OracleRotation {
     pub(crate) d: usize,
     pub(crate) dp: usize,
@@ -118,7 +144,10 @@ pub(crate) struct OracleRotation {
     perms: Vec<Vec<usize>>,
 }
 
-pub(crate) fn oracle_rotation(seed: u64, d: usize) -> OracleRotation {
+pub(crate) fn oracle_rotation(
+    seed: u64,
+    d: usize,
+) -> OracleRotation {
     let dp = padded(d);
     let mut rng = SplitMix64::for_domain(seed, domain::ROTATION);
     let (mut signs, mut perms) = (Vec::new(), Vec::new());
@@ -137,7 +166,10 @@ pub(crate) fn oracle_rotation(seed: u64, d: usize) -> OracleRotation {
 }
 
 impl OracleRotation {
-    pub(crate) fn apply(&self, v: &[f64]) -> Vec<f64> {
+    pub(crate) fn apply(
+        &self,
+        v: &[f64],
+    ) -> Vec<f64> {
         assert_eq!(v.len(), self.d);
         let mut x = vec![0.0; self.dp];
         x[..v.len()].copy_from_slice(v);
@@ -173,14 +205,20 @@ pub(crate) struct OracleCode {
     pub(crate) rnorm: f64,
     pub(crate) dot: f64,
     pub(crate) rc: f64,
-    /// `min_i |o'_i| * sqrt(D)`: how close the nearest coordinate is to flipping its bit; a golden
-    /// vector needs it well above f32 rounding.
+    /// `min_i |o'_i| * sqrt(D)`: how close the nearest coordinate is
+    /// to flipping its bit; a golden vector needs it well above
+    /// f32 rounding.
     pub(crate) margin: f64,
-    /// `o'` itself, so a comparison can skip coordinates too close to zero for an f32 rotation.
+    /// `o'` itself, so a comparison can skip coordinates too close
+    /// to zero for an f32 rotation.
     pub(crate) rotated: Vec<f64>,
 }
 
-pub(crate) fn oracle_encode(rot: &OracleRotation, x: &[f32], c: &[f32]) -> OracleCode {
+pub(crate) fn oracle_encode(
+    rot: &OracleRotation,
+    x: &[f32],
+    c: &[f32],
+) -> OracleCode {
     let r: Vec<f64> = x
         .iter()
         .zip(c)
@@ -221,16 +259,27 @@ pub(crate) fn oracle_encode(rot: &OracleRotation, x: &[f32], c: &[f32]) -> Oracl
     }
 }
 
-pub(crate) fn oracle_bit(bits: &[u64], i: usize) -> bool {
+pub(crate) fn oracle_bit(
+    bits: &[u64],
+    i: usize,
+) -> bool {
     bits[i / 64] >> (i % 64) & 1 == 1
 }
 
-pub(crate) fn oracle_err(dot: f64, dp: usize) -> f64 {
+pub(crate) fn oracle_err(
+    dot: f64,
+    dp: usize,
+) -> f64 {
     1.9 * ((1.0 - dot * dot) / (dot * dot * (dp as f64 - 1.0))).sqrt()
 }
 
-/// Whether IP and cosine take the centred form for this list: `|q - c| < |q|` (L2 is always centred).
-pub(crate) fn oracle_centred(metric: Metric, c: &[f32], q: &[f32]) -> bool {
+/// Whether IP and cosine take the centred form for this list: `|q -
+/// c| < |q|` (L2 is always centred).
+pub(crate) fn oracle_centred(
+    metric: Metric,
+    c: &[f32],
+    q: &[f32],
+) -> bool {
     match metric {
         Metric::L2 => true,
         Metric::Ip | Metric::Cosine => {
@@ -244,9 +293,15 @@ pub(crate) fn oracle_centred(metric: Metric, c: &[f32], q: &[f32]) -> bool {
     }
 }
 
-/// What `est` estimates: `<o, g> / |g|` with `o = (x - c) / |x - c|`, `g = q - c` when the list is
-/// centred and `g = q` otherwise (0 if either vector is 0).
-pub(crate) fn exact_est(metric: Metric, x: &[f32], c: &[f32], q: &[f32]) -> f64 {
+/// What `est` estimates: `<o, g> / |g|` with `o = (x - c) / |x - c|`,
+/// `g = q - c` when the list is centred and `g = q` otherwise (0 if
+/// either vector is 0).
+pub(crate) fn exact_est(
+    metric: Metric,
+    x: &[f32],
+    c: &[f32],
+    q: &[f32],
+) -> f64 {
     let centred = oracle_centred(metric, c, q);
     let (mut rg, mut rr, mut gg) = (0.0, 0.0, 0.0);
     for ((x, c), q) in x.iter().zip(c).zip(q) {
@@ -267,8 +322,13 @@ pub(crate) fn exact_est(metric: Metric, x: &[f32], c: &[f32], q: &[f32]) -> f64 
     }
 }
 
-/// The exact ascending key: squared L2, `-<x, q>`, and for cosine `1 - <x, q>` on unit vectors.
-pub(crate) fn exact_key(metric: Metric, x: &[f32], q: &[f32]) -> f64 {
+/// The exact ascending key: squared L2, `-<x, q>`, and for cosine
+/// `1 - <x, q>` on unit vectors.
+pub(crate) fn exact_key(
+    metric: Metric,
+    x: &[f32],
+    q: &[f32],
+) -> f64 {
     match metric {
         Metric::L2 => x
             .iter()
@@ -280,9 +340,10 @@ pub(crate) fn exact_key(metric: Metric, x: &[f32], q: &[f32]) -> f64 {
     }
 }
 
-/// Accumulates `(est, err)` against the exact value over many pairs. `sigma` is the per-pair
-/// predicted standard deviation `err / 1.9 * sqrt(1 - truth^2)`: the bound's sigma times the
-/// component of the query orthogonal to the vector.
+/// Accumulates `(est, err)` against the exact value over many pairs.
+/// `sigma` is the per-pair predicted standard deviation `err / 1.9 *
+/// sqrt(1 - truth^2)`: the bound's sigma times the component of the
+/// query orthogonal to the vector.
 #[derive(Default)]
 pub(crate) struct ErrorStats {
     pub(crate) n: usize,
@@ -305,7 +366,13 @@ impl ErrorStats {
         }
     }
 
-    pub(crate) fn add(&mut self, est: f64, err: f64, dot: f64, truth: f64) {
+    pub(crate) fn add(
+        &mut self,
+        est: f64,
+        err: f64,
+        dot: f64,
+        truth: f64,
+    ) {
         let e = est - truth;
         let sigma = err / 1.9 * (1.0 - truth * truth).max(0.0).sqrt();
         self.n += 1;
@@ -332,7 +399,8 @@ impl ErrorStats {
         (self.sum_e2 / self.n as f64).sqrt()
     }
 
-    /// RMS error over the RMS predicted sigma: 1 when `err` is calibrated.
+    /// RMS error over the RMS predicted sigma: 1 when `err` is
+    /// calibrated.
     pub(crate) fn sigma_ratio(&self) -> f64 {
         (self.sum_e2 / self.sum_sigma2).sqrt()
     }
@@ -346,12 +414,14 @@ impl ErrorStats {
         self.covered_3 as f64 / self.n as f64
     }
 
-    /// Fraction with `|e| <= err` as stored (no angle factor): at least [`coverage_1_9`](Self::coverage_1_9).
+    /// Fraction with `|e| <= err` as stored (no angle factor): at
+    /// least [`coverage_1_9`](Self::coverage_1_9).
     pub(crate) fn coverage_err(&self) -> f64 {
         self.covered_err as f64 / self.n as f64
     }
 
-    /// Fraction with `est - truth <= err`: the lower bound `est - err` holds.
+    /// Fraction with `est - truth <= err`: the lower bound `est -
+    /// err` holds.
     pub(crate) fn one_sided(&self) -> f64 {
         self.below_err as f64 / self.n as f64
     }
@@ -361,9 +431,13 @@ impl ErrorStats {
     }
 }
 
-/// Named adversarial unit vectors of dimension `d`: axis-aligned, flat, sign patterns, Walsh rows
-/// (`d` a power of two), sparse and low-rank.
-pub(crate) fn structured_unit_vectors(d: usize, seed: u64) -> Vec<(String, Vec<f64>)> {
+/// Named adversarial unit vectors of dimension `d`: axis-aligned,
+/// flat, sign patterns, Walsh rows (`d` a power of two), sparse and
+/// low-rank.
+pub(crate) fn structured_unit_vectors(
+    d: usize,
+    seed: u64,
+) -> Vec<(String, Vec<f64>)> {
     let mut rng = Rng::new(seed);
     let mut out: Vec<(String, Vec<f64>)> = Vec::new();
     for j in [0, 1, d / 3, d / 2, d - 1] {
@@ -383,7 +457,13 @@ pub(crate) fn structured_unit_vectors(d: usize, seed: u64) -> Vec<(String, Vec<f
     let signs = |f: &dyn Fn(usize) -> bool| -> Vec<f64> {
         unit64(
             &(0..d)
-                .map(|i| if f(i) { 1.0 } else { -1.0 })
+                .map(|i| {
+                    if f(i) {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                })
                 .collect::<Vec<_>>(),
         )
     };
@@ -391,8 +471,12 @@ pub(crate) fn structured_unit_vectors(d: usize, seed: u64) -> Vec<(String, Vec<f
     out.push(("alternating".into(), signs(&|i| i % 2 == 0)));
     out.push(("half and half".into(), signs(&|i| i < d / 2)));
     for k in 0..3 {
-        let pattern: Vec<bool> = (0..d).map(|_| rng.u64() & 1 == 0).collect();
-        out.push((format!("random signs {k}"), signs(&|i| pattern[i])));
+        let pattern: Vec<bool> =
+            (0..d).map(|_| rng.u64() & 1 == 0).collect();
+        out.push((
+            format!("random signs {k}"),
+            signs(&|i| pattern[i]),
+        ));
     }
     for k in 0..3 {
         let mut v = vec![0.0; d];
@@ -409,7 +493,8 @@ pub(crate) fn structured_unit_vectors(d: usize, seed: u64) -> Vec<(String, Vec<f
             ));
         }
     }
-    let basis: Vec<Vec<f64>> = (0..3).map(|_| rng.normals(d)).collect();
+    let basis: Vec<Vec<f64>> =
+        (0..3).map(|_| rng.normals(d)).collect();
     for k in 0..3 {
         let mut v = vec![0.0; d];
         for b in &basis {
@@ -423,8 +508,9 @@ pub(crate) fn structured_unit_vectors(d: usize, seed: u64) -> Vec<(String, Vec<f
     out
 }
 
-/// A Gaussian mixture: components with a centre, `rank` latent factors and isotropic noise, an
-/// optional offset (added to the first `offset_components` components, `0` meaning all of them) and
+/// A Gaussian mixture: components with a centre, `rank` latent
+/// factors and isotropic noise, an optional offset (added to the
+/// first `offset_components` components, `0` meaning all of them) and
 /// an optional per-vector scale.
 #[derive(Clone)]
 pub(crate) struct MixtureSpec {
@@ -446,8 +532,14 @@ pub(crate) struct Mixture {
     pub(crate) query_component: Vec<usize>,
 }
 
-/// `n` rows and `n_queries` data-like queries (the same sampler, fresh draws), deterministic in `seed`.
-pub(crate) fn mixture(spec: &MixtureSpec, n: usize, n_queries: usize, seed: u64) -> Mixture {
+/// `n` rows and `n_queries` data-like queries (the same sampler,
+/// fresh draws), deterministic in `seed`.
+pub(crate) fn mixture(
+    spec: &MixtureSpec,
+    n: usize,
+    n_queries: usize,
+    seed: u64,
+) -> Mixture {
     let mut rng = Rng::new(seed);
     let dim = spec.dim;
     let offset: Vec<f64> = if spec.offset_norm > 0.0 {
@@ -466,7 +558,14 @@ pub(crate) fn mixture(spec: &MixtureSpec, n: usize, n_queries: usize, seed: u64)
             rng.unit(dim)
                 .iter()
                 .zip(&offset)
-                .map(|(v, o)| v * spec.centre_norm + if carries_offset { *o } else { 0.0 })
+                .map(|(v, o)| {
+                    v * spec.centre_norm
+                        + if carries_offset {
+                            *o
+                        } else {
+                            0.0
+                        }
+                })
                 .collect()
         })
         .collect();
@@ -492,8 +591,10 @@ pub(crate) fn mixture(spec: &MixtureSpec, n: usize, n_queries: usize, seed: u64)
         }
         (to_f32(&v), k)
     };
-    let (vectors, vector_component) = (0..n).map(|_| sample(&mut rng)).unzip();
-    let (queries, query_component) = (0..n_queries).map(|_| sample(&mut rng)).unzip();
+    let (vectors, vector_component) =
+        (0..n).map(|_| sample(&mut rng)).unzip();
+    let (queries, query_component) =
+        (0..n_queries).map(|_| sample(&mut rng)).unzip();
     Mixture {
         vectors,
         queries,

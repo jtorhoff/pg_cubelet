@@ -1,32 +1,39 @@
-//! The native vector engine: ambuild / amgettuple / small-N exact bootstrap.
-//! Everything under this module runs entirely inside the index relation's own
-//! pages; `am.rs` is the access-method shell that calls into it.
+//! The native vector engine: ambuild / amgettuple / small-N exact
+//! bootstrap. Everything under this module runs entirely inside the
+//! index relation's own pages; `am.rs` is the access-method shell
+//! that calls into it.
 //!
 //! Module map:
-//! - [`metapage`]: block 0's on-disk format + version-gated read/write.
+//! - [`metapage`]: block 0's on-disk format + version-gated
+//!   read/write.
 //! - [`options`]: `WITH (mode=..., ...)` reloptions.
 //! - [`metric`]: exact distance math.
-//! - [`distance`]: the SIMD f32 kernels (L2, dot, cosine) `metric` calls.
-//! - [`rng`]: the deterministic generator behind the rotation, the query rounding and k-means.
+//! - [`distance`]: the SIMD f32 kernels (L2, dot, cosine) `metric`
+//!   calls.
+//! - [`rng`]: the deterministic generator behind the rotation, the
+//!   query rounding and k-means.
 //! - [`kmeans`]: sample-based IVF training.
-//! - [`pages`]: shared on-disk layout math for the centroid-directory and
-//!   list pages (used by `build`, `scan`, and `vacuum`).
-//! - [`stats`]: the per-index filter-value sketch feeding the two-mode
-//!   filtered scan's cardinality estimate.
+//! - [`pages`]: shared on-disk layout math for the centroid-directory
+//!   and list pages (used by `build`, `scan`, and `vacuum`).
+//! - [`stats`]: the per-index filter-value sketch feeding the
+//!   two-mode filtered scan's cardinality estimate.
 //! - [`build`]: `ambuild`'s body.
-//! - [`calibrate`]: the build-time sample that picks the default probe count and rescore pool for a
-//!   recall target.
-//! - [`queries`]: the table of real queries a build can calibrate on (`calibration_queries`).
-//! - [`blockscan`]: the block scan of a list page and the error-bound early stop of the rescore (pure
-//!   functions: no Postgres).
-//! - [`scan`]: `amgettuple`'s body (mode-H IVF probe scored by RaBitQ codes, mode-L
-//!   filter-first exact scan, and the small-N exact bootstrap).
+//! - [`calibrate`]: the build-time sample that picks the default
+//!   probe count and rescore pool for a recall target.
+//! - [`queries`]: the table of real queries a build can calibrate on
+//!   (`calibration_queries`).
+//! - [`blockscan`]: the block scan of a list page and the error-bound
+//!   early stop of the rescore (pure functions: no Postgres).
+//! - [`scan`]: `amgettuple`'s body (mode-H IVF probe scored by RaBitQ
+//!   codes, mode-L filter-first exact scan, and the small-N exact
+//!   bootstrap).
 //! - [`insert`]: `aminsert`'s body (nearest-centroid append,
-//!   flat-mode counter + transition warning, stats-staleness counter).
-//! - [`cost`]: `amcostestimate` math + the insert-path
-//!   pricing notes.
-//! - [`rotation`] / [`rabitq`] / [`kernel`]: the RaBitQ quantiser — random orthonormal rotation,
-//!   `D`-bit codes with an unbiased distance estimator and error bound, and the block-table
+//!   flat-mode counter + transition warning, stats-staleness
+//!   counter).
+//! - [`cost`]: `amcostestimate` math + the insert-path pricing notes.
+//! - [`rotation`] / [`rabitq`] / [`kernel`]: the RaBitQ quantiser —
+//!   random orthonormal rotation, `D`-bit codes with an unbiased
+//!   distance estimator and error bound, and the block-table
 //!   (FastScan-style) and popcount kernels that evaluate it.
 
 pub(crate) mod blockscan;

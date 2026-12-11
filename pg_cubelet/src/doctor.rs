@@ -1,18 +1,20 @@
-//! Implementation of `cubelet.doctor`: one row per install/health check. Runs as the caller and
-//! never raises for something it can report; what the caller cannot see is a `warn`, not a `fail`.
+//! Implementation of `cubelet.doctor`: one row per install/health
+//! check. Runs as the caller and never raises for something it can
+//! report; what the caller cannot see is a `warn`, not a `fail`.
 
 use pgrx::{pg_sys, spi::Spi};
 
-use crate::{
-    AUTO_MAINTAIN, WORKER_ENABLED,
-    local::metapage::{self, Mode},
-    worker,
-};
+use crate::{AUTO_MAINTAIN, WORKER_ENABLED, local::metapage, worker};
 
 /// `(check_name, status, detail, hint)`.
 pub(crate) type DoctorRow = (String, String, String, Option<String>);
 
-fn row(name: &str, status: &str, detail: String, hint: Option<&str>) -> DoctorRow {
+fn row(
+    name: &str,
+    status: &str,
+    detail: String,
+    hint: Option<&str>,
+) -> DoctorRow {
     (
         name.to_string(),
         status.to_string(),
@@ -21,15 +23,26 @@ fn row(name: &str, status: &str, detail: String, hint: Option<&str>) -> DoctorRo
     )
 }
 
-fn ok(name: &str, detail: impl Into<String>) -> DoctorRow {
+fn ok(
+    name: &str,
+    detail: impl Into<String>,
+) -> DoctorRow {
     row(name, "ok", detail.into(), None)
 }
 
-fn warn(name: &str, detail: impl Into<String>, hint: &str) -> DoctorRow {
+fn warn(
+    name: &str,
+    detail: impl Into<String>,
+    hint: &str,
+) -> DoctorRow {
     row(name, "warn", detail.into(), Some(hint))
 }
 
-fn fail(name: &str, detail: impl Into<String>, hint: &str) -> DoctorRow {
+fn fail(
+    name: &str,
+    detail: impl Into<String>,
+    hint: &str,
+) -> DoctorRow {
     row(name, "fail", detail.into(), Some(hint))
 }
 
@@ -41,11 +54,18 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
 
     let schedules = Schedules::read();
     let auto_maintain = AUTO_MAINTAIN.get();
-    let wants_worker = auto_maintain && schedules.count.is_none_or(|n| n > 0);
+    let wants_worker =
+        auto_maintain && schedules.count.is_none_or(|n| n > 0);
 
-    // `pg_settings` shows NULL where `current_setting` would raise for a role without the grant.
+    // `pg_settings` shows NULL where `current_setting` would raise
+    // for a role without the grant.
     let preload = Spi::get_one::<String>(
-        "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'shared_preload_libraries'",
+        r#"
+            SELECT setting
+            FROM pg_catalog.pg_settings
+            WHERE
+                name = 'shared_preload_libraries'
+        "#,
     )
     .ok()
     .flatten();
@@ -58,7 +78,6 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
 
     let indexes = Indexes::read();
     rows.push(index_format_check(&indexes));
-    rows.push(remote_index_check(&indexes));
     rows.push(worker_check(
         worker::launcher_lock_held(),
         WORKER_ENABLED.get(),
@@ -71,15 +90,24 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
 
 fn extension_version(name: &str) -> Option<String> {
     Spi::get_one_with_args::<String>(
-        "SELECT extversion FROM pg_catalog.pg_extension WHERE extname = $1",
+        r#"
+            SELECT extversion
+            FROM pg_catalog.pg_extension
+            WHERE
+                extname = $1
+        "#,
         &[name.into()],
     )
     .ok()
     .flatten()
 }
 
-/// A mismatch is a `warn`, not an error: after a restart the new library serves the old catalog.
-fn version_check(library: &str, catalog: Option<String>) -> DoctorRow {
+/// A mismatch is a `warn`, not an error: after a restart the new
+/// library serves the old catalog.
+fn version_check(
+    library: &str,
+    catalog: Option<String>,
+) -> DoctorRow {
     match catalog {
         Some(catalog) if catalog == library => {
             ok("version", format!("library and catalog {library}"))
@@ -87,12 +115,17 @@ fn version_check(library: &str, catalog: Option<String>) -> DoctorRow {
         Some(catalog) => warn(
             "version",
             format!("library {library}, catalog {catalog}"),
-            "run ALTER EXTENSION pg_cubelet UPDATE right after the restart (runbook: After ALTER EXTENSION UPDATE)",
+            "run ALTER EXTENSION pg_cubelet UPDATE right after the \
+             restart (runbook: After ALTER EXTENSION UPDATE)",
         ),
         None => warn(
             "version",
-            format!("library {library}; the installed catalog version could not be read"),
-            "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'",
+            format!(
+                "library {library}; the installed catalog version \
+                 could not be read"
+            ),
+            "SELECT extversion FROM pg_extension WHERE extname = \
+             'pg_cubelet'",
         ),
     }
 }
@@ -104,23 +137,33 @@ fn is_preloaded(setting: &str) -> bool {
     })
 }
 
-/// Indexes work without the preload; only the background worker (scheduled maintenance) needs it.
-fn preload_check(preloaded: Option<bool>, wants_worker: bool) -> DoctorRow {
+/// Indexes work without the preload; only the background worker
+/// (scheduled maintenance) needs it.
+fn preload_check(
+    preloaded: Option<bool>,
+    wants_worker: bool,
+) -> DoctorRow {
     match preloaded {
-        Some(true) => ok("shared_preload_libraries", "pg_cubelet is preloaded"),
+        Some(true) => {
+            ok("shared_preload_libraries", "pg_cubelet is preloaded")
+        }
         Some(false) if wants_worker => warn(
             "shared_preload_libraries",
-            "pg_cubelet is not preloaded: no background worker, so scheduled maintenance never runs",
-            "add pg_cubelet to shared_preload_libraries in postgresql.conf and restart",
+            "pg_cubelet is not preloaded: no background worker, so \
+             scheduled maintenance never runs",
+            "add pg_cubelet to shared_preload_libraries in \
+             postgresql.conf and restart",
         ),
         Some(false) => ok(
             "shared_preload_libraries",
-            "pg_cubelet is not preloaded: indexes work, scheduled maintenance would need the worker",
+            "pg_cubelet is not preloaded: indexes work, scheduled \
+             maintenance would need the worker",
         ),
         None => warn(
             "shared_preload_libraries",
             "the setting is not visible to this role",
-            "run as a superuser or a member of pg_read_all_settings, or check postgresql.conf",
+            "run as a superuser or a member of \
+             pg_read_all_settings, or check postgresql.conf",
         ),
     }
 }
@@ -131,26 +174,41 @@ fn pgvector_check(version: Option<String>) -> DoctorRow {
         None => fail(
             "pgvector",
             "the vector extension is not installed in this database",
-            "install pgvector (scripts/install-pgvector.sh) and run CREATE EXTENSION vector",
+            "install pgvector (scripts/install-pgvector.sh) and run \
+             CREATE EXTENSION vector",
         ),
     }
 }
 
-const VECTOR_OPCLASSES: [&str; 3] = ["vector_cosine_ops", "vector_l2_ops", "vector_ip_ops"];
+const VECTOR_OPCLASSES: [&str; 3] =
+    ["vector_cosine_ops", "vector_l2_ops", "vector_ip_ops"];
 
-/// The vector operator classes of the access method that no schema holds.
+/// The vector operator classes of the access method that no schema
+/// holds.
 fn missing_opclasses() -> Vec<String> {
     let present: Vec<String> = Spi::connect(|client| {
         client
             .select(
-                "SELECT DISTINCT c.opcname::text AS name FROM pg_catalog.pg_opclass c \
-                 JOIN pg_catalog.pg_am a ON a.oid = c.opcmethod WHERE a.amname = 'cubelet'",
+                r#"
+                    SELECT DISTINCT c.opcname::TEXT AS name
+                    FROM
+                        pg_catalog.pg_opclass AS c
+                    JOIN
+                        pg_catalog.pg_am AS a
+                        ON a.oid = c.opcmethod
+                    WHERE
+                        a.amname = 'cubelet'
+                "#,
                 None,
                 &[],
             )
             .map(|rows| {
-                rows.filter_map(|row| row.get_by_name::<String, _>("name").ok().flatten())
-                    .collect()
+                rows.filter_map(|row| {
+                    row.get_by_name::<String, _>("name")
+                        .ok()
+                        .flatten()
+                })
+                .collect()
             })
             .unwrap_or_default()
     });
@@ -161,7 +219,10 @@ fn missing_opclasses() -> Vec<String> {
         .collect()
 }
 
-fn opclass_check(has_pgvector: bool, missing: Vec<String>) -> DoctorRow {
+fn opclass_check(
+    has_pgvector: bool,
+    missing: Vec<String>,
+) -> DoctorRow {
     if missing.is_empty() {
         return ok("operator_classes", VECTOR_OPCLASSES.join(", "));
     }
@@ -170,7 +231,8 @@ fn opclass_check(has_pgvector: bool, missing: Vec<String>) -> DoctorRow {
         return fail(
             "operator_classes",
             detail,
-            "CREATE EXTENSION vector creates them (an event trigger runs cubelet._install_opclasses())",
+            "CREATE EXTENSION vector creates them (an event trigger \
+             runs cubelet._install_opclasses())",
         );
     }
     fail(
@@ -180,66 +242,96 @@ fn opclass_check(has_pgvector: bool, missing: Vec<String>) -> DoctorRow {
     )
 }
 
-/// The pg_cubelet indexes of this database this build cannot serve, read from block 0 without
-/// waiting on a lock: an index a REINDEX holds is counted `busy`, not waited for.
+/// The pg_cubelet indexes of this database this build cannot serve,
+/// read from block 0 without waiting on a lock: an index a REINDEX
+/// holds is counted `busy`, not waited for.
 #[derive(Default)]
 struct Indexes {
     total: usize,
-    /// A native index of another format or page layout (or an unknown block 0): offline until
-    /// REINDEX.
+    /// Below this build's format or page layout: what
+    /// `cubelet.reindex_native_indexes()` rebuilds.
+    stale: Vec<String>,
+    /// Any other block 0 this build cannot read (a newer format, an
+    /// unknown layout tag or mode byte): offline until REINDEX.
     unreadable: Vec<String>,
-    /// Built by pg_pinecone's remote engine: refused until dropped.
-    remote: Vec<String>,
     busy: Vec<String>,
 }
 
 impl Indexes {
     fn read() -> Self {
-        let listed: Vec<(pg_sys::Oid, String)> = Spi::connect(|client| {
-            client
-                .select(
-                    "SELECT c.oid, pg_catalog.quote_ident(n.nspname) || '.' \
-                         || pg_catalog.quote_ident(c.relname) AS name \
-                     FROM pg_catalog.pg_class c \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                     JOIN pg_catalog.pg_am a ON a.oid = c.relam \
-                     WHERE a.amname = 'cubelet' AND c.relkind = 'i' \
-                     ORDER BY n.nspname, c.relname",
-                    None,
-                    &[],
-                )
-                .map(|rows| {
-                    rows.filter_map(|row| {
-                        Some((
-                            row.get_by_name::<pg_sys::Oid, _>("oid").ok().flatten()?,
-                            row.get_by_name::<String, _>("name").ok().flatten()?,
-                        ))
+        let listed: Vec<(pg_sys::Oid, String)> =
+            Spi::connect(|client| {
+                client
+                    .select(
+                        r#"
+                            SELECT
+                                c.oid,
+                                pg_catalog.quote_ident(n.nspname) ||
+                                    '.' || pg_catalog.quote_ident(
+                                    c.relname) AS name
+                            FROM
+                                pg_catalog.pg_class AS c
+                            JOIN
+                                pg_catalog.pg_namespace AS n
+                                ON n.oid = c.relnamespace
+                            JOIN
+                                pg_catalog.pg_am AS a
+                                ON a.oid = c.relam
+                            WHERE
+                                a.amname = 'cubelet'
+                                AND c.relkind = 'i'
+                            ORDER BY n.nspname, c.relname
+                        "#,
+                        None,
+                        &[],
+                    )
+                    .map(|rows| {
+                        rows.filter_map(|row| {
+                            Some((
+                                row.get_by_name::<pg_sys::Oid, _>(
+                                    "oid",
+                                )
+                                .ok()
+                                .flatten()?,
+                                row.get_by_name::<String, _>("name")
+                                    .ok()
+                                    .flatten()?,
+                            ))
+                        })
+                        .collect()
                     })
-                    .collect()
-                })
-                .unwrap_or_default()
-        });
+                    .unwrap_or_default()
+            });
         let mut indexes = Indexes::default();
-        const LOCK: pg_sys::LOCKMODE = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        const LOCK: pg_sys::LOCKMODE =
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE;
         for (oid, name) in listed {
             unsafe {
                 if !pg_sys::ConditionalLockRelationOid(oid, LOCK) {
                     indexes.busy.push(name);
                     continue;
                 }
-                // Dropped since the listing: not an index of this database any more.
-                let rel = pg_sys::try_relation_open(oid, pg_sys::NoLock as pg_sys::LOCKMODE);
+                // Dropped since the listing: not an index of this
+                // database any more.
+                let rel = pg_sys::try_relation_open(
+                    oid,
+                    pg_sys::NoLock as pg_sys::LOCKMODE,
+                );
                 if rel.is_null() {
                     pg_sys::UnlockRelationOid(oid, LOCK);
                     continue;
                 }
                 let peeked = metapage::peek(rel);
-                pg_sys::relation_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+                pg_sys::relation_close(
+                    rel,
+                    pg_sys::NoLock as pg_sys::LOCKMODE,
+                );
                 indexes.total += 1;
-                match peeked {
-                    Some((_, Some(Mode::Remote))) => indexes.remote.push(name),
-                    peeked if !metapage::describe_format(peeked).1 => indexes.unreadable.push(name),
-                    _ => {}
+                if peeked.is_some_and(|(stored, _)| stored.is_older())
+                {
+                    indexes.stale.push(name)
+                } else if !metapage::describe_format(peeked).1 {
+                    indexes.unreadable.push(name)
                 }
             }
         }
@@ -248,45 +340,57 @@ impl Indexes {
 }
 
 fn index_format_check(indexes: &Indexes) -> DoctorRow {
-    if !indexes.unreadable.is_empty() {
+    if !indexes.stale.is_empty() || !indexes.unreadable.is_empty() {
+        let mut detail = Vec::new();
+        let mut hint = Vec::new();
+        if !indexes.stale.is_empty() {
+            detail.push(format!(
+                "offline until REINDEX (an older format or page \
+                 layout): {}",
+                indexes.stale.join(", ")
+            ));
+            hint.push(
+                "SELECT * FROM cubelet.reindex_native_indexes() \
+                 rebuilds the older ones (runbook: Upgrading)",
+            );
+        }
+        if !indexes.unreadable.is_empty() {
+            detail.push(format!(
+                "offline until REINDEX (a block 0 this build cannot \
+                 read): {}",
+                indexes.unreadable.join(", ")
+            ));
+            hint.push("REINDEX INDEX each unreadable one");
+        }
         return fail(
             "index_format",
-            format!(
-                "offline until REINDEX (another format or page layout): {}",
-                indexes.unreadable.join(", ")
-            ),
-            "SELECT * FROM cubelet.reindex_native_indexes() rebuilds them (runbook: Upgrading)",
+            detail.join("; "),
+            &hint.join("; "),
         );
     }
     if !indexes.busy.is_empty() {
         return warn(
             "index_format",
-            format!("locked, not checked: {}", indexes.busy.join(", ")),
-            "run cubelet.doctor() again once the REINDEX or DDL holding them finishes",
+            format!(
+                "locked, not checked: {}",
+                indexes.busy.join(", ")
+            ),
+            "run cubelet.doctor() again once the REINDEX or DDL \
+             holding them finishes",
         );
     }
     ok(
         "index_format",
-        format!("{} pg_cubelet index(es), all readable", indexes.total),
-    )
-}
-
-fn remote_index_check(indexes: &Indexes) -> DoctorRow {
-    if indexes.remote.is_empty() {
-        return ok("remote_indexes", "none");
-    }
-    fail(
-        "remote_indexes",
         format!(
-            "built by the remote engine, which this version removed: {}",
-            indexes.remote.join(", ")
+            "{} pg_cubelet index(es), all readable",
+            indexes.total
         ),
-        "DROP INDEX each, then cubelet.create_index(tbl, col) builds a native one (runbook: Moving from pg_pinecone)",
     )
 }
 
-/// The worker runs scheduled maintenance only, so a stopped launcher matters only once
-/// `cubelet.auto_maintain` is on with an index scheduled.
+/// The worker runs scheduled maintenance only, so a stopped launcher
+/// matters only once `cubelet.auto_maintain` is on with an index
+/// scheduled.
 fn worker_check(
     running: bool,
     enabled: bool,
@@ -299,7 +403,8 @@ fn worker_check(
     let (detail, hint) = if !enabled {
         (
             "launcher not running: cubelet.worker_enabled is off",
-            "ALTER SYSTEM SET cubelet.worker_enabled = on, then SELECT pg_reload_conf()",
+            "ALTER SYSTEM SET cubelet.worker_enabled = on, then \
+             SELECT pg_reload_conf()",
         )
     } else if preloaded == Some(false) {
         (
@@ -309,7 +414,8 @@ fn worker_check(
     } else {
         (
             "launcher not running",
-            "check the server log for the pg_cubelet launcher (runbook: NO WORKER)",
+            "check the server log for the pg_cubelet launcher \
+             (runbook: NO WORKER)",
         )
     };
     if wants_worker {
@@ -321,7 +427,10 @@ fn worker_check(
     } else {
         ok(
             "worker",
-            format!("{detail} (nothing needs it: no scheduled maintenance is due to run)"),
+            format!(
+                "{detail} (nothing needs it: no scheduled \
+                 maintenance is due to run)"
+            ),
         )
     }
 }
@@ -337,7 +446,8 @@ struct Schedules {
 impl Schedules {
     fn read() -> Self {
         let readable = Spi::get_one::<bool>(
-            "SELECT pg_catalog.has_table_privilege('cubelet.index_maintenance', 'SELECT')",
+            "SELECT pg_catalog.has_table_privilege('cubelet.\
+             index_maintenance', 'SELECT')",
         )
         .ok()
         .flatten()
@@ -345,23 +455,42 @@ impl Schedules {
         if !readable {
             return Schedules::default();
         }
-        let count = Spi::get_one::<i64>("SELECT count(*) FROM cubelet.index_maintenance")
-            .ok()
-            .flatten();
+        let count = Spi::get_one::<i64>(
+            r#"
+                SELECT COUNT(*)
+                FROM cubelet.index_maintenance
+            "#,
+        )
+        .ok()
+        .flatten();
         let parked = Spi::connect(|client| {
             client
                 .select(
-                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-                                              WHERE c.oid = m.index_relid) \
-                                 THEN m.index_relid::text \
-                                 ELSE '<dropped:' || m.index_relid::oid || '>' END AS name \
-                     FROM cubelet.index_maintenance m WHERE m.queue_parked ORDER BY 1",
+                    r#"
+                        SELECT CASE WHEN EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_class AS c
+                            WHERE
+                                c.oid = m.index_relid
+                        ) THEN m.index_relid::TEXT
+                             ELSE '<dropped:' || m.index_relid::OID ||
+                                 '>'
+                         END AS name
+                        FROM cubelet.index_maintenance AS m
+                        WHERE
+                            m.queue_parked
+                        ORDER BY 1
+                    "#,
                     None,
                     &[],
                 )
                 .map(|rows| {
-                    rows.filter_map(|row| row.get_by_name::<String, _>("name").ok().flatten())
-                        .collect()
+                    rows.filter_map(|row| {
+                        row.get_by_name::<String, _>("name")
+                            .ok()
+                            .flatten()
+                    })
+                    .collect()
                 })
                 .unwrap_or_default()
         });
@@ -369,26 +498,41 @@ impl Schedules {
     }
 }
 
-fn maintenance_check(schedules: &Schedules, auto_maintain: bool) -> DoctorRow {
+fn maintenance_check(
+    schedules: &Schedules,
+    auto_maintain: bool,
+) -> DoctorRow {
     let Some(count) = schedules.count else {
         return warn(
             "maintenance",
             "cubelet.index_maintenance is not visible to this role",
-            "run as a superuser, or GRANT SELECT ON cubelet.index_maintenance to this role",
+            "run as a superuser, or GRANT SELECT ON \
+             cubelet.index_maintenance to this role",
         );
     };
     if !schedules.parked.is_empty() {
         return fail(
             "maintenance",
-            format!("schedule parked: {}", schedules.parked.join(", ")),
-            "cubelet.maintenance_status() shows last_error; fix the cause, then run \
-             cubelet.schedule_maintenance(idx) again to clear the park",
+            format!(
+                "schedule parked: {}",
+                schedules.parked.join(", ")
+            ),
+            "cubelet.maintenance_status() shows last_error; fix the \
+             cause, then run cubelet.schedule_maintenance(idx) \
+             again to clear the park",
         );
     }
-    let auto = if auto_maintain { "on" } else { "off" };
+    let auto = if auto_maintain {
+        "on"
+    } else {
+        "off"
+    };
     ok(
         "maintenance",
-        format!("{count} index(es) scheduled, none parked; cubelet.auto_maintain is {auto}"),
+        format!(
+            "{count} index(es) scheduled, none parked; \
+             cubelet.auto_maintain is {auto}"
+        ),
     )
 }
 
@@ -421,16 +565,26 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_preload_warns_only_when_maintenance_needs_the_worker() {
+    fn a_missing_preload_warns_only_when_maintenance_needs_the_worker()
+     {
         assert_eq!(status_of(&preload_check(Some(true), true)), "ok");
-        assert_eq!(status_of(&preload_check(Some(false), false)), "ok");
-        assert_eq!(status_of(&preload_check(Some(false), true)), "warn");
+        assert_eq!(
+            status_of(&preload_check(Some(false), false)),
+            "ok"
+        );
+        assert_eq!(
+            status_of(&preload_check(Some(false), true)),
+            "warn"
+        );
         assert_eq!(status_of(&preload_check(None, false)), "warn");
     }
 
     #[test]
     fn a_stopped_launcher_warns_only_when_maintenance_needs_it() {
-        assert_eq!(status_of(&worker_check(true, true, Some(true), true)), "ok");
+        assert_eq!(
+            status_of(&worker_check(true, true, Some(true), true)),
+            "ok"
+        );
         assert_eq!(
             status_of(&worker_check(false, true, Some(true), false)),
             "ok"
@@ -438,7 +592,8 @@ mod tests {
         let off = worker_check(false, false, Some(true), true);
         assert_eq!(status_of(&off), "warn");
         assert!(off.3.unwrap().contains("worker_enabled"));
-        let not_preloaded = worker_check(false, true, Some(false), true);
+        let not_preloaded =
+            worker_check(false, true, Some(false), true);
         assert!(
             not_preloaded.2.contains("not preloaded"),
             "{not_preloaded:?}"
@@ -448,7 +603,8 @@ mod tests {
     #[test]
     fn missing_opclasses_fail_with_the_remedy_for_the_cause() {
         assert_eq!(status_of(&opclass_check(true, vec![])), "ok");
-        let without_vector = opclass_check(false, vec!["vector_l2_ops".into()]);
+        let without_vector =
+            opclass_check(false, vec!["vector_l2_ops".into()]);
         assert_eq!(status_of(&without_vector), "fail");
         assert!(
             without_vector
@@ -456,8 +612,11 @@ mod tests {
                 .unwrap()
                 .contains("CREATE EXTENSION vector")
         );
-        let with_vector = opclass_check(true, vec!["vector_l2_ops".into()]);
-        assert!(with_vector.3.unwrap().contains("_install_opclasses"));
+        let with_vector =
+            opclass_check(true, vec!["vector_l2_ops".into()]);
+        assert!(
+            with_vector.3.unwrap().contains("_install_opclasses")
+        );
     }
 
     #[test]
@@ -467,30 +626,40 @@ mod tests {
             ..Indexes::default()
         };
         assert_eq!(status_of(&index_format_check(&healthy)), "ok");
-        assert_eq!(status_of(&remote_index_check(&healthy)), "ok");
 
         let stale = Indexes {
-            unreadable: vec!["public.a".into()],
+            stale: vec!["public.a".into()],
             busy: vec!["public.b".into()],
             ..Indexes::default()
         };
         let row = index_format_check(&stale);
         assert_eq!(status_of(&row), "fail");
-        assert!(row.3.unwrap().contains("reindex_native_indexes"));
+        let hint = row.3.unwrap();
+        assert!(
+            hint.contains("reindex_native_indexes")
+                && !hint.contains("REINDEX INDEX"),
+            "{hint}"
+        );
+
+        let unreadable = Indexes {
+            unreadable: vec!["public.c".into()],
+            ..Indexes::default()
+        };
+        let row = index_format_check(&unreadable);
+        assert_eq!(status_of(&row), "fail");
+        assert!(row.2.contains("public.c"));
+        let hint = row.3.unwrap();
+        assert!(
+            hint.contains("REINDEX INDEX")
+                && !hint.contains("reindex_native_indexes"),
+            "{hint}"
+        );
 
         let busy = Indexes {
             busy: vec!["public.b".into()],
             ..Indexes::default()
         };
         assert_eq!(status_of(&index_format_check(&busy)), "warn");
-
-        let remote = Indexes {
-            remote: vec!["public.r".into()],
-            ..Indexes::default()
-        };
-        let row = remote_index_check(&remote);
-        assert_eq!(status_of(&row), "fail");
-        assert!(row.2.contains("public.r") && row.3.unwrap().contains("DROP INDEX"));
     }
 
     #[test]
@@ -503,7 +672,10 @@ mod tests {
         assert_eq!(status_of(&row), "fail");
         assert!(row.3.unwrap().contains("schedule_maintenance"));
         assert_eq!(
-            status_of(&maintenance_check(&Schedules::default(), false)),
+            status_of(&maintenance_check(
+                &Schedules::default(),
+                false
+            )),
             "warn"
         );
         let healthy = Schedules {

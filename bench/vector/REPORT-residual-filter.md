@@ -179,7 +179,7 @@ The grid stops at rm 50, so 0.95 is out of reach in most cells. Same harness, `r
 - The 1% key is forced into mode H (`mode_l_threshold 0.005`). The residuals are uncorrelated with the key and the query. A correlated residual is the worst case for widening and ran only as the sparse probe.
 
 ## Not run
-Real Pinecone and the remote engine; `LIMIT` above 10; 0.1% filters; more than 8 clients; Linux/AVX-512; inserts or VACUUM during a scan; pgvector ivfflat iterative scan; `hnsw.scan_mem_multiplier`; the M1 widen trigger and M3 early end (design items).
+`LIMIT` above 10; 0.1% filters; more than 8 clients; Linux/AVX-512; inserts or VACUUM during a scan; pgvector ivfflat iterative scan; `hnsw.scan_mem_multiplier`; the M1 widen trigger and M3 early end (design items).
 
 ## Files
 Not committed: `results/residual_{c1,c2,ext,ext2}_DIRTY_*.{json,md}` (raw and harness reports), `bench3/` (scripts, probe logs, `summarize.py`, `final_tables.py`), `progress-bench.md` (step log). The configs that produced them are `configs/residual-{c1,c2,ext,ext2}.yaml`.

@@ -1,0 +1,17 @@
+style_edition = "2024"
+
+# Stable
+max_width = 70                       # ColumnLimit
+tab_spaces = 4                       # IndentWidth, ContinuationIndentWidth
+hard_tabs = false
+fn_params_layout = "Vertical"        # BinPackParameters: OnePerLine
+single_line_if_else_max_width = 0    # AllowShortIfStatementsOnASingleLine: Never
+reorder_imports = false              # SortIncludes: Enabled: false
+reorder_modules = false
+
+# Nightly only (stable rustfmt warns and ignores these): format with
+# `cargo +nightly-2026-12-10 fmt`, the nightly CI pins.
+blank_lines_upper_bound = 2          # MaxEmptyLinesToKeep: keeps 2, never inserts
+comment_width = 70
+wrap_comments = true
+format_strings = true                # split long string literals with "\" continuations

@@ -1,13 +1,16 @@
-//! Exact f32 kernels behind `metric.rs`: squared L2, dot product and cosine distance, dispatched
-//! once per process to AVX-512F, AVX2+FMA, NEON or a portable path. Every path keeps at least 16
-//! independent accumulator lanes, so no add waits on the previous one.
+//! Exact f32 kernels behind `metric.rs`: squared L2, dot product and
+//! cosine distance, dispatched once per process to AVX-512F,
+//! AVX2+FMA, NEON or a portable path. Every path keeps at least 16
+//! independent accumulator lanes, so no add waits on the previous
+//! one.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::sync::OnceLock;
 
 const LANES: usize = 16;
-// 157 floats run every loop stage of every path: body, single step and tail.
+// 157 floats run every loop stage of every path: body, single step
+// and tail.
 const SELF_CHECK_DIM: usize = 157;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,18 +24,27 @@ pub(crate) enum Kernel {
     Neon,
 }
 
-pub(crate) fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn l2_sq(
+    a: &[f32],
+    b: &[f32],
+) -> f32 {
     // SAFETY: `best` only returns a kernel this CPU supports.
     unsafe { Kernel::best().l2_sq_unchecked(a, b) }
 }
 
-pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(
+    a: &[f32],
+    b: &[f32],
+) -> f32 {
     // SAFETY: `best` only returns a kernel this CPU supports.
     unsafe { Kernel::best().dot_unchecked(a, b) }
 }
 
 /// Cosine distance `1 - cos`; 1.0 when either vector has zero norm.
-pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn cosine(
+    a: &[f32],
+    b: &[f32],
+) -> f32 {
     // SAFETY: `best` only returns a kernel this CPU supports.
     unsafe { Kernel::best().cosine_unchecked(a, b) }
 }
@@ -40,10 +52,15 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
 impl Kernel {
     /// Narrowest path first.
     #[cfg(target_arch = "x86_64")]
-    pub(crate) const ALL: &'static [Kernel] = &[Kernel::Scalar, Kernel::Avx2, Kernel::Avx512];
+    pub(crate) const ALL: &'static [Kernel] =
+        &[Kernel::Scalar, Kernel::Avx2, Kernel::Avx512];
     #[cfg(target_arch = "aarch64")]
-    pub(crate) const ALL: &'static [Kernel] = &[Kernel::Scalar, Kernel::Neon];
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(crate) const ALL: &'static [Kernel] =
+        &[Kernel::Scalar, Kernel::Neon];
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )))]
     pub(crate) const ALL: &'static [Kernel] = &[Kernel::Scalar];
 
     pub(crate) fn best() -> Kernel {
@@ -58,8 +75,10 @@ impl Kernel {
         let b: Vec<f32> = (0..SELF_CHECK_DIM)
             .map(|i| 1.5 - (i % 5) as f32 * 0.25)
             .collect();
-        let close = |x: f32, y: f32| (x - y).abs() <= 1e-4 * y.abs().max(1.0);
-        // SAFETY: callers pass a supported kernel; scalar is always supported.
+        let close =
+            |x: f32, y: f32| (x - y).abs() <= 1e-4 * y.abs().max(1.0);
+        // SAFETY: callers pass a supported kernel; scalar is always
+        // supported.
         unsafe {
             close(
                 self.l2_sq_unchecked(&a, &b),
@@ -90,20 +109,29 @@ impl Kernel {
         match self {
             Kernel::Scalar => true,
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx2 => is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"),
+            Kernel::Avx2 => {
+                is_x86_feature_detected!("avx2")
+                    && is_x86_feature_detected!("fma")
+            }
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512 => is_x86_feature_detected!("avx512f"),
             #[cfg(target_arch = "aarch64")]
-            Kernel::Neon => std::arch::is_aarch64_feature_detected!("neon"),
+            Kernel::Neon => {
+                std::arch::is_aarch64_feature_detected!("neon")
+            }
         }
     }
 
-    // Skylake and Cascade Lake lose more clock to 512-bit FMA than the kernel saves; Ice Lake and
-    // Zen 4 (the parts with VPOPCNTDQ, like the Hamming kernel's gate) do not.
+    // Skylake and Cascade Lake lose more clock to 512-bit FMA than
+    // the kernel saves; Ice Lake and Zen 4 (the parts with
+    // VPOPCNTDQ, like the Hamming kernel's gate) do not.
     fn preferred(self) -> bool {
         match self {
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => self.supported() && is_x86_feature_detected!("avx512vpopcntdq"),
+            Kernel::Avx512 => {
+                self.supported()
+                    && is_x86_feature_detected!("avx512vpopcntdq")
+            }
             _ => self.supported(),
         }
     }
@@ -116,54 +144,83 @@ impl Kernel {
         );
     }
 
-    pub(crate) fn l2_sq(self, a: &[f32], b: &[f32]) -> f32 {
+    pub(crate) fn l2_sq(
+        self,
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         self.require_supported();
         // SAFETY: just checked.
         unsafe { self.l2_sq_unchecked(a, b) }
     }
 
-    pub(crate) fn dot(self, a: &[f32], b: &[f32]) -> f32 {
+    pub(crate) fn dot(
+        self,
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         self.require_supported();
         // SAFETY: just checked.
         unsafe { self.dot_unchecked(a, b) }
     }
 
-    pub(crate) fn cosine(self, a: &[f32], b: &[f32]) -> f32 {
+    pub(crate) fn cosine(
+        self,
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         self.require_supported();
         // SAFETY: just checked.
         unsafe { self.cosine_unchecked(a, b) }
     }
 
-    /// The caller must have checked [`Kernel::supported`]. A shorter `b` truncates, never over-reads.
-    pub(crate) unsafe fn l2_sq_unchecked(self, a: &[f32], b: &[f32]) -> f32 {
+    /// The caller must have checked [`Kernel::supported`]. A shorter
+    /// `b` truncates, never over-reads.
+    pub(crate) unsafe fn l2_sq_unchecked(
+        self,
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         debug_assert_eq!(a.len(), b.len());
         match self {
             Kernel::Scalar => scalar::sum::<true>(a, b),
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => unsafe { x86::sum_avx2::<true>(a, b) },
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => unsafe { x86::sum_avx512::<true>(a, b) },
+            Kernel::Avx512 => unsafe {
+                x86::sum_avx512::<true>(a, b)
+            },
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { neon::sum::<true>(a, b) },
         }
     }
 
     /// See [`Kernel::l2_sq_unchecked`].
-    pub(crate) unsafe fn dot_unchecked(self, a: &[f32], b: &[f32]) -> f32 {
+    pub(crate) unsafe fn dot_unchecked(
+        self,
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         debug_assert_eq!(a.len(), b.len());
         match self {
             Kernel::Scalar => scalar::sum::<false>(a, b),
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => unsafe { x86::sum_avx2::<false>(a, b) },
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => unsafe { x86::sum_avx512::<false>(a, b) },
+            Kernel::Avx512 => unsafe {
+                x86::sum_avx512::<false>(a, b)
+            },
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { neon::sum::<false>(a, b) },
         }
     }
 
     /// See [`Kernel::l2_sq_unchecked`].
-    pub(crate) unsafe fn cosine_unchecked(self, a: &[f32], b: &[f32]) -> f32 {
+    pub(crate) unsafe fn cosine_unchecked(
+        self,
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         debug_assert_eq!(a.len(), b.len());
         let (ab, aa, bb) = match self {
             Kernel::Scalar => scalar::dot3(a, b),
@@ -175,7 +232,11 @@ impl Kernel {
             Kernel::Neon => unsafe { neon::dot3(a, b) },
         };
         let denom = aa.sqrt() * bb.sqrt();
-        if denom == 0.0 { 1.0 } else { 1.0 - ab / denom }
+        if denom == 0.0 {
+            1.0
+        } else {
+            1.0 - ab / denom
+        }
     }
 }
 
@@ -188,7 +249,8 @@ fn detect() -> Kernel {
             return kernel;
         }
         eprintln!(
-            "pg_cubelet: distance kernel {} disagrees with the scalar path, not using it",
+            "pg_cubelet: distance kernel {} disagrees with the \
+             scalar path, not using it",
             kernel.name()
         );
     }
@@ -196,7 +258,10 @@ fn detect() -> Kernel {
 }
 
 #[inline(always)]
-fn term<const L2: bool>(p: f32, q: f32) -> f32 {
+fn term<const L2: bool>(
+    p: f32,
+    q: f32,
+) -> f32 {
     if L2 {
         let d = p - q;
         d * d
@@ -214,7 +279,10 @@ mod scalar {
         (q[0] + q[2]) + (q[1] + q[3])
     }
 
-    pub(super) fn sum<const L2: bool>(a: &[f32], b: &[f32]) -> f32 {
+    pub(super) fn sum<const L2: bool>(
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         let n = a.len().min(b.len());
         let (ca, ta) = a[..n].as_chunks::<LANES>();
         let (cb, tb) = b[..n].as_chunks::<LANES>();
@@ -231,11 +299,15 @@ mod scalar {
         total
     }
 
-    pub(super) fn dot3(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+    pub(super) fn dot3(
+        a: &[f32],
+        b: &[f32],
+    ) -> (f32, f32, f32) {
         let n = a.len().min(b.len());
         let (ca, ta) = a[..n].as_chunks::<LANES>();
         let (cb, tb) = b[..n].as_chunks::<LANES>();
-        let (mut ab, mut aa, mut bb) = ([0f32; LANES], [0f32; LANES], [0f32; LANES]);
+        let (mut ab, mut aa, mut bb) =
+            ([0f32; LANES], [0f32; LANES], [0f32; LANES]);
         for (x, y) in ca.iter().zip(cb) {
             for (i, (&p, &q)) in x.iter().zip(y).enumerate() {
                 ab[i] += p * q;
@@ -243,7 +315,8 @@ mod scalar {
                 bb[i] += q * q;
             }
         }
-        let (mut sab, mut saa, mut sbb) = (reduce(ab), reduce(aa), reduce(bb));
+        let (mut sab, mut saa, mut sbb) =
+            (reduce(ab), reduce(aa), reduce(bb));
         for (&p, &q) in ta.iter().zip(tb) {
             sab += p * q;
             saa += p * p;
@@ -260,7 +333,11 @@ mod x86 {
 
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    fn step256<const L2: bool>(x: __m256, y: __m256, acc: __m256) -> __m256 {
+    fn step256<const L2: bool>(
+        x: __m256,
+        y: __m256,
+        acc: __m256,
+    ) -> __m256 {
         if L2 {
             let d = _mm256_sub_ps(x, y);
             _mm256_fmadd_ps(d, d, acc)
@@ -272,7 +349,10 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     fn hsum256(v: __m256) -> f32 {
-        let q = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let q = _mm_add_ps(
+            _mm256_castps256_ps128(v),
+            _mm256_extractf128_ps::<1>(v),
+        );
         let d = _mm_add_ps(q, _mm_movehl_ps(q, q));
         _mm_cvtss_f32(_mm_add_ss(d, _mm_shuffle_ps::<1>(d, d)))
     }
@@ -286,7 +366,11 @@ mod x86 {
 
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    fn step256x3(x: __m256, y: __m256, acc: Acc256) -> Acc256 {
+    fn step256x3(
+        x: __m256,
+        y: __m256,
+        acc: Acc256,
+    ) -> Acc256 {
         Acc256 {
             ab: _mm256_fmadd_ps(x, y, acc.ab),
             aa: _mm256_fmadd_ps(x, x, acc.aa),
@@ -295,7 +379,10 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn sum_avx2<const L2: bool>(a: &[f32], b: &[f32]) -> f32 {
+    pub(super) unsafe fn sum_avx2<const L2: bool>(
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -315,7 +402,10 @@ mod x86 {
                 acc[0] = step256::<L2>(x, y, acc[0]);
                 i += 8;
             }
-            let pairs = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+            let pairs = _mm256_add_ps(
+                _mm256_add_ps(acc[0], acc[1]),
+                _mm256_add_ps(acc[2], acc[3]),
+            );
             let mut total = hsum256(pairs);
             while i < n {
                 total += term::<L2>(*pa.add(i), *pb.add(i));
@@ -326,7 +416,10 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn dot3_avx2(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+    pub(super) unsafe fn dot3_avx2(
+        a: &[f32],
+        b: &[f32],
+    ) -> (f32, f32, f32) {
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -367,7 +460,11 @@ mod x86 {
 
     #[inline]
     #[target_feature(enable = "avx512f")]
-    fn step512<const L2: bool>(x: __m512, y: __m512, acc: __m512) -> __m512 {
+    fn step512<const L2: bool>(
+        x: __m512,
+        y: __m512,
+        acc: __m512,
+    ) -> __m512 {
         if L2 {
             let d = _mm512_sub_ps(x, y);
             _mm512_fmadd_ps(d, d, acc)
@@ -385,7 +482,11 @@ mod x86 {
 
     #[inline]
     #[target_feature(enable = "avx512f")]
-    fn step512x3(x: __m512, y: __m512, acc: Acc512) -> Acc512 {
+    fn step512x3(
+        x: __m512,
+        y: __m512,
+        acc: Acc512,
+    ) -> Acc512 {
         Acc512 {
             ab: _mm512_fmadd_ps(x, y, acc.ab),
             aa: _mm512_fmadd_ps(x, x, acc.aa),
@@ -394,7 +495,10 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn sum_avx512<const L2: bool>(a: &[f32], b: &[f32]) -> f32 {
+    pub(super) unsafe fn sum_avx512<const L2: bool>(
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -428,7 +532,10 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn dot3_avx512(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+    pub(super) unsafe fn dot3_avx512(
+        a: &[f32],
+        b: &[f32],
+    ) -> (f32, f32, f32) {
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -460,9 +567,15 @@ mod x86 {
                 acc[0] = step512x3(x, y, acc[0]);
             }
             (
-                _mm512_reduce_add_ps(_mm512_add_ps(acc[0].ab, acc[1].ab)),
-                _mm512_reduce_add_ps(_mm512_add_ps(acc[0].aa, acc[1].aa)),
-                _mm512_reduce_add_ps(_mm512_add_ps(acc[0].bb, acc[1].bb)),
+                _mm512_reduce_add_ps(_mm512_add_ps(
+                    acc[0].ab, acc[1].ab,
+                )),
+                _mm512_reduce_add_ps(_mm512_add_ps(
+                    acc[0].aa, acc[1].aa,
+                )),
+                _mm512_reduce_add_ps(_mm512_add_ps(
+                    acc[0].bb, acc[1].bb,
+                )),
             )
         }
     }
@@ -475,7 +588,11 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn step<const L2: bool>(x: float32x4_t, y: float32x4_t, acc: float32x4_t) -> float32x4_t {
+    fn step<const L2: bool>(
+        x: float32x4_t,
+        y: float32x4_t,
+        acc: float32x4_t,
+    ) -> float32x4_t {
         if L2 {
             let d = vsubq_f32(x, y);
             vfmaq_f32(acc, d, d)
@@ -493,7 +610,11 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn step3(x: float32x4_t, y: float32x4_t, acc: Acc) -> Acc {
+    fn step3(
+        x: float32x4_t,
+        y: float32x4_t,
+        acc: Acc,
+    ) -> Acc {
         Acc {
             ab: vfmaq_f32(acc.ab, x, y),
             aa: vfmaq_f32(acc.aa, x, x),
@@ -502,7 +623,10 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn sum<const L2: bool>(a: &[f32], b: &[f32]) -> f32 {
+    pub(super) unsafe fn sum<const L2: bool>(
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -522,8 +646,14 @@ mod neon {
                 acc[0] = step::<L2>(x, y, acc[0]);
                 i += 4;
             }
-            let lo = vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3]));
-            let hi = vaddq_f32(vaddq_f32(acc[4], acc[5]), vaddq_f32(acc[6], acc[7]));
+            let lo = vaddq_f32(
+                vaddq_f32(acc[0], acc[1]),
+                vaddq_f32(acc[2], acc[3]),
+            );
+            let hi = vaddq_f32(
+                vaddq_f32(acc[4], acc[5]),
+                vaddq_f32(acc[6], acc[7]),
+            );
             let mut total = vaddvq_f32(vaddq_f32(lo, hi));
             while i < n {
                 total += term::<L2>(*pa.add(i), *pb.add(i));
@@ -534,7 +664,10 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn dot3(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+    pub(super) unsafe fn dot3(
+        a: &[f32],
+        b: &[f32],
+    ) -> (f32, f32, f32) {
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
@@ -564,7 +697,8 @@ mod neon {
                 let hi = vaddq_f32(pick(&acc[2]), pick(&acc[3]));
                 vaddvq_f32(vaddq_f32(lo, hi))
             };
-            let (mut ab, mut aa, mut bb) = (fold(|s| s.ab), fold(|s| s.aa), fold(|s| s.bb));
+            let (mut ab, mut aa, mut bb) =
+                (fold(|s| s.ab), fold(|s| s.aa), fold(|s| s.bb));
             while i < n {
                 let (p, q) = (*pa.add(i), *pb.add(i));
                 ab += p * q;
@@ -604,38 +738,61 @@ mod tests {
         MagnitudesFarApart,
     }
 
-    fn vector(rng: &mut Rng, n: usize, shape: Shape, side: usize) -> Vec<f32> {
+    fn vector(
+        rng: &mut Rng,
+        n: usize,
+        shape: Shape,
+        side: usize,
+    ) -> Vec<f32> {
         (0..n)
             .map(|_| {
                 let u = rng.unit();
                 match shape {
                     Shape::MixedSigns => u,
                     Shape::AllPositive => u + 1.0,
-                    Shape::MagnitudesFarApart => u * if side == 0 { 1e4 } else { 1e-4 },
+                    Shape::MagnitudesFarApart => {
+                        u * if side == 0 {
+                            1e4
+                        } else {
+                            1e-4
+                        }
+                    }
                 }
             })
             .collect()
     }
 
-    fn dot64(a: &[f32], b: &[f32]) -> f64 {
+    fn dot64(
+        a: &[f32],
+        b: &[f32],
+    ) -> f64 {
         a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum()
     }
 
-    fn abs_dot64(a: &[f32], b: &[f32]) -> f64 {
+    fn abs_dot64(
+        a: &[f32],
+        b: &[f32],
+    ) -> f64 {
         a.iter()
             .zip(b)
             .map(|(&x, &y)| (x as f64 * y as f64).abs())
             .sum()
     }
 
-    fn l2_sq64(a: &[f32], b: &[f32]) -> f64 {
+    fn l2_sq64(
+        a: &[f32],
+        b: &[f32],
+    ) -> f64 {
         a.iter()
             .zip(b)
             .map(|(&x, &y)| (x as f64 - y as f64).powi(2))
             .sum()
     }
 
-    fn cosine64(a: &[f32], b: &[f32]) -> f64 {
+    fn cosine64(
+        a: &[f32],
+        b: &[f32],
+    ) -> f64 {
         let denom = dot64(a, a).sqrt() * dot64(b, b).sqrt();
         if denom == 0.0 {
             1.0
@@ -647,15 +804,22 @@ mod tests {
     const TOLERANCE: f64 = 1e-5;
     const DIMS: [usize; 5] = [3, 64, 768, 1536, 2000];
     const TAIL_DIMS: [usize; 22] = [
-        0, 1, 2, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 65, 100, 127, 129, 255, 257, 1000, 1999,
+        0, 1, 2, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 65, 100,
+        127, 129, 255, 257, 1000, 1999,
     ];
 
     fn supported_kernels() -> impl Iterator<Item = Kernel> {
         Kernel::ALL.iter().copied().filter(|k| k.supported())
     }
 
-    // Mixed-sign dot products cancel, so their error is judged against sum |a_i * b_i|.
-    fn check(kernel: Kernel, a: &[f32], b: &[f32], context: &str) {
+    // Mixed-sign dot products cancel, so their error is judged
+    // against sum |a_i * b_i|.
+    fn check(
+        kernel: Kernel,
+        a: &[f32],
+        b: &[f32],
+        context: &str,
+    ) {
         let name = kernel.name();
         let got = kernel.l2_sq(a, b) as f64;
         let want = l2_sq64(a, b);
@@ -668,7 +832,8 @@ mod tests {
         let scale = abs_dot64(a, b);
         assert!(
             (got - want).abs() <= TOLERANCE * scale,
-            "{name} dot {context}: got {got}, want {want}, scale {scale}"
+            "{name} dot {context}: got {got}, want {want}, scale \
+             {scale}"
         );
         let got = kernel.cosine(a, b) as f64;
         let want = cosine64(a, b);
@@ -701,19 +866,27 @@ mod tests {
                             kernel,
                             &a,
                             &b,
-                            &format!("{shape:?} dim {dim} trial {trial}"),
+                            &format!(
+                                "{shape:?} dim {dim} trial {trial}"
+                            ),
                         );
                     }
                 }
                 for &dim in &TAIL_DIMS {
                     let a = vector(&mut rng, dim, shape, 0);
                     let b = vector(&mut rng, dim, shape, 1);
-                    check(kernel, &a, &b, &format!("{shape:?} dim {dim}"));
+                    check(
+                        kernel,
+                        &a,
+                        &b,
+                        &format!("{shape:?} dim {dim}"),
+                    );
                 }
             }
         }
         eprintln!(
-            "distance kernels: checked {tested:?}, skipped (CPU lacks the feature) {skipped:?}"
+            "distance kernels: checked {tested:?}, skipped (CPU \
+             lacks the feature) {skipped:?}"
         );
         assert!(tested.contains(&"scalar"));
     }
@@ -723,10 +896,18 @@ mod tests {
         let mut rng = Rng(0x5EED_0002);
         for kernel in supported_kernels() {
             for n in 0..=300 {
-                let a: Vec<f32> = (0..n).map(|_| (rng.unit() * 8.0).round()).collect();
-                let b: Vec<f32> = (0..n).map(|_| (rng.unit() * 8.0).round()).collect();
+                let a: Vec<f32> = (0..n)
+                    .map(|_| (rng.unit() * 8.0).round())
+                    .collect();
+                let b: Vec<f32> = (0..n)
+                    .map(|_| (rng.unit() * 8.0).round())
+                    .collect();
                 let name = kernel.name();
-                assert_eq!(kernel.dot(&a, &b) as f64, dot64(&a, &b), "{name} dot n={n}");
+                assert_eq!(
+                    kernel.dot(&a, &b) as f64,
+                    dot64(&a, &b),
+                    "{name} dot n={n}"
+                );
                 assert_eq!(
                     kernel.l2_sq(&a, &b) as f64,
                     l2_sq64(&a, &b),
@@ -754,22 +935,43 @@ mod tests {
     fn cosine_edge_cases() {
         for kernel in supported_kernels() {
             let name = kernel.name();
-            let v: Vec<f32> = (1..=70).map(|i| i as f32 * 0.25 - 9.0).collect();
+            let v: Vec<f32> =
+                (1..=70).map(|i| i as f32 * 0.25 - 9.0).collect();
             let zero = vec![0.0f32; 70];
-            assert_eq!(kernel.cosine(&zero, &v), 1.0, "{name}: zero vs v");
-            assert_eq!(kernel.cosine(&v, &zero), 1.0, "{name}: v vs zero");
-            assert_eq!(kernel.cosine(&zero, &zero), 1.0, "{name}: zero vs zero");
+            assert_eq!(
+                kernel.cosine(&zero, &v),
+                1.0,
+                "{name}: zero vs v"
+            );
+            assert_eq!(
+                kernel.cosine(&v, &zero),
+                1.0,
+                "{name}: v vs zero"
+            );
+            assert_eq!(
+                kernel.cosine(&zero, &zero),
+                1.0,
+                "{name}: zero vs zero"
+            );
             assert_eq!(kernel.cosine(&[], &[]), 1.0, "{name}: empty");
-            assert!(kernel.cosine(&v, &v).abs() < 1e-6, "{name}: same");
-            let scaled: Vec<f32> = v.iter().map(|x| x * 3.5).collect();
-            assert!(kernel.cosine(&v, &scaled).abs() < 1e-6, "{name}: scaled");
+            assert!(
+                kernel.cosine(&v, &v).abs() < 1e-6,
+                "{name}: same"
+            );
+            let scaled: Vec<f32> =
+                v.iter().map(|x| x * 3.5).collect();
+            assert!(
+                kernel.cosine(&v, &scaled).abs() < 1e-6,
+                "{name}: scaled"
+            );
             let negated: Vec<f32> = v.iter().map(|x| -x).collect();
             assert!(
                 (kernel.cosine(&v, &negated) - 2.0).abs() < 1e-6,
                 "{name}: opposite"
             );
             assert!(
-                (kernel.cosine(&[1.0, 0.0], &[0.0, 1.0]) - 1.0).abs() < 1e-6,
+                (kernel.cosine(&[1.0, 0.0], &[0.0, 1.0]) - 1.0).abs()
+                    < 1e-6,
                 "{name}: orthogonal"
             );
         }
@@ -815,17 +1017,23 @@ mod tests {
     #[test]
     fn dispatch_picks_the_widest_preferred_path() {
         #[cfg(target_arch = "x86_64")]
-        let want =
-            if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vpopcntdq") {
-                "avx512f"
-            } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                "avx2+fma"
-            } else {
-                "scalar"
-            };
+        let want = if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vpopcntdq")
+        {
+            "avx512f"
+        } else if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+        {
+            "avx2+fma"
+        } else {
+            "scalar"
+        };
         #[cfg(target_arch = "aarch64")]
         let want = "neon";
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64"
+        )))]
         let want = "scalar";
         assert_eq!(Kernel::best().name(), want);
     }
@@ -843,8 +1051,14 @@ mod tests {
         let a: Vec<f32> = (0..768).map(|_| rng.unit()).collect();
         let b: Vec<f32> = (0..768).map(|_| rng.unit()).collect();
         let best = Kernel::best();
-        assert_eq!(l2_sq(&a, &b).to_bits(), best.l2_sq(&a, &b).to_bits());
+        assert_eq!(
+            l2_sq(&a, &b).to_bits(),
+            best.l2_sq(&a, &b).to_bits()
+        );
         assert_eq!(dot(&a, &b).to_bits(), best.dot(&a, &b).to_bits());
-        assert_eq!(cosine(&a, &b).to_bits(), best.cosine(&a, &b).to_bits());
+        assert_eq!(
+            cosine(&a, &b).to_bits(),
+            best.cosine(&a, &b).to_bits()
+        );
     }
 }

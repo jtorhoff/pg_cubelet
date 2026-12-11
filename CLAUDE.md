@@ -21,7 +21,7 @@ The dev profile builds `pg_cubelet` at opt-level 2 (debug assertions stay on): t
 Before pushing, run what CI runs:
 
 ```bash
-cargo fmt --all -- --check
+cargo +nightly-2026-12-10 fmt --all -- --check   # rustfmt.toml uses nightly options; the CI pin
 python3 scripts/check-error-macros.py
 cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg19 -- -D warnings
 cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg19,pg_cubelet/pg_test -- -D warnings

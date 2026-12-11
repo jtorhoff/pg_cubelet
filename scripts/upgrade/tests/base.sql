@@ -18,7 +18,7 @@ CREATE SCHEMA IF NOT EXISTS demo; /* demo::demo */
 
     CREATE TABLE demo.tables (
         relid regclass PRIMARY KEY,
-        mode text NOT NULL DEFAULT 'local' CHECK (mode IN ('local', 'remote')),
+        mode text NOT NULL DEFAULT 'local' CHECK (mode IN ('local', 'flat')),
         -- free-form note
         note text DEFAULT 'none',
         retries int NOT NULL DEFAULT 3,

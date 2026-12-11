@@ -1,7 +1,9 @@
-//! The scan phase of one query, record-major (the page layout before blocks: one `estimate_bits` call
-//! and one candidate push per record) against the blocked scan (`pg_cubelet/src/local/{pages, blockscan,
-//! kernel, rabitq}.rs`, included verbatim): ns per record over a probed set of lists.
-//! `cargo run --release --bin block_scan -- [--cpu N] [--quick]` prints Markdown.
+//! The scan phase of one query, record-major (the page layout before
+//! blocks: one `estimate_bits` call and one candidate push per
+//! record) against the blocked scan (`pg_cubelet/src/local/{pages,
+//! blockscan, kernel, rabitq}.rs`, included verbatim): ns per record
+//! over a probed set of lists. `cargo run --release --bin block_scan
+//! -- [--cpu N] [--quick]` prints Markdown.
 
 #[allow(dead_code)]
 #[path = "."]
@@ -30,7 +32,9 @@ mod local {
     pub mod rotation;
 }
 
-use local::blockscan::{CandBuf, Candidate, ScanCounters, Scoring, scan_page};
+use local::blockscan::{
+    CandBuf, Candidate, ScanCounters, Scoring, scan_page,
+};
 use local::kernel::{Isa, Kernel};
 use local::metric::Metric;
 use local::pages::{Geometry, ListBody, ListPage, ListRecord};
@@ -54,7 +58,8 @@ impl Rng {
     }
 
     fn unit(&mut self) -> f32 {
-        ((self.next() >> 40) as u32) as f32 / (1u32 << 23) as f32 - 1.0
+        ((self.next() >> 40) as u32) as f32 / (1u32 << 23) as f32
+            - 1.0
     }
 }
 
@@ -67,9 +72,17 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-fn measure(cfg: &Cfg, items: usize, mut f: impl FnMut() -> u64) -> f64 {
+fn measure(
+    cfg: &Cfg,
+    items: usize,
+    mut f: impl FnMut() -> u64,
+) -> f64 {
     let mut sink = f();
-    let (min_ms, trials) = if cfg.quick { (5, 3) } else { (40, 7) };
+    let (min_ms, trials) = if cfg.quick {
+        (5, 3)
+    } else {
+        (40, 7)
+    };
     let mut reps = 1usize;
     loop {
         let t = Instant::now();
@@ -97,7 +110,11 @@ fn measure(cfg: &Cfg, items: usize, mut f: impl FnMut() -> u64) -> f64 {
 #[cfg(target_os = "linux")]
 fn pin(cpu: usize) {
     extern "C" {
-        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+        fn sched_setaffinity(
+            pid: i32,
+            cpusetsize: usize,
+            mask: *const u64,
+        ) -> i32;
     }
     let mut mask = [0u64; 16];
     mask[cpu / 64] |= 1 << (cpu % 64);
@@ -114,22 +131,26 @@ fn pin(cpu: usize) {
 }
 
 fn cpu_model() -> String {
-    let linux = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|s| {
-        s.lines()
-            .find(|l| l.starts_with("model name"))
-            .and_then(|l| l.split(':').nth(1))
-            .map(|m| m.trim().to_string())
-    });
+    let linux =
+        std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split(':').nth(1))
+                .map(|m| m.trim().to_string())
+        });
     let mac = std::process::Command::new("sysctl")
         .args(["-n", "machdep.cpu.brand_string"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        });
     linux.or(mac).unwrap_or_else(|| "unknown".into())
 }
 
-/// `n` random records of `dim` dimensions: codes, and scalars in the ranges real data has.
+/// `n` random records of `dim` dimensions: codes, and scalars in the
+/// ranges real data has.
 struct Records {
     words: usize,
     codes: Vec<u64>,
@@ -138,18 +159,29 @@ struct Records {
     rc: Vec<f32>,
 }
 
-fn records(rng: &mut Rng, n: usize, dim: usize) -> Records {
+fn records(
+    rng: &mut Rng,
+    n: usize,
+    dim: usize,
+) -> Records {
     let words = padded_dim(dim) / 64;
     Records {
         words,
         codes: (0..n * words).map(|_| rng.next()).collect(),
-        rnorm: (0..n).map(|_| 0.5 + 0.5 * (rng.unit() + 1.0)).collect(),
-        dot: (0..n).map(|_| 0.72 + 0.1 * (rng.unit() + 1.0) * 0.5).collect(),
+        rnorm: (0..n)
+            .map(|_| 0.5 + 0.5 * (rng.unit() + 1.0))
+            .collect(),
+        dot: (0..n)
+            .map(|_| 0.72 + 0.1 * (rng.unit() + 1.0) * 0.5)
+            .collect(),
         rc: (0..n).map(|_| rng.unit()).collect(),
     }
 }
 
-fn pages_of(r: &Records, has_filter: bool) -> Vec<Vec<u8>> {
+fn pages_of(
+    r: &Records,
+    has_filter: bool,
+) -> Vec<Vec<u8>> {
     let code_bytes = r.words * 8;
     let cap = Geometry::new(code_bytes, has_filter).capacity;
     let n = r.rnorm.len();
@@ -157,9 +189,14 @@ fn pages_of(r: &Records, has_filter: bool) -> Vec<Vec<u8>> {
         .step_by(cap)
         .map(|start| {
             let end = (start + cap).min(n);
-            let mut body = ListBody::with_capacity(has_filter, code_bytes, end - start);
+            let mut body = ListBody::with_capacity(
+                has_filter,
+                code_bytes,
+                end - start,
+            );
             for i in start..end {
-                let code: Vec<u8> = r.codes[i * r.words..(i + 1) * r.words]
+                let code: Vec<u8> = r.codes
+                    [i * r.words..(i + 1) * r.words]
                     .iter()
                     .flat_map(|w| w.to_le_bytes())
                     .collect();
@@ -180,12 +217,25 @@ fn pages_of(r: &Records, has_filter: bool) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn prep_for(rng: &mut Rng, dim: usize, metric: Metric) -> (QueryPrep, usize) {
+fn prep_for(
+    rng: &mut Rng,
+    dim: usize,
+    metric: Metric,
+) -> (QueryPrep, usize) {
     let rot = Rotation::new(SEED, dim);
     let c: Vec<f32> = (0..dim).map(|_| 3.0 * rng.unit()).collect();
-    let q: Vec<f32> = c.iter().map(|v| 0.9 * v + 0.2 * rng.unit()).collect();
+    let q: Vec<f32> =
+        c.iter().map(|v| 0.9 * v + 0.2 * rng.unit()).collect();
     (
-        rabitq::prepare_query(metric, &q, &rot.apply(&q), &c, &rot.apply(&c), SEED, 3),
+        rabitq::prepare_query(
+            metric,
+            &q,
+            &rot.apply(&q),
+            &c,
+            &rot.apply(&c),
+            SEED,
+            3,
+        ),
         padded_dim(dim),
     )
 }
@@ -196,21 +246,31 @@ fn main() {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--quick" => cfg.quick = true,
-            "--cpu" => pin(args.next().expect("--cpu N").parse().expect("a CPU number")),
+            "--cpu" => pin(args
+                .next()
+                .expect("--cpu N")
+                .parse()
+                .expect("a CPU number")),
             other => panic!("unknown argument {other}"),
         }
     }
     let kernel = Kernel::detect();
     println!("# Scan phase, record-major against blocked\n");
     println!(
-        "CPU: {}; kernel path: {:?}. One probed set of 26 lists at 1,000 records each (26,000 records) per dimension; \
-         the blocked scan with the early stop's bound on and off, a bounded buffer of 300 candidates; \
-         the record-major path pushes every record's candidate and partitions the best 300 at the end, as the \
-         page layout before blocks did.\n",
+        "CPU: {}; kernel path: {:?}. One probed set of 26 lists at \
+         1,000 records each (26,000 records) per dimension; the \
+         blocked scan with the early stop's bound on and off, a \
+         bounded buffer of 300 candidates; the record-major path \
+         pushes every record's candidate and partitions the best \
+         300 at the end, as the page layout before blocks did.\n",
         cpu_model(),
         kernel.isa()
     );
-    println!("| D | record-major ns/record | blocked, no bound | blocked, with bound | speed-up (with bound) | lanes | records/page |");
+    println!(
+        "| D | record-major ns/record | blocked, no bound | \
+         blocked, with bound | speed-up (with bound) | lanes | \
+         records/page |"
+    );
     println!("|---|---|---|---|---|---|---|");
     let mut rng = Rng(7);
     for dim in [128usize, 768, 1536] {
@@ -231,10 +291,18 @@ fn main() {
                     &recs.codes[i * recs.words..(i + 1) * recs.words],
                     recs.dot[i],
                 );
-                let key = rabitq::key_from_parts(metric, &prep, recs.rnorm[i], recs.rc[i], est);
+                let key = rabitq::key_from_parts(
+                    metric,
+                    &prep,
+                    recs.rnorm[i],
+                    recs.rc[i],
+                    est,
+                );
                 cands.push((i as u32, key));
             }
-            cands.select_nth_unstable_by(299, |a, b| a.1.total_cmp(&b.1));
+            cands.select_nth_unstable_by(299, |a, b| {
+                a.1.total_cmp(&b.1)
+            });
             cands.truncate(300);
             cands.iter().map(|c| u64::from(c.0)).sum::<u64>()
         });
@@ -251,16 +319,26 @@ fn main() {
                 let mut buf = CandBuf::best(300);
                 let mut counters = ScanCounters::default();
                 for page in &pages {
-                    let parsed = ListPage::parse(page, code_bytes, false).expect("a page");
-                    scan_page(&parsed, &scoring, None, &mut buf, &mut counters);
+                    let parsed =
+                        ListPage::parse(page, code_bytes, false)
+                            .expect("a page");
+                    scan_page(
+                        &parsed,
+                        &scoring,
+                        None,
+                        &mut buf,
+                        &mut counters,
+                    );
                 }
                 let cands: Vec<Candidate> = buf.into_candidates();
-                cands.iter().map(|c| u64::from(c.tid.0)).sum::<u64>() ^ counters.scanned
+                cands.iter().map(|c| u64::from(c.tid.0)).sum::<u64>()
+                    ^ counters.scanned
             })
         };
         let (no_bound, with_bound) = (blocked(false), blocked(true));
         println!(
-            "| {dp} | {record_major:.1} | {no_bound:.1} | {with_bound:.1} | {:.1}x | {} | {} |",
+            "| {dp} | {record_major:.1} | {no_bound:.1} | \
+             {with_bound:.1} | {:.1}x | {} | {} |",
             record_major / with_bound,
             geo.lanes,
             geo.capacity
