@@ -250,8 +250,8 @@ pub(crate) fn insert_row(
     let Some((entry, head, _)) = best else {
         // internal
         error!(
-            "pg_cubelet: clustered local index has no non-empty \
-             list to insert into"
+            "pg_cubelet: clustered index has no non-empty list to \
+             insert into"
         );
     };
 

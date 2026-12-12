@@ -124,7 +124,7 @@ OS-assigned; see `harness/util.free_port`). Pass an absolute path (the socket di
 | `mixed_1m` | wiki_dpr 1M x 768d | hnsw (ef 80 / 160) and native (`target_recall` 0.95, defaults and 25 lists) at 1 / 4 / 16 clients, durable settings, no load, 500 TPS + 50 updates/s, and 4x that: `phase.sh mixed_1m` on one box, `mixed_split` from a client box, three times (`REPORT-mixed.md`) | about 50 min split, three repeats (2026-12-08) |
 | `baselines_exact`, `baselines_exact_real`, `baselines_exact_real_r50` | synthetic / wiki_dpr | forced-seqscan exact baselines (recall asserted == 1.0) | hours |
 | `sweep_pg_cubelet_50k`, `spotcheck_pg_cubelet_50k` | 50k synthetic | `pg_cubelet_native` knob sweep and spot check | not run in this pass |
-| `full`, `full_1m`, `full_1m_mid`, `full_1m_mid_pg_cubelet`, `sift_hard_pg_cubelet`, `wikidpr_1m_pg_cubelet`, `followup_c1_mid`, `followup_c1_wikidpr`, `followup_c5_sift_k512` | 1M synthetic / SIFT1M / wiki_dpr | the 2026-09 records and follow-ups | hours; budget before launching |
+| `full`, `full_1m`, `full_1m_mid`, `full_1m_mid_pg_cubelet`, `sift_hard_pg_cubelet`, `wikidpr_1m_pg_cubelet`, `followup_c1_mid`, `followup_c1_wikidpr` | 1M synthetic / SIFT1M / wiki_dpr | the 2026-09 records and follow-ups | hours; budget before launching |
 
 Only the configs named in the verification above were run. The rest load and generate valid DDL but are
 unverified on this tree, and the 1M configs also need the datasets above.

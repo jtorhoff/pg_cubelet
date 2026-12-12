@@ -20,7 +20,8 @@
 #   + unfiltered corpus-2 context).
 #
 # Defaults from the 50k sweep (results/sweep_pg_cubelet_50k_20260912T041826Z, a
-# clean-tree run): k_bits=1024 (recall is k_bits-bound and latency is NOT --
+# clean-tree run; the k_bits reloption it tuned is gone, codes are D bits):
+# k_bits=1024 (recall is k_bits-bound and latency is NOT --
 # k256..k1024 measured latency-identical per rm while recall rose
 # 0.856->0.986 at rm=20; index size at 1M ~180MB, still under the 0.5GB
 # bar), rm sweep {1,2,4,8,12} (the engine's rescore pool is rm *

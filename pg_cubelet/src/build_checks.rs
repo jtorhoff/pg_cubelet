@@ -286,48 +286,43 @@ fn validate_filter_column(
             // internal
             error!("pg_cubelet: filter column not found on {display}")
         });
-    let kind = match fcol.type_name.as_str() {
-        "int2" => FilterKind::Int2,
-        "int4" => FilterKind::Int4,
-        "int8" => FilterKind::Int8,
-        "text" | "varchar" => {
-            // A pg_cubelet filter column's stored value
-            // is a hash of its exact bytes (`pages::fnv1a64`),
-            // checked for equality against another hash. A
-            // *nondeterministic* collation (ICU's `deterministic
-            // = false`, e.g. case/accent-insensitive) can make
-            // SQL `=` true for two byte-different strings —
-            // semantics no byte hash can ever honor — so mode L's
-            // "recall 1.0 by construction" guarantee and mode
-            // H's in-loop filter would both silently drop rows
-            // Postgres considers matches. Rejected here, at
-            // CREATE INDEX time, rather than discovered as a
-            // missing row later.
-            let is_deterministic =
-                crate::pg::collation_is_deterministic(
-                    crate::pg::column_collation(heap_relid, f_attnum),
-                );
-            reject_nondeterministic_filter_collation(
-                is_deterministic,
-                &fcol.name,
-                display,
-            );
-            FilterKind::Text
-        }
-        other => SqlError::new(
+    let Some(kind) = FilterKind::from_typname(&fcol.type_name) else {
+        SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "pg_cubelet: filter column \"{}\" of {display} has \
-                 type {other}",
-                fcol.name
+                 type {}",
+                fcol.name, fcol.type_name
             ),
         )
         .hint(
             "a pg_cubelet filter column must be smallint, integer, \
              bigint, text, or varchar",
         )
-        .raise(),
+        .raise()
     };
+    if kind == FilterKind::Text {
+        // A pg_cubelet filter column's stored value
+        // is a hash of its exact bytes (`pages::fnv1a64`),
+        // checked for equality against another hash. A
+        // *nondeterministic* collation (ICU's `deterministic
+        // = false`, e.g. case/accent-insensitive) can make
+        // SQL `=` true for two byte-different strings —
+        // semantics no byte hash can ever honor — so mode L's
+        // "recall 1.0 by construction" guarantee and mode
+        // H's in-loop filter would both silently drop rows
+        // Postgres considers matches. Rejected here, at
+        // CREATE INDEX time, rather than discovered as a
+        // missing row later.
+        let is_deterministic = crate::pg::collation_is_deterministic(
+            crate::pg::column_collation(heap_relid, f_attnum),
+        );
+        reject_nondeterministic_filter_collation(
+            is_deterministic,
+            &fcol.name,
+            display,
+        );
+    }
     Some(crate::engine::build::FilterSpec {
         heap_attnum: f_attnum,
         kind,
