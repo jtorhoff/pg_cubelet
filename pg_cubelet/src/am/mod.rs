@@ -209,6 +209,10 @@ unsafe extern "C-unwind" fn aminsert(
     // SAFETY: Postgres hands `aminsert` the open index and one value
     // and null flag per index column, of the columns' types.
     unsafe {
+        // A NULL vector has nothing to read the metapage for.
+        if *isnull {
+            return false;
+        }
         let idx = Index::from_raw(index);
         let meta = metapage::read(idx);
         let columns = (*(*index).rd_att).natts as usize;
@@ -219,9 +223,6 @@ unsafe extern "C-unwind" fn aminsert(
             std::slice::from_raw_parts(isnull, columns),
             meta.has_filter().then_some(meta.filter_kind),
         );
-        if row.vector_is_null() {
-            return false;
-        }
         refuse_unservable(idx, &meta);
         let decode = || {
             let Some(vector) = row.vector_or_else(|malformed| {

@@ -29,9 +29,10 @@ pub(super) fn exact_scan_all(
     if matches!(filter, FilterState::MatchNothing) {
         return Vec::new();
     }
+    // The filter column is read only for a key to test.
     let mut scan = heap.seq_scan(
         meta.heap_attnum,
-        meta.has_filter()
+        matches!(filter, FilterState::Match(_))
             .then_some((meta.filter_heap_attnum, meta.filter_kind)),
     );
     let mut out = Vec::new();

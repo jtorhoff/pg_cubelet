@@ -11,10 +11,11 @@ use crate::engine::{
 use crate::gucs;
 
 /// What `amcostestimate` needs of the planner's index path, read
-/// once; [`PlannedPath::pages_fetched`] is the one call back into
-/// the planner.
+/// once; [`PlannedPath::key_value`] and
+/// [`PlannedPath::pages_fetched`] go back to the planner's state.
 pub(super) struct PlannedPath {
     root: *mut pg_sys::PlannerInfo,
+    path: *mut pg_sys::IndexPath,
     /// The path has an order-by operator: without one it is a bare
     /// `WHERE tenant = 5`, which this index cannot serve (rows with a
     /// NULL vector are not in it).
@@ -22,9 +23,6 @@ pub(super) struct PlannedPath {
     index_oid: pg_sys::Oid,
     /// The path pushes a key on the filter column.
     pushed_key: bool,
-    /// The key's value when the planner can see it
-    /// ([`planned_key_value`]).
-    key_value: Option<i64>,
     planner_rows: f64,
     heap_pages: pg_sys::BlockNumber,
     index_pages: f64,
@@ -44,19 +42,26 @@ impl PlannedPath {
             let pushed_key = !(*path).indexclauses.is_null();
             PlannedPath {
                 root,
+                path,
                 has_order_by: !(*path).indexorderbys.is_null(),
                 index_oid: (*indexinfo).indexoid,
                 pushed_key,
-                key_value: if pushed_key {
-                    planned_key_value(path)
-                } else {
-                    None
-                },
                 planner_rows: (*rel).tuples,
                 heap_pages: (*rel).pages,
                 index_pages: (*indexinfo).pages as f64,
             }
         }
+    }
+
+    /// The pushed key's value when the planner can see it
+    /// ([`planned_key_value`]); walked only for a path that can use
+    /// it, as the planner asks many times per statement.
+    fn key_value(&self) -> Option<i64> {
+        // SAFETY: the planner's path `from_raw` was handed, alive for
+        // the `amcostestimate` call.
+        self.pushed_key
+            .then(|| unsafe { planned_key_value(self.path) })
+            .flatten()
     }
 
     /// Page reads `fetches` random heap fetches cost with caching, as
@@ -125,7 +130,7 @@ fn price(path: &PlannedPath) -> Priced {
     }
     let planned =
         (path.pushed_key && meta.has_filter() && !meta.is_flat)
-            .then_some(path.key_value)
+            .then(|| path.key_value())
             .flatten()
             .map(|value| {
                 crate::engine::scan::planned_filtered_mode(

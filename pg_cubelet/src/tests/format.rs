@@ -182,7 +182,8 @@ fn am_format_older_index_is_refused_until_reindex() {
 }
 
 /// A newer format (4) is refused on scan, insert, vacuum and the
-/// drift readers with 55000 and the REINDEX hint, `index_format`
+/// drift readers with 55000 and the REINDEX hint (a row with a NULL
+/// vector, which has no index record, still inserts), `index_format`
 /// still reports it, and REINDEX repairs the index.
 #[pg_test]
 fn am_format_newer_native_index_is_refused_until_reindex() {
@@ -226,6 +227,14 @@ fn am_format_newer_native_index_is_refused_until_reindex() {
                 (9000, '{query}'::VECTOR)
         "#
     )));
+    Spi::run(&format!(
+        r#"
+            INSERT INTO {table} (id, embedding)
+            VALUES
+                (9001, NULL)
+        "#
+    ))
+    .expect("a NULL vector reads no metapage");
     refused(error_of(|| vacuum_pass(&index, table, false)));
     refused(sql_error(&format!(
         r#"

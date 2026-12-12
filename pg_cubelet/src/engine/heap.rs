@@ -311,8 +311,8 @@ pub(crate) struct IndexRow<'a> {
 
 impl IndexRow<'_> {
     /// `values` and `isnull` hold the vector column and, with
-    /// `filter`, the filter column; a missing filter column reads as
-    /// NULL.
+    /// `filter`, the filter column; a slice too short for it reads as
+    /// a NULL filter value.
     ///
     /// # Safety
     /// A non-NULL `values[0]` is a `vector` Datum and a non-NULL
@@ -324,11 +324,12 @@ impl IndexRow<'_> {
         isnull: &[bool],
         filter: Option<FilterKind>,
     ) -> Self {
-        let columns = if filter.is_some() {
+        let wanted = if filter.is_some() {
             2
         } else {
             1
         };
+        let columns = wanted.min(values.len()).min(isnull.len());
         let mut row = IndexRow {
             table,
             tid,
@@ -344,11 +345,6 @@ impl IndexRow<'_> {
 
     pub(crate) fn tid(&self) -> pg_sys::ItemPointerData {
         self.tid
-    }
-
-    /// Whether the vector is NULL (the row has no index record).
-    pub(crate) fn vector_is_null(&self) -> bool {
-        self.isnull[0]
     }
 
     /// The vector, `None` if NULL; a malformed one is 22000 naming
