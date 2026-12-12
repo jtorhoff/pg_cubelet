@@ -12,7 +12,7 @@
 #                            reconstruct a just-committed index.
 #   D3 mid-scan           -- a crash during a pure read must never harm the
 #                            index (amgettuple writes nothing).
-#   D4 UNLOGGED reset     -- the init-fork reset path (am.rs's
+#   D4 UNLOGGED reset     -- the init-fork reset path (am/mod.rs's
 #                            `ambuildempty`) must leave a VALID EMPTY index,
 #                            never an ERROR; repopulating via plain INSERTs
 #                            (aminsert, flat mode) + REINDEX then makes

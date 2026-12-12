@@ -670,7 +670,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             n_conns_sys = tuple(system.concurrency or n_conns_list)
             k_list = system.k_values or cfg.get("k_values") or [k]
             # pg_cubelet_native only: whether THIS build resolved to the small-N
-            # exact bootstrap (`am.rs`'s `is_flat`) -- `small_n_threshold`
+            # exact bootstrap (`am/mod.rs`'s `is_flat`) -- `small_n_threshold`
             # defaults to `engine::options::DEFAULT_SMALL_N_THRESHOLD` (10000)
             # when the config doesn't override it, matching `build_index`'s
             # own default resolution exactly (see `System.pg_cubelet_native_expected_mode`).
@@ -752,7 +752,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 eq_col = loader_mod.filter_eq_column_name(spec["selectivity"], spec["mode"])
                 resid = spec.get("residual")
                 if system.kind == "pg_cubelet_native" and system.build_params.get("filter_column") != eq_col:
-                    # am.rs's ambuild: at most ONE filter column per pg_cubelet
+                    # am/mod.rs's ambuild: at most ONE filter column per pg_cubelet
                     # index, fixed at CREATE INDEX time -- this build wasn't
                     # made with this filter's column, so its equality qual
                     # can't be pushed into this index's scan key at all (it

@@ -233,7 +233,7 @@ class System:
             return (f"CREATE INDEX {idx} ON {table} USING ivfflat ({column} {opclass}) "
                     f"WITH (lists = {lists})")
         if self.kind == "pg_cubelet_native":
-            # am.rs's ambuild: one vector column, then AT MOST one filter
+            # am/mod.rs's ambuild: one vector column, then AT MOST one filter
             # column -- `build_params["filter_column"]` (if set) must be the
             # int2 EQUALITY-mirror column (`loader.filter_eq_column_name`),
             # never the boolean one pgvector systems query (bool has no
@@ -350,7 +350,7 @@ class System:
         as an assertion failure (`workloads._pool_worker_run`'s
         per-measured-query check) instead of a silently-blended result.
 
-        `is_flat` (small-N exact bootstrap; `am.rs`/`engine/scan`'s "MODE_FLAT")
+        `is_flat` (small-N exact bootstrap; `am/mod.rs`/`engine/scan`'s "MODE_FLAT")
         beats every other rule. An unfiltered query against a NON-flat
         index -- filtered-built or not, since a query without this index's
         filter equality qual supplies no scankey at all -- is always mode H.

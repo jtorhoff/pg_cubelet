@@ -320,14 +320,14 @@ denominators for the filtered-search claims).
   result. `PgInstance` always `initdb`s a brand-new data directory per run, so a
   bench run itself never needs a stop/start restart.
 - *Filter columns are equality-typed, not boolean.* pg_cubelet's AM only accepts
-  an int2/int4/int8/text/varchar filter column (`am.rs`'s `ambuild`: bare
+  an int2/int4/int8/text/varchar filter column (`am/mod.rs`'s `ambuild`: bare
   `boolean` has no pg_cubelet opclass and is rejected at DDL time), so
   `harness/loader.py` writes an int2 companion column per filter spec
   (`loader.filter_eq_column_name`, `1`/`0` mirroring the SAME mask the
   boolean column pgvector systems query) -- a `pg_cubelet_native` system's
   `build_params.filter_column` names that companion column, and
   `runner.py`'s per-filter loop queries it (`WHERE {eq_col} = 1`) instead of
-  the boolean one. `am.rs` supports AT MOST ONE filter column per index,
+  the boolean one. `am/mod.rs` supports AT MOST ONE filter column per index,
   fixed at `CREATE INDEX` time, so a `pg_cubelet_native` build only ever gets swept against ITS
   OWN filter column -- `runner.py` records every OTHER filter spec as
   `not_applicable` for that system rather than silently skip it or (worse)

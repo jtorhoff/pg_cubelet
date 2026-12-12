@@ -214,7 +214,7 @@ def render(results: dict) -> str:
         for col, fres in sysres["filtered"].items():
             if fres.get("not_applicable"):
                 # pg_cubelet_native only: this system's index was built with a
-                # DIFFERENT (or no) filter column -- am.rs's ambuild fixes at
+                # DIFFERENT (or no) filter column -- am/mod.rs's ambuild fixes at
                 # most one filter column per index at CREATE INDEX time, so
                 # this filter's equality qual can't be pushed into this
                 # index's scan key at all. See runner.py's per-filter loop.
