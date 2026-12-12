@@ -413,18 +413,14 @@ pub mod pg_test {
         // Custom GUCs need the preload. `worker_enabled = off`: the
         // preloaded launcher would otherwise race the tests' own
         // maintenance fixtures.
-        let mut opts = vec![
+        vec![
             "shared_preload_libraries = 'pg_cubelet'",
             "cubelet.worker_enabled = off",
             // Throw-away cluster: skip durability work.
             "fsync = off",
             "synchronous_commit = off",
             "full_page_writes = off",
-        ];
-        // PG17 does not know `io_method` and would not start.
-        if cfg!(any(feature = "pg18", feature = "pg19")) {
-            opts.push("io_method = 'sync'");
-        }
-        opts
+            "io_method = 'sync'",
+        ]
     }
 }

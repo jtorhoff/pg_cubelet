@@ -11,7 +11,7 @@ built or run by CI: `.github/workflows/ci.yml` formats and lints the Rust crates
 
 - State, downloads and scratch clusters live in `bench/.data/` (gitignored). Move them with `PG_CUBELET_BENCH_DATA=/path`.
 - The Postgres under test is `PG_CUBELET_BENCH_PG` (an install prefix with `bin/pg_ctl`). `vector/` defaults to a pgrx-managed
-  PG 17 (`~/.pgrx/17.10/pgrx-install`) that has pgvector. pgrx's own PG is a `--enable-cassert` build: fine for plumbing and
+  PG 19 (`~/.pgrx/19.0/pgrx-install`) that has pgvector. pgrx's own PG is a `--enable-cassert` build: fine for plumbing and
   recall, not for timing.
 - Build pg_cubelet into a private pgrx home (`PGRX_HOME`), never into one other worktrees install into.
 - The Python venv is `vector/.venv` (verified with Python 3.14). Paths must not contain spaces.

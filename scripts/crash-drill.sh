@@ -53,7 +53,7 @@
 # attempts).
 #
 # Uses a DEDICATED, throwaway instance (own initdb, own port, own unix
-# socket) rather than the shared pgrx dev instance in ~/.pgrx/data-17 --
+# socket) rather than the shared pgrx dev instance in ~/.pgrx/data-19 --
 # every leg here kill -9's the postmaster, which the shared dev instance
 # (and whatever else is using it) must never be subjected to. The shared
 # pgrx Postgres *install* (binaries + this tree's freshly built .so) is
@@ -365,7 +365,7 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 record SETUP RUNNING "release build + initdb + start dedicated instance"
 
-PG_CONFIG="$(cd "$PG_CUBELET_DIR" && cargo pgrx info pg-config pg17)"
+PG_CONFIG="$(cd "$PG_CUBELET_DIR" && cargo pgrx info pg-config pg19)"
 if ! (cd "$PG_CUBELET_DIR" && cargo pgrx install --release -c "$PG_CONFIG"); then
     record SETUP FAIL "cargo pgrx install --release failed"
     exit 1

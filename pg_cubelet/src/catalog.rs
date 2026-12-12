@@ -1,8 +1,8 @@
 //! Catalog lookups shared by the access method,
 //! `cubelet.create_index` and the maintenance surface, through
 //! `pg.rs`'s syscache wrappers; only [`extension_version`] uses SPI
-//! (pg17 has no `pg_extension` syscache). Identifiers returned come
-//! from `pg_catalog`, safe to splice into SQL via `quote_identifier`.
+//! (no `pg_extension` wrapper yet). Identifiers returned come from
+//! `pg_catalog`, safe to splice into SQL via `quote_identifier`.
 
 #![forbid(unsafe_code)]
 

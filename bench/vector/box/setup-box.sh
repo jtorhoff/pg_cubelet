@@ -3,7 +3,7 @@
 set -euo pipefail
 V=${V:-$HOME/pg_cubelet/bench/vector}
 cat > "$HOME/.bench-env" <<ENV
-export PG_CUBELET_BENCH_PG=/usr/lib/postgresql/17
+export PG_CUBELET_BENCH_PG=/usr/lib/postgresql/19
 export PG_CUBELET_BENCH_DATA=\$HOME/bench-data
 export BENCH_TUNED_CONF=$V/pg/tuned.linux-aws.conf
 export LOGS=/data/logs RAW=/data/raw STATE=/data/state CL=/data/cl

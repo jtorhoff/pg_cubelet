@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# usage: install-pg_cubelet.sh <tarball>   (env: PG_MAJOR=17|18, default 17; PG_CONFIG)
-# The tarball holds pg_cubelet.so, pg_cubelet.control and pg_cubelet--<version>.sql for this PG_MAJOR, built for
+# usage: install-pg_cubelet.sh <tarball>   (env: PG_CONFIG)
+# The tarball holds pg_cubelet.so, pg_cubelet.control and pg_cubelet--<version>.sql for Postgres 19, built for
 # linux x86_64 (`cargo pgrx package --pg-config <pg_config>` in pg_cubelet/, then tar the output). pg_cubelet has no
 # release tarballs yet.
 set -euo pipefail
 TARBALL=${1:?path of a pg_cubelet tarball}
-PG_MAJOR=${PG_MAJOR:-17}
-PG_CONFIG=${PG_CONFIG:-/usr/lib/postgresql/$PG_MAJOR/bin/pg_config}
+PG_CONFIG=${PG_CONFIG:-/usr/lib/postgresql/19/bin/pg_config}
 echo "$(sha256sum "$TARBALL")"
 
 STAGE=$(mktemp -d)

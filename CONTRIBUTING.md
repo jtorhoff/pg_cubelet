@@ -27,18 +27,18 @@ the upgrade path consistent across releases.
 This section is for contributors a maintainer has asked to open a pull request. To install
 pg_cubelet and use it, follow the [quickstart](README.md#quickstart) instead.
 
-You need PostgreSQL 17, 18 or 19, Rust 1.99.1+, and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1:
+You need PostgreSQL 19, Rust 1.99.1+, and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1:
 
 ```bash
 cargo install cargo-pgrx --version 0.20.1 --locked
-cargo pgrx init --pg17=download          # or point --pg17/--pg18/--pg19 at an existing pg_config
+cargo pgrx init --pg19=download          # or point --pg19 at an existing pg_config
 ./scripts/install-pgvector.sh            # pgvector into the pgrx-managed Postgres
 ```
 
 Before you push:
 
 ```bash
-cd pg_cubelet && cargo pgrx test pg17      # extension tests (pg18, pg19 likewise)
+cd pg_cubelet && cargo pgrx test pg19      # extension tests
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 

@@ -21,7 +21,7 @@ body:
       label: PostgreSQL version and operating system
       description: "`SELECT version();` and the OS you run Postgres on."
       placeholder: |
-        PostgreSQL 17.6 on aarch64-apple-darwin
+        PostgreSQL 19.0 on aarch64-apple-darwin
         macOS 15.4
     validations:
       required: true

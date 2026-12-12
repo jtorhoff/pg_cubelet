@@ -385,9 +385,6 @@ pub(crate) fn role_name(role: pg_sys::Oid) -> Option<String> {
 pub(crate) fn vacuum_delay() {
     // SAFETY: checks backend globals; may sleep or raise on cancel.
     unsafe {
-        #[cfg(not(any(feature = "pg18", feature = "pg19")))]
-        pg_sys::vacuum_delay_point();
-        #[cfg(any(feature = "pg18", feature = "pg19"))]
         pg_sys::vacuum_delay_point(false);
     }
 }

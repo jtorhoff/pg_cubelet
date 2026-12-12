@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# usage (on the box): overram-pg.sh start | cap <size> | uncap | snap | stop   (the external Postgres 17 of configs/overram_1m.yaml)
+# usage (on the box): overram-pg.sh start | cap <size> | uncap | snap | stop   (the external Postgres 19 of configs/overram_1m.yaml)
 # A transient unit so MemoryMax can change while it runs: builds uncapped, sweeps capped. cgroup v2 charges page cache to the unit.
 set -euo pipefail
 [ ! -f "$HOME/.bench-env" ] || source "$HOME/.bench-env"
 UNIT=pg-overram.service
 CG=/sys/fs/cgroup/system.slice/$UNIT
-BIN=/usr/lib/postgresql/17/bin
+BIN=/usr/lib/postgresql/19/bin
 PGDATA=${CL:-/data/cl}/pgdata-overram
 PORT=55433
 SHARED_BUFFERS=${OVERRAM_SHARED_BUFFERS:-1GB}

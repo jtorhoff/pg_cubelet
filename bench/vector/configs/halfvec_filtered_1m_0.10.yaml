@@ -1,7 +1,7 @@
 # Filtered cells (1% and 10% correlated key) for pgvector halfvec: the FP16 expression index of halfvec_1m.yaml (hnsw over
 # embedding::halfvec(768) on the FP32 heap) next to FP32 hnsw and native, in one session on the 0.10.0 release. Column storage stays
 # pgvector's default (halfvec_1m.yaml used plain).
-# Run on the box with PostgreSQL 18 and the 0.10.0 pg18 tarball: phase.sh hvf_1m (box/README.md, "Filtered halfvec session").
+# The recorded run used 0.10.0 on PostgreSQL 18; a rerun uses a current pg19 tarball: phase.sh hvf_1m (box/README.md, "Filtered halfvec session").
 # Rehearsal: smoke-halfvec-filtered.yaml.
 name: halfvec_filtered_1m_0.10
 seed: 42

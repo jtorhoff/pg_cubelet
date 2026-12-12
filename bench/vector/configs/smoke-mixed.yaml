@@ -1,6 +1,6 @@
 # Rehearsal of the background-load workload (harness/load.py): pgvector hnsw and pg_cubelet native
 # searched while OLTP transactions and vector updates run against the same Postgres. Not a result worth reporting.
-# On a laptop, against the repo's image (docker build -t pg_cubelet --build-arg PG_MAJOR=17 .):
+# On a laptop, against the repo's image (docker build -t pg_cubelet .):
 #   docker run -d --name pgp-mixed -e POSTGRES_PASSWORD=secret -p 127.0.0.1:55432:5432 pg_cubelet
 #   .venv/bin/python run.py --config configs/smoke-mixed.yaml -v
 # On the box: phase.sh mixed_smoke (the harness's own instance, `--set external_pg=null`).

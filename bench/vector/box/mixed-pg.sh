@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# usage (on the server box): mixed-pg.sh start <client CIDR> | stop   (the Postgres 17 that phase.sh mixed_split reaches over TCP)
+# usage (on the server box): mixed-pg.sh start <client CIDR> | stop   (the Postgres 19 that phase.sh mixed_split reaches over TCP)
 # The harness's tuned conf with durability and autovacuum on, as configs/mixed_1m.yaml sets them on its own instance.
 set -euo pipefail
 source "$HOME/.bench-env"

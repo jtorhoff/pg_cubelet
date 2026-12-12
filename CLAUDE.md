@@ -12,7 +12,7 @@ Rust + [pgrx](https://github.com/pgcentralfoundation/pgrx), one crate: `pg_cubel
 
 ```bash
 ./scripts/install-pgvector.sh            # one-time: pgvector into the pgrx-managed Postgres
-cd pg_cubelet && cargo pgrx test pg19 <filter>   # tests for what you touched (pg17, pg18 likewise)
+cd pg_cubelet && cargo pgrx test pg19 <filter>   # tests for what you touched
 ```
 
 The dev profile builds `pg_cubelet` at opt-level 2 (debug assertions stay on): the full suite takes ~4 min
@@ -29,14 +29,10 @@ cargo clippy --workspace --all-targets --no-default-features --features pg_cubel
 ./scripts/schema-snapshot.sh --check pg19   # after a schema change drop --check to refresh pg_cubelet/sql/schema.sql (needs libpg_query 18.1.0)
 ```
 
-Also required, though CI does not run them yet:
+Also required, though CI does not run it yet:
 
 ```bash
 cargo machete   # unused dependencies
-for v in pg17 pg18; do   # CI lints pg19 only; version-specific #[cfg] code needs these
-  cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/$v -- -D warnings
-  cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/$v,pg_cubelet/pg_test -- -D warnings
-done
 ```
 
 The crate's `[lints]` (`undocumented_unsafe_blocks`, `ptr_as_ptr`, `unused_qualifications`) are

@@ -248,8 +248,6 @@ pub(crate) unsafe fn amoptions(
             opttype: pg_sys::relopt_type::RELOPT_TYPE_INT,
             offset: std::mem::offset_of!(PgCubeletOptionsRaw, n_lists)
                 as i32,
-            #[cfg(feature = "pg18")]
-            isset_offset: 0,
         },
         pg_sys::relopt_parse_elt {
             optname: c"rescore_multiplier".as_ptr(),
@@ -258,8 +256,6 @@ pub(crate) unsafe fn amoptions(
                 PgCubeletOptionsRaw,
                 rescore_multiplier
             ) as i32,
-            #[cfg(feature = "pg18")]
-            isset_offset: 0,
         },
         pg_sys::relopt_parse_elt {
             optname: c"small_n_threshold".as_ptr(),
@@ -268,16 +264,12 @@ pub(crate) unsafe fn amoptions(
                 PgCubeletOptionsRaw,
                 small_n_threshold
             ) as i32,
-            #[cfg(feature = "pg18")]
-            isset_offset: 0,
         },
         pg_sys::relopt_parse_elt {
             optname: c"seed".as_ptr(),
             opttype: pg_sys::relopt_type::RELOPT_TYPE_INT,
             offset: std::mem::offset_of!(PgCubeletOptionsRaw, seed)
                 as i32,
-            #[cfg(feature = "pg18")]
-            isset_offset: 0,
         },
         pg_sys::relopt_parse_elt {
             optname: c"calibration_queries".as_ptr(),
@@ -286,8 +278,6 @@ pub(crate) unsafe fn amoptions(
                 PgCubeletOptionsRaw,
                 calibration_queries
             ) as i32,
-            #[cfg(feature = "pg18")]
-            isset_offset: 0,
         },
         pg_sys::relopt_parse_elt {
             optname: c"target_recall".as_ptr(),
@@ -296,8 +286,6 @@ pub(crate) unsafe fn amoptions(
                 PgCubeletOptionsRaw,
                 target_recall
             ) as i32,
-            #[cfg(feature = "pg18")]
-            isset_offset: 0,
         },
     ];
 

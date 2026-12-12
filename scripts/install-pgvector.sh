@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds and installs pgvector (pinned tag) against a pg_config — the local-mode
 # prerequisite for pg_cubelet's tests (`CREATE EXTENSION vector` inside `cargo pgrx
-# test pg17`). Usage:
+# test pg19`). Usage:
 #   ./scripts/install-pgvector.sh [pg_config-path] [--force]
-# Defaults to the pgrx-managed pg17's pg_config (same one `cargo pgrx test pg17`
+# Defaults to the pgrx-managed pg19's pg_config (same one `cargo pgrx test pg19`
 # uses); pass an explicit path (e.g. `$(pg_config)`) to target another install,
 # such as CI's PGDG Postgres. Idempotent: skips the build if vector.control is
 # already present for the pinned version; pass --force to rebuild anyway.
@@ -11,7 +11,6 @@ set -euo pipefail
 
 PGVECTOR_TAG=v0.8.7
 PGVECTOR_VERSION="${PGVECTOR_TAG#v}"
-DEFAULT_PG_CONFIG="$HOME/.pgrx/17.12/pgrx-install/bin/pg_config"
 
 FORCE=0
 PG_CONFIG=""
@@ -21,7 +20,7 @@ for arg in "$@"; do
         *) PG_CONFIG="$arg" ;;
     esac
 done
-: "${PG_CONFIG:=$DEFAULT_PG_CONFIG}"
+: "${PG_CONFIG:=$(cd "$(dirname "$0")/../pg_cubelet" && cargo pgrx info pg-config pg19)}"
 
 control_file="$("$PG_CONFIG" --sharedir)/extension/vector.control"
 if [ "$FORCE" -eq 0 ] && [ -f "$control_file" ] \

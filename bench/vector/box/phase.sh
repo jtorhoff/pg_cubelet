@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # usage (on the box, detached through ./step.sh): phase.sh <phase>...
 # phases: tools data prep local_1m c1 c2 ext ext_model
-#         pg18_install   (PostgreSQL 18 and the pg18 tarball next to the 17 of user-data.sh)
-#         data_cohere residual_cohere_c1_prep residual_cohere_c1 residual_cohere_c2_prep residual_cohere_c2   (residual cells on Cohere 1M, cosine; PostgreSQL 18 after pg18_install)
+#         data_cohere residual_cohere_c1_prep residual_cohere_c1 residual_cohere_c2_prep residual_cohere_c2   (residual cells on Cohere 1M, cosine)
 #         hv_install hv_prep hv_smoke hv_1m   (the halfvec session: pg_cubelet built from main)
-#         hvf_prep hvf_smoke hvf_1m   (filtered halfvec: PostgreSQL 18 and the 0.10.0 pg18 tarball after pg18_install)
-#         cost_prep cost_smoke cost_1m   (native cost model vs filter selectivity: PostgreSQL 18 after pg18_install)
-#         overram_prep overram_smoke overram_1m   (search under a memory cap: box/overram-pg.sh, PostgreSQL 17)
+#         hvf_prep hvf_smoke hvf_1m   (filtered halfvec)
+#         cost_prep cost_smoke cost_1m   (native cost model vs filter selectivity)
+#         overram_prep overram_smoke overram_1m   (search under a memory cap: box/overram-pg.sh)
 #         data_wikidpr10m local_10m_prep local_10m   (wiki_dpr 10M unfiltered and 1%/10% filtered: configs/local_10m.yaml)
-#         mixed_prep mixed_smoke mixed_1m   (search under background OLTP and vector updates: configs/mixed_1m.yaml, PostgreSQL 17)
+#         mixed_prep mixed_smoke mixed_1m   (search under background OLTP and vector updates: configs/mixed_1m.yaml)
 #         mixed_split_smoke mixed_split   (the same from a client box against box/mixed-pg.sh on MIXED_PG_HOST; MIXED_REPEATS, default 3)
 #         settings   (settings-<label>.json of the run; BOX_LABEL required)
 # local_1m, c1, c2 and ext run the configs/*-0.10.yaml variants. Finished phases leave $STATE/done-<phase>.
@@ -22,7 +21,6 @@ mkdir -p "$BENCH_RESULTS_DIR"
 
 run() { local name=$1 cfg=$2; shift 2; "$PY" run.py --config "configs/$cfg.yaml" --data-dir "$CL/pgdata-$name" -v "$@"; }
 split_pg() { echo "external_pg={host: ${MIXED_PG_HOST:?set MIXED_PG_HOST}, port: 55434, user: ubuntu, admin_dbname: postgres}"; }
-run18() { PG_CUBELET_BENCH_PG=/usr/lib/postgresql/18 run "$@"; }
 
 phase() {
     case $1 in
@@ -41,15 +39,14 @@ phase() {
         c2) run c2 residual-c2-0.10 ;;
         ext) run ext residual-ext-0.10 ;;
         ext_model) run extm residual-ext-model ;;
-        pg18_install) "$V/box/install-pg18.sh" ;;
         data_cohere)
             PY=$PY "$V/scripts/download-datasets.sh" cohere
             (cd "$PG_CUBELET_BENCH_DATA/vector/datasets_cache" && sha256sum cohere/cohere-wikipedia-22-12-1M-angular.hdf5 cohere_768d_1m.npz > "$STATE/data-cohere-sha256.txt")
             ;;
         residual_cohere_c1_prep) "$PY" run.py --config configs/residual-cohere-c1.yaml --prep-only -v ;;
-        residual_cohere_c1) run18 rc1cohere residual-cohere-c1 ;;
+        residual_cohere_c1) run rc1cohere residual-cohere-c1 ;;
         residual_cohere_c2_prep) "$PY" run.py --config configs/residual-cohere-c2.yaml --prep-only -v ;;
-        residual_cohere_c2) run18 rc2cohere residual-cohere-c2 ;;
+        residual_cohere_c2) run rc2cohere residual-cohere-c2 ;;
         hv_install)
             # pg_cubelet from main (~/pg_cubelet-src and its COMMIT, uploaded as box/README.md "Halfvec session" says) over the release
             # tarball: the workspace's cargo-pgrx pin under its own --root, x86-64-v3 as the release build; commit and sha256 to $STATE
@@ -60,7 +57,7 @@ phase() {
             [ -x "$HOME/.cargo/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             source "$HOME/.cargo/env"
             [ -x "$CPGRX" ] || cargo install cargo-pgrx --version "$PGRX" --locked --root "$HOME/.cargo-pgrx-$PGRX"
-            "$CPGRX" pgrx init --pg17 "$PGC"
+            "$CPGRX" pgrx init --pg19 "$PGC"
             sudo chown -R "$(whoami)" "$("$PGC" --pkglibdir)" "$("$PGC" --sharedir)/extension"
             (cd "$SRC/pg_cubelet" && RUSTFLAGS='-C target-cpu=x86-64-v3' "$CPGRX" pgrx install --release --pg-config "$PGC")
             echo "pg_cubelet $(cat "$SRC/COMMIT") $(sha256sum "$("$PGC" --pkglibdir)/pg_cubelet.so" | cut -d' ' -f1)" | tee "$STATE/pg_cubelet-build.txt"
@@ -69,11 +66,11 @@ phase() {
         hv_smoke) run hvsmoke smoke-halfvec-native ;;
         hv_1m) run hv1m halfvec_1m ;;
         hvf_prep) "$PY" run.py --config configs/halfvec_filtered_1m_0.10.yaml --prep-only -v ;;
-        hvf_smoke) run18 hvfsmoke smoke-halfvec-filtered ;;
-        hvf_1m) run18 hvf1m halfvec_filtered_1m_0.10 ;;
+        hvf_smoke) run hvfsmoke smoke-halfvec-filtered ;;
+        hvf_1m) run hvf1m halfvec_filtered_1m_0.10 ;;
         cost_prep) "$PY" run.py --config configs/native_cost_selectivity_wikidpr.yaml --prep-only -v ;;
-        cost_smoke) run18 costsmoke smoke-native-cost ;;
-        cost_1m) run18 cost1m native_cost_selectivity_wikidpr ;;
+        cost_smoke) run costsmoke smoke-native-cost ;;
+        cost_1m) run cost1m native_cost_selectivity_wikidpr ;;
         overram_prep) "$PY" run.py --config configs/overram_1m.yaml --prep-only -v ;;
         overram_smoke) OVERRAM_SHARED_BUFFERS=64MB "$V/box/overram-pg.sh" start && "$PY" run.py --config configs/smoke-overram.yaml -v ;;
         overram_1m)
