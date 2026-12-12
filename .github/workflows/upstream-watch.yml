@@ -20,13 +20,15 @@ jobs:
       - name: Report upstream commits from the past 7 days
         run: |
           since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
-          # Subjects go in code spans so @names and #refs in them
-          # don't ping people or link to this repo's issues.
+          # Subjects and names go in code spans so @names and #refs
+          # in them don't ping people or link to this repo's issues.
           filter=$(cat <<'JQ'
-          .[] | (.commit.message | split("\n")[0] | gsub("`"; "'"))
-            as $subject
-          | "- [`\(.sha[0:7])`](\(.html_url)) `\($subject)`"
-            + " (\(.commit.author.name), \(.commit.author.date[0:10]))"
+          def code: "`" + gsub("`"; "'") + "`";
+          .[]
+          | "- [`\(.sha[0:7])`](\(.html_url))"
+            + " \(.commit.message | split("\n")[0] | code)"
+            + " (\(.commit.author.name | code),"
+            + " \(.commit.author.date[0:10]))"
           JQ
           )
           gh api --paginate --jq "$filter" \
@@ -36,7 +38,12 @@ jobs:
           {
             echo "## $UPSTREAM: $n commits since $since"
             echo
-            cat commits.md
+            # Stay under the 65,536-character issue body limit.
+            head -n 300 commits.md
+            if [ "$n" -gt 300 ]; then
+              echo
+              echo "First 300 shown; all: https://github.com/$UPSTREAM/commits"
+            fi
           } > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           if [ "$n" -gt 0 ]; then
