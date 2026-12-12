@@ -340,6 +340,12 @@ class System:
         if scan_budget is not None:
             conn.execute(f"SET cubelet.max_scan_tuples = {int(scan_budget)}")
 
+    def pg_cubelet_native_is_flat(self, n_rows: int) -> bool:
+        """Whether a pg_cubelet_native build of `n_rows` rows is the small-N
+        exact bootstrap: `engine/build.rs`'s rule (no rows, or fewer than
+        `small_n_threshold`, default `DEFAULT_SMALL_N_THRESHOLD` = 10000)."""
+        return n_rows == 0 or n_rows < self.build_params.get("small_n_threshold", 10_000)
+
     def pg_cubelet_native_expected_mode(self, *, filtered: bool, realized_selectivity: float | None = None,
                                    is_flat: bool = False, sweep_value=None) -> str | None:
         """The scan mode `cubelet.last_scan_mode()` must report for a query

@@ -278,8 +278,7 @@ def _run_sift_sanity(cfg: dict) -> dict:
             # clustered build are mode H (computed via the same
             # small_n_threshold rule as the main loop, not assumed).
             sift_pg_cubelet_ctx = (dict(filtered=False,
-                                     is_flat=len(sift.vectors)
-                                     <= system.build_params.get("small_n_threshold", 10_000))
+                                     is_flat=system.pg_cubelet_native_is_flat(len(sift.vectors)))
                                 if system.kind == "pg_cubelet_native" else None)
             sweep = wl_mod.run_sweep(pg.dsn(), TABLE, COLUMN, "l2", system, queries, warmup_pool,
                                       truth, k=cfg.get("k", 10), n_conns_list=n_conns_list,
@@ -671,12 +670,9 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             k_list = system.k_values or cfg.get("k_values") or [k]
             # pg_cubelet_native only: whether THIS build resolved to the small-N
             # exact bootstrap (the metapage's `is_flat`, set by
-            # `engine/build.rs`) -- `small_n_threshold` defaults to
-            # `engine::options::DEFAULT_SMALL_N_THRESHOLD` (10000)
-            # when the config doesn't override it, matching `build_index`'s
-            # own default resolution exactly (see `System.pg_cubelet_native_expected_mode`).
+            # `engine/build.rs`; see `System.pg_cubelet_native_expected_mode`).
             pg_cubelet_is_flat = (system.kind == "pg_cubelet_native"
-                              and n_rows <= system.build_params.get("small_n_threshold", 10_000))
+                              and system.pg_cubelet_native_is_flat(n_rows))
 
             unfiltered_pg_cubelet_ctx = (dict(filtered=False, is_flat=pg_cubelet_is_flat)
                                       if system.kind == "pg_cubelet_native" else None)
