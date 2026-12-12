@@ -100,6 +100,12 @@ impl Phases {
     }
 
     fn report(&self) {
+        debug1!("pg_cubelet: build phases: {}", self.line());
+    }
+
+    /// `<name> <seconds> s` per phase, `RssAnon` in parentheses,
+    /// phases separated by `", "`.
+    fn line(&self) -> String {
         let mut line = String::new();
         for (i, phase) in self.done.iter().enumerate() {
             if i > 0 {
@@ -114,13 +120,14 @@ impl Phases {
                     ""
                 };
                 line.push_str(&format!(
-                    " ({label}{:.2} GB, peak {:.2} GB)",
+                    // No ", " inside: it separates phases.
+                    " ({label}{:.2} GB; peak {:.2} GB)",
                     *bytes as f64 / 1e9,
                     *peak as f64 / 1e9
                 ));
             }
         }
-        debug1!("pg_cubelet: build phases: {line}");
+        line
     }
 }
 
@@ -218,7 +225,8 @@ impl MemoryBudget {
                 "pg_cubelet: the build's rows passed its memory \
                  budget of {:.2} GB at {rows} rows (half the memory \
                  available to Postgres beyond shared_buffers, or \
-                 maintenance_work_mem if larger)",
+                 maintenance_work_mem if larger, but at most that \
+                 memory)",
                 self.limit.unwrap_or(0) as f64 / 1e9,
             ),
             pgrx::function_name!(),
@@ -248,11 +256,11 @@ fn budget_bytes(
     maintenance_work_mem: u64,
 ) -> Option<u64> {
     // Never past what is left: a larger `maintenance_work_mem` must
-    // not silence the notice where it matters most.
-    usable.map(|bytes| {
-        let free = bytes.saturating_sub(shared_buffers);
-        (free / 2).max(maintenance_work_mem).min(free)
-    })
+    // not silence the notice where it matters most. Nothing left
+    // (`shared_buffers` at or past the limit): no budget to compare,
+    // rather than a notice on every row.
+    let free = usable?.saturating_sub(shared_buffers);
+    (free > 0).then(|| (free / 2).max(maintenance_work_mem).min(free))
 }
 
 /// Physical memory, or the cgroup limit if lower: in a container the
@@ -1159,7 +1167,9 @@ mod tests {
             budget_bytes(Some(16 * GB), 4 * GB, 32 * GB),
             Some(12 * GB)
         );
-        assert_eq!(budget_bytes(Some(GB), 2 * GB, 0), Some(0));
+        // shared_buffers takes it all: no budget.
+        assert_eq!(budget_bytes(Some(GB), 2 * GB, 0), None);
+        assert_eq!(budget_bytes(Some(GB), GB, 64 << 20), None);
         assert_eq!(budget_bytes(None, 0, 16 * GB), None);
     }
 
@@ -1175,6 +1185,34 @@ mod tests {
         );
         // The figure docs/reference.md quotes.
         assert_eq!(held, 3_204);
+    }
+
+    #[test]
+    fn a_phase_line_splits_into_its_phases_with_rss_present() {
+        let phases = Phases {
+            last: std::time::Instant::now(),
+            peak: std::cell::Cell::new(None),
+            done: ["scan", "kmeans", "write"]
+                .into_iter()
+                .map(|name| PhaseTime {
+                    name,
+                    seconds: 1.5,
+                    rss: Some((1_000_000_000, 2_000_000_000)),
+                })
+                .collect(),
+        };
+        let line = phases.line();
+        let names: Vec<&str> = line
+            .split(", ")
+            .map(|part| part.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(names, ["scan", "kmeans", "write"], "{line}");
+        assert!(
+            line.starts_with(
+                "scan 1.50 s (RssAnon 1.00 GB; peak 2.00"
+            ),
+            "{line}"
+        );
     }
 
     #[test]

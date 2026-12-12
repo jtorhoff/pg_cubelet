@@ -1005,6 +1005,8 @@ fn build_logs_phases_at_debug1() {
     assert_eq!(names(&flat[0]), ["scan", "write"], "{flat:?}");
     #[cfg(target_os = "linux")]
     assert!(clustered[0].contains("s (RssAnon "), "{clustered:?}");
+    #[cfg(target_os = "linux")]
+    assert!(clustered[0].contains(" GB; peak "), "{clustered:?}");
 }
 
 /// Past its memory budget a build says so in one NOTICE, with a
