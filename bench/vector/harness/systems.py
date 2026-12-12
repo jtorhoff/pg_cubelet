@@ -350,7 +350,8 @@ class System:
         as an assertion failure (`workloads._pool_worker_run`'s
         per-measured-query check) instead of a silently-blended result.
 
-        `is_flat` (small-N exact bootstrap; `am/mod.rs`/`engine/scan`'s "MODE_FLAT")
+        `is_flat` (the metapage's small-N exact bootstrap flag, set by
+        `engine/build.rs`; `engine/scan` reports it as the "flat" path)
         beats every other rule. An unfiltered query against a NON-flat
         index -- filtered-built or not, since a query without this index's
         filter equality qual supplies no scankey at all -- is always mode H.

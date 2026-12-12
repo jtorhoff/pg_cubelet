@@ -670,8 +670,9 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             n_conns_sys = tuple(system.concurrency or n_conns_list)
             k_list = system.k_values or cfg.get("k_values") or [k]
             # pg_cubelet_native only: whether THIS build resolved to the small-N
-            # exact bootstrap (`am/mod.rs`'s `is_flat`) -- `small_n_threshold`
-            # defaults to `engine::options::DEFAULT_SMALL_N_THRESHOLD` (10000)
+            # exact bootstrap (the metapage's `is_flat`, set by
+            # `engine/build.rs`) -- `small_n_threshold` defaults to
+            # `engine::options::DEFAULT_SMALL_N_THRESHOLD` (10000)
             # when the config doesn't override it, matching `build_index`'s
             # own default resolution exactly (see `System.pg_cubelet_native_expected_mode`).
             pg_cubelet_is_flat = (system.kind == "pg_cubelet_native"
