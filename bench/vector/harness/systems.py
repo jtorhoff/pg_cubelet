@@ -12,15 +12,15 @@ configured distance metric.
 (control file/`.sql`/shared library) is ALREADY installed into the Postgres
 install `harness/pgctl.py`'s `PgInstance` launches its throwaway `.pgdata`
 from (`PG_CUBELET_BENCH_PG` = the install prefix, or its bin/ dir as `PGRX_PG_BIN`;
-default `~/.pgrx/17.10/pgrx-install`) -- this harness never builds or installs
+default `~/.pgrx/19.0/pgrx-install`) -- this harness never builds or installs
 the engine itself. Use a PRIVATE pgrx home so other worktrees'
 `cargo pgrx install`/`test` cannot overwrite the build under test (exact
 commands: README.md, "Install pg_cubelet"):
 
-    cp -cR ~/.pgrx "$PGRX_HOME"       # then repoint $PGRX_HOME/config.toml's pg17 path
+    cp -cR ~/.pgrx "$PGRX_HOME"       # then repoint $PGRX_HOME/config.toml's pg19 path
     cd <repo>/pg_cubelet && cargo pgrx install --release \
-        --pg-config "$PGRX_HOME/17.10/pgrx-install/bin/pg_config"
-    export PG_CUBELET_BENCH_PG="$PGRX_HOME/17.10/pgrx-install"
+        --pg-config "$PGRX_HOME/19.0/pgrx-install/bin/pg_config"
+    export PG_CUBELET_BENCH_PG="$PGRX_HOME/19.0/pgrx-install"
 
 `PgInstance` always `initdb`s a brand-new data directory per run, so a bench
 run never needs a restart dance. Re-run the install after every engine-side

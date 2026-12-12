@@ -18,5 +18,5 @@ source "$HOME/.cargo/env"
 { rustc --version; cargo --version; } | tee "$STATE/rustc-version.txt"
 lscpu > "$STATE/lscpu.txt"; lscpu -e > "$STATE/lscpu-e.txt"; uname -a > "$STATE/uname.txt"
 cp /etc/os-release "$STATE/os-release.txt"
-dpkg-query -W -f '${Package}=${Version}\n' postgresql-17 postgresql-client-17 postgresql-server-dev-17 postgresql-17-pgvector postgresql-common > "$STATE/pg17-packages.txt" 2> /dev/null || true
+dpkg-query -W -f '${Package}=${Version}\n' postgresql-19 postgresql-client-19 postgresql-server-dev-19 postgresql-19-pgvector postgresql-common > "$STATE/pg19-packages.txt" 2> /dev/null || true
 echo "tools done"

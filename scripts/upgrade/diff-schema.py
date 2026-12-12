@@ -756,13 +756,13 @@ def propose(base_text, head_text, base_name="base", head_name="head"):
 
 
 EPILOG = """\
-HEAD:  (cd pg_cubelet && cargo pgrx schema pg17 --out /tmp/head.sql)
+HEAD:  (cd pg_cubelet && cargo pgrx schema pg19 --out /tmp/head.sql)
 BASE:  a release tarball carries its schema, no build needed:
-         gh release download v0.9.0 -p 'pg_cubelet-0.9.0-pg17-linux-x86_64.tar.gz' -D /tmp/pg_cubelet-upgrade-base/v0.9.0
-         diff-schema.py /tmp/pg_cubelet-upgrade-base/v0.9.0/pg_cubelet-0.9.0-pg17-linux-x86_64.tar.gz /tmp/head.sql
+         gh release download v0.9.0 -p 'pg_cubelet-0.9.0-pg19-linux-x86_64.tar.gz' -D /tmp/pg_cubelet-upgrade-base/v0.9.0
+         diff-schema.py /tmp/pg_cubelet-upgrade-base/v0.9.0/pg_cubelet-0.9.0-pg19-linux-x86_64.tar.gz /tmp/head.sql
        (scripts/upgrade-drill.sh downloads and caches the same file). From a tag build instead:
          git worktree add /tmp/pg_cubelet-base v0.9.0
-         (cd /tmp/pg_cubelet-base/pg_cubelet && cargo pgrx schema pg17 --out /tmp/pg_cubelet-upgrade-base/v0.9.0/schema.sql)
+         (cd /tmp/pg_cubelet-base/pg_cubelet && cargo pgrx schema pg19 --out /tmp/pg_cubelet-upgrade-base/v0.9.0/schema.sql)
 """
 
 

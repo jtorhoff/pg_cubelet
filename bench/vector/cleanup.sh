@@ -4,7 +4,7 @@
 # Keeps: datasets_cache/, results/, logs. Usage: ./cleanup.sh [extra-data-dir ...] (extra dirs are stopped, not deleted).
 HERE=$(cd "$(dirname "$0")" && pwd)
 DATA=${PG_CUBELET_BENCH_DATA:-$HERE/../.data}/vector
-if [ -n "$PG_CUBELET_BENCH_PG" ]; then PGBIN=$PG_CUBELET_BENCH_PG/bin; else PGBIN=${PGRX_PG_BIN:-$HOME/.pgrx/17.10/pgrx-install/bin}; fi
+if [ -n "$PG_CUBELET_BENCH_PG" ]; then PGBIN=$PG_CUBELET_BENCH_PG/bin; else PGBIN=${PGRX_PG_BIN:-$HOME/.pgrx/19.0/pgrx-install/bin}; fi
 PIDS=${PG_CUBELET_BENCH_PIDS:-$DATA/pids}
 
 kill_tree() {  # kill a pid and all its descendants (spawn-pool workers, postmasters)

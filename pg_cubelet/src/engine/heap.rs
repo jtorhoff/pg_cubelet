@@ -54,11 +54,7 @@ impl<'scan> Heap<'scan> {
     pub(crate) fn fetch(self) -> Fetch<'scan> {
         // SAFETY: an open table (`from_raw`); `Fetch` ends both.
         unsafe {
-            #[cfg(not(feature = "pg19"))]
-            let fetch = pg_sys::table_index_fetch_begin(self.rel);
-            // PG19 adds a `ScanOptions` mask; `SO_NONE` keeps the
-            // pre-19 behaviour.
-            #[cfg(feature = "pg19")]
+            // `SO_NONE`: no extra scan options.
             let fetch = pg_sys::table_index_fetch_begin(
                 self.rel,
                 pg_sys::ScanOptions::SO_NONE,
@@ -85,14 +81,6 @@ impl<'scan> Heap<'scan> {
         // SAFETY: an open table and a registered snapshot
         // (`from_raw`); `SeqScan` ends both.
         unsafe {
-            #[cfg(not(feature = "pg19"))]
-            let scan = pg_sys::table_beginscan(
-                self.rel,
-                self.snapshot,
-                0,
-                std::ptr::null_mut(),
-            );
-            #[cfg(feature = "pg19")]
             let scan = pg_sys::table_beginscan(
                 self.rel,
                 self.snapshot,

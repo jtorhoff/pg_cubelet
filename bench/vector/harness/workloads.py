@@ -51,7 +51,7 @@ def _assert_phase_b_pg_cubelet_installed(conn, system: System | None = None) -> 
             "pg_cubelet_native: the pg_cubelet extension in the install under PG_CUBELET_BENCH_PG does not "
             "have cubelet.last_scan_mode() (native-engine AM) -- wrong or stale build. "
             "Re-install: cd <repo>/pg_cubelet && PGRX_HOME=<private pgrx home> "
-            "cargo pgrx install --release --pg-config <that home>/17.10/pgrx-install/bin/pg_config. "
+            "cargo pgrx install --release --pg-config <that home>/19.0/pgrx-install/bin/pg_config. "
             f"Underlying error: {e}"
         ) from e
     if system is None:

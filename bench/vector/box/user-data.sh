@@ -4,8 +4,8 @@ set -euxo pipefail
 exec > >(tee -a /var/log/pg_cubelet-bench-userdata.log) 2>&1
 export DEBIAN_FRONTEND=noninteractive
 
-PG_VER=17.11-1.pgdg24.04+2
-PGVECTOR_VER=0.8.7-1.pgdg24.04+1
+PG_VER=19.0-2.pgdg24.04+1
+PGVECTOR_VER=0.8.7-1.pgdg24.04+2
 PGCOMMON_VER=297.pgdg24.04+1
 APT="apt-get -o DPkg::Lock::Timeout=900 -y"
 
@@ -17,7 +17,7 @@ echo "deb [signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/
 $APT update
 $APT install postgresql-common=$PGCOMMON_VER postgresql-client-common=$PGCOMMON_VER
 sed -i 's/^#\?create_main_cluster.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf
-$APT install postgresql-17=$PG_VER postgresql-client-17=$PG_VER postgresql-server-dev-17=$PG_VER postgresql-17-pgvector=$PGVECTOR_VER
+$APT install postgresql-19=$PG_VER postgresql-client-19=$PG_VER postgresql-server-dev-19=$PG_VER postgresql-19-pgvector=$PGVECTOR_VER
 $APT install build-essential python3-venv python3-dev git jq curl unzip rsync sysstat tmux htop
 systemctl disable --now postgresql || true
 
@@ -63,5 +63,5 @@ cat > /opt/pg_cubelet-bench/postgresql.bench.conf <<'EOF_CONF'
 EOF_CONF
 
 shutdown -h +4320 "pg_cubelet-bench: 72 h limit"
-dpkg-query -W -f '${Package} ${Version}\n' postgresql-17 postgresql-client-17 postgresql-server-dev-17 postgresql-17-pgvector postgresql-common > /var/lib/pg_cubelet-bench-ready
+dpkg-query -W -f '${Package} ${Version}\n' postgresql-19 postgresql-client-19 postgresql-server-dev-19 postgresql-19-pgvector postgresql-common > /var/lib/pg_cubelet-bench-ready
 date -u +%FT%TZ >> /var/lib/pg_cubelet-bench-ready

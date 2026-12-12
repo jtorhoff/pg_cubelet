@@ -3,6 +3,8 @@ ARG PG_MAJOR=19
 
 FROM pgvector/pgvector:pg${PG_MAJOR} AS build
 ARG PG_MAJOR
+RUN [ "$PG_MAJOR" = 19 ] \
+    || { echo "pg_cubelet supports PostgreSQL 19 only" >&2; exit 1; }
 ARG PGRX_VERSION=0.20.1
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

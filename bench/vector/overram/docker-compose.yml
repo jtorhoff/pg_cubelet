@@ -6,7 +6,7 @@
 # Usage: docker compose -f bench/vector/overram/docker-compose.yml up -d
 services:
   bench-pg-overram:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:pg19
     mem_limit: ${OVERRAM_MEM_LIMIT:-512m}
     memswap_limit: ${OVERRAM_MEM_LIMIT:-512m}  # no swap headroom beyond the hard limit
     environment:

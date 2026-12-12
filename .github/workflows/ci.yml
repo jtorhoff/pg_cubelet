@@ -84,7 +84,6 @@ jobs:
 
       # Workspace clippy lives here because the extension crate needs $PGRX_HOME.
       # The pg_test run also covers the test module.
-      # Exactly one pgNN feature per build, so the default (pg17) is switched off.
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }} -- -D warnings
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }},pg_cubelet/pg_test -- -D warnings
 

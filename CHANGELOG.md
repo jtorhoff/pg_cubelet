@@ -14,6 +14,8 @@ pg_pinecone's history.
   build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at
   0.1.0; the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see
   NOTICE.
+- **PostgreSQL 19 only.** pg_pinecone's PostgreSQL 17 and 18 support is dropped: the `pg17` and `pg18`
+  features, `make` and the PGXN metadata accept 19 alone.
 - **Only the native engine.** pg_cubelet is the `cubelet` index access method (IVF lists of RaBitQ codes,
   built and queried in-process) and its maintenance. Not carried over from pg_pinecone: the document lane
   (`track_docs`, `search_docs`, `headline`, the ad-hoc document API and the rest),

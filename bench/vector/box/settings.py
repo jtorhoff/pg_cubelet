@@ -37,7 +37,7 @@ def sh(cmd):
 label = sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
 bench = os.path.dirname(here)
-pg = os.environ.get("PG_CUBELET_BENCH_PG", "/usr/lib/postgresql/17")
+pg = os.environ.get("PG_CUBELET_BENCH_PG", "/usr/lib/postgresql/19")
 pkglib = sh(f"{pg}/bin/pg_config --pkglibdir")
 tarballs = glob.glob(os.path.expanduser("~/pg_cubelet-*.tar.gz"))
 runs = {}
@@ -60,13 +60,9 @@ out = {
              "vcpus": os.cpu_count(), "mem_kib": sh("sed -n 's/^MemTotal: *\\([0-9]*\\).*/\\1/p' /proc/meminfo"),
              "instance_type": imds("instance-type"), "az": imds("placement/availability-zone"), "ami_id": imds("ami-id"), "ami_name": None},
     "postgres": {"server": sh(f"{pg}/bin/postgres --version"),
-                 "packages": sh("dpkg-query -W -f '${Package}=${Version}\\n' postgresql-17 postgresql-client-17 postgresql-17-pgvector postgresql-common")},
+                 "packages": sh("dpkg-query -W -f '${Package}=${Version}\\n' postgresql-19 postgresql-client-19 postgresql-19-pgvector postgresql-common")},
     "pg_cubelet": {"tarball_sha256": {os.path.basename(p): sha256(p) for p in tarballs}, "so_sha256_installed": sha256(os.path.join(pkglib, "pg_cubelet.so"))},
     "python": {"version": sys.version.split()[0], "pip_freeze": sh(f"{sys.executable} -m pip freeze").splitlines()},
-    "postgres18": {"server": sh("/usr/lib/postgresql/18/bin/postgres --version"),
-                   "packages": sh("dpkg-query -W -f '${Package}=${Version}\\n' postgresql-18 postgresql-client-18 postgresql-18-pgvector"),
-                   "pg_cubelet_so_sha256_installed": sha256("/usr/lib/postgresql/18/lib/pg_cubelet.so")}
-                  if os.path.exists("/usr/lib/postgresql/18/lib/pg_cubelet.so") else None,
     "dataset_sha256": data_sums,
     "harness_sha": open(os.path.join(bench, "HARNESS_SHA")).read().strip() if os.path.exists(os.path.join(bench, "HARNESS_SHA")) else None,
     "tuned_conf": open(os.environ["BENCH_TUNED_CONF"]).read() if os.environ.get("BENCH_TUNED_CONF") else None,

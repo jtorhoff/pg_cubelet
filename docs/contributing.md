@@ -85,9 +85,9 @@ has to follow the restart immediately. Within a cycle:
 2. Ask the diff tool what changed. The base schema needs no build, a release tarball carries it:
 
    ```sh
-   (cd pg_cubelet && cargo pgrx schema pg17 --out /tmp/head.sql)
-   gh release download v0.1.0 -p 'pg_cubelet-0.1.0-pg17-linux-x86_64.tar.gz' -D /tmp/pg_cubelet-upgrade-base/v0.1.0
-   scripts/upgrade/diff-schema.py /tmp/pg_cubelet-upgrade-base/v0.1.0/pg_cubelet-0.1.0-pg17-linux-x86_64.tar.gz /tmp/head.sql
+   (cd pg_cubelet && cargo pgrx schema pg19 --out /tmp/head.sql)
+   gh release download v0.1.0 -p 'pg_cubelet-0.1.0-pg19-linux-x86_64.tar.gz' -D /tmp/pg_cubelet-upgrade-base/v0.1.0
+   scripts/upgrade/diff-schema.py /tmp/pg_cubelet-upgrade-base/v0.1.0/pg_cubelet-0.1.0-pg19-linux-x86_64.tar.gz /tmp/head.sql
    ```
 
    (Use the `darwin-arm64` tarball on a Mac. To build the base from its tag instead:

@@ -37,7 +37,7 @@ config not named here.
 
 | variable | meaning | default |
 |---|---|---|
-| `PG_CUBELET_BENCH_PG` | Postgres 17 install prefix (`<prefix>/bin/pg_ctl`) with pgvector and pg_cubelet installed | `~/.pgrx/17.10/pgrx-install` (`PGRX_PG_BIN`, the `bin/` dir, still works) |
+| `PG_CUBELET_BENCH_PG` | Postgres 19 install prefix (`<prefix>/bin/pg_ctl`) with pgvector and pg_cubelet installed | `~/.pgrx/19.0/pgrx-install` (`PGRX_PG_BIN`, the `bin/` dir, still works) |
 | `PG_CUBELET_BENCH_DATA` | datasets, ground-truth caches and scratch Postgres dirs, under `vector/` | `bench/.data` |
 | `BENCH_TUNED_CONF` | settings appended to `postgresql.conf` after `initdb` | `pg/tuned.conf` (sized for a 36 GB laptop; `pg/tuned.linux-aws.conf` is the r6id.4xlarge box) |
 | `BENCH_RESULTS_DIR` | where results JSON and markdown land | `bench/vector/results/` |
@@ -55,20 +55,20 @@ export PG_CUBELET_BENCH_DATA="$(cd .. && pwd)/.data"
 
 ### Install pg_cubelet
 
-The harness never builds the engine: it needs a Postgres 17 with pgvector and pg_cubelet installed, in which it runs `CREATE
+The harness never builds the engine: it needs a Postgres 19 with pgvector and pg_cubelet installed, in which it runs `CREATE
 EXTENSION` inside its own throwaway instance. Use a PRIVATE pgrx home so other worktrees' `cargo pgrx install` / `test` cannot
 overwrite the build under test. Re-install after every engine-side change before trusting a `pg_cubelet_native` result.
 
 ```
 export PGRX_HOME=/path/to/private-pgrx-home      # any empty dir, e.g. $PG_CUBELET_BENCH_DATA/pgrx
-mkdir -p "$PGRX_HOME" && cp -cR ~/.pgrx/17.10 "$PGRX_HOME/17.10"     # a pgrx PG 17.10 that has pgvector installed
-printf '[configs]\npg17 = "%s/17.10/pgrx-install/bin/pg_config"\n' "$PGRX_HOME" > "$PGRX_HOME/config.toml"
+mkdir -p "$PGRX_HOME" && cp -cR ~/.pgrx/19.0 "$PGRX_HOME/19.0"     # a pgrx PG 19.0 that has pgvector installed
+printf '[configs]\npg19 = "%s/19.0/pgrx-install/bin/pg_config"\n' "$PGRX_HOME" > "$PGRX_HOME/config.toml"
 (cd ../../pg_cubelet && cargo pgrx install --release \
-    --pg-config "$PGRX_HOME/17.10/pgrx-install/bin/pg_config")
-export PG_CUBELET_BENCH_PG="$PGRX_HOME/17.10/pgrx-install"
+    --pg-config "$PGRX_HOME/19.0/pgrx-install/bin/pg_config")
+export PG_CUBELET_BENCH_PG="$PGRX_HOME/19.0/pgrx-install"
 ```
 
-The `cp` line assumes `cargo pgrx init --pg17 download` was run once and pgvector installed into it with
+The `cp` line assumes `cargo pgrx init --pg19 download` was run once and pgvector installed into it with
 `scripts/install-pgvector.sh <pg_config>` (the CI recipe; not run in this pass). That Postgres is a `--enable-cassert` build
 (stamped per run as `pg_debug_assertions`): fine for plumbing and recall, but absolute latencies carry the assertion tax. For
 timing runs use a release Postgres built from source (add pgvector with `../../scripts/install-pgvector.sh <pg_config>`).
@@ -117,7 +117,7 @@ OS-assigned; see `harness/util.free_port`). Pass an absolute path (the socket di
 | `local_1m_0.10`, `residual-c1-0.10`, `residual-c2-0.10`, `residual-ext-0.10` | wiki_dpr 1M x 768d | the 0.10.0 versions of the configs above: the native grid is `scan_fraction` x `rescore_multiplier` with the calibrated default as its first point, `iterative_scan` `auto` (the new default) beside `off` and `relaxed_order` | 0.10.0 release run on the box |
 | `smoke-halfvec-native` | 50k x 768d synthetic | rehearsal of `halfvec_1m`: every arm kind in its order (FP32 hnsw, 5x rerank, the four `target_recall` native builds and the 0.95 grid, exact FP32, FP16 heap, exact FP16), k = 10 and 100, 1 / 4 clients; needs pg_cubelet from main | 80 s (verified 2026-10-16) |
 | `halfvec_1m` | wiki_dpr 1M x 768d | FP32 hnsw; FP16 expression hnsw with and without 2x / 5x / 10x FP32 rerank; FP16 heap hnsw; m16 and m32 builds; `pg_cubelet_native` from main at `target_recall` 0.90 / 0.95 / 0.98 / 0.99 (calibrated defaults, plus a probe x pool grid on 0.95); exact FP32 and FP16 scans; k = 10 and 100, 1 / 4 / 16 clients | 95 min on the box (2026-10-16, `REPORT-halfvec.md`) |
-| `smoke-halfvec-filtered`, `halfvec_filtered_1m_0.10` | 50k x 768d synthetic / wiki_dpr 1M x 768d | halfvec expression hnsw next to FP32 hnsw and native under the 1% and 10% correlated key with iterative scan; the smoke rehearses it (PostgreSQL 18 and the 0.10.0 pg18 tarball on the box) | box run 2026-10-22 (`REPORT-halfvec-filtered.md`) |
+| `smoke-halfvec-filtered`, `halfvec_filtered_1m_0.10` | 50k x 768d synthetic / wiki_dpr 1M x 768d | halfvec expression hnsw next to FP32 hnsw and native under the 1% and 10% correlated key with iterative scan; the smoke rehearses it (on the box) | box run 2026-10-22 (`REPORT-halfvec-filtered.md`) |
 | `smoke-overram`, `overram_1m` | 50k synthetic / wiki_dpr 1M x 768d | FP32 hnsw, FP16 hnsw and native on an external Postgres under a cgroup memory cap (`box/overram-pg.sh`), uncapped and 4 GB | box run 2026-10-23 (`REPORT-overram.md`) |
 | `residual-cohere-c1`, `residual-cohere-c2` | Cohere wikipedia-22-12 1M x 768d, cosine | the residual-filter cells of `residual-c1/c2` on Cohere: pushed 1% / 10% key plus a 0.3% / 1% residual, hnsw and native against the exact scan | box run 2026-10-24 |
 | `smoke-mixed` | 20k x 128d synthetic | hnsw and native searched under `background_load` on the release Docker image (durable settings); compare with `--set background_load=null` | ~2 min (2026-12-07, laptop) |
@@ -447,7 +447,7 @@ arms benchmark pgvector; they do not imply pg_cubelet supports a halfvec column.
 
 ## Over-RAM workload
 
-`configs/overram_1m.yaml` runs FP32 hnsw, the FP16 expression index and native on an external Postgres 17 that `box/overram-pg.sh` starts as a
+`configs/overram_1m.yaml` runs FP32 hnsw, the FP16 expression index and native on an external Postgres 19 that `box/overram-pg.sh` starts as a
 transient systemd unit, so `MemoryMax` (cgroup v2, page cache included) can drop after each uncapped build and lift after the sweep; the result
 is `REPORT-overram.md`. `overram/RUNBOOK.md` is the earlier Docker-based variant: in 2026-09 a local smoke check (macOS Docker VM,
 `pgvector/pgvector:pg17`, `--memory=512m`) confirmed that container config works.
@@ -521,7 +521,7 @@ bench/vector/
                             metrics, runner, report, config, util)
   scripts/                  download-datasets.sh, convert_wikidpr.py, convert_cohere.py
   box/                      the AWS boxes: provision.sh, upload.sh, teardown.sh, conn.sh, step.sh, user-data.sh, install-pg_cubelet.sh,
-                            install-pg18.sh, setup-box.sh, phase.sh, settings.py, overram-pg.sh, tables_halfvec.py, README.md,
+                            setup-box.sh, phase.sh, settings.py, overram-pg.sh, tables_halfvec.py, README.md,
                             BOX-2026-10-16-halfvec.md, BOX-2026-10-22-hvfilt.md, BOX-2026-10-22-overram.md and their settings-*.json
   overram/                  docker-compose.yml + tuned conf + RUNBOOK.md (the Docker design)
   kernels/                  standalone microbench crate, no dependencies: `cargo run --release` times the Hamming and 1-bit-code

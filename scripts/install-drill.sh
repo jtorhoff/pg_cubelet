@@ -2,7 +2,7 @@
 # pg_cubelet fresh-install drill: a fresh `CREATE EXTENSION pg_cubelet` at the current
 # crate version. In-place upgrades (from 0.14.0 on) are gated by upgrade-drill.sh.
 #
-# Against the shared pgrx pg17 instance this proves, end to end:
+# Against the shared pgrx pg19 instance this proves, end to end:
 #   1. `cargo pgrx install` writes the base-install script as
 #      `pg_cubelet--<crate version>.sql` into the sharedir (the release artifact's
 #      filename).
@@ -33,11 +33,11 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PG_CUBELET_DIR="$REPO_ROOT/pg_cubelet"
-PG_CONFIG="$(cd "$PG_CUBELET_DIR" && cargo pgrx info pg-config pg17)"
-# pgrx's own fixed per-major-version layout (pgrx-install/ and data-17/ are
+PG_CONFIG="$(cd "$PG_CUBELET_DIR" && cargo pgrx info pg-config pg19)"
+# pgrx's own fixed per-major-version layout (pgrx-install/ and data-19/ are
 # siblings under ~/.pgrx, not nested under each other).
 PGRX_HOME="${PGRX_HOME:-$HOME/.pgrx}"
-PGDATA="$PGRX_HOME/data-17"
+PGDATA="$PGRX_HOME/data-19"
 
 PID=$$
 
@@ -66,8 +66,8 @@ wait_for_ready() {
 # running postmaster keeps serving whatever each backend first dlopen'ed. A
 # restart guarantees the newly-written `.so` is what actually gets loaded.
 restart_pg() {
-    cargo pgrx stop pg17
-    cargo pgrx start pg17
+    cargo pgrx stop pg19
+    cargo pgrx start pg19
     wait_for_ready
     PORT="$(pg_port)"
 }
@@ -86,16 +86,16 @@ cleanup() {
         (cd "$PG_CUBELET_DIR" && cargo pgrx install -c "$PG_CONFIG") >/dev/null 2>&1
     fi
     if [ "$was_running" -eq 0 ]; then
-        cargo pgrx stop pg17 >/dev/null 2>&1
+        cargo pgrx stop pg19 >/dev/null 2>&1
     fi
     exit "$status"
 }
 trap cleanup EXIT
 
-if cargo pgrx status pg17 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -qi "is running"; then
+if cargo pgrx status pg19 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -qi "is running"; then
     was_running=1
 else
-    cargo pgrx start pg17
+    cargo pgrx start pg19
 fi
 wait_for_ready
 PORT="$(pg_port)"

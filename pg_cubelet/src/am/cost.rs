@@ -90,12 +90,11 @@ impl<'a> PlannedPath<'a> {
 /// What [`price`] decided.
 #[derive(Debug, PartialEq)]
 pub(super) enum Priced {
-    /// Never pick this path (`disable_cost`, and on PG18+ a disabled
-    /// node).
+    /// Never pick this path (`disable_cost` and a disabled node).
     Disabled,
     /// An offline index: priced out by cost alone, so with
     /// `enable_seqscan = off` a scan still reaches `ambeginscan`'s
-    /// `55000`, as on PG17.
+    /// `55000`.
     Offline,
     Cost {
         startup: f64,
@@ -193,10 +192,8 @@ pub(super) unsafe extern "C-unwind" fn amcostestimate(
             Priced::Disabled | Priced::Offline => {
                 *index_startup_cost = pg_sys::disable_cost;
                 *index_total_cost = pg_sys::disable_cost;
-                // PG18 counts disabled nodes ahead of cost instead of
-                // adding `disable_cost` for `enable_* = off`: only
-                // this keeps the path behind a disabled seqscan.
-                #[cfg(any(feature = "pg18", feature = "pg19"))]
+                // The planner counts disabled nodes ahead of cost:
+                // only this keeps the path behind a disabled seqscan.
                 if priced == Priced::Disabled {
                     (*path).path.disabled_nodes += 1;
                 }

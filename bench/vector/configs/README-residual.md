@@ -35,7 +35,7 @@ Recorded per point (results JSON `systems.<s>.filtered.<cell>.query_modes.out_re
 1. A pg_cubelet build with the iterative-scan GUCs (`cubelet.iterative_scan`, `cubelet.max_scan_tuples`,
    `cubelet.last_scan_stats()`); the harness refuses to build the index on an older build. Install it as in
    `../README.md` ("Install pg_cubelet"). The 2026-10-07 numbers come from a release Postgres 17.10 (`-O2`, no cassert).
-   pgrx's own PG 17 is a cassert build, 2.5x slower on the 50k smoke and up to 10x on rescore-heavy points: do not
+   pgrx's own PG is a cassert build, 2.5x slower on the 50k smoke and up to 10x on rescore-heavy points: do not
    compare across builds.
 2. The venv, as in `../README.md`.
 3. Dataset: `scripts/download-datasets.sh wikidpr` (5.3 GB download, 3.4 GB `wikidpr_768d_1m.npz`). The k-means and

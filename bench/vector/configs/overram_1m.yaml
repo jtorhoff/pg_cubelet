@@ -1,4 +1,4 @@
-# Search under a memory cap: FP32 hnsw, the FP16 expression index and native, unfiltered k = 10, on the external Postgres 17 of
+# Search under a memory cap: FP32 hnsw, the FP16 expression index and native, unfiltered k = 10, on the external Postgres 19 of
 # box/overram-pg.sh (shared_buffers 1GB, no swap). Each index is built uncapped; hooks.before_measure lowers the unit's MemoryMax to
 # $OVERRAM_CAP before the sweep (page cache included), after_measure lifts it. phase.sh overram_1m runs it with OVERRAM_CAP=infinity
 # (the baseline) and 4G. The first sweep point runs twice: the first pass refills the cache the cap emptied, the second is the one to

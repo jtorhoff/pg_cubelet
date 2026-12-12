@@ -18,14 +18,14 @@ them in Postgres, with no account or network access.
 
 ## Quickstart
 
-**Requirements:** PostgreSQL 17, 18 or 19, superuser access, and [pgvector][pgvector] installed on the
+**Requirements:** PostgreSQL 19, superuser access, and [pgvector][pgvector] installed on the
 server.
 
 Install it one of two ways:
 
 - **From source**: see [Build from source](#build-from-source).
 - **Docker**: the [Dockerfile](Dockerfile) builds the [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector)
-  image with `pg_cubelet` added (Postgres 19 by default, `--build-arg PG_MAJOR=17` or `18` for another):
+  image with `pg_cubelet` added (Postgres 19):
   `docker build -t pg_cubelet .`, then `docker run -d -e POSTGRES_PASSWORD=secret pg_cubelet`
   (add `-c shared_preload_libraries=pg_cubelet` for the background maintenance worker).
 
@@ -58,7 +58,7 @@ pass its path to `--pg-config`).
 git clone https://github.com/jtorhoff/pg_cubelet.git
 cd pg_cubelet/pg_cubelet
 cargo install cargo-pgrx --version 0.20.1 --locked
-cargo pgrx init --pg17 "$(which pg_config)"   # --pg18/--pg19 for PostgreSQL 18/19
+cargo pgrx init --pg19 "$(which pg_config)"
 cargo pgrx install --release                  # builds and installs into that Postgres
 ```
 

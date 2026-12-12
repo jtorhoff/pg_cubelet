@@ -11,7 +11,8 @@ laptop Docker VM; the local smoke check only verified that the mechanics
 ## What was verified locally (2026-09-09, local macOS)
 
 - Docker ran in a local Linux VM (2 CPU, 2 GB RAM, 10 GB disk).
-- Pulled `pgvector/pgvector:pg17` (official image, pgvector preinstalled).
+- Pulled `pgvector/pgvector:pg17` (official image, pgvector preinstalled; the
+  commands below now use `pg19`).
 - Ran it memory-capped (`--memory=512m --memory-swap=512m`, no swap headroom)
   with `bench/vector/overram/postgresql.overram.conf` mounted in as the *entire*
   config (`-c config_file=...`), confirming:
@@ -38,7 +39,7 @@ docker run -d --name bench-overram-smoke \
   -e POSTGRES_PASSWORD=bench -e POSTGRES_USER=bench -e POSTGRES_DB=bench \
   -v "$(pwd)/postgresql.overram.conf:/etc/postgresql/postgresql.conf:ro" \
   -p 55432:5432 \
-  pgvector/pgvector:pg17 postgres -c config_file=/etc/postgresql/postgresql.conf
+  pgvector/pgvector:pg19 postgres -c config_file=/etc/postgresql/postgresql.conf
 ```
 
 ## Why not the real experiment here
