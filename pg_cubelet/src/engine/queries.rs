@@ -831,7 +831,11 @@ fn read(
                         malformed.message(&format!(
                             "a query in \"{table}\""
                         )),
-                        "Remove the row, or re-embed it.",
+                        &format!(
+                            "Re-embed or delete the row; rows of \
+                             another width: SELECT * FROM {table} \
+                             WHERE vector_dims({col}) <> {dim}"
+                        ),
                     ));
                     return;
                 }

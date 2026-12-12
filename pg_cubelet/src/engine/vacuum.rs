@@ -36,7 +36,7 @@
 //!
 //! ## `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` — the decision
 //!
-//! **Verdict (re-affirmed once local `aminsert` became real): still
+//! **Verdict (re-affirmed once `aminsert` became real): still
 //! rejected.** Postgres's own `validate_index()` (`index.c`, the
 //! second phase of a concurrent index build) enumerates every TID
 //! *currently in the new index* by calling `index_bulk_delete` — i.e.
@@ -45,9 +45,9 @@
 //! tuplesort, to diff against the heap and find rows the concurrent
 //! build's snapshot window missed. [`bulk_delete`]'s sweep
 //! already visits and reports every live TID to its callback
-//! unconditionally, so a clustered (non-flat) local-mode
+//! unconditionally, so a clustered (non-flat)
 //! index's enumeration half of that protocol works for free, and
-//! local `aminsert` could serve the catch-up inserts. Two holes keep
+//! `aminsert` could serve the catch-up inserts. Two holes keep
 //! the rejection in place regardless:
 //! 1. A FLAT (small-N bootstrap) index stores no TIDs at all, so the
 //!    enumerate-and-diff protocol degenerates: `validate_index` sees
@@ -239,7 +239,7 @@ fn sweep_page(
     dead: &mut u64,
 ) -> pg_sys::BlockNumber {
     // Exclusive from the start (not share-then-upgrade): this may
-    // need to rewrite the page it just read. Local `aminsert` is a
+    // need to rewrite the page it just read. `aminsert` is a
     // real concurrent writer (VACUUM's ShareUpdateExclusiveLock does
     // NOT block RowExclusiveLock inserts): the per-page exclusive
     // buffer lock is what serializes the two — each page rewrite

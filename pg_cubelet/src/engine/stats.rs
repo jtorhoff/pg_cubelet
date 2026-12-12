@@ -18,7 +18,7 @@
 //!
 //! ## Accuracy limits (documented, not hidden)
 //! - Counts are frozen at build time; both churn directions can drift
-//!   them. **Inserts**: every local `aminsert` bumps the metapage's
+//!   them. **Inserts**: every `aminsert` bumps the metapage's
 //!   `inserted_since_build` counter, and
 //!   [`FilterStats::estimate_fraction`] divides by `total +
 //!   uncounted_inserts` — the true fraction's LOWER bound (an

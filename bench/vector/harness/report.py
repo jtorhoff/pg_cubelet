@@ -251,7 +251,7 @@ def render(results: dict) -> str:
             # columns with blanks: the number is
             # maintenance_seconds_total (vacuum + drop + full rebuild,
             # counted fully), not a vacuum time alone.
-            lines.append("**REINDEX-shaped protocol** (local mode's `aminsert` is a hard-stub ERROR -- "
+            lines.append("**REINDEX-shaped protocol** (written when `aminsert` was a hard-stub ERROR, pre-0.8 -- "
                          "see `churn.py:run_churn_pg_cubelet_native`'s docstring): each cycle's mutations "
                          "only reach the index via a full rebuild, an HONEST comparability "
                          "difference from pgvector's in-place churn above, not a like-for-like one.")

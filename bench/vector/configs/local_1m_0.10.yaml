@@ -1,4 +1,4 @@
-# Unfiltered local engines at wiki_dpr 1M x 768d for pg_cubelet 0.10.0: the systems and knob grids of
+# Unfiltered engines at wiki_dpr 1M x 768d for pg_cubelet 0.10.0: the systems and knob grids of
 # local_1m.yaml (the 0.9.0 box run) for hnsw, ivfflat and the exact scan, and the 0.10.0 native engine with its CALIBRATED defaults.
 # Native (0.10): the build calibrates the probe count and the rescore pool, so `rescore_multiplier` 0 and `scan_fraction` 0.0 are "no override":
 # that row is the shipped default. scan_fraction values are (L - 0.4) / 1000 for L lists (the engine probes ceil(fraction x n_lists)).

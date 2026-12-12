@@ -56,7 +56,7 @@
 //! the record commits the link.
 //!
 //! ## Stats staleness (the drift story)
-//! Every local insert bumps `inserted_since_build` in the metapage —
+//! Every insert bumps `inserted_since_build` in the metapage —
 //! its own one-page GenericXLog record, deliberately ORDERED BEFORE
 //! the list append (and after all validation, so an erroring insert
 //! bumps nothing): a crash between bump and append leaves the counter

@@ -83,7 +83,7 @@ fn am_build_and_scan_recall_smoke() {
          (embedding vector_l2_ops) WITH (seed = 42, \
          rescore_multiplier = 10)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     let num_queries = 20;
     let mut total_recall = 0.0;
@@ -131,7 +131,7 @@ fn am_scan_results_are_sorted_by_true_distance() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
          seed = 7)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     let query = &vectors[123];
     let sql = format!(
@@ -207,7 +207,7 @@ fn am_small_n_bootstrap_is_exact() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     for qi in 0..10 {
         let query = &vectors[qi * 40];
@@ -237,7 +237,7 @@ fn am_empty_table_scan_returns_nothing() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index on an empty table");
+    .expect("create pg_cubelet index on an empty table");
 
     let count = Spi::get_one::<i64>(&format!(
         r#"
@@ -289,7 +289,7 @@ fn am_null_vectors_are_skipped() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     let returned: Vec<i64> =
         nearest_ids(table, &vectors[0], 100, false);
@@ -319,10 +319,10 @@ fn am_reindex_rebuilds_and_still_scans_correctly() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     Spi::run(&format!("REINDEX INDEX {table}_idx"))
-        .expect("REINDEX a local-mode pg_cubelet index");
+        .expect("REINDEX a pg_cubelet index");
 
     let query = &vectors[7];
     let exact: std::collections::HashSet<i64> =
@@ -371,7 +371,7 @@ fn am_query_dimension_mismatch_errors() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     Spi::run("SET enable_seqscan = OFF").expect("disable seqscan");
     Spi::run("SET cubelet.am_enabled = on")
@@ -444,7 +444,7 @@ fn am_dir_cache_reindex_staleness_canary() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
          seed = 7, rescore_multiplier = 100)"
     ))
-    .expect("create clustered local index");
+    .expect("create clustered index");
 
     Spi::run("SET cubelet.scan_fraction = 1.0")
         .expect("probe every list");
@@ -517,7 +517,7 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index on an unlogged table");
+    .expect("create pg_cubelet index on an unlogged table");
 
     let init_size = Spi::get_one::<i64>(&format!(
         "SELECT pg_relation_size('{table}_idx'::REGCLASS, 'init')"
@@ -567,7 +567,7 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
 /// Postgres's own (unrelated, and already-covered-elsewhere)
 /// dead-tuple determination. Proof it worked: after the sweep,
 /// querying with a "dead"-marked row's own vector as the search
-/// query no longer finds that row via the local-mode AM
+/// query no longer finds that row via the AM
 /// (structurally impossible if its list-page entry is gone — not
 /// a recall statistic), while a forced seqscan over the
 /// still-fully-live heap still finds it.
@@ -598,7 +598,7 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
          seed = 17)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     // Every 100th row, marked dead below — scattered across the
     // dataset (not one list), so this also exercises the

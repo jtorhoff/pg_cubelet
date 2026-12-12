@@ -233,7 +233,7 @@ fn am_filtered_mode_l_is_exact_at_low_selectivity() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 21)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -326,7 +326,7 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 33)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
 
     assert_filtered_plan_uses_index(
         table,
@@ -428,7 +428,7 @@ fn am_filtered_scan_fraction_ramp_improves_recall() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 101, n_lists = {n_lists})"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
 
     // Reproduces precisely what pre-fix
     // `resolve_nprobe`/`effective_nprobe` would have used
@@ -535,7 +535,7 @@ fn am_filtered_mode_boundary_and_force_override() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 44)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
 
     let query = &vectors[123];
     let run = |k: usize| {
@@ -629,7 +629,7 @@ fn am_filtered_text_filter_matches_exactly_with_recheck() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 55)"
     ))
-    .expect("create text-filtered local index");
+    .expect("create text-filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -723,7 +723,7 @@ fn am_filtered_null_filter_values() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 66)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -794,7 +794,7 @@ fn am_filtered_flat_bootstrap_is_exact() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops, tenant)"
     ))
-    .expect("create flat filtered local index");
+    .expect("create flat filtered index");
 
     assert_filtered_plan_uses_index(
         table,
@@ -850,7 +850,7 @@ fn am_filtered_vacuum_sweep_preserves_filter_values() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 88)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -979,7 +979,7 @@ fn am_filtered_keys_only_query_never_uses_the_pg_cubelet_index() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 99)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
 
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
@@ -1059,7 +1059,7 @@ fn am_filtered_index_unfiltered_scan_matches_plain_index() {
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
              {cols} WITH (small_n_threshold = 100, seed = 111)"
         ))
-        .expect("create local index");
+        .expect("create index");
     };
     mk("am_unfilt_plain", false);
     mk("am_unfilt_filt", true);

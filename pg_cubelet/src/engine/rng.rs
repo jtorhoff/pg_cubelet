@@ -1,5 +1,5 @@
 //! A tiny, dependency-free, deterministic PRNG used everywhere the
-//! local engine needs reproducible randomness (the RaBitQ rotation's
+//! engine needs reproducible randomness (the RaBitQ rotation's
 //! signs and permutations — [`crate::engine::rotation`] — the query
 //! rounding offsets — [`crate::engine::rabitq`] — and k-means
 //! sampling/initialization — [`crate::engine::kmeans`]): each must

@@ -1,4 +1,4 @@
-//! Sample-based k-means for the local engine's IVF partitioning.
+//! Sample-based k-means for the engine's IVF partitioning.
 //! Defaults cited to Jégou et al.'s IVF (as popularized by Faiss's
 //! `IndexIVFFlat`/`Clustering` defaults):
 //! - sample size = `min(100_000, N)` training points.

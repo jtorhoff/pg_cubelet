@@ -52,7 +52,10 @@ fn catalog_lookups_skip_a_dropped_column() {
         crate::catalog::resolve_table_name(relid),
         Some(("public".to_string(), "cat_drop".to_string()))
     );
-    assert!(crate::catalog::has_select_privilege(relid));
+    assert_eq!(
+        crate::catalog::has_select_privilege(relid),
+        Some(true)
+    );
     assert!(crate::catalog::pgvector_namespace().is_ok());
 
     run_sql(
@@ -78,13 +81,14 @@ fn catalog_lookups_skip_a_dropped_column() {
     run_sql("SET ROLE cat_reader");
     let readable = crate::catalog::has_select_privilege(relid);
     run_sql("RESET ROLE");
-    assert!(!readable);
+    assert_eq!(readable, Some(false));
     run_sql("GRANT SELECT ON cat_drop TO cat_reader");
     run_sql("SET ROLE cat_reader");
     let readable = crate::catalog::has_select_privilege(relid);
     run_sql("RESET ROLE");
-    assert!(readable);
+    assert_eq!(readable, Some(true));
 
     run_sql("DROP TABLE cat_drop");
     assert_eq!(crate::catalog::resolve_table_name(relid), None);
+    assert_eq!(crate::catalog::has_select_privilege(relid), None);
 }

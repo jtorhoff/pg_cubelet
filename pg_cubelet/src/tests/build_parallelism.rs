@@ -181,7 +181,7 @@ fn am_parallel_build_recall_smoke() {
          (embedding vector_l2_ops) WITH (seed = 43, \
          rescore_multiplier = 10)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
     Spi::run("RESET cubelet.build_parallelism")
         .expect("restore default");
 

@@ -342,7 +342,24 @@ fn require_readable(
     func: &str,
 ) {
     let table_relid = pg::index_table(idx.oid());
-    if !crate::catalog::has_select_privilege(table_relid) {
+    let Some(readable) =
+        crate::catalog::has_select_privilege(table_relid)
+    else {
+        errors::SqlError::new(
+            PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE,
+            format!(
+                "{func}: the table of \"{}\" was dropped meanwhile",
+                idx.name()
+            ),
+        )
+        .hint(format!(
+            "check the index still exists: SELECT \
+             '{}'::pg_catalog.regclass",
+            idx.name()
+        ))
+        .raise()
+    };
+    if !readable {
         errors::no_privilege(format!(
             "{func}: insufficient privilege — SELECT on \"{}\"'s \
              underlying table is required",

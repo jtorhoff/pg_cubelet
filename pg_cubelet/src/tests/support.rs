@@ -432,7 +432,7 @@ fn expect_ddl_error(
     });
 }
 
-/// `cubelet.last_scan_mode()` — which local scan path the most
+/// `cubelet.last_scan_mode()` — which scan path the most
 /// recent scan in this backend ran ('none'/'flat'/'h'/'l').
 fn last_scan_mode() -> String {
     Spi::get_one::<String>("SELECT cubelet.last_scan_mode()")
@@ -783,7 +783,7 @@ fn recall_of(
 }
 
 /// `(id, embedding, tenant)` rows over `vectors` (`tenant = row %
-/// n_tenants`) behind a plain local pg_cubelet index: `tenant =
+/// n_tenants`) behind a plain pg_cubelet index: `tenant =
 /// k` is a residual qual that no index key can carry, so the
 /// executor applies it after the AM hands a row back.
 fn build_residual_table(
@@ -811,7 +811,7 @@ fn build_residual_table(
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
          {index_with})"
     ))
-    .expect("create local index");
+    .expect("create index");
 }
 
 /// [`assert_filtered_plan_uses_index`]'s residual twin: the
@@ -900,7 +900,7 @@ fn scan_stats() -> ScanStats {
 }
 
 /// Builds a flat (small-N bootstrap — every count here is well
-/// below the default `small_n_threshold` of 10_000) local
+/// below the default `small_n_threshold` of 10_000)
 /// pg_cubelet index on `table` with `n_build` rows, then
 /// inserts `n_extra` more via ordinary `INSERT` (exercising
 /// `insert_row`'s `inserted_since_build` bump,
@@ -933,7 +933,7 @@ fn build_index_with_drift(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
     insert_more_vectors(table, &vectors, n_build, n_build + n_extra);
     vectors
 }

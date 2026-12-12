@@ -879,7 +879,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                                               n_rows)
             if churn_system.kind == "pg_cubelet_native":
                 # REINDEX-shaped protocol, not `run_churn`'s in-place live-index
-                # churn -- local mode's aminsert is a hard-stub ERROR, so churn's
+                # churn -- written when aminsert was a hard-stub ERROR (pre-0.8), so churn's
                 # mutations can only reach the index via a full rebuild (see
                 # `churn_mod.run_churn_pg_cubelet_native`'s own docstring for the
                 # honest-comparability note this is; the rebuild time is

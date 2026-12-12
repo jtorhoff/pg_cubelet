@@ -1,4 +1,4 @@
-//! On-disk layout math for the local engine's page kinds, shared by
+//! On-disk layout math for the engine's page kinds, shared by
 //! `build.rs` (writer), `insert.rs` and `vacuum.rs` (rewriters), and
 //! `scan` (reader) so they can never disagree about offsets. No
 //! page kind uses Postgres's line-pointer/ item mechanism

@@ -624,7 +624,7 @@ drill_mid_scan() {
 # clustered index again.
 # ---------------------------------------------------------------------------
 drill_unlogged() {
-    record D4_UNLOGGED RUNNING "UNLOGGED table + local index; crash must reset to a valid EMPTY index"
+    record D4_UNLOGGED RUNNING "UNLOGGED table + cubelet index; crash must reset to a valid EMPTY index"
     leg_precheck D4_UNLOGGED || return
     local table=crash4 n=20000 dim=32 nclust=40
 
@@ -866,14 +866,14 @@ CONF
 }
 
 # ---------------------------------------------------------------------------
-# D7: kill mid-insert-batch (local aminsert). A long AUTOCOMMIT batch of
-# single-row INSERTs against a clustered local index -- each insert is its
+# D7: kill mid-insert-batch (aminsert). A long AUTOCOMMIT batch of
+# single-row INSERTs against a clustered index -- each insert is its
 # own transaction, so the kill leaves a committed prefix and an uncommitted
 # (or never-run) tail. After restart: committed inserts must have replayed
 # into the index (each self-findable through an index scan), the one insert
 # possibly in flight at kill time must be all-or-nothing, and a follow-up
 # VACUUM + scans must work over insert-written/extended pages. Also asserts
-# the CIC verdict (CREATE INDEX CONCURRENTLY stays rejected for local mode)
+# the CIC verdict (CREATE INDEX CONCURRENTLY stays rejected)
 # here, since CIC can't run inside a #[pg_test]'s enclosing transaction.
 # ---------------------------------------------------------------------------
 drill_insert_batch() {
@@ -894,7 +894,7 @@ drill_insert_batch() {
     local cic_out
     cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops)" 2>&1)"
     if [ $? -eq 0 ]; then
-        record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY unexpectedly SUCCEEDED against local mode (the documented rejection is gone)"
+        record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY unexpectedly SUCCEEDED (the documented rejection is gone)"
         return
     fi
     if ! echo "$cic_out" | grep -q "not supported for a local-mode pg_cubelet index"; then

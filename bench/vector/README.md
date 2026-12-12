@@ -367,7 +367,7 @@ denominators for the filtered-search claims).
   substitute. (Stale since 0.8.0: the engine now has an incremental `aminsert`,
   `engine/insert`; the protocol below was written for an earlier engine
   and was not re-validated.)
-  Local mode's `aminsert` is a hard-stub `ERROR` (no
+  The engine's `aminsert` was a hard-stub `ERROR` then (no
   incremental insert yet), so ANY `INSERT`/vector-column `UPDATE` raises
   while this system's index exists on the table -- churn can only reach the
   index via a full rebuild. Per cycle: `VACUUM` (measured; reclaims already-

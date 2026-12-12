@@ -49,7 +49,7 @@ pub(super) struct MetaPageV2Raw {
     /// [`INVALID_BLOCK`](super::INVALID_BLOCK) when `is_flat` (no
     /// clustering at all).
     pub(super) centroid_dir_start: u32,
-    /// Rows appended by local `aminsert` since the last `ambuild` —
+    /// Rows appended by `aminsert` since the last `ambuild` —
     /// the stats-staleness counter (the "appended-since-build" drift
     /// metric). Updated in place via
     /// [`bump_inserted_on_page`](super::bump_inserted_on_page), read

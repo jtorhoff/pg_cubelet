@@ -71,7 +71,7 @@ fn maintain_errors_carry_sqlstate_and_hint() {
                 (embedding vector_l2_ops)
         "#,
     )
-    .expect("create a local index");
+    .expect("create an index");
 
     let error = sql_error(
         r#"
@@ -136,5 +136,29 @@ fn a_malformed_vector_datum_is_refused() {
             &["the vector is malformed"],
         );
         assert_sql_hint(&error, "fix it");
+
+        // A row's malformed vector names the SQL to find it.
+        run_sql("CREATE TABLE err_malformed (id int)");
+        let table = crate::pg::relation_oid(
+            "err_malformed",
+            crate::pg::schema_oid("public").expect("public"),
+        )
+        .expect("table");
+        let tid = *pgrx::itemptr::new_item_pointer(0, 1);
+        let error = error_of(|| {
+            let malformed =
+                crate::vector::parse(datum(4)).unwrap_err();
+            crate::engine::heap::malformed_at(table, tid, malformed);
+        });
+        assert_sql_error(
+            &error,
+            "22000",
+            &["heap tuple (0,1) of public.err_malformed is \
+               malformed"],
+        );
+        assert_sql_hint(
+            &error,
+            "SELECT * FROM public.err_malformed WHERE ctid = '(0,1)'",
+        );
     }
 }

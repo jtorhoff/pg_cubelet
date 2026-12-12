@@ -1,7 +1,7 @@
 //! Exact distance/similarity math shared by k-means training,
 //! exact-rescore, and the small-N bootstrap's brute-force scan.
 //! Sign/scale conventions match pgvector's own operators exactly (not
-//! just "some sensible distance") since the tests compare the local
+//! just "some sensible distance") since the tests compare the
 //! engine's output order/values against `ORDER BY col <-> $1` etc.
 //! run straight through pgvector:
 //! - `vector_l2_ops` (`<->`): Euclidean distance,

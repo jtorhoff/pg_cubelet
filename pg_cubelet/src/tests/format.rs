@@ -316,7 +316,7 @@ fn scan_cached_directory_rejects_oversized_n_entries() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
          seed = 81)"
     ))
-    .expect("create clustered local pg_cubelet index");
+    .expect("create clustered pg_cubelet index");
 
     let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
         "SELECT '{table}_idx'::REGCLASS::OID"
@@ -393,7 +393,7 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 10, seed = 82)"
     ))
-    .expect("create filtered clustered local index");
+    .expect("create filtered clustered index");
 
     let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
         "SELECT '{table}_idx'::REGCLASS::OID"
@@ -477,7 +477,7 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
          seed = 84, n_lists = 1)"
     ))
-    .expect("create single-list clustered local pg_cubelet index");
+    .expect("create single-list clustered pg_cubelet index");
 
     let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
         "SELECT '{table}_idx'::REGCLASS::OID"
@@ -641,7 +641,7 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
          seed = 85)"
     ))
-    .expect("create clustered local pg_cubelet index");
+    .expect("create clustered pg_cubelet index");
 
     Spi::run("SET enable_seqscan = OFF").expect("disable seqscan");
     Spi::run("SET cubelet.am_enabled = on")

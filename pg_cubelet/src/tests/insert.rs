@@ -1,5 +1,5 @@
 // =========================================================================
-// Local aminsert (`engine::insert`).
+// aminsert (`engine::insert`).
 // =========================================================================
 
 /// The metapage's `inserted_since_build` counter, read raw off
@@ -78,7 +78,7 @@ fn am_insert_then_scan_finds_inserted_rows() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
          seed = 61)"
     ))
-    .expect("create clustered local index");
+    .expect("create clustered index");
     assert_eq!(meta_inserted_since_build(&format!("{table}_idx")), 0);
 
     for (i, v) in vectors[n..].iter().enumerate() {
@@ -159,7 +159,7 @@ fn am_insert_null_vector_skipped() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
          seed = 62)"
     ))
-    .expect("create clustered local index");
+    .expect("create clustered index");
 
     Spi::run(&format!(
         r#"
@@ -209,7 +209,7 @@ fn am_insert_flat_mode_and_reindex_transition() {
          (embedding vector_l2_ops) WITH (small_n_threshold = \
          {threshold}, seed = 63)"
     ))
-    .expect("create flat local index");
+    .expect("create flat index");
     let is_flat = |index: &str| -> i64 {
         Spi::get_one::<i64>(&format!(
             r#"
@@ -309,7 +309,7 @@ fn am_insert_chain_extension_stays_exact() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
          seed = 64, n_lists = 1)"
     ))
-    .expect("create 1-list local index");
+    .expect("create 1-list index");
 
     let blocks = |index: &str| -> i64 {
         Spi::get_one::<i64>(&format!(
@@ -393,7 +393,7 @@ fn am_insert_filtered_v3_pages() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 65)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
 
     // Three inserts: tenant 7, tenant 8, and a NULL tenant.
     for (offset, tenant_sql) in [(0usize, "7"), (1, "8"), (2, "NULL")]
@@ -511,7 +511,7 @@ fn am_insert_then_vacuum_sweep_interop() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
          seed = 66)"
     ))
-    .expect("create clustered local index");
+    .expect("create clustered index");
     for (i, v) in vectors[n..].iter().enumerate() {
         Spi::run(&format!(
             r#"
@@ -637,7 +637,7 @@ fn am_insert_staleness_biases_mode_selection_toward_l() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 67)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("3% threshold");
 
@@ -715,7 +715,7 @@ fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
          seed = 68, n_lists = 2)"
     ))
-    .expect("create 2-list local index");
+    .expect("create 2-list index");
 
     // Surgery: entry 1 becomes an EMPTY list whose centroid sits
     // at a far-off point Q no real data is near —

@@ -154,8 +154,10 @@ pub(crate) fn resolve_table_name(
 /// Whether `current_user` has been granted `SELECT` on `relid`: the
 /// bar the read-only maintenance surface (`cubelet.index_drift`,
 /// `index_calibration`) holds a caller to, since it reads the index
-/// outside the executor's ACL check. Raises 42P01 for a relation
-/// dropped meanwhile.
-pub(crate) fn has_select_privilege(relid: pg_sys::Oid) -> bool {
+/// outside the executor's ACL check. `None` for a relation dropped
+/// meanwhile.
+pub(crate) fn has_select_privilege(
+    relid: pg_sys::Oid
+) -> Option<bool> {
     pg::can_select(relid)
 }

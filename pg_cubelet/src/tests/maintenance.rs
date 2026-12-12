@@ -1,5 +1,5 @@
 // =========================================================================
-// Worker-driven maintenance for the local engine
+// Worker-driven maintenance for the engine
 // (`maintain.rs`) — drift metric, schedule_maintenance, and
 // auto_maintain-gated REINDEX. `crate::maintain::run_round` is
 // called directly (Rust-internal — no SQL surface).
@@ -431,7 +431,7 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
         "CREATE INDEX maint_park_case_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
     insert_more_vectors(&table, &vectors, 1000, 1300);
     let index = format!("{schema}.maint_park_case_idx");
     Spi::run(&format!("ALTER TABLE {table} OWNER TO {owner_role}"))

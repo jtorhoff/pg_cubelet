@@ -31,7 +31,7 @@ fn maintenance_schedule_maintenance_requires_table_ownership() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     let role = "maint_non_owner";
     Spi::run(&format!("CREATE ROLE {role}")).expect("create role");
@@ -121,7 +121,7 @@ fn maintenance_index_drift_requires_select_privilege() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     let role = "maint_drift_no_select";
     Spi::run(&format!("CREATE ROLE {role}")).expect("create role");
@@ -177,7 +177,7 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create local pg_cubelet index");
+    .expect("create pg_cubelet index");
 
     let role = "maint_drift_with_select";
     Spi::run(&format!("CREATE ROLE {role}")).expect("create role");
@@ -294,7 +294,7 @@ fn metapage_read_rejects_corrupt_n_lists() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
          seed = 83)"
     ))
-    .expect("create clustered local pg_cubelet index");
+    .expect("create clustered pg_cubelet index");
 
     let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
         "SELECT '{table}_idx'::REGCLASS::OID"

@@ -2,7 +2,7 @@
 //! `10_000 * cpu_operator_cost`, which forced every native-index
 //! test/benchmark to lean on the `enable_seqscan = off` crutch.
 //!
-//! ## The model (local, clustered)
+//! ## The model (clustered)
 //! Derived from the measured 768-d cost structure (`p50 ≈ 1ms +
 //! 27.6µs × rescore_pool`, the code pass cheap, heap-rescore TOAST
 //! fetches dominant), but PARAMETERIZED in the planner's own cost
@@ -32,7 +32,7 @@
 //! - per-candidate CPU: `pool × (cpu_operator_cost +
 //!   cpu_tuple_cost)`.
 //!
-//! ## The model (local, flat / small-N bootstrap)
+//! ## The model (flat / small-N bootstrap)
 //! A flat scan reads every live heap tuple and computes exact
 //! distances — the same work as the seqscan+top-N-sort plan, minus
 //! the sort, plus AM dispatch overhead, with no early-exit advantage.
@@ -43,7 +43,7 @@
 //! explicit forcing lever tests use to exercise the flat path itself.
 //!
 //! ## Insert-path pricing
-//! A clustered local `aminsert` currently costs **2 GenericXLog WAL
+//! A clustered `aminsert` currently costs **2 GenericXLog WAL
 //! records** (the `inserted_since_build` bump on block 0, then the
 //! list append) plus **one exclusive block-0 buffer lock acquisition
 //! per insert** — block 0 is a cluster-wide serialization point under

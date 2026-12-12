@@ -237,7 +237,7 @@ unsafe extern "C-unwind" fn aminsert(
     values: *mut pg_sys::Datum,
     isnull: *mut bool,
     heap_tid: pg_sys::ItemPointer,
-    _heap: pg_sys::Relation,
+    heap: pg_sys::Relation,
     _check_unique: pg_sys::IndexUniqueCheck::Type,
     _index_unchanged: bool,
     _index_info: *mut pg_sys::IndexInfo,
@@ -254,9 +254,24 @@ unsafe extern "C-unwind" fn aminsert(
         let decode = || {
             let vector = crate::vector::parse(*values)
                 .unwrap_or_else(|malformed| {
+                    let table = crate::pg::relation_name(
+                        (*heap).rd_id,
+                    )
+                    .map_or_else(
+                        || "the table".to_string(),
+                        |(schema, name)| {
+                            pgrx::spi::quote_qualified_identifier(
+                                schema, name,
+                            )
+                        },
+                    );
                     malformed.raise(
                         "the inserted vector",
-                        "insert a value of pgvector's vector type",
+                        format!(
+                            "insert a pgvector value, e.g. INSERT \
+                             INTO {table} (...) VALUES \
+                             ('[1,2,3]'::vector)"
+                        ),
                     )
                 });
             let filter =

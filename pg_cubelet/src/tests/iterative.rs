@@ -77,7 +77,7 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 23)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -379,7 +379,7 @@ fn am_iterative_scan_rescan_starts_fresh() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 205)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
     set_iterative_scan("relaxed_order");
@@ -531,7 +531,7 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 206, rescore_multiplier = 10)"
     ))
-    .expect("create text-filtered local index");
+    .expect("create text-filtered index");
     Spi::run("SET cubelet.force_scan_mode = 'h'").expect("force h");
 
     let where_sql = "tenant = 'lbl-1' AND grp = 7";
@@ -664,7 +664,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 21)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
     for tenant in [0usize, 42, 99] {
@@ -713,7 +713,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create flat local index");
+    .expect("create flat index");
     let exact =
         ranked_rows(table, "tenant = 3", &vectors[3], 100, true);
     assert_eq!(exact.len(), 30);

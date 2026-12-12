@@ -29,7 +29,7 @@ fn auto_table(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH ({index_with})"
     ))
-    .expect("create local index");
+    .expect("create index");
 }
 
 /// At the defaults a `LIMIT` above the rescore pool is filled
@@ -980,7 +980,7 @@ fn am_iterative_scan_deepens_under_a_pushed_key() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 207, rescore_multiplier = 1)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     set_iterative_scan("relaxed_order");
 
     let ids = filtered_nearest_ids(
@@ -1348,7 +1348,7 @@ fn am_iterative_scan_walks_past_probe_steps_the_pushed_key_empties() {
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
          = 100, seed = 208)"
     ))
-    .expect("create filtered local index");
+    .expect("create filtered index");
     Spi::run("SET cubelet.scan_fraction = 0.1")
         .expect("set scan_fraction");
     Spi::run("SET cubelet.force_scan_mode = 'h'")

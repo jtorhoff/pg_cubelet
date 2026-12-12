@@ -320,17 +320,21 @@ pub(crate) fn extension_schema(name: &str) -> Option<pg_sys::Oid> {
     (schema != pg_sys::InvalidOid).then_some(schema)
 }
 
-/// Whether the calling role may `SELECT` from `relid`; Postgres
-/// raises if there is no such relation.
-pub(crate) fn can_select(relid: pg_sys::Oid) -> bool {
-    // SAFETY: an ACL check by OID.
-    unsafe {
-        pg_sys::pg_class_aclcheck(
+/// Whether the calling role may `SELECT` from `relid`, `None` for a
+/// relation dropped meanwhile.
+pub(crate) fn can_select(relid: pg_sys::Oid) -> Option<bool> {
+    let mut is_missing = false;
+    // SAFETY: an ACL check by OID; `is_missing` makes a missing
+    // relation a result, not an error.
+    let result = unsafe {
+        pg_sys::pg_class_aclcheck_ext(
             relid,
             pg_sys::GetUserId(),
             pg_sys::ACL_SELECT as pg_sys::AclMode,
-        ) == pg_sys::AclResult::ACLCHECK_OK
-    }
+            &mut is_missing,
+        )
+    };
+    (!is_missing).then_some(result == pg_sys::AclResult::ACLCHECK_OK)
 }
 
 /// The `relkind` of `relid` (`'\0'` if none).

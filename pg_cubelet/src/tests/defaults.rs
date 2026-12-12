@@ -116,7 +116,7 @@ fn defaults_against_the_090_defaults(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding {opclass}) WITH (seed = 42)"
     ))
-    .expect("create local index");
+    .expect("create index");
 
     let meta = index_meta(&format!("{table}_idx"));
     assert!(meta.calibrated(), "20,000 rows are calibrated");
@@ -280,7 +280,7 @@ fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
              (embedding vector_l2_ops, tenant) WITH (seed = 11)"
         ))
-        .expect("create filtered local index");
+        .expect("create filtered index");
         let meta = index_meta(&format!("{table}_idx"));
         assert_eq!(meta.rescore_multiplier, 0);
         assert!(meta.calibrated());
@@ -371,7 +371,7 @@ fn am_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (seed = 13)"
     ))
-    .expect("create local index");
+    .expect("create index");
     let meta = index_meta(&format!("{table}_idx"));
     let wheres: Vec<String> = (0..n_queries)
         .map(|qi| format!("grp = {}", qi % 10))
@@ -474,7 +474,7 @@ fn create_index_notices(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
              (embedding vector_cosine_ops)"
         ))
-        .expect("create local index");
+        .expect("create index");
     });
     reports
 }

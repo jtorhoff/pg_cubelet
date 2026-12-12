@@ -1,4 +1,4 @@
-# Unfiltered local engines at wiki_dpr 1M x 768d: pgvector hnsw and ivfflat, pg_cubelet native, forced exact seqscan.
+# Unfiltered engines at wiki_dpr 1M x 768d: pgvector hnsw and ivfflat, pg_cubelet native, forced exact seqscan.
 # recall@10 and recall@100 against exact ground truth, latency p50/p95/p99 and QPS at 1, 4 and 16 clients, build time, index
 # size. Same artifact, seed, k-means and ground-truth caches as configs/residual-c1.yaml (dataset key real_fd937e5862449934).
 # configs/full_1m.yaml is the 2026-09 synthetic run (hnsw and

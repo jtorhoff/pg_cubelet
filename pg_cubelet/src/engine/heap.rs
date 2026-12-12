@@ -294,7 +294,11 @@ impl Row<'_> {
             // SAFETY: the vector column holds a `vector` (module
             // docs).
             unsafe { crate::vector::parse(datum) }.unwrap_or_else(
-                |malformed| malformed_at(self.tid(), malformed),
+                |malformed| {
+                    // SAFETY: the slot holds a row (`SeqScan::next`).
+                    let table = unsafe { (*self.slot).tts_tableOid };
+                    malformed_at(table, self.tid(), malformed)
+                },
             )
         })
     }
@@ -315,6 +319,7 @@ impl Row<'_> {
 /// One row the build's scan hands over: the index columns' values,
 /// the vector first, then the optional filter column.
 pub(crate) struct BuildRow<'a> {
+    table: pg_sys::Oid,
     tid: pg_sys::ItemPointerData,
     values: &'a [pg_sys::Datum],
     isnull: &'a [bool],
@@ -337,7 +342,9 @@ impl BuildRow<'_> {
         self.column(0).map(|datum| {
             // SAFETY: index column 1 is a `vector` (`am::ambuild`).
             unsafe { crate::vector::parse(datum) }.unwrap_or_else(
-                |malformed| malformed_at(self.tid, malformed),
+                |malformed| {
+                    malformed_at(self.table, self.tid, malformed)
+                },
             )
         })
     }
@@ -354,15 +361,27 @@ impl BuildRow<'_> {
     }
 }
 
-/// 22000 for a malformed vector in the row at `tid`.
-fn malformed_at(
+/// 22000 for a malformed vector in the row at `tid` of `table`.
+pub(crate) fn malformed_at(
+    table: pg_sys::Oid,
     tid: pg_sys::ItemPointerData,
     malformed: crate::vector::Malformed,
 ) -> ! {
     let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
+    let table = crate::pg::relation_name(table).map_or_else(
+        || format!("relation {}", table.to_u32()),
+        |(schema, name)| {
+            pgrx::spi::quote_qualified_identifier(schema, name)
+        },
+    );
     malformed.raise(
-        &format!("the vector at heap tuple ({block},{offset})"),
-        format!("fix or delete the row at ({block},{offset})"),
+        &format!(
+            "the vector at heap tuple ({block},{offset}) of {table}"
+        ),
+        format!(
+            "inspect the row, then fix or delete it: SELECT * FROM \
+             {table} WHERE ctid = '({block},{offset})'"
+        ),
     )
 }
 
@@ -381,6 +400,7 @@ pub(crate) unsafe fn build_scan(
 ) {
     struct State<'a> {
         each: EachRow<'a>,
+        table: pg_sys::Oid,
         columns: usize,
     }
 
@@ -398,6 +418,7 @@ pub(crate) unsafe fn build_scan(
         unsafe {
             let state = &mut *(state as *mut State<'_>);
             (state.each)(BuildRow {
+                table: state.table,
                 tid: *tid,
                 values: std::slice::from_raw_parts(
                     values,
@@ -415,6 +436,7 @@ pub(crate) unsafe fn build_scan(
     unsafe {
         let mut state = State {
             each: &mut each,
+            table: (*heap).rd_id,
             columns: (*info).ii_NumIndexAttrs as usize,
         };
         pg_sys::table_index_build_scan(

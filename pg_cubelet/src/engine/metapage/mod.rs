@@ -246,7 +246,7 @@ pub(crate) struct MetaPage {
     pub(crate) filter_kind: FilterKind,
     pub(crate) filter_heap_attnum: i16,
     pub(crate) stats_start: pg_sys::BlockNumber,
-    /// Rows appended by local `aminsert` since the last `ambuild`.
+    /// Rows appended by `aminsert` since the last `ambuild`.
     /// **Advisory through this struct**: the cached copy is
     /// frozen at cache-fill time and inserts never invalidate
     /// the relcache, so readers needing the current value
@@ -1249,7 +1249,7 @@ fn test_write_bytes(
 }
 
 // ---------------------------------------------------------------------------
-// inserted_since_build maintenance (local aminsert's staleness
+// inserted_since_build maintenance (aminsert's staleness
 // counter)
 // ---------------------------------------------------------------------------
 

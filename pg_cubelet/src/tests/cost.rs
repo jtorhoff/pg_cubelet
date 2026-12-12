@@ -1,14 +1,14 @@
 // =========================================================================
 // Mode-aware amcostestimate (`engine/cost.rs`) — the crutch
 // removal. These are the two planner-behavior assertions:
-// a realistic clustered local index wins at enable_seqscan = ON
+// a realistic clustered index wins at enable_seqscan = ON
 // (no crutch), and a tiny (flat) table still seqscans — correct
 // behavior.
 // =========================================================================
 
 /// The costing headline: on a realistic clustered table, the
-/// planner picks the local pg_cubelet index at `enable_seqscan =
-/// on` — the `enable_seqscan = off` crutch every earlier local
+/// planner picks the pg_cubelet index at `enable_seqscan =
+/// on` — the `enable_seqscan = off` crutch every earlier
 /// test needed is gone for this plan shape. 50k x 16d with a
 /// modest rescore pool (rescore_multiplier = 2 -> pool 200): the
 /// index's dominant cost term (Mackert-Lohman-priced random
@@ -34,7 +34,7 @@ fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
          (embedding vector_l2_ops) WITH (small_n_threshold = 1000, \
          rescore_multiplier = 2)"
     ))
-    .expect("create clustered local index");
+    .expect("create clustered index");
     Spi::run(&format!("ANALYZE {table}")).expect("analyze");
 
     // Deliberately NO `SET enable_seqscan = off` anywhere in this
@@ -51,8 +51,8 @@ fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
     let plan = explain_lines(&explain).join("\n");
     assert!(
         plan.contains(&format!("{table}_idx")),
-        "the planner must pick the clustered local index without \
-         the enable_seqscan crutch: {plan}"
+        "the planner must pick the clustered index without the \
+         enable_seqscan crutch: {plan}"
     );
     assert!(
         !plan.contains("Seq Scan"),
@@ -96,7 +96,7 @@ fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"
     ))
-    .expect("create flat local index");
+    .expect("create flat index");
     Spi::run(&format!("ANALYZE {table}")).expect("analyze");
 
     let plan = explain_lines(&format!(
