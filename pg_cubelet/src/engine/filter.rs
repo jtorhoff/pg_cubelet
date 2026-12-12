@@ -117,11 +117,11 @@ unsafe fn hash_text_datum(d: pg_sys::Datum) -> i64 {
         let cstr =
             pg_sys::text_to_cstring(detoasted as *const pg_sys::text);
         let hash = fnv1a64(std::ffi::CStr::from_ptr(cstr).to_bytes());
-        pg_sys::pfree(cstr as *mut std::ffi::c_void);
+        pg_sys::pfree(cstr.cast::<std::ffi::c_void>());
         // If detoasting made a fresh copy, free that too (matches how
         // core code pairs PG_DETOAST_DATUM with PG_FREE_IF_COPY).
         if detoasted != d.cast_mut_ptr::<pg_sys::varlena>() {
-            pg_sys::pfree(detoasted as *mut std::ffi::c_void);
+            pg_sys::pfree(detoasted.cast::<std::ffi::c_void>());
         }
         hash
     }

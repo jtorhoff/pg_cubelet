@@ -28,7 +28,7 @@ fn require_readable(
         .hint(format!(
             "check the index still exists: SELECT \
              '{}'::pg_catalog.regclass",
-            pgrx::spi::quote_qualified_identifier(
+            spi::quote_qualified_identifier(
                 idx.namespace(),
                 idx.name()
             )

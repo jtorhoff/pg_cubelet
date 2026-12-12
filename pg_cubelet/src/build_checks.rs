@@ -197,9 +197,7 @@ pub(crate) fn check(
 /// Maps the exact opclass a `CREATE INDEX ... USING cubelet (col
 /// <opclass>)` statement named to a metric
 /// (`catalog::index_first_opclass_name`).
-fn metric_for_opclass(
-    opclass: &str
-) -> crate::engine::metric::Metric {
+fn metric_for_opclass(opclass: &str) -> Metric {
     let metric = match opclass {
         "vector_cosine_ops" => "cosine",
         "vector_l2_ops" => "l2",
@@ -213,7 +211,7 @@ fn metric_for_opclass(
         )
         .raise(),
     };
-    crate::engine::metric::Metric::from_opclass_metric(metric)
+    Metric::from_opclass_metric(metric)
 }
 
 /// Rejects a text/varchar filter column with a nondeterministic
@@ -251,7 +249,7 @@ fn validate_filter_column(
     f_attnum: Option<i16>,
     columns: &[catalog::ColumnCatalog],
     display: &str,
-) -> Option<crate::engine::build::FilterSpec> {
+) -> Option<FilterSpec> {
     let f_attnum = f_attnum?;
     if f_attnum <= 0 {
         errors::unsupported(
@@ -297,7 +295,7 @@ fn validate_filter_column(
             display,
         );
     }
-    Some(crate::engine::build::FilterSpec {
+    Some(FilterSpec {
         heap_attnum: f_attnum,
         kind,
     })
@@ -338,9 +336,9 @@ fn notice_if_plain_storage_would_help(
     else {
         return;
     };
-    let table = pgrx::spi::quote_qualified_identifier(schema, table);
-    let column = pgrx::spi::quote_identifier(column);
-    pgrx::pg_sys::panic::ErrorReport::new(
+    let table = spi::quote_qualified_identifier(schema, table);
+    let column = spi::quote_identifier(column);
+    pg_sys::panic::ErrorReport::new(
         PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
         format!(
             "pg_cubelet: {table}.{column} is stored out of line \
@@ -362,7 +360,7 @@ fn notice_if_plain_storage_would_help(
          VACUUM FULL {table}. A row must fit one 8 KB page: about \
          2,000 dimensions at most, fewer next to other wide columns."
     ))
-    .report(pgrx::PgLogLevel::NOTICE);
+    .report(PgLogLevel::NOTICE);
 }
 
 #[cfg(test)]

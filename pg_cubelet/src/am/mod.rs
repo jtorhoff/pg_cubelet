@@ -142,9 +142,9 @@ unsafe extern "C-unwind" fn ambuild(
                 &opts,
                 checked.filter,
             );
-        let res = pg_sys::palloc0(std::mem::size_of::<
-            pg_sys::IndexBuildResult,
-        >()) as *mut pg_sys::IndexBuildResult;
+        let res =
+            pg_sys::palloc0(size_of::<pg_sys::IndexBuildResult>())
+                .cast::<pg_sys::IndexBuildResult>();
         (*res).heap_tuples = heap_tuples;
         (*res).index_tuples = index_tuples;
         res
@@ -230,7 +230,7 @@ unsafe extern "C-unwind" fn aminsert(
                     .map_or_else(
                         || "the table".to_string(),
                         |(schema, name)| {
-                            pgrx::spi::quote_qualified_identifier(
+                            spi::quote_qualified_identifier(
                                 schema, name,
                             )
                         },
@@ -315,9 +315,9 @@ unsafe extern "C-unwind" fn ambulkdelete(
 pub(crate) unsafe fn guarded_callback(
     callback: unsafe extern "C-unwind" fn(
         pg_sys::ItemPointer,
-        *mut std::ffi::c_void,
+        *mut c_void,
     ) -> bool,
-    state: *mut std::ffi::c_void,
+    state: *mut c_void,
 ) -> impl FnMut(pg_sys::ItemPointerData) -> bool {
     // SAFETY: the caller's: `callback` and `state` are Postgres's
     // pair.
@@ -352,9 +352,10 @@ unsafe fn ensure_stats(
     if stats.is_null() {
         // SAFETY: a zeroed allocation of the struct's size.
         unsafe {
-            pg_sys::palloc0(std::mem::size_of::<
-                pg_sys::IndexBulkDeleteResult,
-            >()) as *mut pg_sys::IndexBulkDeleteResult
+            pg_sys::palloc0(
+                size_of::<pg_sys::IndexBulkDeleteResult>(),
+            )
+            .cast::<pg_sys::IndexBulkDeleteResult>()
         }
     } else {
         stats
@@ -413,7 +414,8 @@ unsafe extern "C-unwind" fn ambeginscan(
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext
             .leak_and_drop_on_delete(
                 crate::engine::scan::ScanState::new(),
-            ) as *mut c_void;
+            )
+            .cast::<c_void>();
         scan
     }
 }
@@ -447,7 +449,7 @@ unsafe extern "C-unwind" fn amrescan(
                 (*scan).numberOfOrderBys as usize,
             );
         }
-        (*((*scan).opaque as *mut crate::engine::scan::ScanState))
+        (*(*scan).opaque.cast::<crate::engine::scan::ScanState>())
             .reset();
     }
 }
@@ -460,8 +462,9 @@ unsafe extern "C-unwind" fn amgettuple(
     // SAFETY: the scan `ambeginscan` made, whose `opaque` is its
     // `ScanState`.
     unsafe {
-        let st = &mut *((*scan).opaque
-            as *mut crate::engine::scan::ScanState);
+        let st = &mut *(*scan)
+            .opaque
+            .cast::<crate::engine::scan::ScanState>();
         let view = crate::engine::scan::Scan::from_raw(scan);
         let Some(tid) = crate::engine::scan::amgettuple(&view, st)
         else {

@@ -79,7 +79,7 @@ const _: () = {
         std::mem::offset_of!(MetaPageRaw, format_version)
             == FORMAT_OFFSET
     );
-    assert!(std::mem::size_of::<MetaPageRaw>() == FORMAT_OFFSET + 4);
+    assert!(size_of::<MetaPageRaw>() == FORMAT_OFFSET + 4);
 };
 
 /// A metapage payload's bytes.

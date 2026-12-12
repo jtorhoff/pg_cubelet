@@ -462,7 +462,7 @@ fn calibrate_defaults(
         workers: parallelism,
     };
     let interrupt = || {
-        pgrx::check_for_interrupts();
+        check_for_interrupts();
     };
     let outcome = match drawn {
         Some(drawn) => {
@@ -499,7 +499,7 @@ fn calibrate_defaults(
             "lower target_recall, or set cubelet.scan_fraction and \
              cubelet.rescore_multiplier by hand"
         };
-        pgrx::pg_sys::panic::ErrorReport::new(
+        pg_sys::panic::ErrorReport::new(
             PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
             format!(
                 "pg_cubelet: recall@10 {target} not reached on \

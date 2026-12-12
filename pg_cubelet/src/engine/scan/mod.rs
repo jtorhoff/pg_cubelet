@@ -425,7 +425,7 @@ fn next_iterative_batch(
         state.cont = None;
         return None;
     }
-    pgrx::check_for_interrupts();
+    check_for_interrupts();
     let step = cont.nprobe.max(1);
     let mut batch = cont.next_batch(scan.index, scan.heap, step);
     cont.settle(&mut batch);

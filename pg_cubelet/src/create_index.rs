@@ -96,7 +96,7 @@ pub(crate) fn create_index(
     let schema = tbl.namespace().to_string();
     let table = tbl.name().to_string();
     let table_ident =
-        pgrx::spi::quote_qualified_identifier(&schema, &table);
+        spi::quote_qualified_identifier(&schema, &table);
 
     let column_type = catalog::column_type(relid, col)
         .unwrap_or_else(|| {
@@ -125,14 +125,14 @@ pub(crate) fn create_index(
         require_filter_column(relid, &display, &table_ident, column);
     }
     let filter_key = filter_column
-        .map(|c| format!(", {}", pgrx::spi::quote_identifier(c)))
+        .map(|c| format!(", {}", spi::quote_identifier(c)))
         .unwrap_or_default();
 
-    let col_ident = pgrx::spi::quote_identifier(col);
+    let col_ident = spi::quote_identifier(col);
     let name = index_name
         .map(str::to_string)
         .unwrap_or_else(|| default_pg_index_name(&table, col));
-    let name_ident = pgrx::spi::quote_identifier(&name);
+    let name_ident = spi::quote_identifier(&name);
 
     // `CheckTableNotInUse` refuses DDL on a relation this session
     // holds open, and the `PgRelation` argument holds it: release it

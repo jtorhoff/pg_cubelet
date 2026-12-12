@@ -750,7 +750,7 @@ pub(crate) fn warn_old_format(
     stored: Stored,
 ) {
     let name = index.name();
-    pgrx::pg_sys::panic::ErrorReport::new(
+    pg_sys::panic::ErrorReport::new(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         old_format_message(&name, stored),
         pgrx::function_name!(),
@@ -796,7 +796,7 @@ pub(crate) fn describe_format(
 /// A ceiling on the links of any page chain in `index`: its block
 /// count plus one. Chain walkers use it so a corrupt, cyclic
 /// `next_block` raises instead of spinning.
-pub(crate) fn max_chain_hops(index: super::buffer::Index) -> u64 {
+pub(crate) fn max_chain_hops(index: Index) -> u64 {
     index.n_blocks() as u64 + 1
 }
 
@@ -906,7 +906,7 @@ pub(crate) unsafe fn write_init_fork_direct(
             pg_sys::PageGetContents(page).cast::<u8>(),
             PAYLOAD_LEN,
         );
-        (*(page as *mut pg_sys::PageHeaderData)).pd_lower +=
+        (*page.cast::<pg_sys::PageHeaderData>()).pd_lower +=
             PAYLOAD_LEN as u16;
 
         // `START_CRIT_SECTION`/`END_CRIT_SECTION` are macros pgrx
@@ -923,8 +923,7 @@ pub(crate) unsafe fn write_init_fork_direct(
 /// Usable bytes of a page after `PageInit(page, BLCKSZ, 0)`, what
 /// every page layout budgets against.
 pub(crate) fn usable_page_bytes() -> usize {
-    pg_sys::BLCKSZ as usize
-        - std::mem::size_of::<pg_sys::PageHeaderData>()
+    pg_sys::BLCKSZ as usize - size_of::<pg_sys::PageHeaderData>()
 }
 
 /// TEST-ONLY: overwrites `n_lists` on disk, past the reloption's

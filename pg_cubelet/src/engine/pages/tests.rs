@@ -2,8 +2,7 @@ use super::*;
 use crate::engine::testkit::Rng;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-const CONTENTS: usize =
-    std::mem::size_of::<pgrx::pg_sys::PageHeaderData>();
+const CONTENTS: usize = size_of::<pgrx::pg_sys::PageHeaderData>();
 const USABLE: usize = 8168;
 
 #[test]

@@ -439,7 +439,7 @@ pub(crate) unsafe fn build_scan(
         // value and null flag per index column, of the columns'
         // types.
         unsafe {
-            let state = &mut *(state as *mut State<'_>);
+            let state = &mut *state.cast::<State<'_>>();
             (state.each)(IndexRow::from_raw(
                 state.table,
                 *tid,
@@ -465,7 +465,7 @@ pub(crate) unsafe fn build_scan(
             true,
             true,
             Some(callback),
-            &mut state as *mut State<'_> as *mut std::ffi::c_void,
+            (&mut state as *mut State<'_>).cast::<std::ffi::c_void>(),
             std::ptr::null_mut(),
         );
     }

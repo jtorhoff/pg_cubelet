@@ -220,7 +220,7 @@ fn scan_list(
     while block != INVALID_BLOCK {
         // Cancellable during a long walk; the hop count stops a
         // cyclic chain.
-        pgrx::check_for_interrupts();
+        check_for_interrupts();
         hops += 1;
         if hops > max_hops {
             crate::errors::corrupt!(
@@ -279,7 +279,7 @@ pub(super) fn rescore_and_sort(
     for tid in tids {
         // A batch is up to a pool of heap fetches, and an iterative
         // scan runs several per `amgettuple`: stay cancellable.
-        pgrx::check_for_interrupts();
+        check_for_interrupts();
         if fetch.vector_into(tid, meta.heap_attnum, &mut scratch) {
             rescored.push((
                 tid,
@@ -319,7 +319,7 @@ fn rescore_candidates(
             // A batch is up to a pool of heap fetches, and an
             // iterative scan runs several per `amgettuple`: stay
             // cancellable.
-            pgrx::check_for_interrupts();
+            check_for_interrupts();
             fetch
                 .vector_into(
                     tid_of(c.tid),

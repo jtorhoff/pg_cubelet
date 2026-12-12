@@ -74,7 +74,7 @@ pub(crate) fn bulk_delete(
         let mut block = head;
         let mut hops = 0u64;
         while block != INVALID_BLOCK {
-            pgrx::check_for_interrupts();
+            check_for_interrupts();
             // Between pages, with no buffer held: honour
             // vacuum_cost_delay like core's index AMs.
             crate::pg::vacuum_delay();
@@ -114,7 +114,7 @@ pub(crate) fn read_list_heads(
     let mut hops = 0u64;
     let mut block = meta.centroid_dir_start;
     while block != INVALID_BLOCK {
-        pgrx::check_for_interrupts();
+        check_for_interrupts();
         hops += 1;
         if hops > max_hops {
             crate::errors::corrupt!(
@@ -255,7 +255,7 @@ pub(crate) fn debug_list_pages(
         while block != INVALID_BLOCK {
             // A corrupt chain must ERROR here, not loop: bounded by
             // the relation's block count.
-            pgrx::check_for_interrupts();
+            check_for_interrupts();
             hops += 1;
             if hops > max_hops {
                 crate::errors::corrupt!(

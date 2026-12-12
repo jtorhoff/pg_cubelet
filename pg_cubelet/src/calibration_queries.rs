@@ -100,7 +100,7 @@ impl Problem {
         } else {
             self.code
         };
-        let mut report = pgrx::pg_sys::panic::ErrorReport::new(
+        let mut report = pg_sys::panic::ErrorReport::new(
             code,
             text,
             pgrx::function_name!(),

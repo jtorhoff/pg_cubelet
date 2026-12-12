@@ -311,10 +311,11 @@ pub(crate) unsafe fn amoptions(
             reloptions,
             validate,
             kind,
-            std::mem::size_of::<PgCubeletOptionsRaw>(),
+            size_of::<PgCubeletOptionsRaw>(),
             TAB.as_ptr(),
             TAB.len() as i32,
-        ) as *mut pg_sys::bytea
+        )
+        .cast::<pg_sys::bytea>()
     }
 }
 

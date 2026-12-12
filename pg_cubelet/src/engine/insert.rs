@@ -257,7 +257,7 @@ fn append_to_chain(
     loop {
         // A corrupt, cyclic chain must raise, not spin holding page
         // locks.
-        pgrx::check_for_interrupts();
+        check_for_interrupts();
         hops += 1;
         if hops > max_hops {
             crate::errors::corrupt!(

@@ -283,7 +283,7 @@ impl PageBuf {
         assert_eq!(self.lock, Lock::Exclusive);
         // SAFETY: a pinned buffer, locked exclusively.
         unsafe {
-            (*(self.page() as *mut pg_sys::PageHeaderData))
+            (*self.page().cast::<pg_sys::PageHeaderData>())
                 .pd_lower = lower;
             pg_sys::MarkBufferDirty(self.buffer);
         }
@@ -409,7 +409,7 @@ impl PageImage {
         });
         // SAFETY: as `contents_mut`.
         unsafe {
-            (*(self.page as *mut pg_sys::PageHeaderData)).pd_lower =
+            (*self.page.cast::<pg_sys::PageHeaderData>()).pd_lower =
                 lower;
         }
     }
@@ -501,7 +501,7 @@ unsafe fn contents_of_mut<'a>(page: pg_sys::Page) -> &'a mut [u8] {
     // SAFETY: as `contents_of`, and the caller's exclusive access.
     unsafe {
         std::slice::from_raw_parts_mut(
-            pg_sys::PageGetContents(page) as *mut u8,
+            pg_sys::PageGetContents(page).cast::<u8>(),
             metapage::usable_page_bytes(),
         )
     }

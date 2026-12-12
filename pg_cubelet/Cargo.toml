@@ -26,3 +26,8 @@ pgrx-tests = "=0.20.1"
 [lints.clippy]
 # Every unsafe block states why it is sound.
 undocumented_unsafe_blocks = "warn"
+# `.cast()` keeps the pointee type checked.
+ptr_as_ptr = "warn"
+
+[lints.rust]
+unused_qualifications = "warn"

@@ -103,9 +103,9 @@ fn a_malformed_vector_datum_is_refused() {
         // after its dimension and unused words.
         unsafe {
             let len = 4 + 4 + 3 * 4;
-            let v = pg_sys::palloc0(len) as *mut pg_sys::varlena;
+            let v = pg_sys::palloc0(len).cast::<pg_sys::varlena>();
             pg_sys::SET_VARSIZE!(v, len as i32);
-            (v as *mut u8).add(4).cast::<i16>().write(dim);
+            v.cast::<u8>().add(4).cast::<i16>().write(dim);
             pg_sys::Datum::from(v)
         }
     };

@@ -92,7 +92,7 @@ fn matching_tids(
         let mut hops = 0u64;
         while block != INVALID_BLOCK {
             // See `scan_list`'s identical guard for the rationale.
-            pgrx::check_for_interrupts();
+            check_for_interrupts();
             hops += 1;
             if hops > max_hops {
                 crate::errors::corrupt!(
