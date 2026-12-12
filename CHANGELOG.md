@@ -95,6 +95,14 @@ pg_pinecone's history.
   naming the row, the query vector or the inserted vector.
 - **`cubelet.index_drift` and `index_calibration` name a table dropped mid-call.** They raised Postgres's
   `relation with OID N does not exist`; it is now `42P01` naming the index, with a hint to check it.
+- **A build logs its phases at `DEBUG1`.** With `client_min_messages = debug1`, `CREATE INDEX` and `REINDEX`
+  print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan,
+  write) and, on Linux, the backend's `RssAnon` after it, to size build memory. Nothing new at the default
+  level.
+- **A build warns before it runs out of memory.** It holds every vector until its pages are written (3.1 GB a
+  million rows at 768-d); once that passes half the memory available to Postgres (physical memory, or the
+  cgroup v2 limit if lower), or `maintenance_work_mem` if larger, it prints a NOTICE. Linux only. A build
+  within the budget is unchanged.
 
 ## 0.13.0 — 2026-11-16
 

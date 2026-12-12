@@ -39,6 +39,13 @@ pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
     unsafe { pg_sys::ReindexIsProcessingIndex(index) }
 }
 
+/// `maintenance_work_mem`, in bytes.
+pub(crate) fn maintenance_work_mem_bytes() -> u64 {
+    // SAFETY: reads a backend global (kB).
+    let kb = unsafe { pg_sys::maintenance_work_mem };
+    kb as u64 * 1024
+}
+
 /// [`index_table`], `None` for an OID that is not an index.
 pub(crate) fn try_index_table(
     index: pg_sys::Oid
@@ -172,6 +179,8 @@ unsafe fn attribute_of(
                     attnum: form.attnum,
                     type_oid: form.atttypid,
                     typmod: form.atttypmod,
+                    // c_char: i8 on x86_64, u8 on aarch64-linux
+                    #[allow(clippy::unnecessary_cast)]
                     storage: form.attstorage as u8 as char,
                 }
             });
@@ -341,7 +350,11 @@ pub(crate) fn can_select(relid: pg_sys::Oid) -> Option<bool> {
 /// The `relkind` of `relid` (`'\0'` if none).
 pub(crate) fn relation_kind(relid: pg_sys::Oid) -> char {
     // SAFETY: a syscache lookup by OID.
-    unsafe { pg_sys::get_rel_relkind(relid) as u8 as char }
+    let kind = unsafe { pg_sys::get_rel_relkind(relid) };
+    // c_char: i8 on x86_64, u8 on aarch64-linux
+    #[allow(clippy::unnecessary_cast)]
+    let kind = kind as u8;
+    kind as char
 }
 
 /// Takes `lock` on `relid` if it is free now (to the end of the

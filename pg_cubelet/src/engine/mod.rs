@@ -13,6 +13,8 @@
 //! - [`rng`]: the deterministic generator behind the rotation, the
 //!   query rounding and k-means.
 //! - [`kmeans`]: sample-based IVF training.
+//! - [`rows`]: the build's vectors by row number, read in batches.
+//! - [`sample`]: bottom-k uniform sampling in one pass.
 //! - [`buffer`]: safe page access — pinned, locked pages released on
 //!   drop, and GenericXLog records.
 //! - [`cache`]: the backend's refcounted cache of each index's
@@ -59,6 +61,10 @@ pub(crate) mod pages;
 pub(crate) mod rabitq;
 pub(crate) mod rng;
 pub(crate) mod rotation;
+pub(crate) mod rows;
+// For the bounded build, which draws its samples with it.
+#[allow(dead_code)]
+pub(crate) mod sample;
 pub(crate) mod scan;
 pub(crate) mod stats;
 #[cfg(any(test, feature = "pg_test"))]

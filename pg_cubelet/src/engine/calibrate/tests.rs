@@ -515,6 +515,42 @@ fn naive_hits(
 }
 
 #[test]
+fn exact_pass_fed_in_uneven_batches_equals_the_one_shot_pass() {
+    let mut rng = tk::Rng::new(11);
+    let vectors: Vec<Vec<f32>> = (0..900)
+        .map(|_| (0..6).map(|_| rng.below(4) as f32).collect())
+        .collect();
+    let refs: Vec<&[f32]> =
+        vectors.iter().map(Vec::as_slice).collect();
+    let queries =
+        sample_queries(&refs, &sample_rows(refs.len(), 40, 5));
+    for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+        let want =
+            exact_neighbours_of(&refs, metric, &queries, 1, &|| {});
+        for workers in [0, 1, 3] {
+            let mut pass = ExactPass::new(metric, &queries, workers);
+            let mut at = 0;
+            let sizes = [1, 7, 0, 300, 2]
+                .into_iter()
+                .chain(std::iter::repeat(97));
+            for size in sizes {
+                let end = (at + size).min(refs.len());
+                pass.feed(&refs[at..end]);
+                at = end;
+                if at == refs.len() {
+                    break;
+                }
+            }
+            assert_eq!(
+                pass.finish(),
+                want,
+                "{metric:?}, {workers} workers"
+            );
+        }
+    }
+}
+
+#[test]
 fn exact_neighbours_equal_a_brute_force_ranking_with_ties_for_any_worker_count()
  {
     let mut rng = tk::Rng::new(7);
@@ -888,7 +924,13 @@ fn exact_neighbours(
     interrupt: &dyn Fn(),
 ) -> Vec<Vec<u32>> {
     let queries = sample_queries(vectors, sample);
-    exact_neighbours_of(vectors, metric, &queries, workers, interrupt)
+    exact_neighbours_of(
+        &vectors.to_vec(),
+        metric,
+        &queries,
+        workers,
+        interrupt,
+    )
 }
 
 fn sample_query<'a>(
@@ -905,9 +947,11 @@ fn refs_of(f: &Fixture) -> Vec<&[f32]> {
     f.vectors.iter().map(Vec::as_slice).collect()
 }
 
+// `&Vec`: a `Vec<&[f32]>` is the `Rows` the build reads.
+#[allow(clippy::ptr_arg)]
 fn built_of<'a>(
     f: &'a Fixture,
-    refs: &'a [&'a [f32]],
+    refs: &'a Vec<&'a [f32]>,
 ) -> Built<'a> {
     Built {
         metric: f.metric,

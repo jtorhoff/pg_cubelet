@@ -51,14 +51,8 @@ fn clamp_n_lists(
 
 impl KMeans {
     /// Trains `n_lists` centroids (clamped, [`clamp_n_lists`]) over
-    /// at most [`MAX_SAMPLE_SIZE`] of `vectors`. Generic over
-    /// `AsRef<[f32]>` so the build passes borrows instead of copying
-    /// the table.
-    ///
-    /// `parallelism` (0: serial; N: up to N scoped threads) never
-    /// changes the result for a fixed input ([`UPDATE_CHUNK_SIZE`]).
-    /// Worker closures never call into Postgres: only the caller's
-    /// thread may (`build.rs`).
+    /// at most [`MAX_SAMPLE_SIZE`] of `vectors`.
+    #[cfg(test)]
     pub(crate) fn train<V: AsRef<[f32]> + Sync>(
         vectors: &[V],
         dim: usize,
@@ -67,19 +61,43 @@ impl KMeans {
         seed: u64,
         parallelism: usize,
     ) -> Self {
+        let (sample_idx, rng) = draw_sample(vectors.len(), seed);
+        let sample: Vec<&[f32]> =
+            sample_idx.iter().map(|&i| vectors[i].as_ref()).collect();
+        Self::train_sample(
+            &sample,
+            dim,
+            n_lists,
+            metric,
+            rng,
+            parallelism,
+        )
+    }
+
+    /// [`train`](Self::train) on the rows [`draw_sample`] chose, in
+    /// its order, continuing its `rng`: the same centroids, without
+    /// every row at hand.
+    ///
+    /// `parallelism` (0: serial; N: up to N scoped threads) never
+    /// changes the result for a fixed input ([`UPDATE_CHUNK_SIZE`]).
+    /// Worker closures never call into Postgres: only the caller's
+    /// thread may (`build.rs`).
+    pub(crate) fn train_sample(
+        sample: &[&[f32]],
+        dim: usize,
+        n_lists: u32,
+        metric: Metric,
+        mut rng: SplitMix64,
+        parallelism: usize,
+    ) -> Self {
         assert!(
-            !vectors.is_empty(),
+            !sample.is_empty(),
             "pg_cubelet: k-means needs at least one vector"
         );
-        // Sample without replacement (partial Fisher-Yates).
-        let sample_size = vectors.len().min(MAX_SAMPLE_SIZE);
-        let mut indices: Vec<usize> = (0..vectors.len()).collect();
-        // `for_domain`: the seed is shared with the rotation, which
-        // must not draw the same sequence (`rng::domain`).
-        let mut rng =
-            SplitMix64::for_domain(seed, super::rng::domain::KMEANS);
-        partial_shuffle(&mut indices, sample_size, &mut rng);
-        let sample_idx = &indices[..sample_size];
+        let vectors = sample;
+        let sample_size = sample.len();
+        let identity: Vec<usize> = (0..sample_size).collect();
+        let sample_idx = identity.as_slice();
 
         let n_lists = clamp_n_lists(n_lists, sample_size);
 
@@ -175,6 +193,24 @@ fn normalize_in_place(v: &mut [f32]) {
             *x /= norm;
         }
     }
+}
+
+/// The rows k-means trains on (at most [`MAX_SAMPLE_SIZE`] of
+/// `rows`, without replacement by a partial Fisher-Yates over row
+/// numbers), and the generator [`KMeans::train_sample`] goes on with.
+pub(crate) fn draw_sample(
+    rows: usize,
+    seed: u64,
+) -> (Vec<usize>, SplitMix64) {
+    let sample_size = rows.min(MAX_SAMPLE_SIZE);
+    let mut indices: Vec<usize> = (0..rows).collect();
+    // `for_domain`: the seed is shared with the rotation, which must
+    // not draw the same sequence (`rng::domain`).
+    let mut rng =
+        SplitMix64::for_domain(seed, super::rng::domain::KMEANS);
+    partial_shuffle(&mut indices, sample_size, &mut rng);
+    indices.truncate(sample_size);
+    (indices, rng)
 }
 
 /// Shuffles only enough of `indices` (partial Fisher–Yates) that the
