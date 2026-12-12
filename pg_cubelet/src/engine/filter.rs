@@ -11,7 +11,7 @@ use super::buffer::Index;
 /// cross-width equality is one integer compare), but the WIDTH is
 /// still recorded — the small-N/flat scan path reads the filter
 /// column back out of live heap tuples and must know how to
-/// decode that datum. `Text` stores `pages::fnv1a64` of the column's
+/// decode that datum. `Text` stores [`fnv1a64`] of the column's
 /// bytes; hash equality is a candidate test, not a proof, so
 /// text-filtered scans set `xs_recheck` (`scan` module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +102,7 @@ impl FilterKind {
     }
 }
 
-/// `pages::fnv1a64` over a text/varchar datum's (detoasted) bytes.
+/// [`fnv1a64`] over a text/varchar datum's (detoasted) bytes.
 /// Postgres `text` cannot contain a NUL byte, so `text_to_cstring`'s
 /// C-string round trip is lossless; the palloc'd copy is freed
 /// immediately rather than left for context reset (a large build
@@ -116,9 +116,7 @@ unsafe fn hash_text_datum(d: pg_sys::Datum) -> i64 {
         );
         let cstr =
             pg_sys::text_to_cstring(detoasted as *const pg_sys::text);
-        let hash = super::pages::fnv1a64(
-            std::ffi::CStr::from_ptr(cstr).to_bytes(),
-        );
+        let hash = fnv1a64(std::ffi::CStr::from_ptr(cstr).to_bytes());
         pg_sys::pfree(cstr as *mut std::ffi::c_void);
         // If detoasting made a fresh copy, free that too (matches how
         // core code pairs PG_DETOAST_DATUM with PG_FREE_IF_COPY).
@@ -153,5 +151,30 @@ pub(crate) fn kind_for_subtype(
              {}) for a pg_cubelet filter column",
             other.to_u32()
         ),
+    }
+}
+
+/// FNV-1a 64: how text filter values are stored and compared.
+/// **On-disk format**: a query's hash must match what `ambuild`
+/// wrote, so never change it. Collisions only widen candidates; the
+/// executor rechecks text matches (`xs_recheck`).
+pub(crate) fn fnv1a64(bytes: &[u8]) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv1a64_matches_published_test_vectors() {
+        assert_eq!(fnv1a64(b"") as u64, 0xcbf29ce484222325);
+        assert_eq!(fnv1a64(b"a") as u64, 0xaf63dc4c8601ec8c);
+        assert_eq!(fnv1a64(b"foobar") as u64, 0x85944171f73967e8);
     }
 }

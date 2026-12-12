@@ -24,7 +24,7 @@ use pgrx::{
     spi::{Spi, quote_identifier, quote_qualified_identifier},
 };
 
-use super::calibrate::MIN_SAMPLES;
+use crate::engine::{calibrate::MIN_SAMPLES, metric::first_non_finite};
 use crate::guard::{self, Caught, sqlstate};
 
 /// Fewer queries than this cannot calibrate (the floor of the row
@@ -383,7 +383,7 @@ pub(crate) fn check_vector(
             "Embed the queries with the model of the indexed column.",
         ));
     }
-    if let Some(at) = super::metric::first_non_finite(vector) {
+    if let Some(at) = first_non_finite(vector) {
         let what = if vector[at].is_nan() {
             "NaN"
         } else {

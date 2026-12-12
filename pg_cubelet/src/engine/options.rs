@@ -30,8 +30,8 @@ pub(crate) struct Options {
     /// for.
     pub(crate) target_recall: f64,
     /// `schema.table` or `schema.table(column)`: real queries to
-    /// calibrate on instead of table rows (`engine::queries`);
-    /// `None` when not set.
+    /// calibrate on instead of table rows
+    /// (`crate::calibration_queries`); `None` when not set.
     pub(crate) calibration_queries: Option<String>,
 }
 
@@ -210,7 +210,7 @@ unsafe extern "C-unwind" fn validate_calibration_queries(
         // SAFETY: Postgres passes a NUL-terminated option value.
         unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy();
     if !text.trim().is_empty()
-        && let Err(problem) = super::queries::parse(&text)
+        && let Err(problem) = crate::calibration_queries::parse(&text)
     {
         problem.raise(false);
     }

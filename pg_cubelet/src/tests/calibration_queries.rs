@@ -1117,7 +1117,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
 #[pg_test]
 fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
  {
-    use crate::engine::queries::{Draw, draw};
+    use crate::calibration_queries::{Draw, draw};
     install_am_opclasses();
     Spi::run("CREATE ROLE calq_lonely").expect("create role");
     let data = tk::mixture(&calq_spec(8), 700, 80, 0xCA);
@@ -1289,7 +1289,7 @@ fn native_calib_queries_repeated_queries_count_once() {
 #[pg_test]
 fn native_calib_queries_vectors_arrive_intact_and_the_lock_ends_with_the_read()
  {
-    use crate::engine::queries::{Draw, draw};
+    use crate::calibration_queries::{Draw, draw};
     let dim = 1_024;
     let data = tk::mixture(&calq_spec(dim), 10, 120, 0xCD);
     rq_table("calq_wide", dim, "");

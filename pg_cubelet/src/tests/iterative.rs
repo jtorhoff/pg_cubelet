@@ -577,7 +577,7 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        let hash = crate::engine::pages::fnv1a64(b"lbl-1");
+        let hash = crate::engine::filter::fnv1a64(b"lbl-1");
         assert!(crate::engine::vacuum::test_overwrite_filter_value(
             index, &meta, tid, hash
         ));

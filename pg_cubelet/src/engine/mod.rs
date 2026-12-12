@@ -26,8 +26,6 @@
 //! - [`build`]: `ambuild`'s body.
 //! - [`calibrate`]: the build-time sample that picks the default
 //!   probe count and rescore pool for a recall target.
-//! - [`queries`]: the table of real queries a build can calibrate on
-//!   (`calibration_queries`).
 //! - [`blockscan`]: the block scan of a list page and the error-bound
 //!   early stop of the rescore (pure functions: no Postgres).
 //! - [`scan`]: `amgettuple`'s body (mode-H IVF probe scored by RaBitQ
@@ -58,7 +56,6 @@ pub(crate) mod metapage;
 pub(crate) mod metric;
 pub(crate) mod options;
 pub(crate) mod pages;
-pub(crate) mod queries;
 pub(crate) mod rabitq;
 pub(crate) mod rng;
 pub(crate) mod rotation;

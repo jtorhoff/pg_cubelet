@@ -29,12 +29,12 @@ use super::{
     metric::{Metric, normalise_into},
     options::Options,
     pages::{self, ListBody, ListRecord},
-    queries::{self, Draw, Drawn},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
     scan::ASSUMED_TOP_K,
     stats::FilterStats,
 };
+use crate::calibration_queries::{self, Draw, Drawn};
 
 /// The optional filter key column (`CREATE INDEX ... USING cubelet
 /// (embedding <opclass>, tenant_id)`), validated before the build.
@@ -248,7 +248,7 @@ pub(crate) unsafe fn build_index(
         }
         (None, QueriesSource::Rows)
     } else {
-        match queries::draw(
+        match calibration_queries::draw(
             opts.calibration_queries.as_deref(),
             heap_id,
             owner,

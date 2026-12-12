@@ -81,7 +81,7 @@
 //! - **Mode H**: the IVF probe, testing each record's filter value
 //!   before scoring it.
 //!
-//! Text filters store a 64-bit hash (`pages::fnv1a64`), so a match
+//! Text filters store a 64-bit hash (`filter::fnv1a64`), so a match
 //! only nominates a row: those scans set `xs_recheck` and the
 //! executor drops collisions. A NULL filter value never matches. The
 //! mode run is logged at DEBUG1 and reported by
