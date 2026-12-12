@@ -1168,9 +1168,28 @@ fn spill_table(
     );
 }
 
-/// A spill `temp_file_limit` stops is 53400 naming the setting;
-/// one the table's known size shows cannot fit is not tried: the
-/// build keeps its rows and says why.
+/// The planner's estimate of `table`'s rows, for the build's
+/// `temp_file_limit` check: as if last counted at `rows`.
+fn set_row_estimate(
+    table: &str,
+    rows: u32,
+) {
+    Spi::run(&format!(
+        r#"
+            UPDATE pg_class
+            SET
+                reltuples = {rows},
+                relpages = pg_relation_size('{table}') / 8192
+            WHERE oid = '{table}'::REGCLASS
+        "#
+    ))
+    .expect("set the estimate");
+}
+
+/// A spill the table's estimated rows show `temp_file_limit`
+/// cannot hold is not tried: the build keeps its rows and its NOTICE
+/// names the setting. One the estimate let through and the limit
+/// stops is 53400 naming it, during the scan or at the last write.
 #[pg_test]
 fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
     install_am_opclasses();
@@ -1181,34 +1200,27 @@ fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
     );
-    // 288 KB of vectors; spills at row 501.
-    Spi::run("SET temp_file_limit = '64kB'").expect("set limit");
+    // 288,000 bytes of vectors; spills at row 501.
     let per_row = crate::engine::build::held_bytes_per_row(dim);
-    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(500 * per_row));
-    let error = sql_error(&create);
-    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-    assert_sql_error(
-        &error,
-        "53400",
-        &["temporary file of vectors", "temp_file_limit"],
-    );
-    assert!(
-        error
-            .hint
-            .as_deref()
-            .unwrap_or("")
-            .contains("temp_file_limit"),
-        "{error:?}"
-    );
+    let with_limit = |limit: &str, f: &mut dyn FnMut()| {
+        Spi::run(&format!("SET temp_file_limit = '{limit}'"))
+            .expect("set limit");
+        crate::engine::build::TEST_BUDGET_LIMIT
+            .set(Some(500 * per_row));
+        f();
+        crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+        Spi::run("RESET temp_file_limit").expect("reset limit");
+    };
 
-    // `reltuples` now says 3,000 rows: the file cannot fit.
-    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
-    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(500 * per_row));
-    let (_, reports) = capture_reports(|| {
-        Spi::run(&create).expect("create index");
+    // Never counted: the estimate comes from the table's pages.
+    let mut reports = Vec::new();
+    with_limit("64kB", &mut || {
+        reports = capture_reports(|| {
+            Spi::run(&create).expect("create index");
+        })
+        .1;
     });
-    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-    Spi::run("RESET temp_file_limit").expect("reset limit");
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     let messages: Vec<&str> =
         reports.iter().map(|r| r.message.as_str()).collect();
     let over: Vec<&LogReport> = reports
@@ -1222,6 +1234,28 @@ fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
         "{}",
         over[0].hint
     );
+
+    // A stale estimate lets the spill start. 64 kB stops it in the
+    // scan; 280 kB, 35 full 8 kB blocks, only at the last write.
+    set_row_estimate(table, 100);
+    for limit in ["64kB", "280kB"] {
+        let mut error = None;
+        with_limit(limit, &mut || error = Some(sql_error(&create)));
+        let error = error.expect("an error");
+        assert_sql_error(
+            &error,
+            "53400",
+            &["temporary file of vectors", "temp_file_limit"],
+        );
+        assert!(
+            error
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("temp_file_limit"),
+            "{limit}: {error:?}"
+        );
+    }
 }
 
 /// A spilled build reads its k-means sample back into memory, and
@@ -1254,8 +1288,15 @@ fn a_spilled_build_counts_its_k_means_sample() {
         .collect();
     assert_eq!(over.len(), 1, "{messages:?}");
     assert!(
-        over[0].message.contains(&format!("at {n} rows")),
+        over[0].message.contains(&format!(
+            "reading back its k-means sample of {n} of its {n} rows"
+        )),
         "{messages:?}"
+    );
+    assert!(
+        over[0].hint.contains("partition the table"),
+        "{}",
+        over[0].hint
     );
 }
 

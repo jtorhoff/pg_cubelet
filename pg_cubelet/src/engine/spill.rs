@@ -1,12 +1,17 @@
 //! The build's vectors, in memory until they pass its memory budget,
 //! then in a temporary file ([`Spool::spill`]): `dim` native `f32`s
 //! per row in row order, so row `r` starts at byte `r * dim * 4`.
-//! Postgres deletes the file at transaction end, an error's
-//! included; `temp_tablespaces` and `temp_file_limit` apply. Both
-//! forms read back the same rows, so a spilled build writes the
-//! same bytes.
+//! `Drop` deletes the file; after an error, Postgres does at
+//! transaction end. `temp_tablespaces` and `temp_file_limit` apply:
+//! a write either stops is raised naming what to change
+//! ([`guarded`]). Both forms read back the same rows, so a spilled
+//! build writes the same bytes.
 
-use pgrx::pg_sys;
+use std::panic::AssertUnwindSafe;
+
+use pgrx::{
+    PgSqlErrorCode, PgTryBuilder, pg_sys, pg_sys::panic::CaughtError,
+};
 
 use super::rows::{ChunkedRows, Rows, gather};
 
@@ -75,6 +80,15 @@ impl Spool {
         });
         *self = Spool::Spilled(file);
     }
+
+    /// Writes out what the file still buffers, while a full disk or
+    /// `temp_file_limit` is still raised as pg_cubelet's: before the
+    /// first read, which would write it otherwise.
+    pub(crate) fn flush(&self) {
+        if let Spool::Spilled(rows) = self {
+            rows.flush();
+        }
+    }
 }
 
 impl Rows for Spool {
@@ -115,8 +129,10 @@ impl Rows for Spool {
     }
 }
 
-/// Rows in a temporary file. Not `Send`: Postgres's file calls are
-/// for the backend's own thread.
+/// Rows in a temporary file. Neither `Send` nor `Sync`: Postgres's
+/// file calls are for the backend's own thread, and every method
+/// moves the file's one position. Reads seek first and writes
+/// append, so neither trusts where the last call left it.
 pub(crate) struct SpilledRows {
     file: *mut pg_sys::BufFile,
     dim: usize,
@@ -125,8 +141,11 @@ pub(crate) struct SpilledRows {
 
 impl SpilledRows {
     fn create(dim: usize) -> Self {
+        debug_assert!(dim > 0);
         // SAFETY: a plain temporary file; `false`: deleted at
-        // transaction end, by the abort too.
+        // transaction end, by the abort too. It lives in the current
+        // memory context and resource owner, the build's: `spill`
+        // runs in the heap scan's callback, which switches neither.
         let file = unsafe { pg_sys::BufFileCreateTemp(false) };
         SpilledRows { file, dim, rows: 0 }
     }
@@ -136,16 +155,35 @@ impl SpilledRows {
         vector: &[f32],
     ) {
         debug_assert_eq!(vector.len(), self.dim);
-        // SAFETY: an open file (`create`); the bytes are `vector`'s.
-        // A write that fails raises.
-        unsafe {
-            pg_sys::BufFileWrite(
-                self.file,
-                vector.as_ptr().cast(),
-                size_of_val(vector),
-            );
-        }
+        // After a read the position is mid-file. In the buffer, as
+        // while writing, the seek moves nothing.
+        self.seek(self.rows);
+        guarded(|| {
+            // SAFETY: an open file (`create`); the bytes are
+            // `vector`'s. A write that fails raises.
+            unsafe {
+                pg_sys::BufFileWrite(
+                    self.file,
+                    vector.as_ptr().cast(),
+                    size_of_val(vector),
+                );
+            }
+        });
         self.rows += 1;
+    }
+
+    fn flush(&self) {
+        guarded(|| {
+            // SAFETY: an open file (`create`). Any read writes out
+            // the buffer first; this one reads nothing.
+            let _ = unsafe {
+                pg_sys::BufFileRead(
+                    self.file,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+        });
     }
 
     /// Places the next read at `row`.
@@ -195,6 +233,7 @@ impl SpilledRows {
         row: usize,
         out: &mut Vec<f32>,
     ) {
+        debug_assert!(row < self.rows, "row {row} of {}", self.rows);
         out.clear();
         out.resize(self.dim, 0.0);
         self.seek(row);
@@ -215,11 +254,12 @@ impl SpilledRows {
             .min(self.rows)
             .max(1);
         let mut buf = vec![0.0f32; batch * self.dim];
-        self.seek(0);
         let mut done = 0;
         while done < self.rows {
             let n = batch.min(self.rows - done);
             let rows = &mut buf[..n * self.dim];
+            // `f` may read too. In the buffer the seek moves nothing.
+            self.seek(done);
             self.read_next(rows);
             let refs: Vec<&[f32]> =
                 rows.chunks_exact(self.dim).collect();
@@ -227,6 +267,48 @@ impl SpilledRows {
             done += n;
         }
     }
+}
+
+/// Runs `write`, a write to the build's file. The ERROR a full disk
+/// (53100) or `temp_file_limit` (53400) raises there comes out with
+/// its code and detail and a hint naming what to change; any other
+/// passes unchanged.
+fn guarded(write: impl FnOnce()) {
+    PgTryBuilder::new(AssertUnwindSafe(write))
+        .catch_when(PgSqlErrorCode::ERRCODE_DISK_FULL, spill_stopped)
+        .catch_when(
+            PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
+            spill_stopped,
+        )
+        .execute();
+}
+
+fn spill_stopped(caught: CaughtError) {
+    let report = match &caught {
+        CaughtError::PostgresError(e)
+        | CaughtError::ErrorReport(e)
+        | CaughtError::RustPanic { ereport: e, .. } => e,
+    };
+    let code = report.sql_error_code();
+    let hint = if code == PgSqlErrorCode::ERRCODE_DISK_FULL {
+        "free disk space, or SET temp_tablespaces to a tablespace on \
+         a larger disk; then run the CREATE INDEX or REINDEX again"
+    } else {
+        "SET temp_file_limit = -1 (superuser), or to more than the \
+         file needs (4 x dimensions bytes a row); then run the \
+         CREATE INDEX or REINDEX again"
+    };
+    let mut error = crate::errors::SqlError::new(
+        code,
+        format!(
+            "pg_cubelet: the build's temporary file of vectors \
+             stopped: {}",
+            report.message()
+        ),
+    )
+    .hint(hint);
+    error.detail = report.detail().map(str::to_string);
+    error.raise()
 }
 
 impl Drop for SpilledRows {

@@ -1,17 +1,18 @@
 //! Build-time calibration of a clustered index's default probe count
 //! and rescore pool.
 //!
-//! The build holds every vector, centroid and code in memory, so it
-//! can search the `(nprobe, pool)` grid for the cheapest pair whose
-//! recall@10 reaches `target_recall`. Sample rows stand in for
-//! queries and are left out of their own search (a row is neither its
-//! own neighbour nor a candidate); their exact neighbours come from
-//! the rescore's own `exact_distance`; each probe count is scanned
-//! once with the scan's `Scorer`, which serves every pool because the
-//! rescore is exact. A pair must reach the target plus
-//! [`CALIB_OFFSET`], and the winner's probe count is then bisected
-//! toward the grid value below it. Counts stay integers until the
-//! last comparison, so the result is the same for any worker count.
+//! The build holds every centroid and code, and reads its vectors
+//! through [`Rows`], so it can search the `(nprobe, pool)` grid for
+//! the cheapest pair whose recall@10 reaches `target_recall`. Sample
+//! rows stand in for queries and are left out of their own search (a
+//! row is neither its own neighbour nor a candidate); their exact
+//! neighbours come from the rescore's own `exact_distance`; each
+//! probe count is scanned once with the scan's `Scorer`, which serves
+//! every pool because the rescore is exact. A pair must reach the
+//! target plus [`CALIB_OFFSET`], and the winner's probe count is then
+//! bisected toward the grid value below it. Counts stay integers
+//! until the last comparison, so the result is the same for any
+//! worker count.
 
 #![forbid(unsafe_code)]
 
@@ -886,8 +887,8 @@ impl Sweep<'_> {
     }
 }
 
-/// `None` below [`MIN_ROWS`]. `vectors` are the rows `built` holds;
-/// `interrupt` runs between phases on the calling thread.
+/// `None` below [`MIN_ROWS`]. `vectors` are the rows `built` was
+/// made from; `interrupt` runs between phases on the calling thread.
 pub(crate) fn calibrate(
     built: &Built,
     vectors: &dyn Rows,
@@ -966,6 +967,11 @@ fn calibrate_queries(
     interrupt: &dyn Fn(),
 ) -> Outcome {
     let rows = vectors.len();
+    debug_assert_eq!(vectors.dim(), built.dim);
+    debug_assert_eq!(
+        rows,
+        built.lists.iter().map(Vec::len).sum::<usize>()
+    );
     let neighbours = exact_neighbours_of(
         vectors,
         built.metric,

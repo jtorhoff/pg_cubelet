@@ -235,7 +235,8 @@ preemptively — REINDEX past the threshold is the only rebuild path.
 RAM (roughly 3.2KB/row at 768 dimensions, the raw `f32` vector plus per-row overhead) until that
 passes its memory budget ([reference](reference.md)), then moves the vectors to a temporary file
 and keeps about 132 bytes/row. Give `temp_tablespaces` room for `4 x dimensions` bytes a row, and
-`temp_file_limit` too if set. The budget is Linux-only: elsewhere nothing spills, and an allocation
+`temp_file_limit` too if set. A `temp_file_limit` too small for the file keeps the rows in memory, with a
+NOTICE. The budget is Linux-only: elsewhere nothing spills, and an allocation
 failure crashes the backend running the build, not just the statement.
 
 **The filtered probe-fraction ramp, and its limits.** A filtered scan in mode H

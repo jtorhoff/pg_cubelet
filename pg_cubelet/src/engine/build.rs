@@ -17,9 +17,10 @@
 //!
 //! The vectors are held in a [`Spool`] until the pages are written:
 //! in memory, or in a temporary file once the rows pass what the
-//! machine can spare ([`MemoryBudget`]); a NOTICE says when what is
-//! left in memory passes it too. Each phase's wall time is logged
-//! at `DEBUG1` ([`Phases`]).
+//! machine can spare ([`MemoryBudget`]). A NOTICE says when
+//! `temp_file_limit` cannot hold the file, or what is left in memory
+//! passes the budget too. Each phase's wall time is logged at
+//! `DEBUG1` ([`Phases`]).
 
 use std::borrow::Cow;
 use std::thread;
@@ -165,13 +166,14 @@ fn status_kb(
 /// A build holds every row until its pages are written. Past half
 /// the memory it can use beyond `shared_buffers` (or
 /// `maintenance_work_mem`, if larger) it risks being killed for
-/// memory: it moves the vectors to a temporary file, and if what is
-/// left passes too, says so once. Each row counts what the build
-/// holds for it by the end ([`held_bytes_per_row`], then
-/// [`kept_bytes_per_row`]); the k-means sample, calibration's copy
-/// of the codes, chunk slack and other backends come on top. The
-/// other half is what covers them, so do not raise the limit to all
-/// of it.
+/// memory: it moves the vectors to a temporary file (or says so
+/// once, if `temp_file_limit` cannot hold it), and if what is left
+/// passes too, says so once. Each row counts what the build holds
+/// for it by the end ([`held_bytes_per_row`], then
+/// [`kept_bytes_per_row`]), and a spilled build its k-means sample
+/// read back; calibration's copy of the codes, chunk slack and other
+/// backends come on top. The other half is what covers them, so do
+/// not raise the limit to all of it.
 struct MemoryBudget {
     limit: Option<u64>,
     held: u64,
@@ -204,12 +206,16 @@ impl MemoryBudget {
         }
     }
 
-    /// Forgets `bytes`; the next pass of the limit counts again.
     fn release(
         &mut self,
         bytes: u64,
     ) {
+        debug_assert!(bytes <= self.held);
         self.held = self.held.saturating_sub(bytes);
+    }
+
+    /// The next pass of the limit is reported again.
+    fn rearm(&mut self) {
         self.noticed = false;
     }
 
@@ -228,16 +234,17 @@ impl MemoryBudget {
         }
     }
 
+    /// `when` ends the message, e.g. `at 101 rows`.
     fn notice_over(
         &self,
-        rows: usize,
+        when: &str,
         hint: &str,
     ) {
         pg_sys::panic::ErrorReport::new(
             PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
             format!(
-                "pg_cubelet: the build's rows passed its memory \
-                 budget of {:.2} GB at {rows} rows (half the memory \
+                "pg_cubelet: the build passed its memory budget of \
+                 {:.2} GB {when} (half the memory \
                  available to Postgres beyond shared_buffers, or \
                  maintenance_work_mem if larger, but at most that \
                  memory)",
@@ -259,15 +266,15 @@ const NO_SPILL_HINT: &str = "temp_file_limit is too small for the \
      temp_file_limit = -1, superuser), or build on a machine with \
      more memory";
 
-/// Whether a file of every row's vector, as many rows as the table
-/// is thought to hold (`reltuples`) or has shown, fits
+/// Whether a file of every row's vector, as many rows as the
+/// planner estimates the table holds or the scan has shown, fits
 /// `temp_file_limit`.
 fn spill_fits(
     rows_seen: usize,
-    reltuples: f32,
+    estimated_rows: f64,
     dim: usize,
 ) -> bool {
-    let rows = (reltuples.max(0.0) as u64).max(rows_seen as u64);
+    let rows = (estimated_rows.max(0.0) as u64).max(rows_seen as u64);
     crate::pg::temp_file_limit_bytes().is_none_or(|limit| {
         rows * (dim * size_of::<f32>()) as u64 <= limit
     })
@@ -384,16 +391,6 @@ struct CollectedRow {
     fnull: bool,
 }
 
-fn caught_message(caught: &pg_sys::panic::CaughtError) -> &str {
-    match caught {
-        pg_sys::panic::CaughtError::PostgresError(e)
-        | pg_sys::panic::CaughtError::ErrorReport(e)
-        | pg_sys::panic::CaughtError::RustPanic {
-            ereport: e, ..
-        } => e.message(),
-    }
-}
-
 /// Raises for a vector with a NaN or infinite component, which the
 /// native engine cannot encode: pgvector stores finite components
 /// only. (A finite vector whose square overflows `f32`, 1e20 per
@@ -472,10 +469,10 @@ pub(crate) unsafe fn build_index(
     // before this.
     let rebuild = crate::pg::reindex_is_processing(idx.oid());
     // SAFETY: `ambuild` holds the table open.
-    let (heap_id, owner, reltuples) = unsafe {
-        let rel = (*heap).rd_rel;
-        ((*heap).rd_id, (*rel).relowner, (*rel).reltuples)
-    };
+    let (heap_id, owner) =
+        unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
+    // SAFETY: `ambuild` holds the table open and locked.
+    let estimated_rows = unsafe { crate::pg::estimated_rows(heap) };
 
     // A NULL vector is skipped: nothing to score it against. A NULL
     // filter value is indexed (unfiltered scans return the row) and
@@ -486,32 +483,8 @@ pub(crate) unsafe fn build_index(
     let mut vectors = Spool::new(dim as usize);
     let mut budget = MemoryBudget::new();
     let mut row_bytes = held_bytes_per_row(dim as usize);
-    let spilled = std::sync::atomic::AtomicBool::new(false);
-    // A spill the limit or the disk stops names what to change.
-    let over_disk = |caught: pg_sys::panic::CaughtError| {
-        use std::sync::atomic::Ordering::Relaxed;
-        if !spilled.load(Relaxed) {
-            caught.rethrow();
-        }
-        crate::errors::SqlError::new(
-            PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
-            format!(
-                "pg_cubelet: the build's temporary file of vectors \
-                 ({} bytes a row) stopped: {}",
-                dim as usize * size_of::<f32>(),
-                caught_message(&caught)
-            ),
-        )
-        .hint(
-            "give it room: SET temp_file_limit = -1 (superuser), or \
-             SET temp_tablespaces to a larger disk; then run the \
-             CREATE INDEX or REINDEX again",
-        )
-        .raise()
-    };
-    // SAFETY: what `ambuild` was handed. Unwinding through the scan
-    // only raises again (`over_disk`): nothing it leaves is read.
-    let scan = std::panic::AssertUnwindSafe(|| unsafe {
+    // SAFETY: what `ambuild` was handed.
+    unsafe {
         super::heap::build_scan(
             heap,
             index,
@@ -536,30 +509,25 @@ pub(crate) unsafe fn build_index(
                     fval,
                     fnull,
                 });
+                let at = || format!("at {} rows", collected.len());
                 if over && vectors.is_spilled() {
-                    budget.notice_over(
-                        collected.len(),
-                        OVER_BUDGET_HINT,
-                    );
+                    budget.notice_over(&at(), OVER_BUDGET_HINT);
                 } else if over
                     && !spill_fits(
                         collected.len(),
-                        reltuples,
+                        estimated_rows,
                         dim as usize,
                     )
                 {
-                    budget
-                        .notice_over(collected.len(), NO_SPILL_HINT);
+                    budget.notice_over(&at(), NO_SPILL_HINT);
                 } else if over {
-                    spilled.store(
-                        true,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
                     vectors.spill();
                     let kept = kept_bytes_per_row(dim as usize);
                     budget.release(
                         (row_bytes - kept) * collected.len() as u64,
                     );
+                    // What is left may pass it too.
+                    budget.rearm();
                     row_bytes = kept;
                     debug1!(
                         "pg_cubelet: the build's rows passed its \
@@ -570,14 +538,8 @@ pub(crate) unsafe fn build_index(
                 }
             },
         );
-    });
-    PgTryBuilder::new(scan)
-        .catch_when(
-            PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
-            over_disk,
-        )
-        .catch_when(PgSqlErrorCode::ERRCODE_DISK_FULL, over_disk)
-        .execute();
+    }
+    vectors.flush();
     phases.end("scan");
 
     let total = collected.len();
@@ -690,7 +652,14 @@ pub(crate) unsafe fn build_index(
     if vectors.is_spilled()
         && budget.hold((sample.len() * dim as usize * 4) as u64)
     {
-        budget.notice_over(total, OVER_BUDGET_HINT);
+        budget.notice_over(
+            &format!(
+                "reading back its k-means sample of {} of its \
+                 {total} rows",
+                sample.len()
+            ),
+            OVER_BUDGET_HINT,
+        );
     }
     let mut held = Vec::new();
     let sample = vectors.rows_of(&sample, &mut held);
