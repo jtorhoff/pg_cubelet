@@ -230,7 +230,8 @@ pub(crate) fn dead_set_predicate(
 
 /// One list page as [`debug_list_pages`] reports it: `(list_idx,
 /// blkno, next_blkno, n_records, tids)`. `next_blkno` is `-1` for a
-/// chain tail; `tids` are `"block:offset"` strings.
+/// chain tail; `tids` are rendered like `ctid::text`,
+/// `"(block,offset)"`.
 pub(crate) type DebugListPage = (i32, i64, i64, i32, Vec<String>);
 
 /// Walks every list chain read-only and reports each page, for

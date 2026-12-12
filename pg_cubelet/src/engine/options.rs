@@ -360,10 +360,8 @@ mod tests {
     #[test]
     fn fallback_probe_count_is_ceil_4_sqrt_n_lists() {
         for n in 1..=20_000u32 {
-            let expected = (((4.0 / f64::from(n).sqrt())
-                * f64::from(n))
-            .ceil() as u32)
-                .clamp(1, n);
+            let lists = 4.0 / f64::from(n).sqrt() * f64::from(n);
+            let expected = (lists.ceil() as u32).clamp(1, n);
             assert_eq!(fallback_nprobe(n), expected, "n_lists {n}");
         }
         assert_eq!(fallback_nprobe(100), 40);

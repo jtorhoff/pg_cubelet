@@ -673,7 +673,7 @@ fn native_calib_flat_and_tiny_indexes_skip_and_report_the_fallback_defaults()
         calib_scan_stats("calib_tiny", "", &tiny_data.queries[0]);
     assert_eq!(
         lists, fallback,
-        "an uncalibrated index probes the uncalibrated count"
+        "an uncalibrated index probes the fallback count"
     );
 }
 

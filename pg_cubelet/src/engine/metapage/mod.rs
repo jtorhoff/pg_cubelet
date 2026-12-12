@@ -722,7 +722,8 @@ pub(crate) fn old_format_message(
     }
 }
 
-const OLD_FORMAT_HINT: &str = "indexes built by an older format or page layout are offline \
+const OLD_FORMAT_HINT: &str =
+    "indexes built by an older format or page layout are offline \
      until REINDEX; cubelet.reindex_native_indexes() rebuilds them \
      all";
 
