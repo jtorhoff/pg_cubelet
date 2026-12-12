@@ -292,8 +292,8 @@ pg_cubelet is pg_pinecone's native engine under a new name: extension `pg_cubele
 method `USING cubelet` (was `USING pinecone`), schema and functions `cubelet.*` (was `pinecone.*`), settings
 `cubelet.*` (was `pinecone.*`, same names after the prefix). Postgres cannot rename an installed extension, so
 there is no `ALTER EXTENSION ... UPDATE` across: the indexes are built again. Your tables, rows and vector
-columns stay. Indexes of pg_pinecone 0.14.0 have the same on-disk format, but they belong to the `pinecone`
-access method and go with it. From pg_pinecone 0.13.0 or earlier, first keep what only pg_pinecone holds
+columns stay. Indexes of pg_pinecone have another metapage layout, which pg_cubelet does not read, and they belong to
+the `pinecone` access method and go with it. From pg_pinecone 0.13.0 or earlier, first keep what only pg_pinecone holds
 (its `attach_storage` for each detached table, its `recover_quarantine`). On every node, per Postgres major:
 
 1. **`DROP EXTENSION pg_pinecone CASCADE;`** in every database that has it. It takes the `USING pinecone`

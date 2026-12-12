@@ -136,14 +136,10 @@ fn the_filter_check_reads_the_column_collation() {
     assert!(crate::pg::collation_is_deterministic(collation(2)));
 }
 
-/// Unfiltered indexes must keep writing metapage v2 —
-/// byte-compatibility with earlier indexes is a live-format
-/// guarantee, not a fossil-reader one (v2 IS still what
-/// unfiltered builds produce, so every earlier index file
-/// keeps working with zero REINDEX and the unfiltered path
-/// can't drift). Filtered builds get v3.
+/// Filtered or not, a build writes the one metapage layout (tag
+/// 4), never pg_pinecone's 2 or 3.
 #[pg_test]
-fn am_filtered_metapage_version_split() {
+fn am_metapage_tag_is_4_filtered_or_not() {
     install_am_opclasses();
     let table = "am_filtered_meta_ver";
     Spi::run(&format!(
@@ -186,16 +182,8 @@ fn am_filtered_metapage_version_split() {
         .expect("version tag query")
         .expect("not null")
     };
-    assert_eq!(
-        version_of(&format!("{table}_plain")),
-        2,
-        "unfiltered builds must stay byte-identical v2"
-    );
-    assert_eq!(
-        version_of(&format!("{table}_filt")),
-        3,
-        "filtered builds must bump to v3"
-    );
+    assert_eq!(version_of(&format!("{table}_plain")), 4);
+    assert_eq!(version_of(&format!("{table}_filt")), 4);
 }
 
 /// Mode L end-to-end (recall 1.0 by construction at ~1%

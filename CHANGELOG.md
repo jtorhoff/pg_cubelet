@@ -7,8 +7,9 @@ pg_pinecone's history.
 
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
-  `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged, and
-  so is the on-disk format but for the list page layout (below). There is no `ALTER EXTENSION UPDATE` from
+  `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
+  on-disk format is not: one metapage layout (tag 4, no `mode` byte) for filtered and unfiltered indexes,
+  and the list page layout below. pg_cubelet reads no pg_pinecone index (`unknown version`, 55000). There is no `ALTER EXTENSION UPDATE` from
   pg_pinecone: drop it and build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at 0.1.0;
   the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see NOTICE.
 - **Only the native engine.** pg_cubelet is the `cubelet` index access method (IVF lists of RaBitQ codes,

@@ -5,7 +5,7 @@ use pgrx::prelude::*;
 
 use super::buffer::Index;
 
-/// One byte on disk (metapage v3's `filter_kind` field): what a
+/// One byte on disk (the metapage's `filter_kind` field): what a
 /// filtered index's second key column stores per record. The int
 /// kinds all store the raw value sign-extended to `i64` (so
 /// cross-width equality is one integer compare), but the WIDTH is

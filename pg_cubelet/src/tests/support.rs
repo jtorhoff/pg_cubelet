@@ -1036,7 +1036,7 @@ fn am_format_write(
     }
 }
 
-/// Stores `value` as `index`'s format word: 0 is what 0.9 wrote.
+/// Stores `value` as `index`'s format word.
 fn am_format_set(
     index: &str,
     value: u32,

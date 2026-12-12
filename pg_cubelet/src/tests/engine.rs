@@ -486,7 +486,7 @@ fn am_dir_cache_reindex_staleness_canary() {
 
 /// `engine::metapage::write_init_fork_direct`: `ambuild- empty`
 /// must populate an unlogged index's `INIT_FORKNUM` with a real,
-/// byte-correct v2 metapage — not a zero/garbage page — because
+/// byte-correct metapage — not a zero/garbage page — because
 /// that's the only thing `ResetUnloggedRelations` copies back
 /// over `MAIN_FORKNUM` after a crash restart. A live `#[pg_test]`
 /// can't reproduce the crash itself (that's the kill-drill's
@@ -551,8 +551,8 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     .expect("version tag query")
     .expect("not null");
     assert_eq!(
-        version_tag, 2,
-        "init fork must hold a v2 metapage, not a zero/garbage page"
+        version_tag, 4,
+        "init fork must hold a metapage, not a zero/garbage page"
     );
 }
 

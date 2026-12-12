@@ -12,7 +12,7 @@ every GUC and function, the error-message table, and known limits.
 | `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. `SIGHUP`. |
 | `cubelet.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
-| `cubelet.auto_maintain` | `off` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index below format 3 counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
+| `cubelet.auto_maintain` | `off` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index of an older format counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
 | `cubelet.build_parallelism` | `-1` (auto: `min(8, cores/2)`) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
 | `cubelet.rescore_multiplier` | `0` (no override) | Overrides every native-engine index's rescore pool (this times 100 rows) for scans in this session. The pool is the most rows a scan rescores: `iterative_scan = off` rescores all of it, the first batch of `auto` fewer when the estimator's bound shows the rest cannot matter ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). Without it a scan uses the index's `rescore_multiplier` reloption if one was set, else the pool its build calibrated, else 1,000 rows (a scan with a pushed key: 1,000 rows unless the reloption pins one). See [Calibrated defaults](#native-engine-calibrated-defaults). |
 | `cubelet.scan_prune` | `on` | Whether the first batch of an `auto` scan stops rescoring early (see the [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)); `off` rescores its whole pool, as pg_pinecone 0.9 did. An explicit `iterative_scan = off`, `relaxed_order`, `strict_order` and what `auto` goes on with never stop early. |
@@ -27,14 +27,13 @@ every GUC and function, the error-message table, and known limits.
 
 ### Native engine: RaBitQ codes
 
-Since pg_pinecone 0.10 a native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions (pg_pinecone 0.9.0 stored a sketch of 512 bits up to 256 dimensions, 1,024 above). The pages are on-disk format 3, page layout 1 (see [Index format version](#index-format-version)).
+Since pg_pinecone 0.10 a native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions. The pages are on-disk format 3, page layout 2 (see [Index format version](#index-format-version)).
 
 A scan rotates the query once, quantises it to 4 bits per coordinate once per probed list, and scores the records of a list a block at a time with table lookups over their codes (AVX-512, AVX2 or NEON, else scalar, chosen when the backend first scans; [blocked scan](#native-engine-blocked-scan-and-error-bound-early-stop)). The estimate is unbiased and comes with an error bound: the scan keeps the best `pool` records by estimated distance ([calibrated](#native-engine-calibrated-defaults) per index) and rescores them exactly (in the first batch of `auto`, best estimate first, stopping once the bound shows the rest cannot enter the top rows).
 
 - **L2** estimates the squared distance from the list's centroid. For **inner product and cosine** each probed list uses whichever of `q - c` and `q` has the smaller norm, because the estimate's error scales with that norm. A cosine index encodes `x / |x|` and scores `q / |q|`.
 - `seed` seeds the rotation as well as k-means; the same `(seed, data)` build the same pages at any `cubelet.build_parallelism`.
 - A vector with a NaN or infinite component (pgvector stores none) is refused at build and at insert with an error (the build names the heap tuple). A finite one whose square overflows single precision (components near 1e20) is stored: its estimate is NaN, which ranks it last in the pool.
-- A native index built before pg_pinecone 0.10 holds the old sketch and is offline until `REINDEX`: [`cubelet.reindex_native_indexes()`](#index-format-version).
 - **Minimum code width.** A column of fewer than 256 dimensions is zero-padded to 256 and gets a 256-bit code: 150 records to a list page. The estimator's error shrinks with the square root of the code width whatever the data's dimension, and the rotation spreads the padding over all 256 bits, so a short column ranks like a 256-d one. On a 64-bit code a pool of 300 over every list read recall@10 0.919 on a synthetic 64-d mixture (20,000 rows, 50 weakly separated blobs) and 0.870 on 24-d uniform data behind a 1-in-333 residual `WHERE`; with 256 bits it reads 1.000 and 0.925. Format 3 is unreleased, so the wider code needed no format bump.
 - **Inner-product lists are partitioned by L2.** Inner product isn't a distance, so assigning rows by it lets the largest-norm centroid take most of the table on data with a common offset. An inner-product index clusters and assigns rows by L2 and ranks lists by inner product at query time. `REINDEX` an inner-product index built before pg_pinecone 0.11.0: it keeps its skewed lists, and rows inserted after the upgrade are placed by L2 against its old centroids, which queries may probe late.
 
@@ -86,7 +85,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
   ```
 
   The table is read as the owner of the indexed table, whoever runs the statement (row-level security applies to that role): it needs `USAGE` on the schema and `SELECT` on the column, and a superuser's `REINDEX`, `cubelet.reindex_native_indexes()` and the maintenance worker check the owner's privileges first, so they never read a table the owner cannot. It is read at `CREATE INDEX` and at every rebuild of a clustered index (`REINDEX`, `VACUUM FULL`, `CLUSTER`), under a share lock taken without waiting (a lock its indexes or TOAST need is waited for 2 s at most) and given back when the read ends. The read sorts every row of the table, so a table or view of more than 100,000 rows is refused (the planner's estimate, or a count when there is none: a table never vacuumed or analyzed, a partitioned table, a view): name a view over a sample. It runs in a subtransaction, so the build drops out of `pg_stat_progress_create_index` once the queries are read. A table that cannot be used at `CREATE INDEX` is an ERROR that names the problem (the table, the column, a column that is not a `vector` of the indexed dimension, two candidate columns, fewer than 50 distinct queries, a query of another dimension, a missing privilege, a table another transaction holds exclusively; [errors](#errors); `ALTER TABLE .. ALTER COLUMN .. TYPE` on the indexed column re-creates the index like `CREATE INDEX`, so an unusable table fails it too). At a rebuild the same problems are a WARNING and the build calibrates on table rows, so a dropped, renamed, emptied or unreadable table never fails a `REINDEX` or the worker; `queries_source` reads `fallback` until a rebuild finds the table again. `pg_dump` writes the option into the `CREATE INDEX`, which a restore runs before it restores GRANTs and refreshes materialized views, so a restore fails that build when the owner of the indexed table reads the queries through a GRANT or the queries are a materialized view; a parallel `pg_restore -j` can also build the index before the queries table is loaded (it does not know the dependency), which fails on too few queries. Restore without `-j` when the queries are a table (or a view over tables) the indexed table's owner owns, in `public` or a schema that role owns; otherwise create the index after the restore.
-- **Nothing to calibrate.** A flat index (a table below `small_n_threshold`) scans every row and reports `NULL`s. A clustered index on a table of fewer than 500 rows is not calibrated (a sample of 50 would be a tenth of it): it keeps the pg_pinecone 0.9.0 constants, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows, `calib_samples` is `0` and `nprobe` and `pool` show the constants. An index built by pg_pinecone 0.9.0 is offline until `REINDEX` and reports `NULL`s too.
+- **Nothing to calibrate.** A flat index (a table below `small_n_threshold`) scans every row and reports `NULL`s. A clustered index on a table of fewer than 500 rows is not calibrated (a sample of 50 would be a tenth of it): it keeps the pg_pinecone 0.9.0 constants, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows, `calib_samples` is `0` and `nprobe` and `pool` show the constants. An index of an older format is offline until `REINDEX` and reports `NULL`s too.
 - **A target out of reach.** If no pair reaches the target (offset or not), the build keeps the cheapest pair within 0.005 of the best recall it saw, `calib_reached` is `false` and the NOTICE says so. Data with no cluster structure at the index's list count, or a `rescore_multiplier` that pins the pool too low, can do this; the best pair can then be a near-exhaustive scan (300,000 uniform 768-d vectors: all 548 lists and a pool of 2,000, recall 0.928), so lower `target_recall` to trade recall for speed.
 - **Overrides.** A `rescore_multiplier` reloption (default `0`: calibrate) pins the pool in rows (`x 100`); the build then calibrates the probe count for that pool. `cubelet.scan_fraction` and `cubelet.rescore_multiplier` win over the index on every scan path, per session (the planner's cost estimate leaves them out).
 - **Not calibrated, kept as they were.** A scan with a pushed key (mode H) rescores the pg_pinecone 0.9.0 pool of 1,000 rows unless a pool is pinned, and an iterative scan (`relaxed_order`, `strict_order`, and `auto` once it goes on past its first batch) probes the pg_pinecone 0.9.0 list count: see [below](#native-engine-probe-count-pool-and-storage-plain).
@@ -258,13 +257,13 @@ All live in schema `cubelet`.
 | `schedule_maintenance(idx, drift_threshold => 0.2)` | Lets the background worker `REINDEX` the index once `drift_fraction` reaches the threshold (with `cubelet.auto_maintain` on); owner only, see [Privileges](#privileges). Re-running it updates the threshold and clears a park |
 | `maintenance_status()` | One row per scheduled index: threshold, a fresh drift read, `queue_parked`, `last_error`, `last_maintained_at` |
 | `index_format(idx)` | `(format_version, readable)` of any `pg_cubelet` index, without raising on an old or unservable one; see [Index format version](#index-format-version) |
-| `reindex_native_indexes(dry_run => false)` | `REINDEX`es every index below format 3 whose table the caller owns; see [Index format version](#index-format-version) |
+| `reindex_native_indexes(dry_run => false)` | `REINDEX`es every index of an older format whose table the caller owns; see [Index format version](#index-format-version) |
 | `index_calibration(idx)` | The probe count and pool a scan uses, what the build measured and what its sample was made of; `NULL`s for a flat or old index. Needs `SELECT` on the table; see [Calibrated defaults](#native-engine-calibrated-defaults) |
 | `last_scan_mode()` / `last_scan_stats()` | This session's last scan: its path (`flat`, `h`, `l`) and its batch and scan counters; see [Iterative scan](#iterative-scan) |
 | `doctor()` | One row per install check; see [below](#cubeletdoctor) |
 | `worker_version()` | `(compiled, installed, idle)` of the background worker's version guard; any role, see [Limits](#limits) |
 
-`index_drift`, `schedule_maintenance` and `maintenance_status()` answer for an index below format 3
+`index_drift`, `schedule_maintenance` and `maintenance_status()` answer for an index of an older format
 with a WARNING.
 
 ### `create_index`
@@ -283,27 +282,21 @@ takes the reloptions too.
 
 ### Index format version
 
-An access-method index records its on-disk format in its metapage. pg_cubelet writes format 3 (RaBitQ codes,
-the format pg_pinecone 0.10 introduced; pg_pinecone 0.9 indexes read as format 1), and
-`cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION pg_cubelet UPDATE` rewrites no
-index. The refusals below guard the next format change; the older formats themselves were pg_pinecone's:
+An access-method index records its on-disk format in its metapage. pg_cubelet writes format 3 (RaBitQ codes)
+with page layout 2, and `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION
+pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format; the refusals below guard the next
+format change:
 
-- **A native index of an older page layout** (format 3, layout 0: built by a pg_pinecone 0.10 development snapshot
-  before the code blocks; layout 1, whose list pages pack each array to the page's record count: what
-  pg_pinecone 0.10 to 0.13 and pg_cubelet's development builds before 0.1.0 wrote) is refused like one of an
-  older format, with
-  `pg_cubelet index '...' has format version 3 with page layout 1 (this build reads layout 2): REINDEX it`;
-  `index_format` reports `(3, false)`. The layout is the second byte of the format word, so the layout
+- **An index of an older format or page layout** is **offline until `REINDEX`**, from the restart on. The
+  planner walks away from it (one WARNING per backend and index); a scan, forced or chosen, and every
+  `INSERT` into its table raise SQLSTATE 55000, `pg_cubelet index '...' has format version N (this build
+  reads 3): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 2): REINDEX
+  it` for an older layout); `VACUUM` skips it with a WARNING and completes; `index_drift`,
+  `schedule_maintenance` and `maintenance_status()` still answer, with a WARNING. `index_format` never
+  raises: it answers `readable = false`. The layout is the second byte of the format word, so the layout
   changes of a format that has not shipped need no new format number.
-- **A native index below 3** (every one pg_pinecone 0.9.0 built) holds sketch codes this build cannot score, so it is
-  **offline until `REINDEX`**, from the restart on. The planner walks away from it (one WARNING per backend
-  and index); a scan, forced or chosen, and every `INSERT` into its table raise SQLSTATE 55000,
-  `pg_cubelet index '...' has format version N (this build reads 3): REINDEX it`; `VACUUM` skips it with a
-  WARNING and completes; `index_drift`, `schedule_maintenance` and `maintenance_status()` still answer, with
-  a WARNING. `index_format` never raises: it
-  answers `readable = false`. `ALTER EXTENSION pg_cubelet UPDATE` prints a WARNING listing these indexes.
-- **`cubelet.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each native index below
-  3 whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,
+- **`cubelet.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each index of an
+  older format or page layout whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,
   or `skipped` if the index was dropped or renamed since the listing (a rebuild takes minutes, so one can
   be; any other error aborts the call); `dry_run => true` only lists them, outcome `stale`. A second call
   returns no rows. A plain, blocking REINDEX per index: about
@@ -314,6 +307,9 @@ index. The refusals below guard the next format change; the older formats themse
   rows, `index_drift`, `schedule_maintenance` and `maintenance_status()` with SQLSTATE 55000, `... (this
   build reads up to 3): REINDEX it`; `index_format` still answers (`readable = false`; `format_version` is
   `NULL` for a block 0 it does not know), and `REINDEX` repairs it.
+- **A metapage of another layout** (pg_pinecone's, or a corrupt block 0) fails every scan and insert with
+  SQLSTATE 55000, `pg_cubelet: index metapage has unknown version N`, before any field is read;
+  `index_format` answers `(NULL, false)` and `REINDEX` repairs it.
 
 ## `cubelet.doctor()`
 
@@ -339,7 +335,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
 | 55000 | `pg_cubelet index '...' has format version N (this build reads up to M): REINDEX it` | An index a newer release built, after a downgrade. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
-| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout 1 (this build reads layout 2): REINDEX it`) | A native index of an older format or page layout: built before pg_pinecone 0.10 (its sketch codes), by pg_pinecone 0.10 to 0.13 or a development build of pg_cubelet before 0.1.0 (layout 1), or by a development snapshot of pg_pinecone 0.10 before the code blocks (layout 0): offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout 1 (this build reads layout 2): REINDEX it`) | An index of an older format or page layout (none yet: pg_cubelet has written only format 3, layout 2): offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
 | 22000 | `pg_cubelet: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |
 | 22000 | `pg_cubelet: heap tuple (b,o) of ... has vector dimension N, the index M` | A scan's heap fetch met a row whose vector has another dimension than the index: a corrupt row, since the column's `vector(n)` forbids it. `REINDEX` cannot fix it. | `inspect the row (its ctid as of this statement; an update since moves it): SELECT * FROM ... WHERE ctid = '(b,o)'`; fix or delete it. A row updated since has another ctid: find it by its key, or run the failing query again for the current one. |
 | 22000 | `pg_cubelet: the vector ... is malformed: dimension N in M payload bytes` | A `vector` value whose dimension its length does not hold: corrupt data, or another type's value. Names the heap tuple, the query vector or the inserted vector. | Fix or delete the row the message names; pass the query as a `vector`. |

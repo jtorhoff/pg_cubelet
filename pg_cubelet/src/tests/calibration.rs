@@ -520,10 +520,7 @@ fn native_calib_session_settings_and_the_reloption_win_over_the_calibration()
     assert!((1..=400).contains(&rescored), "{rescored}");
 }
 
-fn calib_assert_matches_sql(
-    index: &str,
-    filtered: bool,
-) -> CalibRow {
+fn calib_assert_matches_sql(index: &str) -> CalibRow {
     let row = calib_of(index);
     let meta = index_meta(index);
     assert_eq!(row.calib_nprobe, Some(meta.calib_nprobe as i32));
@@ -533,11 +530,7 @@ fn calib_assert_matches_sql(
     assert_eq!(row.target_recall, Some(meta.target_recall));
     let at =
         |payload: usize| calib_raw_u32(index, PAGE_HEADER + payload);
-    let words = if filtered {
-        [at(72), at(76), at(80)]
-    } else {
-        [at(64), at(68), at(72)]
-    };
+    let words = [at(72), at(76), at(80)];
     assert_eq!(
         at(32) as i32,
         row.calib_nprobe.unwrap(),
@@ -578,7 +571,7 @@ fn native_calib_metapage_round_trip_sql_columns_and_what_recalibrates()
         "",
         "seed = 3, small_n_threshold = 100",
     );
-    let built = calib_assert_matches_sql(&index, false);
+    let built = calib_assert_matches_sql(&index);
     assert_eq!(
         built.calib_samples as usize,
         crate::engine::calibrate::sample_size(3_000)
@@ -591,7 +584,7 @@ fn native_calib_metapage_round_trip_sql_columns_and_what_recalibrates()
         "inserts after the build do not recalibrate"
     );
     Spi::run(&format!("REINDEX INDEX {index}")).expect("reindex");
-    let rebuilt = calib_assert_matches_sql(&index, false);
+    let rebuilt = calib_assert_matches_sql(&index);
     assert_eq!(
         rebuilt.calib_samples as usize,
         crate::engine::calibrate::sample_size(6_000)
@@ -614,7 +607,7 @@ fn native_calib_metapage_round_trip_sql_columns_and_what_recalibrates()
         ", tenant",
         "seed = 3, small_n_threshold = 100",
     );
-    calib_assert_matches_sql(&keyed, true);
+    calib_assert_matches_sql(&keyed);
 }
 
 #[pg_test]

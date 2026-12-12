@@ -225,7 +225,7 @@ pub(crate) fn read_list_heads(
 /// rewrites the page in place (same `next_block`, fewer records)
 /// through one `GenericXLog` record. Returns the page's `next_block`,
 /// so callers can walk the chain without re-reading anything already
-/// extracted here. A filtered (format v3) page's per-record filter
+/// extracted here. A filtered index's page's per-record filter
 /// value/null arrays are compacted right along with the codes/norms/
 /// TIDs — a surviving record's filter value must survive the sweep
 /// byte-identical, or every later filtered scan silently misfilters.

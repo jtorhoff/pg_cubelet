@@ -230,11 +230,10 @@ mod cubelet {
     }
 
     /// The on-disk format of pg_cubelet access-method index `index`
-    /// and whether this build reads it: `format_version` is 1 for an
-    /// index built by pg_pinecone 0.9, 3 for one built (or REINDEXed)
-    /// by this release. A newer one, one below 3 (its codes are the
-    /// old sketch: see `reindex_native_indexes`), and one whose
-    /// metapage this build does not know have `readable = false`:
+    /// and whether this build reads it: `format_version` is 3 for one
+    /// built (or REINDEXed) by this release. A newer one, an older
+    /// one (see `reindex_native_indexes`), and one whose metapage
+    /// this build does not know have `readable = false`:
     /// every scan and insert fails until it is rebuilt. `NULL`
     /// `format_version`: block 0 is not a metapage this build knows.
     /// Errors if `index` is not a pg_cubelet access-method index.

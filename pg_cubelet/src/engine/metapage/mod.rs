@@ -1,69 +1,38 @@
-//! Metapage v2/v3: block 0 of every pg_cubelet-AM index relation,
-//! carrying the engine params and (v3) the filter-column metadata the
+//! The metapage: block 0 of every pg_cubelet-AM index relation,
+//! carrying the engine params and the filter column's metadata the
 //! two-mode filtered scan needs.
 //!
-//! **Version read-path validation is the whole compatibility story**:
-//! a metapage's first 4 bytes are always a `u32` version tag, checked
-//! before anything else is interpreted.
-//! - `version == 2`: [`MetaPageV2Raw`] (`layout`), read in full.
-//!   **Still the live write format for every UNFILTERED index** — v2
-//!   is not a fossil: an index with no filter column gets the same
-//!   bytes earlier builds wrote (bar the format word, below),
-//!   metapage and list pages alike, which is what makes the
-//!   "unfiltered scans stay byte-identical" claim literal rather than
-//!   aspirational, and keeps every earlier physical index readable
-//!   with zero REINDEX.
-//! - `version == 3`: [`MetaPageV3Raw`] — v2's fields plus the filter
-//!   column's heap attnum, its [`FilterKind`], and the stats page's
-//!   block ([`MetaPage::stats_start`]). Written if and only if the
-//!   index has a filter column; a v3 index's LIST pages also carry
-//!   the two extra per-record filter arrays (`pages.rs`'s module
-//!   docstring), which is why this is a real version bump and not
-//!   more `_reserved` scavenging — a binary that didn't know v3 would
-//!   misread those pages.
-//! - anything else: a clear `ERROR` rather than a guess — a
-//!   newer/corrupt metapage this build doesn't understand must never
-//!   be silently misinterpreted.
+//! **The layout tag is checked first**: a metapage's first 4 bytes
+//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 4) is
+//! read. Anything else — pg_pinecone's tags 2 and 3, a corrupt page —
+//! is a clear `ERROR` naming REINDEX rather than a guess.
 //!
-//! ## Format version (0.10)
+//! ## Format version
 //!
-//! The tag above picks the struct and never changes meaning.
-//! Separately, every v2/v3 payload ends in a `format_version` word
-//! ([`FORMAT_OFFSET`], the same offset in both) that versions the
-//! whole index, list pages included: a later on-disk change bumps it.
-//! Zero (a 0.9 page, where the word sits in `_reserved`) reads as
-//! format 1; this build writes [`FORMAT_VERSION`] (3: RaBitQ codes,
-//! `pages.rs`). [`read`] refuses a *newer* format with `55000` and
-//! "REINDEX it" before it interprets a field. An *older* native one
-//! holds codes this build cannot score. [`read`] still returns it
+//! The payload ends in a `format_version` word ([`FORMAT_OFFSET`])
+//! that versions the whole index, list pages included: a later
+//! on-disk change bumps it. This build writes [`FORMAT_VERSION`] (3:
+//! RaBitQ codes, `pages.rs`). [`read`] refuses a *newer* format with
+//! `55000` and "REINDEX it" before it interprets a field. An *older*
+//! one holds pages this build cannot read. [`read`] still returns it
 //! ([`MetaPage::needs_reindex`]) and each entry point decides: the
 //! planner walks away, scans and inserts raise `55000`, VACUUM and
 //! the maintenance readers warn ([`refuse_old_format`],
-//! [`warn_old_format`]), until REINDEX writes format 3. Only a build
-//! (`CREATE INDEX`, `REINDEX`) stamps the word: the in-place page
-//! update ([`bump_inserted_on_page`]) keeps what it read, so an
-//! upgrade rewrites no index. No separate magic: the tag,
-//! checked first, is the page's type tag.
+//! [`warn_old_format`]), until REINDEX writes the current format.
+//! Only a build (`CREATE INDEX`, `REINDEX`) stamps the word: the
+//! in-place page update ([`bump_inserted_on_page`]) keeps what it
+//! read, so an upgrade rewrites no index.
 //!
-//! Within format 3 the word's second byte is the **list page layout**
-//! ([`LAYOUT_VERSION`]): 0 is the record-major pages of the 0.10
-//! snapshots before page blocks, 1 the byte-interleaved code blocks
-//! with each array packed to `n_in_page` records, 2 each array with a
-//! full page's slots, so an insert writes its record in place
-//! (`pages.rs`). Format 3 stays the format the release ships; a
-//! native index of an older layout is refused exactly like an older
-//! format (REINDEX), a newer one like a newer format.
+//! The word's second byte is the **list page layout**
+//! ([`LAYOUT_VERSION`]) within the format: an index of an older
+//! layout is refused like an older format (REINDEX), a newer one like
+//! a newer format.
 //!
-//! Format 3 adds the codec fields: `code_bits` (in the slot `k_bits`
-//! had: the width of a code, now always `D`, the dimension padded to
-//! 64 and to at least 256), `rotation_rounds` (4) and `bq_bits` (4,
-//! bits per query coordinate), carved out of `_reserved`.
-//!
-//! It also carries the build's calibration (`engine::calibrate`): the
-//! probe count in the slot `nprobe` had (a page below format 3 still
-//! holds 0.9.0's probe count there, which [`read`] ignores), and from
-//! the reserved words the pool, the sample count, whether the target
-//! was reached, where the sample's queries
+//! The payload also carries the codec (`code_bits`: `D`, the
+//! dimension padded to 64 and to at least 256; `rotation_rounds`;
+//! `bq_bits`, bits per query coordinate) and the build's calibration
+//! (`engine::calibrate`): the probe count, the pool, the sample
+//! count, whether the target was reached, where the sample's queries
 //! came from ([`QueriesSource`]), the sample recall and the target.
 //! Zero when nothing was calibrated (a flat index, a table below
 //! `calibrate::MIN_ROWS`).
@@ -80,30 +49,8 @@ mod layout;
 
 pub(crate) use self::layout::{FORMAT_OFFSET, counter_offset};
 use self::layout::{
-    META_VERSION_V2, META_VERSION_V3, MetaPageV2Raw, MetaPageV3Raw,
-    PAYLOAD_LEN, Payload, tag_of, word_at,
+    META_TAG, MetaPageRaw, PAYLOAD_LEN, Payload, tag_of, word_at,
 };
-
-/// The widest code a format 1 or 2 index holds: the old `k_bits`
-/// reloption's ceiling, the bound the corruption check keeps.
-const MAX_FJLT_CODE_BITS: u32 = 4096;
-
-/// The metapage's `mode` byte: every build writes 0 (the native
-/// engine); any other value is a byte no build wrote.
-const MODE_NATIVE: u8 = 0;
-
-/// Raises a corrupt index for a `mode` byte no build wrote.
-fn check_mode(
-    index: Index,
-    v: u8,
-) {
-    if v != MODE_NATIVE {
-        crate::errors::corrupt!(
-            index,
-            "pg_cubelet: corrupt metapage — unknown mode code {v}"
-        );
-    }
-}
 
 /// The metric byte, raised as a corrupt index when no build wrote it.
 fn metric_of(
@@ -144,9 +91,9 @@ impl Stored {
         layout: LAYOUT_VERSION,
     };
 
-    /// Zero (a 0.9 page) reads as format 1. A word above 16 bits is
-    /// none this build wrote: it reads as that format number,
-    /// which is newer than any this build knows.
+    /// The low byte is the format, the next the layout. A word above
+    /// 16 bits is none this build wrote: it reads as that format
+    /// number, which is newer than any this build knows.
     pub(crate) fn from_word(word: u32) -> Stored {
         if word > 0xFFFF {
             Stored {
@@ -155,7 +102,7 @@ impl Stored {
             }
         } else {
             Stored {
-                format: (word & 0xFF).max(1),
+                format: word & 0xFF,
                 layout: word >> 8,
             }
         }
@@ -203,16 +150,14 @@ pub(crate) struct MetaPage {
     pub(crate) heap_attnum: i16,
     pub(crate) dim: u32,
     pub(crate) n_lists: u32,
-    /// The index's on-disk format word as read (1 for a 0.9 page); a
-    /// writer's value is ignored: every build stamps
-    /// [`FORMAT_VERSION`].
+    /// The index's on-disk format as read; a writer's value is
+    /// ignored: every build stamps [`FORMAT_VERSION`].
     pub(crate) format: u32,
     /// The list page layout within the format (the format word's
     /// second byte; module docs).
     pub(crate) layout: u32,
-    /// RaBitQ codec of a format-3 native index: `rotation_rounds`
-    /// (4), `bq_bits` (4) and `code_bits` (`D`). Below format 3,
-    /// `code_bits` is the old FJLT width and the other two are zero.
+    /// RaBitQ codec: `rotation_rounds` (4), `bq_bits` (4) and
+    /// `code_bits` (`D`).
     pub(crate) rotation_rounds: u32,
     pub(crate) bq_bits: u32,
     pub(crate) code_bits: u32,
@@ -222,8 +167,8 @@ pub(crate) struct MetaPage {
     /// What the build's calibration found (`engine::calibrate`): the
     /// probe count, the pool in rows, the number of sample
     /// queries and their recall@10, and the `target_recall` it aimed
-    /// at. All zero for a flat index, a table too small to
-    /// calibrate and a format below 3.
+    /// at. All zero for a flat index and a table too small to
+    /// calibrate.
     pub(crate) calib_nprobe: u32,
     pub(crate) calib_pool: u32,
     pub(crate) calib_samples: u32,
@@ -241,8 +186,7 @@ pub(crate) struct MetaPage {
     pub(crate) total_vectors: u32,
     pub(crate) seed: u64,
     pub(crate) centroid_dir_start: pg_sys::BlockNumber,
-    /// [`FilterKind::None`] for an unfiltered index (v2 metapages
-    /// always read back as `None`).
+    /// [`FilterKind::None`] for an unfiltered index.
     pub(crate) filter_kind: FilterKind,
     pub(crate) filter_heap_attnum: i16,
     pub(crate) stats_start: pg_sys::BlockNumber,
@@ -262,9 +206,8 @@ impl MetaPage {
         self.filter_kind != FilterKind::None
     }
 
-    /// A native index built below [`FORMAT_VERSION`]: its list pages
-    /// hold codes this build cannot score, so it is offline until
-    /// REINDEX.
+    /// An index of an older format or page layout: its pages are
+    /// ones this build cannot read, so it is offline until REINDEX.
     pub(crate) fn needs_reindex(&self) -> bool {
         self.stored().is_older()
     }
@@ -373,47 +316,14 @@ pub(crate) fn unpack_calibration(
     )
 }
 
-/// The queries source of a page of this `format`:
-/// [`QueriesSource::Rows`] below 3, where the bits were never
-/// written.
-fn queries_source_in(
-    format: u32,
-    words: [u32; 3],
-) -> QueriesSource {
-    if format < 3 {
-        QueriesSource::Rows
-    } else {
-        QueriesSource::from_bits(words[0] >> QUERIES_SHIFT & 0b11)
-    }
-}
-
-/// `(nprobe, pool, samples, reached, recall, target)` of a page of
-/// this `format`: below 3 there is none, whatever the slot 0.9.0 kept
-/// its probe count in holds; neither is a probe count in that slot of
-/// a format-3 page that recorded no sample (a build of the unreleased
-/// format 3 kept its default there).
-fn calibration_of(
-    format: u32,
-    nprobe_slot: u32,
-    words: [u32; 3],
-) -> (u32, u32, u32, bool, f32, f32) {
-    if format < 3 {
-        return (0, 0, 0, false, 0.0, 0.0);
-    }
-    let (pool, samples, reached, recall, target) =
-        unpack_calibration(words);
-    let nprobe = if samples == 0 {
-        0
-    } else {
-        nprobe_slot
-    };
-    (nprobe, pool, samples, reached, recall, target)
+/// The queries source in the first calibration word.
+fn queries_source_in(words: [u32; 3]) -> QueriesSource {
+    QueriesSource::from_bits(words[0] >> QUERIES_SHIFT & 0b11)
 }
 
 impl MetaPage {
-    /// Whether a build calibrated the defaults (a flat index, a table
-    /// below [`super::calibrate::MIN_ROWS`] and a page below
-    /// format 3 have none).
+    /// Whether a build calibrated the defaults (a flat index and a
+    /// table below [`super::calibrate::MIN_ROWS`] have none).
     pub(crate) fn calibrated(&self) -> bool {
         self.calib_samples > 0 && self.calib_nprobe > 0
     }
@@ -447,7 +357,7 @@ impl MetaPage {
 
 /// What `cubelet.index_calibration` reports. `nprobe` and `pool` are
 /// the defaults a scan uses (`None` where none apply: a flat index,
-/// one below format 3); the `calib_` fields are what the build
+/// one that needs a REINDEX); the `calib_` fields are what the build
 /// measured, `None` and a zero sample count when it measured nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CalibrationReport {
@@ -501,7 +411,7 @@ impl MetaPage {
     }
 }
 
-/// The codec fields of a format-3 native index over `dim` dimensions:
+/// The codec fields of an index over `dim` dimensions:
 /// `(rotation_rounds, bq_bits, code_bits)`.
 pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
     (
@@ -533,25 +443,20 @@ pub(crate) fn read(index: Index) -> MetaPage {
         }
 
         let result = match version {
-            META_VERSION_V2 => {
-                let raw = MetaPageV2Raw::decode(&payload);
+            META_TAG => {
+                let raw = MetaPageRaw::decode(&payload);
+                let calibration = [
+                    raw.calib_pool_samples,
+                    raw.calib_recall_bits,
+                    raw.target_recall_bits,
+                ];
                 let (
-                    calib_nprobe,
                     calib_pool,
                     calib_samples,
                     calib_reached,
                     calib_recall,
                     target_recall,
-                ) = calibration_of(
-                    format,
-                    raw.calib_nprobe,
-                    [
-                        raw.calib_pool_samples,
-                        raw.calib_recall_bits,
-                        raw.target_recall_bits,
-                    ],
-                );
-                check_mode(index, raw.mode);
+                ) = unpack_calibration(calibration);
                 MetaPage {
                     metric: metric_of(index, raw.metric),
                     is_flat: raw.is_flat != 0,
@@ -565,74 +470,12 @@ pub(crate) fn read(index: Index) -> MetaPage {
                     code_bits: raw.code_bits,
                     rescore_multiplier: raw.rescore_multiplier,
                     small_n_threshold: raw.small_n_threshold,
-                    calib_nprobe,
+                    calib_nprobe: raw.calib_nprobe,
                     calib_pool,
                     calib_samples,
                     calib_reached,
                     calib_recall,
-                    calib_queries: queries_source_in(
-                        format,
-                        [
-                            raw.calib_pool_samples,
-                            raw.calib_recall_bits,
-                            raw.target_recall_bits,
-                        ],
-                    ),
-                    target_recall,
-                    total_vectors: raw.total_vectors,
-                    seed: raw.seed,
-                    centroid_dir_start: raw.centroid_dir_start,
-                    filter_kind: FilterKind::None,
-                    filter_heap_attnum: 0,
-                    stats_start: INVALID_BLOCK,
-                    inserted_since_build: raw.inserted_since_build,
-                }
-            }
-            META_VERSION_V3 => {
-                let raw = MetaPageV3Raw::decode(&payload);
-                let (
-                    calib_nprobe,
-                    calib_pool,
-                    calib_samples,
-                    calib_reached,
-                    calib_recall,
-                    target_recall,
-                ) = calibration_of(
-                    format,
-                    raw.calib_nprobe,
-                    [
-                        raw.calib_pool_samples,
-                        raw.calib_recall_bits,
-                        raw.target_recall_bits,
-                    ],
-                );
-                check_mode(index, raw.mode);
-                MetaPage {
-                    metric: metric_of(index, raw.metric),
-                    is_flat: raw.is_flat != 0,
-                    heap_attnum: raw.heap_attnum as i16,
-                    dim: raw.dim,
-                    n_lists: raw.n_lists,
-                    format,
-                    layout: stored.layout,
-                    rotation_rounds: raw.rotation_rounds,
-                    bq_bits: raw.bq_bits,
-                    code_bits: raw.code_bits,
-                    rescore_multiplier: raw.rescore_multiplier,
-                    small_n_threshold: raw.small_n_threshold,
-                    calib_nprobe,
-                    calib_pool,
-                    calib_samples,
-                    calib_reached,
-                    calib_recall,
-                    calib_queries: queries_source_in(
-                        format,
-                        [
-                            raw.calib_pool_samples,
-                            raw.calib_recall_bits,
-                            raw.target_recall_bits,
-                        ],
-                    ),
+                    calib_queries: queries_source_in(calibration),
                     target_recall,
                     total_vectors: raw.total_vectors,
                     seed: raw.seed,
@@ -676,10 +519,9 @@ pub(crate) fn read(index: Index) -> MetaPage {
         // the same ceilings the `n_lists` reloption enforces at
         // CREATE INDEX time (see `options::MAX_N_LISTS`'s own
         // rustdoc), by `pages::max_centroid_dimension`'s
-        // page-format-derived cap and, for a format-3 native index,
+        // page-format-derived cap and, for an index of this format,
         // by the codec this build writes — a value outside these was
-        // never legitimately written by this build, regardless of
-        // version.
+        // never legitimately written by this build.
         validate_untrusted_fields(index, &result);
 
         super::cache::put_meta(index, result);
@@ -719,10 +561,10 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
             super::options::MAX_N_LISTS
         ));
     }
-    // A format-3 native index has the codec this build writes:
+    // An index of this format has the codec this build writes:
     // anything else would have the page readers slice codes of
     // the wrong width.
-    if meta.format >= 3 {
+    if meta.format == FORMAT_VERSION {
         let want = native_codec(meta.dim);
         let have =
             (meta.rotation_rounds, meta.bq_bits, meta.code_bits);
@@ -733,13 +575,6 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
                 meta.dim
             ));
         }
-    } else if meta.code_bits > MAX_FJLT_CODE_BITS
-        || !meta.code_bits.is_multiple_of(8)
-    {
-        return Some(format!(
-            "code_bits {} is invalid (a multiple of 8, at most {})",
-            meta.code_bits, MAX_FJLT_CODE_BITS
-        ));
     }
     calibration_problem(meta)
 }
@@ -778,14 +613,14 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
 }
 
 /// The format and page layout of a metapage whose layout tag is `tag`
-/// and payload `payload`: a v2/v3 page's word is
-/// [`Stored::from_word`]. `None` for a tag this build does not know.
+/// and payload `payload` ([`Stored::from_word`]). `None` for a tag
+/// this build does not know.
 fn stored_of(
     payload: &Payload,
     tag: u32,
 ) -> Option<Stored> {
     match tag {
-        META_VERSION_V2 | META_VERSION_V3 => {
+        META_TAG => {
             Some(Stored::from_word(word_at(payload, FORMAT_OFFSET)))
         }
         _ => None,
@@ -828,7 +663,7 @@ fn refuse_format(
     )
 }
 
-/// The refusal text of a native index older than this build reads
+/// The refusal text of an index older than this build reads
 /// (format or page layout), as an error and as a warning.
 pub(crate) fn old_format_message(
     name: &str,
@@ -851,12 +686,12 @@ pub(crate) fn old_format_message(
 }
 
 const OLD_FORMAT_HINT: &str =
-    "native indexes built by an older format or page layout are \
-     offline until REINDEX; cubelet.reindex_native_indexes() \
-     rebuilds them all";
+    "indexes built by an older format or page layout are offline \
+     until REINDEX; cubelet.reindex_native_indexes() rebuilds them \
+     all";
 
-/// Raises `55000` for a native index older than this build reads: its
-/// codes are in a layout this build cannot score (scans, inserts and
+/// Raises `55000` for an index older than this build reads: its
+/// pages are in a layout this build cannot read (scans, inserts and
 /// the engine switch refuse it). `stored` is [`MetaPage::stored`].
 pub(crate) fn refuse_old_format(
     index: Index,
@@ -887,41 +722,36 @@ pub(crate) fn warn_old_format(
     .report(PgLogLevel::WARNING);
 }
 
-/// The stored format and layout of `index` if block 0 says it is a
-/// native index older than this build reads, else `None`, without
+/// The stored format and layout of `index` if block 0 says it is an
+/// index older than this build reads, else `None`, without
 /// raising (what VACUUM's cleanup pass asks, which must never fail on
 /// an index it skips).
 pub(crate) fn stale_native_format(index: Index) -> Option<Stored> {
-    let (stored, _) = peek(index)?;
+    let stored = peek(index)?;
     stored.is_older().then_some(stored)
 }
 
 /// What block 0 of `index` says about its format, read fresh: no
-/// cache, no refusal (what `cubelet.index_format` reports):
-/// `(stored, native)`, `native` false for a mode byte no build wrote.
-/// `None`: no block 0, or a layout tag this build does not know.
-pub(crate) fn peek(index: Index) -> Option<(Stored, bool)> {
+/// cache, no refusal (what `cubelet.index_format` reports). `None`:
+/// no block 0, or a layout tag this build does not know.
+pub(crate) fn peek(index: Index) -> Option<Stored> {
     if index.n_blocks() == 0 {
         return None;
     }
     let payload = read_payload(index);
-    stored_of(&payload, tag_of(&payload)).map(|stored| {
-        // The mode byte sits at offset 4 of both layouts.
-        (stored, payload[4] == MODE_NATIVE)
-    })
+    stored_of(&payload, tag_of(&payload))
 }
 
 /// `(format_version, readable)` as `cubelet.index_format` reports a
 /// [`peek`] result: readable only for an index of this build's format
-/// and page layout — not for an older or newer one, or a mode byte no
-/// build wrote.
+/// and page layout, not for an older or newer one.
 pub(crate) fn describe_format(
-    peeked: Option<(Stored, bool)>
+    peeked: Option<Stored>
 ) -> (Option<i32>, bool) {
     match peeked {
-        Some((stored, native)) => (
+        Some(stored) => (
             Some(i32::try_from(stored.format).unwrap_or(i32::MAX)),
-            native && !stored.is_older() && !stored.is_newer(),
+            !stored.is_older() && !stored.is_newer(),
         ),
         None => (None, false),
     }
@@ -939,10 +769,7 @@ pub(crate) fn max_chain_hops(index: super::buffer::Index) -> u64 {
 }
 
 /// A fresh metapage's payload, for both [`write`] and
-/// [`write_init_fork_direct`], so the two can't drift. **Version
-/// choice lives here**: v2 for an unfiltered `meta` (byte-identical
-/// to what earlier builds wrote — the module docstring's
-/// compatibility claim), v3 when a filter column exists.
+/// [`write_init_fork_direct`], so the two can't drift.
 fn payload_of(meta: &MetaPage) -> Payload {
     let calibration = with_queries_source(
         pack_calibration(
@@ -954,63 +781,33 @@ fn payload_of(meta: &MetaPage) -> Payload {
         ),
         meta.calib_queries,
     );
-
-    if meta.has_filter() {
-        let raw = MetaPageV3Raw {
-            version: META_VERSION_V3,
-            mode: MODE_NATIVE,
-            metric: meta.metric.as_u8(),
-            is_flat: meta.is_flat as u8,
-            filter_kind: meta.filter_kind.as_u8(),
-            heap_attnum: meta.heap_attnum as i32,
-            dim: meta.dim,
-            n_lists: meta.n_lists,
-            code_bits: meta.code_bits,
-            rescore_multiplier: meta.rescore_multiplier,
-            small_n_threshold: meta.small_n_threshold,
-            calib_nprobe: meta.calib_nprobe,
-            total_vectors: meta.total_vectors,
-            seed: meta.seed,
-            centroid_dir_start: meta.centroid_dir_start,
-            filter_heap_attnum: meta.filter_heap_attnum as i32,
-            stats_start: meta.stats_start,
-            inserted_since_build: meta.inserted_since_build,
-            rotation_rounds: meta.rotation_rounds,
-            bq_bits: meta.bq_bits,
-            calib_pool_samples: calibration[0],
-            calib_recall_bits: calibration[1],
-            target_recall_bits: calibration[2],
-            format_version: Stored::CURRENT.word(),
-        };
-        raw.encode()
-    } else {
-        let raw = MetaPageV2Raw {
-            version: META_VERSION_V2,
-            mode: MODE_NATIVE,
-            metric: meta.metric.as_u8(),
-            is_flat: meta.is_flat as u8,
-            _pad0: 0,
-            heap_attnum: meta.heap_attnum as i32,
-            dim: meta.dim,
-            n_lists: meta.n_lists,
-            code_bits: meta.code_bits,
-            rescore_multiplier: meta.rescore_multiplier,
-            small_n_threshold: meta.small_n_threshold,
-            calib_nprobe: meta.calib_nprobe,
-            total_vectors: meta.total_vectors,
-            seed: meta.seed,
-            centroid_dir_start: meta.centroid_dir_start,
-            inserted_since_build: meta.inserted_since_build,
-            rotation_rounds: meta.rotation_rounds,
-            bq_bits: meta.bq_bits,
-            calib_pool_samples: calibration[0],
-            calib_recall_bits: calibration[1],
-            target_recall_bits: calibration[2],
-            _reserved: [0; 2],
-            format_version: Stored::CURRENT.word(),
-        };
-        raw.encode()
+    MetaPageRaw {
+        tag: META_TAG,
+        metric: meta.metric.as_u8(),
+        is_flat: meta.is_flat as u8,
+        filter_kind: meta.filter_kind.as_u8(),
+        _pad0: 0,
+        heap_attnum: meta.heap_attnum as i32,
+        dim: meta.dim,
+        n_lists: meta.n_lists,
+        code_bits: meta.code_bits,
+        rescore_multiplier: meta.rescore_multiplier,
+        small_n_threshold: meta.small_n_threshold,
+        calib_nprobe: meta.calib_nprobe,
+        total_vectors: meta.total_vectors,
+        seed: meta.seed,
+        centroid_dir_start: meta.centroid_dir_start,
+        filter_heap_attnum: meta.filter_heap_attnum as i32,
+        stats_start: meta.stats_start,
+        inserted_since_build: meta.inserted_since_build,
+        rotation_rounds: meta.rotation_rounds,
+        bq_bits: meta.bq_bits,
+        calib_pool_samples: calibration[0],
+        calib_recall_bits: calibration[1],
+        target_recall_bits: calibration[2],
+        format_version: Stored::CURRENT.word(),
     }
+    .encode()
 }
 
 /// Writes a fresh metapage to block 0 of `index`'s `MAIN_FORKNUM` —
@@ -1158,13 +955,13 @@ pub(crate) fn usable_page_bytes() -> usize {
         - std::mem::size_of::<pg_sys::PageHeaderData>()
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): overwrites an
-/// UNFILTERED (v2-format) metapage's on-disk `n_lists` field directly
+/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): overwrites the
+/// metapage's on-disk `n_lists` field directly
 /// — bypassing `ambuild`/the `n_lists` reloption's own bound entirely
 /// — to craft the exact corruption [`validate_untrusted_fields`]
 /// exists to catch. `std::mem::offset_of!` against the real raw
 /// struct (rather than a hand-computed byte offset) so this can't
-/// silently drift from the actual on-disk layout if [`MetaPageV2Raw`]
+/// silently drift from the actual on-disk layout if [`MetaPageRaw`]
 /// ever changes.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_corrupt_n_lists(
@@ -1173,7 +970,7 @@ pub(crate) fn test_corrupt_n_lists(
 ) {
     test_write_bytes(
         index,
-        std::mem::offset_of!(MetaPageV2Raw, n_lists),
+        std::mem::offset_of!(MetaPageRaw, n_lists),
         &value.to_ne_bytes(),
     )
 }
@@ -1192,20 +989,6 @@ pub(crate) fn test_write_u32(
 }
 
 /// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the
-/// mode byte (0 is the only one a build writes).
-#[cfg(feature = "pg_test")]
-pub(crate) fn test_write_mode(
-    index: Index,
-    code: u8,
-) {
-    test_write_bytes(
-        index,
-        std::mem::offset_of!(MetaPageV2Raw, mode),
-        &[code],
-    )
-}
-
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the
 /// metric byte.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_write_metric(
@@ -1214,13 +997,13 @@ pub(crate) fn test_write_metric(
 ) {
     test_write_bytes(
         index,
-        std::mem::offset_of!(MetaPageV2Raw, metric),
+        std::mem::offset_of!(MetaPageRaw, metric),
         &[code],
     )
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as a
-/// filtered (v3) metapage's filter-kind byte.
+/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the
+/// metapage's filter-kind byte.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_write_filter_kind(
     index: Index,
@@ -1228,7 +1011,7 @@ pub(crate) fn test_write_filter_kind(
 ) {
     test_write_bytes(
         index,
-        std::mem::offset_of!(MetaPageV3Raw, filter_kind),
+        std::mem::offset_of!(MetaPageRaw, filter_kind),
         &[code],
     )
 }
@@ -1287,11 +1070,8 @@ pub(crate) fn bump_inserted_on_page(
 pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
     let payload = read_payload(index);
     match tag_of(&payload) {
-        META_VERSION_V2 => {
-            MetaPageV2Raw::decode(&payload).inserted_since_build
-        }
-        META_VERSION_V3 => {
-            MetaPageV3Raw::decode(&payload).inserted_since_build
+        META_TAG => {
+            MetaPageRaw::decode(&payload).inserted_since_build
         }
         // Any other tag would have already errored in `read` before
         // any caller got this far.
@@ -1315,25 +1095,19 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_format_word_reads_as_format_1_for_both_layouts() {
-        for tag in [2, 3] {
-            for (word, format) in [
-                (0, 1),
-                (1, 1),
-                (2, 2),
-                (3, 3),
-                (0x103, 3),
-                (u32::MAX, u32::MAX),
-            ] {
-                let page = payload(tag, word);
-                assert_eq!(format_of(&page, tag), Some(format));
-            }
+    fn the_format_word_is_the_low_byte() {
+        for (word, format) in
+            [(0, 0), (1, 1), (3, 3), (0x203, 3), (u32::MAX, u32::MAX)]
+        {
+            let page = payload(META_TAG, word);
+            assert_eq!(format_of(&page, META_TAG), Some(format));
         }
     }
 
+    /// pg_pinecone's tags 2 and 3 are unknown, like any other.
     #[test]
     fn an_unknown_tag_has_no_format() {
-        for tag in [0, 1, 4, u32::MAX] {
+        for tag in [0, 1, 2, 3, 5, u32::MAX] {
             let page = payload(tag, 2);
             assert_eq!(format_of(&page, tag), None);
         }
@@ -1363,7 +1137,7 @@ mod tests {
         assert_eq!(Stored::CURRENT, at(3, LAYOUT_VERSION));
         assert_eq!(Stored::CURRENT.word(), 3 | 2 << 8);
         for (word, format, layout) in [
-            (0, 1, 0),
+            (0, 0, 0),
             (1, 1, 0),
             (2, 2, 0),
             (3, 3, 0),
@@ -1410,47 +1184,23 @@ mod tests {
     }
 
     #[test]
-    fn describe_format_reads_only_a_native_index_of_this_format_and_layout()
-     {
-        let (native, unknown) = (true, false);
-        let cur = Stored::CURRENT;
-        assert_eq!(
-            describe_format(Some((at(1, 0), native))),
-            (Some(1), false)
-        );
-        assert_eq!(
-            describe_format(Some((at(2, 0), native))),
-            (Some(2), false)
-        );
-        assert_eq!(
-            describe_format(Some((cur, native))),
-            (Some(3), true)
-        );
-        assert_eq!(
-            describe_format(Some((cur, unknown))),
-            (Some(3), false)
-        );
-        assert_eq!(
-            describe_format(Some((at(4, 0), native))),
-            (Some(4), false)
-        );
-        assert_eq!(
-            describe_format(Some((at(u32::MAX, 0), native))),
-            (Some(i32::MAX), false)
-        );
+    fn describe_format_reads_only_an_index_of_this_format_and_layout()
+    {
+        for (stored, described) in [
+            (at(2, 0), (Some(2), false)),
+            (Stored::CURRENT, (Some(3), true)),
+            (at(4, 0), (Some(4), false)),
+            (at(u32::MAX, 0), (Some(i32::MAX), false)),
+            (at(3, 1), (Some(3), false)),
+            (at(3, 3), (Some(3), false)),
+        ] {
+            assert_eq!(
+                describe_format(Some(stored)),
+                described,
+                "{stored:?}"
+            );
+        }
         assert_eq!(describe_format(None), (None, false));
-        assert_eq!(
-            describe_format(Some((at(3, 0), native))),
-            (Some(3), false)
-        );
-        assert_eq!(
-            describe_format(Some((at(3, 1), native))),
-            (Some(3), false)
-        );
-        assert_eq!(
-            describe_format(Some((at(3, 3), native))),
-            (Some(3), false)
-        );
     }
 
     #[test]
@@ -1495,7 +1245,7 @@ mod tests {
             100 | 200 << 16,
             "no source reads as rows"
         );
-        assert_eq!(queries_source_in(3, base), QueriesSource::Rows);
+        assert_eq!(queries_source_in(base), QueriesSource::Rows);
         for (source, bits) in [
             (QueriesSource::Rows, 0),
             (QueriesSource::Table, 1),
@@ -1504,11 +1254,7 @@ mod tests {
             let words = with_queries_source(base, source);
             assert_eq!(words[0], base[0] | bits << 29, "{source:?}");
             assert_eq!(words[1..], base[1..]);
-            assert_eq!(queries_source_in(3, words), source);
-            assert_eq!(
-                queries_source_in(2, words),
-                QueriesSource::Rows
-            );
+            assert_eq!(queries_source_in(words), source);
             assert_eq!(
                 unpack_calibration(words),
                 (100, 200, true, 0.97, 0.95)
@@ -1527,11 +1273,11 @@ mod tests {
             (2000, 8_191, false, 0.9, 0.95)
         );
         assert_eq!(
-            queries_source_in(3, not_reached),
+            queries_source_in(not_reached),
             QueriesSource::Table
         );
         assert_eq!(
-            queries_source_in(3, [0b11 << 29, 0, 0]),
+            queries_source_in([0b11 << 29, 0, 0]),
             QueriesSource::Rows,
             "an unknown source reads as rows"
         );
@@ -1543,35 +1289,6 @@ mod tests {
             ]
             .map(QueriesSource::as_str),
             ["rows", "table", "fallback"]
-        );
-    }
-
-    #[test]
-    fn a_page_below_format_3_reads_no_calibration_whatever_its_old_probe_slot_holds()
-     {
-        let words = pack_calibration(200, 100, true, 0.96, 0.95);
-        assert_eq!(
-            calibration_of(1, 127, words),
-            (0, 0, 0, false, 0.0, 0.0)
-        );
-        assert_eq!(
-            calibration_of(2, 127, words),
-            (0, 0, 0, false, 0.0, 0.0)
-        );
-        assert_eq!(
-            calibration_of(3, 12, words),
-            (12, 200, 100, true, 0.96, 0.95)
-        );
-        assert_eq!(
-            calibration_of(3, 0, [0; 3]),
-            (0, 0, 0, false, 0.0, 0.0)
-        );
-        let skipped = pack_calibration(0, 0, false, 0.0, 0.95);
-        assert_eq!(
-            calibration_of(3, 26, skipped),
-            (0, 0, 0, false, 0.0, 0.95),
-            "a probe count with no sample behind it is not a \
-             calibration"
         );
     }
 
@@ -1716,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn a_format_3_native_page_must_carry_this_builds_codec() {
+    fn a_page_of_this_format_must_carry_this_builds_codec() {
         for dim in [1, 8, 64, 65, 768, 2037] {
             let good = meta(3, dim);
             assert_eq!(
@@ -1750,22 +1467,15 @@ mod tests {
         assert!(untrusted_field_problem(&no_dim).is_some());
     }
 
+    /// The codec check is this format's: an older one is refused
+    /// by format, not as corrupt.
     #[test]
-    fn older_pages_keep_the_loose_code_width_bound() {
+    fn an_older_format_is_not_held_to_this_codec() {
         let mut old = meta(2, 128);
         (old.rotation_rounds, old.bq_bits, old.code_bits) =
             (0, 0, 512);
         assert_eq!(untrusted_field_problem(&old), None);
-        old.code_bits = 100;
-        assert!(
-            untrusted_field_problem(&old).is_some(),
-            "not a multiple of 8"
-        );
-        old.code_bits = 8192;
-        assert!(
-            untrusted_field_problem(&old).is_some(),
-            "above the old maximum"
-        );
+        assert!(old.needs_reindex());
     }
 
     #[test]

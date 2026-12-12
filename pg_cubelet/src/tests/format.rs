@@ -67,9 +67,8 @@ fn vacuum_pass(
     }
 }
 
-/// An index built by this release carries format 3: plain (v2
-/// layout), filtered (v3 layout), and the init fork of an
-/// unlogged one.
+/// An index built by this release carries format 3: plain,
+/// filtered, and the init fork of an unlogged one.
 #[pg_test]
 fn am_format_fresh_indexes_report_3() {
     for (table, filtered) in
@@ -106,12 +105,10 @@ fn am_format_fresh_indexes_report_3() {
     );
 }
 
-/// A 0.9 page has zero in the format word: it reads as format 1,
-/// and a native index of that format is refused (its codes
-/// are the old sketch). REINDEX stamps the new format.
+/// An index of an older format is refused, and REINDEX stamps the
+/// current one; an insert before that keeps the word.
 #[pg_test]
-fn am_format_zero_is_format_1_and_a_native_one_is_refused() {
-    use crate::engine::metapage::FORMAT_OFFSET;
+fn am_format_older_index_is_refused_until_reindex() {
     for (table, filtered) in
         [("am_fmt_zero", false), ("am_fmt_zero_f", true)]
     {
@@ -143,20 +140,12 @@ fn am_format_zero_is_format_1_and_a_native_one_is_refused() {
         let before = nearest_ids(table, query, 10, false);
         assert!(!before.is_empty(), "{table}");
 
-        am_format_set(&index, 0);
-        assert_eq!(
-            am_format_of(&index),
-            (Some(1), false),
-            "{table}: zero reads as 1, and a native index of format \
-             1 is not readable"
-        );
-        assert_eq!(am_format_stored(&index, "main"), 0, "{table}");
-        // An explicit 1 is the same layout.
-        am_format_write(&index, FORMAT_OFFSET, 1);
-        assert_eq!(am_format_of(&index), (Some(1), false), "{table}");
+        am_format_set(&index, 2);
+        assert_eq!(am_format_of(&index), (Some(2), false), "{table}");
+        assert_eq!(am_format_stored(&index, "main"), 2, "{table}");
 
         let named = format!(
-            "pg_cubelet index '{index}' has format version 1"
+            "pg_cubelet index '{index}' has format version 2"
         );
         Spi::run("SET enable_seqscan = OFF")
             .expect("force the index");
@@ -287,6 +276,37 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
     }
     am_format_write("am_fmt_misc_idx", 0, 99);
     assert_eq!(am_format_of("am_fmt_misc_idx"), (None, false));
+}
+
+/// pg_pinecone's layout tags (2, 3) are not read: a scan names
+/// the tag and REINDEX, before any field is interpreted.
+#[pg_test]
+fn am_format_a_pg_pinecone_layout_tag_is_refused() {
+    for (table, tag) in [("am_fmt_tag2", 2), ("am_fmt_tag3", 3)] {
+        let vectors = am_format_native(table, false);
+        let index = format!("{table}_idx");
+        am_format_write(&index, 0, tag);
+        assert_eq!(am_format_of(&index), (None, false), "{table}");
+        Spi::run("SET enable_seqscan = OFF")
+            .expect("force the index");
+        let error = sql_error(&format!(
+            r#"
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{}'::VECTOR
+                LIMIT 3
+            "#,
+            vector_literal(&vectors[7])
+        ));
+        Spi::run("SET enable_seqscan = on")
+            .expect("restore enable_seqscan");
+        assert_sql_error(
+            &error,
+            "55000",
+            &[&format!("index metapage has unknown version {tag}")],
+        );
+        assert_sql_hint(&error, "REINDEX");
+    }
 }
 
 /// `cached_directory`'s own per-page bound
@@ -710,7 +730,7 @@ fn nf_refused(
 }
 
 /// A native clustered index below format 3 (forced through the
-/// metapage word, as 0.9 and the sketch format left them) is
+/// metapage word) is
 /// refused per entry point, mode-aware: the planner walks away
 /// with one WARNING, scans and inserts raise 55000 with the
 /// REINDEX text, VACUUM warns and completes, `index_format`

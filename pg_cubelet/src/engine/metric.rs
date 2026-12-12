@@ -17,7 +17,7 @@
 use super::distance;
 
 /// The three opclasses `am::metric_for_opclass` maps to — plain `u8`
-/// on disk (metapage v2's `metric` field), not a bare `String`, so
+/// on disk (the metapage's `metric` field), not a bare `String`, so
 /// the metapage has a fixed-width, allocation-free representation
 /// like every other field in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

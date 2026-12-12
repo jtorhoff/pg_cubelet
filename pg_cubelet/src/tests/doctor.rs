@@ -68,25 +68,20 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
 
 /// The index check names what this build cannot serve: an index
 /// of an older format (`reindex_native_indexes` rebuilds it) and
-/// one with a mode byte no build wrote (`REINDEX INDEX` it).
+/// one with a layout tag this build does not read, such as
+/// pg_pinecone's 3 (`REINDEX INDEX` it).
 #[pg_test]
 fn doctor_names_unreadable_indexes() {
     am_format_native("doctor_old", false);
-    am_format_native("doctor_mode", false);
+    am_format_native("doctor_tag", false);
     am_format_set("doctor_old_idx", 2);
-    {
-        let rel_open =
-            open_index_oid(am_format_oid("doctor_mode_idx"));
-        let rel = rel_open.index();
-        crate::engine::metapage::test_write_mode(rel, 1);
-        drop(rel_open);
-    }
+    am_format_write("doctor_tag_idx", 0, 3);
     let (status, detail, hint) =
         doctor_check(&doctor_rows(), "index_format");
     assert_eq!(status, "fail", "{detail}");
     assert!(
         detail.contains("public.doctor_old_idx")
-            && detail.contains("public.doctor_mode_idx"),
+            && detail.contains("public.doctor_tag_idx"),
         "{detail}"
     );
     let hint = hint.unwrap_or_default();

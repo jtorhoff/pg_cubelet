@@ -4,25 +4,11 @@
 
 /// The metapage's `inserted_since_build` counter, read raw off
 /// block 0 via `pageinspect` (24-byte page header + the field's
-/// offset within the version's raw struct: 52 for v2, 60 for v3 —
-/// `engine::metapage`'s `MetaPageV2Raw`/ `MetaPageV3Raw`).
+/// offset in `engine::metapage`'s `MetaPageRaw`, 60).
 fn meta_inserted_since_build(index: &str) -> i64 {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
-    let version = Spi::get_one::<i64>(&format!(
-        r#"
-            SELECT get_byte(p, 24)::BIGINT
-            FROM get_raw_page('{index}', 'main', 0) AS p
-        "#
-    ))
-    .expect("version query")
-    .expect("not null");
-    let off = 24
-        + if version == 3 {
-            60
-        } else {
-            52
-        };
+    let off = 24 + 60;
     Spi::get_one::<i64>(&format!(
         r#"
             SELECT get_byte(p, {off})::BIGINT + (get_byte(p,
@@ -213,7 +199,7 @@ fn am_insert_flat_mode_and_reindex_transition() {
     let is_flat = |index: &str| -> i64 {
         Spi::get_one::<i64>(&format!(
             r#"
-                SELECT get_byte(p, 30)::BIGINT
+                SELECT get_byte(p, 29)::BIGINT
                 FROM get_raw_page('{index}', 'main', 0) AS p
             "#
         ))

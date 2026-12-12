@@ -59,21 +59,20 @@ has to follow the restart immediately. Within a cycle:
 - **Data migrations are idempotent `DO $$ ... $$` blocks**: the script may run on a database that had
   part of it applied by hand.
 - **An on-disk layout change bumps the index format version.** The access-method metapage carries
-  `format_version` (`FORMAT_VERSION` in `engine/metapage/mod.rs`; pg_pinecone 0.9 pages hold zero there, read as 1; pg_pinecone 0.10
-  writes 3). A change to the layout of any index page bumps it and adds a reader branch for the old
-  format or a refusal, per entry point: a build meeting a newer format raises 55000 `REINDEX it` rather
-  than misread it; an older native format (pg_pinecone 0.10 refuses 1 and 2: the sketch codes) is refused by
-  `MetaPage::needs_reindex` at the planner, the scan, the insert, VACUUM and the maintenance readers, and
-  `cubelet.index_format` reports it without raising. An update rewrites no index, so an index keeps its
-  format until `REINDEX`; a change that refuses old indexes ships the way pg_pinecone 0.10's did: a
-  `reindex_native_indexes()`-style helper, a WARNING listing the affected indexes in the upgrade script (an
+  `format_version` (`FORMAT_VERSION` in `engine/metapage/mod.rs`; pg_cubelet 0.1.0 writes 3). A change to
+  the layout of any index page bumps it and adds a reader branch for the old format or a refusal, per entry
+  point: a build meeting a newer format raises 55000 `REINDEX it` rather than misread it; an older format is
+  refused by `MetaPage::needs_reindex` at the planner, the scan, the insert, VACUUM and the maintenance
+  readers, and `cubelet.index_format` reports it without raising. An update rewrites no index, so an index
+  keeps its format until `REINDEX`; a change that refuses old indexes ships with
+  `cubelet.reindex_native_indexes()`, a WARNING listing the affected indexes in the upgrade script (an
   extension script runs with `client_min_messages = warning`, so a NOTICE would not reach the operator) and
   a runbook step.
   While a format is unreleased, a change to its list pages bumps `LAYOUT_VERSION` instead, the second byte
-  of the same word (pg_pinecone 0.10's format 3 has layout 1: byte-interleaved code blocks; layout 0 is the record-major
-  pages of the development snapshots; pg_cubelet 0.1.0 writes layout 2, each array with a full page's slots:
-  format 3 shipped in pg_pinecone, but pg_cubelet reads no pg_pinecone index, so it counts as unreleased here): the refusals are the older format's, with the layout in the message
-  (`Stored::is_older`), and no format number is spent. Once a format ships, a layout change takes a new one.
+  of the same word (pg_cubelet 0.1.0 writes layout 2): the refusals are the older format's, with the layout
+  in the message (`Stored::is_older`), and no format number is spent. Once a format ships, a layout change
+  takes a new one. The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to the
+  metapage's own fields that a reader could misread takes a new tag.
 - A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is
   idempotent and adds missing opclasses, with the new library: the update runs after the restart). Existing
   indexes keep the opclasses they were built with. A member added to an existing operator class cannot pass

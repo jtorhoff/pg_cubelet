@@ -22,25 +22,13 @@ fn maintenance_index_drift_build_1000_insert_300() {
     assert!((drift_fraction - 0.230769).abs() < 1e-5);
 }
 
-/// A metapage byte no build wrote (mode, metric, filter kind) is
+/// A metapage byte no build wrote (metric, filter kind) is
 /// a corrupt index: XX002 with the REINDEX hint, never a bare
 /// XX000.
 #[pg_test]
 fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
     type Write = fn(crate::engine::buffer::Index, u8);
-    let cases: [(&str, Write, u8, &str); 4] = [
-        (
-            "meta_bad_mode",
-            crate::engine::metapage::test_write_mode,
-            9,
-            "unknown mode code 9",
-        ),
-        (
-            "meta_bad_mode_1",
-            crate::engine::metapage::test_write_mode,
-            1,
-            "unknown mode code 1",
-        ),
+    let cases: [(&str, Write, u8, &str); 2] = [
         (
             "meta_bad_metric",
             crate::engine::metapage::test_write_metric,
