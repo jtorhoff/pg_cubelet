@@ -152,6 +152,59 @@ pub(crate) fn estimate(
     (startup, total, dir_pages + probed_list_pages)
 }
 
+/// What a scan of a path will do, as far as pricing goes.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Plan {
+    /// Rows the scan rescores (`pool`, or every match in mode L).
+    pub(crate) pool: u32,
+    pub(crate) nprobe: u32,
+    /// [`rescore_pool`]: `pool` capped by the row count.
+    pub(crate) rescored_rows: f64,
+    /// The fraction of rows the path returns: the sketch's estimate
+    /// for a planned key, else 1.
+    pub(crate) selectivity: f64,
+}
+
+/// The [`Plan`] for a path on `meta`. `planned` is the filtered mode
+/// a visible key gets (`scan::planned_filtered_mode`: mode L, the
+/// estimated fraction): mode L reads every list and rescores every
+/// match; otherwise the scan's own pool and probe count
+/// ([`super::scan::planned_pool_and_nprobe`]).
+pub(crate) fn plan(
+    meta: &MetaPage,
+    planner_rows: f64,
+    pushed_key: bool,
+    planned: Option<(bool, f64)>,
+) -> Plan {
+    let rows = rows(meta, planner_rows);
+    let (pool, nprobe) = match planned {
+        Some((true, fraction)) => {
+            ((fraction * rows).ceil() as u32, meta.n_lists)
+        }
+        _ => super::scan::planned_pool_and_nprobe(meta, pushed_key),
+    };
+    Plan {
+        pool,
+        nprobe,
+        rescored_rows: rescore_pool(pool, rows),
+        selectivity: planned
+            .map_or(1.0, |(_, fraction)| fraction.clamp(0.0, 1.0)),
+    }
+}
+
+/// The planner's row estimate, or the metapage's count when it has
+/// none.
+fn rows(
+    meta: &MetaPage,
+    planner_rows: f64,
+) -> f64 {
+    if planner_rows > 0.0 {
+        planner_rows
+    } else {
+        meta.total_vectors as f64 + meta.inserted_since_build as f64
+    }
+}
+
 /// Resolves [`CostInputs`]; kept beside the math so the field lists
 /// can't drift. `pool` and `nprobe` depend on a pushed key
 /// ([`super::scan::planned_pool_and_nprobe`]).
@@ -163,13 +216,8 @@ pub(crate) fn inputs(
     pool: u32,
     nprobe: u32,
 ) -> CostInputs {
-    let rows = if planner_rows > 0.0 {
-        planner_rows
-    } else {
-        meta.total_vectors as f64 + meta.inserted_since_build as f64
-    };
     CostInputs {
-        rows,
+        rows: rows(meta, planner_rows),
         heap_pages,
         is_flat: meta.is_flat,
         dim: meta.dim,
@@ -447,5 +495,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The plan follows the path: the calibrated pair unfiltered, the
+    /// fallback pool behind a pushed key, every list and every match
+    /// in mode L; the metapage's count stands in for missing planner
+    /// rows.
+    #[test]
+    fn the_plan_follows_the_path() {
+        let meta = crate::engine::metapage::sample(128);
+        let unfiltered = plan(&meta, 50_000.0, false, None);
+        assert_eq!(
+            unfiltered,
+            Plan {
+                pool: 200,
+                nprobe: 5,
+                rescored_rows: 200.0,
+                selectivity: 1.0,
+            }
+        );
+        let keyed = plan(&meta, 50_000.0, true, Some((false, 0.2)));
+        assert_eq!(keyed.pool, FALLBACK_POOL);
+        assert_eq!(keyed.selectivity, 0.2);
+        let mode_l = plan(&meta, 50_000.0, true, Some((true, 0.001)));
+        assert_eq!((mode_l.pool, mode_l.nprobe), (50, meta.n_lists));
+        assert_eq!(mode_l.selectivity, 0.001);
+        // No planner rows: the metapage's 1,000 cap the pool.
+        let empty = plan(&meta, 0.0, true, Some((false, 1.5)));
+        assert_eq!(empty.rescored_rows, 1000.0);
+        assert_eq!(empty.selectivity, 1.0);
     }
 }

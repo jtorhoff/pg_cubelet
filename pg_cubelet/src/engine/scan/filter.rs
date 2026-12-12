@@ -1,11 +1,6 @@
-//! The filter column's scan keys, decoded into a [`Predicate`].
+//! The filter column's scan keys, combined into a [`Predicate`].
 
-use pgrx::prelude::*;
-
-use crate::engine::{
-    filter::{FilterKind, kind_for_subtype},
-    metapage::MetaPage,
-};
+#![forbid(unsafe_code)]
 
 /// Inclusive `i64` interval over a record's stored filter value;
 /// equality is `lo == hi`. `recheck`: the stored value is a text
@@ -97,62 +92,32 @@ pub(super) enum FilterState {
     MatchNothing,
 }
 
-/// Decodes the scan's filter scankeys (if any) into a
-/// [`FilterState`]. The AM only ever advertises equality (strategy 1)
-/// on key column 2, so anything else here is a planner-contract
-/// violation worth a loud error, not a silent skip.
+/// Combines the scan's equality keys on the filter column into a
+/// [`FilterState`]. `keys` holds each key's stored-form value, `None`
+/// for `= NULL` ([`super::Scan::filter_keys`] decodes them); `text`:
+/// the values are text hashes, so the executor rechecks.
 pub(super) fn extract_filter(
-    keys: &[pg_sys::ScanKeyData],
-    meta: &MetaPage,
+    keys: &[Option<i64>],
+    text: bool,
 ) -> FilterState {
-    if keys.is_empty() {
-        return FilterState::None;
-    }
-    if !meta.has_filter() {
-        // internal
-        error!(
-            "pg_cubelet: scan keys supplied for a pg_cubelet index \
-             with no filter column — should be unreachable"
-        );
-    }
     let mut pred: Option<Predicate> = None;
-    for key in keys {
-        if key.sk_attno != 2 || key.sk_strategy != 1 {
-            // internal
-            error!(
-                "pg_cubelet: unexpected scan key (attno {}, \
-                 strategy {}) — the pg_cubelet access method only \
-                 supports equality on its filter column",
-                key.sk_attno, key.sk_strategy
-            );
-        }
-        if key.sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
-            // `col = NULL` is never true — normally folded away
-            // by the planner before it ever
-            // reaches an AM, handled here for the
-            // paths (e.g. prepared-statement params) that aren't.
+    for &key in keys {
+        // `col = NULL` is never true: normally folded away by the
+        // planner, but a prepared statement's parameter can carry it.
+        let Some(value) = key else {
             return FilterState::MatchNothing;
-        }
-        let kind = kind_for_subtype(key.sk_subtype, meta.filter_kind);
-        // SAFETY: a key's argument is of its subtype, which
-        // `kind_for_subtype` mapped (the opfamily's operators).
-        let v = unsafe { kind.datum_to_value(key.sk_argument) };
-        let key_pred =
-            Predicate::eq(v, meta.filter_kind == FilterKind::Text);
+        };
+        let key_pred = Predicate::eq(value, text);
         pred = match pred {
             None => Some(key_pred),
-            // Two equality keys with different values (`x = 1 AND
-            // x = 2`) can both be pushed; their
-            // conjunction matches nothing.
+            // `x = 1 AND x = 2` can both be pushed: nothing matches.
             Some(prev) => match prev.intersect(key_pred) {
                 Some(both) => Some(both),
                 None => return FilterState::MatchNothing,
             },
         };
     }
-    FilterState::Match(
-        pred.expect("nkeys > 0 always sets a predicate"),
-    )
+    pred.map_or(FilterState::None, FilterState::Match)
 }
 
 #[cfg(test)]
@@ -251,5 +216,30 @@ mod tests {
                 .unwrap()
                 .recheck
         );
+    }
+
+    #[test]
+    fn keys_combine_into_one_predicate() {
+        assert!(matches!(
+            extract_filter(&[], false),
+            FilterState::None
+        ));
+        assert!(matches!(
+            extract_filter(&[Some(3)], false),
+            FilterState::Match(p) if p == Predicate::eq(3, false)
+        ));
+        assert!(matches!(
+            extract_filter(&[Some(3), Some(3)], true),
+            FilterState::Match(p) if p == Predicate::eq(3, true)
+        ));
+        // Conflicting equalities and `= NULL` match nothing.
+        for keys in
+            [&[Some(3), Some(4)][..], &[None], &[Some(3), None]]
+        {
+            assert!(matches!(
+                extract_filter(keys, false),
+                FilterState::MatchNothing
+            ));
+        }
     }
 }

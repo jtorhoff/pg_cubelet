@@ -13,7 +13,7 @@ use pgrx::{
 // ---- maintenance and the background worker ----
 
 /// Consecutive failed maintenance attempts an index's schedule
-/// tolerates before it parks (`maintain::record_failure`).
+/// tolerates before it parks (`maintain::schedule::record_failure`).
 pub(crate) static MAINTENANCE_MAX_ATTEMPTS: GucSetting<i32> =
     GucSetting::<i32>::new(10);
 

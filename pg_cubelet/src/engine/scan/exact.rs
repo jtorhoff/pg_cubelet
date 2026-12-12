@@ -29,19 +29,19 @@ pub(super) fn exact_scan_all(
     if matches!(filter, FilterState::MatchNothing) {
         return Vec::new();
     }
-    let mut scan = heap.seq_scan();
+    let mut scan = heap.seq_scan(
+        meta.heap_attnum,
+        meta.has_filter()
+            .then_some((meta.filter_heap_attnum, meta.filter_kind)),
+    );
     let mut out = Vec::new();
     while let Some(row) = scan.next() {
-        if let FilterState::Match(pred) = filter {
-            let value = row.filter_value(
-                meta.filter_heap_attnum,
-                meta.filter_kind,
-            );
-            if !value.is_some_and(|value| pred.matches(value)) {
-                continue;
-            }
+        if let FilterState::Match(pred) = filter
+            && !row.filter_value().is_some_and(|v| pred.matches(v))
+        {
+            continue;
         }
-        if let Some(vector) = row.vector(meta.heap_attnum) {
+        if let Some(vector) = row.vector() {
             out.push((
                 row.tid(),
                 exact_distance(meta.metric, query, &vector),

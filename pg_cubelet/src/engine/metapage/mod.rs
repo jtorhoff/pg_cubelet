@@ -1027,6 +1027,13 @@ pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
     }
 }
 
+/// A calibrated, clustered L2 metapage of `dim` dimensions (10 lists,
+/// 1,000 rows), for other modules' tests.
+#[cfg(test)]
+pub(crate) fn sample(dim: u32) -> MetaPage {
+    tests::meta(FORMAT_VERSION, dim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1376,7 +1383,7 @@ mod tests {
         }
     }
 
-    fn meta(
+    pub(super) fn meta(
         format: u32,
         dim: u32,
     ) -> MetaPage {

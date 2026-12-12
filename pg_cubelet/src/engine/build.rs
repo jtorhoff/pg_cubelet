@@ -143,25 +143,28 @@ pub(crate) unsafe fn build_index(
     let mut collected = Vec::new();
     // SAFETY: what `ambuild` was handed.
     unsafe {
-        super::heap::build_scan(heap, index, index_info, |row| {
-            let Some(vector) = row.vector() else {
-                return;
-            };
-            reject_non_finite(&vector, row.tid());
-            let (fval, fnull) = match filter_kind {
-                None => (0, false),
-                Some(kind) => match row.filter_value(kind) {
+        super::heap::build_scan(
+            heap,
+            index,
+            index_info,
+            filter_kind,
+            |row| {
+                let Some(vector) = row.vector() else {
+                    return;
+                };
+                reject_non_finite(&vector, row.tid());
+                let (fval, fnull) = match row.filter_value() {
                     Some(value) => (value, false),
-                    None => (0, true),
-                },
-            };
-            collected.push(CollectedRow {
-                tid: row.tid(),
-                vector,
-                fval,
-                fnull,
-            });
-        });
+                    None => (0, filter_kind.is_some()),
+                };
+                collected.push(CollectedRow {
+                    tid: row.tid(),
+                    vector,
+                    fval,
+                    fnull,
+                });
+            },
+        );
     }
 
     let total = collected.len();

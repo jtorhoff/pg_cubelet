@@ -75,8 +75,13 @@ impl<'scan> Heap<'scan> {
         }
     }
 
-    /// A sequential scan of the table's visible rows.
-    pub(crate) fn seq_scan(self) -> SeqScan<'scan> {
+    /// A sequential scan of the table's visible rows, reading the
+    /// vector column (`vector_attnum`) and the filter column, if any.
+    pub(crate) fn seq_scan(
+        self,
+        vector_attnum: i16,
+        filter: Option<(i16, FilterKind)>,
+    ) -> SeqScan<'scan> {
         // SAFETY: an open table and a registered snapshot
         // (`from_raw`); `SeqScan` ends both.
         unsafe {
@@ -97,6 +102,9 @@ impl<'scan> Heap<'scan> {
             );
             SeqScan {
                 scan,
+                table: (*self.rel).rd_id,
+                vector_attnum,
+                filter,
                 slot: pg_sys::table_slot_create(
                     self.rel,
                     std::ptr::null_mut(),
@@ -221,13 +229,16 @@ impl Drop for Fetch<'_> {
 /// A sequential scan of a [`Heap`] and its slot.
 pub(crate) struct SeqScan<'scan> {
     scan: pg_sys::TableScanDesc,
+    table: pg_sys::Oid,
+    vector_attnum: i16,
+    filter: Option<(i16, FilterKind)>,
     slot: *mut pg_sys::TupleTableSlot,
     _heap: PhantomData<Heap<'scan>>,
 }
 
 impl SeqScan<'_> {
     /// The next visible row, valid until the next call.
-    pub(crate) fn next(&mut self) -> Option<Row<'_>> {
+    pub(crate) fn next(&mut self) -> Option<IndexRow<'_>> {
         // SAFETY: a live scan and slot (`Heap::seq_scan`).
         let found = unsafe {
             pg_sys::table_scan_getnextslot(
@@ -236,9 +247,38 @@ impl SeqScan<'_> {
                 self.slot,
             )
         };
-        found.then_some(Row {
-            slot: self.slot,
-            _scan: PhantomData,
+        if !found {
+            return None;
+        }
+        let mut values = [pg_sys::Datum::null(); 2];
+        let mut isnull = [true; 2];
+        let columns = [
+            Some(self.vector_attnum),
+            self.filter.map(|(attnum, _)| attnum),
+        ];
+        for (at, attnum) in columns.into_iter().enumerate() {
+            if let Some(attnum) = attnum {
+                // SAFETY: the slot holds a row; Postgres raises for a
+                // column it does not have.
+                values[at] = unsafe {
+                    pg_sys::slot_getattr(
+                        self.slot,
+                        attnum as i32,
+                        &mut isnull[at],
+                    )
+                };
+            }
+        }
+        // SAFETY: the columns the index was built on (module docs),
+        // valid until the next call.
+        Some(unsafe {
+            IndexRow::from_raw(
+                self.table,
+                (*self.slot).tts_tid,
+                &values,
+                &isnull,
+                self.filter.map(|(_, kind)| kind),
+            )
         })
     }
 }
@@ -256,108 +296,90 @@ impl Drop for SeqScan<'_> {
     }
 }
 
-/// The row a [`SeqScan`] stands on.
-pub(crate) struct Row<'a> {
-    slot: *mut pg_sys::TupleTableSlot,
-    _scan: PhantomData<&'a mut ()>,
-}
-
-impl Row<'_> {
-    pub(crate) fn tid(&self) -> pg_sys::ItemPointerData {
-        // SAFETY: the slot holds a row (`SeqScan::next`).
-        unsafe { (*self.slot).tts_tid }
-    }
-
-    fn attr(
-        &self,
-        attnum: i16,
-    ) -> Option<pg_sys::Datum> {
-        let mut isnull = false;
-        // SAFETY: the slot holds a row; Postgres raises for a column
-        // it does not have.
-        let datum = unsafe {
-            pg_sys::slot_getattr(
-                self.slot,
-                attnum as i32,
-                &mut isnull,
-            )
-        };
-        (!isnull).then_some(datum)
-    }
-
-    /// The vector column (`attnum`), `None` if NULL.
-    pub(crate) fn vector(
-        &self,
-        attnum: i16,
-    ) -> Option<Vec<f32>> {
-        self.attr(attnum).map(|datum| {
-            // SAFETY: the vector column holds a `vector` (module
-            // docs).
-            unsafe { crate::vector::parse(datum) }.unwrap_or_else(
-                |malformed| {
-                    // SAFETY: the slot holds a row (`SeqScan::next`).
-                    let table = unsafe { (*self.slot).tts_tableOid };
-                    malformed_at(table, self.tid(), malformed)
-                },
-            )
-        })
-    }
-
-    /// The filter column (`attnum`, of `kind`) as the index stores
-    /// it, `None` if NULL.
-    pub(crate) fn filter_value(
-        &self,
-        attnum: i16,
-        kind: FilterKind,
-    ) -> Option<i64> {
-        // SAFETY: the filter column is of `kind` (module docs).
-        self.attr(attnum)
-            .map(|datum| unsafe { kind.datum_to_value(datum) })
-    }
-}
-
-/// One row the build's scan hands over: the index columns' values,
-/// the vector first, then the optional filter column.
-pub(crate) struct BuildRow<'a> {
+/// The index's columns of one heap row: the vector, then the
+/// filter column if the index has one. The build's scan, a
+/// [`SeqScan`] and `aminsert` hand one over; the Datums stay valid
+/// for `'a`.
+pub(crate) struct IndexRow<'a> {
     table: pg_sys::Oid,
     tid: pg_sys::ItemPointerData,
-    values: &'a [pg_sys::Datum],
-    isnull: &'a [bool],
+    values: [pg_sys::Datum; 2],
+    isnull: [bool; 2],
+    filter: Option<FilterKind>,
+    _row: PhantomData<&'a ()>,
 }
 
-impl BuildRow<'_> {
+impl IndexRow<'_> {
+    /// `values` and `isnull` hold the vector column and, with
+    /// `filter`, the filter column; a missing filter column reads as
+    /// NULL.
+    ///
+    /// # Safety
+    /// A non-NULL `values[0]` is a `vector` Datum and a non-NULL
+    /// `values[1]` one of `filter`'s type, both valid for `'a`.
+    pub(crate) unsafe fn from_raw(
+        table: pg_sys::Oid,
+        tid: pg_sys::ItemPointerData,
+        values: &[pg_sys::Datum],
+        isnull: &[bool],
+        filter: Option<FilterKind>,
+    ) -> Self {
+        let columns = if filter.is_some() {
+            2
+        } else {
+            1
+        };
+        let mut row = IndexRow {
+            table,
+            tid,
+            values: [pg_sys::Datum::null(); 2],
+            isnull: [true; 2],
+            filter,
+            _row: PhantomData,
+        };
+        row.values[..columns].copy_from_slice(&values[..columns]);
+        row.isnull[..columns].copy_from_slice(&isnull[..columns]);
+        row
+    }
+
     pub(crate) fn tid(&self) -> pg_sys::ItemPointerData {
         self.tid
     }
 
-    fn column(
-        &self,
-        at: usize,
-    ) -> Option<pg_sys::Datum> {
-        (!self.isnull[at]).then(|| self.values[at])
+    /// Whether the vector is NULL (the row has no index record).
+    pub(crate) fn vector_is_null(&self) -> bool {
+        self.isnull[0]
     }
 
-    /// The vector, `None` if NULL.
+    /// The vector, `None` if NULL; a malformed one is 22000 naming
+    /// the row ([`malformed_at`]).
     pub(crate) fn vector(&self) -> Option<Vec<f32>> {
-        self.column(0).map(|datum| {
-            // SAFETY: index column 1 is a `vector` (`am::ambuild`).
-            unsafe { crate::vector::parse(datum) }.unwrap_or_else(
-                |malformed| {
-                    malformed_at(self.table, self.tid, malformed)
-                },
-            )
+        self.vector_or_else(|malformed| {
+            malformed_at(self.table, self.tid, malformed)
         })
     }
 
-    /// The filter column (of `kind`) as the index stores it, `None`
-    /// if NULL.
-    pub(crate) fn filter_value(
+    /// [`vector`](Self::vector) with the caller's error for a
+    /// malformed one.
+    pub(crate) fn vector_or_else(
         &self,
-        kind: FilterKind,
-    ) -> Option<i64> {
-        // SAFETY: index column 2 is of `kind` (`am::ambuild`).
-        self.column(1)
-            .map(|datum| unsafe { kind.datum_to_value(datum) })
+        malformed: impl FnOnce(crate::vector::Malformed) -> !,
+    ) -> Option<Vec<f32>> {
+        (!self.isnull[0]).then(|| {
+            // SAFETY: a `vector` Datum (`from_raw`).
+            unsafe { crate::vector::parse(self.values[0]) }
+                .unwrap_or_else(|m| malformed(m))
+        })
+    }
+
+    /// The filter column as the index stores it, `None` if NULL or
+    /// the index has none.
+    pub(crate) fn filter_value(&self) -> Option<i64> {
+        let kind = self.filter?;
+        (!self.isnull[1]).then(|| {
+            // SAFETY: a Datum of `kind`'s type (`from_raw`).
+            unsafe { kind.datum_to_value(self.values[1]) }
+        })
     }
 }
 
@@ -385,23 +407,27 @@ pub(crate) fn malformed_at(
     )
 }
 
-type EachRow<'a> = &'a mut dyn FnMut(BuildRow<'_>);
+type EachRow<'a> = &'a mut dyn FnMut(IndexRow<'_>);
 
 /// Runs the build's heap scan (`table_index_build_scan`), handing
 /// each live row to `each`.
 ///
 /// # Safety
-/// `heap`, `index` and `info` are what Postgres handed `ambuild`.
+/// `heap`, `index` and `info` are what Postgres handed `ambuild`,
+/// and `filter` the kind of the index's filter column, if any
+/// (`build_checks::check`).
 pub(crate) unsafe fn build_scan(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
     info: *mut pg_sys::IndexInfo,
-    mut each: impl FnMut(BuildRow<'_>),
+    filter: Option<FilterKind>,
+    mut each: impl FnMut(IndexRow<'_>),
 ) {
     struct State<'a> {
         each: EachRow<'a>,
         table: pg_sys::Oid,
         columns: usize,
+        filter: Option<FilterKind>,
     }
 
     #[pgrx::pg_guard]
@@ -414,21 +440,17 @@ pub(crate) unsafe fn build_scan(
         state: *mut std::ffi::c_void,
     ) {
         // SAFETY: `state` is the `State` below; Postgres passes one
-        // value and null flag per index column.
+        // value and null flag per index column, of the columns'
+        // types.
         unsafe {
             let state = &mut *(state as *mut State<'_>);
-            (state.each)(BuildRow {
-                table: state.table,
-                tid: *tid,
-                values: std::slice::from_raw_parts(
-                    values,
-                    state.columns,
-                ),
-                isnull: std::slice::from_raw_parts(
-                    isnull,
-                    state.columns,
-                ),
-            });
+            (state.each)(IndexRow::from_raw(
+                state.table,
+                *tid,
+                std::slice::from_raw_parts(values, state.columns),
+                std::slice::from_raw_parts(isnull, state.columns),
+                state.filter,
+            ));
         }
     }
 
@@ -438,6 +460,7 @@ pub(crate) unsafe fn build_scan(
             each: &mut each,
             table: (*heap).rd_id,
             columns: (*info).ii_NumIndexAttrs as usize,
+            filter,
         };
         pg_sys::table_index_build_scan(
             heap,

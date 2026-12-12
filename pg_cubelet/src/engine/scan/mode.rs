@@ -1,6 +1,8 @@
 //! Choosing between mode L (filter first, exact) and mode H (the IVF
 //! probe with an in-loop filter) for a filtered scan.
 
+#![forbid(unsafe_code)]
+
 use crate::engine::{
     buffer::Index,
     metapage::{self, INVALID_BLOCK, MetaPage},
@@ -81,10 +83,8 @@ pub(super) fn choose_filtered_mode(
 }
 
 /// Estimated qualifying fraction of a filtered scan whose key is
-/// `point` (`None`: a wider interval).
-///
-/// # Safety
-/// `index` is an open, filtered, clustered index of `meta`.
+/// `point` (`None`: a wider interval), on a filtered, clustered
+/// index.
 fn estimate_fraction(
     index: Index,
     meta: &MetaPage,
@@ -112,9 +112,6 @@ fn estimate_fraction(
 /// What a filtered scan of key `value` will run, for
 /// `amcostestimate`: `(mode L, estimated fraction)`. An invalid
 /// `cubelet.force_scan_mode` counts as unset; the scan reports it.
-///
-/// # Safety
-/// As [`estimate_fraction`].
 pub(crate) fn planned_filtered_mode(
     index: Index,
     meta: &MetaPage,

@@ -110,7 +110,11 @@ pub(crate) use self::directory::test_corrupt_directory_n_entries;
 use pgrx::prelude::*;
 
 use crate::engine::{
-    blockscan::Candidate, buffer::Index, heap::Heap, metapage,
+    blockscan::Candidate,
+    buffer::Index,
+    filter::{FilterKind, kind_for_subtype},
+    heap::Heap,
+    metapage::{self, MetaPage},
 };
 
 use self::exact::{exact_scan_all, mode_l_scan};
@@ -215,6 +219,48 @@ impl Scan<'_> {
         }
     }
 
+    /// The filter keys' values in the index's stored form, `None` for
+    /// `= NULL` ([`filter::extract_filter`] combines them). The AM
+    /// advertises only equality on its filter column, so any other
+    /// key breaks the planner contract.
+    fn filter_keys(
+        &self,
+        meta: &MetaPage,
+    ) -> Vec<Option<i64>> {
+        if !self.keys.is_empty() && !meta.has_filter() {
+            // internal
+            error!(
+                "pg_cubelet: scan keys supplied for a pg_cubelet \
+                 index with no filter column — should be unreachable"
+            );
+        }
+        self.keys
+            .iter()
+            .map(|key| {
+                if key.sk_attno != 2 || key.sk_strategy != 1 {
+                    // internal
+                    error!(
+                        "pg_cubelet: unexpected scan key (attno {}, \
+                         strategy {}) — the pg_cubelet access method \
+                         only supports equality on its filter column",
+                        key.sk_attno, key.sk_strategy
+                    );
+                }
+                if key.sk_flags & pg_sys::SK_ISNULL as i32 != 0 {
+                    return None;
+                }
+                let kind = kind_for_subtype(
+                    key.sk_subtype,
+                    meta.filter_kind,
+                );
+                // SAFETY: a key's argument is of its subtype, which
+                // `kind_for_subtype` mapped (the opfamily's
+                // operators).
+                Some(unsafe { kind.datum_to_value(key.sk_argument) })
+            })
+            .collect()
+    }
+
     /// The query vector, `None` for NULL (which matches nothing).
     fn query(&self) -> Option<Vec<f32>> {
         (self.order_by.sk_flags & pg_sys::SK_ISNULL as i32 == 0).then(
@@ -270,7 +316,10 @@ pub(crate) fn amgettuple(
                     ))
                     .raise();
                 }
-                let filter = extract_filter(scan.keys, &meta);
+                let filter = extract_filter(
+                    &scan.filter_keys(&meta),
+                    meta.filter_kind == FilterKind::Text,
+                );
                 state.recheck = matches!(
                     filter,
                     FilterState::Match(p) if p.recheck

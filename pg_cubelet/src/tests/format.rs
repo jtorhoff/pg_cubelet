@@ -1040,12 +1040,12 @@ fn native_format_reindex_native_indexes_repairs_the_old_ones_and_skips_the_rest(
 #[pg_test]
 fn native_format_reindex_native_indexes_skips_an_index_dropped_after_the_listing()
  {
-    use crate::maintain::Reindexed::{Rebuilt, Skipped};
+    use crate::maintain::reindex::Reindexed::{Rebuilt, Skipped};
     for table in ["nf_gone_a", "nf_gone_b", "nf_gone_c"] {
         am_format_native(table, false);
         am_format_set(&format!("{table}_idx"), 2);
     }
-    let listed = crate::maintain::stale_native_indexes();
+    let listed = crate::maintain::reindex::stale_native_indexes();
     assert_eq!(
         listed,
         [
@@ -1057,7 +1057,9 @@ fn native_format_reindex_native_indexes_skips_an_index_dropped_after_the_listing
     Spi::run("DROP INDEX nf_gone_b_idx")
         .expect("dropped after the listing");
 
-    let done = crate::maintain::rebuild_native_indexes(listed, false);
+    let done = crate::maintain::reindex::rebuild_native_indexes(
+        listed, false,
+    );
 
     let done: Vec<(&str, _)> =
         done.iter().map(|(name, o)| (name.as_str(), *o)).collect();
@@ -1089,7 +1091,7 @@ fn native_format_reindex_native_indexes_raises_what_is_not_a_vanished_index()
     .expect("create table");
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        crate::maintain::rebuild_native_indexes(
+        crate::maintain::reindex::rebuild_native_indexes(
             vec!["public.nf_not_an_index".to_string()],
             false,
         );
