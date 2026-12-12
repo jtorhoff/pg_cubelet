@@ -81,7 +81,7 @@ def churn_cycle(conn, table: str, column: str, dim: int, centers: np.ndarray,
 
     # `filter_cols`/`eq_cols` mirror the SAME values (bool vs int2 companion
     # -- see `loader.filter_eq_column_name`) so pg_cubelet_native churn cycles (its
-    # only path into these columns: local mode has no incremental aminsert,
+    # only path into these columns: written when aminsert was not incremental,
     # so new rows only ever reach the table -- and later a rebuilt index --
     # via this COPY, never via a live index update) stay populated exactly
     # like the base load.

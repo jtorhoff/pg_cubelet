@@ -19,7 +19,7 @@ def filter_eq_column_name(selectivity: float, mode: str) -> str:
     mirrored into an int2 (1 = qualifying, 0 = not) companion column.
 
     pg_cubelet's AM only supports equality on an int2/int4/int8/text/varchar
-    filter column (`am.rs`'s `ambuild`: a bare `boolean` column has no pg_cubelet
+    filter column (`am/mod.rs`'s `ambuild`: a bare `boolean` column has no pg_cubelet
     opclass at all and is rejected at DDL time) -- every pgvector system in
     this harness queries the boolean column directly (`WHERE {bool_col}`),
     but a `pg_cubelet_native` system's `CREATE INDEX ... USING cubelet (embedding

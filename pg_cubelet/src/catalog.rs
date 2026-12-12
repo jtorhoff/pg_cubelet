@@ -1,14 +1,14 @@
-//! Postgres-catalog introspection (via SPI, never raw `pg_sys`
-//! catalog access) shared by the access method,
-//! `cubelet.create_index` and the maintenance surface. Every
-//! identifier this module hands back (schema/table/column names) came
-//! straight out of `pg_catalog`, so callers may safely splice it into
-//! a dynamic SQL string via
-//! `pgrx::spi::quote_identifier`/`quote_qualified_identifier`.
+//! Catalog lookups shared by the access method,
+//! `cubelet.create_index` and the maintenance surface, through
+//! `pg.rs`'s syscache wrappers; only [`extension_version`] uses SPI
+//! (pg17 has no `pg_extension` syscache). Identifiers returned come
+//! from `pg_catalog`, safe to splice into SQL via `quote_identifier`.
 
 #![forbid(unsafe_code)]
 
 use pgrx::{PgRelation, prelude::*, spi::Spi};
+
+use crate::pg;
 
 /// One live (non-dropped) column of a table, as seen by
 /// `pg_attribute`/`pg_type`.
@@ -30,38 +30,18 @@ pub(crate) fn display_name(tbl: &PgRelation) -> String {
 /// (e.g. `"public"`), so callers can schema-qualify the type and its
 /// operators.
 pub(crate) fn pgvector_namespace() -> Result<String, String> {
-    // Scalar subquery so the statement yields one row (NULL when
-    // pgvector is absent) rather than zero rows, which
-    // `Spi::get_one` reports as an `InvalidPosition` error.
-    Spi::get_one::<String>(
-        r#"
-            SELECT (
-                SELECT n.nspname::TEXT
-                FROM
-                    pg_catalog.pg_extension AS e
-                JOIN
-                    pg_catalog.pg_namespace AS n
-                    ON n.oid = e.extnamespace
-                WHERE
-                    e.extname = 'vector'
-            )
-        "#,
-    )
-    .expect("pg_cubelet: pgvector namespace query failed")
-    .ok_or_else(|| {
-        "pgvector is not installed in this database — run: CREATE \
-         EXTENSION vector"
-            .to_string()
-    })
+    pg::extension_schema("vector")
+        .and_then(pg::schema_name)
+        .ok_or_else(|| {
+            "pgvector is not installed in this database — run: \
+             CREATE EXTENSION vector"
+                .to_string()
+        })
 }
 
-/// The installed version of extension `name` in the connected
-/// database (from `pg_extension.extversion`), or `None` if it isn't
-/// installed there at all. Used by the background worker
-/// (`worker.rs`) both to skip a database that never got `CREATE
-/// EXTENSION pg_cubelet` and to detect version skew between a
-/// preloaded `.so` and a since-`ALTER EXTENSION UPDATE`d installed
-/// version.
+/// The installed version of extension `name` in this database, `None`
+/// if not installed: the worker skips such databases and detects skew
+/// against the preloaded library.
 pub(crate) fn extension_version(name: &str) -> Option<String> {
     Spi::get_one_with_args::<String>(
         r#"
@@ -79,67 +59,33 @@ pub(crate) fn extension_version(name: &str) -> Option<String> {
 
 /// Every live column of `relid`, in `attnum` order.
 pub(crate) fn all_columns(relid: pg_sys::Oid) -> Vec<ColumnCatalog> {
-    Spi::connect(|client| {
-        client
-            .select(
-                r#"
-                    SELECT
-                        a.attname::TEXT AS name,
-                        a.attnum,
-                        t.typname::TEXT AS type_name
-                    FROM
-                        pg_catalog.pg_attribute AS a
-                    JOIN
-                        pg_catalog.pg_type AS t
-                        ON t.oid = a.atttypid
-                    WHERE
-                        a.attrelid = $1::OID
-                        AND a.attnum > 0
-                        AND NOT a.attisdropped
-                    ORDER BY a.attnum
-                "#,
-                None,
-                &[relid.into()],
-            )
-            .expect("pg_cubelet: column catalog query failed")
-            .map(|row| ColumnCatalog {
-                name: text(&row, "name"),
-                attnum: required(&row, "attnum"),
-                type_name: text(&row, "type_name"),
-            })
-            .collect()
+    pg::attributes(relid)
+        .into_iter()
+        .map(|attribute| ColumnCatalog {
+            type_name: type_name(attribute.type_oid),
+            name: attribute.name,
+            attnum: attribute.attnum,
+        })
+        .collect()
+}
+
+/// The `typname` of a column's type, which exists while the column
+/// does.
+fn type_name(oid: pg_sys::Oid) -> String {
+    pg::type_name(oid).unwrap_or_else(|| {
+        // internal
+        error!("pg_cubelet: cache lookup failed for type {oid:?}")
     })
 }
 
 /// The type of a single named live column, or `None` if `relid` has
-/// no such column. A scalar subquery (rather than a bare `SELECT ...
-/// WHERE ...`) always yields exactly one row (NULL on no match) —
-/// `Spi::get_one_with_args` requires exactly one result row and
-/// errors (`InvalidPosition`) on zero, which every "does this column
-/// still exist" caller here relies on *not* happening.
+/// no such column.
 pub(crate) fn column_type(
     relid: pg_sys::Oid,
     column: &str,
 ) -> Option<String> {
-    Spi::get_one_with_args::<String>(
-        r#"
-            SELECT (
-                SELECT t.typname::TEXT
-                FROM
-                    pg_catalog.pg_attribute AS a
-                JOIN
-                    pg_catalog.pg_type AS t
-                    ON t.oid = a.atttypid
-                WHERE
-                    a.attrelid = $1::OID
-                    AND a.attname = $2
-                    AND a.attnum > 0
-                    AND NOT a.attisdropped
-            )
-        "#,
-        &[relid.into(), column.into()],
-    )
-    .expect("pg_cubelet: column type query failed")
+    pg::attribute_by_name(relid, column)
+        .map(|attribute| type_name(attribute.type_oid))
 }
 
 /// `column`'s `attstorage` letter: `p` plain, `e` external, `m` main,
@@ -148,22 +94,7 @@ pub(crate) fn column_storage(
     relid: pg_sys::Oid,
     column: &str,
 ) -> Option<char> {
-    Spi::get_one_with_args::<String>(
-        r#"
-            SELECT (
-                SELECT a.attstorage::TEXT
-                FROM pg_catalog.pg_attribute AS a
-                WHERE
-                    a.attrelid = $1::OID
-                    AND a.attname = $2
-                    AND a.attnum > 0
-                    AND NOT a.attisdropped
-            )
-        "#,
-        &[relid.into(), column.into()],
-    )
-    .expect("pg_cubelet: column storage query failed")
-    .and_then(|storage| storage.chars().next())
+    pg::attribute_by_name(relid, column).map(|a| a.storage)
 }
 
 /// The declared `atttypmod` of `column`, i.e. its `vector` dimension
@@ -174,53 +105,20 @@ pub(crate) fn vector_dimension(
     relid: pg_sys::Oid,
     column: &str,
 ) -> i32 {
-    Spi::get_one_with_args::<i32>(
-        r#"
-            SELECT a.atttypmod
-            FROM pg_catalog.pg_attribute AS a
-            WHERE
-                a.attrelid = $1::OID
-                AND a.attname = $2
-                AND a.attnum > 0
-                AND NOT a.attisdropped
-        "#,
-        &[relid.into(), column.into()],
-    )
-    .expect("pg_cubelet: vector dimension query failed")
-    .expect(
-        "pg_cubelet: column disappeared between its catalog lookup \
-         and the dimension check",
-    )
+    pg::attribute_by_name(relid, column)
+        .expect(
+            "pg_cubelet: column disappeared between its catalog \
+             lookup and the dimension check",
+        )
+        .typmod
 }
 
-/// The opclass name attached to `index_relid`'s first (and, for
-/// `pg_cubelet` access-method indexes, only) key column — used by
-/// `am::ambuild` to derive the metric from the exact opclass the
-/// `CREATE INDEX ... USING cubelet (col <opclass>)` statement
-/// specified, keyed by the index's own oid, so it's unambiguous for
-/// the one index `ambuild` is actually building.
+/// The opclass of `index_relid`'s first key column, keyed by the
+/// index's oid so it is the one `ambuild` is building.
 pub(crate) fn index_first_opclass_name(
     index_relid: pg_sys::Oid
 ) -> Option<String> {
-    Spi::get_one_with_args::<String>(
-        // `indclass` (an `oidvector`) keeps its 0-based lower
-        // bound even after casting to a plain `oid[]` — so the
-        // first column is subscript `[0]`, not `[1]`.
-        r#"
-            SELECT
-                (
-                    SELECT
-                        opc.opcname::text
-                    FROM
-                        pg_catalog.pg_index i
-                        JOIN pg_catalog.pg_opclass opc ON opc.oid = (
-                            i.indclass::oid[])[0]
-                    WHERE
-                        i.indexrelid = $1::oid)
-        "#,
-        &[index_relid.into()],
-    )
-    .expect("pg_cubelet: index opclass query failed")
+    pg::first_index_opclass_name(index_relid)
 }
 
 /// `schema.table` display text for a bare relid — [`display_name`]'s
@@ -238,70 +136,16 @@ pub(crate) fn display_name_of(relid: pg_sys::Oid) -> String {
 pub(crate) fn resolve_table_name(
     relid: pg_sys::Oid
 ) -> Option<(String, String)> {
-    Spi::connect(|client| {
-        client
-            .select(
-                r#"
-                    SELECT
-                        n.nspname::TEXT AS schema_name,
-                        c.relname::TEXT AS table_name
-                    FROM
-                        pg_catalog.pg_class AS c
-                    JOIN
-                        pg_catalog.pg_namespace AS n
-                        ON n.oid = c.relnamespace
-                    WHERE
-                        c.oid = $1::OID
-                "#,
-                None,
-                &[relid.into()],
-            )
-            .expect("pg_cubelet: relation name query failed")
-            .next()
-            .map(|row| {
-                (text(&row, "schema_name"), text(&row, "table_name"))
-            })
-    })
+    pg::relation_name(relid)
 }
 
 /// Whether `current_user` has been granted `SELECT` on `relid`: the
 /// bar the read-only maintenance surface (`cubelet.index_drift`,
 /// `index_calibration`) holds a caller to, since it reads the index
-/// outside the executor's ACL check.
-pub(crate) fn has_select_privilege(relid: pg_sys::Oid) -> bool {
-    Spi::get_one_with_args::<bool>(
-        "SELECT pg_catalog.has_table_privilege(CURRENT_USER, \
-         $1::OID, 'SELECT')",
-        &[relid.into()],
-    )
-    .expect("pg_cubelet: has_table_privilege query failed")
-    .expect("pg_cubelet: has_table_privilege unexpectedly NULL")
-}
-
-/// Extracts a required, non-NULL column value, panicking (rather than
-/// returning a wrong/empty result) if the query shape ever stops
-/// matching — a bug in this module's own SQL, not a user-facing
-/// error.
-fn required<T: FromDatum + IntoDatum>(
-    row: &pgrx::spi::SpiHeapTupleData<'_>,
-    name: &str,
-) -> T {
-    row.get_by_name::<T, _>(name)
-        .unwrap_or_else(|e| {
-            panic!(
-                "pg_cubelet: catalog column {name} query failed: {e}"
-            )
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "pg_cubelet: catalog column {name} unexpectedly NULL"
-            )
-        })
-}
-
-fn text(
-    row: &pgrx::spi::SpiHeapTupleData<'_>,
-    name: &str,
-) -> String {
-    required(row, name)
+/// outside the executor's ACL check. `None` for a relation dropped
+/// meanwhile.
+pub(crate) fn has_select_privilege(
+    relid: pg_sys::Oid
+) -> Option<bool> {
+    pg::can_select(relid)
 }

@@ -1,0 +1,392 @@
+//! The access method's operator classes: created by `CREATE
+//! EXTENSION pg_cubelet`, and again by an event trigger when pgvector
+//! is installed after it.
+
+#![forbid(unsafe_code)]
+
+use pgrx::{
+    prelude::*,
+    spi::{Spi, quote_identifier, quote_qualified_identifier},
+};
+
+use crate::catalog;
+
+/// Creates the AM-scoped `vector_{cosine,l2,ip}_ops` opclasses, plus
+/// the DEFAULT equality opclasses for the one optional FILTER key
+/// column a composite `USING cubelet (embedding <opclass>,
+/// tenant_id)` index carries: `int2_ops`/`int4_ops`/`int8_ops` (one
+/// shared `integer_ops` operator family, with the six cross-type `=`
+/// operators added loose — btree's own pattern — so `int8col = 5` (an
+/// `int4` literal) still matches an index qual) and `text_ops`
+/// (`varchar` columns resolve to it too, via binary coercibility,
+/// exactly as they do to btree's `text_ops`). All are DEFAULT
+/// for their types under this AM, so the filter column needs no
+/// explicit opclass in the `CREATE INDEX`. Strategy 1 = equality is
+/// the only member — range strategies are out of scope and the scan
+/// errors loudly on any other strategy number reaching it.
+///
+/// The vector opclasses' `FOR TYPE`/operator references must be
+/// schema-qualified with wherever pgvector is actually installed
+/// (`catalog::pgvector_namespace`) — unknown until install time, so
+/// this runs as a plain SQL statement invoked from `extension_sql!`
+/// (below) rather than being baked into a static DDL string.
+///
+/// Schema-qualified via custom `sql` (like `am::am_handler`): the
+/// `#[pg_schema] mod cubelet` in `lib.rs` takes only an inline `mod
+/// {}`.
+///
+/// `CREATE EXTENSION pg_cubelet` does not require pgvector (the
+/// control file names no dependency), and this
+/// `extension_sql!`-invoked call runs unconditionally during it, so a
+/// missing pgvector degrades to a `WARNING` and a no-op (skipping
+/// opclass creation), never an `ERROR` — otherwise installing
+/// `pg_cubelet` before `vector` would become impossible. The remedy
+/// (`CREATE EXTENSION vector; SELECT cubelet._install_opclasses();`)
+/// is repeatable on demand once vector is installed, and an event
+/// trigger runs it when `vector` is created after pg_cubelet (the
+/// order `pg_restore` creates them in). Only what is missing is
+/// created, so a second call is a no-op. What a call creates outside
+/// the extension's own script joins the extension: a dump leaves it
+/// out and a restore creates it again.
+#[pg_extern(
+    sql = "CREATE FUNCTION cubelet._install_opclasses() RETURNS void \
+           LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';",
+    requires = [cubelet, am_handler]
+)]
+fn install_opclasses() {
+    let mut made: Vec<&str> = Vec::new();
+    let Ok(ns) = catalog::pgvector_namespace() else {
+        warning!(
+            "pg_cubelet: pgvector is not installed — the pg_cubelet \
+             access method's opclasses were not created; once it \
+             is, run CREATE EXTENSION vector; SELECT \
+             cubelet._install_opclasses(); before CREATE INDEX ... \
+             USING cubelet"
+        );
+        return;
+    };
+    let vector_type =
+        quote_qualified_identifier(ns.as_str(), "vector");
+    let ns_ident = quote_identifier(&ns);
+
+    for (opclass, op) in [
+        ("vector_cosine_ops", "<=>"),
+        ("vector_l2_ops", "<->"),
+        ("vector_ip_ops", "<#>"),
+    ] {
+        if opclass_exists(opclass) {
+            continue;
+        }
+        Spi::run(&format!(
+            "CREATE OPERATOR CLASS {opclass} FOR TYPE {vector_type} \
+             USING cubelet AS OPERATOR 1 {ns_ident}.{op} \
+             ({vector_type}, {vector_type}) FOR ORDER BY float_ops"
+        ))
+        .unwrap_or_else(|e| {
+            // internal
+            error!(
+                "pg_cubelet: failed to create operator class \
+                 {opclass}: {e}"
+            )
+        });
+        made.push(opclass);
+    }
+
+    // Filter-column opclasses — pg_catalog types/operators only, no
+    // pgvector qualification needed. One family for the three int
+    // widths so the cross-type `=` operators below are usable as
+    // index quals.
+    let new_family = !opfamily_exists("integer_ops");
+    if new_family {
+        Spi::run("CREATE OPERATOR FAMILY integer_ops USING cubelet")
+            .unwrap_or_else(|e| {
+                // internal
+                error!(
+                    "pg_cubelet: failed to create operator family \
+                     integer_ops: {e}"
+                )
+            });
+        made.push("integer_ops");
+    }
+    for (opclass, ty) in [
+        ("int2_ops", "int2"),
+        ("int4_ops", "int4"),
+        ("int8_ops", "int8"),
+    ] {
+        if opclass_exists(opclass) {
+            continue;
+        }
+        Spi::run(&format!(
+            "CREATE OPERATOR CLASS {opclass} DEFAULT FOR TYPE {ty} \
+             USING cubelet FAMILY integer_ops AS OPERATOR 1 = \
+             ({ty}, {ty})"
+        ))
+        .unwrap_or_else(|e| {
+            // internal
+            error!(
+                "pg_cubelet: failed to create operator class \
+                 {opclass}: {e}"
+            )
+        });
+        made.push(opclass);
+    }
+    if new_family {
+        Spi::run(
+            "ALTER OPERATOR FAMILY integer_ops USING cubelet ADD \
+             OPERATOR 1 = (int2, int4), OPERATOR 1 = (int2, int8), \
+             OPERATOR 1 = (int4, int2), OPERATOR 1 = (int4, int8), \
+             OPERATOR 1 = (int8, int2), OPERATOR 1 = (int8, int4)",
+        )
+        .unwrap_or_else(|e| {
+            // internal
+            error!(
+                "pg_cubelet: failed to add cross-type integer \
+                 operators: {e}"
+            )
+        });
+    }
+    if !opclass_exists("text_ops") {
+        Spi::run(
+            "CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text \
+             USING cubelet AS OPERATOR 1 = (text, text)",
+        )
+        .unwrap_or_else(|e| {
+            // internal
+            error!(
+                "pg_cubelet: failed to create operator class \
+                 text_ops: {e}"
+            )
+        });
+        made.push("text_ops");
+    }
+    join_extension(&made);
+}
+
+fn opclass_exists(name: &str) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    pg_catalog.pg_opclass AS c
+                JOIN
+                    pg_catalog.pg_am AS a
+                    ON a.oid = c.opcmethod
+                WHERE
+                    a.amname = 'cubelet'
+                    AND c.opcname = $1
+                    AND pg_catalog.pg_opclass_is_visible(c.oid)
+            )
+        "#,
+        &[name.into()],
+    )
+    .expect("pg_cubelet: operator class lookup failed")
+    .unwrap_or(false)
+}
+
+fn opfamily_exists(name: &str) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    pg_catalog.pg_opfamily AS f
+                JOIN
+                    pg_catalog.pg_am AS a
+                    ON a.oid = f.opfmethod
+                WHERE
+                    a.amname = 'cubelet'
+                    AND f.opfname = $1
+                    AND pg_catalog.pg_opfamily_is_visible(f.oid)
+            )
+        "#,
+        &[name.into()],
+    )
+    .expect("pg_cubelet: operator family lookup failed")
+    .unwrap_or(false)
+}
+
+/// Makes the operator classes and families named `names` members of
+/// the extension. The extension's own script does that for what it
+/// creates; a call from anywhere else (the event trigger, the remedy
+/// by hand) has to, or a dump would carry them and a restore would
+/// meet them twice.
+fn join_extension(names: &[&str]) {
+    if names.is_empty() || crate::pg::creating_extension() {
+        return;
+    }
+    let names: Vec<String> =
+        names.iter().map(|name| name.to_string()).collect();
+    let loose: Vec<(String, String, String)> = Spi::connect(
+        |client| {
+            client
+                .select(
+                    r#"
+                        SELECT
+                            'OPERATOR CLASS' AS kind,
+                            n.nspname::TEXT AS schema,
+                            c.opcname::TEXT AS name
+                        FROM
+                            pg_catalog.pg_opclass AS c
+                        JOIN
+                            pg_catalog.pg_am AS a
+                            ON a.oid = c.opcmethod
+                        JOIN
+                            pg_catalog.pg_namespace AS n
+                            ON n.oid = c.opcnamespace
+                        WHERE
+                            a.amname = 'cubelet'
+                            AND c.opcname = ANY ($1)
+                            AND pg_catalog.pg_opclass_is_visible(
+                                c.oid)
+                            AND NOT EXISTS (
+                                    SELECT 1
+                                    FROM pg_catalog.pg_depend AS d
+                                    WHERE
+                                        d.classid =
+                                        'pg_catalog.pg_opclass'::REGCLASS
+                                        AND d.objid = c.oid
+                                        AND d.deptype = 'e'
+                                )
+                        UNION ALL
+                        SELECT
+                            'OPERATOR FAMILY',
+                            n.nspname::TEXT,
+                            f.opfname::TEXT
+                        FROM
+                            pg_catalog.pg_opfamily AS f
+                        JOIN
+                            pg_catalog.pg_am AS a
+                            ON a.oid = f.opfmethod
+                        JOIN
+                            pg_catalog.pg_namespace AS n
+                            ON n.oid = f.opfnamespace
+                        WHERE
+                            a.amname = 'cubelet'
+                            AND f.opfname = ANY ($1)
+                            AND pg_catalog.pg_opfamily_is_visible(
+                                f.oid)
+                            AND NOT EXISTS (
+                                    SELECT 1
+                                    FROM pg_catalog.pg_depend AS d
+                                    WHERE
+                                        d.classid =
+                                        'pg_catalog.pg_opfamily'::REGCLASS
+                                        AND d.objid = f.oid
+                                        AND d.deptype = 'e'
+                                )
+                    "#,
+                    None,
+                    &[names.into()],
+                )
+                .expect(
+                    "pg_cubelet: operator class membership query \
+                     failed",
+                )
+                .map(|row| {
+                    let text = |column: &str| {
+                        row.get_by_name::<String, _>(column)
+                            .expect(
+                                "pg_cubelet: operator class \
+                                 membership column",
+                            )
+                            .expect(
+                                "pg_cubelet: operator class \
+                                 membership column is NOT NULL",
+                            )
+                    };
+                    (text("kind"), text("schema"), text("name"))
+                })
+                .collect()
+        },
+    );
+    for (kind, schema, name) in loose {
+        let object = quote_qualified_identifier(&schema, &name);
+        Spi::run(&format!(
+            "ALTER EXTENSION pg_cubelet ADD {kind} {object} USING \
+             cubelet"
+        ))
+        .unwrap_or_else(|e| {
+            // internal
+            error!(
+                "pg_cubelet: failed to add {kind} {object} to the \
+                 extension: {e}"
+            )
+        });
+    }
+}
+
+// An event trigger runs the opclass installation when `vector` is
+// created after pg_cubelet, the order `pg_restore` uses (extensions
+// in name order): the dump leaves the opclasses out (they
+// are extension members) and the restore of an index that names one
+// fails without them. `SECURITY DEFINER` because `CREATE EXTENSION
+// vector` is open to a database owner and `CREATE OPERATOR CLASS` is
+// not; a failure is a WARNING, never a failed `CREATE EXTENSION
+// vector`. The opclasses go where `CREATE EXTENSION pg_cubelet` put
+// them: its own schema.
+extension_sql!(
+    r#"
+        CREATE FUNCTION cubelet._on_create_vector ()
+            RETURNS event_trigger
+            LANGUAGE plpgsql
+            SECURITY DEFINER
+            SET search_path = pg_catalog, pg_temp
+            AS $$
+        DECLARE
+            v_schema text;
+        BEGIN
+            IF NOT EXISTS (
+                SELECT
+                    1
+                FROM
+                    pg_event_trigger_ddl_commands ()
+                WHERE
+                    command_tag = 'CREATE EXTENSION'
+                    AND object_identity = 'vector') THEN
+                RETURN;
+            END IF;
+            SELECT
+                n.nspname
+            INTO
+                v_schema
+            FROM
+                pg_extension e
+                JOIN pg_namespace n ON n.oid = e.extnamespace
+            WHERE
+                e.extname = 'pg_cubelet';
+            PERFORM
+                set_config('search_path', quote_ident(v_schema) ||
+                    ', pg_temp', TRUE);
+            BEGIN
+                PERFORM
+                    cubelet._install_opclasses ();
+            EXCEPTION
+                WHEN OTHERS THEN
+                    RAISE WARNING
+                        'pg_cubelet: could not create the access '
+                        'method opclasses (%) - run SELECT '
+                        'cubelet._install_opclasses() as a superuser',
+                        SQLERRM;
+            END;
+        END;
+
+        $$;
+
+        REVOKE EXECUTE ON FUNCTION cubelet._on_create_vector () FROM
+            PUBLIC;
+
+        CREATE EVENT TRIGGER pg_cubelet_on_create_vector ON
+            ddl_command_end
+            WHEN TAG IN ('CREATE EXTENSION')
+                EXECUTE FUNCTION cubelet._on_create_vector ();
+    "#,
+    name = "pg_cubelet_am_create_vector",
+    requires = [cubelet, install_opclasses],
+);
+
+extension_sql!(
+    "SELECT cubelet._install_opclasses();",
+    name = "pg_cubelet_am_opclasses",
+    requires = [cubelet, am_handler, install_opclasses],
+);

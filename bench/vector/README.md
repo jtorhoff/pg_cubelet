@@ -1,7 +1,7 @@
 # pg_cubelet/pgvector ANN benchmark harness
 
 What it measures: filtered and unfiltered ANN search of pgvector (hnsw, ivfflat, forced exact seqscan) against
-pg_cubelet's native engine (`pg_cubelet_native` = `CREATE INDEX ... USING cubelet ... WITH (mode = 'local')`), on synthetic
+pg_cubelet's native engine (`pg_cubelet_native` = `CREATE INDEX ... USING cubelet`), on synthetic
 clustered data and on real embeddings (SIFT1M 128d, wiki_dpr 768d): tie-aware recall against exact ground truth, latency
 percentiles, QPS under concurrency, build time and size, churn. The harness runs its **own throwaway Postgres**
 (`harness/pgctl.py`); it never touches a shared instance.
@@ -124,7 +124,7 @@ OS-assigned; see `harness/util.free_port`). Pass an absolute path (the socket di
 | `mixed_1m` | wiki_dpr 1M x 768d | hnsw (ef 80 / 160) and native (`target_recall` 0.95, defaults and 25 lists) at 1 / 4 / 16 clients, durable settings, no load, 500 TPS + 50 updates/s, and 4x that: `phase.sh mixed_1m` on one box, `mixed_split` from a client box, three times (`REPORT-mixed.md`) | about 50 min split, three repeats (2026-12-08) |
 | `baselines_exact`, `baselines_exact_real`, `baselines_exact_real_r50` | synthetic / wiki_dpr | forced-seqscan exact baselines (recall asserted == 1.0) | hours |
 | `sweep_pg_cubelet_50k`, `spotcheck_pg_cubelet_50k` | 50k synthetic | `pg_cubelet_native` knob sweep and spot check | not run in this pass |
-| `full`, `full_1m`, `full_1m_mid`, `full_1m_mid_pg_cubelet`, `sift_hard_pg_cubelet`, `wikidpr_1m_pg_cubelet`, `followup_c1_mid`, `followup_c1_wikidpr`, `followup_c5_sift_k512` | 1M synthetic / SIFT1M / wiki_dpr | the 2026-09 records and follow-ups | hours; budget before launching |
+| `full`, `full_1m`, `full_1m_mid`, `full_1m_mid_pg_cubelet`, `sift_hard_pg_cubelet`, `wikidpr_1m_pg_cubelet`, `followup_c1_mid`, `followup_c1_wikidpr` | 1M synthetic / SIFT1M / wiki_dpr | the 2026-09 records and follow-ups | hours; budget before launching |
 
 Only the configs named in the verification above were run. The rest load and generate valid DDL but are
 unverified on this tree, and the 1M configs also need the datasets above.
@@ -310,7 +310,7 @@ denominators for the filtered-search claims).
 
 **`pg_cubelet_native` (`harness/systems.py`'s `System(kind="pg_cubelet_native")`):**
 `CREATE INDEX ... USING cubelet (embedding <opclass>[, filter_column]) WITH
-(mode = 'local', ...)` -- the native engine.
+(...)` -- the native engine.
 
 - *Install first, separately.* This harness never builds/installs pg_cubelet --
   it assumes the extension is already installed into the Postgres install
@@ -320,14 +320,14 @@ denominators for the filtered-search claims).
   result. `PgInstance` always `initdb`s a brand-new data directory per run, so a
   bench run itself never needs a stop/start restart.
 - *Filter columns are equality-typed, not boolean.* pg_cubelet's AM only accepts
-  an int2/int4/int8/text/varchar filter column (`am.rs`'s `ambuild`: bare
+  an int2/int4/int8/text/varchar filter column (`am/mod.rs`'s `ambuild`: bare
   `boolean` has no pg_cubelet opclass and is rejected at DDL time), so
   `harness/loader.py` writes an int2 companion column per filter spec
   (`loader.filter_eq_column_name`, `1`/`0` mirroring the SAME mask the
   boolean column pgvector systems query) -- a `pg_cubelet_native` system's
   `build_params.filter_column` names that companion column, and
   `runner.py`'s per-filter loop queries it (`WHERE {eq_col} = 1`) instead of
-  the boolean one. `am.rs` supports AT MOST ONE filter column per index,
+  the boolean one. `am/mod.rs` supports AT MOST ONE filter column per index,
   fixed at `CREATE INDEX` time, so a `pg_cubelet_native` build only ever gets swept against ITS
   OWN filter column -- `runner.py` records every OTHER filter spec as
   `not_applicable` for that system rather than silently skip it or (worse)
@@ -336,7 +336,7 @@ denominators for the filtered-search claims).
   a different `pg_cubelet_native` system entry (a different build) in the config,
   same as sweeping `m`/`ef_construction` would for hnsw.
 - *Protocol constraints, encoded as assertions:*
-  - Query `k <= 100` (`workloads.run_sweep_point`): `local/scan.rs`'s
+  - Query `k <= 100` (`workloads.run_sweep_point`): `engine/scan`'s
     `ASSUMED_TOP_K=100` fixes the exact-rescore pool size (no real `LIMIT`
     propagation into the AM), so a larger `k` doesn't error inside the
     engine -- it silently under-returns. The harness asserts this instead of
@@ -353,9 +353,9 @@ denominators for the filtered-search claims).
   - Sweep knobs are session GUCs (`cubelet.rescore_multiplier <= 1000`,
     `cubelet.scan_fraction`/`cubelet.mode_l_threshold` in `[0, 1]`,
     `_assert_and_set_pg_cubelet_guc` bounds-checks every one before `SET`) --
-    `System.sweep_param` must name one of the three; `k_bits`/`seed`/etc.
+    `System.sweep_param` must name one of the three; `n_lists`/`seed`/etc.
     are build-time reloptions and can never be `sweep_param` (that would
-    silently rebuild mid-sweep). A `k_bits` sweep is multiple `pg_cubelet_native`
+    silently rebuild mid-sweep). An `n_lists` sweep is multiple `pg_cubelet_native`
     system entries (multiple builds), each sweeping a GUC -- same pattern
     as sweeping hnsw's `m` via multiple systems. `target_recall` (0.10+, a real
     in `[0.5, 0.999]`) passes through `build_params` the same way; every native
@@ -365,9 +365,9 @@ denominators for the filtered-search claims).
   an HONEST comparability difference, documented at the call site
   (`harness/churn.py:run_churn_pg_cubelet_native`), not a like-for-like
   substitute. (Stale since 0.8.0: the engine now has an incremental `aminsert`,
-  `local/insert.rs`; the protocol below was written for an earlier engine
+  `engine/insert`; the protocol below was written for an earlier engine
   and was not re-validated.)
-  Local mode's `aminsert` is a hard-stub `ERROR` (no
+  The engine's `aminsert` was a hard-stub `ERROR` then (no
   incremental insert yet), so ANY `INSERT`/vector-column `UPDATE` raises
   while this system's index exists on the table -- churn can only reach the
   index via a full rebuild. Per cycle: `VACUUM` (measured; reclaims already-

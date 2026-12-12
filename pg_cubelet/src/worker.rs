@@ -1,47 +1,27 @@
-//! The background worker: a static launcher (registered in
-//! `_PG_init`, only when `pg_cubelet` is preloaded via
-//! `shared_preload_libraries`) that spawns one dynamic per-database
-//! worker per eligible database, and the per-database worker itself.
+//! The background worker: a static launcher (registered in `_PG_init`
+//! when preloaded) that spawns one dynamic worker per eligible
+//! database, and that per-database worker.
 //!
-//! Launcher: connects to the `postgres` database
-//! (`BackgroundWorker::connect_worker_to_spi(Some("postgres"), None)`
-//! — SPI needs a real, initialized database context to function at
-//! all; connecting with no database (`None, None`, "shared catalogs
-//! only") looks like it should be enough for a plain `pg_database`
-//! scan, since that's a shared catalog, but it isn't: SPI's
-//! underlying executor/relcache machinery assumes a valid
-//! `MyDatabaseId` unconditionally, and crashed outright when this was
-//! tried — `postgres` is the one database `initdb` always creates, so
-//! it's the anchor every discovery scan runs from regardless of which
-//! databases `cubelet.databases`/the scan itself ultimately targets),
-//! discovers target databases every [`naptime`], and spawns a
-//! [`DynamicBackgroundWorker`] for any that doesn't already have one
-//! it's tracking, isn't inside its own post-exit [`RespawnCooldown`]
-//! window, or that the per-database advisory
-//! lock ([`worker_lock_held_for`]) shows already running — that
-//! advisory lock, not the launcher's own handle bookkeeping, is the
-//! *authoritative* single-worker guard; the handle map is just an
-//! optimization to skip pointless respawn attempts.
+//! Launcher: connects to `postgres` (SPI needs a real database, even
+//! for the shared `pg_database`; `postgres` always exists), discovers
+//! target databases every [`naptime`] and spawns a
+//! [`DynamicBackgroundWorker`] for each that has none tracked, is
+//! outside its [`RespawnCooldown`] and whose advisory lock
+//! ([`worker_lock_held_for`]) is free. The lock is the authoritative
+//! single-worker guard; the handle map only saves spawn attempts.
 //!
-//! Per-database worker: connects straight to its assigned database,
-//! takes the per-database singleton advisory lock (exits immediately
-//! if some other backend already holds it), checks `pg_cubelet` is
-//! installed (else exits), then loops [`crate::maintain::run_round`]
-//! (scheduled maintenance, a no-op while `cubelet.auto_maintain` is
-//! off) with a commit after every round and a `wait_latch(naptime)`
-//! in between — re-checking `cubelet.worker_enabled` every round and
-//! (every [`EXTENSION_CHECK_EVERY_ROUNDS`] rounds) that `pg_cubelet`
-//! is still installed, exiting cleanly the moment either fails —
-//! and exiting on its own after [`IDLE_EXIT_ROUNDS`] consecutive
-//! rounds that rebuilt nothing, to free its `max_worker_processes`
-//! slot — the launcher respawns one on demand.
+//! Per-database worker: takes the database's singleton advisory lock
+//! (exits if held), checks `pg_cubelet` is installed, then loops
+//! [`crate::maintain::run_round`] with a commit per round and a
+//! `naptime` wait. It exits when `cubelet.worker_enabled` goes off,
+//! the extension is dropped, or after [`IDLE_EXIT_ROUNDS`] idle
+//! rounds (freeing its `max_worker_processes` slot; the launcher
+//! respawns one on demand).
 //!
-//! Version guard ([`VersionGuard`]): every round starts by comparing
-//! the installed extension version with this library's compiled one.
-//! While they differ (a preloaded library keeps its old code after
-//! `ALTER EXTENSION pg_cubelet UPDATE`) the round runs nothing and
-//! the worker only naps: old code must not run against a catalog it
-//! does not know. A restart loads the new code.
+//! Version guard ([`VersionGuard`]): while the installed version
+//! differs from the compiled one (a preloaded library keeps its code
+//! after `ALTER EXTENSION UPDATE`), rounds run nothing: old code must
+//! not run against a catalog it does not know.
 
 use std::{
     collections::HashMap,
@@ -60,31 +40,22 @@ use pgrx::{
 };
 
 use crate::{
-    WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS, catalog,
+    catalog,
+    gucs::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS},
 };
 
-/// First key of the per-database worker's session advisory lock
-/// (`pg_advisory_lock(WORKER_LOCK_MAGIC, <this database's oid>)`) —
-/// the single-worker-per-database guard. Paired with the database oid
-/// (rather than used alone) so workers in different databases never
-/// contend for the same cluster-wide key.
+/// First key of the per-database worker's advisory lock; the second
+/// is the database oid, so databases never contend.
 pub(crate) const WORKER_LOCK_MAGIC: i32 = 0x4342574B; // b"CBWK"
 
-/// Cluster-wide, single-instance advisory-lock key for the launcher
-/// itself — distinct from [`WORKER_LOCK_MAGIC`] (one per database):
-/// there is at most one launcher process in the whole cluster, so
-/// this one always pairs with a fixed second key (`0`).
-/// [`pg_cubelet_launcher_main`] takes (and releases) it in step with
-/// `cubelet.worker_enabled`, so [`launcher_lock_held`] reads
-/// `true` only while the launcher is preloaded *and* enabled.
+/// The launcher's advisory-lock key (second key `0`: one launcher per
+/// cluster). Held while `cubelet.worker_enabled` is on, so
+/// [`launcher_lock_held`] says whether maintenance will run.
 pub(crate) const LAUNCHER_LOCK_MAGIC: i32 = 0x4342_4C43; // b"CBLC"
 
-/// Whether *some* backend currently holds the worker's per-database
-/// session advisory lock — "is a per-database worker running *right
-/// now*", used by [`try_take_singleton_lock`]'s probe-before-acquire
-/// shape (see its rustdoc). A per-database worker idle-exits by
-/// design and is respawned on demand, so [`launcher_lock_held`] is
-/// the liveness signal `cubelet.doctor()` reads.
+/// Whether some backend holds this database's worker lock. Workers
+/// idle-exit, so `cubelet.doctor()` reads [`launcher_lock_held`] for
+/// liveness instead.
 pub(crate) fn worker_lock_held() -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
@@ -119,9 +90,8 @@ pub(crate) fn worker_lock_held() -> bool {
     .expect("pg_cubelet: EXISTS unexpectedly NULL")
 }
 
-/// Like [`worker_lock_held`], but for an arbitrary database `dbid`
-/// rather than `current_database()` — the launcher's probe before it
-/// spawns a worker for each discovered database.
+/// [`worker_lock_held`] for database `dbid`: the launcher's probe
+/// before a spawn.
 pub(crate) fn worker_lock_held_for(dbid: pg_sys::Oid) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
@@ -142,10 +112,8 @@ pub(crate) fn worker_lock_held_for(dbid: pg_sys::Oid) -> bool {
     .expect("pg_cubelet: EXISTS unexpectedly NULL")
 }
 
-/// Whether *some* backend currently holds the launcher's singleton
-/// advisory lock — see [`LAUNCHER_LOCK_MAGIC`]'s rustdoc: "will
-/// scheduled maintenance ever run here", what `cubelet.doctor()`
-/// reports.
+/// Whether some backend holds the launcher lock: what
+/// `cubelet.doctor()` reports as "maintenance will run".
 pub(crate) fn launcher_lock_held() -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
@@ -166,9 +134,8 @@ pub(crate) fn launcher_lock_held() -> bool {
     .expect("pg_cubelet: EXISTS unexpectedly NULL")
 }
 
-/// Current `cubelet.worker_naptime_ms` GUC value, as a `Duration` —
-/// the launcher's own tick interval and every per-database worker's
-/// between-round sleep both read this.
+/// `cubelet.worker_naptime_ms`: the launcher's tick and the workers'
+/// sleep between rounds.
 pub(crate) fn naptime() -> Duration {
     Duration::from_millis(WORKER_NAPTIME_MS.get() as u64)
 }
@@ -185,9 +152,7 @@ fn databases_csv() -> String {
         .unwrap_or_default()
 }
 
-/// Parses `cubelet.databases`'s CSV value into trimmed, non-empty
-/// database names. Pure, so it's plain-`#[test]`-able without any
-/// SPI/Postgres connection.
+/// `cubelet.databases` as trimmed, non-empty names.
 pub(crate) fn parse_databases_list(csv: &str) -> Vec<String> {
     csv.split(',')
         .map(str::trim)
@@ -196,29 +161,16 @@ pub(crate) fn parse_databases_list(csv: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `_PG_init` should register the static launcher BGW — only
-/// when `pg_cubelet` is actually being preloaded via
-/// `shared_preload_libraries` (custom background workers can only be
-/// registered from that hook). Takes the preload flag as a parameter,
-/// rather than reading
-/// `pg_sys::process_shared_preload_libraries_in_progress` itself, so
-/// it's plain-`#[test]`-able: a `cargo test` binary never runs inside
-/// a Postgres process (that `extern "C"` global isn't something to
-/// poke safely there), and the `#[pg_test]` cluster always preloads
-/// `pg_cubelet` (so it can't exercise the "false" branch either) —
-/// hence testing this as an injectable, pure predicate instead
-/// (absence can't be integration-tested).
+/// Whether `_PG_init` registers the launcher: only while preloading
+/// (custom background workers can only be registered then). The flag
+/// is a parameter so a plain `#[test]` covers the `false` case the
+/// always-preloading `#[pg_test]` cluster cannot.
 pub(crate) fn should_register_launcher(preloading: bool) -> bool {
     preloading
 }
 
-/// [`discover_databases`]'s negative-result cache: once
-/// a full `pg_database` scan (the `cubelet.databases = ''` case)
-/// finds no eligible database, skip re-scanning for `naptime *
-/// NEGATIVE_SCAN_TTL_ROUNDS` rather than re-running it every single
-/// tick. Also the window [`RespawnCooldown`] (below) reuses for its
-/// own, separate purpose: both are "don't act again on the same thing
-/// for about 10 naptimes" cooldowns.
+/// Rounds of `naptime` that a scan finding no database is trusted,
+/// and that [`RespawnCooldown`] waits after a worker exits.
 const NEGATIVE_SCAN_TTL_ROUNDS: u32 = 10;
 
 struct DiscoveryCache {
@@ -251,17 +203,10 @@ impl DiscoveryCache {
     }
 }
 
-/// [`Launcher`]'s per-dboid respawn cooldown: once a database's
-/// worker exits (idle timeout, crash, disabled GUC, dropped extension
-/// — anything `reap_dead` observes), the launcher won't spawn it a
-/// fresh one again until `naptime * NEGATIVE_SCAN_TTL_ROUNDS` has
-/// passed. Without this, a worker that exits on its own idle timeout
-/// (`IDLE_EXIT_ROUNDS`) gets respawned on literally the very next
-/// launcher tick — constant spawn/exit churn that defeats the whole
-/// point of the idle exit (freeing the `max_worker_processes` slot).
-/// The trade-off: a scheduled index's drift is re-checked about every
-/// cooldown window while the database is otherwise idle, which is
-/// fine for a threshold meant to trip at 20-30% drift.
+/// Per-database respawn cooldown after a worker exits. Without it an
+/// idle-exited worker is respawned on the next tick, which defeats
+/// the idle exit. Drift is then re-checked about once per window,
+/// enough for a threshold of 20-30 %.
 struct RespawnCooldown {
     exited_at: HashMap<pg_sys::Oid, Instant>,
 }
@@ -273,8 +218,7 @@ impl RespawnCooldown {
         }
     }
 
-    /// Records that `dboid`'s worker just exited — `tick` won't spawn
-    /// it a new one until [`Self::should_skip`] stops saying so.
+    /// `dboid`'s worker exited: start its cooldown.
     fn record_exit(
         &mut self,
         dboid: pg_sys::Oid,
@@ -282,10 +226,8 @@ impl RespawnCooldown {
         self.exited_at.insert(dboid, Instant::now());
     }
 
-    /// Clears `dboid`'s cooldown once a fresh worker actually spawns
-    /// for it, so a *later* exit starts the window over rather
-    /// than reusing however much of a stale, already-expired one
-    /// happened to remain.
+    /// A worker spawned for `dboid`: a later exit starts a fresh
+    /// window.
     fn record_spawn(
         &mut self,
         dboid: pg_sys::Oid,
@@ -304,10 +246,9 @@ impl RespawnCooldown {
     }
 }
 
-/// The launcher's per-tick target list: the explicit
-/// `cubelet.databases` CSV list if set, else every connectable,
-/// non-template database (a full `pg_database` scan, subject to
-/// [`DiscoveryCache`]'s negative-result TTL).
+/// The databases to serve: `cubelet.databases` if set, else every
+/// connectable non-template one (cached when empty, see
+/// [`DiscoveryCache`]).
 fn discover_databases(
     cache: &mut DiscoveryCache,
     naptime: Duration,
@@ -387,24 +328,14 @@ fn explicit_databases(names: &[String]) -> Vec<pg_sys::Oid> {
     })
 }
 
-/// The per-database worker's startup singleton guard:
-/// `false` means some backend already holds this database's worker
-/// lock — the caller must exit 0 immediately; `true` means this
-/// backend now holds it, for the rest of its process lifetime (a
-/// session-level advisory lock, released automatically when the
-/// worker disconnects).
+/// Takes this database's worker lock for the session; `false` if some
+/// backend holds it (the caller exits).
 ///
-/// Checks [`worker_lock_held`] (a `pg_locks` probe) *before*
-/// attempting the real `pg_try_advisory_lock`: Postgres's advisory
-/// locks are self-compatible (a session re-requesting a lock it
-/// already holds always succeeds instantly), so a bare
-/// `pg_try_advisory_lock` retry could never observe "held" from the
-/// very session that holds it — which is exactly the scenario the
-/// `worker_singleton_lock_guard_exits_when_already_held` test
-/// needs to drive deterministically from a single `#[pg_test]`
-/// connection. A brand-new worker backend has never touched this lock
-/// itself, so in production "held by any backend" and "held by
-/// another worker" coincide, and the two checks always agree.
+/// Probes [`worker_lock_held`] first: advisory locks are
+/// self-compatible, so `pg_try_advisory_lock` alone always succeeds
+/// in the session that holds it, and the single-connection
+/// `#[pg_test]` could not see "held". A new worker never held the
+/// lock, so both checks agree in production.
 pub(crate) fn try_take_singleton_lock() -> bool {
     if worker_lock_held() {
         return false;
@@ -420,19 +351,15 @@ pub(crate) fn try_take_singleton_lock() -> bool {
     .expect("pg_cubelet: pg_try_advisory_lock unexpectedly NULL")
 }
 
-/// Whether this per-database worker should run at all: `pg_cubelet`
-/// must be installed in the connected database (a worker spawned for
-/// some other database in the cluster — e.g. a full `pg_database`
-/// scan finding one with no `pg_cubelet` at all — just exits
-/// quietly). A version mismatch is not checked here: [`VersionGuard`]
-/// idles the rounds instead of ending the worker.
+/// Whether the extension is installed here (a full `pg_database` scan
+/// spawns workers in databases without it). A version mismatch idles
+/// the rounds ([`VersionGuard`]) instead.
 fn extension_ready() -> bool {
     catalog::extension_version("pg_cubelet").is_some()
 }
 
-/// Only the very same version may run: after `ALTER EXTENSION
-/// pg_cubelet UPDATE` a preloaded library keeps its old code until
-/// Postgres restarts.
+/// Only the same version may run: a preloaded library keeps its code
+/// until a restart.
 fn versions_match(
     compiled: &str,
     installed: &str,
@@ -440,10 +367,9 @@ fn versions_match(
     compiled == installed
 }
 
-/// The installed version if it differs from `compiled`: what the
-/// guard idles on, shared with `cubelet.worker_version()` so the two
-/// agree. No row at all is no mismatch; `extension_ready` ends such a
-/// worker.
+/// The installed version if it differs from `compiled`, shared with
+/// `cubelet.worker_version()` so both agree. No row is no mismatch:
+/// `extension_ready` ends such a worker.
 fn skew<'a>(
     compiled: &str,
     installed: Option<&'a str>,
@@ -454,13 +380,12 @@ fn skew<'a>(
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Run,
-    /// Skip the round; carries the WARNING on the first round of a
-    /// state.
+    /// Skip the round, with the WARNING on a state's first round.
     Skip(Option<String>),
 }
 
-/// Remembers the installed version the worker last idled on: one
-/// WARNING per change of state, not per round.
+/// The installed version the worker last idled on: one WARNING per
+/// state, not per round.
 pub(crate) struct VersionGuard {
     idle_on: Option<String>,
 }
@@ -490,9 +415,8 @@ impl VersionGuard {
     }
 }
 
-/// Runs `work`, the round's first job, unless the guard skips the
-/// round (`None`: run nothing else, just nap). Reads the installed
-/// version in the caller's transaction, the round's own.
+/// Runs `work` unless the guard skips the round (`None`). Reads the
+/// installed version in the round's own transaction.
 pub(crate) fn guarded<T>(
     guard: &mut VersionGuard,
     compiled: &str,
@@ -518,14 +442,11 @@ pub(crate) fn worker_version() -> (String, Option<String>, bool) {
     (compiled.to_string(), installed, idle)
 }
 
-/// Consecutive idle rounds (no index rebuilt) a per-database worker
-/// tolerates before exiting — frees its `max_worker_processes` slot;
-/// the launcher respawns one after its cooldown, so drift is still
-/// re-checked.
+/// Idle rounds (nothing rebuilt) before a worker exits to free its
+/// slot; the launcher respawns one after its cooldown.
 const IDLE_EXIT_ROUNDS: u32 = 30;
 
-/// Registers the static launcher BGW — called from `_PG_init`,
-/// guarded by [`should_register_launcher`].
+/// Registers the launcher (see [`should_register_launcher`]).
 pub(crate) fn register_launcher() {
     BackgroundWorkerBuilder::new("pg_cubelet launcher")
         .set_function("pg_cubelet_launcher_main")
@@ -535,28 +456,14 @@ pub(crate) fn register_launcher() {
         .load();
 }
 
-/// Registers a dynamic per-database worker for `dboid`.
-/// `set_restart_time(None)`: a worker that exits (idle timeout, lock
-/// already held, extension absent, `SIGTERM`) should just free its
-/// slot — the launcher decides afresh, next tick, whether this
-/// database still needs one, rather than Postgres immediately
-/// restarting the exact same process.
+/// Registers a worker for `dboid`. `set_restart_time(None)`: an
+/// exited worker frees its slot and the launcher decides next tick
+/// whether to spawn another.
 ///
-/// Runs `load_dynamic()` with `CurrentMemoryContext` switched to
-/// `TopMemoryContext`: Postgres's own
-/// `RegisterDynamicBackgroundWorker` (which it calls into) `palloc`s
-/// the `DynamicBackgroundWorkerHandle` it returns in whatever context
-/// is current at the call site. Every caller here runs inside
-/// `Launcher::tick`'s own `BackgroundWorker::transaction`
-/// scope — a context Postgres destroys the instant that transaction
-/// commits — while [`Launcher`] keeps the returned handle in
-/// `self.workers` across every later tick (each its own separate
-/// transaction). Without switching to a context that outlives any
-/// single tick first, the very next `reap_dead()` call dereferences
-/// already-freed memory and reliably crashes the whole postmaster
-/// (`Assert("handle->slot < max_worker_processes")` in Postgres's own
-/// `bgworker.c`) — reproduced by hand against a real cluster with
-/// `cubelet.worker_enabled = on`, before this fix.
+/// `RegisterDynamicBackgroundWorker` pallocs the handle in the
+/// current context, which is `tick`'s transaction; the launcher keeps
+/// the handle across ticks, so it is allocated in `TopMemoryContext`,
+/// or `reap_dead` reads freed memory and crashes the postmaster.
 fn spawn_worker(
     dboid: pg_sys::Oid
 ) -> Result<DynamicBackgroundWorker, ()> {
@@ -578,10 +485,8 @@ fn spawn_worker(
     }
 }
 
-/// The launcher's in-memory state: which databases it believes
-/// currently have a worker running, plus [`DiscoveryCache`]'s TTL
-/// bookkeeping and [`RespawnCooldown`]'s per-dboid post-exit
-/// cooldown.
+/// Which databases have a tracked worker, plus the discovery cache
+/// and the respawn cooldowns.
 struct Launcher {
     workers: HashMap<pg_sys::Oid, DynamicBackgroundWorker>,
     discovery: DiscoveryCache,
@@ -597,12 +502,8 @@ impl Launcher {
         }
     }
 
-    /// One tick: reap handles for workers that have exited, then
-    /// spawn a fresh worker for any currently-discovered database
-    /// that doesn't already have one tracked, isn't inside its
-    /// own post-exit [`RespawnCooldown`] window, *and* whose
-    /// advisory lock isn't already held (the authoritative check
-    /// — see this module's rustdoc).
+    /// Reaps exited workers, then spawns one for each discovered
+    /// database without a tracked worker, cooldown or held lock.
     fn tick(&mut self) {
         self.reap_dead();
         let naptime = naptime();
@@ -640,13 +541,8 @@ impl Launcher {
     }
 }
 
-// `#[unsafe(no_mangle)]` + `pub`:
-// `BackgroundWorkerBuilder::set_function` hands Postgres a plain
-// string it `dlsym`s at spawn time — `#[pg_guard]` alone only
-// auto-adds this for `_PG_init`/`_PG_fini`, so every other BGW
-// entry point needs it spelled out explicitly, or the symbol gets
-// mangled (or dead-code-eliminated, since nothing in Rust itself ever
-// calls it) and the worker silently fails to start.
+// `no_mangle` + `pub`: Postgres `dlsym`s the entry point by name;
+// `#[pg_guard]` adds that only for `_PG_init`/`_PG_fini`.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_cubelet_launcher_main(
@@ -655,19 +551,12 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     BackgroundWorker::attach_signal_handlers(
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
-    // See this module's rustdoc: SPI needs a real database context,
-    // so the launcher anchors to `postgres` (always present) even
-    // though its own queries only ever touch shared catalogs.
+    // SPI needs a database (module docs).
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
 
     let mut launcher = Launcher::new();
-    // The launcher's cluster-wide liveness signal: `cubelet.doctor()`
-    // probes this session-scoped advisory lock
-    // ([`launcher_lock_held`]) to decide whether scheduled
-    // maintenance will *ever* run — the per-database worker's own
-    // lock is useless for that (it idle-exits by design). Held in
-    // step with `cubelet.worker_enabled` rather than for the whole
-    // process lifetime: a disabled launcher spawns nothing.
+    // Held while enabled: `cubelet.doctor()` reads it as "maintenance
+    // will run" (worker locks come and go with idle exits).
     let mut holds_liveness_lock = false;
     loop {
         if worker_enabled() {
@@ -698,15 +587,9 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     }
 }
 
-/// Takes the launcher's session-scoped liveness lock
-/// ([`LAUNCHER_LOCK_MAGIC`], second key fixed at `0` — see its
-/// rustdoc for why there's no per-database component). `try_`, not a
-/// blocking `pg_advisory_lock`: a test simulating a live launcher may
-/// already hold it, and the real launcher must never wedge its whole
-/// loop behind that — it just retries next tick. Guarded by the
-/// caller's own `holds` flag, never re-acquired while held: session
-/// advisory locks stack a hold count per acquisition, and the paired
-/// [`release_launcher_liveness_lock`] releases exactly one.
+/// Takes the launcher lock. `try_`: whoever holds it (a test) must
+/// not stall the loop; retried next tick. Never re-taken while held:
+/// session locks stack, and the release drops one.
 fn try_take_launcher_liveness_lock() -> bool {
     Spi::get_one_with_args::<bool>(
         "SELECT pg_catalog.pg_try_advisory_lock($1, 0)",
@@ -716,11 +599,9 @@ fn try_take_launcher_liveness_lock() -> bool {
     .expect("pg_cubelet: pg_try_advisory_lock unexpectedly NULL")
 }
 
-/// Releases [`try_take_launcher_liveness_lock`]'s lock — the launcher
-/// drops it the tick it notices `cubelet.worker_enabled` went off, so
-/// [`launcher_lock_held`] flips to `false` (and `cubelet.doctor()`
-/// says so) without waiting for the launcher process to exit — it
-/// never does; it keeps ticking, disabled, until postmaster shutdown.
+/// Releases the launcher lock when `cubelet.worker_enabled` goes off,
+/// so `cubelet.doctor()` sees it at once; the launcher keeps running
+/// until shutdown.
 fn release_launcher_liveness_lock() {
     Spi::run_with_args(
         "SELECT pg_catalog.pg_advisory_unlock($1, 0)",
@@ -729,14 +610,9 @@ fn release_launcher_liveness_lock() {
     .expect("pg_cubelet: launcher liveness lock release failed");
 }
 
-/// How many loop rounds a running per-database worker goes between
-/// re-checking that `pg_cubelet` is still installed
-/// (`extension_ready`) — `cubelet.worker_enabled` is re-checked
-/// *every* round instead (a plain GUC read, no SPI/catalog query
-/// needed), but `extension_ready` needs one, and a `DROP EXTENSION`
-/// is rare enough that a several-round delay in noticing it
-/// doesn't matter. (The *version* is compared every round, by
-/// [`VersionGuard`].)
+/// Rounds between checks that the extension is still installed (a
+/// catalog query; `worker_enabled` is a GUC read and checked every
+/// round, and the version by [`VersionGuard`]).
 const EXTENSION_CHECK_EVERY_ROUNDS: u64 = 30;
 
 /// Waits `duration` on the latch, serving SIGHUP. `false`: the
@@ -772,9 +648,8 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     let mut idle_rounds = 0u32;
     let mut round_num: u64 = 0;
     loop {
-        // Re-checked every round: a running worker must notice
-        // `cubelet.worker_enabled` going off, or `pg_cubelet` being
-        // dropped, without waiting for its idle exit.
+        // Every round: a disabled worker or a dropped extension must
+        // not wait for the idle exit.
         if !worker_enabled() {
             log!(
                 "pg_cubelet worker: cubelet.worker_enabled is now \
@@ -791,8 +666,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
             break;
         }
 
-        // Guard first, in the round's transaction: a skipped round
-        // runs nothing and is no idle round, so the worker
+        // Guard first: a skipped round is not idle, so the worker
         // stays up and resumes once the versions agree.
         let reindexed = BackgroundWorker::transaction(
             std::panic::AssertUnwindSafe(|| {
@@ -819,9 +693,6 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     }
 }
 
-// Pure-Rust (no pgrx/pg dependency), unlike this crate's
-// `#[pg_test]`s — runs under plain `cargo test`/`cargo pgrx test`
-// alike.
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,508 @@
+//! Safe access to an index's pages: the one module that pins, locks
+//! and WAL-logs them, but for `metapage::write_init_fork_direct`,
+//! whose init-fork page must bypass GenericXLog.
+//!
+//! An [`Index`] is made `unsafe`ly where Postgres hands over the
+//! relation (the access-method callbacks), or safely from an
+//! [`OpenIndex`] (the SQL functions, the tests); everything below
+//! reads and writes pages through it without `unsafe`. A [`PageBuf`]
+//! is a pinned, locked page that unlocks and unpins on drop; an error
+//! leaves it to the transaction abort, as for C code. [`write`] and
+//! [`try_write`] change pages through one GenericXLog record: the
+//! closure edits the pages' working copies, which are applied and
+//! logged together when it returns (`Ok`), and discarded on `Err` or
+//! a panic.
+
+use std::marker::PhantomData;
+
+use pgrx::pg_sys;
+
+use super::{metapage, pages};
+
+/// An open `cubelet` index the caller holds a lock on, for `'rel`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Index<'rel> {
+    rel: pg_sys::Relation,
+    _rel: PhantomData<&'rel pg_sys::RelationData>,
+}
+
+impl<'rel> Index<'rel> {
+    /// # Safety
+    /// `rel` is an open `cubelet` index that stays open, under a
+    /// lock, for `'rel`.
+    pub(crate) unsafe fn from_raw(rel: pg_sys::Relation) -> Self {
+        Index {
+            rel,
+            _rel: PhantomData,
+        }
+    }
+
+    pub(crate) fn oid(self) -> pg_sys::Oid {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe { (*self.rel).rd_id }
+    }
+
+    /// The index's current relfilenode: a rebuild changes it.
+    pub(crate) fn relfilenode(self) -> pg_sys::RelFileNumber {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe { (*self.rel).rd_locator.relNumber }
+    }
+
+    /// The index's schema name; `None` for a schema dropped
+    /// meanwhile.
+    pub(crate) fn schema(self) -> Option<String> {
+        // SAFETY: an open relation's `rd_rel`; `get_namespace_name`
+        // returns a palloc'd copy, or NULL for a schema dropped
+        // meanwhile.
+        unsafe {
+            let name = pg_sys::get_namespace_name(
+                (*(*self.rel).rd_rel).relnamespace,
+            );
+            if name.is_null() {
+                return None;
+            }
+            let copy = std::ffi::CStr::from_ptr(name)
+                .to_string_lossy()
+                .into_owned();
+            pg_sys::pfree(name.cast());
+            Some(copy)
+        }
+    }
+
+    /// The index's name, unqualified.
+    pub(crate) fn name(self) -> String {
+        // SAFETY: an open relation's `rd_rel` and its NUL-terminated
+        // name.
+        unsafe {
+            std::ffi::CStr::from_ptr(
+                (*(*self.rel).rd_rel).relname.data.as_ptr(),
+            )
+        }
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    /// The relation's block count (main fork).
+    pub(crate) fn n_blocks(self) -> pg_sys::BlockNumber {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe {
+            pg_sys::RelationGetNumberOfBlocksInFork(
+                self.rel,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+            )
+        }
+    }
+
+    /// Page `block`, pinned and locked. Postgres raises for a block
+    /// past the end.
+    pub(crate) fn read(
+        self,
+        block: pg_sys::BlockNumber,
+        lock: Lock,
+    ) -> PageBuf {
+        // SAFETY: an open relation (`from_raw`); the buffer is
+        // pinned before it is locked, and `PageBuf` releases both.
+        unsafe {
+            let buffer = pg_sys::ReadBufferExtended(
+                self.rel,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                block,
+                pg_sys::ReadBufferMode::RBM_NORMAL,
+                std::ptr::null_mut(),
+            );
+            pg_sys::LockBuffer(buffer, lock.mode() as _);
+            PageBuf::new(buffer, lock)
+        }
+    }
+
+    /// A new page at the end of the relation, locked exclusively and
+    /// not yet initialized: write it with [`Image::Full`]. Takes the
+    /// relation extension lock around the block number, so
+    /// concurrent extenders (inserts into different lists) never get
+    /// the same block.
+    pub(crate) fn extend(self) -> PageBuf {
+        // SAFETY: the extension lock serializes extenders.
+        unsafe { self.extend_with(0) }
+    }
+
+    /// As [`extend`](Self::extend) without the extension lock, as
+    /// `P_NEW` does: for `ambuild`, which writes every page in block
+    /// order.
+    ///
+    /// # Safety
+    /// No other backend extends the relation meanwhile: the caller's
+    /// lock excludes them (`CREATE INDEX` on a new relation).
+    pub(crate) unsafe fn extend_unshared(self) -> PageBuf {
+        // SAFETY: the caller's: no other backend extends the
+        // relation.
+        unsafe {
+            self.extend_with(
+                pg_sys::ExtendBufferedFlags::EB_SKIP_EXTENSION_LOCK,
+            )
+        }
+    }
+
+    /// # Safety
+    /// As [`extend_unshared`](Self::extend_unshared) if `flags` skips
+    /// the extension lock.
+    unsafe fn extend_with(
+        self,
+        flags: pg_sys::ExtendBufferedFlags::Type,
+    ) -> PageBuf {
+        // SAFETY: an open relation (`from_raw`); `EB_LOCK_FIRST`
+        // returns the buffer pinned and exclusively locked.
+        unsafe {
+            let bmr = pg_sys::BufferManagerRelation {
+                rel: self.rel,
+                smgr: std::ptr::null_mut(),
+                relpersistence: 0,
+            };
+            let buffer = pg_sys::ExtendBufferedRel(
+                bmr,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                std::ptr::null_mut(),
+                pg_sys::ExtendBufferedFlags::EB_LOCK_FIRST | flags,
+            );
+            PageBuf::new(buffer, Lock::Exclusive)
+        }
+    }
+
+    /// TEST-ONLY: makes every backend drop its relcache entry (and so
+    /// its cached metapage and directory) for this index: after a
+    /// page edit the cached copy would not show it.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn invalidate_relcache(self) {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe {
+            pg_sys::CacheInvalidateRelcacheByRelid((*self.rel).rd_id)
+        }
+    }
+}
+
+impl From<Index<'_>> for pg_sys::Relation {
+    fn from(index: Index<'_>) -> Self {
+        index.rel
+    }
+}
+
+/// A `cubelet` index opened by OID under a lock; closed, and the
+/// lock released, on drop.
+pub(crate) struct OpenIndex {
+    rel: pg_sys::Relation,
+    lock: pg_sys::LOCKMODE,
+}
+
+impl OpenIndex {
+    /// Opens `oid` under `lock`: `None` unless it is a `cubelet`
+    /// index (a dropped index's OID may name a table now).
+    pub(crate) fn open(
+        oid: pg_sys::Oid,
+        lock: pg_sys::LOCKMODE,
+    ) -> Option<Self> {
+        // SAFETY: `try_relation_open` takes any OID; an open
+        // relation's `rd_rel` is valid.
+        unsafe {
+            let rel = pg_sys::try_relation_open(oid, lock);
+            if rel.is_null() {
+                return None;
+            }
+            let opened = OpenIndex { rel, lock };
+            let cubelet =
+                pg_sys::get_am_oid(c"cubelet".as_ptr(), false);
+            let form = *(*rel).rd_rel;
+            (form.relkind
+                == pg_sys::RELKIND_INDEX as std::ffi::c_char
+                && form.relam == cubelet)
+                .then_some(opened)
+        }
+    }
+
+    pub(crate) fn index(&self) -> Index<'_> {
+        // SAFETY: a `cubelet` index, open while `self` is borrowed.
+        unsafe { Index::from_raw(self.rel) }
+    }
+}
+
+impl Drop for OpenIndex {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The abort closes it.
+            return;
+        }
+        // SAFETY: opened by `open`.
+        unsafe { pg_sys::relation_close(self.rel, self.lock) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lock {
+    Share,
+    Exclusive,
+}
+
+impl Lock {
+    fn mode(self) -> i32 {
+        match self {
+            Lock::Share => pg_sys::BUFFER_LOCK_SHARE as i32,
+            Lock::Exclusive => pg_sys::BUFFER_LOCK_EXCLUSIVE as i32,
+        }
+    }
+}
+
+/// A pinned, locked page of an [`Index`]; unlocked and unpinned on
+/// drop, but for unwinding from an error, when the (sub)transaction
+/// abort releases it. Drop it before raising a corrupt-index error:
+/// the error's HINT reads the catalogs, which may wait on a lock, and
+/// must not do so under a buffer lock.
+pub(crate) struct PageBuf {
+    buffer: pg_sys::Buffer,
+    lock: Lock,
+    /// Buffers belong to this backend: not `Send`.
+    _local: PhantomData<*const ()>,
+}
+
+impl PageBuf {
+    fn new(
+        buffer: pg_sys::Buffer,
+        lock: Lock,
+    ) -> Self {
+        PageBuf {
+            buffer,
+            lock,
+            _local: PhantomData,
+        }
+    }
+
+    /// Sets `pd_lower` with no WAL record, as on-disk damage would:
+    /// a logged write zeroes the bytes it cuts off.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn damage_lower(
+        &mut self,
+        lower: u16,
+    ) {
+        assert_eq!(self.lock, Lock::Exclusive);
+        // SAFETY: a pinned buffer, locked exclusively.
+        unsafe {
+            (*self.page().cast::<pg_sys::PageHeaderData>())
+                .pd_lower = lower;
+            pg_sys::MarkBufferDirty(self.buffer);
+        }
+    }
+
+    pub(crate) fn block(&self) -> pg_sys::BlockNumber {
+        // SAFETY: a pinned buffer.
+        unsafe { pg_sys::BufferGetBlockNumber(self.buffer) }
+    }
+
+    fn page(&self) -> pg_sys::Page {
+        // SAFETY: a pinned buffer.
+        unsafe { pg_sys::BufferGetPage(self.buffer) }
+    }
+
+    /// The page's body after its header:
+    /// [`metapage::usable_page_bytes`] bytes.
+    pub(crate) fn contents(&self) -> &[u8] {
+        // SAFETY: the buffer stays pinned and locked while `self` is
+        // borrowed, and the body is that many bytes of the page.
+        unsafe { contents_of(self.page()) }
+    }
+
+    /// [`contents`](Self::contents) up to `pd_lower`: the bytes a
+    /// [`PageImage::contents_mut`] edit can reach.
+    pub(crate) fn used_contents(&self) -> &[u8] {
+        let used =
+            self.lower().saturating_sub(pages::CONTENTS_OFFSET);
+        let contents = self.contents();
+        &contents[..used.min(contents.len())]
+    }
+
+    /// The header's `pd_lower`: where the page's used bytes end.
+    pub(crate) fn lower(&self) -> usize {
+        // SAFETY: as `contents`.
+        unsafe {
+            (*(self.page() as *const pg_sys::PageHeaderData)).pd_lower
+                as usize
+        }
+    }
+}
+
+impl Drop for PageBuf {
+    fn drop(&mut self) {
+        // A Postgres ERROR has reset the interrupt holdoff the
+        // release would resume (an assertion, or an underflow).
+        if std::thread::panicking() {
+            return;
+        }
+        // SAFETY: pinned and locked since `new`.
+        unsafe { pg_sys::UnlockReleaseBuffer(self.buffer) }
+    }
+}
+
+/// How a page enters a [`write`] record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Image {
+    /// Logs the bytes that change: an in-place edit.
+    Delta,
+    /// Logs the whole page: a new or rewritten one.
+    Full,
+}
+
+/// A page's working copy inside a [`write`] record.
+pub(crate) struct PageImage {
+    page: pg_sys::Page,
+    _local: PhantomData<*const ()>,
+}
+
+impl PageImage {
+    /// The working copy's body up to `pd_lower`: the record zeroes
+    /// the bytes above it, so an edit there would vanish unreported.
+    /// A damaged `pd_lower` past the page's end reaches the whole
+    /// body (the record then logs the page whole).
+    pub(crate) fn contents_mut(&mut self) -> &mut [u8] {
+        let used =
+            self.lower().saturating_sub(pages::CONTENTS_OFFSET);
+        let whole = self.whole_mut();
+        let used = used.min(whole.len());
+        &mut whole[..used]
+    }
+
+    fn whole_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the copy lives until the record finishes or
+        // aborts, after the closure that borrows `self` returns.
+        unsafe { contents_of_mut(self.page) }
+    }
+
+    /// Initializes the page and writes `body` at the start of its
+    /// contents, `pd_lower` just past it.
+    pub(crate) fn write_body(
+        &mut self,
+        body: &[u8],
+    ) {
+        assert!(
+            body.len() <= metapage::usable_page_bytes(),
+            "pg_cubelet: page body of {} bytes does not fit",
+            body.len()
+        ); // internal
+        // SAFETY: a full working copy of `BLCKSZ` bytes.
+        unsafe {
+            pg_sys::PageInit(self.page, pg_sys::BLCKSZ as usize, 0);
+        }
+        self.whole_mut()[..body.len()].copy_from_slice(body);
+        let lower = self.lower() + body.len();
+        self.set_lower(lower);
+    }
+
+    pub(crate) fn lower(&self) -> usize {
+        // SAFETY: as `contents_mut`.
+        unsafe {
+            (*(self.page as *const pg_sys::PageHeaderData)).pd_lower
+                as usize
+        }
+    }
+
+    pub(crate) fn set_lower(
+        &mut self,
+        lower: usize,
+    ) {
+        let lower = u16::try_from(lower).unwrap_or_else(|_| {
+            panic!("pg_cubelet: pd_lower {lower} out of range") // internal
+        });
+        // SAFETY: as `contents_mut`.
+        unsafe {
+            (*self.page.cast::<pg_sys::PageHeaderData>()).pd_lower =
+                lower;
+        }
+    }
+}
+
+/// Changes `pages` through one GenericXLog record of `index`: `edit`
+/// changes their working copies, which are applied and logged at
+/// once when it returns (a reader sees all or none), and discarded if
+/// it panics. Every page must be locked exclusively.
+pub(crate) fn write<const N: usize, T>(
+    index: Index,
+    pages: [(&mut PageBuf, Image); N],
+    edit: impl FnOnce(&mut [PageImage; N]) -> T,
+) -> T {
+    match try_write(index, pages, |images| {
+        Ok::<_, std::convert::Infallible>(edit(images))
+    }) {
+        Ok(out) => out,
+        Err(never) => match never {},
+    }
+}
+
+/// As [`write`], but an `Err` from `edit` discards the changes.
+pub(crate) fn try_write<const N: usize, T, E>(
+    index: Index,
+    pages: [(&mut PageBuf, Image); N],
+    edit: impl FnOnce(&mut [PageImage; N]) -> Result<T, E>,
+) -> Result<T, E> {
+    struct Record(*mut pg_sys::GenericXLogState);
+    impl Drop for Record {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: started and neither finished nor aborted.
+                unsafe { pg_sys::GenericXLogAbort(self.0) }
+            }
+        }
+    }
+
+    // SAFETY: an open relation (`Index::from_raw`).
+    let mut record =
+        Record(unsafe { pg_sys::GenericXLogStart(index.rel) });
+    let mut images = pages.map(|(buf, image)| {
+        assert!(
+            buf.lock == Lock::Exclusive,
+            "pg_cubelet: a logged page must be locked exclusively"
+        ); // internal
+        let flags = match image {
+            Image::Delta => 0,
+            Image::Full => pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
+        };
+        // SAFETY: a started record and an exclusively locked buffer
+        // that `pages` keeps borrowed until the record ends.
+        let page = unsafe {
+            pg_sys::GenericXLogRegisterBuffer(
+                record.0, buf.buffer, flags,
+            )
+        };
+        PageImage {
+            page,
+            _local: PhantomData,
+        }
+    });
+    let out = edit(&mut images)?;
+    let state =
+        std::mem::replace(&mut record.0, std::ptr::null_mut());
+    // SAFETY: started and not yet finished; `record` no longer owns
+    // it, so an error inside does not abort it twice.
+    unsafe { pg_sys::GenericXLogFinish(state) };
+    Ok(out)
+}
+
+/// # Safety
+/// `page` is a whole page that stays valid while the slice is used.
+unsafe fn contents_of<'a>(page: pg_sys::Page) -> &'a [u8] {
+    // SAFETY: the caller's: a whole page, valid while the slice
+    // lives; its body is that many bytes.
+    unsafe {
+        std::slice::from_raw_parts(
+            pg_sys::PageGetContents(page) as *const u8,
+            metapage::usable_page_bytes(),
+        )
+    }
+}
+
+/// # Safety
+/// As [`contents_of`], and nothing else refers to the page's body
+/// while the slice is used.
+unsafe fn contents_of_mut<'a>(page: pg_sys::Page) -> &'a mut [u8] {
+    // SAFETY: as `contents_of`, and the caller's exclusive access.
+    unsafe {
+        std::slice::from_raw_parts_mut(
+            pg_sys::PageGetContents(page).cast::<u8>(),
+            metapage::usable_page_bytes(),
+        )
+    }
+}

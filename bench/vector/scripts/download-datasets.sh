@@ -1,7 +1,7 @@
 #!/bin/bash
 # Downloads the datasets the vector harness reads into $PG_CUBELET_BENCH_DATA/vector/datasets_cache (default bench/.data/...).
 #   scripts/download-datasets.sh sift       SIFT1M, 128d: 168 MB download (ftp.irisa.fr) -> sift1m.npz, 521 MB.
-#                                           Real-data sanity check (`sift1m:` block) of smoke, full, full_1m, sift_hard_pg_cubelet, followup_c5_sift_k512.
+#                                           Real-data sanity check (`sift1m:` block) of smoke, full, full_1m, sift_hard_pg_cubelet.
 #   scripts/download-datasets.sh wikidpr    wiki_dpr (DPR), 768d: 4 shards, 5.3 GB download -> wikidpr_768d_1m.npz, 3.4 GB (1M base
 #                                           + held-out queries). Needs ~9 GB free and ~12 GB RAM while converting. For baselines_exact_real*,
 #                                           wikidpr_1m_pg_cubelet, followup_c1_wikidpr and residual-{c1,c2,ext,ext2}.

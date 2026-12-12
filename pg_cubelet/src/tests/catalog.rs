@@ -1,0 +1,94 @@
+// ---- catalog lookups (syscache) ----
+
+/// A dropped column is skipped, not the end of the table: the lookups
+/// and a build see the columns after it.
+#[pg_test]
+fn catalog_lookups_skip_a_dropped_column() {
+    install_am_opclasses();
+    run_sql(
+        "CREATE TABLE cat_drop (id INT, gone TEXT, label TEXT, \
+         embedding VECTOR(3))",
+    );
+    run_sql("ALTER TABLE cat_drop DROP COLUMN gone");
+    let relid = crate::pg::relation_oid(
+        "cat_drop",
+        crate::pg::schema_oid("public").expect("public"),
+    )
+    .expect("table");
+
+    let columns: Vec<_> = crate::catalog::all_columns(relid)
+        .into_iter()
+        .map(|c| (c.name, c.attnum, c.type_name))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            ("id".to_string(), 1, "int4".to_string()),
+            ("label".to_string(), 3, "text".to_string()),
+            ("embedding".to_string(), 4, "vector".to_string()),
+        ]
+    );
+    assert_eq!(crate::catalog::column_type(relid, "gone"), None);
+    // The dropped column's row survives under this name.
+    let dropped = "........pg.dropped.2........";
+    assert_eq!(crate::catalog::column_type(relid, dropped), None);
+    assert_eq!(crate::catalog::column_storage(relid, dropped), None);
+    assert_eq!(crate::catalog::column_type(relid, "ctid"), None);
+    assert_eq!(
+        crate::catalog::vector_dimension(relid, "embedding"),
+        3
+    );
+    let storage = Spi::get_one::<String>(
+        "SELECT attstorage::text FROM pg_attribute WHERE attrelid = \
+         'cat_drop'::regclass AND attname = 'embedding'",
+    )
+    .expect("attstorage")
+    .and_then(|s| s.chars().next());
+    assert_eq!(
+        crate::catalog::column_storage(relid, "embedding"),
+        storage
+    );
+    assert_eq!(
+        crate::catalog::resolve_table_name(relid),
+        Some(("public".to_string(), "cat_drop".to_string()))
+    );
+    assert_eq!(
+        crate::catalog::has_select_privilege(relid),
+        Some(true)
+    );
+    assert!(crate::catalog::pgvector_namespace().is_ok());
+
+    run_sql(
+        "INSERT INTO cat_drop SELECT i, 'a', ARRAY[i, 1, \
+         2]::real[]::vector FROM generate_series(1, 20) i",
+    );
+    run_sql(
+        "CREATE INDEX cat_drop_idx ON cat_drop USING cubelet \
+         (embedding vector_l2_ops, label)",
+    );
+    let index = crate::pg::relation_oid(
+        "cat_drop_idx",
+        crate::pg::schema_oid("public").expect("public"),
+    )
+    .expect("index");
+    assert_eq!(
+        crate::catalog::index_first_opclass_name(index).as_deref(),
+        Some("vector_l2_ops")
+    );
+    assert_eq!(crate::catalog::index_first_opclass_name(relid), None);
+
+    run_sql("CREATE ROLE cat_reader");
+    run_sql("SET ROLE cat_reader");
+    let readable = crate::catalog::has_select_privilege(relid);
+    run_sql("RESET ROLE");
+    assert_eq!(readable, Some(false));
+    run_sql("GRANT SELECT ON cat_drop TO cat_reader");
+    run_sql("SET ROLE cat_reader");
+    let readable = crate::catalog::has_select_privilege(relid);
+    run_sql("RESET ROLE");
+    assert_eq!(readable, Some(true));
+
+    run_sql("DROP TABLE cat_drop");
+    assert_eq!(crate::catalog::resolve_table_name(relid), None);
+    assert_eq!(crate::catalog::has_select_privilege(relid), None);
+}

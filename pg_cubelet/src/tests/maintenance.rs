@@ -1,0 +1,576 @@
+// =========================================================================
+// Worker-driven maintenance for the engine
+// (`maintain/`) — drift metric, schedule_maintenance, and
+// auto_maintain-gated REINDEX. `crate::maintain::run_round` is
+// called directly (Rust-internal — no SQL surface).
+// =========================================================================
+
+#[pg_test]
+fn maintenance_index_drift_build_1000_insert_300() {
+    install_am_opclasses();
+    let table = "maint_drift_basic";
+    build_index_with_drift(table, 1, 1000, 300);
+
+    let (inserted, total, drift_fraction) =
+        drift_of(&format!("{table}_idx"));
+    assert_eq!(inserted, 300);
+    assert_eq!(total, 1300);
+    assert!(
+        (drift_fraction - 300.0 / 1300.0).abs() < 1e-9,
+        "drift_fraction = {drift_fraction}"
+    );
+    assert!((drift_fraction - 0.230769).abs() < 1e-5);
+}
+
+/// A metapage byte no build wrote (metric, filter kind) is
+/// a corrupt index: XX002 with the REINDEX hint, never a bare
+/// XX000.
+#[pg_test]
+fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
+    type Write = fn(crate::engine::buffer::Index, u8);
+    let cases: [(&str, Write, u8, &str); 2] = [
+        (
+            "meta_bad_metric",
+            crate::engine::metapage::test_write_metric,
+            9,
+            "unknown metric code 9",
+        ),
+        (
+            "meta_bad_filter",
+            crate::engine::metapage::test_write_filter_kind,
+            9,
+            "unknown filter kind 9",
+        ),
+    ];
+    for (table, write, byte, message) in cases {
+        am_format_native(table, true);
+        let index = format!("{table}_idx");
+        {
+            let rel_open = open_index_oid(am_format_oid(&index));
+            let rel = rel_open.index();
+            write(rel, byte);
+            drop(rel_open);
+        }
+        let error = sql_error(&format!(
+            r#"
+                SELECT *
+                FROM cubelet.index_drift('{index}')
+            "#
+        ));
+        assert_sql_error(&error, "XX002", &[message]);
+        assert_sql_hint(&error, "REINDEX INDEX");
+        assert_sql_hint(&error, &index);
+    }
+}
+
+/// A heap row whose vector has another dimension than the index
+/// is 22000, and the hint's ctid selects the row even after a
+/// HOT update moved it off the index entry's TID.
+#[pg_test]
+fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
+ {
+    let table = "heap_dim_mismatch";
+    let vectors = am_format_native(table, false);
+    let ctid = |id: i64| -> String {
+        Spi::get_one::<String>(&format!(
+            r#"
+                SELECT ctid::TEXT
+                FROM {table}
+                WHERE
+                    id = {id}
+            "#
+        ))
+        .expect("ctid query")
+        .expect("row exists")
+    };
+    let index = format!("{table}_idx");
+    run_sql(&format!("ALTER TABLE {table} ADD COLUMN note text"));
+    // Inserts leave half of each page free, so the HOT update
+    // below fits beside the row.
+    run_sql(&format!("ALTER TABLE {table} SET (fillfactor = 50)"));
+    // Only a corrupt catalog lets a 3-element vector into the
+    // column, and only an index that is not ready for
+    // inserts lets the row past `aminsert`'s own dimension check.
+    run_sql(&format!(
+        r#"
+            UPDATE pg_attribute
+            SET
+                atttypmod = - 1
+            WHERE
+                attrelid = '{table}'::REGCLASS
+                AND attname = 'embedding'
+        "#
+    ));
+    run_sql(&format!(
+        r#"
+            UPDATE pg_index
+            SET
+                indisready = FALSE
+            WHERE
+                indexrelid = '{index}'::REGCLASS
+        "#
+    ));
+    run_sql(&format!(
+        r#"
+            INSERT INTO {table} (id, embedding)
+            VALUES
+                (100000, '[1,2,3]')
+        "#
+    ));
+    run_sql(&format!(
+        r#"
+            UPDATE pg_index
+            SET
+                indisready = TRUE
+            WHERE
+                indexrelid = '{index}'::REGCLASS
+        "#
+    ));
+    let root = ctid(100000);
+    // HOT: `note` is not indexed (a non-HOT update would reach
+    // `aminsert` and fail there).
+    PgTryBuilder::new(|| {
+        run_sql(&format!(
+            r#"
+                UPDATE {table}
+                SET
+                    note = 'moved'
+                WHERE
+                    id = 100000
+            "#
+        ))
+    })
+    .catch_others(|caught| {
+        panic!(
+            "fixture: the update must be HOT, with room on the \
+             page: {}",
+            error_message(caught)
+        )
+    })
+    .execute();
+    let live = ctid(100000);
+    assert_ne!(root, live, "the update wrote a new version");
+
+    let tid_of = |text: &str| {
+        let (block, offset) = text
+            .trim_matches(|c| c == '(' || c == ')')
+            .split_once(',')
+            .expect("(block,offset)");
+        crate::engine::scan::tid_of((
+            block.parse().unwrap(),
+            offset.parse().unwrap(),
+        ))
+    };
+    {
+        let rel_open = open_index_oid(am_format_oid(&index));
+        let rel = rel_open.index();
+        let meta = crate::engine::metapage::read(rel);
+        assert!(crate::engine::vacuum::test_overwrite_tid(
+            rel,
+            &meta,
+            tid_of(&ctid(1)),
+            tid_of(&root)
+        ));
+        drop(rel_open);
+    }
+
+    Spi::run("SET enable_seqscan = OFF")
+        .expect("set enable_seqscan off");
+    let error = sql_error(&format!(
+        r#"
+            SELECT id
+            FROM {table}
+            ORDER BY embedding <-> '{}'
+            LIMIT 1
+        "#,
+        vector_literal(&vectors[0])
+    ));
+    assert_sql_error(
+        &error,
+        "22000",
+        &["has vector dimension 3, the index 4"],
+    );
+    let live_tid = live.trim_matches(|c| c == '(' || c == ')');
+    assert_sql_hint(&error, &format!("ctid = '({live_tid})'"));
+    let found = Spi::get_one::<i64>(&format!(
+        r#"
+            SELECT id
+            FROM {table}
+            WHERE
+                ctid = '{live}'
+        "#
+    ));
+    assert_eq!(
+        found,
+        Ok(Some(100000)),
+        "the hint's ctid selects the row"
+    );
+}
+
+/// A column whose type is not `vector` itself (a domain over it
+/// passes the opclass) is 42804 with a hint naming the fix.
+#[pg_test]
+fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
+    install_am_opclasses();
+    run_sql("CREATE DOMAIN ambuild_vec AS VECTOR(4)");
+    run_sql(
+        r#"
+            CREATE TABLE ambuild_domain (
+                id BIGINT,
+                embedding AMBUILD_VEC,
+                tenant INTEGER
+            )
+        "#,
+    );
+    // With a filter column too: the domain is already first, so
+    // the hint is not the column-order one.
+    for key in ["", ", tenant"] {
+        let error = sql_error(&format!(
+            "CREATE INDEX ON ambuild_domain USING cubelet \
+             (embedding vector_l2_ops{key})"
+        ));
+        assert_sql_error(
+            &error,
+            "42804",
+            &["has type ambuild_vec, not vector"],
+        );
+        assert_sql_hint(&error, "vector(n)");
+        assert!(
+            !error
+                .hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("FIRST column"),
+            "{key:?}: {error:?}"
+        );
+    }
+}
+
+#[pg_test]
+fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
+ {
+    install_am_opclasses();
+    let table = "maint_round_reindex";
+    build_index_with_drift(table, 2, 1000, 300);
+
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
+    ))
+    .expect("schedule_maintenance");
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+
+    let reindexed = crate::maintain::run_round();
+    assert_eq!(
+        reindexed, 1,
+        "one scheduled index over threshold must be reindexed this \
+         round"
+    );
+
+    let (inserted, total, drift_fraction) =
+        drift_of(&format!("{table}_idx"));
+    assert_eq!(
+        inserted, 0,
+        "REINDEX must reset inserted_since_build"
+    );
+    assert_eq!(
+        total, 1300,
+        "REINDEX must recount the full current table"
+    );
+    assert_eq!(drift_fraction, 0.0);
+}
+
+#[pg_test]
+fn maintenance_threshold_not_reached_skips_reindex() {
+    install_am_opclasses();
+    let table = "maint_threshold_not_met";
+    // drift ~0.2308
+    build_index_with_drift(table, 4, 1000, 300);
+
+    // Threshold ABOVE the actual drift — must not fire.
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.5)"
+    ))
+    .expect("schedule_maintenance");
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+
+    let reindexed = crate::maintain::run_round();
+    assert_eq!(
+        reindexed, 0,
+        "drift below threshold must not reindex"
+    );
+
+    let (inserted, ..) = drift_of(&format!("{table}_idx"));
+    assert_eq!(
+        inserted, 300,
+        "an unfired schedule must leave the counter untouched"
+    );
+}
+
+/// A native index below format 3 is offline until rebuilt, so the
+/// maintenance round counts it as fully drifted and rebuilds
+/// it however little it has drifted.
+#[pg_test]
+fn maintenance_auto_maintain_rebuilds_an_offline_index_far_below_its_threshold()
+ {
+    install_am_opclasses();
+    let table = "maint_offline";
+    // drift ~0.2308
+    build_index_with_drift(table, 7, 1000, 300);
+    let index = format!("{table}_idx");
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{index}', 0.5)"
+    ))
+    .expect("schedule_maintenance");
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+    am_format_set(&index, 1);
+    assert_eq!(
+        am_format_of(&index),
+        (Some(1), false),
+        "premise: offline"
+    );
+
+    let reindexed = crate::maintain::run_round();
+
+    assert_eq!(
+        reindexed, 1,
+        "an offline index is rebuilt in the next round"
+    );
+    assert_eq!(am_format_of(&index), (Some(3), true));
+    let (inserted, ..) = drift_of(&index);
+    assert_eq!(inserted, 0, "the rebuild reset the counter");
+    let parked = Spi::get_one::<bool>(&format!(
+        r#"
+            SELECT queue_parked
+            FROM cubelet.index_maintenance
+            WHERE
+                index_relid = '{index}'::REGCLASS
+        "#
+    ))
+    .expect("read the schedule")
+    .expect("a schedule row");
+    assert!(!parked, "the schedule is not parked");
+}
+
+#[pg_test]
+fn maintenance_auto_maintain_off_never_fires() {
+    install_am_opclasses();
+    let table = "maint_auto_off";
+    // drift ~0.2308
+    build_index_with_drift(table, 5, 1000, 300);
+
+    // Threshold well below the actual drift — would fire if
+    // enabled.
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
+    ))
+    .expect("schedule_maintenance");
+    // `cubelet.auto_maintain` is left at its coded default (off)
+    // — deliberately no `SET` here.
+
+    let reindexed = crate::maintain::run_round();
+    assert_eq!(reindexed, 0, "auto_maintain=off must never reindex");
+
+    let (inserted, ..) = drift_of(&format!("{table}_idx"));
+    assert_eq!(
+        inserted, 300,
+        "a gated-off round must leave the counter untouched"
+    );
+}
+
+#[pg_test]
+fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
+    install_am_opclasses();
+    let schema = "maint_park_schema";
+    let table = format!("{schema}.maint_park_case");
+    let owner_role = "maint_park_owner";
+
+    // The REINDEX runs as the table's owner, so to fail it for real
+    // the owner must lack something: `USAGE` on the index's schema,
+    // which a fresh schema doesn't grant (unlike `public`).
+    Spi::run(&format!("CREATE SCHEMA {schema}"))
+        .expect("create schema");
+    Spi::run(&format!("CREATE ROLE {owner_role}"))
+        .expect("create role");
+
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(4)
+            )
+        "#
+    ))
+    .expect("create table");
+    // drift ~0.2308
+    let vectors = deterministic_clustered_vectors(6, 1300, 4, 5);
+    bulk_insert_vectors(&table, &vectors[..1000]);
+    Spi::run(&format!(
+        "CREATE INDEX maint_park_case_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops)"
+    ))
+    .expect("create pg_cubelet index");
+    insert_more_vectors(&table, &vectors, 1000, 1300);
+    let index = format!("{schema}.maint_park_case_idx");
+    Spi::run(&format!("ALTER TABLE {table} OWNER TO {owner_role}"))
+        .expect("transfer table ownership");
+
+    // Scheduling itself is done by this (superuser) test
+    // connection — ownership transfer doesn't change
+    // who's ALLOWED to schedule (the ownership check
+    // bypasses for superuser, same as REINDEX's
+    // own rule), only who the REINDEX actually runs as.
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
+    ))
+    .expect("schedule_maintenance");
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+
+    let max_attempts = Spi::get_one::<i32>(
+        "SELECT current_setting('cubelet.maintenance_max_attempts'\
+         )::INTEGER",
+    )
+    .expect("read maintenance_max_attempts")
+    .expect("maintenance_max_attempts is never NULL");
+
+    for i in 0..max_attempts {
+        let reindexed = crate::maintain::run_round();
+        assert_eq!(
+            reindexed, 0,
+            "attempt {i}: an owner lacking schema USAGE must never \
+             actually reindex"
+        );
+    }
+
+    let (attempts, queue_parked, last_error) =
+        Spi::connect(|client| {
+            let mut rows = client
+                .select(
+                    &format!(
+                        r#"
+                            SELECT
+                                attempts,
+                                queue_parked,
+                                last_error
+                            FROM cubelet.index_maintenance
+                            WHERE
+                                index_relid = '{index}'::REGCLASS
+                        "#
+                    ),
+                    None,
+                    &[],
+                )
+                .expect("read maintenance row");
+            let row = rows.next().expect("maintenance row exists");
+            (
+                row.get_by_name::<i32, _>("attempts")
+                    .unwrap()
+                    .unwrap(),
+                row.get_by_name::<bool, _>("queue_parked")
+                    .unwrap()
+                    .unwrap(),
+                row.get_by_name::<String, _>("last_error").unwrap(),
+            )
+        });
+    assert!(
+        queue_parked,
+        "must park after {max_attempts} consecutive failures \
+         (attempts={attempts})"
+    );
+    assert!(
+        last_error
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("permission denied"),
+        "last_error = {last_error:?}"
+    );
+
+    // A parked schedule is skipped even though drift still clears
+    // the threshold — the poison escape valve, not a
+    // silent infinite retry.
+    let reindexed = crate::maintain::run_round();
+    assert_eq!(reindexed, 0, "a parked schedule must be skipped");
+
+    // The operator fixes the actual underlying problem (grants
+    // the owner schema USAGE), then re-schedules — the
+    // one retry hatch this module has — which clears the
+    // park, and the next round succeeds.
+    Spi::run(&format!(
+        "GRANT USAGE ON SCHEMA {schema} TO {owner_role}"
+    ))
+    .expect("grant schema usage — fixes the real underlying problem");
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
+    ))
+    .expect("re-schedule clears the park");
+    let reindexed = crate::maintain::run_round();
+    assert_eq!(
+        reindexed, 1,
+        "re-scheduling must clear the park and let the next round \
+         reindex"
+    );
+
+    Spi::run(&format!("DROP SCHEMA {schema} CASCADE"))
+        .expect("drop schema (and its table)");
+    Spi::run(&format!("DROP ROLE {owner_role}")).expect("drop role");
+}
+
+#[pg_test]
+fn maintenance_status_reports_scheduled_indexes() {
+    install_am_opclasses();
+    let table = "maint_status_case";
+    build_index_with_drift(table, 7, 1000, 300);
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
+    ))
+    .expect("schedule_maintenance");
+
+    let (
+        index_name,
+        drift_threshold,
+        inserted,
+        total,
+        drift_fraction,
+        queue_parked,
+    ) = Spi::connect(|client| {
+        let mut rows = client
+            .select(
+                r#"
+                    SELECT *
+                    FROM cubelet.maintenance_status()
+                "#,
+                None,
+                &[],
+            )
+            .expect("maintenance_status query");
+        let row =
+            rows.next().expect("maintenance_status returned a row");
+        (
+            row.get_by_name::<String, _>("index_name")
+                .unwrap()
+                .unwrap(),
+            row.get_by_name::<f64, _>("drift_threshold")
+                .unwrap()
+                .unwrap(),
+            row.get_by_name::<i64, _>("inserted_since_build")
+                .unwrap(),
+            row.get_by_name::<i64, _>("total").unwrap(),
+            row.get_by_name::<f64, _>("drift_fraction").unwrap(),
+            row.get_by_name::<bool, _>("queue_parked")
+                .unwrap()
+                .unwrap(),
+        )
+    });
+    assert_eq!(index_name, format!("{table}_idx"));
+    assert_eq!(drift_threshold, 0.2);
+    assert_eq!(inserted, Some(300));
+    assert_eq!(total, Some(1300));
+    assert!(
+        drift_fraction.is_some_and(|f| (f - 0.230769).abs() < 1e-5)
+    );
+    assert!(!queue_parked);
+}

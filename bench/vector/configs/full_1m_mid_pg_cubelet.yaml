@@ -20,7 +20,8 @@
 #   + unfiltered corpus-2 context).
 #
 # Defaults from the 50k sweep (results/sweep_pg_cubelet_50k_20260912T041826Z, a
-# clean-tree run): k_bits=1024 (recall is k_bits-bound and latency is NOT --
+# clean-tree run; the k_bits reloption it tuned is gone, codes are D bits):
+# k_bits=1024 (recall is k_bits-bound and latency is NOT --
 # k256..k1024 measured latency-identical per rm while recall rose
 # 0.856->0.986 at rm=20; index size at 1M ~180MB, still under the 0.5GB
 # bar), rm sweep {1,2,4,8,12} (the engine's rescore pool is rm *
@@ -85,24 +86,24 @@ systems:
     filtered_scan_budget_values: [auto]
   - name: pnat_unfilt
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 1024}
+    build_params: {seed: 42}
     sweep_param: rescore_multiplier
     sweep_values: [1, 2, 4, 8, 12]
   - name: pnat_filt_1pct
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 1024, mode_l_threshold: 0.005,
+    build_params: {seed: 42, mode_l_threshold: 0.005,
                    filter_column: filt_correlated_0010_eq}
     sweep_param: rescore_multiplier
     sweep_values: [1, 2, 4, 8, 12]
   - name: pnat_filt_1pct_model
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 1024, force_scan_mode: l,
+    build_params: {seed: 42, force_scan_mode: l,
                    filter_column: filt_correlated_0010_eq}
     sweep_param: rescore_multiplier
     sweep_values: [10]   # mode L has no rescore-pool cap; one point suffices
   - name: pnat_filt_10pct
     type: pg_cubelet_native
-    build_params: {seed: 42, k_bits: 1024, mode_l_threshold: 0.005,
+    build_params: {seed: 42, mode_l_threshold: 0.005,
                    filter_column: filt_correlated_0100_eq}
     sweep_param: rescore_multiplier
     sweep_values: [1, 2, 4, 8, 12]
@@ -116,7 +117,7 @@ churn:
   delete_reinsert_pct: 0.02
   vacuum_after_each_cycle: true
   system: {name: pnat_churn, type: pg_cubelet_native,
-           build_params: {seed: 42, k_bits: 1024, rescore_multiplier: 10},
+           build_params: {seed: 42, rescore_multiplier: 10},
            sweep_param: rescore_multiplier, sweep_values: [10]}
   sweep_value: 10
 

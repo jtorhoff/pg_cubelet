@@ -1,0 +1,435 @@
+//! `aminsert`'s body: append the row to the list of its nearest
+//! centroid, one or two pages per record.
+//!
+//! ## Clustered insert
+//! Pick the nearest centroid from the cached directory
+//! (`scan::cached_directory`), encode the vector relative to it (the
+//! unit vector for cosine) as the build would, and append it to that
+//! list's last page, or extend the chain when that page is full. One
+//! GenericXLog record touches the tail (delta: the arrays sit at
+//! fixed offsets, page layout 2) and, when extending, the fresh page:
+//! within `MAX_GENERIC_XLOG_PAGES`.
+//!
+//! **Empty lists stay empty.** A list empty at build time has no head
+//! in the directory, and each backend caches the directory on the
+//! grounds that only a rebuild changes it. Such an insert goes to the
+//! nearest centroid with a non-empty list instead: assignment is
+//! approximate anyway, that centroid ranks next, and the rescore is
+//! exact. A list never loses its head (VACUUM keeps emptied pages in
+//! the chain).
+//!
+//! ## Concurrency
+//! The chain walk locks one page at a time, exclusively, and re-reads
+//! `next_block` under the lock before treating a page as the tail:
+//! `next_block` only goes `INVALID -> valid`, so a page that grew a
+//! `next` forwards the walk. Racing extenders of one tail serialize
+//! on its lock; extenders of different tails on the relation
+//! extension lock (`buffer::Index::extend`). The counter bump locks
+//! block 0 alone and releases it before the walk, so no path holds
+//! two page locks but tail + fresh page, which no other backend can
+//! reach yet.
+//!
+//! ## The drift counter
+//! Every insert bumps `inserted_since_build` in its own record, after
+//! validation (an erroring insert bumps nothing) and before the
+//! append (a crash in between leaves it one high). The stats page's
+//! counts understate a value by at most this counter, so mode
+//! selection divides by `total + inserted_since_build`, a lower bound
+//! on the fraction: staleness routes towards mode L (exact), never
+//! away. GenericXLog writes are not transactional, so an aborted
+//! insert's bump (and record, invisible to scans and swept by VACUUM)
+//! stays, overcounting in the same safe direction until the next
+//! build.
+//!
+//! Folding the bump into the append's record would close the crash
+//! window and halve the WAL records, but holds block 0 exclusively
+//! for the whole append, serializing every inserter.
+//!
+//! ## Flat index
+//! A flat index stores no records: its scan reads the heap, so an
+//! insert is only the counter bump. Past 2x `small_n_threshold` it
+//! WARNs to REINDEX ([`should_warn_flat_growth`]) instead of building
+//! inside the user's `INSERT` (seconds of k-means, unasked-for
+//! locks). A flat scan stays exact at any size; ignoring the warning
+//! costs latency, never recall.
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+
+use pgrx::prelude::*;
+
+use super::{
+    buffer::{self, Image, Index, Lock},
+    metapage::{self, INVALID_BLOCK, MetaPage},
+    metric::{Metric, first_non_finite, normalise_into},
+    pages::{self, ListBody, ListPage, ListRecord},
+    rabitq,
+    rotation::Rotation,
+    scan,
+};
+
+/// `aminsert` (module docs). `decode` reads the row's vector and
+/// filter value; it runs only for a clustered index, so a flat insert
+/// never detoasts. `am::aminsert` has skipped NULL vectors.
+pub(crate) fn insert_row(
+    idx: Index,
+    decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
+    heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
+    meta: &MetaPage,
+) {
+    if meta.is_flat {
+        // A flat insert is the counter bump alone.
+        let effective_total = bump_inserted_count(idx, meta);
+        if should_warn_flat_growth(
+            effective_total,
+            meta.small_n_threshold,
+        ) {
+            warning!(
+                "pg_cubelet: index \"{}\" bootstrapped as a flat \
+                 (exact) index below small_n_threshold = {} rows \
+                 and has now grown to ~{} rows via inserts — scans \
+                 remain exact but pay a full heap scan per query; \
+                 REINDEX it to build the IVF structure",
+                idx.name(),
+                meta.small_n_threshold,
+                effective_total,
+            );
+        }
+        // The heap scan sees the row without an index write.
+        return;
+    }
+
+    // Anything that can fail runs before the bump: the bump is not
+    // transactional, so a later error would leave a permanent +1.
+    let (vector, filter) = decode();
+    // The typmod enforces the dimension, but the page math would
+    // mis-size silently on a mismatch.
+    if vector.len() != meta.dim as usize {
+        crate::errors::bad_data(format!(
+            "pg_cubelet: different vector dimensions {} and {}",
+            meta.dim,
+            vector.len()
+        ))
+        .hint(format!("insert a vector of {} elements", meta.dim))
+        .raise();
+    }
+
+    if let Some(at) = first_non_finite(&vector) {
+        crate::errors::bad_data(format!(
+            "pg_cubelet: cannot index a vector with a non-finite \
+             value (NaN or Infinity) in component {}: the native \
+             engine cannot encode it",
+            at + 1
+        ))
+        .hint(
+            "replace the NaN/Infinity component with a finite value",
+        )
+        .raise();
+    }
+
+    let fnull = meta.has_filter() && filter.is_none();
+    let fval = filter.unwrap_or(0);
+
+    // Nearest centroid with a non-empty list (module docs).
+    let directory = scan::cached_directory(idx, meta);
+    let mut best: Option<(usize, pg_sys::BlockNumber, f32)> = None;
+    for i in 0..directory.n_entries() {
+        let head = directory.list_head(i);
+        if head == INVALID_BLOCK {
+            continue;
+        }
+        let dist = super::metric::exact_distance(
+            meta.metric.partition(),
+            &vector,
+            directory.centroid(i),
+        );
+        // `total_cmp`: a NaN distance (Inf - Inf from finite inputs)
+        // must not win the assignment (nothing compares less than it)
+        // or panic.
+        if best.is_none_or(|(_, _, d)| {
+            dist.total_cmp(&d) == std::cmp::Ordering::Less
+        }) {
+            best = Some((i, head, dist));
+        }
+    }
+    // k-means centroids come from data, so some list is non-empty,
+    // and no chain is ever removed.
+    let Some((entry, head, _)) = best else {
+        // internal
+        error!(
+            "pg_cubelet: clustered index has no non-empty list to \
+             insert into"
+        );
+    };
+
+    // Encoded relative to its list's centroid; the unit vector for
+    // cosine, as the build.
+    let rotation = Rotation::new(meta.seed, meta.dim as usize);
+    let mut unit = Vec::new();
+    let x: &[f32] = if meta.metric == Metric::Cosine {
+        normalise_into(&vector, &mut unit);
+        &unit
+    } else {
+        &vector
+    };
+    let code =
+        rabitq::encode(&rotation, x, directory.centroid(entry));
+    let code_bytes: Vec<u8> =
+        code.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let record = ListRecord {
+        code: Cow::Borrowed(&code_bytes),
+        rnorm: code.rnorm,
+        dot: code.dot,
+        rc: code.rc,
+        tid: heap_tid,
+        fval,
+        fnull,
+    };
+
+    // After validation, before the append (module docs).
+    bump_inserted_count(idx, meta);
+
+    append_to_chain(
+        idx,
+        head,
+        meta.code_bytes(),
+        meta.has_filter(),
+        &record,
+    );
+}
+
+/// Bumps `inserted_since_build` in its own one-page record and
+/// returns `total_vectors` + the new count for the flat warning.
+fn bump_inserted_count(
+    index: Index,
+    meta: &MetaPage,
+) -> u64 {
+    let mut page = index.read(0, Lock::Exclusive);
+    let at = match metapage::counter_offset(page.used_contents()) {
+        Ok(at) => at,
+        Err(problem) => {
+            drop(page);
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt metapage — {problem}"
+            )
+        }
+    };
+    let new_count = buffer::write(
+        index,
+        [(&mut page, Image::Delta)],
+        |[image]| {
+            metapage::bump_inserted_on_page(image.contents_mut(), at)
+        },
+    );
+    meta.total_vectors as u64 + new_count as u64
+}
+
+/// Whether the flat warning fires: at 2x `small_n_threshold` rows and
+/// each further multiple. The counter is serialized under the
+/// metapage lock, so each multiple warns once.
+fn should_warn_flat_growth(
+    effective_total: u64,
+    small_n_threshold: u32,
+) -> bool {
+    let threshold = small_n_threshold as u64;
+    threshold > 0
+        && effective_total >= 2 * threshold
+        && effective_total.is_multiple_of(threshold)
+}
+
+/// Walks `head`'s chain to its tail and appends one record: in place
+/// (one page) or by extending the chain (two pages, one record). See
+/// the module docs on locking.
+fn append_to_chain(
+    index: Index,
+    head: pg_sys::BlockNumber,
+    code_bytes: usize,
+    has_filter: bool,
+    record: &ListRecord<'_>,
+) {
+    let geometry = pages::Geometry::new(code_bytes, has_filter);
+    let capacity = geometry.capacity;
+    let max_hops = metapage::max_chain_hops(index);
+    let mut hops = 0u64;
+    let mut block = head;
+    loop {
+        // A corrupt, cyclic chain must raise, not spin holding page
+        // locks.
+        check_for_interrupts();
+        hops += 1;
+        if hops > max_hops {
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: list page chain exceeds the relation's \
+                 own block count — cyclic or corrupt chain"
+            );
+        }
+        let mut tail = index.read(block, Lock::Exclusive);
+        let list_page = match ListPage::parse(
+            tail.contents(),
+            code_bytes,
+            has_filter,
+        ) {
+            Ok(list_page) => list_page,
+            Err(problem) => {
+                drop(tail);
+                crate::errors::corrupt!(
+                    index,
+                    "pg_cubelet: corrupt list page at block {block} \
+                     — {problem}"
+                )
+            }
+        };
+        // Under the lock: a concurrent extender may have linked a new
+        // tail.
+        let next_block = list_page.next_block;
+        if next_block != INVALID_BLOCK {
+            block = next_block;
+            continue;
+        }
+        let n = list_page.n;
+
+        if n > 0 && n < capacity {
+            // In place: only the new slots and the count change, a
+            // delta record. They must lie below `pd_lower`: generic
+            // WAL zeroes the hole above it, which would drop the
+            // record silently.
+            let lower = tail.lower();
+            let needed =
+                pages::CONTENTS_OFFSET + geometry.layout(n + 1).end;
+            if lower < needed {
+                drop(tail);
+                crate::errors::corrupt!(
+                    index,
+                    "pg_cubelet: corrupt list page at block {block} \
+                     — pd_lower {lower} ends before its arrays \
+                     ({needed})"
+                );
+            }
+            if let Err(problem) = buffer::try_write(
+                index,
+                [(&mut tail, Image::Delta)],
+                |[image]| {
+                    pages::append_in_place(
+                        image.contents_mut(),
+                        &geometry,
+                        record,
+                    )
+                },
+            ) {
+                drop(tail);
+                crate::errors::corrupt!(
+                    index,
+                    "pg_cubelet: corrupt list page at block {block} \
+                     — {problem}"
+                );
+            }
+            return;
+        }
+
+        if n < capacity {
+            // A tail VACUUM emptied has no array layout yet: write it
+            // whole.
+            let mut appended = ListBody::with_capacity(
+                has_filter,
+                code_bytes,
+                n + 1,
+            );
+            for i in 0..n {
+                appended.push(&list_page.record(i));
+            }
+            appended.push(record);
+            let body = appended.finish(next_block);
+            write_whole(index, &mut tail, &body);
+            return;
+        }
+
+        // Tail full: extend. The fresh page is allocated under the
+        // tail's lock so the link and the fresh contents commit as
+        // one record; no walker sees one without the other.
+        //
+        // `Index::extend` takes the extension lock: under
+        // `aminsert`'s RowExclusiveLock two backends extending
+        // different tails could otherwise get the same block and
+        // cross-link the chains. Taking it while holding the tail is
+        // nbtree's `_bt_split` pattern; it cannot deadlock, since the
+        // holder touches only its own fresh page. The link word must
+        // lie below `pd_lower`.
+        let lower = tail.lower();
+        if lower < pages::CONTENTS_OFFSET + 4 {
+            drop(tail);
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt list page at block {block} — \
+                 pd_lower {lower} ends inside its header"
+            );
+        }
+        let mut fresh = index.extend();
+        let fresh_block = fresh.block();
+        let mut single =
+            ListBody::with_capacity(has_filter, code_bytes, 1);
+        single.push(record);
+        let body = single.finish(INVALID_BLOCK);
+        buffer::write(
+            index,
+            [(&mut tail, Image::Delta), (&mut fresh, Image::Full)],
+            |[tail, fresh]| {
+                // Only the old tail's `next_block` changes.
+                tail.contents_mut()[..4]
+                    .copy_from_slice(&fresh_block.to_le_bytes());
+                fresh.write_body(&body);
+            },
+        );
+        return;
+    }
+}
+
+/// Rewrites `page` whole with `body`: the same sequence
+/// `build::write_page`/`vacuum::sweep_page` use.
+fn write_whole(
+    index: Index,
+    page: &mut buffer::PageBuf,
+    body: &[u8],
+) {
+    buffer::write(index, [(page, Image::Full)], |[image]| {
+        image.write_body(body)
+    });
+}
+
+/// Sets the `pd_lower` of page `block` (WAL-logged): lets a test give
+/// a list page a header that ends before its arrays.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_set_pd_lower(
+    index: Index,
+    block: pg_sys::BlockNumber,
+    lower: u16,
+) {
+    let mut page = index.read(block, Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Full)], |[image]| {
+        image.set_lower(lower as usize)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_warn_flat_growth;
+
+    #[test]
+    fn flat_growth_warning_fires_at_2x_then_every_threshold_multiple()
+    {
+        let t = 100;
+        // Below 2x: never.
+        assert!(!should_warn_flat_growth(100, t));
+        assert!(!should_warn_flat_growth(199, t));
+        // At 2x and each later multiple: exactly at the multiple.
+        assert!(should_warn_flat_growth(200, t));
+        assert!(!should_warn_flat_growth(201, t));
+        assert!(!should_warn_flat_growth(299, t));
+        assert!(should_warn_flat_growth(300, t));
+        assert!(should_warn_flat_growth(1000, t));
+        // A zero threshold (reloption min) never warns.
+        assert!(!should_warn_flat_growth(1000, 0));
+    }
+}

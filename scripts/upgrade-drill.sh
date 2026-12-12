@@ -194,7 +194,7 @@ CREATE TABLE fx.t_dflt (id bigint PRIMARY KEY, embedding vector(8));
 INSERT INTO fx.t_dflt
   SELECT g, (SELECT array_agg(((g*17 + k*7) % 23 - 11)::float4 + 0.01*k) FROM generate_series(1,8) k)::vector
   FROM generate_series(1,200) g;
-CREATE INDEX t_nat_idx ON fx.t_nat USING cubelet (embedding vector_cosine_ops, tenant_id int4_ops) WITH (mode = 'local', small_n_threshold = 50);
+CREATE INDEX t_nat_idx ON fx.t_nat USING cubelet (embedding vector_cosine_ops, tenant_id int4_ops) WITH (small_n_threshold = 50);
 SELECT cubelet.schedule_maintenance('fx.t_nat_idx', 0.2);
 SELECT cubelet.create_index('fx.t_dflt', 'embedding');
 SQL
@@ -205,18 +205,31 @@ fixture_schema() {
     python3 "$UPGRADE_DIR/normalize-dump.py" "$1.raw" > "$1"
 }
 
-# The access method's metapage format word (local/metapage.rs FORMAT_OFFSET): the last word of the payload,
+# The access method's metapage format word (engine/metapage/layout.rs FORMAT_OFFSET): the last word of the payload,
 # after the 24-byte page header.
 FORMAT_WORD_AT=108
 # What a build by this tree writes there: format 3 in the low byte and the list page layout (2) in the next
-# (local/metapage.rs Stored::CURRENT), 3 + 2 * 256.
+# (engine/metapage/mod.rs Stored::CURRENT), 3 + 2 * 256.
 HEAD_FORMAT_WORD=515
+# The metapage layout tag (engine/metapage/layout.rs META_TAG): the payload's first word. It changes without the format
+# word: early pg_cubelet builds wrote tag 3 with format word 515.
+LAYOUT_TAG_AT=24
+HEAD_LAYOUT_TAG=4
 NATIVE_INDEXES="fx.t_nat_idx fx.t_dflt_embedding_cubelet_idx"
 
-format_word() {
-    sql -c "SELECT get_byte(p, $FORMAT_WORD_AT) + (get_byte(p, $FORMAT_WORD_AT + 1) << 8)
-        + (get_byte(p, $FORMAT_WORD_AT + 2) << 16) + (get_byte(p, $FORMAT_WORD_AT + 3) << 24)
+# The little-endian word at byte $2 of block 0 of index $1.
+page_word() {
+    sql -c "SELECT get_byte(p, $2) + (get_byte(p, $2 + 1) << 8)
+        + (get_byte(p, $2 + 2) << 16) + (get_byte(p, $2 + 3) << 24)
         FROM get_raw_page('$1', 'main', 0) p"
+}
+
+format_word() {
+    page_word "$1" "$FORMAT_WORD_AT"
+}
+
+layout_tag() {
+    page_word "$1" "$LAYOUT_TAG_AT"
 }
 
 index_format_of() {
@@ -372,6 +385,8 @@ for index in $NATIVE_INDEXES; do
     # A base at an older format would leave these offline until REINDEX: give the drill that branch with the change.
     [ "$(format_word "$index")" = "$HEAD_FORMAT_WORD" ] \
         || fail "$index, built by $BASE_VERSION, stores format word $(format_word "$index"), not this tree's $HEAD_FORMAT_WORD: the drill has no branch for an older format"
+    [ "$(layout_tag "$index")" = "$HEAD_LAYOUT_TAG" ] \
+        || fail "$index, built by $BASE_VERSION, has metapage layout tag $(layout_tag "$index"), not this tree's $HEAD_LAYOUT_TAG: the drill has no branch for an older layout"
 done
 [ "$(scalar "SELECT calib_samples >= 50 AND nprobe = calib_nprobe AND pool = calib_pool FROM cubelet.index_calibration('fx.t_nat_idx')")" = t ] \
     || fail "the native index the base built reports no calibration: $(calibration)"

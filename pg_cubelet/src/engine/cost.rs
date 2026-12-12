@@ -1,0 +1,528 @@
+//! `amcostestimate`'s model, in the planner's own cost units so it
+//! compares against its seqscan estimate.
+//!
+//! ## Clustered
+//! Shaped on the measured cost structure (the code pass cheap, the
+//! heap rescore dominant):
+//! - Directory and probed list pages: `seq_page_cost` each, sized
+//!   with `pages`'s layout math over the lists the scan probes.
+//! - Code pass: `probed_tuples * cpu_operator_cost *`
+//!   [`CODE_OP_FACTOR`].
+//! - Exact rescore: `pool` random heap fetches (the index's pool; the
+//!   fallback pool behind a pushed key), priced via Mackert–Lohman
+//!   (`index_pages_fetched`, as `genericcostestimate` does)
+//!   times `random_page_cost`, times [`TOAST_FETCH_PAGES`] when the
+//!   vector is stored out of line.
+//! - Per-candidate CPU: `pool × (cpu_operator_cost +
+//!   cpu_tuple_cost)`.
+//!
+//! ## Flat
+//! A flat scan does a seqscan's work plus AM overhead, with no
+//! early-exit advantage, so it costs [`FLAT_OVERHEAD_MULT`] × that
+//! and **seqscan wins on flat tables by design**; tests force the
+//! flat path with `enable_seqscan = off`.
+//!
+//! Insert cost is not part of `amcostestimate`; see `engine::insert`.
+
+#![forbid(unsafe_code)]
+
+use super::{metapage::MetaPage, pages::Geometry};
+
+/// Fraction of one `cpu_operator_cost` a single code estimate costs
+/// relative to a full-precision distance eval — cheap (the heap
+/// rescore dominates), priced > 0 so probing more of a huge index
+/// still registers as work.
+const CODE_OP_FACTOR: f64 = 0.25;
+
+/// Heap pages per rescore candidate when the vector column is TOASTed
+/// (typstorage = EXTERNAL, datum > ~2KB — dims above ~500):
+/// toast-index lookup + ~2 chunk pages. Inline vectors
+/// cost 1.0 (the tuple's own heap page).
+const TOAST_FETCH_PAGES: f64 = 3.0;
+
+/// Postgres's `TOAST_TUPLE_THRESHOLD` is ~2KB; a `vector(d)` datum is
+/// `8 + 4d` bytes. Above this dim the rescore fetch pays the TOAST
+/// path.
+pub(crate) const TOAST_DIM_THRESHOLD: u32 = 500;
+
+/// Flat scans do a seqscan's work plus AM overhead, so they must lose
+/// the comparison.
+const FLAT_OVERHEAD_MULT: f64 = 2.0;
+
+/// The planner cost GUCs, captured once so the math is pure and
+/// testable without a backend.
+pub(crate) struct PlannerCosts {
+    pub(crate) seq_page: f64,
+    pub(crate) random_page: f64,
+    pub(crate) cpu_tuple: f64,
+    pub(crate) cpu_index_tuple: f64,
+    pub(crate) cpu_operator: f64,
+}
+
+/// Everything the cost math needs, resolved by `am::amcostestimate`.
+pub(crate) struct CostInputs {
+    /// Planner's row estimate for the heap (falls back to the
+    /// metapage's `total_vectors` when the planner has none).
+    pub(crate) rows: f64,
+    /// Heap relation size in pages (planner's `RelOptInfo.pages`).
+    pub(crate) heap_pages: f64,
+    pub(crate) is_flat: bool,
+    pub(crate) dim: u32,
+    /// The width of a stored code in bits (`D`).
+    pub(crate) code_bits: u32,
+    /// The index has a filter column: its list records carry the
+    /// value and a NULL flag.
+    pub(crate) has_filter: bool,
+    pub(crate) n_lists: u32,
+    pub(crate) nprobe: u32,
+    /// Rows the scan rescores (`scan::planned_pool_and_nprobe`).
+    pub(crate) pool: u32,
+    /// Mackert–Lohman estimate for `pool` heap fetches, computed by
+    /// the caller (it needs the `PlannerInfo`).
+    pub(crate) rescore_pages_fetched: f64,
+    /// Usable bytes per index page
+    /// (`metapage::usable_page_bytes()`).
+    pub(crate) usable_page_bytes: f64,
+}
+
+/// The exact-rescore pool the scan will build, capped by the row
+/// count: the pool can't exceed the data.
+pub(crate) fn rescore_pool(
+    pool: u32,
+    rows: f64,
+) -> f64 {
+    f64::from(pool).min(rows.max(0.0))
+}
+
+/// Records on one list page: the layout's own capacity, not a
+/// bytes-per-record quotient (which overstates it).
+fn records_per_page(inputs: &CostInputs) -> f64 {
+    let code_bytes = inputs.code_bits as usize / 8;
+    let usable = inputs.usable_page_bytes as usize;
+    Geometry::within(code_bytes, inputs.has_filter, usable)
+        .capacity
+        .max(1) as f64
+}
+
+/// `(startup_cost, total_cost, index_pages)` for a scan (module
+/// docs).
+pub(crate) fn estimate(
+    inputs: &CostInputs,
+    costs: &PlannerCosts,
+) -> (f64, f64, f64) {
+    if inputs.is_flat {
+        // Seqscan-equivalent work × overhead: loses to the seqscan by
+        // design.
+        let seq_equivalent = inputs.heap_pages * costs.seq_page
+            + inputs.rows * (costs.cpu_operator + costs.cpu_tuple);
+        let total = FLAT_OVERHEAD_MULT * seq_equivalent;
+        // The whole candidate set is computed before the first tuple
+        // returns (top-k over the full heap), so startup ≈ total.
+        return (total, total, 0.0);
+    }
+
+    let n_lists = inputs.n_lists.max(1) as f64;
+    let probe_frac = (inputs.nprobe as f64 / n_lists).clamp(0.0, 1.0);
+    let probed_tuples = inputs.rows * probe_frac;
+
+    // Directory: one entry per list = dim*4 centroid bytes + 4-byte
+    // head.
+    let dir_entry_bytes = (inputs.dim as f64) * 4.0 + 4.0;
+    let dir_pages =
+        (n_lists * dir_entry_bytes / inputs.usable_page_bytes).ceil();
+
+    let probed_list_pages =
+        (probed_tuples / records_per_page(inputs)).ceil();
+
+    let pool = rescore_pool(inputs.pool, inputs.rows);
+    let toast_mult = if inputs.dim > TOAST_DIM_THRESHOLD {
+        TOAST_FETCH_PAGES
+    } else {
+        1.0
+    };
+
+    let startup = dir_pages * costs.seq_page
+        + probed_list_pages * costs.seq_page
+        + probed_tuples * costs.cpu_operator * CODE_OP_FACTOR
+        + inputs.rescore_pages_fetched
+            * toast_mult
+            * costs.random_page
+        + pool * (costs.cpu_operator + costs.cpu_tuple);
+    let total = startup + pool * costs.cpu_index_tuple;
+    (startup, total, dir_pages + probed_list_pages)
+}
+
+/// What a scan of a path will do, as far as pricing goes.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Plan {
+    /// Rows the scan rescores (`pool`, or every match in mode L).
+    pub(crate) pool: u32,
+    pub(crate) nprobe: u32,
+    /// [`rescore_pool`]: `pool` capped by the row count.
+    pub(crate) rescored_rows: f64,
+    /// The fraction of rows the path returns: the sketch's estimate
+    /// for a planned key, else 1.
+    pub(crate) selectivity: f64,
+}
+
+/// The [`Plan`] for a path on `meta`. `planned` is the filtered mode
+/// a visible key gets (`scan::planned_filtered_mode`: mode L, the
+/// estimated fraction): mode L reads every list and rescores every
+/// match; otherwise the scan's own pool and probe count
+/// ([`super::scan::planned_pool_and_nprobe`]).
+pub(crate) fn plan(
+    meta: &MetaPage,
+    planner_rows: f64,
+    pushed_key: bool,
+    planned: Option<(bool, f64)>,
+) -> Plan {
+    let rows = rows(meta, planner_rows);
+    let (pool, nprobe) = match planned {
+        Some((true, fraction)) => {
+            ((fraction * rows).ceil() as u32, meta.n_lists)
+        }
+        _ => super::scan::planned_pool_and_nprobe(meta, pushed_key),
+    };
+    Plan {
+        pool,
+        nprobe,
+        rescored_rows: rescore_pool(pool, rows),
+        selectivity: planned
+            .map_or(1.0, |(_, fraction)| fraction.clamp(0.0, 1.0)),
+    }
+}
+
+/// The planner's row estimate, or the metapage's count when it has
+/// none.
+fn rows(
+    meta: &MetaPage,
+    planner_rows: f64,
+) -> f64 {
+    if planner_rows > 0.0 {
+        planner_rows
+    } else {
+        meta.total_vectors as f64 + meta.inserted_since_build as f64
+    }
+}
+
+/// Resolves [`CostInputs`]; kept beside the math so the field lists
+/// can't drift. `pool` and `nprobe` depend on a pushed key
+/// ([`super::scan::planned_pool_and_nprobe`]).
+pub(crate) fn inputs(
+    meta: &MetaPage,
+    planner_rows: f64,
+    heap_pages: f64,
+    rescore_pages_fetched: f64,
+    pool: u32,
+    nprobe: u32,
+) -> CostInputs {
+    CostInputs {
+        rows: rows(meta, planner_rows),
+        heap_pages,
+        is_flat: meta.is_flat,
+        dim: meta.dim,
+        code_bits: meta.code_bits,
+        has_filter: meta.has_filter(),
+        n_lists: meta.n_lists,
+        nprobe,
+        pool,
+        rescore_pages_fetched,
+        usable_page_bytes: super::metapage::usable_page_bytes()
+            as f64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::options::{FALLBACK_POOL, fallback_nprobe};
+    use crate::engine::pages::list_entries_per_page;
+    use crate::engine::rotation::padded_dim;
+
+    fn default_costs() -> PlannerCosts {
+        PlannerCosts {
+            seq_page: 1.0,
+            random_page: 4.0,
+            cpu_tuple: 0.01,
+            cpu_index_tuple: 0.005,
+            cpu_operator: 0.0025,
+        }
+    }
+
+    /// Seqscan + top-N sort estimate in the same units, for the
+    /// relative assertions below — mirrors the planner's own
+    /// structure closely enough for a coarse cross-check (pages +
+    /// per-tuple CPU + distance evals + top-N comparison term).
+    fn seqscan_equivalent(
+        rows: f64,
+        heap_pages: f64,
+        costs: &PlannerCosts,
+    ) -> f64 {
+        heap_pages * costs.seq_page
+            + rows * (costs.cpu_tuple + costs.cpu_operator)
+            // top-10 sort comparisons
+            + 2.0 * costs.cpu_operator * rows * (2.0f64 * 10.0).log2()
+    }
+
+    /// A filtered seqscan + top-N: the planner scans and quals every
+    /// row but sorts only the `matches`.
+    fn filtered_seqscan_equivalent(
+        rows: f64,
+        heap_pages: f64,
+        matches: f64,
+        costs: &PlannerCosts,
+    ) -> f64 {
+        heap_pages * costs.seq_page
+            + rows * (costs.cpu_tuple + costs.cpu_operator)
+            + 2.0
+                * costs.cpu_operator
+                * matches
+                * (2.0f64 * 10.0).log2()
+    }
+
+    #[test]
+    fn clustered_index_beats_seqscan_on_a_realistic_table() {
+        // 50k rows x 16d, rm=2 — the planner test's own fixture
+        // shape.
+        let costs = default_costs();
+        let inputs = CostInputs {
+            rows: 50_000.0,
+            heap_pages: 620.0,
+            is_flat: false,
+            dim: 16,
+            code_bits: 512,
+            has_filter: false,
+            n_lists: 224,
+            nprobe: 16,
+            pool: 200,
+            // Mackert–Lohman for 200 fetches over 620 pages
+            rescore_pages_fetched: 180.0,
+            usable_page_bytes: 8168.0,
+        };
+        let (_startup, total, _pages) = estimate(&inputs, &costs);
+        let seq = seqscan_equivalent(
+            inputs.rows,
+            inputs.heap_pages,
+            &costs,
+        );
+        assert!(
+            total < seq * 0.8,
+            "clustered index must clearly beat seqscan at 50k rows: \
+             index={total:.0} seq={seq:.0}"
+        );
+    }
+
+    #[test]
+    fn flat_index_loses_to_seqscan_by_design() {
+        let costs = default_costs();
+        let inputs = CostInputs {
+            rows: 500.0,
+            heap_pages: 7.0,
+            is_flat: true,
+            dim: 16,
+            code_bits: 512,
+            has_filter: false,
+            n_lists: 0,
+            nprobe: 0,
+            pool: 1000,
+            rescore_pages_fetched: 0.0,
+            usable_page_bytes: 8168.0,
+        };
+        let (_startup, total, _pages) = estimate(&inputs, &costs);
+        let seq = seqscan_equivalent(
+            inputs.rows,
+            inputs.heap_pages,
+            &costs,
+        );
+        assert!(
+            total > seq,
+            "flat scan must never be priced under the seqscan it \
+             duplicates: index={total:.0} seq={seq:.0}"
+        );
+    }
+
+    #[test]
+    fn toast_multiplier_prices_wide_dims_higher() {
+        let costs = default_costs();
+        let mk = |dim: u32| CostInputs {
+            rows: 100_000.0,
+            heap_pages: 5_000.0,
+            is_flat: false,
+            dim,
+            code_bits: 1024,
+            has_filter: false,
+            n_lists: 317,
+            nprobe: 25,
+            pool: 300,
+            rescore_pages_fetched: 900.0,
+            usable_page_bytes: 8168.0,
+        };
+        let (_, narrow, _) = estimate(&mk(128), &costs);
+        let (_, wide, _) = estimate(&mk(768), &costs);
+        assert!(
+            wide > narrow,
+            "a TOASTed (768d) rescore pool must cost more than an \
+             inline (128d) one: wide={wide:.0} narrow={narrow:.0}"
+        );
+    }
+
+    fn million_by_768(
+        nprobe: u32,
+        pool: u32,
+    ) -> CostInputs {
+        let pooled = rescore_pool(pool, 1_000_000.0);
+        CostInputs {
+            rows: 1_000_000.0,
+            heap_pages: 7_600.0,
+            is_flat: false,
+            dim: 768,
+            code_bits: 1024,
+            has_filter: false,
+            n_lists: 1000,
+            nprobe,
+            pool,
+            rescore_pages_fetched: pooled * 0.9,
+            usable_page_bytes: 8168.0,
+        }
+    }
+
+    #[test]
+    fn a_calibrated_pair_prices_below_the_fallback_at_1m_x_768d() {
+        let costs = default_costs();
+        let calibrated = million_by_768(16, 200);
+        let fallback =
+            million_by_768(fallback_nprobe(1000), FALLBACK_POOL);
+        let (cal_startup, cal_total, cal_pages) =
+            estimate(&calibrated, &costs);
+        let (fb_startup, fb_total, fb_pages) =
+            estimate(&fallback, &costs);
+        assert!(
+            cal_total < 0.5 * fb_total,
+            "calibrated={cal_total:.0} fallback={fb_total:.0}"
+        );
+        assert!(cal_startup < fb_startup);
+        assert!(
+            cal_pages < fb_pages,
+            "calibrated={cal_pages} fallback={fb_pages}"
+        );
+    }
+
+    /// What `amcostestimate` prices a mode-L key at 1M x 768-d: it
+    /// reads every list and rescores every match, so a 1 % key
+    /// (10,000 TOASTed fetches) costs more than the filtered seqscan,
+    /// as measured (33 ms against 17 to 20 ms).
+    #[test]
+    fn a_one_percent_mode_l_key_loses_to_the_filtered_seqscan_at_1m_x_768d()
+     {
+        let costs = default_costs();
+        let heap_pages: f64 = 7_600.0;
+        let fetched = |n: f64| {
+            (2.0 * heap_pages * n / (2.0 * heap_pages + n))
+                .min(heap_pages)
+        };
+        let keyed = CostInputs {
+            has_filter: true,
+            rescore_pages_fetched: fetched(10_000.0),
+            ..million_by_768(1000, 10_000)
+        };
+        let seqscan = filtered_seqscan_equivalent(
+            1_000_000.0,
+            heap_pages,
+            10_000.0,
+            &costs,
+        );
+        let mode_l = estimate(&keyed, &costs).1;
+        assert!(
+            mode_l > seqscan,
+            "mode L {mode_l:.0}, seqscan {seqscan:.0}"
+        );
+    }
+
+    #[test]
+    fn cost_grows_with_the_probe_count_and_with_the_pool() {
+        let costs = default_costs();
+        let at = |nprobe, pool| {
+            estimate(&million_by_768(nprobe, pool), &costs).1
+        };
+        assert!(at(26, 300) < at(52, 300));
+        assert!(at(26, 300) < at(26, 600));
+    }
+
+    #[test]
+    fn rescore_pool_caps_at_row_count() {
+        assert_eq!(rescore_pool(1000, 50.0), 50.0);
+        assert_eq!(rescore_pool(1000, 1e9), 1000.0);
+    }
+
+    /// A list page holds what the layout says (blocks of codes, then
+    /// the per-record arrays), not a bytes-per-record quotient.
+    #[test]
+    fn a_page_holds_what_the_list_layout_holds_at_768_and_1024_dimensions()
+     {
+        for dim in [768u32, 1024] {
+            let code_bits = padded_dim(dim as usize) as u32;
+            for has_filter in [false, true] {
+                let inputs = CostInputs {
+                    dim,
+                    code_bits,
+                    has_filter,
+                    ..million_by_768(16, 200)
+                };
+                let layout = list_entries_per_page(
+                    code_bits as usize / 8,
+                    has_filter,
+                );
+                assert_eq!(
+                    records_per_page(&inputs),
+                    layout as f64,
+                    "{dim}d, filter {has_filter}"
+                );
+
+                // The probed pages the estimate reports are the
+                // layout's, too.
+                let (_, _, pages) =
+                    estimate(&inputs, &default_costs());
+                let probed = inputs.rows * f64::from(inputs.nprobe)
+                    / f64::from(inputs.n_lists);
+                let dir = (f64::from(inputs.n_lists)
+                    * (f64::from(dim) * 4.0 + 4.0)
+                    / inputs.usable_page_bytes)
+                    .ceil();
+                assert_eq!(
+                    pages,
+                    dir + (probed / layout as f64).ceil(),
+                    "{dim}d, filter {has_filter}"
+                );
+            }
+        }
+    }
+
+    /// The plan follows the path: the calibrated pair unfiltered, the
+    /// fallback pool behind a pushed key, every list and every match
+    /// in mode L; the metapage's count stands in for missing planner
+    /// rows.
+    #[test]
+    fn the_plan_follows_the_path() {
+        let meta = crate::engine::metapage::sample(128);
+        let unfiltered = plan(&meta, 50_000.0, false, None);
+        assert_eq!(
+            unfiltered,
+            Plan {
+                pool: 200,
+                nprobe: 5,
+                rescored_rows: 200.0,
+                selectivity: 1.0,
+            }
+        );
+        let keyed = plan(&meta, 50_000.0, true, Some((false, 0.2)));
+        assert_eq!(keyed.pool, FALLBACK_POOL);
+        assert_eq!(keyed.selectivity, 0.2);
+        let mode_l = plan(&meta, 50_000.0, true, Some((true, 0.001)));
+        assert_eq!((mode_l.pool, mode_l.nprobe), (50, meta.n_lists));
+        assert_eq!(mode_l.selectivity, 0.001);
+        // No planner rows: the metapage's 1,000 cap the pool.
+        let empty = plan(&meta, 0.0, true, Some((false, 1.5)));
+        assert_eq!(empty.rescored_rows, 1000.0);
+        assert_eq!(empty.selectivity, 1.0);
+    }
+}

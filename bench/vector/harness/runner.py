@@ -278,8 +278,7 @@ def _run_sift_sanity(cfg: dict) -> dict:
             # clustered build are mode H (computed via the same
             # small_n_threshold rule as the main loop, not assumed).
             sift_pg_cubelet_ctx = (dict(filtered=False,
-                                     is_flat=len(sift.vectors)
-                                     <= system.build_params.get("small_n_threshold", 10_000))
+                                     is_flat=system.pg_cubelet_native_is_flat(len(sift.vectors)))
                                 if system.kind == "pg_cubelet_native" else None)
             sweep = wl_mod.run_sweep(pg.dsn(), TABLE, COLUMN, "l2", system, queries, warmup_pool,
                                       truth, k=cfg.get("k", 10), n_conns_list=n_conns_list,
@@ -670,12 +669,10 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             n_conns_sys = tuple(system.concurrency or n_conns_list)
             k_list = system.k_values or cfg.get("k_values") or [k]
             # pg_cubelet_native only: whether THIS build resolved to the small-N
-            # exact bootstrap (`am.rs`'s `is_flat`) -- `small_n_threshold`
-            # defaults to `local::options::DEFAULT_SMALL_N_THRESHOLD` (10000)
-            # when the config doesn't override it, matching `ambuild_local`'s
-            # own default resolution exactly (see `System.pg_cubelet_native_expected_mode`).
+            # exact bootstrap (the metapage's `is_flat`, set by
+            # `engine/build.rs`; see `System.pg_cubelet_native_expected_mode`).
             pg_cubelet_is_flat = (system.kind == "pg_cubelet_native"
-                              and n_rows <= system.build_params.get("small_n_threshold", 10_000))
+                              and system.pg_cubelet_native_is_flat(n_rows))
 
             unfiltered_pg_cubelet_ctx = (dict(filtered=False, is_flat=pg_cubelet_is_flat)
                                       if system.kind == "pg_cubelet_native" else None)
@@ -752,7 +749,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 eq_col = loader_mod.filter_eq_column_name(spec["selectivity"], spec["mode"])
                 resid = spec.get("residual")
                 if system.kind == "pg_cubelet_native" and system.build_params.get("filter_column") != eq_col:
-                    # am.rs's ambuild: at most ONE filter column per pg_cubelet
+                    # am/mod.rs's ambuild: at most ONE filter column per pg_cubelet
                     # index, fixed at CREATE INDEX time -- this build wasn't
                     # made with this filter's column, so its equality qual
                     # can't be pushed into this index's scan key at all (it
@@ -879,7 +876,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                                               n_rows)
             if churn_system.kind == "pg_cubelet_native":
                 # REINDEX-shaped protocol, not `run_churn`'s in-place live-index
-                # churn -- local mode's aminsert is a hard-stub ERROR, so churn's
+                # churn -- written when aminsert was a hard-stub ERROR (pre-0.8), so churn's
                 # mutations can only reach the index via a full rebuild (see
                 # `churn_mod.run_churn_pg_cubelet_native`'s own docstring for the
                 # honest-comparability note this is; the rebuild time is

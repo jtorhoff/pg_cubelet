@@ -6,7 +6,11 @@
 
 use pgrx::{pg_sys, spi::Spi};
 
-use crate::{AUTO_MAINTAIN, WORKER_ENABLED, local::metapage, worker};
+use crate::{
+    gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
+    engine::metapage,
+    worker,
+};
 
 /// `(check_name, status, detail, hint)`.
 pub(crate) type DoctorRow = (String, String, String, Option<String>);
@@ -254,7 +258,7 @@ struct Indexes {
     /// `cubelet.reindex_native_indexes()` rebuilds.
     stale: Vec<String>,
     /// Any other block 0 this build cannot read (a newer format, an
-    /// unknown layout tag or mode byte): offline until REINDEX.
+    /// unknown layout tag): offline until REINDEX.
     unreadable: Vec<String>,
     busy: Vec<String>,
 }
@@ -314,7 +318,7 @@ impl Indexes {
             }
             // Dropped since the listing: not an index of this
             // database any more.
-            let Some(open) = crate::local::buffer::OpenIndex::open(
+            let Some(open) = crate::engine::buffer::OpenIndex::open(
                 oid,
                 pg_sys::NoLock as pg_sys::LOCKMODE,
             ) else {
@@ -324,7 +328,7 @@ impl Indexes {
             let peeked = metapage::peek(open.index());
             drop(open);
             indexes.total += 1;
-            if peeked.is_some_and(|(stored, _)| stored.is_older()) {
+            if peeked.is_some_and(|stored| stored.is_older()) {
                 indexes.stale.push(name)
             } else if !metapage::describe_format(peeked).1 {
                 indexes.unreadable.push(name)

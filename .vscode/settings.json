@@ -1,6 +1,6 @@
 {
-  "rust-analyzer.cargo.extraEnv": { "CLANG_NO_DEFAULT_CONFIG": "1" },
-  "rust-analyzer.check.extraEnv": { "CLANG_NO_DEFAULT_CONFIG": "1" },
   "rust-analyzer.cargo.noDefaultFeatures": true,
-  "rust-analyzer.cargo.features": ["pg19", "pg_test"]
+  "rust-analyzer.cargo.features": ["pg_cubelet/pg19", "pg_cubelet/pg_test"],
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.cargo.extraEnv": { "CLANG_NO_DEFAULT_CONFIG": "1" }
 }

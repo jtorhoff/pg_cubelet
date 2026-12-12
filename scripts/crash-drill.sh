@@ -11,19 +11,19 @@
 #   D2 post-build commit -- GenericXLog WAL replay alone (no REINDEX) must
 #                            reconstruct a just-committed index.
 #   D3 mid-scan           -- a crash during a pure read must never harm the
-#                            index (local-mode amgettuple writes nothing).
-#   D4 UNLOGGED reset     -- the init-fork reset path (am.rs's
+#                            index (amgettuple writes nothing).
+#   D4 UNLOGGED reset     -- the init-fork reset path (am/mod.rs's
 #                            `ambuildempty`) must leave a VALID EMPTY index,
 #                            never an ERROR; repopulating via plain INSERTs
 #                            (aminsert, flat mode) + REINDEX then makes
 #                            it a functional clustered index again.
-#   D5 mid-VACUUM sweep   -- the O(churn) list-page sweep (local::vacuum) is
+#   D5 mid-VACUUM sweep   -- the O(churn) list-page sweep (engine::vacuum) is
 #                            one GenericXLog record per *changed* page; a
 #                            torn sweep must still leave every page valid.
 #   D6 streaming replica  -- nice-to-have, not gate (SKIPs with a reason if
 #                            it doesn't come up cleanly): GenericXLog is
 #                            ordinary WAL, so a hot standby should serve the
-#                            same local-mode scans as the primary.
+#                            same scans as the primary.
 #   D7 mid-insert batch   -- local aminsert: kill -9 partway through a
 #                            long autocommit INSERT batch against a clustered
 #                            index; committed inserts must replay into the
@@ -32,7 +32,7 @@
 #                            must work over the insert-written pages. Also
 #                            asserts CREATE INDEX CONCURRENTLY stays
 #                            rejected (the documented CIC verdict --
-#                            local::vacuum's docstring) -- checked here, not
+#                            engine::vacuum's docstring) -- checked here, not
 #                            in a #[pg_test], because CIC can't run inside
 #                            the test harness's enclosing transaction.
 #   D8 concurrent inserts -- two parallel backends inserting through
@@ -40,7 +40,7 @@
 #                            force constant chain extensions: exercises the
 #                            relation-extension serialization (ExtendBufferedRel WITHOUT
 #                            EB_SKIP_EXTENSION_LOCK). Asserts full chain
-#                            integrity via cubelet._debug_local_list_pages:
+#                            integrity via cubelet._debug_list_pages:
 #                            no block in two chains, chain TIDs exactly ==
 #                            heap ctids (both directions, duplicates
 #                            included), total record count, plus sampled
@@ -245,7 +245,7 @@ gen_insert_batch() {
 }
 
 # `n` rows of `dim` dims clustered around `nclust` well-separated random
-# centers (jitter range << center range, same ratio lib.rs's own
+# centers (jitter range << center range, same ratio the pg_tests'
 # `deterministic_clustered_vectors` test fixture uses) -- generated entirely
 # in SQL so no client-side vector formatting is needed for 200k-row tables.
 # NOTE the `GROUP BY c` aggregate form for the centers, not a bare `ARRAY(
@@ -430,14 +430,14 @@ drill_ambuild() {
     # time one serial build of this table first and kill at 40 % of it.
     local pilot_start pilot_end build_ms
     pilot_start="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-    if ! db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)" >/dev/null 2>&1; then
+    if ! db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 42)" >/dev/null 2>&1; then
         record D1_AMBUILD FAIL "the pilot build failed"
         return
     fi
     pilot_end="$(python3 -c 'import time; print(int(time.time() * 1000))')"
     build_ms=$((pilot_end - pilot_start))
     db -c "DROP INDEX ${table}_idx" >/dev/null
-    db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)" \
+    db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 42)" \
         >"$outfile" 2>&1 &
     local bgpid=$!
 
@@ -484,7 +484,7 @@ drill_ambuild() {
         record D1_AMBUILD FAIL "heap table lost rows across the crash: expected $n, got $rowcount"
         return
     fi
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 42)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 42)"; then
         record D1_AMBUILD FAIL "CREATE INDEX did not succeed on retry after the crash"
         return
     fi
@@ -513,7 +513,7 @@ drill_post_build_crash() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 7)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 7)"; then
         record D2_POST_BUILD FAIL "CREATE INDEX itself failed before we ever got to crash it"
         return
     fi
@@ -566,7 +566,7 @@ drill_mid_scan() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 5, small_n_threshold = 1000)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 5, small_n_threshold = 1000)"; then
         record D3_MIDSCAN FAIL "CREATE INDEX failed before the scan drill could start"
         return
     fi
@@ -624,7 +624,7 @@ drill_mid_scan() {
 # clustered index again.
 # ---------------------------------------------------------------------------
 drill_unlogged() {
-    record D4_UNLOGGED RUNNING "UNLOGGED table + local index; crash must reset to a valid EMPTY index"
+    record D4_UNLOGGED RUNNING "UNLOGGED table + cubelet index; crash must reset to a valid EMPTY index"
     leg_precheck D4_UNLOGGED || return
     local table=crash4 n=20000 dim=32 nclust=40
 
@@ -636,7 +636,7 @@ drill_unlogged() {
            GROUP BY c"
     insert_clustered_rows "$table" "$n" "$nclust"
 
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 3)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 3)"; then
         record D4_UNLOGGED FAIL "CREATE INDEX on the unlogged table failed before we ever crashed it"
         return
     fi
@@ -722,7 +722,7 @@ drill_vacuum_sweep() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 11)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 11)"; then
         record D5_VACUUM FAIL "CREATE INDEX failed before the VACUUM drill could start"
         return
     fi
@@ -859,21 +859,21 @@ CONF
     rm -rf "$rep_pgdata" "$rep_sock" "$rep_log"
 
     if [ -n "$primary_ids" ] && [ "$primary_ids" = "$replica_ids" ]; then
-        record D6_REPLICA PASS "standby from pg_basebackup served an identical local-mode index scan: [$primary_ids]"
+        record D6_REPLICA PASS "standby from pg_basebackup served an identical index scan: [$primary_ids]"
     else
         record D6_REPLICA FAIL "standby's scan diverged: primary=[$primary_ids] replica=[$replica_ids]"
     fi
 }
 
 # ---------------------------------------------------------------------------
-# D7: kill mid-insert-batch (local aminsert). A long AUTOCOMMIT batch of
-# single-row INSERTs against a clustered local index -- each insert is its
+# D7: kill mid-insert-batch (aminsert). A long AUTOCOMMIT batch of
+# single-row INSERTs against a clustered index -- each insert is its
 # own transaction, so the kill leaves a committed prefix and an uncommitted
 # (or never-run) tail. After restart: committed inserts must have replayed
 # into the index (each self-findable through an index scan), the one insert
 # possibly in flight at kill time must be all-or-nothing, and a follow-up
 # VACUUM + scans must work over insert-written/extended pages. Also asserts
-# the CIC verdict (CREATE INDEX CONCURRENTLY stays rejected for local mode)
+# the CIC verdict (CREATE INDEX CONCURRENTLY stays rejected)
 # here, since CIC can't run inside a #[pg_test]'s enclosing transaction.
 # ---------------------------------------------------------------------------
 drill_insert_batch() {
@@ -883,21 +883,21 @@ drill_insert_batch() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 13)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 13)"; then
         record D7_INSERT FAIL "CREATE INDEX failed before the insert drill could start"
         return
     fi
 
     # CIC verdict check (see leg comment): must fail with the documented
-    # local-mode rejection, and the INVALID index a failed CIC leaves behind
+    # rejection, and the INVALID index a failed CIC leaves behind
     # must drop cleanly.
     local cic_out
-    cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local')" 2>&1)"
+    cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops)" 2>&1)"
     if [ $? -eq 0 ]; then
-        record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY unexpectedly SUCCEEDED against local mode (the documented rejection is gone)"
+        record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY unexpectedly SUCCEEDED (the documented rejection is gone)"
         return
     fi
-    if ! echo "$cic_out" | grep -q "not supported for a local-mode pg_cubelet index"; then
+    if ! echo "$cic_out" | grep -q "not supported for a pg_cubelet index"; then
         record D7_INSERT FAIL "CIC failed with the wrong error: $(echo "$cic_out" | tr '\n' ' ')"
         return
     fi
@@ -955,7 +955,7 @@ drill_insert_batch() {
 
     # ALL committed rows (base build + every committed insert) must be
     # structurally present in the index chains -- asserted via the
-    # cubelet._debug_local_list_pages walker, not by sampling: every visible
+    # cubelet._debug_list_pages walker, not by sampling: every visible
     # heap ctid must appear in some chain. (The REVERSE containment is
     # deliberately not asserted: the one insert possibly in flight at kill
     # time may have gotten its index append into WAL without its heap commit
@@ -963,7 +963,7 @@ drill_insert_batch() {
     # since the exact rescore's heap fetch is snapshot-checked, and the next
     # VACUUM sweep reclaims it.)
     local missing
-    missing="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_local_list_pages('${table}_idx'))
+    missing="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_list_pages('${table}_idx'))
                         SELECT count(*) FROM (SELECT ctid::text FROM $table EXCEPT ALL SELECT t FROM chain) x" | tail -n1)"
     if [ "$missing" != "0" ]; then
         record D7_INSERT FAIL "$missing committed row(s) missing from the index chains after replay"
@@ -1020,7 +1020,7 @@ drill_insert_batch() {
 # handed the same new block => one backend's committed record erased +
 # cross-linked chains). (Before 0.10 a `k_bits = 4096` list held 15 records
 # a page; the codes are D bits now, so the width comes from the column.)
-# Integrity is asserted STRUCTURALLY via cubelet._debug_local_list_pages, not
+# Integrity is asserted STRUCTURALLY via cubelet._debug_list_pages, not
 # by sampling: every chain page listed once (no block in two chains), and
 # the multiset of chain TIDs exactly equals the heap's ctids (EXCEPT ALL in
 # both directions, so duplicates count too).
@@ -1032,7 +1032,7 @@ drill_concurrent_inserts() {
 
     db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
     gen_clustered_table "$table" "$n" "$dim" "$nclust"
-    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (mode = 'local', seed = 21)"; then
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 21)"; then
         record D8_CONCURRENT FAIL "CREATE INDEX failed before the concurrency drill could start"
         return
     fi
@@ -1066,14 +1066,14 @@ drill_concurrent_inserts() {
 
     # (a) No block appears in two chains (or twice in one).
     local dup_blocks
-    dup_blocks="$(db -tAc "SELECT count(*) - count(DISTINCT blkno) FROM cubelet._debug_local_list_pages('${table}_idx')" | tail -n1)"
+    dup_blocks="$(db -tAc "SELECT count(*) - count(DISTINCT blkno) FROM cubelet._debug_list_pages('${table}_idx')" | tail -n1)"
     if [ "$dup_blocks" != "0" ]; then
         record D8_CONCURRENT FAIL "$dup_blocks chain page(s) appear in more than one chain position -- cross-linked chains"
         return
     fi
     # (b) Chain record count == heap count.
     local chain_records
-    chain_records="$(db -tAc "SELECT coalesce(sum(n_records), 0) FROM cubelet._debug_local_list_pages('${table}_idx')" | tail -n1)"
+    chain_records="$(db -tAc "SELECT coalesce(sum(n_records), 0) FROM cubelet._debug_list_pages('${table}_idx')" | tail -n1)"
     if [ "$chain_records" != "$total" ]; then
         record D8_CONCURRENT FAIL "chain record count $chain_records != heap count $total (lost or duplicated inserts)"
         return
@@ -1082,7 +1082,7 @@ drill_concurrent_inserts() {
     # (EXCEPT ALL keeps duplicates, so a TID stored twice is caught even
     # though the counts in (b) would balance).
     local tid_diff
-    tid_diff="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_local_list_pages('${table}_idx')),
+    tid_diff="$(db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_list_pages('${table}_idx')),
                               heap AS (SELECT ctid::text AS t FROM $table)
                          SELECT (SELECT count(*) FROM (SELECT t FROM chain EXCEPT ALL SELECT t FROM heap) x)
                               + (SELECT count(*) FROM (SELECT t FROM heap EXCEPT ALL SELECT t FROM chain) y)" | tail -n1)"

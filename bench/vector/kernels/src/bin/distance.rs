@@ -1,10 +1,10 @@
 //! Exact f32 distance kernels of pg_cubelet
-//! (`pg_cubelet/src/local/distance.rs`, included verbatim):
+//! (`pg_cubelet/src/engine/distance.rs`, included verbatim):
 //! ns per distance for every path this CPU has, against the 0.9.0
 //! sequential loops. `cargo run --release --bin distance -- [--dim
 //! 768] [--cpu N] [--quick]` prints Markdown.
 
-#[path = "../../../../../pg_cubelet/src/local/distance.rs"]
+#[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
 
 use distance::Kernel;

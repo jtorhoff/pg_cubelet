@@ -233,7 +233,7 @@ class System:
             return (f"CREATE INDEX {idx} ON {table} USING ivfflat ({column} {opclass}) "
                     f"WITH (lists = {lists})")
         if self.kind == "pg_cubelet_native":
-            # am.rs's ambuild: one vector column, then AT MOST one filter
+            # am/mod.rs's ambuild: one vector column, then AT MOST one filter
             # column -- `build_params["filter_column"]` (if set) must be the
             # int2 EQUALITY-mirror column (`loader.filter_eq_column_name`),
             # never the boolean one pgvector systems query (bool has no
@@ -243,12 +243,13 @@ class System:
             bp = self.build_params
             filter_col = bp.get("filter_column")
             key_cols = f"{column} {opclass}" + (f", {filter_col}" if filter_col else "")
-            opts = ["mode = 'local'"]
+            opts = []
             for name, cast in _PG_CUBELET_NATIVE_RELOPTIONS.items():
                 if bp.get(name) is not None:
                     opts.append(f"{name} = {cast(bp[name])}")
-            return (f"CREATE INDEX {idx} ON {table} USING cubelet ({key_cols}) "
-                    f"WITH ({', '.join(opts)})")
+            with_clause = f" WITH ({', '.join(opts)})" if opts else ""
+            return (f"CREATE INDEX {idx} ON {table} USING cubelet ({key_cols})"
+                    f"{with_clause}")
         raise ValueError(f"unknown system kind {self.kind!r}")
 
     def query_sql(self, table: str, column: str, op: str, where_clause: str,
@@ -302,7 +303,7 @@ class System:
     def _set_pg_cubelet_native_session_params(self, conn, sweep_value, iterative_scan=None,
                                             scan_budget=None, scan_fraction=None):
         """B3's whole reason for `cubelet.rescore_multiplier`/`cubelet.scan_fraction`/
-        `cubelet.mode_l_threshold` existing as session GUCs (`local/scan.rs`'s
+        `cubelet.mode_l_threshold` existing as session GUCs (`engine/scan`'s
         B2 scan-time overrides): a sweep across `sweep_values` never
         rebuilds this system's index -- `sweep_param` must name one of
         those three, and every OTHER one of the three, if fixed for this
@@ -339,17 +340,24 @@ class System:
         if scan_budget is not None:
             conn.execute(f"SET cubelet.max_scan_tuples = {int(scan_budget)}")
 
+    def pg_cubelet_native_is_flat(self, n_rows: int) -> bool:
+        """Whether a pg_cubelet_native build of `n_rows` rows is the small-N
+        exact bootstrap: `engine/build.rs`'s rule (no rows, or fewer than
+        `small_n_threshold`, default `DEFAULT_SMALL_N_THRESHOLD` = 10000)."""
+        return n_rows == 0 or n_rows < self.build_params.get("small_n_threshold", 10_000)
+
     def pg_cubelet_native_expected_mode(self, *, filtered: bool, realized_selectivity: float | None = None,
                                    is_flat: bool = False, sweep_value=None) -> str | None:
         """The scan mode `cubelet.last_scan_mode()` must report for a query
         against this system's build, given whether the query carries THIS
         system's own filter equality qual (`filtered`) -- mirrors
-        `local::scan`'s mode dispatch so a broken estimator, a
+        `engine::scan`'s mode dispatch so a broken estimator, a
         misconfigured `mode_l_threshold`, or a harness/engine drift shows up
         as an assertion failure (`workloads._pool_worker_run`'s
         per-measured-query check) instead of a silently-blended result.
 
-        `is_flat` (small-N exact bootstrap; `am.rs`/`local/scan.rs`'s "MODE_FLAT")
+        `is_flat` (the metapage's small-N exact bootstrap flag, set by
+        `engine/build.rs`; `engine/scan` reports it as the "flat" path)
         beats every other rule. An unfiltered query against a NON-flat
         index -- filtered-built or not, since a query without this index's
         filter equality qual supplies no scankey at all -- is always mode H.
@@ -388,15 +396,15 @@ class System:
         return "l" if realized_selectivity <= threshold else "h"
 
 
-# Build-time reloptions (`local/options.rs`'s `PgCubeletOptionsRaw`) `build_sql`
-# passes through from `build_params` when present, name -> type; `mode`/
-# `filter_column` are handled separately above. `target_recall` (0.10+) is a
-# real reloption, bounded like `local/options.rs`'s MIN/MAX_TARGET_RECALL.
-_PG_CUBELET_NATIVE_RELOPTIONS = {"seed": int, "k_bits": int, "rescore_multiplier": int,
+# Build-time reloptions (`engine/options`'s `PgCubeletOptionsRaw`) `build_sql`
+# passes through from `build_params` when present, name -> type;
+# `filter_column` is handled separately above. `target_recall` (0.10+) is a
+# real reloption, bounded like `engine/options`'s MIN/MAX_TARGET_RECALL.
+_PG_CUBELET_NATIVE_RELOPTIONS = {"seed": int, "rescore_multiplier": int,
                                "small_n_threshold": int, "n_lists": int, "target_recall": float}
 _PG_CUBELET_NATIVE_TARGET_RECALL = (0.5, 0.999)
 
-# Scan-time GUCs (`local/scan.rs`'s B2 overrides) -- name -> (lo, hi) for the
+# Scan-time GUCs (`engine/scan`'s B2 overrides) -- name -> (lo, hi) for the
 # assertion in `_assert_and_set_pg_cubelet_guc`, matching each GUC's own
 # `GucRegistry::define_*` bounds exactly (`cubelet.rescore_multiplier`:
 # 0..=1000 int; the other two: 0.0..=1.0 float).

@@ -489,7 +489,7 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
         pg_cubelet_expected_mode = system.pg_cubelet_native_expected_mode(
             **pg_cubelet_mode_ctx, sweep_value=sweep_value)
     if system.kind == "pg_cubelet_native":
-        # local/scan.rs's ASSUMED_TOP_K=100 caps the exact-rescore pool at a
+        # engine/scan's ASSUMED_TOP_K=100 caps the exact-rescore pool at a
         # FIXED size (no real LIMIT propagation into the AM -- see that
         # module's own docstring): a query k above it doesn't error, it
         # silently UNDER-returns rather than misorders, which would show up
@@ -497,7 +497,7 @@ def run_sweep_point(pool, manager, dsn: str, table: str, column: str, metric: st
         # misconfiguration, not an engine quality number. Fail the point
         # loudly instead (protocol constraint: "query k <= 100").
         assert k <= 100, (
-            f"pg_cubelet_native: query k={k} exceeds local/scan.rs's fixed ASSUMED_TOP_K=100 "
+            f"pg_cubelet_native: query k={k} exceeds engine/scan's fixed ASSUMED_TOP_K=100 "
             "rescore-pool cap -- lower k, or this benchmark cell measures the cap, not recall"
         )
     gt_ids, gt_dists = (ground_truth if isinstance(ground_truth, tuple)

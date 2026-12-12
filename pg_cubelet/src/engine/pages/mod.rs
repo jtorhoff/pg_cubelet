@@ -1,0 +1,405 @@
+//! On-disk layout of the engine's page kinds, shared by the writer
+//! (`build.rs`), the rewriters (`insert.rs`, `vacuum.rs`) and the
+//! reader (`scan`) so they cannot disagree about offsets. Pages are
+//! fixed-layout byte regions at `PageGetContents` (no line pointers),
+//! sized from `metapage::usable_page_bytes()`.
+//!
+//! **Centroid directory page**: `DirPageHeader` (`next_block`,
+//! `n_entries`), then `n_entries` entries of `[f32; dim]` (the
+//! centroid) + `list_head: u32` (the list's first page, or
+//! [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
+//! `list_count: u32` (informational).
+//!
+//! **List page** (one list's records, chained): `ListPageHeader`
+//! (`next_block: u32`, `n_in_page: u32`), padding up to
+//! [`CODES_OFFSET`], then arrays of `cap` (the page's capacity)
+//! elements, the first `n_in_page` live:
+//! ```text
+//! codes   blocks(cap) * lanes * D/8 bytes   RaBitQ codes in blocks of `lanes` records (below)
+//! rnorm   cap * f32                         |x - c|, the residual norm
+//! dot     cap * f32                         |o'|_1 / sqrt(D), the estimator's correction factor
+//! rc      cap * f32                         <x - c, c>, the centroid term of the inner-product keys
+//! pb      cap * u16                         popcount of the code (the estimator's `pb`)
+//! tids    cap * 6 bytes                     heap block u32 + offset u16
+//! fvals   cap * i64                         filtered indexes only: the filter value (int kinds raw, text its FNV hash)
+//! fnulls  cap * u8                          filtered indexes only: 1 = the filter column was NULL (then fval is 0)
+//! ```
+//! A block holds `lanes` records (64, 32 or 16: [`Geometry`] picks
+//! the width that fits the most records) and is byte-interleaved:
+//! byte `j` of record `r` of block `b` is at `codes[b * lanes * D/8 +
+//! j * lanes + r]`, so one vector load reads byte `j` of every record
+//! (FastScan, `kernel.rs`). The last block's dead lanes hold the zero
+//! code. At [`CODES_OFFSET`] every row of a 64-lane block is one
+//! cache line. Array offsets don't depend on `n_in_page`, so an
+//! insert writes its slots in place and WAL logs only those bytes.
+//!
+//! The filter value sits beside the code, not in a sidecar, so mode H
+//! can skip records before scoring and mode L can collect TIDs
+//! without touching the heap. Unfiltered pages carry neither filter
+//! array.
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+
+use super::{metapage, rotation::padded_dim};
+
+mod dir;
+mod list;
+
+pub(crate) use dir::DirPage;
+pub(crate) use list::{
+    BlockScalars, ListBody, ListPage, ListRecord, append_in_place,
+};
+
+// next_block: u32, n_entries: u32
+pub(crate) const DIR_HEADER_SIZE: usize = 8;
+// next_block: u32, n_in_page: u32
+pub(crate) const LIST_HEADER_SIZE: usize = 8;
+
+/// `PageGetContents`'s offset in a page,
+/// `MAXALIGN(sizeof(PageHeaderData))` (a test pins it).
+pub(crate) const CONTENTS_OFFSET: usize = 24;
+/// Where the code blocks start in the page contents: with the 24-byte
+/// page header and a 64-byte aligned buffer, every 64-byte row of a
+/// block is one cache line.
+pub(crate) const CODES_OFFSET: usize = 40;
+const _: () = assert!(
+    CODES_OFFSET >= LIST_HEADER_SIZE
+        && (CONTENTS_OFFSET + CODES_OFFSET).is_multiple_of(64)
+);
+
+/// One TID: `block: u32` + `offset: u16`.
+pub(crate) const TID_SIZE: usize = 6;
+
+/// `rnorm`, `dot` and `rc`: one little-endian `f32` each per record.
+pub(crate) const SCALARS_PER_RECORD: usize = 3;
+pub(crate) const SCALAR_SIZE: usize = 4;
+
+/// One stored filter value: `i64`, little-endian (int kinds
+/// sign-extended, text its [`super::filter::fnv1a64`] hash).
+pub(crate) const FILTER_VALUE_SIZE: usize = 8;
+/// One per-record filter NULL flag (`1` = NULL).
+pub(crate) const FILTER_FLAG_SIZE: usize = 1;
+/// `pb`: one little-endian `u16` per record, the popcount of its
+/// code.
+pub(crate) const PB_SIZE: usize = 2;
+
+/// Record counts of a page block, widest first (the order breaks
+/// ties).
+const BLOCK_LANES: [usize; 3] = [64, 32, 16];
+
+/// `D`, the code width in bits: the column dimension padded up to a
+/// multiple of 64 and to at least 256.
+pub(crate) fn code_bits(dim: usize) -> usize {
+    padded_dim(dim)
+}
+
+/// Bytes of one stored code, `D / 8` (a multiple of 8).
+pub(crate) fn code_bytes(dim: usize) -> usize {
+    padded_dim(dim) / 8
+}
+
+pub(crate) fn dir_entry_size(dim: usize) -> usize {
+    dim * 4 + 4 + 4 // centroid f32s + list_head + list_count
+}
+
+pub(crate) fn dir_entries_per_page(dim: usize) -> usize {
+    (metapage::usable_page_bytes() - DIR_HEADER_SIZE)
+        / dir_entry_size(dim)
+}
+
+/// The largest dimension whose directory entry fits on a page:
+/// solved from [`dir_entry_size`] so it tracks `BLCKSZ`.
+pub(crate) fn max_centroid_dimension() -> usize {
+    (metapage::usable_page_bytes() - DIR_HEADER_SIZE - 8) / 4
+}
+
+/// `ceil(n_lists / dir_entries_per_page(dim))`, at least 1.
+pub(crate) fn dir_page_count(
+    n_lists: usize,
+    dim: usize,
+) -> usize {
+    n_lists.div_ceil(dir_entries_per_page(dim)).max(1)
+}
+
+/// Bytes a record takes outside its code: three scalars, `pb`, the
+/// TID and the filter pair.
+pub(crate) fn record_overhead(has_filter: bool) -> usize {
+    let filter = if has_filter {
+        FILTER_VALUE_SIZE + FILTER_FLAG_SIZE
+    } else {
+        0
+    };
+    SCALARS_PER_RECORD * SCALAR_SIZE + PB_SIZE + TID_SIZE + filter
+}
+
+/// Most records a page of `usable` bytes holds with blocks of `lanes`
+/// records (0 when not even one fits).
+fn capacity_with(
+    lanes: usize,
+    code_bytes: usize,
+    has_filter: bool,
+    usable: usize,
+) -> usize {
+    let (per, block) = (
+        record_overhead(has_filter),
+        lanes.saturating_mul(code_bytes),
+    );
+    let Some(room) = usable.checked_sub(CODES_OFFSET) else {
+        return 0;
+    };
+    let mut best = 0;
+    for blocks in 1..=room / block.max(1) {
+        let Some(left) = room.checked_sub(blocks * block) else {
+            break;
+        };
+        let n = (left / per).min(blocks * lanes);
+        if n <= (blocks - 1) * lanes {
+            break;
+        }
+        best = best.max(n);
+    }
+    best
+}
+
+/// The block width and record capacity of one index's list pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Geometry {
+    pub(crate) code_bytes: usize,
+    pub(crate) has_filter: bool,
+    /// Records per block: the widest of 64, 32 and 16 that fits the
+    /// most records on a page.
+    pub(crate) lanes: usize,
+    /// Records per page.
+    pub(crate) capacity: usize,
+}
+
+impl Geometry {
+    pub(crate) fn new(
+        code_bytes: usize,
+        has_filter: bool,
+    ) -> Geometry {
+        Geometry::within(
+            code_bytes,
+            has_filter,
+            metapage::usable_page_bytes(),
+        )
+    }
+
+    /// [`new`](Self::new) for a code width a page can hold: whole
+    /// words, at least one.
+    pub(crate) fn checked(
+        code_bytes: usize,
+        has_filter: bool,
+    ) -> Result<Geometry, String> {
+        if code_bytes == 0
+            || !code_bytes.is_multiple_of(8)
+            || code_bytes > metapage::usable_page_bytes()
+        {
+            return Err(format!(
+                "code width of {code_bytes} bytes is not a whole \
+                 number of words that fits a page"
+            ));
+        }
+        Ok(Geometry::new(code_bytes, has_filter))
+    }
+
+    /// For a page of `usable` contents bytes.
+    pub(crate) fn within(
+        code_bytes: usize,
+        has_filter: bool,
+        usable: usize,
+    ) -> Geometry {
+        let mut best = Geometry {
+            code_bytes,
+            has_filter,
+            lanes: BLOCK_LANES[BLOCK_LANES.len() - 1],
+            capacity: 0,
+        };
+        for lanes in BLOCK_LANES {
+            let capacity =
+                capacity_with(lanes, code_bytes, has_filter, usable);
+            if capacity > best.capacity {
+                best = Geometry {
+                    lanes,
+                    capacity,
+                    ..best
+                };
+            }
+        }
+        best
+    }
+
+    /// Bytes of one block's codes.
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.lanes * self.code_bytes
+    }
+
+    pub(crate) fn blocks(
+        &self,
+        n: usize,
+    ) -> usize {
+        n.div_ceil(self.lanes)
+    }
+
+    /// Byte offsets of the arrays of a page holding `n` records. Each
+    /// array has room for a full page's records, so its offsets
+    /// do not depend on `n` up to the capacity: an append writes one
+    /// slot of each in place ([`append_in_place`]) rather than
+    /// shifting them all.
+    pub(crate) fn layout(
+        &self,
+        n: usize,
+    ) -> ListLayout {
+        let slots = n.max(self.capacity);
+        let codes_off = CODES_OFFSET;
+        let rnorm_off =
+            codes_off + self.blocks(slots) * self.block_bytes();
+        let dot_off = rnorm_off + slots * SCALAR_SIZE;
+        let rc_off = dot_off + slots * SCALAR_SIZE;
+        let pb_off = rc_off + slots * SCALAR_SIZE;
+        let tids_off = pb_off + slots * PB_SIZE;
+        let fvals_off = tids_off + slots * TID_SIZE;
+        let fnulls_off = fvals_off + slots * FILTER_VALUE_SIZE;
+        let end = if n == 0 {
+            LIST_HEADER_SIZE
+        } else if self.has_filter {
+            fnulls_off + slots * FILTER_FLAG_SIZE
+        } else {
+            fvals_off
+        };
+        ListLayout {
+            codes_off,
+            rnorm_off,
+            dot_off,
+            rc_off,
+            pb_off,
+            tids_off,
+            fvals_off,
+            fnulls_off,
+            end,
+        }
+    }
+}
+
+/// Records per list page of an index with these codes.
+pub(crate) fn list_entries_per_page(
+    code_bytes: usize,
+    has_filter: bool,
+) -> usize {
+    Geometry::new(code_bytes, has_filter).capacity
+}
+
+/// List pages for `count` records; 0 for an empty list, whose head is
+/// [`metapage::INVALID_BLOCK`].
+pub(crate) fn list_page_count(
+    count: usize,
+    code_bytes: usize,
+    has_filter: bool,
+) -> usize {
+    if count == 0 {
+        0
+    } else {
+        count.div_ceil(list_entries_per_page(code_bytes, has_filter))
+    }
+}
+
+/// Byte offsets of a list page's arrays, relative to
+/// `PageGetContents`. The filter offsets are backed by bytes only on
+/// a filtered index; `end` is past the last array that exists.
+pub(crate) struct ListLayout {
+    pub(crate) codes_off: usize,
+    pub(crate) rnorm_off: usize,
+    pub(crate) dot_off: usize,
+    pub(crate) rc_off: usize,
+    pub(crate) pb_off: usize,
+    pub(crate) tids_off: usize,
+    pub(crate) fvals_off: usize,
+    pub(crate) fnulls_off: usize,
+    pub(crate) end: usize,
+}
+
+// test seams
+#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+pub(crate) fn list_layout(
+    n_in_page: usize,
+    code_bytes: usize,
+    has_filter: bool,
+) -> ListLayout {
+    Geometry::new(code_bytes, has_filter).layout(n_in_page)
+}
+
+/// `buf[off..off + len]`, or why not.
+fn region(
+    buf: &[u8],
+    off: usize,
+    len: usize,
+) -> Result<&[u8], String> {
+    off.checked_add(len)
+        .and_then(|end| buf.get(off..end))
+        .ok_or_else(|| {
+            format!(
+                "array of {len} bytes at offset {off} runs past the \
+                 page"
+            )
+        })
+}
+
+pub(crate) fn read_u32(
+    buf: &[u8],
+    offset: usize,
+) -> u32 {
+    u32::from_le_bytes(
+        buf[offset..offset + 4]
+            .try_into()
+            .expect("pg_cubelet: page read out of bounds"),
+    )
+}
+
+pub(crate) fn read_u16(
+    buf: &[u8],
+    offset: usize,
+) -> u16 {
+    u16::from_le_bytes(
+        buf[offset..offset + 2]
+            .try_into()
+            .expect("pg_cubelet: page read out of bounds"),
+    )
+}
+
+pub(crate) fn read_f32(
+    buf: &[u8],
+    offset: usize,
+) -> f32 {
+    f32::from_le_bytes(
+        buf[offset..offset + 4]
+            .try_into()
+            .expect("pg_cubelet: page read out of bounds"),
+    )
+}
+
+pub(crate) fn read_i64(
+    buf: &[u8],
+    offset: usize,
+) -> i64 {
+    i64::from_le_bytes(
+        buf[offset..offset + 8]
+            .try_into()
+            .expect("pg_cubelet: page read out of bounds"),
+    )
+}
+
+pub(crate) fn read_u64(
+    buf: &[u8],
+    offset: usize,
+) -> u64 {
+    u64::from_le_bytes(
+        buf[offset..offset + 8]
+            .try_into()
+            .expect("pg_cubelet: page read out of bounds"),
+    )
+}
+
+#[cfg(test)]
+mod tests;

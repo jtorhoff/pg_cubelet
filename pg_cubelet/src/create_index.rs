@@ -9,7 +9,7 @@ use pgrx::{PgRelation, PgSqlErrorCode, prelude::*, spi::Spi};
 use crate::{
     catalog,
     errors::{SqlError, invalid},
-    local::metapage,
+    engine::filter::FilterKind,
 };
 
 fn opclass_for_metric(metric: &str) -> &'static str {
@@ -45,7 +45,7 @@ fn require_filter_column(
             .hint(format!("\\d {table_ident} lists its columns"))
             .raise()
         });
-    if metapage::FilterKind::from_typname(&column_type).is_none() {
+    if FilterKind::from_typname(&column_type).is_none() {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(
@@ -96,7 +96,7 @@ pub(crate) fn create_index(
     let schema = tbl.namespace().to_string();
     let table = tbl.name().to_string();
     let table_ident =
-        pgrx::spi::quote_qualified_identifier(&schema, &table);
+        spi::quote_qualified_identifier(&schema, &table);
 
     let column_type = catalog::column_type(relid, col)
         .unwrap_or_else(|| {
@@ -125,24 +125,18 @@ pub(crate) fn create_index(
         require_filter_column(relid, &display, &table_ident, column);
     }
     let filter_key = filter_column
-        .map(|c| format!(", {}", pgrx::spi::quote_identifier(c)))
+        .map(|c| format!(", {}", spi::quote_identifier(c)))
         .unwrap_or_default();
 
-    let col_ident = pgrx::spi::quote_identifier(col);
+    let col_ident = spi::quote_identifier(col);
     let name = index_name
         .map(str::to_string)
         .unwrap_or_else(|| default_pg_index_name(&table, col));
-    let name_ident = pgrx::spi::quote_identifier(&name);
+    let name_ident = spi::quote_identifier(&name);
 
-    // `tbl` must NOT still be open when the `CREATE INDEX` statement
-    // below runs against the very same relation: Postgres's
-    // `CheckTableNotInUse` refuses `CREATE INDEX`/most DDL on a
-    // relation this session itself still has open (the
-    // `#[pg_extern]`-bound `PgRelation` argument holds it open for as
-    // long as the value lives) — "cannot CREATE INDEX ... because it
-    // is being used by active queries in this session". Every field
-    // this function still needs from `tbl` is already extracted
-    // above; dropping it here releases that hold before the DDL.
+    // `CheckTableNotInUse` refuses DDL on a relation this session
+    // holds open, and the `PgRelation` argument holds it: release it
+    // first.
     drop(tbl);
 
     Spi::run(&format!(

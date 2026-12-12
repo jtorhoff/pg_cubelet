@@ -87,14 +87,8 @@ AS $$MODULE_PATHNAME$$, $$am_handler_wrapper$$;
 
 CREATE ACCESS METHOD cubelet TYPE INDEX HANDLER cubelet._am_handler;
 
--- pg_cubelet::am::install_opclasses
-CREATE FUNCTION cubelet._install_opclasses()
-RETURNS void
-LANGUAGE c
-AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
-
--- pg_cubelet::cubelet::_debug_local_list_pages
-CREATE FUNCTION cubelet._debug_local_list_pages(
+-- pg_cubelet::cubelet::_debug_list_pages
+CREATE FUNCTION cubelet._debug_list_pages(
     index regclass     /* PgRelation */
 )
 RETURNS TABLE (
@@ -106,7 +100,7 @@ RETURNS TABLE (
 )
 RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
-AS $$MODULE_PATHNAME$$, $$_debug_local_list_pages_wrapper$$;
+AS $$MODULE_PATHNAME$$, $$_debug_list_pages_wrapper$$;
 
 -- pg_cubelet::cubelet::create_index
 CREATE FUNCTION cubelet.create_index(
@@ -249,6 +243,12 @@ RETURNS NULL ON NULL INPUT STABLE
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$worker_version_wrapper$$;
 
+-- pg_cubelet::opclass::install_opclasses
+CREATE FUNCTION cubelet._install_opclasses()
+RETURNS void
+LANGUAGE c
+AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
+
 -- requires:
 --   cubelet
 -- The role `cubelet.schedule_maintenance` verified as
@@ -284,8 +284,8 @@ SELECT pg_catalog.pg_extension_config_dump(
 
 -- requires:
 --   cubelet
---   _debug_local_list_pages
-REVOKE execute ON FUNCTION cubelet._debug_local_list_pages(
+--   _debug_list_pages
+REVOKE execute ON FUNCTION cubelet._debug_list_pages(
     regclass
 ) FROM public;
 

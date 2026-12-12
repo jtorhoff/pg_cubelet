@@ -1,45 +1,45 @@
 //! The scan phase of one query, record-major (the page layout before
 //! blocks: one `estimate_bits` call and one candidate push per
-//! record) against the blocked scan (`pg_cubelet/src/local/{pages,
-//! blockscan, kernel, rabitq}.rs`, included verbatim): ns per record
-//! over a probed set of lists. `cargo run --release --bin block_scan
-//! -- [--cpu N] [--quick]` prints Markdown.
+//! record) against the blocked scan (`pg_cubelet/src/engine/`'s
+//! `pages/`, `blockscan`, `kernel`, `rabitq`, included verbatim): ns
+//! per record over a probed set of lists. `cargo run --release --bin
+//! block_scan -- [--cpu N] [--quick]` prints Markdown.
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "."]
-mod local {
+mod engine {
     pub mod metapage {
         pub(crate) fn usable_page_bytes() -> usize {
             8168
         }
         pub(crate) const INVALID_BLOCK: u32 = u32::MAX;
     }
-    #[path = "../../../../../pg_cubelet/src/local/blockscan.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/blockscan.rs"]
     pub mod blockscan;
-    #[path = "../../../../../pg_cubelet/src/local/distance.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
     pub mod distance;
-    #[path = "../../../../../pg_cubelet/src/local/kernel.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/kernel.rs"]
     pub mod kernel;
-    #[path = "../../../../../pg_cubelet/src/local/metric.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/metric.rs"]
     pub mod metric;
-    #[path = "../../../../../pg_cubelet/src/local/pages.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/pages/mod.rs"]
     pub mod pages;
-    #[path = "../../../../../pg_cubelet/src/local/rabitq.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/rabitq.rs"]
     pub mod rabitq;
-    #[path = "../../../../../pg_cubelet/src/local/rng.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/rng.rs"]
     pub mod rng;
-    #[path = "../../../../../pg_cubelet/src/local/rotation.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/rotation.rs"]
     pub mod rotation;
 }
 
-use local::blockscan::{
+use engine::blockscan::{
     CandBuf, Candidate, ScanCounters, Scoring, scan_page,
 };
-use local::kernel::{Isa, Kernel};
-use local::metric::Metric;
-use local::pages::{Geometry, ListBody, ListPage, ListRecord};
-use local::rabitq::{self, QueryPrep};
-use local::rotation::{Rotation, padded_dim};
+use engine::kernel::{Isa, Kernel};
+use engine::metric::Metric;
+use engine::pages::{Geometry, ListBody, ListPage, ListRecord};
+use engine::rabitq::{self, QueryPrep};
+use engine::rotation::{Rotation, padded_dim};
 use std::borrow::Cow;
 use std::hint::black_box;
 use std::time::Instant;

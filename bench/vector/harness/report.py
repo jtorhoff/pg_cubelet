@@ -214,7 +214,7 @@ def render(results: dict) -> str:
         for col, fres in sysres["filtered"].items():
             if fres.get("not_applicable"):
                 # pg_cubelet_native only: this system's index was built with a
-                # DIFFERENT (or no) filter column -- am.rs's ambuild fixes at
+                # DIFFERENT (or no) filter column -- am/mod.rs's ambuild fixes at
                 # most one filter column per index at CREATE INDEX time, so
                 # this filter's equality qual can't be pushed into this
                 # index's scan key at all. See runner.py's per-filter loop.
@@ -251,7 +251,7 @@ def render(results: dict) -> str:
             # columns with blanks: the number is
             # maintenance_seconds_total (vacuum + drop + full rebuild,
             # counted fully), not a vacuum time alone.
-            lines.append("**REINDEX-shaped protocol** (local mode's `aminsert` is a hard-stub ERROR -- "
+            lines.append("**REINDEX-shaped protocol** (written when `aminsert` was a hard-stub ERROR, pre-0.8 -- "
                          "see `churn.py:run_churn_pg_cubelet_native`'s docstring): each cycle's mutations "
                          "only reach the index via a full rebuild, an HONEST comparability "
                          "difference from pgvector's in-place churn above, not a like-for-like one.")

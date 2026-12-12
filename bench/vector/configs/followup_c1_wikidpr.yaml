@@ -54,7 +54,7 @@ systems:
   - name: pnat_f1_rm12
     type: pg_cubelet_native
     skip_unfiltered: true
-    build_params: {seed: 42, k_bits: 1024, rescore_multiplier: 12,
+    build_params: {seed: 42, rescore_multiplier: 12,
                    mode_l_threshold: 0.005, filter_column: filt_correlated_0010_eq}
     sweep_param: scan_fraction
     sweep_values: [0.126, 0.25, 0.5, 1.0]
@@ -64,7 +64,7 @@ systems:
   - name: pnat_f1_rm2
     type: pg_cubelet_native
     skip_unfiltered: true
-    build_params: {seed: 42, k_bits: 1024, rescore_multiplier: 2,
+    build_params: {seed: 42, rescore_multiplier: 2,
                    mode_l_threshold: 0.005, filter_column: filt_correlated_0010_eq}
     sweep_param: scan_fraction
     sweep_values: [0.25, 0.5]

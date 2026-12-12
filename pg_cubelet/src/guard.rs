@@ -1,9 +1,10 @@
 //! Subtransactions around SQL whose ERROR must not take the
 //! surrounding transaction down: `cubelet.reindex_native_indexes`'s
 //! (one index per subtransaction) and the build's read of a
-//! `calibration_queries` table (`local::queries`). [`isolated`]
-//! confines an ERROR to its step; [`rolled_back_caught`] runs one
-//! read, gives its locks back and hands an ERROR back as an answer.
+//! `calibration_queries` table (`crate::calibration_queries`).
+//! [`isolated`] confines an ERROR to its step; [`rolled_back_caught`]
+//! runs one read, gives its locks back and hands an ERROR back as an
+//! answer.
 
 use std::panic::UnwindSafe;
 
