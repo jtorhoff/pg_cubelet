@@ -11,6 +11,10 @@ on:
 permissions:
   issues: write
 
+# Two runs would read the same anchor and report the same range.
+concurrency:
+  group: upstream-watch
+
 jobs:
   report:
     runs-on: ubuntu-latest
@@ -23,10 +27,12 @@ jobs:
     steps:
       - name: Report upstream commits since the last report
         run: |
+          # Newest marker wins; search order isn't guaranteed.
           last=$(gh issue list --label upstream --state all \
-            --author app/github-actions --limit 50 --json body \
-            --jq '[.[].body
-              | capture("<!-- upstream-head: (?<s>[0-9a-f]{40}) -->").s]
+            --app github-actions --limit 50 --json body,createdAt \
+            --jq 'sort_by(.createdAt) | reverse
+              | [.[].body
+                | capture("<!-- upstream-head: (?<s>[0-9a-f]{40}) -->").s]
               | first // empty')
           last=${last:-$BASE}
           branch=$(gh api "repos/$UPSTREAM" --jq .default_branch)
@@ -34,28 +40,36 @@ jobs:
           # Subjects and names go in code spans so @names and #refs
           # in them don't ping people or link to this repo's issues.
           filter=$(cat <<'JQ'
-          def code: "`" + gsub("`"; "'") + "`";
+          # Capped so 200 lines stay under the 65,536 body limit.
+          def code($max):
+            (. // "") | gsub("`"; "'") | .[0:$max]
+            | if test("^\\s*$") then "(none)" else "`" + . + "`" end;
           .commits[]
           | "- [`\(.sha[0:7])`](\(.html_url))"
-            + " \(.commit.message | split("\n")[0] | code)"
-            + " (\(.commit.author.name | code),"
+            + " \(.commit.message | split("\n")[0] | code(120))"
+            + " (\(.commit.author.name | code(40)),"
             + " \(.commit.author.date[0:10]))"
           JQ
           )
-          gh api --paginate --jq "$filter" \
+          if ! gh api --paginate --jq "$filter" \
             "repos/$UPSTREAM/compare/$last...$head?per_page=100" \
-            > commits.md
+            > commits.md; then
+            # Likely an upstream force-push dropped $last.
+            echo "::error::Cannot compare $last...$head; set the" \
+              "upstream-head marker in the newest upstream issue to" \
+              "a sha on upstream $branch."
+            exit 1
+          fi
           n=$(wc -l < commits.md)
           range="${last:0:7}..${head:0:7}"
           compare="https://github.com/$UPSTREAM/compare/$last...$head"
           {
             echo "## $UPSTREAM: $n new commits ($range)"
             echo
-            # Stay under the 65,536-character issue body limit.
-            head -n 300 commits.md
-            if [ "$n" -gt 300 ]; then
+            head -n 200 commits.md
+            if [ "$n" -gt 200 ]; then
               echo
-              echo "First 300 shown; all: $compare"
+              echo "First 200 shown; all: $compare"
             fi
             echo
             echo "<!-- upstream-head: $head -->"
@@ -63,8 +77,9 @@ jobs:
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           if [ "$n" -gt 0 ]; then
             # --label fails on a missing label; create it once.
-            gh label list --limit 1000 --json name --jq '.[].name' \
-              | grep -qx upstream \
+            labels=$(gh label list --limit 1000 --json name \
+              --jq '.[].name')
+            grep -qx upstream <<< "$labels" \
               || gh label create upstream --color 0e8a16 \
                 --description "New commits in pg_pinecone"
             gh issue create \
