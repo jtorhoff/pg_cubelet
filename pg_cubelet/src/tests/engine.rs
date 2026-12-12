@@ -1108,7 +1108,7 @@ fn a_spilled_build_writes_the_pages_a_held_build_does() {
         .expect("digest not NULL")
     };
     let spill_line = "vectors to a temporary file";
-    let per_row = crate::engine::build::held_bytes_per_row(dim);
+    let per_row = crate::engine::build::held_bytes_per_row(dim, 4);
     for columns in [
         "embedding vector_l2_ops",
         "embedding vector_cosine_ops, tenant",
@@ -1201,7 +1201,7 @@ fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
     );
     // 288,000 bytes of vectors; spills at row 501.
-    let per_row = crate::engine::build::held_bytes_per_row(dim);
+    let per_row = crate::engine::build::held_bytes_per_row(dim, 4);
     let with_limit = |limit: &str, f: &mut dyn FnMut()| {
         Spi::run(&format!("SET temp_file_limit = '{limit}'"))
             .expect("set limit");
@@ -1309,7 +1309,7 @@ fn spilled_rows_read_back_across_file_segments() {
     // Row `boundary` straddles the first 1 GB segment's end.
     let boundary = (1usize << 30) / (dim * 4);
     let n = boundary + 3;
-    let mut spool = crate::engine::spill::Spool::new(dim);
+    let mut spool = crate::engine::spill::Spool::new(dim, false);
     spool.spill();
     let row = |i: usize| {
         let mut v = vec![i as f32; dim];

@@ -1,5 +1,7 @@
 //! The build's vectors by row number, so k-means, assignment and
-//! calibration need not hold them all.
+//! calibration need not hold them all. A `halfvec` column's rows are
+//! held as halves ([`Half`]): what they read back as `f32`s is what
+//! the column holds.
 
 #![forbid(unsafe_code)]
 
@@ -69,17 +71,82 @@ pub(crate) fn gather(
     out
 }
 
+/// Bytes of `f32`s a batch of rows held in another form is made into
+/// at once: a batch may hold fewer rows than asked.
+const CONVERTED_BATCH_BYTES: usize = 64 << 20;
+
+/// [`Rows::for_each_batch`] for `rows` rows held in another form:
+/// `fill(first, out)` writes rows `first..` into `out` as `f32`s,
+/// `dim` a row, first to last.
+pub(crate) fn converted_batches(
+    rows: usize,
+    dim: usize,
+    batch: usize,
+    f: &mut dyn FnMut(&[&[f32]]),
+    fill: &mut dyn FnMut(usize, &mut [f32]),
+) {
+    if rows == 0 {
+        return;
+    }
+    let row_bytes = dim * size_of::<f32>();
+    let batch = batch
+        .min(CONVERTED_BATCH_BYTES / row_bytes)
+        .min(rows)
+        .max(1);
+    let mut buf = vec![0.0f32; batch * dim];
+    let mut done = 0;
+    while done < rows {
+        let n = batch.min(rows - done);
+        let out = &mut buf[..n * dim];
+        fill(done, out);
+        let refs: Vec<&[f32]> = out.chunks_exact(dim).collect();
+        f(&refs);
+        done += n;
+    }
+}
+
+/// How the build holds one component.
+pub(crate) trait Component: Copy {
+    fn from_f32(x: f32) -> Self;
+    fn to_f32(self) -> f32;
+}
+
+impl Component for f32 {
+    fn from_f32(x: f32) -> Self {
+        x
+    }
+
+    fn to_f32(self) -> f32 {
+        self
+    }
+}
+
+/// A `halfvec` component's binary16 bits, half an `f32`'s bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Half(pub(crate) u16);
+
+impl Component for Half {
+    /// `x` came from a half ([`crate::vector::f32_to_f16`]).
+    fn from_f32(x: f32) -> Self {
+        Half(crate::vector::f32_to_f16(x))
+    }
+
+    fn to_f32(self) -> f32 {
+        crate::vector::f16_to_f32(self.0)
+    }
+}
+
 /// Rows in fixed-size chunks: growing copies at most the first
 /// chunk, unlike one `Vec`.
-pub(crate) struct ChunkedRows {
+pub(crate) struct ChunkedRows<C = f32> {
     dim: usize,
     rows: usize,
-    chunks: Vec<Vec<f32>>,
+    chunks: Vec<Vec<C>>,
 }
 
 const CHUNK_ROWS: usize = 4096;
 
-impl ChunkedRows {
+impl<C: Component> ChunkedRows<C> {
     pub(crate) fn new(dim: usize) -> Self {
         Self {
             dim,
@@ -105,16 +172,67 @@ impl ChunkedRows {
         self.chunks
             .last_mut()
             .expect("a chunk was just pushed")
-            .extend_from_slice(vector);
+            .extend(vector.iter().map(|&x| C::from_f32(x)));
         self.rows += 1;
     }
 
+    fn held(
+        &self,
+        row: usize,
+    ) -> &[C] {
+        let at = (row % CHUNK_ROWS) * self.dim;
+        &self.chunks[row / CHUNK_ROWS][at..at + self.dim]
+    }
+}
+
+impl ChunkedRows {
     pub(crate) fn row(
         &self,
         row: usize,
     ) -> &[f32] {
-        let at = (row % CHUNK_ROWS) * self.dim;
-        &self.chunks[row / CHUNK_ROWS][at..at + self.dim]
+        self.held(row)
+    }
+}
+
+impl Rows for ChunkedRows<Half> {
+    fn len(&self) -> usize {
+        self.rows
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn read(
+        &self,
+        row: usize,
+        out: &mut Vec<f32>,
+    ) {
+        out.clear();
+        out.extend(self.held(row).iter().map(|h| h.to_f32()));
+    }
+
+    fn for_each_batch(
+        &self,
+        batch: usize,
+        f: &mut dyn FnMut(&[&[f32]]),
+    ) {
+        converted_batches(
+            self.rows,
+            self.dim,
+            batch,
+            f,
+            &mut |first, out| {
+                for (i, row) in
+                    out.chunks_exact_mut(self.dim).enumerate()
+                {
+                    let held = self.held(first + i);
+                    for (x, h) in row.iter_mut().zip(held) {
+                        *x = h.to_f32();
+                    }
+                }
+            },
+        );
     }
 }
 
@@ -172,6 +290,32 @@ mod tests {
             [7.0, -7.0, 2.0, -2.0, 9.0, -9.0, 2.0, -2.0]
         );
         assert!(gather(&refs, &[]).is_empty());
+    }
+
+    #[test]
+    fn halves_read_back_as_the_f32s_pushed() {
+        let dim = 3;
+        let n = CHUNK_ROWS + 7;
+        // Values a half holds exactly.
+        let row = |i: usize| [i as f32, -0.5, 2f32.powi(-20)];
+        let mut halves = ChunkedRows::<Half>::new(dim);
+        for i in 0..n {
+            halves.push(&row(i % 2048));
+        }
+        let mut out = Vec::new();
+        halves.read(CHUNK_ROWS + 3, &mut out);
+        assert_eq!(out, row((CHUNK_ROWS + 3) % 2048));
+        for batch in [1, 1000, n + 1] {
+            let mut seen = 0;
+            halves.for_each_batch(batch, &mut |b| {
+                assert!(b.len() <= batch);
+                for v in b {
+                    assert_eq!(*v, row(seen % 2048));
+                    seen += 1;
+                }
+            });
+            assert_eq!(seen, n, "batch {batch}");
+        }
     }
 
     #[test]

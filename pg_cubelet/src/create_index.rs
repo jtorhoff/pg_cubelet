@@ -12,11 +12,15 @@ use crate::{
     engine::filter::FilterKind,
 };
 
-fn opclass_for_metric(metric: &str) -> &'static str {
+/// The opclass for `metric` on a column of pgvector type `ty`.
+fn opclass_for_metric(
+    metric: &str,
+    ty: &str,
+) -> &'static str {
     match metric {
-        "cosine" => "vector_cosine_ops",
-        "l2" => "vector_l2_ops",
-        "ip" => "vector_ip_ops",
+        "cosine" | "l2" | "ip" => {
+            crate::opclass::vector_opclass(ty, metric)
+        }
         other => invalid(format!(
             "cubelet.create_index: metric '{other}' is not supported"
         ))
@@ -90,7 +94,8 @@ pub(crate) fn create_index(
     index_name: Option<&str>,
     filter_column: Option<&str>,
 ) {
-    let opclass = opclass_for_metric(metric);
+    // Before the column's checks: the metric's error comes first.
+    opclass_for_metric(metric, "vector");
     let relid = tbl.oid();
     let display = catalog::display_name(&tbl);
     let schema = tbl.namespace().to_string();
@@ -110,17 +115,19 @@ pub(crate) fn create_index(
             .hint(format!("\\d {table_ident} lists its columns"))
             .raise()
         });
-    if column_type != "vector" {
+    if crate::build_checks::component_bytes(&column_type).is_none() {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "cubelet.create_index: column \"{col}\" of \
-                 {display} has type {column_type}, not vector"
+                 {display} has type {column_type}, not vector or \
+                 halfvec"
             ),
         )
-        .hint("pass a vector(n) column")
+        .hint("pass a vector(n) or halfvec(n) column")
         .raise();
     }
+    let opclass = opclass_for_metric(metric, &column_type);
     if let Some(column) = filter_column {
         require_filter_column(relid, &display, &table_ident, column);
     }

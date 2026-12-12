@@ -272,18 +272,21 @@ const NO_SPILL_HINT: &str = "temp_file_limit is too small for the \
 fn spill_fits(
     rows_seen: usize,
     estimated_rows: f64,
-    dim: usize,
+    row_bytes: usize,
 ) -> bool {
     let rows = (estimated_rows.max(0.0) as u64).max(rows_seen as u64);
-    crate::pg::temp_file_limit_bytes().is_none_or(|limit| {
-        rows * (dim * size_of::<f32>()) as u64 <= limit
-    })
+    crate::pg::temp_file_limit_bytes()
+        .is_none_or(|limit| rows * row_bytes as u64 <= limit)
 }
 
 /// What the build holds for one row by the time its pages are
-/// written: the vector, then [`kept_bytes_per_row`].
-pub(crate) fn held_bytes_per_row(dim: usize) -> u64 {
-    (dim * size_of::<f32>()) as u64 + kept_bytes_per_row(dim)
+/// written: the vector, `component_bytes` a component (4, or 2 for a
+/// `halfvec` column), then [`kept_bytes_per_row`].
+pub(crate) fn held_bytes_per_row(
+    dim: usize,
+    component_bytes: usize,
+) -> u64 {
+    (dim * component_bytes) as u64 + kept_bytes_per_row(dim)
 }
 
 /// What the build holds for one row with the vectors spilled: its
@@ -439,6 +442,7 @@ pub(crate) unsafe fn build_index(
     index_info: *mut pg_sys::IndexInfo,
     heap_attnum: i16,
     dim: u32,
+    half: bool,
     metric: Metric,
     opts: &Options,
     filter: Option<FilterSpec>,
@@ -480,9 +484,10 @@ pub(crate) unsafe fn build_index(
     let filter_kind = filter.as_ref().map(|f| f.kind);
     let mut phases = Phases::start();
     let mut collected = Vec::new();
-    let mut vectors = Spool::new(dim as usize);
+    let mut vectors = Spool::new(dim as usize, half);
     let mut budget = MemoryBudget::new();
-    let mut row_bytes = held_bytes_per_row(dim as usize);
+    let mut row_bytes =
+        held_bytes_per_row(dim as usize, vectors.component_bytes());
     // SAFETY: what `ambuild` was handed.
     unsafe {
         super::heap::build_scan(
@@ -516,7 +521,7 @@ pub(crate) unsafe fn build_index(
                     && !spill_fits(
                         collected.len(),
                         estimated_rows,
-                        dim as usize,
+                        dim as usize * vectors.component_bytes(),
                     )
                 {
                     budget.notice_over(&at(), NO_SPILL_HINT);
@@ -1264,7 +1269,7 @@ mod tests {
     #[test]
     fn a_row_holds_its_vector_record_code_and_assignment() {
         let dim = 768;
-        let held = held_bytes_per_row(dim) as usize;
+        let held = held_bytes_per_row(dim, 4) as usize;
         let floats = dim * 4;
         let code = pages::code_bytes(dim);
         assert_eq!(
@@ -1275,6 +1280,8 @@ mod tests {
         assert_eq!(held, 3_204);
         assert_eq!(held - floats, kept_bytes_per_row(dim) as usize);
         assert_eq!(kept_bytes_per_row(dim), 132);
+        // A halfvec(768) column's.
+        assert_eq!(held_bytes_per_row(dim, 2), 1_668);
     }
 
     #[test]

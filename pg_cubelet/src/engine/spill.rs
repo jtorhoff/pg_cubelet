@@ -1,11 +1,12 @@
 //! The build's vectors, in memory until they pass its memory budget,
-//! then in a temporary file ([`Spool::spill`]): `dim` native `f32`s
-//! per row in row order, so row `r` starts at byte `r * dim * 4`.
-//! `Drop` deletes the file; after an error, Postgres does at
-//! transaction end. `temp_tablespaces` and `temp_file_limit` apply:
-//! a write either stops is raised naming what to change
-//! ([`guarded`]). Both forms read back the same rows, so a spilled
-//! build writes the same bytes.
+//! then in a temporary file ([`Spool::spill`]): `dim` native
+//! components per row in row order, `f32`s or a `halfvec`'s halves,
+//! so row `r` starts at byte `r * dim * component bytes`. `Drop`
+//! deletes the file; after an error, Postgres does at transaction
+//! end. `temp_tablespaces` and `temp_file_limit` apply: a write
+//! either stops is raised naming what to change ([`guarded`]). Every
+//! form reads back the same rows, so a spilled build writes the same
+//! bytes.
 
 use std::panic::AssertUnwindSafe;
 
@@ -13,23 +14,39 @@ use pgrx::{
     PgSqlErrorCode, PgTryBuilder, pg_sys, pg_sys::panic::CaughtError,
 };
 
-use super::rows::{ChunkedRows, Rows, gather};
-
-/// Bytes a spilled batch reads at once: a batch of
-/// [`Rows::for_each_batch`] may hold fewer rows than asked.
-const SPILL_BATCH_BYTES: usize = 64 << 20;
+use super::rows::{
+    ChunkedRows, Component, Half, Rows, converted_batches, gather,
+};
 
 /// `<stdio.h>`'s, 0 wherever Postgres runs; `pg_sys` lacks it.
 const SEEK_SET: i32 = 0;
 
 pub(crate) enum Spool {
     Memory(ChunkedRows),
+    Halves(ChunkedRows<Half>),
     Spilled(SpilledRows),
 }
 
 impl Spool {
-    pub(crate) fn new(dim: usize) -> Self {
-        Spool::Memory(ChunkedRows::new(dim))
+    /// `half`: the rows are a `halfvec` column's, held as halves.
+    pub(crate) fn new(
+        dim: usize,
+        half: bool,
+    ) -> Self {
+        if half {
+            Spool::Halves(ChunkedRows::new(dim))
+        } else {
+            Spool::Memory(ChunkedRows::new(dim))
+        }
+    }
+
+    /// Bytes a row's vector takes here.
+    pub(crate) fn component_bytes(&self) -> usize {
+        match self {
+            Spool::Memory(_) => size_of::<f32>(),
+            Spool::Halves(_) => size_of::<Half>(),
+            Spool::Spilled(rows) => rows.component_bytes(),
+        }
     }
 
     pub(crate) fn push(
@@ -38,6 +55,7 @@ impl Spool {
     ) {
         match self {
             Spool::Memory(rows) => rows.push(vector),
+            Spool::Halves(rows) => rows.push(vector),
             Spool::Spilled(rows) => rows.push(vector),
         }
     }
@@ -47,7 +65,7 @@ impl Spool {
     }
 
     /// `rows`' vectors in `rows`' order: borrowed from memory, or
-    /// read from the file into `held`.
+    /// read into `held`.
     pub(crate) fn rows_of<'a>(
         &'a self,
         rows: &[usize],
@@ -57,7 +75,7 @@ impl Spool {
             Spool::Memory(m) => {
                 rows.iter().map(|&r| m.row(r)).collect()
             }
-            Spool::Spilled(_) => {
+            Spool::Halves(_) | Spool::Spilled(_) => {
                 *held = gather(self, rows);
                 held.chunks_exact(self.dim()).collect()
             }
@@ -67,12 +85,13 @@ impl Spool {
     /// Moves the rows held so far to a temporary file, where later
     /// rows go too.
     pub(crate) fn spill(&mut self) {
-        let Spool::Memory(held) = self else {
+        if self.is_spilled() {
             return;
-        };
-        let mut file = SpilledRows::create(held.dim());
+        }
+        let half = matches!(self, Spool::Halves(_));
+        let mut file = SpilledRows::create(self.dim(), half);
         // The copy can be the whole budget: let a cancel in.
-        held.for_each_batch(4096, &mut |batch| {
+        self.for_each_batch(4096, &mut |batch| {
             for row in batch {
                 file.push(row);
             }
@@ -95,6 +114,7 @@ impl Rows for Spool {
     fn len(&self) -> usize {
         match self {
             Spool::Memory(rows) => rows.len(),
+            Spool::Halves(rows) => rows.len(),
             Spool::Spilled(rows) => rows.rows,
         }
     }
@@ -102,6 +122,7 @@ impl Rows for Spool {
     fn dim(&self) -> usize {
         match self {
             Spool::Memory(rows) => rows.dim(),
+            Spool::Halves(rows) => rows.dim(),
             Spool::Spilled(rows) => rows.dim,
         }
     }
@@ -113,6 +134,7 @@ impl Rows for Spool {
     ) {
         match self {
             Spool::Memory(rows) => rows.read(row, out),
+            Spool::Halves(rows) => rows.read(row, out),
             Spool::Spilled(rows) => rows.read(row, out),
         }
     }
@@ -124,6 +146,7 @@ impl Rows for Spool {
     ) {
         match self {
             Spool::Memory(rows) => rows.for_each_batch(batch, f),
+            Spool::Halves(rows) => rows.for_each_batch(batch, f),
             Spool::Spilled(rows) => rows.for_each_batch(batch, f),
         }
     }
@@ -137,17 +160,38 @@ pub(crate) struct SpilledRows {
     file: *mut pg_sys::BufFile,
     dim: usize,
     rows: usize,
+    /// Halves, not `f32`s.
+    half: bool,
+    /// A row's halves on their way to the file.
+    halves: Vec<u16>,
 }
 
 impl SpilledRows {
-    fn create(dim: usize) -> Self {
+    fn create(
+        dim: usize,
+        half: bool,
+    ) -> Self {
         debug_assert!(dim > 0);
         // SAFETY: a plain temporary file; `false`: deleted at
         // transaction end, by the abort too. It lives in the current
         // memory context and resource owner, the build's: `spill`
         // runs in the heap scan's callback, which switches neither.
         let file = unsafe { pg_sys::BufFileCreateTemp(false) };
-        SpilledRows { file, dim, rows: 0 }
+        SpilledRows {
+            file,
+            dim,
+            rows: 0,
+            half,
+            halves: Vec::new(),
+        }
+    }
+
+    fn component_bytes(&self) -> usize {
+        if self.half {
+            size_of::<Half>()
+        } else {
+            size_of::<f32>()
+        }
     }
 
     fn push(
@@ -158,17 +202,14 @@ impl SpilledRows {
         // After a read the position is mid-file. In the buffer, as
         // while writing, the seek moves nothing.
         self.seek(self.rows);
-        guarded(|| {
-            // SAFETY: an open file (`create`); the bytes are
-            // `vector`'s. A write that fails raises.
-            unsafe {
-                pg_sys::BufFileWrite(
-                    self.file,
-                    vector.as_ptr().cast(),
-                    size_of_val(vector),
-                );
-            }
-        });
+        if self.half {
+            self.halves.clear();
+            self.halves
+                .extend(vector.iter().map(|&x| Half::from_f32(x).0));
+            guarded(|| write(self.file, &self.halves));
+        } else {
+            guarded(|| write(self.file, vector));
+        }
         self.rows += 1;
     }
 
@@ -191,7 +232,7 @@ impl SpilledRows {
         &self,
         row: usize,
     ) {
-        let at = row * self.dim * size_of::<f32>();
+        let at = row * self.dim * self.component_bytes();
         // SAFETY: an open file (`create`). File 0 with the whole
         // offset: `BufFileSeek` carries it into later segments.
         let failed = unsafe {
@@ -217,14 +258,14 @@ impl SpilledRows {
         &self,
         out: &mut [f32],
     ) {
-        // SAFETY: an open file (`create`) and `out`'s own bytes; a
-        // short read raises.
-        unsafe {
-            pg_sys::BufFileReadExact(
-                self.file,
-                out.as_mut_ptr().cast(),
-                size_of_val(out),
-            );
+        if self.half {
+            let mut halves = vec![0u16; out.len()];
+            read_exact(self.file, &mut halves);
+            for (x, &h) in out.iter_mut().zip(&halves) {
+                *x = Half(h).to_f32();
+            }
+        } else {
+            read_exact(self.file, out);
         }
     }
 
@@ -245,34 +286,58 @@ impl SpilledRows {
         batch: usize,
         f: &mut dyn FnMut(&[&[f32]]),
     ) {
-        if self.rows == 0 {
-            return;
-        }
-        let row_bytes = self.dim * size_of::<f32>();
-        let batch = batch
-            .min(SPILL_BATCH_BYTES / row_bytes)
-            .min(self.rows)
-            .max(1);
-        let mut buf = vec![0.0f32; batch * self.dim];
-        let mut done = 0;
-        while done < self.rows {
-            let n = batch.min(self.rows - done);
-            let rows = &mut buf[..n * self.dim];
-            // `f` may read too. In the buffer the seek moves nothing.
-            self.seek(done);
-            self.read_next(rows);
-            let refs: Vec<&[f32]> =
-                rows.chunks_exact(self.dim).collect();
-            f(&refs);
-            done += n;
-        }
+        // `f` may push or read: seek to each batch's first row.
+        converted_batches(
+            self.rows,
+            self.dim,
+            batch,
+            f,
+            &mut |first, out| {
+                self.seek(first);
+                self.read_next(out);
+            },
+        );
     }
 }
 
-/// Runs `write`, a write to the build's file. The ERROR a full disk
-/// (53100) or `temp_file_limit` (53400) raises there comes out with
-/// its code and detail and a hint naming what to change; any other
-/// passes unchanged.
+/// A number every bit pattern of its size is one of.
+trait Plain: Copy {}
+impl Plain for f32 {}
+impl Plain for u16 {}
+
+/// Appends `values`' bytes to `file`.
+fn write<T: Plain>(
+    file: *mut pg_sys::BufFile,
+    values: &[T],
+) {
+    // SAFETY: an open file (`SpilledRows::create`); the bytes are
+    // `values`' own. A write that fails raises.
+    unsafe {
+        pg_sys::BufFileWrite(
+            file,
+            values.as_ptr().cast(),
+            size_of_val(values),
+        );
+    }
+}
+
+/// Fills `out` from `file`'s next bytes.
+fn read_exact<T: Plain>(
+    file: *mut pg_sys::BufFile,
+    out: &mut [T],
+) {
+    // SAFETY: an open file (`SpilledRows::create`); `out`'s own
+    // bytes, which any bytes make a `T` of (`Plain`). A short read
+    // raises.
+    unsafe {
+        pg_sys::BufFileReadExact(
+            file,
+            out.as_mut_ptr().cast(),
+            size_of_val(out),
+        );
+    }
+}
+
 fn guarded(write: impl FnOnce()) {
     PgTryBuilder::new(AssertUnwindSafe(write))
         .catch_when(PgSqlErrorCode::ERRCODE_DISK_FULL, spill_stopped)
@@ -295,8 +360,8 @@ fn spill_stopped(caught: CaughtError) {
          a larger disk; then run the CREATE INDEX or REINDEX again"
     } else {
         "SET temp_file_limit = -1 (superuser), or to more than the \
-         file needs (4 x dimensions bytes a row); then run the \
-         CREATE INDEX or REINDEX again"
+         file needs (4 x dimensions bytes a row, 2 for halfvec); \
+         then run the CREATE INDEX or REINDEX again"
     };
     let mut error = crate::errors::SqlError::new(
         code,

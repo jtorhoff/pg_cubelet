@@ -138,6 +138,7 @@ unsafe extern "C-unwind" fn ambuild(
                 index_info,
                 checked.attnum,
                 checked.dimension,
+                checked.component_bytes == 2,
                 checked.metric,
                 &opts,
                 checked.filter,

@@ -5,6 +5,11 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
+  `halfvec` (0.7.0 on), and `cubelet.create_index` picks them for a `halfvec` column. The index is the one a
+  `vector` column of the same values gets; the build holds the halves at 2 bytes a component (1.7 GB a
+  million rows at 768-d, against 3.2 GB). `cubelet.doctor()` warns when pgvector has `halfvec` but the
+  opclasses do not: run `SELECT cubelet._install_opclasses()`.
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the

@@ -11,7 +11,9 @@ use pgrx::{
 
 use crate::catalog;
 
-/// Creates the AM-scoped `vector_{cosine,l2,ip}_ops` opclasses, plus
+/// Creates the AM-scoped `vector_{cosine,l2,ip}_ops` opclasses, the
+/// `halfvec_{cosine,l2,ip}_ops` ones where pgvector has `halfvec`
+/// (0.7.0 on: [`halfvec_type`]), plus
 /// the DEFAULT equality opclasses for the one optional FILTER key
 /// column a composite `USING cubelet (embedding <opclass>,
 /// tenant_id)` index carries: `int2_ops`/`int4_ops`/`int8_ops` (one
@@ -65,18 +67,20 @@ fn install_opclasses() {
         );
         return;
     };
-    let vector_type =
-        quote_qualified_identifier(ns.as_str(), "vector");
     let ns_ident = quote_identifier(&ns);
-
-    for (opclass, op) in [
-        ("vector_cosine_ops", "<=>"),
-        ("vector_l2_ops", "<->"),
-        ("vector_ip_ops", "<#>"),
-    ] {
+    let mut types = vec!["vector"];
+    if halfvec_type(&ns) {
+        types.push("halfvec");
+    }
+    for (ty, metric, op) in types.into_iter().flat_map(|ty| {
+        [("cosine", "<=>"), ("l2", "<->"), ("ip", "<#>")]
+            .map(|(metric, op)| (ty, metric, op))
+    }) {
+        let opclass = vector_opclass(ty, metric);
         if opclass_exists(opclass) {
             continue;
         }
+        let vector_type = quote_qualified_identifier(ns.as_str(), ty);
         Spi::run(&format!(
             "CREATE OPERATOR CLASS {opclass} FOR TYPE {vector_type} \
              USING cubelet AS OPERATOR 1 {ns_ident}.{op} \
@@ -160,6 +164,34 @@ fn install_opclasses() {
         made.push("text_ops");
     }
     join_extension(&made);
+}
+
+/// The opclass for `metric` (`cosine`, `l2` or `ip`) on `ty`
+/// (`vector` or `halfvec`).
+pub(crate) fn vector_opclass(
+    ty: &str,
+    metric: &str,
+) -> &'static str {
+    match (ty, metric) {
+        ("vector", "cosine") => "vector_cosine_ops",
+        ("vector", "l2") => "vector_l2_ops",
+        ("vector", "ip") => "vector_ip_ops",
+        ("halfvec", "cosine") => "halfvec_cosine_ops",
+        ("halfvec", "l2") => "halfvec_l2_ops",
+        ("halfvec", "ip") => "halfvec_ip_ops",
+        // internal
+        _ => error!("pg_cubelet: no opclass for {metric} on {ty}"),
+    }
+}
+
+/// Whether pgvector, installed in `ns`, has `halfvec` (0.7.0 on).
+pub(crate) fn halfvec_type(ns: &str) -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT pg_catalog.to_regtype($1) IS NOT NULL",
+        &[quote_qualified_identifier(ns, "halfvec").into()],
+    )
+    .expect("pg_cubelet: halfvec type lookup failed")
+    .unwrap_or(false)
 }
 
 fn opclass_exists(name: &str) -> bool {
