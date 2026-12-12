@@ -79,7 +79,7 @@ $S hv1m $P hv_1m                   # halfvec_1m.yaml: 2.5 to 3 h, an estimate
 
 ## Filtered halfvec session
 
-`configs/halfvec_filtered_1m_0.10.yaml` (the 1% and 10% filtered cells of the 0.10.0 release with pgvector's FP16 expression index added) (the 2026-10-22 run used PostgreSQL 18 and the 0.10.0 tarballs). Facts: `BOX-2026-10-22-hvfilt.md`; results: `../REPORT-halfvec-filtered.md`.
+`configs/halfvec_filtered_1m_0.10.yaml` (the 1% and 10% filtered cells of the 0.10.0 release with pgvector's FP16 expression index added; the 2026-10-22 run used PostgreSQL 18 and the 0.10.0 tarballs). Facts: `BOX-2026-10-22-hvfilt.md`; results: `../REPORT-halfvec-filtered.md`.
 
 ```
 # a pg19 pg_cubelet tarball (see install-pg_cubelet.sh)
