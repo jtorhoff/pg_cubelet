@@ -39,6 +39,20 @@ pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
     unsafe { pg_sys::ReindexIsProcessingIndex(index) }
 }
 
+/// `shared_buffers`, in bytes.
+pub(crate) fn shared_buffers_bytes() -> u64 {
+    // SAFETY: reads a backend global (buffers).
+    let buffers = unsafe { pg_sys::NBuffers };
+    buffers as u64 * pg_sys::BLCKSZ as u64
+}
+
+/// `maintenance_work_mem`, in bytes.
+pub(crate) fn maintenance_work_mem_bytes() -> u64 {
+    // SAFETY: reads a backend global (kB).
+    let kb = unsafe { pg_sys::maintenance_work_mem };
+    kb as u64 * 1024
+}
+
 /// [`index_table`], `None` for an OID that is not an index.
 pub(crate) fn try_index_table(
     index: pg_sys::Oid
@@ -139,9 +153,15 @@ pub(crate) struct Attribute {
     pub(crate) storage: char,
 }
 
+/// A `c_char` as its byte: `c_char` is `i8` on x86_64 and `u8` on
+/// aarch64-linux, where an `as u8` is a no-op clippy refuses.
+pub(crate) fn char_byte(c: std::ffi::c_char) -> u8 {
+    c.to_ne_bytes()[0]
+}
+
 /// A `NameData` as text.
 fn name_of(name: &pg_sys::NameData) -> String {
-    let bytes = name.data.map(|c| c as u8);
+    let bytes = name.data.map(char_byte);
     std::ffi::CStr::from_bytes_until_nul(&bytes)
         .expect("pg_cubelet: a NameData is NUL-terminated") // internal
         .to_string_lossy()
@@ -172,7 +192,7 @@ unsafe fn attribute_of(
                     attnum: form.attnum,
                     type_oid: form.atttypid,
                     typmod: form.atttypmod,
-                    storage: form.attstorage as u8 as char,
+                    storage: char_byte(form.attstorage).into(),
                 }
             });
         pg_sys::ReleaseSysCache(tuple);
@@ -341,7 +361,8 @@ pub(crate) fn can_select(relid: pg_sys::Oid) -> Option<bool> {
 /// The `relkind` of `relid` (`'\0'` if none).
 pub(crate) fn relation_kind(relid: pg_sys::Oid) -> char {
     // SAFETY: a syscache lookup by OID.
-    unsafe { pg_sys::get_rel_relkind(relid) as u8 as char }
+    let kind = unsafe { pg_sys::get_rel_relkind(relid) };
+    char_byte(kind).into()
 }
 
 /// Takes `lock` on `relid` if it is free now (to the end of the

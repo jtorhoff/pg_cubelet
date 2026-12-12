@@ -23,6 +23,7 @@ use super::{
     metric::{Metric, exact_distance},
     rng::{SplitMix64, domain},
     rotation::Rotation,
+    rows::Rows,
     scan::Scorer,
 };
 
@@ -108,7 +109,7 @@ pub(crate) struct Built<'a> {
     pub(crate) metric: Metric,
     pub(crate) seed: u64,
     pub(crate) kernel: Kernel,
-    pub(crate) vectors: &'a [&'a [f32]],
+    pub(crate) vectors: &'a dyn Rows,
     pub(crate) centroids: &'a [Vec<f32>],
     pub(crate) lists: &'a [Vec<u32>],
     /// `code_bytes` per row, little-endian words, in row order.
@@ -453,6 +454,7 @@ pub(crate) struct Query<'a> {
     pub(crate) leave_out: Option<u32>,
 }
 
+#[cfg(test)]
 pub(crate) fn sample_queries<'a>(
     vectors: &[&'a [f32]],
     sample: &[u32],
@@ -469,41 +471,81 @@ pub(crate) fn sample_queries<'a>(
 /// Per query: every row but its `leave_out` within its tenth-smallest
 /// distance (ties included), ascending.
 pub(crate) fn exact_neighbours_of(
-    vectors: &[&[f32]],
+    vectors: &dyn Rows,
     metric: Metric,
     queries: &[Query],
     workers: usize,
     interrupt: &dyn Fn(),
 ) -> Vec<Vec<u32>> {
-    let scan = |rows: std::ops::Range<usize>| -> Vec<Nearest> {
-        let mut local = vec![Nearest::default(); queries.len()];
-        for row in rows {
-            let v = vectors[row];
-            for (nearest, query) in local.iter_mut().zip(queries) {
-                if query.leave_out != Some(row as u32) {
-                    nearest.offer(
-                        exact_distance(metric, query.vector, v),
-                        row as u32,
-                    );
+    let mut pass = ExactPass::new(metric, queries, workers);
+    vectors.for_each_batch(TRUTH_ROUND_ROWS, &mut |batch| {
+        pass.feed(batch);
+        interrupt();
+    });
+    pass.finish()
+}
+
+/// [`exact_neighbours_of`] over rows fed in batches, numbered in the
+/// order fed, so a build can stream them instead of holding them
+/// all. Any batching gives the same answer: [`Nearest`] keeps the
+/// top rows by a total order.
+pub(crate) struct ExactPass<'a> {
+    metric: Metric,
+    queries: &'a [Query<'a>],
+    workers: usize,
+    total: Vec<Nearest>,
+    next_row: u32,
+}
+
+impl<'a> ExactPass<'a> {
+    pub(crate) fn new(
+        metric: Metric,
+        queries: &'a [Query<'a>],
+        workers: usize,
+    ) -> Self {
+        Self {
+            metric,
+            queries,
+            workers,
+            total: vec![Nearest::default(); queries.len()],
+            next_row: 0,
+        }
+    }
+
+    pub(crate) fn feed(
+        &mut self,
+        batch: &[&[f32]],
+    ) {
+        let (metric, queries, first) =
+            (self.metric, self.queries, self.next_row as usize);
+        let scan = |rows: std::ops::Range<usize>| -> Vec<Nearest> {
+            let mut local = vec![Nearest::default(); queries.len()];
+            for i in rows {
+                let (v, row) = (batch[i], (first + i) as u32);
+                for (nearest, query) in local.iter_mut().zip(queries)
+                {
+                    if query.leave_out != Some(row) {
+                        nearest.offer(
+                            exact_distance(metric, query.vector, v),
+                            row,
+                        );
+                    }
                 }
             }
-        }
-        local
-    };
-    let mut total = vec![Nearest::default(); queries.len()];
-    for start in (0..vectors.len()).step_by(TRUTH_ROUND_ROWS) {
-        let end = (start + TRUTH_ROUND_ROWS).min(vectors.len());
-        let parts: Vec<Vec<Nearest>> = if workers <= 1 {
-            vec![scan(start..end)]
+            local
+        };
+        let len = batch.len();
+        let parts: Vec<Vec<Nearest>> = if self.workers <= 1 {
+            vec![scan(0..len)]
         } else {
-            let share = (end - start).div_ceil(workers).max(1);
+            let share = len.div_ceil(self.workers).max(1);
             thread::scope(|scope| {
-                let handles: Vec<_> = (start..end)
+                let handles: Vec<_> = (0..len)
                     .step_by(share)
                     .map(|from| {
                         let scan = &scan;
                         scope.spawn(move || {
-                            scan(from..(from + share).min(end))
+                            scan(from..(from + share).min(len))
                         })
                     })
                     .collect();
@@ -518,13 +560,16 @@ pub(crate) fn exact_neighbours_of(
             })
         };
         for part in &parts {
-            for (all, one) in total.iter_mut().zip(part) {
+            for (all, one) in self.total.iter_mut().zip(part) {
                 all.merge(one);
             }
         }
-        interrupt();
+        self.next_row += len as u32;
     }
-    total.iter().map(Nearest::neighbours).collect()
+
+    pub(crate) fn finish(self) -> Vec<Vec<u32>> {
+        self.total.iter().map(Nearest::neighbours).collect()
+    }
 }
 
 /// What a scan reads, regrouped by list: the build's per-row arrays
@@ -545,8 +590,7 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(built: &'a Built<'a>) -> Engine<'a> {
-        let rotation =
-            Rotation::new(built.seed, built.vectors[0].len());
+        let rotation = Rotation::new(built.seed, built.vectors.dim());
         let words_per_code = rotation.padded() / 64;
         let total: usize = built.lists.iter().map(Vec::len).sum();
         let mut engine = Engine {
@@ -854,7 +898,22 @@ pub(crate) fn calibrate(
         return None;
     }
     let sample = sample_rows(rows, sample_size(rows), built.seed);
-    let queries = sample_queries(built.vectors, &sample);
+    let vectors: Vec<Vec<f32>> = sample
+        .iter()
+        .map(|&row| {
+            let mut v = Vec::new();
+            built.vectors.read(row as usize, &mut v);
+            v
+        })
+        .collect();
+    let queries: Vec<Query> = sample
+        .iter()
+        .zip(&vectors)
+        .map(|(&row, vector)| Query {
+            vector,
+            leave_out: Some(row),
+        })
+        .collect();
     Some(calibrate_queries(built, settings, &queries, interrupt))
 }
 

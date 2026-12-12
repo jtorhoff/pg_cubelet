@@ -33,18 +33,23 @@ jobs:
       # Advisories, licenses, sources and bans; policy lives in deny.toml.
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
+  # The arm64 leg runs the NEON kernels; nothing else tests them on Linux.
   pgrx-tests:
-    name: pgrx-tests-pg${{ matrix.pg }}
-    runs-on: ubuntu-latest
+    name: pgrx-tests-pg${{ matrix.pg }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         pg: [19]
+        arch: [x86_64]
+        include:
+          - pg: 19
+            arch: arm64
     steps:
       - uses: actions/checkout@v7
       - name: Runner CPU
         run: |
-          grep -m1 'model name' /proc/cpuinfo
+          lscpu | grep -E '^(Architecture|Model name|Flags)'
           grep -o -m1 avx512vpopcntdq /proc/cpuinfo || echo 'no avx512vpopcntdq'
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -68,12 +73,13 @@ jobs:
       - name: Install pgvector
         run: sudo ./scripts/install-pgvector.sh "$PG_CONFIG"
 
+      # Keyed by arch too: an x86_64 cargo-pgrx restored on the arm64 runner won't execute.
       - name: Cache cargo-pgrx
         id: cargo-pgrx-cache
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-0.20.1-${{ runner.os }}
+          key: cargo-pgrx-0.20.1-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install cargo-pgrx
         if: steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
@@ -91,7 +97,7 @@ jobs:
       # libpg_query 18.1.0 (built from its release tarball, checked against its sha256), which
       # scripts/sql-format.py loads.
       - name: Install libpg_query
-        if: matrix.pg == 19
+        if: matrix.pg == 19 && matrix.arch == 'x86_64'
         run: |
           curl -fsSL -o "$RUNNER_TEMP/libpg_query.tar.gz" https://github.com/pganalyze/libpg_query/archive/refs/tags/18.1.0.tar.gz
           echo "2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d  $RUNNER_TEMP/libpg_query.tar.gz" | sha256sum -c -
@@ -101,7 +107,7 @@ jobs:
           make install prefix="$RUNNER_TEMP/libpg_query"
           echo "LIBPG_QUERY=$RUNNER_TEMP/libpg_query" >> "$GITHUB_ENV"
       - name: Schema snapshot is current
-        if: matrix.pg == 19
+        if: matrix.pg == 19 && matrix.arch == 'x86_64'
         run: ./scripts/schema-snapshot.sh --check pg19
 
       - name: cargo pgrx test

@@ -116,6 +116,8 @@ CREATE TABLE items (id bigint PRIMARY KEY, embedding vector(768) STORAGE PLAIN);
 
 `UPDATE items SET embedding = embedding` leaves the rows out of line (it keeps the TOAST pointer). A PLAIN row must fit one 8 KB page: a `vector(d)` is `4d + 8` bytes, so about 2,030 dimensions beside a `bigint` id and fewer beside other wide columns (the insert then fails with `row is too big`); the notice stays quiet from 1,998 dimensions, and 3,072-d vectors cannot be PLAIN. Below about 500 dimensions the vector is inline anyway.
 
+**Build memory.** `CREATE INDEX` or `REINDEX` holds every row in the backend until its pages are written: its vector (`4 x dimensions` bytes), its code and its bookkeeping, 3,204 bytes at 768 dimensions (3.2 GB a million rows), and an allocation failure kills the build. When that passes half the memory available to Postgres beyond `shared_buffers` (available: the smaller of physical memory and the cgroup limit, v1 or v2), or `maintenance_work_mem` if larger (never more than what `shared_buffers` leaves), the build prints a NOTICE once and goes on. Linux only: elsewhere the build cannot read the machine's memory and says nothing, as it does when `shared_buffers` leaves no memory. With `client_min_messages = debug1` the build also logs each phase's wall time and, on Linux, the backend's `RssAnon` at the phase's end and its peak.
+
 ### Iterative scan
 
 A `pg_cubelet`-AM index scan hands the executor one batch: at most the rescore pool of exact-rescored

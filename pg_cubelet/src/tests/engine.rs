@@ -937,3 +937,125 @@ fn am_dim_cap_exact_boundary() {
         &format!("supports at most {cap} dimensions"),
     );
 }
+
+/// A build logs its phases at DEBUG1, and nothing new at NOTICE.
+#[pg_test]
+fn build_logs_phases_at_debug1() {
+    install_am_opclasses();
+    let table = "build_phases";
+    let dim = 16;
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim})
+            )
+        "#
+    ))
+    .expect("create table");
+    bulk_insert_vectors(
+        table,
+        &deterministic_clustered_vectors(3, 2_000, dim, 8),
+    );
+
+    let prefix = "pg_cubelet: build phases: ";
+    let phase_lines = |elevel: u32, threshold: u32| {
+        let (_, messages) = capture_level(elevel, || {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold \
+                 = {threshold}, seed = 3)"
+            ))
+            .expect("create index");
+        });
+        Spi::run(&format!("DROP INDEX {table}_idx"))
+            .expect("drop index");
+        messages
+            .into_iter()
+            .filter(|m| m.starts_with(prefix))
+            .collect::<Vec<_>>()
+    };
+    let names = |line: &str| -> Vec<String> {
+        line.trim_start_matches(prefix)
+            .split(", ")
+            .map(|part| part.split(' ').next().unwrap().to_string())
+            .collect()
+    };
+
+    assert!(
+        phase_lines(pg_sys::NOTICE, 100).is_empty(),
+        "logged at NOTICE"
+    );
+
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1")
+        .expect("set log_min_messages");
+    let clustered = phase_lines(pg_sys::DEBUG1, 100);
+    let flat = phase_lines(pg_sys::DEBUG1, 10_000);
+    Spi::run("RESET log_min_messages")
+        .expect("reset log_min_messages");
+
+    assert_eq!(clustered.len(), 1, "{clustered:?}");
+    assert_eq!(
+        names(&clustered[0]),
+        ["scan", "kmeans", "assign", "calibrate", "write"],
+        "{clustered:?}"
+    );
+    assert_eq!(flat.len(), 1, "{flat:?}");
+    assert_eq!(names(&flat[0]), ["scan", "write"], "{flat:?}");
+    #[cfg(target_os = "linux")]
+    assert!(clustered[0].contains("s (RssAnon "), "{clustered:?}");
+    #[cfg(target_os = "linux")]
+    assert!(clustered[0].contains(" GB; peak "), "{clustered:?}");
+}
+
+/// Past its memory budget a build says so in one NOTICE, with a
+/// hint, and goes on.
+#[pg_test]
+fn build_notices_its_memory_budget_once() {
+    install_am_opclasses();
+    let table = "build_budget";
+    let dim = 16;
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim})
+            )
+        "#
+    ))
+    .expect("create table");
+    bulk_insert_vectors(
+        table,
+        &deterministic_clustered_vectors(5, 1_000, dim, 4),
+    );
+
+    // 100 rows.
+    let per_row = crate::engine::build::held_bytes_per_row(dim);
+    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(100 * per_row));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops)"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+
+    let over: Vec<&LogReport> = reports
+        .iter()
+        .filter(|r| {
+            r.elevel == pg_sys::NOTICE as i32
+                && r.message.contains("passed its memory budget")
+        })
+        .collect();
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    assert_eq!(over.len(), 1, "{messages:?}");
+    assert!(over[0].message.contains("at 101 rows"), "{messages:?}");
+    assert!(
+        over[0].hint.contains("partition the table"),
+        "{}",
+        over[0].hint
+    );
+}

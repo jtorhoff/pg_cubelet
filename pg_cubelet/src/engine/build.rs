@@ -14,6 +14,11 @@
 //! a cosine index encodes `x / |x|`. Codes depend only on `(seed,
 //! row, centroid)`, so any `build_parallelism` writes the same bytes.
 //! Each page is its own GenericXLog record.
+//!
+//! The vectors are held in [`ChunkedRows`] until the pages are
+//! written; [`MemoryBudget`] says once when they pass what the
+//! machine can spare. Each phase's wall time is logged at `DEBUG1`
+//! ([`Phases`]).
 
 use std::borrow::Cow;
 use std::thread;
@@ -31,10 +36,297 @@ use super::{
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
+    rows::{ChunkedRows, Rows},
     scan::ASSUMED_TOP_K,
     stats::FilterStats,
 };
 use crate::calibration_queries::{self, Drawn};
+
+/// Rows per assign-and-encode batch.
+const ASSIGN_BATCH_ROWS: usize = 65_536;
+
+/// Wall time and `RssAnon` per build phase, logged at `DEBUG1` once
+/// the build is done: at the phase's end and its peak, from samples
+/// the phase takes as it goes ([`Phases::sample`]). `kmeans` includes
+/// drawing the `calibration_queries` sample.
+struct Phases {
+    last: std::time::Instant,
+    peak: std::cell::Cell<Option<u64>>,
+    done: Vec<PhaseTime>,
+}
+
+/// One finished phase; `rss` is `RssAnon` at its end and its peak.
+struct PhaseTime {
+    name: &'static str,
+    seconds: f64,
+    rss: Option<(u64, u64)>,
+}
+
+/// Rows between two [`Phases::sample`]s in the heap scan.
+const SCAN_SAMPLE_ROWS: usize = 4096;
+
+impl Phases {
+    fn start() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            peak: std::cell::Cell::new(None),
+            done: Vec::new(),
+        }
+    }
+
+    /// Folds the current `RssAnon` into this phase's peak.
+    fn sample(&self) {
+        if let Some(bytes) = rss_anon_bytes() {
+            let peak =
+                self.peak.get().map_or(bytes, |p| p.max(bytes));
+            self.peak.set(Some(peak));
+        }
+    }
+
+    fn end(
+        &mut self,
+        name: &'static str,
+    ) {
+        let now = std::time::Instant::now();
+        let seconds = now.duration_since(self.last).as_secs_f64();
+        let rss = rss_anon_bytes().map(|bytes| {
+            let peak =
+                self.peak.get().map_or(bytes, |p| p.max(bytes));
+            (bytes, peak)
+        });
+        self.done.push(PhaseTime { name, seconds, rss });
+        self.peak.set(None);
+        self.last = now;
+    }
+
+    fn report(&self) {
+        debug1!("pg_cubelet: build phases: {}", self.line());
+    }
+
+    /// `<name> <seconds> s` per phase, `RssAnon` in parentheses,
+    /// phases separated by `", "`.
+    fn line(&self) -> String {
+        let mut line = String::new();
+        for (i, phase) in self.done.iter().enumerate() {
+            if i > 0 {
+                line.push_str(", ");
+            }
+            let PhaseTime { name, seconds, rss } = phase;
+            line.push_str(&format!("{name} {seconds:.2} s"));
+            if let Some((bytes, peak)) = rss {
+                let label = if i == 0 {
+                    "RssAnon "
+                } else {
+                    ""
+                };
+                line.push_str(&format!(
+                    // No ", " inside: it separates phases.
+                    " ({label}{:.2} GB; peak {:.2} GB)",
+                    *bytes as f64 / 1e9,
+                    *peak as f64 / 1e9
+                ));
+            }
+        }
+        line
+    }
+}
+
+/// The backend's private resident memory, which, unlike `ps` RSS,
+/// leaves out `shared_buffers`.
+#[cfg(target_os = "linux")]
+fn rss_anon_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status_kb(&status, "RssAnon:")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rss_anon_bytes() -> Option<u64> {
+    None
+}
+
+/// The `<field> <n> kB` line of a `/proc` status file, in bytes.
+fn status_kb(
+    text: &str,
+    field: &str,
+) -> Option<u64> {
+    let kb = text
+        .lines()
+        .find_map(|l| l.strip_prefix(field))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kb * 1024)
+}
+
+/// A build holds every row until its pages are written. Past half
+/// the memory it can use beyond `shared_buffers` (or
+/// `maintenance_work_mem`, if larger) it risks being killed for
+/// memory, so it says so once. Each row counts what the build holds
+/// for it by the end ([`held_bytes_per_row`]); the k-means sample,
+/// calibration's copy of the codes, chunk slack and other backends
+/// come on top. The other half is what covers them, so do not raise
+/// the limit to all of it.
+struct MemoryBudget {
+    limit: Option<u64>,
+    held: u64,
+    noticed: bool,
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: replaces the budget's limit, to reach it at test
+    /// sizes.
+    pub(crate) static TEST_BUDGET_LIMIT:
+        std::cell::Cell<Option<u64>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+impl MemoryBudget {
+    fn new() -> Self {
+        let limit = budget_bytes(
+            usable_memory_bytes(),
+            crate::pg::shared_buffers_bytes(),
+            crate::pg::maintenance_work_mem_bytes(),
+        );
+        #[cfg(feature = "pg_test")]
+        let limit = TEST_BUDGET_LIMIT.get().or(limit);
+        Self {
+            limit,
+            held: 0,
+            noticed: false,
+        }
+    }
+
+    /// True the first time the bytes held pass the limit.
+    fn hold(
+        &mut self,
+        bytes: u64,
+    ) -> bool {
+        self.held += bytes;
+        match self.limit {
+            Some(limit) if !self.noticed && self.held > limit => {
+                self.noticed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn notice_over(
+        &self,
+        rows: usize,
+    ) {
+        pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            format!(
+                "pg_cubelet: the build's rows passed its memory \
+                 budget of {:.2} GB at {rows} rows (half the memory \
+                 available to Postgres beyond shared_buffers, or \
+                 maintenance_work_mem if larger, but at most that \
+                 memory)",
+                self.limit.unwrap_or(0) as f64 / 1e9,
+            ),
+            pgrx::function_name!(),
+        )
+        .set_hint(
+            "a build that runs out of memory is killed: build on a \
+             machine with more memory, or partition the table",
+        )
+        .report(PgLogLevel::NOTICE);
+    }
+}
+
+/// What the build holds for one row by the time its pages are
+/// written: the vector, its [`CollectedRow`], its code and
+/// [`Assigned`] scalars, and its place in a list.
+pub(crate) fn held_bytes_per_row(dim: usize) -> u64 {
+    let assigned = pages::code_bytes(dim) + 4 * size_of::<f32>();
+    (dim * size_of::<f32>()
+        + size_of::<CollectedRow>()
+        + assigned
+        + size_of::<u32>()) as u64
+}
+
+fn budget_bytes(
+    usable: Option<u64>,
+    shared_buffers: u64,
+    maintenance_work_mem: u64,
+) -> Option<u64> {
+    // Never past what is left: a larger `maintenance_work_mem` must
+    // not silence the notice where it matters most. Nothing left
+    // (`shared_buffers` at or past the limit): no budget to compare,
+    // rather than a notice on every row.
+    let free = usable?.saturating_sub(shared_buffers);
+    (free > 0).then(|| (free / 2).max(maintenance_work_mem).min(free))
+}
+
+/// Physical memory, or the cgroup limit if lower: in a container the
+/// cgroup is what the OOM killer enforces, and the limit in force is
+/// the smallest on the way to the root. `None` where neither can be
+/// read (not Linux).
+fn usable_memory_bytes() -> Option<u64> {
+    let total = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| status_kb(&t, "MemTotal:"));
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|t| {
+            cgroup_limit_files(&t)
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(f).ok())
+                .filter_map(|t| cgroup_limit(&t))
+                .min()
+        });
+    match (total, cgroup) {
+        (Some(t), Some(c)) => Some(t.min(c)),
+        (t, c) => t.or(c),
+    }
+}
+
+/// The memory limit files of this process's cgroup and its
+/// ancestors: v2's `memory.max` (the `0::` line), v1's
+/// `memory.limit_in_bytes` (the line naming the `memory`
+/// controller). In a container the cgroup's own path is often not
+/// mounted, but its root, the container's cgroup, is.
+fn cgroup_limit_files(proc_self_cgroup: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in proc_self_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (root, file) = if controllers.is_empty() {
+            ("", "memory.max")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            ("/memory", "memory.limit_in_bytes")
+        } else {
+            continue;
+        };
+        files.extend(
+            cgroup_and_ancestors(path).map(|dir| {
+                format!("/sys/fs/cgroup{root}{dir}/{file}")
+            }),
+        );
+    }
+    files
+}
+
+fn cgroup_and_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path.trim_end_matches('/')), |dir| {
+        (!dir.is_empty()).then(|| &dir[..dir.rfind('/').unwrap_or(0)])
+    })
+}
+
+/// v2's `max` means no limit; v1 writes a huge number instead, which
+/// physical memory then undercuts.
+fn cgroup_limit(memory_max: &str) -> Option<u64> {
+    memory_max.trim().parse().ok()
+}
 
 /// The optional filter key column (`CREATE INDEX ... USING cubelet
 /// (embedding <opclass>, tenant_id)`), validated before the build.
@@ -45,12 +337,12 @@ pub(crate) struct FilterSpec {
     pub(crate) kind: FilterKind,
 }
 
-/// One heap tuple as [`super::heap::build_scan`] collects it: TID,
-/// vector and, on a filtered index, the filter value (`0` + `fnull =
-/// true` for SQL NULL).
+/// One heap tuple as [`super::heap::build_scan`] collects it: TID
+/// and, on a filtered index, the filter value (`0` + `fnull = true`
+/// for SQL NULL). Its vector is the same row of the build's
+/// [`ChunkedRows`].
 struct CollectedRow {
     tid: pg_sys::ItemPointerData,
-    vector: Vec<f32>,
     fval: i64,
     fnull: bool,
 }
@@ -140,7 +432,11 @@ pub(crate) unsafe fn build_index(
     // filter value is indexed (unfiltered scans return the row) and
     // never matches (`fnull`).
     let filter_kind = filter.as_ref().map(|f| f.kind);
+    let mut phases = Phases::start();
     let mut collected = Vec::new();
+    let mut vectors = ChunkedRows::new(dim as usize);
+    let mut budget = MemoryBudget::new();
+    let row_bytes = held_bytes_per_row(dim as usize);
     // SAFETY: what `ambuild` was handed.
     unsafe {
         super::heap::build_scan(
@@ -157,15 +453,22 @@ pub(crate) unsafe fn build_index(
                     Some(value) => (value, false),
                     None => (0, filter_kind.is_some()),
                 };
+                if budget.hold(row_bytes) {
+                    budget.notice_over(collected.len() + 1);
+                }
+                if collected.len().is_multiple_of(SCAN_SAMPLE_ROWS) {
+                    phases.sample();
+                }
+                vectors.push(&vector);
                 collected.push(CollectedRow {
                     tid: row.tid(),
-                    vector,
                     fval,
                     fnull,
                 });
             },
         );
     }
+    phases.end("scan");
 
     let total = collected.len();
     if u32::try_from(total).is_err() {
@@ -227,6 +530,8 @@ pub(crate) unsafe fn build_index(
                 inserted_since_build: 0,
             },
         );
+        phases.end("write");
+        phases.report();
         return (total as f64, total as f64);
     }
 
@@ -270,18 +575,20 @@ pub(crate) unsafe fn build_index(
     // (`options::build_parallelism`).
     let parallelism = crate::engine::options::build_parallelism();
 
-    // Borrows, not a copy of every vector.
-    let vector_refs: Vec<&[f32]> =
-        collected.iter().map(|r| r.vector.as_slice()).collect();
-    let km = KMeans::train(
-        &vector_refs,
+    let (sample, rng) = kmeans::draw_sample(total, seed);
+    let sample: Vec<&[f32]> =
+        sample.iter().map(|&row| vectors.row(row)).collect();
+    let km = KMeans::train_sample(
+        &sample,
         dim as usize,
         n_lists_requested,
         metric,
-        seed,
+        rng,
         parallelism,
     );
+    drop(sample);
     let n_lists = km.centroids.len();
+    phases.end("kmeans");
 
     let rotation = Rotation::new(seed, dim as usize);
     let code_bytes = pages::code_bytes(dim as usize);
@@ -292,13 +599,19 @@ pub(crate) unsafe fn build_index(
     // rotation, so order does not matter. Which offset a row takes in
     // its list does, for identical bytes, so the per-list row lists
     // are filled by one sequential pass in `collected` order.
-    let assigned = assign_rows_parallel(
-        &collected,
-        &km,
-        &rotation,
-        metric,
-        parallelism,
-    );
+    let mut assigned = Assigned::with_capacity(total, code_bytes);
+    vectors.for_each_batch(ASSIGN_BATCH_ROWS, &mut |batch| {
+        assigned.append(assign_rows_parallel(
+            batch,
+            &km,
+            &rotation,
+            metric,
+            parallelism,
+        ));
+        // On the caller's thread: the workers have joined.
+        check_for_interrupts();
+        phases.sample();
+    });
     let mut lists: Vec<Vec<u32>> =
         (0..n_lists).map(|_| Vec::new()).collect();
     for (row, &cluster) in assigned.cluster.iter().enumerate() {
@@ -306,6 +619,7 @@ pub(crate) unsafe fn build_index(
     }
     let list_counts: Vec<usize> =
         lists.iter().map(Vec::len).collect();
+    phases.end("assign");
 
     // The stats page sits at block 1, shifting the directory and
     // every list head by `stats_pages`.
@@ -327,12 +641,13 @@ pub(crate) unsafe fn build_index(
         opts,
         metric,
         seed,
-        &vector_refs,
+        &vectors,
         &km,
         &lists,
         &assigned,
         parallelism,
         drawn.as_ref(),
+        &phases,
     );
     let (
         calib_nprobe,
@@ -352,6 +667,7 @@ pub(crate) unsafe fn build_index(
         ),
         None => (0, 0, 0, false, 0.0, QueriesSource::Rows),
     };
+    phases.end("calibrate");
 
     metapage::write(
         idx,
@@ -419,6 +735,8 @@ pub(crate) unsafe fn build_index(
         }
         write_list_pages(idx, &source, list_heads[i], rows);
     }
+    phases.end("write");
+    phases.report();
 
     (total as f64, total as f64)
 }
@@ -432,12 +750,13 @@ fn calibrate_defaults(
     opts: &Options,
     metric: Metric,
     seed: u64,
-    vectors: &[&[f32]],
+    vectors: &dyn Rows,
     km: &KMeans,
     lists: &[Vec<u32>],
     assigned: &Assigned,
     parallelism: usize,
     drawn: Option<&Drawn>,
+    phases: &Phases,
 ) -> Option<calibrate::Outcome> {
     let started = std::time::Instant::now();
     let built = calibrate::Built {
@@ -461,6 +780,7 @@ fn calibrate_defaults(
     };
     let interrupt = || {
         check_for_interrupts();
+        phases.sample();
     };
     let outcome = match drawn {
         Some(drawn) => {
@@ -562,7 +882,7 @@ impl Assigned {
 /// |x|`); the assignment itself uses the stored vector, by
 /// [`Metric::partition`].
 fn assign_chunk(
-    rows: &[CollectedRow],
+    rows: &[&[f32]],
     km: &KMeans,
     rotation: &Rotation,
     metric: Metric,
@@ -579,13 +899,13 @@ fn assign_chunk(
         rc: 0.0,
     };
     let mut unit = Vec::new();
-    for row in rows {
-        let cluster = km.assign(&row.vector, metric);
+    for &row in rows {
+        let cluster = km.assign(row, metric);
         let x: &[f32] = if metric == Metric::Cosine {
-            normalise_into(&row.vector, &mut unit);
+            normalise_into(row, &mut unit);
             &unit
         } else {
-            &row.vector
+            row
         };
         rabitq::encode_into(
             rotation,
@@ -605,12 +925,12 @@ fn assign_chunk(
     out
 }
 
-/// Assigns and encodes every row. No reduction, so no fixed chunk
-/// order is needed: row `i`'s result is the same on any thread. The
-/// result keeps `collected`'s order for the caller's positional zip;
-/// the caller's sequential pass decides page offsets.
+/// Assigns and encodes a batch of rows. No reduction, so no fixed
+/// chunk order is needed: row `i`'s result is the same on any thread.
+/// The result keeps `collected`'s order for the caller's positional
+/// zip; the caller's sequential pass decides page offsets.
 fn assign_rows_parallel(
-    collected: &[CollectedRow],
+    collected: &[&[f32]],
     km: &KMeans,
     rotation: &Rotation,
     metric: Metric,
@@ -815,4 +1135,163 @@ pub(crate) fn test_overwrite_directory_entry(
     });
     drop(page);
     index.invalidate_relcache();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_is_half_of_memory_beyond_shared_buffers_or_mwm_capped()
+    {
+        const GB: u64 = 1 << 30;
+        // Half of what shared_buffers leaves.
+        assert_eq!(
+            budget_bytes(Some(128 * GB), 0, 64 << 20),
+            Some(64 * GB)
+        );
+        assert_eq!(
+            budget_bytes(Some(32 * GB), 8 * GB, 64 << 20),
+            Some(12 * GB)
+        );
+        // maintenance_work_mem if larger, never past what is left.
+        assert_eq!(
+            budget_bytes(Some(8 * GB), 0, 6 * GB),
+            Some(6 * GB)
+        );
+        assert_eq!(
+            budget_bytes(Some(16 * GB), 0, 32 * GB),
+            Some(16 * GB)
+        );
+        assert_eq!(
+            budget_bytes(Some(16 * GB), 4 * GB, 32 * GB),
+            Some(12 * GB)
+        );
+        // shared_buffers takes it all: no budget.
+        assert_eq!(budget_bytes(Some(GB), 2 * GB, 0), None);
+        assert_eq!(budget_bytes(Some(GB), GB, 64 << 20), None);
+        assert_eq!(budget_bytes(None, 0, 16 * GB), None);
+    }
+
+    #[test]
+    fn a_row_holds_its_vector_record_code_and_assignment() {
+        let dim = 768;
+        let held = held_bytes_per_row(dim) as usize;
+        let floats = dim * 4;
+        let code = pages::code_bytes(dim);
+        assert_eq!(
+            held,
+            floats + size_of::<CollectedRow>() + code + 16 + 4
+        );
+        // The figure docs/reference.md quotes.
+        assert_eq!(held, 3_204);
+    }
+
+    #[test]
+    fn a_phase_line_splits_into_its_phases_with_rss_present() {
+        let phases = Phases {
+            last: std::time::Instant::now(),
+            peak: std::cell::Cell::new(None),
+            done: ["scan", "kmeans", "write"]
+                .into_iter()
+                .map(|name| PhaseTime {
+                    name,
+                    seconds: 1.5,
+                    rss: Some((1_000_000_000, 2_000_000_000)),
+                })
+                .collect(),
+        };
+        let line = phases.line();
+        let names: Vec<&str> = line
+            .split(", ")
+            .map(|part| part.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(names, ["scan", "kmeans", "write"], "{line}");
+        assert!(
+            line.starts_with(
+                "scan 1.50 s (RssAnon 1.00 GB; peak 2.00"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn hold_reports_crossing_the_limit_once() {
+        let mut b = MemoryBudget {
+            limit: Some(100),
+            held: 0,
+            noticed: false,
+        };
+        assert!(!b.hold(60));
+        assert!(!b.hold(40));
+        assert!(b.hold(1));
+        assert!(!b.hold(1_000));
+        let mut unknown = MemoryBudget {
+            limit: None,
+            held: 0,
+            noticed: false,
+        };
+        assert!(!unknown.hold(u64::MAX / 2));
+    }
+
+    #[test]
+    fn reads_memtotal_and_the_cgroup_v2_limit() {
+        let meminfo = concat!(
+            "MemTotal:       131072000 kB\n",
+            "MemFree:         1000 kB\n",
+        );
+        assert_eq!(
+            status_kb(meminfo, "MemTotal:"),
+            Some(131_072_000 * 1024)
+        );
+        assert_eq!(status_kb("MemFree: 1 kB\n", "MemTotal:"), None);
+
+        assert_eq!(
+            cgroup_limit_files("0::/system.slice/pg.service\n"),
+            [
+                "/sys/fs/cgroup/system.slice/pg.service/memory.max",
+                "/sys/fs/cgroup/system.slice/memory.max",
+                "/sys/fs/cgroup/memory.max",
+            ]
+        );
+        // cgroup v1 (and hybrid): the memory controller's line.
+        let v1 = concat!(
+            "12:cpu,cpuacct:/docker/abc\n",
+            "4:memory:/docker/abc\n",
+            "0::/docker/abc\n",
+        );
+        let files = cgroup_limit_files(v1);
+        let root = "/sys/fs/cgroup/memory";
+        assert!(
+            files.contains(&format!(
+                "{root}/docker/abc/memory.limit_in_bytes"
+            )),
+            "{files:?}"
+        );
+        assert!(
+            files.contains(&format!("{root}/memory.limit_in_bytes")),
+            "{files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.contains("cpu")),
+            "{files:?}"
+        );
+        assert!(cgroup_limit_files("bogus\n").is_empty());
+        assert_eq!(
+            cgroup_limit("9223372036854771712\n"),
+            Some(9_223_372_036_854_771_712)
+        );
+
+        assert_eq!(cgroup_limit("2147483648\n"), Some(2_147_483_648));
+        assert_eq!(
+            cgroup_and_ancestors("/system.slice/postgresql.service")
+                .collect::<Vec<_>>(),
+            ["/system.slice/postgresql.service", "/system.slice", ""]
+        );
+        assert_eq!(
+            cgroup_and_ancestors("/").collect::<Vec<_>>(),
+            [""]
+        );
+        assert_eq!(cgroup_limit("max\n"), None);
+    }
 }
