@@ -1,6 +1,8 @@
 name: Upstream watch
 
 # Weekly list of new pg_pinecone commits, to pick what to port.
+# Each issue records the upstream head it reported up to; the next
+# run lists commits from there, so late or failed runs lose nothing.
 on:
   schedule:
     - cron: "0 7 * * 1"
@@ -16,15 +18,24 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       UPSTREAM: pinecone-io/pg_pinecone
+      # Anchor until the first issue exists: the last ported commit.
+      BASE: ac4251e1be5d9c49f3e1daa5b465fac344331135
     steps:
-      - name: Report upstream commits from the past 7 days
+      - name: Report upstream commits since the last report
         run: |
-          since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          last=$(gh issue list --label upstream --state all \
+            --author app/github-actions --limit 50 --json body \
+            --jq '[.[].body
+              | capture("<!-- upstream-head: (?<s>[0-9a-f]{40}) -->").s]
+              | first // empty')
+          last=${last:-$BASE}
+          branch=$(gh api "repos/$UPSTREAM" --jq .default_branch)
+          head=$(gh api "repos/$UPSTREAM/commits/$branch" --jq .sha)
           # Subjects and names go in code spans so @names and #refs
           # in them don't ping people or link to this repo's issues.
           filter=$(cat <<'JQ'
           def code: "`" + gsub("`"; "'") + "`";
-          .[]
+          .commits[]
           | "- [`\(.sha[0:7])`](\(.html_url))"
             + " \(.commit.message | split("\n")[0] | code)"
             + " (\(.commit.author.name | code),"
@@ -32,18 +43,22 @@ jobs:
           JQ
           )
           gh api --paginate --jq "$filter" \
-            "repos/$UPSTREAM/commits?since=$since&per_page=100" \
+            "repos/$UPSTREAM/compare/$last...$head?per_page=100" \
             > commits.md
           n=$(wc -l < commits.md)
+          range="${last:0:7}..${head:0:7}"
+          compare="https://github.com/$UPSTREAM/compare/$last...$head"
           {
-            echo "## $UPSTREAM: $n commits since $since"
+            echo "## $UPSTREAM: $n new commits ($range)"
             echo
             # Stay under the 65,536-character issue body limit.
             head -n 300 commits.md
             if [ "$n" -gt 300 ]; then
               echo
-              echo "First 300 shown; all: https://github.com/$UPSTREAM/commits"
+              echo "First 300 shown; all: $compare"
             fi
+            echo
+            echo "<!-- upstream-head: $head -->"
           } > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           if [ "$n" -gt 0 ]; then
@@ -54,6 +69,6 @@ jobs:
                 --description "New commits in pg_pinecone"
             gh issue create \
               --label upstream \
-              --title "Upstream $UPSTREAM: $n commits, week to $(date -u +%F)" \
+              --title "Upstream $UPSTREAM: $n new commits ($range)" \
               --body-file report.md
           fi
