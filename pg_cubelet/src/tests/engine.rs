@@ -1146,3 +1146,154 @@ fn a_spilled_build_writes_the_pages_a_held_build_does() {
     Spi::run("RESET log_min_messages")
         .expect("reset log_min_messages");
 }
+
+/// `table` of `n` clustered `vector(dim)` rows.
+fn spill_table(
+    table: &str,
+    dim: usize,
+    n: usize,
+) {
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim})
+            )
+        "#
+    ))
+    .expect("create table");
+    bulk_insert_vectors(
+        table,
+        &deterministic_clustered_vectors(17, n, dim, 6),
+    );
+}
+
+/// A spill `temp_file_limit` stops is 53400 naming the setting;
+/// one the table's known size shows cannot fit is not tried: the
+/// build keeps its rows and says why.
+#[pg_test]
+fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
+    install_am_opclasses();
+    let table = "spill_limit";
+    let dim = 24;
+    spill_table(table, dim, 3_000);
+    let create = format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    );
+    // 288 KB of vectors; spills at row 501.
+    Spi::run("SET temp_file_limit = '64kB'").expect("set limit");
+    let per_row = crate::engine::build::held_bytes_per_row(dim);
+    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(500 * per_row));
+    let error = sql_error(&create);
+    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+    assert_sql_error(
+        &error,
+        "53400",
+        &["temporary file of vectors", "temp_file_limit"],
+    );
+    assert!(
+        error
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("temp_file_limit"),
+        "{error:?}"
+    );
+
+    // `reltuples` now says 3,000 rows: the file cannot fit.
+    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(500 * per_row));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&create).expect("create index");
+    });
+    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+    Spi::run("RESET temp_file_limit").expect("reset limit");
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    let over: Vec<&LogReport> = reports
+        .iter()
+        .filter(|r| r.message.contains("passed its memory budget"))
+        .collect();
+    assert_eq!(over.len(), 1, "{messages:?}");
+    assert!(over[0].message.contains("at 501 rows"), "{messages:?}");
+    assert!(
+        over[0].hint.contains("temp_file_limit"),
+        "{}",
+        over[0].hint
+    );
+}
+
+/// A spilled build reads its k-means sample back into memory, and
+/// counts it: past the budget, the NOTICE says so.
+#[pg_test]
+fn a_spilled_build_counts_its_k_means_sample() {
+    install_am_opclasses();
+    let table = "spill_sample";
+    let dim = 24;
+    let n = 3_000;
+    spill_table(table, dim, n);
+    // Fits what stays after the spill, not the sample on top.
+    let kept = crate::engine::build::kept_bytes_per_row(dim);
+    crate::engine::build::TEST_BUDGET_LIMIT
+        .set(Some(n as u64 * kept + 1_000));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100)"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    let over: Vec<&LogReport> = reports
+        .iter()
+        .filter(|r| r.message.contains("passed its memory budget"))
+        .collect();
+    assert_eq!(over.len(), 1, "{messages:?}");
+    assert!(
+        over[0].message.contains(&format!("at {n} rows")),
+        "{messages:?}"
+    );
+}
+
+/// Rows read back across the temporary file's 1 GB segments, one at
+/// a time and in batches capped by bytes, are the rows written.
+#[pg_test]
+fn spilled_rows_read_back_across_file_segments() {
+    use crate::engine::rows::Rows;
+    let dim = 1_000;
+    // Row `boundary` straddles the first 1 GB segment's end.
+    let boundary = (1usize << 30) / (dim * 4);
+    let n = boundary + 3;
+    let mut spool = crate::engine::spill::Spool::new(dim);
+    spool.spill();
+    let row = |i: usize| {
+        let mut v = vec![i as f32; dim];
+        v[dim - 1] = -(i as f32);
+        v
+    };
+    for i in 0..n {
+        spool.push(&row(i));
+    }
+    let mut out = Vec::new();
+    for i in [0, boundary - 1, boundary, boundary + 1, n - 1, 5] {
+        spool.read(i, &mut out);
+        assert_eq!(out, row(i), "row {i}");
+    }
+    let mut seen = 0;
+    spool.for_each_batch(usize::MAX, &mut |batch| {
+        assert!(batch.len() * dim * 4 <= 64 << 20, "{}", batch.len());
+        for v in batch {
+            assert_eq!(
+                (v[0], v[dim - 1]),
+                (seen as f32, -(seen as f32)),
+                "row {seen}"
+            );
+            seen += 1;
+        }
+    });
+    assert_eq!(seen, n);
+}

@@ -231,6 +231,7 @@ impl MemoryBudget {
     fn notice_over(
         &self,
         rows: usize,
+        hint: &str,
     ) {
         pg_sys::panic::ErrorReport::new(
             PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
@@ -244,12 +245,32 @@ impl MemoryBudget {
             ),
             pgrx::function_name!(),
         )
-        .set_hint(
-            "a build that runs out of memory is killed: build on a \
-             machine with more memory, or partition the table",
-        )
+        .set_hint(hint)
         .report(PgLogLevel::NOTICE);
     }
+}
+
+const OVER_BUDGET_HINT: &str = "a build that runs out of memory is \
+     killed: build on a machine with more memory, or partition the \
+     table";
+
+const NO_SPILL_HINT: &str = "temp_file_limit is too small for the \
+     build to move its vectors to a temporary file: raise it (SET \
+     temp_file_limit = -1, superuser), or build on a machine with \
+     more memory";
+
+/// Whether a file of every row's vector, as many rows as the table
+/// is thought to hold (`reltuples`) or has shown, fits
+/// `temp_file_limit`.
+fn spill_fits(
+    rows_seen: usize,
+    reltuples: f32,
+    dim: usize,
+) -> bool {
+    let rows = (reltuples.max(0.0) as u64).max(rows_seen as u64);
+    crate::pg::temp_file_limit_bytes().is_none_or(|limit| {
+        rows * (dim * size_of::<f32>()) as u64 <= limit
+    })
 }
 
 /// What the build holds for one row by the time its pages are
@@ -363,6 +384,16 @@ struct CollectedRow {
     fnull: bool,
 }
 
+fn caught_message(caught: &pg_sys::panic::CaughtError) -> &str {
+    match caught {
+        pg_sys::panic::CaughtError::PostgresError(e)
+        | pg_sys::panic::CaughtError::ErrorReport(e)
+        | pg_sys::panic::CaughtError::RustPanic {
+            ereport: e, ..
+        } => e.message(),
+    }
+}
+
 /// Raises for a vector with a NaN or infinite component, which the
 /// native engine cannot encode: pgvector stores finite components
 /// only. (A finite vector whose square overflows `f32`, 1e20 per
@@ -441,8 +472,10 @@ pub(crate) unsafe fn build_index(
     // before this.
     let rebuild = crate::pg::reindex_is_processing(idx.oid());
     // SAFETY: `ambuild` holds the table open.
-    let (heap_id, owner) =
-        unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
+    let (heap_id, owner, reltuples) = unsafe {
+        let rel = (*heap).rd_rel;
+        ((*heap).rd_id, (*rel).relowner, (*rel).reltuples)
+    };
 
     // A NULL vector is skipped: nothing to score it against. A NULL
     // filter value is indexed (unfiltered scans return the row) and
@@ -453,8 +486,32 @@ pub(crate) unsafe fn build_index(
     let mut vectors = Spool::new(dim as usize);
     let mut budget = MemoryBudget::new();
     let mut row_bytes = held_bytes_per_row(dim as usize);
-    // SAFETY: what `ambuild` was handed.
-    unsafe {
+    let spilled = std::sync::atomic::AtomicBool::new(false);
+    // A spill the limit or the disk stops names what to change.
+    let over_disk = |caught: pg_sys::panic::CaughtError| {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !spilled.load(Relaxed) {
+            caught.rethrow();
+        }
+        crate::errors::SqlError::new(
+            PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
+            format!(
+                "pg_cubelet: the build's temporary file of vectors \
+                 ({} bytes a row) stopped: {}",
+                dim as usize * size_of::<f32>(),
+                caught_message(&caught)
+            ),
+        )
+        .hint(
+            "give it room: SET temp_file_limit = -1 (superuser), or \
+             SET temp_tablespaces to a larger disk; then run the \
+             CREATE INDEX or REINDEX again",
+        )
+        .raise()
+    };
+    // SAFETY: what `ambuild` was handed. Unwinding through the scan
+    // only raises again (`over_disk`): nothing it leaves is read.
+    let scan = std::panic::AssertUnwindSafe(|| unsafe {
         super::heap::build_scan(
             heap,
             index,
@@ -480,8 +537,24 @@ pub(crate) unsafe fn build_index(
                     fnull,
                 });
                 if over && vectors.is_spilled() {
-                    budget.notice_over(collected.len());
+                    budget.notice_over(
+                        collected.len(),
+                        OVER_BUDGET_HINT,
+                    );
+                } else if over
+                    && !spill_fits(
+                        collected.len(),
+                        reltuples,
+                        dim as usize,
+                    )
+                {
+                    budget
+                        .notice_over(collected.len(), NO_SPILL_HINT);
                 } else if over {
+                    spilled.store(
+                        true,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     vectors.spill();
                     let kept = kept_bytes_per_row(dim as usize);
                     budget.release(
@@ -497,7 +570,14 @@ pub(crate) unsafe fn build_index(
                 }
             },
         );
-    }
+    });
+    PgTryBuilder::new(scan)
+        .catch_when(
+            PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
+            over_disk,
+        )
+        .catch_when(PgSqlErrorCode::ERRCODE_DISK_FULL, over_disk)
+        .execute();
     phases.end("scan");
 
     let total = collected.len();
@@ -606,6 +686,12 @@ pub(crate) unsafe fn build_index(
     let parallelism = crate::engine::options::build_parallelism();
 
     let (sample, rng) = kmeans::draw_sample(total, seed);
+    // Read back from the file: the sample counts again.
+    if vectors.is_spilled()
+        && budget.hold((sample.len() * dim as usize * 4) as u64)
+    {
+        budget.notice_over(total, OVER_BUDGET_HINT);
+    }
     let mut held = Vec::new();
     let sample = vectors.rows_of(&sample, &mut held);
     let km = KMeans::train_sample(

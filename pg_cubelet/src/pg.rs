@@ -47,6 +47,13 @@ pub(crate) fn shared_buffers_bytes() -> u64 {
 }
 
 /// `maintenance_work_mem`, in bytes.
+/// `temp_file_limit` in bytes, `None` for no limit (`-1`).
+pub(crate) fn temp_file_limit_bytes() -> Option<u64> {
+    // SAFETY: reads a backend global (kB, `-1`: none).
+    let kb = unsafe { pg_sys::temp_file_limit };
+    u64::try_from(kb).ok().map(|kb| kb * 1024)
+}
+
 pub(crate) fn maintenance_work_mem_bytes() -> u64 {
     // SAFETY: reads a backend global (kB).
     let kb = unsafe { pg_sys::maintenance_work_mem };

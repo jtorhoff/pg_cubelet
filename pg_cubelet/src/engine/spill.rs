@@ -66,10 +66,12 @@ impl Spool {
             return;
         };
         let mut file = SpilledRows::create(held.dim());
+        // The copy can be the whole budget: let a cancel in.
         held.for_each_batch(4096, &mut |batch| {
             for row in batch {
                 file.push(row);
             }
+            pgrx::prelude::check_for_interrupts();
         });
         *self = Spool::Spilled(file);
     }

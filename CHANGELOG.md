@@ -104,7 +104,9 @@ pg_pinecone's history.
   beyond `shared_buffers` (physical memory, or the cgroup v1 or v2 limit if lower), or `maintenance_work_mem`
   if larger but never more than what `shared_buffers` leaves, it moves the vectors to a temporary file and
   keeps the rest (132 MB a million rows at 768-d), for the same index. If that passes too, it prints a
-  NOTICE. Linux only. A build within the budget is unchanged.
+  NOTICE. Linux only. A build within the budget is unchanged. A file `temp_file_limit` cannot hold (by the
+  table's last `ANALYZE`) is not tried: the build keeps its rows as before, and its NOTICE names the setting;
+  a spill the limit or the disk stops anyway is `53400` with a hint.
 
 ## 0.13.0 — 2026-11-16
 
