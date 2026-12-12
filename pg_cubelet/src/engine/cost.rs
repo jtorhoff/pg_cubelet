@@ -5,7 +5,7 @@
 //! Shaped on the measured cost structure (the code pass cheap, the
 //! heap rescore dominant):
 //! - Directory and probed list pages: `seq_page_cost` each, sized
-//!   with `pages.rs`'s layout math over the lists the scan probes.
+//!   with `pages`'s layout math over the lists the scan probes.
 //! - Code pass: `probed_tuples * cpu_operator_cost *`
 //!   [`CODE_OP_FACTOR`].
 //! - Exact rescore: `pool` random heap fetches (the index's pool; the

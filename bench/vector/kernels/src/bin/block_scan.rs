@@ -1,11 +1,11 @@
 //! The scan phase of one query, record-major (the page layout before
 //! blocks: one `estimate_bits` call and one candidate push per
-//! record) against the blocked scan (`pg_cubelet/src/engine/{pages,
-//! blockscan, kernel, rabitq}.rs`, included verbatim): ns per record
-//! over a probed set of lists. `cargo run --release --bin block_scan
-//! -- [--cpu N] [--quick]` prints Markdown.
+//! record) against the blocked scan (`pg_cubelet/src/engine/`'s
+//! `pages/`, `blockscan`, `kernel`, `rabitq`, included verbatim): ns
+//! per record over a probed set of lists. `cargo run --release --bin
+//! block_scan -- [--cpu N] [--quick]` prints Markdown.
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "."]
 mod engine {
     pub mod metapage {
@@ -22,7 +22,7 @@ mod engine {
     pub mod kernel;
     #[path = "../../../../../pg_cubelet/src/engine/metric.rs"]
     pub mod metric;
-    #[path = "../../../../../pg_cubelet/src/engine/pages.rs"]
+    #[path = "../../../../../pg_cubelet/src/engine/pages/mod.rs"]
     pub mod pages;
     #[path = "../../../../../pg_cubelet/src/engine/rabitq.rs"]
     pub mod rabitq;

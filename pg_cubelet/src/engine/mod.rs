@@ -1,6 +1,6 @@
 //! The native vector engine: ambuild / amgettuple / small-N exact
 //! bootstrap. Everything under this module runs entirely inside the
-//! index relation's own pages; `am.rs` is the access-method shell
+//! index relation's own pages; `am` is the access-method shell
 //! that calls into it.
 //!
 //! Module map:

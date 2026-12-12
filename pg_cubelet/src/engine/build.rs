@@ -717,7 +717,7 @@ fn write_dir_pages(
 }
 
 /// Writes one list's page chain (`rows` index into `source`, in build
-/// order; layout in `pages.rs`).
+/// order; layout in [`pages`]).
 fn write_list_pages(
     index: Index,
     source: &ListSource<'_>,

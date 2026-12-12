@@ -1,6 +1,6 @@
 // =========================================================================
 // Worker-driven maintenance for the engine
-// (`maintain.rs`) — drift metric, schedule_maintenance, and
+// (`maintain/`) — drift metric, schedule_maintenance, and
 // auto_maintain-gated REINDEX. `crate::maintain::run_round` is
 // called directly (Rust-internal — no SQL surface).
 // =========================================================================

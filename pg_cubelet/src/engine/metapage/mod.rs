@@ -12,7 +12,7 @@
 //! The payload ends in a `format_version` word ([`FORMAT_OFFSET`])
 //! that versions the whole index, list pages included: a later
 //! on-disk change bumps it. This build writes [`FORMAT_VERSION`] (3:
-//! RaBitQ codes, `pages.rs`). [`read`] refuses a *newer* format with
+//! RaBitQ codes, `pages`). [`read`] refuses a *newer* format with
 //! `55000` and "REINDEX it" before it interprets a field. An *older*
 //! one holds pages this build cannot read. [`read`] still returns it
 //! ([`MetaPage::needs_reindex`]) and each entry point decides: the
