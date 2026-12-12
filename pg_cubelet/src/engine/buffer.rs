@@ -210,8 +210,8 @@ impl OpenIndex {
             let cubelet =
                 pg_sys::get_am_oid(c"cubelet".as_ptr(), false);
             let form = *(*rel).rd_rel;
-            (form.relkind
-                == pg_sys::RELKIND_INDEX as std::ffi::c_char
+            (crate::pg::char_byte(form.relkind)
+                == pg_sys::RELKIND_INDEX
                 && form.relam == cubelet)
                 .then_some(opened)
         }
