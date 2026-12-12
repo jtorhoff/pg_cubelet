@@ -4,7 +4,7 @@
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
 //! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 4) is
-//! read. Anything else — pg_pinecone's tags 2 and 3, a corrupt page —
+//! read. Anything else — the older tags 2 and 3, a corrupt page —
 //! is a clear `ERROR` naming REINDEX rather than a guess.
 //!
 //! ## Format version
@@ -49,8 +49,8 @@ mod layout;
 
 pub(crate) use self::layout::{FORMAT_OFFSET, counter_offset};
 use self::layout::{
-    META_TAG, MetaPageRaw, PAYLOAD_LEN, PG_PINECONE_TAGS, Payload,
-    tag_of, word_at,
+    META_TAG, MetaPageRaw, PAYLOAD_LEN, OLDER_TAGS, Payload, tag_of,
+    word_at,
 };
 
 /// The metric byte, raised as a corrupt index when no build wrote it.
@@ -116,19 +116,19 @@ impl Stored {
         }
     }
 
-    /// A pg_pinecone metapage ([`PG_PINECONE_TAGS`]).
-    pub(crate) fn is_pg_pinecone(self) -> bool {
-        PG_PINECONE_TAGS.contains(&self.tag)
+    /// A metapage of an older layout tag ([`OLDER_TAGS`]).
+    pub(crate) fn has_older_tag(self) -> bool {
+        OLDER_TAGS.contains(&self.tag)
     }
 
     pub(crate) fn word(self) -> u32 {
         self.format | self.layout << 8
     }
 
-    /// Older than this build reads: a pg_pinecone metapage, an older
+    /// Older than this build reads: an older layout tag, an older
     /// format, or the format's own older page layout.
     pub(crate) fn is_older(self) -> bool {
-        self.is_pg_pinecone()
+        self.has_older_tag()
             || self.format < FORMAT_VERSION
             || (self.format == FORMAT_VERSION
                 && self.layout < LAYOUT_VERSION)
@@ -136,7 +136,7 @@ impl Stored {
 
     /// Newer than this build reads.
     pub(crate) fn is_newer(self) -> bool {
-        !self.is_pg_pinecone() && self.format > FORMAT_VERSION
+        !self.has_older_tag() && self.format > FORMAT_VERSION
             || (self.format == FORMAT_VERSION
                 && self.layout > LAYOUT_VERSION)
     }
@@ -443,9 +443,9 @@ pub(crate) fn read(index: Index) -> MetaPage {
         // A newer format is refused before any field is read.
         let stored = stored_of(&payload, version)
             .unwrap_or(Stored::from_word(version, 0));
-        // A pg_pinecone page is decoded no further: it only needs a
+        // An older tag's page is decoded no further: it only needs a
         // REINDEX.
-        if stored.is_pg_pinecone() {
+        if stored.has_older_tag() {
             let meta = needing_reindex(stored);
             super::cache::put_meta(index, meta);
             return meta;
@@ -612,19 +612,19 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
 }
 
 /// What a metapage whose layout tag is `tag` and payload `payload`
-/// stores ([`Stored::from_word`]; pg_pinecone's layouts kept the
+/// stores ([`Stored::from_word`]; the older layouts kept the
 /// format word at the same offset). `None` for a tag this build does
 /// not know.
 fn stored_of(
     payload: &Payload,
     tag: u32,
 ) -> Option<Stored> {
-    (tag == META_TAG || PG_PINECONE_TAGS.contains(&tag)).then(|| {
+    (tag == META_TAG || OLDER_TAGS.contains(&tag)).then(|| {
         Stored::from_word(tag, word_at(payload, FORMAT_OFFSET))
     })
 }
 
-/// What [`read`] returns for a pg_pinecone metapage: `stored`, and
+/// What [`read`] returns for an older tag's metapage: `stored`, and
 /// no field of the page, which this build does not decode.
 fn needing_reindex(stored: Stored) -> MetaPage {
     MetaPage {
@@ -700,10 +700,10 @@ pub(crate) fn old_format_message(
     name: &str,
     stored: Stored,
 ) -> String {
-    if stored.is_pg_pinecone() {
+    if stored.has_older_tag() {
         format!(
-            "pg_cubelet index '{name}' has pg_pinecone's metapage \
-             layout {} (this build reads {META_TAG}): REINDEX it",
+            "pg_cubelet index '{name}' has older metapage layout \
+             {} (this build reads {META_TAG}): REINDEX it",
             stored.tag
         )
     } else if stored.format < FORMAT_VERSION {

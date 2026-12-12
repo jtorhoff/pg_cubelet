@@ -179,7 +179,7 @@ impl Fetch<'_> {
                     format!(
                         "pg_cubelet: {}",
                         malformed
-                            .message(&format!("the vector of {row}"))
+                            .message(&format!("the vector at {row}"))
                     )
                 })
             });

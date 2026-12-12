@@ -307,9 +307,9 @@ format change:
   rows, `index_drift`, `schedule_maintenance` and `maintenance_status()` with SQLSTATE 55000, `... (this
   build reads up to 3): REINDEX it`; `index_format` still answers (`readable = false`; `format_version` is
   `NULL` for a block 0 it does not know), and `REINDEX` repairs it.
-- **An index pg_pinecone built** (its metapage layout, tag 2 or 3) is treated like one of an older format,
-  without reading any other field of it: `pg_cubelet index '...' has pg_pinecone's metapage layout 3 (this
-  build reads 4): REINDEX it`, and `reindex_native_indexes()` rebuilds it.
+- **An index of an older metapage layout** (tag 2 or 3: pg_pinecone's, or an early pg_cubelet build's) is
+  treated like one of an older format, without reading any other field of it: `pg_cubelet index '...' has
+  older metapage layout 3 (this build reads 4): REINDEX it`, and `reindex_native_indexes()` rebuilds it.
 - **A block 0 of no known layout** (a corrupt one) fails every scan and insert with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
   repairs it.

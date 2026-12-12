@@ -9,9 +9,10 @@ pg_pinecone's history.
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
   on-disk format is not: one metapage layout (tag 4, no `mode` byte) for filtered and unfiltered indexes,
-  and the list page layout below. a pg_pinecone index reads as needing a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from
-  pg_pinecone: drop it and build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at 0.1.0;
-  the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see NOTICE.
+  and the list page layout below. A pg_pinecone index reads as needing a `REINDEX`. There is no
+  `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and build the indexes again
+  ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at 0.1.0; the next release
+  brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see NOTICE.
 - **Only the native engine.** pg_cubelet is the `cubelet` index access method (IVF lists of RaBitQ codes,
   built and queried in-process) and its maintenance. Not carried over from pg_pinecone: the document lane
   (`track_docs`, `search_docs`, `headline`, the ad-hoc document API and the rest),

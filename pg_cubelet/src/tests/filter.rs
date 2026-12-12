@@ -120,7 +120,7 @@ fn the_filter_check_reads_the_column_collation() {
 }
 
 /// Filtered or not, a build writes the one metapage layout (tag
-/// 4), never pg_pinecone's 2 or 3.
+/// 4), never the older 2 or 3.
 #[pg_test]
 fn am_metapage_tag_is_4_filtered_or_not() {
     install_am_opclasses();

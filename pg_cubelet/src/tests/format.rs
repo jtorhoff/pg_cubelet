@@ -287,12 +287,12 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
     assert_eq!(am_format_of("am_fmt_misc_idx"), (None, false));
 }
 
-/// pg_pinecone's layout tags (2, 3) read as needing a REINDEX,
+/// The older layout tags (2, 3) read as needing a REINDEX,
 /// with no field decoded: a scan refuses the index, VACUUM and the
 /// planner warn and go on, `reindex_native_indexes` lists and
 /// rebuilds it.
 #[pg_test]
-fn am_format_a_pg_pinecone_layout_tag_needs_a_reindex() {
+fn am_format_an_older_layout_tag_needs_a_reindex() {
     for (table, tag) in [("am_fmt_tag2", 2), ("am_fmt_tag3", 3)] {
         let vectors = am_format_native(table, false);
         let index = format!("{table}_idx");
@@ -320,8 +320,8 @@ fn am_format_a_pg_pinecone_layout_tag_needs_a_reindex() {
             &error,
             "55000",
             &[&format!(
-                "pg_cubelet index '{index}' has pg_pinecone's \
-                 metapage layout {tag}"
+                "pg_cubelet index '{index}' has older metapage \
+                 layout {tag}"
             )],
         );
         let (_, warnings) =

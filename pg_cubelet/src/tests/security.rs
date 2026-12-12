@@ -215,6 +215,50 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     assert_eq!(drift_fraction, 0.0);
 }
 
+/// A table gone between opening the index and the `SELECT` check
+/// (here: `pg_index` pointed at no table) is 42P01 naming the
+/// index, not an internal error about an OID.
+#[pg_test]
+fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
+    install_am_opclasses();
+    let table = "maint_gone_table";
+    run_sql(&format!(
+        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, embedding \
+         VECTOR(4))"
+    ));
+    bulk_insert_vectors(
+        table,
+        &deterministic_clustered_vectors(24, 100, 4, 3),
+    );
+    run_sql(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops)"
+    ));
+    run_sql(&format!(
+        "UPDATE pg_index SET indrelid = 4294967290 WHERE indexrelid \
+         = '{table}_idx'::regclass"
+    ));
+    for func in ["index_drift", "index_calibration"] {
+        let error = sql_error(&format!(
+            "SELECT * FROM cubelet.{func}('{table}_idx')"
+        ));
+        assert_sql_error(
+            &error,
+            "42P01",
+            &[&format!(
+                "cubelet.{func}: the table of \"{table}_idx\" was \
+                 dropped meanwhile"
+            )],
+        );
+        assert_sql_hint(
+            &error,
+            &format!(
+                "SELECT 'public.{table}_idx'::pg_catalog.regclass"
+            ),
+        );
+    }
+}
+
 /// `_debug_list_pages` rejects a relation of another access method
 /// before reading any page: its block 0 is not a metapage.
 #[pg_test]

@@ -768,7 +768,9 @@ fn read(
     let col = quote_identifier(column);
     let sql = format!(
         r#"
-            SELECT d.q
+            SELECT
+                d.q,
+                d.h
             FROM (
                 SELECT DISTINCT ON (s.h)
                     s.q,
@@ -826,15 +828,23 @@ fn read(
             {
                 Ok(vector) => vector,
                 Err(malformed) => {
+                    // Its dimension may match: the draw's own hash
+                    // finds it, in a view too.
+                    let hash = rows
+                        .get::<i64>(2)
+                        .expect("pg_cubelet: reading a query's hash")
+                        .unwrap_or_default();
                     rejected = Some(Problem::new(
                         PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
                         malformed.message(&format!(
                             "a query in \"{table}\""
                         )),
                         &format!(
-                            "Re-embed or delete the row; rows of \
-                             another width: SELECT * FROM {table} \
-                             WHERE vector_dims({col}) <> {dim}"
+                            "Re-embed or delete the row: SELECT * \
+                             FROM {table} WHERE pg_catalog.\
+                             hashtextextended({col}::pg_catalog.\
+                             text, {}) = {hash}",
+                            seed as i64
                         ),
                     ));
                     return;

@@ -20,14 +20,14 @@ fn the_format_word_is_the_low_byte() {
     }
 }
 
-/// pg_pinecone's tags 2 and 3 read as older whatever their
+/// The older tags 2 and 3 read as older whatever their
 /// format word says, never as newer.
 #[test]
-fn a_pg_pinecone_tag_reads_as_needing_a_reindex() {
-    for tag in PG_PINECONE_TAGS {
+fn an_older_tag_reads_as_needing_a_reindex() {
+    for tag in OLDER_TAGS {
         for word in [0, 3, 0x103, Stored::CURRENT.word(), 4] {
             let stored = stored_of(&payload(tag, word), tag)
-                .expect("a pg_pinecone tag is known");
+                .expect("an older tag is known");
             assert!(
                 stored.is_older() && !stored.is_newer(),
                 "{stored:?}"
@@ -44,8 +44,8 @@ fn a_pg_pinecone_tag_reads_as_needing_a_reindex() {
                 ..Stored::CURRENT
             }
         ),
-        "pg_cubelet index 'docs_idx' has pg_pinecone's metapage \
-         layout 3 (this build reads 4): REINDEX it"
+        "pg_cubelet index 'docs_idx' has older metapage layout 3 \
+         (this build reads 4): REINDEX it"
     );
 }
 

@@ -1251,6 +1251,56 @@ fn native_calib_queries_a_type_called_vector_is_not_the_vector_type()
     }
 }
 
+/// A malformed query of the indexed dimension (so no width check
+/// finds it) is refused, and the hint's SQL finds that row.
+#[pg_test]
+fn native_calib_queries_a_malformed_query_is_found_by_its_hint() {
+    calq_tables("calq_bad", 16, 1_000, 60, 0xC7);
+    Spi::run("CREATE TABLE calq_bad_v (embedding VECTOR)")
+        .expect("table");
+    run_sql(
+        "INSERT INTO calq_bad_v SELECT embedding FROM calq_bad_q",
+    );
+    let vector = Spi::get_one::<pg_sys::Oid>(
+        "SELECT 'vector'::pg_catalog.regtype::pg_catalog.oid",
+    )
+    .expect("vector oid")
+    .expect("pgvector");
+    // SAFETY: a palloc'd, 4-byte-header varlena of 20 `f32`s whose
+    // dimension word says 16: pgvector's output reads 16 of them.
+    let datum = unsafe {
+        let len = 4 + 4 + 20 * 4;
+        let v = pg_sys::palloc0(len).cast::<pg_sys::varlena>();
+        pg_sys::SET_VARSIZE!(v, len as i32);
+        v.cast::<u8>().add(4).cast::<i16>().write(16);
+        pg_sys::Datum::from(v)
+    };
+    Spi::run_with_args(
+        "INSERT INTO calq_bad_v VALUES ($1)",
+        // SAFETY: a varlena datum of the type named.
+        &[unsafe { pgrx::datum::DatumWithOid::new(datum, vector) }],
+    )
+    .expect("store the malformed query");
+
+    let error = sql_error(&calq_create_sql(
+        "calq_bad_idx",
+        "calq_bad",
+        Some("public.calq_bad_v(embedding)"),
+    ));
+    assert_sql_error(&error, "22000", &["is malformed"]);
+    let hint = error.hint.expect("a hint");
+    let query = hint
+        .split_once(": ")
+        .map(|(_, sql)| sql)
+        .expect("the hint names SQL");
+    let found = Spi::get_one::<i64>(&format!(
+        "SELECT count(*) FROM ({query}) AS q"
+    ))
+    .expect("run the hint")
+    .expect("a count");
+    assert_eq!(found, 1, "{hint}");
+}
+
 /// Equal queries count once: a query log with repeats is not a
 /// few queries counted many times.
 #[pg_test]
