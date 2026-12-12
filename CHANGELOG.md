@@ -101,8 +101,8 @@ pg_pinecone's history.
   level.
 - **A build warns before it runs out of memory.** It holds every vector until its pages are written (3.1 GB a
   million rows at 768-d); once that passes half the memory available to Postgres (physical memory, or the
-  cgroup v2 limit if lower), or `maintenance_work_mem` if larger, it prints a NOTICE. Linux only. A build
-  within the budget is unchanged.
+  cgroup v2 limit if lower), or `maintenance_work_mem` if larger but never more than that memory, it prints
+  a NOTICE. Linux only. A build within the budget is unchanged.
 
 ## 0.13.0 — 2026-11-16
 

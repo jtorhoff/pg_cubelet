@@ -1006,3 +1006,54 @@ fn build_logs_phases_at_debug1() {
     #[cfg(target_os = "linux")]
     assert!(clustered[0].contains("s (RssAnon "), "{clustered:?}");
 }
+
+/// Past its memory budget a build says so in one NOTICE, with a
+/// hint, and goes on.
+#[pg_test]
+fn build_notices_its_memory_budget_once() {
+    install_am_opclasses();
+    let table = "build_budget";
+    let dim = 16;
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim})
+            )
+        "#
+    ))
+    .expect("create table");
+    bulk_insert_vectors(
+        table,
+        &deterministic_clustered_vectors(5, 1_000, dim, 4),
+    );
+
+    // 100 rows of 16 floats.
+    crate::engine::build::TEST_BUDGET_LIMIT
+        .set(Some(100 * dim as u64 * 4));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops)"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+
+    let over: Vec<&LogReport> = reports
+        .iter()
+        .filter(|r| {
+            r.elevel == pg_sys::NOTICE as i32
+                && r.message.contains("passed its memory budget")
+        })
+        .collect();
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    assert_eq!(over.len(), 1, "{messages:?}");
+    assert!(over[0].message.contains("at 101 rows"), "{messages:?}");
+    assert!(
+        over[0].hint.contains("partition the table"),
+        "{}",
+        over[0].hint
+    );
+}

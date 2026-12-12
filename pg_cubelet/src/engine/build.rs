@@ -137,13 +137,26 @@ struct MemoryBudget {
     noticed: bool,
 }
 
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: replaces the budget's limit, to reach it at test
+    /// sizes.
+    pub(crate) static TEST_BUDGET_LIMIT:
+        std::cell::Cell<Option<u64>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 impl MemoryBudget {
     fn new() -> Self {
+        let limit = budget_bytes(
+            usable_memory_bytes(),
+            crate::pg::maintenance_work_mem_bytes(),
+        );
+        #[cfg(feature = "pg_test")]
+        let limit = TEST_BUDGET_LIMIT.get().or(limit);
         Self {
-            limit: budget_bytes(
-                usable_memory_bytes(),
-                crate::pg::maintenance_work_mem_bytes(),
-            ),
+            limit,
             held: 0,
             noticed: false,
         }
@@ -191,7 +204,10 @@ fn budget_bytes(
     usable: Option<u64>,
     maintenance_work_mem: u64,
 ) -> Option<u64> {
-    usable.map(|bytes| (bytes / 2).max(maintenance_work_mem))
+    // Never past `usable`: a larger `maintenance_work_mem` must not
+    // silence the notice where it matters most.
+    usable
+        .map(|bytes| (bytes / 2).max(maintenance_work_mem).min(bytes))
 }
 
 /// Physical memory, or the cgroup v2 limit if lower: in a container
@@ -1044,13 +1060,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn budget_is_half_of_memory_or_maintenance_work_mem_if_larger() {
+    fn budget_is_half_of_memory_or_maintenance_work_mem_capped() {
         assert_eq!(
             budget_bytes(Some(128 << 30), 64 << 20),
             Some(64 << 30)
         );
         assert_eq!(
-            budget_bytes(Some(8 << 30), 16 << 30),
+            budget_bytes(Some(8 << 30), 6 << 30),
+            Some(6 << 30)
+        );
+        assert_eq!(
+            budget_bytes(Some(16 << 30), 32 << 30),
             Some(16 << 30)
         );
         assert_eq!(budget_bytes(None, 16 << 30), None);

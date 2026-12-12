@@ -52,8 +52,8 @@ impl Rows for Vec<&[f32]> {
     }
 }
 
-/// Rows in fixed-size chunks: growing never copies what is already
-/// stored, unlike one `Vec`.
+/// Rows in fixed-size chunks: growing copies at most the first
+/// chunk, unlike one `Vec`.
 pub(crate) struct ChunkedRows {
     dim: usize,
     rows: usize,
@@ -77,8 +77,13 @@ impl ChunkedRows {
     ) {
         debug_assert_eq!(vector.len(), self.dim);
         if self.rows.is_multiple_of(CHUNK_ROWS) {
-            self.chunks
-                .push(Vec::with_capacity(CHUNK_ROWS * self.dim));
+            // The first chunk grows as rows come, so a small table
+            // reserves no full chunk; later ones are reserved whole.
+            self.chunks.push(if self.rows == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(CHUNK_ROWS * self.dim)
+            });
         }
         self.chunks
             .last_mut()
