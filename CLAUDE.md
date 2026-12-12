@@ -48,7 +48,8 @@ point at it.
 - **The restart precedes the update**, so the new library serves the old catalog for a
   window. Code that runs before `ALTER EXTENSION UPDATE` must work without new columns/kinds.
 - **On-disk layout changes bump the index format version** (`FORMAT_VERSION` in
-  `engine/metapage/mod.rs`) and add a reader branch or a refusal.
+  `engine/metapage/mod.rs`) and add a reader branch or a refusal. Exceptions (unreleased list page
+  layouts, the metapage's own tag): [docs/contributing.md](docs/contributing.md#rules).
 - **User-facing errors are `errors::SqlError` with a real SQLSTATE and a HINT naming the next SQL to run.**
   `error!()` is XX000: only for can't-happen internals, marked `// internal`; `scripts/check-error-macros.py`
   enforces it. Codes: docs/contributing.md#errors.
