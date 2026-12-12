@@ -1,0 +1,52 @@
+name: Upstream watch
+
+# Weekly list of new pg_pinecone commits, to pick what to port.
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      UPSTREAM: pinecone-io/pg_pinecone
+    steps:
+      - name: Report upstream commits from the past 7 days
+        run: |
+          since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          # Subjects go in code spans so @names and #refs in them
+          # don't ping people or link to this repo's issues.
+          filter=$(cat <<'JQ'
+          .[] | (.commit.message | split("\n")[0] | gsub("`"; "'"))
+            as $subject
+          | "- [`\(.sha[0:7])`](\(.html_url)) `\($subject)`"
+            + " (\(.commit.author.name), \(.commit.author.date[0:10]))"
+          JQ
+          )
+          gh api --paginate --jq "$filter" \
+            "repos/$UPSTREAM/commits?since=$since&per_page=100" \
+            > commits.md
+          n=$(wc -l < commits.md)
+          {
+            echo "## $UPSTREAM: $n commits since $since"
+            echo
+            cat commits.md
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$n" -gt 0 ]; then
+            # --label fails on a missing label; create it once.
+            gh label list --limit 1000 --json name --jq '.[].name' \
+              | grep -qx upstream \
+              || gh label create upstream --color 0e8a16 \
+                --description "New commits in pg_pinecone"
+            gh issue create \
+              --label upstream \
+              --title "Upstream $UPSTREAM: $n commits, week to $(date -u +%F)" \
+              --body-file report.md
+          fi
