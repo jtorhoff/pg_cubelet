@@ -97,12 +97,13 @@ pg_pinecone's history.
   `relation with OID N does not exist`; it is now `42P01` naming the index, with a hint to check it.
 - **A build logs its phases at `DEBUG1`.** With `client_min_messages = debug1`, `CREATE INDEX` and `REINDEX`
   print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan,
-  write) and, on Linux, the backend's `RssAnon` after it, to size build memory. Nothing new at the default
+  write) and, on Linux, the backend's `RssAnon` at its end and its peak, to size build memory. Nothing new at the default
   level.
-- **A build warns before it runs out of memory.** It holds every vector until its pages are written (3.1 GB a
-  million rows at 768-d); once that passes half the memory available to Postgres (physical memory, or the
-  cgroup v2 limit if lower), or `maintenance_work_mem` if larger but never more than that memory, it prints
-  a NOTICE. Linux only. A build within the budget is unchanged.
+- **A build warns before it runs out of memory.** It holds every row until its pages are written (3.2 GB a
+  million rows at 768-d); once that passes half the memory available to Postgres beyond `shared_buffers`
+  (physical memory, or the cgroup v1 or v2 limit if lower), or `maintenance_work_mem` if larger but never
+  more than what `shared_buffers` leaves, it prints a NOTICE. Linux only. A build within the budget is
+  unchanged.
 
 ## 0.13.0 — 2026-11-16
 

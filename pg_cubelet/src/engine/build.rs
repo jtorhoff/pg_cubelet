@@ -46,18 +46,40 @@ use crate::calibration_queries::{self, Drawn};
 const ASSIGN_BATCH_ROWS: usize = 65_536;
 
 /// Wall time and `RssAnon` per build phase, logged at `DEBUG1` once
-/// the build is done. `kmeans` includes drawing the
-/// `calibration_queries` sample.
+/// the build is done: at the phase's end and its peak, from samples
+/// the phase takes as it goes ([`Phases::sample`]). `kmeans` includes
+/// drawing the `calibration_queries` sample.
 struct Phases {
     last: std::time::Instant,
-    done: Vec<(&'static str, f64, Option<u64>)>,
+    peak: std::cell::Cell<Option<u64>>,
+    done: Vec<PhaseTime>,
 }
+
+/// One finished phase; `rss` is `RssAnon` at its end and its peak.
+struct PhaseTime {
+    name: &'static str,
+    seconds: f64,
+    rss: Option<(u64, u64)>,
+}
+
+/// Rows between two [`Phases::sample`]s in the heap scan.
+const SCAN_SAMPLE_ROWS: usize = 4096;
 
 impl Phases {
     fn start() -> Self {
         Self {
             last: std::time::Instant::now(),
+            peak: std::cell::Cell::new(None),
             done: Vec::new(),
+        }
+    }
+
+    /// Folds the current `RssAnon` into this phase's peak.
+    fn sample(&self) {
+        if let Some(bytes) = rss_anon_bytes() {
+            let peak =
+                self.peak.get().map_or(bytes, |p| p.max(bytes));
+            self.peak.set(Some(peak));
         }
     }
 
@@ -67,27 +89,34 @@ impl Phases {
     ) {
         let now = std::time::Instant::now();
         let seconds = now.duration_since(self.last).as_secs_f64();
-        self.done.push((name, seconds, rss_anon_bytes()));
+        let rss = rss_anon_bytes().map(|bytes| {
+            let peak =
+                self.peak.get().map_or(bytes, |p| p.max(bytes));
+            (bytes, peak)
+        });
+        self.done.push(PhaseTime { name, seconds, rss });
+        self.peak.set(None);
         self.last = now;
     }
 
     fn report(&self) {
         let mut line = String::new();
-        for (i, (name, seconds, rss)) in self.done.iter().enumerate()
-        {
+        for (i, phase) in self.done.iter().enumerate() {
             if i > 0 {
                 line.push_str(", ");
             }
+            let PhaseTime { name, seconds, rss } = phase;
             line.push_str(&format!("{name} {seconds:.2} s"));
-            if let Some(bytes) = rss {
+            if let Some((bytes, peak)) = rss {
                 let label = if i == 0 {
                     "RssAnon "
                 } else {
                     ""
                 };
                 line.push_str(&format!(
-                    " ({label}{:.2} GB)",
-                    *bytes as f64 / 1e9
+                    " ({label}{:.2} GB, peak {:.2} GB)",
+                    *bytes as f64 / 1e9,
+                    *peak as f64 / 1e9
                 ));
             }
         }
@@ -124,13 +153,14 @@ fn status_kb(
     Some(kb * 1024)
 }
 
-/// A build holds every vector until its pages are written. Past half
-/// the memory it can use (or `maintenance_work_mem`, if larger) it
-/// risks being killed for memory, so it says so once. It counts the
-/// floats only: each row's TID and filter value, chunk slack, and
-/// later its code and assignment come on top, a fair share at low
-/// dimensions. The other half of memory is what covers them, so do
-/// not raise the limit to all of it.
+/// A build holds every row until its pages are written. Past half
+/// the memory it can use beyond `shared_buffers` (or
+/// `maintenance_work_mem`, if larger) it risks being killed for
+/// memory, so it says so once. Each row counts what the build holds
+/// for it by the end ([`held_bytes_per_row`]); the k-means sample,
+/// calibration's copy of the codes, chunk slack and other backends
+/// come on top. The other half is what covers them, so do not raise
+/// the limit to all of it.
 struct MemoryBudget {
     limit: Option<u64>,
     held: u64,
@@ -151,6 +181,7 @@ impl MemoryBudget {
     fn new() -> Self {
         let limit = budget_bytes(
             usable_memory_bytes(),
+            crate::pg::shared_buffers_bytes(),
             crate::pg::maintenance_work_mem_bytes(),
         );
         #[cfg(feature = "pg_test")]
@@ -184,10 +215,10 @@ impl MemoryBudget {
         pg_sys::panic::ErrorReport::new(
             PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
             format!(
-                "pg_cubelet: the build's vectors passed its memory \
+                "pg_cubelet: the build's rows passed its memory \
                  budget of {:.2} GB at {rows} rows (half the memory \
-                 available to Postgres, or maintenance_work_mem if \
-                 larger)",
+                 available to Postgres beyond shared_buffers, or \
+                 maintenance_work_mem if larger)",
                 self.limit.unwrap_or(0) as f64 / 1e9,
             ),
             pgrx::function_name!(),
@@ -200,35 +231,44 @@ impl MemoryBudget {
     }
 }
 
-fn budget_bytes(
-    usable: Option<u64>,
-    maintenance_work_mem: u64,
-) -> Option<u64> {
-    // Never past `usable`: a larger `maintenance_work_mem` must not
-    // silence the notice where it matters most.
-    usable
-        .map(|bytes| (bytes / 2).max(maintenance_work_mem).min(bytes))
+/// What the build holds for one row by the time its pages are
+/// written: the vector, its [`CollectedRow`], its code and
+/// [`Assigned`] scalars, and its place in a list.
+pub(crate) fn held_bytes_per_row(dim: usize) -> u64 {
+    let assigned = pages::code_bytes(dim) + 4 * size_of::<f32>();
+    (dim * size_of::<f32>()
+        + size_of::<CollectedRow>()
+        + assigned
+        + size_of::<u32>()) as u64
 }
 
-/// Physical memory, or the cgroup v2 limit if lower: in a container
-/// the cgroup is what the OOM killer enforces, and the limit in force
-/// is the smallest `memory.max` on the way to the root. `None` where
-/// neither can be read (not Linux).
+fn budget_bytes(
+    usable: Option<u64>,
+    shared_buffers: u64,
+    maintenance_work_mem: u64,
+) -> Option<u64> {
+    // Never past what is left: a larger `maintenance_work_mem` must
+    // not silence the notice where it matters most.
+    usable.map(|bytes| {
+        let free = bytes.saturating_sub(shared_buffers);
+        (free / 2).max(maintenance_work_mem).min(free)
+    })
+}
+
+/// Physical memory, or the cgroup limit if lower: in a container the
+/// cgroup is what the OOM killer enforces, and the limit in force is
+/// the smallest on the way to the root. `None` where neither can be
+/// read (not Linux).
 fn usable_memory_bytes() -> Option<u64> {
     let total = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|t| status_kb(&t, "MemTotal:"));
     let cgroup = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
-        .and_then(|t| cgroup_v2_path(&t).map(str::to_owned))
-        .and_then(|path| {
-            cgroup_and_ancestors(&path)
-                .filter_map(|dir| {
-                    std::fs::read_to_string(format!(
-                        "/sys/fs/cgroup{dir}/memory.max"
-                    ))
-                    .ok()
-                })
+        .and_then(|t| {
+            cgroup_limit_files(&t)
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(f).ok())
                 .filter_map(|t| cgroup_limit(&t))
                 .min()
         });
@@ -238,8 +278,34 @@ fn usable_memory_bytes() -> Option<u64> {
     }
 }
 
-fn cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
-    proc_self_cgroup.lines().find_map(|l| l.strip_prefix("0::"))
+/// The memory limit files of this process's cgroup and its
+/// ancestors: v2's `memory.max` (the `0::` line), v1's
+/// `memory.limit_in_bytes` (the line naming the `memory`
+/// controller). In a container the cgroup's own path is often not
+/// mounted, but its root, the container's cgroup, is.
+fn cgroup_limit_files(proc_self_cgroup: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in proc_self_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (root, file) = if controllers.is_empty() {
+            ("", "memory.max")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            ("/memory", "memory.limit_in_bytes")
+        } else {
+            continue;
+        };
+        files.extend(
+            cgroup_and_ancestors(path).map(|dir| {
+                format!("/sys/fs/cgroup{root}{dir}/{file}")
+            }),
+        );
+    }
+    files
 }
 
 fn cgroup_and_ancestors(path: &str) -> impl Iterator<Item = &str> {
@@ -248,7 +314,8 @@ fn cgroup_and_ancestors(path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// `max` means no limit.
+/// v2's `max` means no limit; v1 writes a huge number instead, which
+/// physical memory then undercuts.
 fn cgroup_limit(memory_max: &str) -> Option<u64> {
     memory_max.trim().parse().ok()
 }
@@ -361,6 +428,7 @@ pub(crate) unsafe fn build_index(
     let mut collected = Vec::new();
     let mut vectors = ChunkedRows::new(dim as usize);
     let mut budget = MemoryBudget::new();
+    let row_bytes = held_bytes_per_row(dim as usize);
     // SAFETY: what `ambuild` was handed.
     unsafe {
         super::heap::build_scan(
@@ -377,9 +445,11 @@ pub(crate) unsafe fn build_index(
                     Some(value) => (value, false),
                     None => (0, filter_kind.is_some()),
                 };
-                let bytes = size_of_val(vector.as_slice()) as u64;
-                if budget.hold(bytes) {
+                if budget.hold(row_bytes) {
                     budget.notice_over(collected.len() + 1);
+                }
+                if collected.len().is_multiple_of(SCAN_SAMPLE_ROWS) {
+                    phases.sample();
                 }
                 vectors.push(&vector);
                 collected.push(CollectedRow {
@@ -532,6 +602,7 @@ pub(crate) unsafe fn build_index(
         ));
         // On the caller's thread: the workers have joined.
         check_for_interrupts();
+        phases.sample();
     });
     let mut lists: Vec<Vec<u32>> =
         (0..n_lists).map(|_| Vec::new()).collect();
@@ -568,6 +639,7 @@ pub(crate) unsafe fn build_index(
         &assigned,
         parallelism,
         drawn.as_ref(),
+        &phases,
     );
     let (
         calib_nprobe,
@@ -676,6 +748,7 @@ fn calibrate_defaults(
     assigned: &Assigned,
     parallelism: usize,
     drawn: Option<&Drawn>,
+    phases: &Phases,
 ) -> Option<calibrate::Outcome> {
     let started = std::time::Instant::now();
     let built = calibrate::Built {
@@ -699,6 +772,7 @@ fn calibrate_defaults(
     };
     let interrupt = || {
         check_for_interrupts();
+        phases.sample();
     };
     let outcome = match drawn {
         Some(drawn) => {
@@ -1060,20 +1134,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn budget_is_half_of_memory_or_maintenance_work_mem_capped() {
+    fn budget_is_half_of_memory_beyond_shared_buffers_or_mwm_capped()
+    {
+        const GB: u64 = 1 << 30;
+        // Half of what shared_buffers leaves.
         assert_eq!(
-            budget_bytes(Some(128 << 30), 64 << 20),
-            Some(64 << 30)
+            budget_bytes(Some(128 * GB), 0, 64 << 20),
+            Some(64 * GB)
         );
         assert_eq!(
-            budget_bytes(Some(8 << 30), 6 << 30),
-            Some(6 << 30)
+            budget_bytes(Some(32 * GB), 8 * GB, 64 << 20),
+            Some(12 * GB)
+        );
+        // maintenance_work_mem if larger, never past what is left.
+        assert_eq!(
+            budget_bytes(Some(8 * GB), 0, 6 * GB),
+            Some(6 * GB)
         );
         assert_eq!(
-            budget_bytes(Some(16 << 30), 32 << 30),
-            Some(16 << 30)
+            budget_bytes(Some(16 * GB), 0, 32 * GB),
+            Some(16 * GB)
         );
-        assert_eq!(budget_bytes(None, 16 << 30), None);
+        assert_eq!(
+            budget_bytes(Some(16 * GB), 4 * GB, 32 * GB),
+            Some(12 * GB)
+        );
+        assert_eq!(budget_bytes(Some(GB), 2 * GB, 0), Some(0));
+        assert_eq!(budget_bytes(None, 0, 16 * GB), None);
+    }
+
+    #[test]
+    fn a_row_holds_its_vector_record_code_and_assignment() {
+        let dim = 768;
+        let held = held_bytes_per_row(dim) as usize;
+        let floats = dim * 4;
+        let code = pages::code_bytes(dim);
+        assert_eq!(
+            held,
+            floats + size_of::<CollectedRow>() + code + 16 + 4
+        );
+        // The figure docs/reference.md quotes.
+        assert_eq!(held, 3_204);
     }
 
     #[test]
@@ -1108,10 +1209,40 @@ mod tests {
         assert_eq!(status_kb("MemFree: 1 kB\n", "MemTotal:"), None);
 
         assert_eq!(
-            cgroup_v2_path("0::/system.slice/postgresql.service\n"),
-            Some("/system.slice/postgresql.service")
+            cgroup_limit_files("0::/system.slice/pg.service\n"),
+            [
+                "/sys/fs/cgroup/system.slice/pg.service/memory.max",
+                "/sys/fs/cgroup/system.slice/memory.max",
+                "/sys/fs/cgroup/memory.max",
+            ]
         );
-        assert_eq!(cgroup_v2_path("12:memory:/docker/abc\n"), None);
+        // cgroup v1 (and hybrid): the memory controller's line.
+        let v1 = concat!(
+            "12:cpu,cpuacct:/docker/abc\n",
+            "4:memory:/docker/abc\n",
+            "0::/docker/abc\n",
+        );
+        let files = cgroup_limit_files(v1);
+        let root = "/sys/fs/cgroup/memory";
+        assert!(
+            files.contains(&format!(
+                "{root}/docker/abc/memory.limit_in_bytes"
+            )),
+            "{files:?}"
+        );
+        assert!(
+            files.contains(&format!("{root}/memory.limit_in_bytes")),
+            "{files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.contains("cpu")),
+            "{files:?}"
+        );
+        assert!(cgroup_limit_files("bogus\n").is_empty());
+        assert_eq!(
+            cgroup_limit("9223372036854771712\n"),
+            Some(9_223_372_036_854_771_712)
+        );
 
         assert_eq!(cgroup_limit("2147483648\n"), Some(2_147_483_648));
         assert_eq!(

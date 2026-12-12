@@ -1028,9 +1028,9 @@ fn build_notices_its_memory_budget_once() {
         &deterministic_clustered_vectors(5, 1_000, dim, 4),
     );
 
-    // 100 rows of 16 floats.
-    crate::engine::build::TEST_BUDGET_LIMIT
-        .set(Some(100 * dim as u64 * 4));
+    // 100 rows.
+    let per_row = crate::engine::build::held_bytes_per_row(dim);
+    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(100 * per_row));
     let (_, reports) = capture_reports(|| {
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \

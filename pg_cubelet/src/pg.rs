@@ -39,6 +39,13 @@ pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
     unsafe { pg_sys::ReindexIsProcessingIndex(index) }
 }
 
+/// `shared_buffers`, in bytes.
+pub(crate) fn shared_buffers_bytes() -> u64 {
+    // SAFETY: reads a backend global (buffers).
+    let buffers = unsafe { pg_sys::NBuffers };
+    buffers as u64 * pg_sys::BLCKSZ as u64
+}
+
 /// `maintenance_work_mem`, in bytes.
 pub(crate) fn maintenance_work_mem_bytes() -> u64 {
     // SAFETY: reads a backend global (kB).
