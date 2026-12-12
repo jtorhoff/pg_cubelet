@@ -80,17 +80,17 @@ fn probe_run(
 }
 
 /// Builds `table` (a Gaussian mixture of `n` rows) with a
-/// default-options pg_cubelet index, then compares the
-/// calibrated defaults with the uncalibrated ones, which the
-/// GUCs reproduce exactly: `scan_fraction = 4 / sqrt(n_lists)`,
+/// default-options pg_cubelet index, then compares the calibrated
+/// defaults (returned) with the fallback ones, which the GUCs
+/// reproduce exactly: `scan_fraction = 4 / sqrt(n_lists)`,
 /// `rescore_multiplier = 10` and `scan_prune = off`.
-fn defaults_against_the_090_defaults(
+fn calibrated_against_fallback_defaults(
     table: &str,
     dim: usize,
     opclass: &str,
     op: &str,
     separation: f32,
-) -> (ProbeRun, ProbeRun) {
+) -> ProbeRun {
     install_am_opclasses();
     let (n, n_queries, components) = (20_000, 40, 64);
     let all = gaussian_mixture(
@@ -128,17 +128,17 @@ fn defaults_against_the_090_defaults(
         .map(|q| nearest_ids_by(table, op, q, 10, true))
         .collect();
 
-    let new = probe_run(table, op, queries, &truth);
+    let calibrated = probe_run(table, op, queries, &truth);
     Spi::run(&format!(
         "SET cubelet.scan_fraction = {}",
         4.0 / (meta.n_lists as f64).sqrt()
     ))
-    .expect("0.9.0 scan_fraction");
+    .expect("fallback scan_fraction");
     Spi::run("SET cubelet.rescore_multiplier = 10")
-        .expect("uncalibrated rescore_multiplier");
-    // The uncalibrated baseline rescores the whole pool.
+        .expect("fallback rescore_multiplier");
+    // The fallback rescores the whole pool.
     Spi::run("SET cubelet.scan_prune = OFF").expect("no early stop");
-    let old = probe_run(table, op, queries, &truth);
+    let fallback = probe_run(table, op, queries, &truth);
     Spi::run("RESET cubelet.scan_fraction")
         .expect("reset scan_fraction");
     Spi::run("RESET cubelet.rescore_multiplier")
@@ -146,27 +146,27 @@ fn defaults_against_the_090_defaults(
     Spi::run("RESET cubelet.scan_prune").expect("reset scan_prune");
 
     eprintln!(
-        "pg_cubelet: {dim}-d {op}: new defaults recall@10 {:.4} ({} \
-         lists, {} rescored), 0.9.0 defaults {:.4} ({} lists, {} \
+        "pg_cubelet: {dim}-d {op}: calibrated recall@10 {:.4} ({} \
+         lists, {} rescored), fallback {:.4} ({} lists, {} \
          rescored)",
-        new.recall,
-        new.lists_probed,
-        new.rescored,
-        old.recall,
-        old.lists_probed,
-        old.rescored
+        calibrated.recall,
+        calibrated.lists_probed,
+        calibrated.rescored,
+        fallback.recall,
+        fallback.lists_probed,
+        fallback.rescored
     );
-    assert_eq!(new.lists_probed as u32, meta.calib_nprobe);
+    assert_eq!(calibrated.lists_probed as u32, meta.calib_nprobe);
     assert_eq!(
-        old.lists_probed as u32,
-        crate::engine::options::legacy_nprobe(meta.n_lists)
+        fallback.lists_probed as u32,
+        crate::engine::options::fallback_nprobe(meta.n_lists)
     );
     assert!(
-        new.rescored <= i64::from(meta.calib_pool),
+        calibrated.rescored <= i64::from(meta.calib_pool),
         "{} rows",
-        new.rescored
+        calibrated.rescored
     );
-    assert_eq!(old.rescored, 1000);
+    assert_eq!(fallback.rescored, 1000);
     let per_list = 20_000.0 / f64::from(meta.n_lists);
     assert!(
         crate::engine::calibrate::pair_cost(
@@ -174,19 +174,19 @@ fn defaults_against_the_090_defaults(
             meta.calib_pool,
             per_list
         ) < crate::engine::calibrate::pair_cost(
-            old.lists_probed as u32,
+            fallback.lists_probed as u32,
             1000,
             per_list
         ),
-        "the calibrated pair must cost less than the 0.9.0 constants"
+        "the calibrated pair must cost less than the fallback"
     );
-    (new, old)
+    calibrated
 }
 
 #[pg_test]
-fn am_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at_768d_cosine()
+fn am_calibrated_defaults_hold_recall_95_for_less_than_the_fallback_at_768d_cosine()
  {
-    let (new, _old) = defaults_against_the_090_defaults(
+    let calibrated = calibrated_against_fallback_defaults(
         "am_defaults_768",
         768,
         "vector_cosine_ops",
@@ -194,16 +194,16 @@ fn am_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at_768d_
         SEPARATION_768D,
     );
     assert!(
-        new.recall >= 0.95,
-        "recall@10 at the new defaults = {}",
-        new.recall
+        calibrated.recall >= 0.95,
+        "recall@10 at the calibrated defaults = {}",
+        calibrated.recall
     );
 }
 
 #[pg_test]
-fn am_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at_128d_l2()
+fn am_calibrated_defaults_hold_recall_95_for_less_than_the_fallback_at_128d_l2()
  {
-    let (new, _old) = defaults_against_the_090_defaults(
+    let calibrated = calibrated_against_fallback_defaults(
         "am_defaults_128",
         128,
         "vector_l2_ops",
@@ -211,9 +211,9 @@ fn am_calibrated_defaults_hold_recall_95_for_less_than_the_090_defaults_at_128d_
         SEPARATION_128D,
     );
     assert!(
-        new.recall >= 0.95,
-        "recall@10 at the new defaults = {}",
-        new.recall
+        calibrated.recall >= 0.95,
+        "recall@10 at the calibrated defaults = {}",
+        calibrated.recall
     );
 }
 
@@ -243,7 +243,7 @@ fn recall_over(
 /// with a pushed key: it keeps the fallback pool, so its answers
 /// are exactly the ones `rescore_multiplier = 10` gives.
 #[pg_test]
-fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
+fn am_filtered_mode_h_keeps_the_fallback_pool_and_its_recall() {
     install_am_opclasses();
     let (n, n_queries, components, dim) = (20_000, 40, 100, 128);
     let all = gaussian_mixture(
@@ -307,11 +307,13 @@ fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
         );
         Spi::run("SET cubelet.force_scan_mode = 'h'")
             .expect("1% is mode L by default");
-        let new = recall_over(table, &wheres, queries, &truth, 10);
+        let default =
+            recall_over(table, &wheres, queries, &truth, 10);
         assert_eq!(last_scan_mode(), "h");
         Spi::run("SET cubelet.rescore_multiplier = 10")
-            .expect("0.9.0 pool");
-        let old = recall_over(table, &wheres, queries, &truth, 10);
+            .expect("fallback pool");
+        let fallback =
+            recall_over(table, &wheres, queries, &truth, 10);
         Spi::run("RESET cubelet.rescore_multiplier")
             .expect("reset pool");
         Spi::run("SET cubelet.force_scan_mode = 'auto'")
@@ -319,14 +321,14 @@ fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
 
         eprintln!(
             "pg_cubelet: mode H at {}% ({table}): recall@10 \
-             {new:.4} at the default pool, {old:.4} at the 0.9.0 \
-             pool",
+             {default:.4} at the default pool, {fallback:.4} at the \
+             fallback pool",
             100 / tenants
         );
         assert_eq!(
-            new, old,
+            default, fallback,
             "{table}: a scan with a pushed key must rescore the \
-             0.9.0 pool"
+             fallback pool"
         );
     }
 }
@@ -335,10 +337,10 @@ fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
 /// rows whichever blob they sit in, filled by
 /// `relaxed_order`: the candidates of the first lists decide
 /// which rows come back, so the iterative path keeps the
-/// uncalibrated probe count. The pool needs no such care, because the
-/// scan deepens until the executor is satisfied.
+/// fallback probe count. The pool needs no such care, because
+/// the scan deepens until the executor is satisfied.
 #[pg_test]
-fn am_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()
+fn am_iterative_scan_keeps_the_fallback_probe_count_when_filling_limit_100()
  {
     install_am_opclasses();
     let (n, n_queries, components, dim) = (20_000, 30, 100, 128);
@@ -380,22 +382,22 @@ fn am_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()
         .collect();
 
     set_iterative_scan("relaxed_order");
-    let new = recall_over(table, &wheres, queries, &truth, 100);
+    let shipped = recall_over(table, &wheres, queries, &truth, 100);
     let first_batch_lists = scan_stats().lists_probed as u32;
     assert_eq!(
         first_batch_lists,
-        crate::engine::options::legacy_nprobe(meta.n_lists),
-        "the first batch probes the 0.9.0 count of lists"
+        crate::engine::options::fallback_nprobe(meta.n_lists),
+        "the first batch probes the fallback count of lists"
     );
 
     Spi::run(&format!(
         "SET cubelet.scan_fraction = {}",
         4.0 / (meta.n_lists as f64).sqrt()
     ))
-    .expect("0.9.0 scan_fraction");
+    .expect("fallback scan_fraction");
     Spi::run("SET cubelet.rescore_multiplier = 10")
-        .expect("0.9.0 pool");
-    let old = recall_over(table, &wheres, queries, &truth, 100);
+        .expect("fallback pool");
+    let pinned = recall_over(table, &wheres, queries, &truth, 100);
 
     Spi::run(&format!(
         "SET cubelet.scan_fraction = {}",
@@ -409,18 +411,19 @@ fn am_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()
 
     eprintln!(
         "pg_cubelet: iterative LIMIT 100 behind a 10% residual: \
-         recall@100 {new:.4} at the shipped defaults, {old:.4} at \
-         the 0.9.0 ones, {forced:.4} with the calibrated probe \
-         count forced"
+         recall@100 {shipped:.4} at the shipped defaults, \
+         {pinned:.4} with the fallback pinned, {forced:.4} with the \
+         calibrated probe count forced"
     );
     assert!(
-        new + 0.02 >= old,
-        "iterative scans lost recall: {new} against {old}"
+        shipped + 0.02 >= pinned,
+        "iterative scans lost recall: {shipped} against {pinned}"
     );
     assert!(
-        forced + 0.05 < new,
-        "the new probe count must cost this cell recall, or the \
-         0.9.0 count is not needed: {forced} against {new}"
+        forced + 0.05 < shipped,
+        "the calibrated probe count must cost this cell recall, \
+         or the fallback count is not needed: {forced} against \
+         {shipped}"
     );
 }
 

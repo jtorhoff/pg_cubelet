@@ -55,8 +55,8 @@ const DEFAULT_N_LISTS: i32 = 0; // auto
 /// `0` = not set: the pool is calibrated at build time, or
 /// [`FALLBACK_POOL`] when it is not.
 const DEFAULT_RESCORE_MULTIPLIER: i32 = 0;
-/// The 0.9.0 pool (`rescore_multiplier` 10), kept for the scans
-/// calibration does not cover and for indexes it skipped.
+/// The uncalibrated pool (`rescore_multiplier` 10), kept for the
+/// scans calibration does not cover and for indexes it skipped.
 pub(crate) const FALLBACK_POOL: u32 = 1_000;
 pub(crate) const DEFAULT_TARGET_RECALL: f64 = 0.95;
 pub(crate) const MIN_TARGET_RECALL: f64 = 0.5;
@@ -71,7 +71,7 @@ pub(crate) const MAX_N_LISTS: u32 = 1_000_000;
 
 /// `ceil(4 * sqrt(n_lists))` lists: what iterative scans probe and
 /// what an index without a calibration falls back to.
-pub(crate) fn legacy_nprobe(n_lists: u32) -> u32 {
+pub(crate) fn fallback_nprobe(n_lists: u32) -> u32 {
     probe_count(4.0, n_lists)
 }
 
@@ -358,19 +358,20 @@ mod tests {
     use crate::engine::scan::ASSUMED_TOP_K;
 
     #[test]
-    fn legacy_probe_count_is_the_090_expression_bit_for_bit() {
+    fn fallback_probe_count_is_ceil_4_sqrt_n_lists() {
         for n in 1..=20_000u32 {
-            let was = (((4.0 / f64::from(n).sqrt()) * f64::from(n))
-                .ceil() as u32)
+            let expected = (((4.0 / f64::from(n).sqrt())
+                * f64::from(n))
+            .ceil() as u32)
                 .clamp(1, n);
-            assert_eq!(legacy_nprobe(n), was, "n_lists {n}");
+            assert_eq!(fallback_nprobe(n), expected, "n_lists {n}");
         }
-        assert_eq!(legacy_nprobe(100), 40);
-        assert_eq!(legacy_nprobe(1000), 127);
+        assert_eq!(fallback_nprobe(100), 40);
+        assert_eq!(fallback_nprobe(1000), 127);
     }
 
     #[test]
-    fn the_fallback_pool_is_the_090_pool() {
+    fn the_fallback_pool_is_ten_times_the_assumed_top_k() {
         assert_eq!(FALLBACK_POOL as usize, 10 * ASSUMED_TOP_K);
     }
 

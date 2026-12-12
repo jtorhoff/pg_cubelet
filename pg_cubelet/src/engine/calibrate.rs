@@ -973,7 +973,7 @@ mod tests {
     use crate::engine::{
         kmeans::KMeans,
         metric::{exact_distance, normalise_into},
-        options::legacy_nprobe,
+        options::fallback_nprobe,
         rabitq::{self, Code, EncodeScratch},
         rotation::Rotation,
         testkit::{self as tk, MixtureSpec},
@@ -1703,7 +1703,7 @@ mod tests {
             );
             let per_list = 2000.0 / 45.0;
             let fallback =
-                pair_cost(legacy_nprobe(45), 1000, per_list);
+                pair_cost(fallback_nprobe(45), 1000, per_list);
             assert!(
                 pair_cost(outcome.nprobe, outcome.pool, per_list)
                     < fallback

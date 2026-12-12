@@ -187,7 +187,7 @@ pub(crate) fn inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::options::{FALLBACK_POOL, legacy_nprobe};
+    use crate::engine::options::{FALLBACK_POOL, fallback_nprobe};
     use crate::engine::pages::list_entries_per_page;
     use crate::engine::rotation::padded_dim;
 
@@ -339,23 +339,23 @@ mod tests {
     }
 
     #[test]
-    fn a_calibrated_pair_prices_below_the_090_constants_at_1m_x_768d()
-    {
+    fn a_calibrated_pair_prices_below_the_fallback_at_1m_x_768d() {
         let costs = default_costs();
-        let new = million_by_768(16, 200);
-        let old = million_by_768(legacy_nprobe(1000), FALLBACK_POOL);
-        let (new_startup, new_total, new_pages) =
-            estimate(&new, &costs);
-        let (old_startup, old_total, old_pages) =
-            estimate(&old, &costs);
+        let calibrated = million_by_768(16, 200);
+        let fallback =
+            million_by_768(fallback_nprobe(1000), FALLBACK_POOL);
+        let (cal_startup, cal_total, cal_pages) =
+            estimate(&calibrated, &costs);
+        let (fb_startup, fb_total, fb_pages) =
+            estimate(&fallback, &costs);
         assert!(
-            new_total < 0.5 * old_total,
-            "new={new_total:.0} old={old_total:.0}"
+            cal_total < 0.5 * fb_total,
+            "calibrated={cal_total:.0} fallback={fb_total:.0}"
         );
-        assert!(new_startup < old_startup);
+        assert!(cal_startup < fb_startup);
         assert!(
-            new_pages < old_pages,
-            "new={new_pages} old={old_pages}"
+            cal_pages < fb_pages,
+            "calibrated={cal_pages} fallback={fb_pages}"
         );
     }
 

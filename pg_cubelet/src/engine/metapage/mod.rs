@@ -345,7 +345,7 @@ impl MetaPage {
         } else if self.calibrated() {
             self.calib_nprobe
         } else {
-            super::options::legacy_nprobe(self.n_lists)
+            super::options::fallback_nprobe(self.n_lists)
         }
     }
 
@@ -1275,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_the_calibrated_pair_the_reloption_or_the_090_constants()
+    fn the_defaults_are_the_calibrated_pair_the_reloption_or_the_fallback()
      {
         let calibrated = meta(3, 128);
         assert!(calibrated.calibrated());
@@ -1536,7 +1536,7 @@ mod tests {
         assert_eq!(
             (report.nprobe, report.pool),
             (Some(40), Some(1000)),
-            "the 0.9.0 constants"
+            "the fallback defaults"
         );
         assert_eq!(
             (

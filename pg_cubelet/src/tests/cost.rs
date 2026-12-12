@@ -170,8 +170,8 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
     let meta = index_meta(&format!("{table}_idx"));
     assert!(
         meta.default_pool() < crate::engine::options::FALLBACK_POOL,
-        "premise: the calibrated pool ({}) is below the 0.9.0 pool \
-         a pushed key keeps",
+        "premise: the calibrated pool ({}) is below the fallback \
+         pool a pushed key keeps",
         meta.default_pool()
     );
 

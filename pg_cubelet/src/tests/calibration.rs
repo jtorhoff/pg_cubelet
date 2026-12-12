@@ -611,7 +611,7 @@ fn native_calib_metapage_round_trip_sql_columns_and_what_recalibrates()
 }
 
 #[pg_test]
-fn native_calib_flat_and_tiny_indexes_skip_and_report_the_090_constants()
+fn native_calib_flat_and_tiny_indexes_skip_and_report_the_fallback_defaults()
  {
     let flat_data =
         calib_clustered_table("calib_flat", 16, 300, 0xF1);
@@ -658,8 +658,8 @@ fn native_calib_flat_and_tiny_indexes_skip_and_report_the_090_constants()
     let meta = index_meta(&tiny);
     assert!(!meta.is_flat);
     let row = calib_of(&tiny);
-    let legacy =
-        crate::engine::options::legacy_nprobe(meta.n_lists) as i32;
+    let fallback =
+        crate::engine::options::fallback_nprobe(meta.n_lists) as i32;
     assert_eq!(
         (row.calib_samples, row.calib_nprobe, row.calib_pool),
         (0, None, None)
@@ -667,12 +667,12 @@ fn native_calib_flat_and_tiny_indexes_skip_and_report_the_090_constants()
     assert_eq!(row.calib_reached, None);
     assert_eq!(
         (row.nprobe, row.pool, row.target_recall),
-        (Some(legacy), Some(1000), Some(0.95))
+        (Some(fallback), Some(1000), Some(0.95))
     );
     let (lists, _) =
         calib_scan_stats("calib_tiny", "", &tiny_data.queries[0]);
     assert_eq!(
-        lists, legacy,
+        lists, fallback,
         "an uncalibrated index probes the uncalibrated count"
     );
 }
@@ -764,7 +764,7 @@ fn native_calib_a_higher_target_costs_more_probes_and_rows() {
 }
 
 #[pg_test]
-fn native_calib_a_pushed_key_rescores_the_090_pool_and_an_unfiltered_scan_the_calibrated_one()
+fn native_calib_a_pushed_key_rescores_the_fallback_pool_and_an_unfiltered_scan_the_calibrated_one()
  {
     let spec = tk::MixtureSpec {
         dim: 16,
@@ -831,7 +831,7 @@ fn native_calib_a_pushed_key_rescores_the_090_pool_and_an_unfiltered_scan_the_ca
 }
 
 #[pg_test]
-fn native_calib_iterative_scans_keep_the_090_list_count() {
+fn native_calib_iterative_scans_keep_the_fallback_list_count() {
     let data = calib_clustered_table("calib_it", 32, 8_000, 0x17);
     let index = rq_index(
         "calib_it",
@@ -841,11 +841,11 @@ fn native_calib_iterative_scans_keep_the_090_list_count() {
     );
     let row = calib_of(&index);
     let n_lists = index_meta(&index).n_lists;
-    let legacy =
-        crate::engine::options::legacy_nprobe(n_lists) as i32;
+    let fallback =
+        crate::engine::options::fallback_nprobe(n_lists) as i32;
     let nprobe = row.calib_nprobe.unwrap();
     assert!(
-        nprobe < legacy,
+        nprobe < fallback,
         "premise: the calibrated count is below the fallback: \
          {row:?}"
     );
@@ -859,7 +859,7 @@ fn native_calib_iterative_scans_keep_the_090_list_count() {
     rq_via_index("calib_it", RQ_L2, "", std::slice::from_ref(&q), 10);
     assert_eq!(
         scan_stats().lists_probed,
-        legacy,
+        fallback,
         "an iterative scan's first batch"
     );
     set_iterative_scan("off");

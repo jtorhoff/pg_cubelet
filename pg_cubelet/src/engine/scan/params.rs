@@ -1,6 +1,6 @@
 //! The pool and probe count a scan uses: the session overrides, the
-//! build's calibrated defaults, and the 0.9.0 values a pushed key or
-//! an iterative scan keeps.
+//! build's calibrated defaults, and the fallback values a pushed key
+//! or an iterative scan keeps.
 
 use crate::gucs::{
     IterativeScan, RESCORE_MULTIPLIER_OVERRIDE,
@@ -8,7 +8,7 @@ use crate::gucs::{
 };
 use crate::engine::{
     metapage::MetaPage,
-    options::{FALLBACK_POOL, legacy_nprobe},
+    options::{FALLBACK_POOL, fallback_nprobe},
 };
 
 /// Whether a batch stops its rescore early
@@ -58,9 +58,9 @@ pub(super) fn effective_pool(
 }
 
 /// The index's default probe count (calibrated, else
-/// [`legacy_nprobe`]), unless [`SCAN_FRACTION_OVERRIDE`] is set: then
-/// it's computed from that fraction and the directory's current size
-/// (`n_lists_now`). The override wins, filtered or not.
+/// [`fallback_nprobe`]), unless [`SCAN_FRACTION_OVERRIDE`] is set:
+/// then it's computed from that fraction and the directory's current
+/// size (`n_lists_now`). The override wins, filtered or not.
 ///
 /// A mode-H filtered scan tests the key in the codes loop, so probing
 /// more lists is nearly free: it ramps to `min(0.5, 16 /
@@ -69,8 +69,8 @@ pub(super) fn effective_pool(
 /// at 0.833).
 ///
 /// An iterative scan (`relaxed_order`, `strict_order`, what `auto`
-/// goes on with) keeps [`legacy_nprobe`]: it fills a `LIMIT` behind a
-/// residual `WHERE`, and the first lists' candidates decide which
+/// goes on with) keeps [`fallback_nprobe`]: it fills a `LIMIT` behind
+/// a residual `WHERE`, and the first lists' candidates decide which
 /// rows it returns (recall@100 behind a 10 % residual: 0.63 at 48
 /// lists, 0.53 at 25). The pool needs no such care: the scan deepens
 /// until the executor is satisfied.
@@ -134,7 +134,7 @@ fn nprobe_for(
             .clamp(1, n_lists_now.max(1));
     }
     if iterative {
-        return legacy_nprobe(n_lists_now as u32) as usize;
+        return fallback_nprobe(n_lists_now as u32) as usize;
     }
     (stored as usize).min(n_lists_now)
 }
@@ -180,13 +180,13 @@ mod tests {
     }
 
     #[test]
-    fn iterative_scans_keep_the_090_probe_count_whatever_was_calibrated()
+    fn iterative_scans_keep_the_fallback_probe_count_whatever_was_calibrated()
      {
         for n in [1usize, 3, 100, 142, 1000, 31_623] {
             for stored in [1, 8, 25, 127] {
                 assert_eq!(
                     nprobe_for(stored, n, 0.0, false, true),
-                    legacy_nprobe(n as u32) as usize
+                    fallback_nprobe(n as u32) as usize
                 );
             }
         }
@@ -194,14 +194,14 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_is_the_session_setting_then_the_index_default_and_a_pushed_key_keeps_the_090_pool()
+    fn the_pool_is_the_session_setting_then_the_index_default_and_a_pushed_key_keeps_the_fallback()
      {
         assert_eq!(pool_for(0, 0, 200, false), 200);
         assert_eq!(pool_for(0, 0, 2000, false), 2000);
         assert_eq!(
             pool_for(0, 0, 200, true),
             1000,
-            "a pushed key: the 0.9.0 pool"
+            "a pushed key: the fallback pool"
         );
         assert_eq!(pool_for(0, 0, 100, true), 1000);
         assert_eq!(pool_for(0, 3, 300, false), 300);
