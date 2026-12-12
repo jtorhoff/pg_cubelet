@@ -96,15 +96,9 @@ fn guc_defaults() {
         .expect("SHOW maintenance_max_attempts"),
         Some("10".to_string())
     );
-    // `cubelet.worker_naptime_ms`/`cubelet.databases` reflect
-    // their coded defaults (2000/'') — nothing in
-    // `postgresql_conf_options` overrides
-    // either. `cubelet.worker_enabled`'s coded default is `true`,
-    // but this test cluster's own conf pins it `off` (see
-    // `pg_test::postgresql_conf_options`'s rustdoc) so the
-    // launcher never races these deterministic tests —
-    // this asserts *that* override took, not the GUC's
-    // own compiled-in default.
+    // `worker_enabled` defaults to `true`, but the test cluster boots
+    // it `off` (`pg_test::postgresql_conf_options`); this checks the
+    // override took.
     assert_eq!(
         Spi::get_one::<String>("SHOW cubelet.worker_enabled")
             .expect("SHOW worker_enabled"),

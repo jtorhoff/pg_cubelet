@@ -1,70 +1,28 @@
-//! `amcostestimate`'s model — replaces `am.rs`'s original flat
-//! `10_000 * cpu_operator_cost`, which forced every native-index
-//! test/benchmark to lean on the `enable_seqscan = off` crutch.
+//! `amcostestimate`'s model, in the planner's own cost units so it
+//! compares against its seqscan estimate.
 //!
-//! ## The model (clustered)
-//! Derived from the measured 768-d cost structure (`p50 ≈ 1ms +
-//! 27.6µs × rescore_pool`, the code pass cheap, heap-rescore TOAST
-//! fetches dominant), but PARAMETERIZED in the planner's own cost
-//! units rather than transcribing those wall-clock constants — the
-//! measured numbers came from a `--enable-cassert` build (all
-//! absolutes inflated; relative structure valid), and the planner's
-//! job is a *relative* comparison against its own seqscan estimate
-//! anyway. Term by term:
-//! - centroid-directory + probed-list-page reads: sequential-ish page
-//!   reads (`seq_page_cost` each) — sizes computed from the
-//!   metapage's own `n_lists`/`dim`/`code_bits`, the same layout math
-//!   `pages.rs` uses, over the lists the scan probes (the calibrated
-//!   count; the ramped one behind a pushed key).
-//! - Code pass (RaBitQ estimate): `probed_tuples * cpu_operator_cost
-//!   *` [`CODE_OP_FACTOR`] — cheap relative to a full distance eval,
-//!   hence the < 1 factor.
-//! - exact rescore: the dominant term, exactly as measured. `pool`
-//!   (the rows the scan rescores: the index's pool, the 0.9.0 pool
-//!   behind a pushed key) random heap fetches — priced via the
-//!   planner's own Mackert–Lohman estimator
-//!   ([`pg_sys::index_pages_fetched`], the same function
-//!   `genericcostestimate` uses), times `random_page_cost`, times a
-//!   TOAST multiplier ([`TOAST_FETCH_PAGES`]) when the vector column
-//!   is wide enough to be stored out of line (pgvector's `typstorage
-//!   = EXTERNAL` sends >~2KB vectors through toast-index lookup +
-//!   chunk pages + reassembly per candidate).
-//! - per-candidate CPU: `pool × (cpu_operator_cost +
+//! ## Clustered
+//! Shaped on the measured cost structure (the code pass cheap, the
+//! heap rescore dominant):
+//! - Directory and probed list pages: `seq_page_cost` each, sized
+//!   with `pages.rs`'s layout math over the lists the scan probes.
+//! - Code pass: `probed_tuples * cpu_operator_cost *`
+//!   [`CODE_OP_FACTOR`].
+//! - Exact rescore: `pool` random heap fetches (the index's pool; the
+//!   fallback pool behind a pushed key), priced via Mackert–Lohman
+//!   (`index_pages_fetched`, as `genericcostestimate` does)
+//!   times `random_page_cost`, times [`TOAST_FETCH_PAGES`] when the
+//!   vector is stored out of line.
+//! - Per-candidate CPU: `pool × (cpu_operator_cost +
 //!   cpu_tuple_cost)`.
 //!
-//! ## The model (flat / small-N bootstrap)
-//! A flat scan reads every live heap tuple and computes exact
-//! distances — the same work as the seqscan+top-N-sort plan, minus
-//! the sort, plus AM dispatch overhead, with no early-exit advantage.
-//! There is no honest reason for the planner to prefer it, so it's
-//! priced at [`FLAT_OVERHEAD_MULT`] × the seqscan-equivalent work:
-//! **seqscan wins on tiny/flat tables by design** (the task's own
-//! "correct behavior" case); `enable_seqscan = off` remains the
-//! explicit forcing lever tests use to exercise the flat path itself.
+//! ## Flat
+//! A flat scan does a seqscan's work plus AM overhead, with no
+//! early-exit advantage, so it costs [`FLAT_OVERHEAD_MULT`] × that
+//! and **seqscan wins on flat tables by design**; tests force the
+//! flat path with `enable_seqscan = off`.
 //!
-//! ## Insert-path pricing
-//! A clustered `aminsert` currently costs **2 GenericXLog WAL
-//! records** (the `inserted_since_build` bump on block 0, then the
-//! list append) plus **one exclusive block-0 buffer lock acquisition
-//! per insert** — block 0 is a cluster-wide serialization point under
-//! concurrent insert load (see `engine::insert`'s module docstring,
-//! "Price of the separate bump record"). **Measured baseline: ~5k
-//! inserts/s at 2 concurrent backends** (the crash-drill matrix's
-//! concurrent-insert leg, cassert build — relative baseline, not a
-//! publishable absolute). The recorded alternative — folding the bump
-//! into the append's own record (block 0 + tail [+ fresh page] ≤ 3
-//! registered pages, inside `MAX_GENERIC_XLOG_PAGES` = 4) — would
-//! halve the WAL record count and close the crash-overcount window,
-//! at the cost of holding block 0's exclusive lock across the whole
-//! chain-append critical section plus a multi-buffer lock-order
-//! proof. **Fold decision: NOT taken** — no new evidence was gathered
-//! beyond that baseline, and the call should rest on evidence; the
-//! locking discipline built for the metapage mode
-//! flip (`metapage::flip_mode` — single-record
-//! block-0 write under the buffer's exclusive lock) is where the fold
-//! would live if a churn-benchmark rerun ever shows the bump record
-//! dominating. This module's cost outputs are scan-side only; insert
-//! cost is not part of `amcostestimate`'s contract.
+//! Insert cost is not part of `amcostestimate`; see `engine::insert`.
 
 #![forbid(unsafe_code)]
 
@@ -87,15 +45,12 @@ const TOAST_FETCH_PAGES: f64 = 3.0;
 /// path.
 pub(crate) const TOAST_DIM_THRESHOLD: u32 = 500;
 
-/// Flat-mode multiplier over the seqscan-equivalent work — the flat
-/// scan is the same heap read + exact distance evals a seqscan does,
-/// with AM dispatch overhead and no sort-avoidance advantage, so it
-/// must lose the cost comparison (module docstring).
+/// Flat scans do a seqscan's work plus AM overhead, so they must lose
+/// the comparison.
 const FLAT_OVERHEAD_MULT: f64 = 2.0;
 
-/// The planner cost GUCs, captured once per estimate — a plain struct
-/// so the arithmetic below is pure and unit-testable without a
-/// backend.
+/// The planner cost GUCs, captured once so the math is pure and
+/// testable without a backend.
 pub(crate) struct PlannerCosts {
     pub(crate) seq_page: f64,
     pub(crate) random_page: f64,
@@ -104,8 +59,7 @@ pub(crate) struct PlannerCosts {
     pub(crate) cpu_operator: f64,
 }
 
-/// Everything the pure cost math needs, pre-resolved by the
-/// caller (`am::amcostestimate`) from the metapage + planner state.
+/// Everything the cost math needs, resolved by `am::amcostestimate`.
 pub(crate) struct CostInputs {
     /// Planner's row estimate for the heap (falls back to the
     /// metapage's `total_vectors` when the planner has none).
@@ -123,10 +77,8 @@ pub(crate) struct CostInputs {
     pub(crate) nprobe: u32,
     /// Rows the scan rescores (`scan::planned_pool_and_nprobe`).
     pub(crate) pool: u32,
-    /// Mackert–Lohman page-fetch estimate for `pool` random heap
-    /// fetches — computed by the caller via
-    /// [`pg_sys::index_pages_fetched`] (needs the
-    /// live `PlannerInfo`), passed in so this stays pure.
+    /// Mackert–Lohman estimate for `pool` heap fetches, computed by
+    /// the caller (it needs the `PlannerInfo`).
     pub(crate) rescore_pages_fetched: f64,
     /// Usable bytes per index page
     /// (`metapage::usable_page_bytes()`).
@@ -142,9 +94,8 @@ pub(crate) fn rescore_pool(
     f64::from(pool).min(rows.max(0.0))
 }
 
-/// Records on one list page: the layout's own capacity (blocks of
-/// codes, then the per-record arrays); a bytes-per-record quotient
-/// overstated it by 12 to 17 %.
+/// Records on one list page: the layout's own capacity, not a
+/// bytes-per-record quotient (which overstates it).
 fn records_per_page(inputs: &CostInputs) -> f64 {
     let code_bytes = inputs.code_bits as usize / 8;
     let usable = inputs.usable_page_bytes as usize;
@@ -153,15 +104,15 @@ fn records_per_page(inputs: &CostInputs) -> f64 {
         .max(1) as f64
 }
 
-/// `(startup_cost, total_cost, index_pages)` for a scan —
-/// see the module docstring for the model, term by term.
+/// `(startup_cost, total_cost, index_pages)` for a scan (module
+/// docs).
 pub(crate) fn estimate(
     inputs: &CostInputs,
     costs: &PlannerCosts,
 ) -> (f64, f64, f64) {
     if inputs.is_flat {
-        // Seqscan-equivalent work × overhead — always loses to the
-        // real seqscan, by design (module docstring).
+        // Seqscan-equivalent work × overhead: loses to the seqscan by
+        // design.
         let seq_equivalent = inputs.heap_pages * costs.seq_page
             + inputs.rows * (costs.cpu_operator + costs.cpu_tuple);
         let total = FLAT_OVERHEAD_MULT * seq_equivalent;
@@ -201,11 +152,9 @@ pub(crate) fn estimate(
     (startup, total, dir_pages + probed_list_pages)
 }
 
-/// Resolves [`CostInputs`] from the metapage + planner numbers —
-/// thin, kept beside the math so the two field lists can't drift.
-/// `pool` and `nprobe` are what the scan
-/// will use ([`super::scan::planned_pool_and_nprobe`]): they depend
-/// on a pushed key.
+/// Resolves [`CostInputs`]; kept beside the math so the field lists
+/// can't drift. `pool` and `nprobe` depend on a pushed key
+/// ([`super::scan::planned_pool_and_nprobe`]).
 pub(crate) fn inputs(
     meta: &MetaPage,
     planner_rows: f64,
@@ -235,7 +184,6 @@ pub(crate) fn inputs(
     }
 }
 
-// Pure-Rust (no pgrx/pg dependency) — runs under plain `cargo test`.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,8 +407,7 @@ mod tests {
     }
 
     /// A list page holds what the layout says (blocks of codes, then
-    /// the per-record arrays), not a bytes-per-record quotient,
-    /// which counted 12 to 17 % too many records per page.
+    /// the per-record arrays), not a bytes-per-record quotient.
     #[test]
     fn a_page_holds_what_the_list_layout_holds_at_768_and_1024_dimensions()
      {

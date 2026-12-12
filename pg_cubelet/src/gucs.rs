@@ -17,13 +17,9 @@ use pgrx::{
 pub(crate) static MAINTENANCE_MAX_ATTEMPTS: GucSetting<i32> =
     GucSetting::<i32>::new(10);
 
-/// Whether the launcher spawns per-database workers at all — `Sighup`
-/// (not `Userset`): this is a cluster-wide toggle for a background
-/// process, not a per-session setting, so it's changed via `ALTER
-/// SYSTEM SET` + `pg_reload_conf()`/`SIGHUP`, never plain `SET`.
-/// `pg_test`'s `postgresql_conf_options` boots this `off`, so the
-/// deterministic test suite's own `#[pg_test]`s never race a real
-/// worker reindexing their fixture indexes out from under them.
+/// Whether the launcher spawns per-database workers: `Sighup`, as it
+/// is a cluster-wide toggle for a background process. The test
+/// cluster boots it `off` so no worker races the tests' fixtures.
 pub(crate) static WORKER_ENABLED: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 
@@ -80,23 +76,16 @@ pub(crate) static MAX_SCAN_TUPLES: GucSetting<i32> =
 
 // ---- scan-time overrides ----
 
-/// `SHOW cubelet.rescore_multiplier`'s default (`0` = no override) —
-/// scan-time overrides for the two knobs the build fixes (the pool
-/// and the probe count). Both default to a sentinel meaning "no
-/// override, use what the build put in the metapage/reloptions";
-/// setting either lets `SET` (session-, or even query-scoped via `SET
-/// LOCAL`) sweep the knob across a whole benchmark run with zero
-/// `REINDEX`s. Not a substitute for real `LIMIT` propagation (no such
-/// `IndexAmRoutine` hook exists — see `scan::ASSUMED_TOP_K`).
+/// `SHOW cubelet.rescore_multiplier`'s default (`0` = no override):
+/// with `cubelet.scan_fraction`, overrides the two knobs the build
+/// fixes (pool and probe count) per session, so a sweep needs no
+/// `REINDEX`.
 pub(crate) static RESCORE_MULTIPLIER_OVERRIDE: GucSetting<i32> =
     GucSetting::<i32>::new(0);
-/// `SHOW cubelet.scan_fraction`'s default — overrides the probe count
-/// the index calibrated at build (`MetaPage::default_nprobe`), at
-/// SCAN time: `0.0` means "use the index's own", any value in `(0.0,
-/// 1.0]` recomputes `nprobe = clamp(ceil(fraction * n_lists), 1,
-/// n_lists)` fresh, per scan, from the CURRENT directory size —
-/// letting a sweep vary this without rebuilding the list pages the
-/// fraction has no other effect on.
+/// `SHOW cubelet.scan_fraction`'s default (`0.0` = the index's
+/// calibrated probe count): any value in `(0.0, 1.0]` probes
+/// `clamp(ceil(fraction * n_lists), 1, n_lists)` of the current
+/// directory.
 pub(crate) static SCAN_FRACTION_OVERRIDE: GucSetting<f64> =
     GucSetting::<f64>::new(0.0);
 /// `SHOW cubelet.scan_prune`'s default: whether the first batch of an
@@ -114,11 +103,9 @@ pub(crate) static SCAN_PRUNE: GucSetting<bool> =
 /// fell to 0.914 on a correlated key.
 pub(crate) static MODE_L_THRESHOLD: GucSetting<f64> =
     GucSetting::<f64>::new(0.01);
-/// `SHOW cubelet.force_scan_mode`'s default — `'auto'` (use the
-/// estimator + threshold), `'l'`, or `'h'`. The documented fallback
-/// if the stats sketch proves unsound for some corpus (see
-/// `engine::stats`'s accuracy-limits section), and the lever the
-/// mode-boundary sweeps drive directly.
+/// `SHOW cubelet.force_scan_mode`'s default: `'auto'` (estimator +
+/// threshold), `'l'` or `'h'`. Overrides the stats sketch where it
+/// misleads (`engine::stats`).
 pub(crate) static FORCE_SCAN_MODE: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c"auto"));
 

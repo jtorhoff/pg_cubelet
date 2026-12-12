@@ -40,10 +40,8 @@ pub(crate) fn check(
     index_relid: pg_sys::Oid,
     shape: &Shape<'_>,
 ) -> Checked {
-    // Composite-key shape: one vector column, then AT MOST one
-    // filter column (`amcanmulticol`). `ii_NumIndexAttrs` equals
-    // `ii_NumIndexKeyAttrs` here (`amcaninclude = false` rejects
-    // INCLUDE columns before ambuild ever runs).
+    // One vector column, then at most one filter column
+    // (`amcaninclude = false` rejects INCLUDE before ambuild).
     let n_key_atts = shape.key_columns.len();
     if !(1..=2).contains(&n_key_atts) {
         errors::invalid(format!(
@@ -66,11 +64,8 @@ pub(crate) fn check(
         .hint("index a plain column, not an expression")
         .raise();
     }
-    // Partial indexes: `ii_Predicate` is never evaluated — the
-    // build and `aminsert` index every row regardless of
-    // any `WHERE` clause — so a `CREATE INDEX ... WHERE
-    // ...` would silently behave as a full index while
-    // looking like a partial one. Rejected at DDL time.
+    // `ii_Predicate` is never evaluated: a partial index would
+    // silently index every row.
     if shape.partial {
         errors::unsupported(
             "pg_cubelet: partial indexes (CREATE INDEX ... WHERE \
@@ -167,18 +162,8 @@ pub(crate) fn check(
         });
     let metric = metric_for_opclass(&opclass);
 
-    // `CREATE INDEX CONCURRENTLY`/`REINDEX ... CONCURRENTLY`
-    // stays rejected — see `engine::vacuum`'s module docstring
-    // ("the CIC/RIC decision") for the full verdict; briefly: (1)
-    // a FLAT index stores no TIDs, so `validate_index`'s
-    // enumerate-and-diff protocol degenerates — it would see zero
-    // index TIDs, believe every heap row is missing, and
-    // "re-insert" all of them (correct results only by accident
-    // of the flat scan reading the heap, with the staleness
-    // counter inflated to the whole table); (2) the
-    // snapshot-window interplay between the k-means training set
-    // and the catch-up inserts is unvalidated. Honest rejection
-    // beats subtle corruption.
+    // Concurrent builds stay rejected (`engine::vacuum`'s module
+    // docs).
     if shape.concurrent {
         errors::unsupported(
             "pg_cubelet: CREATE INDEX CONCURRENTLY / REINDEX \
@@ -231,12 +216,9 @@ fn metric_for_opclass(
     crate::engine::metric::Metric::from_opclass_metric(metric)
 }
 
-/// Rejects a text/varchar filter column whose collation is
-/// nondeterministic (`is_deterministic = false`, from
-/// `pg_sys::get_collation_isdeterministic`) — see the call site in
-/// [`validate_filter_column`] for why. Takes a plain bool so a
-/// `#[pg_test]` can drive both outcomes: nondeterministic collations
-/// need ICU, which the test Postgres is built without.
+/// Rejects a text/varchar filter column with a nondeterministic
+/// collation (see [`validate_filter_column`]). Takes a plain bool so
+/// a test can drive both outcomes: the test Postgres has no ICU.
 pub(crate) fn reject_nondeterministic_filter_collation(
     is_deterministic: bool,
     column: &str,
@@ -302,18 +284,10 @@ fn validate_filter_column(
         .raise()
     };
     if kind == FilterKind::Text {
-        // A pg_cubelet filter column's stored value
-        // is a hash of its exact bytes (`pages::fnv1a64`),
-        // checked for equality against another hash. A
-        // *nondeterministic* collation (ICU's `deterministic
-        // = false`, e.g. case/accent-insensitive) can make
-        // SQL `=` true for two byte-different strings —
-        // semantics no byte hash can ever honor — so mode L's
-        // "recall 1.0 by construction" guarantee and mode
-        // H's in-loop filter would both silently drop rows
-        // Postgres considers matches. Rejected here, at
-        // CREATE INDEX time, rather than discovered as a
-        // missing row later.
+        // Text filter values are compared by byte hash; a
+        // nondeterministic collation makes `=` true for
+        // byte-different strings, so mode L and mode H would
+        // drop rows Postgres considers matches.
         let is_deterministic = crate::pg::collation_is_deterministic(
             crate::pg::column_collation(heap_relid, f_attnum),
         );

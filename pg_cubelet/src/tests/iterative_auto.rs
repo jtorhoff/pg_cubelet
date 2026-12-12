@@ -102,13 +102,12 @@ fn am_iterative_scan_auto_fills_limit_200_and_1000_on_a_20k_index() {
     }
 }
 
-/// A query the first batch satisfies is what it was: the
-/// default's first batch is `off`'s, so ids, distances and the
-/// scan counters equal `off`'s (the pool is pinned to the 100-row
-/// floor, where the early stop saves nothing, so `rescored`
-/// agrees too), and it reads the calibrated lists, not the 0.9.0
-/// count an explicit `relaxed_order` starts with (which costs a
-/// `LIMIT 10` about three times the time on this set).
+/// A query the first batch satisfies: the default's first batch is
+/// `off`'s, so ids, distances and counters equal `off`'s (the pool is
+/// pinned to the 100-row floor, so `rescored` agrees too), and it
+/// reads the calibrated lists, not the uncalibrated count an explicit
+/// `relaxed_order` starts with (about three times the time for a
+/// `LIMIT 10` here).
 #[pg_test]
 fn am_iterative_scan_auto_limit_10_is_what_off_returns() {
     install_am_opclasses();
@@ -1512,13 +1511,11 @@ fn fetch_ids(
     })
 }
 
-/// Missing test 1: an index sweep between two fetches of an open
-/// cursor. The continuation holds heap TIDs and reads pages a
-/// sweep compacts in place: nothing may be skipped or served
-/// twice. A real VACUUM cannot purge a row the cursor's
-/// snapshot sees; this sweep is the worst case (entries of
-/// rows deleted after DECLARE vanish from unprobed lists, held
-/// candidates stay visible).
+/// An index sweep between two fetches of an open cursor: the
+/// continuation holds heap TIDs and reads pages a sweep compacts in
+/// place, so nothing may be skipped or served twice. A real VACUUM
+/// can't purge a row the cursor's snapshot sees; this sweep is the
+/// worst case.
 #[pg_test]
 fn am_iterative_scan_survives_an_index_sweep_between_fetches() {
     install_am_opclasses();

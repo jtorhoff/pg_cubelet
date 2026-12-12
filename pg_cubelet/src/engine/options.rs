@@ -1,24 +1,10 @@
-//! `CREATE INDEX ... USING cubelet (...) WITH (...)` reloptions — the
-//! engine-param surface. Goes through Postgres's own
-//! reloptions catalog (`add_reloption_kind`/`add_*_reloption` +
-//! `build_reloptions`, registered once from
-//! `_PG_init` — same mechanism contrib/bloom and pgvector's own
-//! `ivfflat`/`hnsw` use for their reloptions) rather than
-//! hand-parsing the raw `WITH (...)` text: Postgres validates
-//! each field's type/bounds and produces the clear "unrecognized
-//! parameter"/ "value ... out of range" errors itself (this module's
-//! job is just to register the fields and their bounds).
+//! `CREATE INDEX ... USING cubelet (...) WITH (...)` reloptions,
+//! registered with Postgres's reloptions machinery (as bloom and
+//! pgvector do) so Postgres validates types and bounds itself.
 //!
-//! One knob here reads a GUC, not a reloption: [`build_parallelism`]
-//! (`cubelet.build_parallelism`, defined in `gucs`). Unlike
-//! `n_lists`/`seed`, a build's thread count leaves no trace
-//! in the on-disk format or query behavior at all — it's a pure
-//! CPU-budget knob for the one statement currently running, the same
-//! role `cubelet.rescore_multiplier` plays for its own
-//! build-time-fixed counterpart — so a session `SET` (no `REINDEX`,
-//! no permanent reloption) is the right surface, including for the
-//! parallel-vs-serial determinism cross-check this knob exists to
-//! enable (`build.rs`'s parallel k-means/assign phases).
+//! [`build_parallelism`] reads a GUC instead: a build's thread count
+//! leaves no trace on disk or in results, so a session `SET` is the
+//! right surface.
 
 use std::sync::OnceLock;
 
@@ -26,10 +12,8 @@ use pgrx::prelude::*;
 
 use super::buffer::Index;
 
-/// The parsed, defaulted reloptions view every build and scan reads —
-/// [`effective`] is the only public entry point;
-/// [`PgCubeletOptionsRaw`] is purely the on-disk/`rd_options` wire
-/// format.
+/// The parsed, defaulted reloptions every build and scan reads, via
+/// [`effective`].
 pub(crate) struct Options {
     /// `0` means "auto: `ceil(sqrt(row_count))`" — resolved by
     /// `engine::build`, which is the only place that knows
@@ -51,16 +35,10 @@ pub(crate) struct Options {
     pub(crate) calibration_queries: Option<String>,
 }
 
-/// `build_reloptions`'s wire struct — `repr(C)`, `vl_len_` first (the
-/// same varlena-header-first convention `rd_options: *mut bytea`
-/// itself requires; matches pgvector's own
-/// `IvfflatOptions`/`HnswOptions` shape). The fields are plain
-/// `int`s and one `real` (`RELOPT_TYPE_INT`/`RELOPT_TYPE_REAL`),
-/// avoiding `RELOPT_TYPE_STRING`'s offset-into-trailing-bytes
-/// indirection where they can.
-/// `calibration_queries` is the one text option: its field holds the
-/// offset of the string (0 = not set), which `build_reloptions`
-/// appends after the struct ([`string_option`]).
+/// `build_reloptions`'s wire struct: `repr(C)`, `vl_len_` first, as
+/// `rd_options` requires. `calibration_queries`, the one text option,
+/// holds the offset of the string `build_reloptions` appends (0 = not
+/// set; [`string_option`]).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PgCubeletOptionsRaw {
@@ -86,16 +64,13 @@ pub(crate) const MAX_TARGET_RECALL: f64 = 0.999;
 const DEFAULT_SMALL_N_THRESHOLD: i32 = 10_000;
 const DEFAULT_SEED: i32 = 0; // auto-derive
 
-/// `n_lists`'s reloption ceiling — shared with
-/// `metapage::validate_untrusted_fields`'s own defense-in-depth
-/// bound so the two can never silently drift apart: a corrupt on-disk
-/// metapage claiming more lists than any `CREATE INDEX` could ever
-/// legitimately request is exactly the signal that bound exists to
-/// catch.
+/// `n_lists`'s reloption ceiling, shared with
+/// `metapage::validate_untrusted_fields` so a metapage claiming more
+/// is caught as corrupt.
 pub(crate) const MAX_N_LISTS: u32 = 1_000_000;
 
-/// The 0.9.0 policy, `ceil(4 * sqrt(n_lists))` lists: what iterative
-/// scans probe and what an index without a calibration falls back to.
+/// `ceil(4 * sqrt(n_lists))` lists: what iterative scans probe and
+/// what an index without a calibration falls back to.
 pub(crate) fn legacy_nprobe(n_lists: u32) -> u32 {
     probe_count(4.0, n_lists)
 }
@@ -200,14 +175,9 @@ pub(crate) fn init() {
     }
 }
 
-/// The resolved worker-thread count
-/// [`crate::engine::build`]/[`crate::engine::kmeans`] should use for
-/// one ambuild — never `-1` (the raw GUC's own auto
-/// sentinel; resolved here, not stored back into the GUC, since
-/// `SHOW` should keep surfacing "auto" rather than whatever core
-/// count happened to be detected). `0` passes through unchanged — see
-/// [`crate::gucs::BUILD_PARALLELISM`]'s own rustdoc for why that
-/// value is never auto-resolved away.
+/// The worker-thread count for one ambuild. `-1` (auto) is resolved
+/// here, not stored, so `SHOW` keeps saying auto; `0` (serial) passes
+/// through.
 pub(crate) fn build_parallelism() -> usize {
     let configured = crate::gucs::BUILD_PARALLELISM.get();
     let cores = std::thread::available_parallelism()
@@ -216,17 +186,10 @@ pub(crate) fn build_parallelism() -> usize {
     if configured < 0 {
         (cores / 2).min(8)
     } else {
-        // Cap an EXPLICIT setting at the actual core count too: the
-        // GUC's upper bound is a sanity rail, not a promise that 64
-        // scoped threads help on a 10-core box — oversubscribing the
-        // memory-bandwidth-bound assign/update loops only adds
-        // scheduler churn to a foreground CREATE INDEX. Output is
-        // unaffected either way: the parbuild design is
-        // byte-identical across ANY thread count (the determinism
-        // matrix in `tests/build_parallelism.rs`), so this cap is
-        // purely a resource guard. `0` (the explicit serial
-        // fallback) passes through unchanged (`0 < cores`
-        // always).
+        // An explicit setting is capped at the core count too:
+        // oversubscribing the memory-bound loops only adds churn.
+        // Output is byte-identical for any thread count
+        // (`tests/build_parallelism.rs`).
         (configured as usize).min(cores)
     }
 }
@@ -273,15 +236,8 @@ unsafe fn string_option(
     (!text.is_empty()).then_some(text)
 }
 
-/// `amoptions`'s entire body — see `am::amoptions`, which just
-/// forwards here. Always returns a non-null, fully-defaulted `bytea*`
-/// (never `NULL`, even with no `WITH (...)` clause at all) — matching
-/// `build_reloptions`'s own behavior of unconditionally producing a
-/// defaults-filled struct, so `index.rd_options` is never null for a
-/// `pg_cubelet`-AM index and every reader can skip a null check...
-/// except [`effective`] still defends against it, since that
-/// invariant lives in Postgres's relcache plumbing, not in this
-/// module's control.
+/// `amoptions`'s body: always a defaults-filled `bytea*`, never
+/// `NULL`, like `build_reloptions`.
 pub(crate) unsafe fn amoptions(
     reloptions: pg_sys::Datum,
     validate: bool,
@@ -362,12 +318,9 @@ pub(crate) unsafe fn amoptions(
     }
 }
 
-/// Reads `index`'s already-parsed reloptions (`rd_options`, populated
-/// by [`amoptions`] at relcache-load time — see this module's
-/// docstring) into an [`Options`]. Falls back to compiled-in defaults
-/// if `rd_options` is somehow null (defensive: [`amoptions`] never
-/// itself returns null, but this doesn't otherwise depend on that
-/// holding).
+/// Reads `index`'s parsed reloptions (`rd_options`) into an
+/// [`Options`]; defaults if it is null, which the relcache, not this
+/// module, guarantees against.
 pub(crate) fn effective(index: Index) -> Options {
     let rel = pg_sys::Relation::from(index);
     // SAFETY: an open relation (`Index`); `rd_options` is null or the

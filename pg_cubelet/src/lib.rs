@@ -24,20 +24,16 @@ pub extern "C-unwind" fn _PG_init() {
     engine::options::init();
     gucs::init();
 
-    // Background workers can only be registered while
-    // shared_preload_libraries is being processed — a `CREATE
-    // EXTENSION pg_cubelet` with no preload never reaches this
-    // branch, so indexes work but nothing runs scheduled maintenance
-    // (`cubelet.doctor()` says so).
+    // Background workers register only while shared_preload_libraries
+    // is processed: without the preload indexes work but nothing runs
+    // scheduled maintenance (`cubelet.doctor()` says so).
     if worker::should_register_launcher(pg::preloading()) {
         worker::register_launcher();
     }
 }
 
-// `#[pg_schema]` can only be attached to an inline `mod {}` (rustc
-// limitation), so this module's body must live here rather than in
-// its own file. Its `#[pg_extern]` wrappers are kept thin; their
-// implementations live in the ordinary crate modules.
+// `#[pg_schema]` takes only an inline `mod {}`, so the thin
+// `#[pg_extern]` wrappers live here and call into the crate modules.
 #[pg_schema]
 mod cubelet {
     use pgrx::{PgRelation, prelude::*};
@@ -65,33 +61,27 @@ mod cubelet {
         TableIterator::new(doctor::doctor())
     }
 
-    /// Which scan path the most recent pg_cubelet index scan in THIS
-    /// backend ran: `'flat'` (small-N exact bootstrap), `'h'`
-    /// (IVF probe + Hamming + rescore — the unfiltered path, and
-    /// the filtered mode-H path), `'l'` (the filtered mode-L
-    /// filter-first exact scan), or `'none'` (no scan has
-    /// completed a candidate computation yet). Backend-local and
-    /// test/benchmark-facing (a "plan-visible mode" requirement) —
-    /// the same decision is also logged per filtered scan at
-    /// `DEBUG1` with the selectivity estimate that drove it.
+    /// Which scan path the most recent pg_cubelet index scan in this
+    /// backend ran: `'flat'` (exact bootstrap), `'h'` (IVF probe +
+    /// rescore, unfiltered or filtered mode H), `'l'` (filtered mode
+    /// L, filter-first exact) or `'none'` (no scan yet).
+    /// Backend-local; the filtered decision is also logged at
+    /// `DEBUG1` with its selectivity estimate.
     #[pg_extern]
     fn last_scan_mode() -> String {
         crate::engine::scan::last_scan_mode_name().to_string()
     }
 
-    /// What the most recent pg_cubelet index scan in THIS backend
-    /// did: `batches` computed (slices exact-rescored),
-    /// `rescored` rows (exact-rescored from the heap), whether
-    /// `cubelet.max_scan_tuples` ended it with the executor still
-    /// asking for more, `deepened` (batches that rescored more
-    /// candidates of lists already probed rather than probing new
-    /// ones) and `lists_probed`, then the scan phase: `scanned`
-    /// records scored (live and passing a pushed key), `admitted`
-    /// of them into the candidate buffer, `blocks_skipped` blocks
-    /// that gave it none. `rescored` is what the early stop left
-    /// of the pool in the first batch of `auto`
-    /// (`cubelet.scan_prune`). Backend-local and
-    /// test/benchmark-facing, like `last_scan_mode()`.
+    /// What the most recent pg_cubelet index scan in this backend
+    /// did: `batches` computed, `rescored` rows (exact from the
+    /// heap), whether `cubelet.max_scan_tuples` ended it with the
+    /// executor still asking, `deepened` (batches that rescored more
+    /// of the probed lists instead of probing new ones) and
+    /// `lists_probed`, then `scanned` records scored, `admitted` of
+    /// them into the candidate buffer and `blocks_skipped` blocks
+    /// that gave none. Under `auto` (`cubelet.scan_prune`) `rescored`
+    /// is what the early stop left of the first batch's pool.
+    /// Backend-local, like `last_scan_mode()`.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn last_scan_stats() -> TableIterator<
@@ -120,17 +110,12 @@ mod cubelet {
         ))
     }
 
-    /// Diagnostic: every list page of a clustered pg_cubelet index —
-    /// `(list_idx, blkno, next_blkno, n_records, tids)`, one row per
-    /// page, `tids` rendered exactly like `ctid::text`
-    /// (`'(block,offset)'`) so chain contents can be joined/EXCEPTed
-    /// against the heap's own ctids in plain SQL. `next_blkno = -1`
-    /// marks a chain tail. Read-only (share locks); a flat index
-    /// reports zero rows (it stores no list pages). Added for the
-    /// concurrent-insert drill's chain-integrity assertions (no block
-    /// in two chains, chain TIDs == heap TIDs) and generally useful
-    /// for support triage — hence a permanent `_`-prefixed function,
-    /// not a test-only one.
+    /// Diagnostic: every list page of a clustered pg_cubelet index,
+    /// `(list_idx, blkno, next_blkno, n_records, tids)`, `tids`
+    /// rendered like `ctid::text` so they can be compared with the
+    /// heap's ctids in SQL. `next_blkno = -1` marks a chain tail; a
+    /// flat index reports no rows. Read-only, for chain-integrity
+    /// checks and support triage.
     #[pg_extern]
     fn _debug_list_pages(
         index: PgRelation
@@ -144,16 +129,9 @@ mod cubelet {
             name!(tids, Vec<String>),
         ),
     > {
-        // Without this, `index` could be ANY relation the caller can
-        // name (regclass needs no privilege beyond knowing the
-        // name/oid — `pg_class` rows are publicly visible by default)
-        // — `metapage::read` would happily interpret block 0 of a
-        // plain heap table/other-AM index as a metapage, and its
-        // unknown-version error path used to echo the raw 4 bytes it
-        // found there back to the caller. Checking the AM first means
-        // that path is now only ever reachable against a genuine
-        // (corrupt) pg_cubelet index, never an arbitrary relation
-        // this caller may have no read access to at all.
+        // Any relation is nameable via regclass: check the AM first
+        // so block 0 of an unrelated relation is never read as a
+        // metapage.
         let open = index
             .is_index()
             .then(|| {
@@ -189,14 +167,12 @@ mod cubelet {
         TableIterator::new(pages)
     }
 
-    /// The worker version guard: `compiled` (the version this library
-    /// was built from), `installed` (`pg_extension.extversion`
-    /// here) and `idle`, whether they differ. A worker built from
-    /// this library then skips every round (it logs one WARNING per
-    /// database) until a restart loads the matching library. A
-    /// preloaded library keeps its old code after `ALTER
-    /// EXTENSION pg_cubelet UPDATE`, so `compiled` is the old version
-    /// in every session until then.
+    /// The worker version guard: `compiled` (this library's version),
+    /// `installed` (`pg_extension.extversion`) and `idle`, whether
+    /// they differ. An idle worker skips every round (one WARNING per
+    /// database) until a restart loads the matching library; a
+    /// preloaded library keeps its code after `ALTER EXTENSION
+    /// pg_cubelet UPDATE`.
     #[pg_extern(stable)]
     fn worker_version() -> TableIterator<
         'static,
@@ -211,10 +187,10 @@ mod cubelet {
 
     /// Read-only drift metric: rows appended via `aminsert` since
     /// `idx`'s last build/REINDEX (`inserted_since_build`), the
-    /// current effective row count (`total`), and `drift_fraction
-    /// = inserted_since_build / total` — the same number
+    /// current row count (`total`) and `drift_fraction =
+    /// inserted_since_build / total`, the number
     /// `cubelet.schedule_maintenance`'s threshold compares against.
-    /// Errors if `idx` isn't a pg_cubelet access-method index.
+    /// Errors if `idx` isn't a pg_cubelet index.
     #[pg_extern]
     fn index_drift(
         idx: PgRelation
@@ -229,14 +205,13 @@ mod cubelet {
         TableIterator::once(crate::maintain::index_drift(idx))
     }
 
-    /// The on-disk format of pg_cubelet access-method index `index`
-    /// and whether this build reads it: `format_version` is 3 for one
-    /// built (or REINDEXed) by this release. A newer one, an older
-    /// one (see `reindex_native_indexes`), and one whose metapage
-    /// this build does not know have `readable = false`:
-    /// every scan and insert fails until it is rebuilt. `NULL`
-    /// `format_version`: block 0 is not a metapage this build knows.
-    /// Errors if `index` is not a pg_cubelet access-method index.
+    /// The on-disk format of pg_cubelet index `index` and whether
+    /// this build reads it (`format_version` is 3 for one built by
+    /// this release). A newer, older (see `reindex_native_indexes`)
+    /// or unknown one has `readable = false`: scans and inserts fail
+    /// until it is rebuilt. `NULL` `format_version`: block 0 is not a
+    /// metapage this build knows. Errors if `index` is not a
+    /// pg_cubelet index.
     #[pg_extern(stable)]
     fn index_format(
         index: PgRelation
@@ -248,24 +223,20 @@ mod cubelet {
     }
 
     /// What the build calibrated for pg_cubelet index `index`, and
-    /// the defaults its scans use. `nprobe` and `pool` are the
-    /// lists probed and the rows rescored by an unfiltered scan when
-    /// no session setting overrides them (`NULL` for a flat
-    /// index, which scans exactly, and an index below format 3).
-    /// `calib_nprobe`, `calib_pool`, `calib_recall` and
-    /// `calib_samples` are what the build measured: the cheapest
-    /// pair on its grid whose recall@10 on `calib_samples`
-    /// held-out table rows reached `target_recall` (`NULL` and `0`
-    /// when it measured nothing: a table below 500 rows keeps the
-    /// 0.9.0 constants). `calib_reached` is false when no pair did:
-    /// the build then kept the cheapest pair near the best recall it
-    /// saw. `queries_source` says what the sample was made of:
-    /// `rows` of the table, `table` (queries drawn from the
-    /// `calibration_queries` table, `queries_count` of them) or
-    /// `fallback` (`calibration_queries` was set but the last
-    /// rebuild could not read it: rows were used); `NULL` when
-    /// nothing was measured. Needs `SELECT` on the table. Errors
-    /// if `index` is not a pg_cubelet access-method index.
+    /// the defaults its scans use. `nprobe` and `pool` are what an
+    /// unfiltered scan uses with no session override (`NULL` for a
+    /// flat index). `calib_nprobe`, `calib_pool`, `calib_recall` and
+    /// `calib_samples` are what the build measured: the cheapest pair
+    /// on its grid whose recall@10 on `calib_samples` held-out rows
+    /// reached `target_recall` (`NULL` and `0` when nothing was
+    /// measured: a table below 500 rows keeps the fallback defaults).
+    /// `calib_reached` is false when no pair did: the build kept the
+    /// cheapest pair near the best recall it saw. `queries_source`:
+    /// `rows` of the table, `table` (`queries_count` rows of
+    /// `calibration_queries`) or `fallback` (`calibration_queries`
+    /// was set but unreadable, rows were used); `NULL` when nothing
+    /// was measured. Needs `SELECT` on the table. Errors if `index`
+    /// is not a pg_cubelet index.
     #[pg_extern(stable)]
     #[allow(clippy::type_complexity)]
     fn index_calibration(
@@ -288,19 +259,16 @@ mod cubelet {
         TableIterator::once(crate::maintain::index_calibration(index))
     }
 
-    /// Rebuilds the pg_cubelet indexes below this build's on-disk
-    /// format (every index built by pg_pinecone 0.9.0 or earlier: its
-    /// 0.10 RaBitQ codes are format 3) and returns each with its
-    /// outcome: `rebuilt`, or `skipped` if the index was dropped or
-    /// renamed since the listing (a rebuild takes minutes, so one can
-    /// be). Those indexes are offline (scans and inserts raise 55000
-    /// `REINDEX it`, the planner avoids them) until rebuilt; this
-    /// runs the `REINDEX INDEX` for each, as the caller, for the
-    /// indexes whose table the caller owns (or any, for a superuser).
-    /// `dry_run => true` only lists them, outcome `stale`. A second
-    /// call returns no rows. A blocking, plain REINDEX per index:
-    /// about 4 minutes per million 768-d rows. One transaction: the
-    /// rebuilt indexes stay locked until the call returns.
+    /// REINDEXes the pg_cubelet indexes below this build's on-disk
+    /// format and returns each with its outcome: `rebuilt`, or
+    /// `skipped` if it was dropped or renamed since the listing.
+    /// Those indexes are offline until rebuilt (scans and inserts
+    /// raise 55000, the planner avoids them). Runs as the caller, for
+    /// indexes on tables the caller owns (any, for a superuser).
+    /// `dry_run => true` only lists them, outcome `stale`. A blocking
+    /// REINDEX per index (about 4 minutes per million 768-d rows), in
+    /// one transaction: the rebuilt indexes stay locked until the
+    /// call returns.
     #[pg_extern]
     fn reindex_native_indexes(
         dry_run: default!(bool, false)
@@ -314,17 +282,13 @@ mod cubelet {
         }))
     }
 
-    /// Schedules `idx` (a pg_cubelet access-method index) for
-    /// worker-driven maintenance: once `cubelet.auto_maintain` is
-    /// on, the background worker REINDEXes it whenever
-    /// `cubelet.index_drift(idx)`'s `drift_fraction` reaches
-    /// `drift_threshold`. A plain, BLOCKING `REINDEX INDEX` — no
-    /// `CONCURRENTLY` (`engine::vacuum`'s own "CIC/RIC decision"
-    /// applies here too) — so it takes the same locks as any REINDEX;
-    /// run it in a maintenance window. Re-running this on an
-    /// already-scheduled index updates its threshold and clears any
-    /// prior park (the poison-escape hatch — see `maintain`'s module
-    /// rustdoc; there is no separate retry function).
+    /// Schedules `idx` (a pg_cubelet index) for worker-driven
+    /// maintenance: with `cubelet.auto_maintain` on, the background
+    /// worker REINDEXes it once `cubelet.index_drift(idx)`'s
+    /// `drift_fraction` reaches `drift_threshold`. A plain, blocking
+    /// `REINDEX INDEX` (not `CONCURRENTLY`, see `engine::vacuum`), so
+    /// run it in a maintenance window. Re-running it updates the
+    /// threshold and clears any park (see `maintain`).
     #[pg_extern]
     fn schedule_maintenance(
         idx: PgRelation,
@@ -357,12 +321,9 @@ mod cubelet {
     }
 
     /// Lists every index registered via
-    /// `cubelet.schedule_maintenance`, with a FRESH drift read
-    /// per row (cheap — this table holds at most a handful
-    /// of operator-scheduled indexes, not a per-write queue). An
-    /// index dropped since it was scheduled shows `index_name =
-    /// '<dropped:OID>'` and `NULL` drift columns rather than
-    /// erroring.
+    /// `cubelet.schedule_maintenance`, with a fresh drift read per
+    /// row. An index dropped since it was scheduled shows `index_name
+    /// = '<dropped:OID>'` and `NULL` drift columns.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn maintenance_status() -> TableIterator<
@@ -397,13 +358,9 @@ mod cubelet {
     }
 }
 
-// House pattern for `_`-prefixed internals (`opclass.rs`'s
-// `_on_create_vector`): `_debug_list_pages` walks every list
-// page of an index — read-only, but it exposes per-record TIDs
-// (row-existence metadata) for ANY pg_cubelet index in the
-// database regardless of the caller's privileges on the indexed
-// table, so it must not ride the default PUBLIC EXECUTE grant.
-// Support/triage roles get an explicit GRANT.
+// `_debug_list_pages` exposes per-record TIDs of any pg_cubelet index
+// regardless of the caller's table privileges, so it drops the PUBLIC
+// EXECUTE grant; support roles get an explicit GRANT.
 extension_sql!(
     "REVOKE EXECUTE ON FUNCTION cubelet._debug_list_pages \
      (regclass) FROM PUBLIC;",
@@ -451,17 +408,13 @@ pub mod pg_test {
 
     #[must_use]
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        // Custom GUCs must be registered before backends start, so
-        // the extension has to be preloaded rather than lazily loaded
-        // via CREATE EXTENSION. `worker_enabled = off`: preloading
-        // also starts the real launcher BGW in this test cluster, so
-        // this keeps it idle — otherwise it would race the
-        // deterministic `#[pg_test]`s' own maintenance fixtures.
+        // Custom GUCs need the preload. `worker_enabled = off`: the
+        // preloaded launcher would otherwise race the tests' own
+        // maintenance fixtures.
         let mut opts = vec![
             "shared_preload_libraries = 'pg_cubelet'",
             "cubelet.worker_enabled = off",
-            // Throw-away cluster: skip durability work that only
-            // slows the suite down.
+            // Throw-away cluster: skip durability work.
             "fsync = off",
             "synchronous_commit = off",
             "full_page_writes = off",

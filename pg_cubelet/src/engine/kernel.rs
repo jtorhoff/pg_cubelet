@@ -2132,8 +2132,7 @@ mod block_tests {
     }
 
     /// The startup check's extreme cases must differ between even and
-    /// odd lanes, or they do not test what they are for (under
-    /// all-63 tables every fill summed alike).
+    /// odd lanes, or they do not test the parity split.
     #[test]
     fn the_startup_extremes_are_lopsided_between_even_and_odd_lanes()
     {

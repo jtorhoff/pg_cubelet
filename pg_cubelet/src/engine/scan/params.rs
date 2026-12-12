@@ -25,11 +25,11 @@ pub(super) fn early_stop(
 }
 
 /// Rows the scan rescores. A session `rescore_multiplier` wins; a
-/// scan with a pushed key keeps the 0.9.0 pool unless the reloption
-/// pinned one, because the calibration measured unfiltered scans:
-/// with the key in the scan loop the pool is cut over candidates that
-/// all qualify, and a 300-row pool there left `iterative_scan = off`
-/// with 3 of 10 rows. Otherwise the index's default pool.
+/// scan with a pushed key keeps [`FALLBACK_POOL`] unless the
+/// reloption pinned one, because calibration measured unfiltered
+/// scans: with the key in the loop every candidate qualifies, and a
+/// 300-row pool left `iterative_scan = off` with 3 of 10 rows.
+/// Otherwise the index's default pool.
 fn pool_for(
     session_multiplier: i32,
     reloption_multiplier: u32,
@@ -57,29 +57,23 @@ pub(super) fn effective_pool(
     )
 }
 
-/// The index's default probe count (calibrated, else the 0.9.0 rule),
-/// unless [`SCAN_FRACTION_OVERRIDE`] is set for this session — in
-/// which case it's recomputed from the override fraction and the
-/// directory's ACTUAL size (`n_lists_now`), not the metapage's stored
-/// `n_lists`.
+/// The index's default probe count (calibrated, else
+/// [`legacy_nprobe`]), unless [`SCAN_FRACTION_OVERRIDE`] is set: then
+/// it's computed from that fraction and the directory's current size
+/// (`n_lists_now`). The override wins, filtered or not.
 ///
-/// A mode-H FILTERED scan (`is_filtered`) intersects the filter in
-/// the same codes loop (`scan_list`), so an unqualifying record costs
-/// one extra compare and probing more lists is nearly free: its
-/// default fraction ramps to `min(0.5, 16 / sqrt(n_lists))`
-/// (measured: raising the fraction to 0.5 on the 1% correlated
-/// cross-tenant fixture delivered 0.967 recall @ 9.7ms
-/// where 4/sqrt(n_lists) plateaued at 0.833). The ramp is its own
-/// constant, not derived from the unfiltered default, which was cut
-/// to `0.8 / sqrt(n_lists)`.
+/// A mode-H filtered scan tests the key in the codes loop, so probing
+/// more lists is nearly free: it ramps to `min(0.5, 16 /
+/// sqrt(n_lists))` (on the 1 % correlated cross-tenant fixture, 0.5
+/// reached 0.967 recall at 9.7 ms where `4 / sqrt(n_lists)` plateaued
+/// at 0.833).
 ///
 /// An iterative scan (`relaxed_order`, `strict_order`, what `auto`
-/// goes on with) keeps the 0.9.0 `4 / sqrt(n_lists)`: it fills a
-/// `LIMIT` behind a residual `WHERE`, and the candidates of the first
-/// lists decide which rows it returns (recall@100 behind a 10%
-/// residual: 0.63 at 48 lists, 0.53 at 25). The pool needs no such
-/// care: the scan deepens until the executor is satisfied. A
-/// [`SCAN_FRACTION_OVERRIDE`] wins outright, filtered or not.
+/// goes on with) keeps [`legacy_nprobe`]: it fills a `LIMIT` behind a
+/// residual `WHERE`, and the first lists' candidates decide which
+/// rows it returns (recall@100 behind a 10 % residual: 0.63 at 48
+/// lists, 0.53 at 25). The pool needs no such care: the scan deepens
+/// until the executor is satisfied.
 pub(super) fn effective_nprobe(
     meta: &MetaPage,
     n_lists_now: usize,
@@ -145,21 +139,13 @@ fn nprobe_for(
     (stored as usize).min(n_lists_now)
 }
 
-/// The scan has no way to learn the query's real `LIMIT` (see module
-/// docstring), so the exact-rescore pool size is
-/// `rescore_multiplier * ASSUMED_TOP_K` rather than
-/// `rescore_multiplier * k` — a fixed
-/// stand-in for "the largest `LIMIT` this index is tuned to answer
-/// with full pool resolution". A `LIMIT` at or below this is filled
-/// from the pool, in exact order among the rows rescored: under `off`
-/// that is the whole pool, under `auto`'s first batch the early stop
-/// certifies only the pool's exact top `k = max(10, pool / 10)` and
-/// the ranks after it are the rows fetched. Above the pool a
-/// scan under `off` under-returns rather than misordering (`auto`
-/// goes on). Propagating the planner's actual `LIMIT` into the AM
-/// (there's no existing `IndexAmRoutine` hook for it — it would need
-/// a new support function or a planner-side hint) is the natural
-/// follow-up.
+/// The scan can't learn the query's `LIMIT` (no `IndexAmRoutine`
+/// hook), so the pool is `rescore_multiplier * ASSUMED_TOP_K`, the
+/// largest `LIMIT` tuned for full pool resolution. A `LIMIT` up to
+/// the pool is filled in exact order among the rows rescored (under
+/// `auto`'s first batch the early stop certifies only the top `k =
+/// max(10, pool / 10)`). Past the pool, `off` under-returns rather
+/// than misordering; `auto` goes on.
 pub(crate) const ASSUMED_TOP_K: usize = 100;
 
 #[cfg(test)]

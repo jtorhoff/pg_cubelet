@@ -578,14 +578,10 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
     );
 }
 
-/// The BUILD/INSERT-path completion of the scan-path fix: a
-/// stored vector whose finite, pgvector-accepted 1e20-magnitude
-/// components overflow to Inf inside our own arithmetic (cosine:
-/// `Inf/Inf = NaN` in the similarity) must abort neither the
-/// clustered `CREATE INDEX` (k-means/final-assign
-/// `nearest_centroid`) nor a later `INSERT`'s nearest-centroid
-/// append — both used `partial_cmp().expect("NaN distance")`
-/// before this fix.
+/// A stored vector whose finite 1e20 components overflow to Inf in
+/// our arithmetic (cosine: `Inf/Inf = NaN`) must abort neither a
+/// clustered `CREATE INDEX` (k-means, final assign) nor a later
+/// `INSERT`'s nearest-centroid append.
 #[pg_test]
 fn am_build_and_insert_tolerate_inf_overflow_vectors() {
     install_am_opclasses();
@@ -615,7 +611,7 @@ fn am_build_and_insert_tolerate_inf_overflow_vectors() {
     .expect("insert overflow row");
 
     // Clustered COSINE build: final assign runs nearest_centroid
-    // over EVERY row, the poison one included — panicked pre-fix.
+    // over every row, the poison one included.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_cosine_ops) WITH (small_n_threshold = \

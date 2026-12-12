@@ -296,7 +296,7 @@ fn native_prune_stops_early_where_the_bound_allows_and_the_pool_is_the_cap()
     Spi::run("SET enable_seqscan = on").expect("seqscan on");
 }
 
-/// An explicit `off` rescores the whole pool (0.9.0); only
+/// An explicit `off` rescores the whole pool; only
 /// `auto`'s first batch stops early. Behind a residual
 /// `WHERE` the index cannot push (1 % pass), the pruned batch
 /// left the executor a third of the pool to filter.

@@ -1,37 +1,19 @@
-//! `ambuild`'s body. Block layout is fixed and computed entirely
-//! up front, before any page is written, so every page is written
-//! exactly once, in strictly increasing block order:
-//! - block 0: the metapage ([`metapage::write`]).
-//! - block 1 (FILTERED clustered builds only): the filter-stats page
-//!   ([`super::stats`]).
-//! - next `D` blocks: the `D`-page centroid directory
-//!   ([`pages::dir_page_count`]).
-//! - remaining blocks: each list's page chain, lists in order
-//!   `0..n_lists`, empty lists contributing zero pages.
+//! `ambuild`'s body. The block layout is computed before any page is
+//! written, so each page is written once, in increasing block order:
+//! - block 0: the metapage ([`metapage::write`]);
+//! - block 1, filtered clustered builds only: the filter-stats page
+//!   ([`super::stats`]);
+//! - the centroid directory ([`pages::dir_page_count`]);
+//! - each list's page chain, lists in order, empty lists none.
 //!
-//! This relies on `Index::extend_unshared` handing out strictly
-//! sequential block numbers for a relation with no concurrent
-//! writers — true here: `ambuild` runs under
-//! the exclusive lock `CREATE INDEX`/`REINDEX` already holds on a
-//! brand-new (zero-page) index relation. That determinism is what
-//! lets the centroid directory's `list_head` pointers be computed
-//! once, arithmetically, before any list page exists — no second "
-//! patch up the directory" pass needed.
+//! `Index::extend_unshared` hands out sequential blocks to the new
+//! relation under `CREATE INDEX`'s exclusive lock, so the directory's
+//! list heads are known arithmetically before any list page exists.
 //!
-//! Every row is encoded (RaBitQ, `rabitq::encode_into`) against the
-//! centroid it is assigned to; a cosine index encodes the unit vector
-//! `x / |x|` (k-means is spherical already). Codes depend on
-//! nothing but `(seed, row, centroid)`, so any `build_parallelism`
-//! writes the same bytes.
-//!
-//! Each page is its own `GenericXLogStart`/`Finish` pair (one page
-//! per WAL record — trivially inside `MAX_GENERIC_XLOG_PAGES`'s
-//! 4-page/record cap), the same pattern `metapage::write`/0.3's
-//! original `write_metapage` already used for the single-page case. A
-//! future optimization could batch large builds the way core btree/
-//! gin avoid per-page WAL entirely under `wal_level = minimal`
-//! (`RelationNeedsWAL`) — deferred; correctness, not throughput, is
-//! the bar here.
+//! Each row is encoded (`rabitq::encode_into`) against its centroid;
+//! a cosine index encodes `x / |x|`. Codes depend only on `(seed,
+//! row, centroid)`, so any `build_parallelism` writes the same bytes.
+//! Each page is its own GenericXLog record.
 
 use std::borrow::Cow;
 use std::thread;
@@ -54,22 +36,18 @@ use super::{
     stats::FilterStats,
 };
 
-/// The one optional filter key column a composite index carries
-/// (`CREATE INDEX ... USING cubelet (embedding <opclass>,
-/// tenant_id)`) — resolved and validated by `am::ambuild` before this
-/// module runs.
+/// The optional filter key column (`CREATE INDEX ... USING cubelet
+/// (embedding <opclass>, tenant_id)`), validated before the build.
 pub(crate) struct FilterSpec {
     /// The filter column's HEAP attribute number.
     pub(crate) heap_attnum: i16,
-    /// Never [`FilterKind::None`] — a `FilterSpec` only exists for a
-    /// real filter column.
+    /// Never [`FilterKind::None`].
     pub(crate) kind: FilterKind,
 }
 
-/// One heap tuple as collected by [`collect_build_callback`]: TID,
-/// vector, and — when the index has a filter column — that column's
-/// stored value (`0` + `fnull = true` for SQL NULL; see `pages.rs`'s
-/// filter-array docs).
+/// One heap tuple as [`super::heap::build_scan`] collects it: TID,
+/// vector and, on a filtered index, the filter value (`0` + `fnull =
+/// true` for SQL NULL).
 struct CollectedRow {
     tid: pg_sys::ItemPointerData,
     vector: Vec<f32>,
@@ -102,13 +80,9 @@ fn reject_non_finite(
     }
 }
 
-/// A pseudo-random, index-specific default for `seed` when the `seed`
-/// reloption is left at its `0` ("auto") default — combines the wall
-/// clock with the new index's own oid so two indexes built
-/// back-to-back (even in the same test run) don't silently share a
-/// rotation. Not cryptographically meaningful and not required to be:
-/// any fixed draw satisfies the random-rotation guarantees equally —
-/// this only needs to *vary*, not to be secret.
+/// A per-index seed for `seed = 0` (auto): the clock and the index
+/// oid, so indexes built back to back do not share a rotation. Any
+/// value gives the rotation's guarantees; it only has to vary.
 fn derive_seed(index_relid: pg_sys::Oid) -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -119,9 +93,8 @@ fn derive_seed(index_relid: pg_sys::Oid) -> u64 {
             .wrapping_mul(0x9E3779B97F4A7C15)
 }
 
-/// The `ambuild` body — see this module's docstring for the block
-/// layout. Returns `(heap_tuples, index_tuples)` for
-/// `IndexBuildResult`.
+/// The `ambuild` body (module docs). Returns `(heap_tuples,
+/// index_tuples)` for `IndexBuildResult`.
 // one arg per ambuild-resolved build input
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn build_index(
@@ -136,20 +109,9 @@ pub(crate) unsafe fn build_index(
 ) -> (f64, f64) {
     // SAFETY: `ambuild` holds the new index open and locked.
     let idx = unsafe { Index::from_raw(index) };
-    // Dim-cap validation (Part A quick win #3) — REGARDLESS of row
-    // count, unlike the pre-existing check this replaces (which only
-    // ran once the build had already decided NOT to go flat, i.e.
-    // only for tables at or above `small_n_threshold`). A small table
-    // that starts flat today can still cross into IVF mode on a later
-    // `REINDEX` once it grows past that threshold, and that future
-    // build would hit this exact page-layout constraint then —
-    // surfacing it here, at CREATE INDEX time, on every build
-    // regardless of size, means the error is discoverable up front
-    // instead of on some future maintenance REINDEX. Checked before
-    // the (potentially large) heap scan below, too, so a doomed build
-    // fails without paying for it. See
-    // `pages::max_centroid_dimension`'s own docs for the exact
-    // page-format constraint this enforces.
+    // At every size, and before the heap scan: a table that builds
+    // flat today becomes clustered at a later REINDEX, which would
+    // fail then instead of now (`pages::max_centroid_dimension`).
     if pages::dir_entries_per_page(dim as usize) == 0 {
         crate::errors::limit(format!(
             "pg_cubelet: an index supports at most {} dimensions (a \
@@ -165,21 +127,18 @@ pub(crate) unsafe fn build_index(
         metapage::native_codec(dim);
 
     // REINDEX, VACUUM FULL, CLUSTER and TRUNCATE rebuild through
-    // `reindex_index`, which marks the index; CREATE INDEX does
-    // not (nor does ALTER TABLE .. TYPE, which re-creates indexes
-    // through it, nor a TRUNCATE of a table created in the same
-    // transaction), and the concurrent forms are refused for a
-    // native index before this runs.
+    // `reindex_index`, which marks the index; CREATE INDEX does not
+    // (nor ALTER TABLE .. TYPE, nor TRUNCATE of a table created in
+    // the same transaction), and the concurrent forms are refused
+    // before this.
     let rebuild = crate::pg::reindex_is_processing(idx.oid());
     // SAFETY: `ambuild` holds the table open.
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
 
-    // NULL vectors are skipped entirely — nothing to cluster or
-    // score them against (matches `am::aminsert`'s own NULL
-    // handling). A NULL FILTER value is the opposite: the row is
-    // fully indexed (it must appear in unfiltered scans) and merely
-    // never matches an equality scankey (`fnull` below).
+    // A NULL vector is skipped: nothing to score it against. A NULL
+    // filter value is indexed (unfiltered scans return the row) and
+    // never matches (`fnull`).
     let filter_kind = filter.as_ref().map(|f| f.kind);
     let mut collected = Vec::new();
     // SAFETY: what `ambuild` was handed.
@@ -231,11 +190,8 @@ pub(crate) unsafe fn build_index(
                 opts.small_n_threshold
             );
         }
-        // A flat (small-N bootstrap) index stores no per-record pages
-        // at all — filtered or not — so it needs no stats
-        // page either: its scan path reads the filter column
-        // straight off live heap tuples (`scan`'s flat
-        // path), exact by construction.
+        // A flat index has no record pages and so no stats page: its
+        // scan reads the filter column from the heap.
         metapage::write(
             idx,
             &MetaPage {
@@ -309,20 +265,11 @@ pub(crate) unsafe fn build_index(
     } else {
         opts.n_lists
     };
-    // C7 parbuild: worker-thread budget for the two O(N * n_lists *
-    // dim)-ish phases below (k-means training + the final per-row
-    // assign/encode pass) — a pure CPU-budget knob, resolved once
-    // per build; see `options::build_parallelism`'s own rustdoc
-    // for the default/bounds and why it's a session GUC, not a
-    // persisted reloption.
+    // Worker threads for k-means and the assign/encode pass
+    // (`options::build_parallelism`).
     let parallelism = crate::engine::options::build_parallelism();
 
-    // Borrowed slices into `collected`'s own `Vec<f32>`s — NOT a
-    // clone of the underlying float data (this used to be
-    // `collected.iter().map(|(_, v)| v.clone()).collect()`, an O(N *
-    // dim) copy of the entire build's vectors on every `ambuild`; see
-    // `KMeans::train`'s own rustdoc for why this is now generic
-    // enough to accept borrows directly).
+    // Borrows, not a copy of every vector.
     let vector_refs: Vec<&[f32]> =
         collected.iter().map(|r| r.vector.as_slice()).collect();
     let km = KMeans::train(
@@ -339,21 +286,11 @@ pub(crate) unsafe fn build_index(
     let code_bytes = pages::code_bytes(dim as usize);
     let has_filter = filter.is_some();
 
-    // Assign every collected vector (not just the k-means sample) to
-    // its nearest final centroid and encode it against that
-    // centroid, in parallel (`assign_rows_parallel`) — each row's
-    // (cluster, code, rnorm, dot, rc) is a pure function of that
-    // row's own vector plus the now-fixed `km`/`rotation` state,
-    // so this needs none of `engine::kmeans::update_step`'s
-    // fixed-chunk-order care: computing it out of order is fine,
-    // since nothing is summed across rows here. What DOES have to
-    // stay in order is which row lands at which OFFSET within its
-    // list's page chain — `scan`'s rescore and `vacuum.rs`'s
-    // sweep don't care about intra-list order, but two builds
-    // of the same data must still land identical bytes on disk (this
-    // module's own determinism contract) — so the per-list row
-    // lists below are filled by a single, ordinary sequential
-    // pass over `collected` in its original order.
+    // Assign and encode every row in parallel: each row's result
+    // depends only on its vector and the fixed centroids and
+    // rotation, so order does not matter. Which offset a row takes in
+    // its list does, for identical bytes, so the per-list row lists
+    // are filled by one sequential pass in `collected` order.
     let assigned = assign_rows_parallel(
         &collected,
         &km,
@@ -369,10 +306,8 @@ pub(crate) unsafe fn build_index(
     let list_counts: Vec<usize> =
         lists.iter().map(Vec::len).collect();
 
-    // Plan the block layout up front (see module docstring): the
-    // optional stats page sits at block 1, before the directory,
-    // so the directory's start (and every list head) shifts by
-    // exactly `stats_pages`.
+    // The stats page sits at block 1, shifting the directory and
+    // every list head by `stats_pages`.
     let stats_pages = has_filter as usize;
     let dir_start = 1 + stats_pages as u32;
     let d_pages = pages::dir_page_count(n_lists, dim as usize);
@@ -488,9 +423,8 @@ pub(crate) unsafe fn build_index(
 }
 
 /// The sample the defaults are calibrated on (the `drawn` queries,
-/// else table rows), and what it found: `None` when the table is too
-/// small to calibrate (`calibrate::MIN_ROWS`). Says what it chose
-/// in a NOTICE.
+/// else table rows), and what it found: `None` below
+/// `calibrate::MIN_ROWS`. Says what it chose in a NOTICE.
 // one arg per build-resolved input
 #[allow(clippy::too_many_arguments)]
 fn calibrate_defaults(
@@ -666,24 +600,10 @@ fn assign_chunk(
     out
 }
 
-/// Assigns and encodes every collected row — the O(N * n_lists *
-/// dim)-ish pass that (at production scale) dominates alongside
-/// k-means training itself, per the C7 build-time gate this module
-/// exists to close. Embarrassingly parallel with NO reduction
-/// and hence none of `kmeans::update_step`'s fixed-chunk-order
-/// machinery: each row's result depends ONLY on that row's own vector
-/// plus `km`/ `rotation`, which are both already-finalized, read-only
-/// snapshots by this point — so however rows are chunked or scheduled
-/// across threads, row `i`'s computed value is identical to what a
-/// single-threaded pass would have produced for it. Returned in the
-/// SAME order as `collected` (`.chunks(..)` + a same-order append
-/// below) purely so the caller's own list-population loop can zip the
-/// two positionally; this function only computes each row's
-/// assignment; it never itself influences which physical page offset
-/// a row lands on (that's the caller's sequential pass over the rows,
-/// which is what actually has to run in a fixed order for the on-disk
-/// bytes to be parallelism-invariant — see the call site's own
-/// comment).
+/// Assigns and encodes every row. No reduction, so no fixed chunk
+/// order is needed: row `i`'s result is the same on any thread. The
+/// result keeps `collected`'s order for the caller's positional zip;
+/// the caller's sequential pass decides page offsets.
 fn assign_rows_parallel(
     collected: &[CollectedRow],
     km: &KMeans,
@@ -706,9 +626,7 @@ fn assign_rows_parallel(
                 })
             })
             .collect();
-        // Ascending chunk order (`.chunks` + a same-order `.map`
-        // above) — reproduces `collected`'s own row order exactly,
-        // regardless of `parallelism`/thread scheduling.
+        // Ascending chunk order: `collected`'s row order.
         let mut all = Assigned::with_capacity(
             collected.len(),
             pages::code_bytes(rotation.dim()),
@@ -795,10 +713,8 @@ fn write_dir_pages(
     }
 }
 
-/// Writes one list's page chain (`rows` are its records' indexes into
-/// `source`, in build order; columnar codes/scalars/tids — plus
-/// fvals/fnulls for a filtered index — per page; see `pages.rs`'s
-/// documented layout).
+/// Writes one list's page chain (`rows` index into `source`, in build
+/// order; layout in `pages.rs`).
 fn write_list_pages(
     index: Index,
     source: &ListSource<'_>,
@@ -818,12 +734,8 @@ fn write_list_pages(
     for page_idx in 0..n_pages {
         let start = page_idx * capacity;
         let end = (start + capacity).min(rows.len());
-        // This list's own pages are allocated sequentially starting
-        // at `head_block` (guaranteed by `build_index`'s
-        // block-layout plan and `Index::extend_unshared`'s sequential
-        // allocation — see module docstring), so the next
-        // page's block number is pure arithmetic, computed
-        // before either page is actually written.
+        // The list's pages are sequential from `head_block` (module
+        // docs), so the next block is arithmetic.
         let next = if page_idx + 1 < n_pages {
             head_block + page_idx as u32 + 1
         } else {
@@ -842,11 +754,9 @@ fn write_list_pages(
     }
 }
 
-/// Appends a page holding `body` at the start of its contents, as
-/// one full-image WAL record. Chained-page `next_block` fields are
-/// baked directly into `body` from the up-front block plan (blocks
-/// are handed out sequentially, so a page's true "next" block is
-/// known before writing it) — no page is ever written twice.
+/// Appends a page holding `body` as one full-image record.
+/// `next_block` is already in `body` (blocks are sequential), so no
+/// page is written twice.
 fn write_page(
     index: Index,
     body: &[u8],
@@ -859,19 +769,11 @@ fn write_page(
     });
 }
 
-/// TEST-ONLY directory surgery (`#[cfg(feature = "pg_test")]` — never
-/// in a release build): overwrites directory entry `entry_idx`'s
-/// centroid and list head in place, then queues a relcache
-/// invalidation so no backend serves a stale cached copy of the
-/// old entry. Exists to synthesize the one directory state a
-/// black-box fixture can't deterministically produce: an EMPTY list
-/// (`list_head == INVALID_BLOCK`) whose centroid is STRICTLY nearest
-/// to a chosen query — k-means only leaves a centroid memberless on
-/// degenerate/tie-heavy inputs, and ties rank the non-empty
-/// twin first, which never exercises the empty-slot path. Setting
-/// `head = INVALID_BLOCK` orphans the entry's former records
-/// (unreachable, not corrupt) — callers must not assert on rows that
-/// lived in that list.
+/// TEST-ONLY: overwrites directory entry `entry_idx`'s centroid and
+/// list head and invalidates the relcache. Synthesizes an empty list
+/// whose centroid is strictly nearest to a query, which k-means does
+/// not produce reliably. `head = INVALID_BLOCK` orphans the entry's
+/// records: callers must not assert on them.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_overwrite_directory_entry(
     index: Index,

@@ -1,174 +1,93 @@
-//! `amgettuple` (the IVF probe scan, the small-N exact
-//! bootstrap, and the two-mode filtered scan). Every sub-path
-//! computes the *entire* answer on the scan's first `amgettuple` call
-//! (there is no per-tuple incremental work beyond serving a
-//! precomputed, already-sorted `Vec` through a cursor) — see
-//! [`amgettuple`]'s own docstring for why that one-shot shape is the
-//! actual correctness mechanism, not just a simplification.
-//! (Exception: under `cubelet.iterative_scan` (`auto`, the default,
-//! `relaxed_order`, `strict_order`) a mode-H scan computes more
-//! batches on demand, "Iterative scan" below.)
+//! `amgettuple`: the IVF probe scan, the small-N exact bootstrap and
+//! the two-mode filtered scan. Each path computes its whole batch on
+//! the first call and streams a sorted `Vec`; under
+//! `cubelet.iterative_scan` a mode-H scan computes further batches on
+//! demand ("Iterative scan").
 //!
-//! ## Design decision: in-AM full-pool rescore, not `xs_recheckorderby`
+//! ## Exact rescore in the AM, not `xs_recheckorderby`
 //!
-//! `IndexScanDesc::xs_recheckorderby` + `xs_orderbyvals` is
-//! Postgres's built-in "reorder queue" (`nodeIndexscan.c`): an AM
-//! returns *approximate* order-by values, and the executor merges
-//! results across index pages, but **only correctly** if every
-//! returned value is a valid, provable *lower bound* of the true
-//! final distance — that's what lets the executor's priority queue
-//! know it's safe to emit a tuple (nothing not-yet-seen can
-//! possibly beat it once its lower bound exceeds the queue's current
-//! worst candidate). pgvectorscale's SBQ index (the precedent)
-//! makes this sound via a real statistical/algebraic bound on its
-//! quantized distance. The RaBitQ estimate this module uses
-//! (`rabitq::estimate_bits`) is an **unbiased estimator** with a
-//! 1.9-sigma error bound, not a sound lower bound — it can land on
-//! either side of the true distance — so plumbing it through as
-//! `xs_orderbyvals` would violate the reorder queue's invariant
-//! and risk **silently wrong `ORDER BY` output**, not just lower
-//! recall. The bound only decides when to *stop rescoring* ("Early
-//! stop" below), never the order. The documented fallback stands:
-//! **rescore the candidate pool with exact fp32 distance before
-//! returning anything**, sort those exact distances, and serve the
-//! result with `xs_recheckorderby = false` (Postgres trusts our order
-//! outright, as it does pgvector's own AMs).
+//! The executor's reorder queue needs every returned order-by value
+//! to be a lower bound of the true distance. The RaBitQ estimate
+//! (`rabitq::estimate_bits`) is unbiased with an error bound, so it
+//! can land on either side: passing it as `xs_orderbyvals` could
+//! return rows out of order. The candidate pool is rescored with
+//! exact distances before anything is returned, and the result is
+//! served with `xs_recheckorderby = false`, as pgvector's AMs do.
 //!
-//! ## The `LIMIT`-blindness problem, and why this design never grows a batch
+//! ## A batch never grows
 //!
-//! `amgettuple` has no visibility into the query's `LIMIT`. Growing
-//! anything mid-scan — probing more lists, or exact-rescoring further
-//! down an already-ranked pool — risks discovering a candidate whose
-//! *true* distance undercuts a row already handed to the executor,
-//! silently breaking the "results actually sorted by true distance"
-//! guarantee (once a tuple is returned, it can never be un-returned).
-//! The only way to guarantee that never happens is to fix the
-//! candidate pool *once* (this module's `nprobe`, resolved at build
-//! time and stored in the metapage — never widened mid-scan) and
-//! fully resolve true distances for the portion of it this scan will
-//! ever return before returning the first row.
+//! `amgettuple` cannot see the `LIMIT`, and a returned row cannot be
+//! taken back. Probing more lists or rescoring deeper mid-batch could
+//! find a closer row after a farther one was returned, so a batch
+//! fixes its candidate pool first: `nprobe` lists, every record
+//! scored by its estimate, the best `pool` rescored from the heap,
+//! sorted, streamed. Under `iterative_scan = off` a `LIMIT` above the
+//! pool gets fewer rows, never wrongly ordered ones, like `ivfflat`
+//! with too few `probes`. [`ASSUMED_TOP_K`] stands in for the unknown
+//! `LIMIT`.
 //!
-//! Concretely: `nprobe` lists are probed once; every candidate in
-//! them is scored by its RaBitQ estimate (one rotation of the query,
-//! one 4-bit prep per probed list, table lookups per record in
-//! blocks; `rabitq.rs` has the formulas); the best
-//! `rescore_multiplier * ASSUMED_TOP_K` of those (§ below), fewer in
-//! `auto`'s first batch once the early stop fires, are exact-rescored
-//! from the heap; the result is sorted by exact distance and streamed
-//! out. If the query's real `LIMIT` exceeds that fixed pool, a scan
-//! under `iterative_scan = off` simply returns fewer rows than asked
-//! — the same accepted, documented behavior as pgvector's own
-//! `ivfflat` (too few `probes`) or `hnsw` (`ef_search` too small): a
-//! smaller result than `LIMIT`, never a wrongly-ordered one.
-//! `ASSUMED_TOP_K` is a fixed module constant, not a real `LIMIT` —
-//! see its own doc comment for why, and for the investigation this
-//! leaves on the table. The default, `auto`, goes on past the pool
-//! ("Iterative scan" below).
+//! ## Early stop (`cubelet.scan_prune`)
 //!
-//! ## Early stop (`cubelet.scan_prune`, on by default)
-//!
-//! The pool is a cap, not a quota. In the first batch of an `auto`
-//! scan, candidates are rescored in estimate order, 32 at a time, and
-//! the walk ends when no unseen candidate's lower bound (its key at
-//! estimate + 2 x err) is below the k-th best exact key so far, k =
-//! max(10, pool / 10). The estimator's own 1.9-sigma bound is too
-//! tight for this (it loses true neighbours), hence the wider margin.
-//! The walk goes on until `min(pool, ASSUMED_TOP_K)` rows are found,
-//! so a `LIMIT` up to 100 is still filled, but only the pool's exact
-//! top k is certified: the ranks after it are the rows fetched, in
-//! exact order. Rows returned are rows rescored. Only that batch
-//! stops early ([`params::early_stop`]): an explicit `off` rescores
-//! the whole pool (the 0.9.0 / P1 behaviour: one batch, with a
-//! residual `WHERE` the index cannot see filtering what it returns),
-//! as does `auto` with `scan_prune` off.
-//! `relaxed_order`/`strict_order` never stop early, nor does what
-//! `auto` goes on with: a batch returned short would hand the
-//! candidates it left out over after farther rows.
+//! The pool is a cap. The first batch of `auto` rescores candidates
+//! in estimate order, 32 at a time, and stops when no unseen
+//! candidate's lower bound (estimate + 2 x err; the estimator's
+//! 1.9-sigma bound loses true neighbours) is below the k-th best
+//! exact key, k = max(10, pool / 10); it fills at least `min(pool,
+//! ASSUMED_TOP_K)` rows. Only that batch stops early
+//! ([`params::early_stop`]): a later batch returned short would hand
+//! its left-out candidates over after farther rows.
 //! [`super::blockscan`] has the loop.
 //!
 //! ## Iterative scan (`cubelet.iterative_scan`)
 //!
-//! A residual `WHERE` (anything the index cannot push) or a `LIMIT`
-//! above the pool leaves the executor asking for more after the first
-//! batch.
+//! A residual `WHERE` or a `LIMIT` above the pool leaves the executor
+//! asking for more after the first batch.
 //!
-//! `auto` (the default) serves `off`'s first batch (the calibrated
-//! lists, the bounded buffer) with the early stop, so a query it
-//! satisfies reads `off`'s top `pool / 10` rows at its cost or less,
+//! `auto` serves `off`'s first batch (calibrated lists, early stop)
 //! and keeps the query, the pushed key and the candidates it fetched.
-//! If the executor drains the batch and asks
-//! for more, [`restart_relaxed`] starts a `relaxed_order` scan from
-//! the nearest lists, leaving out every candidate the batch fetched
-//! (the rows it returned and those whose row was gone). The batch
-//! kept only its best `pool` candidates, so the lists are probed
-//! again: that is what a continuation costs over `relaxed_order` from
-//! the start. A batch that probed every list and fetched every record
-//! they hold has nothing left to find, and starts none.
+//! If the executor asks for more, [`restart_relaxed`] starts a
+//! `relaxed_order` scan from the nearest lists, leaving out those
+//! candidates. The batch kept only its best `pool`, so the lists are
+//! probed again. A batch that probed and fetched everything starts
+//! none.
 //!
-//! With `relaxed_order`/`strict_order` a mode-H scan answers:
-//! [`IvfCont`] keeps the lists ranked on the first call and the
-//! estimate-ranked candidates of the lists probed so far. Each time
-//! the executor drains a batch `amgettuple` rescores the next
-//! pool-sized slice of those candidates (deepen: the residual runs
-//! after the pool cut, so the rows it keeps can sit below it)
+//! `relaxed_order`/`strict_order`: [`IvfCont`] keeps the ranked lists
+//! and the estimate-ranked candidates of the lists probed so far.
+//! Each drained batch rescores the next pool-sized slice (deepen: a
+//! residual runs after the pool cut, so its rows can sit below it),
 //! and only when none are left probes the next `nprobe` lists (widen;
-//! lists are disjoint, so no visited set). The first batch is the
-//! whole pool `off` rescores over the same lists, so any query it
-//! satisfies is unchanged when both probe the same lists; the
-//! iterative modes default to the 0.9.0 list count
-//! (`effective_nprobe`), `off` to the calibrated one.
+//! lists are disjoint). The first batch is `off`'s over the same
+//! lists.
 //!
-//! Order holds per batch only (`relaxed_order`: a later batch can
-//! hand out a closer row after a farther one); `strict_order` drops
-//! the rows closer than the last one handed out — ordered but lossy,
-//! like pgvector's; an exact version needs per-list distance bounds
-//! in the directory (a format change). `cubelet.max_scan_tuples` caps
-//! the exact-rescored rows: the first batch is never cut, a later
-//! slice is cut to what the cap leaves. Hitting it, or running out of
-//! candidates and lists, ends the scan quietly
+//! Order holds per batch only (`relaxed_order`); `strict_order` drops
+//! rows closer than the last one returned (an exact version needs
+//! per-list distance bounds, a format change).
+//! `cubelet.max_scan_tuples` caps rescored rows after the first
+//! batch; hitting it, or running out, ends the scan quietly
 //! (`cubelet.last_scan_stats()` says which). Mode L and the flat path
-//! already return every qualifying row and ignore all of this.
+//! return every qualifying row and ignore this.
 //!
-//! ## The two-mode FILTERED scan
+//! ## Filtered scans
 //!
-//! When `amrescan` hands this scan an equality scankey on the index's
-//! filter column (`am.rs` copies it into `keyData`; `extract_filter`
-//! below decodes it), a clustered index picks one of two strategies
-//! by estimated selectivity (the build-time [`super::stats`] sketch)
-//! against the `cubelet.mode_l_threshold` GUC — overridable outright
-//! via `cubelet.force_scan_mode` (the documented estimator escape
-//! hatch):
+//! With an equality key on the filter column ([`filter`]), a
+//! clustered index picks by estimated selectivity (the
+//! [`super::stats`] sketch) against `cubelet.mode_l_threshold`, or
+//! `cubelet.force_scan_mode`:
 //!
-//! - **Mode L** (estimated qualifying fraction <= threshold): walk
-//!   EVERY list page collecting the TIDs whose *stored* filter value
-//!   matches, then exact-rescore all of them from the heap. Recall
-//!   1.0 by construction — the candidate set IS the qualifying set
-//!   (modulo text-hash collisions, which the executor recheck
-//!   removes; see below). This reads all codes pages but touches no
-//!   heap tuple except matches — cheap relative to scoring, per the
-//!   plan's exact-scan-dominates-at-1% evidence.
-//! - **Mode H** (above threshold): the normal IVF probe path, but
-//!   each record's stored filter value is tested BEFORE scoring — the
-//!   intersection happens in the codes loop itself — and survivors
-//!   rescore from the heap exactly as an unfiltered scan would.
+//! - **Mode L** (selective): walk every list page for records whose
+//!   stored filter value matches, rescore all of them. Recall 1.0:
+//!   the candidates are the qualifying rows. It reads every code page
+//!   but only matching heap rows.
+//! - **Mode H**: the IVF probe, testing each record's filter value
+//!   before scoring it.
 //!
-//! Text filter columns store a 64-bit hash (`pages::fnv1a64`), so
-//! hash equality only *nominates* a row — every text-filtered scan
-//! sets `xs_recheck = true` and the executor re-evaluates the
-//! original qual against the fetched heap tuple, discarding
-//! collisions. Int filters are exact (`xs_recheck = false`). Rows
-//! whose filter column is NULL never match an equality scankey (SQL
-//! semantics), in every mode and in the flat bootstrap path alike.
+//! Text filters store a 64-bit hash (`pages::fnv1a64`), so a match
+//! only nominates a row: those scans set `xs_recheck` and the
+//! executor drops collisions. A NULL filter value never matches. The
+//! mode run is logged at DEBUG1 and reported by
+//! `cubelet.last_scan_mode()`.
 //!
-//! The mode actually run is observable: `elog DEBUG1` per filtered
-//! scan plus the `cubelet.last_scan_mode()` SQL helper
-//! (backend-local; see [`last_scan_mode_name`]) so tests/benchmarks
-//! can assert which mode served a query without parsing logs.
-//!
-//! Scans WITHOUT a filter key — on filtered and unfiltered indexes
-//! alike — run the exact unfiltered paths: the per-record filter
-//! arrays are never read (the layout math skips over them), so the
-//! plain path's behavior is unchanged.
+//! Scans without a filter key never read the filter arrays.
 
 mod directory;
 mod exact;
@@ -208,33 +127,27 @@ pub(crate) fn scan_prune() -> bool {
 }
 
 impl ScanState {
-    /// Whether the executor must recheck the rows this scan returns:
-    /// text-hash filters are candidate tests, not proofs (module
-    /// docstring); int filters and unfiltered scans are exact.
+    /// Whether the executor must recheck returned rows: a text-hash
+    /// match is a candidate, not a proof.
     pub(crate) fn recheck(&self) -> bool {
         self.recheck
     }
 }
 
 pub(crate) struct ScanState {
-    /// `(heap TID, exact distance)`, sorted ascending — the current
-    /// batch: the entire answer (every path but an iterative
-    /// mode-H scan), else the latest of its batches. First
-    /// computed by the first `amgettuple` call of each rescan.
+    /// `(heap TID, exact distance)` ascending: the whole answer, or
+    /// an iterative scan's latest batch. Computed by each rescan's
+    /// first `amgettuple`.
     results: Option<Vec<(pg_sys::ItemPointerData, f32)>>,
     cursor: usize,
-    /// Whether every tuple this scan returns must be
-    /// executor-rechecked against the original quals — true
-    /// exactly for text-hash filters (module docstring).
+    /// True exactly for text-hash filters.
     recheck: bool,
-    /// What an iterative mode-H scan needs to probe the lists its
-    /// first batch left unprobed; `None` under `off`, for the
-    /// complete paths (mode L, flat) and once the scan is over.
-    /// Boxed: it dwarfs the rest of the state.
+    /// An iterative mode-H scan's continuation; `None` under `off`,
+    /// on the complete paths and once over. Boxed: it dwarfs the
+    /// rest.
     cont: Option<Box<IvfCont>>,
-    /// `auto`: what the scan needs to go on as `relaxed_order` once
-    /// the executor drains the first batch (`off`'s); `None` under
-    /// every other setting, on the complete paths and once started.
+    /// `auto`: what going on as `relaxed_order` needs; `None`
+    /// otherwise and once started.
     restart: Option<Box<Restart>>,
 }
 
@@ -323,11 +236,8 @@ impl Scan<'_> {
     }
 }
 
-/// The `amgettuple` body — see module docstring for the
-/// compute-then-stream design, the two-mode filtered dispatch and the
-/// iterative continuation.
-/// Returns the next heap TID, `None` when the scan is over; whether
-/// the executor must recheck it is [`ScanState::recheck`].
+/// The `amgettuple` body (module docs): the next heap TID, `None`
+/// when the scan is over.
 pub(crate) fn amgettuple(
     scan: &Scan<'_>,
     state: &mut ScanState,
@@ -342,20 +252,11 @@ pub(crate) fn amgettuple(
             Some(query) => {
                 let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
-                // Every path below indexes into per-record data sized
-                // by `meta.dim` (the rotation's padding, the exact-
-                // distance loops, the flat bootstrap's heap vectors)
-                // with no bounds check of its own — in a release
-                // build, the distance kernels'
-                // `debug_assert_eq!(a.len(), b.len())` compiles out
-                // entirely, so a mismatched query would either panic
-                // (debug) or silently truncate to the shorter length
-                // and score garbage (release), neither of which is an
-                // error a caller could act on. Checked once, here,
-                // before any scan path runs — mirrors pgvector's own
-                // `vector_l2_ops` etc. distance functions, which
-                // raise exactly this message (`vector.c`) for a query
-                // vector of the wrong dimension.
+                // The scan paths index per-record data by `meta.dim`
+                // unchecked (the kernels' length asserts are
+                // debug-only), so a query of another dimension must
+                // fail here; pgvector's operators raise the same
+                // message.
                 if query.len() != meta.dim as usize {
                     crate::errors::bad_data(format!(
                         "pg_cubelet: different vector dimensions {} \
@@ -391,9 +292,8 @@ pub(crate) fn amgettuple(
                         )
                     }
                     (FilterState::MatchNothing, false) => {
-                        // Trivially exact: nothing can match.
-                        // Recorded as L (the exact mode) for the
-                        // observability helper.
+                        // Nothing can match; recorded as L, the exact
+                        // mode.
                         record_scan_mode(ScanPath::L);
                         Vec::new()
                     }
@@ -433,21 +333,17 @@ pub(crate) fn amgettuple(
             state.cursor += 1;
             return Some(tid);
         }
-        // The executor drained the batch and still wants rows. An
-        // iterative scan probes more lists (a batch may come back
-        // empty: keep going); anything else is over.
+        // The executor wants more: an iterative scan goes on (a batch
+        // may be empty), anything else is over.
         let batch = next_iterative_batch(scan, state)?;
         state.results = Some(batch);
         state.cursor = 0;
     }
 }
 
-/// The next batch of an iterative scan, or `None` when it is over:
-/// every candidate rescored and every list probed, or
-/// `cubelet.max_scan_tuples` rescored rows reached (a quiet end,
-/// recorded for `cubelet.last_scan_stats()`). The first call of an
-/// `auto` scan starts the `relaxed_order` scan it goes on as
-/// ([`restart_relaxed`]).
+/// The next iterative batch, `None` when over (everything rescored
+/// and probed, or `cubelet.max_scan_tuples` reached). An `auto`
+/// scan's first call starts its `relaxed_order` continuation.
 fn next_iterative_batch(
     scan: &Scan<'_>,
     state: &mut ScanState,

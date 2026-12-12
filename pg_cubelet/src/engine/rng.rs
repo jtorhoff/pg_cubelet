@@ -1,39 +1,19 @@
-//! A tiny, dependency-free, deterministic PRNG used everywhere the
-//! engine needs reproducible randomness (the RaBitQ rotation's
-//! signs and permutations — [`crate::engine::rotation`] — the query
-//! rounding offsets — [`crate::engine::rabitq`] — and k-means
-//! sampling/initialization — [`crate::engine::kmeans`]): each must
-//! regenerate *exactly* the same sequence of "random" values on every
-//! call given the same `seed`, since neither the rotation nor the
-//! build's sample selection is persisted to disk — a codes page is
-//! only meaningful against the rotation its seed regenerates.
+//! A tiny deterministic PRNG for everything the engine must
+//! regenerate from the metapage `seed` (the rotation, the query
+//! rounding offsets, k-means sampling): neither the rotation nor the
+//! sample is stored, so codes are only meaningful against what the
+//! seed regenerates.
 //!
 //! [SplitMix64](https://prng.di.unimi.it/splitmix64.c) (Steele, Lea,
-//! Flood 2014) rather than pulling in the `rand` crate: it's ~15
-//! lines, has no transitive dependencies to keep in step with pgrx's
-//! own dependency tree, and its statistical quality is more than
-//! sufficient for generating random signs and a Fisher–Yates
-//! permutation (neither is cryptographic, and SplitMix64 is a
-//! standard, well-studied choice for exactly this kind of
-//! seeded-simulation use).
+//! Flood 2014) instead of `rand`: ~15 lines, no dependencies to keep
+//! in step with pgrx's, and enough quality for random signs and a
+//! Fisher–Yates shuffle.
 
 #![forbid(unsafe_code)]
 
-/// Domain-separation constants for [`SplitMix64::for_domain`] — fixed
-/// before any real index existed to make it a build-format change:
-/// two consumers of the metapage's single `seed` used to call
-/// `SplitMix64::new(seed)` directly with the SAME value.
-/// `SplitMix64::new` doesn't hash its input (`Self(seed)` — the very
-/// first `next_u64` call is what starts mixing), so two generators
-/// constructed from the identical `seed` produce the identical output
-/// sequence — their draws were silently lock-step correlated with
-/// each other for every single index, rather than independent as the
-/// design (conceptually unrelated randomized components) intends.
-/// XOR-ing in a distinct constant per consumer before seeding fixes
-/// this: the guarantees this crate relies on (Lloyd's algorithm, the
-/// random rotation) hold for *any* fixed random draw, so this changes
-/// nothing about correctness — only decorrelates which
-/// draw each consumer uses.
+/// Domain-separation constants for [`SplitMix64::for_domain`].
+/// `SplitMix64::new` doesn't hash its seed, so two consumers seeded
+/// from the same `seed` would draw lock-step correlated sequences.
 pub(crate) mod domain {
     // ASCII-ish "KMEANS_1"
     pub(crate) const KMEANS: u64 = 0x4B4D45414E535F31;
@@ -62,12 +42,8 @@ impl SplitMix64 {
         Self(seed)
     }
 
-    /// [`new`](Self::new), but XOR-ing in one of [`domain`]'s
-    /// constants first — see [`domain`]'s own rustdoc for why
-    /// every caller seeding from a shared, index-wide `seed`
-    /// value (`kmeans`, the rotation, the query rounding, all
-    /// keyed off the metapage's single `seed` field) must go
-    /// through this instead of [`new`] directly.
+    /// [`new`](Self::new) with one of [`domain`]'s constants XORed
+    /// in: required for everything seeded from the index-wide `seed`.
     pub(crate) fn for_domain(
         seed: u64,
         domain: u64,
@@ -83,10 +59,7 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    /// A uniform `f32` in `[0, 1)` — a general-purpose primitive
-    /// exercised by this module's and `kmeans`'s own test
-    /// fixtures (synthetic data generation); no non-test build
-    /// code needs it yet.
+    /// A uniform `f32` in `[0, 1)`, for test data.
     #[allow(dead_code)]
     pub(crate) fn next_f32(&mut self) -> f32 {
         // 24 bits of mantissa is all an f32 can represent anyway.
@@ -105,9 +78,7 @@ impl SplitMix64 {
     }
 
     /// A uniform index in `0..bound` (`bound > 0`), via Lemire's
-    /// rejection-free bias reduction — used by
-    /// [`shuffle`](Self::shuffle) and k-means's sampling/reinit
-    /// picks.
+    /// rejection-free bias reduction.
     pub(crate) fn next_bounded(
         &mut self,
         bound: u32,

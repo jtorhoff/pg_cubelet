@@ -1,26 +1,19 @@
-//! On-disk layout math for the engine's page kinds, shared by
-//! `build.rs` (writer), `insert.rs` and `vacuum.rs` (rewriters), and
-//! `scan` (reader) so they can never disagree about offsets. No
-//! page kind uses Postgres's line-pointer/ item mechanism
-//! (`PageAddItem`) — all are simple fixed-layout byte regions written
-//! directly into `PageGetContents`, the same style `metapage` uses
-//! for block 0. `metapage::usable_page_bytes()` is the shared "how
-//! much room after `PageInit`" budget every capacity computation
-//! below starts from.
+//! On-disk layout of the engine's page kinds, shared by the writer
+//! (`build.rs`), the rewriters (`insert.rs`, `vacuum.rs`) and the
+//! reader (`scan`) so they cannot disagree about offsets. Pages are
+//! fixed-layout byte regions at `PageGetContents` (no line pointers),
+//! sized from `metapage::usable_page_bytes()`.
 //!
 //! **Centroid directory page**: `DirPageHeader` (`next_block`,
-//! `n_entries`) followed by `n_entries` fixed-size entries, each
-//! `[f32; dim]` (the centroid) + `list_head: u32` (that list's first
-//! list-page block, or [`crate::engine::metapage::INVALID_BLOCK`] for
-//! an empty list) + `list_count: u32` (informational — the list's
-//! total live vector count).
+//! `n_entries`), then `n_entries` entries of `[f32; dim]` (the
+//! centroid) + `list_head: u32` (the list's first page, or
+//! [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
+//! `list_count: u32` (informational).
 //!
-//! **List page** (format 3, page layout 2; one list's records,
-//! chained across as many pages as needed): `ListPageHeader`
-//! (`next_block: u32`, `n_in_page: u32`, 8 bytes), padding up to
-//! [`CODES_OFFSET`], then page-local arrays of `cap` (the page's
-//! capacity) elements, the first `n_in_page` live (the codes in whole
-//! blocks), in this order:
+//! **List page** (one list's records, chained): `ListPageHeader`
+//! (`next_block: u32`, `n_in_page: u32`), padding up to
+//! [`CODES_OFFSET`], then arrays of `cap` (the page's capacity)
+//! elements, the first `n_in_page` live:
 //! ```text
 //! codes   blocks(cap) * lanes * D/8 bytes   RaBitQ codes in blocks of `lanes` records (below)
 //! rnorm   cap * f32                         |x - c|, the residual norm
@@ -32,27 +25,18 @@
 //! fnulls  cap * u8                          filtered indexes only: 1 = the filter column was NULL (then fval is 0)
 //! ```
 //! A block holds `lanes` records (64, 32 or 16: [`Geometry`] picks
-//! the width that fits the most records on a page; 64 up to 832
-//! dimensions) and is byte-interleaved: byte `j` of record `r` of
-//! block `b` is at `codes[b * lanes * D/8 + j * lanes + r]`, so one
-//! vector load reads byte `j` of every record of the block
-//! (`kernel.rs`, FastScan). The last block is zero-padded: its dead
-//! lanes are not counted in `n_in_page`, which counts live records
-//! only, and hold the zero code. The codes start at [`CODES_OFFSET`],
-//! where every row of a 64-lane block is one cache line of a
-//! page-aligned buffer. Page layout 2: each array has room for a full
-//! page's records, at offsets that do not depend on `n_in_page` (the
-//! unused slots are zero), so an insert writes its record's slots in
-//! place and WAL logs those bytes rather than the page.
-//! VACUUM compacts every array together and rebuilds the blocks.
+//! the width that fits the most records) and is byte-interleaved:
+//! byte `j` of record `r` of block `b` is at `codes[b * lanes * D/8 +
+//! j * lanes + r]`, so one vector load reads byte `j` of every record
+//! (FastScan, `kernel.rs`). The last block's dead lanes hold the zero
+//! code. At [`CODES_OFFSET`] every row of a 64-lane block is one
+//! cache line. Array offsets don't depend on `n_in_page`, so an
+//! insert writes its slots in place and WAL logs only those bytes.
 //!
-//! The filter value lives *alongside* the code on the same page — not
-//! in a sidecar relation/fork — so mode H can skip non-qualifying
-//! records before scoring them and mode L can collect qualifying TIDs
-//! from the list pages alone, without touching the heap. An
-//! UNFILTERED index's list pages carry neither array (`has_filter =
-//! false` everywhere below); the per-record cost of a filter column
-//! is [`FILTER_VALUE_SIZE`]` + `[`FILTER_FLAG_SIZE`] = 9 bytes.
+//! The filter value sits beside the code, not in a sidecar, so mode H
+//! can skip records before scoring and mode L can collect TIDs
+//! without touching the heap. Unfiltered pages carry neither filter
+//! array.
 
 #![forbid(unsafe_code)]
 
@@ -77,20 +61,15 @@ const _: () = assert!(
         && (CONTENTS_OFFSET + CODES_OFFSET).is_multiple_of(64)
 );
 
-/// One TID packed as `block: u32` + `offset: u16` — matches
-/// `pgrx::itemptr::item_pointer_get_both`'s own `(BlockNumber,
-/// OffsetNumber)` pair, just flattened to fixed byte width for
-/// on-page storage.
+/// One TID: `block: u32` + `offset: u16`.
 pub(crate) const TID_SIZE: usize = 6;
 
 /// `rnorm`, `dot` and `rc`: one little-endian `f32` each per record.
 pub(crate) const SCALARS_PER_RECORD: usize = 3;
 pub(crate) const SCALAR_SIZE: usize = 4;
 
-/// One stored filter value: `i64`, little-endian (the raw integer for
-/// int2/int4/int8 filter columns — every width sign-extends
-/// losslessly — or the [`fnv1a64`] hash for text; see the module
-/// docstring).
+/// One stored filter value: `i64`, little-endian (int kinds
+/// sign-extended, text its [`fnv1a64`] hash).
 pub(crate) const FILTER_VALUE_SIZE: usize = 8;
 /// One per-record filter NULL flag (`1` = NULL).
 pub(crate) const FILTER_FLAG_SIZE: usize = 1;
@@ -122,24 +101,13 @@ pub(crate) fn dir_entries_per_page(dim: usize) -> usize {
         / dir_entry_size(dim)
 }
 
-/// The largest vector dimension whose centroid directory entry still
-/// fits at least once on a page (`dir_entries_per_page(dim) >= 1`) —
-/// the real, page-format-derived dimension cap (Part A quick win #3),
-/// not a hardcoded "~2000" folklore number (which this happens to sit
-/// close to only because pgvector's own ivfflat cap is governed by a
-/// similarly-shaped one-page constraint over a similarly-sized
-/// `BLCKSZ`). Derived by solving `dir_entry_size(dim) <=
-/// usable_page_bytes() - DIR_HEADER_SIZE` for the largest integer
-/// `dim`, so it tracks `BLCKSZ`/header sizes automatically
-/// rather than needing a hand-updated constant — see
-/// [`dir_entries_per_page`] and [`dir_entry_size`] for the exact
-/// layout this mirrors.
+/// The largest dimension whose directory entry fits on a page:
+/// solved from [`dir_entry_size`] so it tracks `BLCKSZ`.
 pub(crate) fn max_centroid_dimension() -> usize {
     (metapage::usable_page_bytes() - DIR_HEADER_SIZE - 8) / 4
 }
 
-/// `ceil(n_lists / dir_entries_per_page(dim))`, at least 1 (a build
-/// with `n_lists >= 1` always writes at least one directory page).
+/// `ceil(n_lists / dir_entries_per_page(dim))`, at least 1.
 pub(crate) fn dir_page_count(
     n_lists: usize,
     dim: usize,
@@ -187,9 +155,7 @@ fn capacity_with(
     best
 }
 
-/// The block width and record capacity of the list pages of one index
-/// (a function of the code width and whether it has a filter column,
-/// like every other offset of a page).
+/// The block width and record capacity of one index's list pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Geometry {
     pub(crate) code_bytes: usize,
@@ -317,10 +283,8 @@ pub(crate) fn list_entries_per_page(
     Geometry::new(code_bytes, has_filter).capacity
 }
 
-/// How many list pages a list of `count` records needs (0 for an
-/// empty list — callers must special-case `count == 0` to skip
-/// writing/traversing any pages for it at all, using
-/// [`metapage::INVALID_BLOCK`] as that list's head).
+/// List pages for `count` records; 0 for an empty list, whose head is
+/// [`metapage::INVALID_BLOCK`].
 pub(crate) fn list_page_count(
     count: usize,
     code_bytes: usize,
@@ -333,12 +297,9 @@ pub(crate) fn list_page_count(
     }
 }
 
-/// Byte offsets of a list page's arrays for a page holding
-/// `n_in_page` records, relative to `PageGetContents` — the single
-/// source of truth the readers and writers derive from. `fvals_off`/
-/// `fnulls_off` are computed unconditionally but only backed by real
-/// bytes when the index has a filter column; `end` is the first byte
-/// past the last array that exists.
+/// Byte offsets of a list page's arrays, relative to
+/// `PageGetContents`. The filter offsets are backed by bytes only on
+/// a filtered index; `end` is past the last array that exists.
 pub(crate) struct ListLayout {
     pub(crate) codes_off: usize,
     pub(crate) rnorm_off: usize,
@@ -376,10 +337,8 @@ pub(crate) struct ListRecord<'a> {
     pub(crate) fnull: bool,
 }
 
-/// A list page's body under construction: every array grows record by
-/// record, and [`finish`](Self::finish) lays them out as the module
-/// docs say. One writer for the build, the insert append and the
-/// VACUUM compaction, so the layout has no second implementation.
+/// A list page's body under construction. The one writer for build,
+/// insert and VACUUM, so the layout has a single implementation.
 pub(crate) struct ListBody {
     geo: Geometry,
     n: u32,
@@ -572,10 +531,8 @@ impl BlockScalars {
     }
 }
 
-/// A list page's contents, bounds-checked once by
-/// [`ListPage::parse`]: a header that claims more records than fit
-/// the page is refused before any array is sliced, so a crafted or
-/// corrupt page cannot send a reader past its buffer.
+/// A list page's contents, bounds-checked once by [`ListPage::parse`]
+/// so a corrupt header cannot send a reader past the buffer.
 pub(crate) struct ListPage<'a> {
     pub(crate) next_block: u32,
     pub(crate) n: usize,
@@ -872,9 +829,7 @@ fn scalar_at(
 }
 
 /// A directory page's contents, bounds-checked once by
-/// [`DirPage::parse`] (the list-page reader's counterpart: a header
-/// that claims more entries than fit is refused before any is
-/// sliced).
+/// [`DirPage::parse`].
 pub(crate) struct DirPage<'a> {
     pub(crate) next_block: u32,
     pub(crate) n_entries: usize,
@@ -991,15 +946,10 @@ pub(crate) fn read_u64(
     )
 }
 
-/// FNV-1a 64 — the stable, platform-independent hash a TEXT filter
-/// column's values are stored (and compared) as. **On-disk format**:
-/// never change these constants once an index format version shipping
-/// them exists — a query's scankey hash must match what `ambuild`
-/// wrote, forever. Not cryptographic, and doesn't need to be:
-/// collisions merely widen the candidate set, and the executor
-/// rechecks the original qual against the heap tuple for every
-/// text-filtered match (`xs_recheck = true` — see `scan`), so a
-/// collision can never produce a wrong row, only a wasted heap fetch.
+/// FNV-1a 64: how text filter values are stored and compared.
+/// **On-disk format**: a query's hash must match what `ambuild`
+/// wrote, so never change it. Collisions only widen candidates; the
+/// executor rechecks text matches (`xs_recheck`).
 pub(crate) fn fnv1a64(bytes: &[u8]) -> i64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {

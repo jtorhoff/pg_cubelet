@@ -66,9 +66,9 @@ fn metric_of(
     })
 }
 
-/// Matches `pg_sys::InvalidBlockNumber`'s value — used as the on-disk
-/// "no block" sentinel for
-/// `centroid_dir_start`/`stats_start`/list-chain `next_block`.
+/// `pg_sys::InvalidBlockNumber`: the on-disk "no block" for
+/// `centroid_dir_start`, `stats_start` and a list chain's
+/// `next_block`.
 pub(crate) const INVALID_BLOCK: u32 = 0xFFFFFFFF;
 
 /// The index format this build writes and the newest it reads (module
@@ -142,8 +142,8 @@ impl Stored {
     }
 }
 
-/// Block 0's payload, copied under a share lock, so that parsing it,
-/// and any error that raises, runs with the buffer released.
+/// Block 0's payload, copied under a share lock so parsing, and any
+/// error it raises, runs with the buffer released.
 fn read_payload(index: Index) -> Payload {
     let page = index.read(0, Lock::Share);
     page.contents()[..PAYLOAD_LEN]
@@ -151,12 +151,8 @@ fn read_payload(index: Index) -> Payload {
         .expect("a page holds a metapage payload") // internal
 }
 
-/// The parsed view [`read`] hands back — what every code path works
-/// with. `Copy` (every field already is) so [`read`]'s cache
-/// fast path can return a plain value copy instead of a borrow tied
-/// to the cache's lifetime. Also the argument [`write`]/
-/// [`write_init_fork_direct`] take — one struct, one field list, no
-/// 14-positional-argument drift between writers and readers.
+/// The parsed metapage, what [`read`] returns and [`write`] takes.
+/// `Copy`, so the cache hands out values, not borrows.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MetaPage {
     pub(crate) metric: Metric,
@@ -197,8 +193,8 @@ pub(crate) struct MetaPage {
     /// [`QueriesSource::Rows`] when nothing was calibrated.
     pub(crate) calib_queries: QueriesSource,
     pub(crate) target_recall: f32,
-    /// Recorded for future introspection/drift-tracking and reported
-    /// by the flat VACUUM path.
+    /// Rows at build time: the drift base, reported by the flat
+    /// VACUUM.
     pub(crate) total_vectors: u32,
     pub(crate) seed: u64,
     pub(crate) centroid_dir_start: pg_sys::BlockNumber,
@@ -206,14 +202,10 @@ pub(crate) struct MetaPage {
     pub(crate) filter_kind: FilterKind,
     pub(crate) filter_heap_attnum: i16,
     pub(crate) stats_start: pg_sys::BlockNumber,
-    /// Rows appended by `aminsert` since the last `ambuild`.
-    /// **Advisory through this struct**: the cached copy is
-    /// frozen at cache-fill time and inserts never invalidate
-    /// the relcache, so readers needing the current value
-    /// ([`crate::engine::scan`]'s mode selection, the flat-mode
-    /// transition warning) must go through
-    /// [`read_inserted_count_fresh`]/[`bump_inserted_on_page`]'s
-    /// return value instead.
+    /// Rows appended by `aminsert` since the last build. Stale in the
+    /// cached copy (inserts never invalidate the relcache): current
+    /// readers use [`read_inserted_count_fresh`] or
+    /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
 }
 
@@ -359,7 +351,7 @@ impl MetaPage {
 
     /// Rows an unfiltered scan rescores when no session setting says
     /// otherwise: the reloption, else the calibrated pool, else
-    /// the 0.9.0 pool.
+    /// [`super::options::FALLBACK_POOL`].
     pub(crate) fn default_pool(&self) -> u32 {
         if self.rescore_multiplier > 0 {
             self.rescore_multiplier
@@ -438,10 +430,8 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
     )
 }
 
-/// Reads and validates block 0 of `index`'s `MAIN_FORKNUM` — see this
-/// module's docstring for the version-dispatch rules. Cached after
-/// the first call per relcache lifetime ([`super::cache`]): the data
-/// never changes without a rebuild.
+/// Reads and validates block 0 (module docs). Cached per relcache
+/// lifetime ([`super::cache`]): only a rebuild changes it.
 pub(crate) fn read(index: Index) -> MetaPage {
     if let Some(meta) = super::cache::meta(index) {
         return meta;
@@ -450,11 +440,10 @@ pub(crate) fn read(index: Index) -> MetaPage {
         let payload = read_payload(index);
         let version = tag_of(&payload);
 
-        // A newer format is refused before any other field is
-        // interpreted.
+        // A newer format is refused before any field is read.
         let stored = stored_of(&payload, version)
             .unwrap_or(Stored::from_word(version, 0));
-        // A pg_pinecone page is read for no field: it only needs a
+        // A pg_pinecone page is decoded no further: it only needs a
         // REINDEX.
         if stored.is_pg_pinecone() {
             let meta = needing_reindex(stored);
@@ -531,22 +520,10 @@ pub(crate) fn read(index: Index) -> MetaPage {
             refuse_format(index, stored);
         }
 
-        // Defense-in-depth against a corrupt on-disk metapage: every
-        // downstream consumer of `dim`/`n_lists`/`code_bits`
-        // (`scan::cached_directory`'s allocation and copy loop,
-        // `vacuum::read_list_heads`, the page readers' code-byte
-        // sizing, etc.) trusts these fields to be exactly what
-        // `ambuild` would have written — a bit-flipped or otherwise
-        // corrupted page could claim, say, `n_lists = u32::MAX`,
-        // which would then drive a wildly out-of-bounds allocation or
-        // copy somewhere downstream instead of erroring HERE, at the
-        // one place every reader already funnels through. Bounded by
-        // the same ceilings the `n_lists` reloption enforces at
-        // CREATE INDEX time (see `options::MAX_N_LISTS`'s own
-        // rustdoc), by `pages::max_centroid_dimension`'s
-        // page-format-derived cap and, for an index of this format,
-        // by the codec this build writes — a value outside these was
-        // never legitimately written by this build.
+        // Every reader trusts `dim`, `n_lists` and the codec for
+        // sizes and offsets; a corrupt page (`n_lists = u32::MAX`)
+        // must fail here, the one place they all pass, not as an
+        // out-of-bounds access later.
         validate_untrusted_fields(index, &result);
 
         super::cache::put_meta(index, result);
@@ -554,10 +531,8 @@ pub(crate) fn read(index: Index) -> MetaPage {
     }
 }
 
-/// [`read`]'s own defense-in-depth bound check — see its call site's
-/// comment for why this exists. `dim == 0`/`n_lists == 0` (any
-/// legitimately degenerate value) trivially pass every bound here, so
-/// this never rejects a genuinely-valid metapage of any version.
+/// Raises a corrupt index for a field outside what a build writes
+/// (see the call site). Zero dimensions or lists pass.
 fn validate_untrusted_fields(
     index: Index,
     meta: &MetaPage,
@@ -586,9 +561,8 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
             super::options::MAX_N_LISTS
         ));
     }
-    // An index of this format has the codec this build writes:
-    // anything else would have the page readers slice codes of
-    // the wrong width.
+    // Any other codec would have the readers slice codes of the wrong
+    // width.
     if meta.format == FORMAT_VERSION {
         let want = native_codec(meta.dim);
         let have =
@@ -748,8 +722,7 @@ pub(crate) fn old_format_message(
     }
 }
 
-const OLD_FORMAT_HINT: &str =
-    "indexes built by an older format or page layout are offline \
+const OLD_FORMAT_HINT: &str = "indexes built by an older format or page layout are offline \
      until REINDEX; cubelet.reindex_native_indexes() rebuilds them \
      all";
 
@@ -785,10 +758,9 @@ pub(crate) fn warn_old_format(
     .report(PgLogLevel::WARNING);
 }
 
-/// The stored format and layout of `index` if block 0 says it is an
-/// index older than this build reads, else `None`, without
-/// raising (what VACUUM's cleanup pass asks, which must never fail on
-/// an index it skips).
+/// The stored format of `index` if it is older than this build reads,
+/// without raising (VACUUM's cleanup must not fail on an index it
+/// skips).
 pub(crate) fn stale_native_format(index: Index) -> Option<Stored> {
     let stored = peek(index)?;
     stored.is_older().then_some(stored)
@@ -820,13 +792,9 @@ pub(crate) fn describe_format(
     }
 }
 
-/// An upper bound on how many blocks a well-formed page chain
-/// (directory or list) inside `index` could possibly have — the
-/// relation's own current block count plus one. Used as a hop-count
-/// ceiling by every chain walker in `scan`/`vacuum`/`insert`: a
-/// corrupt/cyclic `next_block` chain must raise a clear `ERROR`, not
-/// spin forever, and no acyclic chain built by this crate can ever
-/// legitimately have more links than the relation has blocks.
+/// A ceiling on the links of any page chain in `index`: its block
+/// count plus one. Chain walkers use it so a corrupt, cyclic
+/// `next_block` raises instead of spinning.
 pub(crate) fn max_chain_hops(index: super::buffer::Index) -> u64 {
     index.n_blocks() as u64 + 1
 }
@@ -873,21 +841,9 @@ fn payload_of(meta: &MetaPage) -> Payload {
     .encode()
 }
 
-/// Writes a fresh metapage to block 0 of `index`'s `MAIN_FORKNUM` —
-/// the first page `ambuild` writes, by contrib/bloom's
-/// `BloomInitMetapage` sequence (`GenericXLogStart ->
-/// RegisterBuffer -> PageInit -> GenericXLogFinish`). Always extends
-/// the relation, so callers must invoke this as the *first* page
-/// write of a fresh build — see `engine::build`'s module docstring
-/// for why that determinism (metapage = block 0, later pages in write
-/// order) matters.
-///
-/// **`MAIN_FORKNUM` only** — `INIT_FORKNUM` (unlogged-relation reset
-/// images) must go through [`write_init_fork_direct`] instead, never
-/// this function. See that function's docstring for why: routing an
-/// `INIT_FORKNUM` write through `GenericXLog` silently drops its WAL
-/// record for any unlogged relation, which is exactly the fork whose
-/// durability an unlogged table's crash-reset semantics depend on.
+/// Writes a fresh metapage as block 0 of the main fork; `ambuild`'s
+/// first page write (build order is fixed, see `engine::build`).
+/// `INIT_FORKNUM` goes through [`write_init_fork_direct`].
 pub(crate) fn write(
     index: Index,
     meta: &MetaPage,
@@ -901,63 +857,20 @@ pub(crate) fn write(
     });
 }
 
-/// Writes a fresh metapage to block 0 of `index`'s `INIT_FORKNUM` —
-/// `ambuildempty`'s only caller, for exactly one reason:
-/// **`GenericXLog` (i.e. [`write`]) must never touch
-/// `INIT_FORKNUM`.**
+/// Writes a fresh metapage as block 0 of `INIT_FORKNUM`
+/// (`ambuildempty`).
 ///
-/// `GenericXLogFinish` decides whether to emit a WAL record at all
-/// via `RelationNeedsWAL(relation)`, which checks only
-/// `relpersistence` — it has no idea which *fork* is being written.
-/// For an `UNLOGGED` relation (the only relation `ambuildempty` is
-/// ever called for — see this module's caller), `RelationNeedsWAL` is
-/// unconditionally `false`, so a `GenericXLog`'d `INIT_FORKNUM` write
-/// silently skips WAL entirely. That's correct — desired, even — for
-/// `MAIN_FORKNUM` (an unlogged relation's main fork is never replayed
-/// after a crash; `ResetUnloggedRelations` just
-/// recopies `INIT_FORKNUM` over it instead). It's catastrophic for
-/// `INIT_FORKNUM` itself: that recopy is the *only* mechanism
-/// restoring an unlogged index after a crash, so `INIT_FORKNUM`'s own
-/// bytes must survive the crash regardless of the relation's
-/// persistence — the buffer manager alone (no WAL, no guaranteed
-/// flush before a crash) cannot promise that. Skip the WAL record
-/// here and a crash between `CREATE INDEX ... UNLOGGED` and the next
-/// checkpoint leaves `INIT_FORKNUM` as a zero/garbage page;
-/// `ResetUnloggedRelations` then copies that over `MAIN_FORKNUM` at
-/// the next restart, and every subsequent `metapage::read` on the
-/// reset index `ERROR`s on an unrecognized version tag forever, with
-/// no `REINDEX` able to fix it (the corruption happens *before* any
-/// session gets a chance to).
-///
-/// The fix goes through the ORDINARY buffer manager (unlike the
-/// old-style `smgrextend`/`smgrimmedsync` bypass contrib/bloom and
-/// core btree used before PG17's `smgr_bulk_write` API existed) but
-/// forces a WAL record despite `RelationNeedsWAL(index)` being false
-/// — matching core GIN's own `ginbuildempty` exactly
-/// (`src/backend/access/gin/gininsert.c`, still written this way in
-/// this same PG17 tree; PG17's `smgr_bulk_write` API isn't in pgrx
-/// 0.19's binding allowlist, so this follows the still-current
-/// non-bulk reference implementation instead of adding a custom cshim
-/// for a single page): `ExtendBufferedRel` allocates the new page
-/// already exclusively locked (`EB_LOCK_FIRST`;
-/// `EB_SKIP_EXTENSION_LOCK` because `ambuildempty` already runs under
-/// `CREATE INDEX`'s own exclusive lock on the relation, so no
-/// concurrent extender could conflict), `PageInit` + the payload
-/// write happen directly in the real shared buffer (no GenericXLog
-/// shadow copy involved), then `MarkBufferDirty` +
-/// `log_newpage_buffer` (which, unlike `GenericXLogFinish`, has no
-/// `RelationNeedsWAL` gate at all — it unconditionally inserts a WAL
-/// record for whatever the buffer currently holds) inside a critical
-/// section (`log_newpage_buffer` itself `Assert`s `CritSectionCount >
-/// 0` — this crashed the backend outright when first tried without
-/// one, confirming the assert is load-bearing, not decorative). No
-/// manual `smgrimmedsync`/ checksum call is needed: a normal dirty
-/// shared buffer is exactly what the checkpointer/eviction path
-/// already knows how to flush (computing the page checksum then, same
-/// as any other page in the buffer pool) — the raw-`smgr` bypass's
-/// very reason to `smgrimmedsync` (the write never
-/// touched shared_buffers, so nothing else would ever flush it)
-/// doesn't apply here.
+/// Not through `GenericXLog`: `GenericXLogFinish` emits WAL only if
+/// `RelationNeedsWAL`, which is false for an unlogged relation, while
+/// the init fork is what `ResetUnloggedRelations` copies over the
+/// main fork after a crash. Unlogged, a crash before the next
+/// checkpoint leaves a zero page there and the index unreadable for
+/// good. So, as core GIN's `ginbuildempty`: `ExtendBufferedRel`
+/// (locked; `EB_SKIP_EXTENSION_LOCK` under `CREATE INDEX`'s exclusive
+/// lock), the payload written in the shared buffer, then
+/// `MarkBufferDirty` and `log_newpage_buffer` inside a critical
+/// section (it asserts one). The checkpointer flushes the buffer like
+/// any other.
 ///
 /// # Safety
 /// Only from `ambuildempty`, whose exclusive lock stands in for the
@@ -995,12 +908,8 @@ pub(crate) unsafe fn write_init_fork_direct(
         (*(page as *mut pg_sys::PageHeaderData)).pd_lower +=
             PAYLOAD_LEN as u16;
 
-        // Matches `ginbuildempty`'s own `START_CRIT_SECTION()`/
-        // `END_CRIT_SECTION()` pair — no callable wrapper for those
-        // macros exists in pgrx's bindings, so this pokes the
-        // same backend global they do directly (both macros
-        // ultimately just increment/decrement
-        // `CritSectionCount`; see miscadmin.h).
+        // `START_CRIT_SECTION`/`END_CRIT_SECTION` are macros pgrx
+        // does not bind; they only bump `CritSectionCount`.
         pg_sys::CritSectionCount += 1;
         pg_sys::MarkBufferDirty(buffer);
         pg_sys::log_newpage_buffer(buffer, true);
@@ -1010,22 +919,16 @@ pub(crate) unsafe fn write_init_fork_direct(
     }
 }
 
-/// Usable bytes per page after `PageInit(page, BLCKSZ, 0)` — every
-/// page layout (metapage, centroid directory, stats, list pages)
-/// budgets against this.
+/// Usable bytes of a page after `PageInit(page, BLCKSZ, 0)`, what
+/// every page layout budgets against.
 pub(crate) fn usable_page_bytes() -> usize {
     pg_sys::BLCKSZ as usize
         - std::mem::size_of::<pg_sys::PageHeaderData>()
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): overwrites the
-/// metapage's on-disk `n_lists` field directly
-/// — bypassing `ambuild`/the `n_lists` reloption's own bound entirely
-/// — to craft the exact corruption [`validate_untrusted_fields`]
-/// exists to catch. `std::mem::offset_of!` against the real raw
-/// struct (rather than a hand-computed byte offset) so this can't
-/// silently drift from the actual on-disk layout if [`MetaPageRaw`]
-/// ever changes.
+/// TEST-ONLY: overwrites `n_lists` on disk, past the reloption's
+/// bound, to craft the corruption [`validate_untrusted_fields`]
+/// catches.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_corrupt_n_lists(
     index: Index,
@@ -1038,10 +941,9 @@ pub(crate) fn test_corrupt_n_lists(
     )
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): overwrites the `u32` at
-/// `offset` of the metapage payload (`FORMAT_OFFSET` for the format
-/// word, 0 for the layout tag) and invalidates the relcache so the
-/// next read sees it.
+/// TEST-ONLY: overwrites the `u32` at `offset` of the payload
+/// (`FORMAT_OFFSET`: the format word; 0: the layout tag) and
+/// invalidates the relcache.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_write_u32(
     index: Index,
@@ -1051,8 +953,7 @@ pub(crate) fn test_write_u32(
     test_write_bytes(index, offset, &value.to_ne_bytes())
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the
-/// metric byte.
+/// TEST-ONLY: stores `code` as the metric byte.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_write_metric(
     index: Index,
@@ -1065,8 +966,7 @@ pub(crate) fn test_write_metric(
     )
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): stores `code` as the
-/// metapage's filter-kind byte.
+/// TEST-ONLY: stores `code` as the filter-kind byte.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_write_filter_kind(
     index: Index,
@@ -1094,22 +994,11 @@ fn test_write_bytes(
     index.invalidate_relcache();
 }
 
-// ---------------------------------------------------------------------------
-// inserted_since_build maintenance (aminsert's staleness
-// counter)
-// ---------------------------------------------------------------------------
-
-/// Increments `inserted_since_build`, at `at` ([`counter_offset`]),
-/// directly on `contents` — the body of a **GenericXLog working
-/// copy** the caller has already registered (delta: only this one
-/// word changes) while holding the metapage buffer's exclusive lock.
-/// Read-modify-write on the page bytes themselves, NEVER through the
-/// cached [`MetaPage`]: the cache is per-backend and frozen at fill
-/// time, so counting through it would silently collapse any number
-/// of inserts into "cached value + 1". The exclusive buffer lock is
-/// what makes concurrent inserters' increments serialize correctly.
-/// Returns the NEW count (the caller's flat-mode transition warning
-/// needs it).
+/// Increments `inserted_since_build` at `at` ([`counter_offset`]) in
+/// `contents`, a registered GenericXLog image of the metapage held
+/// exclusively (the lock serializes concurrent inserters). Never
+/// through the cached [`MetaPage`], which would turn every insert
+/// into "cached value + 1". Returns the new count.
 pub(crate) fn bump_inserted_on_page(
     contents: &mut [u8],
     at: usize,
@@ -1122,22 +1011,17 @@ pub(crate) fn bump_inserted_on_page(
     count
 }
 
-/// The CURRENT on-disk `inserted_since_build` — one buffered block-0
-/// read (share lock), deliberately bypassing the cache (see
-/// [`MetaPage::inserted_since_build`]'s own docs for why the cached
-/// copy can't serve this). Costs one page read per call; its only
-/// caller is the filtered scan's mode selection
-/// (`scan::choose_filtered_mode`), which already pays an uncached
-/// stats-page read per filtered scan — unfiltered scans never call
-/// this.
+/// The current `inserted_since_build`, read from block 0 past the
+/// cache (see [`MetaPage::inserted_since_build`]). One page read;
+/// only the filtered scan's mode selection calls it, which reads the
+/// stats page uncached anyway.
 pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
     let payload = read_payload(index);
     match tag_of(&payload) {
         META_TAG => {
             MetaPageRaw::decode(&payload).inserted_since_build
         }
-        // Any other tag would have already errored in `read` before
-        // any caller got this far.
+        // `read` raised for any other tag first.
         _ => 0,
     }
 }
@@ -1260,8 +1144,8 @@ mod tests {
     #[test]
     fn a_native_index_of_an_older_page_layout_needs_a_reindex_a_newer_one_is_not_readable()
      {
-        // 0: record-major pages; 1: arrays packed to the page's
-        // record count.
+        // Layout 0: record-major pages; 1: arrays packed to the
+        // page's record count.
         for old_layout in [at(3, 0), at(3, 1)] {
             assert!(old_layout.is_older() && !old_layout.is_newer());
         }

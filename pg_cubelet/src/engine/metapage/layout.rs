@@ -25,9 +25,8 @@ pub(super) struct MetaPageRaw {
     pub(super) filter_kind: u8,
     /// Written as zero.
     pub(super) _pad0: u8,
-    /// Which `heap`'s attribute number holds the indexed vector
-    /// column — needed at scan time (exact-rescore, small-N
-    /// bootstrap) to pull the raw vector back out of a heap tuple.
+    /// The heap attnum of the vector column: rescoring reads the
+    /// vector back from the heap.
     pub(super) heap_attnum: i32,
     pub(super) dim: u32,
     pub(super) n_lists: u32,
@@ -48,20 +47,15 @@ pub(super) struct MetaPageRaw {
     /// The filter column's HEAP attribute number (index key column
     /// 2), 0 without one.
     pub(super) filter_heap_attnum: i32,
-    /// Block of the single filter-stats page
-    /// ([`crate::engine::stats`]), or
-    /// [`INVALID_BLOCK`](super::INVALID_BLOCK) for an unfiltered or
-    /// a flat (small-N bootstrap) filtered index, which has no
-    /// list pages to mode-select over and therefore no stats.
+    /// Block of the filter-stats page ([`crate::engine::stats`]), or
+    /// [`INVALID_BLOCK`](super::INVALID_BLOCK) without one
+    /// (unfiltered, or flat: no lists to choose a mode over).
     pub(super) stats_start: u32,
-    /// Rows appended by `aminsert` since the last `ambuild` —
-    /// the stats-staleness counter (the "appended-since-build" drift
-    /// metric). Updated in place via
-    /// [`bump_inserted_on_page`](super::bump_inserted_on_page), read
-    /// fresh via
-    /// [`read_inserted_count_fresh`](super::read_inserted_count_fresh)
-    /// — never maintained through the cached view, which goes stale
-    /// the moment anyone inserts.
+    /// Rows appended by `aminsert` since the build, the drift
+    /// counter. Updated in place ([`bump_inserted_on_page`](
+    /// super::bump_inserted_on_page)) and read fresh
+    /// ([`read_inserted_count_fresh`](super::read_inserted_count_fresh)):
+    /// the cached copy goes stale at the first insert.
     pub(super) inserted_since_build: u32,
     /// The RaBitQ rotation's round count.
     pub(super) rotation_rounds: u32,

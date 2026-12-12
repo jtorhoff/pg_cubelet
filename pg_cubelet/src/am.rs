@@ -26,16 +26,9 @@ pub(crate) fn max_scan_tuples() -> u64 {
     gucs::MAX_SCAN_TUPLES.get() as u64
 }
 
-// ---------------------------------------------------------------------------
-// Handler
-// ---------------------------------------------------------------------------
-
-// The handler takes a bare `internal` argument pgrx can't derive SQL
-// for, so its CREATE FUNCTION/CREATE ACCESS METHOD text is supplied
-// verbatim; the function is declared directly under the
-// `pg_cubelet` schema (no `#[pg_schema]` nesting needed — that's a
-// Rust-side convenience for auto-qualifying `#[pg_extern]`s, not a
-// requirement here).
+// The handler takes `internal`, which pgrx cannot derive SQL for, so
+// its `CREATE FUNCTION`/`CREATE ACCESS METHOD` text is given
+// verbatim.
 #[pg_extern(
     sql = r#"
 CREATE FUNCTION cubelet._am_handler(internal) RETURNS index_am_handler
@@ -55,15 +48,11 @@ fn am_handler(
         )
     };
 
-    // Flags: `amcanorderbyop` + `amoptionalkey` is what lets a bare
-    // `ORDER BY col <=> $1 LIMIT k` (no WHERE at all) pick this AM
-    // up, first try. `amcanmulticol = true`: the composite filter key
-    // — `CREATE INDEX ... USING cubelet (embedding <opclass>,
-    // tenant_id)`; `ambuild` validates the shape (vector column
-    // first, at most ONE filter column, of a supported type).
-    // `amstrategies` stays 0 ("flexible" per the AM docs); the filter
-    // opclasses in `opclass::install_opclasses` define strategy 1 =
-    // equality, the only search strategy the AM understands.
+    // `amcanorderbyop` + `amoptionalkey`: a bare `ORDER BY col <=> $1
+    // LIMIT k` can use the index. `amcanmulticol`: the optional
+    // filter key column (`ambuild` checks the shape).
+    // `amstrategies = 0` (flexible): the filter opclasses define
+    // strategy 1, equality, the only one the AM understands.
     r.amstrategies = 0;
     r.amsupport = 0;
     r.amoptsprocnum = 0;
@@ -113,10 +102,6 @@ fn am_handler(
     r.into_pg_boxed()
 }
 
-// ---------------------------------------------------------------------------
-// ambuild / ambuildempty
-// ---------------------------------------------------------------------------
-
 /// Builds a native index (`engine::build::build_index`) after
 /// checking the shape `CREATE INDEX` asked for: one vector column of
 /// declared dimension, then at most one filter column.
@@ -164,35 +149,20 @@ unsafe extern "C-unwind" fn ambuild(
     }
 }
 
-/// Postgres calls `ambuildempty` only for `UNLOGGED` indexes, to
-/// populate their `INIT_FORKNUM` (which it copies over `MAIN_FORKNUM`
-/// to reset the index after a crash restart) — `index.c`'s
-/// `index_build` already `smgrcreate`s/`log_smgrcreate`s that fork
-/// before calling this, exactly mirroring how it drives `ambuild`'s
-/// own `MAIN_FORKNUM` write. Writing to `MAIN_FORKNUM` here would
-/// leave an unlogged index with an empty `INIT_FORKNUM`, reverting it
-/// to zero pages on the next crash restart. Matches contrib/bloom's
-/// own `blbuildempty` -> `BloomInitMetapage(index, INIT_FORKNUM)`.
-///
-/// Goes through [`metapage::write_init_fork_direct`], **never**
-/// [`metapage::write`]: `GenericXLog` (as `write` uses, for
-/// `MAIN_FORKNUM`) drops the WAL record of an unlogged relation, the
-/// only kind `ambuildempty` serves, so the index would be corrupt
-/// after the first crash.
+/// `ambuildempty` (unlogged indexes only) fills `INIT_FORKNUM`, which
+/// a crash restart copies over the main fork; writing the main fork
+/// here would leave the reset image empty. Through
+/// [`metapage::write_init_fork_direct`], never [`metapage::write`]:
+/// `GenericXLog` skips WAL for an unlogged relation, so the init fork
+/// would not survive a crash.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     // SAFETY: Postgres hands `ambuildempty` the new index, open and
     // exclusively locked.
     unsafe {
-        // Mirrors whatever `ambuild` just wrote to `MAIN_FORKNUM`
-        // (mode, metric, dimension, heap attnum — and the filter
-        // column's identity: the reset image must remember WHICH
-        // column filters this index even though, being flat, it
-        // stores no per-record data) but reset to empty — an unlogged
-        // relation's `INIT_FORKNUM` is what a crash restart copies
-        // back over `MAIN_FORKNUM`, so it only needs to look like "
-        // freshly built, empty", never to carry real cluster/list
-        // data of its own.
+        // The reset image is the built index's metapage (metric,
+        // dimension, heap attnum, filter column) as an empty
+        // flat index.
         let idx = Index::from_raw(index);
         let meta = metapage::read(idx);
         metapage::write_init_fork_direct(
@@ -219,16 +189,8 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// aminsert
-// ---------------------------------------------------------------------------
-
-/// Appends the tuple to the index's own pages —
-/// `engine::insert::insert_row` (nearest-centroid append for a
-/// clustered index; counter-only for the flat bootstrap, whose scan
-/// path reads the heap directly). A `NULL` vector is a no-op: there
-/// is no index record for this TID to store or, later, to delete —
-/// matching the build's own NULL handling.
+/// Appends the row (`engine::insert::insert_row`). A NULL vector has
+/// no index record, as in the build.
 #[pg_guard]
 // Postgres's aminsert_function C signature, not ours to shrink
 #[allow(clippy::too_many_arguments)]
@@ -290,10 +252,8 @@ unsafe extern "C-unwind" fn aminsert(
     }
 }
 
-/// Raises `55000` for an index below format 3, whose codes this build
-/// cannot extend (writes to its table fail until REINDEX: the
-/// runbook's "native indexes are offline from the restart until
-/// REINDEX").
+/// Raises `55000` for an index of an older format: inserts into its
+/// table fail until REINDEX.
 fn refuse_unservable(
     index: Index,
     meta: &MetaPage,
@@ -303,16 +263,10 @@ fn refuse_unservable(
     }
 }
 
-// ---------------------------------------------------------------------------
-// ambulkdelete / amvacuumcleanup
-// ---------------------------------------------------------------------------
-
-/// Dead-tuple purge: `engine::vacuum::bulk_delete` sweeps the
-/// list pages (see `engine::vacuum`'s module docstring for the "stale
-/// TID + heap truncation -> permanent ERROR" hazard this closes). An
-/// index below format 3 is skipped with a WARNING (autovacuum must
-/// not fail on it; REINDEX rebuilds it from the heap). A corrupt
-/// metapage raises XX002, as for any corrupt index.
+/// Dead-tuple purge (`engine::vacuum::bulk_delete`; see there for why
+/// it must run). An index of an older format is skipped with a
+/// WARNING (autovacuum must not fail on it); a corrupt metapage
+/// raises XX002.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambulkdelete(
     info: *mut pg_sys::IndexVacuumInfo,
@@ -330,11 +284,8 @@ unsafe extern "C-unwind" fn ambulkdelete(
             metapage::warn_old_format(index, meta.stored());
             return stats;
         }
-        // Should be unreachable in practice (Postgres always supplies
-        // a real callback to `ambulkdelete` — only
-        // `amvacuumcleanup`'s cleanup-only pass ever omits
-        // one) — handled defensively rather than asserted,
-        // since there is nothing to purge without one.
+        // Postgres always passes a callback here (only cleanup omits
+        // it); without one there is nothing to purge.
         let Some(callback_fn) = callback else {
             return stats;
         };
@@ -380,9 +331,8 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
     // SAFETY: Postgres hands `amvacuumcleanup` its vacuum info and
     // its stats or NULL.
     unsafe {
-        // Cleanup does nothing for any index but must say, once per
-        // VACUUM, that it skips a native index below format 3
-        // (never raising: `peek` reads block 0 without refusing).
+        // Cleanup does nothing, but says once per VACUUM that it
+        // skips an offline index (`peek` never raises).
         let index = Index::from_raw((*info).index);
         if let Some(format) = metapage::stale_native_format(index) {
             metapage::warn_old_format(index, format);
@@ -406,13 +356,8 @@ unsafe fn ensure_stats(
     }
 }
 
-// ---------------------------------------------------------------------------
-// amcostestimate / amoptions / amvalidate
-// ---------------------------------------------------------------------------
-
-/// The planner's WARNING for an index this build cannot read (one
-/// below format 3): once per backend and index (the planner asks for
-/// a cost many times per statement).
+/// The planner's WARNING for an offline index: once per backend and
+/// index (the planner asks many times per statement).
 fn warn_unservable_once(
     index: Index,
     meta: &MetaPage,
@@ -430,32 +375,17 @@ fn warn_unservable_once(
     }
 }
 
-/// Cost estimate from `engine::cost`'s model: the measured cost
-/// structure (probe pages + near-free Hamming + the dominant
-/// rescore-pool heap fetches, Mackert–Lohman-estimated). Flat
-/// (small-N) indexes are deliberately priced ABOVE the equivalent
-/// seqscan (see `engine::cost`'s module docs) so tiny tables keep
-/// seqscanning at `enable_seqscan = on` — the correct plan —
-/// while a realistic clustered index wins the comparison on its own.
+/// Cost from `engine::cost`'s model: probed pages, scoring and the
+/// rescore's heap fetches (Mackert–Lohman). A flat index is priced
+/// above a seqscan so tiny tables seqscan (`engine::cost`).
 ///
-/// `cubelet.am_enabled = off` reports [`pg_sys::disable_cost`] (the
-/// planner's standard "never pick this path" signal), and so does a
-/// path with NO order-by operator: with `amcanmulticol` the planner
-/// legitimately builds index paths whose only payload is the filter
-/// column's equality clause — a pure `WHERE tenant_id = 5` with no
-/// `ORDER BY` at all. This AM cannot serve that plan correctly (rows
-/// whose VECTOR column is NULL are not in the index at all, so a
-/// keys-only index scan would silently drop them — a wrong-results
-/// bug, not a performance choice; a btree on the filter column is the
-/// right tool). The `ambeginscan` orderby-count check remains as the
-/// loud backstop if something (e.g. every other plan also disabled)
-/// picks it anyway. A zero-block index relation (nothing valid to
-/// read a metapage from) is disabled too, rather than guessed at.
-///
-/// Opens the index relation by oid to reach its metapage — the same
-/// pattern pgvector's own `ivfflatcostestimate` uses to read its
-/// `lists` count; cheap after the first call per relcache lifetime
-/// (`engine::cache`).
+/// [`pg_sys::disable_cost`] for `cubelet.am_enabled = off`, a
+/// zero-block index, and a path without an order-by operator: with
+/// `amcanmulticol` the planner builds paths for a bare `WHERE
+/// tenant = 5`, which this index cannot serve (rows with a NULL
+/// vector are not in it; a keys-only scan would drop them).
+/// `ambeginscan` refuses such a scan if every other path is disabled
+/// too.
 #[pg_guard]
 // Postgres's amcostestimate_function C signature, not ours to shrink
 #[allow(clippy::too_many_arguments)]
@@ -480,9 +410,10 @@ unsafe extern "C-unwind" fn amcostestimate(
             |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
                 *startup = pg_sys::disable_cost;
                 *total = pg_sys::disable_cost;
-                // PG18 no longer adds `disable_cost` for `enable_* =
-                // off`: it counts disabled nodes ahead of cost, so
-                // only this keeps the path behind a disabled seqscan.
+                // PG18 counts disabled nodes ahead of cost instead of
+                // adding `disable_cost` for `enable_*
+                // = off`: only this keeps the path behind
+                // a disabled seqscan.
                 #[cfg(any(feature = "pg18", feature = "pg19"))]
                 {
                     (*path).path.disabled_nodes += 1;
@@ -505,26 +436,23 @@ unsafe extern "C-unwind" fn amcostestimate(
         };
         let index = open.index();
         if index.n_blocks() == 0 {
-            // No metapage to read (e.g. a mid-DDL state) — never
-            // guess.
+            // No metapage yet (mid-DDL): never guess.
             disable(index_startup_cost, index_total_cost);
             return;
         }
         let meta = metapage::read(index);
-        // An index this build cannot read cannot serve a scan: the
-        // disabled cost sends the planner to another path (a
-        // seqscan), with one WARNING per backend and index. Only the
-        // cost is disabled, not a PG18 `disabled_nodes`
-        // count, so `enable_seqscan = off` still reaches
-        // `ambeginscan` and its `55000`, as on PG17.
+        // An offline index is priced out, with one WARNING per
+        // backend and index. Only the cost: with
+        // `enable_seqscan = off` a scan still
+        // reaches `ambeginscan`'s `55000`, as on PG17.
         if meta.needs_reindex() {
             warn_unservable_once(index, &meta);
             *index_startup_cost = pg_sys::disable_cost;
             *index_total_cost = pg_sys::disable_cost;
             return;
         }
-        // A pushed key (an `indexclauses` entry) scans with the 0.9.0
-        // pool and the ramped lists.
+        // A pushed key scans with the fallback pool and the ramped
+        // lists.
         let pushed_key = !(*path).indexclauses.is_null();
         let planned =
             (pushed_key && meta.has_filter() && !meta.is_flat)
@@ -560,10 +488,8 @@ unsafe extern "C-unwind" fn amcostestimate(
             *index_selectivity = fraction.clamp(0.0, 1.0);
         }
         let pool = crate::engine::cost::rescore_pool(pool_rows, rows);
-        // The planner's own Mackert–Lohman estimator — how many
-        // physical page reads `pool` random heap fetches actually
-        // cost, given cache effects (the same call
-        // genericcostestimate makes).
+        // How many page reads `pool` random heap fetches cost with
+        // caching, as `genericcostestimate` estimates.
         let rescore_pages_fetched = pg_sys::index_pages_fetched(
             pool,
             (*rel).pages,
@@ -586,10 +512,10 @@ unsafe extern "C-unwind" fn amcostestimate(
     }
 }
 
-/// The sketch value of a pushed key the planner can see: every index
-/// clause compares the filter column with a non-NULL `Const` of one
-/// value. `None` otherwise (a `Param` in a generic plan,
-/// two different values), which keeps the key-blind price.
+/// The key value the planner can see, for the sketch: every clause
+/// compares the filter column with one non-NULL `Const`. `None`
+/// otherwise (a generic plan's `Param`, two values), which prices the
+/// scan key-blind.
 unsafe fn planned_key_value(
     path: *mut pg_sys::IndexPath
 ) -> Option<i64> {
@@ -668,10 +594,6 @@ unsafe extern "C-unwind" fn amvalidate(
     true
 }
 
-// ---------------------------------------------------------------------------
-// Scan: ambeginscan / amrescan / amgettuple / amendscan
-// ---------------------------------------------------------------------------
-
 #[pg_guard]
 unsafe extern "C-unwind" fn ambeginscan(
     index: pg_sys::Relation,
@@ -680,15 +602,10 @@ unsafe extern "C-unwind" fn ambeginscan(
 ) -> pg_sys::IndexScanDesc {
     // SAFETY: Postgres hands `ambeginscan` the open, locked index.
     unsafe {
-        // Exactly one ORDER BY operator, always — the vector
-        // opclasses define a single ordering operator, and
-        // `amcostestimate` disables every orderby-less path (see its
-        // rustdoc: a keys-only scan would silently drop NULL-vector
-        // rows), so the planner should never build a scan that trips
-        // this. Checked here, once, at scan setup, rather than lazily
-        // on the first `amgettuple` call — the loud backstop if a
-        // plan with every alternative disabled picks this index
-        // anyway.
+        // Exactly one ORDER BY operator: the opclasses define one,
+        // and `amcostestimate` disables order-by-less paths.
+        // This is the error if a plan with every alternative
+        // disabled picks one anyway.
         if norderbys != 1 {
             errors::unsupported(format!(
                 "pg_cubelet: the pg_cubelet access method only \
@@ -703,20 +620,13 @@ unsafe extern "C-unwind" fn ambeginscan(
         }
         let scan =
             pg_sys::RelationGetIndexScan(index, nkeys, norderbys);
-        // Forced or chosen, a scan of an index this build cannot read
-        // is an error, not a wrong answer.
+        // Forced or chosen, a scan of an offline index is an error,
+        // not a wrong answer.
         let idx = Index::from_raw(index);
         refuse_unservable(idx, &metapage::read(idx));
-        // A plain `Box::into_raw` would be invisible to Postgres's
-        // memory-context machinery: a scan that errors out mid-way
-        // rather than reaching `amendscan` would leak the
-        // state for the rest of the backend's life.
-        // `leak_and_drop_on_delete` instead registers a reset
-        // callback on the context active right now (at most
-        // query/portal lifetime) that runs the state's `Drop`
-        // the moment that context is reset or deleted, on
-        // *any* exit path. See `amendscan` below for why
-        // it must not also free this.
+        // Tied to the current memory context so the state is dropped
+        // on any exit, including an error that skips
+        // `amendscan` (which therefore must not free it).
         (*scan).opaque = PgMemoryContexts::CurrentMemoryContext
             .leak_and_drop_on_delete(
                 crate::engine::scan::ScanState::new(),
@@ -736,12 +646,10 @@ unsafe extern "C-unwind" fn amrescan(
     // SAFETY: Postgres hands `amrescan` the scan `ambeginscan` made
     // and key arrays as long as its key counts.
     unsafe {
-        // The filter-column equality scankey arrives here — copied
-        // into the scan's own keyData exactly like the orderbys
-        // below, so a nested-loop rescan with fresh parameter values
-        // re-filters correctly;
-        // `engine::scan::filter::extract_filter` decodes it
-        // on the next amgettuple.
+        // Copied into the scan's own `keyData` like the order-bys, so
+        // a nested-loop rescan with new parameters
+        // re-filters; `engine::scan::filter::extract_filter`
+        // decodes it.
         if !keys.is_null() && (*scan).numberOfKeys > 0 {
             std::ptr::copy(
                 keys,
@@ -778,20 +686,15 @@ unsafe extern "C-unwind" fn amgettuple(
         };
         (*scan).xs_heaptid = tid;
         (*scan).xs_recheck = st.recheck();
-        // The scan never hands Postgres an order-by value to reorder
-        // against: its own sort is exact for whatever subset it
-        // returns (`engine::scan`'s module docstring).
+        // No order-by values to reorder against: the scan's own order
+        // is exact (`engine::scan`).
         (*scan).xs_recheckorderby = false;
         true
     }
 }
 
-/// Deliberately does nothing: `ambeginscan` allocates the scan state
-/// via `PgMemoryContexts::leak_and_drop_on_delete`, which already
-/// drops it when the memory context it was allocated in is reset or
-/// deleted — including on a mid-scan `ERROR` that skips this function
-/// entirely. Also `Box::from_raw`-ing and dropping `(*scan).opaque`
-/// here, on top of that, would double-free it once that same reset
-/// callback later fires on the ordinary (non-error) path too.
+/// Does nothing: `ambeginscan`'s `leak_and_drop_on_delete` drops the
+/// state when its memory context goes, error or not; freeing it here
+/// too would double-free.
 #[pg_guard]
 unsafe extern "C-unwind" fn amendscan(_scan: pg_sys::IndexScanDesc) {}

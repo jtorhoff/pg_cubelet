@@ -387,17 +387,9 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
     let table = format!("{schema}.maint_park_case");
     let owner_role = "maint_park_owner";
 
-    // `_maintenance_attempt`'s REINDEX line now always runs under
-    // a `SET ROLE` to the table's CURRENT OWNER (never the caller
-    // of `run_round`/the worker's own identity) — so the only way
-    // to make a real (not simulated) REINDEX attempt genuinely
-    // fail here is for the OWNER itself to lack some privilege
-    // the rebuild needs. A schema-qualified `REINDEX INDEX
-    // schema.idx` needs `USAGE` on `schema` to even resolve the
-    // name — a SEPARATE ACL check from owning the table itself —
-    // so an owner with no grant on a freshly-created schema (no
-    // `PUBLIC` default here, unlike `public`) hits a genuine
-    // "permission denied for schema" error every attempt.
+    // The REINDEX runs as the table's owner, so to fail it for real
+    // the owner must lack something: `USAGE` on the index's schema,
+    // which a fresh schema doesn't grant (unlike `public`).
     Spi::run(&format!("CREATE SCHEMA {schema}"))
         .expect("create schema");
     Spi::run(&format!("CREATE ROLE {owner_role}"))

@@ -1,71 +1,29 @@
-//! Worker-driven maintenance for the native engine, with
-//! evidence-gated re-cluster. CIC/RIC stays rejected (see
-//! `engine::vacuum`'s own "CIC/RIC decision" section) — the rebuild
-//! path here is plain, blocking `REINDEX INDEX`, never
-//! `CONCURRENTLY`.
+//! Worker-driven maintenance: a drift metric and an opt-in,
+//! threshold-gated `REINDEX INDEX` (blocking; CIC/RIC stays rejected,
+//! see `engine::vacuum`).
 //!
-//! ## The schedule table
-//! [`cubelet.index_maintenance`] is a tiny registry keyed by the
-//! pg_cubelet-AM **index's own oid**, evaluated by the background
-//! worker (`worker.rs`'s per-database loop calls [`run_round`] once
-//! per round).
+//! ## Schedule
+//! `cubelet.index_maintenance` is keyed by the index oid; the worker
+//! calls [`run_round`] once per round.
 //!
-//! ## The drift metric
-//! [`index_drift`] is read-only and free-standing — it works on ANY
-//! pg_cubelet index, scheduled or not. It reads the metapage's
-//! `total_vectors` (frozen at build time) and `inserted_since_build`
-//! (fresh, uncached — `metapage::read_inserted_count_fresh`, which
-//! bypasses the per-backend cache since inserts never
-//! invalidate it). `total` is the CURRENT effective row count
-//! (`total_vectors + inserted_since_build`), and `drift_fraction =
-//! inserted_since_build / total` — e.g. a build of 1000 rows with 300
-//! further inserts reports `(300, 1300, 0.2308)`.
+//! ## Drift
+//! [`index_drift`] works on any pg_cubelet index:
+//! `inserted_since_build / (total_vectors + inserted_since_build)`,
+//! the counter read fresh (`metapage::read_inserted_count_fresh`:
+//! inserts never invalidate the cached metapage).
 //!
-//! ## Counter reconciliation (considered, resolved as-is)
-//! `inserted_since_build` can OVERCOUNT: an aborted transaction's
-//! `aminsert` bump survives the rollback (GenericXLog page writes are
-//! non-transactional — `engine::insert`'s "Aborted transactions
-//! overcount permanently" note), and a crash between bump and append
-//! leaves it one high. Both err in the conservative direction (drift
-//! looks worse than it is → maintenance fires sooner, mode selection
-//! prefers exact — never a recall cost), and the maintenance REINDEX
-//! this module triggers IS the reconciliation: `ambuild`
-//! recounts everything and writes a fresh metapage with
-//! `inserted_since_build = 0`, so accumulated aborted-txn overcount
-//! is bounded by one maintenance cadence at the operator's own
-//! threshold. No separate reconciliation pass (e.g. a VACUUM-time
-//! recount) is built — it would add a metapage write to every VACUUM
-//! to shave a bias that already self-corrects in the safe direction.
+//! The counter can overcount (an aborted insert's bump survives, see
+//! `engine::insert`). That errs towards maintaining sooner, and the
+//! REINDEX it triggers resets it, so no separate recount is kept.
 //!
-//! ## Failure handling (poison/parking)
-//! The entire "check drift, maybe REINDEX" sequence for one index
-//! runs inside [`cubelet._maintenance_attempt`], a plain (`SECURITY
-//! INVOKER`) plpgsql function whose `EXCEPTION WHEN OTHERS` clause is
-//! what makes a caught Postgres ERROR (a lock conflict, a permissions
-//! error, whatever) safe to continue past *within the same
-//! transaction*: a raw Rust-level `PgTryBuilder` catch of a DDL error
-//! leaves the rest of that transaction unusable for further SQL
-//! (see `error_of` in `tests/support.rs`), which would
-//! strand this round's own bookkeeping update right after the
-//! catch; plpgsql's own internal subtransaction is what makes
-//! recovery safe. A consecutive-failure counter
-//! (`cubelet.maintenance_max_attempts`) parks the schedule after too
-//! many failures; re-running `cubelet.schedule_maintenance` on a
-//! parked index clears the park (no separate `..._retry` hatch — one
-//! enqueue path is enough surface). An index whose schedule outlives
-//! the index itself (dropped between `schedule_maintenance` and a
-//! later round) is purged with a `WARNING`.
-//!
-//! ## What this does NOT do (honest scope line for 0.6+/backlog)
-//! No `REINDEX CONCURRENTLY` (rejected — see module docstring above),
-//! no incremental per-list re-cluster/split-merge (a later
-//! optimization), no adaptive/self-tuning threshold. A maintenance
-//! REINDEX is a full rebuild: it takes the same locks as any
-//! `REINDEX` (blocks writes and reads-via-index for its duration) —
-//! this module's entire value is VISIBILITY (the drift metric) and
-//! EVIDENCE-GATED TRIGGERING (an operator-set threshold, off by
-//! default via `cubelet.auto_maintain`), not making the rebuild
-//! itself non-blocking.
+//! ## Failure handling
+//! Each attempt runs in `cubelet._maintenance_attempt`, whose
+//! plpgsql `EXCEPTION` block is a subtransaction: a Rust-level
+//! `PgTryBuilder` catch would leave the round's transaction unusable
+//! for its own bookkeeping (see `error_of` in `tests/support.rs`).
+//! `cubelet.maintenance_max_attempts` consecutive failures park the
+//! schedule; `schedule_maintenance` again unparks it. A schedule
+//! whose index is gone is purged with a WARNING.
 
 #![forbid(unsafe_code)]
 
@@ -127,35 +85,14 @@ extension_sql!(
     requires = [cubelet],
 );
 
-// The one risky step (`EXECUTE 'REINDEX INDEX ...'`) plus the drift
-// read that gates it, both wrapped in ONE plpgsql `EXCEPTION WHEN
-// OTHERS` — see this module's own docstring for why that (not a
-// Rust-level `PgTryBuilder`) is what keeps the calling transaction
-// usable afterward. `SECURITY INVOKER` (the default — no explicit
-// clause): this function itself still runs as the background worker's
-// OWN identity (whatever privilege it already has on
-// `cubelet._maintenance_attempt`/`pg_cubelet.index_maintenance` — no
-// separate grant needed per scheduled index, unlike the alternative
-// of switching identity BEFORE this call, which would force every
-// prospective index owner to hold their own `EXECUTE` grant on this
-// internal function just for their own index to be maintainable).
-// **The REINDEX line alone** runs under a temporary `SET ROLE` to the
-// table's CURRENT owner — resolved fresh every attempt (not the
-// possibly-stale role `cubelet.schedule_maintenance` recorded), so
-// the REINDEX itself goes through Postgres's own ordinary ownership
-// check as if the real owner ran it, never rubber-stamped by the
-// worker's own (typically superuser) identity; `RESET ROLE` restores
-// the worker's identity immediately after, and — since plpgsql wraps
-// this WHOLE body in an implicit subtransaction — a REINDEX failure's
-// `EXCEPTION WHEN OTHERS` catch itself rolls back the `SET ROLE` GUC
-// change too, so the explicit `RESET ROLE` below only needs to cover
-// the success path. `SET search_path` (the function's own option,
-// below) pins name resolution to `pg_catalog`/`pg_temp` for the
-// ENTIRE call, including while switched — closing the same
-// search_path-shadowing hole `am::SecurityDefinerGuard`'s own
-// `RestrictSearchPath` call exists for, and (unlike a plain in-body
-// `SET search_path`) guaranteed by Postgres itself to restore on any
-// exit path, success or error alike.
+// The drift read and the REINDEX inside one plpgsql `EXCEPTION`
+// block (module docs). The function runs as the worker, so no
+// per-index grant is needed; only the REINDEX runs as the table's
+// current owner (`SET ROLE`, resolved each attempt), so Postgres's
+// own ownership check applies instead of the worker's superuser.
+// A failure's rollback undoes the `SET ROLE`, so `RESET ROLE` covers
+// the success path. The function's `SET search_path` pins name
+// resolution for the whole call, restored on any exit.
 extension_sql!(
     r#"
         CREATE FUNCTION cubelet._maintenance_attempt(p_index_relid
@@ -234,9 +171,8 @@ extension_sql!(
 const ACCESS_SHARE: pg_sys::LOCKMODE =
     pg_sys::AccessShareLock as pg_sys::LOCKMODE;
 
-/// `idx` opened under `AccessShareLock`; errors clearly (naming
-/// `func`) unless it is a pg_cubelet access-method index. A plain
-/// pgvector/other-AM index errors here rather than silently no-op.
+/// `idx` under `AccessShareLock`; errors naming `func` unless it is a
+/// pg_cubelet index, rather than silently doing nothing.
 fn open_native(
     idx: &PgRelation,
     func: &str,
@@ -253,9 +189,7 @@ fn open_native(
         })
 }
 
-/// [`open_native`] and the metapage, warning once if it is offline
-/// — the one precondition both [`index_drift`] and
-/// [`schedule_maintenance`] share.
+/// [`open_native`] and the metapage, warning if the index is offline.
 fn require_native_index(
     idx: &PgRelation,
     func: &'static str,
@@ -266,12 +200,9 @@ fn require_native_index(
     (open, meta)
 }
 
-/// A native index below format 3 is offline until REINDEX: the drift
-/// readers and the scheduler still answer (the counters sit at the
-/// same place in every format) but say so with a WARNING,
-/// the maintenance worker's REINDEX being one way out. Once per
-/// backend, index and `site`: the worker asks every round, and one
-/// line in its log says it.
+/// An offline index (older format) still gets answers, with a
+/// WARNING; once per backend, index and `site`, since the worker asks
+/// every round.
 fn warn_if_offline(
     index: Index,
     meta: &metapage::MetaPage,
@@ -291,24 +222,11 @@ fn warn_if_offline(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Ownership/ACL gating
-// ---------------------------------------------------------------------------
-
-/// Requires the calling role to own `idx`'s underlying TABLE — or be
-/// a member of the owning role, or superuser — mirroring EXACTLY what
-/// Postgres's own `REINDEX INDEX`/`REINDEX TABLE` permission check
-/// requires (`object_ownercheck` against the TABLE, not the index
-/// itself: an index's own `relowner` need not match its table's, e.g.
-/// when a more-privileged role created it). Without this, any role
-/// with `EXECUTE` on `cubelet.schedule_maintenance` (PUBLIC by
-/// default, like any plain `#[pg_extern]`) could register someone
-/// ELSE's index for maintenance; once `cubelet.auto_maintain` is on,
-/// the background worker — which runs with its OWN identity, not the
-/// scheduling caller's — would eventually REINDEX it.
-/// See `_maintenance_attempt`'s own `SET ROLE` for the complementary
-/// half: even with this check, the REINDEX itself is kept from ever
-/// running with the worker's own (typically superuser) privilege.
+/// Requires the caller to own `idx`'s table (or be a member of the
+/// owner, or superuser): what `REINDEX` itself checks. Otherwise any
+/// caller with `EXECUTE` (PUBLIC) could schedule someone else's index
+/// for a worker REINDEX. `_maintenance_attempt`'s `SET ROLE` keeps
+/// the REINDEX itself from running with the worker's privilege.
 fn require_table_owner(
     idx: &PgRelation,
     func: &str,
@@ -325,18 +243,9 @@ fn require_table_owner(
     }
 }
 
-/// Requires the calling role to have `SELECT` on `idx`'s underlying
-/// table — the read-only counterpart of [`require_table_owner`], for
-/// surfaces that only ever REPORT information (never trigger a
-/// REINDEX): [`index_drift`] computes its `(inserted_since_build,
-/// total, drift_fraction)` straight from the index's own metapage
-/// buffer, entirely outside SQL/the executor, so — unlike a plain
-/// `SELECT count(*) FROM tbl`, which the executor's own
-/// ACL check would already gate — nothing stopped an arbitrary caller
-/// with `EXECUTE` on `cubelet.index_drift` (PUBLIC by default) from
-/// learning a table's approximate row count regardless of whether
-/// they could actually read the table. `SELECT`, not ownership, is
-/// the right bar here.
+/// Requires `SELECT` on `idx`'s table: these readers compute from the
+/// index pages, outside the executor's ACL check, and would otherwise
+/// leak the table's approximate row count to any caller.
 fn require_readable(
     idx: &PgRelation,
     func: &str,
@@ -374,14 +283,8 @@ fn require_readable(
     }
 }
 
-/// Pure drift arithmetic — factored out so it's plain-`#[test]`-able
-/// (no Postgres needed), the same "pure decision function,
-/// unit-tested directly"
-/// pattern `engine::insert::should_warn_flat_growth`/
-/// `worker::parse_databases_list` already use. `total` is the CURRENT
-/// effective row count (`total_vectors` — frozen at build time — plus
-/// `inserted_since_build`), so e.g. a build of 1000 rows with 300
-/// further inserts reports `(300, 1300, 300/1300)`.
+/// `(inserted, total, inserted / total)` with `total = total_vectors
+/// + inserted`. Pure, for plain `#[test]`s.
 fn drift_from_counts(
     total_vectors: u32,
     inserted_since_build: u32,
@@ -396,10 +299,6 @@ fn drift_from_counts(
     (inserted, total, drift_fraction)
 }
 
-/// Core drift computation, once `idx` is already known to be a native
-/// pg_cubelet index (both this module's own callers and
-/// [`index_drift`] itself funnel through [`require_native_index`]
-/// first).
 fn compute_drift(
     index: Index,
     meta: &metapage::MetaPage,
@@ -408,12 +307,8 @@ fn compute_drift(
     drift_from_counts(meta.total_vectors, inserted)
 }
 
-/// Implements `cubelet.index_drift`: `(inserted_since_build, total,
-/// drift_fraction)` for `idx`, a native pg_cubelet access-method
-/// index. Requires `SELECT` on `idx`'s underlying table — read-only,
-/// but it would otherwise leak an approximate row count to any caller
-/// with bare `EXECUTE`, bypassing the table's own ACL entirely
-/// (see [`require_readable`]'s own rustdoc).
+/// Implements `cubelet.index_drift` (needs `SELECT`, see
+/// [`require_readable`]).
 pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
     let (open, meta) =
         require_native_index(&idx, "cubelet.index_drift");
@@ -421,11 +316,9 @@ pub(crate) fn index_drift(idx: PgRelation) -> (i64, i64, f64) {
     compute_drift(open.index(), &meta)
 }
 
-/// Implements `cubelet.index_format`: `(format_version, readable)` of
-/// `idx`, any pg_cubelet access-method index. Reads block 0 fresh and
-/// never refuses (`metapage::peek`), so it can diagnose the index
-/// every other call rejects; holds `AccessShareLock`, so a REINDEX
-/// finishes first.
+/// Implements `cubelet.index_format`. Reads block 0 fresh without
+/// refusing (`metapage::peek`), to diagnose an index every other call
+/// rejects; `AccessShareLock` lets a running REINDEX finish first.
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
     let open = open_native(&idx, "cubelet.index_format");
     metapage::describe_format(metapage::peek(open.index()))
@@ -434,7 +327,7 @@ pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
 /// What `cubelet.reindex_native_indexes` did with one index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reindexed {
-    /// Below this build's format (a dry run says no more).
+    /// Older than this build reads (a dry run reports only that).
     Stale,
     Rebuilt,
     /// Gone since the listing (dropped, renamed, or its schema
@@ -452,12 +345,8 @@ impl Reindexed {
     }
 }
 
-/// Implements `cubelet.index_calibration`: what the build calibrated
-/// for `idx`, any pg_cubelet access-method index, and the probe count
-/// and pool its scans use by default
-/// (`metapage::MetaPage::calibration_report`). Needs `SELECT` on the
-/// underlying table, like [`index_drift`]: the numbers describe its
-/// data.
+/// Implements `cubelet.index_calibration` (needs `SELECT`, like
+/// [`index_drift`]: the numbers describe the table's data).
 #[allow(clippy::type_complexity)]
 pub(crate) fn index_calibration(
     idx: PgRelation
@@ -490,23 +379,17 @@ pub(crate) fn index_calibration(
     )
 }
 
-/// Implements `cubelet.reindex_native_indexes`: the native pg_cubelet
-/// indexes the calling role can REINDEX (it owns their table, or is
-/// superuser or a member of the owner) that are below this
-/// build's format, `REINDEX INDEX` each (unless `dry_run`), each with
-/// its outcome; a second call finds nothing. Runs
-/// as the caller (no privilege change): each statement is the REINDEX
-/// the caller could type.
+/// Implements `cubelet.reindex_native_indexes`: `REINDEX INDEX` of
+/// each index of an older format whose table the caller may REINDEX,
+/// as the caller, so each is the statement the caller could type.
 pub(crate) fn reindex_native_indexes(
     dry_run: bool
 ) -> Vec<(String, Reindexed)> {
     rebuild_native_indexes(stale_native_indexes(), dry_run)
 }
 
-/// The schema-qualified names of the native indexes the caller could
-/// REINDEX that are below this build's format, in name order. The
-/// listing is the first half of [`reindex_native_indexes`]; the
-/// rebuilds follow it by minutes, so an index can be gone by then.
+/// The indexes [`reindex_native_indexes`] would rebuild, in name
+/// order. Rebuilds follow by minutes, so one can be gone by then.
 pub(crate) fn stale_native_indexes() -> Vec<String> {
     let candidates: Vec<(pg_sys::Oid, String)> =
         Spi::connect(|client| {
@@ -573,8 +456,6 @@ pub(crate) fn stale_native_indexes() -> Vec<String> {
         {
             continue;
         }
-        // The peek holds `AccessShareLock` for its own length only;
-        // REINDEX takes its own locks.
         let stale =
             OpenIndex::open(oid, ACCESS_SHARE).is_some_and(|open| {
                 metapage::stale_native_format(open.index()).is_some()
@@ -586,15 +467,11 @@ pub(crate) fn stale_native_indexes() -> Vec<String> {
     listed
 }
 
-/// The second half of [`reindex_native_indexes`]: rebuilds `names` in
-/// order. Each REINDEX runs in a subtransaction of its own, so an
-/// index that is gone (a missing relation or schema) is reported
-/// `skipped` and costs only itself; any other error aborts the call,
-/// with its own SQLSTATE. The subtransactions keep the rebuilds:
-/// Postgres holds the locks of a committed one until the statement's
-/// transaction ends, so every rebuilt index stays locked until the
-/// call returns (`REINDEX INDEX` per statement releases each as it
-/// finishes).
+/// Rebuilds `names` in order, each in a subtransaction: an index that
+/// is gone is `skipped` and costs only itself; any other error aborts
+/// the call. Postgres keeps a committed subtransaction's locks to the
+/// end of the statement's transaction, so every rebuilt index stays
+/// locked until the call returns.
 pub(crate) fn rebuild_native_indexes(
     names: Vec<String>,
     dry_run: bool,
@@ -639,15 +516,10 @@ pub(crate) fn rebuild_native_indexes(
         .collect()
 }
 
-/// Implements `cubelet.schedule_maintenance`: upserts `idx`'s
-/// `cubelet.index_maintenance` row. Re-running this on an
-/// already-scheduled index updates its threshold and clears any prior
-/// park — the poison-escape hatch (see this module's own docstring);
-/// there is no separate `..._retry` function. Requires the caller to
-/// own `idx`'s underlying table — without this, an unprivileged
-/// caller could enqueue a REINDEX-triggering schedule against an
-/// index they don't own; `scheduled_by` records exactly who this
-/// check passed for, for audit.
+/// Implements `cubelet.schedule_maintenance`: upserts the schedule
+/// and clears a park (the only way to retry one). Requires table
+/// ownership (see [`require_table_owner`]); `scheduled_by` records
+/// the caller.
 pub(crate) fn schedule_maintenance(
     idx: PgRelation,
     drift_threshold: f64,
@@ -681,12 +553,8 @@ pub(crate) fn schedule_maintenance(
     .expect("pg_cubelet: schedule_maintenance upsert failed");
 }
 
-/// Current value of the `cubelet.auto_maintain` GUC — default OFF
-/// (auto-REINDEX is opt-in). [`run_round`] is a complete no-op
-/// while this is off, regardless of how stale any scheduled index's
-/// drift is — scheduling alone only buys visibility
-/// (`cubelet.index_drift`/ `cubelet.maintenance_status`), never an
-/// unannounced blocking REINDEX.
+/// `cubelet.auto_maintain`, off by default: without it scheduling
+/// only reports drift and never REINDEXes unannounced.
 fn auto_maintain_enabled() -> bool {
     crate::gucs::AUTO_MAINTAIN.get()
 }
@@ -745,9 +613,8 @@ struct AttemptResult {
     error: Option<String>,
 }
 
-/// Whether `index_relid` is a native index below this build's format,
-/// offline until REINDEX. An index that is gone is not: the attempt
-/// reports it.
+/// Whether the index is offline (an older format). A gone index is
+/// not: the attempt reports it.
 fn is_offline(index_relid: pg_sys::Oid) -> bool {
     OpenIndex::open(index_relid, ACCESS_SHARE).is_some_and(|open| {
         metapage::stale_native_format(open.index()).is_some()
@@ -758,9 +625,8 @@ fn attempt(
     index_relid: pg_sys::Oid,
     drift_threshold: f64,
 ) -> AttemptResult {
-    // An offline index counts as drift 1.0, which reaches any
-    // threshold: the rebuild is the only way back, and the
-    // attempt would otherwise leave it offline until it had drifted.
+    // Drift 1.0 reaches any threshold: a REINDEX is the only way back
+    // online.
     let drift_threshold = if is_offline(index_relid) {
         0.0
     } else {
@@ -886,10 +752,7 @@ fn record_failure(
     }
 }
 
-/// Records a successful attempt (whether or not it actually
-/// REINDEXed) — resets the failure counter, and records the drift
-/// fraction observed (`0.0` post-REINDEX, since the rebuild resets
-/// the underlying counters).
+/// A successful attempt (REINDEX or not): resets the failure count.
 fn record_success(
     index_relid: pg_sys::Oid,
     reindexed: bool,
@@ -922,11 +785,8 @@ fn record_success(
     .expect("pg_cubelet: maintenance success record update failed");
 }
 
-/// The worker's per-round maintenance entry point (`worker.rs` calls
-/// this once per round) — also called directly, Rust-internal, by
-/// tests (no SQL surface). A complete no-op while
-/// `cubelet.auto_maintain` is off. Returns how many indexes were
-/// actually REINDEXed this round, for test assertions.
+/// One worker round; a no-op while `cubelet.auto_maintain` is off.
+/// Returns how many indexes were REINDEXed.
 pub(crate) fn run_round() -> u32 {
     if !auto_maintain_enabled() {
         return 0;
@@ -974,14 +834,9 @@ struct ScheduleRow {
     last_maintained_at: Option<TimestampWithTimeZone>,
 }
 
-/// Implements `cubelet.maintenance_status`: one row per index
-/// registered via `cubelet.schedule_maintenance`, with a FRESH (not
-/// stored) drift read — cheap, since this table is expected to hold
-/// at most a handful of rows (an operator-scheduled maintenance
-/// policy per index, not a per-write queue). An index dropped since
-/// it was scheduled shows `index_name = '<dropped:OID>'` and `NULL`
-/// drift columns, same convention `status::status` uses for a dropped
-/// tracked table — never errors.
+/// Implements `cubelet.maintenance_status`: one row per schedule with
+/// a fresh drift read (the table holds a handful of rows). A dropped
+/// index shows `'<dropped:OID>'` and `NULL` drift, never an error.
 pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
     let rows: Vec<ScheduleRow> = Spi::connect(|client| {
         client
@@ -1097,9 +952,6 @@ fn live_drift(
     (index.name(), Some(compute_drift(index, &meta)))
 }
 
-// Pure-Rust (no pgrx/pg dependency), unlike this crate's
-// `#[pg_test]`s — runs under plain `cargo test`/`cargo pgrx test`
-// alike (same split `worker.rs`'s own `mod tests` uses).
 #[cfg(test)]
 mod tests {
     use super::drift_from_counts;
@@ -1114,7 +966,6 @@ mod tests {
             (drift_fraction - 300.0 / 1300.0).abs() < 1e-9,
             "drift_fraction = {drift_fraction}"
         );
-        // The task's own headline figure, rounded.
         assert!((drift_fraction - 0.230769).abs() < 1e-5);
     }
 
@@ -1125,17 +976,14 @@ mod tests {
 
     #[test]
     fn drift_from_counts_empty_index_is_zero_drift_not_nan() {
-        // total_vectors == 0 and inserted_since_build == 0 (a freshly
-        // built, still-empty index) must never divide by zero.
+        // An empty index must not divide by zero.
         assert_eq!(drift_from_counts(0, 0), (0, 0, 0.0));
     }
 
     #[test]
     fn drift_from_counts_all_inserted_is_full_drift() {
-        // A flat/bootstrap index built with zero rows, then populated
-        // entirely via aminsert: total_vectors stays 0 forever
-        // (build-frozen), so drift_fraction must still read
-        // 1.0, not divide-by-zero.
+        // An index built empty and filled by inserts keeps
+        // `total_vectors` 0: drift is 1.0.
         assert_eq!(drift_from_counts(0, 500), (500, 500, 1.0));
     }
 }

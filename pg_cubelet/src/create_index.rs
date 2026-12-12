@@ -134,15 +134,9 @@ pub(crate) fn create_index(
         .unwrap_or_else(|| default_pg_index_name(&table, col));
     let name_ident = pgrx::spi::quote_identifier(&name);
 
-    // `tbl` must NOT still be open when the `CREATE INDEX` statement
-    // below runs against the very same relation: Postgres's
-    // `CheckTableNotInUse` refuses `CREATE INDEX`/most DDL on a
-    // relation this session itself still has open (the
-    // `#[pg_extern]`-bound `PgRelation` argument holds it open for as
-    // long as the value lives) — "cannot CREATE INDEX ... because it
-    // is being used by active queries in this session". Every field
-    // this function still needs from `tbl` is already extracted
-    // above; dropping it here releases that hold before the DDL.
+    // `CheckTableNotInUse` refuses DDL on a relation this session
+    // holds open, and the `PgRelation` argument holds it: release it
+    // first.
     drop(tbl);
 
     Spi::run(&format!(

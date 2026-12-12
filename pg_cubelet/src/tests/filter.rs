@@ -1,9 +1,7 @@
 // =========================================================================
-// Composite filter key + two-mode filtered scan.
-// Ground truth throughout is brute-force SQL over pgvector's own
-// operator (`WHERE <filter> ORDER BY embedding <-> q LIMIT k`
-// as a forced seqscan), never a second Rust distance
-// implementation.
+// Composite filter key + two-mode filtered scan. Ground truth is
+// brute-force SQL over pgvector's operator (a forced seqscan), never
+// a second Rust distance implementation.
 // =========================================================================
 
 /// DDL-shape validation: each unsupported layout must
@@ -64,27 +62,12 @@ fn am_filtered_ddl_validation_errors() {
     );
 }
 
-/// `build_checks::reject_nondeterministic_filter_collation`: a
-/// text/varchar filter column's collation must be deterministic,
-/// because the stored value is a hash of its exact bytes
-/// (`pages::fnv1a64`) — see the function's own rustdoc for
-/// why. This machine's Postgres build is `--without-icu`
-/// (`pg_config --configure`), and Postgres only supports
-/// nondeterministic collations via ICU (confirmed by
-/// hand: `CREATE COLLATION x (provider = libc, locale = 'C',
-/// deterministic = false)` raises "nondeterministic collations
-/// not supported with this provider" here) — so no real
-/// nondeterministic collation exists to drive `ambuild`'s DDL
-/// path end to end on this machine. Two-part fallback per the
-/// gate: (1) the deterministic ("C-collation-accepts") case
-/// already runs end to end through real `CREATE INDEX` DDL in
-/// every other text-filter test in this file
-/// (e.g. `am_filtered_text_filter_matches_exactly_with_recheck`,
-/// which uses `text`'s default — deterministic — collation and
-/// must keep succeeding); (2) this test drives the rejection
-/// function directly with a synthetic `is_deterministic`
-/// bool, exercising the exact code path `ambuild` calls
-/// without needing a real ICU collation.
+/// `build_checks::reject_nondeterministic_filter_collation`: the
+/// stored value hashes exact bytes, so the collation must be
+/// deterministic. Nondeterministic collations need ICU, which the
+/// test Postgres lacks, so this drives the check with a synthetic
+/// bool; the accepting case runs through real DDL in every other
+/// text-filter test.
 #[pg_test]
 fn am_ambuild_rejects_nondeterministic_filter_collation() {
     // The accepting (deterministic) case must not raise.
@@ -358,43 +341,24 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
     );
 }
 
-/// `scan::params::effective_nprobe`: a filtered mode-H scan's DEFAULT
-/// probe fraction (no `cubelet.scan_fraction` override at all)
-/// now ramps above the unfiltered `4/sqrt(n_lists)` baseline.
-/// Compares recall at the OLD fraction (reproduced via an
-/// explicit `cubelet.scan_fraction` override — the pre-fix
-/// behavior) against the actual shipped default (no override) on
-/// the identical fixture/query set: the new default must never
-/// recall worse, and — on this fixture — measurably better.
+/// `scan::params::effective_nprobe`: a filtered mode-H scan's
+/// default probe fraction ramps above the unfiltered
+/// `4/sqrt(n_lists)`, and must recall no worse than that fraction
+/// (pinned via `cubelet.scan_fraction`); on this fixture, better.
 ///
-/// Uses [`uniform_random_vectors`], not the "correlated"
-/// generator ([`deterministic_clustered_vectors`]) every other
-/// filtered test in this file shares — see that function's own
-/// docs for why: this test is exercising the nprobe/recall CURVE
-/// itself (a property of how spread-out true nearest neighbors
-/// are relative to probed lists), not the
-/// filter-pushdown/selectivity story the correlated fixture
-/// exists for and the other filtered tests already cover end to
-/// end. `tenant` is a plain round-robin tag here, uncorrelated
-/// with vector value — enough to reach mode H, nothing more.
+/// Uses [`uniform_random_vectors`], not the correlated fixture:
+/// this measures the nprobe/recall curve, not the filter pushdown.
+/// `tenant` is a round-robin tag, enough to reach mode H.
 #[pg_test]
 fn am_filtered_scan_fraction_ramp_improves_recall() {
     install_am_opclasses();
     let table = "am_fraction_ramp";
     let dim = 24;
     let n = 4_000;
-    // 20% selectivity per tenant -> mode H, round-robin
-    // (uncorrelated
+    // 20% selectivity per tenant -> mode H.
     let n_tenants = 5;
-    // with vector value — see uniform_random_vectors' own docs
-    // for why this fixture needs no cluster/tenant correlation to
-    // be meaningful: it's exercising the nprobe/recall curve
-    // itself, not the filter pushdown story the OTHER filtered
-    // tests already cover). An explicit `n_lists`, well above
-    // `kmeans::default_n_lists`'s `ceil(sqrt(4000))` (~63) auto
-    // value — a finer partition than the auto default is what the
-    // C1 production-scale sweep this ramp is based on actually
-    // used.
+    // Finer than the auto `ceil(sqrt(4000))` lists, like the sweep
+    // the ramp is based on.
     let n_lists: u32 = 400;
 
     Spi::run(&format!(
@@ -418,9 +382,7 @@ fn am_filtered_scan_fraction_ramp_improves_recall() {
     ))
     .expect("create filtered index");
 
-    // Reproduces precisely what pre-fix
-    // `resolve_nprobe`/`effective_nprobe` would have used
-    // as the (unramped) default at this `n_lists`.
+    // The unfiltered default at this `n_lists`.
     let old_fraction = 4.0 / (n_lists as f64).sqrt();
 
     // Force H so the comparison is apples-to-apples regardless of
@@ -581,14 +543,11 @@ fn am_filtered_mode_boundary_and_force_override() {
         .expect("restore threshold");
 }
 
-/// Text filter columns: values are stored as 64-bit hashes, so
-/// matches are candidates until the executor re-checks the
-/// original qual against the heap tuple (`xs_recheck = true`
-/// — the documented text-recheck design). With duplicated
-/// values across many rows (the collision-free analogue — a
-/// true FNV-1a64 collision isn't constructible in a test) the
-/// recheck must pass everything through unchanged and never
-/// leak a wrong-tenant row.
+/// Text filter values are stored as hashes, so matches are candidates
+/// until the executor rechecks the qual (`xs_recheck`). With values
+/// duplicated across rows (a real FNV collision can't be built) the
+/// recheck must pass everything through and never leak another
+/// tenant's row.
 #[pg_test]
 fn am_filtered_text_filter_matches_exactly_with_recheck() {
     install_am_opclasses();

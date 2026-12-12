@@ -1,81 +1,33 @@
-//! `ambulkdelete`'s body (maintenance = O(churn) by construction).
-//! Before this module existed, `ambulkdelete` was a documented no-op
-//! (`am.rs`'s old rustdoc: "a no-op is safe... stale list-page
-//! entries just become candidates [that a heap fetch] naturally
-//! drops"). That was wrong in one specific, serious way: **VACUUM
-//! doesn't just mark heap tuples dead, it can also physically
-//! truncate trailing all-dead heap pages** (`lazy_truncate_heap` in
-//! vacuumlazy.c). A stale index-resident TID pointing at a
-//! now-truncated-away block makes `table_index_fetch_tuple` —
-//! `engine::scan`'s `fetch_vector_by_tid` — raise a hard `ERROR`
-//! ("could not read block N in file... it is out of range"), not just
-//! return "not found": once that happens, EVERY subsequent scan that
-//! happens to probe the list containing that stale TID breaks,
-//! permanently, until a `REINDEX` clears it. A no-op `ambulkdelete`
-//! guarantees this eventually happens on any table with both ongoing
-//! churn and enough deletes to make VACUUM's truncation path fire.
+//! `ambulkdelete`'s body: drops dead TIDs from list pages.
 //!
-//! The fix: an O(churn) **linear list-page sweep**. Every list page
-//! gets visited exactly once per `VACUUM` (unavoidable — a dead TID
-//! could be in any of them), but only pages that actually contain at
-//! least one now-dead record get rewritten (one `GenericXLog`'d
-//! record per modified page, comfortably inside
-//! `MAX_GENERIC_XLOG_PAGES`'s 4-page cap since this only ever touches
-//! one page at a time) — so the WRITE volume (and WAL) this
-//! produces is proportional to churn, not index size, which is the
-//! actual "O(churn) maintenance" claim (for comparison, pgvector's
-//! ivfflat `VACUUM` walks/rewrites its whole graph regardless of how
-//! many rows actually died; this only rewrites pages that changed).
+//! A stale TID is not harmless: VACUUM can truncate trailing heap
+//! pages, and fetching a TID into a truncated block raises an ERROR
+//! on every later scan of that list until a REINDEX. So every list
+//! page is visited once per VACUUM, but only pages with a dead record
+//! are rewritten (one `GenericXLog` record each), keeping writes and
+//! WAL proportional to churn, not index size.
 //!
-//! Small-N exact-bootstrap ("flat") indexes need none of this: they
-//! store no per-vector data of their own at all
-//! (`engine::scan::exact::exact_scan_all` reads straight from the
-//! heap every time), so there is nothing for VACUUM to ever make
-//! stale — [`bulk_delete`] is a true no-op for them,
-//! correctly.
+//! Flat indexes store no TIDs (their scan reads the heap), so
+//! [`bulk_delete`] is a no-op for them.
 //!
-//! ## `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` — the decision
+//! ## Why `CREATE INDEX CONCURRENTLY` is rejected
 //!
-//! **Verdict (re-affirmed once `aminsert` became real): still
-//! rejected.** Postgres's own `validate_index()` (`index.c`, the
-//! second phase of a concurrent index build) enumerates every TID
-//! *currently in the new index* by calling `index_bulk_delete` — i.e.
-//! this module's entry point — with a callback that always returns
-//! `false` ("not dead") and just records every TID it's shown into a
-//! tuplesort, to diff against the heap and find rows the concurrent
-//! build's snapshot window missed. [`bulk_delete`]'s sweep
-//! already visits and reports every live TID to its callback
-//! unconditionally, so a clustered (non-flat)
-//! index's enumeration half of that protocol works for free, and
-//! `aminsert` could serve the catch-up inserts. Two holes keep
-//! the rejection in place regardless:
-//! 1. A FLAT (small-N bootstrap) index stores no TIDs at all, so the
-//!    enumerate-and-diff protocol degenerates: `validate_index` sees
-//!    zero index-resident TIDs, believes every heap row is "missing",
-//!    and re-inserts the whole table — which "works" only by accident
-//!    of the flat scan reading the heap directly, while inflating the
-//!    `inserted_since_build` staleness counter to the entire table
-//!    size and firing spurious transition warnings. An AM lying to
-//!    `validate_index` about its contents is not a foundation, even
-//!    when the lie happens to be harmless today.
-//! 2. The interplay between the k-means training snapshot and the
-//!    catch-up insert window is unvalidated (inserts assigned against
-//!    centroids trained on a snapshot that never saw them — plausibly
-//!    fine, IVF assignment is approximate anyway, but "plausibly"
-//!    isn't a crash matrix).
+//! `validate_index` enumerates the index's TIDs through
+//! `index_bulk_delete` and re-inserts heap rows it doesn't find. That
+//! would work for a clustered index, but:
+//! 1. A flat index reports no TIDs, so the whole table is
+//!    re-inserted, inflating `inserted_since_build` and firing
+//!    spurious transition warnings.
+//! 2. Inserts assigned against centroids trained on a snapshot that
+//!    never saw them are untested.
 //!
-//! `build_checks::check` therefore rejects
-//! `index_info->ii_Concurrent` up front, with a clear error naming
-//! the remedy (plain `CREATE INDEX`/`REINDEX`, which take the
-//! required exclusive lock instead). Honest rejection beats subtle
-//! corruption.
+//! `build_checks::check` rejects `ii_Concurrent` with a hint to use
+//! plain `CREATE INDEX`/`REINDEX`.
 
 #![forbid(unsafe_code)]
 
-// `pg_test`-only (its sole callers are the `#[pg_test]`s in `tests/`,
-// which are themselves feature-gated) — `any(test, ...)` would leave
-// it dead, and warned-on, under a plain `cargo clippy --all-targets`
-// pass.
+// `pg_test`-only: its callers are feature-gated tests, and
+// `any(test, ...)` would warn it dead under `clippy --all-targets`.
 #[cfg(feature = "pg_test")]
 use std::collections::HashSet;
 
@@ -87,8 +39,8 @@ use super::{
     pages::{self, ListBody, ListPage},
 };
 
-/// [`bulk_delete`]'s result — folded into
-/// `IndexBulkDeleteResult` by its caller (`am::ambulkdelete`).
+/// [`bulk_delete`]'s result, folded into `IndexBulkDeleteResult` by
+/// `am::ambulkdelete`.
 pub(crate) struct SweepStats {
     /// Records that survived the sweep, across every list.
     pub(crate) live: u64,
@@ -96,22 +48,15 @@ pub(crate) struct SweepStats {
     pub(crate) dead: u64,
 }
 
-/// `ambulkdelete`'s body — see module docstring for the
-/// sweep's shape and the CIC/RIC decision this leans on. `is_dead`
-/// mirrors Postgres's own `IndexBulkDeleteCallback` (`ItemPointer ->
-/// bool`), just as a safe Rust closure — `am::ambulkdelete` wraps the
-/// real C callback; `#[pg_test]`s can substitute a plain predicate
-/// over TIDs directly.
+/// `ambulkdelete`'s body. `is_dead` mirrors `IndexBulkDeleteCallback`
+/// as a closure, so tests can pass a plain predicate over TIDs.
 pub(crate) fn bulk_delete(
     index: Index,
     meta: &MetaPage,
     mut is_dead: impl FnMut(pg_sys::ItemPointerData) -> bool,
 ) -> SweepStats {
     if meta.is_flat {
-        // No list pages exist at all for a flat (small-N bootstrap)
-        // index — nothing stored can ever go stale. `total_vectors`
-        // is build-time bookkeeping, not re-derived here (see module
-        // docstring); reported as-is, purely informational.
+        // A flat index has no list pages: nothing can go stale.
         return SweepStats {
             live: meta.total_vectors as u64,
             dead: 0,
@@ -129,8 +74,6 @@ pub(crate) fn bulk_delete(
         let mut block = head;
         let mut hops = 0u64;
         while block != INVALID_BLOCK {
-            // Same rationale as `scan::ivf::scan_list`'s identical
-            // guard.
             pgrx::check_for_interrupts();
             // Between pages, with no buffer held: honour
             // vacuum_cost_delay like core's index AMs.
@@ -158,12 +101,9 @@ pub(crate) fn bulk_delete(
     SweepStats { live, dead }
 }
 
-/// Reads just the `list_head` column of every centroid directory
-/// entry — everything [`bulk_delete`] (and `scan`'s mode-L
-/// filtered scan, which walks every list the same way) needs from the
-/// directory (unlike `scan::read_directory`, no use for the centroids
-/// themselves, so this skips allocating `n_lists * dim` floats the
-/// caller never looks at).
+/// Reads only each directory entry's `list_head`, skipping the
+/// `n_lists * dim` centroid floats [`bulk_delete`] and mode L never
+/// use.
 pub(crate) fn read_list_heads(
     index: Index,
     meta: &MetaPage,
@@ -174,9 +114,6 @@ pub(crate) fn read_list_heads(
     let mut hops = 0u64;
     let mut block = meta.centroid_dir_start;
     while block != INVALID_BLOCK {
-        // Same rationale as `scan::ivf::scan_list`'s identical guard
-        // — this walks the SAME centroid-directory page chain
-        // `scan::cached_directory` does.
         pgrx::check_for_interrupts();
         hops += 1;
         if hops > max_hops {
@@ -200,8 +137,7 @@ pub(crate) fn read_list_heads(
                     )
                 }
             };
-        // Same total-count bound as `scan::cached_directory` — this
-        // reads the SAME directory page format.
+        // Same total-count bound as `scan::cached_directory`.
         if out.len() + dir_page.n_entries > meta.n_lists as usize {
             drop(page);
             crate::errors::corrupt!(
@@ -220,15 +156,10 @@ pub(crate) fn read_list_heads(
     out
 }
 
-/// Sweeps one list page: decides every record's liveness via
-/// `is_dead`, and — only if at least one record actually died —
-/// rewrites the page in place (same `next_block`, fewer records)
-/// through one `GenericXLog` record. Returns the page's `next_block`,
-/// so callers can walk the chain without re-reading anything already
-/// extracted here. A filtered index's page's per-record filter
-/// value/null arrays are compacted right along with the codes/norms/
-/// TIDs — a surviving record's filter value must survive the sweep
-/// byte-identical, or every later filtered scan silently misfilters.
+/// Sweeps one list page: rewrites it in place (same `next_block`,
+/// fewer records) only if a record died, and returns `next_block`.
+/// Filter values/null flags are compacted with the codes, or filtered
+/// scans would misfilter the survivors.
 fn sweep_page(
     index: Index,
     block: pg_sys::BlockNumber,
@@ -238,18 +169,10 @@ fn sweep_page(
     live: &mut u64,
     dead: &mut u64,
 ) -> pg_sys::BlockNumber {
-    // Exclusive from the start (not share-then-upgrade): this may
-    // need to rewrite the page it just read. `aminsert` is a
-    // real concurrent writer (VACUUM's ShareUpdateExclusiveLock does
-    // NOT block RowExclusiveLock inserts): the per-page exclusive
-    // buffer lock is what serializes the two — each page rewrite
-    // (this sweep's compaction, insert's tail append) is atomic under
-    // its lock, insert never unlinks or relinks existing pages
-    // (chains are append-only: `next_block` only ever goes INVALID ->
-    // valid, at the tail), and a record appended behind the sweep's
-    // position is by definition a freshly-inserted, live tuple —
-    // missed by THIS sweep, collected by the next, exactly like any
-    // AM whose inserts race a VACUUM.
+    // Exclusive from the start: this may rewrite the page. The buffer
+    // lock serializes it with `aminsert` (VACUUM doesn't block
+    // inserts); chains are append-only, so a record appended behind
+    // the sweep is live and left for the next VACUUM.
     let mut page = index.read(block, Lock::Exclusive);
     let list_page = match ListPage::parse(
         page.contents(),
@@ -280,8 +203,6 @@ fn sweep_page(
         return next_block;
     }
 
-    // The compacted body is built from the page before it is
-    // rewritten.
     let mut compacted =
         ListBody::with_capacity(has_filter, code_bytes, keep.len());
     for &i in &keep {
@@ -297,9 +218,7 @@ fn sweep_page(
     next_block
 }
 
-/// Testable, TID-only core used by [`bulk_delete`]'s
-/// `#[pg_test]`s to build a `is_dead` predicate straight from a set
-/// of TIDs: a plain closure over ids, not a real Postgres callback.
+/// Builds an `is_dead` predicate from a TID set for tests.
 #[cfg(feature = "pg_test")]
 pub(crate) fn dead_set_predicate(
     dead_tids: HashSet<(pg_sys::BlockNumber, pg_sys::OffsetNumber)>
@@ -309,19 +228,14 @@ pub(crate) fn dead_set_predicate(
     }
 }
 
-/// One list page's identity + contents summary, as reported by
-/// [`debug_list_pages`]: `(list_idx, blkno, next_blkno, n_records, tids)`.
-/// `next_blkno` is `-1` for a chain tail (`INVALID_BLOCK` doesn't fit
-/// the SQL-friendly `i64` sign convention); `tids` are
-/// `"block:offset"` strings.
+/// One list page as [`debug_list_pages`] reports it: `(list_idx,
+/// blkno, next_blkno, n_records, tids)`. `next_blkno` is `-1` for a
+/// chain tail; `tids` are `"block:offset"` strings.
 pub(crate) type DebugListPage = (i32, i64, i64, i32, Vec<String>);
 
-/// Walks EVERY list chain read-only (share locks, one page at a time)
-/// and reports each page — the chain-integrity primitive behind
-/// `cubelet._debug_list_pages` (added for the concurrent-insert
-/// drill's assertions: no block in two chains, chain TIDs == heap
-/// TIDs). Flat indexes report zero rows (they have no list pages at
-/// all).
+/// Walks every list chain read-only and reports each page, for
+/// `cubelet._debug_list_pages`'s chain-integrity checks. Flat indexes
+/// report no rows.
 pub(crate) fn debug_list_pages(
     index: Index,
     meta: &MetaPage,
@@ -338,11 +252,8 @@ pub(crate) fn debug_list_pages(
         let mut block = head;
         let mut hops: u64 = 0;
         while block != INVALID_BLOCK {
-            // Defensive cycle guard: a corrupt chain must produce an
-            // ERROR here, not an unkillable infinite loop inside a
-            // diagnostic whose whole purpose is inspecting corruption
-            // — bounded by the relation's own block count, and
-            // cancellable via `check_for_interrupts()` besides.
+            // A corrupt chain must ERROR here, not loop: bounded by
+            // the relation's block count.
             pgrx::check_for_interrupts();
             hops += 1;
             if hops > max_hops {
@@ -394,17 +305,9 @@ pub(crate) fn debug_list_pages(
     out
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): overwrites page
-/// `block`'s `next_block` header field directly — the first `u32` of
-/// EITHER a centroid-directory page or a list page (both share the
-/// same `next_block`-then-count header shape,
-/// `pages::DIR_HEADER_SIZE`== `LIST_HEADER_SIZE`==8), so this works
-/// on either page kind. Crafts a cyclic chain (e.g.
-/// `test_set_next_block(index, head, head)` for a one-page self-loop)
-/// to exercise every chain walker's hop-count guard — the same "poke
-/// raw page bytes, then invalidate relcache" technique
-/// `build::test_overwrite_directory_entry` uses for a different
-/// field.
+/// Test-only: overwrites `block`'s `next_block`, the first `u32` of
+/// both directory and list pages, to build a cyclic chain for the
+/// walkers' hop-count guards.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_set_next_block(
     index: Index,
@@ -420,12 +323,10 @@ pub(crate) fn test_set_next_block(
     index.invalidate_relcache();
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): rewrites the stored
-/// filter value of the list record whose heap TID is `tid` (clearing
-/// its NULL flag), returning whether it was found. Simulates a
-/// text-hash collision, which no pair of real strings a test can
-/// write produces: the index then claims another row's hash for this
-/// record and only the executor's recheck can tell the difference.
+/// Test-only: rewrites the filter value of the record whose TID is
+/// `tid` (clearing its NULL flag), returning whether it was found.
+/// Simulates a text-hash collision, which only the executor's recheck
+/// can catch.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_overwrite_filter_value(
     index: Index,
@@ -440,9 +341,9 @@ pub(crate) fn test_overwrite_filter_value(
     })
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): points the list record
-/// whose heap TID is `tid` at `to` instead, returning whether it was
-/// found: an index entry for a heap row it was never built from.
+/// Test-only: points the record whose TID is `tid` at `to`, returning
+/// whether it was found: an index entry for a row it wasn't built
+/// from.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_overwrite_tid(
     index: Index,

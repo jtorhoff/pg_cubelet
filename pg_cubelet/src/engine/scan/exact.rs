@@ -15,14 +15,11 @@ use super::filter::{FilterState, Predicate};
 use super::ivf::{rescore_and_sort, tid_of};
 use super::last_scan::record_lists_probed;
 
-/// Small-N exact bootstrap: a plain forward table scan, computing the
-/// true distance for every live, non-NULL-vector tuple and sorting —
-/// recall 1.0 by construction, the correctness floor below
-/// `small_n_threshold`. A filter scankey is applied right here
-/// against the LIVE heap value of the filter column (a flat index
-/// stores no per-record data at all): NULL filter values never match;
-/// text values compare by hash, with the executor recheck discarding
-/// any collision (`scan` module docs).
+/// Small-N exact bootstrap: a table scan scoring every live, non-NULL
+/// vector exactly (recall 1.0 below `small_n_threshold`). A filter
+/// key is tested against the heap's filter column (a flat index
+/// stores none): NULL never matches, text compares by hash with the
+/// executor recheck dropping collisions.
 pub(super) fn exact_scan_all(
     heap: Heap,
     meta: &MetaPage,
@@ -52,28 +49,17 @@ pub(super) fn exact_scan_all(
         }
     }
 
-    // `total_cmp`, not `partial_cmp().expect(...)`: a NaN distance —
-    // reachable from an engineered query vector containing
-    // `Inf`/`-Inf` (finite `f32` inputs can still combine into a NaN
-    // distance, e.g. `Inf - Inf` inside a squared-L2 sum) — must
-    // never abort the whole scan. `total_cmp` gives every `f32` a
-    // real total order (NaN sorts as the single largest value, per
-    // IEEE 754's totalOrder predicate), so a NaN-scored row simply
-    // sorts last — never higher-ranked than a genuinely-scored one,
-    // and trivially dropped by any `LIMIT`/rescore-pool cut same as
-    // an ordinary low-ranked candidate.
+    // `total_cmp`: a NaN distance (e.g. `Inf - Inf` from an
+    // engineered query) sorts last instead of aborting the scan.
     out.sort_by(|a, b| a.1.total_cmp(&b.1));
     out
 }
 
-/// Mode L (`scan` module docs): walk EVERY list page collecting the
-/// TIDs whose stored filter value matches, then exact-rescore all of
-/// them from the heap — recall 1.0 by construction (the candidate set
-/// IS the qualifying set; text-hash collisions are removed by the
-/// executor recheck). No code scoring, no rotation, no rescore-pool
-/// cap: the match set is small by the very selectivity estimate that
-/// routed the scan here, and capping it would forfeit the mode's
-/// exactness guarantee.
+/// Mode L (`scan` module docs): collect every TID whose stored filter
+/// value matches from all list pages, then rescore them all exactly
+/// (recall 1.0; text-hash collisions fall to the executor recheck).
+/// No pool cap: the estimate routed only small match sets here, and a
+/// cap would forfeit exactness.
 pub(super) fn mode_l_scan(
     index: Index,
     heap: Heap,

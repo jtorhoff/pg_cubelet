@@ -1,19 +1,12 @@
 // =========================================================================
-// Mode-aware amcostestimate (`engine/cost.rs`) — the crutch
-// removal. These are the two planner-behavior assertions:
-// a realistic clustered index wins at enable_seqscan = ON
-// (no crutch), and a tiny (flat) table still seqscans — correct
-// behavior.
+// amcostestimate (`engine/cost.rs`): a realistic clustered index wins
+// at enable_seqscan = on, and a tiny (flat) table still seqscans.
 // =========================================================================
 
-/// The costing headline: on a realistic clustered table, the
-/// planner picks the pg_cubelet index at `enable_seqscan =
-/// on` — the `enable_seqscan = off` crutch every earlier
-/// test needed is gone for this plan shape. 50k x 16d with a
-/// modest rescore pool (rescore_multiplier = 2 -> pool 200): the
-/// index's dominant cost term (Mackert-Lohman-priced random
-/// fetches for the pool) sits well under the 50k-row seqscan +
-/// top-N sort estimate.
+/// On a realistic clustered table the planner picks the index at
+/// `enable_seqscan = on`. 50k x 16d with pool 200 (rescore_multiplier
+/// = 2): the Mackert-Lohman-priced pool fetches sit well under the
+/// seqscan + top-N sort estimate.
 #[pg_test]
 fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
  {
@@ -141,7 +134,7 @@ fn index_scan_cost(plan: &[String]) -> (f64, f64) {
     )
 }
 
-/// The mode-H price of a pushed key: it rescores the 0.9.0 pool
+/// The mode-H price of a pushed key: it rescores the fallback pool
 /// (1,000 rows) and probes the ramped lists, not the index's
 /// calibrated pair, and the estimate prices that: the index scan
 /// of the keyed query starts later than the unfiltered one's on

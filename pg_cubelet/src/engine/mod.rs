@@ -36,7 +36,7 @@
 //! - [`insert`]: `aminsert`'s body (nearest-centroid append,
 //!   flat-mode counter + transition warning, stats-staleness
 //!   counter).
-//! - [`cost`]: `amcostestimate` math + the insert-path pricing notes.
+//! - [`cost`]: `amcostestimate` math.
 //! - [`rotation`] / [`rabitq`] / [`kernel`]: the RaBitQ quantiser —
 //!   random orthonormal rotation, `D`-bit codes with an unbiased
 //!   distance estimator and error bound, and the block-table

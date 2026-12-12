@@ -1,83 +1,43 @@
-//! Per-index filter-value statistics — the cardinality-estimate half
-//! of the two-mode filtered scan (mode select on
-//! bitmap cardinality). Built once at `ambuild` (which sees every
-//! record and can count exactly), stored on one dedicated page whose
-//! block number the v3 metapage records (`MetaPage::stats_start`),
-//! and read at scan time to estimate what fraction of the index a
-//! given equality filter value qualifies — that estimate against the
-//! `cubelet.mode_l_threshold` GUC is the whole mode-L/mode-H
-//! decision.
+//! Per-index filter-value statistics: the cardinality estimate behind
+//! the filtered scan's mode choice. Built at `ambuild` (which counts
+//! exactly), stored on one page (`MetaPage::stats_start`), and read
+//! per filtered scan to estimate the fraction of records an equality
+//! value matches; that against `cubelet.mode_l_threshold` picks mode
+//! L or H.
 //!
-//! ## Shape: top-N exact counts + a residual estimate
-//! The simplest honest v1: the [`MAX_ENTRIES`] most
-//! frequent values get their EXACT build-time counts stored;
-//! everything else collapses into two numbers — `residual_count` (how
-//! many records hold a value outside the top-N) and
-//! `residual_distinct` (how many distinct such values there were),
-//! whose ratio is the "average residual value" estimate.
+//! ## Shape
+//! The [`MAX_ENTRIES`] most frequent values keep exact counts; the
+//! rest collapse into `residual_count` and `residual_distinct`, whose
+//! ratio estimates any other value.
 //!
-//! ## Accuracy limits (documented, not hidden)
-//! - Counts are frozen at build time; both churn directions can drift
-//!   them. **Inserts**: every `aminsert` bumps the metapage's
-//!   `inserted_since_build` counter, and
+//! ## Accuracy limits
+//! Every misestimate below errs toward mode L (exact, slower) or is
+//! harmless to recall:
+//! - **Inserts** aren't counted, so
 //!   [`FilterStats::estimate_fraction`] divides by `total +
-//!   uncounted_inserts` — the true fraction's LOWER bound (an
-//!   inserted row can only ever RAISE a value's true count, never the
-//!   frozen numerator) — so insert staleness biases every estimate
-//!   toward mode L (exact), never away from it. The drift bound: an
-//!   estimate can understate a value's true fraction by at most the
-//!   factor `(total + inserted) / total`, and understating costs time
-//!   only (an L-routed common value pays a bigger exact scan), never
-//!   recall. The counter can also PERMANENTLY overcount by aborted
-//!   transactions' inserts (GenericXLog page writes are
-//!   non-transactional — a ROLLBACK'd INSERT's bump survives;
-//!   `engine::insert`'s module docstring) — same conservative
-//!   direction, and a REINDEX reconciles it to zero. **Deletes**:
-//!   VACUUM can shrink the data, so the stored fraction can drift
-//!   from the table's CURRENT true fraction in either direction —
-//!   which way depends on the delete pattern (e.g. disproportionately
-//!   deleting one value's own rows drops its true fraction below the
-//!   frozen estimate; deleting mostly OTHER values' rows raises it),
-//!   and nothing here assumes deletes are uniform across filter
-//!   values. That drift is harmless for recall regardless of
-//!   direction: mode L is exact by construction whether or not its
-//!   selectivity estimate was accurate, and the one direction that
-//!   WOULD cost recall — a genuinely rare value misestimated as
-//!   common enough to route to mode H — is bounded below by the
-//!   build-time residual-skew argument, not by any claim about which
-//!   way VACUUM drift goes.
+//!   inserted_since_build`: a lower bound of the true fraction (off
+//!   by at most `(total + inserted) / total`). The counter can
+//!   overcount aborted inserts (`engine::insert`); a REINDEX resets
+//!   it.
+//! - **Deletes** can move a value's true fraction either way. Mode L
+//!   is exact regardless; the case that costs recall (a rare value
+//!   routed to H) is bounded by the residual bound, not by deletes.
 //! - A value absent at build time estimates as the residual average
-//!   (or 0.0 if there was no residual) — for a genuinely absent value
-//!   either mode returns the correct empty-ish result, so a wrong
-//!   mode pick costs only time.
-//! - Residual skew: one huge value hiding below the top-N cutoff
-//!   drags the average UP, not down (a right-skewed outlier pulls the
-//!   mean above the typical residual value — that's exactly why the
-//!   bound below has to hold for every residual value, not just the
-//!   "huge" one). With `MAX_ENTRIES = 256`, any single residual
-//!   value's true fraction is bounded at `1/257` (~0.4%): the 256
-//!   top-N entries all outrank it by count, so their combined count
-//!   alone is >= 256x its own, and the residual average — itself an
-//!   average of individually-bounded values — inherits the same
-//!   bound. This makes the misestimate unable to flip an L-worthy
-//!   (genuinely rare) query to H **only while
-//!   `cubelet.mode_l_threshold >= ~1/257`**; the documented default
-//!   (0.01) clears it, but this is a property of that GUC's value,
-//!   not an unconditional guarantee — a threshold set below ~0.4%
-//!   (it's a `Userset` GUC, range 0.0-1.0) moves outside it.
-//! - Text values are counted by their 64-bit hash; a build-time
-//!   collision merges two values' counts (overestimating each — again
-//!   erring toward mode L / exactness).
+//!   (0 without a residual): either mode returns the right result.
+//! - **Residual skew**: every residual value is outranked by all 256
+//!   top entries, so its fraction is at most `1/257` (~0.4 %), and so
+//!   is the average. A rare value can't be routed to H while
+//!   `cubelet.mode_l_threshold >= ~1/257` (the default 0.01 is).
+//! - Text values are counted by hash; a collision merges two counts
+//!   (overestimating, toward L).
 //!
-//! If benchmark sweeps show even this sketch misleads,
-//! `cubelet.force_scan_mode` (`scan`) overrides the estimator
-//! outright — the documented fallback.
+//! `cubelet.force_scan_mode` overrides the estimator outright.
 //!
-//! ## Page layout (block `stats_start`, one page, same raw-bytes style as
-//! `pages.rs`) `n_entries: u32 | null_count: u32 | residual_distinct:
-//! u32 | total: u32 | residual_count: u64 | entries: [value: i64,
-//! count: u32] * n_entries`. Capacity: 24-byte fixed head + 12
-//! bytes/entry; 256 entries = 3096 bytes, always a single page.
+//! ## Page layout
+//! `n_entries: u32 | null_count: u32 | residual_distinct: u32 |
+//! total: u32 | residual_count: u64 | entries: [value: i64, count:
+//! u32] * n_entries`: 24 + 12 bytes per entry, 3096 bytes at 256, one
+//! page.
 
 #![forbid(unsafe_code)]
 
@@ -92,9 +52,7 @@ use super::{
     pages,
 };
 
-/// Top-N cutoff. See the module docstring's residual-skew bound for
-/// why 256 is enough for mode selection (not a general-purpose
-/// histogram).
+/// Top-N cutoff: 256 bounds the residual skew (module docs).
 pub(crate) const MAX_ENTRIES: usize = 256;
 
 const HEADER_SIZE: usize = 24;
@@ -120,10 +78,8 @@ pub(crate) struct FilterStats {
 }
 
 impl FilterStats {
-    /// Exact per-value counting over the build's collected `(value,
-    /// is_null)` pairs, then top-N selection. O(rows) time,
-    /// O(distinct) memory — fine at `ambuild`, which already
-    /// holds every vector in memory.
+    /// Exact per-value counts over the build's `(value, is_null)`
+    /// pairs, then top-N: O(distinct) memory, fine at `ambuild`.
     pub(crate) fn compute(
         values: impl Iterator<Item = (i64, bool)>
     ) -> Self {
@@ -140,8 +96,7 @@ impl FilterStats {
         }
 
         let mut all: Vec<(i64, u32)> = counts.into_iter().collect();
-        // Count-descending; value ascending as a deterministic
-        // tiebreak so two builds of the same data store
+        // Value ascending breaks ties so identical data stores
         // identical stats bytes.
         all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let residual: Vec<(i64, u32)> =
@@ -159,14 +114,9 @@ impl FilterStats {
         }
     }
 
-    /// Estimated fraction of the index's records matching `value` —
-    /// see the module docstring for the estimator and its documented
-    /// limits. `uncounted_inserts` is the metapage's
-    /// `inserted_since_build` counter: rows appended since the build,
-    /// invisible to these frozen counts. Folding them into the
-    /// DENOMINATOR yields the true fraction's lower bound, which
-    /// biases mode selection toward L (exact) — the conservative
-    /// direction (module docstring's insert-staleness bound).
+    /// Estimated fraction of records matching `value` (module docs).
+    /// `uncounted_inserts` is `inserted_since_build`, folded into the
+    /// denominator to bias toward mode L.
     pub(crate) fn estimate_fraction(
         &self,
         value: i64,
@@ -189,9 +139,7 @@ impl FilterStats {
             / denominator
     }
 
-    /// The stats page's body bytes (everything after `PageInit`'s
-    /// header) — written by `build.rs` through its ordinary
-    /// `write_page` helper.
+    /// The stats page's body bytes after `PageInit`'s header.
     pub(crate) fn page_body(&self) -> Vec<u8> {
         assert!(
             self.entries.len() <= MAX_ENTRIES,
@@ -260,9 +208,7 @@ impl FilterStats {
     }
 }
 
-/// Reads the stats page back — `scan`'s mode selection, once per
-/// filtered scan (a single buffered page read; not worth an
-/// cache until profiling says otherwise).
+/// Reads the stats page: one buffered read per filtered scan.
 pub(crate) fn read(
     index: Index,
     block: pg_sys::BlockNumber,
@@ -281,10 +227,8 @@ pub(crate) fn read(
     }
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]`): overwrites the stats
-/// page's `n_entries` word, the corruption [`read`]'s bound exists to
-/// catch (same technique as
-/// `scan::test_corrupt_directory_n_entries`).
+/// Test-only: overwrites the stats page's `n_entries`, the corruption
+/// [`read`]'s bound catches.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_corrupt_n_entries(
     index: Index,
@@ -334,9 +278,8 @@ mod tests {
 
     #[test]
     fn uncounted_inserts_shrink_the_estimate_monotonically() {
-        // The insert-staleness bound (module docstring): folding
-        // uncounted inserts into the denominator can only SHRINK an
-        // estimate — the conservative, toward-mode-L direction.
+        // Uncounted inserts in the denominator only shrink an
+        // estimate.
         let values: Vec<(i64, bool)> =
             (0..100).map(|i| ((i % 4) as i64, false)).collect();
         let stats = FilterStats::compute(values.into_iter());
@@ -353,8 +296,7 @@ mod tests {
             );
             prev = est;
         }
-        // A totally-empty build that has since received inserts still
-        // estimates 0 (routes to mode L — exact — safe).
+        // An empty build with later inserts estimates 0 (mode L).
         let empty = FilterStats::compute(std::iter::empty());
         assert_eq!(empty.estimate_fraction(1, 50), 0.0);
     }
@@ -386,8 +328,7 @@ mod tests {
                 .abs()
                 < 1e-9
         );
-        // An absent value: also the residual average — documented
-        // limit.
+        // An absent value: also the residual average.
         assert!(
             (stats.estimate_fraction(-42, 0) - 1.0 / total).abs()
                 < 1e-9

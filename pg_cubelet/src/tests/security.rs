@@ -93,14 +93,10 @@ fn am_ambuild_rejects_partial_index() {
     assert!(message.contains("partial index"), "message = {message}");
 }
 
-/// `index_drift` computes straight from the
-/// metapage buffer, entirely outside SQL's own ACL machinery —
-/// without its own `SELECT`-privilege check it would leak an
-/// approximate row count/drift fraction to any caller with
-/// bare `EXECUTE` (PUBLIC by default), regardless of whether
-/// they can read the table itself. NOTE: nothing runs after
-/// the `PgTryBuilder` catch (see the note above) — the
-/// "granting SELECT then works" half is a separate test.
+/// `index_drift` reads the metapage outside SQL's ACL checks, so
+/// without its own `SELECT` check it would leak row counts to any
+/// caller with `EXECUTE` (PUBLIC). Nothing runs after the
+/// `PgTryBuilder` catch, so the granted half is a separate test.
 #[pg_test]
 fn maintenance_index_drift_requires_select_privilege() {
     install_am_opclasses();
@@ -219,13 +215,8 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     assert_eq!(drift_fraction, 0.0);
 }
 
-/// `_debug_list_pages` used to read
-/// block 0 of WHATEVER relation it was pointed at and interpret
-/// it as a metapage — for a non-pg_cubelet relation that's a
-/// plain heap page, producing an "unknown version N" error
-/// that echoed 4 raw bytes of that page back to the caller.
-/// It must now reject any non-pg_cubelet-AM
-/// relation outright, before ever reading a page.
+/// `_debug_list_pages` rejects a relation of another access method
+/// before reading any page: its block 0 is not a metapage.
 #[pg_test]
 fn debug_list_pages_rejects_non_pg_cubelet_relation() {
     let table = "debug_pages_non_pg_cubelet_guard";

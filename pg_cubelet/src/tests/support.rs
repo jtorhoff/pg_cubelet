@@ -109,18 +109,10 @@ fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     capture_level(pg_sys::WARNING, f)
 }
 
-/// Like [`capture_warnings`], but for `NOTICE`s — used by
-/// `am_scan_filters_rolled_back_tid_via_mvcc` to read a value
-/// (the ghost row's `ctid`) back out of a `plpgsql`
-/// `EXCEPTION` block whose subtransaction rolls back before
-/// the block returns: `RAISE NOTICE` itself isn't undone by
-/// that rollback (it already fired), unlike anything the
-/// block wrote to a table. Plain `SAVEPOINT`/`ROLLBACK TO
-/// SAVEPOINT` aren't usable here — `Spi::run` rejects
-/// transaction-control statements (`SpiError::Transaction`) —
-/// so `plpgsql`'s own implicit subtransaction (around `BEGIN
-/// ... EXCEPTION ... END`) is the only way to get this same
-/// rollback shape from a single `Spi::run` call.
+/// Like [`capture_warnings`], for `NOTICE`s: reads a value back out
+/// of a `plpgsql` `EXCEPTION` block whose subtransaction rolls back
+/// (a NOTICE already fired isn't undone). `Spi::run` rejects
+/// `SAVEPOINT`, so plpgsql's implicit subtransaction is the way.
 fn capture_notices<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     capture_level(pg_sys::NOTICE, f)
 }
@@ -192,31 +184,14 @@ fn run_sql(sql: &str) {
     Spi::run(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
 }
 
-/// `cubelet._install_opclasses` only creates the AM's opclasses
-/// once pgvector is actually present (`opclass::install_opclasses`'s
-/// rustdoc — it's a `WARNING`-and-skip no-op at `CREATE EXTENSION
-/// pg_cubelet` time otherwise, unlike this test binary's shared,
-/// one-time extension bootstrap, which necessarily runs before
-/// any test's own `CREATE EXTENSION vector`). Every test that
-/// runs `CREATE INDEX ... USING cubelet` must therefore install
-/// them itself, same as a real deployment's remedy — ordinarily
-/// harmless to repeat per test since each `#[pg_test]` rolls back
-/// its whole transaction, undoing both this and
-/// `create_extension_vector`'s `CREATE EXTENSION vector`.
+/// `cubelet._install_opclasses`: `CREATE EXTENSION pg_cubelet` skips
+/// the opclasses without pgvector, and the shared test bootstrap runs
+/// before any test's `CREATE EXTENSION vector`, so every test
+/// building an index installs them, rolled back with the test.
 ///
-/// Tolerates the opclasses already being permanently (not
-/// rolled-back) installed — via a `DO` block's own
-/// `EXCEPTION`, not a Rust-level `PgTryBuilder` (see
-/// [`error_of`] on why: catching a
-/// DDL error that way leaves the rest of THIS transaction
-/// unusable for further SQL, empirically confirmed
-/// elsewhere in this file, whereas a PL/pgSQL `EXCEPTION` clause
-/// opens its own internal subtransaction and doesn't poison
-/// the caller). The one test that can trigger this:
-/// `am_vacuum_after_tail_delete_keeps_scans_working`'s
-/// `dblink` connection genuinely commits its own
-/// opclass install (needed so a SEPARATE, real connection can see
-/// it), unlike every other test's own call here.
+/// Tolerates them already installed (`dblink` tests commit theirs)
+/// via a `DO` block's `EXCEPTION`, not `PgTryBuilder`, which would
+/// leave this transaction unusable (see [`error_of`]).
 fn install_am_opclasses() {
     create_extension_vector();
     Spi::run(
@@ -345,13 +320,10 @@ fn bulk_insert_vectors(
     Spi::run(&sql).expect("bulk insert vectors");
 }
 
-/// The `id`s of `table`'s `k` nearest neighbors of `query` by
-/// `<->`, forcing (`cubelet.am_enabled = off`) or allowing
-/// (`on`) the pg_cubelet-AM index to serve the plan — `exact
-/// = true` is this fixture's brute-force ground truth (a real
-/// seqscan+sort over pgvector's own operator, not a
-/// second, independent distance implementation), `exact = false`
-/// is whatever the AM under test actually returns.
+/// The `id`s of `table`'s `k` nearest neighbors of `query` by `<->`:
+/// `exact = true` forces a seqscan (`cubelet.am_enabled = off`), the
+/// ground truth over pgvector's operator; `exact = false` is what the
+/// AM returns.
 fn nearest_ids(
     table: &str,
     query: &[f32],
@@ -403,16 +375,12 @@ fn nearest_ids(
     ids
 }
 
-/// Runs `sql` (a statement expected to FAIL) inside a plpgsql
-/// `DO` block and asserts the raised message contains `needle`.
-/// plpgsql's `EXCEPTION` clause runs the block body in its own
-/// subtransaction, so — unlike a Rust-side `PgTryBuilder` catch
-/// of a DDL error (see `install_am_opclasses`' rustdoc on
-/// transaction poisoning) — the caller's transaction stays fully
-/// usable afterward, letting one test assert several DDL failures
-/// in sequence. The sentinel `RAISE EXCEPTION` (errcode
-/// `raise_exception`, which no real DDL failure uses)
-/// distinguishes "didn't error at all" from "errored wrong".
+/// Runs `sql` (expected to fail) in a plpgsql `DO` block and asserts
+/// the message contains `needle`. The block's subtransaction keeps
+/// the caller's transaction usable, unlike a `PgTryBuilder` catch, so
+/// one test can assert several failures. The sentinel `RAISE
+/// EXCEPTION` (`raise_exception`) tells "didn't error" from "errored
+/// wrong".
 fn expect_ddl_error(
     sql: &str,
     needle: &str,
@@ -558,26 +526,13 @@ fn assert_filtered_plan_uses_index(
     );
 }
 
-/// Uniform-random (unclustered) vectors — deliberately NOT
-/// [`deterministic_clustered_vectors`]'s tight generator
-/// clusters. Tried that first (with `tenant` correlated to
-/// cluster, matching every other filtered test here) and,
-/// empirically, no amount of re-tuning cluster overlap kept
-/// recall off the 1.0 ceiling past a ~5% probe fraction: the
-/// ~40x intra/inter-cluster gap means a query's true top-k always
-/// lands in its own generator cluster, which any `nprobe` >=
-/// a handful already ranks first. Real IVF corpora don't get
-/// this shortcut — a genuine high-dimensional embedding's
-/// true top-k spreads across a nontrivial fraction of nearby
-/// Voronoi cells (the C1 sweep's actual 0.833-at-12.6%
-/// -scanned / 0.967-at-50%-scanned curve) — and unclustered
-/// random vectors reproduce that same "no shortcut" property
-/// at unit-test scale: no cluster structure for k-means to
-/// exploit, so measured recall below genuinely tracks the
-/// probed fraction instead of stepping straight to
-/// 1.0 (confirmed by the diagnostic sweep that produced this
-/// fixture's parameters: 0.01->0.30, 0.05->0.56, 0.1->0.71,
-/// 0.2->0.93, 0.5->1.0).
+/// Uniform-random vectors, not [`deterministic_clustered_vectors`]:
+/// with tight clusters a query's true top-k always sits in its own
+/// cluster, so recall hits 1.0 past a ~5 % probe fraction. Real
+/// embeddings spread their top-k over nearby cells; unclustered
+/// random vectors reproduce that at test scale, so recall tracks the
+/// probed fraction (0.01 -> 0.30, 0.05 -> 0.56, 0.1 -> 0.71, 0.2 ->
+/// 0.93, 0.5 -> 1.0).
 fn uniform_random_vectors(
     seed: u64,
     n: usize,
@@ -899,13 +854,10 @@ fn scan_stats() -> ScanStats {
     })
 }
 
-/// Builds a flat (small-N bootstrap — every count here is well
-/// below the default `small_n_threshold` of 10_000)
-/// pg_cubelet index on `table` with `n_build` rows, then
-/// inserts `n_extra` more via ordinary `INSERT` (exercising
-/// `insert_row`'s `inserted_since_build` bump,
-/// unlike `ambuild`'s own collect scan). Returns every vector, in
-/// insertion/id order.
+/// Builds a flat pg_cubelet index on `table` with `n_build` rows
+/// (below the default `small_n_threshold`), then `INSERT`s `n_extra`
+/// more (exercising `insert_row`'s counter bump). Returns every
+/// vector in id order.
 fn build_index_with_drift(
     table: &str,
     seed: u64,
@@ -1540,16 +1492,13 @@ fn rq_block_geometry(
     best
 }
 
-/// Reads a format-3 clustered index's directory and list pages. A
-/// list page is a header `(next_block u32, n u32)`, padding up to
-/// byte 40, then the arrays `codes (blocks of `lanes` records,
-/// byte-interleaved: byte j of record r of block b is at b *
-/// lanes * D/8 + j * lanes + r, the last block zero-padded),
-/// rnorm f32, dot f32, rc f32, pb u16 (the code's popcount), tids
-/// (block u32 + offset u16), [fvals i64, fnulls u8]`, each with
-/// room for a full page's records (page layout 2), `n` of them
-/// live. The directory is unchanged: `(next, n)` then per entry
-/// `dim` f32, `list_head u32`, `list_count u32`.
+/// Reads a clustered index's directory and list pages (layout in
+/// `engine::pages`'s module docs). A list page: header `(next_block
+/// u32, n u32)`, padding to byte 40, then `codes` (blocks of `lanes`
+/// records, byte-interleaved), rnorm f32, dot f32, rc f32, pb u16,
+/// tids (block u32 + offset u16), [fvals i64, fnulls u8], each with
+/// room for a full page, `n` live. Directory: `(next, n)` then per
+/// entry `dim` f32, `list_head u32`, `list_count u32`.
 fn rq_decode(
     index: &str,
     filtered: bool,

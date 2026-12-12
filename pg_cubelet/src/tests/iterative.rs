@@ -266,8 +266,8 @@ fn am_iterative_scan_fills_a_limit_above_the_rescore_pool() {
     let table = "am_iter_pool";
     let vectors = build_pool_100_table(table);
     let query = &vectors[3];
-    // Iterative scans default to the 0.9.0 list count and `off`
-    // to the new one: pin both to 7 lists so the first
+    // Iterative scans default to the uncalibrated list count and
+    // `off` to the calibrated one: pin both to 7 lists so the first
     // batch is `off`'s.
     Spi::run("SET cubelet.scan_fraction = 0.1")
         .expect("set scan_fraction");
@@ -738,8 +738,8 @@ fn am_iterative_scan_first_batch_is_identical_to_off() {
     install_am_opclasses();
     let table = "am_iter_first_batch";
     let vectors = deterministic_clustered_vectors(7, 5_000, 32, 15);
-    // Iterative scans default to the 0.9.0 list count and `off`
-    // to the new one, and the default pool is 300 rows:
+    // Iterative scans default to the uncalibrated list count and
+    // `off` to the calibrated one, and the default pool is 300 rows:
     // the first batch is `off`'s when both probe the same lists
     // and `LIMIT 1000` fits the pool, so pin all three.
     build_residual_table(

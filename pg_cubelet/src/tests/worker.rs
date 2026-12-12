@@ -1,19 +1,9 @@
-// ---- worker/launcher-advisory-lock test synchronization ----
+// ---- worker/launcher advisory-lock test synchronization ----
 //
-// `worker_singleton_lock_guard_exits_when_already_held` and
-// `worker_singleton_lock_guard_acquires_when_free` read or write
-// the *same* cluster-wide
-// `worker::WORKER_LOCK_MAGIC`/`worker::LAUNCHER_LOCK_MAGIC`
-// advisory locks this crate's real code uses to detect "is a
-// worker/ launcher running". `cargo pgrx test` runs `#[pg_test]`s
-// in parallel by default, and each one is its own separate
-// Postgres backend *process* — so a plain in-process
-// `std::sync::Mutex` can't serialize these tests against each
-// other; only a lock Postgres's own (genuinely cross-process)
-// lock manager understands can. `TestSerializeGuard` is exactly
-// that: a separate, dedicated advisory lock all of them hold for
-// their entire lock-touching section, so at most one ever runs
-// that section at a time.
+// The singleton-lock tests touch the same cluster-wide advisory locks
+// the real worker uses, and `#[pg_test]`s run in parallel backends
+// (processes), so `TestSerializeGuard` serializes them with a
+// dedicated advisory lock.
 
 /// Dedicated advisory-lock key for [`TestSerializeGuard`] —
 /// distinct from `worker::WORKER_LOCK_MAGIC` itself (the lock
@@ -51,18 +41,11 @@ impl Drop for TestSerializeGuard {
     }
 }
 
-/// RAII guard for `worker::WORKER_LOCK_MAGIC` itself.
-/// [`Self::acquire`] takes it directly via `pg_advisory_lock`
-/// (bypassing `pg_try_advisory_lock`/
-/// `worker::try_take_singleton_lock`) to simulate
-/// "another worker already holds this database's lock"; for a
-/// lock `try_take_singleton_lock` itself already took,
-/// construct the guard directly (it's a unit struct) purely
-/// for the `Drop`-based release. Released on every exit path
-/// via `Drop` rather than a manual `pg_advisory_unlock` call
-/// an earlier failed assertion could skip — this lock is
-/// session-scoped, so unlike everything else these tests
-/// touch, it doesn't roll back with the test's own transaction.
+/// RAII guard for `worker::WORKER_LOCK_MAGIC`. [`Self::acquire`]
+/// takes it with `pg_advisory_lock` to simulate another worker; for a
+/// lock `try_take_singleton_lock` took, construct the unit struct for
+/// its release. Released in `Drop` because the lock is session-scoped
+/// and doesn't roll back with the test.
 struct WorkerLockTestGuard;
 
 impl WorkerLockTestGuard {
@@ -99,13 +82,10 @@ impl Drop for WorkerLockTestGuard {
     }
 }
 
-/// Single-worker guard: simulates another worker already holding
-/// this database's advisory lock by taking it in this same
-/// session first (see `worker::try_take_singleton_lock`'s rustdoc
-/// for why a probe-then-acquire shape, not a bare re-acquire
-/// attempt, is what makes this deterministic from one
-/// `#[pg_test]` connection), then asserts the worker's own
-/// startup guard fn refuses to run.
+/// Single-worker guard: holds this database's advisory lock in this
+/// session first (see `worker::try_take_singleton_lock` for why that
+/// is deterministic from one connection), then asserts the worker's
+/// startup guard refuses to run.
 #[pg_test]
 fn worker_singleton_lock_guard_exits_when_already_held() {
     let _serialize = TestSerializeGuard::acquire();

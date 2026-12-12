@@ -673,7 +673,7 @@ fn native_calib_flat_and_tiny_indexes_skip_and_report_the_090_constants()
         calib_scan_stats("calib_tiny", "", &tiny_data.queries[0]);
     assert_eq!(
         lists, legacy,
-        "a scan of an uncalibrated index probes the 0.9.0 count"
+        "an uncalibrated index probes the uncalibrated count"
     );
 }
 
@@ -786,7 +786,7 @@ fn native_calib_a_pushed_key_rescores_the_090_pool_and_an_unfiltered_scan_the_ca
         (row.calib_nprobe.unwrap(), row.calib_pool.unwrap());
     assert!(
         pool < 1000,
-        "premise: a calibrated pool below the 0.9.0 one: {row:?}"
+        "premise: a calibrated pool below the fallback one: {row:?}"
     );
     let query = &data.queries[0];
 
@@ -804,7 +804,7 @@ fn native_calib_a_pushed_key_rescores_the_090_pool_and_an_unfiltered_scan_the_ca
     let (_, rescored) =
         calib_scan_stats("calib_key", "WHERE tenant = 1", query);
     assert_eq!(last_scan_mode(), "h");
-    assert_eq!(rescored, 1000, "a pushed key keeps the 0.9.0 pool");
+    assert_eq!(rescored, 1000, "a pushed key keeps the fallback");
 
     Spi::run("SET cubelet.rescore_multiplier = 2").expect("pool 200");
     let (_, rescored) =
@@ -846,7 +846,7 @@ fn native_calib_iterative_scans_keep_the_090_list_count() {
     let nprobe = row.calib_nprobe.unwrap();
     assert!(
         nprobe < legacy,
-        "premise: the calibrated count is below the 0.9.0 one: \
+        "premise: the calibrated count is below the fallback: \
          {row:?}"
     );
 

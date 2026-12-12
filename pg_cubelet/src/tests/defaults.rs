@@ -1,6 +1,5 @@
 // =========================================================================
-// Native engine quick wins: probe and pool defaults, and the
-// STORAGE PLAIN notice.
+// Probe and pool defaults, and the STORAGE PLAIN notice.
 // =========================================================================
 
 type NoticeReport = LogReport;
@@ -82,8 +81,8 @@ fn probe_run(
 
 /// Builds `table` (a Gaussian mixture of `n` rows) with a
 /// default-options pg_cubelet index, then compares the
-/// calibrated defaults with the 0.9.0 ones, which the GUCs
-/// reproduce exactly: `scan_fraction = 4 / sqrt(n_lists)`,
+/// calibrated defaults with the uncalibrated ones, which the
+/// GUCs reproduce exactly: `scan_fraction = 4 / sqrt(n_lists)`,
 /// `rescore_multiplier = 10` and `scan_prune = off`.
 fn defaults_against_the_090_defaults(
     table: &str,
@@ -136,11 +135,9 @@ fn defaults_against_the_090_defaults(
     ))
     .expect("0.9.0 scan_fraction");
     Spi::run("SET cubelet.rescore_multiplier = 10")
-        .expect("0.9.0 rescore_multiplier");
-    // 0.9.0 rescored the whole pool: the early stop is off for
-    // the reproduction.
-    Spi::run("SET cubelet.scan_prune = OFF")
-        .expect("0.9.0 rescored the whole pool");
+        .expect("uncalibrated rescore_multiplier");
+    // The uncalibrated baseline rescores the whole pool.
+    Spi::run("SET cubelet.scan_prune = OFF").expect("no early stop");
     let old = probe_run(table, op, queries, &truth);
     Spi::run("RESET cubelet.scan_fraction")
         .expect("reset scan_fraction");
@@ -243,7 +240,7 @@ fn recall_over(
 /// whole blobs), at 1 % and 10 % selectivity, half the
 /// queries from inside their tenant's region and half from
 /// outside it. The calibrated defaults do not reach a scan
-/// with a pushed key: it keeps the 0.9.0 pool, so its answers
+/// with a pushed key: it keeps the fallback pool, so its answers
 /// are exactly the ones `rescore_multiplier = 10` gives.
 #[pg_test]
 fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
@@ -338,7 +335,7 @@ fn am_filtered_mode_h_keeps_the_090_pool_and_its_recall() {
 /// rows whichever blob they sit in, filled by
 /// `relaxed_order`: the candidates of the first lists decide
 /// which rows come back, so the iterative path keeps the
-/// 0.9.0 probe count. The pool needs no such care, because the
+/// uncalibrated probe count. The pool needs no such care, because the
 /// scan deepens until the executor is satisfied.
 #[pg_test]
 fn am_iterative_scan_keeps_the_090_probe_count_when_filling_limit_100()

@@ -36,23 +36,10 @@ fn build_parallelism_guc_rejects_out_of_range_values() {
     }
 }
 
-/// **THE determinism proof for `cubelet.build_parallelism`
-/// (parbuild spec).** The SAME heap data — one table, `DROP
-/// INDEX` + rebuild in place so heap TIDs can never be a source
-/// of difference — indexed three times under the SAME seed but
-/// different `cubelet.build_parallelism` settings (`0` = serial
-/// fallback, `2`, `4`), must produce BYTE-IDENTICAL index pages:
-/// `engine::kmeans`'s chunked reduction and `engine::build`'s
-/// parallel row-assignment pass are both required to be invariant
-/// under worker count (their own rustdocs). Compares every page's
-/// CONTENT — bytes 25.. in 1-indexed `substring` terms, i.e.
-/// skipping the standard 24-byte Postgres page header — rather
-/// than the raw page: `pd_lsn`/`pd_checksum` legitimately differ
-/// between separate `CREATE INDEX` WAL sequences even when the
-/// indexed content itself is identical (the same offset-24
-/// convention `am_code_bits_follow_the_dimension` uses in
-/// `tests/engine.rs`), so comparing raw header
-/// bytes would manufacture a false failure.
+/// Builds under `cubelet.build_parallelism` 0, 2 and 4 (same seed,
+/// same heap, `DROP INDEX` + rebuild so TIDs can't differ) must give
+/// byte-identical pages. Compares contents past the 24-byte page
+/// header: `pd_lsn`/`pd_checksum` differ between builds.
 #[pg_test]
 fn am_build_parallelism_is_byte_identical_to_serial() {
     install_am_opclasses();
@@ -145,14 +132,10 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     }
 }
 
-/// Cheaper companion to the byte-identical-pages proof above: the
-/// parallel build must still be a CORRECT index, not merely a
-/// deterministic one — same recall bar as
-/// `am_build_and_scan_recall_smoke`, built at
-/// `cubelet.build_parallelism = 4` explicitly (rather than
-/// whatever this machine's `auto` resolves to) so the
-/// parallel code path is what's actually under test regardless of
-/// core count.
+/// The parallel build must also be correct: the recall bar of
+/// `am_build_and_scan_recall_smoke`, at an explicit
+/// `build_parallelism = 4` so the parallel path runs on any core
+/// count.
 #[pg_test]
 fn am_parallel_build_recall_smoke() {
     install_am_opclasses();
@@ -175,7 +158,7 @@ fn am_parallel_build_recall_smoke() {
     Spi::run("SET cubelet.build_parallelism = 4")
         .expect("force parallel build");
     // See `am_build_and_scan_recall_smoke`: tight clusters
-    // need the 0.9.0 pool.
+    // need a large pool.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (seed = 43, \

@@ -1,129 +1,57 @@
-//! `aminsert`'s body (maintenance = O(churn) by construction:
-//! aminsert = nearest-centroid append, 1–2 pages/record).
-//! Replaces the earlier stub `ERROR`.
+//! `aminsert`'s body: append the row to the list of its nearest
+//! centroid, one or two pages per record.
 //!
-//! ## Clustered (IVF) insert
-//! Assign the new tuple to the nearest centroid (the
-//! cached directory — same cache the scan path uses,
-//! `scan::cached_directory`) and encode it (RaBitQ, relative to THAT
-//! centroid; the unit vector for cosine) plus its filter value, for a
-//! filtered index — exactly what `build.rs` would have stored; append
-//! it to that list's LAST page, or extend the chain with a fresh page
-//! when the last one is full. The append is ONE GenericXLog record
-//! touching at most TWO pages (the plan's design claim, verified
-//! here: in-place append registers only the last page — delta, since
-//! the arrays sit at fixed offsets (page layout 2) and only the new
-//! record's slots change; chain extension registers the old last page
-//! — delta, only its `next_block` word changes — plus the fresh
-//! page), comfortably inside `MAX_GENERIC_XLOG_PAGES` (4).
+//! ## Clustered insert
+//! Pick the nearest centroid from the cached directory
+//! (`scan::cached_directory`), encode the vector relative to it (the
+//! unit vector for cosine) as the build would, and append it to that
+//! list's last page, or extend the chain when that page is full. One
+//! GenericXLog record touches the tail (delta: the arrays sit at
+//! fixed offsets, page layout 2) and, when extending, the fresh page:
+//! within `MAX_GENERIC_XLOG_PAGES`.
 //!
-//! **The empty-list rule (directory immutability).** A list that was
-//! empty at build time has `list_head == INVALID_BLOCK` in the
-//! centroid directory. Appending to it would mean updating the
-//! directory page — and the directory is cached per-backend with a
-//! staleness argument that rests on "the directory can only change
-//! through a full rebuild" (`cache`). Rather than invent
-//! cross-backend directory invalidation, an insert whose nearest
-//! centroid heads an empty list goes to the nearest centroid WITH a
-//! non-empty list instead. This is recall-benign: IVF assignment is
-//! approximate by construction, the record lands in a list whose
-//! centroid ranks immediately after (so probes that would find the
-//! ideal list overwhelmingly probe this one too), and the exact heap
-//! rescore fixes final ordering regardless. Empty-at-build lists
-//! simply stay empty for the life of the physical index; a REINDEX
-//! redistributes everything. (Lists never BECOME headless later: the
-//! VACUUM sweep rewrites pages in place and keeps even fully-emptied
-//! pages in the chain — `vacuum::sweep_page` — so a once-headed list
-//! keeps its head.)
+//! **Empty lists stay empty.** A list empty at build time has no head
+//! in the directory, and each backend caches the directory on the
+//! grounds that only a rebuild changes it. Such an insert goes to the
+//! nearest centroid with a non-empty list instead: assignment is
+//! approximate anyway, that centroid ranks next, and the rescore is
+//! exact. A list never loses its head (VACUUM keeps emptied pages in
+//! the chain).
 //!
-//! ## Concurrency (buffer locking discipline)
-//! The chain walk locks ONE page at a time, exclusively, and
-//! re-checks `next_block` under that lock before treating a page as
-//! the chain's tail: `next_block` only ever transitions `INVALID ->
-//! valid` (append-only chains; the sweep never unlinks pages), so a
-//! page observed mid-walk to have grown a `next` simply forwards the
-//! walk. Two backends racing to extend the same full tail serialize
-//! on that tail's exclusive lock; the loser re-reads `next` and walks
-//! into the winner's fresh page. Two backends extending DIFFERENT
-//! lists' tails serialize on the relation extension lock inside
-//! `ExtendBufferedRel` (see `buffer::Index::extend`), so each is
-//! handed a distinct fresh block. Lock ordering vs the metapage: the
-//! counter bump (below) locks block 0 alone and releases it BEFORE
-//! the chain walk begins — no path in this module
-//! (or scan/sweep, which lock one page at a time) ever holds two of
-//! these locks at once except the tail+fresh-page pair, whose fresh
-//! page is brand-new and thus unreachable by any other backend until
-//! the record commits the link.
+//! ## Concurrency
+//! The chain walk locks one page at a time, exclusively, and re-reads
+//! `next_block` under the lock before treating a page as the tail:
+//! `next_block` only goes `INVALID -> valid`, so a page that grew a
+//! `next` forwards the walk. Racing extenders of one tail serialize
+//! on its lock; extenders of different tails on the relation
+//! extension lock (`buffer::Index::extend`). The counter bump locks
+//! block 0 alone and releases it before the walk, so no path holds
+//! two page locks but tail + fresh page, which no other backend can
+//! reach yet.
 //!
-//! ## Stats staleness (the drift story)
-//! Every insert bumps `inserted_since_build` in the metapage —
-//! its own one-page GenericXLog record, deliberately ORDERED BEFORE
-//! the list append (and after all validation, so an erroring insert
-//! bumps nothing): a crash between bump and append leaves the counter
-//! one high with no record behind it, which errs conservative (a
-//! higher uncounted-inserts figure biases filtered mode selection
-//! toward mode L — exact — never away from it; see
-//! `stats::estimate_fraction`). The bump is a read-modify-write on
-//! the page bytes under the buffer's exclusive lock
-//! (`metapage::bump_inserted_on_page`), never through the
-//! cached view. **Drift bound**: the build-time stats page's
-//! per-value counts can understate a value's true count by at most
-//! `inserted_since_build` (every insert is uncounted there), so mode
-//! selection divides by `total + inserted_since_build` — the true
-//! fraction's LOWER bound — routing borderline values to mode L
-//! (recall 1.0 by construction) rather than mode H. Overstating a
-//! fraction (the direction that could cost recall by routing a
-//! genuinely-rare value to H) is impossible from insert
-//! staleness alone. **Aborted transactions overcount permanently**:
-//! GenericXLog page writes are non-transactional, so a ROLLBACK'd
-//! INSERT's bump (and its appended record — invisible to scans via
-//! the rescore's MVCC heap fetch, reclaimed by the next VACUUM sweep)
-//! survives the abort. Same conservative direction — toward L,
-//! costing time never recall — and the counter resets to zero at
-//! every `ambuild`/REINDEX, which recounts everything.
+//! ## The drift counter
+//! Every insert bumps `inserted_since_build` in its own record, after
+//! validation (an erroring insert bumps nothing) and before the
+//! append (a crash in between leaves it one high). The stats page's
+//! counts understate a value by at most this counter, so mode
+//! selection divides by `total + inserted_since_build`, a lower bound
+//! on the fraction: staleness routes towards mode L (exact), never
+//! away. GenericXLog writes are not transactional, so an aborted
+//! insert's bump (and record, invisible to scans and swept by VACUUM)
+//! stays, overcounting in the same safe direction until the next
+//! build.
 //!
-//! ## Price of the separate bump record (measured, not
-//! restructured) Keeping the bump its OWN GenericXLog record costs,
-//! per clustered insert: one extra exclusive block-0 buffer lock
-//! acquisition (brief, but every concurrent inserter serializes
-//! through it — block 0 is a cluster-wide point of contention under
-//! insert-heavy load) and one extra WAL record (a one-u32 delta plus
-//! GenericXLog/XLog record headers, ~100 bytes) on top of the
-//! append's own record — i.e. 2 WAL records/insert instead of 1. The
-//! alternative — folding the bump into the append's record (block 0 +
-//! tail [+ fresh] = at most 3 registered pages, still inside
-//! `MAX_GENERIC_XLOG_PAGES` = 4) — would halve the record count and
-//! close the crash-overcount window entirely (bump+append become
-//! atomic), at the cost of holding block 0's exclusive lock for the
-//! whole chain-append critical section instead of an instant, plus a
-//! multi-buffer lock-order proof. Deliberately DEFERRED so mode-aware
-//! `amcostestimate` and any churn-benchmark rerun can price insert
-//! overhead against this documented baseline first.
+//! Folding the bump into the append's record would close the crash
+//! window and halve the WAL records, but holds block 0 exclusively
+//! for the whole append, serializing every inserter.
 //!
-//! ## Flat (small-N bootstrap) insert, and the flat→IVF transition
-//! A flat index stores NO per-record data — its scan path reads live
-//! heap tuples directly (`scan::exact::exact_scan_all`), so an
-//! inserted row is visible to flat scans with zero index maintenance.
-//! Flat `aminsert` is therefore just the counter bump plus the
-//! TRANSITION POLICY, which for 0.5 is the honest v1 (per the funded
-//! plan): **keep appending flat and WARN advising REINDEX** once the
-//! index outgrows its threshold — never auto-rebuild inside
-//! `aminsert` (a multi-second k-means build firing mid-INSERT inside
-//! a user's transaction, taking locks they never asked for, is worse
-//! than a warning). The warning fires when `total_vectors +
-//! inserted_since_build` reaches 2x `small_n_threshold` and again at
-//! every further threshold multiple ([`should_warn_flat_growth`] —
-//! bounded spam: once per multiple, cluster-wide, since the counter
-//! is serialized under the metapage lock). Flat scans stay EXACT at
-//! any size — the cost of ignoring the warning is query latency (a
-//! full heap scan per query), never recall.
-//!
-//! ## Cost note
-//! `Rotation::new` (signs and permutations, about 6 us at 768
-//! dimensions) is rebuilt per insert, exactly as the scan path
-//! rebuilds it per scan — same accepted cost. Amortizing it across a
-//! bulk INSERT (e.g. caching it keyed by `(seed, dim)`)
-//! is a later optimization; correctness first.
+//! ## Flat index
+//! A flat index stores no records: its scan reads the heap, so an
+//! insert is only the counter bump. Past 2x `small_n_threshold` it
+//! WARNs to REINDEX ([`should_warn_flat_growth`]) instead of building
+//! inside the user's `INSERT` (seconds of k-means, unasked-for
+//! locks). A flat scan stays exact at any size; ignoring the warning
+//! costs latency, never recall.
 
 #![forbid(unsafe_code)]
 
@@ -141,12 +69,9 @@ use super::{
     scan,
 };
 
-/// `aminsert` (see module docstring). `decode` reads the
-/// row's vector and filter value (`None` for NULL or no filter
-/// column); it runs only for a clustered index, so a flat insert
-/// never detoasts. The vector is already known non-NULL
-/// (`am::aminsert` skips NULL vectors before routing here, mirroring
-/// the build's collect callback).
+/// `aminsert` (module docs). `decode` reads the row's vector and
+/// filter value; it runs only for a clustered index, so a flat insert
+/// never detoasts. `am::aminsert` has skipped NULL vectors.
 pub(crate) fn insert_row(
     idx: Index,
     decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
@@ -154,8 +79,7 @@ pub(crate) fn insert_row(
     meta: &MetaPage,
 ) {
     if meta.is_flat {
-        // Flat mode's whole insert IS the counter bump (module
-        // docstring) — nothing to validate first.
+        // A flat insert is the counter bump alone.
         let effective_total = bump_inserted_count(idx, meta);
         if should_warn_flat_growth(
             effective_total,
@@ -172,25 +96,15 @@ pub(crate) fn insert_row(
                 effective_total,
             );
         }
-        // A flat index stores no per-record data at all — the
-        // heap scan path sees the new row with no
-        // index write (module docstring).
+        // The heap scan sees the row without an index write.
         return;
     }
 
-    // Everything fallible/derivable runs BEFORE the counter bump:
-    // a validation ERROR after the bump would leave a
-    // permanent +1 behind (GenericXLog writes are
-    // non-transactional — see the module docstring's
-    // overcount note), so raise before touching any page.
-    // The bump still strictly precedes the APPEND, which
-    // is the ordering the staleness bound actually needs.
+    // Anything that can fail runs before the bump: the bump is not
+    // transactional, so a later error would leave a permanent +1.
     let (vector, filter) = decode();
-    // Defensive dim check, mirroring the scan path's check: the
-    // column's typmod already enforces this for any column
-    // ambuild accepted (it requires a declared
-    // vector(n)), but the page math below would silently
-    // mis-size on a mismatch, so check loudly.
+    // The typmod enforces the dimension, but the page math would
+    // mis-size silently on a mismatch.
     if vector.len() != meta.dim as usize {
         crate::errors::bad_data(format!(
             "pg_cubelet: different vector dimensions {} and {}",
@@ -217,8 +131,7 @@ pub(crate) fn insert_row(
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
 
-    // Nearest centroid WITH a non-empty list (the empty-list rule
-    // — module docstring).
+    // Nearest centroid with a non-empty list (module docs).
     let directory = scan::cached_directory(idx, meta);
     let mut best: Option<(usize, pg_sys::BlockNumber, f32)> = None;
     for i in 0..directory.n_entries() {
@@ -231,22 +144,17 @@ pub(crate) fn insert_row(
             &vector,
             directory.centroid(i),
         );
-        // `total_cmp` ordering (same reasoning as
-        // `kmeans::nearest_centroid`): a NaN distance (finite
-        // inputs can overflow to Inf - Inf) must neither win the
-        // assignment (bare `<` would let a first-slot NaN stick,
-        // since nothing compares less than it) nor panic the
-        // INSERT.
+        // `total_cmp`: a NaN distance (Inf - Inf from finite inputs)
+        // must not win the assignment (nothing compares less than it)
+        // or panic.
         if best.is_none_or(|(_, _, d)| {
             dist.total_cmp(&d) == std::cmp::Ordering::Less
         }) {
             best = Some((i, head, dist));
         }
     }
-    // Unreachable for any real clustered build: k-means only
-    // produces centroids from actual data, so at least
-    // one list is non-empty, and the sweep never removes
-    // a chain (module docstring).
+    // k-means centroids come from data, so some list is non-empty,
+    // and no chain is ever removed.
     let Some((entry, head, _)) = best else {
         // internal
         error!(
@@ -255,9 +163,8 @@ pub(crate) fn insert_row(
         );
     };
 
-    // The code is relative to the centroid of the list the record
-    // lands in; a cosine index encodes the unit vector,
-    // as the build does.
+    // Encoded relative to its list's centroid; the unit vector for
+    // cosine, as the build.
     let rotation = Rotation::new(meta.seed, meta.dim as usize);
     let mut unit = Vec::new();
     let x: &[f32] = if meta.metric == Metric::Cosine {
@@ -280,8 +187,7 @@ pub(crate) fn insert_row(
         fnull,
     };
 
-    // Counter bump — after validation, before the append (module
-    // docstring's staleness ordering).
+    // After validation, before the append (module docs).
     bump_inserted_count(idx, meta);
 
     append_to_chain(
@@ -293,13 +199,8 @@ pub(crate) fn insert_row(
     );
 }
 
-/// Bumps `inserted_since_build` on block 0 through its own one-page
-/// GenericXLog record (delta mode — only one word changes) and
-/// returns `total_vectors + new_count`, the effective row-count
-/// estimate the flat-mode transition warning compares against.
-/// `meta.total_vectors` is build-frozen and safe to read from the
-/// cached view; the counter itself is read-modify-written on the page
-/// under the exclusive buffer lock.
+/// Bumps `inserted_since_build` in its own one-page record and
+/// returns `total_vectors` + the new count for the flat warning.
 fn bump_inserted_count(
     index: Index,
     meta: &MetaPage,
@@ -325,12 +226,9 @@ fn bump_inserted_count(
     meta.total_vectors as u64 + new_count as u64
 }
 
-/// The flat→IVF transition warning's trigger (module docstring):
-/// fires at exactly 2x `small_n_threshold` effective rows and at
-/// every further threshold multiple — each specific count value
-/// occurs exactly once cluster-wide (the counter is serialized under
-/// the metapage buffer lock), so each multiple warns exactly once.
-/// Pure function, unit-tested below.
+/// Whether the flat warning fires: at 2x `small_n_threshold` rows and
+/// each further multiple. The counter is serialized under the
+/// metapage lock, so each multiple warns once.
 fn should_warn_flat_growth(
     effective_total: u64,
     small_n_threshold: u32,
@@ -341,12 +239,9 @@ fn should_warn_flat_growth(
         && effective_total.is_multiple_of(threshold)
 }
 
-/// Walks `head`'s chain to the current tail and appends one record
-/// there — in place if the tail has room (one page, delta: the
-/// record's slots), else by extending the chain (two pages, one
-/// record: the old tail's `next_block` word — delta — plus the fresh
-/// `Index::extend` page). See the module docstring's concurrency
-/// section for the locking discipline.
+/// Walks `head`'s chain to its tail and appends one record: in place
+/// (one page) or by extending the chain (two pages, one record). See
+/// the module docs on locking.
 fn append_to_chain(
     index: Index,
     head: pg_sys::BlockNumber,
@@ -360,10 +255,8 @@ fn append_to_chain(
     let mut hops = 0u64;
     let mut block = head;
     loop {
-        // Same rationale as `scan::ivf::scan_list`'s identical guard
-        // — a corrupt/cyclic chain must ERROR here, not hold
-        // this record's exclusive page locks in an
-        // uninterruptible spin.
+        // A corrupt, cyclic chain must raise, not spin holding page
+        // locks.
         pgrx::check_for_interrupts();
         hops += 1;
         if hops > max_hops {
@@ -389,9 +282,8 @@ fn append_to_chain(
                 )
             }
         };
-        // Re-checked under the exclusive lock — a concurrent extender
-        // may have linked a fresh tail since this walk read the
-        // previous page (next_block only ever goes INVALID -> valid).
+        // Under the lock: a concurrent extender may have linked a new
+        // tail.
         let next_block = list_page.next_block;
         if next_block != INVALID_BLOCK {
             block = next_block;
@@ -400,11 +292,10 @@ fn append_to_chain(
         let n = list_page.n;
 
         if n > 0 && n < capacity {
-            // In-place append: the arrays sit at fixed offsets (page
-            // layout 2), so only the new record's slots and the count
-            // change: a delta record, not a page image. The slots
-            // must lie below `pd_lower`: generic WAL zeroes the hole
-            // above it, which would drop the record with no error.
+            // In place: only the new slots and the count change, a
+            // delta record. They must lie below `pd_lower`: generic
+            // WAL zeroes the hole above it, which would drop the
+            // record silently.
             let lower = tail.lower();
             let needed =
                 pages::CONTENTS_OFFSET + geometry.layout(n + 1).end;
@@ -439,9 +330,8 @@ fn append_to_chain(
         }
 
         if n < capacity {
-            // An empty tail (VACUUM emptied it): its arrays are not
-            // laid out yet, so write the page whole, as
-            // `vacuum::sweep_page`'s compaction rewrite does.
+            // A tail VACUUM emptied has no array layout yet: write it
+            // whole.
             let mut appended = ListBody::with_capacity(
                 has_filter,
                 code_bytes,
@@ -456,26 +346,17 @@ fn append_to_chain(
             return;
         }
 
-        // Tail is full: extend the chain. The fresh page is allocated
-        // while still holding the tail's exclusive lock, so the link
-        // (tail.next = fresh) and the fresh page's contents commit as
-        // ONE record — a concurrent walker can never observe the link
-        // without the linked page's contents (GenericXLogFinish
-        // applies both working copies before releasing anything).
+        // Tail full: extend. The fresh page is allocated under the
+        // tail's lock so the link and the fresh contents commit as
+        // one record; no walker sees one without the other.
         //
-        // `Index::extend` takes the relation extension lock around
-        // the block-number assignment: `aminsert` runs under
-        // RowExclusiveLock, so two backends extending DIFFERENT
-        // lists' full tails could otherwise both compute the same new
-        // block number, one full-image `PageInit` erasing the other's
-        // just-committed record and both tails linking the same block
-        // — cross-linked chains. Holding the TAIL's buffer lock while
-        // acquiring the extension lock is nbtree's own `_bt_split` ->
-        // `_bt_allocbuf` pattern and cannot deadlock here: an
-        // extension-lock holder only ever touches its own fresh
-        // (unshared) buffer, never another backend's tail.
-        // The link word must lie below `pd_lower` (generic WAL
-        // zeroes the hole above it).
+        // `Index::extend` takes the extension lock: under
+        // `aminsert`'s RowExclusiveLock two backends extending
+        // different tails could otherwise get the same block and
+        // cross-link the chains. Taking it while holding the tail is
+        // nbtree's `_bt_split` pattern; it cannot deadlock, since the
+        // holder touches only its own fresh page. The link word must
+        // lie below `pd_lower`.
         let lower = tail.lower();
         if lower < pages::CONTENTS_OFFSET + 4 {
             drop(tail);
@@ -495,7 +376,7 @@ fn append_to_chain(
             index,
             [(&mut tail, Image::Delta), (&mut fresh, Image::Full)],
             |[tail, fresh]| {
-                // The old tail: only its next_block word changes.
+                // Only the old tail's `next_block` changes.
                 tail.contents_mut()[..4]
                     .copy_from_slice(&fresh_block.to_le_bytes());
                 fresh.write_body(&body);

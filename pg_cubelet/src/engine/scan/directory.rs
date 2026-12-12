@@ -117,14 +117,8 @@ pub(crate) fn cached_directory(
     directory
 }
 
-/// TEST-ONLY (`#[cfg(feature = "pg_test")]` — never in a release
-/// build): overwrites directory page `block`'s on-page `n_entries`
-/// header field directly, bypassing every code path that would
-/// otherwise validate it — crafts the exact corruption
-/// [`cached_directory`]'s own bounds checks exist to catch, the same
-/// "poke raw page bytes, then invalidate relcache" technique
-/// `build::test_overwrite_directory_entry` already uses for a
-/// different field of the same page kind.
+/// Test-only: overwrites directory page `block`'s `n_entries`, the
+/// corruption [`cached_directory`]'s bounds checks catch.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_corrupt_directory_n_entries(
     index: Index,

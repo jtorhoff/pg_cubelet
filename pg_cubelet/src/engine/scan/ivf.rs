@@ -186,17 +186,13 @@ pub(crate) fn kernel_for_scan() -> Kernel {
     kernel
 }
 
-/// Walks one list's page chain and hands each page to
-/// [`blockscan::scan_page`], which scores its blocks against the
-/// query prepared for this list (`scoring`, from [`Scorer::scoring`]
-/// after [`Scorer::prepare`]) and admits what `buf` takes.
+/// Walks one list's chain, handing each page to
+/// [`blockscan::scan_page`] to score against the prepared list.
 ///
-/// `filter` is mode H's in-loop intersection (`scan` module docs):
-/// the inclusive range of the pushed key; a record whose stored
-/// filter value is NULL or outside it is skipped BEFORE it is scored
-/// (a block none of whose records passes is not scored at all). When
-/// `None`, the filter arrays are never read (an unfiltered scan pays
-/// nothing for them, whether or not they exist).
+/// `filter` is mode H's pushed key range: a record whose filter value
+/// is NULL or outside it is skipped before scoring (a block with no
+/// passing record is not scored). `None` never reads the filter
+/// arrays.
 fn scan_list(
     index: Index,
     head_block: pg_sys::BlockNumber,
@@ -222,12 +218,8 @@ fn scan_list(
     let mut hops = 0u64;
     let mut block = head_block;
     while block != INVALID_BLOCK {
-        // A corrupt/cyclic chain must ERROR, not spin the backend
-        // forever inside an uninterruptible loop —
-        // `check_for_interrupts()` keeps a long (bounded, but
-        // possibly slow against a huge index) walk cancellable, and
-        // the hop count itself is the hard backstop for an
-        // actually-cyclic chain.
+        // Cancellable during a long walk; the hop count stops a
+        // cyclic chain.
         pgrx::check_for_interrupts();
         hops += 1;
         if hops > max_hops {
@@ -261,8 +253,7 @@ fn scan_list(
 pub(crate) fn tid_of(
     (block, offset): (u32, u16)
 ) -> pg_sys::ItemPointerData {
-    // `ItemPointerSet`'s stores (pgrx 0.20 dropped
-    // `item_pointer_set_all`).
+    // `ItemPointerSet`'s stores.
     pg_sys::ItemPointerData {
         ip_blkid: pg_sys::BlockIdData {
             bi_hi: (block >> 16) as u16,
@@ -272,9 +263,8 @@ pub(crate) fn tid_of(
     }
 }
 
-/// Exact-rescores `tids` from the heap (visibility check included — a
-/// vanished tuple just drops out) and returns them sorted by true
-/// distance.
+/// Rescores `tids` exactly from the heap (an invisible tuple drops
+/// out), sorted by distance.
 pub(super) fn rescore_and_sort(
     heap: Heap,
     meta: &MetaPage,
@@ -299,9 +289,7 @@ pub(super) fn rescore_and_sort(
     }
     drop(fetch);
 
-    // See `exact_scan_all`'s own comment: `total_cmp`, never
-    // `partial_cmp().expect(...)` — a NaN exact distance sorts
-    // last, not an aborted scan.
+    // `total_cmp`: a NaN distance sorts last instead of aborting.
     rescored.sort_by(|a, b| a.1.total_cmp(&b.1));
     rescored
 }
@@ -448,18 +436,10 @@ impl IvfCont {
 
         let directory = cached_directory(index, meta);
 
-        // Score ALL centroids exactly — cheap: n_lists is O(sqrt(row
-        // count)), never the full dataset. Empty lists (`list_head ==
-        // INVALID_BLOCK`, from build-time k-means leaving a centroid
-        // memberless) are filtered out BEFORE ranking: they used to
-        // be ranked and could consume `take(nprobe)` slots while
-        // contributing zero candidates — at nprobe=1 an empty list
-        // whose centroid happened to rank first would eat the entire
-        // probe budget and return NOTHING. Filtering first means
-        // every probe slot goes to a list that actually holds records
-        // — strictly better coverage at identical cost. (`nprobe`
-        // itself stays a fraction of the TOTAL directory size, so the
-        // probed FRACTION of real data can only grow.)
+        // Score every centroid (`n_lists` is about `sqrt(rows)`).
+        // Empty lists go before ranking: a probe slot spent on one
+        // returns nothing, and at `nprobe = 1` would return no rows
+        // at all.
         let mut ranked_lists: Vec<(usize, f32)> = (0..directory
             .n_entries())
             .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
@@ -474,9 +454,7 @@ impl IvfCont {
                 )
             })
             .collect();
-        // `total_cmp` (see `exact_scan_all`'s comment): a NaN
-        // centroid distance ranks that centroid last for probing
-        // rather than aborting the scan outright.
+        // `total_cmp`: a NaN centroid distance ranks last.
         ranked_lists.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         let nprobe = effective_nprobe(

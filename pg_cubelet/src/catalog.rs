@@ -1,12 +1,8 @@
 //! Catalog lookups shared by the access method,
-//! `cubelet.create_index` and the maintenance surface, through the
-//! syscache wrappers in `pg.rs`; only [`extension_version`] queries
-//! over SPI (pg17 has no `pg_extension` syscache, and `extversion`
-//! is a varlena field). Every identifier this
-//! module hands back (schema/table/column names) came straight out of
-//! `pg_catalog`, so callers may safely splice it into a dynamic SQL
-//! string via `pgrx::spi::quote_identifier`/
-//! `quote_qualified_identifier`.
+//! `cubelet.create_index` and the maintenance surface, through
+//! `pg.rs`'s syscache wrappers; only [`extension_version`] uses SPI
+//! (pg17 has no `pg_extension` syscache). Identifiers returned come
+//! from `pg_catalog`, safe to splice into SQL via `quote_identifier`.
 
 #![forbid(unsafe_code)]
 
@@ -43,13 +39,9 @@ pub(crate) fn pgvector_namespace() -> Result<String, String> {
         })
 }
 
-/// The installed version of extension `name` in the connected
-/// database (from `pg_extension.extversion`), or `None` if it isn't
-/// installed there at all. Used by the background worker
-/// (`worker.rs`) both to skip a database that never got `CREATE
-/// EXTENSION pg_cubelet` and to detect version skew between a
-/// preloaded `.so` and a since-`ALTER EXTENSION UPDATE`d installed
-/// version.
+/// The installed version of extension `name` in this database, `None`
+/// if not installed: the worker skips such databases and detects skew
+/// against the preloaded library.
 pub(crate) fn extension_version(name: &str) -> Option<String> {
     Spi::get_one_with_args::<String>(
         r#"
@@ -121,12 +113,8 @@ pub(crate) fn vector_dimension(
         .typmod
 }
 
-/// The opclass name attached to `index_relid`'s first (and, for
-/// `pg_cubelet` access-method indexes, only) key column — used by
-/// `build_checks::check` to derive the metric from the exact opclass
-/// the `CREATE INDEX ... USING cubelet (col <opclass>)` statement
-/// specified, keyed by the index's own oid, so it's unambiguous for
-/// the one index `ambuild` is actually building.
+/// The opclass of `index_relid`'s first key column, keyed by the
+/// index's oid so it is the one `ambuild` is building.
 pub(crate) fn index_first_opclass_name(
     index_relid: pg_sys::Oid
 ) -> Option<String> {

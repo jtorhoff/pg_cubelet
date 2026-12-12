@@ -43,11 +43,9 @@ fn forced_scan_mode() -> Option<ScanMode> {
     })
 }
 
-/// The mode decision (`scan` module docs): forced mode if set, else
-/// the stats sketch's estimated qualifying fraction vs
-/// `cubelet.mode_l_threshold`. Always logs the decision at DEBUG1 so
-/// a plan run under `client_min_messages = debug1` shows which mode
-/// served it.
+/// The mode decision (`scan` module docs): the forced mode if set,
+/// else the estimated fraction against `cubelet.mode_l_threshold`.
+/// Logged at DEBUG1.
 pub(super) fn choose_filtered_mode(
     index: Index,
     meta: &MetaPage,
@@ -98,14 +96,9 @@ fn estimate_fraction(
         // unselective, the mode that degrades gracefully.
         1.0
     } else if let Some(value) = point {
-        // The CURRENT on-disk insert counter, not the cached
-        // copy — a long-lived backend's cache never learns
-        // about other backends' (or its own) inserts, and the
-        // staleness correction must be monotone in the true
-        // insert count to keep its toward-mode-L
-        // guarantee (`stats.rs`'s insert-staleness bound). One extra
-        // buffered block-0 read per FILTERED scan only, alongside the
-        // stats-page read this branch already pays.
+        // The on-disk insert counter, not the cached copy (which
+        // never sees inserts): the staleness correction must track
+        // the true count to keep biasing toward mode L (`stats.rs`).
         let inserted = metapage::read_inserted_count_fresh(index);
         stats::read(index, meta.stats_start)
             .estimate_fraction(value, inserted)

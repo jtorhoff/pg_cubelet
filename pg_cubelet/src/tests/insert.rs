@@ -24,13 +24,10 @@ fn meta_inserted_since_build(index: &str) -> i64 {
     .expect("not null")
 }
 
-/// Insert-then-scan recall on a CLUSTERED (IVF) index: inserted
-/// rows must appear in index scans, correctly ranked (exact
-/// heap rescore makes ranking exact by construction for any
-/// candidate the probe reaches; the tight-cluster fixture
-/// guarantees an inserted row's own list is probed for a
-/// query at its own vector). Also asserts the stats-staleness
-/// counter advanced by exactly the inserted row count.
+/// Inserted rows appear in scans of a clustered index, ranked exactly
+/// (the tight clusters guarantee a row's own list is probed for its
+/// own vector), and the staleness counter advances by the inserted
+/// count.
 #[pg_test]
 fn am_insert_then_scan_finds_inserted_rows() {
     install_am_opclasses();
@@ -164,14 +161,11 @@ fn am_insert_null_vector_skipped() {
     assert_eq!(top1, vec![1], "scans unaffected by the NULL insert");
 }
 
-/// Flat-mode insert (the honest v1 transition policy): a flat
-/// index stores no per-record data, so inserted rows appear
-/// in (exact) flat scans with zero index maintenance; the
-/// counter still advances, and REINDEX past the threshold
-/// converts to the clustered engine with the counter reset.
-/// (The 2x-threshold WARNING's trigger arithmetic is
-/// unit-tested in `engine::insert::tests` — warnings aren't
-/// capturable from a `#[pg_test]`.)
+/// Flat-mode insert: a flat index stores nothing per record, so
+/// inserted rows appear in flat scans; the counter advances, and a
+/// REINDEX past the threshold builds clustered with the counter
+/// reset. (The WARNING's arithmetic is unit-tested in
+/// `engine::insert`: warnings can't be captured here.)
 #[pg_test]
 fn am_insert_flat_mode_and_reindex_transition() {
     install_am_opclasses();
@@ -664,21 +658,14 @@ fn am_insert_staleness_biases_mode_selection_toward_l() {
     );
 }
 
-/// Empty-list handling, both halves: (1) `ivf_scan` filters empty
-/// lists BEFORE `take(nprobe)`, so a probe slot is never wasted
-/// on a list with no records — pre-fix, an empty list whose
-/// centroid ranked strictly first would eat the whole budget at
-/// nprobe=1 and return NOTHING; (2) `insert_row` redirects an
-/// insert whose nearest centroid heads an empty list to the
-/// nearest NON-empty list, and the redirected record is findable.
-/// The empty-list state is synthesized via
-/// `build::test_overwrite_directory_entry` (directory surgery):
-/// k-means only leaves a centroid memberless on
-/// degenerate/tie-heavy inputs, and ties rank the non-empty twin
-/// first — no black-box fixture makes the empty entry STRICTLY
-/// nearest deterministically. The surgery orphans entry 1's
-/// former records, so every assertion below queries near the
-/// synthetic centroid only.
+/// Empty lists, both halves: (1) `ivf_scan` drops empty lists before
+/// `take(nprobe)`, so at nprobe = 1 an empty list ranked first
+/// doesn't return nothing; (2) `insert_row` redirects an insert whose
+/// nearest centroid heads an empty list to the nearest non-empty one,
+/// where it is found. The empty list is made by directory surgery
+/// (`build::test_overwrite_directory_entry`): no fixture makes one
+/// strictly nearest deterministically. The surgery orphans entry 1's
+/// records, so the assertions query near the synthetic centroid only.
 #[pg_test]
 fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
     install_am_opclasses();
@@ -730,8 +717,7 @@ fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
 
     // nprobe = 1 (ceil(0.0001 * 2) = 1): the single probe slot
     // must go to a NON-empty list even though the empty
-    // entry ranks strictly first for a query at Q —
-    // pre-fix this returned zero rows.
+    // entry ranks strictly first for a query at Q.
     Spi::run("SET cubelet.scan_fraction = 0.0001")
         .expect("nprobe = 1");
     let hits = nearest_ids(table, &q, 5, false);

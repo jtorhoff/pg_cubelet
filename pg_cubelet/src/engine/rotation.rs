@@ -60,9 +60,8 @@ const BLOCK_SCALE: f32 = 0.125;
 /// `D`: code width, estimator dimension and the `D - 1` of the error
 /// bound. The dimension padded up to a whole 64-block and to at least
 /// [`MIN_CODE_BITS`]: the estimator's error shrinks with `sqrt(D)`
-/// whatever the dimension of the data (the padding is zeros, which
-/// the rotation spreads), so a column of 64 or 24 dimensions would
-/// rank worse than 0.9.0's 512-bit sketch on a 64-bit code.
+/// whatever the data's dimension (the zero padding is spread by the
+/// rotation), so a 64-bit code would rank poorly.
 pub(crate) fn padded_dim(d: usize) -> usize {
     (d.div_ceil(BLOCK) * BLOCK).max(MIN_CODE_BITS)
 }
