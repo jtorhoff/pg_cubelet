@@ -49,7 +49,8 @@ mod layout;
 
 pub(crate) use self::layout::{FORMAT_OFFSET, counter_offset};
 use self::layout::{
-    META_TAG, MetaPageRaw, PAYLOAD_LEN, Payload, tag_of, word_at,
+    META_TAG, MetaPageRaw, PAYLOAD_LEN, PG_PINECONE_TAGS, Payload,
+    tag_of, word_at,
 };
 
 /// The metric byte, raised as a corrupt index when no build wrote it.
@@ -77,52 +78,65 @@ pub(crate) const FORMAT_VERSION: u32 = 3;
 /// (module docs): the second byte of the format word.
 pub(crate) const LAYOUT_VERSION: u32 = 2;
 
-/// What the format word of block 0 says: the format version and,
-/// within it, the list page layout.
+/// What block 0 says: its layout tag, and from the format word the
+/// format version and, within it, the list page layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stored {
+    pub(crate) tag: u32,
     pub(crate) format: u32,
     pub(crate) layout: u32,
 }
 
 impl Stored {
     pub(crate) const CURRENT: Stored = Stored {
+        tag: META_TAG,
         format: FORMAT_VERSION,
         layout: LAYOUT_VERSION,
     };
 
-    /// The low byte is the format, the next the layout. A word above
-    /// 16 bits is none this build wrote: it reads as that format
-    /// number, which is newer than any this build knows.
-    pub(crate) fn from_word(word: u32) -> Stored {
+    /// The low byte of `word` is the format, the next the layout. A
+    /// word above 16 bits is none this build wrote: it reads as that
+    /// format number, which is newer than any this build knows.
+    pub(crate) fn from_word(
+        tag: u32,
+        word: u32,
+    ) -> Stored {
         if word > 0xFFFF {
             Stored {
+                tag,
                 format: word,
                 layout: 0,
             }
         } else {
             Stored {
+                tag,
                 format: word & 0xFF,
                 layout: word >> 8,
             }
         }
     }
 
+    /// A pg_pinecone metapage ([`PG_PINECONE_TAGS`]).
+    pub(crate) fn is_pg_pinecone(self) -> bool {
+        PG_PINECONE_TAGS.contains(&self.tag)
+    }
+
     pub(crate) fn word(self) -> u32 {
         self.format | self.layout << 8
     }
 
-    /// Older than this build reads: an older format, or the format's
-    /// own older page layout.
+    /// Older than this build reads: a pg_pinecone metapage, an older
+    /// format, or the format's own older page layout.
     pub(crate) fn is_older(self) -> bool {
-        self.format < FORMAT_VERSION
+        self.is_pg_pinecone()
+            || self.format < FORMAT_VERSION
             || (self.format == FORMAT_VERSION
                 && self.layout < LAYOUT_VERSION)
     }
 
     /// Newer than this build reads.
     pub(crate) fn is_newer(self) -> bool {
-        self.format > FORMAT_VERSION
+        !self.is_pg_pinecone() && self.format > FORMAT_VERSION
             || (self.format == FORMAT_VERSION
                 && self.layout > LAYOUT_VERSION)
     }
@@ -150,8 +164,10 @@ pub(crate) struct MetaPage {
     pub(crate) heap_attnum: i16,
     pub(crate) dim: u32,
     pub(crate) n_lists: u32,
-    /// The index's on-disk format as read; a writer's value is
-    /// ignored: every build stamps [`FORMAT_VERSION`].
+    /// Block 0's layout tag, format and page layout as read; a
+    /// writer's values are ignored: every build stamps
+    /// [`Stored::CURRENT`].
+    pub(crate) tag: u32,
     pub(crate) format: u32,
     /// The list page layout within the format (the format word's
     /// second byte; module docs).
@@ -214,6 +230,7 @@ impl MetaPage {
 
     pub(crate) fn stored(&self) -> Stored {
         Stored {
+            tag: self.tag,
             format: self.format,
             layout: self.layout,
         }
@@ -436,7 +453,14 @@ pub(crate) fn read(index: Index) -> MetaPage {
         // A newer format is refused before any other field is
         // interpreted.
         let stored = stored_of(&payload, version)
-            .unwrap_or(Stored::from_word(0));
+            .unwrap_or(Stored::from_word(version, 0));
+        // A pg_pinecone page is read for no field: it only needs a
+        // REINDEX.
+        if stored.is_pg_pinecone() {
+            let meta = needing_reindex(stored);
+            super::cache::put_meta(index, meta);
+            return meta;
+        }
         let format = stored.format;
         if format > FORMAT_VERSION {
             refuse_format(index, stored);
@@ -458,6 +482,7 @@ pub(crate) fn read(index: Index) -> MetaPage {
                     target_recall,
                 ) = unpack_calibration(calibration);
                 MetaPage {
+                    tag: META_TAG,
                     metric: metric_of(index, raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
@@ -612,18 +637,50 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
     None
 }
 
-/// The format and page layout of a metapage whose layout tag is `tag`
-/// and payload `payload` ([`Stored::from_word`]). `None` for a tag
-/// this build does not know.
+/// What a metapage whose layout tag is `tag` and payload `payload`
+/// stores ([`Stored::from_word`]; pg_pinecone's layouts kept the
+/// format word at the same offset). `None` for a tag this build does
+/// not know.
 fn stored_of(
     payload: &Payload,
     tag: u32,
 ) -> Option<Stored> {
-    match tag {
-        META_TAG => {
-            Some(Stored::from_word(word_at(payload, FORMAT_OFFSET)))
-        }
-        _ => None,
+    (tag == META_TAG || PG_PINECONE_TAGS.contains(&tag)).then(|| {
+        Stored::from_word(tag, word_at(payload, FORMAT_OFFSET))
+    })
+}
+
+/// What [`read`] returns for a pg_pinecone metapage: `stored`, and
+/// no field of the page, which this build does not decode.
+fn needing_reindex(stored: Stored) -> MetaPage {
+    MetaPage {
+        tag: stored.tag,
+        metric: Metric::L2,
+        is_flat: true,
+        heap_attnum: 0,
+        dim: 0,
+        n_lists: 0,
+        format: stored.format,
+        layout: stored.layout,
+        rotation_rounds: 0,
+        bq_bits: 0,
+        code_bits: 0,
+        rescore_multiplier: 0,
+        small_n_threshold: 0,
+        calib_nprobe: 0,
+        calib_pool: 0,
+        calib_samples: 0,
+        calib_reached: false,
+        calib_recall: 0.0,
+        calib_queries: QueriesSource::Rows,
+        target_recall: 0.0,
+        total_vectors: 0,
+        seed: 0,
+        centroid_dir_start: INVALID_BLOCK,
+        filter_kind: FilterKind::None,
+        filter_heap_attnum: 0,
+        stats_start: INVALID_BLOCK,
+        inserted_since_build: 0,
     }
 }
 
@@ -669,7 +726,13 @@ pub(crate) fn old_format_message(
     name: &str,
     stored: Stored,
 ) -> String {
-    if stored.format < FORMAT_VERSION {
+    if stored.is_pg_pinecone() {
+        format!(
+            "pg_cubelet index '{name}' has pg_pinecone's metapage \
+             layout {} (this build reads {META_TAG}): REINDEX it",
+            stored.tag
+        )
+    } else if stored.format < FORMAT_VERSION {
         format!(
             "pg_cubelet index '{name}' has format version {} (this \
              build reads {FORMAT_VERSION}): REINDEX it",
@@ -1104,10 +1167,38 @@ mod tests {
         }
     }
 
-    /// pg_pinecone's tags 2 and 3 are unknown, like any other.
+    /// pg_pinecone's tags 2 and 3 read as older whatever their
+    /// format word says, never as newer.
+    #[test]
+    fn a_pg_pinecone_tag_reads_as_needing_a_reindex() {
+        for tag in PG_PINECONE_TAGS {
+            for word in [0, 3, 0x103, Stored::CURRENT.word(), 4] {
+                let stored = stored_of(&payload(tag, word), tag)
+                    .expect("a pg_pinecone tag is known");
+                assert!(
+                    stored.is_older() && !stored.is_newer(),
+                    "{stored:?}"
+                );
+                assert!(needing_reindex(stored).needs_reindex());
+                assert!(!describe_format(Some(stored)).1);
+            }
+        }
+        assert_eq!(
+            old_format_message(
+                "docs_idx",
+                Stored {
+                    tag: 3,
+                    ..Stored::CURRENT
+                }
+            ),
+            "pg_cubelet index 'docs_idx' has pg_pinecone's metapage \
+             layout 3 (this build reads 4): REINDEX it"
+        );
+    }
+
     #[test]
     fn an_unknown_tag_has_no_format() {
-        for tag in [0, 1, 2, 3, 5, u32::MAX] {
+        for tag in [0, 1, 5, u32::MAX] {
             let page = payload(tag, 2);
             assert_eq!(format_of(&page, tag), None);
         }
@@ -1122,7 +1213,11 @@ mod tests {
         format: u32,
         layout: u32,
     ) -> Stored {
-        Stored { format, layout }
+        Stored {
+            tag: META_TAG,
+            format,
+            layout,
+        }
     }
 
     #[test]
@@ -1147,7 +1242,7 @@ mod tests {
             (u32::MAX, u32::MAX, 0),
         ] {
             assert_eq!(
-                Stored::from_word(word),
+                Stored::from_word(META_TAG, word),
                 at(format, layout),
                 "{word:#x}"
             );
@@ -1155,7 +1250,10 @@ mod tests {
         for stored in
             [Stored::CURRENT, at(3, 0), at(3, 1), at(2, 0), at(3, 3)]
         {
-            assert_eq!(Stored::from_word(stored.word()), stored);
+            assert_eq!(
+                Stored::from_word(META_TAG, stored.word()),
+                stored
+            );
         }
     }
 
@@ -1399,6 +1497,7 @@ mod tests {
     ) -> MetaPage {
         let (rotation_rounds, bq_bits, code_bits) = native_codec(dim);
         MetaPage {
+            tag: META_TAG,
             metric: Metric::L2,
             is_flat: false,
             heap_attnum: 1,

@@ -355,7 +355,11 @@ fn require_readable(
         .hint(format!(
             "check the index still exists: SELECT \
              '{}'::pg_catalog.regclass",
-            idx.name()
+            pgrx::spi::quote_qualified_identifier(
+                idx.namespace(),
+                idx.name()
+            )
+            .replace('\'', "''")
         ))
         .raise()
     };

@@ -307,9 +307,12 @@ format change:
   rows, `index_drift`, `schedule_maintenance` and `maintenance_status()` with SQLSTATE 55000, `... (this
   build reads up to 3): REINDEX it`; `index_format` still answers (`readable = false`; `format_version` is
   `NULL` for a block 0 it does not know), and `REINDEX` repairs it.
-- **A metapage of another layout** (pg_pinecone's, or a corrupt block 0) fails every scan and insert with
-  SQLSTATE 55000, `pg_cubelet: index metapage has unknown version N`, before any field is read;
-  `index_format` answers `(NULL, false)` and `REINDEX` repairs it.
+- **An index pg_pinecone built** (its metapage layout, tag 2 or 3) is treated like one of an older format,
+  without reading any other field of it: `pg_cubelet index '...' has pg_pinecone's metapage layout 3 (this
+  build reads 4): REINDEX it`, and `reindex_native_indexes()` rebuilds it.
+- **A block 0 of no known layout** (a corrupt one) fails every scan and insert with SQLSTATE 55000,
+  `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
+  repairs it.
 
 ## `cubelet.doctor()`
 
@@ -342,7 +345,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 22004 | `<function>: <arg> must not be NULL` / `<arg>[N] is NULL` | A required argument (or array element) was `NULL`. | Pass a non-`NULL` value, or omit the argument to use its default. |
 | 22023, 0A000 | `pg_cubelet: the pg_cubelet access method supports one vector column plus at most one filter column` | `CREATE INDEX ... USING cubelet` named more than one filter column, or an expression. | Index one vector column, optionally with one plain filter column. |
 | 42804 | `pg_cubelet: column "..." of ... has type ..., not vector` | The indexed column isn't `vector`. | Index a `vector` column. |
-| 54000 | `pg_cubelet: pg_cubelet supports at most N dimensions (a centroid must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap. | Reduce the dimension (pgvector's hnsw stops at 2,000 dimensions too). |
+| 54000 | `pg_cubelet: an index supports at most N dimensions (a centroid must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap. | Reduce the dimension (pgvector's hnsw stops at 2,000 dimensions too). |
 | 22023 | `unrecognized parameter "k_bits"` | `CREATE INDEX ... USING cubelet WITH (k_bits = ...)`: pg_pinecone's `k_bits` reloption is gone (it did nothing since 0.10). | Drop `k_bits` from the `WITH` clause. |
 | 22023 | `value ... out of bounds for option "target_recall"` | `target_recall` outside 0.5 to 0.999, at `CREATE INDEX` or `ALTER INDEX .. SET`. | Pass a value in range; see [Calibrated defaults](#native-engine-calibrated-defaults). |
 | 22023 | `unrecognized parameter "mode"` | `CREATE INDEX ... USING cubelet WITH (mode = ...)`: pg_pinecone's `mode` reloption is gone. | Drop `mode` from the `WITH` clause. |

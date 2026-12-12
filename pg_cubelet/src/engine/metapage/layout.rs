@@ -1,10 +1,11 @@
 //! The metapage's bytes: the payload struct and its codec. What the
 //! fields mean is in the parent module.
 
-/// The payload's layout tag, its first word. 2 and 3 were
-/// pg_pinecone's layouts (with a `mode` byte); this build reads
-/// neither.
+/// The payload's layout tag, its first word.
 pub(super) const META_TAG: u32 = 4;
+/// pg_pinecone's layout tags (with a `mode` byte): an index of one
+/// reads as needing a REINDEX, and no other field of it is decoded.
+pub(super) const PG_PINECONE_TAGS: [u32; 2] = [2, 3];
 
 /// Offset of the `format_version` word in the metapage payload: the
 /// last of its 88 bytes.

@@ -11,7 +11,7 @@
 #   D2 post-build commit -- GenericXLog WAL replay alone (no REINDEX) must
 #                            reconstruct a just-committed index.
 #   D3 mid-scan           -- a crash during a pure read must never harm the
-#                            index (local-mode amgettuple writes nothing).
+#                            index (amgettuple writes nothing).
 #   D4 UNLOGGED reset     -- the init-fork reset path (am.rs's
 #                            `ambuildempty`) must leave a VALID EMPTY index,
 #                            never an ERROR; repopulating via plain INSERTs
@@ -23,7 +23,7 @@
 #   D6 streaming replica  -- nice-to-have, not gate (SKIPs with a reason if
 #                            it doesn't come up cleanly): GenericXLog is
 #                            ordinary WAL, so a hot standby should serve the
-#                            same local-mode scans as the primary.
+#                            same scans as the primary.
 #   D7 mid-insert batch   -- local aminsert: kill -9 partway through a
 #                            long autocommit INSERT batch against a clustered
 #                            index; committed inserts must replay into the
@@ -859,7 +859,7 @@ CONF
     rm -rf "$rep_pgdata" "$rep_sock" "$rep_log"
 
     if [ -n "$primary_ids" ] && [ "$primary_ids" = "$replica_ids" ]; then
-        record D6_REPLICA PASS "standby from pg_basebackup served an identical local-mode index scan: [$primary_ids]"
+        record D6_REPLICA PASS "standby from pg_basebackup served an identical index scan: [$primary_ids]"
     else
         record D6_REPLICA FAIL "standby's scan diverged: primary=[$primary_ids] replica=[$replica_ids]"
     fi
@@ -889,7 +889,7 @@ drill_insert_batch() {
     fi
 
     # CIC verdict check (see leg comment): must fail with the documented
-    # local-mode rejection, and the INVALID index a failed CIC leaves behind
+    # rejection, and the INVALID index a failed CIC leaves behind
     # must drop cleanly.
     local cic_out
     cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops)" 2>&1)"
@@ -897,7 +897,7 @@ drill_insert_batch() {
         record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY unexpectedly SUCCEEDED (the documented rejection is gone)"
         return
     fi
-    if ! echo "$cic_out" | grep -q "not supported for a local-mode pg_cubelet index"; then
+    if ! echo "$cic_out" | grep -q "not supported for a pg_cubelet index"; then
         record D7_INSERT FAIL "CIC failed with the wrong error: $(echo "$cic_out" | tr '\n' ' ')"
         return
     fi

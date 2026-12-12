@@ -278,18 +278,20 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
     assert_eq!(am_format_of("am_fmt_misc_idx"), (None, false));
 }
 
-/// pg_pinecone's layout tags (2, 3) are not read: a scan names
-/// the tag and REINDEX, before any field is interpreted.
+/// pg_pinecone's layout tags (2, 3) read as needing a REINDEX,
+/// with no field decoded: a scan refuses the index, VACUUM and the
+/// planner warn and go on, `reindex_native_indexes` lists and
+/// rebuilds it.
 #[pg_test]
-fn am_format_a_pg_pinecone_layout_tag_is_refused() {
+fn am_format_a_pg_pinecone_layout_tag_needs_a_reindex() {
     for (table, tag) in [("am_fmt_tag2", 2), ("am_fmt_tag3", 3)] {
         let vectors = am_format_native(table, false);
         let index = format!("{table}_idx");
+        let before = nearest_ids(table, &vectors[7], 10, false);
         am_format_write(&index, 0, tag);
-        assert_eq!(am_format_of(&index), (None, false), "{table}");
-        Spi::run("SET enable_seqscan = OFF")
-            .expect("force the index");
-        let error = sql_error(&format!(
+        assert_eq!(am_format_of(&index), (Some(3), false), "{table}");
+
+        let sql = format!(
             r#"
                 SELECT id
                 FROM {table}
@@ -297,15 +299,36 @@ fn am_format_a_pg_pinecone_layout_tag_is_refused() {
                 LIMIT 3
             "#,
             vector_literal(&vectors[7])
-        ));
+        );
+        let (_, warnings) = capture_warnings(|| explain_lines(&sql));
+        nf_warns_to_reindex(&warnings, &index, "the planner");
+        Spi::run("SET enable_seqscan = OFF")
+            .expect("force the index");
+        let error = sql_error(&sql);
         Spi::run("SET enable_seqscan = on")
             .expect("restore enable_seqscan");
         assert_sql_error(
             &error,
             "55000",
-            &[&format!("index metapage has unknown version {tag}")],
+            &[&format!(
+                "pg_cubelet index '{index}' has pg_pinecone's \
+                 metapage layout {tag}"
+            )],
         );
-        assert_sql_hint(&error, "REINDEX");
+        let (_, warnings) =
+            capture_warnings(|| vacuum_pass(&index, table, true));
+        nf_warns_to_reindex(&warnings, &index, "VACUUM");
+
+        assert_eq!(
+            reindex_rows(false),
+            [(format!("public.{index}"), "rebuilt".to_string())],
+            "{table}"
+        );
+        assert_eq!(am_format_of(&index), (Some(3), true), "{table}");
+        assert_eq!(
+            nearest_ids(table, &vectors[7], 10, false),
+            before
+        );
     }
 }
 

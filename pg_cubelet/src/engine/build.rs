@@ -152,9 +152,8 @@ pub(crate) unsafe fn build_index(
     // page-format constraint this enforces.
     if pages::dir_entries_per_page(dim as usize) == 0 {
         crate::errors::limit(format!(
-            "pg_cubelet: pg_cubelet supports at most {} dimensions \
-             (a centroid must fit one {}-byte page); column has \
-             {dim}",
+            "pg_cubelet: an index supports at most {} dimensions (a \
+             centroid must fit one {}-byte page); column has {dim}",
             pages::max_centroid_dimension(),
             pg_sys::BLCKSZ,
         ))
@@ -240,6 +239,7 @@ pub(crate) unsafe fn build_index(
         metapage::write(
             idx,
             &MetaPage {
+                tag: metapage::Stored::CURRENT.tag,
                 metric,
                 is_flat: true,
                 heap_attnum,
@@ -420,6 +420,7 @@ pub(crate) unsafe fn build_index(
     metapage::write(
         idx,
         &MetaPage {
+            tag: metapage::Stored::CURRENT.tag,
             metric,
             is_flat: false,
             heap_attnum,

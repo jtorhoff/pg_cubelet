@@ -68,14 +68,13 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
 
 /// The index check names what this build cannot serve: an index
 /// of an older format (`reindex_native_indexes` rebuilds it) and
-/// one with a layout tag this build does not read, such as
-/// pg_pinecone's 3 (`REINDEX INDEX` it).
+/// one with a layout tag no build wrote (`REINDEX INDEX` it).
 #[pg_test]
 fn doctor_names_unreadable_indexes() {
     am_format_native("doctor_old", false);
     am_format_native("doctor_tag", false);
     am_format_set("doctor_old_idx", 2);
-    am_format_write("doctor_tag_idx", 0, 3);
+    am_format_write("doctor_tag_idx", 0, 99);
     let (status, detail, hint) =
         doctor_check(&doctor_rows(), "index_format");
     assert_eq!(status, "fail", "{detail}");

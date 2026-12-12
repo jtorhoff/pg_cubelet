@@ -9,7 +9,7 @@ pg_pinecone's history.
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
   on-disk format is not: one metapage layout (tag 4, no `mode` byte) for filtered and unfiltered indexes,
-  and the list page layout below. pg_cubelet reads no pg_pinecone index (`unknown version`, 55000). There is no `ALTER EXTENSION UPDATE` from
+  and the list page layout below. a pg_pinecone index reads as needing a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from
   pg_pinecone: drop it and build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at 0.1.0;
   the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see NOTICE.
 - **Only the native engine.** pg_cubelet is the `cubelet` index access method (IVF lists of RaBitQ codes,
@@ -85,6 +85,8 @@ pg_pinecone's history.
 - **A malformed `vector` value is refused.** A value whose dimension its length does not hold (corrupt
   data, or another type's datum) raised no error and was read past its end; it is now `22000`
   naming the row, the query vector or the inserted vector.
+- **`cubelet.index_drift` and `index_calibration` name a table dropped mid-call.** They raised Postgres's
+  `relation with OID N does not exist`; it is now `42P01` naming the index, with a hint to check it.
 
 ## 0.13.0 — 2026-11-16
 
