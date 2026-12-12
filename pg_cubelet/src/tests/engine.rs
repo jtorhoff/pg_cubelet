@@ -1009,8 +1009,9 @@ fn build_logs_phases_at_debug1() {
     assert!(clustered[0].contains(" GB; peak "), "{clustered:?}");
 }
 
-/// Past its memory budget a build says so in one NOTICE, with a
-/// hint, and goes on.
+/// Past its memory budget a build moves its vectors to a temporary
+/// file; when what stays in memory passes it too, it says so in one
+/// NOTICE, with a hint, and goes on.
 #[pg_test]
 fn build_notices_its_memory_budget_once() {
     install_am_opclasses();
@@ -1030,8 +1031,8 @@ fn build_notices_its_memory_budget_once() {
         &deterministic_clustered_vectors(5, 1_000, dim, 4),
     );
 
-    // 100 rows.
-    let per_row = crate::engine::build::held_bytes_per_row(dim);
+    // 100 rows with their vectors spilled.
+    let per_row = crate::engine::build::kept_bytes_per_row(dim);
     crate::engine::build::TEST_BUDGET_LIMIT.set(Some(100 * per_row));
     let (_, reports) = capture_reports(|| {
         Spi::run(&format!(
@@ -1058,4 +1059,90 @@ fn build_notices_its_memory_budget_once() {
         "{}",
         over[0].hint
     );
+}
+
+/// A build past its memory budget reads its vectors back from a
+/// temporary file and writes the same pages as one that held them:
+/// k-means samples, assignment and calibration read the same rows.
+#[pg_test]
+fn a_spilled_build_writes_the_pages_a_held_build_does() {
+    install_am_opclasses();
+    let table = "build_spill";
+    let dim = 24;
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim}),
+                tenant BIGINT
+            )
+        "#
+    ))
+    .expect("create table");
+    bulk_insert_vectors(
+        table,
+        &deterministic_clustered_vectors(11, 3_000, dim, 12),
+    );
+    Spi::run(&format!("UPDATE {table} SET tenant = id % 7"))
+        .expect("set tenants");
+    Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
+        .expect("create pageinspect");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1")
+        .expect("set log_min_messages");
+
+    let index = format!("{table}_idx");
+    // Past the 24-byte page header: `pd_lsn` and `pd_checksum`
+    // differ between builds.
+    let pages = || -> String {
+        Spi::get_one::<String>(&format!(
+            r#"
+                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
+                    '{index}', b::INTEGER), 25), '' ORDER BY b))
+                FROM GENERATE_SERIES(
+                    0, pg_relation_size('{index}') / 8192 - 1
+                ) AS b
+            "#
+        ))
+        .expect("digest query")
+        .expect("digest not NULL")
+    };
+    let spill_line = "vectors to a temporary file";
+    let per_row = crate::engine::build::held_bytes_per_row(dim);
+    for columns in [
+        "embedding vector_l2_ops",
+        "embedding vector_cosine_ops, tenant",
+    ] {
+        let build = |limit: Option<u64>| -> (String, Vec<String>) {
+            crate::engine::build::TEST_BUDGET_LIMIT.set(limit);
+            let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+                Spi::run(&format!(
+                    "CREATE INDEX {index} ON {table} USING cubelet \
+                     ({columns}) WITH (small_n_threshold = 100, \
+                     seed = 77)"
+                ))
+                .expect("create index");
+            });
+            crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+            let digest = pages();
+            Spi::run(&format!("DROP INDEX {index}"))
+                .expect("drop index");
+            (digest, messages)
+        };
+        let (held, messages) = build(None);
+        assert!(
+            !messages.iter().any(|m| m.contains(spill_line)),
+            "{columns}: {messages:?}"
+        );
+        // Rows 1-501 move to the file, later rows go straight in.
+        let (spilled, messages) = build(Some(500 * per_row));
+        assert!(
+            messages.iter().any(|m| m.contains(spill_line)
+                && m.contains("at 501 rows")),
+            "{columns}: {messages:?}"
+        );
+        assert_eq!(spilled, held, "{columns}");
+    }
+    Spi::run("RESET log_min_messages")
+        .expect("reset log_min_messages");
 }

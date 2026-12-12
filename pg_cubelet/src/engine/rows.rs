@@ -3,8 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-/// `Sync`: calibration's workers share the build they score.
-pub(crate) trait Rows: Sync {
+pub(crate) trait Rows {
     fn len(&self) -> usize;
 
     fn dim(&self) -> usize;
@@ -50,6 +49,24 @@ impl Rows for Vec<&[f32]> {
             f(chunk);
         }
     }
+}
+
+/// `rows`' vectors back to back, in `rows`' order, read in row
+/// order: a spilled build then reads its file forward.
+pub(crate) fn gather(
+    from: &dyn Rows,
+    rows: &[usize],
+) -> Vec<f32> {
+    let dim = from.dim();
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_unstable_by_key(|&i| rows[i]);
+    let mut out = vec![0.0; rows.len() * dim];
+    let mut v = Vec::with_capacity(dim);
+    for i in order {
+        from.read(rows[i], &mut v);
+        out[i * dim..(i + 1) * dim].copy_from_slice(&v);
+    }
+    out
 }
 
 /// Rows in fixed-size chunks: growing copies at most the first
@@ -143,6 +160,19 @@ impl Rows for ChunkedRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gather_returns_rows_in_the_order_asked() {
+        let rows: Vec<Vec<f32>> =
+            (0..10).map(|i| vec![i as f32, -(i as f32)]).collect();
+        let refs: Vec<&[f32]> =
+            rows.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            gather(&refs, &[7, 2, 9, 2]),
+            [7.0, -7.0, 2.0, -2.0, 9.0, -9.0, 2.0, -2.0]
+        );
+        assert!(gather(&refs, &[]).is_empty());
+    }
 
     #[test]
     fn chunked_rows_read_back_what_was_pushed_across_chunks() {

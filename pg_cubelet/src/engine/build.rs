@@ -15,10 +15,11 @@
 //! row, centroid)`, so any `build_parallelism` writes the same bytes.
 //! Each page is its own GenericXLog record.
 //!
-//! The vectors are held in [`ChunkedRows`] until the pages are
-//! written; [`MemoryBudget`] says once when they pass what the
-//! machine can spare. Each phase's wall time is logged at `DEBUG1`
-//! ([`Phases`]).
+//! The vectors are held in a [`Spool`] until the pages are written:
+//! in memory, or in a temporary file once the rows pass what the
+//! machine can spare ([`MemoryBudget`]); a NOTICE says when what is
+//! left in memory passes it too. Each phase's wall time is logged
+//! at `DEBUG1` ([`Phases`]).
 
 use std::borrow::Cow;
 use std::thread;
@@ -36,8 +37,9 @@ use super::{
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
-    rows::{ChunkedRows, Rows},
+    rows::Rows,
     scan::ASSUMED_TOP_K,
+    spill::Spool,
     stats::FilterStats,
 };
 use crate::calibration_queries::{self, Drawn};
@@ -163,11 +165,13 @@ fn status_kb(
 /// A build holds every row until its pages are written. Past half
 /// the memory it can use beyond `shared_buffers` (or
 /// `maintenance_work_mem`, if larger) it risks being killed for
-/// memory, so it says so once. Each row counts what the build holds
-/// for it by the end ([`held_bytes_per_row`]); the k-means sample,
-/// calibration's copy of the codes, chunk slack and other backends
-/// come on top. The other half is what covers them, so do not raise
-/// the limit to all of it.
+/// memory: it moves the vectors to a temporary file, and if what is
+/// left passes too, says so once. Each row counts what the build
+/// holds for it by the end ([`held_bytes_per_row`], then
+/// [`kept_bytes_per_row`]); the k-means sample, calibration's copy
+/// of the codes, chunk slack and other backends come on top. The
+/// other half is what covers them, so do not raise the limit to all
+/// of it.
 struct MemoryBudget {
     limit: Option<u64>,
     held: u64,
@@ -198,6 +202,15 @@ impl MemoryBudget {
             held: 0,
             noticed: false,
         }
+    }
+
+    /// Forgets `bytes`; the next pass of the limit counts again.
+    fn release(
+        &mut self,
+        bytes: u64,
+    ) {
+        self.held = self.held.saturating_sub(bytes);
+        self.noticed = false;
     }
 
     /// True the first time the bytes held pass the limit.
@@ -240,14 +253,17 @@ impl MemoryBudget {
 }
 
 /// What the build holds for one row by the time its pages are
-/// written: the vector, its [`CollectedRow`], its code and
-/// [`Assigned`] scalars, and its place in a list.
+/// written: the vector, then [`kept_bytes_per_row`].
 pub(crate) fn held_bytes_per_row(dim: usize) -> u64 {
+    (dim * size_of::<f32>()) as u64 + kept_bytes_per_row(dim)
+}
+
+/// What the build holds for one row with the vectors spilled: its
+/// [`CollectedRow`], its code and [`Assigned`] scalars, and its
+/// place in a list.
+pub(crate) fn kept_bytes_per_row(dim: usize) -> u64 {
     let assigned = pages::code_bytes(dim) + 4 * size_of::<f32>();
-    (dim * size_of::<f32>()
-        + size_of::<CollectedRow>()
-        + assigned
-        + size_of::<u32>()) as u64
+    (size_of::<CollectedRow>() + assigned + size_of::<u32>()) as u64
 }
 
 fn budget_bytes(
@@ -340,7 +356,7 @@ pub(crate) struct FilterSpec {
 /// One heap tuple as [`super::heap::build_scan`] collects it: TID
 /// and, on a filtered index, the filter value (`0` + `fnull = true`
 /// for SQL NULL). Its vector is the same row of the build's
-/// [`ChunkedRows`].
+/// [`Spool`].
 struct CollectedRow {
     tid: pg_sys::ItemPointerData,
     fval: i64,
@@ -434,9 +450,9 @@ pub(crate) unsafe fn build_index(
     let filter_kind = filter.as_ref().map(|f| f.kind);
     let mut phases = Phases::start();
     let mut collected = Vec::new();
-    let mut vectors = ChunkedRows::new(dim as usize);
+    let mut vectors = Spool::new(dim as usize);
     let mut budget = MemoryBudget::new();
-    let row_bytes = held_bytes_per_row(dim as usize);
+    let mut row_bytes = held_bytes_per_row(dim as usize);
     // SAFETY: what `ambuild` was handed.
     unsafe {
         super::heap::build_scan(
@@ -453,9 +469,7 @@ pub(crate) unsafe fn build_index(
                     Some(value) => (value, false),
                     None => (0, filter_kind.is_some()),
                 };
-                if budget.hold(row_bytes) {
-                    budget.notice_over(collected.len() + 1);
-                }
+                let over = budget.hold(row_bytes);
                 if collected.len().is_multiple_of(SCAN_SAMPLE_ROWS) {
                     phases.sample();
                 }
@@ -465,6 +479,22 @@ pub(crate) unsafe fn build_index(
                     fval,
                     fnull,
                 });
+                if over && vectors.is_spilled() {
+                    budget.notice_over(collected.len());
+                } else if over {
+                    vectors.spill();
+                    let kept = kept_bytes_per_row(dim as usize);
+                    budget.release(
+                        (row_bytes - kept) * collected.len() as u64,
+                    );
+                    row_bytes = kept;
+                    debug1!(
+                        "pg_cubelet: the build's rows passed its \
+                         memory budget at {} rows: moving their \
+                         vectors to a temporary file",
+                        collected.len()
+                    );
+                }
             },
         );
     }
@@ -576,8 +606,8 @@ pub(crate) unsafe fn build_index(
     let parallelism = crate::engine::options::build_parallelism();
 
     let (sample, rng) = kmeans::draw_sample(total, seed);
-    let sample: Vec<&[f32]> =
-        sample.iter().map(|&row| vectors.row(row)).collect();
+    let mut held = Vec::new();
+    let sample = vectors.rows_of(&sample, &mut held);
     let km = KMeans::train_sample(
         &sample,
         dim as usize,
@@ -587,6 +617,7 @@ pub(crate) unsafe fn build_index(
         parallelism,
     );
     drop(sample);
+    drop(held);
     let n_lists = km.centroids.len();
     phases.end("kmeans");
 
@@ -763,7 +794,7 @@ fn calibrate_defaults(
         metric,
         seed,
         kernel: super::scan::kernel_for_scan(),
-        vectors,
+        dim: vectors.dim(),
         centroids: &km.centroids,
         lists,
         codes: &assigned.codes,
@@ -787,10 +818,12 @@ fn calibrate_defaults(
             let queries: Vec<&[f32]> =
                 drawn.vectors().iter().map(Vec::as_slice).collect();
             calibrate::calibrate_on(
-                &built, &settings, &queries, &interrupt,
+                &built, vectors, &settings, &queries, &interrupt,
             )
         }
-        None => calibrate::calibrate(&built, &settings, &interrupt),
+        None => calibrate::calibrate(
+            &built, vectors, &settings, &interrupt,
+        ),
     }?;
     let seconds = started.elapsed().as_secs_f64();
     let (target, n_lists) = (opts.target_recall, km.centroids.len());
@@ -1183,8 +1216,10 @@ mod tests {
             held,
             floats + size_of::<CollectedRow>() + code + 16 + 4
         );
-        // The figure docs/reference.md quotes.
+        // The figures docs/reference.md quotes.
         assert_eq!(held, 3_204);
+        assert_eq!(held - floats, kept_bytes_per_row(dim) as usize);
+        assert_eq!(kept_bytes_per_row(dim), 132);
     }
 
     #[test]

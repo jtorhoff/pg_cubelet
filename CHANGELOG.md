@@ -99,11 +99,12 @@ pg_pinecone's history.
   print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan,
   write) and, on Linux, the backend's `RssAnon` at its end and its peak, to size build memory. Nothing new at the default
   level.
-- **A build warns before it runs out of memory.** It holds every row until its pages are written (3.2 GB a
-  million rows at 768-d); once that passes half the memory available to Postgres beyond `shared_buffers`
-  (physical memory, or the cgroup v1 or v2 limit if lower), or `maintenance_work_mem` if larger but never
-  more than what `shared_buffers` leaves, it prints a NOTICE. Linux only. A build within the budget is
-  unchanged.
+- **A build spills its vectors to disk before it runs out of memory.** It holds every row until its pages
+  are written (3.2 GB a million rows at 768-d); once that passes half the memory available to Postgres
+  beyond `shared_buffers` (physical memory, or the cgroup v1 or v2 limit if lower), or `maintenance_work_mem`
+  if larger but never more than what `shared_buffers` leaves, it moves the vectors to a temporary file and
+  keeps the rest (132 MB a million rows at 768-d), for the same index. If that passes too, it prints a
+  NOTICE. Linux only. A build within the budget is unchanged.
 
 ## 0.13.0 — 2026-11-16
 

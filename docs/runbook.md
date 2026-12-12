@@ -232,13 +232,11 @@ benchmark found zero recall drift over several cycles, so nothing here tries to 
 preemptively — REINDEX past the threshold is the only rebuild path.
 
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` buffers every collected row's vector in
-RAM for the whole build (roughly 4KB/row at 768 dimensions — the raw `f32` vector plus per-row
-overhead), then peaks at roughly double that while k-means clustering runs alongside the still-live
-collected set. There is no spill-to-disk path: an allocation failure here crashes the backend
-running the build, not just the statement. Size `maintenance_work_mem`-equivalent RAM (i.e. actual
-available backend memory, since this isn't `maintenance_work_mem`-budgeted today) for the largest
-table you'll `CREATE INDEX`/`REINDEX` before turning on `cubelet.auto_maintain` or scheduling
-maintenance against it.
+RAM (roughly 3.2KB/row at 768 dimensions, the raw `f32` vector plus per-row overhead) until that
+passes its memory budget ([reference](reference.md)), then moves the vectors to a temporary file
+and keeps about 132 bytes/row. Give `temp_tablespaces` room for `4 x dimensions` bytes a row, and
+`temp_file_limit` too if set. The budget is Linux-only: elsewhere nothing spills, and an allocation
+failure crashes the backend running the build, not just the statement.
 
 **The filtered probe-fraction ramp, and its limits.** A filtered scan in mode H
 automatically probes more IVF lists than an unfiltered one — `min(0.5, 4x the unfiltered
