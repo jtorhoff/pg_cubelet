@@ -1472,27 +1472,31 @@ fn an_insert_past_a_short_metapage_is_a_corrupt_index_error() {
     );
 }
 
-/// A metapage whose `pd_lower` points past the page still takes
-/// an insert: the edit reaches the whole body rather than
-/// slicing past it.
+/// An insert past a metapage whose `pd_lower` points past the page
+/// is a corrupt-index error: generic WAL would copy the page back
+/// over the shared buffers after it.
 #[pg_test]
-fn an_insert_past_a_metapage_lower_beyond_the_page_counts() {
+fn an_insert_past_a_metapage_lower_beyond_the_page_is_corrupt() {
     am_format_native("long_meta", false);
     let open = open_index_oid(am_format_oid("long_meta_idx"));
-    let idx = open.index();
-    let before =
-        crate::engine::metapage::read_inserted_count_fresh(idx);
-    idx.read(0, crate::engine::buffer::Lock::Exclusive)
+    open.index()
+        .read(0, crate::engine::buffer::Lock::Exclusive)
         .damage_lower(9000);
     drop(open);
-    Spi::run("INSERT INTO long_meta VALUES (100000, '[1,2,3,4]')")
-        .expect("the insert");
-    let open = open_index_oid(am_format_oid("long_meta_idx"));
+    let caught = crate::guard::rolled_back_caught(|| {
+        Spi::run("INSERT INTO long_meta VALUES (100000, '[1,2,3,4]')")
+    })
+    .expect_err("the insert must refuse the metapage");
     assert_eq!(
-        crate::engine::metapage::read_inserted_count_fresh(
-            open.index()
-        ),
-        before + 1
+        caught.code,
+        PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED,
+        "message = {}",
+        caught.message
+    );
+    assert!(
+        caught.message.contains("pd_lower 9000"),
+        "message = {}",
+        caught.message
     );
 }
 

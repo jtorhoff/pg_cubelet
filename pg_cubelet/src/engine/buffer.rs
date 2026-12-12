@@ -316,6 +316,27 @@ impl PageBuf {
         &contents[..used.min(contents.len())]
     }
 
+    /// What is wrong with the header's bounds, if anything: generic
+    /// WAL copies a page back by them, so they must lie in order
+    /// inside the page (as `PageHeaderIsValid` checks on a read).
+    fn bounds_problem(&self) -> Option<String> {
+        // SAFETY: as `contents`.
+        let (lower, upper, special) = unsafe {
+            let header =
+                &*self.page().cast::<pg_sys::PageHeaderData>();
+            (header.pd_lower, header.pd_upper, header.pd_special)
+        };
+        (lower > upper
+            || upper > special
+            || u32::from(special) > pg_sys::BLCKSZ)
+            .then(|| {
+                format!(
+                    "pd_lower {lower}, pd_upper {upper}, pd_special \
+                     {special} are out of order or past the page"
+                )
+            })
+    }
+
     /// The header's `pd_lower`: where the page's used bytes end.
     pub(crate) fn lower(&self) -> usize {
         // SAFETY: as `contents`.
@@ -356,8 +377,7 @@ pub(crate) struct PageImage {
 impl PageImage {
     /// The working copy's body up to `pd_lower`: the record zeroes
     /// the bytes above it, so an edit there would vanish unreported.
-    /// A damaged `pd_lower` past the page's end reaches the whole
-    /// body (the record then logs the page whole).
+    /// [`try_write`] refuses a `pd_lower` past the page.
     pub(crate) fn contents_mut(&mut self) -> &mut [u8] {
         let used =
             self.lower().saturating_sub(pages::CONTENTS_OFFSET);
@@ -445,6 +465,17 @@ pub(crate) fn try_write<const N: usize, T, E>(
                 // SAFETY: started and neither finished nor aborted.
                 unsafe { pg_sys::GenericXLogAbort(self.0) }
             }
+        }
+    }
+
+    // Past the page, the copy back writes over shared memory.
+    for (buf, _) in &pages {
+        if let Some(problem) = buf.bounds_problem() {
+            crate::errors::corrupt!(
+                index,
+                "pg_cubelet: corrupt page at block {} — {problem}",
+                buf.block()
+            );
         }
     }
 
