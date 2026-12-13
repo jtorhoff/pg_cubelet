@@ -112,38 +112,47 @@ fn doctor_names_the_cpu_paths() {
         cfg!(target_arch = "aarch64"),
         "{detail}"
     );
-    let assumes = cfg!(any(
-        target_feature = "avx",
-        target_feature = "avx2",
-        target_feature = "fma",
-        target_feature = "f16c"
-    ));
-    assert_eq!(
+    // A warn's problems follow these parts: find them by prefix.
+    let list = |prefix: &str, end: &str| -> Vec<&str> {
         how.iter()
-            .any(|p| p.starts_with("built assuming at least ")),
-        assumes,
-        "{detail}"
-    );
-    // A warn's problems follow these parts: look for them, not at
-    // the end. Only a build assuming every feature detects none.
-    let detects = cfg!(all(
-        target_arch = "x86_64",
-        not(all(
+            .find_map(|p| p.strip_prefix(prefix))
+            .map(|rest| {
+                let names = rest.split(end).next().unwrap_or(rest);
+                names.split(", ").collect()
+            })
+            .unwrap_or_default()
+    };
+    let assumed = list("built assuming at least ", " (on a CPU");
+    let detected = list("features detected at runtime: ", "\0");
+    assert_eq!(
+        !assumed.is_empty(),
+        cfg!(any(
             target_feature = "avx",
             target_feature = "avx2",
             target_feature = "fma",
-            target_feature = "f16c",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vpopcntdq"
-        ))
-    ));
-    assert_eq!(
-        how.iter()
-            .any(|p| p.starts_with("features detected at runtime: ")),
-        detects,
+            target_feature = "f16c"
+        )),
         "{detail}"
     );
+    if !cfg!(target_arch = "x86_64") {
+        assert!(detected.is_empty(), "{detail}");
+        return;
+    }
+    // On x86_64 the lists split the features: each in exactly one,
+    // and nothing else but AVX-512F among the assumed.
+    let features =
+        ["AVX", "AVX2", "FMA", "F16C", "AVX-512 (scan and distance)"];
+    for f in features {
+        let n = assumed.iter().chain(&detected).filter(|x| **x == f);
+        assert_eq!(n.count(), 1, "{f}: {detail}");
+    }
+    for x in assumed.iter().chain(&detected) {
+        assert!(
+            features.contains(x)
+                || (*x == "AVX-512F" && assumed.contains(x)),
+            "{x}: {detail}"
+        );
+    }
 }
 
 /// The index check names what this build cannot serve: an index

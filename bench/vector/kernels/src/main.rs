@@ -1,9 +1,10 @@
 //! Standalone kernel microbench. `cargo run --release -- [--cpu N]
 //! [--quick]` prints Markdown. A: Hamming over 1,024-bit sketches as
-//! pg_cubelet 0.9.0 scans them. B: 1-bit code x 4-bit query planes at
-//! 768-d (scalar, AVX2, AVX-512; record-major and 64-code blocks). C:
-//! read roofline and a core-frequency probe. Every variant is checked
-//! against the scalar reference before it is timed.
+//! the 0.9.0 release (before the fork's rename) scanned them, through
+//! a frozen copy of its dispatch. B: 1-bit code x 4-bit query planes
+//! at 768-d (scalar, AVX2, AVX-512; record-major and 64-code blocks).
+//! C: read roofline and a core-frequency probe. Every variant is
+//! checked against the scalar reference before it is timed.
 
 use std::arch::asm;
 use std::arch::x86_64::*;
@@ -156,7 +157,10 @@ fn measure<F: FnMut() -> u64>(
     }
 }
 
-mod pg_cubelet_simd_verbatim {
+/// A frozen copy of the 0.9.0 release's Hamming dispatch, kept as a
+/// baseline: not pg_cubelet's current code, which this crate's other
+/// bins include from `pg_cubelet/src`.
+mod historic {
     use std::arch::x86_64::*;
     use std::sync::OnceLock;
 
@@ -217,16 +221,14 @@ mod pg_cubelet_simd_verbatim {
     }
 }
 
-use pg_cubelet_simd_verbatim as shipped;
-
-fn hamming_shipped(
+fn hamming_historic(
     sketches: &[u8],
     n: usize,
     query: &[u8],
     out: &mut [u32],
 ) {
     for i in 0..n {
-        out[i] = shipped::hamming_distance(
+        out[i] = historic::hamming_distance(
             &sketches[i * SKETCH_BYTES..(i + 1) * SKETCH_BYTES],
             query,
         );
@@ -240,7 +242,7 @@ fn hamming_naive(
     out: &mut [u32],
 ) {
     for i in 0..n {
-        out[i] = shipped::scalar(
+        out[i] = historic::scalar(
             &sketches[i * SKETCH_BYTES..(i + 1) * SKETCH_BYTES],
             query,
         );
@@ -462,7 +464,7 @@ fn scan_list_like(
             let code = &buf[l.codes + i * SKETCH_BYTES
                 ..l.codes + (i + 1) * SKETCH_BYTES];
             let est_cos = cosines
-                [shipped::hamming_distance(code, query) as usize];
+                [historic::hamming_distance(code, query) as usize];
             let norm_v = read_f32(buf, l.norms + i * 4);
             let sq = query_norm * query_norm + norm_v * norm_v
                 - 2.0 * query_norm * norm_v * est_cos;
@@ -541,15 +543,15 @@ fn part_a(
         out[n / 2] as u64
     });
     push(rows, "u64 popcnt", "record", t);
-    hamming_shipped(sk8, n, q8, &mut out);
+    hamming_historic(sk8, n, q8, &mut out);
     assert_eq!(out, reference);
     let t = measure(cfg, n, SKETCH_BYTES, || {
-        hamming_shipped(sk8, n, q8, &mut out);
+        hamming_historic(sk8, n, q8, &mut out);
         out[n / 2] as u64
     });
     let name = format!(
-        "shipped dispatch, fn pointer per record ({})",
-        if shipped::avx512_selected() {
+        "historic dispatch, fn pointer per record ({})",
+        if historic::avx512_selected() {
             "AVX-512"
         } else {
             "scalar"
@@ -657,8 +659,8 @@ fn part_a(
     push(
         rows,
         &format!(
-            "`scan_list` per-record loop as shipped ({per_page} \
-             records per page)"
+            "`scan_list` per-record loop, historic dispatch \
+             ({per_page} records per page)"
         ),
         "pages",
         t,
@@ -1251,12 +1253,11 @@ fn main() {
         is_x86_feature_detected!("avx512vpopcntdq")
     );
     println!(
-        "- built with avx2 {} fma {} (target-cpu=x86-64-v3 from \
-         this crate's .cargo/config.toml, when run from its \
-         directory); the SIMD paths sit behind #[target_feature] \
-         and runtime detection; {} mode",
+        "- built with avx2 {} (x86-64-v3 only when run from this \
+         crate's directory, through its .cargo/config.toml); the \
+         AVX2 variants assume the CPU has it, the AVX-512 ones are \
+         detected at runtime; {} mode",
         cfg!(target_feature = "avx2"),
-        cfg!(target_feature = "fma"),
         if cfg.quick {
             "quick"
         } else {
@@ -1269,7 +1270,7 @@ fn main() {
         println!(
             "::warning::no AVX-512 (avx512f, avx512bw, \
              avx512vpopcntdq) on this runner: the AVX-512 variants \
-             were not checked against scalar"
+             will not be checked against scalar"
         );
     }
 

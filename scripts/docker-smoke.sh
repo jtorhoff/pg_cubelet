@@ -80,11 +80,12 @@ doctor_fail="$(scalar "SELECT coalesce(string_agg(check_name || ': ' || detail, 
 echo "PASS: core schema objects present, cubelet.doctor() reports no failure" >&2
 
 # The amd64 image is built for x86-64-v3 (Dockerfile): cpu_paths must say what that build assumes.
-image_arch="$(docker image inspect --format '{{.Architecture}}' "$IMAGE")"
+image_arch="$(docker image inspect --format '{{.Architecture}}' "$IMAGE")" \
+    || fail "cannot inspect the image $IMAGE"
 if [ "$image_arch" = amd64 ]; then
     cpu_paths="$(scalar "SELECT detail FROM cubelet.doctor() WHERE check_name = 'cpu_paths'")"
     case "$cpu_paths" in
-        *"built assuming at least AVX, AVX2, FMA, F16C"*) ;;
+        *"built assuming at least AVX, AVX2, FMA, F16C (on a CPU"*"features detected at runtime: AVX-512 (scan and distance)"*) ;;
         *) fail "cpu_paths does not name the x86-64-v3 features: $cpu_paths" ;;
     esac
     echo "PASS: cpu_paths names the features the x86-64-v3 build assumes" >&2
