@@ -136,13 +136,18 @@ struct CpuPath {
 
 /// The SIMD paths this backend runs.
 struct CpuPaths {
-    /// The scan kernel, the exact distances (rescore), k-means'
-    /// tile, `halfvec`'s conversion and `precision = f8unit`'s.
+    /// The scan kernel, the exact distances (rescore, inserts,
+    /// calibration, k-means' norms), k-means' assignment tile,
+    /// `halfvec`'s conversion and `precision = f8unit`'s.
     paths: Vec<CpuPath>,
-    /// The features the build assumes instead of detecting them
-    /// (`target-cpu=x86-64-v3`: AVX, AVX2, FMA, F16C): a CPU without
-    /// them crashes the backend. AVX-512 is detected either way.
+    /// Of the x86_64 features the paths use, those the build assumes
+    /// instead of detecting (`target-cpu=x86-64-v3` assumes these
+    /// and more: BMI2, MOVBE, ...); on a CPU without them the library
+    /// crashes Postgres. AVX-512 is detected either way.
     assumed: Vec<&'static str>,
+    /// The SIMD the CPU family always has (NEON on aarch64), which
+    /// no path detects.
+    baseline: Option<&'static str>,
 }
 
 impl CpuPaths {
@@ -211,13 +216,16 @@ impl CpuPaths {
             ("AVX2", cfg!(target_feature = "avx2")),
             ("FMA", cfg!(target_feature = "fma")),
             ("F16C", cfg!(target_feature = "f16c")),
-            ("NEON", cfg!(target_feature = "neon")),
         ]
         .into_iter()
         .filter(|&(_, on)| on)
         .map(|(name, _)| name)
         .collect();
-        Self { paths, assumed }
+        Self {
+            paths,
+            assumed,
+            baseline: cfg!(target_arch = "aarch64").then_some("NEON"),
+        }
     }
 }
 
@@ -260,15 +268,17 @@ fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
         })
         .collect::<Vec<_>>()
         .join("; ");
-    if paths.assumed.is_empty() {
-        detail.push_str("; detected at runtime");
-    } else {
+    if let Some(simd) = paths.baseline {
+        detail.push_str(&format!("; {simd} is the CPU's baseline"));
+    }
+    if !paths.assumed.is_empty() {
         detail.push_str(&format!(
-            "; built assuming {} (a CPU without them crashes the \
-             backend), the rest detected at runtime",
+            "; built assuming at least {} (on a CPU without them the \
+             library crashes Postgres)",
             paths.assumed.join(", ")
         ));
     }
+    detail.push_str("; the rest detected at runtime");
     let mut problems = Vec::new();
     let mut hints = Vec::new();
     let rejected: Vec<String> = paths
@@ -847,6 +857,7 @@ mod tests {
                 })
                 .collect(),
             assumed: Vec::new(),
+            baseline: None,
         }
     }
 
@@ -879,7 +890,7 @@ mod tests {
                 "k-means: AVX2 + FMA",
                 "halfvec conversion: F16C",
                 "f8unit conversion: AVX2 + FMA",
-                "detected at runtime",
+                "the rest detected at runtime",
             ]
         );
         let v3 = cpu_paths_check(&CpuPaths {
@@ -888,13 +899,25 @@ mod tests {
         });
         assert_eq!(status_of(&v3), "ok");
         assert_eq!(
-            parts(&v3).last(),
-            Some(
-                &"built assuming AVX, AVX2, FMA, F16C (a CPU \
-                  without them crashes the backend), the rest \
-                  detected at runtime"
-            ),
+            parts(&v3)[5..],
+            [
+                "built assuming at least AVX, AVX2, FMA, F16C (on a \
+                 CPU without them the library crashes Postgres)",
+                "the rest detected at runtime",
+            ],
             "{v3:?}"
+        );
+        let arm = cpu_paths_check(&CpuPaths {
+            baseline: Some("NEON"),
+            ..x86(ALL)
+        });
+        assert_eq!(
+            parts(&arm)[5..],
+            [
+                "NEON is the CPU's baseline",
+                "the rest detected at runtime"
+            ],
+            "{arm:?}"
         );
     }
 

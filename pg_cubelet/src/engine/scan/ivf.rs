@@ -169,12 +169,19 @@ impl Scorer {
     }
 }
 
-/// The popcount kernel of this backend, reporting once through the
-/// server log any scan or distance path its check against the scalar
-/// one rejected (none on healthy hardware).
+/// The popcount kernel of this backend, after
+/// [`report_rejected_paths`].
 pub(crate) fn kernel_for_scan() -> Kernel {
+    report_rejected_paths();
+    Kernel::detect()
+}
+
+/// Reports once a backend, through the server log, any scan or
+/// distance path that failed its check against the scalar one (none
+/// on healthy hardware). Scans, builds and inserts call it: the
+/// paths that use them. Main thread only (`pgrx::log!`).
+pub(crate) fn report_rejected_paths() {
     static REPORTED: AtomicBool = AtomicBool::new(false);
-    let kernel = Kernel::detect();
     if !REPORTED.swap(true, Ordering::Relaxed) {
         let scan =
             kernel::rejected().iter().map(|i| ("scan", i.name()));
@@ -188,7 +195,6 @@ pub(crate) fn kernel_for_scan() -> Kernel {
             );
         }
     }
-    kernel
 }
 
 /// Walks one list's chain, handing each page to

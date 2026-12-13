@@ -273,7 +273,7 @@ unsafe fn hamming_avx512_inline(
         let q0 = _mm512_loadu_si512(query.as_ptr() as *const _);
         let q1 =
             _mm512_loadu_si512(query.as_ptr().add(64) as *const _);
-        for i in 0..n {
+        for (i, o) in out[..n].iter_mut().enumerate() {
             let p = sketches.as_ptr().add(i * SKETCH_BYTES);
             let a = _mm512_popcnt_epi64(_mm512_xor_si512(
                 _mm512_loadu_si512(p as *const _),
@@ -283,7 +283,7 @@ unsafe fn hamming_avx512_inline(
                 _mm512_loadu_si512(p.add(64) as *const _),
                 q1,
             ));
-            out[i] = _mm512_reduce_add_epi64(_mm512_add_epi64(a, b))
+            *o = _mm512_reduce_add_epi64(_mm512_add_epi64(a, b))
                 as u32;
         }
     }
@@ -301,23 +301,23 @@ unsafe fn hamming_blocked_avx512(
             let base = blocks.as_ptr().add(b * SKETCH_WORDS * 64)
                 as *const i64;
             let mut acc = [_mm512_setzero_si512(); 8];
-            for w in 0..SKETCH_WORDS {
-                let q = _mm512_set1_epi64(query[w] as i64);
-                for t in 0..8 {
+            for (w, &qw) in query[..SKETCH_WORDS].iter().enumerate() {
+                let q = _mm512_set1_epi64(qw as i64);
+                for (t, a) in acc.iter_mut().enumerate() {
                     let v = _mm512_loadu_si512(
                         base.add(w * 64 + t * 8) as *const _,
                     );
-                    acc[t] = _mm512_add_epi64(
-                        acc[t],
+                    *a = _mm512_add_epi64(
+                        *a,
                         _mm512_popcnt_epi64(_mm512_xor_si512(v, q)),
                     );
                 }
             }
-            for t in 0..8 {
+            for (t, a) in acc.iter().enumerate() {
                 _mm256_storeu_si256(
                     out.as_mut_ptr().add(b * 64 + t * 8)
                         as *mut __m256i,
-                    _mm512_cvtepi64_epi32(acc[t]),
+                    _mm512_cvtepi64_epi32(*a),
                 );
             }
         }
@@ -367,26 +367,28 @@ unsafe fn hamming_blocked_avx2(
             let base = blocks.as_ptr().add(b * SKETCH_WORDS * 64);
             for sub in 0..4 {
                 let mut acc = [zero; 4];
-                for w in 0..SKETCH_WORDS {
-                    let q = _mm256_set1_epi64x(query[w] as i64);
+                for (w, &qw) in
+                    query[..SKETCH_WORDS].iter().enumerate()
+                {
+                    let q = _mm256_set1_epi64x(qw as i64);
                     let col =
                         base.add(w * 64 + sub * 16) as *const __m256i;
-                    for t in 0..4 {
+                    for (t, a) in acc.iter_mut().enumerate() {
                         let v = _mm256_xor_si256(
                             _mm256_loadu_si256(col.add(t)),
                             q,
                         );
-                        acc[t] = _mm256_add_epi8(
-                            acc[t],
+                        *a = _mm256_add_epi8(
+                            *a,
                             popcnt_bytes_avx2(v, lut, low),
                         );
                     }
                 }
                 let mut sums = [0u64; 16];
-                for t in 0..4 {
+                for (t, a) in acc.iter().enumerate() {
                     _mm256_storeu_si256(
                         sums.as_mut_ptr().add(t * 4) as *mut __m256i,
-                        _mm256_sad_epu8(acc[t], zero),
+                        _mm256_sad_epu8(*a, zero),
                     );
                 }
                 for c in 0..16 {
@@ -673,10 +675,10 @@ fn codes_scalar(
 ) {
     for i in 0..n {
         let mut acc = 0;
-        for j in 0..PLANES {
+        for (j, qj) in q.iter().enumerate() {
             let mut s = 0;
-            for w in 0..CODE_WORDS {
-                s += popcnt(codes[i * CODE_WORDS + w] & q[j][w]);
+            for (w, &qw) in qj.iter().enumerate() {
+                s += popcnt(codes[i * CODE_WORDS + w] & qw);
             }
             acc += s << j;
         }
@@ -698,15 +700,15 @@ unsafe fn codes_avx2(
             _mm256_setzero_si256(),
         );
         let mut qv = [[zero; 3]; PLANES];
-        for j in 0..PLANES {
-            for t in 0..3 {
-                qv[j][t] = _mm256_loadu_si256(
-                    (q[j].as_ptr() as *const __m256i).add(t),
+        for (qvj, qj) in qv.iter_mut().zip(q) {
+            for (t, v) in qvj.iter_mut().enumerate() {
+                *v = _mm256_loadu_si256(
+                    (qj.as_ptr() as *const __m256i).add(t),
                 );
             }
         }
         let base = codes.as_ptr() as *const u8;
-        for i in 0..n {
+        for (i, o) in out[..n].iter_mut().enumerate() {
             let p = base.add(i * CODE_BYTES) as *const __m256i;
             let (c0, c1, c2) = (
                 _mm256_loadu_si256(p),
@@ -714,22 +716,22 @@ unsafe fn codes_avx2(
                 _mm256_loadu_si256(p.add(2)),
             );
             let mut total = zero;
-            for j in 0..PLANES {
+            for (j, qvj) in qv.iter().enumerate() {
                 let bytes = _mm256_add_epi8(
                     _mm256_add_epi8(
                         popcnt_bytes_avx2(
-                            _mm256_and_si256(c0, qv[j][0]),
+                            _mm256_and_si256(c0, qvj[0]),
                             lut,
                             low,
                         ),
                         popcnt_bytes_avx2(
-                            _mm256_and_si256(c1, qv[j][1]),
+                            _mm256_and_si256(c1, qvj[1]),
                             lut,
                             low,
                         ),
                     ),
                     popcnt_bytes_avx2(
-                        _mm256_and_si256(c2, qv[j][2]),
+                        _mm256_and_si256(c2, qvj[2]),
                         lut,
                         low,
                     ),
@@ -747,7 +749,7 @@ unsafe fn codes_avx2(
                 _mm256_castsi256_si128(total),
                 _mm256_extracti128_si256(total, 1),
             );
-            out[i] = _mm_cvtsi128_si64(_mm_add_epi64(
+            *o = _mm_cvtsi128_si64(_mm_add_epi64(
                 two,
                 _mm_unpackhi_epi64(two, two),
             )) as u32;
@@ -773,7 +775,7 @@ unsafe fn codes_avx512(
             );
         }
         let base = codes.as_ptr() as *const u8;
-        for i in 0..n {
+        for (i, o) in out[..n].iter_mut().enumerate() {
             let p = base.add(i * CODE_BYTES);
             let c_lo = _mm512_loadu_si512(p as *const _);
             let c_hi = _mm512_maskz_loadu_epi64(
@@ -796,7 +798,7 @@ unsafe fn codes_avx512(
                     ),
                 );
             }
-            out[i] = _mm512_reduce_add_epi64(total) as u32;
+            *o = _mm512_reduce_add_epi64(total) as u32;
         }
     }
 }
@@ -812,9 +814,9 @@ fn blocks_scalar(
         for w in 0..CODE_WORDS {
             let col = &blocks[(b * CODE_WORDS + w) * 64
                 ..(b * CODE_WORDS + w) * 64 + 64];
-            for j in 0..PLANES {
+            for (j, qj) in q.iter().enumerate() {
                 for c in 0..64 {
-                    acc[c] += (popcnt(col[c] & q[j][w]) as u32) << j;
+                    acc[c] += (popcnt(col[c] & qj[w]) as u32) << j;
                 }
             }
         }
@@ -839,38 +841,38 @@ unsafe fn blocks_avx2(
             let base = blocks.as_ptr().add(b * CODE_WORDS * 64);
             for sub in 0..4 {
                 let mut total = [zero; 4];
-                for j in 0..PLANES {
+                for (j, qj) in q.iter().enumerate() {
                     let mut acc = [zero; 4];
-                    for w in 0..CODE_WORDS {
-                        let qv = _mm256_set1_epi64x(q[j][w] as i64);
+                    for (w, &qw) in qj.iter().enumerate() {
+                        let qv = _mm256_set1_epi64x(qw as i64);
                         let col = base.add(w * 64 + sub * 16)
                             as *const __m256i;
-                        for t in 0..4 {
+                        for (t, a) in acc.iter_mut().enumerate() {
                             let v = _mm256_and_si256(
                                 _mm256_loadu_si256(col.add(t)),
                                 qv,
                             );
-                            acc[t] = _mm256_add_epi8(
-                                acc[t],
+                            *a = _mm256_add_epi8(
+                                *a,
                                 popcnt_bytes_avx2(v, lut, low),
                             );
                         }
                     }
-                    for t in 0..4 {
-                        total[t] = _mm256_add_epi64(
-                            total[t],
+                    for (tot, &a) in total.iter_mut().zip(&acc) {
+                        *tot = _mm256_add_epi64(
+                            *tot,
                             _mm256_sll_epi64(
-                                _mm256_sad_epu8(acc[t], zero),
+                                _mm256_sad_epu8(a, zero),
                                 _mm_cvtsi32_si128(j as i32),
                             ),
                         );
                     }
                 }
                 let mut sums = [0u64; 16];
-                for t in 0..4 {
+                for (t, tot) in total.iter().enumerate() {
                     _mm256_storeu_si256(
                         sums.as_mut_ptr().add(t * 4) as *mut __m256i,
-                        total[t],
+                        *tot,
                     );
                 }
                 for c in 0..16 {
@@ -893,37 +895,37 @@ unsafe fn blocks_avx512(
             let base = blocks.as_ptr().add(b * CODE_WORDS * 64)
                 as *const i64;
             let mut total = [_mm512_setzero_si512(); 8];
-            for j in 0..PLANES {
+            for (j, qj) in q.iter().enumerate() {
                 let mut acc = [_mm512_setzero_si512(); 8];
-                for w in 0..CODE_WORDS {
-                    let qv = _mm512_set1_epi64(q[j][w] as i64);
-                    for t in 0..8 {
+                for (w, &qw) in qj.iter().enumerate() {
+                    let qv = _mm512_set1_epi64(qw as i64);
+                    for (t, a) in acc.iter_mut().enumerate() {
                         let v = _mm512_loadu_si512(
                             base.add(w * 64 + t * 8) as *const _,
                         );
-                        acc[t] = _mm512_add_epi64(
-                            acc[t],
+                        *a = _mm512_add_epi64(
+                            *a,
                             _mm512_popcnt_epi64(_mm512_and_si512(
                                 v, qv,
                             )),
                         );
                     }
                 }
-                for t in 0..8 {
-                    total[t] = _mm512_add_epi64(
-                        total[t],
+                for (tot, &a) in total.iter_mut().zip(&acc) {
+                    *tot = _mm512_add_epi64(
+                        *tot,
                         _mm512_sll_epi64(
-                            acc[t],
+                            a,
                             _mm_cvtsi32_si128(j as i32),
                         ),
                     );
                 }
             }
-            for t in 0..8 {
+            for (t, tot) in total.iter().enumerate() {
                 _mm256_storeu_si256(
                     out.as_mut_ptr().add(b * 64 + t * 8)
                         as *mut __m256i,
-                    _mm512_cvtepi64_epi32(total[t]),
+                    _mm512_cvtepi64_epi32(*tot),
                 );
             }
         }
@@ -1024,16 +1026,16 @@ unsafe fn read_sum_avx512(words: &[u64]) -> u64 {
         let p = words.as_ptr() as *const i64;
         let mut acc = [_mm512_setzero_si512(); 8];
         for i in (0..words.len() / 64 * 64).step_by(64) {
-            for t in 0..8 {
-                acc[t] = _mm512_add_epi64(
-                    acc[t],
+            for (t, a) in acc.iter_mut().enumerate() {
+                *a = _mm512_add_epi64(
+                    *a,
                     _mm512_loadu_si512(p.add(i + t * 8) as *const _),
                 );
             }
         }
         let mut s = acc[0];
-        for t in 1..8 {
-            s = _mm512_add_epi64(s, acc[t]);
+        for &a in &acc[1..] {
+            s = _mm512_add_epi64(s, a);
         }
         _mm512_reduce_add_epi64(s) as u64
     }
@@ -1045,16 +1047,16 @@ unsafe fn read_sum_avx2(words: &[u64]) -> u64 {
         let p = words.as_ptr() as *const __m256i;
         let mut acc = [_mm256_setzero_si256(); 8];
         for i in (0..words.len() / 32 * 32).step_by(32) {
-            for t in 0..8 {
-                acc[t] = _mm256_add_epi64(
-                    acc[t],
+            for (t, a) in acc.iter_mut().enumerate() {
+                *a = _mm256_add_epi64(
+                    *a,
                     _mm256_loadu_si256(p.add(i / 4 + t)),
                 );
             }
         }
         let mut s = acc[0];
-        for t in 1..8 {
-            s = _mm256_add_epi64(s, acc[t]);
+        for &a in &acc[1..] {
+            s = _mm256_add_epi64(s, a);
         }
         let two = _mm_add_epi64(
             _mm256_castsi256_si128(s),

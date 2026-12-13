@@ -104,24 +104,27 @@ fn doctor_names_the_cpu_paths() {
             scalar(crate::vector::unorm8_cpu_path())
         ),
     ];
+    assert!(parts.len() > want.len(), "{detail}");
     assert_eq!(parts[..want.len()], want, "{detail}");
+    let how = &parts[want.len()..];
+    assert_eq!(
+        how.contains(&"NEON is the CPU's baseline"),
+        cfg!(target_arch = "aarch64"),
+        "{detail}"
+    );
     let assumes = cfg!(any(
         target_feature = "avx",
         target_feature = "avx2",
         target_feature = "fma",
-        target_feature = "f16c",
-        target_feature = "neon"
+        target_feature = "f16c"
     ));
     assert_eq!(
-        parts[want.len()].starts_with("built assuming "),
+        how.iter()
+            .any(|p| p.starts_with("built assuming at least ")),
         assumes,
         "{detail}"
     );
-    assert_eq!(
-        parts[want.len()] == "detected at runtime",
-        !assumes,
-        "{detail}"
-    );
+    assert_eq!(how.last(), Some(&"the rest detected at runtime"));
 }
 
 /// The index check names what this build cannot serve: an index

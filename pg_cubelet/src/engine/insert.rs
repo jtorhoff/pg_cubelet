@@ -79,6 +79,7 @@ pub(crate) fn insert_row(
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
 ) {
+    scan::report_rejected_paths();
     // A row the index's precision cannot hold would fail its next
     // rebuild (REINDEX, VACUUM FULL, CLUSTER): refused now, flat
     // or not.

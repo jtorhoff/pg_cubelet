@@ -93,8 +93,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }} -- -D warnings
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }},pg_cubelet/pg_test -- -D warnings
       # The benches, which include pg_cubelet's kernel files verbatim: this catches a change that
-      # would break only them. Every bin on x86_64 (built for x86-64-v3, as the bench's
-      # .cargo/config.toml sets); on arm64 all but the x86-only `kernels`.
+      # would break only them. Every bin on x86_64; on arm64 all but the x86-only `kernels`.
+      # From the repo root, so the bench's .cargo/config.toml (x86-64-v3) does not apply.
       - if: matrix.arch == 'x86_64'
         run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bins -- -D warnings
       - if: matrix.arch != 'x86_64'
