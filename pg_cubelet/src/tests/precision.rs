@@ -209,13 +209,14 @@ fn an_f16_build_refuses_a_component_past_the_half_range() {
 }
 
 /// f16 and f8unit round the build's copy, not the table's: scanned
-/// alike (every list, a 100-row pool), their recall is the f32
-/// build's within a few hits, so rounding alone costs next to
-/// nothing. At its own calibrated defaults each build reaches the
-/// target; those defaults differ by build, so they are not compared.
-/// The rows are spread as embeddings are: f8unit moves a 32-d row by
-/// about 0.013, and in `unit_table`'s tight clusters neighbours are
-/// that close, which no pool recovers.
+/// alike (every list, a 100-row pool, the index's plan checked),
+/// their recall is no more than 4 hits (0.01) below the f32
+/// build's, so rounding alone costs next to nothing. At its own
+/// calibrated defaults each build reaches the target; those defaults
+/// differ by build, so they are not compared. The rows are spread
+/// evenly over the sphere: f8unit moves a 32-d row by about 0.013,
+/// and in `unit_table`'s tight clusters neighbours are that close,
+/// which a 100-row pool does not recover.
 #[pg_test]
 fn reduced_precision_builds_keep_recall() {
     install_am_opclasses();
@@ -266,6 +267,21 @@ fn reduced_precision_builds_keep_recall() {
                     .count()
             })
             .sum();
+        // Under the settings `nearest_by` scans with (it resets
+        // them after), the plan is the index's, not a sequential
+        // scan, whose answers would be exact.
+        run_sql(
+            "SET enable_seqscan = off; SET cubelet.am_enabled = on",
+        );
+        let plan = explain_lines(&format!(
+            "SELECT id FROM {table} ORDER BY embedding <=> (SELECT \
+             embedding FROM {table} WHERE id = 61) LIMIT 10"
+        ));
+        run_sql("RESET enable_seqscan; RESET cubelet.am_enabled");
+        assert!(
+            plan.iter().any(|l| l.contains(&format!("{table}_idx"))),
+            "{precision}: {plan:?}"
+        );
         run_sql(
             "RESET cubelet.scan_fraction; \
              RESET cubelet.rescore_multiplier",

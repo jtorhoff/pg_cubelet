@@ -96,7 +96,68 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
         wants_worker,
     ));
     rows.push(maintenance_check(&schedules, auto_maintain));
+    rows.push(cpu_paths_check(&CpuPaths {
+        scan: crate::engine::kernel::detect(),
+        rejected: crate::engine::kernel::rejected(),
+        halves: crate::vector::halves_cpu_path(),
+        unorm8: crate::vector::unorm8_cpu_path(),
+        simd_expected: cfg!(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )),
+    }));
     rows
+}
+
+/// The SIMD paths this backend's CPU runs.
+struct CpuPaths<'a> {
+    scan: crate::engine::kernel::Isa,
+    /// Scan paths that disagreed with the scalar one at startup.
+    rejected: &'a [crate::engine::kernel::Isa],
+    /// `halfvec`'s conversion; `None`: one half at a time.
+    halves: Option<&'static str>,
+    /// `precision = f8unit`'s; `None`: one byte at a time.
+    unorm8: Option<&'static str>,
+    /// Whether this build has SIMD paths for its CPU family.
+    simd_expected: bool,
+}
+
+/// `ok` with the paths; `warn` when a scan path disagreed with the
+/// scalar one, or the CPU (or VM) hides the features a path needs,
+/// so scans or builds take the slower scalar code (the answers are
+/// the same).
+fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
+    use crate::engine::kernel::Isa;
+    let detail = format!(
+        "scan: {:?}; halfvec conversion: {}; f8unit conversion: {}",
+        paths.scan,
+        paths.halves.unwrap_or("scalar"),
+        paths.unorm8.unwrap_or("scalar"),
+    );
+    if !paths.rejected.is_empty() {
+        return warn(
+            "cpu_paths",
+            format!(
+                "{detail}; {:?} disagreed with the scalar path at \
+                 startup and is not used",
+                paths.rejected
+            ),
+            "the scalar path gives the answers; report the CPU model \
+             (SELECT version() and /proc/cpuinfo) as a bug",
+        );
+    }
+    let scalar = paths.scan == Isa::Scalar
+        || paths.halves.is_none()
+        || paths.unorm8.is_none();
+    if paths.simd_expected && scalar {
+        return warn(
+            "cpu_paths",
+            format!("{detail}: the CPU lacks a SIMD path's features"),
+            "the answers are the same, only slower; on a VM, expose \
+             the host CPU's AVX2, FMA and F16C (e.g. -cpu host)",
+        );
+    }
+    ok("cpu_paths", detail)
 }
 
 fn extension_version(name: &str) -> Option<String> {
@@ -571,6 +632,48 @@ fn maintenance_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The paths in the detail; a rejected path or one a CPU hides
+    /// warns, and a family without SIMD paths does not.
+    #[test]
+    fn cpu_paths_warn_when_a_path_falls_back() {
+        use crate::engine::kernel::Isa;
+        let paths =
+            |scan, rejected: &'static [Isa], unorm8, expected| {
+                CpuPaths {
+                    scan,
+                    rejected,
+                    halves: Some("F16C"),
+                    unorm8,
+                    simd_expected: expected,
+                }
+            };
+        let all = cpu_paths_check(&paths(
+            Isa::Avx2,
+            &[],
+            Some("AVX2 + FMA"),
+            true,
+        ));
+        assert_eq!(status_of(&all), "ok");
+        assert!(all.2.contains("f8unit conversion: AVX2 + FMA"));
+        let hidden =
+            cpu_paths_check(&paths(Isa::Scalar, &[], None, true));
+        assert_eq!(status_of(&hidden), "warn");
+        assert!(
+            hidden.3.as_deref().unwrap_or("").contains("-cpu host")
+        );
+        let rejected = cpu_paths_check(&paths(
+            Isa::Scalar,
+            &[Isa::Avx512],
+            Some("AVX2 + FMA"),
+            true,
+        ));
+        assert_eq!(status_of(&rejected), "warn");
+        assert!(rejected.2.contains("Avx512"));
+        let none =
+            cpu_paths_check(&paths(Isa::Scalar, &[], None, false));
+        assert_eq!(status_of(&none), "ok");
+    }
 
     fn status_of(row: &DoctorRow) -> &str {
         &row.1

@@ -615,7 +615,7 @@ mod tests {
         let mut rng = SplitMix64::new(7);
         // Every byte is a value in [-1, 1].
         let bytes: Vec<FP8Unit> = (0..n * dim)
-            .map(|_| FP8Unit::from_bits(rng.next_bounded(256) as u8))
+            .map(|_| FP8Unit(rng.next_bounded(256) as u8))
             .collect();
         let mut values = vec![0f32; bytes.len()];
         FP8Unit::to_f32s(&bytes, &mut values);

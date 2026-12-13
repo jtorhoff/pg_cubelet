@@ -51,6 +51,11 @@ pub(crate) fn f32_to_halves(
     }
 }
 
+/// The CPU's conversion of halves this build uses, if any.
+pub(crate) fn halves_cpu_path() -> Option<&'static str> {
+    cpu::path()
+}
+
 /// NEON (the aarch64 baseline): `fcvtl`/`fcvtl2` and
 /// `fcvtn`/`fcvtn2`, eight components a step. Each returns the
 /// components done, a multiple of 8.
@@ -58,10 +63,15 @@ pub(crate) fn f32_to_halves(
 mod cpu {
     use std::arch::aarch64::*;
 
+    pub(super) fn path() -> Option<&'static str> {
+        Some("NEON")
+    }
+
     pub(super) fn from_halves(
         bytes: &[u8],
         out: &mut [f32],
     ) -> usize {
+        assert_eq!(bytes.len(), 2 * out.len()); // internal
         let n = out.len() / 8 * 8;
         for i in (0..n).step_by(8) {
             // SAFETY: NEON is baseline. `i + 8 <= out.len()` and
@@ -88,6 +98,7 @@ mod cpu {
         xs: &[f32],
         out: &mut [u16],
     ) -> usize {
+        assert_eq!(xs.len(), out.len()); // internal
         let n = out.len() / 8 * 8;
         for i in (0..n).step_by(8) {
             // SAFETY: NEON is baseline. `i + 8 <= out.len() ==
@@ -119,14 +130,19 @@ mod cpu {
             && is_x86_feature_detected!("f16c")
     }
 
+    pub(super) fn path() -> Option<&'static str> {
+        f16c().then_some("F16C")
+    }
+
     pub(super) fn from_halves(
         bytes: &[u8],
         out: &mut [f32],
     ) -> usize {
+        assert_eq!(bytes.len(), 2 * out.len()); // internal
         if !f16c() {
             return 0;
         }
-        // SAFETY: both features detected.
+        // SAFETY: both features detected; the lengths asserted.
         unsafe { from_halves_f16c(bytes, out) }
     }
 
@@ -134,15 +150,17 @@ mod cpu {
         xs: &[f32],
         out: &mut [u16],
     ) -> usize {
+        assert_eq!(xs.len(), out.len()); // internal
         if !f16c() {
             return 0;
         }
-        // SAFETY: both features detected.
+        // SAFETY: both features detected; the lengths asserted.
         unsafe { to_halves_f16c(xs, out) }
     }
 
     /// # Safety
-    /// The CPU has AVX and F16C.
+    /// The CPU has AVX and F16C, and `bytes` holds two bytes for
+    /// each of `out` (as `from_halves` asserts).
     #[target_feature(enable = "avx,f16c")]
     unsafe fn from_halves_f16c(
         bytes: &[u8],
@@ -166,7 +184,8 @@ mod cpu {
     }
 
     /// # Safety
-    /// The CPU has AVX and F16C.
+    /// The CPU has AVX and F16C, and `xs` holds as many as `out` (as
+    /// `to_halves` asserts).
     #[target_feature(enable = "avx,f16c")]
     unsafe fn to_halves_f16c(
         xs: &[f32],
@@ -194,6 +213,10 @@ mod cpu {
     target_arch = "x86_64"
 )))]
 mod cpu {
+    pub(super) fn path() -> Option<&'static str> {
+        None
+    }
+
     pub(super) fn from_halves(
         _: &[u8],
         _: &mut [f32],

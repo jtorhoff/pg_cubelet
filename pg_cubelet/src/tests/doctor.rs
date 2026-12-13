@@ -59,6 +59,7 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
             "index_format",
             "worker",
             "maintenance",
+            "cpu_paths",
         ]
     );
     for row in &rows {

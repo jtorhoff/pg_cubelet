@@ -640,8 +640,7 @@ mod tests {
     /// and a value in [-1, 1] lands within half a step (1/255).
     #[test]
     fn unit8_round_trips_and_rounds_to_the_nearest_step() {
-        let all: Vec<FP8Unit> =
-            (0..=255).map(FP8Unit::from_bits).collect();
+        let all: Vec<FP8Unit> = (0..=255).map(FP8Unit).collect();
         let mut values = vec![0f32; all.len()];
         FP8Unit::to_f32s(&all, &mut values);
         let mut back = vec![FP8Unit::ZERO; all.len()];

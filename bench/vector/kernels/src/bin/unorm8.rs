@@ -2,10 +2,12 @@
 //! them per row (the held copy, and reading it back): ns per row for
 //! pg_cubelet's `f32s_to_unorm8` / `unorm8_to_f32s`
 //! (`pg_cubelet/src/vector/unorm8.rs`, included verbatim: NEON on
-//! aarch64, AVX2 and FMA on x86_64 where the CPU has them) against
-//! the scalar loop the build ran before, which LLVM vectorizes on its
-//! own. `cargo run --release --bin unorm8 -- [--dim 768] [--cpu N]
-//! [--quick]` prints Markdown.
+//! little-endian aarch64, AVX2 and FMA on x86_64 where the CPU has
+//! them) against the scalar loop the build ran before, which LLVM
+//! vectorizes on its own. `cargo run --release --bin unorm8 --
+//! [--dim 768] [--cpu N] [--quick]` prints Markdown. On x86_64 the
+//! crate builds for x86-64-v3 (`.cargo/config.toml`), so it needs an
+//! AVX2 CPU, and its scalar loop is built for one too.
 //!
 //! Before timing, the encode is checked against the scalar one on
 //! every `f32` bit pattern (`--quick`: every 251st), and the decode
@@ -20,7 +22,8 @@ use std::time::Instant;
 
 use unorm8::{f32s_to_unorm8, unorm8_to_f32s, FP8Unit};
 
-/// Rows per streamed pass: 4,096 x 768-d `f32`s is 12.6 MB, past L2.
+/// Rows per streamed pass: 4,096 x 768-d is 12.6 MB of `f32`s, past
+/// most L2s (the decode streams its 3.1 MB of bytes).
 const ROWS: usize = 4_096;
 
 fn encode_scalar(
@@ -43,27 +46,7 @@ fn decode_scalar(
 
 /// What the dispatched functions run here.
 fn cpu_path() -> &'static str {
-    #[cfg(target_arch = "aarch64")]
-    {
-        "NEON"
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("fma")
-        {
-            "AVX2 + FMA"
-        } else {
-            "none (no AVX2 + FMA): the scalar loop"
-        }
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "x86_64"
-    )))]
-    {
-        "none: the scalar loop"
-    }
+    unorm8::unorm8_cpu_path().unwrap_or("none: the scalar loop")
 }
 
 /// Every `step`th `f32` bit pattern through both encodes, in blocks:
@@ -113,7 +96,8 @@ fn check_decode() {
 struct Rng(u64);
 
 impl Rng {
-    /// Uniform in [-1, 1), as a unit vector's components roughly are.
+    /// Uniform in [-1, 1), f8unit's range: the paths are branch-free,
+    /// so their time does not depend on the value.
     fn unit(&mut self) -> f32 {
         self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
         let mut z = self.0;
@@ -252,7 +236,8 @@ fn main() {
         "CPU: {}; dispatched path: {}. The encode matched the scalar \
          one on {checked} `f32` bit patterns{} and the decode on all \
          256 bytes ({check_s:.1} s). `L1`: one row again and again; \
-         `stream`: {ROWS} rows per pass ({:.1} MB of `f32`s).\n",
+         `stream`: {ROWS} rows per pass ({:.1} MB of `f32`s for the \
+         encode, {:.1} MB of bytes for the decode).\n",
         cpu_model(),
         cpu_path(),
         if checked > u64::from(u32::MAX) {
@@ -260,7 +245,8 @@ fn main() {
         } else {
             ""
         },
-        (ROWS * dim * 4) as f64 / 1e6
+        (ROWS * dim * 4) as f64 / 1e6,
+        (ROWS * dim) as f64 / 1e6
     );
     println!("| step | path | L1 | stream | vs scalar |");
     println!("|---|---|---|---|---|");

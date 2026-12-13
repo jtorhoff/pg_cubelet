@@ -1,21 +1,18 @@
 //! `precision = f8unit`'s component: an 8-bit UNORM `u = b / 255`
 //! over [0, 1], read as `x = 2u - 1` over [-1, 1] (a step of 2/255;
 //! no code is 0, which reads as +1/255). One at a time, and a row at
-//! a time by NEON or AVX2 ([`cpu`]), byte for byte the same. No pgrx,
-//! so `bench/vector/kernels` can include this file.
+//! a time by NEON or AVX2 + FMA ([`cpu`]), byte for byte the same.
+//! No pgrx, so `bench/vector/kernels` can include this file.
 
-/// A component held as one byte: see the module.
+/// A component held as one byte: see the module. Every byte is a
+/// code: the slice casts below and the spill file's reads rely on
+/// it, so reserving one would break them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct FP8Unit(pub(crate) u8);
 
 impl FP8Unit {
     pub(crate) const ZERO: FP8Unit = FP8Unit(0);
-
-    #[cfg(test)]
-    pub(crate) fn from_bits(bits: u8) -> FP8Unit {
-        FP8Unit(bits)
-    }
 
     /// The byte nearest `255 u` for `u = (x + 1) / 2`, ties to even
     /// (`255 u` is exact in `f64`); below 0 and NaN 0, past 1 255.
@@ -27,15 +24,16 @@ impl FP8Unit {
         )
     }
 
-    /// `2 b / 255 - 1`, the division rounded once.
+    /// `b / 255 * 2 - 1` in `f32`, each step rounded as written (the
+    /// `- 1` too, for codes 1 to 63); the CPU paths keep that order.
     pub(crate) fn decode(self) -> f32 {
         f32::from(self.0) / 255.0 * 2.0 - 1.0
     }
 
     /// `held`'s bytes, borrowed as long.
     fn bytes(held: &[FP8Unit]) -> &[u8] {
-        // SAFETY: `FP8Unit` is a transparent `u8`: same size, the
-        // same bytes, no alignment.
+        // SAFETY: `FP8Unit` is a transparent `u8`: the same size,
+        // bytes and alignment (1).
         unsafe {
             std::slice::from_raw_parts(
                 held.as_ptr().cast(),
@@ -63,7 +61,11 @@ pub(crate) fn f32s_to_unorm8(
     out: &mut [FP8Unit],
 ) {
     assert_eq!(xs.len(), out.len()); // internal
-    let done = cpu::encode(xs, FP8Unit::bytes_mut(out));
+    let bytes = FP8Unit::bytes_mut(out);
+    let done = 8 * cpu::encode(
+        xs.as_chunks::<8>().0,
+        bytes.as_chunks_mut::<8>().0,
+    );
     for (o, &x) in out[done..].iter_mut().zip(&xs[done..]) {
         *o = FP8Unit::encode(x);
     }
@@ -77,14 +79,23 @@ pub(crate) fn unorm8_to_f32s(
     out: &mut [f32],
 ) {
     assert_eq!(held.len(), out.len()); // internal
-    let done = cpu::decode(FP8Unit::bytes(held), out);
+    let done = 8 * cpu::decode(
+        FP8Unit::bytes(held).as_chunks::<8>().0,
+        out.as_chunks_mut::<8>().0,
+    );
     for (x, &b) in out[done..].iter_mut().zip(&held[done..]) {
         *x = b.decode();
     }
 }
 
-/// NEON (the aarch64 baseline), eight components a step; each
-/// returns the components done, a multiple of 8.
+/// The CPU's f8unit conversion this build uses, if any.
+pub(crate) fn unorm8_cpu_path() -> Option<&'static str> {
+    cpu::available().then_some(cpu::NAME)
+}
+
+/// NEON (little-endian aarch64, where it is the baseline), eight
+/// components a step: each takes steps of eight, as many as both
+/// sides hold, and returns how many it did.
 ///
 /// The encode rounds `p = 255 t` (`t = (x + 1) / 2`, as the scalar
 /// computes it) in `f32`, then corrects it to the nearest of the
@@ -98,28 +109,28 @@ pub(crate) fn unorm8_to_f32s(
 mod cpu {
     use std::arch::aarch64::*;
 
-    /// NEON is the aarch64 baseline.
-    #[cfg(test)]
+    pub(super) const NAME: &str = "NEON";
+
     pub(super) fn available() -> bool {
         true
     }
 
     pub(super) fn encode(
-        xs: &[f32],
-        out: &mut [u8],
+        xs: &[[f32; 8]],
+        out: &mut [[u8; 8]],
     ) -> usize {
-        let n = out.len() / 8 * 8;
-        for i in (0..n).step_by(8) {
-            // SAFETY: NEON is baseline. `i + 8 <= out.len() ==
-            // xs.len()`: the 8 `f32`s read and 8 bytes written are
-            // in bounds, aligned as their slices.
+        let mut n = 0;
+        for (x, o) in xs.iter().zip(out.iter_mut()) {
+            // SAFETY: NEON is baseline. `x` holds 8 `f32`s and `o` 8
+            // bytes: the two loads and the store stay inside them.
             unsafe {
-                let low = nearest(vld1q_f32(xs.as_ptr().add(i)));
-                let high = nearest(vld1q_f32(xs.as_ptr().add(i + 4)));
+                let low = nearest(vld1q_f32(x.as_ptr()));
+                let high = nearest(vld1q_f32(x.as_ptr().add(4)));
                 let words =
                     vcombine_u16(vmovn_u32(low), vmovn_u32(high));
-                vst1_u8(out.as_mut_ptr().add(i), vmovn_u16(words));
+                vst1_u8(o.as_mut_ptr(), vmovn_u16(words));
             }
+            n += 1;
         }
         n
     }
@@ -156,20 +167,21 @@ mod cpu {
     }
 
     pub(super) fn decode(
-        bytes: &[u8],
-        out: &mut [f32],
+        bytes: &[[u8; 8]],
+        out: &mut [[f32; 8]],
     ) -> usize {
-        let n = out.len() / 8 * 8;
-        for i in (0..n).step_by(8) {
-            // SAFETY: NEON is baseline. `i + 8 <= out.len() ==
-            // bytes.len()`: in bounds, aligned as their slices.
+        let mut n = 0;
+        for (b, o) in bytes.iter().zip(out.iter_mut()) {
+            // SAFETY: NEON is baseline. `b` holds 8 bytes and `o` 8
+            // `f32`s: the load and the two stores stay inside them.
             unsafe {
-                let w = vmovl_u8(vld1_u8(bytes.as_ptr().add(i)));
+                let w = vmovl_u8(vld1_u8(b.as_ptr()));
                 let low = vcvtq_f32_u32(vmovl_u16(vget_low_u16(w)));
                 let high = vcvtq_f32_u32(vmovl_high_u16(w));
-                vst1q_f32(out.as_mut_ptr().add(i), scale(low));
-                vst1q_f32(out.as_mut_ptr().add(i + 4), scale(high));
+                vst1q_f32(o.as_mut_ptr(), scale(low));
+                vst1q_f32(o.as_mut_ptr().add(4), scale(high));
             }
+            n += 1;
         }
         n
     }
@@ -190,12 +202,14 @@ mod cpu {
     }
 }
 
-/// AVX2 and FMA, where detected, eight components a step; each
-/// returns the components done, a multiple of 8. The encode is the
-/// NEON one's (see there).
+/// AVX2 and FMA, where detected, eight components a step: each takes
+/// steps of eight, as many as both sides hold, and returns how many
+/// it did. The encode is the NEON one's (see there).
 #[cfg(target_arch = "x86_64")]
 mod cpu {
     use std::arch::x86_64::*;
+
+    pub(super) const NAME: &str = "AVX2 + FMA";
 
     /// Whether this CPU has the path: AVX2 and FMA.
     pub(super) fn available() -> bool {
@@ -204,8 +218,8 @@ mod cpu {
     }
 
     pub(super) fn encode(
-        xs: &[f32],
-        out: &mut [u8],
+        xs: &[[f32; 8]],
+        out: &mut [[u8; 8]],
     ) -> usize {
         if !available() {
             return 0;
@@ -215,8 +229,8 @@ mod cpu {
     }
 
     pub(super) fn decode(
-        bytes: &[u8],
-        out: &mut [f32],
+        bytes: &[[u8; 8]],
+        out: &mut [[f32; 8]],
     ) -> usize {
         if !available() {
             return 0;
@@ -229,22 +243,22 @@ mod cpu {
     /// The CPU has AVX2 and FMA.
     #[target_feature(enable = "avx2,fma")]
     unsafe fn encode_avx2(
-        xs: &[f32],
-        out: &mut [u8],
+        xs: &[[f32; 8]],
+        out: &mut [[u8; 8]],
     ) -> usize {
-        let n = out.len() / 8 * 8;
         let (one, half, zero, k) = (
             _mm256_set1_ps(1.0),
             _mm256_set1_ps(0.5),
             _mm256_setzero_ps(),
             _mm256_set1_ps(255.0),
         );
-        for i in (0..n).step_by(8) {
-            // SAFETY: `i + 8 <= out.len() == xs.len()`: the 8 `f32`s
-            // read and 8 bytes written are in bounds; `loadu` and
-            // `storel` take any alignment.
+        let mut n = 0;
+        for (x, o) in xs.iter().zip(out.iter_mut()) {
+            // SAFETY: `x` holds 8 `f32`s and `o` 8 bytes: the load
+            // and the store stay inside them; `loadu` and `storel`
+            // take any alignment.
             unsafe {
-                let x = _mm256_loadu_ps(xs.as_ptr().add(i));
+                let x = _mm256_loadu_ps(x.as_ptr());
                 let t = _mm256_mul_ps(_mm256_add_ps(x, one), half);
                 let p = _mm256_mul_ps(t, k);
                 let e = _mm256_fmsub_ps(t, k, p);
@@ -275,10 +289,11 @@ mod cpu {
                     _mm256_extracti128_si256::<1>(words),
                 );
                 _mm_storel_epi64(
-                    out.as_mut_ptr().add(i).cast(),
+                    o.as_mut_ptr().cast(),
                     _mm_packus_epi16(w, w),
                 );
             }
+            n += 1;
         }
         n
     }
@@ -287,27 +302,29 @@ mod cpu {
     /// The CPU has AVX2.
     #[target_feature(enable = "avx2")]
     unsafe fn decode_avx2(
-        bytes: &[u8],
-        out: &mut [f32],
+        bytes: &[[u8; 8]],
+        out: &mut [[f32; 8]],
     ) -> usize {
-        let n = out.len() / 8 * 8;
         let (k, two, one) = (
             _mm256_set1_ps(255.0),
             _mm256_set1_ps(2.0),
             _mm256_set1_ps(1.0),
         );
-        for i in (0..n).step_by(8) {
-            // SAFETY: `i + 8 <= out.len() == bytes.len()`: in
-            // bounds; `loadl` and `storeu` take any alignment.
+        let mut n = 0;
+        for (b, o) in bytes.iter().zip(out.iter_mut()) {
+            // SAFETY: `b` holds 8 bytes and `o` 8 `f32`s: the load
+            // and the store stay inside them; `loadl` and `storeu`
+            // take any alignment.
             unsafe {
-                let b = _mm_loadl_epi64(bytes.as_ptr().add(i).cast());
+                let b = _mm_loadl_epi64(b.as_ptr().cast());
                 let f = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
                 let x = _mm256_sub_ps(
                     _mm256_mul_ps(_mm256_div_ps(f, k), two),
                     one,
                 );
-                _mm256_storeu_ps(out.as_mut_ptr().add(i), x);
+                _mm256_storeu_ps(o.as_mut_ptr(), x);
             }
+            n += 1;
         }
         n
     }
@@ -320,21 +337,22 @@ mod cpu {
     target_arch = "x86_64"
 )))]
 mod cpu {
-    #[cfg(test)]
+    pub(super) const NAME: &str = "none";
+
     pub(super) fn available() -> bool {
         false
     }
 
     pub(super) fn encode(
-        _: &[f32],
-        _: &mut [u8],
+        _: &[[f32; 8]],
+        _: &mut [[u8; 8]],
     ) -> usize {
         0
     }
 
     pub(super) fn decode(
-        _: &[u8],
-        _: &mut [f32],
+        _: &[[u8; 8]],
+        _: &mut [[f32; 8]],
     ) -> usize {
         0
     }
@@ -344,11 +362,33 @@ mod cpu {
 mod tests {
     use super::*;
 
+    /// Every `f32` within 64 ulps of a value whose `255 t` is a half,
+    /// where the `f32` product needs its correction, stepped by
+    /// `next_up` and `next_down` (so through `-0.0`, not past it):
+    /// about each of the 255 halves in turn, so neighbouring inputs
+    /// encode to neighbouring codes.
+    fn ties() -> Vec<f32> {
+        let mut xs = Vec::new();
+        for k in 0..255u32 {
+            let x = ((f64::from(k) + 0.5) / 255.0 * 2.0 - 1.0) as f32;
+            let (mut below, mut above) = (x, x);
+            let mut near = vec![x];
+            for _ in 0..64 {
+                below = below.next_down();
+                above = above.next_up();
+                near.push(below);
+                near.push(above);
+            }
+            near.sort_by(f32::total_cmp);
+            xs.extend(near);
+        }
+        xs
+    }
+
     /// The inputs the encodes are compared on: every 65,521st `f32`
-    /// bit pattern (NaN, infinities, subnormals of both signs), a
-    /// fine grid over [-1.1, 1.1], each code's value, and every
-    /// `f32` within 64 ulps of a value whose `255 t` is a half,
-    /// where the `f32` product needs its correction.
+    /// bit pattern (NaNs, subnormals of both signs), a fine grid over
+    /// [-1.1, 1.1], each code's value, [`ties`], and the specials
+    /// (infinities among them).
     fn encode_inputs() -> Vec<f32> {
         let mut xs: Vec<f32> = (0..=u32::MAX)
             .step_by(65_521)
@@ -358,14 +398,7 @@ mod tests {
         for k in 0..=255u8 {
             xs.push(FP8Unit(k).decode());
         }
-        for k in 0..255u32 {
-            let x = ((f64::from(k) + 0.5) / 255.0 * 2.0 - 1.0) as f32;
-            for d in -64i32..=64 {
-                xs.push(f32::from_bits(
-                    x.to_bits().wrapping_add_signed(d),
-                ));
-            }
-        }
+        xs.extend(ties());
         xs.extend([
             f32::NAN,
             -f32::NAN,
@@ -387,13 +420,15 @@ mod tests {
     }
 
     /// On CI the CPU path must run, so the tests below compare it,
-    /// not the scalar code with itself: NEON on aarch64; AVX2 and
-    /// FMA on x86_64, which every CI runner has.
+    /// not the scalar code with itself: NEON on little-endian
+    /// aarch64; AVX2 and FMA on x86_64, which every CI runner has.
     #[test]
     fn the_cpu_path_runs_on_ci() {
-        if cfg!(target_arch = "aarch64")
-            || std::env::var_os("CI").is_some()
-        {
+        let neon = cfg!(all(
+            target_arch = "aarch64",
+            target_endian = "little"
+        ));
+        if neon || std::env::var_os("CI").is_some() {
             assert!(
                 cpu::available(),
                 "no CPU path for f8unit here: the equivalence tests \
@@ -409,13 +444,14 @@ mod tests {
         let xs = encode_inputs();
         let want = scalar(&xs);
         let mut got = vec![0u8; xs.len()];
-        let done = cpu::encode(&xs, &mut got);
+        let steps =
+            cpu::encode(xs.as_chunks().0, got.as_chunks_mut().0);
         if !cpu::available() {
-            assert_eq!(done, 0);
+            assert_eq!(steps, 0);
             return;
         }
-        assert_eq!(done, xs.len() / 8 * 8);
-        for i in 0..done {
+        assert_eq!(steps, xs.len() / 8);
+        for i in 0..8 * steps {
             assert_eq!(
                 got[i],
                 want[i],
@@ -433,12 +469,13 @@ mod tests {
         let bytes: Vec<u8> =
             (0..=255u8).cycle().take(256 * 3).collect();
         let mut got = vec![0f32; bytes.len()];
-        let done = cpu::decode(&bytes, &mut got);
+        let steps =
+            cpu::decode(bytes.as_chunks().0, got.as_chunks_mut().0);
         if !cpu::available() {
-            assert_eq!(done, 0);
+            assert_eq!(steps, 0);
             return;
         }
-        assert_eq!(done, bytes.len());
+        assert_eq!(8 * steps, bytes.len());
         for (b, x) in bytes.iter().zip(&got) {
             assert_eq!(
                 x.to_bits(),
@@ -448,14 +485,45 @@ mod tests {
         }
     }
 
+    /// Steps of eight the shorter side lacks are not done: the
+    /// bounds are the slices'.
+    #[test]
+    fn the_cpu_paths_stop_at_the_shorter_side() {
+        let xs = [0.5f32; 24];
+        let mut out = [[0u8; 8]; 2];
+        let steps = cpu::encode(xs.as_chunks().0, &mut out);
+        assert_eq!(
+            steps,
+            if cpu::available() {
+                2
+            } else {
+                0
+            }
+        );
+        let bytes = [7u8; 8];
+        let mut back = [[0f32; 8]; 3];
+        let steps = cpu::decode(bytes.as_chunks().0, &mut back);
+        assert_eq!(
+            steps,
+            if cpu::available() {
+                1
+            } else {
+                0
+            }
+        );
+    }
+
     /// Row by row, any length (the CPU's steps, then a scalar tail)
-    /// and any start, the dispatched encode and decode are the scalar
-    /// ones.
+    /// and any start, on inputs whose codes vary, the dispatched
+    /// encode and decode are the scalar ones.
     #[test]
     fn rows_of_any_length_match_the_scalar_code() {
-        let xs = encode_inputs();
-        let want = scalar(&xs);
-        for start in [0, 1, 3, 7] {
+        // Around the halves of codes 100 to 102: every code there,
+        // the corrections among them.
+        let xs = &ties()[129 * 100..129 * 103];
+        let want = scalar(xs);
+        assert!(want.windows(2).any(|w| w[0] != w[1]));
+        for start in [0, 1, 3, 7, 64, 130] {
             for len in 0..=33 {
                 let row = &xs[start..start + len];
                 let mut out = vec![FP8Unit::ZERO; len];
@@ -473,8 +541,9 @@ mod tests {
                 }
             }
         }
-        let mut all = vec![FP8Unit::ZERO; xs.len()];
-        f32s_to_unorm8(&xs, &mut all);
-        assert!(all.iter().map(|b| b.0).eq(want));
+        let all = encode_inputs();
+        let mut held = vec![FP8Unit::ZERO; all.len()];
+        f32s_to_unorm8(&all, &mut held);
+        assert!(held.iter().map(|b| b.0).eq(scalar(&all)));
     }
 }
