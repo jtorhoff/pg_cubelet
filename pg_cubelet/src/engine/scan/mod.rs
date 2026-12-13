@@ -318,6 +318,9 @@ pub(crate) fn amgettuple(
             // A NULL query vector matches nothing.
             None => Vec::new(),
             Some(query) => {
+                // Every scan path uses the distance kernel (flat and
+                // mode L through `exact_distance`), not only IVF's.
+                report_rejected_paths();
                 let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
                 // The scan paths index per-record data by `meta.dim`

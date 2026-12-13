@@ -82,8 +82,8 @@ fast and accurate as the table changes.
 **Self-builds.** The code scan's popcount kernels and the exact-distance kernels pick AVX-512, AVX2 or
 NEON at runtime (a scalar path otherwise), so a source build needs no `target-cpu` flag for them; the
 Docker image's x86_64 build targets x86-64-v3 (see the `Dockerfile`), so on a CPU without x86-64-v3's
-features (AVX, AVX2, FMA, F16C, BMI2, ...) it crashes Postgres (SIGILL) instead of falling back. `cubelet.doctor()`'s `cpu_paths` row names the paths a backend runs and
-the features the build assumes.
+features (AVX, AVX2, FMA, F16C, BMI2, ...) its library crashes Postgres (SIGILL) instead of falling back.
+`cubelet.doctor()`'s `cpu_paths` row names the paths a backend runs and the features the build assumes.
 
 **Keep the vectors inline (`STORAGE PLAIN`).** `CREATE INDEX` prints a NOTICE when a wide vector column is stored out of line (pgvector's default, `EXTERNAL`): every rescored row then costs a TOAST fetch, about 0.65 ms per 200 rows (measured on the pg_pinecone 0.9.0 profile box). The statement it prints, and the rewrite that moves the existing rows:
 

@@ -169,31 +169,38 @@ impl Scorer {
     }
 }
 
-/// The popcount kernel of this backend, after
-/// [`report_rejected_paths`].
+/// The popcount kernel of this backend. It also logs the rejected
+/// paths ([`report_rejected_paths`]), so main thread only.
 pub(crate) fn kernel_for_scan() -> Kernel {
     report_rejected_paths();
     Kernel::detect()
 }
 
-/// Reports once a backend, through the server log, any scan or
-/// distance path that failed its check against the scalar one (none
-/// on healthy hardware). Scans, builds and inserts call it: the
-/// paths that use them. Main thread only (`pgrx::log!`).
+/// Logs once per backend any scan or distance path that failed its
+/// check against the scalar one (none on healthy hardware). Index
+/// scans, IVF builds (calibration) and inserts call it. Main thread
+/// only (`pgrx::log!`).
 pub(crate) fn report_rejected_paths() {
     static REPORTED: AtomicBool = AtomicBool::new(false);
-    if !REPORTED.swap(true, Ordering::Relaxed) {
-        let scan =
-            kernel::rejected().iter().map(|i| ("scan", i.name()));
-        let distance = crate::engine::distance::Kernel::rejected()
-            .iter()
-            .map(|k| ("distance", k.name()));
-        for (what, name) in scan.chain(distance) {
-            pgrx::log!(
-                "pg_cubelet: the {what} path {name} disagrees with \
-                 the scalar one and is not used"
-            );
-        }
+    // A plain load on the insert path once reported.
+    if REPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Run the checks before taking the flag: one that panics leaves
+    // it for the next call.
+    let scan = kernel::rejected().iter().map(|i| ("scan", i.name()));
+    let distance = crate::engine::distance::Kernel::rejected()
+        .iter()
+        .map(|k| ("distance", k.name()));
+    let rejected: Vec<_> = scan.chain(distance).collect();
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    for (what, name) in rejected {
+        pgrx::log!(
+            "pg_cubelet: the {name} {what} path disagrees with the \
+             scalar one and is not used"
+        );
     }
 }
 

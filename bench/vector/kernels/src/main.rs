@@ -1079,6 +1079,13 @@ fn read_roofline(
         .iter_mut()
         .enumerate()
         .for_each(|(i, x)| *x = i as u64);
+    // The sums only feed `measure`: check them once, so a loop that
+    // skips loads cannot pass as bandwidth.
+    let want: u64 = buf.words().iter().sum();
+    assert_eq!(unsafe { read_sum_avx2(buf.words()) }, want);
+    if has_avx512() {
+        assert_eq!(unsafe { read_sum_avx512(buf.words()) }, want);
+    }
     let avx2 = measure(cfg, words, 8, || unsafe {
         read_sum_avx2(buf.words())
     })

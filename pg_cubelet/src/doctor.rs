@@ -136,24 +136,77 @@ struct CpuPath {
 
 /// The SIMD paths this backend runs.
 struct CpuPaths {
-    /// The scan kernel, the exact distances (rescore, inserts,
-    /// calibration, k-means' norms), k-means' assignment tile,
+    /// The scan kernel, the exact distances (rescore, exact scans,
+    /// inserts, calibration, k-means' norms), k-means' assignment
+    /// tile,
     /// `halfvec`'s conversion and `precision = f8unit`'s.
     paths: Vec<CpuPath>,
-    /// Of the x86_64 features the paths use, those the build assumes
-    /// instead of detecting (`target-cpu=x86-64-v3` assumes these
-    /// and more: BMI2, MOVBE, ...); on a CPU without them the library
-    /// crashes Postgres. AVX-512 is detected either way.
-    assumed: Vec<&'static str>,
-    /// The SIMD the CPU family always has (NEON on aarch64), which
-    /// no path detects.
-    baseline: Option<&'static str>,
+    chosen: Chosen,
+}
+
+/// How this build chooses the paths' SIMD, by CPU family.
+#[derive(Debug, PartialEq, Eq)]
+enum Chosen {
+    /// x86_64: detected at runtime, past the features the paths use
+    /// that the build assumes instead (`target-cpu=x86-64-v3` assumes
+    /// these and more: BMI2, MOVBE, ...); on a CPU without them the
+    /// library crashes Postgres. AVX-512 is detected either way.
+    Runtime { assumed: Vec<&'static str> },
+    /// The SIMD every CPU of the family has (NEON on aarch64):
+    /// nothing is detected.
+    Baseline(&'static str),
+    /// The family has no SIMD paths.
+    Nothing,
+}
+
+/// An x86_64 feature a SIMD path needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feature {
+    Avx,
+    Avx2,
+    Fma,
+    F16c,
+}
+
+impl Feature {
+    const ALL: [Feature; 4] =
+        [Feature::Avx, Feature::Avx2, Feature::Fma, Feature::F16c];
+
+    fn name(self) -> &'static str {
+        match self {
+            Feature::Avx => "AVX",
+            Feature::Avx2 => "AVX2",
+            Feature::Fma => "FMA",
+            Feature::F16c => "F16C",
+        }
+    }
+
+    /// Whether the build assumes it rather than detecting it.
+    fn assumed(self) -> bool {
+        match self {
+            Feature::Avx => cfg!(target_feature = "avx"),
+            Feature::Avx2 => cfg!(target_feature = "avx2"),
+            Feature::Fma => cfg!(target_feature = "fma"),
+            Feature::F16c => cfg!(target_feature = "f16c"),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn detected(self) -> bool {
+        match self {
+            Feature::Avx => is_x86_feature_detected!("avx"),
+            Feature::Avx2 => is_x86_feature_detected!("avx2"),
+            Feature::Fma => is_x86_feature_detected!("fma"),
+            Feature::F16c => is_x86_feature_detected!("f16c"),
+        }
+    }
 }
 
 impl CpuPaths {
     fn read() -> Self {
         use crate::engine::{distance, distance::Kernel, kernel};
         use crate::vector;
+        use Feature::{Avx, Avx2, F16c, Fma};
         let scan = kernel::detect();
         let best = Kernel::best();
         let simd = cfg!(any(
@@ -172,7 +225,7 @@ impl CpuPaths {
                     .iter()
                     .map(|isa| isa.name())
                     .collect(),
-                lacks: lacks(&["AVX2"]),
+                lacks: lacks(&[Avx2]),
             },
             CpuPath {
                 what: "distance",
@@ -184,13 +237,13 @@ impl CpuPaths {
                     .iter()
                     .map(|k| k.name())
                     .collect(),
-                lacks: lacks(&["AVX2", "FMA"]),
+                lacks: lacks(&[Avx2, Fma]),
             },
             CpuPath {
                 what: "k-means",
                 runs: Runs::of(simd, distance::dot_tile_path()),
                 rejected: Vec::new(),
-                lacks: lacks(&["AVX2", "FMA"]),
+                lacks: lacks(&[Avx2, Fma]),
             },
             CpuPath {
                 what: "halfvec conversion",
@@ -199,7 +252,7 @@ impl CpuPaths {
                     vector::halves_cpu_path(),
                 ),
                 rejected: Vec::new(),
-                lacks: lacks(&["AVX", "F16C"]),
+                lacks: lacks(&[Avx, F16c]),
             },
             CpuPath {
                 what: "f8unit conversion",
@@ -208,46 +261,42 @@ impl CpuPaths {
                     vector::unorm8_cpu_path(),
                 ),
                 rejected: Vec::new(),
-                lacks: lacks(&["AVX2", "FMA"]),
+                lacks: lacks(&[Avx2, Fma]),
             },
         ];
-        let assumed = [
-            ("AVX", cfg!(target_feature = "avx")),
-            ("AVX2", cfg!(target_feature = "avx2")),
-            ("FMA", cfg!(target_feature = "fma")),
-            ("F16C", cfg!(target_feature = "f16c")),
-        ]
-        .into_iter()
-        .filter(|&(_, on)| on)
-        .map(|(name, _)| name)
-        .collect();
-        Self {
-            paths,
-            assumed,
-            baseline: cfg!(target_arch = "aarch64").then_some("NEON"),
-        }
+        let chosen = if cfg!(target_arch = "x86_64") {
+            Chosen::Runtime {
+                assumed: Feature::ALL
+                    .into_iter()
+                    .filter(|f| f.assumed())
+                    .map(Feature::name)
+                    .collect(),
+            }
+        } else if cfg!(target_arch = "aarch64") {
+            Chosen::Baseline("NEON")
+        } else {
+            Chosen::Nothing
+        };
+        Self { paths, chosen }
     }
 }
 
 /// Of a path's `needs`, the x86_64 features this CPU lacks. Each
-/// list in [`CpuPaths::read`] mirrors its path's gate:
-/// `kernel::supported`, `Kernel::supported`, `distance::tile_fma`,
-/// halves' `f16c` and unorm8's `available`.
+/// list in [`CpuPaths::read`] mirrors the gate of its path's
+/// narrowest SIMD path: `kernel::supported(Isa::Avx2)`,
+/// `Kernel::supported(Kernel::Avx2)`, `distance::tile_fma`, halves'
+/// `f16c` and unorm8's `available`.
 #[cfg(target_arch = "x86_64")]
-fn lacks(needs: &[&'static str]) -> Vec<&'static str> {
-    let has = |f: &str| match f {
-        "AVX" => is_x86_feature_detected!("avx"),
-        "AVX2" => is_x86_feature_detected!("avx2"),
-        "FMA" => is_x86_feature_detected!("fma"),
-        "F16C" => is_x86_feature_detected!("f16c"),
-        // internal
-        _ => unreachable!("pg_cubelet: no check for {f}"),
-    };
-    needs.iter().copied().filter(|&f| !has(f)).collect()
+fn lacks(needs: &[Feature]) -> Vec<&'static str> {
+    needs
+        .iter()
+        .filter(|f| !f.detected())
+        .map(|f| f.name())
+        .collect()
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn lacks(_: &[&'static str]) -> Vec<&'static str> {
+fn lacks(_: &[Feature]) -> Vec<&'static str> {
     Vec::new()
 }
 
@@ -268,17 +317,21 @@ fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
         })
         .collect::<Vec<_>>()
         .join("; ");
-    if let Some(simd) = paths.baseline {
-        detail.push_str(&format!("; {simd} is the CPU's baseline"));
-    }
-    if !paths.assumed.is_empty() {
-        detail.push_str(&format!(
+    match &paths.chosen {
+        Chosen::Runtime { assumed } if assumed.is_empty() => {
+            detail.push_str("; detected at runtime");
+        }
+        Chosen::Runtime { assumed } => detail.push_str(&format!(
             "; built assuming at least {} (on a CPU without them the \
-             library crashes Postgres)",
-            paths.assumed.join(", ")
-        ));
+             library crashes Postgres); AVX-512 detected at runtime",
+            assumed.join(", ")
+        )),
+        Chosen::Baseline(simd) => {
+            detail
+                .push_str(&format!("; {simd} is the CPU's baseline"));
+        }
+        Chosen::Nothing => {}
     }
-    detail.push_str("; the rest detected at runtime");
     let mut problems = Vec::new();
     let mut hints = Vec::new();
     let rejected: Vec<String> = paths
@@ -856,8 +909,9 @@ mod tests {
                     lacks: Vec::new(),
                 })
                 .collect(),
-            assumed: Vec::new(),
-            baseline: None,
+            chosen: Chosen::Runtime {
+                assumed: Vec::new(),
+            },
         }
     }
 
@@ -890,35 +944,42 @@ mod tests {
                 "k-means: AVX2 + FMA",
                 "halfvec conversion: F16C",
                 "f8unit conversion: AVX2 + FMA",
-                "the rest detected at runtime",
+                "detected at runtime",
             ]
         );
         let v3 = cpu_paths_check(&CpuPaths {
-            assumed: vec!["AVX", "AVX2", "FMA", "F16C"],
+            chosen: Chosen::Runtime {
+                assumed: vec!["AVX", "AVX2", "FMA", "F16C"],
+            },
             ..x86(ALL)
         });
         assert_eq!(status_of(&v3), "ok");
         assert_eq!(
-            parts(&v3)[5..],
+            parts(&v3)[WHATS.len()..],
             [
                 "built assuming at least AVX, AVX2, FMA, F16C (on a \
                  CPU without them the library crashes Postgres)",
-                "the rest detected at runtime",
+                "AVX-512 detected at runtime",
             ],
             "{v3:?}"
         );
         let arm = cpu_paths_check(&CpuPaths {
-            baseline: Some("NEON"),
+            chosen: Chosen::Baseline("NEON"),
             ..x86(ALL)
         });
         assert_eq!(
-            parts(&arm)[5..],
-            [
-                "NEON is the CPU's baseline",
-                "the rest detected at runtime"
-            ],
+            parts(&arm)[WHATS.len()..],
+            ["NEON is the CPU's baseline"],
             "{arm:?}"
         );
+        let mut none = x86([None; 5]);
+        none.chosen = Chosen::Nothing;
+        for path in &mut none.paths {
+            path.runs = Runs::NotBuilt;
+        }
+        let other = cpu_paths_check(&none);
+        assert_eq!(status_of(&other), "ok");
+        assert_eq!(parts(&other).len(), WHATS.len(), "{other:?}");
     }
 
     /// Each path the CPU falls back on warns alone, naming it and

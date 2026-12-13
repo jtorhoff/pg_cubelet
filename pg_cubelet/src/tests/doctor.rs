@@ -124,7 +124,18 @@ fn doctor_names_the_cpu_paths() {
         assumes,
         "{detail}"
     );
-    assert_eq!(how.last(), Some(&"the rest detected at runtime"));
+    // A warn's problems follow these parts: look for them, not at
+    // the end.
+    let runtime = if assumes {
+        "AVX-512 detected at runtime"
+    } else {
+        "detected at runtime"
+    };
+    assert_eq!(
+        how.contains(&runtime),
+        cfg!(target_arch = "x86_64"),
+        "{detail}"
+    );
 }
 
 /// The index check names what this build cannot serve: an index

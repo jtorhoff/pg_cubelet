@@ -120,16 +120,15 @@ fn detected() -> &'static Detected {
 
 /// The fastest supported path, resolved once per process: AVX-512 if
 /// supported, else AVX2 or scalar on x86_64, NEON on aarch64. A path
-/// that disagrees with the scalar one on the startup
-/// check is skipped, see [`rejected`].
+/// that disagrees with the scalar one on the first-use check is
+/// skipped, see [`rejected`].
 pub(crate) fn detect() -> Isa {
     detected().isa
 }
 
 /// The paths [`detect`] skipped for disagreeing with the scalar one
-/// (none on healthy hardware): the scan reports them once per backend
-/// through the server log, so this module needs no Postgres to be
-/// tested.
+/// (none on healthy hardware): `scan::report_rejected_paths` logs
+/// them, so this module needs no Postgres to be tested.
 pub(crate) fn rejected() -> &'static [Isa] {
     &detected().rejected
 }

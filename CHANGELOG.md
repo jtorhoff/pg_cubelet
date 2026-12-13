@@ -15,8 +15,8 @@ pg_pinecone's history.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
   k-means' assignment and the `halfvec` and `f8unit` conversions, and the CPU features the build assumes rather
   than detects. It warns when the scan or distance path fails its check against the scalar one (naming the path),
-  or when the CPU or VM lacks a path's features (named for each path). The first scan, build or insert in a
-  backend logs a rejected scan or distance path.
+  or when the CPU or VM lacks a path's features (named for each path). The first index scan, IVF build or insert in
+  a backend logs a rejected scan or distance path.
 - **`cubelet.build_parallelism`'s default is half the cores**, no longer capped at 8: larger machines build
   with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
   cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not

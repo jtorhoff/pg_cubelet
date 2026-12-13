@@ -94,9 +94,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }},pg_cubelet/pg_test -- -D warnings
       # The benches, which include pg_cubelet's kernel files verbatim: this catches a change that
       # would break only them. Every bin on x86_64; on arm64 all but the x86-only `kernels`.
-      # From the repo root, so the bench's .cargo/config.toml (x86-64-v3) does not apply.
+      # Run from the repo root, the bench's .cargo/config.toml (x86-64-v3) does not apply: this
+      # lints the default-target build.
       - if: matrix.arch == 'x86_64'
         run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bins -- -D warnings
+      # The kernels bench checks each SIMD variant against its scalar one before timing it: run it
+      # quick, so those checks run too (the timings are not looked at; issue #27).
+      - if: matrix.arch == 'x86_64'
+        timeout-minutes: 10
+        run: cargo run --release --manifest-path bench/vector/kernels/Cargo.toml --locked --bin kernels -- --quick
       - if: matrix.arch != 'x86_64'
         run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bin unorm8 --bin halfvec_read --bin distance --bin kmeans --bin block_scan --bin and_popcount -- -D warnings
 
