@@ -525,7 +525,8 @@ bench/vector/
                             BOX-2026-10-16-halfvec.md, BOX-2026-10-22-hvfilt.md, BOX-2026-10-22-overram.md and their settings-*.json
   overram/                  docker-compose.yml + tuned conf + RUNBOOK.md (the Docker design)
   kernels/                  standalone microbench crate, no dependencies: `cargo run --release` times the Hamming and 1-bit-code
-                            kernels (x86_64); `cargo run --release --bin distance` the engine's exact f32 distance kernels (any architecture)
+                            kernels (x86_64); `cargo run --release --bin distance` the engine's exact f32 distance kernels (any architecture);
+                            `cargo run --release --bin halfvec_read` a `halfvec` row's conversion to f32 (any architecture)
   cleanup.sh                stops leftover scratch Postgres instances
   REPORT-*.md               write-ups
   results/                  timestamped JSON + markdown (gitignored)
