@@ -192,40 +192,12 @@ impl Component for FP16 {
     }
 }
 
-/// A component held as one byte (`precision = f8unit`): an 8-bit
-/// UNORM `u = b / 255` over [0, 1], read as `x = 2u - 1` over [-1, 1]
-/// (a step of 2/255; no code is 0, which reads as +1/255). The build
-/// and inserts refuse a row that is not a unit vector
+/// A component held as one byte (`precision = f8unit`): see
+/// [`crate::vector::FP8Unit`]. The build and inserts refuse a row
+/// that is not a unit vector
 /// ([`super::options::Precision::check_row`]), so nothing saturates
 /// but by rounding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(transparent)]
-pub(crate) struct FP8Unit(u8);
-
-impl FP8Unit {
-    pub(crate) const ZERO: FP8Unit = FP8Unit(0);
-
-    #[cfg(test)]
-    pub(crate) fn from_bits(bits: u8) -> FP8Unit {
-        FP8Unit(bits)
-    }
-
-    /// The byte nearest `255 u` for `u = (x + 1) / 2`, ties to even
-    /// (`255 u` is exact in `f64`); below 0 and NaN 0, past 1 255.
-    /// Branch-free, so a row's loop vectorizes: `as u8` saturates,
-    /// NaN to 0, which is the clamp.
-    fn encode(x: FP32) -> FP8Unit {
-        FP8Unit(
-            (f64::from((x + 1.0) * 0.5) * 255.0).round_ties_even()
-                as u8,
-        )
-    }
-
-    /// `2 b / 255 - 1`, the division rounded once.
-    fn decode(self) -> FP32 {
-        f32::from(self.0) / 255.0 * 2.0 - 1.0
-    }
-}
+pub(crate) use crate::vector::FP8Unit;
 
 impl Component for FP8Unit {
     const HELD: Held = Held::FP8Unit;
@@ -234,18 +206,14 @@ impl Component for FP8Unit {
         xs: &[FP32],
         out: &mut [Self],
     ) {
-        for (o, &x) in out.iter_mut().zip(xs) {
-            *o = FP8Unit::encode(x);
-        }
+        crate::vector::f32s_to_unorm8(xs, out);
     }
 
     fn to_f32s(
         held: &[Self],
         out: &mut [FP32],
     ) {
-        for (x, &b) in out.iter_mut().zip(held) {
-            *x = b.decode();
-        }
+        crate::vector::unorm8_to_f32s(held, out);
     }
 }
 
