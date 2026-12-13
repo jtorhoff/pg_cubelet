@@ -297,3 +297,38 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
     Spi::run("RESET log_min_messages")
         .expect("reset log_min_messages");
 }
+
+/// A `halfvec` build held in memory copies its k-means sample out as
+/// `f32`s, and the copy counts against the budget.
+#[pg_test]
+fn a_halfvec_build_counts_its_k_means_sample() {
+    install_am_opclasses();
+    let table = "halfvec_sample";
+    let dim = 24;
+    let n = 3_000;
+    halfvec_table(table, dim, n);
+    // Fits the rows as halves, not the sample on top.
+    let half_row = crate::engine::build::held_bytes_per_row(dim, 2);
+    crate::engine::build::TEST_BUDGET_LIMIT
+        .set(Some(n as u64 * half_row + 1_000));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (h halfvec_l2_ops) WITH (small_n_threshold = 100)"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+    let over: Vec<&str> = reports
+        .iter()
+        .map(|r| r.message.as_str())
+        .filter(|m| m.contains("passed its memory budget"))
+        .collect();
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(
+        over[0].contains(&format!(
+            "copying its k-means sample of {n} of its {n} rows"
+        )),
+        "{over:?}"
+    );
+}

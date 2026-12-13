@@ -329,11 +329,11 @@ const PLAIN_ROW_BUDGET_BYTES: usize = 8_000;
 /// The storage name to put in the notice when `STORAGE PLAIN` would
 /// keep a vector column of `datum_bytes` inline: the column is
 /// allowed out of line (EXTENDED or EXTERNAL, pgvector's default),
-/// the datum is wide enough to be moved there (a `vector` past
-/// [`TOAST_DIM_THRESHOLD`] dimensions), and a PLAIN row still fits
-/// one page. MAIN stays inline already.
+/// the datum is wide enough to be moved there (past
+/// [`TOASTED_DATUM_BYTES`]), and a PLAIN row still fits one page.
+/// MAIN stays inline already.
 ///
-/// [`TOAST_DIM_THRESHOLD`]: crate::engine::cost::TOAST_DIM_THRESHOLD
+/// [`TOASTED_DATUM_BYTES`]: crate::engine::cost::TOASTED_DATUM_BYTES
 fn plain_storage_advice(
     storage: char,
     datum_bytes: usize,
@@ -343,8 +343,7 @@ fn plain_storage_advice(
         'e' => "EXTERNAL",
         _ => return None,
     };
-    let toasted = VECTOR_DATUM_HEADER_BYTES
-        + 4 * crate::engine::cost::TOAST_DIM_THRESHOLD as usize;
+    let toasted = crate::engine::cost::TOASTED_DATUM_BYTES;
     (datum_bytes > toasted && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
         .then_some(name)
 }

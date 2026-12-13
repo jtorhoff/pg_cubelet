@@ -653,13 +653,14 @@ pub(crate) unsafe fn build_index(
     let parallelism = crate::engine::options::build_parallelism();
 
     let (sample, rng) = kmeans::draw_sample(total, seed);
-    // Read back from the file: the sample counts again.
-    if vectors.is_spilled()
+    // Copied out as f32s, from halves or the file: the sample
+    // counts again.
+    if vectors.copies_rows()
         && budget.hold((sample.len() * dim as usize * 4) as u64)
     {
         budget.notice_over(
             &format!(
-                "reading back its k-means sample of {} of its \
+                "copying its k-means sample of {} of its \
                  {total} rows",
                 sample.len()
             ),

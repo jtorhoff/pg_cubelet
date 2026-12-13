@@ -117,6 +117,15 @@ pub(crate) fn f16_to_f32(h: u16) -> f32 {
 /// its exponent within a half's, so nothing rounds. NaN keeps its top
 /// fraction bits.
 pub(crate) fn f32_to_f16(x: f32) -> u16 {
+    let h = truncated_f16(x);
+    debug_assert!(x.is_nan() || f16_to_f32(h) == x, "{x} is no half");
+    h
+}
+
+/// [`f32_to_f16`] without its check: any other `x` truncates toward
+/// zero, to infinity past a half's range. Wrong then, but a half in
+/// every build, not a shift past the word.
+fn truncated_f16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32;
@@ -124,17 +133,17 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
     let h = match exp {
         0 => 0,
         0xff => 0x7c00 | (frac >> 13) as u16 | u16::from(frac != 0),
+        // Past 65504.
+        e if e > 127 + 15 => 0x7c00,
         // A half's normal range: 2^-14 up.
         e if e >= 127 - 14 => {
             (((e - 112) as u16) << 10) | (frac >> 13) as u16
         }
         // A half's subnormal: `x = m x 2^-24`, `m < 1024`.
-        e => ((frac | 0x80_0000) >> (126 - e)) as u16,
+        e => (frac | 0x80_0000)
+            .checked_shr((126 - e) as u32)
+            .unwrap_or(0) as u16,
     };
-    debug_assert!(
-        x.is_nan() || f16_to_f32(sign | h) == x,
-        "{x} is no half"
-    );
     sign | h
 }
 
@@ -272,6 +281,21 @@ mod tests {
             } else {
                 assert_eq!(f32_to_f16(x), h, "{h:#06x}");
             }
+        }
+    }
+
+    #[test]
+    fn an_f32_that_is_no_half_truncates_to_one() {
+        for (x, h) in [
+            (1.000_000_1f32, 0x3c00u16),
+            (1e-30, 0),
+            (-1e-30, 0x8000),
+            (2f32.powi(-25), 0),
+            (1e10, 0x7c00),
+            (-1e10, 0xfc00),
+            (65_519.0, 0x7bff),
+        ] {
+            assert_eq!(truncated_f16(x), h, "{x}");
         }
     }
 

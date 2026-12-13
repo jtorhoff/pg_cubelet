@@ -104,6 +104,15 @@ pub(super) enum Priced {
     },
 }
 
+/// Bytes per component of `index`'s column: 2 for `halfvec`, else
+/// 4 (`vector`). The index's attribute has the opclass's type.
+fn indexed_component_bytes(index: pg_sys::Oid) -> u32 {
+    crate::pg::type_name(crate::pg::column_type(index, 1))
+        .as_deref()
+        .and_then(crate::build_checks::component_bytes)
+        .unwrap_or(4) as u32
+}
+
 /// Cost from `engine::cost`'s model: probed pages, scoring and the
 /// rescore's heap fetches (Mackert–Lohman). A flat index is priced
 /// above a seqscan so tiny tables seqscan (`engine::cost`).
@@ -151,6 +160,7 @@ fn price(path: &PlannedPath<'_>) -> Priced {
     let inputs = crate::engine::cost::inputs(
         &meta,
         &plan,
+        indexed_component_bytes(path.index_oid),
         path.heap_pages as f64,
         path.pages_fetched(plan.rescored_rows()),
     );

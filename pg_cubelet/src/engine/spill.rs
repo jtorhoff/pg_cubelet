@@ -64,6 +64,12 @@ impl Spool {
         matches!(self, Spool::Spilled(_))
     }
 
+    /// Whether [`Spool::rows_of`] copies rows out, as `f32`s, rather
+    /// than borrowing them.
+    pub(crate) fn copies_rows(&self) -> bool {
+        !matches!(self, Spool::Memory(_))
+    }
+
     /// `rows`' vectors in `rows`' order: borrowed from memory, or
     /// read into `held`.
     pub(crate) fn rows_of<'a>(

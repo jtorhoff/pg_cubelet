@@ -352,7 +352,8 @@ fn join_extension(names: &[&str]) {
 // created after pg_cubelet, the order `pg_restore` uses (extensions
 // in name order): the dump leaves the opclasses out (they
 // are extension members) and the restore of an index that names one
-// fails without them. `SECURITY DEFINER` because `CREATE EXTENSION
+// fails without them. And when it is updated: 0.7.0 brings
+// `halfvec`. `SECURITY DEFINER` because `CREATE EXTENSION
 // vector` is open to a database owner and `CREATE OPERATOR CLASS` is
 // not; a failure is a WARNING, never a failed `CREATE EXTENSION
 // vector`. The opclasses go where `CREATE EXTENSION pg_cubelet` put
@@ -374,7 +375,8 @@ extension_sql!(
                 FROM
                     pg_event_trigger_ddl_commands ()
                 WHERE
-                    command_tag = 'CREATE EXTENSION'
+                    command_tag IN ('CREATE EXTENSION',
+                        'ALTER EXTENSION')
                     AND object_identity = 'vector') THEN
                 RETURN;
             END IF;
@@ -410,7 +412,8 @@ extension_sql!(
 
         CREATE EVENT TRIGGER pg_cubelet_on_create_vector ON
             ddl_command_end
-            WHEN TAG IN ('CREATE EXTENSION')
+            WHEN TAG IN ('CREATE EXTENSION',
+                'ALTER EXTENSION')
                 EXECUTE FUNCTION cubelet._on_create_vector ();
     "#,
     name = "pg_cubelet_am_create_vector",

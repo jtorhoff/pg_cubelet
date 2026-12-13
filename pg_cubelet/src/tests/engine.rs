@@ -1289,7 +1289,7 @@ fn a_spilled_build_counts_its_k_means_sample() {
     assert_eq!(over.len(), 1, "{messages:?}");
     assert!(
         over[0].message.contains(&format!(
-            "reading back its k-means sample of {n} of its {n} rows"
+            "copying its k-means sample of {n} of its {n} rows"
         )),
         "{messages:?}"
     );
