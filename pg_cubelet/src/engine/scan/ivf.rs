@@ -170,16 +170,21 @@ impl Scorer {
 }
 
 /// The popcount kernel of this backend, reporting once through the
-/// server log any path the startup check rejected (none on healthy
-/// hardware).
+/// server log any scan or distance path its check against the scalar
+/// one rejected (none on healthy hardware).
 pub(crate) fn kernel_for_scan() -> Kernel {
     static REPORTED: AtomicBool = AtomicBool::new(false);
     let kernel = Kernel::detect();
     if !REPORTED.swap(true, Ordering::Relaxed) {
-        for isa in kernel::rejected() {
+        let scan =
+            kernel::rejected().iter().map(|i| ("scan", i.name()));
+        let distance = crate::engine::distance::Kernel::rejected()
+            .iter()
+            .map(|k| ("distance", k.name()));
+        for (what, name) in scan.chain(distance) {
             pgrx::log!(
-                "pg_cubelet: the {isa:?} popcount kernel disagrees \
-                 with the scalar path and is not used"
+                "pg_cubelet: the {what} path {name} disagrees with \
+                 the scalar one and is not used"
             );
         }
     }

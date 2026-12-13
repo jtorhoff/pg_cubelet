@@ -66,9 +66,9 @@ pub(crate) fn halves_cpu_path() -> Option<&'static str> {
 /// CPU may still lack its features).
 pub(crate) const HALVES_CPU_BUILT: bool = cpu::BUILT;
 
-/// NEON (the aarch64 baseline; little-endian only): `fcvtl`/`fcvtl2`
-/// and `fcvtn`/`fcvtn2`, eight components a step, as many steps as
-/// both sides hold; each returns the steps done.
+/// NEON (the aarch64 baseline), on little-endian targets only:
+/// `fcvtl`/`fcvtl2` and `fcvtn`/`fcvtn2`, eight components a step,
+/// as many steps as both sides hold; each returns the steps done.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod cpu {
     use std::arch::aarch64::*;
@@ -417,6 +417,24 @@ mod tests {
             (65_520.0, 0x7c00),
         ] {
             assert_eq!(f32_to_f16(x), h, "{x}");
+        }
+    }
+
+    /// On CI the CPU path must run, so the tests compare it, not
+    /// the scalar code with itself: NEON on little-endian aarch64;
+    /// F16C on x86_64, which every CI runner has.
+    #[test]
+    fn the_cpu_path_runs_on_ci() {
+        let neon = cfg!(all(
+            target_arch = "aarch64",
+            target_endian = "little"
+        ));
+        if neon || std::env::var_os("CI").is_some() {
+            assert!(
+                cpu::path().is_some(),
+                "no CPU path for halves here: the equivalence tests \
+                 would compare the scalar code with itself"
+            );
         }
     }
 

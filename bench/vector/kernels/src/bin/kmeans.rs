@@ -12,7 +12,7 @@
 //! as the build's assign pass finds it, on `threads` threads.
 
 // At the root, as `super::` in them expects their siblings.
-// It allows its own dead code outside tests.
+// `distance.rs` allows its own dead code outside tests.
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
 #[allow(dead_code)]

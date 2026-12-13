@@ -100,167 +100,249 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     rows
 }
 
-/// One SIMD path: what it serves, the path this backend runs (`None`:
-/// the scalar code), and whether this build has one for the CPU
-/// family (the CPU may still lack its features).
-struct CpuPath {
-    what: &'static str,
-    name: Option<&'static str>,
-    built: bool,
+/// What one SIMD path runs in this backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Runs {
+    /// This build has no SIMD path for this CPU family.
+    NotBuilt,
+    /// This build has one, but the backend takes the scalar code.
+    Scalar,
+    Simd(&'static str),
 }
 
-/// The SIMD paths this backend runs.
-struct CpuPaths {
-    /// The scan kernel, the exact distances, `halfvec`'s conversion
-    /// and `precision = f8unit`'s.
-    paths: Vec<CpuPath>,
-    /// Paths that disagreed with the scalar one on their check in
-    /// this backend, and are not used.
-    rejected: Vec<&'static str>,
-    /// The x86_64 features a path needs that the CPU lacks.
-    missing: Vec<&'static str>,
-    /// The CPU the library was built for, when that fixes the paths
-    /// at build time (`target-cpu=x86-64-v3`): then a CPU without
-    /// them cannot load it at all.
-    built_for: Option<&'static str>,
-}
-
-impl CpuPaths {
-    fn read() -> Self {
-        use crate::engine::{distance::Kernel, kernel};
-        let scan = kernel::detect();
-        let distance = Kernel::best();
-        let paths = vec![
-            CpuPath {
-                what: "scan",
-                name: (scan != kernel::Isa::Scalar)
-                    .then(|| scan.name()),
-                built: kernel::SIMD_BUILT,
-            },
-            CpuPath {
-                what: "distance",
-                name: (distance != Kernel::Scalar)
-                    .then(|| distance.label()),
-                built: kernel::SIMD_BUILT,
-            },
-            CpuPath {
-                what: "halfvec conversion",
-                name: crate::vector::halves_cpu_path(),
-                built: crate::vector::HALVES_CPU_BUILT,
-            },
-            CpuPath {
-                what: "f8unit conversion",
-                name: crate::vector::unorm8_cpu_path(),
-                built: crate::vector::UNORM8_CPU_BUILT,
-            },
-        ];
-        let rejected = kernel::rejected()
-            .iter()
-            .map(|isa| isa.name())
-            .chain(Kernel::rejected().iter().map(|k| k.label()))
-            .collect();
-        Self {
-            paths,
-            rejected,
-            missing: missing_x86_features(),
-            built_for: cfg!(target_feature = "avx2")
-                .then_some("x86-64-v3"),
+impl Runs {
+    fn of(
+        built: bool,
+        name: Option<&'static str>,
+    ) -> Self {
+        match (built, name) {
+            (_, Some(name)) => Runs::Simd(name),
+            (true, None) => Runs::Scalar,
+            (false, None) => Runs::NotBuilt,
         }
     }
 }
 
-/// The x86_64 features a SIMD path needs that this CPU lacks.
+/// One SIMD path: what it serves and what it runs.
+struct CpuPath {
+    what: &'static str,
+    runs: Runs,
+    /// Its wider paths that disagreed with the scalar one on their
+    /// check in this process, and are not used.
+    rejected: Vec<&'static str>,
+    /// The x86_64 features its path needs that this CPU lacks.
+    lacks: Vec<&'static str>,
+}
+
+/// The SIMD paths this backend runs.
+struct CpuPaths {
+    /// The scan kernel, the exact distances (rescore), k-means'
+    /// tile, `halfvec`'s conversion and `precision = f8unit`'s.
+    paths: Vec<CpuPath>,
+    /// The features the build assumes instead of detecting them
+    /// (`target-cpu=x86-64-v3`: AVX, AVX2, FMA, F16C): a CPU without
+    /// them crashes the backend. AVX-512 is detected either way.
+    assumed: Vec<&'static str>,
+}
+
+impl CpuPaths {
+    fn read() -> Self {
+        use crate::engine::{distance, distance::Kernel, kernel};
+        use crate::vector;
+        let scan = kernel::detect();
+        let best = Kernel::best();
+        let simd = cfg!(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64"
+        ));
+        let paths = vec![
+            CpuPath {
+                what: "scan",
+                runs: Runs::of(
+                    kernel::SIMD_BUILT,
+                    (scan != kernel::Isa::Scalar)
+                        .then(|| scan.name()),
+                ),
+                rejected: kernel::rejected()
+                    .iter()
+                    .map(|isa| isa.name())
+                    .collect(),
+                lacks: lacks(&["AVX2"]),
+            },
+            CpuPath {
+                what: "distance",
+                runs: Runs::of(
+                    Kernel::ALL.len() > 1,
+                    (best != Kernel::Scalar).then(|| best.name()),
+                ),
+                rejected: Kernel::rejected()
+                    .iter()
+                    .map(|k| k.name())
+                    .collect(),
+                lacks: lacks(&["AVX2", "FMA"]),
+            },
+            CpuPath {
+                what: "k-means",
+                runs: Runs::of(simd, distance::dot_tile_path()),
+                rejected: Vec::new(),
+                lacks: lacks(&["AVX2", "FMA"]),
+            },
+            CpuPath {
+                what: "halfvec conversion",
+                runs: Runs::of(
+                    vector::HALVES_CPU_BUILT,
+                    vector::halves_cpu_path(),
+                ),
+                rejected: Vec::new(),
+                lacks: lacks(&["AVX", "F16C"]),
+            },
+            CpuPath {
+                what: "f8unit conversion",
+                runs: Runs::of(
+                    vector::UNORM8_CPU_BUILT,
+                    vector::unorm8_cpu_path(),
+                ),
+                rejected: Vec::new(),
+                lacks: lacks(&["AVX2", "FMA"]),
+            },
+        ];
+        let assumed = [
+            ("AVX", cfg!(target_feature = "avx")),
+            ("AVX2", cfg!(target_feature = "avx2")),
+            ("FMA", cfg!(target_feature = "fma")),
+            ("F16C", cfg!(target_feature = "f16c")),
+            ("NEON", cfg!(target_feature = "neon")),
+        ]
+        .into_iter()
+        .filter(|&(_, on)| on)
+        .map(|(name, _)| name)
+        .collect();
+        Self { paths, assumed }
+    }
+}
+
+/// Of a path's `needs`, the x86_64 features this CPU lacks. Each
+/// list in [`CpuPaths::read`] mirrors its path's gate:
+/// `kernel::supported`, `Kernel::supported`, `distance::tile_fma`,
+/// halves' `f16c` and unorm8's `available`.
 #[cfg(target_arch = "x86_64")]
-fn missing_x86_features() -> Vec<&'static str> {
-    [
-        ("AVX", is_x86_feature_detected!("avx")),
-        ("AVX2", is_x86_feature_detected!("avx2")),
-        ("FMA", is_x86_feature_detected!("fma")),
-        ("F16C", is_x86_feature_detected!("f16c")),
-    ]
-    .into_iter()
-    .filter(|&(_, has)| !has)
-    .map(|(name, _)| name)
-    .collect()
+fn lacks(needs: &[&'static str]) -> Vec<&'static str> {
+    let has = |f: &str| match f {
+        "AVX" => is_x86_feature_detected!("avx"),
+        "AVX2" => is_x86_feature_detected!("avx2"),
+        "FMA" => is_x86_feature_detected!("fma"),
+        "F16C" => is_x86_feature_detected!("f16c"),
+        // internal
+        _ => unreachable!("pg_cubelet: no check for {f}"),
+    };
+    needs.iter().copied().filter(|&f| !has(f)).collect()
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn missing_x86_features() -> Vec<&'static str> {
+fn lacks(_: &[&'static str]) -> Vec<&'static str> {
     Vec::new()
 }
 
+const REPORT_A_BUG: &str = "report SELECT version() and the CPU \
+                            model (/proc/cpuinfo on Linux) as a bug";
+
 /// `ok` with the paths; `warn` when a path disagreed with the scalar
-/// one on its check (the next one serves), or the CPU (or VM) hides
-/// the features a built path needs, so that path takes the slower
-/// scalar code: the answers are the same either way.
+/// one on its check (the next narrower one serves), or a built path
+/// takes the slower scalar code: the CPU (or VM) hides its features,
+/// or, with them present, a bug. The answers are the same either way.
 fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
     let mut detail = paths
         .paths
         .iter()
-        .map(|p| {
-            format!("{}: {}", p.what, p.name.unwrap_or("scalar"))
+        .map(|p| match p.runs {
+            Runs::Simd(name) => format!("{}: {name}", p.what),
+            _ => format!("{}: scalar", p.what),
         })
         .collect::<Vec<_>>()
         .join("; ");
-    match paths.built_for {
-        Some(cpu) => detail.push_str(&format!(
-            "; built for {cpu}, so fixed at build time (a CPU \
-             without its features cannot load the library)"
-        )),
-        None => detail.push_str("; chosen at runtime"),
+    if paths.assumed.is_empty() {
+        detail.push_str("; detected at runtime");
+    } else {
+        detail.push_str(&format!(
+            "; built assuming {} (a CPU without them crashes the \
+             backend), the rest detected at runtime",
+            paths.assumed.join(", ")
+        ));
     }
     let mut problems = Vec::new();
     let mut hints = Vec::new();
-    if !paths.rejected.is_empty() {
+    let rejected: Vec<String> = paths
+        .paths
+        .iter()
+        .flat_map(|p| {
+            p.rejected.iter().map(|r| format!("{} {r}", p.what))
+        })
+        .collect();
+    if !rejected.is_empty() {
         problems.push(format!(
             "{} failed the check against the scalar path in this \
-             backend and {} not used",
-            paths.rejected.join(", "),
-            if paths.rejected.len() == 1 {
+             process and {} not used",
+            rejected.join(", "),
+            if rejected.len() == 1 {
                 "is"
             } else {
                 "are"
             }
         ));
-        hints.push(
-            "the next path gives the answers; report SELECT \
-             version() and the CPU model (/proc/cpuinfo on Linux) \
-             as a bug"
-                .to_string(),
-        );
+        hints.push(format!(
+            "the next narrower path (scalar at worst) gives the \
+             answers; {REPORT_A_BUG}"
+        ));
     }
-    let fallen: Vec<&str> = paths
-        .paths
-        .iter()
-        .filter(|p| p.built && p.name.is_none())
-        .map(|p| p.what)
-        .collect();
-    if !fallen.is_empty() {
-        let lacks = if paths.missing.is_empty() {
+    // The fallen paths, grouped by the features they lack.
+    let mut fallen: Vec<(&[&str], Vec<&str>)> = Vec::new();
+    for p in paths.paths.iter().filter(|p| p.runs == Runs::Scalar) {
+        match fallen.iter_mut().find(|(l, _)| *l == &p.lacks[..]) {
+            Some((_, whats)) => whats.push(p.what),
+            None => fallen.push((&p.lacks, vec![p.what])),
+        }
+    }
+    let mut missing: Vec<&str> = Vec::new();
+    let mut unexplained = false;
+    for (lacks, whats) in &fallen {
+        let verb = if whats.len() == 1 {
+            "takes"
+        } else {
+            "take"
+        };
+        let why = if lacks.is_empty() {
+            unexplained = true;
             String::new()
         } else {
-            format!(": the CPU lacks {}", paths.missing.join(", "))
+            format!(": the CPU lacks {}", lacks.join(", "))
         };
         problems.push(format!(
-            "{} {} the scalar code{lacks}",
-            fallen.join(", "),
-            if fallen.len() == 1 {
-                "takes"
-            } else {
-                "take"
-            }
+            "{} {verb} the scalar code{why}",
+            whats.join(", ")
         ));
-        if !paths.missing.is_empty() {
-            hints.push(format!(
-                "the answers are the same, only slower; on a VM, \
-                 expose the host CPU's {} (e.g. -cpu host)",
-                paths.missing.join(", ")
-            ));
+        for f in lacks.iter() {
+            if !missing.contains(f) {
+                missing.push(f);
+            }
         }
+    }
+    if !missing.is_empty() {
+        hints.push(format!(
+            "the answers are the same, only slower; on a VM, expose \
+             the host CPU's {} (e.g. -cpu host)",
+            missing.join(", ")
+        ));
+    }
+    if unexplained && rejected.is_empty() {
+        hints.push(format!(
+            "the CPU has the features: the answers are the same, \
+             only slower; {REPORT_A_BUG}"
+        ));
     }
     if problems.is_empty() {
         return ok("cpu_paths", detail);
     }
+    debug_assert!(!hints.is_empty(), "a warn names its next step");
     row(
         "cpu_paths",
         "warn",
@@ -742,57 +824,78 @@ fn maintenance_check(
 mod tests {
     use super::*;
 
-    /// x86_64 paths, all on unless the case says.
-    fn x86(names: [Option<&'static str>; 4]) -> CpuPaths {
-        let whats = [
-            "scan",
-            "distance",
-            "halfvec conversion",
-            "f8unit conversion",
-        ];
+    const WHATS: [&str; 5] = [
+        "scan",
+        "distance",
+        "k-means",
+        "halfvec conversion",
+        "f8unit conversion",
+    ];
+
+    /// x86_64 paths: `Some` runs that SIMD path, `None` falls back
+    /// to the scalar code (lacking nothing unless the case says).
+    fn x86(names: [Option<&'static str>; 5]) -> CpuPaths {
         CpuPaths {
-            paths: whats
+            paths: WHATS
                 .into_iter()
                 .zip(names)
                 .map(|(what, name)| CpuPath {
                     what,
-                    name,
-                    built: true,
+                    runs: Runs::of(true, name),
+                    rejected: Vec::new(),
+                    lacks: Vec::new(),
                 })
                 .collect(),
-            rejected: Vec::new(),
-            missing: Vec::new(),
-            built_for: None,
+            assumed: Vec::new(),
         }
     }
 
-    const ALL: [Option<&str>; 4] = [
+    const ALL: [Option<&str>; 5] = [
         Some("AVX2"),
+        Some("AVX2 + FMA"),
         Some("AVX2 + FMA"),
         Some("F16C"),
         Some("AVX2 + FMA"),
     ];
+
+    fn parts(row: &DoctorRow) -> Vec<&str> {
+        row.2.split("; ").collect()
+    }
+
+    fn hint_of(row: &DoctorRow) -> &str {
+        row.3.as_deref().unwrap_or("")
+    }
 
     /// Every path in the detail, and how it was chosen.
     #[test]
     fn cpu_paths_name_every_path() {
         let all = cpu_paths_check(&x86(ALL));
         assert_eq!(status_of(&all), "ok");
-        for part in [
-            "scan: AVX2",
-            "distance: AVX2 + FMA",
-            "halfvec conversion: F16C",
-            "f8unit conversion: AVX2 + FMA",
-            "chosen at runtime",
-        ] {
-            assert!(all.2.contains(part), "{part}: {all:?}");
-        }
+        assert_eq!(
+            parts(&all),
+            [
+                "scan: AVX2",
+                "distance: AVX2 + FMA",
+                "k-means: AVX2 + FMA",
+                "halfvec conversion: F16C",
+                "f8unit conversion: AVX2 + FMA",
+                "detected at runtime",
+            ]
+        );
         let v3 = cpu_paths_check(&CpuPaths {
-            built_for: Some("x86-64-v3"),
+            assumed: vec!["AVX", "AVX2", "FMA", "F16C"],
             ..x86(ALL)
         });
         assert_eq!(status_of(&v3), "ok");
-        assert!(v3.2.contains("built for x86-64-v3"), "{v3:?}");
+        assert_eq!(
+            parts(&v3).last(),
+            Some(
+                &"built assuming AVX, AVX2, FMA, F16C (a CPU \
+                  without them crashes the backend), the rest \
+                  detected at runtime"
+            ),
+            "{v3:?}"
+        );
     }
 
     /// Each path the CPU falls back on warns alone, naming it and
@@ -800,62 +903,149 @@ mod tests {
     /// for does not.
     #[test]
     fn cpu_paths_warn_for_each_path_a_cpu_hides() {
-        for i in 0..4 {
+        for (i, what) in WHATS.into_iter().enumerate() {
             let mut names = ALL;
             names[i] = None;
-            let row = cpu_paths_check(&CpuPaths {
-                missing: vec!["FMA"],
-                ..x86(names)
-            });
+            let mut paths = x86(names);
+            paths.paths[i].lacks = vec!["FMA"];
+            let row = cpu_paths_check(&paths);
             assert_eq!(status_of(&row), "warn", "{row:?}");
-            let what = x86(ALL).paths[i].what;
             assert!(
-                row.2.contains(&format!(
-                    "{what} takes the scalar code"
-                )),
+                parts(&row).contains(
+                    &format!(
+                        "{what} takes the scalar code: the CPU \
+                         lacks FMA"
+                    )
+                    .as_str()
+                ),
                 "{row:?}"
             );
-            assert!(row.2.contains("the CPU lacks FMA"), "{row:?}");
-            let hint = row.3.as_deref().unwrap_or("");
-            assert!(
-                hint.contains("expose the host CPU's FMA"),
-                "{hint}"
+            assert_eq!(
+                hint_of(&row),
+                "the answers are the same, only slower; on a VM, \
+                 expose the host CPU's FMA (e.g. -cpu host)"
             );
         }
-        let mut none = x86([None; 4]);
+        let mut none = x86([None; 5]);
         for path in &mut none.paths {
-            path.built = false;
+            path.runs = Runs::NotBuilt;
+            path.lacks = vec!["AVX2"];
         }
         assert_eq!(status_of(&cpu_paths_check(&none)), "ok");
     }
 
-    /// A rejected path warns with its name and the hint to report it,
-    /// alongside a path the CPU hides.
+    /// A VM without AVX2: the paths that lack the same features warn
+    /// together, and the hint names each feature once.
     #[test]
-    fn cpu_paths_report_a_rejected_path_and_a_hidden_one() {
-        let mut names = ALL;
-        names[2] = None;
-        let row = cpu_paths_check(&CpuPaths {
-            rejected: vec!["AVX-512"],
-            missing: vec!["F16C"],
-            ..x86(names)
-        });
+    fn cpu_paths_group_the_paths_a_vm_hides() {
+        let mut paths = x86([None, None, None, Some("F16C"), None]);
+        paths.paths[0].lacks = vec!["AVX2"];
+        for i in [1, 2, 4] {
+            paths.paths[i].lacks = vec!["AVX2", "FMA"];
+        }
+        let row = cpu_paths_check(&paths);
         assert_eq!(status_of(&row), "warn");
+        let parts = parts(&row);
         assert!(
-            row.2.contains("AVX-512 failed the check"),
+            parts.contains(
+                &"scan takes the scalar code: the CPU lacks AVX2"
+            ),
             "{row:?}"
         );
         assert!(
-            row.2
-                .contains("halfvec conversion takes the scalar code"),
+            parts.contains(
+                &"distance, k-means, f8unit conversion take the \
+                  scalar code: the CPU lacks AVX2, FMA"
+            ),
             "{row:?}"
         );
-        let hint = row.3.as_deref().unwrap_or("");
+        assert!(
+            hint_of(&row)
+                .contains("expose the host CPU's AVX2, FMA ("),
+            "{row:?}"
+        );
+    }
+
+    /// Rejected paths warn with their path's name and the hint to
+    /// report them, alongside a path the CPU hides.
+    #[test]
+    fn cpu_paths_report_rejected_paths_and_a_hidden_one() {
+        let mut paths = x86([
+            Some("AVX2"),
+            Some("AVX2 + FMA"),
+            Some("AVX2 + FMA"),
+            None,
+            Some("AVX2 + FMA"),
+        ]);
+        paths.paths[0].rejected = vec!["AVX-512"];
+        paths.paths[3].lacks = vec!["F16C"];
+        let one = cpu_paths_check(&paths);
+        assert_eq!(status_of(&one), "warn");
+        assert!(
+            parts(&one).contains(
+                &"scan AVX-512 failed the check against the scalar \
+                  path in this process and is not used"
+            ),
+            "{one:?}"
+        );
+        assert!(
+            parts(&one).contains(
+                &"halfvec conversion takes the scalar code: the CPU \
+                  lacks F16C"
+            ),
+            "{one:?}"
+        );
+        let hint = hint_of(&one);
         assert!(hint.contains("report SELECT version()"), "{hint}");
         assert!(
             hint.contains("expose the host CPU's F16C"),
             "{hint}"
         );
+        paths.paths[1].rejected = vec!["AVX-512"];
+        let two = cpu_paths_check(&paths);
+        assert!(
+            two.2.contains(
+                "scan AVX-512, distance AVX-512 failed the check \
+                 against the scalar path in this process and are \
+                 not used"
+            ),
+            "{two:?}"
+        );
+    }
+
+    /// A built path on the scalar code with its features present and
+    /// nothing rejected is a bug, and the hint says to report it.
+    #[test]
+    fn cpu_paths_report_an_unexplained_fallback() {
+        let mut names = ALL;
+        names[1] = None;
+        let row = cpu_paths_check(&x86(names));
+        assert_eq!(status_of(&row), "warn");
+        assert!(
+            parts(&row).contains(&"distance takes the scalar code"),
+            "{row:?}"
+        );
+        assert!(
+            hint_of(&row).contains("report SELECT version()"),
+            "{row:?}"
+        );
+    }
+
+    /// On CI every built path runs SIMD and none is rejected: the
+    /// runners have AVX2, FMA and F16C, or NEON.
+    #[test]
+    fn cpu_paths_all_run_simd_on_ci() {
+        if !cfg!(target_arch = "aarch64")
+            && std::env::var_os("CI").is_none()
+        {
+            return;
+        }
+        let paths = CpuPaths::read();
+        for p in &paths.paths {
+            assert_ne!(p.runs, Runs::Scalar, "{}", p.what);
+            assert!(p.rejected.is_empty(), "{}", p.what);
+        }
+        assert_eq!(status_of(&cpu_paths_check(&paths)), "ok");
     }
 
     fn status_of(row: &DoctorRow) -> &str {

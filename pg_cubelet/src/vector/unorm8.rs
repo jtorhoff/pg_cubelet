@@ -97,9 +97,9 @@ pub(crate) fn unorm8_cpu_path() -> Option<&'static str> {
 /// CPU may still lack its features).
 pub(crate) const UNORM8_CPU_BUILT: bool = cpu::BUILT;
 
-/// NEON (the aarch64 baseline; little-endian only), eight components
-/// a step, as many steps as both sides hold; each returns the steps
-/// done.
+/// NEON (the aarch64 baseline), on little-endian targets only:
+/// eight components a step, as many steps as both sides hold; each
+/// returns the steps done.
 ///
 /// The encode rounds `p = 255 t` (`t = (x + 1) / 2`, as the scalar
 /// computes it) in `f32`, then corrects it to the nearest of the

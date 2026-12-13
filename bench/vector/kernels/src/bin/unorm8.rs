@@ -23,7 +23,8 @@ use std::time::Instant;
 use unorm8::{f32s_to_unorm8, unorm8_to_f32s, FP8Unit};
 
 /// Rows per streamed pass: 4,096 x 768-d is 12.6 MB of `f32`s, past
-/// most per-core L2s; the decode's 3.1 MB of bytes fits an Apple L2.
+/// most per-core L2s; the decode's input, 3.1 MB of bytes, fits an
+/// Apple L2.
 const ROWS: usize = 4_096;
 
 fn encode_scalar(

@@ -1361,6 +1361,18 @@ mod tests {
             .collect()
     }
 
+    /// On healthy hardware nothing is rejected, and the scan takes
+    /// the first supported path in [`detected`]'s order.
+    #[test]
+    fn the_scan_takes_the_first_path_kept() {
+        assert!(rejected().is_empty(), "{:?}", rejected());
+        let first = [Isa::Avx512, Isa::Neon, Isa::Avx2]
+            .into_iter()
+            .find(|&isa| supported(isa))
+            .unwrap_or(Isa::Scalar);
+        assert_eq!(detect(), first);
+    }
+
     #[test]
     fn supported_never_claims_a_path_the_cpu_lacks_and_knows_the_named_ones()
      {

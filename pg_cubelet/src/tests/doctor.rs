@@ -63,35 +63,65 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
         ]
     );
     for row in &rows {
-        // A dev machine without a path's features warns there; CI's
-        // runners have them all.
-        if row.0 == "cpu_paths" && std::env::var_os("CI").is_none() {
+        // Off CI, a CPU without a path's features may warn; not a
+        // rejected path, nor a fallback with the features present
+        // (both hint to report a bug). CI's runners have them all.
+        let hint = row.3.as_deref().unwrap_or("");
+        if row.0 == "cpu_paths"
+            && std::env::var_os("CI").is_none()
+            && row.2.contains("the CPU lacks")
+            && !hint.contains("report SELECT version()")
+        {
             continue;
         }
         assert_eq!(row.1, "ok", "{row:?}");
     }
 }
 
-/// `cpu_paths` names the paths this backend runs.
+/// `cpu_paths` names the paths this backend runs, each as its
+/// module reports it, and what the build assumes.
 #[pg_test]
 fn doctor_names_the_cpu_paths() {
     let (_, detail, _) = doctor_check(&doctor_rows(), "cpu_paths");
+    let parts: Vec<&str> = detail.split("; ").collect();
     let scan = crate::engine::kernel::detect();
     let distance = crate::engine::distance::Kernel::best();
-    for part in [
+    let scalar =
+        |path: Option<&'static str>| path.unwrap_or("scalar");
+    let want = [
         format!("scan: {}", scan.name()),
-        format!("distance: {}", distance.label()),
+        format!("distance: {}", distance.name()),
+        format!(
+            "k-means: {}",
+            scalar(crate::engine::distance::dot_tile_path())
+        ),
         format!(
             "halfvec conversion: {}",
-            crate::vector::halves_cpu_path().unwrap_or("scalar")
+            scalar(crate::vector::halves_cpu_path())
         ),
         format!(
             "f8unit conversion: {}",
-            crate::vector::unorm8_cpu_path().unwrap_or("scalar")
+            scalar(crate::vector::unorm8_cpu_path())
         ),
-    ] {
-        assert!(detail.contains(&part), "{part}: {detail}");
-    }
+    ];
+    assert_eq!(parts[..want.len()], want, "{detail}");
+    let assumes = cfg!(any(
+        target_feature = "avx",
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "f16c",
+        target_feature = "neon"
+    ));
+    assert_eq!(
+        parts[want.len()].starts_with("built assuming "),
+        assumes,
+        "{detail}"
+    );
+    assert_eq!(
+        parts[want.len()] == "detected at runtime",
+        !assumes,
+        "{detail}"
+    );
 }
 
 /// The index check names what this build cannot serve: an index
