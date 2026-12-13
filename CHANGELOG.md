@@ -11,6 +11,10 @@ pg_pinecone's history.
   rescore keep the exact vectors; measured recall matches an `f32` build. At the build and at inserts `f8unit`
   refuses a row that is not a unit vector, and `f16` a component past ±65504 (22003). The metapage records the
   precision, and `cubelet.index_calibration` shows it in a new `build_precision` column.
+- **`cubelet.build_parallelism`'s default is half the cores**, no longer capped at 8: larger machines build
+  with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
+  cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not
+  reach.
 - **Faster builds.** k-means and the build's assign pass rank centroids four rows against two at a time (NEON,
   AVX2+FMA) and let the exact distance decide wherever the fast key's rounding leaves doubt, and k-means stops at
   a fixed point: the same index as before, faster. 100,000 x 768-d, 1,000 lists, 4 threads (M1): k-means
