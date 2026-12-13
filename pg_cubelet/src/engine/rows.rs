@@ -1,7 +1,7 @@
 //! The build's vectors by row number, so k-means, assignment and
-//! calibration need not hold them all. A `halfvec` column's rows are
-//! held as halves ([`FP16`]): what they read back as `f32`s is what
-//! the column holds.
+//! calibration need not hold them all, as `precision` says: `f32`s,
+//! halves ([`FP16`]: a `halfvec` column's own values, exactly, or a
+//! `vector` column's rounded at `f16`) or [`FP8Unit`] bytes.
 
 #![forbid(unsafe_code)]
 
@@ -169,14 +169,16 @@ impl Component for FP32 {
     }
 }
 
-/// A `halfvec` component's binary16 bits, half an `f32`'s bytes.
+/// A component's binary16 bits, half an `f32`'s bytes: a `halfvec`'s,
+/// or a `vector`'s rounded at `precision = f16`.
 pub(crate) type FP16 = u16;
 
 impl Component for FP16 {
     const HELD: Held = Held::FP16;
 
-    /// Each of `xs` came from a half
-    /// ([`crate::vector::f32_to_halves`]).
+    /// Rounded to the nearest halves
+    /// ([`crate::vector::f32_to_halves`]): exact for a `halfvec`'s
+    /// own values.
     fn from_f32s(
         xs: &[FP32],
         out: &mut [Self],

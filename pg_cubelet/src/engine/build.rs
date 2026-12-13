@@ -394,6 +394,12 @@ struct CollectedRow {
     fnull: bool,
 }
 
+/// "the vector at heap tuple (block,offset)", for a refusal.
+fn heap_tuple(tid: pg_sys::ItemPointerData) -> String {
+    let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
+    format!("the vector at heap tuple ({block},{offset})")
+}
+
 /// Raises for a vector with a NaN or infinite component, which the
 /// native engine cannot encode: pgvector stores finite components
 /// only. (A finite vector whose square overflows `f32`, 1e20 per
@@ -582,25 +588,24 @@ pub(crate) unsafe fn build_index(
             index_info,
             filter_kind,
             half,
-            |row| {
-                let Some(vector) = row.vector() else {
+            |row, alive| {
+                let Some(mut vector) = row.vector() else {
                     return;
                 };
                 reject_non_finite(&vector, row.tid());
-                opts.precision.check_row(
-                    &vector,
-                    || {
-                        let (block, offset) =
-                            pgrx::itemptr::item_pointer_get_both(
-                                row.tid(),
-                            );
-                        format!(
-                            "the vector at heap tuple \
-                             ({block},{offset})"
-                        )
-                    },
-                    idx,
-                );
+                // A dead row is clipped, not refused: no scan returns
+                // it, and an older snapshot can keep it here after
+                // the UPDATE the refusal's HINT asks for.
+                if !alive {
+                    opts.precision.clip(&mut vector);
+                } else {
+                    let tid = row.tid();
+                    opts.precision.check_row(
+                        &vector,
+                        || heap_tuple(tid),
+                        idx,
+                    );
+                }
                 let (fval, fnull) = match row.filter_value() {
                     Some(value) => (value, false),
                     None => (0, filter_kind.is_some()),

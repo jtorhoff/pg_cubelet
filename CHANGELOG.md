@@ -10,7 +10,8 @@ pg_pinecone's history.
   file and in the k-means sample: 900 bytes a row at 768-d with `f8unit`, against 3,204. The table and the
   rescore keep the exact vectors, and calibration ranks its truth on them (the rounded copy only picks the
   candidates); measured recall matches an `f32` build. At the build and at inserts `f8unit` refuses a row that
-  is not a unit vector, and `f16` a component past ±65504 (22003). The metapage records the precision, and
+  is not a unit vector, and `f16` a component past ±65504 (22003); a dead version the build still indexes is
+  clipped instead. The metapage records the precision, and
   `cubelet.index_calibration` shows it in a new `build_precision` column.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
   k-means' assignment and the `halfvec` and `f8unit` conversions, and the CPU features the build assumes rather

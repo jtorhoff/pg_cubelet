@@ -196,8 +196,9 @@ pub(crate) enum Sample<'a> {
         values: Vec<f32>,
         dim: usize,
     },
-    /// A `halfvec`'s halves, `dim` a row: half the bytes, converted
-    /// a row at a time as k-means reads them.
+    /// Halves (a `halfvec`'s, or `precision = f16`'s), `dim` a row:
+    /// half the bytes, converted a row at a time as k-means reads
+    /// them.
     FP16 {
         values: Vec<FP16>,
         dim: usize,

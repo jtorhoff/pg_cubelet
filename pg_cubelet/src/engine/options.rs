@@ -99,6 +99,20 @@ impl Precision {
         }
     }
 
+    /// Clamps `vector` into what this precision holds: for a dead row
+    /// the build indexes but no scan returns (`check_row` is for the
+    /// rows a scan can).
+    pub(crate) fn clip(
+        self,
+        vector: &mut [f32],
+    ) {
+        if let Some(bound) = self.bound() {
+            for x in vector {
+                *x = x.clamp(-bound, bound);
+            }
+        }
+    }
+
     /// Raises 22003 for `vector` (`what`, e.g. "the inserted
     /// vector") if a component is past what this precision holds, or
     /// for f8unit if it is no unit vector (norm off 1 by more than
@@ -847,8 +861,9 @@ mod tests {
         assert_eq!(DEFAULT_RESCORE_MULTIPLIER, 0);
     }
 
-    /// Every precision's tag reads back as it, and 0, from before
-    /// the option, as `f32`.
+    /// Every precision's tag reads back as it; 0 (from before the
+    /// option) and any other byte are no precision (an insert then
+    /// checks nothing).
     #[test]
     fn precision_tags_round_trip() {
         for p in [Precision::F32, Precision::F16, Precision::F8Unit] {

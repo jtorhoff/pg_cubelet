@@ -208,6 +208,94 @@ fn an_f16_build_refuses_a_component_past_the_half_range() {
     assert_sql_hint(&error, "WITH (\"precision\"=f32)");
 }
 
+/// On a `halfvec` column `f16` holds the column's own halves, as
+/// `f32` does, so it writes the same pages. `f8unit` decodes the
+/// halves, checks them, holds bytes and calibrates on the table's
+/// `halfvec` rows fetched by TID; a non-unit insert is refused.
+#[pg_test]
+fn precision_on_a_halfvec_column() {
+    install_am_opclasses();
+    unit_table("precision_half_src", 16, 600);
+    run_sql(
+        "CREATE TABLE precision_half AS SELECT id, \
+         embedding::halfvec(16) AS embedding FROM precision_half_src",
+    );
+    let build = |precision: &str| {
+        run_sql(&format!(
+            "CREATE INDEX precision_half_idx ON precision_half USING \
+             cubelet (embedding halfvec_l2_ops) WITH \
+             (small_n_threshold = 100, seed = 5, precision = \
+             {precision})"
+        ));
+        let digest = pages_digest("precision_half_idx");
+        let shown = Spi::get_one::<String>(
+            "SELECT build_precision FROM \
+             cubelet.index_calibration('precision_half_idx')",
+        )
+        .expect("index_calibration");
+        let reached = Spi::get_one::<bool>(
+            "SELECT calib_reached FROM \
+             cubelet.index_calibration('precision_half_idx')",
+        )
+        .expect("index_calibration");
+        (digest, shown, reached)
+    };
+    let f32 = build("f32");
+    run_sql("DROP INDEX precision_half_idx");
+    let f16 = build("f16");
+    run_sql("DROP INDEX precision_half_idx");
+    assert_eq!(f16.0, f32.0, "f16 holds the column's halves");
+    assert_eq!(f16.1.as_deref(), Some("f16"));
+    let f8 = build("f8unit");
+    assert_eq!(f8.1.as_deref(), Some("f8unit"));
+    assert!(f8.2.is_some(), "f8unit calibrated: {f8:?}");
+    let error = sql_error(&format!(
+        "INSERT INTO precision_half VALUES (9999, '[2{}]')",
+        ", 0".repeat(15)
+    ));
+    assert_sql_error(&error, "22003", &["precision = f8unit"]);
+}
+
+/// A dead version the build still indexes (here the old one of a
+/// row this transaction fixed with the HINT's UPDATE; elsewhere one
+/// an older snapshot keeps) is clipped, not refused: no scan returns
+/// it. Flat and clustered (calibrated) alike; live rows are still
+/// refused.
+#[pg_test]
+fn a_reduced_precision_build_clips_a_dead_row() {
+    install_am_opclasses();
+    unit_table("precision_dead", 4, 300);
+    // A new `id`, so the update is not HOT: the old version is
+    // indexed under its own TID.
+    run_sql(
+        "INSERT INTO precision_dead VALUES (500, '[2, 0, 0, 0]'), \
+         (501, '[0, 0, -1e5, 0]'); \
+         UPDATE precision_dead SET id = id + 1000, embedding = \
+         l2_normalize(embedding) WHERE id IN (500, 501)",
+    );
+    for (precision, with) in [
+        ("f8unit", ""),
+        ("f8unit", ", small_n_threshold = 100"),
+        ("f16", ""),
+        ("f16", ", small_n_threshold = 100"),
+    ] {
+        run_sql(&format!(
+            "CREATE INDEX precision_dead_idx ON precision_dead USING \
+             cubelet (embedding vector_l2_ops) WITH (precision = \
+             {precision}{with}); \
+             DROP INDEX precision_dead_idx"
+        ));
+    }
+    run_sql(
+        "INSERT INTO precision_dead VALUES (502, '[2, 0, 0, 0]')",
+    );
+    let error = sql_error(
+        "CREATE INDEX precision_dead_idx ON precision_dead USING \
+         cubelet (embedding vector_l2_ops) WITH (precision = f8unit)",
+    );
+    assert_sql_error(&error, "22003", &["heap tuple"]);
+}
+
 /// f16 and f8unit round the build's copy, not the table's: scanned
 /// alike (every list, a 100-row pool, the index's plan checked),
 /// their recall is no more than 4 hits (0.01) below the f32
@@ -328,7 +416,8 @@ fn a_spilled_reduced_precision_build_writes_the_held_pages() {
 }
 
 /// The budget counts an f8unit build's rows, and its k-means sample,
-/// at one byte a component: room for that passes no NOTICE.
+/// at one byte a component: room for that passes no NOTICE and
+/// spills nothing (rows charged at more would spill quietly).
 #[pg_test]
 fn an_f8_build_counts_a_byte_a_component() {
     install_am_opclasses();
@@ -339,6 +428,8 @@ fn an_f8_build_counts_a_byte_a_component() {
     let sample = (n * dim) as u64;
     crate::engine::build::TEST_BUDGET_LIMIT
         .set(Some(n as u64 * row + sample + 1_000));
+    Spi::run("SET log_min_messages = debug1")
+        .expect("set log_min_messages");
     let (_, reports) = capture_reports(|| {
         run_sql(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
@@ -350,7 +441,10 @@ fn an_f8_build_counts_a_byte_a_component() {
     let over: Vec<&str> = reports
         .iter()
         .map(|r| r.message.as_str())
-        .filter(|m| m.contains("passed its memory budget"))
+        .filter(|m| {
+            m.contains("passed its memory budget")
+                || m.contains("vectors to a temporary file")
+        })
         .collect();
     assert!(over.is_empty(), "{over:?}");
 }
