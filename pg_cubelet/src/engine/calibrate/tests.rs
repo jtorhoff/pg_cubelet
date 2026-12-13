@@ -2192,3 +2192,59 @@ fn candidates_do_not_depend_on_the_batching() {
     }
     assert_eq!(run(700, 1, held / 2), None);
 }
+
+/// Inner products of large rows that cancel, the answer in one small
+/// component an f16 copy rounds: `f32` rounds the large partial sums
+/// by far more than the copy strays (`|q| |x' - x|`), so only the
+/// slack's `|q|` times the largest row norm keeps the exact top ten
+/// among the candidates.
+#[test]
+fn inner_product_slack_covers_cancelling_rows() {
+    let mut rng = SplitMix64::new(41);
+    let dim = 16;
+    // Seven of the fourteen large components up, seven down: they
+    // cancel against a query that is 1,024 in each, exactly.
+    let exact: Vec<Vec<f32>> = (0..3_000)
+        .map(|_| {
+            let mut signs = [1f32, -1.0].repeat(7);
+            for i in (1..signs.len()).rev() {
+                let j = rng.next_bounded(i as u32 + 1) as usize;
+                signs.swap(i, j);
+            }
+            let mut v: Vec<f32> =
+                signs.iter().map(|s| s * 1_024.0).collect();
+            v.push(0.0);
+            v.push(1e-3 + rng.next_f32() * 1e-3);
+            v
+        })
+        .collect();
+    let queries: Vec<Vec<f32>> = [1_024.0, -1_024.0, 512.0, 2_048.0]
+        .iter()
+        .map(|&last| {
+            let mut q = vec![1_024f32; dim - 2];
+            q.extend([0.0, last]);
+            q
+        })
+        .collect();
+    let queries: Vec<Query> = queries
+        .iter()
+        .map(|v| Query {
+            vector: v,
+            leave_out: None,
+        })
+        .collect();
+    let (_, rounding) = held_copy(&exact, Held::FP16);
+    assert!(
+        rounding_bound(Metric::Ip, queries[0].vector, rounding)
+            < 0.01,
+        "premise: the copy strays little"
+    );
+    assert_rescored(
+        &exact,
+        Held::FP16,
+        &queries,
+        &[],
+        &[Metric::Ip],
+        None,
+    );
+}
