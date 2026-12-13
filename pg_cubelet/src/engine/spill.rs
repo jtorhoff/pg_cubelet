@@ -2,12 +2,11 @@
 //! then in a temporary file ([`Spool::spill`]): `dim` components per
 //! row in row order, as the build holds them ([`Held`]: `f32`s,
 //! halves or `f8` bytes), so row `r` starts at byte `r * dim *
-//! component bytes`. `Drop`
-//! deletes the file; after an error, Postgres does at transaction
-//! end. `temp_tablespaces` and `temp_file_limit` apply: a write
-//! either stops is raised naming what to change ([`guarded`]). Every
-//! form reads back the same rows, so a spilled build writes the same
-//! bytes.
+//! component bytes`. `Drop` deletes the file; after an error,
+//! Postgres does at transaction end. `temp_tablespaces` and
+//! `temp_file_limit` apply: a write either stops is raised naming
+//! what to change ([`guarded`]). Every form reads back the same
+//! rows, so a spilled build writes the same bytes.
 
 use std::panic::AssertUnwindSafe;
 

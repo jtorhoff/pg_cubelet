@@ -162,10 +162,39 @@ impl Component for FP16 {
     }
 }
 
-/// A component held as one byte (`precision = f8`): an `f8` UNORM
-/// over [-1, 1], `x = 2u - 1`. The build refuses a row outside that
-/// range ([`super::build`]), so nothing saturates but by rounding.
-pub(crate) type FP8Unit = f8::f8;
+/// A component held as one byte (`precision = f8`): an 8-bit UNORM
+/// `u = b / 255` over [0, 1], read as `x = 2u - 1` over [-1, 1]
+/// (a step of 2/255; no code is 0, which reads as +1/255). The build
+/// and inserts refuse a row that is not a unit vector
+/// ([`super::options::Precision::check_row`]), so nothing saturates
+/// but by rounding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct FP8Unit(u8);
+
+impl FP8Unit {
+    pub(crate) const ZERO: FP8Unit = FP8Unit(0);
+
+    #[cfg(test)]
+    pub(crate) fn from_bits(bits: u8) -> FP8Unit {
+        FP8Unit(bits)
+    }
+
+    /// The byte nearest `255 u` for `u = (x + 1) / 2`, ties to even
+    /// (`255 u` is exact in `f64`); below 0 and NaN 0, past 1 255.
+    fn encode(x: FP32) -> FP8Unit {
+        let scaled = f64::from((x + 1.0) * 0.5) * 255.0;
+        if scaled.is_nan() {
+            return FP8Unit(0);
+        }
+        FP8Unit(scaled.round_ties_even().clamp(0.0, 255.0) as u8)
+    }
+
+    /// `2 b / 255 - 1`, the division rounded once.
+    fn decode(self) -> FP32 {
+        f32::from(self.0) / 255.0 * 2.0 - 1.0
+    }
+}
 
 impl Component for FP8Unit {
     fn from_f32s(
@@ -173,7 +202,7 @@ impl Component for FP8Unit {
         out: &mut [Self],
     ) {
         for (o, &x) in out.iter_mut().zip(xs) {
-            *o = FP8Unit::from_f32((x + 1.0) * 0.5);
+            *o = FP8Unit::encode(x);
         }
     }
 
@@ -181,9 +210,8 @@ impl Component for FP8Unit {
         held: &[Self],
         out: &mut [FP32],
     ) {
-        FP8Unit::to_f32_slice(held, out);
-        for x in out {
-            *x = *x * 2.0 - 1.0;
+        for (x, &b) in out.iter_mut().zip(held) {
+            *x = b.decode();
         }
     }
 }

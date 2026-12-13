@@ -47,8 +47,9 @@ pub(crate) enum Precision {
     F32,
     /// Halves, rounded to nearest.
     F16,
-    /// An `f8` UNORM byte over [-1, 1]: normalized vectors only, the
-    /// build refuses a row outside.
+    /// One byte a component, an 8-bit UNORM over [-1, 1]
+    /// ([`FP8Unit`](super::rows::FP8Unit)): unit vectors only, others
+    /// refused.
     F8,
 }
 
@@ -75,6 +76,80 @@ impl Precision {
 
     pub(crate) const ALL: [Precision; 3] =
         [Precision::F32, Precision::F16, Precision::F8];
+
+    /// The largest component magnitude it holds, `None` for any:
+    /// f8's 1 (and the rounding a unit vector's `x / |x|` can
+    /// leave), f16's 65504 (past it a half is infinite).
+    fn bound(self) -> Option<f32> {
+        match self {
+            Precision::F32 => None,
+            Precision::F16 => Some(65504.0),
+            Precision::F8 => Some(1.0 + 1e-5),
+        }
+    }
+
+    /// Raises 22003 for `vector` (`what`, e.g. "the inserted
+    /// vector") if a component is past what this precision holds, or
+    /// for f8 if it is no unit vector (norm off 1 by more than
+    /// [`F8_NORM_SLACK`]; a smaller one would round to a few codes):
+    /// refused, not clipped or made infinite, so no index of
+    /// `index`'s is built on a row it cannot hold, at the build and
+    /// at an insert alike (a rebuild would refuse the row then).
+    pub(crate) fn check_row(
+        self,
+        vector: &[f32],
+        what: impl FnOnce() -> String,
+        index: Index,
+    ) {
+        let Some(bound) = self.bound() else {
+            return;
+        };
+        let at = vector.iter().position(|x| x.abs() > bound);
+        let norm = (self == Precision::F8)
+            .then(|| {
+                vector
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum::<f64>()
+                    .sqrt()
+            })
+            .filter(|n| (n - 1.0).abs() > F8_NORM_SLACK);
+        if at.is_none() && norm.is_none() {
+            return;
+        }
+        let (range, wider) = match self {
+            Precision::F8 => ("[-1, 1]", Precision::F16),
+            _ => ("+-65504", Precision::F32),
+        };
+        let name = crate::errors::index_sql_name(index);
+        let normalize = if self == Precision::F8 {
+            "store normalized vectors (UPDATE .. SET .. = \
+             l2_normalize(..)), or "
+        } else {
+            ""
+        };
+        let problem = match at {
+            Some(at) => format!(
+                "component {} = {}, outside the {range}",
+                at + 1,
+                vector[at]
+            ),
+            None => format!(
+                "norm {:.6}, not the unit length",
+                norm.unwrap_or_default()
+            ),
+        };
+        crate::errors::out_of_range(format!(
+            "pg_cubelet: {} has {problem} that precision = {self} \
+             holds",
+            what(),
+        ))
+        .hint(format!(
+            "{normalize}ALTER INDEX {name} SET (precision = \
+             {wider}); REINDEX INDEX {name}"
+        ))
+        .raise();
+    }
 }
 
 /// The option's value, as `CREATE INDEX .. WITH (precision = ..)`
@@ -117,6 +192,10 @@ impl std::str::FromStr for Precision {
             .ok_or_else(|| UnknownPrecision(s.to_string()))
     }
 }
+
+/// How far from 1 an f8 row's norm may be: `f32` rounding of `x /
+/// |x|` leaves far less.
+const F8_NORM_SLACK: f64 = 1e-3;
 
 /// `build_reloptions`'s wire struct: `repr(C)`, `vl_len_` first, as
 /// `rd_options` requires. `calibration_queries`, the one text option,

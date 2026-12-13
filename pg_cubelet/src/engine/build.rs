@@ -419,37 +419,6 @@ fn reject_non_finite(
     }
 }
 
-/// How far past 1 a component of a normalized vector may round
-/// (`x / |x|` in `f32`) and still be held as `f8`, saturated.
-const UNIT_SLACK: f32 = 1e-5;
-
-/// Raises for a component outside [-1, 1] (beyond [`UNIT_SLACK`]),
-/// which `precision = f8` cannot hold: normalized vectors only.
-/// Refused, not clipped, so no build quietly loses the row's shape.
-fn reject_outside_unit(
-    vector: &[f32],
-    tid: pg_sys::ItemPointerData,
-) {
-    if let Some(at) =
-        vector.iter().position(|x| x.abs() > 1.0 + UNIT_SLACK)
-    {
-        let (block, offset) =
-            pgrx::itemptr::item_pointer_get_both(tid);
-        crate::errors::out_of_range(format!(
-            "pg_cubelet: the vector at heap tuple ({block},{offset}) \
-             has component {} = {}, outside the [-1, 1] that \
-             precision = f8 holds",
-            at + 1,
-            vector[at]
-        ))
-        .hint(
-            "store normalized vectors (pgvector's l2_normalize), or \
-             build with precision = f16 or f32",
-        )
-        .raise();
-    }
-}
-
 /// A per-index seed for `seed = 0` (auto): the clock and the index
 /// oid, so indexes built back to back do not share a rotation. Any
 /// value gives the rotation's guarantees; it only has to vary.
@@ -541,9 +510,20 @@ pub(crate) unsafe fn build_index(
                     return;
                 };
                 reject_non_finite(&vector, row.tid());
-                if opts.precision == Precision::F8 {
-                    reject_outside_unit(&vector, row.tid());
-                }
+                opts.precision.check_row(
+                    &vector,
+                    || {
+                        let (block, offset) =
+                            pgrx::itemptr::item_pointer_get_both(
+                                row.tid(),
+                            );
+                        format!(
+                            "the vector at heap tuple \
+                             ({block},{offset})"
+                        )
+                    },
+                    idx,
+                );
                 let (fval, fnull) = match row.filter_value() {
                     Some(value) => (value, false),
                     None => (0, filter_kind.is_some()),

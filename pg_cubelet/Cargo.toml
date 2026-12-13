@@ -16,8 +16,6 @@ pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
 
 [dependencies]
-# `precision = f8`: the build's one-byte UNORM rows.
-f8 = { version = "0.2", default-features = false, features = ["simd"] }
 pgrx = "=0.20.1"
 
 [dev-dependencies]

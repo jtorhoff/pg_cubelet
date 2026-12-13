@@ -8,8 +8,8 @@ pg_pinecone's history.
 - **`precision` reloption.** `WITH (precision = f16)` or `f8` holds the build's copy of each row as halves or
   one byte a component (an 8-bit UNORM over [-1, 1], for normalized vectors), in memory, in the temporary file
   and in the k-means sample: 900 bytes a row at 768-d with `f8`, against 3,204. The table and the rescore keep
-  the exact vectors; measured recall matches an `f32` build. `f8` refuses a non-normalized row (22003). The
-  metapage records the precision.
+  the exact vectors; measured recall matches an `f32` build. At the build and at inserts `f8` refuses a row
+  that is not a unit vector, and `f16` a component past ±65504 (22003). The metapage records the precision.
 - **Faster builds.** k-means and the build's assign pass rank centroids four rows against two at a time (NEON,
   AVX2+FMA) and let the exact distance decide wherever the fast key's rounding leaves doubt, and k-means stops at
   a fixed point: the same index as before, faster. 100,000 x 768-d, 1,000 lists, 4 threads (M1): k-means

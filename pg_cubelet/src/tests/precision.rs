@@ -77,7 +77,8 @@ fn precision_refuses_a_value_it_does_not_know() {
 }
 
 /// f8 holds [-1, 1]: a component past it, beyond a normalized
-/// vector's rounding, is refused naming the row, not clipped.
+/// vector's rounding, is refused naming the row, not clipped, at the
+/// build and at an insert (a rebuild would refuse the row then).
 #[pg_test]
 fn an_f8_build_refuses_a_component_outside_the_unit_range() {
     install_am_opclasses();
@@ -91,21 +92,90 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
         "CREATE INDEX precision_range_ok ON precision_range USING \
          cubelet (embedding vector_l2_ops) WITH (precision = f8)",
     );
+    // Flat (20 rows) and clustered alike refuse the insert.
+    for with in ["", ", small_n_threshold = 10"] {
+        run_sql(&format!(
+            "DROP INDEX IF EXISTS precision_range_ok; \
+             CREATE INDEX precision_range_ok ON precision_range \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (precision = f8{with})"
+        ));
+        let error = sql_error(
+            "INSERT INTO precision_range VALUES \
+             (102, '[0, 1.5, 0, 0]')",
+        );
+        assert_sql_error(
+            &error,
+            "22003",
+            &["the inserted vector", "component 2 = 1.5", "f8"],
+        );
+        assert_sql_hint(&error, "l2_normalize");
+        assert_sql_hint(&error, "SET (precision = f16)");
+        // Inside [-1, 1] but no unit vector: its few codes would
+        // be noise.
+        let error = sql_error(
+            "INSERT INTO precision_range VALUES \
+             (102, '[0.5, 0, 0, 0]')",
+        );
+        assert_sql_error(
+            &error,
+            "22003",
+            &["norm 0.500000, not the unit length", "f8"],
+        );
+    }
+    // A row already there is refused by the build.
     run_sql(
-        "INSERT INTO precision_range VALUES (102, '[0, 1.5, 0, 0]')",
+        "DROP INDEX precision_range_ok; \
+         INSERT INTO precision_range VALUES (102, '[0, 1.5, 0, 0]')",
     );
-    let error = sql_error("REINDEX INDEX precision_range_ok");
+    let error = sql_error(
+        "CREATE INDEX precision_range_ok ON precision_range USING \
+         cubelet (embedding vector_l2_ops) WITH (precision = f8)",
+    );
     assert_sql_error(
         &error,
         "22003",
-        &["component 2 = 1.5", "precision = f8"],
+        &["heap tuple", "component 2 = 1.5", "precision = f8"],
     );
-    assert_sql_hint(&error, "l2_normalize");
+    assert_sql_hint(&error, "REINDEX INDEX");
     // f16 holds it.
     run_sql(
-        "ALTER INDEX precision_range_ok SET (precision = f16); \
-         REINDEX INDEX precision_range_ok",
+        "CREATE INDEX precision_range_ok ON precision_range USING \
+         cubelet (embedding vector_l2_ops) WITH (precision = f16)",
     );
+}
+
+/// f16 holds +-65504: past it a half is infinite, and the row is
+/// refused rather than turned into one.
+#[pg_test]
+fn an_f16_build_refuses_a_component_past_the_half_range() {
+    install_am_opclasses();
+    unit_table("precision_wide", 4, 20);
+    run_sql(
+        "INSERT INTO precision_wide VALUES (100, '[65504, 0, 0, 0]')",
+    );
+    run_sql(
+        "CREATE INDEX precision_wide_idx ON precision_wide USING \
+         cubelet (embedding vector_l2_ops) WITH (precision = f16)",
+    );
+    let error = sql_error(
+        "INSERT INTO precision_wide VALUES (101, '[0, 0, -1e5, 0]')",
+    );
+    assert_sql_error(
+        &error,
+        "22003",
+        &["component 3 = -100000", "precision = f16"],
+    );
+    assert_sql_hint(&error, "SET (precision = f32)");
+    run_sql(
+        "DROP INDEX precision_wide_idx; \
+         INSERT INTO precision_wide VALUES (101, '[0, 0, -1e5, 0]')",
+    );
+    let error = sql_error(
+        "CREATE INDEX precision_wide_idx ON precision_wide USING \
+         cubelet (embedding vector_l2_ops) WITH (precision = f16)",
+    );
+    assert_sql_error(&error, "22003", &["heap tuple"]);
 }
 
 /// f16 and f8 round the build's copy, not the table's: the rescore

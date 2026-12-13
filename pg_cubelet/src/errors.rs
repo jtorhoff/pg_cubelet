@@ -86,13 +86,24 @@ pub(crate) fn reindex_command(
     schema: Option<&str>,
     name: &str,
 ) -> String {
-    let target = match schema {
+    format!("REINDEX INDEX {}", qualified(schema, name))
+}
+
+/// `index`'s name for SQL, qualified unless the schema is gone.
+pub(crate) fn index_sql_name(index: Index) -> String {
+    qualified(index.schema().as_deref(), &index.name())
+}
+
+fn qualified(
+    schema: Option<&str>,
+    name: &str,
+) -> String {
+    match schema {
         Some(schema) => {
             pgrx::spi::quote_qualified_identifier(schema, name)
         }
         None => pgrx::spi::quote_identifier(name),
-    };
-    format!("REINDEX INDEX {target}")
+    }
 }
 
 /// XX002 for a native index page the reader cannot trust.
