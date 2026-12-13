@@ -1,6 +1,6 @@
 //! The build's vectors by row number, so k-means, assignment and
 //! calibration need not hold them all. A `halfvec` column's rows are
-//! held as halves ([`Half`]): what they read back as `f32`s is what
+//! held as halves ([`FP16`]): what they read back as `f32`s is what
 //! the column holds.
 
 #![forbid(unsafe_code)]
@@ -105,25 +105,29 @@ pub(crate) fn converted_batches(
     }
 }
 
+/// A component held as itself: an IEEE 754 binary32, named beside
+/// [`FP16`] and [`FP8Unit`].
+pub(crate) type FP32 = f32;
+
 /// How the build holds one component: a row at a time, into and
 /// out of `f32`s.
 pub(crate) trait Component: Copy + Default {
     /// `xs` into `out`, which holds as many.
     fn from_f32s(
-        xs: &[f32],
+        xs: &[FP32],
         out: &mut [Self],
     );
 
     /// `held` into `out`, which holds as many.
     fn to_f32s(
         held: &[Self],
-        out: &mut [f32],
+        out: &mut [FP32],
     );
 }
 
-impl Component for f32 {
+impl Component for FP32 {
     fn from_f32s(
-        xs: &[f32],
+        xs: &[FP32],
         out: &mut [Self],
     ) {
         out.copy_from_slice(xs);
@@ -131,20 +135,20 @@ impl Component for f32 {
 
     fn to_f32s(
         held: &[Self],
-        out: &mut [f32],
+        out: &mut [FP32],
     ) {
         out.copy_from_slice(held);
     }
 }
 
 /// A `halfvec` component's binary16 bits, half an `f32`'s bytes.
-pub(crate) type Half = u16;
+pub(crate) type FP16 = u16;
 
-impl Component for Half {
+impl Component for FP16 {
     /// Each of `xs` came from a half
     /// ([`crate::vector::f32_to_halves`]).
     fn from_f32s(
-        xs: &[f32],
+        xs: &[FP32],
         out: &mut [Self],
     ) {
         crate::vector::f32_to_halves(xs, out);
@@ -152,15 +156,61 @@ impl Component for Half {
 
     fn to_f32s(
         held: &[Self],
-        out: &mut [f32],
+        out: &mut [FP32],
     ) {
         crate::vector::u16s_to_f32(held, out);
     }
 }
 
+/// A component held as one byte (`precision = f8`): an `f8` UNORM
+/// over [-1, 1], `x = 2u - 1`. The build refuses a row outside that
+/// range ([`super::build`]), so nothing saturates but by rounding.
+pub(crate) type FP8Unit = f8::f8;
+
+impl Component for FP8Unit {
+    fn from_f32s(
+        xs: &[FP32],
+        out: &mut [Self],
+    ) {
+        for (o, &x) in out.iter_mut().zip(xs) {
+            *o = FP8Unit::from_f32((x + 1.0) * 0.5);
+        }
+    }
+
+    fn to_f32s(
+        held: &[Self],
+        out: &mut [FP32],
+    ) {
+        FP8Unit::to_f32_slice(held, out);
+        for x in out {
+            *x = *x * 2.0 - 1.0;
+        }
+    }
+}
+
+/// How the build holds a row's components.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    FP32,
+    /// Halves: a `halfvec` column, or `precision = f16`.
+    FP16,
+    /// [`FP8Unit`]: `precision = f8`.
+    FP8Unit,
+}
+
+impl Held {
+    pub(crate) fn component_bytes(self) -> usize {
+        match self {
+            Held::FP32 => size_of::<FP32>(),
+            Held::FP16 => size_of::<FP16>(),
+            Held::FP8Unit => size_of::<FP8Unit>(),
+        }
+    }
+}
+
 /// Rows in fixed-size chunks: growing copies at most the first
 /// chunk, unlike one `Vec`.
-pub(crate) struct ChunkedRows<C = f32> {
+pub(crate) struct ChunkedRows<C = FP32> {
     dim: usize,
     rows: usize,
     chunks: Vec<Vec<C>>,
@@ -199,7 +249,7 @@ impl<C: Component> ChunkedRows<C> {
         self.rows += 1;
     }
 
-    fn held(
+    pub(crate) fn held(
         &self,
         row: usize,
     ) -> &[C] {
@@ -229,7 +279,14 @@ impl ChunkedRows {
     }
 }
 
-impl Rows for ChunkedRows<Half> {
+/// A component held in another form than `f32`: its rows read back
+/// converted.
+pub(crate) trait Converted: Component {}
+
+impl Converted for FP16 {}
+impl Converted for FP8Unit {}
+
+impl<C: Converted> Rows for ChunkedRows<C> {
     fn len(&self) -> usize {
         self.rows
     }
@@ -245,7 +302,7 @@ impl Rows for ChunkedRows<Half> {
     ) {
         out.clear();
         out.resize(self.dim, 0.0);
-        Half::to_f32s(self.held(row), out);
+        C::to_f32s(self.held(row), out);
     }
 
     fn for_each_batch(
@@ -262,7 +319,7 @@ impl Rows for ChunkedRows<Half> {
                 for (i, row) in
                     out.chunks_exact_mut(self.dim).enumerate()
                 {
-                    Half::to_f32s(self.held(first + i), row);
+                    C::to_f32s(self.held(first + i), row);
                 }
             },
         );
@@ -331,7 +388,7 @@ mod tests {
         let n = CHUNK_ROWS + 7;
         // Values a half holds exactly.
         let row = |i: usize| [i as f32, -0.5, 2f32.powi(-20)];
-        let mut halves = ChunkedRows::<Half>::new(dim);
+        let mut halves = ChunkedRows::<FP16>::new(dim);
         for i in 0..n {
             halves.push(&row(i % 2048));
         }
@@ -378,6 +435,32 @@ mod tests {
                 assert!(b.len() <= batch);
             });
             assert_eq!(seen, n, "batch {batch}");
+        }
+    }
+
+    /// Every f8 byte decodes to a value that encodes back to it, and
+    /// a value in [-1, 1] lands within half a step (1/255).
+    #[test]
+    fn unit8_round_trips_and_rounds_to_the_nearest_step() {
+        let all: Vec<FP8Unit> =
+            (0..=255).map(FP8Unit::from_bits).collect();
+        let mut values = vec![0f32; all.len()];
+        FP8Unit::to_f32s(&all, &mut values);
+        let mut back = vec![FP8Unit::ZERO; all.len()];
+        FP8Unit::from_f32s(&values, &mut back);
+        assert_eq!(back, all);
+        assert_eq!((values[0], values[255]), (-1.0, 1.0));
+        let xs: Vec<f32> =
+            (0..=2000).map(|i| i as f32 / 1000.0 - 1.0).collect();
+        let mut held = vec![FP8Unit::ZERO; xs.len()];
+        FP8Unit::from_f32s(&xs, &mut held);
+        let mut out = vec![0f32; xs.len()];
+        FP8Unit::to_f32s(&held, &mut out);
+        for (x, y) in xs.iter().zip(&out) {
+            assert!(
+                (x - y).abs() <= 1.0 / 255.0 + 1e-6,
+                "{x} -> {y}"
+            );
         }
     }
 }

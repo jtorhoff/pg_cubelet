@@ -1,0 +1,214 @@
+// ---- precision: what the build holds each row as ----
+
+/// `table (id, embedding vector(dim))` of `n` clustered unit
+/// vectors.
+fn unit_table(
+    table: &str,
+    dim: usize,
+    n: usize,
+) {
+    run_sql(&format!(
+        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, \
+         embedding VECTOR({dim}))"
+    ));
+    let rows: Vec<Vec<f32>> =
+        deterministic_clustered_vectors(29, n, dim, 8)
+            .into_iter()
+            .map(|v| {
+                let norm =
+                    v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.into_iter().map(|x| x / norm).collect()
+            })
+            .collect();
+    bulk_insert_vectors(table, &rows);
+}
+
+/// The md5 of `index`'s pages past block 0 (its metapage, which
+/// holds the precision and the calibration), past each page header.
+fn pages_digest(index: &str) -> String {
+    Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
+        .expect("create pageinspect");
+    Spi::get_one::<String>(&format!(
+        r#"
+            SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
+                '{index}', b::INTEGER), 25), '' ORDER BY b))
+            FROM GENERATE_SERIES(
+                1, pg_relation_size('{index}') / 8192 - 1
+            ) AS b
+        "#
+    ))
+    .expect("digest query")
+    .expect("digest not NULL")
+}
+
+/// Each precision's magic tag in the metapage; none given is `f32`.
+#[pg_test]
+fn precision_is_stored_in_the_metapage() {
+    install_am_opclasses();
+    unit_table("precision_tag", 16, 600);
+    for (with, tag) in [
+        ("", 0x32u8),
+        ("WITH (precision = f32)", 0x32),
+        ("WITH (precision = f16)", 0x16),
+        ("WITH (precision = f8)", 0x08),
+    ] {
+        run_sql(&format!(
+            "CREATE INDEX precision_tag_idx ON precision_tag USING \
+             cubelet (embedding vector_cosine_ops) {with}"
+        ));
+        assert_eq!(
+            index_meta("precision_tag_idx").precision_tag,
+            tag,
+            "{with}"
+        );
+        run_sql("DROP INDEX precision_tag_idx");
+    }
+}
+
+#[pg_test]
+fn precision_refuses_a_value_it_does_not_know() {
+    install_am_opclasses();
+    unit_table("precision_bad", 4, 10);
+    let error = sql_error(
+        "CREATE INDEX ON precision_bad USING cubelet \
+         (embedding vector_cosine_ops) WITH (precision = f64)",
+    );
+    assert_sql_error(&error, "22023", &["precision"]);
+}
+
+/// f8 holds [-1, 1]: a component past it, beyond a normalized
+/// vector's rounding, is refused naming the row, not clipped.
+#[pg_test]
+fn an_f8_build_refuses_a_component_outside_the_unit_range() {
+    install_am_opclasses();
+    unit_table("precision_range", 4, 20);
+    // A unit vector's rounding past 1 is held.
+    run_sql(
+        "INSERT INTO precision_range VALUES \
+         (100, '[1.000001, 0, 0, 0]'), (101, '[-1, 0, 0, 0]')",
+    );
+    run_sql(
+        "CREATE INDEX precision_range_ok ON precision_range USING \
+         cubelet (embedding vector_l2_ops) WITH (precision = f8)",
+    );
+    run_sql(
+        "INSERT INTO precision_range VALUES (102, '[0, 1.5, 0, 0]')",
+    );
+    let error = sql_error("REINDEX INDEX precision_range_ok");
+    assert_sql_error(
+        &error,
+        "22003",
+        &["component 2 = 1.5", "precision = f8"],
+    );
+    assert_sql_hint(&error, "l2_normalize");
+    // f16 holds it.
+    run_sql(
+        "ALTER INDEX precision_range_ok SET (precision = f16); \
+         REINDEX INDEX precision_range_ok",
+    );
+}
+
+/// f16 and f8 round the build's copy, not the table's: the rescore
+/// is exact, and recall stays the f32 build's.
+#[pg_test]
+fn reduced_precision_builds_keep_recall() {
+    install_am_opclasses();
+    let table = "precision_recall";
+    unit_table(table, 32, 3_000);
+    let queries: Vec<i64> = (1..=40).map(|i| i * 61).collect();
+    let exact: Vec<Vec<i64>> = queries
+        .iter()
+        .map(|&q| nearest_by(table, "embedding", "<=>", q, 10, true))
+        .collect();
+    let mut recalls = Vec::new();
+    for precision in ["f32", "f16", "f8"] {
+        run_sql(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_cosine_ops) WITH (small_n_threshold = \
+             100, seed = 7, precision = {precision})"
+        ));
+        let hits: usize = queries
+            .iter()
+            .zip(&exact)
+            .map(|(&q, want)| {
+                nearest_by(table, "embedding", "<=>", q, 10, false)
+                    .iter()
+                    .filter(|id| want.contains(id))
+                    .count()
+            })
+            .sum();
+        recalls.push((precision, hits as f64 / 400.0));
+        run_sql(&format!("DROP INDEX {table}_idx"));
+    }
+    let full = recalls[0].1;
+    assert!(full >= 0.9, "{recalls:?}");
+    for &(precision, recall) in &recalls[1..] {
+        assert!(recall >= full - 0.02, "{precision}: {recalls:?}");
+    }
+}
+
+/// A spilled f8 or f16 build writes the pages a held one does: the
+/// file holds the same bytes.
+#[pg_test]
+fn a_spilled_reduced_precision_build_writes_the_held_pages() {
+    install_am_opclasses();
+    let table = "precision_spill";
+    let dim = 24;
+    unit_table(table, dim, 3_000);
+    Spi::run("SET log_min_messages = debug1")
+        .expect("set log_min_messages");
+    let build = |precision: &str, limit: Option<u64>| {
+        crate::engine::build::TEST_BUDGET_LIMIT.set(limit);
+        let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+            run_sql(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold = \
+                 100, seed = 3, precision = {precision})"
+            ));
+        });
+        crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+        let digest = pages_digest(&format!("{table}_idx"));
+        run_sql(&format!("DROP INDEX {table}_idx"));
+        let spilled = messages
+            .iter()
+            .any(|m| m.contains("vectors to a temporary file"));
+        (digest, spilled)
+    };
+    for (precision, bytes) in [("f8", 1), ("f16", 2)] {
+        let row =
+            crate::engine::build::held_bytes_per_row(dim, bytes);
+        let held = build(precision, None);
+        let spilled = build(precision, Some(500 * row));
+        assert_eq!(spilled, (held.0, true), "{precision}");
+    }
+    Spi::run("RESET log_min_messages")
+        .expect("reset log_min_messages");
+}
+
+/// The budget counts an f8 build's rows, and its k-means sample, at
+/// one byte a component: room for that passes no NOTICE.
+#[pg_test]
+fn an_f8_build_counts_a_byte_a_component() {
+    install_am_opclasses();
+    let table = "precision_budget";
+    let (dim, n) = (24, 3_000);
+    unit_table(table, dim, n);
+    let row = crate::engine::build::held_bytes_per_row(dim, 1);
+    let sample = (n * dim) as u64;
+    crate::engine::build::TEST_BUDGET_LIMIT
+        .set(Some(n as u64 * row + sample + 1_000));
+    let (_, reports) = capture_reports(|| {
+        run_sql(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, precision = f8)"
+        ));
+    });
+    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+    let over: Vec<&str> = reports
+        .iter()
+        .map(|r| r.message.as_str())
+        .filter(|m| m.contains("passed its memory budget"))
+        .collect();
+    assert!(over.is_empty(), "{over:?}");
+}

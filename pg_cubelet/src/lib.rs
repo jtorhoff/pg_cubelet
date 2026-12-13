@@ -395,6 +395,7 @@ mod tests {
     include!("tests/build_parallelism.rs");
     include!("tests/opclasses.rs");
     include!("tests/halfvec.rs");
+    include!("tests/precision.rs");
     include!("tests/rabitq.rs");
     include!("tests/calibration.rs");
     include!("tests/calibration_queries.rs");

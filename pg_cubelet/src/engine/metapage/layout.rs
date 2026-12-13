@@ -30,8 +30,11 @@ pub(super) struct MetaPageRaw {
     pub(super) metric: u8,
     pub(super) is_flat: u8,
     pub(super) filter_kind: u8,
-    /// Written as zero.
-    pub(super) _pad0: u8,
+    /// [`Precision::tag`](crate::engine::options::Precision::tag):
+    /// what the build held its rows as (`_pad0`, zero, before the
+    /// option: no known tag). A reader that does not know the byte
+    /// ignores it, as it shapes no page.
+    pub(super) precision: u8,
     /// The heap attnum of the vector column: rescoring reads the
     /// vector back from the heap.
     pub(super) heap_attnum: i32,
@@ -154,7 +157,7 @@ payload_codec!(MetaPageRaw {
     metric,
     is_flat,
     filter_kind,
-    _pad0,
+    precision,
     heap_attnum,
     dim,
     n_lists,
@@ -229,7 +232,7 @@ mod tests {
             metric: 1,
             is_flat: 2,
             filter_kind: 3,
-            _pad0: 4,
+            precision: 4,
             heap_attnum: -5,
             dim: 6,
             n_lists: 7,

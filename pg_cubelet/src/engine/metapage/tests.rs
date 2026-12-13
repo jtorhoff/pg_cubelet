@@ -358,6 +358,7 @@ pub(super) fn meta(
         filter_heap_attnum: 0,
         stats_start: INVALID_BLOCK,
         inserted_since_build: 0,
+        precision_tag: 0x32,
     }
 }
 

@@ -1,7 +1,8 @@
 //! The build's vectors, in memory until they pass its memory budget,
-//! then in a temporary file ([`Spool::spill`]): `dim` native
-//! components per row in row order, `f32`s or a `halfvec`'s halves,
-//! so row `r` starts at byte `r * dim * component bytes`. `Drop`
+//! then in a temporary file ([`Spool::spill`]): `dim` components per
+//! row in row order, as the build holds them ([`Held`]: `f32`s,
+//! halves or `f8` bytes), so row `r` starts at byte `r * dim *
+//! component bytes`. `Drop`
 //! deletes the file; after an error, Postgres does at transaction
 //! end. `temp_tablespaces` and `temp_file_limit` apply: a write
 //! either stops is raised naming what to change ([`guarded`]). Every
@@ -16,38 +17,44 @@ use pgrx::{
 
 use super::kmeans;
 use super::rows::{
-    ChunkedRows, Component, Half, Rows, converted_batches, gather,
+    ChunkedRows, Component, FP16, Held, Rows, FP8Unit,
+    converted_batches, gather,
 };
 
 /// `<stdio.h>`'s, 0 wherever Postgres runs; `pg_sys` lacks it.
 const SEEK_SET: i32 = 0;
 
 pub(crate) enum Spool {
-    Memory(ChunkedRows),
-    Halves(ChunkedRows<Half>),
+    FP32(ChunkedRows),
+    FP16(ChunkedRows<FP16>),
+    FP8Unit(ChunkedRows<FP8Unit>),
     Spilled(SpilledRows),
 }
 
 impl Spool {
-    /// `half`: the rows are a `halfvec` column's, held as halves.
     pub(crate) fn new(
         dim: usize,
-        half: bool,
+        held: Held,
     ) -> Self {
-        if half {
-            Spool::Halves(ChunkedRows::new(dim))
-        } else {
-            Spool::Memory(ChunkedRows::new(dim))
+        match held {
+            Held::FP32 => Spool::FP32(ChunkedRows::new(dim)),
+            Held::FP16 => Spool::FP16(ChunkedRows::new(dim)),
+            Held::FP8Unit => Spool::FP8Unit(ChunkedRows::new(dim)),
+        }
+    }
+
+    fn held(&self) -> Held {
+        match self {
+            Spool::FP32(_) => Held::FP32,
+            Spool::FP16(_) => Held::FP16,
+            Spool::FP8Unit(_) => Held::FP8Unit,
+            Spool::Spilled(rows) => rows.held(),
         }
     }
 
     /// Bytes a row's vector takes here.
     pub(crate) fn component_bytes(&self) -> usize {
-        match self {
-            Spool::Memory(_) => size_of::<f32>(),
-            Spool::Halves(_) => size_of::<Half>(),
-            Spool::Spilled(rows) => rows.component_bytes(),
-        }
+        self.held().component_bytes()
     }
 
     pub(crate) fn push(
@@ -55,8 +62,9 @@ impl Spool {
         vector: &[f32],
     ) {
         match self {
-            Spool::Memory(rows) => rows.push(vector),
-            Spool::Halves(rows) => rows.push(vector),
+            Spool::FP32(rows) => rows.push(vector),
+            Spool::FP16(rows) => rows.push(vector),
+            Spool::FP8Unit(rows) => rows.push(vector),
             Spool::Spilled(rows) => rows.push(vector),
         }
     }
@@ -69,31 +77,41 @@ impl Spool {
     /// [`Spool::component_bytes`] a component, rather than borrowing
     /// them.
     pub(crate) fn copies_rows(&self) -> bool {
-        !matches!(self, Spool::Memory(_))
+        !matches!(self, Spool::FP32(_))
     }
 
     /// `rows`' vectors in `rows`' order, for k-means: borrowed from
-    /// memory, or copied out; a `halfvec`'s as halves.
+    /// memory, or copied out as held.
     pub(crate) fn sample_of(
         &self,
         rows: &[usize],
     ) -> Sample<'_> {
         let dim = self.dim();
         match self {
-            Spool::Memory(m) => Sample::Borrowed(
+            Spool::FP32(m) => Sample::Borrowed(
                 rows.iter().map(|&r| m.row(r)).collect(),
             ),
-            Spool::Halves(m) => Sample::Halves {
-                halves: m.gather_held(rows),
+            Spool::FP16(m) => Sample::FP16 {
+                values: m.gather_held(rows),
                 dim,
             },
-            Spool::Spilled(file) if file.half => Sample::Halves {
-                halves: file.gather_halves(rows),
+            Spool::FP8Unit(m) => Sample::FP8Unit {
+                values: m.gather_held(rows),
                 dim,
             },
-            Spool::Spilled(_) => Sample::Copied {
-                values: gather(self, rows),
-                dim,
+            Spool::Spilled(file) => match file.held() {
+                Held::FP32 => Sample::FP32 {
+                    values: gather(self, rows),
+                    dim,
+                },
+                Held::FP16 => Sample::FP16 {
+                    values: file.gather_held(rows),
+                    dim,
+                },
+                Held::FP8Unit => Sample::FP8Unit {
+                    values: file.gather_held(rows),
+                    dim,
+                },
             },
         }
     }
@@ -104,8 +122,7 @@ impl Spool {
         if self.is_spilled() {
             return;
         }
-        let half = matches!(self, Spool::Halves(_));
-        let mut file = SpilledRows::create(self.dim(), half);
+        let mut file = SpilledRows::create(self.dim(), self.held());
         // The copy can be the whole budget: let a cancel in.
         self.for_each_batch(4096, &mut |batch| {
             for row in batch {
@@ -129,16 +146,18 @@ impl Spool {
 impl Rows for Spool {
     fn len(&self) -> usize {
         match self {
-            Spool::Memory(rows) => rows.len(),
-            Spool::Halves(rows) => rows.len(),
+            Spool::FP32(rows) => rows.len(),
+            Spool::FP16(rows) => rows.len(),
+            Spool::FP8Unit(rows) => rows.len(),
             Spool::Spilled(rows) => rows.rows,
         }
     }
 
     fn dim(&self) -> usize {
         match self {
-            Spool::Memory(rows) => rows.dim(),
-            Spool::Halves(rows) => rows.dim(),
+            Spool::FP32(rows) => rows.dim(),
+            Spool::FP16(rows) => rows.dim(),
+            Spool::FP8Unit(rows) => rows.dim(),
             Spool::Spilled(rows) => rows.dim,
         }
     }
@@ -149,8 +168,9 @@ impl Rows for Spool {
         out: &mut Vec<f32>,
     ) {
         match self {
-            Spool::Memory(rows) => rows.read(row, out),
-            Spool::Halves(rows) => rows.read(row, out),
+            Spool::FP32(rows) => rows.read(row, out),
+            Spool::FP16(rows) => rows.read(row, out),
+            Spool::FP8Unit(rows) => rows.read(row, out),
             Spool::Spilled(rows) => rows.read(row, out),
         }
     }
@@ -161,8 +181,9 @@ impl Rows for Spool {
         f: &mut dyn FnMut(&[&[f32]]),
     ) {
         match self {
-            Spool::Memory(rows) => rows.for_each_batch(batch, f),
-            Spool::Halves(rows) => rows.for_each_batch(batch, f),
+            Spool::FP32(rows) => rows.for_each_batch(batch, f),
+            Spool::FP16(rows) => rows.for_each_batch(batch, f),
+            Spool::FP8Unit(rows) => rows.for_each_batch(batch, f),
             Spool::Spilled(rows) => rows.for_each_batch(batch, f),
         }
     }
@@ -172,14 +193,20 @@ impl Rows for Spool {
 pub(crate) enum Sample<'a> {
     Borrowed(Vec<&'a [f32]>),
     /// `f32`s read from the file, `dim` a row.
-    Copied {
+    FP32 {
         values: Vec<f32>,
         dim: usize,
     },
     /// A `halfvec`'s halves, `dim` a row: half the bytes, converted
     /// a row at a time as k-means reads them.
-    Halves {
-        halves: Vec<Half>,
+    FP16 {
+        values: Vec<FP16>,
+        dim: usize,
+    },
+    /// `f8` bytes (`precision = f8`), `dim` a row: a quarter of the
+    /// `f32`s', converted as the halves are.
+    FP8Unit {
+        values: Vec<FP8Unit>,
         dim: usize,
     },
 }
@@ -188,8 +215,14 @@ impl kmeans::Sample for Sample<'_> {
     fn len(&self) -> usize {
         match self {
             Sample::Borrowed(rows) => rows.len(),
-            Sample::Copied { values, dim } => values.len() / dim,
-            Sample::Halves { halves, dim } => halves.len() / dim,
+            Sample::FP32 { values, dim } => values.len() / dim,
+            Sample::FP16 {
+                values: halves,
+                dim,
+            } => halves.len() / dim,
+            Sample::FP8Unit { values: bytes, dim } => {
+                bytes.len() / dim
+            }
         }
     }
 
@@ -200,11 +233,18 @@ impl kmeans::Sample for Sample<'_> {
     ) -> &'a [f32] {
         match self {
             Sample::Borrowed(rows) => rows[i],
-            Sample::Copied { values, dim } => {
+            Sample::FP32 { values, dim } => {
                 &values[i * dim..][..*dim]
             }
-            Sample::Halves { halves, dim } => {
-                Half::to_f32s(&halves[i * dim..][..*dim], buf);
+            Sample::FP16 {
+                values: halves,
+                dim,
+            } => {
+                FP16::to_f32s(&halves[i * dim..][..*dim], buf);
+                buf
+            }
+            Sample::FP8Unit { values: bytes, dim } => {
+                FP8Unit::to_f32s(&bytes[i * dim..][..*dim], buf);
                 buf
             }
         }
@@ -219,16 +259,44 @@ pub(crate) struct SpilledRows {
     file: *mut pg_sys::BufFile,
     dim: usize,
     rows: usize,
-    /// Halves, not `f32`s.
-    half: bool,
-    /// A row's halves on their way to the file.
-    halves: Vec<u16>,
+    values: Values,
+}
+
+/// What a [`SpilledRows`] file holds ([`Held`]), with the scratch a
+/// row is converted into on its way there: `dim` long, made once.
+enum Values {
+    FP32,
+    FP16(Vec<FP16>),
+    FP8Unit(Vec<FP8Unit>),
+}
+
+impl Values {
+    fn new(
+        held: Held,
+        dim: usize,
+    ) -> Values {
+        match held {
+            Held::FP32 => Values::FP32,
+            Held::FP16 => Values::FP16(vec![0; dim]),
+            Held::FP8Unit => {
+                Values::FP8Unit(vec![FP8Unit::ZERO; dim])
+            }
+        }
+    }
+
+    fn held(&self) -> Held {
+        match self {
+            Values::FP32 => Held::FP32,
+            Values::FP16(_) => Held::FP16,
+            Values::FP8Unit(_) => Held::FP8Unit,
+        }
+    }
 }
 
 impl SpilledRows {
     fn create(
         dim: usize,
-        half: bool,
+        held: Held,
     ) -> Self {
         debug_assert!(dim > 0);
         // SAFETY: a plain temporary file; `false`: deleted at
@@ -240,17 +308,16 @@ impl SpilledRows {
             file,
             dim,
             rows: 0,
-            half,
-            halves: Vec::new(),
+            values: Values::new(held, dim),
         }
     }
 
+    fn held(&self) -> Held {
+        self.values.held()
+    }
+
     fn component_bytes(&self) -> usize {
-        if self.half {
-            size_of::<Half>()
-        } else {
-            size_of::<f32>()
-        }
+        self.held().component_bytes()
     }
 
     fn push(
@@ -261,12 +328,17 @@ impl SpilledRows {
         // After a read the position is mid-file. In the buffer, as
         // while writing, the seek moves nothing.
         self.seek(self.rows);
-        if self.half {
-            self.halves.resize(self.dim, 0);
-            Half::from_f32s(vector, &mut self.halves);
-            guarded(|| write(self.file, &self.halves));
-        } else {
-            guarded(|| write(self.file, vector));
+        let file = self.file;
+        match &mut self.values {
+            Values::FP32 => guarded(|| write(file, vector)),
+            Values::FP16(halves) => {
+                FP16::from_f32s(vector, halves);
+                guarded(|| write(file, halves));
+            }
+            Values::FP8Unit(bytes) => {
+                FP8Unit::from_f32s(vector, bytes);
+                guarded(|| write(file, bytes));
+            }
         }
         self.rows += 1;
     }
@@ -316,31 +388,37 @@ impl SpilledRows {
         &self,
         out: &mut [f32],
     ) {
-        if self.half {
-            // A stack scratch: a batch's halves would be a hidden
-            // allocation of up to half its `f32`s.
-            let mut halves = [0; 4096];
-            for part in out.chunks_mut(halves.len()) {
-                let halves = &mut halves[..part.len()];
-                read_exact(self.file, halves);
-                Half::to_f32s(halves, part);
+        // A stack scratch: a batch's halves or bytes would be a
+        // hidden allocation of up to half its `f32`s.
+        fn converted<C: Component + Plain>(
+            file: *mut pg_sys::BufFile,
+            out: &mut [f32],
+        ) {
+            let mut held = [C::default(); 4096];
+            for part in out.chunks_mut(held.len()) {
+                let held = &mut held[..part.len()];
+                read_exact(file, held);
+                C::to_f32s(held, part);
             }
-        } else {
-            read_exact(self.file, out);
+        }
+        match self.held() {
+            Held::FP32 => read_exact(self.file, out),
+            Held::FP16 => converted::<FP16>(self.file, out),
+            Held::FP8Unit => converted::<FP8Unit>(self.file, out),
         }
     }
 
-    /// `rows`' halves as written, `dim` a row, in `rows`' order: read
-    /// in file order.
-    fn gather_halves(
+    /// `rows`' components as written, `dim` a row, in `rows`' order:
+    /// read in file order. `C` is the file's ([`Held`]).
+    fn gather_held<C: Component + Plain>(
         &self,
         rows: &[usize],
-    ) -> Vec<Half> {
-        debug_assert!(self.half);
+    ) -> Vec<C> {
+        debug_assert_eq!(size_of::<C>(), self.component_bytes());
         let dim = self.dim;
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_unstable_by_key(|&i| rows[i]);
-        let mut out = vec![0; rows.len() * dim];
+        let mut out = vec![C::default(); rows.len() * dim];
         for i in order {
             debug_assert!(rows[i] < self.rows);
             self.seek(rows[i]);
@@ -384,6 +462,8 @@ impl SpilledRows {
 trait Plain: Copy {}
 impl Plain for f32 {}
 impl Plain for u16 {}
+// `repr(transparent)` over `u8`, every byte a value.
+impl Plain for FP8Unit {}
 
 /// Appends `values`' bytes to `file`.
 fn write<T: Plain>(
@@ -488,7 +568,7 @@ mod tests {
         let mut rng = SplitMix64::new(7);
         // Halves below 2 in magnitude, either sign: finite, some
         // subnormal.
-        let halves: Vec<Half> = (0..n * dim)
+        let halves: Vec<FP16> = (0..n * dim)
             .map(|_| {
                 let sign = if rng.next_bounded(2) == 1 {
                     0x8000
@@ -499,7 +579,7 @@ mod tests {
             })
             .collect();
         let mut values = vec![0f32; halves.len()];
-        Half::to_f32s(&halves, &mut values);
+        FP16::to_f32s(&halves, &mut values);
         let rows: Vec<&[f32]> = values.chunks_exact(dim).collect();
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for parallelism in [0, 4] {
@@ -516,8 +596,47 @@ mod tests {
                     .centroids
                 };
                 assert_eq!(
-                    train(&Sample::Halves {
-                        halves: halves.clone(),
+                    train(&Sample::FP16 {
+                        values: halves.clone(),
+                        dim
+                    }),
+                    train(&Sample::Borrowed(rows.clone())),
+                    "{metric:?}, parallelism {parallelism}"
+                );
+            }
+        }
+    }
+
+    /// k-means on `precision = f8` bytes trains the centroids it
+    /// trains on their `f32`s, at any parallelism.
+    #[test]
+    fn a_sample_of_f8_bytes_trains_as_its_f32s() {
+        let (dim, n) = (24, 3_000);
+        let mut rng = SplitMix64::new(7);
+        // Every byte is a value in [-1, 1].
+        let bytes: Vec<FP8Unit> = (0..n * dim)
+            .map(|_| FP8Unit::from_bits(rng.next_bounded(256) as u8))
+            .collect();
+        let mut values = vec![0f32; bytes.len()];
+        FP8Unit::to_f32s(&bytes, &mut values);
+        let rows: Vec<&[f32]> = values.chunks_exact(dim).collect();
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            for parallelism in [0, 4] {
+                let train = |sample: &Sample<'_>| {
+                    let (_, rng) = draw_sample(n, 11);
+                    KMeans::train_sample(
+                        sample,
+                        dim,
+                        40,
+                        metric,
+                        rng,
+                        parallelism,
+                    )
+                    .centroids
+                };
+                assert_eq!(
+                    train(&Sample::FP8Unit {
+                        values: bytes.clone(),
                         dim
                     }),
                     train(&Sample::Borrowed(rows.clone())),

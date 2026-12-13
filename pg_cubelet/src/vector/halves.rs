@@ -35,10 +35,11 @@ pub(crate) fn u16s_to_f32(
     halves_to_f32(bytes, out);
 }
 
-/// `xs`, each a half's value ([`f32_to_f16`]), into `out`, which
-/// holds as many: eight at a time by the CPU (`fcvtn` on aarch64,
-/// F16C on x86_64), the rest by [`f32_to_f16`]. The CPU rounds where
-/// `f32_to_f16` truncates; a half's value needs neither.
+/// `xs` to the nearest halves (ties to even) into `out`, which holds
+/// as many: eight at a time by the CPU (`fcvtn` on aarch64, F16C on
+/// x86_64), the rest by [`f32_to_f16`], which rounds alike. A half's
+/// own value comes back exact (a `halfvec` row); any other rounds (a
+/// `vector` row built with `precision = f16`).
 pub(crate) fn f32_to_halves(
     xs: &[f32],
     out: &mut [u16],
@@ -48,12 +49,6 @@ pub(crate) fn f32_to_halves(
     for (h, &x) in out[done..].iter_mut().zip(&xs[done..]) {
         *h = f32_to_f16(x);
     }
-    debug_assert!(
-        xs.iter()
-            .zip(&*out)
-            .all(|(&x, &h)| x.is_nan() || f16_to_f32(h) == x),
-        "a value no half has"
-    );
 }
 
 /// NEON (the aarch64 baseline): `fcvtl`/`fcvtl2` and
@@ -240,39 +235,54 @@ pub(crate) fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
-/// The binary16 equal to `x`, which a half read by [`f16_to_f32`]
-/// gave: its low 13 fraction bits are zero (more for a subnormal) and
-/// its exponent within a half's, so nothing rounds. NaN keeps its top
-/// fraction bits.
+/// The binary16 nearest `x`, ties to even, as IEEE 754's default
+/// rounding and the CPU's conversions have it: past 65504 by half a
+/// step, infinity; NaN stays NaN, quiet, its top fraction bits kept.
+/// A half's own value comes back exact.
 pub(crate) fn f32_to_f16(x: f32) -> u16 {
-    let h = truncated_f16(x);
-    debug_assert!(x.is_nan() || f16_to_f32(h) == x, "{x} is no half");
-    h
-}
-
-/// [`f32_to_f16`] without its check: any other `x` truncates toward
-/// zero, to infinity past a half's range. Wrong then, but a half in
-/// every build, not a shift past the word.
-fn truncated_f16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32;
     let frac = bits & 0x7f_ffff;
-    let h = match exp {
-        0 => 0,
-        0xff => 0x7c00 | (frac >> 13) as u16 | u16::from(frac != 0),
-        // Past 65504.
-        e if e > 127 + 15 => 0x7c00,
-        // A half's normal range: 2^-14 up.
-        e if e >= 127 - 14 => {
-            (((e - 112) as u16) << 10) | (frac >> 13) as u16
-        }
-        // A half's subnormal: `x = m x 2^-24`, `m < 1024`.
-        e => (frac | 0x80_0000)
-            .checked_shr((126 - e) as u32)
-            .unwrap_or(0) as u16,
+    if exp == 0xff {
+        let nan = if frac == 0 {
+            0
+        } else {
+            0x200 | (frac >> 13) as u16
+        };
+        return sign | 0x7c00 | nan;
+    }
+    // The half's biased exponent.
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    // Keep `kept` and round on the `drop` bits below it: a carry out
+    // of the fraction steps the exponent, up to infinity.
+    let round = |kept: u32, rest: u32, half: u32| {
+        let up = rest > half || (rest == half && kept & 1 == 1);
+        kept + u32::from(up)
     };
-    sign | h
+    let h = if e >= 1 {
+        let kept = ((e as u32) << 10) | (frac >> 13);
+        round(kept, frac & 0x1fff, 0x1000)
+    } else {
+        // A subnormal half, `m x 2^-24`: the 24-bit significand
+        // shifted right by `14 - e`; past 24 bits it is below half
+        // the smallest subnormal and rounds to zero.
+        let shift = (14 - e) as u32;
+        if shift > 24 {
+            0
+        } else {
+            let m = frac | 0x80_0000;
+            round(
+                m >> shift,
+                m & ((1 << shift) - 1),
+                1 << (shift - 1),
+            )
+        }
+    };
+    sign | h as u16
 }
 
 #[cfg(test)]
@@ -361,17 +371,63 @@ mod tests {
     }
 
     #[test]
-    fn an_f32_that_is_no_half_truncates_to_one() {
+    fn an_f32_rounds_to_the_nearest_half_ties_to_even() {
         for (x, h) in [
             (1.000_000_1f32, 0x3c00u16),
+            // Half a step above 1: a tie, to the even 1.
+            (1.0 + 2f32.powi(-11), 0x3c00),
+            // Half a step above the next half: a tie, up to even.
+            (1.0 + 3.0 * 2f32.powi(-11), 0x3c02),
             (1e-30, 0),
             (-1e-30, 0x8000),
+            // Half the smallest subnormal: a tie, to zero.
             (2f32.powi(-25), 0),
+            (1.5 * 2f32.powi(-25), 0x0001),
             (1e10, 0x7c00),
             (-1e10, 0xfc00),
             (65_519.0, 0x7bff),
+            (65_520.0, 0x7c00),
         ] {
-            assert_eq!(truncated_f16(x), h, "{x}");
+            assert_eq!(f32_to_f16(x), h, "{x}");
+        }
+    }
+
+    /// The scalar rounding is the CPU's (`fcvtn`, F16C), the
+    /// independent oracle: across every exponent, ties and NaN.
+    #[test]
+    fn scalar_rounding_matches_the_cpus() {
+        let mut state = 0x5EEDu64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        let mut xs: Vec<f32> =
+            (0..1 << 20).map(|_| f32::from_bits(next())).collect();
+        // Exact ties at every exponent a half spans.
+        for e in 90..=145u32 {
+            for frac in [0x1000, 0x3000, 0x7f_f000, 0x0, 0x1fff] {
+                xs.push(f32::from_bits((e << 23) | frac));
+            }
+        }
+        xs.truncate(xs.len() / 8 * 8);
+        let mut cpu = vec![0u16; xs.len()];
+        if cpu::to_halves(&xs, &mut cpu) == 0 {
+            return;
+        }
+        for (&x, &h) in xs.iter().zip(&cpu) {
+            let scalar = f32_to_f16(x);
+            if x.is_nan() {
+                assert!(f16_to_f32(scalar).is_nan(), "{x}");
+            } else {
+                assert_eq!(
+                    scalar,
+                    h,
+                    "{x:e} ({:#010x})",
+                    x.to_bits()
+                );
+            }
         }
     }
 

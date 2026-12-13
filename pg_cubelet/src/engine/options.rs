@@ -33,6 +33,89 @@ pub(crate) struct Options {
     /// calibrate on instead of table rows
     /// (`crate::calibration_queries`); `None` when not set.
     pub(crate) calibration_queries: Option<String>,
+    /// What the build holds each row as.
+    pub(crate) precision: Precision,
+}
+
+/// `precision`: what a build holds each row as while it builds. `f16`
+/// and `f8` round the build's copy, never the table's: the rescore
+/// reads the table, so they trade the codes' and the calibration's
+/// accuracy for build memory (4, 2 or 1 bytes a component).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Precision {
+    /// The column's own: `f32`s, a `halfvec`'s halves.
+    F32,
+    /// Halves, rounded to nearest.
+    F16,
+    /// An `f8` UNORM byte over [-1, 1]: normalized vectors only, the
+    /// build refuses a row outside.
+    F8,
+}
+
+impl Precision {
+    /// The metapage's byte for it, a magic tag that reads as its
+    /// width in hex.
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Precision::F32 => 0x32,
+            Precision::F16 => 0x16,
+            Precision::F8 => 0x08,
+        }
+    }
+
+    /// `None` for a byte no build of this version writes.
+    pub(crate) fn from_tag(tag: u8) -> Option<Precision> {
+        match tag {
+            0x32 => Some(Precision::F32),
+            0x16 => Some(Precision::F16),
+            0x08 => Some(Precision::F8),
+            _ => None,
+        }
+    }
+
+    pub(crate) const ALL: [Precision; 3] =
+        [Precision::F32, Precision::F16, Precision::F8];
+}
+
+/// The option's value, as `CREATE INDEX .. WITH (precision = ..)`
+/// spells it.
+impl std::fmt::Display for Precision {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.write_str(match self {
+            Precision::F32 => "f32",
+            Precision::F16 => "f16",
+            Precision::F8 => "f8",
+        })
+    }
+}
+
+/// A precision name no build knows.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnknownPrecision(pub(crate) String);
+
+impl std::fmt::Display for UnknownPrecision {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(f, "unknown precision \"{}\": f32, f16 or f8", self.0)
+    }
+}
+
+/// A [`Display`](std::fmt::Display) name back, case ignored as
+/// Postgres ignores it in an enum option.
+impl std::str::FromStr for Precision {
+    type Err = UnknownPrecision;
+
+    fn from_str(s: &str) -> Result<Precision, UnknownPrecision> {
+        Precision::ALL
+            .into_iter()
+            .find(|p| p.to_string().eq_ignore_ascii_case(s))
+            .ok_or_else(|| UnknownPrecision(s.to_string()))
+    }
 }
 
 /// `build_reloptions`'s wire struct: `repr(C)`, `vl_len_` first, as
@@ -48,6 +131,8 @@ struct PgCubeletOptionsRaw {
     small_n_threshold: i32,
     seed: i32,
     calibration_queries: i32,
+    /// [`Precision::tag`], the enum option's value.
+    precision: i32,
     target_recall: f64,
 }
 
@@ -162,6 +247,45 @@ pub(crate) fn init() {
                 .as_ptr(),
             std::ptr::null(),
             Some(validate_calibration_queries),
+            pg_sys::AccessExclusiveLock as i32,
+        );
+
+        // `add_enum_reloption` keeps the members, names and detail:
+        // leaked, built once at preload.
+        let leaked = |text: String| {
+            std::ffi::CString::new(text)
+                .expect("no NUL in a precision name")
+                .into_raw()
+                .cast_const()
+        };
+        let precisions: &'static mut [pg_sys::relopt_enum_elt_def] =
+            Precision::ALL
+                .map(|p| pg_sys::relopt_enum_elt_def {
+                    string_val: leaked(p.to_string()),
+                    symbol_val: i32::from(p.tag()),
+                })
+                .into_iter()
+                // The list ends at a null name.
+                .chain([pg_sys::relopt_enum_elt_def {
+                    string_val: std::ptr::null(),
+                    symbol_val: 0,
+                }])
+                .collect::<Vec<_>>()
+                .leak();
+        let names: Vec<String> =
+            Precision::ALL.map(|p| format!("\"{p}\"")).to_vec();
+        let detail =
+            leaked(format!("Valid values are {}.", names.join(", ")));
+        pg_sys::add_enum_reloption(
+            kind,
+            c"precision".as_ptr(),
+            c"What the build holds each row as: f32 (the column's \
+              own), f16 or f8 (normalized vectors only); read at the \
+              next CREATE INDEX or REINDEX."
+                .as_ptr(),
+            precisions.as_mut_ptr(),
+            i32::from(Precision::F32.tag()),
+            detail,
             pg_sys::AccessExclusiveLock as i32,
         );
 
@@ -280,6 +404,14 @@ pub(crate) unsafe fn amoptions(
             ) as i32,
         },
         pg_sys::relopt_parse_elt {
+            optname: c"precision".as_ptr(),
+            opttype: pg_sys::relopt_type::RELOPT_TYPE_ENUM,
+            offset: std::mem::offset_of!(
+                PgCubeletOptionsRaw,
+                precision
+            ) as i32,
+        },
+        pg_sys::relopt_parse_elt {
             optname: c"target_recall".as_ptr(),
             opttype: pg_sys::relopt_type::RELOPT_TYPE_REAL,
             offset: std::mem::offset_of!(
@@ -324,6 +456,7 @@ pub(crate) fn effective(index: Index) -> Options {
                 seed: DEFAULT_SEED as u32,
                 target_recall: DEFAULT_TARGET_RECALL,
                 calibration_queries: None,
+                precision: Precision::F32,
             };
         }
         let raw = std::ptr::read_unaligned(ptr);
@@ -337,6 +470,9 @@ pub(crate) fn effective(index: Index) -> Options {
                 ptr.cast(),
                 raw.calibration_queries,
             ),
+            // Postgres allows only the members' values.
+            precision: Precision::from_tag(raw.precision as u8)
+                .unwrap_or(Precision::F32),
         }
     }
 }
@@ -365,6 +501,29 @@ mod tests {
     #[test]
     fn the_pool_is_calibrated_unless_the_reloption_is_set() {
         assert_eq!(DEFAULT_RESCORE_MULTIPLIER, 0);
+    }
+
+    /// Every precision's tag reads back as it, and 0, from before
+    /// the option, as `f32`.
+    #[test]
+    fn precision_tags_round_trip() {
+        for p in [Precision::F32, Precision::F16, Precision::F8] {
+            assert_eq!(Precision::from_tag(p.tag()), Some(p));
+        }
+        assert_eq!(Precision::from_tag(0), None);
+        assert_eq!(Precision::from_tag(0x64), None);
+    }
+
+    #[test]
+    fn precision_names_round_trip_case_ignored() {
+        for p in Precision::ALL {
+            assert_eq!(p.to_string().parse(), Ok(p));
+            assert_eq!(p.to_string().to_uppercase().parse(), Ok(p));
+        }
+        assert_eq!(
+            "f64".parse::<Precision>(),
+            Err(UnknownPrecision("f64".into()))
+        );
     }
 
     #[test]
