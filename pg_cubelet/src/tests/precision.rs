@@ -146,11 +146,31 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
         "22003",
         &["heap tuple", "component 2 = 1.5", "precision = f8unit"],
     );
-    assert_sql_hint(&error, "REINDEX INDEX");
+    // The failed CREATE took the index with it: the hint creates
+    // it again, f16.
+    assert_sql_hint(
+        &error,
+        "CREATE INDEX precision_range_ok ON public.precision_range \
+         USING cubelet (embedding vector_l2_ops) WITH \
+         (precision=f16)",
+    );
+    let hint = error.hint.as_deref().unwrap_or_default();
+    assert!(!hint.contains("ALTER INDEX"), "{error:?}");
     // f16 holds it.
     run_sql(
         "CREATE INDEX precision_range_ok ON precision_range USING \
          cubelet (embedding vector_l2_ops) WITH (precision = f16)",
+    );
+    // A REINDEX keeps the index: the hint alters it.
+    run_sql(
+        "ALTER INDEX precision_range_ok SET (precision = f8unit)",
+    );
+    let error = sql_error("REINDEX INDEX precision_range_ok");
+    assert_sql_error(&error, "22003", &["component 2 = 1.5"]);
+    assert_sql_hint(
+        &error,
+        "ALTER INDEX public.precision_range_ok SET (precision = \
+         f16); REINDEX INDEX public.precision_range_ok",
     );
 }
 
@@ -185,6 +205,7 @@ fn an_f16_build_refuses_a_component_past_the_half_range() {
          cubelet (embedding vector_l2_ops) WITH (precision = f16)",
     );
     assert_sql_error(&error, "22003", &["heap tuple"]);
+    assert_sql_hint(&error, "WITH (precision=f32)");
 }
 
 /// f16 and f8unit round the build's copy, not the table's: the

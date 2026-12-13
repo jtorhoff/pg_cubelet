@@ -42,6 +42,32 @@ impl<'rel> Index<'rel> {
         unsafe { (*self.rel).rd_id }
     }
 
+    /// Whether an error now takes the index away: created in the
+    /// current (sub)transaction, as by the `CREATE INDEX` building
+    /// it. A REINDEX, or a concurrent build's later transaction,
+    /// keeps it.
+    pub(crate) fn dies_with_error(self) -> bool {
+        // SAFETY: an open relation (`from_raw`).
+        let created = unsafe { (*self.rel).rd_createSubid };
+        // SAFETY: plain backend state.
+        created == unsafe { pg_sys::GetCurrentSubTransactionId() }
+    }
+
+    /// The `CREATE INDEX` statement of the index, as
+    /// `pg_get_indexdef` spells it.
+    pub(crate) fn definition(self) -> String {
+        // SAFETY: an open index, in the catalog this transaction
+        // sees; a palloc'd, NUL-terminated string back.
+        unsafe {
+            let def = pg_sys::pg_get_indexdef_string(self.oid());
+            let copy = std::ffi::CStr::from_ptr(def)
+                .to_string_lossy()
+                .into_owned();
+            pg_sys::pfree(def.cast());
+            copy
+        }
+    }
+
     /// The index's current relfilenode: a rebuild changes it.
     pub(crate) fn relfilenode(self) -> pg_sys::RelFileNumber {
         // SAFETY: an open relation (`from_raw`).

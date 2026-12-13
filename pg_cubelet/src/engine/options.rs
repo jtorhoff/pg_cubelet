@@ -132,7 +132,6 @@ impl Precision {
             Precision::F8Unit => ("[-1, 1]", Precision::F16),
             _ => ("+-65504", Precision::F32),
         };
-        let name = crate::errors::index_sql_name(index);
         let normalize = if self == Precision::F8Unit {
             "store normalized vectors (UPDATE .. SET .. = \
              l2_normalize(..)), or "
@@ -155,11 +154,36 @@ impl Precision {
              holds",
             what(),
         ))
-        .hint(format!(
-            "{normalize}ALTER INDEX {name} SET (precision = \
-             {wider}); REINDEX INDEX {name}"
-        ))
+        .hint(format!("{normalize}{}", widen(index, wider)))
         .raise();
+    }
+}
+
+/// The SQL that gives `index` precision `wider`: an index the
+/// error takes away (the `CREATE INDEX` building it) is created
+/// again with it, any other altered and rebuilt.
+fn widen(
+    index: Index,
+    wider: Precision,
+) -> String {
+    let name = crate::errors::index_sql_name(index);
+    if !index.dies_with_error() {
+        return format!(
+            "ALTER INDEX {name} SET (precision = {wider}); \
+             REINDEX INDEX {name}"
+        );
+    }
+    let def = index.definition();
+    // `pg_get_indexdef` spells the option `precision=<value>`.
+    match def.find("precision=") {
+        Some(at) => {
+            let value = at + "precision=".len();
+            let end = def[value..]
+                .find([',', ')'])
+                .map_or(def.len(), |n| value + n);
+            format!("{}{wider}{}", &def[..value], &def[end..])
+        }
+        None => def,
     }
 }
 
