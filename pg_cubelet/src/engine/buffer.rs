@@ -42,15 +42,35 @@ impl<'rel> Index<'rel> {
         unsafe { (*self.rel).rd_id }
     }
 
-    /// Whether an error now takes the index away: created in the
-    /// current (sub)transaction, as by the `CREATE INDEX` building
-    /// it. A REINDEX, or a concurrent build's later transaction,
-    /// keeps it.
-    pub(crate) fn dies_with_error(self) -> bool {
+    /// Whether the index was created in the current
+    /// (sub)transaction, as by a `CREATE INDEX`, or an `ALTER TABLE`
+    /// rebuilding it: an error then takes it away. A REINDEX, or an
+    /// insert in a later (sub)transaction, keeps it.
+    pub(crate) fn created_in_this_subxact(self) -> bool {
         // SAFETY: an open relation (`from_raw`).
         let created = unsafe { (*self.rel).rd_createSubid };
         // SAFETY: plain backend state.
         created == unsafe { pg_sys::GetCurrentSubTransactionId() }
+    }
+
+    /// Whether the index's table got new storage in the current
+    /// (sub)transaction, as an `ALTER TABLE` rewriting it gives it.
+    pub(crate) fn table_rewritten_in_this_subxact(self) -> bool {
+        // SAFETY: an open index's `rd_index`; its table is open and
+        // locked by whoever opened the index, so the relcache entry
+        // is there and is closed again.
+        unsafe {
+            let table = pg_sys::RelationIdGetRelation(
+                (*(*self.rel).rd_index).indrelid,
+            );
+            let now = pg_sys::GetCurrentSubTransactionId();
+            let new = !table.is_null()
+                && (*table).rd_newRelfilelocatorSubid == now;
+            if !table.is_null() {
+                pg_sys::RelationClose(table);
+            }
+            new
+        }
     }
 
     /// The `CREATE INDEX` statement of the index, as

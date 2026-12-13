@@ -103,9 +103,9 @@ impl Precision {
     /// vector") if a component is past what this precision holds, or
     /// for f8unit if it is no unit vector (norm off 1 by more than
     /// [`F8_NORM_SLACK`]; a smaller one would round to a few codes):
-    /// refused, not clipped or made infinite, so no index of
-    /// `index`'s is built on a row it cannot hold, at the build and
-    /// at an insert alike (a rebuild would refuse the row then).
+    /// refused, not clipped or made infinite, at the build and at an
+    /// insert alike (a rebuild would refuse the row then). The HINT
+    /// is the SQL that widens `index` ([`widen`]).
     pub(crate) fn check_row(
         self,
         vector: &[f32],
@@ -159,31 +159,58 @@ impl Precision {
     }
 }
 
-/// The SQL that gives `index` precision `wider`: an index the
-/// error takes away (the `CREATE INDEX` building it) is created
-/// again with it, any other altered and rebuilt.
+/// The SQL that gives `index` precision `wider`. An index created
+/// in this (sub)transaction goes with the error: a `CREATE INDEX`'s
+/// is created again with it, and one an `ALTER TABLE` rebuilt (the
+/// table rewritten too) is altered before the `ALTER TABLE` runs
+/// again. Any other is altered and rebuilt.
 fn widen(
     index: Index,
     wider: Precision,
 ) -> String {
     let name = crate::errors::index_sql_name(index);
-    if !index.dies_with_error() {
-        return format!(
-            "ALTER INDEX {name} SET (precision = {wider}); \
-             REINDEX INDEX {name}"
-        );
+    let alter =
+        format!("ALTER INDEX {name} SET (precision = {wider})");
+    if !index.created_in_this_subxact() {
+        return format!("{alter}; REINDEX INDEX {name}");
     }
-    let def = index.definition();
-    // `pg_get_indexdef` spells the option `precision=<value>`.
-    match def.find("precision=") {
-        Some(at) => {
-            let value = at + "precision=".len();
-            let end = def[value..]
-                .find([',', ')'])
-                .map_or(def.len(), |n| value + n);
+    if index.table_rewritten_in_this_subxact() {
+        return format!("{alter}, then the ALTER TABLE again");
+    }
+    with_precision(&index.definition(), wider)
+}
+
+/// `def`, a `pg_get_indexdef`, with its precision option (in the
+/// last `WITH (..)`, the name quoted as a keyword) set to `wider`.
+fn with_precision(
+    def: &str,
+    wider: Precision,
+) -> String {
+    let found = def.rfind(" WITH (").and_then(|with| {
+        let options = with + " WITH (".len();
+        let (at, name) = std::iter::once(options)
+            .chain(
+                def[options..]
+                    .match_indices(", ")
+                    .map(|(n, _)| options + n + 2),
+            )
+            .find_map(|at| {
+                ["\"precision\"=", "precision="]
+                    .into_iter()
+                    .find(|name| def[at..].starts_with(name))
+                    .map(|name| (at, name))
+            })?;
+        let value = at + name.len();
+        let end = def[value..].find([',', ')'])? + value;
+        Some((value, end))
+    });
+    // A precision past f32 is always in the options.
+    debug_assert!(found.is_some(), "no precision option in {def}");
+    match found {
+        Some((value, end)) => {
             format!("{}{wider}{}", &def[..value], &def[end..])
         }
-        None => def,
+        None => format!("{def}, with precision = {wider}"),
     }
 }
 

@@ -577,4 +577,54 @@ mod tests {
             assert_eq!(FP8Unit::encode(x).0, clamped(x), "{x:e}");
         }
     }
+
+    /// The round trip's error against an arithmetic oracle: none for
+    /// `f32`, the nearest half (ties to even, a subnormal's step
+    /// below 2^-14) and the nearest of 255 steps over [-1, 1].
+    #[test]
+    fn round_trip_error_is_the_distance_to_the_nearest_value() {
+        let half = |x: f64| {
+            let e = x.abs().log2().floor().max(-14.0);
+            let step = (e - 10.0).exp2();
+            (x / step).round_ties_even() * step
+        };
+        let byte = |x: f64| {
+            ((x + 1.0) * 127.5).round_ties_even() / 127.5 - 1.0
+        };
+        let mut rng = crate::engine::rng::SplitMix64::new(3);
+        let mut scratch = RoundTrip::default();
+        for _ in 0..200 {
+            let x: Vec<f32> = (0..33)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .map(|x| x * x * x)
+                .collect();
+            let norm = x
+                .iter()
+                .map(|&v| f64::from(v).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let off = |f: &dyn Fn(f64) -> f64| {
+                x.iter()
+                    .map(|&v| {
+                        (f(f64::from(v)) - f64::from(v)).powi(2)
+                    })
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            for (held, want) in [
+                (Held::FP32, 0.0),
+                (Held::FP16, off(&half)),
+                (Held::FP8Unit, off(&byte)),
+            ] {
+                let (err, n) =
+                    held.round_trip_error(&x, &mut scratch);
+                // The decode is in `f32`: its rounding, absolute.
+                assert!(
+                    (err - want).abs() <= 1e-6 * want + 1e-6,
+                    "{held:?}: {err} vs {want}"
+                );
+                assert!((n - norm).abs() <= 1e-12 * norm);
+            }
+        }
+    }
 }

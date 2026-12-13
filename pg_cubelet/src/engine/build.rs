@@ -431,6 +431,21 @@ impl RegisteredSnapshot {
             pg_sys::RegisterSnapshot(pg_sys::GetLatestSnapshot())
         })
     }
+
+    /// `heap` under this snapshot, for no longer than it.
+    ///
+    /// # Safety
+    /// `heap` is the open, locked table `cubelet` index `index` is
+    /// on, for as long as the borrow.
+    unsafe fn heap(
+        &self,
+        heap: pg_sys::Relation,
+        index: pg_sys::Oid,
+    ) -> super::heap::Heap<'_> {
+        // SAFETY: the caller's table; the snapshot is registered
+        // for the borrow.
+        unsafe { super::heap::Heap::from_raw(heap, index, self.0) }
+    }
 }
 
 impl Drop for RegisteredSnapshot {
@@ -451,10 +466,15 @@ struct TableRows<'a> {
     fetch: super::heap::Fetch<'a>,
     rows: &'a [CollectedRow],
     attnum: i16,
+    /// `vector_into` reads into `out` as long as this.
     dim: usize,
 }
 
 impl calibrate::ExactRows for TableRows<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     fn read(
         &mut self,
         row: u32,
@@ -546,9 +566,9 @@ pub(crate) unsafe fn build_index(
     // A held copy that is not the column's values (f8unit, or f16 on
     // a `vector` column) is calibrated against the table's exact
     // rows, with how far the copy strays (`calibrate::Rounding`).
-    let rounds = opts.precision == Precision::F8Unit
-        || (opts.precision == Precision::F16 && !half);
-    let mut rounding = calibrate::Rounding::default();
+    let mut rounding = (opts.precision == Precision::F8Unit
+        || (opts.precision == Precision::F16 && !half))
+        .then(calibrate::Rounding::default);
     let mut round_trip = RoundTrip::default();
     let mut budget = MemoryBudget::new();
     let mut row_bytes =
@@ -588,20 +608,8 @@ pub(crate) unsafe fn build_index(
                 if collected.len().is_multiple_of(SCAN_SAMPLE_ROWS) {
                     phases.sample();
                 }
-                if rounds {
-                    let (err, norm) = held
-                        .round_trip_error(&vector, &mut round_trip);
-                    // Rounded up into `f32`: a bound.
-                    let up = |x: f64| (x * (1.0 + 1e-6)) as f32;
-                    rounding.abs = rounding.abs.max(up(err));
-                    let rel = if norm > 0.0 {
-                        err / norm
-                    } else if err > 0.0 {
-                        f64::INFINITY
-                    } else {
-                        0.0
-                    };
-                    rounding.rel = rounding.rel.max(up(rel));
+                if let Some(rounding) = &mut rounding {
+                    rounding.observe(held, &vector, &mut round_trip);
                 }
                 vectors.push(&vector);
                 collected.push(CollectedRow {
@@ -827,19 +835,11 @@ pub(crate) unsafe fn build_index(
 
     let calibration = {
         // A rounded copy's truth is ranked on the table's rows,
-        // fetched by TID under a snapshot of the build's.
-        let snapshot = rounds.then(RegisteredSnapshot::latest);
+        // fetched by TID under the latest snapshot.
+        let snapshot = rounding.map(|_| RegisteredSnapshot::latest());
         let mut table_rows = snapshot.as_ref().map(|snapshot| {
-            // SAFETY: `ambuild` holds the table open and locked, and
-            // `snapshot` is registered until the fetch is dropped,
-            // before it.
-            let table = unsafe {
-                super::heap::Heap::from_raw(
-                    heap,
-                    idx.oid(),
-                    snapshot.0,
-                )
-            };
+            // SAFETY: `ambuild` holds the table open and locked.
+            let table = unsafe { snapshot.heap(heap, idx.oid()) };
             TableRows {
                 fetch: table.fetch(),
                 rows: &collected,
@@ -847,9 +847,9 @@ pub(crate) unsafe fn build_index(
                 dim: dim as usize,
             }
         });
-        let mut exact = table_rows
-            .as_mut()
-            .map(|rows| calibrate::Exact { rows, rounding });
+        let exact = table_rows.as_mut().zip(rounding).map(
+            |(rows, rounding)| calibrate::Exact { rows, rounding },
+        );
         calibrate_defaults(
             opts,
             metric,
@@ -861,7 +861,8 @@ pub(crate) unsafe fn build_index(
             parallelism,
             drawn.as_ref(),
             &phases,
-            exact.as_mut(),
+            exact,
+            idx,
         )
     };
     let (
@@ -959,7 +960,8 @@ pub(crate) unsafe fn build_index(
 
 /// The sample the defaults are calibrated on (the `drawn` queries,
 /// else table rows), and what it found: `None` below
-/// `calibrate::MIN_ROWS`. Says what it chose in a NOTICE.
+/// `calibrate::MIN_ROWS`, or for a rounded copy with too few sample
+/// rows left in the table. Says what it chose in a NOTICE.
 // one arg per build-resolved input
 #[allow(clippy::too_many_arguments)]
 fn calibrate_defaults(
@@ -973,8 +975,10 @@ fn calibrate_defaults(
     parallelism: usize,
     drawn: Option<&Drawn>,
     phases: &Phases,
-    exact: Option<&mut calibrate::Exact>,
+    exact: Option<calibrate::Exact<'_>>,
+    index: Index,
 ) -> Option<calibrate::Outcome> {
+    let rounded = exact.is_some();
     let started = std::time::Instant::now();
     let built = calibrate::Built {
         metric,
@@ -1011,7 +1015,29 @@ fn calibrate_defaults(
         None => calibrate::calibrate(
             &built, vectors, &settings, &interrupt, exact,
         ),
-    }?;
+    };
+    let Some(outcome) = outcome else {
+        // Enough rows, so too many sample rows were gone.
+        if rounded
+            && drawn.is_none()
+            && vectors.len() >= calibrate::MIN_ROWS
+            && !km.centroids.is_empty()
+        {
+            pg_sys::panic::ErrorReport::new(
+                PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+                "pg_cubelet: not calibrated: too many sampled rows \
+                 are dead (updated or deleted since the build read \
+                 them)",
+                pgrx::function_name!(),
+            )
+            .set_hint(format!(
+                "VACUUM the table, then {}",
+                crate::errors::reindex_hint(index)
+            ))
+            .report(PgLogLevel::NOTICE);
+        }
+        return None;
+    };
     let seconds = started.elapsed().as_secs_f64();
     let (target, n_lists) = (opts.target_recall, km.centroids.len());
     let sample = match drawn {

@@ -656,7 +656,7 @@ fn a_resumed_scan_gets_the_hits_of_a_naive_scan_at_every_probe_count_and_pool()
     };
     let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
     let truth = exact_neighbours(&refs, f.metric, &sample, 2, &|| {});
-    let engine = Engine::new(&built);
+    let engine = Engine::new(&built, &[]);
     let mut scans: Vec<QueryScan> = sample
         .iter()
         .zip(truth)
@@ -1024,7 +1024,7 @@ fn a_sample_row_is_neither_its_own_neighbour_nor_a_candidate() {
         let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
         let truth =
             exact_neighbours(&refs, metric, &sample, 2, &|| {});
-        let engine = Engine::new(&built);
+        let engine = Engine::new(&built, &[]);
         for (&row, truth) in sample.iter().zip(truth) {
             assert!(
                 !truth.contains(&row),
@@ -1062,7 +1062,7 @@ fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_r
         let f = mixture_fixture(32, 1200, 35, metric);
         let refs = refs_of(&f);
         let built = built_of(&f);
-        let engine = Engine::new(&built);
+        let engine = Engine::new(&built, &[]);
         let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
         let truth =
             exact_neighbours(&refs, metric, &sample, 2, &|| {});
@@ -1103,7 +1103,7 @@ fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_r
                 "{metric:?}: truth of row {row}"
             );
 
-            let held_engine = Engine::new(&held_built);
+            let held_engine = Engine::new(&held_built, &[]);
             let mut left_out = QueryScan::new(
                 &engine,
                 sample_query(&refs, row),
@@ -1762,6 +1762,10 @@ struct VecRows<'a> {
 }
 
 impl ExactRows for VecRows<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     fn read(
         &mut self,
         row: u32,
@@ -1793,44 +1797,106 @@ fn exact_truth_of(
     all.neighbours()
 }
 
-/// Ranked on the exact rows from candidates of an f8unit copy,
-/// the truth is the one an exact pass gives, for every metric, row
-/// and outside queries, any worker count, and rows gone since the
-/// build left out.
-#[test]
-fn rescored_truth_is_the_exact_truth() {
-    use crate::engine::rows::{Held, RoundTrip};
-    let (n, dim) = (3_000, 48);
-    let mut rng = SplitMix64::new(17);
-    let unit = |rng: &mut SplitMix64| {
-        let v: Vec<f32> =
-            (0..dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        v.into_iter().map(|x| x / norm).collect::<Vec<f32>>()
-    };
-    let exact: Vec<Vec<f32>> =
-        (0..n).map(|_| unit(&mut rng)).collect();
+fn unit_rows(
+    rng: &mut SplitMix64,
+    n: usize,
+    dim: usize,
+) -> Vec<Vec<f32>> {
+    (0..n)
+        .map(|_| {
+            let v: Vec<f32> = (0..dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / norm).collect()
+        })
+        .collect()
+}
+
+/// `exact` held as `held`, and the [`Rounding`] the build observes.
+fn held_copy(
+    exact: &[Vec<f32>],
+    held: Held,
+) -> (Vec<Vec<f32>>, Rounding) {
+    use crate::engine::rows::{Component, FP8Unit, RoundTrip};
     let mut rounding = Rounding::default();
     let mut scratch = RoundTrip::default();
-    let held: Vec<Vec<f32>> = exact
+    let copy = exact
         .iter()
         .map(|x| {
-            let (err, norm) =
-                Held::FP8Unit.round_trip_error(x, &mut scratch);
-            rounding.abs = rounding.abs.max(err as f32 * 1.000_001);
-            rounding.rel =
-                rounding.rel.max((err / norm) as f32 * 1.000_001);
-            let mut b = vec![crate::engine::rows::FP8Unit::ZERO; dim];
-            let mut back = vec![0f32; dim];
-            crate::engine::rows::Component::from_f32s(x, &mut b);
-            crate::engine::rows::Component::to_f32s(&b, &mut back);
+            rounding.observe(held, x, &mut scratch);
+            let mut back = vec![0f32; x.len()];
+            match held {
+                Held::FP32 => back.copy_from_slice(x),
+                Held::FP16 => {
+                    let mut h = vec![0; x.len()];
+                    Component::from_f32s(x, &mut h);
+                    Component::to_f32s(&h, &mut back);
+                }
+                Held::FP8Unit => {
+                    let mut b = vec![FP8Unit::ZERO; x.len()];
+                    Component::from_f32s(x, &mut b);
+                    Component::to_f32s(&b, &mut back);
+                }
+            }
             back
         })
         .collect();
-    let held_refs: Vec<&[f32]> =
-        held.iter().map(Vec::as_slice).collect();
-    let outside: Vec<Vec<f32>> =
-        (0..5).map(|_| unit(&mut rng)).collect();
+    (copy, rounding)
+}
+
+/// [`rescored_neighbours`] against the brute force over the rows
+/// but `gone`, every metric, 1 and 3 workers; the rows it found
+/// gone are among `gone`.
+fn assert_rescored(
+    exact: &[Vec<f32>],
+    held: Held,
+    queries: &[Query],
+    gone: &[u32],
+    metrics: &[Metric],
+) {
+    let (copy, rounding) = held_copy(exact, held);
+    let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
+    for &metric in metrics {
+        for workers in [1, 3] {
+            let got = rescored_neighbours(
+                &refs,
+                metric,
+                queries,
+                workers,
+                &|| {},
+                Exact {
+                    rows: &mut VecRows { rows: exact, gone },
+                    rounding,
+                },
+            );
+            for (q, got) in queries.iter().zip(&got.neighbours) {
+                assert_eq!(
+                    *got,
+                    exact_truth_of(exact, metric, q, gone),
+                    "{held:?} {metric:?}, {workers} workers"
+                );
+            }
+            assert!(got.gone.iter().all(|r| gone.contains(r)));
+        }
+    }
+}
+
+/// Ranked on the exact rows from candidates of a rounded copy, the
+/// truth is the one an exact pass gives, for every metric, row and
+/// outside queries (long ones too, for inner product), any worker
+/// count, and rows gone since the build left out, a query's nearest
+/// ones among them.
+#[test]
+fn rescored_truth_is_the_exact_truth() {
+    let (n, dim) = (3_000, 48);
+    let mut rng = SplitMix64::new(17);
+    let exact = unit_rows(&mut rng, n, dim);
+    let outside: Vec<Vec<f32>> = unit_rows(&mut rng, 5, dim)
+        .into_iter()
+        .zip([1.0, 10.0, 30.0, 60.0, 100.0])
+        .map(|(v, s)| v.into_iter().map(|x| x * s).collect())
+        .collect();
     let mut queries: Vec<Query> = (0..15u32)
         .map(|i| Query {
             vector: &exact[(i * 197) as usize],
@@ -1841,35 +1907,36 @@ fn rescored_truth_is_the_exact_truth() {
         vector: v,
         leave_out: None,
     }));
-    let gone = [3u32, 600, 1_999];
-    for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
-        for workers in [1, 3] {
-            let got = rescored_neighbours(
-                &held_refs,
-                metric,
-                &queries,
-                workers,
-                &|| {},
-                &mut Exact {
-                    rows: &mut VecRows {
-                        rows: &exact,
-                        gone: &gone,
-                    },
-                    rounding,
-                },
-            );
-            for (q, got) in queries.iter().zip(&got) {
-                assert_eq!(
-                    *got,
-                    exact_truth_of(&exact, metric, q, &gone),
-                    "{metric:?}, {workers} workers"
+    // Each query's three nearest gone, and a few others.
+    let mut gone = vec![3u32, 600, 1_999];
+    for q in &queries {
+        let near = exact_truth_of(&exact, Metric::L2, q, &[]);
+        let mut by: Vec<(f32, u32)> = near
+            .iter()
+            .map(|&r| {
+                let d = exact_distance(
+                    Metric::L2,
+                    q.vector,
+                    &exact[r as usize],
                 );
-            }
-        }
+                (d, r)
+            })
+            .collect();
+        by.sort_by(|a, b| a.0.total_cmp(&b.0));
+        gone.extend(by.iter().take(3).map(|&(_, r)| r));
+    }
+    gone.sort_unstable();
+    gone.dedup();
+    let all = [Metric::L2, Metric::Cosine, Metric::Ip];
+    for held in [Held::FP8Unit, Held::FP16] {
+        assert_rescored(&exact, held, &queries, &gone, &all);
+        assert_rescored(&exact, held, &queries, &[], &all);
     }
     // The copy's own truth differs: the rescoring is what fixes it.
+    let (copy, _) = held_copy(&exact, Held::FP8Unit);
+    let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
     let rounded = exact_neighbours_of(
-        &held_refs,
+        &refs,
         Metric::Cosine,
         &queries,
         1,
@@ -1880,4 +1947,98 @@ fn rescored_truth_is_the_exact_truth() {
         .map(|q| exact_truth_of(&exact, Metric::Cosine, q, &[]))
         .collect();
     assert_ne!(rounded, truths, "f8unit rounds the neighbours");
+}
+
+/// Thousands of rows tied at a query's distance: kept past the
+/// in-loop prune (4,096), the ties all ranked as the exact pass
+/// ranks them.
+#[test]
+fn rescored_truth_keeps_ties_past_the_prune() {
+    let mut rng = SplitMix64::new(5);
+    let mut exact = unit_rows(&mut rng, 9_000, 16);
+    for r in 1..5_000 {
+        exact[r] = exact[0].clone();
+    }
+    let near: Vec<f32> = exact[0].iter().map(|x| x * 0.99).collect();
+    let queries = [
+        Query {
+            vector: &near,
+            leave_out: None,
+        },
+        Query {
+            vector: &exact[7_000],
+            leave_out: Some(7_000),
+        },
+    ];
+    assert_rescored(
+        &exact,
+        Held::FP8Unit,
+        &queries,
+        &[2, 4_999],
+        &[Metric::L2, Metric::Cosine],
+    );
+}
+
+/// A row whose f16 copy is zero makes the cosine bound infinite:
+/// every row is read instead, the same truth.
+#[test]
+fn an_unbounded_rounding_reads_every_row() {
+    let mut rng = SplitMix64::new(9);
+    let mut exact = unit_rows(&mut rng, 1_500, 24);
+    exact[10] = vec![1e-9; 24];
+    let (_, rounding) = held_copy(&exact, Held::FP16);
+    assert!(
+        rounding_bound(Metric::Cosine, &exact[0], rounding)
+            .is_infinite()
+    );
+    let queries: Vec<Query> = (0..6u32)
+        .map(|i| Query {
+            vector: &exact[(i * 211) as usize],
+            leave_out: Some(i * 211),
+        })
+        .collect();
+    assert_rescored(
+        &exact,
+        Held::FP16,
+        &queries,
+        &[5, 422],
+        &[Metric::Cosine],
+    );
+}
+
+/// The candidate pass keeps the same rows fed in any batches, and
+/// gives up past its cap.
+#[test]
+fn candidates_do_not_depend_on_the_batching() {
+    let mut rng = SplitMix64::new(23);
+    let exact = unit_rows(&mut rng, 2_500, 32);
+    let (copy, rounding) = held_copy(&exact, Held::FP8Unit);
+    let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
+    let queries: Vec<Query> = (0..8u32)
+        .map(|i| Query {
+            vector: &exact[(i * 301) as usize],
+            leave_out: Some(i * 301),
+        })
+        .collect();
+    let run = |chunk: usize, cap: usize| {
+        let mut pass = CandidatePass::new(
+            Metric::Cosine,
+            &queries,
+            rounding,
+            None,
+            32,
+            2,
+            cap,
+        );
+        for batch in refs.chunks(chunk) {
+            pass.feed(batch);
+        }
+        pass.finish()
+    };
+    let whole = run(refs.len(), usize::MAX).expect("under the cap");
+    assert_eq!(run(700, usize::MAX), Some(whole.clone()));
+    assert_eq!(run(1, usize::MAX), Some(whole.clone()));
+    let held: usize = whole.iter().map(|(_, rows)| rows.len()).sum();
+    assert!(held > 8 * TOP_K);
+    assert_eq!(run(700, held / 2), None);
 }
