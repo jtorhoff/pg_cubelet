@@ -53,14 +53,15 @@ impl<'rel> Index<'rel> {
         created == unsafe { pg_sys::GetCurrentSubTransactionId() }
     }
 
-    /// `f` of the index's table's relcache entry.
+    /// Runs `f` on the index's table's relcache entry, opened around
+    /// the call (an error in `f` leaves it to the abort to close).
     fn with_table<R>(
         self,
-        f: impl FnOnce(pg_sys::Relation) -> R,
+        f: impl FnOnce(&pg_sys::RelationData) -> R,
     ) -> R {
         // SAFETY: an open index's `rd_index`; its table is open and
         // locked by whoever opened the index, so the relcache entry
-        // is there, and is closed again.
+        // is there, valid for the call, and is closed again.
         unsafe {
             let table =
                 pg_sys::RelationIdGetRelation(self.table_oid());
@@ -72,7 +73,7 @@ impl<'rel> Index<'rel> {
                     self.oid().to_u32()
                 );
             }
-            let r = f(table);
+            let r = f(&*table);
             pg_sys::RelationClose(table);
             r
         }
@@ -82,11 +83,10 @@ impl<'rel> Index<'rel> {
     /// (sub)transaction: an `ALTER TABLE` rewriting it, or a
     /// `TRUNCATE`.
     pub(crate) fn table_rewritten_in_this_subxact(self) -> bool {
-        // SAFETY: plain backend state; an open relation.
+        // SAFETY: plain backend state.
         let now = unsafe { pg_sys::GetCurrentSubTransactionId() };
         self.with_table(|table| {
-            // SAFETY: an open relation (`with_table`).
-            unsafe { (*table).rd_newRelfilelocatorSubid == now }
+            table.rd_newRelfilelocatorSubid == now
         })
     }
 
@@ -96,15 +96,15 @@ impl<'rel> Index<'rel> {
         unsafe { (*(*self.rel).rd_index).indrelid }
     }
 
-    /// The index's table's schema-qualified name for SQL: the table
-    /// is open, so its schema is there.
+    /// The index's table's name for SQL, schema-qualified (the open
+    /// table holds its schema; unqualified were it gone).
     pub(crate) fn table_sql_name(self) -> String {
         let (schema, name) = self.with_table(|table| {
             // SAFETY: an open relation's `rd_rel` and its
             // NUL-terminated name; `get_namespace_name` gives a
             // palloc'd copy, or NULL for a schema gone.
             unsafe {
-                let rel = (*table).rd_rel;
+                let rel = table.rd_rel;
                 let name = std::ffi::CStr::from_ptr(
                     (*rel).relname.data.as_ptr(),
                 )
@@ -112,20 +112,17 @@ impl<'rel> Index<'rel> {
                 .into_owned();
                 let schema =
                     pg_sys::get_namespace_name((*rel).relnamespace);
-                if schema.is_null() {
-                    // internal: the open table holds its schema.
-                    pgrx::error!(
-                        "pg_cubelet: no schema for table {name}"
-                    );
-                }
-                let copy = std::ffi::CStr::from_ptr(schema)
-                    .to_string_lossy()
-                    .into_owned();
-                pg_sys::pfree(schema.cast());
-                (copy, name)
+                let schema = (!schema.is_null()).then(|| {
+                    let copy = std::ffi::CStr::from_ptr(schema)
+                        .to_string_lossy()
+                        .into_owned();
+                    pg_sys::pfree(schema.cast());
+                    copy
+                });
+                (schema, name)
             }
         });
-        crate::errors::qualified(Some(&schema), &name)
+        crate::errors::qualified(schema.as_deref(), &name)
     }
 
     /// The `CREATE INDEX` statement of the index, as

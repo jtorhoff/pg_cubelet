@@ -959,6 +959,22 @@ pub(crate) unsafe fn build_index(
     (total as f64, total as f64)
 }
 
+/// The SQL that clears dead rows and calibrates on the rest: they
+/// are removable once older transactions end, and this one if
+/// `block` (a transaction block).
+fn vacuum_hint(
+    block: bool,
+    table: &str,
+    reindex: &str,
+) -> String {
+    let after = if block {
+        "after COMMIT, once older transactions end"
+    } else {
+        "once older transactions end"
+    };
+    format!("{after}: VACUUM {table}; {reindex}")
+}
+
 /// The sample the defaults are calibrated on (the `drawn` queries,
 /// else table rows), and what it found: `None` below
 /// `calibrate::MIN_ROWS`, or for a rounded copy with too few sample
@@ -1016,20 +1032,13 @@ fn calibrate_defaults(
             &built, vectors, &settings, &interrupt, exact,
         ),
     };
-    // Dead rows go once this transaction, if a block, and older
-    // ones end: then VACUUM, and a rebuild calibrates on the rest.
     let vacuum = || {
         // SAFETY: plain backend state.
         let block = unsafe { pg_sys::IsTransactionBlock() };
-        format!(
-            "{}VACUUM {}; {}",
-            if block {
-                "after COMMIT, once older transactions end: "
-            } else {
-                "once older transactions end: "
-            },
-            index.table_sql_name(),
-            crate::errors::reindex_hint(index)
+        vacuum_hint(
+            block,
+            &index.table_sql_name(),
+            &crate::errors::reindex_hint(index),
         )
     };
     let outcome = match outcome {
@@ -1050,36 +1059,61 @@ fn calibrate_defaults(
             .report(PgLogLevel::NOTICE);
             return None;
         }
-        Err(calibrate::Skipped::NoQueries) => {
-            // internal: a draw holds at least `MIN_QUERIES`.
-            pgrx::error!("pg_cubelet: calibration_queries drew none")
-        }
         Err(calibrate::Skipped::Small) => return None,
     };
-    if let Some(why) = outcome.read_all {
-        let why = match why {
-            calibrate::ReadAll::Crowded { cap, round } => format!(
-                "the rounded copy's candidates passed their cap of \
-                 {cap} across queries in round {round}"
+    let found = outcome.diagnostics;
+    if let Some(why) = found.read_all {
+        let (why, hint) = match why {
+            calibrate::ReadAll::Crowded { cap, round } => (
+                format!(
+                    "more than {cap} candidates in its {round} round"
+                ),
+                None,
             ),
-            calibrate::ReadAll::Unbounded => {
-                "a row's rounding has no bound (a near-zero vector)"
-                    .to_string()
-            }
+            calibrate::ReadAll::Unbounded => (
+                "a near-zero vector rounds to zero at this \
+                 precision, so the copy bounds no distance"
+                    .to_string(),
+                Some(format!(
+                    "nothing to do; to read fewer rows, ALTER INDEX \
+                     {} SET (precision = f32) and REINDEX it",
+                    crate::errors::index_sql_name(index)
+                )),
+            ),
         };
-        notice!(
-            "pg_cubelet: calibration read all {} rows by TID: {why}",
-            vectors.len()
+        let report = pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            format!(
+                "pg_cubelet: calibration read all {} rows by TID, \
+                 which is slower but finds the same neighbours: \
+                 {why}",
+                vectors.len()
+            ),
+            pgrx::function_name!(),
         );
+        match hint {
+            Some(hint) => report.set_hint(hint),
+            None => report,
+        }
+        .report(PgLogLevel::NOTICE);
     }
-    if outcome.gone > 0 {
+    if found.gone > 0 {
+        let short = if outcome.samples < found.wanted {
+            format!(
+                "; only {} of the {} sample rows wanted were live",
+                outcome.samples, found.wanted
+            )
+        } else {
+            String::new()
+        };
         pg_sys::panic::ErrorReport::new(
             PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
             format!(
                 "pg_cubelet: calibration left out {} dead rows \
-                 (updated or deleted, not yet vacuumed), which scans \
-                 still pass until VACUUM: recall may be lower",
-                outcome.gone
+                 (updated or deleted, not yet vacuumed), whose \
+                 entries scans still read until VACUUM, so recall \
+                 may be below the calibrated figure{short}",
+                found.gone
             ),
             pgrx::function_name!(),
         )
@@ -1435,6 +1469,22 @@ pub(crate) fn test_overwrite_directory_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hint waits for COMMIT inside a transaction block, and
+    /// only for older transactions outside one.
+    #[test]
+    fn the_vacuum_hint_waits_for_the_commit_in_a_block() {
+        assert_eq!(
+            vacuum_hint(true, "s.t", "REINDEX INDEX s.i"),
+            "after COMMIT, once older transactions end: VACUUM s.t; \
+             REINDEX INDEX s.i"
+        );
+        assert_eq!(
+            vacuum_hint(false, "s.t", "REINDEX INDEX s.i"),
+            "once older transactions end: VACUUM s.t; REINDEX INDEX \
+             s.i"
+        );
+    }
 
     #[test]
     fn budget_is_half_of_memory_beyond_shared_buffers_or_mwm_capped()

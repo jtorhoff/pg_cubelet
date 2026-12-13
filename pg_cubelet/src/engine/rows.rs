@@ -133,7 +133,9 @@ pub(crate) type FP32 = f32;
 /// How the build holds one component: a row at a time, into and
 /// out of `f32`s.
 pub(crate) trait Component: Copy + Default {
-    /// This component's [`Held`] kind.
+    /// This component's [`Held`] kind: the one whose
+    /// [`component_bytes`](Held::component_bytes) is
+    /// `size_of::<Self>()` (checked in [`ChunkedRows::new`]).
     const HELD: Held;
 
     /// `xs` into `out`, which holds as many.
@@ -325,7 +327,8 @@ impl<C: Component> ChunkedRows<C> {
     /// Rows a chunk: 4,096 `f32`, 8,192 halves, 16,384 bytes.
     const CHUNK_ROWS: usize = CHUNK_BYTES / size_of::<C>();
 
-    /// `C::HELD` is `C`'s width, which batches are sized by.
+    /// `C::HELD`'s width is `C`'s: converted batches are sized by
+    /// it.
     const HELD_IS_C: () =
         assert!(C::HELD.component_bytes() == size_of::<C>());
 
@@ -497,11 +500,20 @@ mod tests {
     }
 
     /// `batches_while` stops at the batch that breaks, for rows held
-    /// as themselves, as `f32`s and converted, and reads on from the
-    /// start after.
+    /// as themselves, as `f32`s and converted, and a later call reads
+    /// from the start.
     #[test]
     fn batches_stop_where_they_break() {
         let row = |i: usize| [i as f32, 0.5, -1.0];
+        // Bytes hold [-1, 1]: their first component is the row's
+        // sign, alternating, instead.
+        let sign = |i: usize| {
+            if i.is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            }
+        };
         let mut fp32 = ChunkedRows::<FP32>::new(3);
         let mut halves = ChunkedRows::<FP16>::new(3);
         let mut bytes = ChunkedRows::<FP8Unit>::new(3);
@@ -511,8 +523,7 @@ mod tests {
         for r in &owned {
             fp32.push(r);
             halves.push(r);
-            // Bytes hold [-1, 1]: the first component as 0.
-            bytes.push(&[0.0, r[1], r[2]]);
+            bytes.push(&[sign(r[0] as usize), r[1], r[2]]);
         }
         let all: [&dyn Rows; 4] = [&slice, &fp32, &halves, &bytes];
         for (i, rows) in all.into_iter().enumerate() {
@@ -529,9 +540,17 @@ mod tests {
             });
             assert_eq!((batches, seen), (3, 21), "rows {i}");
             let mut first = Vec::new();
-            rows.for_each_batch(7, &mut |b| first.push(b[0][2]));
-            assert_eq!(first.len(), 8, "rows {i}");
-            assert!(first.iter().all(|&x| x == -1.0), "rows {i}");
+            rows.for_each_batch(7, &mut |b| first.push(b[0][0]));
+            let want: Vec<f32> = (0..8)
+                .map(|k| {
+                    if i == 3 {
+                        sign(k * 7)
+                    } else {
+                        (k * 7) as f32
+                    }
+                })
+                .collect();
+            assert_eq!(first, want, "rows {i}");
         }
     }
 

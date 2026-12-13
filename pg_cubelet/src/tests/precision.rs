@@ -324,9 +324,8 @@ fn an_f8_build_counts_a_byte_a_component() {
 #[pg_test]
 fn an_f8unit_build_calibrates_on_the_tables_rows() {
     install_am_opclasses();
-    // The calibration's samples and recall, and its NOTICEs' text
-    // and hints.
-    // `index` as created, then as found (schema-qualified).
+    // Samples, recall and NOTICE text and hints; `index`: the name
+    // as created and as found (qualified where needed).
     let calibrated = |table: &str,
                       (index, found): (&str, &str),
                       precision: &str| {
@@ -360,7 +359,11 @@ fn an_f8unit_build_calibrates_on_the_tables_rows() {
     let index = ("precision_calib_idx", "precision_calib_idx");
     let (samples, recall, notices) =
         calibrated(table, index, "f8unit");
-    let (all, full, _) = calibrated(table, index, "f32");
+    let (all, full, f32_notices) = calibrated(table, index, "f32");
+    assert!(
+        !f32_notices.iter().any(|n| n.contains("dead rows")),
+        "an f32 build reads its own copy: {f32_notices:?}"
+    );
     assert_eq!(samples, all, "replaced to the full sample");
     let (recall, full) =
         (recall.expect("recall"), full.expect("recall"));
@@ -390,12 +393,14 @@ fn an_f8unit_build_calibrates_on_the_tables_rows() {
     };
     assert!(create("f32").0 > 0);
     let (samples, notices) = create("f8unit");
+    let tried = crate::engine::calibrate::sample_size(78_600)
+        * crate::engine::calibrate::SAMPLE_REDRAWS;
     assert_eq!(samples, 0);
     assert!(
         notices.iter().any(|n| n.contains("not calibrated")
-            && n.contains(
-                "of 3200 sampled rows are live, 50 needed"
-            )
+            && n.contains(&format!(
+                "of {tried} sampled rows are live, 50 needed"
+            ))
             && n.contains("VACUUM \"Dead Rows\".\"Mostly\";")
             && n.contains("REINDEX INDEX \"Dead Rows\".mostly_idx")),
         "{notices:?}"
@@ -425,6 +430,45 @@ fn an_unbounded_rounding_reads_every_row_and_says_so() {
             .iter()
             .any(|n| n.contains("read all 1001 rows by TID")
                 && n.contains("near-zero")),
+        "{notices:?}"
+    );
+}
+
+/// Thousands of identical rows crowd every sample query's candidates
+/// past their cap: calibration reads every row and says why.
+#[pg_test]
+fn crowded_candidates_read_every_row_and_say_so() {
+    install_am_opclasses();
+    run_sql(
+        "CREATE TABLE precision_crowded (id BIGINT PRIMARY KEY, \
+         embedding VECTOR(8))",
+    );
+    let one = vec![0.5f32, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
+    let rows: Vec<Vec<f32>> = (0..9_000)
+        .map(|i| {
+            if i < 7_000 {
+                one.clone()
+            } else {
+                let mut v = vec![0f32; 8];
+                v[i % 8] = 1.0;
+                v
+            }
+        })
+        .collect();
+    bulk_insert_vectors("precision_crowded", &rows);
+    let (_, notices) = capture_notices(|| {
+        run_sql(
+            "CREATE INDEX precision_crowded_idx ON precision_crowded \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100, precision = f8unit)",
+        )
+    });
+    assert!(
+        notices.iter().any(|n| n
+            .contains("read all 9000 rows by TID")
+            && n.contains(
+                "more than 65536 candidates in its first round"
+            )),
         "{notices:?}"
     );
 }

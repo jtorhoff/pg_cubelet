@@ -19,10 +19,7 @@
 use std::{
     collections::BTreeSet,
     ops::ControlFlow,
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-    },
+    sync::{OnceLock},
     thread,
 };
 
@@ -144,12 +141,21 @@ pub(crate) struct Outcome {
     pub(crate) reached: bool,
     pub(crate) levels_scanned: usize,
     pub(crate) refine_probes: usize,
-    /// Diagnostics, not part of the choice: rows found gone from
-    /// the table (dead sample rows and the truth's), left out ...
+    /// What the build reports about the truth.
+    pub(crate) diagnostics: Diagnostics,
+}
+
+/// What a rounded build's calibration met in the table, for its
+/// NOTICEs; the same at any worker count, as the choice is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Diagnostics {
+    /// Dead rows found (sample rows and candidates), left out of the
+    /// truth and the engine.
     pub(crate) gone: u32,
-    /// ... and why the truth read every row, if it did (near the
-    /// cap, it may vary between runs).
+    /// Why the truth read every row, if it did.
     pub(crate) read_all: Option<ReadAll>,
+    /// The sample wanted, of which [`Outcome::samples`] were live.
+    pub(crate) wanted: u32,
 }
 
 impl Stats {
@@ -571,8 +577,8 @@ struct CandidatePass<'a> {
 enum Cut {
     /// `bounds`: the [`TOP_K`] smallest upper bounds, ascending; the
     /// cut is the tenth (the exact tenth of the rows behind them is
-    /// within it), at most `ceiling`, the cut-off already reached (a
-    /// worker's start).
+    /// within it), or `ceiling` with fewer, and at most `ceiling`:
+    /// infinity, or the cut-off reached at a worker's start.
     Upper { bounds: Vec<f32>, ceiling: f32 },
     /// Given: a second round's.
     Fixed(f32),
@@ -668,11 +674,11 @@ impl Candidates {
         &mut self,
         other: Candidates,
     ) {
-        debug_assert!(matches!(
-            (&self.cut, &other.cut),
-            (Cut::Upper { .. }, Cut::Upper { .. })
-                | (Cut::Fixed(_), Cut::Fixed(_))
-        ));
+        debug_assert!(match (&self.cut, &other.cut) {
+            (Cut::Upper { .. }, Cut::Upper { .. }) => true,
+            (Cut::Fixed(a), Cut::Fixed(b)) => a == b,
+            _ => false,
+        });
         if let Cut::Upper { bounds, .. } = other.cut {
             for hi in bounds {
                 self.offer_upper(hi);
@@ -744,33 +750,60 @@ impl<'a> CandidatePass<'a> {
         self.margin.iter().all(|m| m.is_finite())
     }
 
-    /// Takes in `batch`; breaks once past the cap.
+    /// Takes in `batch`, in steps of [`step_rows`](Self::step_rows)
+    /// rows; breaks once the candidates held, merged and pruned
+    /// after a step, pass the cap. That count is the same at any
+    /// worker count, so whether the pass gives up is too; a step
+    /// bounds what a worker holds before the merge.
     fn feed(
         &mut self,
         batch: &[&[f32]],
     ) -> ControlFlow<()> {
-        let Some(total) = &self.total else {
+        let Some(mut total) = self.total.take() else {
             return ControlFlow::Break(());
         };
-        let (metric, queries, margin, slack, first) = (
-            self.metric,
-            self.queries,
-            &self.margin,
-            self.slack,
-            self.next_row as usize,
-        );
-        let base: usize = total.iter().map(|c| c.kept.len()).sum();
-        // The pass's and every worker's kept rows, counted as they
-        // change: past `cap` all stop, and the pass gives up even if
-        // their prunes then fall below it.
-        let held = AtomicUsize::new(base);
-        let stopped = AtomicBool::new(false);
-        let cap = self.cap;
+        let step = self.step_rows();
+        for (s, part) in batch.chunks(step).enumerate() {
+            let first = self.next_row as usize + s * step;
+            let found = self.scan(&total, part, first);
+            for (all, one) in total.iter_mut().zip(found) {
+                // Each worker's, in row order.
+                for c in one {
+                    all.merge(c);
+                }
+            }
+            let held: usize =
+                total.iter().map(|c| c.kept.len()).sum();
+            if held > self.cap {
+                return ControlFlow::Break(());
+            }
+        }
+        self.next_row += batch.len() as u32;
+        self.total = Some(total);
+        ControlFlow::Continue(())
+    }
+
+    /// Rows a step of [`feed`](Self::feed): what keeps a worker's
+    /// candidates, before the merge, to about the cap.
+    fn step_rows(&self) -> usize {
+        (self.cap / self.queries.len().max(1)).clamp(1_024, 65_536)
+    }
+
+    /// Per query, each worker's candidates of `part` (rows from
+    /// `first`), started from `total`, in row order of the workers.
+    fn scan(
+        &self,
+        total: &[Candidates],
+        part: &[&[f32]],
+        first: usize,
+    ) -> Vec<Vec<Candidates>> {
+        let (metric, queries, margin, slack) =
+            (self.metric, self.queries, &self.margin, self.slack);
         let scan = |rows: std::ops::Range<usize>| -> Vec<Candidates> {
             let mut local: Vec<Candidates> =
                 total.iter().map(Candidates::start).collect();
             for i in rows {
-                let (v, row) = (batch[i], (first + i) as u32);
+                let (v, row) = (part[i], (first + i) as u32);
                 for ((c, query), &m) in
                     local.iter_mut().zip(queries).zip(margin)
                 {
@@ -779,30 +812,15 @@ impl<'a> CandidatePass<'a> {
                     }
                     let d = exact_distance(metric, query.vector, v);
                     let m = m + slack * d.abs();
-                    let before = c.kept.len();
                     c.offer(d - m, d + m, row);
-                    let after = c.kept.len();
-                    if after > before {
-                        held.fetch_add(after - before, Relaxed);
-                    } else {
-                        held.fetch_sub(before - after, Relaxed);
-                    }
-                }
-                if held.load(Relaxed) > cap {
-                    stopped.store(true, Relaxed);
-                }
-                if stopped.load(Relaxed) {
-                    return local;
                 }
             }
             for c in &mut local {
-                let before = c.kept.len();
                 c.prune();
-                held.fetch_sub(before - c.kept.len(), Relaxed);
             }
             local
         };
-        let len = batch.len();
+        let len = part.len();
         let parts: Vec<Vec<Candidates>> = if self.workers <= 1 {
             vec![scan(0..len)]
         } else {
@@ -827,18 +845,15 @@ impl<'a> CandidatePass<'a> {
                     .collect()
             })
         };
-        if stopped.load(Relaxed) {
-            self.total = None;
-            return ControlFlow::Break(());
-        }
-        let total = self.total.as_mut().expect("not given up");
+        // Per query, then per worker.
+        let mut by_query: Vec<Vec<Candidates>> =
+            total.iter().map(|_| Vec::new()).collect();
         for part in parts {
-            for (all, one) in total.iter_mut().zip(part) {
-                all.merge(one);
+            for (q, c) in part.into_iter().enumerate() {
+                by_query[q].push(c);
             }
         }
-        self.next_row += len as u32;
-        ControlFlow::Continue(())
+        by_query
     }
 
     /// Each query's cut-off and candidate rows, ascending; `None`
@@ -859,14 +874,34 @@ impl<'a> CandidatePass<'a> {
     }
 }
 
+/// A round of [`rescored_neighbours`]' candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Round {
+    First,
+    /// For queries whose candidates lost a dead row; a query with
+    /// under ten live candidates cuts at infinity, keeping every
+    /// row.
+    Second,
+}
+
+impl std::fmt::Display for Round {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.write_str(match self {
+            Round::First => "first",
+            Round::Second => "second",
+        })
+    }
+}
+
 /// Why [`rescored_neighbours`] read every row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadAll {
     /// The candidates passed their cap (`cap`, across queries) in
-    /// `round` 1 or 2 (a second round's cut at infinity, for a query
-    /// with under ten live candidates, keeps every row). Near the cap
-    /// it may depend on the workers' timing; the truth does not.
-    Crowded { cap: usize, round: u8 },
+    /// `round`.
+    Crowded { cap: usize, round: Round },
     /// A row's rounding has no bound (a zero copy of a nonzero row,
     /// under cosine): every row is a candidate.
     Unbounded,
@@ -933,7 +968,7 @@ fn rescored_neighbours(
         truth.read_all = Some(why);
         truth
     };
-    let first = match pass(queries, None, 1) {
+    let first = match pass(queries, None, Round::First) {
         Ok(first) => first,
         Err(why) => return read_all(why, exact.rows),
     };
@@ -980,7 +1015,7 @@ fn rescored_neighbours(
                 }
             })
             .collect();
-        let second = match pass(&again, Some(&cuts), 2) {
+        let second = match pass(&again, Some(&cuts), Round::Second) {
             Ok(second) => second,
             Err(why) => return read_all(why, exact.rows),
         };
@@ -1579,10 +1614,9 @@ impl Sweep<'_> {
 /// Why a build was not calibrated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Skipped {
-    /// Fewer than [`MIN_ROWS`] rows, or no lists.
+    /// Fewer than [`MIN_ROWS`] rows, no lists, or no queries: nothing
+    /// to calibrate on.
     Small,
-    /// No user queries (`calibration_queries`).
-    NoQueries,
     /// Fewer than [`MIN_SAMPLES`] sample rows live in the table, of
     /// `tried` drawn: the rest are dead (updated or deleted, not yet
     /// vacuumed), which the build still indexes.
@@ -1597,40 +1631,37 @@ fn redraw_order(
     seed: u64,
 ) -> Vec<u32> {
     let mut order = sample_rows(rows, want * SAMPLE_REDRAWS, seed);
-    let mut rng = SplitMix64::for_domain(seed, domain::REDRAWS);
-    for i in (1..order.len()).rev() {
-        let j = rng.next_bounded(i as u32 + 1) as usize;
-        order.swap(i, j);
-    }
+    SplitMix64::for_domain(seed, domain::REDRAWS).shuffle(&mut order);
     order
 }
 
-/// [`draw_live`]'s sample.
+/// [`draw_live`]'s sample: at least [`MIN_SAMPLES`] live rows.
 struct LiveSample {
-    /// The first `want` live rows and their exact vectors.
+    /// Up to `want` live rows and their exact vectors, first found
+    /// first.
     held: Vec<(u32, Vec<f32>)>,
-    /// The dead rows tried before them.
+    /// The dead rows tried, ascending.
     gone: Vec<u32>,
-    tried: usize,
 }
 
-/// The first `want` live rows of [`redraw_order`], read from `exact`.
+/// The first `want` live rows of [`redraw_order`], read from `exact`;
+/// [`Skipped::Dead`] with fewer than [`MIN_SAMPLES`].
 fn draw_live(
     rows: usize,
     want: usize,
     seed: u64,
     exact: &mut dyn ExactRows,
     interrupt: &dyn Fn(),
-) -> LiveSample {
+) -> Result<LiveSample, Skipped> {
     let mut held = Vec::with_capacity(want);
     let mut gone = Vec::new();
-    let mut tried = 0;
-    for row in redraw_order(rows, want, seed) {
+    for (tried, row) in
+        redraw_order(rows, want, seed).into_iter().enumerate()
+    {
         if held.len() == want {
             break;
         }
-        tried += 1;
-        if tried % SAMPLE_INTERRUPT_ROWS == 0 {
+        if (tried + 1) % SAMPLE_INTERRUPT_ROWS == 0 {
             interrupt();
         }
         let mut v = Vec::new();
@@ -1640,25 +1671,33 @@ fn draw_live(
             gone.push(row);
         }
     }
-    LiveSample { held, gone, tried }
+    if held.len() < MIN_SAMPLES {
+        return Err(Skipped::Dead {
+            live: held.len(),
+            tried: held.len() + gone.len(),
+        });
+    }
+    gone.sort_unstable();
+    Ok(LiveSample { held, gone })
 }
 
 /// Rows a rounded build may try for live sample rows: this many
 /// times the sample.
-const SAMPLE_REDRAWS: usize = 16;
+pub(crate) const SAMPLE_REDRAWS: usize = 16;
 
 /// Rows tried between interrupt checks while drawing the sample.
 const SAMPLE_INTERRUPT_ROWS: usize = 256;
 
 /// [`Skipped`] below [`MIN_ROWS`], or with fewer than [`MIN_SAMPLES`]
 /// live sample rows. `vectors` are the rows `built` was made from;
-/// `interrupt` runs between phases on the calling thread. `exact`:
+/// `interrupt` runs between phases, on the calling thread. `exact`:
 /// the exact rows of a rounded held copy, which the queries and the
 /// truth are read from ([`rescored_neighbours`]); `None` when
 /// `vectors` are the exact rows. With `exact`, a sample row dead in
-/// the table is no query: the rows are tried in a seeded random order
-/// of [`SAMPLE_REDRAWS`] times the sample, so the sample is the first
-/// live ones, as uniform as the first draw.
+/// the table is no query: rows are tried in a seeded random order of
+/// [`SAMPLE_REDRAWS`] times the sample, so the sample is a uniform
+/// one of the live rows (not the f32 build's rows); `interrupt` also
+/// runs during that draw.
 pub(crate) fn calibrate(
     built: &Built,
     vectors: &dyn Rows,
@@ -1671,31 +1710,22 @@ pub(crate) fn calibrate(
         return Err(Skipped::Small);
     }
     let want = sample_size(rows);
-    let mut gone = Vec::new();
-    let mut held: Vec<(u32, Vec<f32>)> = Vec::with_capacity(want);
-    match exact.as_mut() {
-        None => {
-            for row in sample_rows(rows, want, built.seed) {
-                let mut v = Vec::new();
-                vectors.read(row as usize, &mut v);
-                held.push((row, v));
-            }
-        }
+    let LiveSample { held, gone } = match exact.as_mut() {
+        None => LiveSample {
+            held: sample_rows(rows, want, built.seed)
+                .into_iter()
+                .map(|row| {
+                    let mut v = Vec::new();
+                    vectors.read(row as usize, &mut v);
+                    (row, v)
+                })
+                .collect(),
+            gone: Vec::new(),
+        },
         Some(exact) => {
-            let drawn = draw_live(
-                rows, want, built.seed, exact.rows, interrupt,
-            );
-            (held, gone) = (drawn.held, drawn.gone);
-            let tried = drawn.tried;
-            if held.len() < MIN_SAMPLES {
-                return Err(Skipped::Dead {
-                    live: held.len(),
-                    tried,
-                });
-            }
+            draw_live(rows, want, built.seed, exact.rows, interrupt)?
         }
-    }
-    gone.sort_unstable();
+    };
     let queries: Vec<Query> = held
         .iter()
         .map(|(row, vector)| Query {
@@ -1703,9 +1733,11 @@ pub(crate) fn calibrate(
             leave_out: Some(*row),
         })
         .collect();
-    Ok(calibrate_queries(
+    let mut outcome = calibrate_queries(
         built, vectors, settings, &queries, interrupt, exact, gone,
-    ))
+    );
+    outcome.diagnostics.wanted = want as u32;
+    Ok(outcome)
 }
 
 /// [`calibrate`] against the user's own `queries` instead of table
@@ -1721,11 +1753,11 @@ pub(crate) fn calibrate_on(
     interrupt: &dyn Fn(),
     exact: Option<Exact>,
 ) -> Result<Outcome, Skipped> {
-    if vectors.len() < MIN_ROWS || built.centroids.is_empty() {
+    if vectors.len() < MIN_ROWS
+        || built.centroids.is_empty()
+        || queries.is_empty()
+    {
         return Err(Skipped::Small);
-    }
-    if queries.is_empty() {
-        return Err(Skipped::NoQueries);
     }
     let queries = external_queries(queries);
     Ok(calibrate_queries(
@@ -1795,6 +1827,7 @@ fn calibrate_queries(
     gone.sort_unstable();
     gone.dedup();
     let read_all = truth.read_all;
+    let queried = queries.len() as u32;
     let engine = Engine::new(built, &gone);
     let scans: Vec<QueryScan> = queries
         .iter()
@@ -1852,8 +1885,11 @@ fn calibrate_queries(
         reached: chosen.reached,
         levels_scanned: chosen.levels_scanned,
         refine_probes,
-        gone: gone.len() as u32,
-        read_all,
+        diagnostics: Diagnostics {
+            gone: gone.len() as u32,
+            read_all,
+            wanted: queried,
+        },
     }
 }
 

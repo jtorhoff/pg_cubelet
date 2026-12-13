@@ -175,7 +175,12 @@ fn widen(
     if !index.created_in_this_subxact() {
         return format!("{alter}; REINDEX INDEX {name}");
     }
-    let create = with_precision(&index.definition(), wider);
+    let create = with_precision(&index.definition(), wider)
+        .unwrap_or_else(|| {
+            format!(
+                "the CREATE INDEX again, WITH (precision = {wider})"
+            )
+        });
     if index.table_rewritten_in_this_subxact() {
         return format!(
             "{create}; or, if an ALTER TABLE rebuilt it: {alter}, \
@@ -186,50 +191,100 @@ fn widen(
 }
 
 /// `def`, a `pg_get_indexdef`, with its precision option set to
-/// `wider`: the option is in the `WITH (..)` before any `WHERE`, its
-/// name quoted (a keyword) or not. Without one (reset since the
+/// `wider`: the option is in the one `WITH (..)` before any `WHERE`,
+/// its name quoted (a keyword) or not. Without one (reset since the
 /// build), it is added there, or in a `WITH (..)` of its own before
-/// any `TABLESPACE` or `WHERE`.
+/// any `TABLESPACE` or `WHERE`. Text inside quotes (names, values)
+/// is never taken for either; `None` if the shape is not that.
 fn with_precision(
     def: &str,
     wider: Precision,
-) -> String {
-    let head = def.find(" WHERE ").unwrap_or(def.len());
+) -> Option<String> {
+    let bare = outside_quotes(def);
+    let find = |pat: &str, from: usize, to: usize| {
+        def[from..to]
+            .match_indices(pat)
+            .map(|(at, _)| from + at)
+            .filter(|&at| bare[at..at + pat.len()].iter().all(|&b| b))
+            .collect::<Vec<usize>>()
+    };
+    let head = find(" WHERE ", 0, def.len())
+        .first()
+        .copied()
+        .unwrap_or(def.len());
     let option = format!("\"precision\"={wider}");
-    let Some(with) = def[..head].rfind(" WITH (") else {
-        let at = def[..head].find(" TABLESPACE ").unwrap_or(head);
-        return format!(
-            "{} WITH ({option}){}",
-            &def[..at],
-            &def[at..]
-        );
+    let with = match find(" WITH (", 0, head)[..] {
+        [] => {
+            let at = find(" TABLESPACE ", 0, head)
+                .first()
+                .copied()
+                .unwrap_or(head);
+            return Some(format!(
+                "{} WITH ({option}){}",
+                &def[..at],
+                &def[at..]
+            ));
+        }
+        [with] => with,
+        _ => return None,
     };
     let options = with + " WITH (".len();
-    let found = std::iter::once(options)
+    let close = *find(")", options, head).first()?;
+    let starts: Vec<usize> = std::iter::once(options)
         .chain(
-            def[options..head]
-                .match_indices(", ")
-                .map(|(n, _)| options + n + 2),
+            find(", ", options, close).into_iter().map(|at| at + 2),
         )
-        .find_map(|at| {
-            ["\"precision\"=", "precision="]
-                .into_iter()
-                .find(|name| def[at..head].starts_with(name))
-                .map(|name| at + name.len())
-        })
-        .and_then(|at| {
-            Some((at, def[at..head].find([',', ')'])? + at))
-        });
-    match found {
-        Some((at, end)) => {
-            format!("{}{wider}{}", &def[..at], &def[end..])
+        .collect();
+    let ends: Vec<usize> = starts
+        .iter()
+        .skip(1)
+        .map(|&at| at - 2)
+        .chain(std::iter::once(close))
+        .collect();
+    for (&at, &end) in starts.iter().zip(&ends) {
+        for name in ["\"precision\"=", "precision="] {
+            if def[at..end].starts_with(name) {
+                let value = at + name.len();
+                return Some(format!(
+                    "{}{wider}{}",
+                    &def[..value],
+                    &def[end..]
+                ));
+            }
         }
-        None => format!(
-            "{}{option}, {}",
-            &def[..options],
-            &def[options..]
-        ),
     }
+    Some(format!("{}{option}, {}", &def[..options], &def[options..]))
+}
+
+/// Per byte of `def`, whether it is outside `"..."` and `'...'`
+/// (a doubled quote inside one escapes it); the quotes are inside.
+fn outside_quotes(def: &str) -> Vec<bool> {
+    let bytes = def.as_bytes();
+    let mut out = vec![true; bytes.len()];
+    let mut i = 0;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q != b'"' && q != b'\'' {
+            i += 1;
+            continue;
+        }
+        out[i] = false;
+        i += 1;
+        while i < bytes.len() {
+            out[i] = false;
+            if bytes[i] == q {
+                if bytes.get(i + 1) == Some(&q) {
+                    out[i + 1] = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The option's value, as `CREATE INDEX .. WITH (precision = ..)`
@@ -652,7 +707,8 @@ mod tests {
     /// The option is found quoted or not, first, between or last,
     /// with a quoted value, and before a `WHERE` or tablespace;
     /// without one (reset since the build) it is added, to the
-    /// options or in a `WITH` of its own.
+    /// options or in a `WITH` of its own. Quoted names and values
+    /// that look like the structure are left alone.
     #[test]
     fn with_precision_sets_the_option_alone() {
         let head = "CREATE INDEX i ON public.t USING cubelet (v \
@@ -686,16 +742,67 @@ mod tests {
                 " TABLESPACE x WHERE (n)",
                 " WITH (\"precision\"=f16) TABLESPACE x WHERE (n)",
             ),
+            (
+                " WITH (calibration_queries='a, precision=b', \
+                 \"precision\"=f8unit)",
+                " WITH (calibration_queries='a, precision=b', \
+                 \"precision\"=f16)",
+            ),
+            (
+                " WITH (calibration_queries='it''s, \
+                 \"precision\"=x')",
+                " WITH (\"precision\"=f16, \
+                 calibration_queries='it''s, \"precision\"=x')",
+            ),
         ] {
             assert_eq!(
                 with_precision(
                     &format!("{head}{rest}"),
                     Precision::F16
                 ),
-                format!("{head}{want}"),
+                Some(format!("{head}{want}")),
                 "{rest}"
             );
         }
+        // Names that look like the structure.
+        for (def, want) in [
+            (
+                "CREATE INDEX \"i WHERE x\" ON public.t USING \
+                 cubelet (v public.vector_l2_ops) WITH \
+                 (\"precision\"=f8unit)",
+                "CREATE INDEX \"i WHERE x\" ON public.t USING \
+                 cubelet (v public.vector_l2_ops) WITH \
+                 (\"precision\"=f16)",
+            ),
+            (
+                "CREATE INDEX i ON public.\"t WITH (a\" USING \
+                 cubelet (v public.vector_l2_ops)",
+                "CREATE INDEX i ON public.\"t WITH (a\" USING \
+                 cubelet (v public.vector_l2_ops) WITH \
+                 (\"precision\"=f16)",
+            ),
+            (
+                "CREATE INDEX \"a \"\" TABLESPACE b\" ON public.t \
+                 USING cubelet (v public.vector_l2_ops)",
+                "CREATE INDEX \"a \"\" TABLESPACE b\" ON public.t \
+                 USING cubelet (v public.vector_l2_ops) WITH \
+                 (\"precision\"=f16)",
+            ),
+        ] {
+            assert_eq!(
+                with_precision(def, Precision::F16).as_deref(),
+                Some(want),
+                "{def}"
+            );
+        }
+        // Two option lists: not a definition this reads.
+        assert_eq!(
+            with_precision(
+                &format!("{head} WITH (a=1) WITH (b=2)"),
+                Precision::F16
+            ),
+            None
+        );
     }
 
     #[test]

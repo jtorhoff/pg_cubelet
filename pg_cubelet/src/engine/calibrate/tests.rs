@@ -2047,7 +2047,7 @@ fn crowded_candidates_read_every_row() {
         &[Metric::L2],
         Some(ReadAll::Crowded {
             cap: 1 << 16,
-            round: 1,
+            round: Round::First,
         }),
     );
 }
@@ -2086,7 +2086,7 @@ fn a_crowded_second_round_reads_every_row() {
         &[Metric::L2],
         Some(ReadAll::Crowded {
             cap: 1 << 16,
-            round: 2,
+            round: Round::Second,
         }),
     );
 }
@@ -2141,7 +2141,8 @@ fn the_engine_leaves_out_gone_rows() {
 
 /// The candidate pass keeps the same rows fed in any batches, at
 /// any worker count, and past its cap gives up rather than keep
-/// fewer: every cap gives all the rows or none.
+/// fewer: every cap gives all the rows or none, the same at every
+/// worker count.
 #[test]
 fn candidates_do_not_depend_on_the_batching() {
     let mut rng = SplitMix64::new(23);
@@ -2183,14 +2184,20 @@ fn candidates_do_not_depend_on_the_batching() {
     }
     let held: usize = whole.iter().map(|(_, rows)| rows.len()).sum();
     assert!(held > 8 * TOP_K);
-    // Caps between the final count and the scan's peak included.
+    // Caps between the final count and the scan's peak included:
+    // all rows or none, and the same at every worker count.
     for cap in [held / 2, held, held + 1, 2 * held, 4 * held, 30_000]
     {
-        for workers in [1, 2] {
-            for chunk in [refs.len(), 700] {
-                let got = run(chunk, workers, cap);
-                assert!(
-                    got.as_ref().is_none_or(|got| *got == whole),
+        for chunk in [refs.len(), 700] {
+            let one = run(chunk, 1, cap);
+            assert!(
+                one.as_ref().is_none_or(|got| *got == whole),
+                "cap {cap}, {chunk} a batch"
+            );
+            for workers in [2, 3, 8] {
+                assert_eq!(
+                    run(chunk, workers, cap),
+                    one,
                     "cap {cap}, {workers} workers, {chunk} a batch"
                 );
             }
@@ -2256,8 +2263,8 @@ fn inner_product_slack_covers_cancelling_rows() {
 }
 
 /// With the low rows dead, the sample's replacements are drawn from
-/// the rest uniformly, not from its start: the newest third of the
-/// live rows gets its share of the sample.
+/// the rest uniformly, not from its start: the 1,200 newest rows,
+/// nearly half the live ones, get their share of the sample.
 #[test]
 fn dead_sample_rows_are_replaced_uniformly() {
     let (rows, want) = (4_200, 84);
@@ -2273,10 +2280,10 @@ fn dead_sample_rows_are_replaced_uniformly() {
             gone: &gone,
         },
         &|| {},
-    );
+    )
+    .expect("live rows enough");
     assert_eq!(drawn.held.len(), want);
-    assert!(drawn.gone.iter().all(|r| *r < 1_680));
-    assert_eq!(drawn.tried, want + drawn.gone.len());
+    assert!(drawn.gone.is_sorted());
     // 1,200 of the 2,520 live rows are past 3,000: about 40 of 84.
     let newest =
         drawn.held.iter().filter(|(r, _)| *r >= 3_000).count();
@@ -2291,7 +2298,8 @@ fn dead_sample_rows_are_replaced_uniformly() {
             gone: &gone,
         },
         &|| {},
-    );
+    )
+    .expect("live rows enough");
     let rows_of = |d: &LiveSample| -> Vec<u32> {
         d.held.iter().map(|(r, _)| *r).collect()
     };
@@ -2299,7 +2307,8 @@ fn dead_sample_rows_are_replaced_uniformly() {
 }
 
 /// With nearly every row dead the build tries 16 times the sample,
-/// finds too few live ones, and says how many of how many.
+/// checking for a cancel every 256 rows, finds too few live ones,
+/// and says how many of how many.
 #[test]
 fn a_mostly_dead_table_is_not_calibrated() {
     let f = mixture_fixture(16, 1_000, 10, Metric::L2);
@@ -2320,6 +2329,7 @@ fn a_mostly_dead_table_is_not_calibrated() {
     // Every row but every 50th.
     let gone: Vec<u32> = (0..1_000).filter(|r| r % 50 != 0).collect();
     let (_, rounding) = held_copy(&f.vectors, Held::FP32);
+    let interrupts = std::cell::Cell::new(0);
     let got = calibrate(
         &built,
         &refs,
@@ -2328,7 +2338,7 @@ fn a_mostly_dead_table_is_not_calibrated() {
             pinned_pool: None,
             workers: 1,
         },
-        &|| {},
+        &|| interrupts.set(interrupts.get() + 1),
         Some(Exact {
             rows: &mut VecRows {
                 rows: &f.vectors,
@@ -2343,6 +2353,10 @@ fn a_mostly_dead_table_is_not_calibrated() {
         Err(Skipped::Dead { live, tried: t }) => {
             assert_eq!(t, tried);
             assert!(live < MIN_SAMPLES && live > 0, "{live} live");
+            assert_eq!(
+                interrupts.get(),
+                tried / SAMPLE_INTERRUPT_ROWS
+            );
         }
         other => panic!("{:?}", other.map(|o| o.samples)),
     }
