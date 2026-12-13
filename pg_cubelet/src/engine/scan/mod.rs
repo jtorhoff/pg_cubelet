@@ -214,6 +214,7 @@ impl<'a> Scan<'a> {
                 index: Index::from_raw((*scan).indexRelation),
                 heap: Heap::from_raw(
                     (*scan).heapRelation,
+                    (*(*scan).indexRelation).rd_id,
                     (*scan).xs_snapshot,
                 ),
                 keys: if nkeys == 0 {
@@ -274,16 +275,28 @@ impl<'a> Scan<'a> {
     fn query(&self) -> Option<Vec<f32>> {
         (self.order_by.sk_flags & pg_sys::SK_ISNULL as i32 == 0).then(
             || {
-                // SAFETY: the opclass's ordering operator takes a
-                // `vector`.
+                let half =
+                    crate::vector::indexes_halfvec(self.index.oid());
+                // SAFETY: the opclass's ordering operator takes the
+                // index's column type, `half` says which.
                 unsafe {
-                    crate::vector::parse(self.order_by.sk_argument)
+                    crate::vector::parse(
+                        self.order_by.sk_argument,
+                        half,
+                    )
                 }
                 .unwrap_or_else(|malformed| {
+                    let ty = if half {
+                        "halfvec"
+                    } else {
+                        "vector"
+                    };
                     malformed.raise(
                         "the query vector",
-                        "pass the query as a vector, e.g. \
-                         '[1,2,3]'::vector",
+                        format!(
+                            "pass the query as a {ty}, e.g. \
+                             '[1,2,3]'::{ty}"
+                        ),
                     )
                 })
             },

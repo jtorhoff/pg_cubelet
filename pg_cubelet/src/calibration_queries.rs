@@ -827,6 +827,8 @@ fn read(
     seed: u64,
     limit: usize,
 ) -> Result<Drawn, Problem> {
+    let half = crate::pg::type_name(indexed_type).as_deref()
+        == Some("halfvec");
     let col = quote_identifier(column);
     let sql = format!(
         r#"
@@ -884,10 +886,11 @@ fn read(
             ) else {
                 continue;
             };
-            // SAFETY: a non-NULL value of the indexed column's type,
-            // `vector` (checked above).
-            let vector = match unsafe { crate::vector::parse(datum) }
-            {
+            // SAFETY: a non-NULL value of the indexed column's type
+            // (checked above), `half` says which.
+            let vector = match unsafe {
+                crate::vector::parse(datum, half)
+            } {
                 Ok(vector) => vector,
                 Err(malformed) => {
                     // Its dimension may match: the draw's own hash

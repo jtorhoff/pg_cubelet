@@ -1,7 +1,8 @@
 //! pgvector's `vector` and `halfvec` datums: a varlena whose
 //! payload is an `int16` dimension, an unused `int16`, then that many
 //! `f32`s (`vector`) or IEEE 754-2008 binary16 halves (`halfvec`).
-//! The payload's length tells them apart; a half is read as the
+//! The caller says which its column is ([`indexes_halfvec`]), and
+//! the payload's length must agree; a half is read as the
 //! `f32` it equals ([`halves::f16_to_f32`]), as pgvector's own
 //! `halfvec` distances do.
 
@@ -87,12 +88,20 @@ impl Malformed {
     }
 }
 
-/// The components of a `vector` or `halfvec` payload. pgvector
-/// writes `1..=16000` dimensions and exactly that many components; a
-/// dimension the length does not hold would read past the
-/// allocation.
+/// Whether index `index`'s vector column (its first) is a `halfvec`:
+/// what [`parse`] and [`with_components`] take.
+pub(crate) fn indexes_halfvec(index: pg_sys::Oid) -> bool {
+    crate::pg::type_name(crate::pg::column_type(index, 1)).as_deref()
+        == Some("halfvec")
+}
+
+/// The components of a `vector` payload, or a `halfvec` one for
+/// `half`. pgvector writes `1..=16000` dimensions and exactly that
+/// many components; a dimension the length does not hold would read
+/// past the allocation, and the other type's length is corrupt.
 fn components_of(
-    payload: &[u8]
+    payload: &[u8],
+    half: bool,
 ) -> Result<Components<'_>, Malformed> {
     let Some(header) = payload.get(..COMPONENTS_AT) else {
         return Err(Malformed(format!(
@@ -102,27 +111,32 @@ fn components_of(
     };
     let dim = i16::from_ne_bytes([header[0], header[1]]);
     let bytes = &payload[COMPONENTS_AT..];
-    let half = match usize::try_from(dim) {
-        Ok(d) if d > 0 && bytes.len() == d * 4 => false,
-        Ok(d) if d > 0 && bytes.len() == d * 2 => true,
-        _ => {
-            return Err(Malformed(format!(
-                "dimension {dim} in {} payload bytes",
-                payload.len()
-            )));
-        }
+    let width = if half {
+        2
+    } else {
+        4
     };
-    Ok(Components { bytes, half })
+    match usize::try_from(dim) {
+        Ok(d) if d > 0 && bytes.len() == d * width => {
+            Ok(Components { bytes, half })
+        }
+        _ => Err(Malformed(format!(
+            "dimension {dim} in {} payload bytes",
+            payload.len()
+        ))),
+    }
 }
 
-/// Runs `f` on the components of `d`, detoasted; a copy detoasting
-/// made is freed after `f` returns. The caller raises a
+/// Runs `f` on the components of `d`, a `halfvec` for `half`
+/// ([`indexes_halfvec`]), else a `vector`, detoasted; a copy
+/// detoasting made is freed after `f` returns. The caller raises a
 /// [`Malformed`] with a hint naming where the value came from.
 ///
 /// # Safety
 /// `d` must be a non-NULL datum of a varlena type.
 pub(crate) unsafe fn with_components<R>(
     d: pg_sys::Datum,
+    half: bool,
     f: impl FnOnce(Components<'_>) -> R,
 ) -> Result<R, Malformed> {
     let orig = d.cast_mut_ptr::<pg_sys::varlena>();
@@ -132,7 +146,7 @@ pub(crate) unsafe fn with_components<R>(
     unsafe {
         let v = pg_sys::pg_detoast_datum(orig);
         let payload = pgrx::varlena::varlena_to_byte_slice(v);
-        let result = components_of(payload).map(f);
+        let result = components_of(payload, half).map(f);
         if !std::ptr::eq(v, orig) {
             pg_sys::pfree(v.cast());
         }
@@ -140,15 +154,18 @@ pub(crate) unsafe fn with_components<R>(
     }
 }
 
-/// The components of `d`.
+/// The components of `d`, a `halfvec` for `half`.
 ///
 /// # Safety
 /// As [`with_components`].
 pub(crate) unsafe fn parse(
-    d: pg_sys::Datum
+    d: pg_sys::Datum,
+    half: bool,
 ) -> Result<Vec<f32>, Malformed> {
     // SAFETY: the caller's.
-    unsafe { with_components(d, |components| components.to_vec()) }
+    unsafe {
+        with_components(d, half, |components| components.to_vec())
+    }
 }
 
 #[cfg(test)]
@@ -170,7 +187,7 @@ mod tests {
     #[test]
     fn a_well_formed_payload_yields_its_components() {
         let bytes = payload(3, &[1.0, -2.0, 0.5]);
-        let components = components_of(&bytes).unwrap();
+        let components = components_of(&bytes, false).unwrap();
         assert_eq!(components.dim(), 3);
         assert_eq!(components.to_vec(), [1.0, -2.0, 0.5]);
     }
@@ -185,12 +202,20 @@ mod tests {
             vec![3, 0],
             vec![],
         ] {
-            assert!(components_of(&bytes).is_err(), "{bytes:?}");
+            for half in [false, true] {
+                assert!(
+                    components_of(&bytes, half).is_err(),
+                    "{bytes:?}"
+                );
+            }
         }
-        // Neither 4 nor 2 bytes a component.
-        let mut odd = payload(4, &[]);
-        odd.extend([0; 12]);
-        assert!(components_of(&odd).is_err());
+        // 12 bytes: three `f32`s or six halves, not the other.
+        let three = payload(3, &[1.0, 2.0, 3.0]);
+        let mut six = payload(6, &[]);
+        six.extend([0; 12]);
+        assert!(components_of(&three, true).is_err());
+        assert!(components_of(&six, false).is_err());
+        assert_eq!(components_of(&six, true).unwrap().dim(), 6);
     }
 
     #[test]
@@ -201,7 +226,7 @@ mod tests {
         for h in [0x3c00u16, 0xc000, 0x7bff, 0x0001] {
             bytes.extend(h.to_ne_bytes());
         }
-        let components = components_of(&bytes).unwrap();
+        let components = components_of(&bytes, true).unwrap();
         assert_eq!(components.dim(), 4);
         assert_eq!(
             components.to_vec(),

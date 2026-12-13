@@ -119,7 +119,7 @@ fn a_halfvec_datum_reads_as_pgvector_casts_it() {
             .expect("not NULL");
         // SAFETY: a halfvec datum, a varlena, live in this SPI
         // connection.
-        let read = unsafe { crate::vector::parse(half) }
+        let read = unsafe { crate::vector::parse(half, true) }
             .expect("a halfvec parses");
         assert_eq!(read.len(), 11);
         for (got, want) in read.iter().zip(&cast) {
@@ -232,6 +232,27 @@ fn a_vector_opclass_on_a_halfvec_column_is_refused() {
         message.contains("does not accept data type halfvec"),
         "{message}"
     );
+}
+
+/// `cubelet.create_index` on a `halfvec` column whose opclass is
+/// missing (pgvector gained `halfvec` but the install failed) names
+/// the remedy.
+#[pg_test]
+fn create_index_names_the_install_when_a_halfvec_opclass_is_missing()
+{
+    install_am_opclasses();
+    let table = "halfvec_no_opclass";
+    halfvec_table(table, 8, 50);
+    run_sql(
+        "ALTER EXTENSION pg_cubelet DROP OPERATOR CLASS \
+         halfvec_l2_ops USING cubelet",
+    );
+    run_sql("DROP OPERATOR CLASS halfvec_l2_ops USING cubelet");
+    let error = sql_error(&format!(
+        "SELECT cubelet.create_index('{table}', 'h', 'l2')"
+    ));
+    assert_sql_error(&error, "42704", &["halfvec_l2_ops"]);
+    assert_sql_hint(&error, "cubelet._install_opclasses()");
 }
 
 /// A build holds a halfvec column's rows as halves, in memory and

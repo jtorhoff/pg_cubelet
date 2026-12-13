@@ -194,7 +194,7 @@ pub(crate) fn halfvec_type(ns: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn opclass_exists(name: &str) -> bool {
+pub(crate) fn opclass_exists(name: &str) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
             SELECT EXISTS (

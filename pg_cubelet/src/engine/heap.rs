@@ -8,8 +8,10 @@
 //!
 //! The column readers take attribute numbers from the metapage, which
 //! the build checked against the table: the vector column is a
-//! pgvector `vector`, the filter column of its [`FilterKind`]. A
-//! column's type cannot change under an index without rebuilding it.
+//! pgvector `vector` or `halfvec` (the index's own column type,
+//! [`crate::vector::indexes_halfvec`]), the filter column of its
+//! [`FilterKind`]. A column's type cannot change under an index
+//! without rebuilding it.
 
 use std::marker::PhantomData;
 
@@ -17,24 +19,28 @@ use pgrx::pg_sys;
 
 use super::filter::FilterKind;
 
-/// The indexed table and the scan's snapshot, for `'scan`.
+/// The indexed table, the index's OID and the scan's snapshot, for
+/// `'scan`.
 #[derive(Clone, Copy)]
 pub(crate) struct Heap<'scan> {
     rel: pg_sys::Relation,
+    index: pg_sys::Oid,
     snapshot: pg_sys::Snapshot,
     _scan: PhantomData<&'scan pg_sys::RelationData>,
 }
 
 impl<'scan> Heap<'scan> {
     /// # Safety
-    /// `rel` is the open, locked table a `cubelet` index is on, and
-    /// `snapshot` a registered snapshot, both for `'scan`.
+    /// `rel` is the open, locked table `cubelet` index `index` is
+    /// on, and `snapshot` a registered snapshot, both for `'scan`.
     pub(crate) unsafe fn from_raw(
         rel: pg_sys::Relation,
+        index: pg_sys::Oid,
         snapshot: pg_sys::Snapshot,
     ) -> Self {
         Heap {
             rel,
+            index,
             snapshot,
             _scan: PhantomData,
         }
@@ -61,6 +67,7 @@ impl<'scan> Heap<'scan> {
             );
             Fetch {
                 heap: self,
+                half: crate::vector::indexes_halfvec(self.index),
                 fetch,
                 slot: pg_sys::table_slot_create(
                     self.rel,
@@ -91,6 +98,7 @@ impl<'scan> Heap<'scan> {
             SeqScan {
                 scan,
                 table: (*self.rel).rd_id,
+                half: crate::vector::indexes_halfvec(self.index),
                 vector_attnum,
                 filter,
                 slot: pg_sys::table_slot_create(
@@ -106,6 +114,8 @@ impl<'scan> Heap<'scan> {
 /// Rows of a [`Heap`] by TID: an index fetch and its slot.
 pub(crate) struct Fetch<'scan> {
     heap: Heap<'scan>,
+    /// The vector column is a `halfvec`.
+    half: bool,
     fetch: *mut pg_sys::IndexFetchTableData,
     slot: *mut pg_sys::TupleTableSlot,
     _local: PhantomData<*const ()>,
@@ -149,9 +159,12 @@ impl Fetch<'_> {
             if isnull {
                 return false;
             }
-            crate::vector::with_components(datum, |components| {
-                if components.dim() != out.len() {
-                    self.bad_row(found_tid, |row| {
+            crate::vector::with_components(
+                datum,
+                self.half,
+                |components| {
+                    if components.dim() != out.len() {
+                        self.bad_row(found_tid, |row| {
                         format!(
                             "pg_cubelet: {row} has vector dimension \
                              {}, the index {}",
@@ -159,9 +172,10 @@ impl Fetch<'_> {
                             out.len()
                         )
                     });
-                }
-                components.copy_to(out);
-            })
+                    }
+                    components.copy_to(out);
+                },
+            )
             .unwrap_or_else(|malformed| {
                 self.bad_row(found_tid, |row| {
                     format!(
@@ -218,6 +232,7 @@ impl Drop for Fetch<'_> {
 pub(crate) struct SeqScan<'scan> {
     scan: pg_sys::TableScanDesc,
     table: pg_sys::Oid,
+    half: bool,
     vector_attnum: i16,
     filter: Option<(i16, FilterKind)>,
     slot: *mut pg_sys::TupleTableSlot,
@@ -266,6 +281,7 @@ impl SeqScan<'_> {
                 &values,
                 &isnull,
                 self.filter.map(|(_, kind)| kind),
+                self.half,
             )
         })
     }
@@ -294,6 +310,7 @@ pub(crate) struct IndexRow<'a> {
     values: [pg_sys::Datum; 2],
     isnull: [bool; 2],
     filter: Option<FilterKind>,
+    half: bool,
     _row: PhantomData<&'a ()>,
 }
 
@@ -302,14 +319,16 @@ impl IndexRow<'_> {
     /// `filter` (never `Some(FilterKind::None)`), the filter column.
     ///
     /// # Safety
-    /// A non-NULL `values[0]` is a `vector` Datum and a non-NULL
-    /// `values[1]` one of `filter`'s type, both valid for `'a`.
+    /// A non-NULL `values[0]` is a `halfvec` Datum for `half`, else a
+    /// `vector` one, and a non-NULL `values[1]` one of `filter`'s
+    /// type, both valid for `'a`.
     pub(crate) unsafe fn from_raw(
         table: pg_sys::Oid,
         tid: pg_sys::ItemPointerData,
         values: &[pg_sys::Datum],
         isnull: &[bool],
         filter: Option<FilterKind>,
+        half: bool,
     ) -> Self {
         let columns = if filter.is_some() {
             2
@@ -331,6 +350,7 @@ impl IndexRow<'_> {
             values: [pg_sys::Datum::null(); 2],
             isnull: [true; 2],
             filter,
+            half,
             _row: PhantomData,
         };
         row.values[..columns].copy_from_slice(&values[..columns]);
@@ -357,8 +377,8 @@ impl IndexRow<'_> {
         malformed: impl FnOnce(crate::vector::Malformed) -> !,
     ) -> Option<Vec<f32>> {
         (!self.isnull[0]).then(|| {
-            // SAFETY: a `vector` Datum (`from_raw`).
-            unsafe { crate::vector::parse(self.values[0]) }
+            // SAFETY: a Datum of the type `half` says (`from_raw`).
+            unsafe { crate::vector::parse(self.values[0], self.half) }
                 .unwrap_or_else(|m| malformed(m))
         })
     }
@@ -405,13 +425,15 @@ type EachRow<'a> = &'a mut dyn FnMut(IndexRow<'_>);
 ///
 /// # Safety
 /// `heap`, `index` and `info` are what Postgres handed `ambuild`,
-/// and `filter` the kind of the index's filter column, if any
+/// `filter` the kind of the index's filter column, if any, and
+/// `half` whether its vector column is a `halfvec`
 /// (`build_checks::check`).
 pub(crate) unsafe fn build_scan(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
     info: *mut pg_sys::IndexInfo,
     filter: Option<FilterKind>,
+    half: bool,
     mut each: impl FnMut(IndexRow<'_>),
 ) {
     struct State<'a> {
@@ -419,6 +441,7 @@ pub(crate) unsafe fn build_scan(
         table: pg_sys::Oid,
         columns: usize,
         filter: Option<FilterKind>,
+        half: bool,
     }
 
     #[pgrx::pg_guard]
@@ -441,6 +464,7 @@ pub(crate) unsafe fn build_scan(
                 std::slice::from_raw_parts(values, state.columns),
                 std::slice::from_raw_parts(isnull, state.columns),
                 state.filter,
+                state.half,
             ));
         }
     }
@@ -452,6 +476,7 @@ pub(crate) unsafe fn build_scan(
             table: (*heap).rd_id,
             columns: (*info).ii_NumIndexAttrs as usize,
             filter,
+            half,
         };
         pg_sys::table_index_build_scan(
             heap,

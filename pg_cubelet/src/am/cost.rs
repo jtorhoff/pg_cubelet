@@ -105,12 +105,13 @@ pub(super) enum Priced {
 }
 
 /// Bytes per component of `index`'s column: 2 for `halfvec`, else
-/// 4 (`vector`). The index's attribute has the opclass's type.
+/// 4 (`vector`).
 fn indexed_component_bytes(index: pg_sys::Oid) -> u32 {
-    crate::pg::type_name(crate::pg::column_type(index, 1))
-        .as_deref()
-        .and_then(crate::build_checks::component_bytes)
-        .unwrap_or(4) as u32
+    if crate::vector::indexes_halfvec(index) {
+        2
+    } else {
+        4
+    }
 }
 
 /// Cost from `engine::cost`'s model: probed pages, scoring and the

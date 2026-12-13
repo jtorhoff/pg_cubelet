@@ -46,7 +46,11 @@ fn branchless_f16_to_f32(h: u16) -> f32 {
 /// The value binary16 `h` encodes, from IEEE 754-2008 3.6 in `f64`:
 /// the oracle.
 fn oracle(h: u16) -> f64 {
-    let sign = if h & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let sign = if h & 0x8000 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
     let exp = i32::from((h >> 10) & 0x1f);
     let frac = f64::from(h & 0x3ff);
     sign * match exp {
@@ -129,7 +133,8 @@ fn check(
         assert!(
             (want.is_nan() && got.is_nan())
                 || (f64::from(got) == want
-                    && got.is_sign_negative() == want.is_sign_negative()),
+                    && got.is_sign_negative()
+                        == want.is_sign_negative()),
             "{name}: {h:#06x} gave {got}, want {want}"
         );
     }
@@ -180,7 +185,12 @@ impl Rows {
         half: bool,
         rng: &mut Rng,
     ) -> Rows {
-        let len = dim * if half { 2 } else { 4 };
+        let len = dim
+            * if half {
+                2
+            } else {
+                4
+            };
         let stride = (PAYLOAD_AT + len).next_multiple_of(8);
         let mut buf = vec![0u8; stride * ROWS];
         for r in 0..ROWS {
@@ -191,7 +201,8 @@ impl Rows {
                     row[2 * c..][..2]
                         .copy_from_slice(&to_half(x).to_ne_bytes());
                 } else {
-                    row[4 * c..][..4].copy_from_slice(&x.to_ne_bytes());
+                    row[4 * c..][..4]
+                        .copy_from_slice(&x.to_ne_bytes());
                 }
             }
         }
@@ -214,7 +225,11 @@ fn time(
     trials: usize,
     mut convert: impl FnMut(usize),
 ) -> f64 {
-    let passes = if hot { ROWS * 8 } else { 8 };
+    let passes = if hot {
+        ROWS * 8
+    } else {
+        8
+    };
     let mut samples: Vec<f64> = (0..trials)
         .map(|_| {
             let start = Instant::now();
@@ -227,7 +242,11 @@ fn time(
                     }
                 }
             }
-            let n = if hot { passes } else { passes * ROWS };
+            let n = if hot {
+                passes
+            } else {
+                passes * ROWS
+            };
             start.elapsed().as_nanos() as f64 / n as f64
         })
         .collect();
@@ -278,7 +297,8 @@ fn check_encode(
     name: &str,
     encode: Encode,
 ) {
-    let xs: Vec<f32> = (0..=u16::MAX).map(halves::f16_to_f32).collect();
+    let xs: Vec<f32> =
+        (0..=u16::MAX).map(halves::f16_to_f32).collect();
     let mut out = vec![0u16; xs.len()];
     encode(&xs, &mut out);
     for (h, (&got, &x)) in out.iter().zip(&xs).enumerate() {
@@ -295,14 +315,21 @@ fn cpu_model() -> String {
         if let Some(line) =
             text.lines().find(|l| l.starts_with("model name"))
         {
-            return line.split(':').nth(1).unwrap_or("").trim().into();
+            return line
+                .split(':')
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .into();
         }
     }
     std::process::Command::new("sysctl")
         .args(["-n", "machdep.cpu.brand_string"])
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".into())
 }
@@ -338,7 +365,11 @@ fn main() {
             .position(|a| a == name)
             .and_then(|i| args.get(i + 1))
     };
-    let trials = if flag("--quick") { 3 } else { 9 };
+    let trials = if flag("--quick") {
+        3
+    } else {
+        9
+    };
     let dim: usize = value("--dim")
         .map_or(768, |v| v.parse().expect("--dim takes a number"));
     if let Some(cpu) = value("--cpu") {

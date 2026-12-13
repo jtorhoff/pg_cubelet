@@ -495,6 +495,7 @@ pub(crate) unsafe fn build_index(
             index,
             index_info,
             filter_kind,
+            half,
             |row| {
                 let Some(vector) = row.vector() else {
                     return;

@@ -317,9 +317,14 @@ impl SpilledRows {
         out: &mut [f32],
     ) {
         if self.half {
-            let mut halves = vec![0u16; out.len()];
-            read_exact(self.file, &mut halves);
-            Half::to_f32s(&halves, out);
+            // A stack scratch: a batch's halves would be a hidden
+            // allocation of up to half its `f32`s.
+            let mut halves = [0; 4096];
+            for part in out.chunks_mut(halves.len()) {
+                let halves = &mut halves[..part.len()];
+                read_exact(self.file, halves);
+                Half::to_f32s(halves, part);
+            }
         } else {
             read_exact(self.file, out);
         }
@@ -413,6 +418,10 @@ fn read_exact<T: Plain>(
     }
 }
 
+/// Runs `write`, a write to the build's file. The ERROR a full disk
+/// (53100) or `temp_file_limit` (53400) raises there comes out with
+/// its code and detail and a hint naming what to change; any other
+/// passes unchanged.
 fn guarded(write: impl FnOnce()) {
     PgTryBuilder::new(AssertUnwindSafe(write))
         .catch_when(PgSqlErrorCode::ERRCODE_DISK_FULL, spill_stopped)

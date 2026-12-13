@@ -128,6 +128,21 @@ pub(crate) fn create_index(
         .raise();
     }
     let opclass = opclass_for_metric(metric, &column_type);
+    if !crate::opclass::opclass_exists(opclass) {
+        SqlError::new(
+            PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT,
+            format!(
+                "cubelet.create_index: operator class {opclass} \
+                 for cubelet does not exist"
+            ),
+        )
+        .hint(
+            "run SELECT cubelet._install_opclasses() as a \
+             superuser; SELECT * FROM cubelet.doctor() lists what \
+             is missing",
+        )
+        .raise();
+    }
     if let Some(column) = filter_column {
         require_filter_column(relid, &display, &table_ident, column);
     }
