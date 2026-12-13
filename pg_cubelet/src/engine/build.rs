@@ -971,11 +971,11 @@ impl Assigned {
     }
 }
 
-/// One worker's share: `rows` assigned to their nearest centroid and
-/// encoded against it, with one [`EncodeScratch`] and one [`Code`]
-/// for the whole chunk. A cosine index encodes the unit vector (`x /
-/// |x|`); the assignment itself uses the stored vector, by
-/// [`Metric::partition`].
+/// One worker's share: `rows` assigned to their nearest centroid
+/// ([`KMeans::assign_rows`]) and encoded against it, with one
+/// [`EncodeScratch`] and one [`Code`] for the whole chunk. A cosine
+/// index encodes the unit vector (`x / |x|`); the assignment itself
+/// uses the stored vector, by [`Metric::partition`].
 fn assign_chunk(
     rows: &[&[f32]],
     km: &KMeans,
@@ -994,8 +994,9 @@ fn assign_chunk(
         rc: 0.0,
     };
     let mut unit = Vec::new();
-    for &row in rows {
-        let cluster = km.assign(row, metric);
+    let mut clusters = vec![0usize; rows.len()];
+    km.assign_rows(rows, metric, &mut clusters);
+    for (&row, &cluster) in rows.iter().zip(&clusters) {
         let x: &[f32] = if metric == Metric::Cosine {
             normalise_into(row, &mut unit);
             &unit
