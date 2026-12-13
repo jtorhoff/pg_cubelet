@@ -1,6 +1,6 @@
 //! Standalone kernel microbench. `cargo run --release -- [--cpu N]
 //! [--quick]` prints Markdown. A: Hamming over 1,024-bit sketches as
-//! the 0.9.0 release (before the fork's rename) scanned them, through
+//! `pinegres` 0.9.0 (pg_pinecone's predecessor) scanned them, through
 //! a frozen copy of its dispatch. B: 1-bit code x 4-bit query planes
 //! at 768-d (scalar, AVX2, AVX-512; record-major and 64-code blocks).
 //! C: read roofline and a core-frequency probe. Every variant is
@@ -157,7 +157,7 @@ fn measure<F: FnMut() -> u64>(
     }
 }
 
-/// A frozen copy of the 0.9.0 release's Hamming dispatch, kept as a
+/// A frozen copy of `pinegres` 0.9.0's Hamming dispatch, kept as a
 /// baseline: not pg_cubelet's current code, which this crate's other
 /// bins include from `pg_cubelet/src`.
 mod historic {
