@@ -337,8 +337,13 @@ impl Kernel {
     pub(crate) const ALL: &'static [Kernel] = &[Kernel::Scalar];
 
     pub(crate) fn best() -> Kernel {
-        static BEST: OnceLock<Kernel> = OnceLock::new();
-        *BEST.get_or_init(detect)
+        detected().0
+    }
+
+    /// The paths [`best`](Self::best) skipped for disagreeing with
+    /// the scalar one on their check (none on healthy hardware).
+    pub(crate) fn rejected() -> &'static [Kernel] {
+        &detected().1
     }
 
     fn agrees_with_scalar(self) -> bool {
@@ -375,6 +380,19 @@ impl Kernel {
             Kernel::Avx512 => "avx512f",
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => "neon",
+        }
+    }
+
+    /// The path's name, as `cubelet.doctor()` shows it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Kernel::Scalar => "scalar",
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => "AVX2 + FMA",
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => "AVX-512",
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => "NEON",
         }
     }
 
@@ -525,21 +543,30 @@ impl Kernel {
     }
 }
 
-fn detect() -> Kernel {
+/// The best kernel, and the ones skipped, resolved once per process.
+fn detected() -> &'static (Kernel, Vec<Kernel>) {
+    static DETECTED: OnceLock<(Kernel, Vec<Kernel>)> =
+        OnceLock::new();
+    DETECTED.get_or_init(detect)
+}
+
+fn detect() -> (Kernel, Vec<Kernel>) {
+    let mut rejected = Vec::new();
     for &kernel in Kernel::ALL.iter().rev() {
         if !kernel.preferred() {
             continue;
         }
         if kernel.agrees_with_scalar() {
-            return kernel;
+            return (kernel, rejected);
         }
         eprintln!(
             "pg_cubelet: distance kernel {} disagrees with the \
              scalar path, not using it",
             kernel.name()
         );
+        rejected.push(kernel);
     }
-    Kernel::Scalar
+    (Kernel::Scalar, rejected)
 }
 
 #[inline(always)]

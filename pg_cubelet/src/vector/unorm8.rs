@@ -90,12 +90,16 @@ pub(crate) fn unorm8_to_f32s(
 
 /// The CPU's f8unit conversion this build uses, if any.
 pub(crate) fn unorm8_cpu_path() -> Option<&'static str> {
-    cpu::available().then_some(cpu::NAME)
+    cpu::path()
 }
 
-/// NEON (little-endian aarch64, where it is the baseline), eight
-/// components a step: each takes steps of eight, as many as both
-/// sides hold, and returns how many it did.
+/// Whether this build has a CPU conversion for this CPU family (the
+/// CPU may still lack its features).
+pub(crate) const UNORM8_CPU_BUILT: bool = cpu::BUILT;
+
+/// NEON (the aarch64 baseline; little-endian only), eight components
+/// a step, as many steps as both sides hold; each returns the steps
+/// done.
 ///
 /// The encode rounds `p = 255 t` (`t = (x + 1) / 2`, as the scalar
 /// computes it) in `f32`, then corrects it to the nearest of the
@@ -109,10 +113,10 @@ pub(crate) fn unorm8_cpu_path() -> Option<&'static str> {
 mod cpu {
     use std::arch::aarch64::*;
 
-    pub(super) const NAME: &str = "NEON";
+    pub(super) const BUILT: bool = true;
 
-    pub(super) fn available() -> bool {
-        true
+    pub(super) fn path() -> Option<&'static str> {
+        Some("NEON")
     }
 
     pub(super) fn encode(
@@ -202,19 +206,23 @@ mod cpu {
     }
 }
 
-/// AVX2 and FMA, where detected, eight components a step: each takes
-/// steps of eight, as many as both sides hold, and returns how many
-/// it did. The encode is the NEON one's (see there).
+/// AVX2 and FMA, where detected, eight components a step, as many
+/// steps as both sides hold; each returns the steps done. The encode
+/// is the NEON one's (see there).
 #[cfg(target_arch = "x86_64")]
 mod cpu {
     use std::arch::x86_64::*;
 
-    pub(super) const NAME: &str = "AVX2 + FMA";
+    pub(super) const BUILT: bool = true;
 
     /// Whether this CPU has the path: AVX2 and FMA.
-    pub(super) fn available() -> bool {
+    fn available() -> bool {
         is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("fma")
+    }
+
+    pub(super) fn path() -> Option<&'static str> {
+        available().then_some("AVX2 + FMA")
     }
 
     pub(super) fn encode(
@@ -337,10 +345,10 @@ mod cpu {
     target_arch = "x86_64"
 )))]
 mod cpu {
-    pub(super) const NAME: &str = "none";
+    pub(super) const BUILT: bool = false;
 
-    pub(super) fn available() -> bool {
-        false
+    pub(super) fn path() -> Option<&'static str> {
+        None
     }
 
     pub(super) fn encode(
@@ -362,11 +370,12 @@ mod cpu {
 mod tests {
     use super::*;
 
-    /// Every `f32` within 64 ulps of a value whose `255 t` is a half,
-    /// where the `f32` product needs its correction, stepped by
-    /// `next_up` and `next_down` (so through `-0.0`, not past it):
-    /// about each of the 255 halves in turn, so neighbouring inputs
-    /// encode to neighbouring codes.
+    /// Every `f32` within 64 steps of `next_up` / `next_down` of a
+    /// value whose `255 t` is a half, where the `f32` product needs
+    /// its correction (across zero into negative subnormals, not into
+    /// the NaN patterns a bit offset reaches): around each of the 255
+    /// halves in turn, so neighbouring inputs encode to neighbouring
+    /// codes.
     fn ties() -> Vec<f32> {
         let mut xs = Vec::new();
         for k in 0..255u32 {
@@ -430,7 +439,7 @@ mod tests {
         ));
         if neon || std::env::var_os("CI").is_some() {
             assert!(
-                cpu::available(),
+                cpu::path().is_some(),
                 "no CPU path for f8unit here: the equivalence tests \
                  would compare the scalar code with itself"
             );
@@ -446,7 +455,7 @@ mod tests {
         let mut got = vec![0u8; xs.len()];
         let steps =
             cpu::encode(xs.as_chunks().0, got.as_chunks_mut().0);
-        if !cpu::available() {
+        if cpu::path().is_none() {
             assert_eq!(steps, 0);
             return;
         }
@@ -471,7 +480,7 @@ mod tests {
         let mut got = vec![0f32; bytes.len()];
         let steps =
             cpu::decode(bytes.as_chunks().0, got.as_chunks_mut().0);
-        if !cpu::available() {
+        if cpu::path().is_none() {
             assert_eq!(steps, 0);
             return;
         }
@@ -494,7 +503,7 @@ mod tests {
         let steps = cpu::encode(xs.as_chunks().0, &mut out);
         assert_eq!(
             steps,
-            if cpu::available() {
+            if cpu::path().is_some() {
                 2
             } else {
                 0
@@ -505,7 +514,7 @@ mod tests {
         let steps = cpu::decode(bytes.as_chunks().0, &mut back);
         assert_eq!(
             steps,
-            if cpu::available() {
+            if cpu::path().is_some() {
                 1
             } else {
                 0
@@ -514,30 +523,40 @@ mod tests {
     }
 
     /// Row by row, any length (the CPU's steps, then a scalar tail)
-    /// and any start, on inputs whose codes vary, the dispatched
-    /// encode and decode are the scalar ones.
+    /// and any start, on inputs whose codes change from one to the
+    /// next, corrections among them, the dispatched encode and decode
+    /// are the scalar ones.
     #[test]
     fn rows_of_any_length_match_the_scalar_code() {
-        // Around the halves of codes 100 to 102: every code there,
-        // the corrections among them.
-        let xs = &ties()[129 * 100..129 * 103];
-        let want = scalar(xs);
-        assert!(want.windows(2).any(|w| w[0] != w[1]));
+        // From the window of half `37 j mod 255` at offset `j mod
+        // 129`: each next input is about another half, so the codes
+        // differ from one to the next, and every offset (the
+        // corrected inputs among them) comes up.
+        let ties = ties();
+        let xs: Vec<f32> = (0..1_000)
+            .map(|j| ties[129 * (37 * j % 255) + j % 129])
+            .collect();
+        let want = scalar(&xs);
         for start in [0, 1, 3, 7, 64, 130] {
             for len in 0..=33 {
                 let row = &xs[start..start + len];
+                let codes = &want[start..start + len];
+                assert!(
+                    len < 2 || codes.windows(2).any(|w| w[0] != w[1]),
+                    "{start}+{len}: one code"
+                );
                 let mut out = vec![FP8Unit::ZERO; len];
                 f32s_to_unorm8(row, &mut out);
                 let got: Vec<u8> = out.iter().map(|b| b.0).collect();
-                assert_eq!(
-                    got,
-                    &want[start..start + len],
-                    "{start}+{len}"
-                );
+                assert_eq!(got, codes, "{start}+{len}");
                 let mut back = vec![0f32; len];
                 unorm8_to_f32s(&out, &mut back);
                 for (b, x) in out.iter().zip(&back) {
-                    assert_eq!(x.to_bits(), b.decode().to_bits());
+                    assert_eq!(
+                        x.to_bits(),
+                        b.decode().to_bits(),
+                        "{start}+{len}"
+                    );
                 }
             }
         }

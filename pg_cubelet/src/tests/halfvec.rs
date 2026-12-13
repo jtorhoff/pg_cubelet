@@ -1,15 +1,11 @@
 // ---- halfvec columns: halfvec_{cosine,l2,ip}_ops ----
 
-/// The ids of `table`'s `k` nearest rows to row `of`'s `column` by
-/// `op`: through the index (`exact = false`) or a seqscan.
-fn nearest_by(
-    table: &str,
-    column: &str,
-    op: &str,
-    of: i64,
-    k: usize,
+/// `f` under the settings that pick the path `nearest_by` scans
+/// with: the index (`exact = false`) or a seqscan, reset after.
+fn on_path<T>(
     exact: bool,
-) -> Vec<i64> {
+    f: impl FnOnce() -> T,
+) -> T {
     Spi::run(&format!(
         "SET enable_seqscan = {0}; SET cubelet.am_enabled = {1}",
         if exact {
@@ -24,32 +20,72 @@ fn nearest_by(
         },
     ))
     .expect("set the path");
-    let ids = Spi::connect(|client| {
-        client
-            .select(
-                &format!(
-                    r#"
-                        SELECT id
-                        FROM {table}
-                        ORDER BY
-                            {column} {op} (
-                                SELECT {column}
-                                FROM {table}
-                                WHERE id = {of}
-                            )
-                        LIMIT {k}
-                    "#
-                ),
-                None,
-                &[],
-            )
-            .expect("nearest query")
-            .map(|row| row.get::<i64>(1).unwrap().unwrap())
-            .collect()
-    });
+    let out = f();
     Spi::run("RESET enable_seqscan; RESET cubelet.am_enabled")
         .expect("reset the path");
-    ids
+    out
+}
+
+/// The query `nearest_by` runs.
+fn nearest_sql(
+    table: &str,
+    column: &str,
+    op: &str,
+    of: i64,
+    k: usize,
+) -> String {
+    format!(
+        r#"
+            SELECT id
+            FROM {table}
+            ORDER BY
+                {column} {op} (
+                    SELECT {column}
+                    FROM {table}
+                    WHERE id = {of}
+                )
+            LIMIT {k}
+        "#
+    )
+}
+
+/// The ids of `table`'s `k` nearest rows to row `of`'s `column` by
+/// `op`: through the index (`exact = false`) or a seqscan.
+fn nearest_by(
+    table: &str,
+    column: &str,
+    op: &str,
+    of: i64,
+    k: usize,
+    exact: bool,
+) -> Vec<i64> {
+    on_path(exact, || {
+        Spi::connect(|client| {
+            client
+                .select(
+                    &nearest_sql(table, column, op, of, k),
+                    None,
+                    &[],
+                )
+                .expect("nearest query")
+                .map(|row| row.get::<i64>(1).unwrap().unwrap())
+                .collect()
+        })
+    })
+}
+
+/// The `EXPLAIN` plan of the query `nearest_by` runs, on its path.
+fn nearest_plan(
+    table: &str,
+    column: &str,
+    op: &str,
+    of: i64,
+    k: usize,
+    exact: bool,
+) -> Vec<String> {
+    on_path(exact, || {
+        explain_lines(&nearest_sql(table, column, op, of, k))
+    })
 }
 
 /// `id`, `embedding vector(dim)` and `h halfvec(dim)` holding the

@@ -46,6 +46,23 @@ pub(crate) enum Isa {
     Neon,
 }
 
+impl Isa {
+    /// The path's name, as `cubelet.doctor()` shows it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Isa::Scalar => "scalar",
+            Isa::Avx2 => "AVX2",
+            Isa::Avx512 => "AVX-512",
+            Isa::Neon => "NEON",
+        }
+    }
+}
+
+/// Whether this build has SIMD scan paths for this CPU family (the
+/// CPU may still lack their features).
+pub(crate) const SIMD_BUILT: bool =
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
 /// Most records a page block holds (and `acc` values one block call
 /// returns).
 pub(crate) const BLOCK_MAX_LANES: usize = 64;

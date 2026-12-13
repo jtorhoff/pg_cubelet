@@ -12,8 +12,9 @@ pg_pinecone's history.
   candidates); measured recall matches an `f32` build. At the build and at inserts `f8unit` refuses a row that
   is not a unit vector, and `f16` a component past ±65504 (22003). The metapage records the precision, and
   `cubelet.index_calibration` shows it in a new `build_precision` column.
-- **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel and the `halfvec` and
-  `f8unit` conversions, with a `warn` when the CPU or VM hides the features a SIMD path needs.
+- **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances and the
+  `halfvec` and `f8unit` conversions, and whether the build's target CPU fixed them. It warns when a path fails its
+  check against the scalar one, or when the CPU or VM lacks the features (named) a path needs.
 - **`cubelet.build_parallelism`'s default is half the cores**, no longer capped at 8: larger machines build
   with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
   cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not

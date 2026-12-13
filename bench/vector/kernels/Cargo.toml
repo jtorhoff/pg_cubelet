@@ -7,6 +7,10 @@ default-run = "kernels"
 
 [workspace]
 
+# The pg_cubelet files the benches include name its `pg_test` feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("pg_test"))'] }
+
 [profile.release]
 opt-level = 3
 debug = false

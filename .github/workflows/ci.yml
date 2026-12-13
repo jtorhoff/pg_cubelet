@@ -25,9 +25,6 @@ jobs:
       - run: rustfmt --edition 2024 --check pg_cubelet/src/tests/*.rs
       # The bench crate is outside the workspace, so --all skips it.
       - run: cargo fmt --manifest-path bench/vector/kernels/Cargo.toml -- --check
-      # It includes pg_cubelet's own kernel files verbatim: a change
-      # that ties them to pgrx or the crate breaks the bench, not CI.
-      - run: cargo check --manifest-path bench/vector/kernels/Cargo.toml --bins
       # Clippy needs a pgrx environment ($PGRX_HOME) to compile the extension; it runs in pgrx-tests.
 
       # error!() (XX000) is for marked internal errors only; see docs/contributing.md#errors.
@@ -95,6 +92,10 @@ jobs:
       # The pg_test run also covers the test module.
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }} -- -D warnings
       - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }},pg_cubelet/pg_test -- -D warnings
+      # The benches that include pg_cubelet's kernel files verbatim, on
+      # both arches (the x86-only `kernels` bin aside): this catches a
+      # change that would break only them.
+      - run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bin unorm8 --bin halfvec_read --bin distance --bin kmeans --bin block_scan --bin and_popcount -- -D warnings
 
       # pg_cubelet/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
       # libpg_query 18.1.0 (built from its release tarball, checked against its sha256), which

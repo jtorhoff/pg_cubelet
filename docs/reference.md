@@ -337,7 +337,7 @@ format change:
 | `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of another format or page layout (or a block 0 this build does not know), offline until `REINDEX`; `warn`: an index locked by a running `REINDEX` or DDL, not checked |
 | `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down) while `cubelet.auto_maintain` is on and an index is scheduled |
 | `maintenance` | `cubelet.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table |
-| `cpu_paths` | the scan kernel and the `halfvec` and `f8unit` conversions this backend's CPU runs (`detail` names each) | `warn`: a scan path disagreed with the scalar one at startup and is not used, or the CPU (or VM) hides the features a SIMD path needs (AVX2, FMA, F16C on x86_64), so scans or builds take the slower scalar code; the answers are the same |
+| `cpu_paths` | the SIMD paths this backend runs: the scan kernel, the exact distances (rescore and k-means), and the `halfvec` and `f8unit` conversions, and whether they were chosen at runtime or fixed by the build's target CPU | `warn`: a path disagreed with the scalar one on its check in this backend and is not used (the next path serves), or the CPU (or VM) lacks the features a path needs (named: AVX, AVX2, FMA, F16C on x86_64), so that path takes the slower scalar code; the answers are the same either way. A library built for x86-64-v3, as the prebuilt x86_64 artifacts are, has its paths fixed at build time and cannot load on a CPU without AVX2 at all |
 
 The function runs as the caller and does not raise for what a role cannot see: that is a `warn`.
 

@@ -63,7 +63,34 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
         ]
     );
     for row in &rows {
+        // A dev machine without a path's features warns there; CI's
+        // runners have them all.
+        if row.0 == "cpu_paths" && std::env::var_os("CI").is_none() {
+            continue;
+        }
         assert_eq!(row.1, "ok", "{row:?}");
+    }
+}
+
+/// `cpu_paths` names the paths this backend runs.
+#[pg_test]
+fn doctor_names_the_cpu_paths() {
+    let (_, detail, _) = doctor_check(&doctor_rows(), "cpu_paths");
+    let scan = crate::engine::kernel::detect();
+    let distance = crate::engine::distance::Kernel::best();
+    for part in [
+        format!("scan: {}", scan.name()),
+        format!("distance: {}", distance.label()),
+        format!(
+            "halfvec conversion: {}",
+            crate::vector::halves_cpu_path().unwrap_or("scalar")
+        ),
+        format!(
+            "f8unit conversion: {}",
+            crate::vector::unorm8_cpu_path().unwrap_or("scalar")
+        ),
+    ] {
+        assert!(detail.contains(&part), "{part}: {detail}");
     }
 }
 
