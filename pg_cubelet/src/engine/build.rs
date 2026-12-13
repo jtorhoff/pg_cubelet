@@ -1016,6 +1016,22 @@ fn calibrate_defaults(
             &built, vectors, &settings, &interrupt, exact,
         ),
     };
+    // Dead rows go once this transaction, if a block, and older
+    // ones end: then VACUUM, and a rebuild calibrates on the rest.
+    let vacuum = || {
+        // SAFETY: plain backend state.
+        let block = unsafe { pg_sys::IsTransactionBlock() };
+        format!(
+            "{}VACUUM {}; {}",
+            if block {
+                "after COMMIT, once older transactions end: "
+            } else {
+                "once older transactions end: "
+            },
+            index.table_sql_name(),
+            crate::errors::reindex_hint(index)
+        )
+    };
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(calibrate::Skipped::Dead { live, tried }) => {
@@ -1030,25 +1046,25 @@ fn calibrate_defaults(
                 ),
                 pgrx::function_name!(),
             )
-            .set_hint(format!(
-                "once older transactions end: VACUUM {}; {}",
-                index.table_sql_name(),
-                crate::errors::reindex_hint(index)
-            ))
+            .set_hint(vacuum())
             .report(PgLogLevel::NOTICE);
             return None;
         }
-        Err(
-            calibrate::Skipped::Small | calibrate::Skipped::NoQueries,
-        ) => return None,
+        Err(calibrate::Skipped::NoQueries) => {
+            // internal: a draw holds at least `MIN_QUERIES`.
+            pgrx::error!("pg_cubelet: calibration_queries drew none")
+        }
+        Err(calibrate::Skipped::Small) => return None,
     };
     if let Some(why) = outcome.read_all {
         let why = match why {
-            calibrate::ReadAll::Crowded => {
-                "the rounded copy's candidates passed one per row"
-            }
+            calibrate::ReadAll::Crowded { cap, round } => format!(
+                "the rounded copy's candidates passed their cap of \
+                 {cap} across queries in round {round}"
+            ),
             calibrate::ReadAll::Unbounded => {
                 "a row's rounding has no bound (a near-zero vector)"
+                    .to_string()
             }
         };
         notice!(
@@ -1057,10 +1073,18 @@ fn calibrate_defaults(
         );
     }
     if outcome.gone > 0 {
-        debug1!(
-            "pg_cubelet: calibration left out {} dead rows",
-            outcome.gone
-        );
+        pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            format!(
+                "pg_cubelet: calibration left out {} dead rows \
+                 (updated or deleted, not yet vacuumed), which scans \
+                 still pass until VACUUM: recall may be lower",
+                outcome.gone
+            ),
+            pgrx::function_name!(),
+        )
+        .set_hint(vacuum())
+        .report(PgLogLevel::NOTICE);
     }
     let seconds = started.elapsed().as_secs_f64();
     let (target, n_lists) = (opts.target_recall, km.centroids.len());

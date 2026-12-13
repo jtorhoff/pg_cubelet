@@ -8,7 +8,7 @@
 //! what to change ([`guarded`]). Every form reads back the same
 //! rows, so a spilled build writes the same bytes.
 
-use std::panic::AssertUnwindSafe;
+use std::{ops::ControlFlow, panic::AssertUnwindSafe};
 
 use pgrx::{
     PgSqlErrorCode, PgTryBuilder, pg_sys, pg_sys::panic::CaughtError,
@@ -177,7 +177,7 @@ impl Rows for Spool {
     fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> bool,
+        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
     ) {
         match self {
             Spool::FP32(rows) => rows.batches_while(batch, f),
@@ -441,7 +441,7 @@ impl SpilledRows {
     fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> bool,
+        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
     ) {
         // `f` may push or read: seek to each batch's first row.
         converted_batches(

@@ -53,10 +53,11 @@ impl<'rel> Index<'rel> {
         created == unsafe { pg_sys::GetCurrentSubTransactionId() }
     }
 
-    /// Whether the index's table got new storage in the current
-    /// (sub)transaction: an `ALTER TABLE` rewriting it, or a
-    /// `TRUNCATE`.
-    pub(crate) fn table_rewritten_in_this_subxact(self) -> bool {
+    /// `f` of the index's table's relcache entry.
+    fn with_table<R>(
+        self,
+        f: impl FnOnce(pg_sys::Relation) -> R,
+    ) -> R {
         // SAFETY: an open index's `rd_index`; its table is open and
         // locked by whoever opened the index, so the relcache entry
         // is there, and is closed again.
@@ -71,11 +72,22 @@ impl<'rel> Index<'rel> {
                     self.oid().to_u32()
                 );
             }
-            let now = pg_sys::GetCurrentSubTransactionId();
-            let new = (*table).rd_newRelfilelocatorSubid == now;
+            let r = f(table);
             pg_sys::RelationClose(table);
-            new
+            r
         }
+    }
+
+    /// Whether the index's table got new storage in the current
+    /// (sub)transaction: an `ALTER TABLE` rewriting it, or a
+    /// `TRUNCATE`.
+    pub(crate) fn table_rewritten_in_this_subxact(self) -> bool {
+        // SAFETY: plain backend state; an open relation.
+        let now = unsafe { pg_sys::GetCurrentSubTransactionId() };
+        self.with_table(|table| {
+            // SAFETY: an open relation (`with_table`).
+            unsafe { (*table).rd_newRelfilelocatorSubid == now }
+        })
     }
 
     /// The OID of the index's table.
@@ -84,36 +96,36 @@ impl<'rel> Index<'rel> {
         unsafe { (*(*self.rel).rd_index).indrelid }
     }
 
-    /// The index's table's name for SQL, qualified unless its schema
-    /// is gone.
+    /// The index's table's schema-qualified name for SQL: the table
+    /// is open, so its schema is there.
     pub(crate) fn table_sql_name(self) -> String {
-        // SAFETY: the table's OID; both lookups give a palloc'd copy
-        // or NULL.
-        let (schema, name) = unsafe {
-            let copy = |p: *mut std::ffi::c_char| {
-                (!p.is_null()).then(|| {
-                    let s = std::ffi::CStr::from_ptr(p)
-                        .to_string_lossy()
-                        .into_owned();
-                    pg_sys::pfree(p.cast());
-                    s
-                })
-            };
-            let oid = self.table_oid();
-            (
-                copy(pg_sys::get_namespace_name(
-                    pg_sys::get_rel_namespace(oid),
-                )),
-                copy(pg_sys::get_rel_name(oid)),
-            )
-        };
-        let name = name.unwrap_or_default();
-        match schema {
-            Some(schema) => {
-                pgrx::spi::quote_qualified_identifier(schema, name)
+        let (schema, name) = self.with_table(|table| {
+            // SAFETY: an open relation's `rd_rel` and its
+            // NUL-terminated name; `get_namespace_name` gives a
+            // palloc'd copy, or NULL for a schema gone.
+            unsafe {
+                let rel = (*table).rd_rel;
+                let name = std::ffi::CStr::from_ptr(
+                    (*rel).relname.data.as_ptr(),
+                )
+                .to_string_lossy()
+                .into_owned();
+                let schema =
+                    pg_sys::get_namespace_name((*rel).relnamespace);
+                if schema.is_null() {
+                    // internal: the open table holds its schema.
+                    pgrx::error!(
+                        "pg_cubelet: no schema for table {name}"
+                    );
+                }
+                let copy = std::ffi::CStr::from_ptr(schema)
+                    .to_string_lossy()
+                    .into_owned();
+                pg_sys::pfree(schema.cast());
+                (copy, name)
             }
-            None => pgrx::spi::quote_identifier(name),
-        }
+        });
+        crate::errors::qualified(Some(&schema), &name)
     }
 
     /// The `CREATE INDEX` statement of the index, as

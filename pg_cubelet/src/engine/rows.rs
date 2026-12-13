@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::ops::ControlFlow;
+
 pub(crate) trait Rows {
     fn len(&self) -> usize;
 
@@ -17,11 +19,11 @@ pub(crate) trait Rows {
     );
 
     /// Consecutive batches of at most `batch` rows, in row order,
-    /// until `f` gives `false`.
+    /// until `f` breaks.
     fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> bool,
+        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
     );
 
     /// Every batch of [`batches_while`](Self::batches_while).
@@ -32,7 +34,7 @@ pub(crate) trait Rows {
     ) {
         self.batches_while(batch, &mut |b| {
             f(b);
-            true
+            ControlFlow::Continue(())
         });
     }
 }
@@ -58,10 +60,10 @@ impl Rows for Vec<&[f32]> {
     fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> bool,
+        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
     ) {
         for chunk in self.chunks(batch.max(1)) {
-            if !f(chunk) {
+            if f(chunk).is_break() {
                 return;
             }
         }
@@ -100,7 +102,7 @@ pub(crate) fn converted_batches(
     dim: usize,
     held: Held,
     batch: usize,
-    f: &mut dyn FnMut(&[&[f32]]) -> bool,
+    f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
     fill: &mut dyn FnMut(usize, &mut [f32]),
 ) {
     if rows == 0 {
@@ -117,7 +119,7 @@ pub(crate) fn converted_batches(
         let out = &mut buf[..n * dim];
         fill(done, out);
         let refs: Vec<&[f32]> = out.chunks_exact(dim).collect();
-        if !f(&refs) {
+        if f(&refs).is_break() {
             return;
         }
         done += n;
@@ -131,7 +133,7 @@ pub(crate) type FP32 = f32;
 /// How the build holds one component: a row at a time, into and
 /// out of `f32`s.
 pub(crate) trait Component: Copy + Default {
-    /// How a build holding this holds it.
+    /// This component's [`Held`] kind.
     const HELD: Held;
 
     /// `xs` into `out`, which holds as many.
@@ -298,7 +300,7 @@ impl Held {
         (err.sqrt(), norm.sqrt())
     }
 
-    pub(crate) fn component_bytes(self) -> usize {
+    pub(crate) const fn component_bytes(self) -> usize {
         match self {
             Held::FP32 => size_of::<FP32>(),
             Held::FP16 => size_of::<FP16>(),
@@ -323,7 +325,12 @@ impl<C: Component> ChunkedRows<C> {
     /// Rows a chunk: 4,096 `f32`, 8,192 halves, 16,384 bytes.
     const CHUNK_ROWS: usize = CHUNK_BYTES / size_of::<C>();
 
+    /// `C::HELD` is `C`'s width, which batches are sized by.
+    const HELD_IS_C: () =
+        assert!(C::HELD.component_bytes() == size_of::<C>());
+
     pub(crate) fn new(dim: usize) -> Self {
+        let () = Self::HELD_IS_C;
         Self {
             dim,
             rows: 0,
@@ -412,7 +419,7 @@ impl<C: Converted> Rows for ChunkedRows<C> {
     fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> bool,
+        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
     ) {
         converted_batches(
             self.rows,
@@ -452,7 +459,7 @@ impl Rows for ChunkedRows {
     fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> bool,
+        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
     ) {
         let batch = batch.max(1);
         let mut refs: Vec<&[f32]> =
@@ -460,14 +467,14 @@ impl Rows for ChunkedRows {
         for row in 0..self.rows {
             refs.push(self.row(row));
             if refs.len() == batch {
-                if !f(&refs) {
+                if f(&refs).is_break() {
                     return;
                 }
                 refs.clear();
             }
         }
         if !refs.is_empty() {
-            f(&refs);
+            let _ = f(&refs);
         }
     }
 }
@@ -489,6 +496,45 @@ mod tests {
         assert!(gather(&refs, &[]).is_empty());
     }
 
+    /// `batches_while` stops at the batch that breaks, for rows held
+    /// as themselves, as `f32`s and converted, and reads on from the
+    /// start after.
+    #[test]
+    fn batches_stop_where_they_break() {
+        let row = |i: usize| [i as f32, 0.5, -1.0];
+        let mut fp32 = ChunkedRows::<FP32>::new(3);
+        let mut halves = ChunkedRows::<FP16>::new(3);
+        let mut bytes = ChunkedRows::<FP8Unit>::new(3);
+        let owned: Vec<[f32; 3]> = (0..50).map(row).collect();
+        let slice: Vec<&[f32]> =
+            owned.iter().map(|r| r.as_slice()).collect();
+        for r in &owned {
+            fp32.push(r);
+            halves.push(r);
+            // Bytes hold [-1, 1]: the first component as 0.
+            bytes.push(&[0.0, r[1], r[2]]);
+        }
+        let all: [&dyn Rows; 4] = [&slice, &fp32, &halves, &bytes];
+        for (i, rows) in all.into_iter().enumerate() {
+            let mut batches = 0;
+            let mut seen = 0;
+            rows.batches_while(7, &mut |b| {
+                batches += 1;
+                seen += b.len();
+                if batches == 3 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            assert_eq!((batches, seen), (3, 21), "rows {i}");
+            let mut first = Vec::new();
+            rows.for_each_batch(7, &mut |b| first.push(b[0][2]));
+            assert_eq!(first.len(), 8, "rows {i}");
+            assert!(first.iter().all(|&x| x == -1.0), "rows {i}");
+        }
+    }
+
     /// A converted batch's `f32`s shrink with the component held:
     /// 64 MiB of them at f32, 32 at halves, 16 at bytes.
     #[test]
@@ -508,7 +554,7 @@ mod tests {
                 &mut |b| {
                     largest = largest.max(b.len());
                     seen += b.len();
-                    true
+                    ControlFlow::Continue(())
                 },
                 &mut |_, _| {},
             );

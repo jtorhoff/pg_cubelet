@@ -1849,7 +1849,7 @@ fn held_copy(
 
 /// [`rescored_neighbours`] against the brute force over the rows
 /// but `gone`, each of `metrics`, 1 and 3 workers; the rows it found
-/// gone are among `gone`, and it read every row for `read_all`.
+/// gone are among `gone`, and its `read_all` is `read_all`.
 fn assert_rescored(
     exact: &[Vec<f32>],
     held: Held,
@@ -1986,8 +1986,8 @@ fn rescored_truth_keeps_ties_past_the_prune() {
 
 /// A row whose f16 copy is zero makes the cosine bound infinite:
 /// every row is read instead, in rounds of 4,096, the same truth,
-/// with rows gone in later rounds, a last round all gone, and a
-/// query whose row is in the third.
+/// with rows gone in later rounds, a last round all gone, a query
+/// whose row ends the second, and one whose row is gone.
 #[test]
 fn an_unbounded_rounding_reads_every_row() {
     let mut rng = SplitMix64::new(9);
@@ -2045,7 +2045,10 @@ fn crowded_candidates_read_every_row() {
         &queries,
         &[3, 7_000],
         &[Metric::L2],
-        Some(ReadAll::Crowded),
+        Some(ReadAll::Crowded {
+            cap: 1 << 16,
+            round: 1,
+        }),
     );
 }
 
@@ -2081,7 +2084,10 @@ fn a_crowded_second_round_reads_every_row() {
         &queries,
         &gone,
         &[Metric::L2],
-        Some(ReadAll::Crowded),
+        Some(ReadAll::Crowded {
+            cap: 1 << 16,
+            round: 2,
+        }),
     );
 }
 
@@ -2159,7 +2165,7 @@ fn candidates_do_not_depend_on_the_batching() {
             cap,
         );
         for batch in refs.chunks(chunk) {
-            if !pass.feed(batch) {
+            if pass.feed(batch).is_break() {
                 break;
             }
         }
@@ -2247,4 +2253,97 @@ fn inner_product_slack_covers_cancelling_rows() {
         &[Metric::Ip],
         None,
     );
+}
+
+/// With the low rows dead, the sample's replacements are drawn from
+/// the rest uniformly, not from its start: the newest third of the
+/// live rows gets its share of the sample.
+#[test]
+fn dead_sample_rows_are_replaced_uniformly() {
+    let (rows, want) = (4_200, 84);
+    let exact: Vec<Vec<f32>> =
+        (0..rows).map(|i| vec![i as f32]).collect();
+    let gone: Vec<u32> = (0..1_680).collect();
+    let drawn = draw_live(
+        rows,
+        want,
+        5,
+        &mut VecRows {
+            rows: &exact,
+            gone: &gone,
+        },
+        &|| {},
+    );
+    assert_eq!(drawn.held.len(), want);
+    assert!(drawn.gone.iter().all(|r| *r < 1_680));
+    assert_eq!(drawn.tried, want + drawn.gone.len());
+    // 1,200 of the 2,520 live rows are past 3,000: about 40 of 84.
+    let newest =
+        drawn.held.iter().filter(|(r, _)| *r >= 3_000).count();
+    assert!((25..=55).contains(&newest), "{newest} of {want}");
+    // The same rows for the same seed.
+    let again = draw_live(
+        rows,
+        want,
+        5,
+        &mut VecRows {
+            rows: &exact,
+            gone: &gone,
+        },
+        &|| {},
+    );
+    let rows_of = |d: &LiveSample| -> Vec<u32> {
+        d.held.iter().map(|(r, _)| *r).collect()
+    };
+    assert_eq!(rows_of(&drawn), rows_of(&again));
+}
+
+/// With nearly every row dead the build tries 16 times the sample,
+/// finds too few live ones, and says how many of how many.
+#[test]
+fn a_mostly_dead_table_is_not_calibrated() {
+    let f = mixture_fixture(16, 1_000, 10, Metric::L2);
+    let refs: Vec<&[f32]> =
+        f.vectors.iter().map(Vec::as_slice).collect();
+    let built = Built {
+        metric: f.metric,
+        seed: f.seed,
+        kernel: Kernel::detect(),
+        dim: 16,
+        centroids: &f.centroids,
+        lists: &f.lists,
+        codes: &f.codes,
+        rnorm: &f.rnorm,
+        dot: &f.dot,
+        rc: &f.rc,
+    };
+    // Every row but every 50th.
+    let gone: Vec<u32> = (0..1_000).filter(|r| r % 50 != 0).collect();
+    let (_, rounding) = held_copy(&f.vectors, Held::FP32);
+    let got = calibrate(
+        &built,
+        &refs,
+        &Settings {
+            target: 0.9,
+            pinned_pool: None,
+            workers: 1,
+        },
+        &|| {},
+        Some(Exact {
+            rows: &mut VecRows {
+                rows: &f.vectors,
+                gone: &gone,
+            },
+            rounding,
+        }),
+    );
+    // A sample of 50, so 800 rows tried: about 16 of the 20 live.
+    let tried = sample_size(1_000) * SAMPLE_REDRAWS;
+    match got {
+        Err(Skipped::Dead { live, tried: t }) => {
+            assert_eq!(t, tried);
+            assert!(live < MIN_SAMPLES && live > 0, "{live} live");
+        }
+        other => panic!("{:?}", other.map(|o| o.samples)),
+    }
 }

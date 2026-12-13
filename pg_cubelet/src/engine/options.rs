@@ -175,12 +175,7 @@ fn widen(
     if !index.created_in_this_subxact() {
         return format!("{alter}; REINDEX INDEX {name}");
     }
-    let create = with_precision(&index.definition(), wider)
-        .unwrap_or_else(|| {
-            format!(
-                "the CREATE INDEX again, WITH (precision = {wider})"
-            )
-        });
+    let create = with_precision(&index.definition(), wider);
     if index.table_rewritten_in_this_subxact() {
         return format!(
             "{create}; or, if an ALTER TABLE rebuilt it: {alter}, \
@@ -192,28 +187,49 @@ fn widen(
 
 /// `def`, a `pg_get_indexdef`, with its precision option set to
 /// `wider`: the option is in the `WITH (..)` before any `WHERE`, its
-/// name quoted (a keyword) or not. `None` without one.
+/// name quoted (a keyword) or not. Without one (reset since the
+/// build), it is added there, or in a `WITH (..)` of its own before
+/// any `TABLESPACE` or `WHERE`.
 fn with_precision(
     def: &str,
     wider: Precision,
-) -> Option<String> {
-    let head = def.find(" WHERE ").map_or(def, |at| &def[..at]);
-    let with = head.rfind(" WITH (")?;
+) -> String {
+    let head = def.find(" WHERE ").unwrap_or(def.len());
+    let option = format!("\"precision\"={wider}");
+    let Some(with) = def[..head].rfind(" WITH (") else {
+        let at = def[..head].find(" TABLESPACE ").unwrap_or(head);
+        return format!(
+            "{} WITH ({option}){}",
+            &def[..at],
+            &def[at..]
+        );
+    };
     let options = with + " WITH (".len();
-    let at = std::iter::once(options)
+    let found = std::iter::once(options)
         .chain(
-            head[options..]
+            def[options..head]
                 .match_indices(", ")
                 .map(|(n, _)| options + n + 2),
         )
         .find_map(|at| {
             ["\"precision\"=", "precision="]
                 .into_iter()
-                .find(|name| head[at..].starts_with(name))
+                .find(|name| def[at..head].starts_with(name))
                 .map(|name| at + name.len())
-        })?;
-    let end = head[at..].find([',', ')'])? + at;
-    Some(format!("{}{wider}{}", &def[..at], &def[end..]))
+        })
+        .and_then(|at| {
+            Some((at, def[at..head].find([',', ')'])? + at))
+        });
+    match found {
+        Some((at, end)) => {
+            format!("{}{wider}{}", &def[..at], &def[end..])
+        }
+        None => format!(
+            "{}{option}, {}",
+            &def[..options],
+            &def[options..]
+        ),
+    }
 }
 
 /// The option's value, as `CREATE INDEX .. WITH (precision = ..)`
@@ -635,52 +651,51 @@ mod tests {
 
     /// The option is found quoted or not, first, between or last,
     /// with a quoted value, and before a `WHERE` or tablespace;
-    /// without one there is none.
+    /// without one (reset since the build) it is added, to the
+    /// options or in a `WITH` of its own.
     #[test]
     fn with_precision_sets_the_option_alone() {
         let head = "CREATE INDEX i ON public.t USING cubelet (v \
-                    public.vector_l2_ops) WITH (";
-        for (options, want) in [
-            ("\"precision\"=f8unit)", "\"precision\"=f16)"),
-            ("precision=f8unit)", "precision=f16)"),
+                    public.vector_l2_ops)";
+        for (rest, want) in [
             (
-                "seed='5', \"precision\"='F8Unit', \
+                " WITH (\"precision\"=f8unit)",
+                " WITH (\"precision\"=f16)",
+            ),
+            (" WITH (precision=f8unit)", " WITH (precision=f16)"),
+            (
+                " WITH (seed='5', \"precision\"='F8Unit', \
                  small_n_threshold='10')",
-                "seed='5', \"precision\"=f16, \
+                " WITH (seed='5', \"precision\"=f16, \
                  small_n_threshold='10')",
             ),
             (
-                "seed='5', \"precision\"=f8unit) TABLESPACE x",
-                "seed='5', \"precision\"=f16) TABLESPACE x",
+                " WITH (seed='5', \"precision\"=f8unit) TABLESPACE x",
+                " WITH (seed='5', \"precision\"=f16) TABLESPACE x",
             ),
             (
-                "\"precision\"=f8unit) WHERE (n = ' WITH (a=b)')",
-                "\"precision\"=f16) WHERE (n = ' WITH (a=b)')",
+                " WITH (\"precision\"=f8unit) WHERE (n = ' WITH (')",
+                " WITH (\"precision\"=f16) WHERE (n = ' WITH (')",
+            ),
+            (
+                " WITH (seed='5', x_precision=1)",
+                " WITH (\"precision\"=f16, seed='5', x_precision=1)",
+            ),
+            ("", " WITH (\"precision\"=f16)"),
+            (
+                " TABLESPACE x WHERE (n)",
+                " WITH (\"precision\"=f16) TABLESPACE x WHERE (n)",
             ),
         ] {
             assert_eq!(
                 with_precision(
-                    &format!("{head}{options}"),
+                    &format!("{head}{rest}"),
                     Precision::F16
                 ),
-                Some(format!("{head}{want}")),
-                "{options}"
+                format!("{head}{want}"),
+                "{rest}"
             );
         }
-        assert_eq!(
-            with_precision(
-                &format!("{head}seed='5')"),
-                Precision::F16
-            ),
-            None
-        );
-        assert_eq!(
-            with_precision(
-                &format!("{head}x_precision=1)"),
-                Precision::F16
-            ),
-            None
-        );
     }
 
     #[test]

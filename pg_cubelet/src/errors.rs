@@ -94,7 +94,8 @@ pub(crate) fn index_sql_name(index: Index) -> String {
     qualified(index.schema().as_deref(), &index.name())
 }
 
-fn qualified(
+/// `name`, qualified by `schema` if given, quoted for SQL.
+pub(crate) fn qualified(
     schema: Option<&str>,
     name: &str,
 ) -> String {

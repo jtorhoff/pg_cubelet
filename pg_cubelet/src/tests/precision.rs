@@ -316,26 +316,40 @@ fn an_f8_build_counts_a_byte_a_component() {
 /// A rounded build ranks its calibration on the table's exact rows,
 /// fetched by TID: old versions of rows updated in the same
 /// transaction, which the build still indexes, are dead there, so
-/// they are no sample query, and more rows are drawn in their place;
-/// the recall agrees with the f32 build's within a sample's noise.
-/// With nearly every version dead it does not calibrate, where the
+/// they are no sample query, and other rows are drawn in their place;
+/// the recall agrees with the f32 build's within a sample's noise,
+/// and a NOTICE says how many dead rows were left out. With nearly
+/// every version dead it does not calibrate and says why, where the
 /// f32 build, which reads its own copy, does.
 #[pg_test]
 fn an_f8unit_build_calibrates_on_the_tables_rows() {
     install_am_opclasses();
-    let calibrated = |table: &str, precision: &str| {
-        run_sql(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_cosine_ops) WITH (small_n_threshold = \
-             100, seed = 5, precision = {precision})"
-        ));
+    // The calibration's samples and recall, and its NOTICEs' text
+    // and hints.
+    // `index` as created, then as found (schema-qualified).
+    let calibrated = |table: &str,
+                      (index, found): (&str, &str),
+                      precision: &str| {
+        let (_, reports) = capture_reports(|| {
+            run_sql(&format!(
+                "CREATE INDEX {index} ON {table} USING cubelet \
+                 (embedding vector_cosine_ops) WITH \
+                 (small_n_threshold = 100, seed = 5, precision = \
+                 {precision})"
+            ))
+        });
         let (samples, recall) = Spi::get_two::<i32, f32>(&format!(
             "SELECT calib_samples, calib_recall FROM \
-             cubelet.index_calibration('{table}_idx')"
+             cubelet.index_calibration('{found}')"
         ))
         .expect("index_calibration");
-        run_sql(&format!("DROP INDEX {table}_idx"));
-        (samples.unwrap_or(0), recall)
+        run_sql(&format!("DROP INDEX {found}"));
+        let notices: Vec<String> = reports
+            .into_iter()
+            .filter(|r| r.elevel == pg_sys::NOTICE as i32)
+            .map(|r| format!("{} HINT: {}", r.message, r.hint))
+            .collect();
+        (samples.unwrap_or(0), recall, notices)
     };
     let table = "precision_calib";
     unit_table(table, 32, 3_000);
@@ -343,24 +357,128 @@ fn an_f8unit_build_calibrates_on_the_tables_rows() {
     run_sql(&format!(
         "UPDATE {table} SET id = id + 1000000 WHERE id % 10 < 4"
     ));
-    let (samples, recall) = calibrated(table, "f8unit");
-    let (all, full) = calibrated(table, "f32");
-    assert_eq!(samples, all, "redrawn to the full sample");
+    let index = ("precision_calib_idx", "precision_calib_idx");
+    let (samples, recall, notices) =
+        calibrated(table, index, "f8unit");
+    let (all, full, _) = calibrated(table, index, "f32");
+    assert_eq!(samples, all, "replaced to the full sample");
     let (recall, full) =
         (recall.expect("recall"), full.expect("recall"));
     assert!(
         (recall - full).abs() <= 0.05,
         "f8unit {recall}, f32 {full}"
     );
-    // 600 live of 60,600 versions: about 32 live in the 3,200
-    // drawn, under the 50 needed.
-    let dead = "precision_dead";
+    assert!(
+        notices.iter().any(|n| n.contains("dead rows")
+            && n.contains("after COMMIT")
+            && n.contains("VACUUM public.precision_calib;")),
+        "{notices:?}"
+    );
+    // 600 live of 78,600 versions: about 24 live in the 3,200 tried,
+    // well under the 50 needed. A schema and name that need quoting.
+    run_sql("CREATE SCHEMA \"Dead Rows\"");
+    let dead = "\"Dead Rows\".\"Mostly\"";
     unit_table(dead, 8, 600);
-    for _ in 0..100 {
+    for _ in 0..130 {
         run_sql(&format!("UPDATE {dead} SET id = id + 1000000"));
     }
-    assert!(calibrated(dead, "f32").0 > 0);
-    assert_eq!(calibrated(dead, "f8unit").0, 0);
+    let create = |precision| {
+        let index = ("mostly_idx", "\"Dead Rows\".mostly_idx");
+        let (samples, _, notices) =
+            calibrated(dead, index, precision);
+        (samples, notices)
+    };
+    assert!(create("f32").0 > 0);
+    let (samples, notices) = create("f8unit");
+    assert_eq!(samples, 0);
+    assert!(
+        notices.iter().any(|n| n.contains("not calibrated")
+            && n.contains(
+                "of 3200 sampled rows are live, 50 needed"
+            )
+            && n.contains("VACUUM \"Dead Rows\".\"Mostly\";")
+            && n.contains("REINDEX INDEX \"Dead Rows\".mostly_idx")),
+        "{notices:?}"
+    );
+}
+
+/// An f16 cosine build on `vector` with a near-zero row has no bound
+/// on its rounding: calibration reads every row and says why.
+#[pg_test]
+fn an_unbounded_rounding_reads_every_row_and_says_so() {
+    install_am_opclasses();
+    unit_table("precision_unbounded", 16, 1_000);
+    run_sql(
+        "INSERT INTO precision_unbounded SELECT 5000, \
+         array_fill(1e-9::real, ARRAY[16])::vector",
+    );
+    let (_, notices) = capture_notices(|| {
+        run_sql(
+            "CREATE INDEX precision_unbounded_idx ON \
+             precision_unbounded USING cubelet (embedding \
+             vector_cosine_ops) WITH (small_n_threshold = 100, \
+             precision = f16)",
+        )
+    });
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("read all 1001 rows by TID")
+                && n.contains("near-zero")),
+        "{notices:?}"
+    );
+}
+
+/// A spilled spool's batches stop where they break, and read again
+/// from the start after.
+#[pg_test]
+fn spilled_batches_stop_where_they_break() {
+    use crate::engine::{
+        rows::{Held, Rows},
+        spill::Spool,
+    };
+    use std::ops::ControlFlow;
+    let mut spool = Spool::new(3, Held::FP8Unit);
+    for i in 0..50 {
+        spool.push(&[
+            1.0,
+            -1.0,
+            if i % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            },
+        ]);
+    }
+    spool.spill();
+    assert!(spool.is_spilled());
+    let mut batches = 0;
+    spool.batches_while(7, &mut |_| {
+        batches += 1;
+        if batches == 3 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert_eq!(batches, 3);
+    let mut seen = 0;
+    spool.for_each_batch(7, &mut |b| {
+        for v in b {
+            let want = if seen % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            };
+            assert_eq!(
+                v,
+                &[1.0, -1.0, want].as_slice(),
+                "row {seen}"
+            );
+            seen += 1;
+        }
+    });
+    assert_eq!(seen, 50);
 }
 
 /// The hint names the SQL for how the index was being built: a
