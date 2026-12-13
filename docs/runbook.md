@@ -81,7 +81,9 @@ fast and accurate as the table changes.
 
 **Self-builds.** The code scan's popcount kernels and the exact-distance kernels pick AVX-512, AVX2 or
 NEON at runtime (a scalar path otherwise), so a source build needs no `target-cpu` flag for them; the
-prebuilt x86_64 artifacts still target x86-64-v3 (README install section).
+Docker image's x86_64 build targets x86-64-v3 (see the `Dockerfile`), so on a CPU without x86-64-v3's
+features (AVX, AVX2, FMA, F16C, BMI2, ...) its library crashes Postgres (SIGILL) instead of falling back.
+`cubelet.doctor()`'s `cpu_paths` row names the paths a backend runs and the features the build assumes.
 
 **Keep the vectors inline (`STORAGE PLAIN`).** `CREATE INDEX` prints a NOTICE when a wide vector column is stored out of line (pgvector's default, `EXTERNAL`): every rescored row then costs a TOAST fetch, about 0.65 ms per 200 rows (measured on the pg_pinecone 0.9.0 profile box). The statement it prints, and the rewrite that moves the existing rows:
 
@@ -96,7 +98,7 @@ VACUUM FULL items;   -- ACCESS EXCLUSIVE for the rewrite; rebuilds the pg_cubele
 
 ```sql
 SELECT * FROM cubelet.index_calibration('items_idx');
--- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count
+-- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count | build_precision
 ```
 
 - `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` means the build measured nothing (a table under 500 rows, or a flat index, which scans exactly and shows `NULL`s): the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows.

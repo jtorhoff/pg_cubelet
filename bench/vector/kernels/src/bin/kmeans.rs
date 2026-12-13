@@ -12,7 +12,7 @@
 //! as the build's assign pass finds it, on `threads` threads.
 
 // At the root, as `super::` in them expects their siblings.
-#[allow(dead_code)]
+// `distance.rs` allows its own dead code outside tests.
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
 #[allow(dead_code)]
@@ -135,12 +135,12 @@ fn time<T>(
     (samples[trials / 2], last.expect("at least one trial"))
 }
 
-fn list<T: std::str::FromStr>(
+fn list<T>(
     value: Option<&String>,
     default: &[T],
 ) -> Vec<T>
 where
-    T: Clone,
+    T: std::str::FromStr + Clone,
 {
     value.map_or_else(
         || default.to_vec(),

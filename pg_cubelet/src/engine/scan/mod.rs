@@ -99,7 +99,7 @@ mod params;
 
 pub(crate) use self::{
     directory::cached_directory,
-    ivf::{Scorer, kernel_for_scan, tid_of},
+    ivf::{Scorer, kernel_for_scan, report_rejected_paths, tid_of},
     last_scan::{last_scan_mode_name, last_scan_stats},
     mode::{PlannedFilter, ScanMode, planned_filtered_mode},
     params::{ASSUMED_TOP_K, planned_pool_and_nprobe},
@@ -318,6 +318,9 @@ pub(crate) fn amgettuple(
             // A NULL query vector matches nothing.
             None => Vec::new(),
             Some(query) => {
+                // Every scan path uses the distance kernel (flat and
+                // mode L through `exact_distance`), not only IVF's.
+                report_rejected_paths();
                 let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
                 // The scan paths index per-record data by `meta.dim`

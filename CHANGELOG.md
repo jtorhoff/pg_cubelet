@@ -5,6 +5,19 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **`precision` reloption.** `WITH (precision = f16)` or `f8unit` holds the build's copy of each row as halves
+  or one byte a component (an 8-bit UNORM over [-1, 1], for normalized vectors), in memory, in the temporary
+  file and in the k-means sample: 900 bytes a row at 768-d with `f8unit`, against 3,204. The table and the
+  rescore keep the exact vectors, and calibration ranks its truth on them (the rounded copy only picks the
+  candidates); measured recall matches an `f32` build. At the build and at inserts `f8unit` refuses a row that
+  is not a unit vector, and `f16` a component past ±65504 (22003); a dead version the build still indexes is
+  clipped instead. The metapage records the precision, and
+  `cubelet.index_calibration` shows it in a new `build_precision` column.
+- **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
+  k-means' assignment and the `halfvec` and `f8unit` conversions, and the CPU features the build assumes rather
+  than detects. It warns when the scan or distance path fails its check against the scalar one (naming the path),
+  or when the CPU or VM lacks a path's features (named for each path). The first index scan, IVF build or insert in
+  a backend logs a rejected scan or distance path.
 - **`cubelet.build_parallelism`'s default is half the cores**, no longer capped at 8: larger machines build
   with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
   cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not

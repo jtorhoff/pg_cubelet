@@ -12,7 +12,10 @@ pub(crate) fn halves_to_f32(
     out: &mut [f32],
 ) {
     assert_eq!(bytes.len(), 2 * out.len()); // internal
-    let done = cpu::from_halves(bytes, out);
+    let done = 8 * cpu::from_halves(
+        bytes.as_chunks::<16>().0,
+        out.as_chunks_mut::<8>().0,
+    );
     let (halves, _) = bytes[2 * done..].as_chunks::<2>();
     for (x, &h) in out[done..].iter_mut().zip(halves) {
         *x = f16_to_f32(u16::from_ne_bytes(h));
@@ -35,98 +38,113 @@ pub(crate) fn u16s_to_f32(
     halves_to_f32(bytes, out);
 }
 
-/// `xs`, each a half's value ([`f32_to_f16`]), into `out`, which
-/// holds as many: eight at a time by the CPU (`fcvtn` on aarch64,
-/// F16C on x86_64), the rest by [`f32_to_f16`]. The CPU rounds where
-/// `f32_to_f16` truncates; a half's value needs neither.
+/// `xs` to the nearest halves (ties to even) into `out`, which holds
+/// as many: eight at a time by the CPU (`fcvtn` on aarch64, F16C on
+/// x86_64), the rest by [`f32_to_f16`], which rounds alike. A half's
+/// own value comes back exact (a `halfvec` row); any other rounds (a
+/// `vector` row built with `precision = f16`).
 pub(crate) fn f32_to_halves(
     xs: &[f32],
     out: &mut [u16],
 ) {
     assert_eq!(xs.len(), out.len()); // internal
-    let done = cpu::to_halves(xs, out);
+    let done = 8 * cpu::to_halves(
+        xs.as_chunks::<8>().0,
+        out.as_chunks_mut::<8>().0,
+    );
     for (h, &x) in out[done..].iter_mut().zip(&xs[done..]) {
         *h = f32_to_f16(x);
     }
-    debug_assert!(
-        xs.iter()
-            .zip(&*out)
-            .all(|(&x, &h)| x.is_nan() || f16_to_f32(h) == x),
-        "a value no half has"
-    );
 }
 
-/// NEON (the aarch64 baseline): `fcvtl`/`fcvtl2` and
-/// `fcvtn`/`fcvtn2`, eight components a step. Each returns the
-/// components done, a multiple of 8.
+/// The CPU's conversion of halves this build uses, if any.
+pub(crate) fn halves_cpu_path() -> Option<&'static str> {
+    cpu::path()
+}
+
+/// Whether this build has a CPU conversion for this CPU family (the
+/// CPU may still lack its features).
+pub(crate) const HALVES_CPU_BUILT: bool = cpu::BUILT;
+
+/// NEON (the aarch64 baseline), on little-endian targets only:
+/// `fcvtl`/`fcvtl2` and `fcvtn`/`fcvtn2`, eight components a step,
+/// as many steps as both sides hold; each returns the steps done.
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod cpu {
     use std::arch::aarch64::*;
 
+    pub(super) const BUILT: bool = true;
+
+    pub(super) fn path() -> Option<&'static str> {
+        Some("NEON")
+    }
+
     pub(super) fn from_halves(
-        bytes: &[u8],
-        out: &mut [f32],
+        bytes: &[[u8; 16]],
+        out: &mut [[f32; 8]],
     ) -> usize {
-        let n = out.len() / 8 * 8;
-        for i in (0..n).step_by(8) {
-            // SAFETY: NEON is baseline. `i + 8 <= out.len()` and
-            // `bytes` holds two bytes a component, so the 16 bytes
-            // read and the 8 `f32`s written are in bounds;
-            // `vld1q_u8` reads bytes, aligned anywhere.
+        let mut n = 0;
+        for (b, o) in bytes.iter().zip(out.iter_mut()) {
+            // SAFETY: NEON is baseline. `b` holds the 16 bytes of 8
+            // halves and `o` 8 `f32`s: the load and the two stores
+            // stay inside them; `vld1q_u8` reads bytes, aligned
+            // anywhere.
             unsafe {
-                let h = vreinterpretq_u16_u8(vld1q_u8(
-                    bytes.as_ptr().add(2 * i),
-                ));
+                let h = vreinterpretq_u16_u8(vld1q_u8(b.as_ptr()));
                 let low = vcvt_f32_f16(vreinterpret_f16_u16(
                     vget_low_u16(h),
                 ));
                 let high =
                     vcvt_high_f32_f16(vreinterpretq_f16_u16(h));
-                vst1q_f32(out.as_mut_ptr().add(i), low);
-                vst1q_f32(out.as_mut_ptr().add(i + 4), high);
+                vst1q_f32(o.as_mut_ptr(), low);
+                vst1q_f32(o.as_mut_ptr().add(4), high);
             }
+            n += 1;
         }
         n
     }
 
     pub(super) fn to_halves(
-        xs: &[f32],
-        out: &mut [u16],
+        xs: &[[f32; 8]],
+        out: &mut [[u16; 8]],
     ) -> usize {
-        let n = out.len() / 8 * 8;
-        for i in (0..n).step_by(8) {
-            // SAFETY: NEON is baseline. `i + 8 <= out.len() ==
-            // xs.len()`: the 8 `f32`s read and 8 `u16`s written are
-            // in bounds and aligned as their slices.
+        let mut n = 0;
+        for (x, o) in xs.iter().zip(out.iter_mut()) {
+            // SAFETY: NEON is baseline. `x` holds 8 `f32`s and `o` 8
+            // `u16`s: the two loads and the store stay inside them.
             unsafe {
-                let low = vld1q_f32(xs.as_ptr().add(i));
-                let high = vld1q_f32(xs.as_ptr().add(i + 4));
+                let low = vld1q_f32(x.as_ptr());
+                let high = vld1q_f32(x.as_ptr().add(4));
                 let h = vcvt_high_f16_f32(vcvt_f16_f32(low), high);
-                vst1q_u16(
-                    out.as_mut_ptr().add(i),
-                    vreinterpretq_u16_f16(h),
-                );
+                vst1q_u16(o.as_mut_ptr(), vreinterpretq_u16_f16(h));
             }
+            n += 1;
         }
         n
     }
 }
 
 /// F16C (every AVX2 CPU has it), where detected: `vcvtph2ps` and
-/// `vcvtps2ph`, eight components a step. Each returns the
-/// components done, a multiple of 8.
+/// `vcvtps2ph`, eight components a step, as many steps as both sides
+/// hold; each returns the steps done.
 #[cfg(target_arch = "x86_64")]
 mod cpu {
     use std::arch::x86_64::*;
+
+    pub(super) const BUILT: bool = true;
 
     fn f16c() -> bool {
         is_x86_feature_detected!("avx")
             && is_x86_feature_detected!("f16c")
     }
 
+    pub(super) fn path() -> Option<&'static str> {
+        f16c().then_some("F16C")
+    }
+
     pub(super) fn from_halves(
-        bytes: &[u8],
-        out: &mut [f32],
+        bytes: &[[u8; 16]],
+        out: &mut [[f32; 8]],
     ) -> usize {
         if !f16c() {
             return 0;
@@ -136,8 +154,8 @@ mod cpu {
     }
 
     pub(super) fn to_halves(
-        xs: &[f32],
-        out: &mut [u16],
+        xs: &[[f32; 8]],
+        out: &mut [[u16; 8]],
     ) -> usize {
         if !f16c() {
             return 0;
@@ -150,22 +168,19 @@ mod cpu {
     /// The CPU has AVX and F16C.
     #[target_feature(enable = "avx,f16c")]
     unsafe fn from_halves_f16c(
-        bytes: &[u8],
-        out: &mut [f32],
+        bytes: &[[u8; 16]],
+        out: &mut [[f32; 8]],
     ) -> usize {
-        let n = out.len() / 8 * 8;
-        for i in (0..n).step_by(8) {
-            // SAFETY: `i + 8 <= out.len()` and `bytes` holds two
-            // bytes a component: in bounds. `loadu` and `storeu`
+        let mut n = 0;
+        for (b, o) in bytes.iter().zip(out.iter_mut()) {
+            // SAFETY: `b` holds 16 bytes and `o` 8 `f32`s: the load
+            // and the store stay inside them; `loadu` and `storeu`
             // take any alignment.
             unsafe {
-                let h =
-                    _mm_loadu_si128(bytes.as_ptr().add(2 * i).cast());
-                _mm256_storeu_ps(
-                    out.as_mut_ptr().add(i),
-                    _mm256_cvtph_ps(h),
-                );
+                let h = _mm_loadu_si128(b.as_ptr().cast());
+                _mm256_storeu_ps(o.as_mut_ptr(), _mm256_cvtph_ps(h));
             }
+            n += 1;
         }
         n
     }
@@ -174,19 +189,21 @@ mod cpu {
     /// The CPU has AVX and F16C.
     #[target_feature(enable = "avx,f16c")]
     unsafe fn to_halves_f16c(
-        xs: &[f32],
-        out: &mut [u16],
+        xs: &[[f32; 8]],
+        out: &mut [[u16; 8]],
     ) -> usize {
-        let n = out.len() / 8 * 8;
-        for i in (0..n).step_by(8) {
-            // SAFETY: `i + 8 <= out.len() == xs.len()`: in bounds.
-            // `loadu` and `storeu` take any alignment.
+        let mut n = 0;
+        for (x, o) in xs.iter().zip(out.iter_mut()) {
+            // SAFETY: `x` holds 8 `f32`s and `o` 8 `u16`s: the load
+            // and the store stay inside them; `loadu` and `storeu`
+            // take any alignment.
             unsafe {
-                let x = _mm256_loadu_ps(xs.as_ptr().add(i));
+                let x = _mm256_loadu_ps(x.as_ptr());
                 let h =
                     _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(x);
-                _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), h);
+                _mm_storeu_si128(o.as_mut_ptr().cast(), h);
             }
+            n += 1;
         }
         n
     }
@@ -199,16 +216,22 @@ mod cpu {
     target_arch = "x86_64"
 )))]
 mod cpu {
+    pub(super) const BUILT: bool = false;
+
+    pub(super) fn path() -> Option<&'static str> {
+        None
+    }
+
     pub(super) fn from_halves(
-        _: &[u8],
-        _: &mut [f32],
+        _: &[[u8; 16]],
+        _: &mut [[f32; 8]],
     ) -> usize {
         0
     }
 
     pub(super) fn to_halves(
-        _: &[f32],
-        _: &mut [u16],
+        _: &[[f32; 8]],
+        _: &mut [[u16; 8]],
     ) -> usize {
         0
     }
@@ -240,39 +263,54 @@ pub(crate) fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
-/// The binary16 equal to `x`, which a half read by [`f16_to_f32`]
-/// gave: its low 13 fraction bits are zero (more for a subnormal) and
-/// its exponent within a half's, so nothing rounds. NaN keeps its top
-/// fraction bits.
+/// The binary16 nearest `x`, ties to even, as IEEE 754's default
+/// rounding and the CPU's conversions have it: past 65504 by half a
+/// step, infinity; NaN stays NaN, quiet, its top fraction bits kept.
+/// A half's own value comes back exact.
 pub(crate) fn f32_to_f16(x: f32) -> u16 {
-    let h = truncated_f16(x);
-    debug_assert!(x.is_nan() || f16_to_f32(h) == x, "{x} is no half");
-    h
-}
-
-/// [`f32_to_f16`] without its check: any other `x` truncates toward
-/// zero, to infinity past a half's range. Wrong then, but a half in
-/// every build, not a shift past the word.
-fn truncated_f16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32;
     let frac = bits & 0x7f_ffff;
-    let h = match exp {
-        0 => 0,
-        0xff => 0x7c00 | (frac >> 13) as u16 | u16::from(frac != 0),
-        // Past 65504.
-        e if e > 127 + 15 => 0x7c00,
-        // A half's normal range: 2^-14 up.
-        e if e >= 127 - 14 => {
-            (((e - 112) as u16) << 10) | (frac >> 13) as u16
-        }
-        // A half's subnormal: `x = m x 2^-24`, `m < 1024`.
-        e => (frac | 0x80_0000)
-            .checked_shr((126 - e) as u32)
-            .unwrap_or(0) as u16,
+    if exp == 0xff {
+        let nan = if frac == 0 {
+            0
+        } else {
+            0x200 | (frac >> 13) as u16
+        };
+        return sign | 0x7c00 | nan;
+    }
+    // The half's biased exponent.
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    // Keep `kept` and round on the `drop` bits below it: a carry out
+    // of the fraction steps the exponent, up to infinity.
+    let round = |kept: u32, rest: u32, half: u32| {
+        let up = rest > half || (rest == half && kept & 1 == 1);
+        kept + u32::from(up)
     };
-    sign | h
+    let h = if e >= 1 {
+        let kept = ((e as u32) << 10) | (frac >> 13);
+        round(kept, frac & 0x1fff, 0x1000)
+    } else {
+        // A subnormal half, `m x 2^-24`: the 24-bit significand
+        // shifted right by `14 - e`; past 24 bits it is below half
+        // the smallest subnormal and rounds to zero.
+        let shift = (14 - e) as u32;
+        if shift > 24 {
+            0
+        } else {
+            let m = frac | 0x80_0000;
+            round(
+                m >> shift,
+                m & ((1 << shift) - 1),
+                1 << (shift - 1),
+            )
+        }
+    };
+    sign | h as u16
 }
 
 #[cfg(test)]
@@ -361,17 +399,84 @@ mod tests {
     }
 
     #[test]
-    fn an_f32_that_is_no_half_truncates_to_one() {
+    fn an_f32_rounds_to_the_nearest_half_ties_to_even() {
         for (x, h) in [
             (1.000_000_1f32, 0x3c00u16),
+            // Half a step above 1: a tie, to the even 1.
+            (1.0 + 2f32.powi(-11), 0x3c00),
+            // Half a step above the next half: a tie, up to even.
+            (1.0 + 3.0 * 2f32.powi(-11), 0x3c02),
             (1e-30, 0),
             (-1e-30, 0x8000),
+            // Half the smallest subnormal: a tie, to zero.
             (2f32.powi(-25), 0),
+            (1.5 * 2f32.powi(-25), 0x0001),
             (1e10, 0x7c00),
             (-1e10, 0xfc00),
             (65_519.0, 0x7bff),
+            (65_520.0, 0x7c00),
         ] {
-            assert_eq!(truncated_f16(x), h, "{x}");
+            assert_eq!(f32_to_f16(x), h, "{x}");
+        }
+    }
+
+    /// On CI the CPU path must run, so the tests compare it, not
+    /// the scalar code with itself: NEON on little-endian aarch64;
+    /// F16C on x86_64, which every CI runner has.
+    #[test]
+    fn the_cpu_path_runs_on_ci() {
+        let neon = cfg!(all(
+            target_arch = "aarch64",
+            target_endian = "little"
+        ));
+        if neon || std::env::var_os("CI").is_some() {
+            assert!(
+                cpu::path().is_some(),
+                "no CPU path for halves here: the equivalence tests \
+                 would compare the scalar code with itself"
+            );
+        }
+    }
+
+    /// The scalar rounding is the CPU's (`fcvtn`, F16C), the
+    /// independent oracle: across every exponent, ties and NaN.
+    #[test]
+    fn scalar_rounding_matches_the_cpus() {
+        let mut state = 0x5EEDu64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        let mut xs: Vec<f32> =
+            (0..1 << 20).map(|_| f32::from_bits(next())).collect();
+        // Exact ties at every exponent a half spans.
+        for e in 90..=145u32 {
+            for frac in [0x1000, 0x3000, 0x7f_f000, 0x0, 0x1fff] {
+                xs.push(f32::from_bits((e << 23) | frac));
+            }
+        }
+        xs.truncate(xs.len() / 8 * 8);
+        let mut cpu = vec![0u16; xs.len()];
+        let steps =
+            cpu::to_halves(xs.as_chunks().0, cpu.as_chunks_mut().0);
+        if steps == 0 {
+            return;
+        }
+        assert_eq!(8 * steps, xs.len());
+        for (&x, &h) in xs.iter().zip(&cpu) {
+            let scalar = f32_to_f16(x);
+            if x.is_nan() {
+                assert!(f16_to_f32(scalar).is_nan(), "{x}");
+            } else {
+                assert_eq!(
+                    scalar,
+                    h,
+                    "{x:e} ({:#010x})",
+                    x.to_bits()
+                );
+            }
         }
     }
 

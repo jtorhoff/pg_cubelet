@@ -140,7 +140,8 @@ RETURNS TABLE (
     target_recall real,  /* Option < f32 > */
     calib_reached bool,  /* Option < bool > */
     queries_source text, /* Option < String > */
-    queries_count int    /* i32 */
+    queries_count int,   /* i32 */
+    build_precision text /* Option < String > */
 )
 RETURNS NULL ON NULL INPUT STABLE
 LANGUAGE c /* Rust */

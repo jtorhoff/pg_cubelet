@@ -1309,7 +1309,10 @@ fn spilled_rows_read_back_across_file_segments() {
     // Row `boundary` straddles the first 1 GB segment's end.
     let boundary = (1usize << 30) / (dim * 4);
     let n = boundary + 3;
-    let mut spool = crate::engine::spill::Spool::new(dim, false);
+    let mut spool = crate::engine::spill::Spool::new(
+        dim,
+        crate::engine::rows::Held::FP32,
+    );
     spool.spill();
     let row = |i: usize| {
         let mut v = vec![i as f32; dim];

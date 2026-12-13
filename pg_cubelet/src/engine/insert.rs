@@ -63,6 +63,7 @@ use super::{
     buffer::{self, Image, Index, Lock},
     metapage::{self, INVALID_BLOCK, MetaPage},
     metric::{Metric, first_non_finite, normalise_into},
+    options::Precision,
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq,
     rotation::Rotation,
@@ -78,6 +79,23 @@ pub(crate) fn insert_row(
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
 ) {
+    scan::report_rejected_paths();
+    // A row the index's precision cannot hold would fail its next
+    // rebuild (REINDEX, VACUUM FULL, CLUSTER): refused now, flat
+    // or not.
+    let precision = Precision::from_tag(meta.precision_tag)
+        .unwrap_or(Precision::F32);
+    let mut decode = Some(decode);
+    let mut decoded = None;
+    if precision != Precision::F32 {
+        let row = decode.take().expect("decoded once")();
+        precision.check_row(
+            &row.0,
+            || "the inserted vector".to_string(),
+            idx,
+        );
+        decoded = Some(row);
+    }
     if meta.is_flat {
         // A flat insert is the counter bump alone.
         let effective_total = bump_inserted_count(idx, meta);
@@ -102,7 +120,8 @@ pub(crate) fn insert_row(
 
     // Anything that can fail runs before the bump: the bump is not
     // transactional, so a later error would leave a permanent +1.
-    let (vector, filter) = decode();
+    let (vector, filter) = decoded
+        .unwrap_or_else(|| decode.take().expect("decoded once")());
     // The typmod enforces the dimension, but the page math would
     // mis-size silently on a mismatch.
     if vector.len() != meta.dim as usize {

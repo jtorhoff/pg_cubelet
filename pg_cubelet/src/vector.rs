@@ -11,8 +11,15 @@ use pgrx::prelude::*;
 use crate::errors;
 
 mod halves;
+mod unorm8;
 
-pub(crate) use halves::{f32_to_halves, u16s_to_f32};
+pub(crate) use halves::{
+    HALVES_CPU_BUILT, f32_to_halves, halves_cpu_path, u16s_to_f32,
+};
+pub(crate) use unorm8::{
+    FP8Unit, UNORM8_CPU_BUILT, f32s_to_unorm8, unorm8_cpu_path,
+    unorm8_to_f32s,
+};
 
 /// Payload bytes before the components.
 const COMPONENTS_AT: usize = 4;

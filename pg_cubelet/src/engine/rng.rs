@@ -31,6 +31,10 @@ pub(crate) mod domain {
     /// (`calibrate.rs`): not on-disk format, they decide which
     /// rows stand in for queries. ASCII "CALIBRAT".
     pub(crate) const CALIBRATION: u64 = 0x4341_4C49_4252_4154;
+    /// The order a rounded build tries its sample rows in, so dead
+    /// ones are replaced uniformly (`calibrate.rs`). ASCII
+    /// "REDRAWS_".
+    pub(crate) const REDRAWS: u64 = 0x5245_4452_4157_535F;
 }
 
 /// A SplitMix64 generator, seeded once and then advanced via

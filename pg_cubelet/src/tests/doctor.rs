@@ -59,10 +59,99 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
             "index_format",
             "worker",
             "maintenance",
+            "cpu_paths",
         ]
     );
     for row in &rows {
+        // Off CI, a CPU without a path's features may warn; not a
+        // rejected path, nor a fallback with the features present
+        // (both hint to report a bug). CI's runners have them all.
+        let hint = row.3.as_deref().unwrap_or("");
+        if row.0 == "cpu_paths"
+            && std::env::var_os("CI").is_none()
+            && row.2.contains("the CPU lacks")
+            && !hint.contains("report SELECT version()")
+        {
+            continue;
+        }
         assert_eq!(row.1, "ok", "{row:?}");
+    }
+}
+
+/// `cpu_paths` names the paths this backend runs, each as its
+/// module reports it, and what the build assumes.
+#[pg_test]
+fn doctor_names_the_cpu_paths() {
+    let (_, detail, _) = doctor_check(&doctor_rows(), "cpu_paths");
+    let parts: Vec<&str> = detail.split("; ").collect();
+    let scan = crate::engine::kernel::detect();
+    let distance = crate::engine::distance::Kernel::best();
+    let scalar =
+        |path: Option<&'static str>| path.unwrap_or("scalar");
+    let want = [
+        format!("scan: {}", scan.name()),
+        format!("distance: {}", distance.name()),
+        format!(
+            "k-means: {}",
+            scalar(crate::engine::distance::dot_tile_path())
+        ),
+        format!(
+            "halfvec conversion: {}",
+            scalar(crate::vector::halves_cpu_path())
+        ),
+        format!(
+            "f8unit conversion: {}",
+            scalar(crate::vector::unorm8_cpu_path())
+        ),
+    ];
+    assert!(parts.len() > want.len(), "{detail}");
+    assert_eq!(parts[..want.len()], want, "{detail}");
+    let how = &parts[want.len()..];
+    assert_eq!(
+        how.contains(&"NEON is the CPU's baseline"),
+        cfg!(target_arch = "aarch64"),
+        "{detail}"
+    );
+    // A warn's problems follow these parts: find them by prefix.
+    let list = |prefix: &str, end: &str| -> Vec<&str> {
+        how.iter()
+            .find_map(|p| p.strip_prefix(prefix))
+            .map(|rest| {
+                let names = rest.split(end).next().unwrap_or(rest);
+                names.split(", ").collect()
+            })
+            .unwrap_or_default()
+    };
+    let assumed = list("built assuming at least ", " (on a CPU");
+    let detected = list("features detected at runtime: ", "\0");
+    assert_eq!(
+        !assumed.is_empty(),
+        cfg!(any(
+            target_feature = "avx",
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "f16c"
+        )),
+        "{detail}"
+    );
+    if !cfg!(target_arch = "x86_64") {
+        assert!(detected.is_empty(), "{detail}");
+        return;
+    }
+    // On x86_64 the lists split the features: each in exactly one,
+    // and nothing else but AVX-512F among the assumed.
+    let features =
+        ["AVX", "AVX2", "FMA", "F16C", "AVX-512 (scan and distance)"];
+    for f in features {
+        let n = assumed.iter().chain(&detected).filter(|x| **x == f);
+        assert_eq!(n.count(), 1, "{f}: {detail}");
+    }
+    for x in assumed.iter().chain(&detected) {
+        assert!(
+            features.contains(x)
+                || (*x == "AVX-512F" && assumed.contains(x)),
+            "{x}: {detail}"
+        );
     }
 }
 

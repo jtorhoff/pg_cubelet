@@ -42,6 +42,104 @@ impl<'rel> Index<'rel> {
         unsafe { (*self.rel).rd_id }
     }
 
+    /// Whether the index was created in the current
+    /// (sub)transaction, as by a `CREATE INDEX`, or an `ALTER TABLE`
+    /// rebuilding it: an error then takes it away. A REINDEX, or an
+    /// insert in a later (sub)transaction, keeps it.
+    pub(crate) fn created_in_this_subxact(self) -> bool {
+        // SAFETY: an open relation (`from_raw`).
+        let created = unsafe { (*self.rel).rd_createSubid };
+        // SAFETY: plain backend state.
+        created == unsafe { pg_sys::GetCurrentSubTransactionId() }
+    }
+
+    /// Runs `f` on the index's table's relcache entry, opened around
+    /// the call (an error in `f` leaves it to the abort to close).
+    fn with_table<R>(
+        self,
+        f: impl FnOnce(&pg_sys::RelationData) -> R,
+    ) -> R {
+        // SAFETY: an open index's `rd_index`; its table is open and
+        // locked by whoever opened the index, so the relcache entry
+        // is there, valid for the call, and is closed again.
+        unsafe {
+            let table =
+                pg_sys::RelationIdGetRelation(self.table_oid());
+            if table.is_null() {
+                // internal: the caller holds the table open.
+                pgrx::error!(
+                    "pg_cubelet: no relation for the table of \
+                     index {}",
+                    self.oid().to_u32()
+                );
+            }
+            let r = f(&*table);
+            pg_sys::RelationClose(table);
+            r
+        }
+    }
+
+    /// Whether the index's table got new storage in the current
+    /// (sub)transaction: an `ALTER TABLE` rewriting it, or a
+    /// `TRUNCATE`.
+    pub(crate) fn table_rewritten_in_this_subxact(self) -> bool {
+        // SAFETY: plain backend state.
+        let now = unsafe { pg_sys::GetCurrentSubTransactionId() };
+        self.with_table(|table| {
+            table.rd_newRelfilelocatorSubid == now
+        })
+    }
+
+    /// The OID of the index's table.
+    pub(crate) fn table_oid(self) -> pg_sys::Oid {
+        // SAFETY: an open index's `rd_index`.
+        unsafe { (*(*self.rel).rd_index).indrelid }
+    }
+
+    /// The index's table's name for SQL, schema-qualified (the open
+    /// table holds its schema; unqualified were it gone).
+    pub(crate) fn table_sql_name(self) -> String {
+        let (schema, name) = self.with_table(|table| {
+            // SAFETY: an open relation's `rd_rel` and its
+            // NUL-terminated name; `get_namespace_name` gives a
+            // palloc'd copy, or NULL for a schema gone.
+            unsafe {
+                let rel = table.rd_rel;
+                let name = std::ffi::CStr::from_ptr(
+                    (*rel).relname.data.as_ptr(),
+                )
+                .to_string_lossy()
+                .into_owned();
+                let schema =
+                    pg_sys::get_namespace_name((*rel).relnamespace);
+                let schema = (!schema.is_null()).then(|| {
+                    let copy = std::ffi::CStr::from_ptr(schema)
+                        .to_string_lossy()
+                        .into_owned();
+                    pg_sys::pfree(schema.cast());
+                    copy
+                });
+                (schema, name)
+            }
+        });
+        crate::errors::qualified(schema.as_deref(), &name)
+    }
+
+    /// The `CREATE INDEX` statement of the index, as
+    /// `pg_get_indexdef` spells it.
+    pub(crate) fn definition(self) -> String {
+        // SAFETY: an open index, in the catalog this transaction
+        // sees; a palloc'd, NUL-terminated string back.
+        unsafe {
+            let def = pg_sys::pg_get_indexdef_string(self.oid());
+            let copy = std::ffi::CStr::from_ptr(def)
+                .to_string_lossy()
+                .into_owned();
+            pg_sys::pfree(def.cast());
+            copy
+        }
+    }
+
     /// The index's current relfilenode: a rebuild changes it.
     pub(crate) fn relfilenode(self) -> pg_sys::RelFileNumber {
         // SAFETY: an open relation (`from_raw`).

@@ -225,6 +225,9 @@ pub(crate) struct MetaPage {
     /// readers use [`read_inserted_count_fresh`] or
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
+    /// What the build held its rows as
+    /// ([`Precision::tag`](super::options::Precision::tag)).
+    pub(crate) precision_tag: u8,
 }
 
 impl MetaPage {
@@ -408,6 +411,10 @@ pub(crate) struct CalibrationReport {
     /// Queries drawn from the `calibration_queries` table: the
     /// sample when `queries_source` is `table`, else 0.
     pub(crate) queries_count: i32,
+    /// What the build held its rows as (`f32`, `f16` or `f8unit`);
+    /// `None` for a tag this build does not know (zero: built before
+    /// the option).
+    pub(crate) precision: Option<&'static str>,
 }
 
 impl CalibrationReport {
@@ -423,6 +430,7 @@ impl CalibrationReport {
         calib_reached: None,
         queries_source: None,
         queries_count: 0,
+        precision: None,
     };
 }
 
@@ -456,6 +464,10 @@ impl MetaPage {
             } else {
                 0
             },
+            precision: super::options::Precision::from_tag(
+                self.precision_tag,
+            )
+            .map(super::options::Precision::name),
         }
     }
 }
@@ -550,6 +562,7 @@ pub(crate) fn read_or_older_tag(
                     filter_heap_attnum: raw.filter_heap_attnum as i16,
                     stats_start: raw.stats_start,
                     inserted_since_build: raw.inserted_since_build,
+                    precision_tag: raw.precision,
                 }
             }
             other => {
@@ -829,7 +842,7 @@ fn payload_of(meta: &MetaPage) -> Payload {
         metric: meta.metric.as_u8(),
         is_flat: meta.is_flat as u8,
         filter_kind: meta.filter_kind.as_u8(),
-        _pad0: 0,
+        precision: meta.precision_tag,
         heap_attnum: meta.heap_attnum as i32,
         dim: meta.dim,
         n_lists: meta.n_lists,

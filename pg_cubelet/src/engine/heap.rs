@@ -418,10 +418,12 @@ pub(crate) fn malformed_at(
     )
 }
 
-type EachRow<'a> = &'a mut dyn FnMut(IndexRow<'_>);
+type EachRow<'a> = &'a mut dyn FnMut(IndexRow<'_>, bool);
 
 /// Runs the build's heap scan (`table_index_build_scan`), handing
-/// each live row to `each`.
+/// `each` every row it indexes and whether that row is alive: a dead
+/// one (an older snapshot may still see it, or this transaction
+/// deleted it) is indexed too, but no new scan returns it.
 ///
 /// # Safety
 /// `heap`, `index` and `info` are what Postgres handed `ambuild`,
@@ -434,7 +436,7 @@ pub(crate) unsafe fn build_scan(
     info: *mut pg_sys::IndexInfo,
     filter: Option<FilterKind>,
     half: bool,
-    mut each: impl FnMut(IndexRow<'_>),
+    mut each: impl FnMut(IndexRow<'_>, bool),
 ) {
     struct State<'a> {
         each: EachRow<'a>,
@@ -450,7 +452,7 @@ pub(crate) unsafe fn build_scan(
         tid: pg_sys::ItemPointer,
         values: *mut pg_sys::Datum,
         isnull: *mut bool,
-        _tuple_is_alive: bool,
+        tuple_is_alive: bool,
         state: *mut std::ffi::c_void,
     ) {
         // SAFETY: `state` is the `State` below; Postgres passes one
@@ -458,14 +460,17 @@ pub(crate) unsafe fn build_scan(
         // types.
         unsafe {
             let state = &mut *state.cast::<State<'_>>();
-            (state.each)(IndexRow::from_raw(
-                state.table,
-                *tid,
-                std::slice::from_raw_parts(values, state.columns),
-                std::slice::from_raw_parts(isnull, state.columns),
-                state.filter,
-                state.half,
-            ));
+            (state.each)(
+                IndexRow::from_raw(
+                    state.table,
+                    *tid,
+                    std::slice::from_raw_parts(values, state.columns),
+                    std::slice::from_raw_parts(isnull, state.columns),
+                    state.filter,
+                    state.half,
+                ),
+                tuple_is_alive,
+            );
         }
     }
 

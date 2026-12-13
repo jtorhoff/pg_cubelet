@@ -237,8 +237,10 @@ mod cubelet {
     /// `rows` of the table, `table` (`queries_count` rows of
     /// `calibration_queries`) or `fallback` (`calibration_queries`
     /// was set but unreadable, rows were used); `NULL` when nothing
-    /// was measured. Needs `SELECT` on the table. Errors if `index`
-    /// is not a pg_cubelet index.
+    /// was measured. `build_precision`: what the build held its rows
+    /// as (`f32`, `f16` or `f8unit`), `NULL` for an index built
+    /// before the option. Needs `SELECT` on the table. Errors if
+    /// `index` is not a pg_cubelet index.
     #[pg_extern(stable)]
     #[allow(clippy::type_complexity)]
     fn index_calibration(
@@ -256,6 +258,7 @@ mod cubelet {
             name!(calib_reached, Option<bool>),
             name!(queries_source, Option<String>),
             name!(queries_count, i32),
+            name!(build_precision, Option<String>),
         ),
     > {
         TableIterator::once(crate::maintain::index_calibration(index))
@@ -395,6 +398,7 @@ mod tests {
     include!("tests/build_parallelism.rs");
     include!("tests/opclasses.rs");
     include!("tests/halfvec.rs");
+    include!("tests/precision.rs");
     include!("tests/rabitq.rs");
     include!("tests/calibration.rs");
     include!("tests/calibration_queries.rs");

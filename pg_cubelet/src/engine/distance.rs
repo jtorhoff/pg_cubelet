@@ -79,11 +79,7 @@ pub(crate) fn dot_tile(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        static FMA: OnceLock<bool> = OnceLock::new();
-        if *FMA.get_or_init(|| {
-            is_x86_feature_detected!("avx2")
-                && is_x86_feature_detected!("fma")
-        }) {
+        if tile_fma() {
             // SAFETY: AVX2 and FMA detected.
             return unsafe { tile_avx2::dot_tile(xs, cs) };
         }
@@ -95,6 +91,36 @@ pub(crate) fn dot_tile(
     )))]
     {
         dot_tile_portable(xs, cs)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn tile_fma() -> bool {
+    static FMA: OnceLock<bool> = OnceLock::new();
+    *FMA.get_or_init(|| {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+    })
+}
+
+/// The path [`dot_tile`] takes (k-means' assignment), if not the
+/// portable one. It has no check against the scalar code: it is
+/// tested against an `f64` oracle instead.
+pub(crate) fn dot_tile_path() -> Option<&'static str> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some("NEON")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        tile_fma().then_some("AVX2 + FMA")
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )))]
+    {
+        None
     }
 }
 
@@ -337,8 +363,13 @@ impl Kernel {
     pub(crate) const ALL: &'static [Kernel] = &[Kernel::Scalar];
 
     pub(crate) fn best() -> Kernel {
-        static BEST: OnceLock<Kernel> = OnceLock::new();
-        *BEST.get_or_init(detect)
+        detected().best
+    }
+
+    /// The paths [`best`](Self::best) skipped for disagreeing with
+    /// the scalar one on their check (none on healthy hardware).
+    pub(crate) fn rejected() -> &'static [Kernel] {
+        &detected().rejected
     }
 
     fn agrees_with_scalar(self) -> bool {
@@ -366,15 +397,16 @@ impl Kernel {
         }
     }
 
+    /// The path's name, as `cubelet.doctor()` and the log show it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Kernel::Scalar => "scalar",
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx2 => "avx2+fma",
+            Kernel::Avx2 => "AVX2 + FMA",
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => "avx512f",
+            Kernel::Avx512 => "AVX-512",
             #[cfg(target_arch = "aarch64")]
-            Kernel::Neon => "neon",
+            Kernel::Neon => "NEON",
         }
     }
 
@@ -525,21 +557,35 @@ impl Kernel {
     }
 }
 
-fn detect() -> Kernel {
-    for &kernel in Kernel::ALL.iter().rev() {
-        if !kernel.preferred() {
-            continue;
+struct Detected {
+    best: Kernel,
+    rejected: Vec<Kernel>,
+}
+
+/// The best kernel, and the ones skipped, resolved once per process.
+/// `scan::report_rejected_paths` logs the skipped ones (this file
+/// has no pgrx: the bench includes it).
+fn detected() -> &'static Detected {
+    static DETECTED: OnceLock<Detected> = OnceLock::new();
+    DETECTED.get_or_init(|| {
+        let mut rejected = Vec::new();
+        for &kernel in Kernel::ALL.iter().rev() {
+            if !kernel.preferred() {
+                continue;
+            }
+            if kernel.agrees_with_scalar() {
+                return Detected {
+                    best: kernel,
+                    rejected,
+                };
+            }
+            rejected.push(kernel);
         }
-        if kernel.agrees_with_scalar() {
-            return kernel;
+        Detected {
+            best: Kernel::Scalar,
+            rejected,
         }
-        eprintln!(
-            "pg_cubelet: distance kernel {} disagrees with the \
-             scalar path, not using it",
-            kernel.name()
-        );
-    }
-    Kernel::Scalar
+    })
 }
 
 #[inline(always)]
@@ -1317,22 +1363,46 @@ mod tests {
         let want = if is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512vpopcntdq")
         {
-            "avx512f"
+            "AVX-512"
         } else if is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("fma")
         {
-            "avx2+fma"
+            "AVX2 + FMA"
         } else {
             "scalar"
         };
         #[cfg(target_arch = "aarch64")]
-        let want = "neon";
+        let want = "NEON";
         #[cfg(not(any(
             target_arch = "x86_64",
             target_arch = "aarch64"
         )))]
         let want = "scalar";
         assert_eq!(Kernel::best().name(), want);
+    }
+
+    /// On healthy hardware nothing is rejected, and the best path
+    /// is the widest preferred one.
+    #[test]
+    fn the_best_path_is_the_widest_one_kept() {
+        assert!(
+            Kernel::rejected().is_empty(),
+            "{:?}",
+            Kernel::rejected()
+        );
+        let widest =
+            Kernel::ALL.iter().rev().copied().find(|k| k.preferred());
+        assert_eq!(Some(Kernel::best()), widest);
+    }
+
+    /// On CI the tile's SIMD path runs, so its tests compare it.
+    #[test]
+    fn the_tile_path_runs_on_ci() {
+        if cfg!(target_arch = "aarch64")
+            || std::env::var_os("CI").is_some()
+        {
+            assert!(dot_tile_path().is_some());
+        }
     }
 
     #[test]

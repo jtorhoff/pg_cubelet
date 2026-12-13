@@ -358,6 +358,7 @@ pub(super) fn meta(
         filter_heap_attnum: 0,
         stats_start: INVALID_BLOCK,
         inserted_since_build: 0,
+        precision_tag: 0x32,
     }
 }
 
@@ -449,6 +450,7 @@ fn the_report_shows_the_defaults_in_force_and_what_the_build_measured()
             calib_reached: Some(true),
             queries_source: Some("rows"),
             queries_count: 0,
+            precision: Some("f32"),
         }
     );
 
@@ -577,6 +579,8 @@ fn the_report_is_empty_for_a_flat_and_an_old_index() {
         calib_reached: None,
         queries_source: None,
         queries_count: 0,
+        // The build's, whatever else it serves.
+        precision: Some("f32"),
     };
     let flat = MetaPage {
         is_flat: true,

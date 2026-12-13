@@ -34,11 +34,11 @@ use super::{
     metapage::{self, INVALID_BLOCK, MetaPage, QueriesSource},
     buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
-    options::Options,
+    options::{Options, Precision},
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
-    rows::Rows,
+    rows::{Held, RoundTrip, Rows},
     scan::ASSUMED_TOP_K,
     spill::Spool,
     stats::FilterStats,
@@ -394,6 +394,12 @@ struct CollectedRow {
     fnull: bool,
 }
 
+/// "the vector at heap tuple (block,offset)", for a refusal.
+fn heap_tuple(tid: pg_sys::ItemPointerData) -> String {
+    let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
+    format!("the vector at heap tuple ({block},{offset})")
+}
+
 /// Raises for a vector with a NaN or infinite component, which the
 /// native engine cannot encode: pgvector stores finite components
 /// only. (A finite vector whose square overflows `f32`, 1e20 per
@@ -416,6 +422,78 @@ fn reject_non_finite(
         ))
         .hint(format!("fix or delete the row at ({block},{offset})"))
         .raise();
+    }
+}
+
+/// A snapshot registered for the build's exact fetches, unregistered
+/// on drop.
+struct RegisteredSnapshot(pg_sys::Snapshot);
+
+impl RegisteredSnapshot {
+    fn latest() -> Self {
+        // SAFETY: the build runs in a transaction; the snapshot is
+        // registered with its resource owner until `drop`.
+        RegisteredSnapshot(unsafe {
+            pg_sys::RegisterSnapshot(pg_sys::GetLatestSnapshot())
+        })
+    }
+
+    /// `heap` under this snapshot, for no longer than it.
+    ///
+    /// # Safety
+    /// `heap` is the open, locked table `cubelet` index `index` is
+    /// on, for as long as the borrow.
+    unsafe fn heap(
+        &self,
+        heap: pg_sys::Relation,
+        index: pg_sys::Oid,
+    ) -> super::heap::Heap<'_> {
+        // SAFETY: the caller's table; the snapshot is registered
+        // for the borrow.
+        unsafe { super::heap::Heap::from_raw(heap, index, self.0) }
+    }
+}
+
+impl Drop for RegisteredSnapshot {
+    fn drop(&mut self) {
+        // Unwinding from an error: the abort releases it.
+        if thread::panicking() {
+            return;
+        }
+        // SAFETY: registered by `latest`, unregistered once.
+        unsafe { pg_sys::UnregisterSnapshot(self.0) };
+    }
+}
+
+/// A rounded copy's exact rows (`calibrate::ExactRows`): each row's
+/// vector fetched from the table by its TID. A row no version of
+/// which the snapshot sees is gone: dead (updated or deleted, not
+/// yet vacuumed), which the build still indexes.
+struct TableRows<'a> {
+    fetch: super::heap::Fetch<'a>,
+    rows: &'a [CollectedRow],
+    attnum: i16,
+    /// `out`'s length: `vector_into` refuses another dimension.
+    dim: usize,
+}
+
+impl calibrate::ExactRows for TableRows<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn read(
+        &mut self,
+        row: u32,
+        out: &mut Vec<f32>,
+    ) -> bool {
+        out.clear();
+        out.resize(self.dim, 0.0);
+        self.fetch.vector_into(
+            self.rows[row as usize].tid,
+            self.attnum,
+            out,
+        )
     }
 }
 
@@ -484,7 +562,21 @@ pub(crate) unsafe fn build_index(
     let filter_kind = filter.as_ref().map(|f| f.kind);
     let mut phases = Phases::start();
     let mut collected = Vec::new();
-    let mut vectors = Spool::new(dim as usize, half);
+    let held = match opts.precision {
+        Precision::F8Unit => Held::FP8Unit,
+        Precision::F16 => Held::FP16,
+        // The column's own: a `halfvec`'s halves.
+        Precision::F32 if half => Held::FP16,
+        Precision::F32 => Held::FP32,
+    };
+    let mut vectors = Spool::new(dim as usize, held);
+    // A held copy that is not the column's values (f8unit, or f16 on
+    // a `vector` column) is calibrated against the table's exact
+    // rows, with how far the copy strays (`calibrate::Rounding`).
+    let mut rounding = (opts.precision == Precision::F8Unit
+        || (opts.precision == Precision::F16 && !half))
+        .then(calibrate::Rounding::default);
+    let mut round_trip = RoundTrip::default();
     let mut budget = MemoryBudget::new();
     let mut row_bytes =
         held_bytes_per_row(dim as usize, vectors.component_bytes());
@@ -496,11 +588,24 @@ pub(crate) unsafe fn build_index(
             index_info,
             filter_kind,
             half,
-            |row| {
-                let Some(vector) = row.vector() else {
+            |row, alive| {
+                let Some(mut vector) = row.vector() else {
                     return;
                 };
                 reject_non_finite(&vector, row.tid());
+                // A dead row is clipped, not refused: no scan returns
+                // it, and an older snapshot can keep it here after
+                // the UPDATE the refusal's HINT asks for.
+                if !alive {
+                    opts.precision.clip(&mut vector);
+                } else {
+                    let tid = row.tid();
+                    opts.precision.check_row(
+                        &vector,
+                        || heap_tuple(tid),
+                        idx,
+                    );
+                }
                 let (fval, fnull) = match row.filter_value() {
                     Some(value) => (value, false),
                     None => (0, filter_kind.is_some()),
@@ -508,6 +613,9 @@ pub(crate) unsafe fn build_index(
                 let over = budget.hold(row_bytes);
                 if collected.len().is_multiple_of(SCAN_SAMPLE_ROWS) {
                     phases.sample();
+                }
+                if let Some(rounding) = &mut rounding {
+                    rounding.observe(held, &vector, &mut round_trip);
                 }
                 vectors.push(&vector);
                 collected.push(CollectedRow {
@@ -606,6 +714,7 @@ pub(crate) unsafe fn build_index(
                 filter_heap_attnum,
                 stats_start: INVALID_BLOCK,
                 inserted_since_build: 0,
+                precision_tag: opts.precision.tag(),
             },
         );
         phases.end("write");
@@ -730,18 +839,38 @@ pub(crate) unsafe fn build_index(
         }
     }
 
-    let calibration = calibrate_defaults(
-        opts,
-        metric,
-        seed,
-        &vectors,
-        &km,
-        &lists,
-        &assigned,
-        parallelism,
-        drawn.as_ref(),
-        &phases,
-    );
+    let calibration = {
+        // A rounded copy's truth is ranked on the table's rows,
+        // fetched by TID under the latest snapshot.
+        let snapshot = rounding.map(|_| RegisteredSnapshot::latest());
+        let mut table_rows = snapshot.as_ref().map(|snapshot| {
+            // SAFETY: `ambuild` holds the table open and locked.
+            let table = unsafe { snapshot.heap(heap, idx.oid()) };
+            TableRows {
+                fetch: table.fetch(),
+                rows: &collected,
+                attnum: heap_attnum,
+                dim: dim as usize,
+            }
+        });
+        let exact = table_rows.as_mut().zip(rounding).map(
+            |(rows, rounding)| calibrate::Exact { rows, rounding },
+        );
+        calibrate_defaults(
+            opts,
+            metric,
+            seed,
+            &vectors,
+            &km,
+            &lists,
+            &assigned,
+            parallelism,
+            drawn.as_ref(),
+            &phases,
+            exact,
+            idx,
+        )
+    };
     let (
         calib_nprobe,
         calib_pool,
@@ -796,6 +925,7 @@ pub(crate) unsafe fn build_index(
                 INVALID_BLOCK
             },
             inserted_since_build: 0,
+            precision_tag: opts.precision.tag(),
         },
     );
 
@@ -834,9 +964,26 @@ pub(crate) unsafe fn build_index(
     (total as f64, total as f64)
 }
 
+/// The SQL that clears dead rows and calibrates on the rest: they
+/// are removable once older transactions end, and this one if
+/// `block` (a transaction block).
+fn vacuum_hint(
+    block: bool,
+    table: &str,
+    reindex: &str,
+) -> String {
+    let after = if block {
+        "after COMMIT, once older transactions end"
+    } else {
+        "once older transactions end"
+    };
+    format!("{after}: VACUUM {table}; {reindex}")
+}
+
 /// The sample the defaults are calibrated on (the `drawn` queries,
 /// else table rows), and what it found: `None` below
-/// `calibrate::MIN_ROWS`. Says what it chose in a NOTICE.
+/// `calibrate::MIN_ROWS`, or for a rounded copy with too few sample
+/// rows left in the table. Says what it chose in a NOTICE.
 // one arg per build-resolved input
 #[allow(clippy::too_many_arguments)]
 fn calibrate_defaults(
@@ -850,6 +997,8 @@ fn calibrate_defaults(
     parallelism: usize,
     drawn: Option<&Drawn>,
     phases: &Phases,
+    exact: Option<calibrate::Exact<'_>>,
+    index: Index,
 ) -> Option<calibrate::Outcome> {
     let started = std::time::Instant::now();
     let built = calibrate::Built {
@@ -881,12 +1030,101 @@ fn calibrate_defaults(
                 drawn.vectors().iter().map(Vec::as_slice).collect();
             calibrate::calibrate_on(
                 &built, vectors, &settings, &queries, &interrupt,
+                exact,
             )
         }
         None => calibrate::calibrate(
-            &built, vectors, &settings, &interrupt,
+            &built, vectors, &settings, &interrupt, exact,
         ),
-    }?;
+    };
+    let vacuum = || {
+        // SAFETY: plain backend state.
+        let block = unsafe { pg_sys::IsTransactionBlock() };
+        vacuum_hint(
+            block,
+            &index.table_sql_name(),
+            &crate::errors::reindex_hint(index),
+        )
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(calibrate::Skipped::Dead { live, tried }) => {
+            pg_sys::panic::ErrorReport::new(
+                PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+                format!(
+                    "pg_cubelet: not calibrated: {live} of {tried} \
+                     sampled rows are live, {} needed; the rest are \
+                     dead (updated or deleted, not yet vacuumed), \
+                     and the index takes the uncalibrated defaults",
+                    calibrate::MIN_SAMPLES
+                ),
+                pgrx::function_name!(),
+            )
+            .set_hint(vacuum())
+            .report(PgLogLevel::NOTICE);
+            return None;
+        }
+        Err(calibrate::Skipped::Small) => return None,
+    };
+    let found = outcome.diagnostics;
+    if let Some(why) = found.read_all {
+        let (why, hint) = match why {
+            calibrate::ReadAll::Crowded { cap, round } => (
+                format!(
+                    "more than {cap} candidates in its {round} round"
+                ),
+                None,
+            ),
+            calibrate::ReadAll::Unbounded => (
+                "a near-zero vector rounds to zero at this \
+                 precision, so the copy bounds no distance"
+                    .to_string(),
+                Some(format!(
+                    "nothing to do; to read fewer rows, ALTER INDEX \
+                     {} SET (precision = f32) and REINDEX it",
+                    crate::errors::index_sql_name(index)
+                )),
+            ),
+        };
+        let report = pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            format!(
+                "pg_cubelet: calibration read all {} rows by TID, \
+                 which is slower but finds the same neighbours: \
+                 {why}",
+                vectors.len()
+            ),
+            pgrx::function_name!(),
+        );
+        match hint {
+            Some(hint) => report.set_hint(hint),
+            None => report,
+        }
+        .report(PgLogLevel::NOTICE);
+    }
+    if found.gone > 0 {
+        let short = if outcome.samples < found.wanted {
+            format!(
+                "; only {} of the {} sample rows wanted were live",
+                outcome.samples, found.wanted
+            )
+        } else {
+            String::new()
+        };
+        pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            format!(
+                "pg_cubelet: calibration left out {} dead rows \
+                 (updated or deleted, not yet vacuumed), whose \
+                 entries scans still read until VACUUM, so recall \
+                 may be below the calibrated figure{short}",
+                found.gone
+            ),
+            pgrx::function_name!(),
+        )
+        .set_hint(vacuum())
+        .report(PgLogLevel::NOTICE);
+    }
     let seconds = started.elapsed().as_secs_f64();
     let (target, n_lists) = (opts.target_recall, km.centroids.len());
     let sample = match drawn {
@@ -1236,6 +1474,22 @@ pub(crate) fn test_overwrite_directory_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hint waits for COMMIT inside a transaction block, and
+    /// only for older transactions outside one.
+    #[test]
+    fn the_vacuum_hint_waits_for_the_commit_in_a_block() {
+        assert_eq!(
+            vacuum_hint(true, "s.t", "REINDEX INDEX s.i"),
+            "after COMMIT, once older transactions end: VACUUM s.t; \
+             REINDEX INDEX s.i"
+        );
+        assert_eq!(
+            vacuum_hint(false, "s.t", "REINDEX INDEX s.i"),
+            "once older transactions end: VACUUM s.t; REINDEX INDEX \
+             s.i"
+        );
+    }
 
     #[test]
     fn budget_is_half_of_memory_beyond_shared_buffers_or_mwm_capped()
