@@ -208,13 +208,32 @@ fn an_f16_build_refuses_a_component_past_the_half_range() {
     assert_sql_hint(&error, "WITH (\"precision\"=f32)");
 }
 
-/// f16 and f8unit round the build's copy, not the table's: the
-/// rescore is exact, and recall stays the f32 build's.
+/// f16 and f8unit round the build's copy, not the table's: scanned
+/// alike (every list, a 100-row pool), their recall is the f32
+/// build's within a few hits, so rounding alone costs next to
+/// nothing. At its own calibrated defaults each build reaches the
+/// target; those defaults differ by build, so they are not compared.
+/// The rows are spread as embeddings are: f8unit moves a 32-d row by
+/// about 0.013, and in `unit_table`'s tight clusters neighbours are
+/// that close, which no pool recovers.
 #[pg_test]
 fn reduced_precision_builds_keep_recall() {
     install_am_opclasses();
     let table = "precision_recall";
-    unit_table(table, 32, 3_000);
+    run_sql(&format!(
+        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, embedding \
+         VECTOR(32))"
+    ));
+    let mut rng = crate::engine::rng::SplitMix64::new(31);
+    let rows: Vec<Vec<f32>> = (0..3_000)
+        .map(|_| {
+            let v: Vec<f32> =
+                (0..32).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / norm).collect()
+        })
+        .collect();
+    bulk_insert_vectors(table, &rows);
     let queries: Vec<i64> = (1..=40).map(|i| i * 61).collect();
     let exact: Vec<Vec<i64>> = queries
         .iter()
@@ -227,6 +246,16 @@ fn reduced_precision_builds_keep_recall() {
              (embedding vector_cosine_ops) WITH (small_n_threshold = \
              100, seed = 7, precision = {precision})"
         ));
+        let reached = Spi::get_one::<bool>(&format!(
+            "SELECT calib_reached FROM \
+             cubelet.index_calibration('{table}_idx')"
+        ))
+        .expect("index_calibration");
+        assert_eq!(reached, Some(true), "{precision}: calibrated");
+        run_sql(
+            "SET cubelet.scan_fraction = 1.0; \
+             SET cubelet.rescore_multiplier = 1",
+        );
         let hits: usize = queries
             .iter()
             .zip(&exact)
@@ -237,13 +266,17 @@ fn reduced_precision_builds_keep_recall() {
                     .count()
             })
             .sum();
+        run_sql(
+            "RESET cubelet.scan_fraction; \
+             RESET cubelet.rescore_multiplier",
+        );
         recalls.push((precision, hits as f64 / 400.0));
         run_sql(&format!("DROP INDEX {table}_idx"));
     }
     let full = recalls[0].1;
-    assert!(full >= 0.9, "{recalls:?}");
+    assert!(full >= 0.95, "{recalls:?}");
     for &(precision, recall) in &recalls[1..] {
-        assert!(recall >= full - 0.02, "{precision}: {recalls:?}");
+        assert!(recall >= full - 0.01, "{precision}: {recalls:?}");
     }
 }
 
