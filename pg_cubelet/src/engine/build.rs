@@ -461,12 +461,13 @@ impl Drop for RegisteredSnapshot {
 
 /// A rounded copy's exact rows (`calibrate::ExactRows`): each row's
 /// vector fetched from the table by its TID. A row no version of
-/// which the snapshot sees (dead since the build read it) is gone.
+/// which the snapshot sees is gone: dead (updated or deleted, not
+/// yet vacuumed), which the build still indexes.
 struct TableRows<'a> {
     fetch: super::heap::Fetch<'a>,
     rows: &'a [CollectedRow],
     attnum: i16,
-    /// `vector_into` reads into `out` as long as this.
+    /// `out`'s length: `vector_into` refuses another dimension.
     dim: usize,
 }
 
@@ -978,7 +979,6 @@ fn calibrate_defaults(
     exact: Option<calibrate::Exact<'_>>,
     index: Index,
 ) -> Option<calibrate::Outcome> {
-    let rounded = exact.is_some();
     let started = std::time::Instant::now();
     let built = calibrate::Built {
         metric,
@@ -1016,28 +1016,52 @@ fn calibrate_defaults(
             &built, vectors, &settings, &interrupt, exact,
         ),
     };
-    let Some(outcome) = outcome else {
-        // Enough rows, so too many sample rows were gone.
-        if rounded
-            && drawn.is_none()
-            && vectors.len() >= calibrate::MIN_ROWS
-            && !km.centroids.is_empty()
-        {
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(calibrate::Skipped::Dead { live, tried }) => {
             pg_sys::panic::ErrorReport::new(
                 PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-                "pg_cubelet: not calibrated: too many sampled rows \
-                 are dead (updated or deleted since the build read \
-                 them)",
+                format!(
+                    "pg_cubelet: not calibrated: {live} of {tried} \
+                     sampled rows are live, {} needed; the rest are \
+                     dead (updated or deleted, not yet vacuumed), \
+                     and the index takes the uncalibrated defaults",
+                    calibrate::MIN_SAMPLES
+                ),
                 pgrx::function_name!(),
             )
             .set_hint(format!(
-                "VACUUM the table, then {}",
+                "once older transactions end: VACUUM {}; {}",
+                index.table_sql_name(),
                 crate::errors::reindex_hint(index)
             ))
             .report(PgLogLevel::NOTICE);
+            return None;
         }
-        return None;
+        Err(
+            calibrate::Skipped::Small | calibrate::Skipped::NoQueries,
+        ) => return None,
     };
+    if let Some(why) = outcome.read_all {
+        let why = match why {
+            calibrate::ReadAll::Crowded => {
+                "the rounded copy's candidates passed one per row"
+            }
+            calibrate::ReadAll::Unbounded => {
+                "a row's rounding has no bound (a near-zero vector)"
+            }
+        };
+        notice!(
+            "pg_cubelet: calibration read all {} rows by TID: {why}",
+            vectors.len()
+        );
+    }
+    if outcome.gone > 0 {
+        debug1!(
+            "pg_cubelet: calibration left out {} dead rows",
+            outcome.gone
+        );
+    }
     let seconds = started.elapsed().as_secs_f64();
     let (target, n_lists) = (opts.target_recall, km.centroids.len());
     let sample = match drawn {

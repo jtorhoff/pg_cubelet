@@ -16,12 +16,25 @@ pub(crate) trait Rows {
         out: &mut Vec<f32>,
     );
 
-    /// Consecutive batches of at most `batch` rows, in row order.
+    /// Consecutive batches of at most `batch` rows, in row order,
+    /// until `f` gives `false`.
+    fn batches_while(
+        &self,
+        batch: usize,
+        f: &mut dyn FnMut(&[&[f32]]) -> bool,
+    );
+
+    /// Every batch of [`batches_while`](Self::batches_while).
     fn for_each_batch(
         &self,
         batch: usize,
         f: &mut dyn FnMut(&[&[f32]]),
-    );
+    ) {
+        self.batches_while(batch, &mut |b| {
+            f(b);
+            true
+        });
+    }
 }
 
 impl Rows for Vec<&[f32]> {
@@ -42,13 +55,15 @@ impl Rows for Vec<&[f32]> {
         out.extend_from_slice(self[row]);
     }
 
-    fn for_each_batch(
+    fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]),
+        f: &mut dyn FnMut(&[&[f32]]) -> bool,
     ) {
         for chunk in self.chunks(batch.max(1)) {
-            f(chunk);
+            if !f(chunk) {
+                return;
+            }
         }
     }
 }
@@ -77,21 +92,22 @@ pub(crate) fn gather(
 /// may hold fewer rows than asked.
 const CONVERTED_BATCH_BYTES: usize = 64 << 20;
 
-/// [`Rows::for_each_batch`] for `rows` rows held in another form,
-/// `component` bytes a component: `fill(first, out)` writes rows
-/// `first..` into `out` as `f32`s, `dim` a row, first to last.
+/// [`Rows::batches_while`] for `rows` rows held as `held`:
+/// `fill(first, out)` writes rows `first..` into `out` as `f32`s,
+/// `dim` a row, first to last.
 pub(crate) fn converted_batches(
     rows: usize,
     dim: usize,
-    component: usize,
+    held: Held,
     batch: usize,
-    f: &mut dyn FnMut(&[&[f32]]),
+    f: &mut dyn FnMut(&[&[f32]]) -> bool,
     fill: &mut dyn FnMut(usize, &mut [f32]),
 ) {
     if rows == 0 {
         return;
     }
-    let cap = CONVERTED_BATCH_BYTES * component / size_of::<f32>();
+    let cap = CONVERTED_BATCH_BYTES * held.component_bytes()
+        / size_of::<f32>();
     let row_bytes = dim * size_of::<f32>();
     let batch = batch.min(cap / row_bytes).min(rows).max(1);
     let mut buf = vec![0.0f32; batch * dim];
@@ -101,7 +117,9 @@ pub(crate) fn converted_batches(
         let out = &mut buf[..n * dim];
         fill(done, out);
         let refs: Vec<&[f32]> = out.chunks_exact(dim).collect();
-        f(&refs);
+        if !f(&refs) {
+            return;
+        }
         done += n;
     }
 }
@@ -113,6 +131,9 @@ pub(crate) type FP32 = f32;
 /// How the build holds one component: a row at a time, into and
 /// out of `f32`s.
 pub(crate) trait Component: Copy + Default {
+    /// How a build holding this holds it.
+    const HELD: Held;
+
     /// `xs` into `out`, which holds as many.
     fn from_f32s(
         xs: &[FP32],
@@ -127,6 +148,8 @@ pub(crate) trait Component: Copy + Default {
 }
 
 impl Component for FP32 {
+    const HELD: Held = Held::FP32;
+
     fn from_f32s(
         xs: &[FP32],
         out: &mut [Self],
@@ -146,6 +169,8 @@ impl Component for FP32 {
 pub(crate) type FP16 = u16;
 
 impl Component for FP16 {
+    const HELD: Held = Held::FP16;
+
     /// Each of `xs` came from a half
     /// ([`crate::vector::f32_to_halves`]).
     fn from_f32s(
@@ -199,6 +224,8 @@ impl FP8Unit {
 }
 
 impl Component for FP8Unit {
+    const HELD: Held = Held::FP8Unit;
+
     fn from_f32s(
         xs: &[FP32],
         out: &mut [Self],
@@ -382,15 +409,15 @@ impl<C: Converted> Rows for ChunkedRows<C> {
         C::to_f32s(self.held(row), out);
     }
 
-    fn for_each_batch(
+    fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]),
+        f: &mut dyn FnMut(&[&[f32]]) -> bool,
     ) {
         converted_batches(
             self.rows,
             self.dim,
-            size_of::<C>(),
+            C::HELD,
             batch,
             f,
             &mut |first, out| {
@@ -422,10 +449,10 @@ impl Rows for ChunkedRows {
         out.extend_from_slice(self.row(row));
     }
 
-    fn for_each_batch(
+    fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]),
+        f: &mut dyn FnMut(&[&[f32]]) -> bool,
     ) {
         let batch = batch.max(1);
         let mut refs: Vec<&[f32]> =
@@ -433,7 +460,9 @@ impl Rows for ChunkedRows {
         for row in 0..self.rows {
             refs.push(self.row(row));
             if refs.len() == batch {
-                f(&refs);
+                if !f(&refs) {
+                    return;
+                }
                 refs.clear();
             }
         }
@@ -466,21 +495,24 @@ mod tests {
     fn converted_batches_shrink_with_the_component() {
         // 4 MiB a row.
         let dim = 1 << 20;
-        for (component, most) in [(4, 16), (2, 8), (1, 4)] {
+        for (held, most) in
+            [(Held::FP32, 16), (Held::FP16, 8), (Held::FP8Unit, 4)]
+        {
             let mut largest = 0;
             let mut seen = 0;
             converted_batches(
                 40,
                 dim,
-                component,
+                held,
                 usize::MAX,
                 &mut |b| {
                     largest = largest.max(b.len());
                     seen += b.len();
+                    true
                 },
                 &mut |_, _| {},
             );
-            assert_eq!((largest, seen), (most, 40), "{component}");
+            assert_eq!((largest, seen), (most, 40), "{held:?}");
         }
     }
 

@@ -417,6 +417,7 @@ fn calibrated(
         &|| {},
         None,
     )
+    .ok()
 }
 
 fn brute_neighbours(
@@ -1527,6 +1528,7 @@ fn calibrated_on(
         &|| {},
         None,
     )
+    .ok()
 }
 
 /// Hits of `queries` at a pair, none of them left out: what a
@@ -1846,14 +1848,15 @@ fn held_copy(
 }
 
 /// [`rescored_neighbours`] against the brute force over the rows
-/// but `gone`, every metric, 1 and 3 workers; the rows it found
-/// gone are among `gone`.
+/// but `gone`, each of `metrics`, 1 and 3 workers; the rows it found
+/// gone are among `gone`, and it read every row for `read_all`.
 fn assert_rescored(
     exact: &[Vec<f32>],
     held: Held,
     queries: &[Query],
     gone: &[u32],
     metrics: &[Metric],
+    read_all: Option<ReadAll>,
 ) {
     let (copy, rounding) = held_copy(exact, held);
     let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
@@ -1878,6 +1881,7 @@ fn assert_rescored(
                 );
             }
             assert!(got.gone.iter().all(|r| gone.contains(r)));
+            assert_eq!(got.read_all, read_all, "{metric:?}");
         }
     }
 }
@@ -1885,7 +1889,7 @@ fn assert_rescored(
 /// Ranked on the exact rows from candidates of a rounded copy, the
 /// truth is the one an exact pass gives, for every metric, row and
 /// outside queries (long ones too, for inner product), any worker
-/// count, and rows gone since the build left out, a query's nearest
+/// count, and rows gone from the table left out, a query's nearest
 /// ones among them.
 #[test]
 fn rescored_truth_is_the_exact_truth() {
@@ -1929,8 +1933,8 @@ fn rescored_truth_is_the_exact_truth() {
     gone.dedup();
     let all = [Metric::L2, Metric::Cosine, Metric::Ip];
     for held in [Held::FP8Unit, Held::FP16] {
-        assert_rescored(&exact, held, &queries, &gone, &all);
-        assert_rescored(&exact, held, &queries, &[], &all);
+        assert_rescored(&exact, held, &queries, &gone, &all, None);
+        assert_rescored(&exact, held, &queries, &[], &all, None);
     }
     // The copy's own truth differs: the rescoring is what fixes it.
     let (copy, _) = held_copy(&exact, Held::FP8Unit);
@@ -1976,38 +1980,162 @@ fn rescored_truth_keeps_ties_past_the_prune() {
         &queries,
         &[2, 4_999],
         &[Metric::L2, Metric::Cosine],
+        None,
     );
 }
 
 /// A row whose f16 copy is zero makes the cosine bound infinite:
-/// every row is read instead, the same truth.
+/// every row is read instead, in rounds of 4,096, the same truth,
+/// with rows gone in later rounds, a last round all gone, and a
+/// query whose row is in the third.
 #[test]
 fn an_unbounded_rounding_reads_every_row() {
     let mut rng = SplitMix64::new(9);
-    let mut exact = unit_rows(&mut rng, 1_500, 24);
+    let mut exact = unit_rows(&mut rng, 9_000, 24);
     exact[10] = vec![1e-9; 24];
     let (_, rounding) = held_copy(&exact, Held::FP16);
     assert!(
         rounding_bound(Metric::Cosine, &exact[0], rounding)
             .is_infinite()
     );
-    let queries: Vec<Query> = (0..6u32)
-        .map(|i| Query {
-            vector: &exact[(i * 211) as usize],
-            leave_out: Some(i * 211),
+    let queries: Vec<Query> = [0u32, 422, 4_500, 8_191]
+        .iter()
+        .map(|&row| Query {
+            vector: &exact[row as usize],
+            leave_out: Some(row),
         })
         .collect();
+    let mut gone = vec![5, 422, 5_000, 6_000];
+    gone.extend(8_192..9_000);
     assert_rescored(
         &exact,
         Held::FP16,
         &queries,
-        &[5, 422],
+        &gone,
         &[Metric::Cosine],
+        Some(ReadAll::Unbounded),
     );
 }
 
-/// The candidate pass keeps the same rows fed in any batches, and
-/// gives up past its cap.
+/// Thousands of rows tied near many queries pass the candidates'
+/// cap (65,536 here): every row is read instead, the same truth.
+#[test]
+fn crowded_candidates_read_every_row() {
+    let mut rng = SplitMix64::new(31);
+    let mut exact = unit_rows(&mut rng, 9_000, 16);
+    for r in 1..5_000 {
+        exact[r] = exact[0].clone();
+    }
+    let near: Vec<Vec<f32>> = (0..16)
+        .map(|i| {
+            let s = 0.99 - i as f32 * 0.001;
+            exact[0].iter().map(|x| x * s).collect()
+        })
+        .collect();
+    let queries: Vec<Query> = near
+        .iter()
+        .map(|v| Query {
+            vector: v,
+            leave_out: None,
+        })
+        .collect();
+    assert_rescored(
+        &exact,
+        Held::FP8Unit,
+        &queries,
+        &[3, 7_000],
+        &[Metric::L2],
+        Some(ReadAll::Crowded),
+    );
+}
+
+/// Queries whose dozen nearest rows are all gone: the second round
+/// cuts at infinity, keeps every row, passes the cap, and every row
+/// is read instead, the same truth.
+#[test]
+fn a_crowded_second_round_reads_every_row() {
+    let mut rng = SplitMix64::new(37);
+    let mut exact = unit_rows(&mut rng, 9_000, 16);
+    let centres = unit_rows(&mut rng, 8, 16);
+    let mut gone = Vec::new();
+    for (c, centre) in centres.iter().enumerate() {
+        for j in 0..12 {
+            let row = c * 12 + j;
+            exact[row] = centre
+                .iter()
+                .map(|x| x + (j as f32 + 1.0) * 1e-4)
+                .collect();
+            gone.push(row as u32);
+        }
+    }
+    let queries: Vec<Query> = centres
+        .iter()
+        .map(|v| Query {
+            vector: v,
+            leave_out: None,
+        })
+        .collect();
+    assert_rescored(
+        &exact,
+        Held::FP8Unit,
+        &queries,
+        &gone,
+        &[Metric::L2],
+        Some(ReadAll::Crowded),
+    );
+}
+
+/// The engine leaves out rows gone from the table: copies of live
+/// rows, gone, would otherwise take half of a ten-row pool, their
+/// codes their twins'.
+#[test]
+fn the_engine_leaves_out_gone_rows() {
+    let data = tk::mixture(&spec(16, 20), 1_000, 0, 0x60E);
+    let mut vectors = data.vectors;
+    let copies: Vec<Vec<f32>> = vectors.clone();
+    vectors.extend(copies);
+    let f = fixture_of(vectors, Vec::new(), 20, Metric::L2);
+    let refs: Vec<&[f32]> =
+        f.vectors.iter().map(Vec::as_slice).collect();
+    let built = Built {
+        metric: f.metric,
+        seed: f.seed,
+        kernel: Kernel::detect(),
+        dim: 16,
+        centroids: &f.centroids,
+        lists: &f.lists,
+        codes: &f.codes,
+        rnorm: &f.rnorm,
+        dot: &f.dot,
+        rc: &f.rc,
+    };
+    let gone: Vec<u32> = (1_000..2_000).collect();
+    let sample: Vec<u32> = (0..50).map(|i| i * 7).collect();
+    let live: Vec<Vec<f32>> = f.vectors[..1_000].to_vec();
+    let hits = |gone: &[u32]| -> usize {
+        let engine = Engine::new(&built, gone);
+        sample
+            .iter()
+            .map(|&row| {
+                let query = sample_query(&refs, row);
+                let truth =
+                    exact_truth_of(&live, f.metric, &query, &[]);
+                let mut scan = QueryScan::new(&engine, query, truth);
+                usize::from(scan.hits(&engine, 20, &[10], 10)[0])
+            })
+            .sum()
+    };
+    let (left_out, kept) = (hits(&gone), hits(&[]));
+    assert!(
+        left_out >= TOP_K * sample.len() * 7 / 10
+            && kept < left_out * 3 / 4,
+        "{left_out} hits without the gone rows, {kept} with"
+    );
+}
+
+/// The candidate pass keeps the same rows fed in any batches, at
+/// any worker count, and past its cap gives up rather than keep
+/// fewer: every cap gives all the rows or none.
 #[test]
 fn candidates_do_not_depend_on_the_batching() {
     let mut rng = SplitMix64::new(23);
@@ -2020,25 +2148,47 @@ fn candidates_do_not_depend_on_the_batching() {
             leave_out: Some(i * 301),
         })
         .collect();
-    let run = |chunk: usize, cap: usize| {
+    let run = |chunk: usize, workers: usize, cap: usize| {
         let mut pass = CandidatePass::new(
             Metric::Cosine,
             &queries,
             rounding,
             None,
             32,
-            2,
+            workers,
             cap,
         );
         for batch in refs.chunks(chunk) {
-            pass.feed(batch);
+            if !pass.feed(batch) {
+                break;
+            }
         }
         pass.finish()
     };
-    let whole = run(refs.len(), usize::MAX).expect("under the cap");
-    assert_eq!(run(700, usize::MAX), Some(whole.clone()));
-    assert_eq!(run(1, usize::MAX), Some(whole.clone()));
+    let whole =
+        run(refs.len(), 1, usize::MAX).expect("under the cap");
+    for workers in [1, 2] {
+        for chunk in [refs.len(), 700, 1] {
+            assert_eq!(
+                run(chunk, workers, usize::MAX).as_ref(),
+                Some(&whole)
+            );
+        }
+    }
     let held: usize = whole.iter().map(|(_, rows)| rows.len()).sum();
     assert!(held > 8 * TOP_K);
-    assert_eq!(run(700, held / 2), None);
+    // Caps between the final count and the scan's peak included.
+    for cap in [held / 2, held, held + 1, 2 * held, 4 * held, 30_000]
+    {
+        for workers in [1, 2] {
+            for chunk in [refs.len(), 700] {
+                let got = run(chunk, workers, cap);
+                assert!(
+                    got.as_ref().is_none_or(|got| *got == whole),
+                    "cap {cap}, {workers} workers, {chunk} a batch"
+                );
+            }
+        }
+    }
+    assert_eq!(run(700, 1, held / 2), None);
 }

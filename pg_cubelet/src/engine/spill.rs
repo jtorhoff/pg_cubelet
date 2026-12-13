@@ -174,16 +174,16 @@ impl Rows for Spool {
         }
     }
 
-    fn for_each_batch(
+    fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]),
+        f: &mut dyn FnMut(&[&[f32]]) -> bool,
     ) {
         match self {
-            Spool::FP32(rows) => rows.for_each_batch(batch, f),
-            Spool::FP16(rows) => rows.for_each_batch(batch, f),
-            Spool::FP8Unit(rows) => rows.for_each_batch(batch, f),
-            Spool::Spilled(rows) => rows.for_each_batch(batch, f),
+            Spool::FP32(rows) => rows.batches_while(batch, f),
+            Spool::FP16(rows) => rows.batches_while(batch, f),
+            Spool::FP8Unit(rows) => rows.batches_while(batch, f),
+            Spool::Spilled(rows) => rows.batches_while(batch, f),
         }
     }
 }
@@ -438,16 +438,16 @@ impl SpilledRows {
         self.read_next(out);
     }
 
-    fn for_each_batch(
+    fn batches_while(
         &self,
         batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]),
+        f: &mut dyn FnMut(&[&[f32]]) -> bool,
     ) {
         // `f` may push or read: seek to each batch's first row.
         converted_batches(
             self.rows,
             self.dim,
-            self.component_bytes(),
+            self.held(),
             batch,
             f,
             &mut |first, out| {

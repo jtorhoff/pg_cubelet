@@ -105,7 +105,7 @@ impl Precision {
     /// [`F8_NORM_SLACK`]; a smaller one would round to a few codes):
     /// refused, not clipped or made infinite, at the build and at an
     /// insert alike (a rebuild would refuse the row then). The HINT
-    /// is the SQL that widens `index` ([`widen`]).
+    /// ends with the SQL that widens `index` ([`widen`]).
     pub(crate) fn check_row(
         self,
         vector: &[f32],
@@ -161,9 +161,10 @@ impl Precision {
 
 /// The SQL that gives `index` precision `wider`. An index created
 /// in this (sub)transaction goes with the error: a `CREATE INDEX`'s
-/// is created again with it, and one an `ALTER TABLE` rebuilt (the
-/// table rewritten too) is altered before the `ALTER TABLE` runs
-/// again. Any other is altered and rebuilt.
+/// is created again with it. One whose table also got new storage
+/// here may instead be an `ALTER TABLE`'s rebuild, which a TRUNCATE
+/// looks like: that one is altered before the `ALTER TABLE` runs
+/// again, and the hint names both. Any other is altered and rebuilt.
 fn widen(
     index: Index,
     wider: Precision,
@@ -174,44 +175,45 @@ fn widen(
     if !index.created_in_this_subxact() {
         return format!("{alter}; REINDEX INDEX {name}");
     }
+    let create = with_precision(&index.definition(), wider)
+        .unwrap_or_else(|| {
+            format!(
+                "the CREATE INDEX again, WITH (precision = {wider})"
+            )
+        });
     if index.table_rewritten_in_this_subxact() {
-        return format!("{alter}, then the ALTER TABLE again");
+        return format!(
+            "{create}; or, if an ALTER TABLE rebuilt it: {alter}, \
+             then the ALTER TABLE again"
+        );
     }
-    with_precision(&index.definition(), wider)
+    create
 }
 
-/// `def`, a `pg_get_indexdef`, with its precision option (in the
-/// last `WITH (..)`, the name quoted as a keyword) set to `wider`.
+/// `def`, a `pg_get_indexdef`, with its precision option set to
+/// `wider`: the option is in the `WITH (..)` before any `WHERE`, its
+/// name quoted (a keyword) or not. `None` without one.
 fn with_precision(
     def: &str,
     wider: Precision,
-) -> String {
-    let found = def.rfind(" WITH (").and_then(|with| {
-        let options = with + " WITH (".len();
-        let (at, name) = std::iter::once(options)
-            .chain(
-                def[options..]
-                    .match_indices(", ")
-                    .map(|(n, _)| options + n + 2),
-            )
-            .find_map(|at| {
-                ["\"precision\"=", "precision="]
-                    .into_iter()
-                    .find(|name| def[at..].starts_with(name))
-                    .map(|name| (at, name))
-            })?;
-        let value = at + name.len();
-        let end = def[value..].find([',', ')'])? + value;
-        Some((value, end))
-    });
-    // A precision past f32 is always in the options.
-    debug_assert!(found.is_some(), "no precision option in {def}");
-    match found {
-        Some((value, end)) => {
-            format!("{}{wider}{}", &def[..value], &def[end..])
-        }
-        None => format!("{def}, with precision = {wider}"),
-    }
+) -> Option<String> {
+    let head = def.find(" WHERE ").map_or(def, |at| &def[..at]);
+    let with = head.rfind(" WITH (")?;
+    let options = with + " WITH (".len();
+    let at = std::iter::once(options)
+        .chain(
+            head[options..]
+                .match_indices(", ")
+                .map(|(n, _)| options + n + 2),
+        )
+        .find_map(|at| {
+            ["\"precision\"=", "precision="]
+                .into_iter()
+                .find(|name| head[at..].starts_with(name))
+                .map(|name| at + name.len())
+        })?;
+    let end = head[at..].find([',', ')'])? + at;
+    Some(format!("{}{wider}{}", &def[..at], &def[end..]))
 }
 
 /// The option's value, as `CREATE INDEX .. WITH (precision = ..)`
@@ -630,6 +632,56 @@ pub(crate) fn effective(index: Index) -> Options {
 mod tests {
     use super::*;
     use crate::engine::scan::ASSUMED_TOP_K;
+
+    /// The option is found quoted or not, first, between or last,
+    /// with a quoted value, and before a `WHERE` or tablespace;
+    /// without one there is none.
+    #[test]
+    fn with_precision_sets_the_option_alone() {
+        let head = "CREATE INDEX i ON public.t USING cubelet (v \
+                    public.vector_l2_ops) WITH (";
+        for (options, want) in [
+            ("\"precision\"=f8unit)", "\"precision\"=f16)"),
+            ("precision=f8unit)", "precision=f16)"),
+            (
+                "seed='5', \"precision\"='F8Unit', \
+                 small_n_threshold='10')",
+                "seed='5', \"precision\"=f16, \
+                 small_n_threshold='10')",
+            ),
+            (
+                "seed='5', \"precision\"=f8unit) TABLESPACE x",
+                "seed='5', \"precision\"=f16) TABLESPACE x",
+            ),
+            (
+                "\"precision\"=f8unit) WHERE (n = ' WITH (a=b)')",
+                "\"precision\"=f16) WHERE (n = ' WITH (a=b)')",
+            ),
+        ] {
+            assert_eq!(
+                with_precision(
+                    &format!("{head}{options}"),
+                    Precision::F16
+                ),
+                Some(format!("{head}{want}")),
+                "{options}"
+            );
+        }
+        assert_eq!(
+            with_precision(
+                &format!("{head}seed='5')"),
+                Precision::F16
+            ),
+            None
+        );
+        assert_eq!(
+            with_precision(
+                &format!("{head}x_precision=1)"),
+                Precision::F16
+            ),
+            None
+        );
+    }
 
     #[test]
     fn fallback_probe_count_is_ceil_4_sqrt_n_lists() {

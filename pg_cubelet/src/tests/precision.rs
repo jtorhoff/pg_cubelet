@@ -315,20 +315,15 @@ fn an_f8_build_counts_a_byte_a_component() {
 
 /// A rounded build ranks its calibration on the table's exact rows,
 /// fetched by TID: old versions of rows updated in the same
-/// transaction, which the build still indexes, are gone there, so
-/// they are no sample query (the f32 build's sample keeps them), and
+/// transaction, which the build still indexes, are dead there, so
+/// they are no sample query, and more rows are drawn in their place;
 /// the recall agrees with the f32 build's within a sample's noise.
-/// With most of the sample gone it does not calibrate.
+/// With nearly every version dead it does not calibrate, where the
+/// f32 build, which reads its own copy, does.
 #[pg_test]
 fn an_f8unit_build_calibrates_on_the_tables_rows() {
     install_am_opclasses();
-    let table = "precision_calib";
-    unit_table(table, 32, 3_000);
-    // A new `id`, so no update is HOT: each old version indexed.
-    run_sql(&format!(
-        "UPDATE {table} SET id = id + 1000000 WHERE id % 10 < 4"
-    ));
-    let calibrated = |precision: &str| {
+    let calibrated = |table: &str, precision: &str| {
         run_sql(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
              (embedding vector_cosine_ops) WITH (small_n_threshold = \
@@ -340,35 +335,39 @@ fn an_f8unit_build_calibrates_on_the_tables_rows() {
         ))
         .expect("index_calibration");
         run_sql(&format!("DROP INDEX {table}_idx"));
-        (samples, recall)
+        (samples.unwrap_or(0), recall)
     };
-    let (samples, recall) = calibrated("f8unit");
-    let (all, full) = calibrated("f32");
-    let (samples, all) =
-        (samples.expect("samples"), all.expect("samples"));
-    assert!(
-        (50..all).contains(&samples),
-        "{samples} sample queries of {all}"
-    );
+    let table = "precision_calib";
+    unit_table(table, 32, 3_000);
+    // A new `id`, so no update is HOT: each old version indexed.
+    run_sql(&format!(
+        "UPDATE {table} SET id = id + 1000000 WHERE id % 10 < 4"
+    ));
+    let (samples, recall) = calibrated(table, "f8unit");
+    let (all, full) = calibrated(table, "f32");
+    assert_eq!(samples, all, "redrawn to the full sample");
     let (recall, full) =
         (recall.expect("recall"), full.expect("recall"));
     assert!(
         (recall - full).abs() <= 0.05,
         "f8unit {recall}, f32 {full}"
     );
-    // Three in four versions dead: too few sample rows left.
-    for _ in 0..3 {
-        run_sql(&format!("UPDATE {table} SET id = id + 1000000"));
+    // 600 live of 60,600 versions: about 32 live in the 3,200
+    // drawn, under the 50 needed.
+    let dead = "precision_dead";
+    unit_table(dead, 8, 600);
+    for _ in 0..100 {
+        run_sql(&format!("UPDATE {dead} SET id = id + 1000000"));
     }
-    // Uncalibrated: no sample.
-    let (samples, _) = calibrated("f8unit");
-    assert_eq!(samples.unwrap_or(0), 0);
+    assert!(calibrated(dead, "f32").0 > 0);
+    assert_eq!(calibrated(dead, "f8unit").0, 0);
 }
 
 /// The hint names the SQL for how the index was being built: a
 /// `CREATE INDEX`'s own statement, options kept, an `ALTER TABLE`
-/// rebuild's `ALTER INDEX` first, and an insert in the transaction
-/// that created the index the `CREATE INDEX` too.
+/// rebuild's `ALTER INDEX` first, an insert in the transaction that
+/// created the index the `CREATE INDEX` too, and after a TRUNCATE
+/// both.
 #[pg_test]
 fn the_precision_hint_fits_the_statement() {
     install_am_opclasses();
@@ -397,8 +396,8 @@ fn the_precision_hint_fits_the_statement() {
     );
     assert_sql_error(&error, "22003", &["the inserted vector"]);
     assert_sql_hint(&error, "CREATE INDEX precision_hint_b_idx");
-    // Halved, the unit rows are no unit vectors: the ALTER TABLE's
-    // rebuild refuses them, and the old index is back.
+    // Cut to 4 components, the unit rows are no unit vectors: the
+    // ALTER TABLE's rebuild refuses them, and the old index is back.
     run_sql(
         "CREATE INDEX precision_hint_b_idx ON precision_hint_b \
          USING cubelet (embedding vector_l2_ops) WITH (precision = \
@@ -415,4 +414,21 @@ fn the_precision_hint_fits_the_statement() {
     );
     run_sql("ALTER INDEX precision_hint_b_idx SET (precision = f16)");
     run_sql(alter);
+    // A TRUNCATE gives the table new storage as the rewrite did:
+    // the hint names the CREATE INDEX too, which is what applies.
+    unit_table("precision_hint_c", 8, 20);
+    let error = sql_error(
+        "TRUNCATE precision_hint_c; INSERT INTO precision_hint_c \
+         VALUES (1, '[0, 2, 0, 0, 0, 0, 0, 0]'); CREATE INDEX \
+         precision_hint_c_idx ON precision_hint_c USING cubelet \
+         (embedding vector_l2_ops) WITH (precision = f8unit)",
+    );
+    assert_sql_error(&error, "22003", &["heap tuple"]);
+    assert_sql_hint(
+        &error,
+        "CREATE INDEX precision_hint_c_idx ON \
+         public.precision_hint_c USING cubelet (embedding \
+         public.vector_l2_ops) WITH (\"precision\"=f16); or, if an \
+         ALTER TABLE rebuilt it",
+    );
 }
