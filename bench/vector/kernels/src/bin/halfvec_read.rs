@@ -103,6 +103,15 @@ const CPU_PATH: &str = if cfg!(target_arch = "aarch64") {
     "`halves_to_f32`: one by one"
 };
 
+/// What `f32_to_halves` runs here.
+const ENCODE_PATH: &str = if cfg!(target_arch = "aarch64") {
+    "`f32_to_halves`: NEON `fcvtn`"
+} else if cfg!(target_arch = "x86_64") {
+    "`f32_to_halves`: F16C, if the CPU has it"
+} else {
+    "`f32_to_halves`: one by one"
+};
+
 type Convert = fn(&[u8], &mut [f32]);
 
 /// Every half pattern through `convert`, against [`oracle`]: equal,
@@ -197,14 +206,13 @@ impl Rows {
     }
 }
 
-/// Median ns per row over `trials`: `hot` converts row 0 again and
-/// again (in L1), else each pass streams all [`ROWS`].
+/// Median ns per row over `trials` of `convert(row)`: `hot`
+/// converts row 0 again and again (in L1), else each pass streams
+/// all [`ROWS`].
 fn time(
-    rows: &Rows,
-    out: &mut [f32],
-    convert: Convert,
     hot: bool,
     trials: usize,
+    mut convert: impl FnMut(usize),
 ) -> f64 {
     let passes = if hot { ROWS * 8 } else { 8 };
     let mut samples: Vec<f64> = (0..trials)
@@ -212,12 +220,10 @@ fn time(
             let start = Instant::now();
             for _ in 0..passes {
                 if hot {
-                    convert(black_box(rows.row(0)), out);
-                    black_box(&mut *out);
+                    convert(black_box(0));
                 } else {
                     for r in 0..ROWS {
-                        convert(black_box(rows.row(r)), out);
-                        black_box(&mut *out);
+                        convert(black_box(r));
                     }
                 }
             }
@@ -227,6 +233,61 @@ fn time(
         .collect();
     samples.sort_by(f64::total_cmp);
     samples[trials / 2]
+}
+
+/// Prints `measured` (name, L1, stream) as a table against the
+/// stream figure of row `base`.
+fn table(
+    measured: &[(&str, f64, f64)],
+    base: usize,
+) {
+    let base = measured[base].2;
+    println!("| path | L1 | stream | per 1M rows | vs one by one |");
+    println!("|---|---|---|---|---|");
+    for &(name, l1, stream) in measured {
+        // ns a row x 1e6 rows = ms.
+        println!(
+            "| {name} | {l1:.0} | {stream:.0} | {stream:.0} ms | \
+             {:.1}x |",
+            base / stream
+        );
+    }
+}
+
+type Encode = fn(&[f32], &mut [u16]);
+
+fn encode_one_by_one(
+    xs: &[f32],
+    out: &mut [u16],
+) {
+    for (h, &x) in out.iter_mut().zip(xs) {
+        *h = halves::f32_to_f16(x);
+    }
+}
+
+fn encode_dispatched(
+    xs: &[f32],
+    out: &mut [u16],
+) {
+    halves::f32_to_halves(xs, out);
+}
+
+/// Every half's value through `encode` gives back its half (a NaN,
+/// some NaN).
+fn check_encode(
+    name: &str,
+    encode: Encode,
+) {
+    let xs: Vec<f32> = (0..=u16::MAX).map(halves::f16_to_f32).collect();
+    let mut out = vec![0u16; xs.len()];
+    encode(&xs, &mut out);
+    for (h, (&got, &x)) in out.iter().zip(&xs).enumerate() {
+        assert!(
+            got == h as u16
+                || (x.is_nan() && halves::f16_to_f32(got).is_nan()),
+            "{name}: {h:#06x} came back {got:#06x}"
+        );
+    }
 }
 
 fn cpu_model() -> String {
@@ -312,8 +373,12 @@ fn main() {
     );
     let mut measured: Vec<(&str, f64, f64)> = Vec::new();
     let mut measure = |name, rows: &Rows, convert: Convert| {
-        let l1 = time(rows, &mut out, convert, true, trials);
-        let stream = time(rows, &mut out, convert, false, trials);
+        let mut step = |r: usize| {
+            convert(rows.row(r), &mut out);
+            black_box(&mut out);
+        };
+        let l1 = time(true, trials, &mut step);
+        let stream = time(false, trials, &mut step);
         measured.push((name, l1, stream));
     };
     measure("`vector` copy (for scale)", &floats, vector_copy);
@@ -321,15 +386,45 @@ fn main() {
         measure(name, &halves, convert);
     }
     // `paths[0]`, the one-by-one loop.
-    let base = measured[1].2;
-    println!("| path | L1 | stream | per 1M rows | vs one by one |");
-    println!("|---|---|---|---|---|");
-    for (name, l1, stream) in measured {
-        // ns a row x 1e6 rows = ms.
-        println!(
-            "| {name} | {l1:.0} | {stream:.0} | {stream:.0} ms | \
-             {:.1}x |",
-            base / stream
-        );
+    table(&measured, 1);
+
+    // The build's other direction: each row it holds as halves.
+    let encodes: [(&str, Encode); 2] = [
+        ("one by one (`f32_to_f16`)", encode_one_by_one),
+        (ENCODE_PATH, encode_dispatched),
+    ];
+    for &(name, encode) in &encodes {
+        check_encode(name, encode);
     }
+    let values: Vec<f32> = (0..ROWS)
+        .flat_map(|r| {
+            let row = halves.row(r);
+            let (h, _) = row.as_chunks::<2>();
+            h.iter()
+                .map(|&h| halves::f16_to_f32(u16::from_ne_bytes(h)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut held = vec![0u16; dim];
+    println!(
+        "\n## Half values to `halfvec` halves, {dim}-d: ns per row \
+         (median of {trials} trials)\n"
+    );
+    println!(
+        "As the build holds a `halfvec` row. Every path gave back \
+         each of the 65,536 halves from its value.\n"
+    );
+    let measured: Vec<(&str, f64, f64)> = encodes
+        .iter()
+        .map(|&(name, encode)| {
+            let mut step = |r: usize| {
+                encode(&values[r * dim..][..dim], &mut held);
+                black_box(&mut held);
+            };
+            let l1 = time(true, trials, &mut step);
+            let stream = time(false, trials, &mut step);
+            (name, l1, stream)
+        })
+        .collect();
+    table(&measured, 0);
 }

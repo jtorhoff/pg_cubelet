@@ -2,8 +2,8 @@
 //! payload is an `int16` dimension, an unused `int16`, then that many
 //! `f32`s (`vector`) or IEEE 754-2008 binary16 halves (`halfvec`).
 //! The payload's length tells them apart; a half is read as the
-//! `f32` it equals ([`f16_to_f32`]), as pgvector's own `halfvec`
-//! distances do.
+//! `f32` it equals ([`halves::f16_to_f32`]), as pgvector's own
+//! `halfvec` distances do.
 
 use pgrx::prelude::*;
 
@@ -11,7 +11,7 @@ use crate::errors;
 
 mod halves;
 
-pub(crate) use halves::{f16_to_f32, f32_to_f16};
+pub(crate) use halves::{f32_to_halves, u16s_to_f32};
 
 /// Payload bytes before the components.
 const COMPONENTS_AT: usize = 4;

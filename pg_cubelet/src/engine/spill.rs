@@ -209,9 +209,8 @@ impl SpilledRows {
         // while writing, the seek moves nothing.
         self.seek(self.rows);
         if self.half {
-            self.halves.clear();
-            self.halves
-                .extend(vector.iter().map(|&x| Half::from_f32(x).0));
+            self.halves.resize(self.dim, 0);
+            Half::from_f32s(vector, &mut self.halves);
             guarded(|| write(self.file, &self.halves));
         } else {
             guarded(|| write(self.file, vector));
@@ -267,9 +266,7 @@ impl SpilledRows {
         if self.half {
             let mut halves = vec![0u16; out.len()];
             read_exact(self.file, &mut halves);
-            for (x, &h) in out.iter_mut().zip(&halves) {
-                *x = Half(h).to_f32();
-            }
+            Half::to_f32s(&halves, out);
         } else {
             read_exact(self.file, out);
         }

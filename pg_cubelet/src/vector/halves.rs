@@ -1,6 +1,6 @@
 //! IEEE 754-2008 binary16, `halfvec`'s component, to and from
 //! `f32`: one at a time, and a row at a time by the CPU's own
-//! conversion where it has one. No pgrx, so
+//! conversion where it has one ([`cpu`]). No pgrx, so
 //! `bench/vector/kernels` can include this file.
 
 /// `bytes`' native-endian halves into `out`, which holds as many:
@@ -12,97 +12,206 @@ pub(crate) fn halves_to_f32(
     out: &mut [f32],
 ) {
     assert_eq!(bytes.len(), 2 * out.len()); // internal
-    let done = by_cpu(bytes, out);
-    one_by_one(&bytes[2 * done..], &mut out[done..]);
-}
-
-fn one_by_one(
-    bytes: &[u8],
-    out: &mut [f32],
-) {
-    let (halves, _) = bytes.as_chunks::<2>();
-    for (x, &h) in out.iter_mut().zip(halves) {
+    let done = cpu::from_halves(bytes, out);
+    let (halves, _) = bytes[2 * done..].as_chunks::<2>();
+    for (x, &h) in out[done..].iter_mut().zip(halves) {
         *x = f16_to_f32(u16::from_ne_bytes(h));
     }
 }
 
-/// NEON's `fcvtl`/`fcvtl2` (the aarch64 baseline): the components
-/// done, a multiple of 8.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-fn by_cpu(
-    bytes: &[u8],
+/// [`halves_to_f32`] for halves held as `u16`s.
+pub(crate) fn u16s_to_f32(
+    halves: &[u16],
     out: &mut [f32],
-) -> usize {
-    use std::arch::aarch64::*;
-    let n = out.len() / 8 * 8;
-    for i in (0..n).step_by(8) {
-        // SAFETY: NEON is baseline. `i + 8 <= out.len()` and `bytes`
-        // holds two bytes a component, so the 16 bytes read and the
-        // 8 `f32`s written are in bounds; `vld1q_u8` reads bytes,
-        // aligned anywhere.
-        unsafe {
-            let h = vreinterpretq_u16_u8(vld1q_u8(
-                bytes.as_ptr().add(2 * i),
-            ));
-            let low =
-                vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h)));
-            let high = vcvt_high_f32_f16(vreinterpretq_f16_u16(h));
-            vst1q_f32(out.as_mut_ptr().add(i), low);
-            vst1q_f32(out.as_mut_ptr().add(i + 4), high);
-        }
-    }
-    n
+) {
+    // SAFETY: the `u16`s' own bytes, borrowed as long; a `u8` needs
+    // no alignment.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            halves.as_ptr().cast::<u8>(),
+            size_of_val(halves),
+        )
+    };
+    halves_to_f32(bytes, out);
 }
 
-/// F16C's `vcvtph2ps`, where the CPU has it (every AVX2 one): the
+/// `xs`, each a half's value ([`f32_to_f16`]), into `out`, which
+/// holds as many: eight at a time by the CPU (`fcvtn` on aarch64,
+/// F16C on x86_64), the rest by [`f32_to_f16`]. The CPU rounds where
+/// `f32_to_f16` truncates; a half's value needs neither.
+pub(crate) fn f32_to_halves(
+    xs: &[f32],
+    out: &mut [u16],
+) {
+    assert_eq!(xs.len(), out.len()); // internal
+    let done = cpu::to_halves(xs, out);
+    for (h, &x) in out[done..].iter_mut().zip(&xs[done..]) {
+        *h = f32_to_f16(x);
+    }
+    debug_assert!(
+        xs.iter()
+            .zip(&*out)
+            .all(|(&x, &h)| x.is_nan() || f16_to_f32(h) == x),
+        "a value no half has"
+    );
+}
+
+/// NEON (the aarch64 baseline): `fcvtl`/`fcvtl2` and
+/// `fcvtn`/`fcvtn2`, eight components a step. Each returns the
+/// components done, a multiple of 8.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod cpu {
+    use std::arch::aarch64::*;
+
+    pub(super) fn from_halves(
+        bytes: &[u8],
+        out: &mut [f32],
+    ) -> usize {
+        let n = out.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            // SAFETY: NEON is baseline. `i + 8 <= out.len()` and
+            // `bytes` holds two bytes a component, so the 16 bytes
+            // read and the 8 `f32`s written are in bounds;
+            // `vld1q_u8` reads bytes, aligned anywhere.
+            unsafe {
+                let h = vreinterpretq_u16_u8(vld1q_u8(
+                    bytes.as_ptr().add(2 * i),
+                ));
+                let low = vcvt_f32_f16(vreinterpret_f16_u16(
+                    vget_low_u16(h),
+                ));
+                let high =
+                    vcvt_high_f32_f16(vreinterpretq_f16_u16(h));
+                vst1q_f32(out.as_mut_ptr().add(i), low);
+                vst1q_f32(out.as_mut_ptr().add(i + 4), high);
+            }
+        }
+        n
+    }
+
+    pub(super) fn to_halves(
+        xs: &[f32],
+        out: &mut [u16],
+    ) -> usize {
+        let n = out.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            // SAFETY: NEON is baseline. `i + 8 <= out.len() ==
+            // xs.len()`: the 8 `f32`s read and 8 `u16`s written are
+            // in bounds and aligned as their slices.
+            unsafe {
+                let low = vld1q_f32(xs.as_ptr().add(i));
+                let high = vld1q_f32(xs.as_ptr().add(i + 4));
+                let h = vcvt_high_f16_f32(vcvt_f16_f32(low), high);
+                vst1q_u16(
+                    out.as_mut_ptr().add(i),
+                    vreinterpretq_u16_f16(h),
+                );
+            }
+        }
+        n
+    }
+}
+
+/// F16C (every AVX2 CPU has it), where detected: `vcvtph2ps` and
+/// `vcvtps2ph`, eight components a step. Each returns the
 /// components done, a multiple of 8.
 #[cfg(target_arch = "x86_64")]
-fn by_cpu(
-    bytes: &[u8],
-    out: &mut [f32],
-) -> usize {
-    if !(is_x86_feature_detected!("avx")
-        && is_x86_feature_detected!("f16c"))
-    {
-        return 0;
-    }
-    // SAFETY: both features detected.
-    unsafe { by_f16c(bytes, out) }
-}
-
-/// # Safety
-/// The CPU has AVX and F16C.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx,f16c")]
-unsafe fn by_f16c(
-    bytes: &[u8],
-    out: &mut [f32],
-) -> usize {
+mod cpu {
     use std::arch::x86_64::*;
-    let n = out.len() / 8 * 8;
-    for i in (0..n).step_by(8) {
-        // SAFETY: in bounds as on aarch64; `loadu` and `storeu` take
-        // any alignment.
-        unsafe {
-            let h = _mm_loadu_si128(bytes.as_ptr().add(2 * i).cast());
-            _mm256_storeu_ps(
-                out.as_mut_ptr().add(i),
-                _mm256_cvtph_ps(h),
-            );
-        }
+
+    fn f16c() -> bool {
+        is_x86_feature_detected!("avx")
+            && is_x86_feature_detected!("f16c")
     }
-    n
+
+    pub(super) fn from_halves(
+        bytes: &[u8],
+        out: &mut [f32],
+    ) -> usize {
+        if !f16c() {
+            return 0;
+        }
+        // SAFETY: both features detected.
+        unsafe { from_halves_f16c(bytes, out) }
+    }
+
+    pub(super) fn to_halves(
+        xs: &[f32],
+        out: &mut [u16],
+    ) -> usize {
+        if !f16c() {
+            return 0;
+        }
+        // SAFETY: both features detected.
+        unsafe { to_halves_f16c(xs, out) }
+    }
+
+    /// # Safety
+    /// The CPU has AVX and F16C.
+    #[target_feature(enable = "avx,f16c")]
+    unsafe fn from_halves_f16c(
+        bytes: &[u8],
+        out: &mut [f32],
+    ) -> usize {
+        let n = out.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            // SAFETY: `i + 8 <= out.len()` and `bytes` holds two
+            // bytes a component: in bounds. `loadu` and `storeu`
+            // take any alignment.
+            unsafe {
+                let h =
+                    _mm_loadu_si128(bytes.as_ptr().add(2 * i).cast());
+                _mm256_storeu_ps(
+                    out.as_mut_ptr().add(i),
+                    _mm256_cvtph_ps(h),
+                );
+            }
+        }
+        n
+    }
+
+    /// # Safety
+    /// The CPU has AVX and F16C.
+    #[target_feature(enable = "avx,f16c")]
+    unsafe fn to_halves_f16c(
+        xs: &[f32],
+        out: &mut [u16],
+    ) -> usize {
+        let n = out.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            // SAFETY: `i + 8 <= out.len() == xs.len()`: in bounds.
+            // `loadu` and `storeu` take any alignment.
+            unsafe {
+                let x = _mm256_loadu_ps(xs.as_ptr().add(i));
+                let h =
+                    _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(x);
+                _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), h);
+            }
+        }
+        n
+    }
 }
 
+/// No conversion by the CPU: [`f16_to_f32`] and [`f32_to_f16`] do
+/// every component.
 #[cfg(not(any(
     all(target_arch = "aarch64", target_endian = "little"),
     target_arch = "x86_64"
 )))]
-fn by_cpu(
-    _: &[u8],
-    _: &mut [f32],
-) -> usize {
-    0
+mod cpu {
+    pub(super) fn from_halves(
+        _: &[u8],
+        _: &mut [f32],
+    ) -> usize {
+        0
+    }
+
+    pub(super) fn to_halves(
+        _: &[f32],
+        _: &mut [u16],
+    ) -> usize {
+        0
+    }
 }
 
 /// The binary16 `h` as the `f32` it equals: every half is one
@@ -198,6 +307,41 @@ mod tests {
             let mut out = vec![0f32; len];
             halves_to_f32(bytes, &mut out);
             check(bytes, &out);
+        }
+    }
+
+    /// Every half's value back to its half through
+    /// [`f32_to_halves`], at lengths that leave every tail; and
+    /// through [`u16s_to_f32`] as from a datum's bytes.
+    #[test]
+    fn a_row_of_half_values_converts_back_to_its_halves() {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let mut xs = vec![0f32; all.len()];
+        u16s_to_f32(&all, &mut xs);
+        let check = |want: &[u16], got: &[u16]| {
+            for (&w, &h) in want.iter().zip(got) {
+                let nan = f16_to_f32(w).is_nan();
+                assert!(
+                    h == w || (nan && f16_to_f32(h).is_nan()),
+                    "{w:#06x} came back {h:#06x}"
+                );
+            }
+        };
+        for (h, &x) in all.iter().zip(&xs) {
+            let want = f16_to_f32(*h);
+            assert!(
+                x.to_bits() == want.to_bits()
+                    || (x.is_nan() && want.is_nan()),
+                "{h:#06x}"
+            );
+        }
+        let mut back = vec![0u16; all.len()];
+        f32_to_halves(&xs, &mut back);
+        check(&all, &back);
+        for len in 0..=17 {
+            let mut back = vec![0u16; len];
+            f32_to_halves(&xs[0xbbf0..][..len], &mut back);
+            check(&all[0xbbf0..][..len], &back);
         }
     }
 
