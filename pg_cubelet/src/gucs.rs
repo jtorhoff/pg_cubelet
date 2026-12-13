@@ -120,14 +120,11 @@ pub(crate) static FORCE_SCAN_MODE: GucSetting<ForceScanMode> =
 
 // ---- builds ----
 
-/// `SHOW cubelet.build_parallelism`'s default: `-1` is auto,
-/// `min(8, cores / 2)`, resolved at build time by
-/// `options::build_parallelism` (the core count is not a constant).
-/// Half the cores leaves the rest to concurrent backends during a
-/// foreground build; the cap of 8 is where the measured speedup
-/// (200k x 768-d: 5.95x at 8 threads, 7.40x at 12) starts to bend as
-/// the assign loops turn memory-bound. `0` always means serial, never
-/// auto: the byte-identical cross-check in
+/// `SHOW cubelet.build_parallelism`'s default: `-1` is auto, `cores
+/// / 2`, resolved at build time by `options::build_parallelism` (the
+/// core count is not a constant). Half the cores leaves the rest to
+/// concurrent backends during a foreground build. `0` always means
+/// serial, never auto: the byte-identical cross-check in
 /// `tests/build_parallelism.rs` depends on forcing it.
 pub(crate) static BUILD_PARALLELISM: GucSetting<i32> =
     GucSetting::<i32>::new(-1);
@@ -304,7 +301,7 @@ pub(crate) fn init() {
         c"cubelet.build_parallelism",
         c"Worker-thread count for a pg_cubelet index build's k-means \
           training and final centroid-assignment phases (-1 = auto: \
-          min(8, cores/2); 0 = fully serial, for determinism \
+          half the cores; 0 = fully serial, for determinism \
           cross-checks; all values, including auto's resolved count, \
           produce byte-identical index pages for the same (seed, \
           data)).",

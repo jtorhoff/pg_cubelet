@@ -184,7 +184,8 @@ pub(crate) fn build_parallelism() -> usize {
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
     if configured < 0 {
-        (cores / 2).min(8)
+        // Half the cores; 0 on one core, serial.
+        cores / 2
     } else {
         // An explicit setting is capped at the core count too:
         // oversubscribing the memory-bound loops only adds churn.

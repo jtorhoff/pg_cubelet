@@ -8,8 +8,21 @@ fn build_parallelism_guc_defaults_to_auto() {
             .expect("SHOW cubelet.build_parallelism"),
         Some("-1".to_string()),
         "the compiled-in boot value is the auto sentinel — \
-         options::build_parallelism resolves -1 to min(8, cores/2) \
+         options::build_parallelism resolves -1 to half the cores \
          lazily, it never writes a resolved value back into the GUC"
+    );
+}
+
+/// Auto is half the cores, uncapped (0, serial, on one core).
+#[pg_test]
+fn auto_build_parallelism_is_half_the_cores() {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    Spi::run("SET cubelet.build_parallelism = -1").expect("set auto");
+    assert_eq!(
+        crate::engine::options::build_parallelism(),
+        cores / 2
     );
 }
 
