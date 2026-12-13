@@ -653,10 +653,12 @@ pub(crate) unsafe fn build_index(
     let parallelism = crate::engine::options::build_parallelism();
 
     let (sample, rng) = kmeans::draw_sample(total, seed);
-    // Copied out as f32s, from halves or the file: the sample
-    // counts again.
+    // Copied out of halves or the file: the sample counts again.
     if vectors.copies_rows()
-        && budget.hold((sample.len() * dim as usize * 4) as u64)
+        && budget.hold(
+            (sample.len() * dim as usize * vectors.component_bytes())
+                as u64,
+        )
     {
         budget.notice_over(
             &format!(
@@ -667,8 +669,7 @@ pub(crate) unsafe fn build_index(
             OVER_BUDGET_HINT,
         );
     }
-    let mut held = Vec::new();
-    let sample = vectors.rows_of(&sample, &mut held);
+    let sample = vectors.sample_of(&sample);
     let km = KMeans::train_sample(
         &sample,
         dim as usize,
@@ -678,7 +679,6 @@ pub(crate) unsafe fn build_index(
         parallelism,
     );
     drop(sample);
-    drop(held);
     let n_lists = km.centroids.len();
     phases.end("kmeans");
 

@@ -206,6 +206,18 @@ impl<C: Component> ChunkedRows<C> {
         let at = (row % CHUNK_ROWS) * self.dim;
         &self.chunks[row / CHUNK_ROWS][at..at + self.dim]
     }
+
+    /// `rows`' components as held, `dim` a row, in `rows`' order.
+    pub(crate) fn gather_held(
+        &self,
+        rows: &[usize],
+    ) -> Vec<C> {
+        let mut out = Vec::with_capacity(rows.len() * self.dim);
+        for &row in rows {
+            out.extend_from_slice(self.held(row));
+        }
+        out
+    }
 }
 
 impl ChunkedRows {

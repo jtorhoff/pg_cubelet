@@ -29,6 +29,35 @@ pub(crate) const MAX_ITERATIONS: usize = 10;
 /// `MAX_SAMPLE_SIZE`.
 const UPDATE_CHUNK_SIZE: usize = 2048;
 
+/// The rows k-means trains on, in the order drawn, read one at a
+/// time from any worker: a sample held in another form (a
+/// `halfvec`'s halves, at half the bytes) converts each row into the
+/// reading worker's buffer, once a pass, not once a centroid.
+pub(crate) trait Sample: Sync {
+    fn len(&self) -> usize;
+
+    /// Row `i`: borrowed, or converted into `buf`, which holds one.
+    fn row<'a>(
+        &'a self,
+        i: usize,
+        buf: &'a mut [f32],
+    ) -> &'a [f32];
+}
+
+impl Sample for [&[f32]] {
+    fn len(&self) -> usize {
+        <[&[f32]]>::len(self)
+    }
+
+    fn row<'a>(
+        &'a self,
+        i: usize,
+        _: &'a mut [f32],
+    ) -> &'a [f32] {
+        self[i]
+    }
+}
+
 /// `ceil(sqrt(n))`, at least 1.
 pub(crate) fn default_n_lists(n: usize) -> u32 {
     ((n as f64).sqrt().ceil() as u32).max(1)
@@ -65,7 +94,7 @@ impl KMeans {
         let sample: Vec<&[f32]> =
             sample_idx.iter().map(|&i| vectors[i].as_ref()).collect();
         Self::train_sample(
-            &sample,
+            sample.as_slice(),
             dim,
             n_lists,
             metric,
@@ -82,8 +111,8 @@ impl KMeans {
     /// changes the result for a fixed input ([`UPDATE_CHUNK_SIZE`]).
     /// Worker closures never call into Postgres: only the caller's
     /// thread may (`build.rs`).
-    pub(crate) fn train_sample(
-        sample: &[&[f32]],
+    pub(crate) fn train_sample<S: Sample + ?Sized>(
+        sample: &S,
         dim: usize,
         n_lists: u32,
         metric: Metric,
@@ -91,11 +120,12 @@ impl KMeans {
         parallelism: usize,
     ) -> Self {
         assert!(
-            !sample.is_empty(),
+            sample.len() > 0,
             "pg_cubelet: k-means needs at least one vector"
         );
         let vectors = sample;
         let sample_size = sample.len();
+        let mut buf = vec![0f32; dim];
         let identity: Vec<usize> = (0..sample_size).collect();
         let sample_idx = identity.as_slice();
 
@@ -104,7 +134,7 @@ impl KMeans {
         // Random-subset initialization.
         let mut centroids: Vec<Vec<f32>> = sample_idx[..n_lists]
             .iter()
-            .map(|&i| vectors[i].as_ref().to_vec())
+            .map(|&i| vectors.row(i, &mut buf).to_vec())
             .collect();
         if metric == Metric::Cosine {
             for c in &mut centroids {
@@ -120,6 +150,7 @@ impl KMeans {
                 vectors,
                 &centroids,
                 metric.partition(),
+                dim,
                 parallelism,
             );
 
@@ -143,7 +174,7 @@ impl KMeans {
                     let idx = sample_idx[rng
                         .next_bounded(sample_size as u32)
                         as usize];
-                    c.copy_from_slice(vectors[idx].as_ref());
+                    c.copy_from_slice(vectors.row(idx, &mut buf));
                 } else {
                     for (ci, &s) in c.iter_mut().zip(sum) {
                         *ci = s / count as f32;
@@ -232,18 +263,20 @@ fn partial_shuffle(
 /// The assign phase: each `assignment[i]` depends on one vector and
 /// the shared centroids, so any split across threads gives the serial
 /// result. `parallelism <= 1` runs the same loop without threads.
-fn assign_step<V: AsRef<[f32]> + Sync>(
+fn assign_step<S: Sample + ?Sized>(
     assignment: &mut [usize],
     sample_idx: &[usize],
-    vectors: &[V],
+    vectors: &S,
     centroids: &[Vec<f32>],
     metric: Metric,
+    dim: usize,
     parallelism: usize,
 ) {
     if parallelism <= 1 {
+        let mut buf = vec![0f32; dim];
         for (slot, &vi) in assignment.iter_mut().zip(sample_idx) {
             *slot = nearest_centroid(
-                vectors[vi].as_ref(),
+                vectors.row(vi, &mut buf),
                 centroids,
                 metric,
             );
@@ -257,12 +290,12 @@ fn assign_step<V: AsRef<[f32]> + Sync>(
             .chunks_mut(chunk_len)
             .zip(sample_idx.chunks(chunk_len))
         {
-            let vectors = &vectors;
             let centroids = &centroids;
             scope.spawn(move || {
+                let mut buf = vec![0f32; dim];
                 for (slot, &vi) in a_chunk.iter_mut().zip(i_chunk) {
                     *slot = nearest_centroid(
-                        vectors[vi].as_ref(),
+                        vectors.row(vi, &mut buf),
                         centroids,
                         metric,
                     );
@@ -278,21 +311,22 @@ struct ChunkAccum {
     counts: Vec<u32>,
 }
 
-fn accumulate_chunk<V: AsRef<[f32]>>(
+fn accumulate_chunk<S: Sample + ?Sized>(
     assignment_chunk: &[usize],
     sample_idx_chunk: &[usize],
-    vectors: &[V],
+    vectors: &S,
     n_lists: usize,
     dim: usize,
 ) -> ChunkAccum {
     let mut sums = vec![vec![0f32; dim]; n_lists];
     let mut counts = vec![0u32; n_lists];
+    let mut buf = vec![0f32; dim];
     for (&cluster, &vi) in
         assignment_chunk.iter().zip(sample_idx_chunk)
     {
         counts[cluster] += 1;
         for (s, x) in
-            sums[cluster].iter_mut().zip(vectors[vi].as_ref())
+            sums[cluster].iter_mut().zip(vectors.row(vi, &mut buf))
         {
             *s += x;
         }
@@ -305,10 +339,10 @@ fn accumulate_chunk<V: AsRef<[f32]>>(
 /// ([`accumulate_chunk`]) and combined in ascending chunk order
 /// whatever thread computed them, so every `parallelism` gives the
 /// same bits.
-fn update_step<V: AsRef<[f32]> + Sync>(
+fn update_step<S: Sample + ?Sized>(
     assignment: &[usize],
     sample_idx: &[usize],
-    vectors: &[V],
+    vectors: &S,
     n_lists: usize,
     dim: usize,
     parallelism: usize,
@@ -584,11 +618,14 @@ mod tests {
             .map(|_| rng.next_bounded(n_lists as u32) as usize)
             .collect();
         let sample_idx: Vec<usize> = (0..data.len()).collect();
+        let data: Vec<&[f32]> =
+            data.iter().map(Vec::as_slice).collect();
+        let data = data.as_slice();
 
         let (serial_sums, serial_counts) = update_step(
             &assignment,
             &sample_idx,
-            &data,
+            data,
             n_lists,
             3,
             0,
@@ -597,7 +634,7 @@ mod tests {
             let (sums, counts) = update_step(
                 &assignment,
                 &sample_idx,
-                &data,
+                data,
                 n_lists,
                 3,
                 parallelism,

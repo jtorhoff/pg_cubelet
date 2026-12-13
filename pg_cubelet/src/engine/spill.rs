@@ -14,6 +14,7 @@ use pgrx::{
     PgSqlErrorCode, PgTryBuilder, pg_sys, pg_sys::panic::CaughtError,
 };
 
+use super::kmeans;
 use super::rows::{
     ChunkedRows, Component, Half, Rows, converted_batches, gather,
 };
@@ -64,27 +65,36 @@ impl Spool {
         matches!(self, Spool::Spilled(_))
     }
 
-    /// Whether [`Spool::rows_of`] copies rows out, as `f32`s, rather
-    /// than borrowing them.
+    /// Whether [`Spool::sample_of`] copies rows out, at
+    /// [`Spool::component_bytes`] a component, rather than borrowing
+    /// them.
     pub(crate) fn copies_rows(&self) -> bool {
         !matches!(self, Spool::Memory(_))
     }
 
-    /// `rows`' vectors in `rows`' order: borrowed from memory, or
-    /// read into `held`.
-    pub(crate) fn rows_of<'a>(
-        &'a self,
+    /// `rows`' vectors in `rows`' order, for k-means: borrowed from
+    /// memory, or copied out; a `halfvec`'s as halves.
+    pub(crate) fn sample_of(
+        &self,
         rows: &[usize],
-        held: &'a mut Vec<f32>,
-    ) -> Vec<&'a [f32]> {
+    ) -> Sample<'_> {
+        let dim = self.dim();
         match self {
-            Spool::Memory(m) => {
-                rows.iter().map(|&r| m.row(r)).collect()
-            }
-            Spool::Halves(_) | Spool::Spilled(_) => {
-                *held = gather(self, rows);
-                held.chunks_exact(self.dim()).collect()
-            }
+            Spool::Memory(m) => Sample::Borrowed(
+                rows.iter().map(|&r| m.row(r)).collect(),
+            ),
+            Spool::Halves(m) => Sample::Halves {
+                halves: m.gather_held(rows),
+                dim,
+            },
+            Spool::Spilled(file) if file.half => Sample::Halves {
+                halves: file.gather_halves(rows),
+                dim,
+            },
+            Spool::Spilled(_) => Sample::Copied {
+                values: gather(self, rows),
+                dim,
+            },
         }
     }
 
@@ -154,6 +164,49 @@ impl Rows for Spool {
             Spool::Memory(rows) => rows.for_each_batch(batch, f),
             Spool::Halves(rows) => rows.for_each_batch(batch, f),
             Spool::Spilled(rows) => rows.for_each_batch(batch, f),
+        }
+    }
+}
+
+/// The k-means sample [`Spool::sample_of`] gives.
+pub(crate) enum Sample<'a> {
+    Borrowed(Vec<&'a [f32]>),
+    /// `f32`s read from the file, `dim` a row.
+    Copied {
+        values: Vec<f32>,
+        dim: usize,
+    },
+    /// A `halfvec`'s halves, `dim` a row: half the bytes, converted
+    /// a row at a time as k-means reads them.
+    Halves {
+        halves: Vec<Half>,
+        dim: usize,
+    },
+}
+
+impl kmeans::Sample for Sample<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Sample::Borrowed(rows) => rows.len(),
+            Sample::Copied { values, dim } => values.len() / dim,
+            Sample::Halves { halves, dim } => halves.len() / dim,
+        }
+    }
+
+    fn row<'a>(
+        &'a self,
+        i: usize,
+        buf: &'a mut [f32],
+    ) -> &'a [f32] {
+        match self {
+            Sample::Borrowed(rows) => rows[i],
+            Sample::Copied { values, dim } => {
+                &values[i * dim..][..*dim]
+            }
+            Sample::Halves { halves, dim } => {
+                Half::to_f32s(&halves[i * dim..][..*dim], buf);
+                buf
+            }
         }
     }
 }
@@ -272,6 +325,25 @@ impl SpilledRows {
         }
     }
 
+    /// `rows`' halves as written, `dim` a row, in `rows`' order: read
+    /// in file order.
+    fn gather_halves(
+        &self,
+        rows: &[usize],
+    ) -> Vec<Half> {
+        debug_assert!(self.half);
+        let dim = self.dim;
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_unstable_by_key(|&i| rows[i]);
+        let mut out = vec![0; rows.len() * dim];
+        for i in order {
+            debug_assert!(rows[i] < self.rows);
+            self.seek(rows[i]);
+            read_exact(self.file, &mut out[i * dim..][..dim]);
+        }
+        out
+    }
+
     fn read(
         &self,
         row: usize,
@@ -387,5 +459,62 @@ impl Drop for SpilledRows {
         }
         // SAFETY: made by `create`, closed once.
         unsafe { pg_sys::BufFileClose(self.file) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{
+        kmeans::{KMeans, draw_sample},
+        metric::Metric,
+        rng::SplitMix64,
+    };
+
+    /// k-means on a `halfvec`'s halves trains the centroids it
+    /// trains on their `f32`s, at any parallelism.
+    #[test]
+    fn a_sample_of_halves_trains_as_its_f32s() {
+        let (dim, n) = (24, 3_000);
+        let mut rng = SplitMix64::new(7);
+        // Halves below 2 in magnitude, either sign: finite, some
+        // subnormal.
+        let halves: Vec<Half> = (0..n * dim)
+            .map(|_| {
+                let sign = if rng.next_bounded(2) == 1 {
+                    0x8000
+                } else {
+                    0
+                };
+                rng.next_bounded(0x4000) as u16 | sign
+            })
+            .collect();
+        let mut values = vec![0f32; halves.len()];
+        Half::to_f32s(&halves, &mut values);
+        let rows: Vec<&[f32]> = values.chunks_exact(dim).collect();
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            for parallelism in [0, 4] {
+                let train = |sample: &Sample<'_>| {
+                    let (_, rng) = draw_sample(n, 11);
+                    KMeans::train_sample(
+                        sample,
+                        dim,
+                        40,
+                        metric,
+                        rng,
+                        parallelism,
+                    )
+                    .centroids
+                };
+                assert_eq!(
+                    train(&Sample::Halves {
+                        halves: halves.clone(),
+                        dim
+                    }),
+                    train(&Sample::Borrowed(rows.clone())),
+                    "{metric:?}, parallelism {parallelism}"
+                );
+            }
+        }
     }
 }
