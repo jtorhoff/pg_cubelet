@@ -57,7 +57,10 @@ fn cpu_path() -> &'static str {
             "none (no AVX2 + FMA): the scalar loop"
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64"
+    )))]
     {
         "none: the scalar loop"
     }
@@ -128,7 +131,11 @@ fn time(
     trials: usize,
     mut convert: impl FnMut(usize),
 ) -> f64 {
-    let passes = if hot { ROWS * 8 } else { 8 };
+    let passes = if hot {
+        ROWS * 8
+    } else {
+        8
+    };
     let mut samples: Vec<f64> = (0..trials)
         .map(|_| {
             let start = Instant::now();
@@ -141,7 +148,11 @@ fn time(
                     }
                 }
             }
-            let n = if hot { passes } else { passes * ROWS };
+            let n = if hot {
+                passes
+            } else {
+                passes * ROWS
+            };
             start.elapsed().as_nanos() as f64 / n as f64
         })
         .collect();
@@ -154,14 +165,21 @@ fn cpu_model() -> String {
         if let Some(line) =
             text.lines().find(|l| l.starts_with("model name"))
         {
-            return line.split(':').nth(1).unwrap_or("").trim().into();
+            return line
+                .split(':')
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .into();
         }
     }
     std::process::Command::new("sysctl")
         .args(["-n", "machdep.cpu.brand_string"])
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".into())
 }
@@ -193,10 +211,16 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| {
-        args.iter().position(|a| a == name).and_then(|i| args.get(i + 1))
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
     };
     let quick = flag("--quick");
-    let trials = if quick { 3 } else { 9 };
+    let trials = if quick {
+        3
+    } else {
+        9
+    };
     let dim: usize = value("--dim")
         .map_or(768, |v| v.parse().expect("--dim takes a number"));
     if let Some(cpu) = value("--cpu") {
@@ -204,12 +228,17 @@ fn main() {
     }
 
     let started = Instant::now();
-    let checked = check_encode(if quick { 251 } else { 1 });
+    let checked = check_encode(if quick {
+        251
+    } else {
+        1
+    });
     check_decode();
     let check_s = started.elapsed().as_secs_f64();
 
     let mut rng = Rng(0x0F8_0517);
-    let floats: Vec<f32> = (0..ROWS * dim).map(|_| rng.unit()).collect();
+    let floats: Vec<f32> =
+        (0..ROWS * dim).map(|_| rng.unit()).collect();
     let mut bytes = vec![FP8Unit::ZERO; ROWS * dim];
     encode_scalar(&floats, &mut bytes);
     let (mut held, mut out) =
@@ -226,7 +255,11 @@ fn main() {
          `stream`: {ROWS} rows per pass ({:.1} MB of `f32`s).\n",
         cpu_model(),
         cpu_path(),
-        if checked > u64::from(u32::MAX) { " (all)" } else { "" },
+        if checked > u64::from(u32::MAX) {
+            " (all)"
+        } else {
+            ""
+        },
         (ROWS * dim * 4) as f64 / 1e6
     );
     println!("| step | path | L1 | stream | vs scalar |");
@@ -249,13 +282,17 @@ fn main() {
         }),
     );
     let dec_scalar = (
-        time(true, trials, |r| decode_scalar(&bytes[row(r)], &mut out)),
+        time(true, trials, |r| {
+            decode_scalar(&bytes[row(r)], &mut out)
+        }),
         time(false, trials, |r| {
             decode_scalar(&bytes[row(r)], &mut out)
         }),
     );
     let dec_cpu = (
-        time(true, trials, |r| unorm8_to_f32s(&bytes[row(r)], &mut out)),
+        time(true, trials, |r| {
+            unorm8_to_f32s(&bytes[row(r)], &mut out)
+        }),
         time(false, trials, |r| {
             unorm8_to_f32s(&bytes[row(r)], &mut out)
         }),
