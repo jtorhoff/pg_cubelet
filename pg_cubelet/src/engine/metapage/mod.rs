@@ -411,6 +411,10 @@ pub(crate) struct CalibrationReport {
     /// Queries drawn from the `calibration_queries` table: the
     /// sample when `queries_source` is `table`, else 0.
     pub(crate) queries_count: i32,
+    /// What the build held its rows as (`f32`, `f16` or `f8unit`);
+    /// `None` for a tag this build does not know (zero: built before
+    /// the option).
+    pub(crate) precision: Option<&'static str>,
 }
 
 impl CalibrationReport {
@@ -426,6 +430,7 @@ impl CalibrationReport {
         calib_reached: None,
         queries_source: None,
         queries_count: 0,
+        precision: None,
     };
 }
 
@@ -459,6 +464,10 @@ impl MetaPage {
             } else {
                 0
             },
+            precision: super::options::Precision::from_tag(
+                self.precision_tag,
+            )
+            .map(super::options::Precision::name),
         }
     }
 }

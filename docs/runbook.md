@@ -96,7 +96,7 @@ VACUUM FULL items;   -- ACCESS EXCLUSIVE for the rewrite; rebuilds the pg_cubele
 
 ```sql
 SELECT * FROM cubelet.index_calibration('items_idx');
--- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count
+-- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count | build_precision
 ```
 
 - `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` means the build measured nothing (a table under 500 rows, or a flat index, which scans exactly and shows `NULL`s): the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows.

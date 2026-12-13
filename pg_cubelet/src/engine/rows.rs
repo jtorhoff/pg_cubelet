@@ -162,8 +162,8 @@ impl Component for FP16 {
     }
 }
 
-/// A component held as one byte (`precision = f8`): an 8-bit UNORM
-/// `u = b / 255` over [0, 1], read as `x = 2u - 1` over [-1, 1]
+/// A component held as one byte (`precision = f8unit`): an 8-bit
+/// UNORM `u = b / 255` over [0, 1], read as `x = 2u - 1` over [-1, 1]
 /// (a step of 2/255; no code is 0, which reads as +1/255). The build
 /// and inserts refuse a row that is not a unit vector
 /// ([`super::options::Precision::check_row`]), so nothing saturates
@@ -222,7 +222,7 @@ pub(crate) enum Held {
     FP32,
     /// Halves: a `halfvec` column, or `precision = f16`.
     FP16,
-    /// [`FP8Unit`]: `precision = f8`.
+    /// [`FP8Unit`]: `precision = f8unit`.
     FP8Unit,
 }
 
@@ -466,8 +466,8 @@ mod tests {
         }
     }
 
-    /// Every f8 byte decodes to a value that encodes back to it, and
-    /// a value in [-1, 1] lands within half a step (1/255).
+    /// Every f8unit byte decodes to a value that encodes back to it,
+    /// and a value in [-1, 1] lands within half a step (1/255).
     #[test]
     fn unit8_round_trips_and_rounds_to_the_nearest_step() {
         let all: Vec<FP8Unit> =

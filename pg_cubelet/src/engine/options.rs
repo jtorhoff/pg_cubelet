@@ -38,9 +38,10 @@ pub(crate) struct Options {
 }
 
 /// `precision`: what a build holds each row as while it builds. `f16`
-/// and `f8` round the build's copy, never the table's: the rescore
-/// reads the table, so they trade the codes' and the calibration's
-/// accuracy for build memory (4, 2 or 1 bytes a component).
+/// and `f8unit` round the build's copy, never the table's: the
+/// rescore reads the table, so they trade the codes' and the
+/// calibration's accuracy for build memory (4, 2 or 1 bytes a
+/// component).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Precision {
     /// The column's own: `f32`s, a `halfvec`'s halves.
@@ -50,7 +51,7 @@ pub(crate) enum Precision {
     /// One byte a component, an 8-bit UNORM over [-1, 1]
     /// ([`FP8Unit`](super::rows::FP8Unit)): unit vectors only, others
     /// refused.
-    F8,
+    F8Unit,
 }
 
 impl Precision {
@@ -60,7 +61,7 @@ impl Precision {
         match self {
             Precision::F32 => 0x32,
             Precision::F16 => 0x16,
-            Precision::F8 => 0x08,
+            Precision::F8Unit => 0x08,
         }
     }
 
@@ -69,28 +70,38 @@ impl Precision {
         match tag {
             0x32 => Some(Precision::F32),
             0x16 => Some(Precision::F16),
-            0x08 => Some(Precision::F8),
+            0x08 => Some(Precision::F8Unit),
             _ => None,
         }
     }
 
     pub(crate) const ALL: [Precision; 3] =
-        [Precision::F32, Precision::F16, Precision::F8];
+        [Precision::F32, Precision::F16, Precision::F8Unit];
+
+    /// The option's value, as `CREATE INDEX .. WITH (precision = ..)`
+    /// spells it ([`Display`](std::fmt::Display) writes it).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Precision::F32 => "f32",
+            Precision::F16 => "f16",
+            Precision::F8Unit => "f8unit",
+        }
+    }
 
     /// The largest component magnitude it holds, `None` for any:
-    /// f8's 1 (and the rounding a unit vector's `x / |x|` can
+    /// f8unit's 1 (and the rounding a unit vector's `x / |x|` can
     /// leave), f16's 65504 (past it a half is infinite).
     fn bound(self) -> Option<f32> {
         match self {
             Precision::F32 => None,
             Precision::F16 => Some(65504.0),
-            Precision::F8 => Some(1.0 + 1e-5),
+            Precision::F8Unit => Some(1.0 + 1e-5),
         }
     }
 
     /// Raises 22003 for `vector` (`what`, e.g. "the inserted
     /// vector") if a component is past what this precision holds, or
-    /// for f8 if it is no unit vector (norm off 1 by more than
+    /// for f8unit if it is no unit vector (norm off 1 by more than
     /// [`F8_NORM_SLACK`]; a smaller one would round to a few codes):
     /// refused, not clipped or made infinite, so no index of
     /// `index`'s is built on a row it cannot hold, at the build and
@@ -105,7 +116,7 @@ impl Precision {
             return;
         };
         let at = vector.iter().position(|x| x.abs() > bound);
-        let norm = (self == Precision::F8)
+        let norm = (self == Precision::F8Unit)
             .then(|| {
                 vector
                     .iter()
@@ -118,11 +129,11 @@ impl Precision {
             return;
         }
         let (range, wider) = match self {
-            Precision::F8 => ("[-1, 1]", Precision::F16),
+            Precision::F8Unit => ("[-1, 1]", Precision::F16),
             _ => ("+-65504", Precision::F32),
         };
         let name = crate::errors::index_sql_name(index);
-        let normalize = if self == Precision::F8 {
+        let normalize = if self == Precision::F8Unit {
             "store normalized vectors (UPDATE .. SET .. = \
              l2_normalize(..)), or "
         } else {
@@ -159,11 +170,7 @@ impl std::fmt::Display for Precision {
         &self,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
-        f.write_str(match self {
-            Precision::F32 => "f32",
-            Precision::F16 => "f16",
-            Precision::F8 => "f8",
-        })
+        f.write_str(self.name())
     }
 }
 
@@ -176,7 +183,11 @@ impl std::fmt::Display for UnknownPrecision {
         &self,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
-        write!(f, "unknown precision \"{}\": f32, f16 or f8", self.0)
+        write!(
+            f,
+            "unknown precision \"{}\": f32, f16 or f8unit",
+            self.0
+        )
     }
 }
 
@@ -193,7 +204,7 @@ impl std::str::FromStr for Precision {
     }
 }
 
-/// How far from 1 an f8 row's norm may be: `f32` rounding of `x /
+/// How far from 1 an f8unit row's norm may be: `f32` rounding of `x /
 /// |x|` leaves far less.
 const F8_NORM_SLACK: f64 = 1e-3;
 
@@ -359,7 +370,7 @@ pub(crate) fn init() {
             kind,
             c"precision".as_ptr(),
             c"What the build holds each row as: f32 (the column's \
-              own), f16 or f8 (normalized vectors only); read at the \
+              own), f16 or f8unit (unit vectors only); read at the \
               next CREATE INDEX or REINDEX."
                 .as_ptr(),
             precisions.as_mut_ptr(),
@@ -586,7 +597,7 @@ mod tests {
     /// the option, as `f32`.
     #[test]
     fn precision_tags_round_trip() {
-        for p in [Precision::F32, Precision::F16, Precision::F8] {
+        for p in [Precision::F32, Precision::F16, Precision::F8Unit] {
             assert_eq!(Precision::from_tag(p.tag()), Some(p));
         }
         assert_eq!(Precision::from_tag(0), None);

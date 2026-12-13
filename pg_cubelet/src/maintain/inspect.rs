@@ -87,6 +87,7 @@ pub(crate) fn index_calibration(
     Option<bool>,
     Option<String>,
     i32,
+    Option<String>,
 ) {
     let open = open_native(&idx, "cubelet.index_calibration");
     require_readable(&idx, "cubelet.index_calibration");
@@ -107,5 +108,6 @@ pub(crate) fn index_calibration(
         report.calib_reached,
         report.queries_source.map(str::to_string),
         report.queries_count,
+        report.precision.map(str::to_string),
     )
 }

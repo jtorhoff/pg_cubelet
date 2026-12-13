@@ -1,7 +1,7 @@
 //! The build's vectors, in memory until they pass its memory budget,
 //! then in a temporary file ([`Spool::spill`]): `dim` components per
 //! row in row order, as the build holds them ([`Held`]: `f32`s,
-//! halves or `f8` bytes), so row `r` starts at byte `r * dim *
+//! halves or `f8unit` bytes), so row `r` starts at byte `r * dim *
 //! component bytes`. `Drop` deletes the file; after an error,
 //! Postgres does at transaction end. `temp_tablespaces` and
 //! `temp_file_limit` apply: a write either stops is raised naming
@@ -202,8 +202,8 @@ pub(crate) enum Sample<'a> {
         values: Vec<FP16>,
         dim: usize,
     },
-    /// `f8` bytes (`precision = f8`), `dim` a row: a quarter of the
-    /// `f32`s', converted as the halves are.
+    /// `f8unit` bytes (`precision = f8unit`), `dim` a row: a quarter
+    /// of the `f32`s', converted as the halves are.
     FP8Unit {
         values: Vec<FP8Unit>,
         dim: usize,
@@ -606,7 +606,7 @@ mod tests {
         }
     }
 
-    /// k-means on `precision = f8` bytes trains the centroids it
+    /// k-means on `precision = f8unit` bytes trains the centroids it
     /// trains on their `f32`s, at any parallelism.
     #[test]
     fn a_sample_of_f8_bytes_trains_as_its_f32s() {

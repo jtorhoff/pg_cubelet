@@ -41,7 +41,8 @@ fn pages_digest(index: &str) -> String {
     .expect("digest not NULL")
 }
 
-/// Each precision's magic tag in the metapage; none given is `f32`.
+/// Each precision's magic tag in the metapage, and its name in
+/// `cubelet.index_calibration`; none given is `f32`.
 #[pg_test]
 fn precision_is_stored_in_the_metapage() {
     install_am_opclasses();
@@ -50,7 +51,7 @@ fn precision_is_stored_in_the_metapage() {
         ("", 0x32u8),
         ("WITH (precision = f32)", 0x32),
         ("WITH (precision = f16)", 0x16),
-        ("WITH (precision = f8)", 0x08),
+        ("WITH (precision = f8unit)", 0x08),
     ] {
         run_sql(&format!(
             "CREATE INDEX precision_tag_idx ON precision_tag USING \
@@ -61,6 +62,14 @@ fn precision_is_stored_in_the_metapage() {
             tag,
             "{with}"
         );
+        let shown = Spi::get_one::<String>(
+            "SELECT build_precision FROM \
+             cubelet.index_calibration('precision_tag_idx')",
+        )
+        .expect("index_calibration");
+        let want = crate::engine::options::Precision::from_tag(tag)
+            .map(|p| p.to_string());
+        assert_eq!(shown, want, "{with}");
         run_sql("DROP INDEX precision_tag_idx");
     }
 }
@@ -76,7 +85,7 @@ fn precision_refuses_a_value_it_does_not_know() {
     assert_sql_error(&error, "22023", &["precision"]);
 }
 
-/// f8 holds [-1, 1]: a component past it, beyond a normalized
+/// f8unit holds [-1, 1]: a component past it, beyond a normalized
 /// vector's rounding, is refused naming the row, not clipped, at the
 /// build and at an insert (a rebuild would refuse the row then).
 #[pg_test]
@@ -90,7 +99,7 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
     );
     run_sql(
         "CREATE INDEX precision_range_ok ON precision_range USING \
-         cubelet (embedding vector_l2_ops) WITH (precision = f8)",
+         cubelet (embedding vector_l2_ops) WITH (precision = f8unit)",
     );
     // Flat (20 rows) and clustered alike refuse the insert.
     for with in ["", ", small_n_threshold = 10"] {
@@ -98,7 +107,7 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
             "DROP INDEX IF EXISTS precision_range_ok; \
              CREATE INDEX precision_range_ok ON precision_range \
              USING cubelet (embedding vector_l2_ops) WITH \
-             (precision = f8{with})"
+             (precision = f8unit{with})"
         ));
         let error = sql_error(
             "INSERT INTO precision_range VALUES \
@@ -107,7 +116,7 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
         assert_sql_error(
             &error,
             "22003",
-            &["the inserted vector", "component 2 = 1.5", "f8"],
+            &["the inserted vector", "component 2 = 1.5", "f8unit"],
         );
         assert_sql_hint(&error, "l2_normalize");
         assert_sql_hint(&error, "SET (precision = f16)");
@@ -120,7 +129,7 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
         assert_sql_error(
             &error,
             "22003",
-            &["norm 0.500000, not the unit length", "f8"],
+            &["norm 0.500000, not the unit length", "f8unit"],
         );
     }
     // A row already there is refused by the build.
@@ -130,12 +139,12 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
     );
     let error = sql_error(
         "CREATE INDEX precision_range_ok ON precision_range USING \
-         cubelet (embedding vector_l2_ops) WITH (precision = f8)",
+         cubelet (embedding vector_l2_ops) WITH (precision = f8unit)",
     );
     assert_sql_error(
         &error,
         "22003",
-        &["heap tuple", "component 2 = 1.5", "precision = f8"],
+        &["heap tuple", "component 2 = 1.5", "precision = f8unit"],
     );
     assert_sql_hint(&error, "REINDEX INDEX");
     // f16 holds it.
@@ -178,8 +187,8 @@ fn an_f16_build_refuses_a_component_past_the_half_range() {
     assert_sql_error(&error, "22003", &["heap tuple"]);
 }
 
-/// f16 and f8 round the build's copy, not the table's: the rescore
-/// is exact, and recall stays the f32 build's.
+/// f16 and f8unit round the build's copy, not the table's: the
+/// rescore is exact, and recall stays the f32 build's.
 #[pg_test]
 fn reduced_precision_builds_keep_recall() {
     install_am_opclasses();
@@ -191,7 +200,7 @@ fn reduced_precision_builds_keep_recall() {
         .map(|&q| nearest_by(table, "embedding", "<=>", q, 10, true))
         .collect();
     let mut recalls = Vec::new();
-    for precision in ["f32", "f16", "f8"] {
+    for precision in ["f32", "f16", "f8unit"] {
         run_sql(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
              (embedding vector_cosine_ops) WITH (small_n_threshold = \
@@ -217,8 +226,8 @@ fn reduced_precision_builds_keep_recall() {
     }
 }
 
-/// A spilled f8 or f16 build writes the pages a held one does: the
-/// file holds the same bytes.
+/// A spilled f8unit or f16 build writes the pages a held one does:
+/// the file holds the same bytes.
 #[pg_test]
 fn a_spilled_reduced_precision_build_writes_the_held_pages() {
     install_am_opclasses();
@@ -244,7 +253,7 @@ fn a_spilled_reduced_precision_build_writes_the_held_pages() {
             .any(|m| m.contains("vectors to a temporary file"));
         (digest, spilled)
     };
-    for (precision, bytes) in [("f8", 1), ("f16", 2)] {
+    for (precision, bytes) in [("f8unit", 1), ("f16", 2)] {
         let row =
             crate::engine::build::held_bytes_per_row(dim, bytes);
         let held = build(precision, None);
@@ -255,8 +264,8 @@ fn a_spilled_reduced_precision_build_writes_the_held_pages() {
         .expect("reset log_min_messages");
 }
 
-/// The budget counts an f8 build's rows, and its k-means sample, at
-/// one byte a component: room for that passes no NOTICE.
+/// The budget counts an f8unit build's rows, and its k-means sample,
+/// at one byte a component: room for that passes no NOTICE.
 #[pg_test]
 fn an_f8_build_counts_a_byte_a_component() {
     install_am_opclasses();
@@ -271,7 +280,7 @@ fn an_f8_build_counts_a_byte_a_component() {
         run_sql(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, precision = f8)"
+             100, precision = f8unit)"
         ));
     });
     crate::engine::build::TEST_BUDGET_LIMIT.set(None);

@@ -487,7 +487,7 @@ pub(crate) unsafe fn build_index(
     let mut vectors = Spool::new(
         dim as usize,
         match opts.precision {
-            Precision::F8 => Held::FP8Unit,
+            Precision::F8Unit => Held::FP8Unit,
             Precision::F16 => Held::FP16,
             // The column's own: a `halfvec`'s halves.
             Precision::F32 if half => Held::FP16,
