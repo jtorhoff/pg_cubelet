@@ -80,7 +80,12 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     let pgvector = extension_version("vector");
     let has_pgvector = pgvector.is_some();
     rows.push(pgvector_check(pgvector));
-    rows.push(opclass_check(has_pgvector, missing_opclasses()));
+    let expected = expected_opclasses();
+    rows.push(opclass_check(
+        has_pgvector,
+        &expected,
+        missing_opclasses(&expected),
+    ));
 
     let indexes = Indexes::read();
     rows.push(index_format_check(&indexes));
@@ -188,10 +193,24 @@ fn pgvector_check(version: Option<String>) -> DoctorRow {
 
 const VECTOR_OPCLASSES: [&str; 3] =
     ["vector_cosine_ops", "vector_l2_ops", "vector_ip_ops"];
+const HALFVEC_OPCLASSES: [&str; 3] =
+    ["halfvec_cosine_ops", "halfvec_l2_ops", "halfvec_ip_ops"];
+
+/// The `vector` opclasses, and the `halfvec` ones where pgvector has
+/// the type.
+fn expected_opclasses() -> Vec<&'static str> {
+    let mut expected = VECTOR_OPCLASSES.to_vec();
+    if crate::catalog::pgvector_namespace()
+        .is_ok_and(|ns| crate::opclass::halfvec_type(&ns))
+    {
+        expected.extend(HALFVEC_OPCLASSES);
+    }
+    expected
+}
 
 /// The vector operator classes of the access method that no schema
 /// holds.
-fn missing_opclasses() -> Vec<String> {
+fn missing_opclasses(expected: &[&str]) -> Vec<String> {
     let present: Vec<String> = Spi::connect(|client| {
         client
             .select(
@@ -218,7 +237,7 @@ fn missing_opclasses() -> Vec<String> {
             })
             .unwrap_or_default()
     });
-    VECTOR_OPCLASSES
+    expected
         .iter()
         .filter(|name| !present.iter().any(|p| p == *name))
         .map(|name| name.to_string())
@@ -227,12 +246,26 @@ fn missing_opclasses() -> Vec<String> {
 
 fn opclass_check(
     has_pgvector: bool,
+    expected: &[&str],
     missing: Vec<String>,
 ) -> DoctorRow {
     if missing.is_empty() {
-        return ok("operator_classes", VECTOR_OPCLASSES.join(", "));
+        return ok("operator_classes", expected.join(", "));
     }
     let detail = format!("missing: {}", missing.join(", "));
+    // `vector` indexes still build: pgvector gained `halfvec` after
+    // the opclasses were made.
+    if missing
+        .iter()
+        .all(|m| HALFVEC_OPCLASSES.contains(&m.as_str()))
+    {
+        return warn(
+            "operator_classes",
+            detail,
+            "run SELECT cubelet._install_opclasses() as a superuser \
+             to index halfvec columns",
+        );
+    }
     if !has_pgvector {
         return fail(
             "operator_classes",
@@ -601,9 +634,13 @@ mod tests {
 
     #[test]
     fn missing_opclasses_fail_with_the_remedy_for_the_cause() {
-        assert_eq!(status_of(&opclass_check(true, vec![])), "ok");
+        let all = [VECTOR_OPCLASSES, HALFVEC_OPCLASSES].concat();
+        assert_eq!(
+            status_of(&opclass_check(true, &all, vec![])),
+            "ok"
+        );
         let without_vector =
-            opclass_check(false, vec!["vector_l2_ops".into()]);
+            opclass_check(false, &all, vec!["vector_l2_ops".into()]);
         assert_eq!(status_of(&without_vector), "fail");
         assert!(
             without_vector
@@ -612,9 +649,18 @@ mod tests {
                 .contains("CREATE EXTENSION vector")
         );
         let with_vector =
-            opclass_check(true, vec!["vector_l2_ops".into()]);
+            opclass_check(true, &all, vec!["vector_l2_ops".into()]);
         assert!(
             with_vector.3.unwrap().contains("_install_opclasses")
+        );
+        let without_halfvec = opclass_check(
+            true,
+            &all,
+            HALFVEC_OPCLASSES.map(String::from).to_vec(),
+        );
+        assert_eq!(status_of(&without_halfvec), "warn");
+        assert!(
+            without_halfvec.3.unwrap().contains("_install_opclasses")
         );
     }
 

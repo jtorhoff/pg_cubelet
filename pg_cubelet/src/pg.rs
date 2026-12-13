@@ -46,6 +46,33 @@ pub(crate) fn shared_buffers_bytes() -> u64 {
     buffers as u64 * pg_sys::BLCKSZ as u64
 }
 
+/// `temp_file_limit` in bytes, `None` for no limit (`-1`).
+pub(crate) fn temp_file_limit_bytes() -> Option<u64> {
+    // SAFETY: reads a backend global (kB, `-1`: none).
+    let kb = unsafe { pg_sys::temp_file_limit };
+    u64::try_from(kb).ok().map(|kb| kb * 1024)
+}
+
+/// The planner's estimate of `rel`'s rows: its last count scaled to
+/// its pages now, or from its pages and row width if never counted.
+///
+/// # Safety
+/// `rel` is an open table.
+pub(crate) unsafe fn estimated_rows(rel: pg_sys::Relation) -> f64 {
+    let (mut pages, mut tuples, mut all_visible) = (0, 0.0, 0.0);
+    // SAFETY: the caller's open table; no column widths wanted.
+    unsafe {
+        pg_sys::estimate_rel_size(
+            rel,
+            std::ptr::null_mut(),
+            &mut pages,
+            &mut tuples,
+            &mut all_visible,
+        );
+    }
+    tuples
+}
+
 /// `maintenance_work_mem`, in bytes.
 pub(crate) fn maintenance_work_mem_bytes() -> u64 {
     // SAFETY: reads a backend global (kB).

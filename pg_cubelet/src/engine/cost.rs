@@ -44,10 +44,10 @@ const CODE_OP_FACTOR: f64 = 0.25;
 /// cost 1.0 (the tuple's own heap page).
 const TOAST_FETCH_PAGES: f64 = 3.0;
 
-/// Postgres's `TOAST_TUPLE_THRESHOLD` is ~2KB; a `vector(d)` datum is
-/// `8 + 4d` bytes. Above this dim the rescore fetch pays the TOAST
-/// path.
-pub(crate) const TOAST_DIM_THRESHOLD: u32 = 500;
+/// Postgres's `TOAST_TUPLE_THRESHOLD` is ~2KB: a `vector(d)` datum
+/// (`8 + 4d` bytes) past 500 dimensions, a `halfvec(d)` (`8 + 2d`)
+/// past 1,000. A wider datum's rescore fetch pays the TOAST path.
+pub(crate) const TOASTED_DATUM_BYTES: usize = 8 + 4 * 500;
 
 /// Flat scans do a seqscan's work plus AM overhead, so they must lose
 /// the comparison.
@@ -72,6 +72,9 @@ pub(crate) struct CostInputs {
     pub(crate) heap_pages: f64,
     pub(crate) is_flat: bool,
     pub(crate) dim: u32,
+    /// Bytes per component of the indexed column: 4 for `vector`, 2
+    /// for `halfvec`.
+    pub(crate) component_bytes: u32,
     /// The width of a stored code in bits (`D`).
     pub(crate) code_bits: u32,
     /// The index has a filter column: its list records carry the
@@ -139,7 +142,9 @@ pub(crate) fn estimate(
         (probed_tuples / records_per_page(inputs)).ceil();
 
     let pool = rescore_pool(inputs.pool, inputs.rows);
-    let toast_mult = if inputs.dim > TOAST_DIM_THRESHOLD {
+    let datum_bytes =
+        8 + (inputs.component_bytes * inputs.dim) as usize;
+    let toast_mult = if datum_bytes > TOASTED_DATUM_BYTES {
         TOAST_FETCH_PAGES
     } else {
         1.0
@@ -221,6 +226,7 @@ fn rows(
 pub(crate) fn inputs(
     meta: &MetaPage,
     plan: &Plan,
+    component_bytes: u32,
     heap_pages: f64,
     rescore_pages_fetched: f64,
 ) -> CostInputs {
@@ -232,6 +238,7 @@ pub(crate) fn inputs(
         heap_pages,
         is_flat: meta.is_flat,
         dim: meta.dim,
+        component_bytes,
         code_bits: meta.code_bits,
         has_filter: meta.has_filter(),
         n_lists: meta.n_lists,
@@ -301,6 +308,7 @@ mod tests {
             heap_pages: 620.0,
             is_flat: false,
             dim: 16,
+            component_bytes: 4,
             code_bits: 512,
             has_filter: false,
             n_lists: 224,
@@ -331,6 +339,7 @@ mod tests {
             heap_pages: 7.0,
             is_flat: true,
             dim: 16,
+            component_bytes: 4,
             code_bits: 512,
             has_filter: false,
             n_lists: 0,
@@ -355,11 +364,12 @@ mod tests {
     #[test]
     fn toast_multiplier_prices_wide_dims_higher() {
         let costs = default_costs();
-        let mk = |dim: u32| CostInputs {
+        let mk = |dim: u32, component_bytes: u32| CostInputs {
             rows: 100_000.0,
             heap_pages: 5_000.0,
             is_flat: false,
             dim,
+            component_bytes,
             code_bits: 1024,
             has_filter: false,
             n_lists: 317,
@@ -368,13 +378,18 @@ mod tests {
             rescore_pages_fetched: 900.0,
             usable_page_bytes: 8168.0,
         };
-        let (_, narrow, _) = estimate(&mk(128), &costs);
-        let (_, wide, _) = estimate(&mk(768), &costs);
+        let cost = |dim, bytes| estimate(&mk(dim, bytes), &costs).1;
+        let (narrow, wide) = (cost(128, 4), cost(768, 4));
         assert!(
             wide > narrow,
             "a TOASTed (768d) rescore pool must cost more than an \
              inline (128d) one: wide={wide:.0} narrow={narrow:.0}"
         );
+        // A halfvec datum is half as wide: inline to 1,000
+        // dimensions. Centroids are f32 either way.
+        assert!(cost(768, 2) < wide, "halfvec(768) is inline");
+        assert!(cost(1000, 2) < cost(1000, 4), "halfvec(1000) too");
+        assert_eq!(cost(1001, 2), cost(1001, 4), "both TOASTed");
     }
 
     fn million_by_768(
@@ -387,6 +402,7 @@ mod tests {
             heap_pages: 7_600.0,
             is_flat: false,
             dim: 768,
+            component_bytes: 4,
             code_bits: 1024,
             has_filter: false,
             n_lists: 1000,
@@ -475,6 +491,7 @@ mod tests {
             for has_filter in [false, true] {
                 let inputs = CostInputs {
                     dim,
+                    component_bytes: 4,
                     code_bits,
                     has_filter,
                     ..million_by_768(16, 200)

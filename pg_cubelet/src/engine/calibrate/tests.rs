@@ -398,7 +398,7 @@ fn calibrated(
         metric: f.metric,
         seed: f.seed,
         kernel: Kernel::detect(),
-        vectors: &refs,
+        dim: f.vectors[0].len(),
         centroids: &f.centroids,
         lists: &f.lists,
         codes: &f.codes,
@@ -408,6 +408,7 @@ fn calibrated(
     };
     calibrate(
         &built,
+        &refs,
         &Settings {
             target,
             pinned_pool,
@@ -644,7 +645,7 @@ fn a_resumed_scan_gets_the_hits_of_a_naive_scan_at_every_probe_count_and_pool()
         metric: f.metric,
         seed: f.seed,
         kernel: Kernel::detect(),
-        vectors: &refs,
+        dim: f.vectors[0].len(),
         centroids: &f.centroids,
         lists: &f.lists,
         codes: &f.codes,
@@ -897,7 +898,7 @@ fn the_interrupt_hook_runs_between_phases() {
         metric: f.metric,
         seed: f.seed,
         kernel: Kernel::detect(),
-        vectors: &refs,
+        dim: f.vectors[0].len(),
         centroids: &f.centroids,
         lists: &f.lists,
         codes: &f.codes,
@@ -911,8 +912,10 @@ fn the_interrupt_hook_runs_between_phases() {
         pinned_pool: None,
         workers: 2,
     };
-    calibrate(&built, &settings, &|| calls.set(calls.get() + 1))
-        .expect("calibrated");
+    calibrate(&built, &refs, &settings, &|| {
+        calls.set(calls.get() + 1)
+    })
+    .expect("calibrated");
     assert!(calls.get() >= 2, "{} calls", calls.get());
 }
 
@@ -947,17 +950,12 @@ fn refs_of(f: &Fixture) -> Vec<&[f32]> {
     f.vectors.iter().map(Vec::as_slice).collect()
 }
 
-// `&Vec`: a `Vec<&[f32]>` is the `Rows` the build reads.
-#[allow(clippy::ptr_arg)]
-fn built_of<'a>(
-    f: &'a Fixture,
-    refs: &'a Vec<&'a [f32]>,
-) -> Built<'a> {
+fn built_of(f: &Fixture) -> Built<'_> {
     Built {
         metric: f.metric,
         seed: f.seed,
         kernel: Kernel::detect(),
-        vectors: refs,
+        dim: f.vectors[0].len(),
         centroids: &f.centroids,
         lists: &f.lists,
         codes: &f.codes,
@@ -1017,7 +1015,7 @@ fn a_sample_row_is_neither_its_own_neighbour_nor_a_candidate() {
     for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
         let f = mixture_fixture(32, 1200, 35, metric);
         let refs = refs_of(&f);
-        let built = built_of(&f, &refs);
+        let built = built_of(&f);
         let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
         let truth =
             exact_neighbours(&refs, metric, &sample, 2, &|| {});
@@ -1058,7 +1056,7 @@ fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_r
     for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
         let f = mixture_fixture(32, 1200, 35, metric);
         let refs = refs_of(&f);
-        let built = built_of(&f, &refs);
+        let built = built_of(&f);
         let engine = Engine::new(&built);
         let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
         let truth =
@@ -1071,7 +1069,7 @@ fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_r
         for (&row, truth_in) in sample.iter().zip(truth) {
             let held_out = without_row(&f, row);
             let held_refs = refs_of(&held_out);
-            let held_built = built_of(&held_out, &held_refs);
+            let held_built = built_of(&held_out);
             let outside = Query {
                 vector: &f.vectors[row as usize],
                 leave_out: None,
@@ -1509,11 +1507,12 @@ fn calibrated_on(
     workers: usize,
 ) -> Option<Outcome> {
     let refs = refs_of(f);
-    let built = built_of(f, &refs);
+    let built = built_of(f);
     let queries: Vec<&[f32]> =
         queries.iter().map(Vec::as_slice).collect();
     calibrate_on(
         &built,
+        &refs,
         &Settings {
             target,
             pinned_pool,

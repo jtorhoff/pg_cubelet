@@ -116,3 +116,43 @@ fn install_opclasses_runs_twice() {
     run_sql("SELECT cubelet._install_opclasses()");
     assert_eq!(catalog(), once, "the second run must create nothing");
 }
+
+/// An `ALTER EXTENSION vector`, such as the update to 0.7.0 that
+/// brings `halfvec`, installs what is missing. The test server has
+/// one pgvector version: an `ADD` stands in for the `UPDATE`.
+#[pg_test]
+fn opclasses_appear_when_vector_is_altered() {
+    create_extension_vector();
+    let has_opclass = || {
+        Spi::get_one::<bool>(
+            r#"
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM
+                        pg_opclass AS c
+                    JOIN
+                        pg_am AS a
+                        ON a.oid = c.opcmethod
+                    WHERE
+                        a.amname = 'cubelet'
+                        AND c.opcname = 'halfvec_l2_ops'
+                )
+            "#,
+        )
+        .expect("look up the opclass")
+        .unwrap_or(false)
+    };
+    run_sql(
+        "ALTER EXTENSION pg_cubelet DROP OPERATOR CLASS \
+         halfvec_l2_ops USING cubelet",
+    );
+    run_sql("DROP OPERATOR CLASS halfvec_l2_ops USING cubelet");
+    assert!(!has_opclass(), "dropped");
+
+    run_sql(
+        "CREATE FUNCTION altered_vector () RETURNS INT LANGUAGE sql \
+         AS 'SELECT 1'",
+    );
+    run_sql("ALTER EXTENSION vector ADD FUNCTION altered_vector ()");
+    assert!(has_opclass(), "re-created");
+}

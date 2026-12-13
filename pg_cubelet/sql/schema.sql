@@ -311,7 +311,8 @@ AS $$
                 FROM
                     pg_event_trigger_ddl_commands ()
                 WHERE
-                    command_tag = 'CREATE EXTENSION'
+                    command_tag IN ('CREATE EXTENSION',
+                        'ALTER EXTENSION')
                     AND object_identity = 'vector') THEN
                 RETURN;
             END IF;
@@ -345,7 +346,8 @@ AS $$
 REVOKE execute ON FUNCTION cubelet._on_create_vector() FROM public;
 
 CREATE EVENT TRIGGER pg_cubelet_on_create_vector
-    ON ddl_command_end WHEN tag IN ('CREATE EXTENSION')
+    ON ddl_command_end WHEN tag IN ('CREATE EXTENSION',
+        'ALTER EXTENSION')
     EXECUTE FUNCTION cubelet._on_create_vector();
 
 -- requires:

@@ -11,7 +11,9 @@ use pgrx::{
 
 use crate::catalog;
 
-/// Creates the AM-scoped `vector_{cosine,l2,ip}_ops` opclasses, plus
+/// Creates the AM-scoped `vector_{cosine,l2,ip}_ops` opclasses, the
+/// `halfvec_{cosine,l2,ip}_ops` ones where pgvector has `halfvec`
+/// (0.7.0 on: [`halfvec_type`]), plus
 /// the DEFAULT equality opclasses for the one optional FILTER key
 /// column a composite `USING cubelet (embedding <opclass>,
 /// tenant_id)` index carries: `int2_ops`/`int4_ops`/`int8_ops` (one
@@ -65,18 +67,20 @@ fn install_opclasses() {
         );
         return;
     };
-    let vector_type =
-        quote_qualified_identifier(ns.as_str(), "vector");
     let ns_ident = quote_identifier(&ns);
-
-    for (opclass, op) in [
-        ("vector_cosine_ops", "<=>"),
-        ("vector_l2_ops", "<->"),
-        ("vector_ip_ops", "<#>"),
-    ] {
+    let mut types = vec!["vector"];
+    if halfvec_type(&ns) {
+        types.push("halfvec");
+    }
+    for (ty, metric, op) in types.into_iter().flat_map(|ty| {
+        [("cosine", "<=>"), ("l2", "<->"), ("ip", "<#>")]
+            .map(|(metric, op)| (ty, metric, op))
+    }) {
+        let opclass = vector_opclass(ty, metric);
         if opclass_exists(opclass) {
             continue;
         }
+        let vector_type = quote_qualified_identifier(ns.as_str(), ty);
         Spi::run(&format!(
             "CREATE OPERATOR CLASS {opclass} FOR TYPE {vector_type} \
              USING cubelet AS OPERATOR 1 {ns_ident}.{op} \
@@ -162,7 +166,35 @@ fn install_opclasses() {
     join_extension(&made);
 }
 
-fn opclass_exists(name: &str) -> bool {
+/// The opclass for `metric` (`cosine`, `l2` or `ip`) on `ty`
+/// (`vector` or `halfvec`).
+pub(crate) fn vector_opclass(
+    ty: &str,
+    metric: &str,
+) -> &'static str {
+    match (ty, metric) {
+        ("vector", "cosine") => "vector_cosine_ops",
+        ("vector", "l2") => "vector_l2_ops",
+        ("vector", "ip") => "vector_ip_ops",
+        ("halfvec", "cosine") => "halfvec_cosine_ops",
+        ("halfvec", "l2") => "halfvec_l2_ops",
+        ("halfvec", "ip") => "halfvec_ip_ops",
+        // internal
+        _ => error!("pg_cubelet: no opclass for {metric} on {ty}"),
+    }
+}
+
+/// Whether pgvector, installed in `ns`, has `halfvec` (0.7.0 on).
+pub(crate) fn halfvec_type(ns: &str) -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT pg_catalog.to_regtype($1) IS NOT NULL",
+        &[quote_qualified_identifier(ns, "halfvec").into()],
+    )
+    .expect("pg_cubelet: halfvec type lookup failed")
+    .unwrap_or(false)
+}
+
+pub(crate) fn opclass_exists(name: &str) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
             SELECT EXISTS (
@@ -320,7 +352,8 @@ fn join_extension(names: &[&str]) {
 // created after pg_cubelet, the order `pg_restore` uses (extensions
 // in name order): the dump leaves the opclasses out (they
 // are extension members) and the restore of an index that names one
-// fails without them. `SECURITY DEFINER` because `CREATE EXTENSION
+// fails without them. And when it is updated: 0.7.0 brings
+// `halfvec`. `SECURITY DEFINER` because `CREATE EXTENSION
 // vector` is open to a database owner and `CREATE OPERATOR CLASS` is
 // not; a failure is a WARNING, never a failed `CREATE EXTENSION
 // vector`. The opclasses go where `CREATE EXTENSION pg_cubelet` put
@@ -342,7 +375,8 @@ extension_sql!(
                 FROM
                     pg_event_trigger_ddl_commands ()
                 WHERE
-                    command_tag = 'CREATE EXTENSION'
+                    command_tag IN ('CREATE EXTENSION',
+                        'ALTER EXTENSION')
                     AND object_identity = 'vector') THEN
                 RETURN;
             END IF;
@@ -378,7 +412,8 @@ extension_sql!(
 
         CREATE EVENT TRIGGER pg_cubelet_on_create_vector ON
             ddl_command_end
-            WHEN TAG IN ('CREATE EXTENSION')
+            WHEN TAG IN ('CREATE EXTENSION',
+                'ALTER EXTENSION')
                 EXECUTE FUNCTION cubelet._on_create_vector ();
     "#,
     name = "pg_cubelet_am_create_vector",

@@ -111,9 +111,13 @@ fn a_malformed_vector_datum_is_refused() {
     };
     // SAFETY: varlena datums (above).
     unsafe {
-        assert_eq!(crate::vector::parse(datum(3)).unwrap(), [0.0; 3]);
-        for dim in [4, 2, 0, -1, i16::MAX] {
-            let malformed = crate::vector::parse(datum(dim))
+        assert_eq!(
+            crate::vector::parse(datum(3), false).unwrap(),
+            [0.0; 3]
+        );
+        // 6: the length of six halves, not three `f32`s.
+        for dim in [4, 6, 2, 0, -1, i16::MAX] {
+            let malformed = crate::vector::parse(datum(dim), false)
                 .expect_err("a malformed vector parses");
             assert!(
                 malformed
@@ -122,12 +126,16 @@ fn a_malformed_vector_datum_is_refused() {
                 "{malformed:?}"
             );
             assert!(
-                crate::vector::with_components(datum(dim), |_| ())
-                    .is_err()
+                crate::vector::with_components(
+                    datum(dim),
+                    false,
+                    |_| ()
+                )
+                .is_err()
             );
         }
         let error = error_of(|| {
-            let _ = crate::vector::parse(datum(4))
+            let _ = crate::vector::parse(datum(4), false)
                 .unwrap_or_else(|m| m.raise("the vector", "fix it"));
         });
         assert_sql_error(
@@ -147,7 +155,7 @@ fn a_malformed_vector_datum_is_refused() {
         let tid = *pgrx::itemptr::new_item_pointer(0, 1);
         let error = error_of(|| {
             let malformed =
-                crate::vector::parse(datum(4)).unwrap_err();
+                crate::vector::parse(datum(4), false).unwrap_err();
             crate::engine::heap::malformed_at(table, tid, malformed);
         });
         assert_sql_error(

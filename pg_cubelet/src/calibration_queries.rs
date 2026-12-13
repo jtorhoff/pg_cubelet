@@ -262,21 +262,26 @@ pub(crate) struct Column {
     pub(crate) is_vector: bool,
 }
 
-fn describe(column: &Column) -> String {
+fn describe(
+    column: &Column,
+    ty: &str,
+) -> String {
     if column.typmod >= 0 {
-        format!("{} vector({})", column.name, column.typmod)
+        format!("{} {ty}({})", column.name, column.typmod)
     } else {
-        format!("{} vector", column.name)
+        format!("{} {ty}", column.name)
     }
 }
 
 /// The column the queries are read from: the one named, or the one
-/// vector column of the indexed dimension (a bare `vector` column has
-/// no dimension to match, so it is only ever named).
+/// column of the indexed type `ty` (`vector` or `halfvec`) and
+/// dimension (a bare one has no dimension to match, so it is only
+/// ever named).
 pub(crate) fn choose_column<'a>(
     table: &str,
     columns: &'a [Column],
     wanted: Option<&str>,
+    ty: &str,
     dim: u32,
 ) -> Result<&'a Column, Problem> {
     if let Some(wanted) = wanted {
@@ -290,7 +295,9 @@ pub(crate) fn choose_column<'a>(
                         "table \"{table}\" has no column \
                          \"{wanted}\""
                     ),
-                    "Name a vector column: 'schema.table(column)'.",
+                    format!(
+                        "Name a {ty} column: 'schema.table(column)'."
+                    ),
                 )
             })?;
         if !column.is_vector {
@@ -298,7 +305,7 @@ pub(crate) fn choose_column<'a>(
                 PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "column \"{wanted}\" of \"{table}\" has type \
-                     {}, not vector({dim})",
+                     {}, not {ty}({dim})",
                     column.type_name
                 ),
                 "The queries are embedded with the model of the \
@@ -310,7 +317,7 @@ pub(crate) fn choose_column<'a>(
                 PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "column \"{wanted}\" of \"{table}\" is \
-                     vector({}), the indexed column is vector({dim})",
+                     {ty}({}), the indexed column is {ty}({dim})",
                     column.typmod
                 ),
                 "The queries are embedded with the model of the \
@@ -329,24 +336,28 @@ pub(crate) fn choose_column<'a>(
             let vectors: Vec<String> = columns
                 .iter()
                 .filter(|c| c.is_vector)
-                .map(describe)
+                .map(|c| describe(c, ty))
                 .collect();
             if vectors.is_empty() {
                 Err(Problem::new(
                     PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
-                    format!("table \"{table}\" has no vector column"),
-                    "Name a vector column: 'schema.table(column)'.",
+                    format!("table \"{table}\" has no {ty} column"),
+                    format!(
+                        "Name a {ty} column: 'schema.table(column)'."
+                    ),
                 ))
             } else {
                 Err(Problem::new(
                     PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
                     format!(
-                        "table \"{table}\" has no vector({dim}) \
-                         column (its vector columns: {})",
+                        "table \"{table}\" has no {ty}({dim}) \
+                         column (its {ty} columns: {})",
                         vectors.join(", ")
                     ),
-                    "Name a column: 'schema.table(column)'; a bare \
-                     vector column can be named.",
+                    format!(
+                        "Name a column: 'schema.table(column)'; a \
+                         bare {ty} column can be named."
+                    ),
                 ))
             }
         }
@@ -358,7 +369,7 @@ pub(crate) fn choose_column<'a>(
             Err(Problem::new(
                 PgSqlErrorCode::ERRCODE_AMBIGUOUS_COLUMN,
                 format!(
-                    "table \"{table}\" has {} vector({dim}) columns \
+                    "table \"{table}\" has {} {ty}({dim}) columns \
                      ({})",
                     many.len(),
                     names.join(", ")
@@ -661,8 +672,15 @@ fn fetch(
         return Err(too_big(&format!("about {rows:.0}")));
     }
     let columns = columns_of(relid, indexed_type);
-    let column =
-        choose_column(&name, &columns, spec.column.as_deref(), dim)?;
+    let ty = crate::pg::type_name(indexed_type)
+        .unwrap_or_else(|| "vector".to_string());
+    let column = choose_column(
+        &name,
+        &columns,
+        spec.column.as_deref(),
+        &ty,
+        dim,
+    )?;
     let may_select = Spi::get_one_with_args::<bool>(
         "SELECT pg_catalog.has_column_privilege($1::OID, $2::OID, \
          $3, 'SELECT')",
@@ -809,6 +827,8 @@ fn read(
     seed: u64,
     limit: usize,
 ) -> Result<Drawn, Problem> {
+    let half = crate::pg::type_name(indexed_type).as_deref()
+        == Some("halfvec");
     let col = quote_identifier(column);
     let sql = format!(
         r#"
@@ -866,10 +886,11 @@ fn read(
             ) else {
                 continue;
             };
-            // SAFETY: a non-NULL value of the indexed column's type,
-            // `vector` (checked above).
-            let vector = match unsafe { crate::vector::parse(datum) }
-            {
+            // SAFETY: a non-NULL value of the indexed column's type
+            // (checked above), `half` says which.
+            let vector = match unsafe {
+                crate::vector::parse(datum, half)
+            } {
                 Ok(vector) => vector,
                 Err(malformed) => {
                     // Its dimension may match: the draw's own hash
@@ -1035,7 +1056,7 @@ mod tests {
             vector_column("loose", -1),
         ];
         assert_eq!(
-            choose_column("public.q", &columns, None, 768)
+            choose_column("public.q", &columns, None, "vector", 768)
                 .unwrap()
                 .name,
             "embedding"
@@ -1047,7 +1068,8 @@ mod tests {
      {
         let columns = [vector_column("a", 8), vector_column("b", 8)];
         let problem =
-            choose_column("public.q", &columns, None, 8).unwrap_err();
+            choose_column("public.q", &columns, None, "vector", 8)
+                .unwrap_err();
         assert_eq!(
             problem.code,
             PgSqlErrorCode::ERRCODE_AMBIGUOUS_COLUMN
@@ -1059,9 +1081,15 @@ mod tests {
         );
         assert!(problem.hint.contains("public.q(column)"));
         assert_eq!(
-            choose_column("public.q", &columns, Some("b"), 8)
-                .unwrap()
-                .name,
+            choose_column(
+                "public.q",
+                &columns,
+                Some("b"),
+                "vector",
+                8
+            )
+            .unwrap()
+            .name,
             "b"
         );
     }
@@ -1071,7 +1099,8 @@ mod tests {
         let none =
             [other_column("id", "int8"), other_column("q", "text")];
         let problem =
-            choose_column("public.q", &none, None, 8).unwrap_err();
+            choose_column("public.q", &none, None, "vector", 8)
+                .unwrap_err();
         assert_eq!(
             problem.code,
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN
@@ -1086,7 +1115,8 @@ mod tests {
             vector_column("loose", -1),
         ];
         let problem =
-            choose_column("public.q", &wrong, None, 8).unwrap_err();
+            choose_column("public.q", &wrong, None, "vector", 8)
+                .unwrap_err();
         assert_eq!(
             problem.code,
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH
@@ -1099,6 +1129,32 @@ mod tests {
         );
     }
 
+    /// For a `halfvec` index a `vector` column is the wrong type, and
+    /// the messages say which is right.
+    #[test]
+    fn a_halfvec_index_names_halfvec_columns() {
+        let columns = [other_column("embedding", "vector")];
+        let named = choose_column(
+            "public.q",
+            &columns,
+            Some("embedding"),
+            "halfvec",
+            8,
+        )
+        .unwrap_err();
+        assert!(
+            named.message.contains("type vector, not halfvec(8)"),
+            "{named:?}"
+        );
+        let default =
+            choose_column("public.q", &columns, None, "halfvec", 8)
+                .unwrap_err();
+        assert!(
+            default.message.contains("no halfvec column"),
+            "{default:?}"
+        );
+    }
+
     #[test]
     fn a_type_that_is_only_called_vector_is_not_one() {
         let lookalike = [Column {
@@ -1107,15 +1163,21 @@ mod tests {
             typmod: -1,
             is_vector: false,
         }];
-        let named =
-            choose_column("public.q", &lookalike, Some("q"), 8)
-                .unwrap_err();
+        let named = choose_column(
+            "public.q",
+            &lookalike,
+            Some("q"),
+            "vector",
+            8,
+        )
+        .unwrap_err();
         assert_eq!(
             named.code,
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH
         );
-        let default = choose_column("public.q", &lookalike, None, 8)
-            .unwrap_err();
+        let default =
+            choose_column("public.q", &lookalike, None, "vector", 8)
+                .unwrap_err();
         assert_eq!(
             default.code,
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN
@@ -1132,7 +1194,13 @@ mod tests {
             vector_column("loose", -1),
         ];
         let pick = |name: &str| {
-            choose_column("public.q", &columns, Some(name), 8)
+            choose_column(
+                "public.q",
+                &columns,
+                Some(name),
+                "vector",
+                8,
+            )
         };
         assert_eq!(pick("embedding").unwrap().name, "embedding");
         assert_eq!(pick("loose").unwrap().name, "loose");

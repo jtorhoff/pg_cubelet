@@ -11,8 +11,9 @@ them in Postgres, with no account or network access.
   rescores a candidate pool with the exact distance, calibrated at build time to a target recall.
 - **Filtered search**: an index can carry one filter column, such as a tenant ID, and applies the
   filter during the search instead of after it.
-- **pgvector compatible**: index existing `vector` columns as they are, with pgvector's
-  `vector_cosine_ops`, `vector_l2_ops` and `vector_ip_ops` operator classes and its distance operators.
+- **pgvector compatible**: index existing `vector` and `halfvec` columns as they are, with pgvector's
+  `vector_cosine_ops`, `vector_l2_ops` and `vector_ip_ops` operator classes (`halfvec_..._ops` for
+  `halfvec`) and its distance operators.
 - **Maintenance built in**: `cubelet.index_drift()` measures how far inserts have moved the index
   from its build, and an optional background worker rebuilds scheduled indexes past a threshold.
 

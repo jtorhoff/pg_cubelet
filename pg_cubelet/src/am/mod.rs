@@ -138,6 +138,7 @@ unsafe extern "C-unwind" fn ambuild(
                 index_info,
                 checked.attnum,
                 checked.dimension,
+                checked.component_bytes == 2,
                 checked.metric,
                 &opts,
                 checked.filter,
@@ -227,12 +228,14 @@ unsafe extern "C-unwind" fn aminsert(
                  on an index with no column for it"
             );
         }
+        let half = crate::vector::indexes_halfvec((*index).rd_id);
         let row = IndexRow::from_raw(
             (*heap).rd_id,
             *heap_tid,
             std::slice::from_raw_parts(values, columns),
             std::slice::from_raw_parts(isnull, columns),
             meta.filter(),
+            half,
         );
         let decode = || {
             let Some(vector) = row.vector_or_else(|malformed| {
@@ -245,11 +248,16 @@ unsafe extern "C-unwind" fn aminsert(
                             )
                         },
                     );
+                let ty = if half {
+                    "halfvec"
+                } else {
+                    "vector"
+                };
                 malformed.raise(
                     "the inserted vector",
                     format!(
                         "insert a pgvector value, e.g. INSERT INTO \
-                         {table} (...) VALUES ('[1,2,3]'::vector)"
+                         {table} (...) VALUES ('[1,2,3]'::{ty})"
                     ),
                 )
             }) else {

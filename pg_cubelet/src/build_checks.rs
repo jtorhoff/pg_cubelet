@@ -29,6 +29,8 @@ pub(crate) struct Checked {
     /// The vector column's heap attnum.
     pub(crate) attnum: i16,
     pub(crate) dimension: u32,
+    /// 4 for a `vector` column, 2 for a `halfvec` one.
+    pub(crate) component_bytes: usize,
     pub(crate) metric: Metric,
     pub(crate) filter: Option<FilterSpec>,
 }
@@ -98,14 +100,15 @@ pub(crate) fn check(
                 "pg_cubelet: indexed column not found on {display}"
             )
         });
-    if column.type_name != "vector" {
+    if component_bytes(&column.type_name).is_none() {
         // The column-order hint only when the vector column is
         // the second one; a domain over vector, say,
         // is first and gets the general hint.
         let second_is_vector = n_key_atts == 2 && {
             let second = shape.key_columns[1];
             columns.iter().any(|c| {
-                c.attnum == second && c.type_name == "vector"
+                c.attnum == second
+                    && component_bytes(&c.type_name).is_some()
             })
         };
         if second_is_vector {
@@ -113,7 +116,7 @@ pub(crate) fn check(
                 PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "pg_cubelet: column \"{}\" of {display} has \
-                     type {}, not vector",
+                     type {}, not vector or halfvec",
                     column.name, column.type_name
                 ),
             )
@@ -127,13 +130,13 @@ pub(crate) fn check(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "pg_cubelet: column \"{}\" of {display} has type \
-                 {}, not vector",
+                 {}, not vector or halfvec",
                 column.name, column.type_name
             ),
         )
         .hint(
-            "index a vector(n) column, or ALTER TABLE ... ALTER \
-             COLUMN ... TYPE vector(n) first",
+            "index a vector(n) or halfvec(n) column, or ALTER \
+             TABLE ... ALTER COLUMN ... TYPE vector(n) first",
         )
         .raise();
     }
@@ -148,7 +151,10 @@ pub(crate) fn check(
                 column.name
             ),
         )
-        .hint("declare it as vector(n), e.g. vector(1536)")
+        .hint(format!(
+            "declare it as {0}(n), e.g. {0}(1536)",
+            column.type_name
+        ))
         .raise();
     }
 
@@ -179,35 +185,51 @@ pub(crate) fn check(
         &columns,
         &display,
     );
+    let component_bytes =
+        component_bytes(&column.type_name).unwrap_or(4);
     notice_if_plain_storage_would_help(
         heap_relid,
         &schema,
         &table,
         &column.name,
         dimension as usize,
+        component_bytes,
     );
     Checked {
         attnum,
         dimension: dimension as u32,
+        component_bytes,
         metric,
         filter,
     }
 }
 
+/// Bytes per component of a column of pgvector type `type_name`:
+/// `None` for a type the access method does not index.
+pub(crate) fn component_bytes(type_name: &str) -> Option<usize> {
+    match type_name {
+        "vector" => Some(4),
+        "halfvec" => Some(2),
+        _ => None,
+    }
+}
+
 /// Maps the exact opclass a `CREATE INDEX ... USING cubelet (col
 /// <opclass>)` statement named to a metric
-/// (`catalog::index_first_opclass_name`).
+/// (`catalog::index_first_opclass_name`). Postgres has matched the
+/// opclass's type to the column's.
 fn metric_for_opclass(opclass: &str) -> Metric {
     let metric = match opclass {
-        "vector_cosine_ops" => "cosine",
-        "vector_l2_ops" => "l2",
-        "vector_ip_ops" => "ip",
+        "vector_cosine_ops" | "halfvec_cosine_ops" => "cosine",
+        "vector_l2_ops" | "halfvec_l2_ops" => "l2",
+        "vector_ip_ops" | "halfvec_ip_ops" => "ip",
         other => errors::unsupported(format!(
             "pg_cubelet: operator class '{other}' is not supported \
              by the pg_cubelet access method"
         ))
         .hint(
-            "use vector_cosine_ops, vector_l2_ops, or vector_ip_ops",
+            "use vector_cosine_ops, vector_l2_ops or vector_ip_ops \
+             (halfvec_..._ops on a halfvec column)",
         )
         .raise(),
     };
@@ -305,23 +327,33 @@ const VECTOR_DATUM_HEADER_BYTES: usize = 8;
 const PLAIN_ROW_BUDGET_BYTES: usize = 8_000;
 
 /// The storage name to put in the notice when `STORAGE PLAIN` would
-/// keep a `vector(dim)` column inline: the column is allowed out of
-/// line (EXTENDED or EXTERNAL, pgvector's default), the datum is wide
-/// enough to be moved there, and a PLAIN row still fits one page.
+/// keep a vector column of `datum_bytes` inline: the column is
+/// allowed out of line (EXTENDED or EXTERNAL, pgvector's default),
+/// the datum is wide enough to be moved there (past
+/// [`TOASTED_DATUM_BYTES`]), and a PLAIN row still fits one page.
 /// MAIN stays inline already.
+///
+/// [`TOASTED_DATUM_BYTES`]: crate::engine::cost::TOASTED_DATUM_BYTES
 fn plain_storage_advice(
     storage: char,
-    dim: usize,
+    datum_bytes: usize,
 ) -> Option<&'static str> {
     let name = match storage {
         'x' => "EXTENDED",
         'e' => "EXTERNAL",
         _ => return None,
     };
-    let datum_bytes = VECTOR_DATUM_HEADER_BYTES + 4 * dim;
-    (dim > crate::engine::cost::TOAST_DIM_THRESHOLD as usize
-        && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
+    let toasted = crate::engine::cost::TOASTED_DATUM_BYTES;
+    (datum_bytes > toasted && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
         .then_some(name)
+}
+
+/// A `vector(dim)` or `halfvec(dim)` datum's bytes.
+fn datum_bytes(
+    dim: usize,
+    component_bytes: usize,
+) -> usize {
+    VECTOR_DATUM_HEADER_BYTES + component_bytes * dim
 }
 
 fn notice_if_plain_storage_would_help(
@@ -330,9 +362,11 @@ fn notice_if_plain_storage_would_help(
     table: &str,
     column: &str,
     dimension: usize,
+    component_bytes: usize,
 ) {
+    let bytes = datum_bytes(dimension, component_bytes);
     let Some(storage) = catalog::column_storage(relid, column)
-        .and_then(|storage| plain_storage_advice(storage, dimension))
+        .and_then(|storage| plain_storage_advice(storage, bytes))
     else {
         return;
     };
@@ -346,7 +380,7 @@ fn notice_if_plain_storage_would_help(
              TOAST fetch; keep the {}-byte vector inline with: \
              ALTER TABLE {table} ALTER COLUMN {column} SET STORAGE \
              PLAIN",
-            VECTOR_DATUM_HEADER_BYTES + 4 * dimension
+            bytes
         ),
         pgrx::function_name!(),
     )
@@ -358,38 +392,62 @@ fn notice_if_plain_storage_would_help(
     .set_hint(format!(
         "existing rows move inline when the table is rewritten: \
          VACUUM FULL {table}. A row must fit one 8 KB page: about \
-         2,000 dimensions at most, fewer next to other wide columns."
+         {} dimensions at most, fewer next to other wide columns.",
+        if component_bytes == 2 {
+            "4,000"
+        } else {
+            "2,000"
+        }
     ))
     .report(PgLogLevel::NOTICE);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::plain_storage_advice;
+    use super::{datum_bytes, plain_storage_advice};
+
+    fn advice(
+        storage: char,
+        dim: usize,
+    ) -> Option<&'static str> {
+        plain_storage_advice(storage, datum_bytes(dim, 4))
+    }
 
     #[test]
     fn external_and_extended_vectors_of_toasted_width_get_advice() {
-        assert_eq!(plain_storage_advice('e', 768), Some("EXTERNAL"));
-        assert_eq!(plain_storage_advice('x', 1536), Some("EXTENDED"));
+        assert_eq!(advice('e', 768), Some("EXTERNAL"));
+        assert_eq!(advice('x', 1536), Some("EXTENDED"));
     }
 
     #[test]
     fn plain_and_main_columns_get_none() {
-        assert_eq!(plain_storage_advice('p', 768), None);
-        assert_eq!(plain_storage_advice('m', 768), None);
+        assert_eq!(advice('p', 768), None);
+        assert_eq!(advice('m', 768), None);
     }
 
     #[test]
     fn a_vector_below_the_toast_threshold_is_inline_anyway() {
-        assert_eq!(plain_storage_advice('e', 128), None);
-        assert_eq!(plain_storage_advice('e', 500), None);
-        assert_eq!(plain_storage_advice('e', 501), Some("EXTERNAL"));
+        assert_eq!(advice('e', 128), None);
+        assert_eq!(advice('e', 500), None);
+        assert_eq!(advice('e', 501), Some("EXTERNAL"));
     }
 
     #[test]
     fn a_vector_that_cannot_share_a_page_with_a_row_gets_none() {
-        assert_eq!(plain_storage_advice('e', 1997), Some("EXTERNAL"));
-        assert_eq!(plain_storage_advice('e', 1998), None);
-        assert_eq!(plain_storage_advice('e', 3072), None);
+        assert_eq!(advice('e', 1997), Some("EXTERNAL"));
+        assert_eq!(advice('e', 1998), None);
+        assert_eq!(advice('e', 3072), None);
+    }
+
+    #[test]
+    fn a_halfvec_is_toasted_and_fits_a_page_at_twice_the_dimensions()
+    {
+        let half =
+            |dim| plain_storage_advice('e', datum_bytes(dim, 2));
+        assert_eq!(half(768), None);
+        assert_eq!(half(1000), None);
+        assert_eq!(half(1001), Some("EXTERNAL"));
+        assert_eq!(half(3072), Some("EXTERNAL"));
+        assert_eq!(half(3996), None);
     }
 }
