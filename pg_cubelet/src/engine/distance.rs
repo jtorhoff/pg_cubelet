@@ -49,6 +49,279 @@ pub(crate) fn cosine(
     unsafe { Kernel::best().cosine_unchecked(a, b) }
 }
 
+/// Rows and vectors one [`dot_tile`] takes.
+pub(crate) const TILE_ROWS: usize = 4;
+pub(crate) const TILE_COLS: usize = 2;
+
+/// Lanes a [`dot_tile`] pair sums in.
+const TILE_LANES: usize = 8;
+
+/// `<xs[r], cs[c]>` for every pair of a 4 x 2 tile of vectors of one
+/// length: each `xs` lane loaded serves two products and each `cs`
+/// lane four, where [`dot`] loads two lanes a product. Every pair is
+/// summed alike, wherever it sits in a caller's grid: eight lanes
+/// over whole 8-float chunks, the tail as one more chunk zero-padded,
+/// then [`lane_tree`]. A padded edge tile so gives its real pairs the
+/// bits an inner tile would. NEON on aarch64, AVX2+FMA where the CPU
+/// has it, else portable: one path a process, so every call agrees.
+pub(crate) fn dot_tile(
+    xs: &TileRows<'_>,
+    cs: [&[f32]; TILE_COLS],
+) -> [[f32; TILE_COLS]; TILE_ROWS] {
+    let n = xs.xs[0].len();
+    assert!(
+        cs.iter().all(|v| v.len() == n),
+        "pg_cubelet: dot_tile of unequal lengths"
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        tile_neon::dot_tile(xs, cs)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        static FMA: OnceLock<bool> = OnceLock::new();
+        if *FMA.get_or_init(|| {
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+        }) {
+            // SAFETY: AVX2 and FMA detected.
+            return unsafe { tile_avx2::dot_tile(xs, cs) };
+        }
+        dot_tile_portable(xs, cs)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )))]
+    {
+        dot_tile_portable(xs, cs)
+    }
+}
+
+/// Four rows of one length ready for [`dot_tile`]: their
+/// zero-padded tail chunks made once, not once a centroid pair.
+pub(crate) struct TileRows<'a> {
+    xs: [&'a [f32]; TILE_ROWS],
+    /// Whole 8-float chunks.
+    m: usize,
+    tail: Option<[[f32; TILE_LANES]; TILE_ROWS]>,
+}
+
+impl<'a> TileRows<'a> {
+    pub(crate) fn new(xs: [&'a [f32]; TILE_ROWS]) -> Self {
+        let n = xs[0].len();
+        assert!(
+            xs.iter().all(|v| v.len() == n),
+            "pg_cubelet: dot_tile of unequal lengths"
+        );
+        let (m, tail) = tile_tails(xs);
+        TileRows { xs, m, tail }
+    }
+}
+
+/// One pair's eight lanes to its sum, in the fixed order every
+/// [`dot_tile`] path uses.
+#[inline(always)]
+fn lane_tree(l: [f32; TILE_LANES]) -> f32 {
+    ((l[0] + l[4]) + (l[1] + l[5])) + ((l[2] + l[6]) + (l[3] + l[7]))
+}
+
+/// The chunk count and the zero-padded tail chunk of each of
+/// `vs`, if the length leaves one.
+#[inline(always)]
+fn tile_tails<const N: usize>(
+    vs: [&[f32]; N]
+) -> (usize, Option<[[f32; TILE_LANES]; N]>) {
+    let n = vs[0].len();
+    let m = n / TILE_LANES;
+    let tail = (n > m * TILE_LANES).then(|| {
+        vs.map(|v| {
+            let mut out = [0.0; TILE_LANES];
+            out[..n - m * TILE_LANES]
+                .copy_from_slice(&v[m * TILE_LANES..]);
+            out
+        })
+    });
+    (m, tail)
+}
+
+/// [`dot_tile`] without vector instructions, and without FMA.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn dot_tile_portable(
+    rows: &TileRows<'_>,
+    cs: [&[f32]; TILE_COLS],
+) -> [[f32; TILE_COLS]; TILE_ROWS] {
+    let TileRows { xs, m, tail } = rows;
+    const W: usize = TILE_LANES;
+    let mut acc = [[[0f32; W]; TILE_COLS]; TILE_ROWS];
+    let mut step = |x: [&[f32]; TILE_ROWS],
+                    c: [&[f32]; TILE_COLS]| {
+        for r in 0..TILE_ROWS {
+            for j in 0..TILE_COLS {
+                for l in 0..W {
+                    acc[r][j][l] += x[r][l] * c[j][l];
+                }
+            }
+        }
+    };
+    let (_, ctail) = tile_tails(cs);
+    for i in 0..*m {
+        let at = i * W;
+        step(xs.map(|x| &x[at..at + W]), cs.map(|c| &c[at..at + W]));
+    }
+    if let (Some(x), Some(c)) = (tail, ctail) {
+        step(
+            x.each_ref().map(|v| &v[..]),
+            c.each_ref().map(|v| &v[..]),
+        );
+    }
+    acc.map(|row| row.map(lane_tree))
+}
+
+#[cfg(target_arch = "aarch64")]
+mod tile_neon {
+    use super::{TILE_COLS, TILE_LANES, TILE_ROWS};
+    use super::{TileRows, lane_tree, tile_tails};
+    use std::arch::aarch64::*;
+
+    /// Lanes 0-3 and 4-7 of every pair, fused-multiply-added.
+    type Acc = [[[float32x4_t; 2]; TILE_COLS]; TILE_ROWS];
+
+    /// # Safety
+    /// Every pointer reads 8 floats.
+    #[inline(always)]
+    unsafe fn step(
+        acc: &mut Acc,
+        x: [*const f32; TILE_ROWS],
+        c: [*const f32; TILE_COLS],
+    ) {
+        // SAFETY: the caller's.
+        unsafe {
+            let c: [[float32x4_t; 2]; TILE_COLS] =
+                c.map(|p| [vld1q_f32(p), vld1q_f32(p.add(4))]);
+            for r in 0..TILE_ROWS {
+                let x = [vld1q_f32(x[r]), vld1q_f32(x[r].add(4))];
+                for j in 0..TILE_COLS {
+                    for h in 0..2 {
+                        acc[r][j][h] =
+                            vfmaq_f32(acc[r][j][h], x[h], c[j][h]);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn dot_tile(
+        rows: &TileRows<'_>,
+        cs: [&[f32]; TILE_COLS],
+    ) -> [[f32; TILE_COLS]; TILE_ROWS] {
+        let TileRows { xs, m, tail } = rows;
+        let (_, ctail) = tile_tails(cs);
+        // SAFETY: NEON is baseline on aarch64. Chunk `i < m` reads
+        // floats `8i..8i + 8` of slices at least `8m` long; the
+        // tail reads 8-float arrays.
+        unsafe {
+            let mut acc: Acc =
+                [[[vdupq_n_f32(0.0); 2]; TILE_COLS]; TILE_ROWS];
+            for i in 0..*m {
+                let at = i * TILE_LANES;
+                step(
+                    &mut acc,
+                    xs.map(|x| x.as_ptr().add(at)),
+                    cs.map(|c| c.as_ptr().add(at)),
+                );
+            }
+            if let (Some(x), Some(c)) = (tail, ctail) {
+                step(
+                    &mut acc,
+                    x.each_ref().map(|v| v.as_ptr()),
+                    c.each_ref().map(|v| v.as_ptr()),
+                );
+            }
+            acc.map(|row| {
+                row.map(|[low, high]| {
+                    let mut l = [0.0; TILE_LANES];
+                    vst1q_f32(l.as_mut_ptr(), low);
+                    vst1q_f32(l.as_mut_ptr().add(4), high);
+                    lane_tree(l)
+                })
+            })
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod tile_avx2 {
+    use super::{TILE_COLS, TILE_LANES, TILE_ROWS};
+    use super::{TileRows, lane_tree, tile_tails};
+    use std::arch::x86_64::*;
+
+    /// All 8 lanes of every pair, fused-multiply-added.
+    type Acc = [[__m256; TILE_COLS]; TILE_ROWS];
+
+    /// # Safety
+    /// The CPU has AVX2 and FMA; every pointer reads 8 floats.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn step(
+        acc: &mut Acc,
+        x: [*const f32; TILE_ROWS],
+        c: [*const f32; TILE_COLS],
+    ) {
+        // SAFETY: the caller's.
+        unsafe {
+            let c: [__m256; TILE_COLS] =
+                c.map(|p| _mm256_loadu_ps(p));
+            for r in 0..TILE_ROWS {
+                let x = _mm256_loadu_ps(x[r]);
+                for j in 0..TILE_COLS {
+                    acc[r][j] = _mm256_fmadd_ps(x, c[j], acc[r][j]);
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// The CPU has AVX2 and FMA.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn dot_tile(
+        rows: &TileRows<'_>,
+        cs: [&[f32]; TILE_COLS],
+    ) -> [[f32; TILE_COLS]; TILE_ROWS] {
+        let TileRows { xs, m, tail } = rows;
+        let (_, ctail) = tile_tails(cs);
+        // SAFETY: the caller's features. Chunk `i < m` reads floats
+        // `8i..8i + 8` of slices at least `8m` long; the tail reads
+        // 8-float arrays.
+        unsafe {
+            let mut acc: Acc =
+                [[_mm256_setzero_ps(); TILE_COLS]; TILE_ROWS];
+            for i in 0..*m {
+                let at = i * TILE_LANES;
+                step(
+                    &mut acc,
+                    xs.map(|x| x.as_ptr().add(at)),
+                    cs.map(|c| c.as_ptr().add(at)),
+                );
+            }
+            if let (Some(x), Some(c)) = (tail, ctail) {
+                step(
+                    &mut acc,
+                    x.each_ref().map(|v| v.as_ptr()),
+                    c.each_ref().map(|v| v.as_ptr()),
+                );
+            }
+            acc.map(|row| {
+                row.map(|v| {
+                    let mut l = [0.0; TILE_LANES];
+                    _mm256_storeu_ps(l.as_mut_ptr(), v);
+                    lane_tree(l)
+                })
+            })
+        }
+    }
+}
+
 impl Kernel {
     /// Narrowest path first.
     #[cfg(target_arch = "x86_64")]
@@ -1084,5 +1357,48 @@ mod tests {
             cosine(&a, &b).to_bits(),
             best.cosine(&a, &b).to_bits()
         );
+    }
+
+    /// Every pair of a tile against an f64 oracle, at lengths with
+    /// and without a tail chunk; and the same bits for a pair in
+    /// any slot of the tile (a caller's grid cannot change it).
+    #[test]
+    fn dot_tile_sums_each_pair_alike_in_any_slot() {
+        let mut rng = Rng(0x5EED_0005);
+        for n in 0..=40 {
+            let vs: Vec<Vec<f32>> = (0..6)
+                .map(|_| (0..n).map(|_| rng.unit()).collect())
+                .collect();
+            let xs = [&vs[0][..], &vs[1][..], &vs[2][..], &vs[3][..]];
+            let cs = [&vs[4][..], &vs[5][..]];
+            let got = dot_tile(&TileRows::new(xs), cs);
+            for (r, x) in xs.iter().enumerate() {
+                for (j, c) in cs.iter().enumerate() {
+                    let want: f64 = x
+                        .iter()
+                        .zip(*c)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum();
+                    assert!(
+                        (f64::from(got[r][j]) - want).abs() <= 1e-5,
+                        "n {n}, pair ({r}, {j})"
+                    );
+                }
+            }
+            // Rows and columns rotated one slot.
+            let moved = dot_tile(
+                &TileRows::new([xs[3], xs[0], xs[1], xs[2]]),
+                [cs[1], cs[0]],
+            );
+            for r in 0..TILE_ROWS {
+                for j in 0..TILE_COLS {
+                    assert_eq!(
+                        moved[(r + 1) % TILE_ROWS][1 - j].to_bits(),
+                        got[r][j].to_bits(),
+                        "n {n}, pair ({r}, {j})"
+                    );
+                }
+            }
+        }
     }
 }
