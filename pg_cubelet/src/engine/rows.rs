@@ -71,16 +71,19 @@ pub(crate) fn gather(
     out
 }
 
-/// Bytes of `f32`s a batch of rows held in another form is made into
-/// at once: a batch may hold fewer rows than asked.
+/// Bytes of `f32`s a batch of rows held as `f32`s is made into at
+/// once, scaled by a narrower component's width (32 MiB for halves,
+/// 16 for bytes): the buffer saves what the held copy saves. A batch
+/// may hold fewer rows than asked.
 const CONVERTED_BATCH_BYTES: usize = 64 << 20;
 
-/// [`Rows::for_each_batch`] for `rows` rows held in another form:
-/// `fill(first, out)` writes rows `first..` into `out` as `f32`s,
-/// `dim` a row, first to last.
+/// [`Rows::for_each_batch`] for `rows` rows held in another form,
+/// `component` bytes a component: `fill(first, out)` writes rows
+/// `first..` into `out` as `f32`s, `dim` a row, first to last.
 pub(crate) fn converted_batches(
     rows: usize,
     dim: usize,
+    component: usize,
     batch: usize,
     f: &mut dyn FnMut(&[&[f32]]),
     fill: &mut dyn FnMut(usize, &mut [f32]),
@@ -88,11 +91,9 @@ pub(crate) fn converted_batches(
     if rows == 0 {
         return;
     }
+    let cap = CONVERTED_BATCH_BYTES * component / size_of::<f32>();
     let row_bytes = dim * size_of::<f32>();
-    let batch = batch
-        .min(CONVERTED_BATCH_BYTES / row_bytes)
-        .min(rows)
-        .max(1);
+    let batch = batch.min(cap / row_bytes).min(rows).max(1);
     let mut buf = vec![0.0f32; batch * dim];
     let mut done = 0;
     while done < rows {
@@ -280,16 +281,21 @@ impl Held {
 }
 
 /// Rows in fixed-size chunks: growing copies at most the first
-/// chunk, unlike one `Vec`.
+/// chunk, unlike one `Vec`. A chunk is the same bytes at every
+/// precision, so a narrower component holds more rows a chunk.
 pub(crate) struct ChunkedRows<C = FP32> {
     dim: usize,
     rows: usize,
     chunks: Vec<Vec<C>>,
 }
 
-const CHUNK_ROWS: usize = 4096;
+/// A chunk's bytes a component of a row: 4,096 rows of `f32`.
+const CHUNK_BYTES: usize = 4096 * size_of::<FP32>();
 
 impl<C: Component> ChunkedRows<C> {
+    /// Rows a chunk: 4,096 `f32`, 8,192 halves, 16,384 bytes.
+    const CHUNK_ROWS: usize = CHUNK_BYTES / size_of::<C>();
+
     pub(crate) fn new(dim: usize) -> Self {
         Self {
             dim,
@@ -303,13 +309,13 @@ impl<C: Component> ChunkedRows<C> {
         vector: &[f32],
     ) {
         debug_assert_eq!(vector.len(), self.dim);
-        if self.rows.is_multiple_of(CHUNK_ROWS) {
+        if self.rows.is_multiple_of(Self::CHUNK_ROWS) {
             // The first chunk grows as rows come, so a small table
             // reserves no full chunk; later ones are reserved whole.
             self.chunks.push(if self.rows == 0 {
                 Vec::new()
             } else {
-                Vec::with_capacity(CHUNK_ROWS * self.dim)
+                Vec::with_capacity(Self::CHUNK_ROWS * self.dim)
             });
         }
         let chunk =
@@ -324,8 +330,8 @@ impl<C: Component> ChunkedRows<C> {
         &self,
         row: usize,
     ) -> &[C] {
-        let at = (row % CHUNK_ROWS) * self.dim;
-        &self.chunks[row / CHUNK_ROWS][at..at + self.dim]
+        let at = (row % Self::CHUNK_ROWS) * self.dim;
+        &self.chunks[row / Self::CHUNK_ROWS][at..at + self.dim]
     }
 
     /// `rows`' components as held, `dim` a row, in `rows`' order.
@@ -384,6 +390,7 @@ impl<C: Converted> Rows for ChunkedRows<C> {
         converted_batches(
             self.rows,
             self.dim,
+            size_of::<C>(),
             batch,
             f,
             &mut |first, out| {
@@ -453,10 +460,64 @@ mod tests {
         assert!(gather(&refs, &[]).is_empty());
     }
 
+    /// A converted batch's `f32`s shrink with the component held:
+    /// 64 MiB of them at f32, 32 at halves, 16 at bytes.
+    #[test]
+    fn converted_batches_shrink_with_the_component() {
+        // 4 MiB a row.
+        let dim = 1 << 20;
+        for (component, most) in [(4, 16), (2, 8), (1, 4)] {
+            let mut largest = 0;
+            let mut seen = 0;
+            converted_batches(
+                40,
+                dim,
+                component,
+                usize::MAX,
+                &mut |b| {
+                    largest = largest.max(b.len());
+                    seen += b.len();
+                },
+                &mut |_, _| {},
+            );
+            assert_eq!((largest, seen), (most, 40), "{component}");
+        }
+    }
+
+    /// A chunk holds the same bytes at every precision; f8unit rows
+    /// read back across one.
+    #[test]
+    fn chunks_hold_the_same_bytes_at_every_precision() {
+        let bytes = |rows: usize, c: usize| rows * c;
+        assert_eq!(
+            bytes(ChunkedRows::<FP32>::CHUNK_ROWS, 4),
+            bytes(ChunkedRows::<FP8Unit>::CHUNK_ROWS, 1)
+        );
+        let chunk = ChunkedRows::<FP8Unit>::CHUNK_ROWS;
+        assert_eq!(chunk, 16_384);
+        // Values a byte holds exactly: 2b/255 - 1.
+        let row = |i: usize| {
+            let b = (i % 256) as f32;
+            [2.0 * b / 255.0 - 1.0, 1.0, -1.0]
+        };
+        let mut bytes = ChunkedRows::<FP8Unit>::new(3);
+        for i in 0..chunk + 9 {
+            bytes.push(&row(i));
+        }
+        assert_eq!(bytes.chunks.len(), 2);
+        let mut out = Vec::new();
+        for i in [chunk - 1, chunk, chunk + 8] {
+            bytes.read(i, &mut out);
+            assert_eq!(out, row(i), "row {i}");
+        }
+    }
+
     #[test]
     fn halves_read_back_as_the_f32s_pushed() {
         let dim = 3;
-        let n = CHUNK_ROWS + 7;
+        let chunk = ChunkedRows::<FP16>::CHUNK_ROWS;
+        assert_eq!(chunk, 8192);
+        let n = chunk + 7;
         // Values a half holds exactly.
         let row = |i: usize| [i as f32, -0.5, 2f32.powi(-20)];
         let mut halves = ChunkedRows::<FP16>::new(dim);
@@ -464,8 +525,8 @@ mod tests {
             halves.push(&row(i % 2048));
         }
         let mut out = Vec::new();
-        halves.read(CHUNK_ROWS + 3, &mut out);
-        assert_eq!(out, row((CHUNK_ROWS + 3) % 2048));
+        halves.read(chunk + 3, &mut out);
+        assert_eq!(out, row((chunk + 3) % 2048));
         for batch in [1, 1000, n + 1] {
             let mut seen = 0;
             halves.for_each_batch(batch, &mut |b| {
@@ -482,21 +543,22 @@ mod tests {
     #[test]
     fn chunked_rows_read_back_what_was_pushed_across_chunks() {
         let dim = 3;
-        let n = CHUNK_ROWS * 2 + 5;
+        let chunk = ChunkedRows::<FP32>::CHUNK_ROWS;
+        let n = chunk * 2 + 5;
         let mut rows = ChunkedRows::new(dim);
         for i in 0..n {
             rows.push(&[i as f32, -(i as f32), 0.5]);
         }
         assert_eq!(rows.len(), n);
         assert_eq!(
-            rows.row(CHUNK_ROWS),
-            &[CHUNK_ROWS as f32, -(CHUNK_ROWS as f32), 0.5]
+            rows.row(chunk),
+            &[chunk as f32, -(chunk as f32), 0.5]
         );
         let mut out = Vec::new();
         rows.read(n - 1, &mut out);
         assert_eq!(out, [(n - 1) as f32, -((n - 1) as f32), 0.5]);
 
-        for batch in [1, 7, CHUNK_ROWS, n + 1] {
+        for batch in [1, 7, chunk, n + 1] {
             let mut seen = 0;
             rows.for_each_batch(batch, &mut |b| {
                 for v in b {

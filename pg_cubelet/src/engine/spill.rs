@@ -447,6 +447,7 @@ impl SpilledRows {
         converted_batches(
             self.rows,
             self.dim,
+            self.component_bytes(),
             batch,
             f,
             &mut |first, out| {
