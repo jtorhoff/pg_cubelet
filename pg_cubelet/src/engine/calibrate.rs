@@ -447,6 +447,281 @@ impl Nearest {
 /// Rows per round of the exact pass: `interrupt` runs between rounds.
 const TRUTH_ROUND_ROWS: usize = 65_536;
 
+/// The table's exact rows, for a build whose held copy is rounded
+/// (`precision`): the truth is ranked on them, not on the copy.
+pub(crate) trait ExactRows {
+    /// Row `row`'s exact vector into `out`; `false` if it is gone
+    /// (dead since the build read it), which leaves it out.
+    fn read(
+        &mut self,
+        row: u32,
+        out: &mut Vec<f32>,
+    ) -> bool;
+}
+
+/// How far the held copy may be from the exact rows: the largest
+/// `|x' - x|` and `|x' - x| / |x|` over them (`x'` held, `x` exact).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Rounding {
+    pub(crate) abs: f32,
+    pub(crate) rel: f32,
+}
+
+/// A rounded copy's exact rows and how it was rounded.
+pub(crate) struct Exact<'a> {
+    pub(crate) rows: &'a mut dyn ExactRows,
+    pub(crate) rounding: Rounding,
+}
+
+/// How far `query`'s distance to a held row may be from its distance
+/// to the exact row: `|x' - x|` for L2 (the triangle inequality),
+/// `|q| |x' - x|` for inner product (Cauchy-Schwarz), and for cosine
+/// the angle between `x` and `x'`, at most `asin(|x' - x| / |x|)`,
+/// which bounds the change of a cosine.
+fn rounding_bound(
+    metric: Metric,
+    query: &[f32],
+    rounding: Rounding,
+) -> f32 {
+    match metric {
+        Metric::L2 => rounding.abs,
+        Metric::Ip => {
+            let norm: f64 =
+                query.iter().map(|&x| f64::from(x).powi(2)).sum();
+            (norm.sqrt() * f64::from(rounding.abs)) as f32
+        }
+        Metric::Cosine if rounding.rel < 1.0 => rounding.rel.asin(),
+        Metric::Cosine => f32::INFINITY,
+    }
+}
+
+/// Per query, every row that can be in its exact top ten, given
+/// that a held row's distance is within `eps` of the exact one
+/// ([`rounding_bound`]), plus `f32`'s own rounding of both: a row
+/// whose distance less that is past the tenth-smallest distance
+/// plus it is out. Any batching keeps the same rows: a row is
+/// dropped only past a bound that only falls.
+struct CandidatePass<'a> {
+    metric: Metric,
+    queries: &'a [Query<'a>],
+    eps: &'a [f32],
+    workers: usize,
+    slack: f32,
+    total: Vec<Candidates>,
+    next_row: u32,
+}
+
+#[derive(Clone, Default)]
+struct Candidates {
+    /// The [`TOP_K`] smallest upper bounds, ascending: the tenth is
+    /// at least the exact tenth distance.
+    upper: Vec<f32>,
+    /// `(lower bound, row)` of rows not yet ruled out.
+    kept: Vec<(f32, u32)>,
+}
+
+impl Candidates {
+    fn tenth(&self) -> f32 {
+        if self.upper.len() < TOP_K {
+            f32::INFINITY
+        } else {
+            self.upper[TOP_K - 1]
+        }
+    }
+
+    fn offer_upper(
+        &mut self,
+        hi: f32,
+    ) {
+        if hi.is_nan() {
+            return;
+        }
+        let at = self.upper.partition_point(|&u| u <= hi);
+        if at < TOP_K {
+            self.upper.insert(at, hi);
+            self.upper.truncate(TOP_K);
+        }
+    }
+
+    /// Drops rows ruled out by the current tenth; a NaN bound stays.
+    fn prune(&mut self) {
+        let tenth = self.tenth();
+        self.kept.retain(|&(lo, _)| lo.is_nan() || lo <= tenth);
+    }
+
+    fn merge(
+        &mut self,
+        other: Candidates,
+    ) {
+        for hi in other.upper {
+            self.offer_upper(hi);
+        }
+        self.kept.extend(other.kept);
+        self.prune();
+    }
+}
+
+impl<'a> CandidatePass<'a> {
+    fn new(
+        metric: Metric,
+        queries: &'a [Query<'a>],
+        eps: &'a [f32],
+        dim: usize,
+        workers: usize,
+    ) -> Self {
+        Self {
+            metric,
+            queries,
+            eps,
+            workers,
+            // Twice `gamma_n` for a dot product of `dim` terms in
+            // `f32` (Higham), for the held and the exact distance.
+            slack: 4.0 * (dim as f32 + 16.0) * (f32::EPSILON / 2.0),
+            total: vec![Candidates::default(); queries.len()],
+            next_row: 0,
+        }
+    }
+
+    fn feed(
+        &mut self,
+        batch: &[&[f32]],
+    ) {
+        let (metric, queries, eps, slack, first) = (
+            self.metric,
+            self.queries,
+            self.eps,
+            self.slack,
+            self.next_row as usize,
+        );
+        let scan = |rows: std::ops::Range<usize>| -> Vec<Candidates> {
+            let mut local =
+                vec![Candidates::default(); queries.len()];
+            for i in rows {
+                let (v, row) = (batch[i], (first + i) as u32);
+                for ((c, query), &e) in
+                    local.iter_mut().zip(queries).zip(eps)
+                {
+                    if query.leave_out == Some(row) {
+                        continue;
+                    }
+                    let d = exact_distance(metric, query.vector, v);
+                    let margin = e + slack * (1.0 + d.abs());
+                    c.offer_upper(d + margin);
+                    let lo = d - margin;
+                    if lo.is_nan() || lo <= c.tenth() {
+                        c.kept.push((lo, row));
+                        if c.kept.len() >= 4096
+                            && c.kept.len().is_power_of_two()
+                        {
+                            c.prune();
+                        }
+                    }
+                }
+            }
+            for c in &mut local {
+                c.prune();
+            }
+            local
+        };
+        let len = batch.len();
+        let parts: Vec<Vec<Candidates>> = if self.workers <= 1 {
+            vec![scan(0..len)]
+        } else {
+            let share = len.div_ceil(self.workers).max(1);
+            thread::scope(|scope| {
+                let handles: Vec<_> = (0..len)
+                    .step_by(share)
+                    .map(|from| {
+                        let scan = &scan;
+                        scope.spawn(move || {
+                            scan(from..(from + share).min(len))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().expect(
+                            "pg_cubelet: calibration worker panicked",
+                        )
+                    })
+                    .collect()
+            })
+        };
+        for part in parts {
+            for (all, one) in self.total.iter_mut().zip(part) {
+                all.merge(one);
+            }
+        }
+        self.next_row += len as u32;
+    }
+
+    /// Each query's candidate rows.
+    fn finish(self) -> Vec<Vec<u32>> {
+        self.total
+            .into_iter()
+            .map(|c| c.kept.into_iter().map(|(_, row)| row).collect())
+            .collect()
+    }
+}
+
+/// [`exact_neighbours_of`] for a rounded held copy: candidates from
+/// the copy ([`CandidatePass`]), then ranked on the exact rows, each
+/// row read once, in row order. The same neighbours an exact pass
+/// over the exact rows gives, but for a row gone since the build.
+fn rescored_neighbours(
+    vectors: &dyn Rows,
+    metric: Metric,
+    queries: &[Query],
+    workers: usize,
+    interrupt: &dyn Fn(),
+    exact: &mut Exact,
+) -> Vec<Vec<u32>> {
+    let eps: Vec<f32> = queries
+        .iter()
+        .map(|q| rounding_bound(metric, q.vector, exact.rounding))
+        .collect();
+    let mut pass = CandidatePass::new(
+        metric,
+        queries,
+        &eps,
+        vectors.dim(),
+        workers,
+    );
+    vectors.for_each_batch(TRUTH_ROUND_ROWS, &mut |batch| {
+        pass.feed(batch);
+        interrupt();
+    });
+    let mut pairs: Vec<(u32, u32)> = pass
+        .finish()
+        .into_iter()
+        .enumerate()
+        .flat_map(|(q, rows)| {
+            rows.into_iter().map(move |r| (r, q as u32))
+        })
+        .collect();
+    pairs.sort_unstable();
+    let mut nearest = vec![Nearest::default(); queries.len()];
+    let mut v = Vec::new();
+    for (i, group) in pairs.chunk_by(|a, b| a.0 == b.0).enumerate() {
+        let row = group[0].0;
+        if i % 4096 == 4095 {
+            interrupt();
+        }
+        if !exact.rows.read(row, &mut v) {
+            continue;
+        }
+        for &(_, q) in group {
+            let q = q as usize;
+            nearest[q].offer(
+                exact_distance(metric, queries[q].vector, &v),
+                row,
+            );
+        }
+    }
+    nearest.iter().map(Nearest::neighbours).collect()
+}
+
 /// A calibration query; `leave_out` is the table row it copies, left
 /// out of its search as neighbour and as candidate.
 #[derive(Clone, Copy)]
@@ -889,35 +1164,47 @@ impl Sweep<'_> {
 
 /// `None` below [`MIN_ROWS`]. `vectors` are the rows `built` was
 /// made from; `interrupt` runs between phases on the calling thread.
+/// `exact`: the exact rows of a rounded held copy, which the queries
+/// and the truth are read from ([`rescored_neighbours`]); `None`
+/// when `vectors` are the exact rows.
 pub(crate) fn calibrate(
     built: &Built,
     vectors: &dyn Rows,
     settings: &Settings,
     interrupt: &dyn Fn(),
+    mut exact: Option<&mut Exact>,
 ) -> Option<Outcome> {
     let rows = vectors.len();
     if rows < MIN_ROWS || built.centroids.is_empty() {
         return None;
     }
     let sample = sample_rows(rows, sample_size(rows), built.seed);
-    let held: Vec<Vec<f32>> = sample
+    let held: Vec<(u32, Vec<f32>)> = sample
         .iter()
-        .map(|&row| {
+        .filter_map(|&row| {
             let mut v = Vec::new();
-            vectors.read(row as usize, &mut v);
-            v
+            match exact.as_deref_mut() {
+                // A row gone since the build is no query.
+                Some(exact) => {
+                    exact.rows.read(row, &mut v).then_some(())
+                }
+                None => {
+                    vectors.read(row as usize, &mut v);
+                    Some(())
+                }
+            }
+            .map(|()| (row, v))
         })
         .collect();
-    let queries: Vec<Query> = sample
+    let queries: Vec<Query> = held
         .iter()
-        .zip(&held)
-        .map(|(&row, vector)| Query {
+        .map(|(row, vector)| Query {
             vector,
-            leave_out: Some(row),
+            leave_out: Some(*row),
         })
         .collect();
     Some(calibrate_queries(
-        built, vectors, settings, &queries, interrupt,
+        built, vectors, settings, &queries, interrupt, exact,
     ))
 }
 
@@ -932,6 +1219,7 @@ pub(crate) fn calibrate_on(
     settings: &Settings,
     queries: &[&[f32]],
     interrupt: &dyn Fn(),
+    exact: Option<&mut Exact>,
 ) -> Option<Outcome> {
     if vectors.len() < MIN_ROWS
         || built.centroids.is_empty()
@@ -941,7 +1229,7 @@ pub(crate) fn calibrate_on(
     }
     let queries = external_queries(queries);
     Some(calibrate_queries(
-        built, vectors, settings, &queries, interrupt,
+        built, vectors, settings, &queries, interrupt, exact,
     ))
 }
 
@@ -965,6 +1253,7 @@ fn calibrate_queries(
     settings: &Settings,
     queries: &[Query],
     interrupt: &dyn Fn(),
+    exact: Option<&mut Exact>,
 ) -> Outcome {
     let rows = vectors.len();
     debug_assert_eq!(vectors.dim(), built.dim);
@@ -972,13 +1261,23 @@ fn calibrate_queries(
         rows,
         built.lists.iter().map(Vec::len).sum::<usize>()
     );
-    let neighbours = exact_neighbours_of(
-        vectors,
-        built.metric,
-        queries,
-        settings.workers,
-        interrupt,
-    );
+    let neighbours = match exact {
+        Some(exact) => rescored_neighbours(
+            vectors,
+            built.metric,
+            queries,
+            settings.workers,
+            interrupt,
+            exact,
+        ),
+        None => exact_neighbours_of(
+            vectors,
+            built.metric,
+            queries,
+            settings.workers,
+            interrupt,
+        ),
+    };
     let engine = Engine::new(built);
     let scans: Vec<QueryScan> = queries
         .iter()

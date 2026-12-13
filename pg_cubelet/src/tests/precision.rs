@@ -291,3 +291,39 @@ fn an_f8_build_counts_a_byte_a_component() {
         .collect();
     assert!(over.is_empty(), "{over:?}");
 }
+
+/// A rounded build ranks its calibration truth on the table's
+/// exact rows, fetched by TID: with rows updated in the same
+/// transaction (old versions the build still indexes), it still
+/// calibrates, and the f32 build of the same rows agrees on recall
+/// within a sample's noise.
+#[pg_test]
+fn an_f8unit_build_calibrates_on_the_tables_rows() {
+    install_am_opclasses();
+    let table = "precision_calib";
+    unit_table(table, 32, 3_000);
+    run_sql(&format!(
+        "UPDATE {table} SET embedding = embedding WHERE id % 10 = 0"
+    ));
+    let calibrated = |precision: &str| {
+        run_sql(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_cosine_ops) WITH (small_n_threshold = \
+             100, seed = 5, precision = {precision})"
+        ));
+        let (samples, recall) = Spi::get_two::<i32, f32>(&format!(
+            "SELECT calib_samples, calib_recall FROM \
+             cubelet.index_calibration('{table}_idx')"
+        ))
+        .expect("index_calibration");
+        run_sql(&format!("DROP INDEX {table}_idx"));
+        (samples.expect("samples"), recall.expect("recall"))
+    };
+    let (samples, recall) = calibrated("f8unit");
+    assert!(samples >= 50, "{samples} sample queries");
+    let (_, full) = calibrated("f32");
+    assert!(
+        (recall - full).abs() <= 0.05,
+        "f8unit {recall}, f32 {full}"
+    );
+}

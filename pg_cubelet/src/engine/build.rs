@@ -38,7 +38,7 @@ use super::{
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
-    rows::{Held, Rows},
+    rows::{Held, RoundTrip, Rows},
     scan::ASSUMED_TOP_K,
     spill::Spool,
     stats::FilterStats,
@@ -419,6 +419,57 @@ fn reject_non_finite(
     }
 }
 
+/// A snapshot registered for the build's exact fetches, unregistered
+/// on drop.
+struct RegisteredSnapshot(pg_sys::Snapshot);
+
+impl RegisteredSnapshot {
+    fn latest() -> Self {
+        // SAFETY: the build runs in a transaction; the snapshot is
+        // registered with its resource owner until `drop`.
+        RegisteredSnapshot(unsafe {
+            pg_sys::RegisterSnapshot(pg_sys::GetLatestSnapshot())
+        })
+    }
+}
+
+impl Drop for RegisteredSnapshot {
+    fn drop(&mut self) {
+        // Unwinding from an error: the abort releases it.
+        if thread::panicking() {
+            return;
+        }
+        // SAFETY: registered by `latest`, unregistered once.
+        unsafe { pg_sys::UnregisterSnapshot(self.0) };
+    }
+}
+
+/// A rounded copy's exact rows (`calibrate::ExactRows`): each row's
+/// vector fetched from the table by its TID. A row no version of
+/// which the snapshot sees (dead since the build read it) is gone.
+struct TableRows<'a> {
+    fetch: super::heap::Fetch<'a>,
+    rows: &'a [CollectedRow],
+    attnum: i16,
+    dim: usize,
+}
+
+impl calibrate::ExactRows for TableRows<'_> {
+    fn read(
+        &mut self,
+        row: u32,
+        out: &mut Vec<f32>,
+    ) -> bool {
+        out.clear();
+        out.resize(self.dim, 0.0);
+        self.fetch.vector_into(
+            self.rows[row as usize].tid,
+            self.attnum,
+            out,
+        )
+    }
+}
+
 /// A per-index seed for `seed = 0` (auto): the clock and the index
 /// oid, so indexes built back to back do not share a rotation. Any
 /// value gives the rotation's guarantees; it only has to vary.
@@ -484,16 +535,21 @@ pub(crate) unsafe fn build_index(
     let filter_kind = filter.as_ref().map(|f| f.kind);
     let mut phases = Phases::start();
     let mut collected = Vec::new();
-    let mut vectors = Spool::new(
-        dim as usize,
-        match opts.precision {
-            Precision::F8Unit => Held::FP8Unit,
-            Precision::F16 => Held::FP16,
-            // The column's own: a `halfvec`'s halves.
-            Precision::F32 if half => Held::FP16,
-            Precision::F32 => Held::FP32,
-        },
-    );
+    let held = match opts.precision {
+        Precision::F8Unit => Held::FP8Unit,
+        Precision::F16 => Held::FP16,
+        // The column's own: a `halfvec`'s halves.
+        Precision::F32 if half => Held::FP16,
+        Precision::F32 => Held::FP32,
+    };
+    let mut vectors = Spool::new(dim as usize, held);
+    // A held copy that is not the column's values (f8unit, or f16 on
+    // a `vector` column) is calibrated against the table's exact
+    // rows, with how far the copy strays (`calibrate::Rounding`).
+    let rounds = opts.precision == Precision::F8Unit
+        || (opts.precision == Precision::F16 && !half);
+    let mut rounding = calibrate::Rounding::default();
+    let mut round_trip = RoundTrip::default();
     let mut budget = MemoryBudget::new();
     let mut row_bytes =
         held_bytes_per_row(dim as usize, vectors.component_bytes());
@@ -531,6 +587,21 @@ pub(crate) unsafe fn build_index(
                 let over = budget.hold(row_bytes);
                 if collected.len().is_multiple_of(SCAN_SAMPLE_ROWS) {
                     phases.sample();
+                }
+                if rounds {
+                    let (err, norm) = held
+                        .round_trip_error(&vector, &mut round_trip);
+                    // Rounded up into `f32`: a bound.
+                    let up = |x: f64| (x * (1.0 + 1e-6)) as f32;
+                    rounding.abs = rounding.abs.max(up(err));
+                    let rel = if norm > 0.0 {
+                        err / norm
+                    } else if err > 0.0 {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    };
+                    rounding.rel = rounding.rel.max(up(rel));
                 }
                 vectors.push(&vector);
                 collected.push(CollectedRow {
@@ -754,18 +825,45 @@ pub(crate) unsafe fn build_index(
         }
     }
 
-    let calibration = calibrate_defaults(
-        opts,
-        metric,
-        seed,
-        &vectors,
-        &km,
-        &lists,
-        &assigned,
-        parallelism,
-        drawn.as_ref(),
-        &phases,
-    );
+    let calibration = {
+        // A rounded copy's truth is ranked on the table's rows,
+        // fetched by TID under a snapshot of the build's.
+        let snapshot = rounds.then(RegisteredSnapshot::latest);
+        let mut table_rows = snapshot.as_ref().map(|snapshot| {
+            // SAFETY: `ambuild` holds the table open and locked, and
+            // `snapshot` is registered until the fetch is dropped,
+            // before it.
+            let table = unsafe {
+                super::heap::Heap::from_raw(
+                    heap,
+                    idx.oid(),
+                    snapshot.0,
+                )
+            };
+            TableRows {
+                fetch: table.fetch(),
+                rows: &collected,
+                attnum: heap_attnum,
+                dim: dim as usize,
+            }
+        });
+        let mut exact = table_rows
+            .as_mut()
+            .map(|rows| calibrate::Exact { rows, rounding });
+        calibrate_defaults(
+            opts,
+            metric,
+            seed,
+            &vectors,
+            &km,
+            &lists,
+            &assigned,
+            parallelism,
+            drawn.as_ref(),
+            &phases,
+            exact.as_mut(),
+        )
+    };
     let (
         calib_nprobe,
         calib_pool,
@@ -875,6 +973,7 @@ fn calibrate_defaults(
     parallelism: usize,
     drawn: Option<&Drawn>,
     phases: &Phases,
+    exact: Option<&mut calibrate::Exact>,
 ) -> Option<calibrate::Outcome> {
     let started = std::time::Instant::now();
     let built = calibrate::Built {
@@ -906,10 +1005,11 @@ fn calibrate_defaults(
                 drawn.vectors().iter().map(Vec::as_slice).collect();
             calibrate::calibrate_on(
                 &built, vectors, &settings, &queries, &interrupt,
+                exact,
             )
         }
         None => calibrate::calibrate(
-            &built, vectors, &settings, &interrupt,
+            &built, vectors, &settings, &interrupt, exact,
         ),
     }?;
     let seconds = started.elapsed().as_secs_f64();

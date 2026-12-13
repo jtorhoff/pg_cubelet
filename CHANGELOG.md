@@ -8,9 +8,10 @@ pg_pinecone's history.
 - **`precision` reloption.** `WITH (precision = f16)` or `f8unit` holds the build's copy of each row as halves
   or one byte a component (an 8-bit UNORM over [-1, 1], for normalized vectors), in memory, in the temporary
   file and in the k-means sample: 900 bytes a row at 768-d with `f8unit`, against 3,204. The table and the
-  rescore keep the exact vectors; measured recall matches an `f32` build. At the build and at inserts `f8unit`
-  refuses a row that is not a unit vector, and `f16` a component past ±65504 (22003). The metapage records the
-  precision, and `cubelet.index_calibration` shows it in a new `build_precision` column.
+  rescore keep the exact vectors, and calibration ranks its truth on them (the rounded copy only picks the
+  candidates); measured recall matches an `f32` build. At the build and at inserts `f8unit` refuses a row that
+  is not a unit vector, and `f16` a component past ±65504 (22003). The metapage records the precision, and
+  `cubelet.index_calibration` shows it in a new `build_precision` column.
 - **`cubelet.build_parallelism`'s default is half the cores**, no longer capped at 8: larger machines build
   with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
   cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not

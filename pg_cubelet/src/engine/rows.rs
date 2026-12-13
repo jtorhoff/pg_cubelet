@@ -227,7 +227,49 @@ pub(crate) enum Held {
     FP8Unit,
 }
 
+/// Scratch for [`Held::round_trip_error`].
+#[derive(Default)]
+pub(crate) struct RoundTrip {
+    halves: Vec<FP16>,
+    bytes: Vec<FP8Unit>,
+    back: Vec<FP32>,
+}
+
 impl Held {
+    /// `(|x' - x|, |x|)` in `f64` for `x` held as this (`x'`): how
+    /// far the held copy is from the row, for calibration's bound
+    /// (`calibrate::Rounding`).
+    pub(crate) fn round_trip_error(
+        self,
+        x: &[FP32],
+        scratch: &mut RoundTrip,
+    ) -> (f64, f64) {
+        let back = &mut scratch.back;
+        back.clear();
+        back.resize(x.len(), 0.0);
+        match self {
+            Held::FP32 => back.copy_from_slice(x),
+            Held::FP16 => {
+                scratch.halves.resize(x.len(), 0);
+                FP16::from_f32s(x, &mut scratch.halves);
+                FP16::to_f32s(&scratch.halves, back);
+            }
+            Held::FP8Unit => {
+                scratch.bytes.resize(x.len(), FP8Unit::ZERO);
+                FP8Unit::from_f32s(x, &mut scratch.bytes);
+                FP8Unit::to_f32s(&scratch.bytes, back);
+            }
+        }
+        let square = |a: f64| a * a;
+        let err: f64 = x
+            .iter()
+            .zip(back.iter())
+            .map(|(&a, &b)| square(f64::from(a) - f64::from(b)))
+            .sum();
+        let norm: f64 = x.iter().map(|&a| square(f64::from(a))).sum();
+        (err.sqrt(), norm.sqrt())
+    }
+
     pub(crate) fn component_bytes(self) -> usize {
         match self {
             Held::FP32 => size_of::<FP32>(),
