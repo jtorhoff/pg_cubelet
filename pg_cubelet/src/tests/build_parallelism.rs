@@ -13,7 +13,6 @@ fn build_parallelism_guc_defaults_to_auto() {
     );
 }
 
-/// Auto is half the cores, uncapped (0, serial, on one core).
 #[pg_test]
 fn auto_build_parallelism_is_half_the_cores() {
     let cores = std::thread::available_parallelism()

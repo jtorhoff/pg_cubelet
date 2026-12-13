@@ -179,10 +179,17 @@ pub(crate) fn init() {
 /// here, not stored, so `SHOW` keeps saying auto; `0` (serial) passes
 /// through.
 pub(crate) fn build_parallelism() -> usize {
-    let configured = crate::gucs::BUILD_PARALLELISM.get();
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
+    resolve_parallelism(crate::gucs::BUILD_PARALLELISM.get(), cores)
+}
+
+/// [`build_parallelism`] for a `configured` setting on `cores`.
+fn resolve_parallelism(
+    configured: i32,
+    cores: usize,
+) -> usize {
     if configured < 0 {
         // Half the cores; 0 on one core, serial.
         cores / 2
@@ -356,6 +363,27 @@ mod tests {
         }
         assert_eq!(fallback_nprobe(100), 40);
         assert_eq!(fallback_nprobe(1000), 127);
+    }
+
+    /// Auto is half the cores, uncapped (0, serial, on one core); a
+    /// setting is capped at the core count.
+    #[test]
+    fn parallelism_resolves_auto_to_half_the_cores() {
+        for (configured, cores, want) in [
+            (-1, 1, 0),
+            (-1, 8, 4),
+            (-1, 64, 32),
+            (-1, 96, 48),
+            (0, 64, 0),
+            (12, 64, 12),
+            (128, 64, 64),
+        ] {
+            assert_eq!(
+                resolve_parallelism(configured, cores),
+                want,
+                "{configured} on {cores} cores"
+            );
+        }
     }
 
     #[test]

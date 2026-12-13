@@ -120,12 +120,13 @@ pub(crate) static FORCE_SCAN_MODE: GucSetting<ForceScanMode> =
 
 // ---- builds ----
 
-/// `SHOW cubelet.build_parallelism`'s default: `-1` is auto, `cores
-/// / 2`, resolved at build time by `options::build_parallelism` (the
-/// core count is not a constant). Half the cores leaves the rest to
-/// concurrent backends during a foreground build. `0` always means
-/// serial, never auto: the byte-identical cross-check in
-/// `tests/build_parallelism.rs` depends on forcing it.
+/// `SHOW cubelet.build_parallelism`'s default: `-1` is auto,
+/// `cores / 2`, resolved at build time by
+/// `options::build_parallelism` (the core count is not a
+/// constant). Half the cores leaves the rest to concurrent backends
+/// during a foreground build. `0` always means serial, never auto:
+/// the byte-identical cross-check in `tests/build_parallelism.rs`
+/// depends on forcing it.
 pub(crate) static BUILD_PARALLELISM: GucSetting<i32> =
     GucSetting::<i32>::new(-1);
 
