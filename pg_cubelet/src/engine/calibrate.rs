@@ -1,17 +1,18 @@
 //! Build-time calibration of a clustered index's default probe count
 //! and rescore pool.
 //!
-//! The build holds every vector, centroid and code in memory, so it
-//! can search the `(nprobe, pool)` grid for the cheapest pair whose
-//! recall@10 reaches `target_recall`. Sample rows stand in for
-//! queries and are left out of their own search (a row is neither its
-//! own neighbour nor a candidate); their exact neighbours come from
-//! the rescore's own `exact_distance`; each probe count is scanned
-//! once with the scan's `Scorer`, which serves every pool because the
-//! rescore is exact. A pair must reach the target plus
-//! [`CALIB_OFFSET`], and the winner's probe count is then bisected
-//! toward the grid value below it. Counts stay integers until the
-//! last comparison, so the result is the same for any worker count.
+//! The build holds every centroid and code, and reads its vectors
+//! through [`Rows`], so it can search the `(nprobe, pool)` grid for
+//! the cheapest pair whose recall@10 reaches `target_recall`. Sample
+//! rows stand in for queries and are left out of their own search (a
+//! row is neither its own neighbour nor a candidate); their exact
+//! neighbours come from the rescore's own `exact_distance`; each
+//! probe count is scanned once with the scan's `Scorer`, which serves
+//! every pool because the rescore is exact. A pair must reach the
+//! target plus [`CALIB_OFFSET`], and the winner's probe count is then
+//! bisected toward the grid value below it. Counts stay integers
+//! until the last comparison, so the result is the same for any
+//! worker count.
 
 #![forbid(unsafe_code)]
 
@@ -109,7 +110,7 @@ pub(crate) struct Built<'a> {
     pub(crate) metric: Metric,
     pub(crate) seed: u64,
     pub(crate) kernel: Kernel,
-    pub(crate) vectors: &'a dyn Rows,
+    pub(crate) dim: usize,
     pub(crate) centroids: &'a [Vec<f32>],
     pub(crate) lists: &'a [Vec<u32>],
     /// `code_bytes` per row, little-endian words, in row order.
@@ -590,7 +591,7 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(built: &'a Built<'a>) -> Engine<'a> {
-        let rotation = Rotation::new(built.seed, built.vectors.dim());
+        let rotation = Rotation::new(built.seed, built.dim);
         let words_per_code = rotation.padded() / 64;
         let total: usize = built.lists.iter().map(Vec::len).sum();
         let mut engine = Engine {
@@ -886,35 +887,38 @@ impl Sweep<'_> {
     }
 }
 
-/// `None` below [`MIN_ROWS`]. `interrupt` runs between phases on the
-/// calling thread.
+/// `None` below [`MIN_ROWS`]. `vectors` are the rows `built` was
+/// made from; `interrupt` runs between phases on the calling thread.
 pub(crate) fn calibrate(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     interrupt: &dyn Fn(),
 ) -> Option<Outcome> {
-    let rows = built.vectors.len();
+    let rows = vectors.len();
     if rows < MIN_ROWS || built.centroids.is_empty() {
         return None;
     }
     let sample = sample_rows(rows, sample_size(rows), built.seed);
-    let vectors: Vec<Vec<f32>> = sample
+    let held: Vec<Vec<f32>> = sample
         .iter()
         .map(|&row| {
             let mut v = Vec::new();
-            built.vectors.read(row as usize, &mut v);
+            vectors.read(row as usize, &mut v);
             v
         })
         .collect();
     let queries: Vec<Query> = sample
         .iter()
-        .zip(&vectors)
+        .zip(&held)
         .map(|(&row, vector)| Query {
             vector,
             leave_out: Some(row),
         })
         .collect();
-    Some(calibrate_queries(built, settings, &queries, interrupt))
+    Some(calibrate_queries(
+        built, vectors, settings, &queries, interrupt,
+    ))
 }
 
 /// [`calibrate`] against the user's own `queries` instead of table
@@ -924,18 +928,21 @@ pub(crate) fn calibrate(
 /// without queries.
 pub(crate) fn calibrate_on(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     queries: &[&[f32]],
     interrupt: &dyn Fn(),
 ) -> Option<Outcome> {
-    if built.vectors.len() < MIN_ROWS
+    if vectors.len() < MIN_ROWS
         || built.centroids.is_empty()
         || queries.is_empty()
     {
         return None;
     }
     let queries = external_queries(queries);
-    Some(calibrate_queries(built, settings, &queries, interrupt))
+    Some(calibrate_queries(
+        built, vectors, settings, &queries, interrupt,
+    ))
 }
 
 /// The user's own queries: no table row behind them, so nothing is
@@ -954,13 +961,19 @@ pub(crate) fn external_queries<'a>(
 
 fn calibrate_queries(
     built: &Built,
+    vectors: &dyn Rows,
     settings: &Settings,
     queries: &[Query],
     interrupt: &dyn Fn(),
 ) -> Outcome {
-    let rows = built.vectors.len();
+    let rows = vectors.len();
+    debug_assert_eq!(vectors.dim(), built.dim);
+    debug_assert_eq!(
+        rows,
+        built.lists.iter().map(Vec::len).sum::<usize>()
+    );
     let neighbours = exact_neighbours_of(
-        built.vectors,
+        vectors,
         built.metric,
         queries,
         settings.workers,
