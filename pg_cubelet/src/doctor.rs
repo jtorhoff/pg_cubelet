@@ -147,17 +147,24 @@ struct CpuPaths {
 /// How this build chooses the paths' SIMD, by CPU family.
 #[derive(Debug, PartialEq, Eq)]
 enum Chosen {
-    /// x86_64: detected at runtime, past the features the paths use
-    /// that the build assumes instead (`target-cpu=x86-64-v3` assumes
-    /// these and more: BMI2, MOVBE, ...); on a CPU without them the
-    /// library crashes Postgres. AVX-512 is detected either way.
-    Runtime { assumed: Vec<&'static str> },
+    /// x86_64: of the features the paths use, those the build
+    /// assumes (`target-cpu=x86-64-v3` assumes AVX, AVX2, FMA, F16C
+    /// and more: BMI2, MOVBE, ...; on a CPU without them the library
+    /// crashes Postgres), and those detected at runtime, the scan's
+    /// and distance's AVX-512 among them unless assumed too.
+    Runtime {
+        assumed: Vec<&'static str>,
+        detected: Vec<&'static str>,
+    },
     /// The SIMD every CPU of the family has (NEON on aarch64):
     /// nothing is detected.
     Baseline(&'static str),
     /// The family has no SIMD paths.
     Nothing,
 }
+
+/// How the scan's and distance's AVX-512 paths appear in the detail.
+const AVX512: &str = "AVX-512 (scan, distance)";
 
 /// An x86_64 feature a SIMD path needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,13 +272,25 @@ impl CpuPaths {
             },
         ];
         let chosen = if cfg!(target_arch = "x86_64") {
-            Chosen::Runtime {
-                assumed: Feature::ALL
-                    .into_iter()
-                    .filter(|f| f.assumed())
-                    .map(Feature::name)
-                    .collect(),
+            let (assumed, detected): (Vec<_>, Vec<_>) =
+                Feature::ALL.into_iter().partition(|f| f.assumed());
+            let mut assumed: Vec<_> =
+                assumed.into_iter().map(Feature::name).collect();
+            let mut detected: Vec<_> =
+                detected.into_iter().map(Feature::name).collect();
+            // Both AVX-512 gates are constant only when the build
+            // enables all of these.
+            let avx512 = cfg!(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vpopcntdq"
+            ));
+            if avx512 {
+                assumed.push(AVX512);
+            } else {
+                detected.push(AVX512);
             }
+            Chosen::Runtime { assumed, detected }
         } else if cfg!(target_arch = "aarch64") {
             Chosen::Baseline("NEON")
         } else {
@@ -318,14 +337,21 @@ fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
         .collect::<Vec<_>>()
         .join("; ");
     match &paths.chosen {
-        Chosen::Runtime { assumed } if assumed.is_empty() => {
-            detail.push_str("; detected at runtime");
+        Chosen::Runtime { assumed, detected } => {
+            if !assumed.is_empty() {
+                detail.push_str(&format!(
+                    "; built assuming at least {} (on a CPU without \
+                     them the library crashes Postgres)",
+                    assumed.join(", ")
+                ));
+            }
+            if !detected.is_empty() {
+                detail.push_str(&format!(
+                    "; features detected at runtime: {}",
+                    detected.join(", ")
+                ));
+            }
         }
-        Chosen::Runtime { assumed } => detail.push_str(&format!(
-            "; built assuming at least {} (on a CPU without them the \
-             library crashes Postgres); AVX-512 detected at runtime",
-            assumed.join(", ")
-        )),
         Chosen::Baseline(simd) => {
             detail
                 .push_str(&format!("; {simd} is the CPU's baseline"));
@@ -911,6 +937,7 @@ mod tests {
                 .collect(),
             chosen: Chosen::Runtime {
                 assumed: Vec::new(),
+                detected: vec!["AVX", "AVX2", "FMA", "F16C", AVX512],
             },
         }
     }
@@ -944,12 +971,14 @@ mod tests {
                 "k-means: AVX2 + FMA",
                 "halfvec conversion: F16C",
                 "f8unit conversion: AVX2 + FMA",
-                "detected at runtime",
+                "features detected at runtime: AVX, AVX2, FMA, F16C, \
+                 AVX-512 (scan, distance)",
             ]
         );
         let v3 = cpu_paths_check(&CpuPaths {
             chosen: Chosen::Runtime {
                 assumed: vec!["AVX", "AVX2", "FMA", "F16C"],
+                detected: vec![AVX512],
             },
             ..x86(ALL)
         });
@@ -959,9 +988,28 @@ mod tests {
             [
                 "built assuming at least AVX, AVX2, FMA, F16C (on a \
                  CPU without them the library crashes Postgres)",
-                "AVX-512 detected at runtime",
+                "features detected at runtime: AVX-512 (scan, \
+                 distance)",
             ],
             "{v3:?}"
+        );
+        // `+avx2` alone: FMA and F16C are still detected.
+        let avx2 = cpu_paths_check(&CpuPaths {
+            chosen: Chosen::Runtime {
+                assumed: vec!["AVX", "AVX2"],
+                detected: vec!["FMA", "F16C", AVX512],
+            },
+            ..x86(ALL)
+        });
+        assert_eq!(
+            parts(&avx2)[WHATS.len()..],
+            [
+                "built assuming at least AVX, AVX2 (on a CPU without \
+                 them the library crashes Postgres)",
+                "features detected at runtime: FMA, F16C, AVX-512 \
+                 (scan, distance)",
+            ],
+            "{avx2:?}"
         );
         let arm = cpu_paths_check(&CpuPaths {
             chosen: Chosen::Baseline("NEON"),

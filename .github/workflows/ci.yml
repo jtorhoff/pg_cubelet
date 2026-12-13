@@ -98,8 +98,10 @@ jobs:
       # lints the default-target build.
       - if: matrix.arch == 'x86_64'
         run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bins -- -D warnings
-      # The kernels bench checks each SIMD variant against its scalar one before timing it: run it
-      # quick, so those checks run too (the timings are not looked at; issue #27).
+      # The `kernels` bin checks each of its own SIMD variants (the bench's copies, not pg_cubelet's
+      # files) against its scalar one before timing it: run it quick so those checks run. AVX-512
+      # ones only on a runner with AVX-512 (a warning says when not); the timings are not looked
+      # at (issue #27). Built at the default target, as the clippy step above.
       - if: matrix.arch == 'x86_64'
         timeout-minutes: 10
         run: cargo run --release --manifest-path bench/vector/kernels/Cargo.toml --locked --bin kernels -- --quick

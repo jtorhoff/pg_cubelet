@@ -1251,15 +1251,27 @@ fn main() {
         is_x86_feature_detected!("avx512vpopcntdq")
     );
     println!(
-        "- built with target-cpu=x86-64-v3 like the release \
-         tarball; AVX-512 paths sit behind #[target_feature] and \
-         runtime detection; {} mode",
+        "- built with avx2 {} fma {} (target-cpu=x86-64-v3 from \
+         this crate's .cargo/config.toml, when run from its \
+         directory); the SIMD paths sit behind #[target_feature] \
+         and runtime detection; {} mode",
+        cfg!(target_feature = "avx2"),
+        cfg!(target_feature = "fma"),
         if cfg.quick {
             "quick"
         } else {
             "full"
         }
     );
+    if !has_avx512() && std::env::var_os("GITHUB_ACTIONS").is_some() {
+        // A CI runner without AVX-512 skips those checks: say so in
+        // the run's annotations, not only in stdout.
+        println!(
+            "::warning::no AVX-512 (avx512f, avx512bw, \
+             avx512vpopcntdq) on this runner: the AVX-512 variants \
+             were not checked against scalar"
+        );
+    }
 
     let freq = frequency_probe(&cfg);
     let base_ghz = freq[0].1;

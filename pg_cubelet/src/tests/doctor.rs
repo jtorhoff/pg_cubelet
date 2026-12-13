@@ -125,15 +125,23 @@ fn doctor_names_the_cpu_paths() {
         "{detail}"
     );
     // A warn's problems follow these parts: look for them, not at
-    // the end.
-    let runtime = if assumes {
-        "AVX-512 detected at runtime"
-    } else {
-        "detected at runtime"
-    };
+    // the end. Only a build assuming every feature detects none.
+    let detects = cfg!(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx",
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "f16c",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vpopcntdq"
+        ))
+    ));
     assert_eq!(
-        how.contains(&runtime),
-        cfg!(target_arch = "x86_64"),
+        how.iter()
+            .any(|p| p.starts_with("features detected at runtime: ")),
+        detects,
         "{detail}"
     );
 }
