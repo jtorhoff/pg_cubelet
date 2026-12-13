@@ -182,12 +182,13 @@ impl FP8Unit {
 
     /// The byte nearest `255 u` for `u = (x + 1) / 2`, ties to even
     /// (`255 u` is exact in `f64`); below 0 and NaN 0, past 1 255.
+    /// Branch-free, so a row's loop vectorizes: `as u8` saturates,
+    /// NaN to 0, which is the clamp.
     fn encode(x: FP32) -> FP8Unit {
-        let scaled = f64::from((x + 1.0) * 0.5) * 255.0;
-        if scaled.is_nan() {
-            return FP8Unit(0);
-        }
-        FP8Unit(scaled.round_ties_even().clamp(0.0, 255.0) as u8)
+        FP8Unit(
+            (f64::from((x + 1.0) * 0.5) * 255.0).round_ties_even()
+                as u8,
+        )
     }
 
     /// `2 b / 255 - 1`, the division rounded once.
@@ -489,6 +490,49 @@ mod tests {
                 (x - y).abs() <= 1.0 / 255.0 + 1e-6,
                 "{x} -> {y}"
             );
+        }
+    }
+
+    /// The branch-free encode gives the bytes the explicit NaN check
+    /// and clamp did, on every class of `f32`: random bit patterns
+    /// (NaN, infinities, subnormals), [-1.1, 1.1], and each code's
+    /// value and its neighbours.
+    #[test]
+    fn fp8unit_encode_saturates_as_the_clamp_did() {
+        let clamped = |x: f32| {
+            let scaled = f64::from((x + 1.0) * 0.5) * 255.0;
+            if scaled.is_nan() {
+                0
+            } else {
+                scaled.round_ties_even().clamp(0.0, 255.0) as u8
+            }
+        };
+        let mut state = 7u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 32
+        };
+        let mut xs: Vec<f32> = (0..1 << 20)
+            .map(|_| f32::from_bits(next() as u32))
+            .collect();
+        xs.extend((0..1 << 20).map(|_| {
+            (next() as u32 >> 8) as f32 / (1u32 << 24) as f32 * 2.2
+                - 1.1
+        }));
+        for b in 0..=255u8 {
+            let x = FP8Unit(b).decode();
+            xs.extend([x, x.next_down(), x.next_up()]);
+        }
+        xs.extend([
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+        ]);
+        for x in xs {
+            assert_eq!(FP8Unit::encode(x).0, clamped(x), "{x:e}");
         }
     }
 }
