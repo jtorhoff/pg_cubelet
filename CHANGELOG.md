@@ -5,10 +5,10 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
-- **Faster builds.** k-means and the build's assign pass find each row's nearest centroid four rows against two
-  centroids at a time (NEON, AVX2+FMA), and k-means stops at a fixed point; same centroids for any thread count.
-  100,000 x 768-d, 1,000 lists, 4 threads (M1): k-means training 21.9 s to 10.0 s (L2) and 32.6 s to 6.3 s
-  (cosine).
+- **Faster builds.** k-means and the build's assign pass rank centroids four rows against two at a time (NEON,
+  AVX2+FMA) and let the exact distance decide wherever the fast key's rounding leaves doubt, and k-means stops at
+  a fixed point: the same index as before, faster. 100,000 x 768-d, 1,000 lists, 4 threads (M1): k-means
+  training 21.9 s to 11.7 s (L2) and 32.6 s to 6.6 s (cosine).
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
   `halfvec` (0.7.0 on), and `cubelet.create_index` picks them for a `halfvec` column. The index is the one a
   `vector` column of the same values gets; the build holds the halves, and its k-means sample, at 2 bytes a

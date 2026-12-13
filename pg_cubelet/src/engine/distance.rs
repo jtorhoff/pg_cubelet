@@ -65,12 +65,12 @@ const TILE_LANES: usize = 8;
 /// bits an inner tile would. NEON on aarch64, AVX2+FMA where the CPU
 /// has it, else portable: one path a process, so every call agrees.
 pub(crate) fn dot_tile(
-    xs: [&[f32]; TILE_ROWS],
+    xs: &TileRows<'_>,
     cs: [&[f32]; TILE_COLS],
 ) -> [[f32; TILE_COLS]; TILE_ROWS] {
-    let n = xs[0].len();
+    let n = xs.xs[0].len();
     assert!(
-        xs.iter().chain(&cs).all(|v| v.len() == n),
+        cs.iter().all(|v| v.len() == n),
         "pg_cubelet: dot_tile of unequal lengths"
     );
     #[cfg(target_arch = "aarch64")]
@@ -95,6 +95,27 @@ pub(crate) fn dot_tile(
     )))]
     {
         dot_tile_portable(xs, cs)
+    }
+}
+
+/// Four rows of one length ready for [`dot_tile`]: their
+/// zero-padded tail chunks made once, not once a centroid pair.
+pub(crate) struct TileRows<'a> {
+    xs: [&'a [f32]; TILE_ROWS],
+    /// Whole 8-float chunks.
+    m: usize,
+    tail: Option<[[f32; TILE_LANES]; TILE_ROWS]>,
+}
+
+impl<'a> TileRows<'a> {
+    pub(crate) fn new(xs: [&'a [f32]; TILE_ROWS]) -> Self {
+        let n = xs[0].len();
+        assert!(
+            xs.iter().all(|v| v.len() == n),
+            "pg_cubelet: dot_tile of unequal lengths"
+        );
+        let (m, tail) = tile_tails(xs);
+        TileRows { xs, m, tail }
     }
 }
 
@@ -127,9 +148,10 @@ fn tile_tails<const N: usize>(
 /// [`dot_tile`] without vector instructions, and without FMA.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn dot_tile_portable(
-    xs: [&[f32]; TILE_ROWS],
+    rows: &TileRows<'_>,
     cs: [&[f32]; TILE_COLS],
 ) -> [[f32; TILE_COLS]; TILE_ROWS] {
+    let TileRows { xs, m, tail } = rows;
     const W: usize = TILE_LANES;
     let mut acc = [[[0f32; W]; TILE_COLS]; TILE_ROWS];
     let mut step = |x: [&[f32]; TILE_ROWS],
@@ -142,9 +164,8 @@ fn dot_tile_portable(
             }
         }
     };
-    let (m, tail) = tile_tails(xs);
     let (_, ctail) = tile_tails(cs);
-    for i in 0..m {
+    for i in 0..*m {
         let at = i * W;
         step(xs.map(|x| &x[at..at + W]), cs.map(|c| &c[at..at + W]));
     }
@@ -160,7 +181,7 @@ fn dot_tile_portable(
 #[cfg(target_arch = "aarch64")]
 mod tile_neon {
     use super::{TILE_COLS, TILE_LANES, TILE_ROWS};
-    use super::{lane_tree, tile_tails};
+    use super::{TileRows, lane_tree, tile_tails};
     use std::arch::aarch64::*;
 
     /// Lanes 0-3 and 4-7 of every pair, fused-multiply-added.
@@ -191,10 +212,10 @@ mod tile_neon {
     }
 
     pub(super) fn dot_tile(
-        xs: [&[f32]; TILE_ROWS],
+        rows: &TileRows<'_>,
         cs: [&[f32]; TILE_COLS],
     ) -> [[f32; TILE_COLS]; TILE_ROWS] {
-        let (m, tail) = tile_tails(xs);
+        let TileRows { xs, m, tail } = rows;
         let (_, ctail) = tile_tails(cs);
         // SAFETY: NEON is baseline on aarch64. Chunk `i < m` reads
         // floats `8i..8i + 8` of slices at least `8m` long; the
@@ -202,7 +223,7 @@ mod tile_neon {
         unsafe {
             let mut acc: Acc =
                 [[[vdupq_n_f32(0.0); 2]; TILE_COLS]; TILE_ROWS];
-            for i in 0..m {
+            for i in 0..*m {
                 let at = i * TILE_LANES;
                 step(
                     &mut acc,
@@ -232,7 +253,7 @@ mod tile_neon {
 #[cfg(target_arch = "x86_64")]
 mod tile_avx2 {
     use super::{TILE_COLS, TILE_LANES, TILE_ROWS};
-    use super::{lane_tree, tile_tails};
+    use super::{TileRows, lane_tree, tile_tails};
     use std::arch::x86_64::*;
 
     /// All 8 lanes of every pair, fused-multiply-added.
@@ -264,10 +285,10 @@ mod tile_avx2 {
     /// The CPU has AVX2 and FMA.
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn dot_tile(
-        xs: [&[f32]; TILE_ROWS],
+        rows: &TileRows<'_>,
         cs: [&[f32]; TILE_COLS],
     ) -> [[f32; TILE_COLS]; TILE_ROWS] {
-        let (m, tail) = tile_tails(xs);
+        let TileRows { xs, m, tail } = rows;
         let (_, ctail) = tile_tails(cs);
         // SAFETY: the caller's features. Chunk `i < m` reads floats
         // `8i..8i + 8` of slices at least `8m` long; the tail reads
@@ -275,7 +296,7 @@ mod tile_avx2 {
         unsafe {
             let mut acc: Acc =
                 [[_mm256_setzero_ps(); TILE_COLS]; TILE_ROWS];
-            for i in 0..m {
+            for i in 0..*m {
                 let at = i * TILE_LANES;
                 step(
                     &mut acc,
@@ -1350,7 +1371,7 @@ mod tests {
                 .collect();
             let xs = [&vs[0][..], &vs[1][..], &vs[2][..], &vs[3][..]];
             let cs = [&vs[4][..], &vs[5][..]];
-            let got = dot_tile(xs, cs);
+            let got = dot_tile(&TileRows::new(xs), cs);
             for (r, x) in xs.iter().enumerate() {
                 for (j, c) in cs.iter().enumerate() {
                     let want: f64 = x
@@ -1366,7 +1387,7 @@ mod tests {
             }
             // Rows and columns rotated one slot.
             let moved = dot_tile(
-                [xs[3], xs[0], xs[1], xs[2]],
+                &TileRows::new([xs[3], xs[0], xs[1], xs[2]]),
                 [cs[1], cs[0]],
             );
             for r in 0..TILE_ROWS {
