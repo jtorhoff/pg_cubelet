@@ -104,6 +104,17 @@ fn sample_rows_are_distinct_ascending_in_range_and_a_function_of_the_seed()
     assert_eq!(sample_rows(60, 60, 3), (0..60).collect::<Vec<u32>>());
 }
 
+/// The rows an index's calibration samples are a function of its
+/// seed: pinned, so moving the draw cannot change them unnoticed.
+#[test]
+fn sample_rows_are_pinned_for_a_seed() {
+    assert_eq!(sample_rows(1_000, 5, 7), [99, 338, 499, 593, 638]);
+    assert_eq!(
+        sample_rows(100_000, 8, 3),
+        [6512, 21909, 64820, 74111, 79926, 83649, 83971, 85052]
+    );
+}
+
 #[test]
 fn probe_counts_are_the_grid_then_steps_of_one_and_a_half_and_one_and_a_third_up_to_the_lists()
  {

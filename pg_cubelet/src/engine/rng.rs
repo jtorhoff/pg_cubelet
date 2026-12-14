@@ -6,10 +6,13 @@
 //!
 //! [SplitMix64](https://prng.di.unimi.it/splitmix64.c) (Steele, Lea,
 //! Flood 2014) instead of `rand`: ~15 lines, no dependencies to keep
-//! in step with pgrx's, and enough quality for random signs and a
-//! Fisher–Yates shuffle.
+//! in step with pgrx's, and enough quality for random signs, a
+//! Fisher–Yates shuffle and Floyd's sampling (Bentley & Floyd, "A
+//! sample of brilliance", CACM 1987).
 
 #![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
 
 /// Domain-separation constants for [`SplitMix64::for_domain`].
 /// `SplitMix64::new` doesn't hash its seed, so two consumers seeded
@@ -93,6 +96,26 @@ impl SplitMix64 {
         (((self.next_u64() >> 32) * bound as u64) >> 32) as u32
     }
 
+    /// `count` distinct indices in `0..rows`, ascending, by Floyd's
+    /// algorithm: memory in `count`, not `rows`. Row numbers are
+    /// `u32`s, so `rows` is at most `u32::MAX`.
+    pub(crate) fn distinct(
+        &mut self,
+        rows: usize,
+        count: usize,
+    ) -> Vec<u32> {
+        debug_assert!(rows <= u32::MAX as usize, "{rows} rows");
+        let count = count.min(rows);
+        let mut chosen = BTreeSet::new();
+        for j in rows - count..rows {
+            let t = self.next_bounded(j as u32 + 1);
+            if !chosen.insert(t) {
+                chosen.insert(j as u32);
+            }
+        }
+        chosen.into_iter().collect()
+    }
+
     /// Fisher–Yates shuffle of the *entire* slice.
     pub(crate) fn shuffle<T>(
         &mut self,
@@ -165,6 +188,18 @@ mod tests {
         let mut sorted = v.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..256).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn distinct_clamps_to_the_rows_and_stays_in_range() {
+        let mut rng = SplitMix64::new(5);
+        assert!(rng.distinct(0, 0).is_empty());
+        assert!(rng.distinct(5, 0).is_empty());
+        assert_eq!(rng.distinct(3, 10), [0, 1, 2]);
+        let top = rng.distinct(u32::MAX as usize, 3);
+        assert_eq!(top.len(), 3);
+        assert!(top.windows(2).all(|w| w[0] < w[1]));
+        assert!(top.iter().all(|&r| r < u32::MAX));
     }
 
     #[test]

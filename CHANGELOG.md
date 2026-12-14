@@ -29,6 +29,8 @@ pg_pinecone's history.
   AVX2+FMA) and let the exact distance decide wherever the fast key's rounding leaves doubt, and k-means stops at
   a fixed point: the same index as before, faster. 100,000 x 768-d, 1,000 lists, 4 threads (M1): k-means
   training 21.9 s to 11.7 s (L2) and 32.6 s to 6.6 s (cosine).
+- **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
+  table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
   `halfvec` (0.7.0 on), and `cubelet.create_index` picks them for a `halfvec` column. The index is the one a
   `vector` column of the same values gets; the build holds the halves, and its k-means sample, at 2 bytes a
