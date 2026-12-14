@@ -369,17 +369,36 @@ CREATE FUNCTION cubelet._carry_schedules()
 RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog, pg_temp
 AS $$
+        DECLARE
+            v_old oid[];
+            v_new oid[];
         BEGIN
-            UPDATE
-                cubelet.index_maintenance AS m
+            -- Drained whole first: stale pairs (a REINDEX that
+            -- failed) must not outlive this statement.
+            SELECT
+                ARRAY_AGG(old_relid),
+                ARRAY_AGG(new_relid)
+            INTO
+                v_old,
+                v_new
+            FROM cubelet._take_concurrent_copies();
+            -- Only a REINDEX CONCURRENTLY drops the copied index.
+            UPDATE cubelet.index_maintenance AS m
             SET
                 index_relid = c.new_relid
             FROM
-                cubelet._take_concurrent_copies () AS c
-                JOIN pg_event_trigger_ddl_commands () AS d ON
-                    d.objid = c.new_relid
+                UNNEST(v_old, v_new) AS c(old_relid, new_relid)
+            JOIN
+                pg_event_trigger_ddl_commands() AS d
+                ON d.objid = c.new_relid
             WHERE
-                m.index_relid::oid = c.old_relid;
+                m.index_relid::OID = c.old_relid
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_class
+                    WHERE
+                        oid = c.old_relid
+                );
         END;
         $$;
 

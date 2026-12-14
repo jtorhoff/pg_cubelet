@@ -1,6 +1,6 @@
 //! Statements the worker runs as a client's top-level statement
-//! would run, outside any function or transaction block: the only
-//! place `REINDEX CONCURRENTLY` runs (`maintain::concurrent`).
+//! would run, outside any function or transaction block: its route
+//! to `REINDEX CONCURRENTLY` (`maintain::concurrent`).
 
 use std::{ffi::CString, panic::AssertUnwindSafe};
 
@@ -101,13 +101,15 @@ pub(crate) fn run_top_level(
             pg_sys::CommitTransactionCommand();
         }
     }));
-    // SAFETY: ends whichever transaction the ERROR interrupted (the
-    // abort drops the portal), then restores the identity (the abort
-    // restores the one that transaction began with, which may be
-    // `role`) before freeing `context`.
+    // SAFETY: ends whichever transaction the ERROR interrupted and,
+    // as `PostgresMain` does, drops the portal an abort keeps once
+    // the statement has committed (it points into `context`). Then
+    // restores the identity: the abort restores the one that
+    // transaction began with, which may be `role`.
     unsafe {
         if outcome.is_err() {
             pg_sys::AbortCurrentTransaction();
+            pg_sys::PortalErrorCleanup();
             pg_sys::SetUserIdAndSecContext(user, security);
         }
         pg_sys::pgstat_report_activity(

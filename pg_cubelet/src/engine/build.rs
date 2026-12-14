@@ -565,7 +565,8 @@ pub(crate) unsafe fn build_index(
         || (concurrent
             && !crate::pg::reports_create_index_concurrently());
     if rebuild && concurrent {
-        // Its schedule follows it (`maintain::carry`).
+        // The REINDEX trigger moves the copied index's schedule
+        // to this copy (`maintain::carry`).
         crate::maintain::note_concurrent_copy(idx.oid());
     }
     // SAFETY: `ambuild` holds the table open.

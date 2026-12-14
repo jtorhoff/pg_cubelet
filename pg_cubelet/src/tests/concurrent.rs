@@ -599,7 +599,8 @@ fn a_listless_flat_index_counts_its_inserts() {
 /// A scratch database with `ric_idx`, a cubelet index on a
 /// 1,000-row table `ric` that 200 more rows drifted past its
 /// schedule's 0.05, and the worker's maintenance on; returns the
-/// conninfo and the index oid.
+/// conninfo and the index oid. The table's owner, `<db>_owner`, is
+/// no superuser: the worker rebuilds as that role.
 fn drifted_schedule(db: &str) -> (String, i64) {
     let conninfo = concurrent_db(db);
     concurrent_table(&conninfo, "ric", 1_000);
@@ -625,9 +626,34 @@ fn drifted_schedule(db: &str) -> (String, i64) {
             "ALTER DATABASE {db} SET cubelet.auto_maintain = on"
         ),
     );
+    let here = dblink_conninfo();
+    dblink_exec(&here, &format!("DROP ROLE IF EXISTS {db}_owner"));
+    dblink_exec(&here, &format!("CREATE ROLE {db}_owner"));
+    dblink_exec(
+        &conninfo,
+        &format!("ALTER TABLE ric OWNER TO {db}_owner"),
+    );
     let oid =
         dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
     (conninfo, oid)
+}
+
+/// Drops the scratch database `db` and its owner role.
+fn drop_scratch(db: &str) {
+    let here = dblink_conninfo();
+    dblink_exec(&here, &format!("DROP DATABASE {db} WITH (FORCE)"));
+    dblink_exec(&here, &format!("DROP ROLE {db}_owner"));
+}
+
+/// The one schedule's row, keyed to `ric_idx` with the rebuild
+/// recorded: 1, or 0.
+fn rebuilt_schedule(conninfo: &str) -> i64 {
+    dblink_i64(
+        conninfo,
+        "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+         index_relid = 'ric_idx'::REGCLASS AND attempts = 0 AND \
+         last_maintained_at IS NOT NULL",
+    )
 }
 
 /// The worker round of `db`, started; its pid.
@@ -649,28 +675,16 @@ fn start_round(
 fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
     let db = "cubelet_worker_ric";
     let (conninfo, before) = drifted_schedule(db);
-    // A twin leaves the copy ambiguous to the REINDEX trigger: the
-    // worker, which knows what it rebuilt, moves the schedule.
-    dblink_exec(
-        &conninfo,
-        "CREATE INDEX ric_twin ON ric USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100)",
-    );
+    let oid =
+        || dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the round ended");
-
-    let after =
-        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+    let after = oid();
     assert_ne!(after, before, "rebuilt as a copy: concurrently");
     assert_eq!(
-        dblink_i64(
-            &conninfo,
-            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
-             index_relid = 'ric_idx'::REGCLASS AND attempts = 0 AND \
-             last_maintained_at IS NOT NULL"
-        ),
+        rebuilt_schedule(&conninfo),
         1,
-        "the schedule moved to the copy, the rebuild recorded"
+        "the REINDEX trigger moved the schedule to the copy"
     );
     assert_eq!(
         dblink_i64(
@@ -681,16 +695,44 @@ fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
         0,
         "the copy counts no drift"
     );
+
+    // A twin leaves the copy ambiguous to the REINDEX trigger: the
+    // worker, which knows what it rebuilt, moves the schedule.
     dblink_exec(
-        &dblink_conninfo(),
-        &format!("DROP DATABASE {db} WITH (FORCE)"),
+        &conninfo,
+        "CREATE INDEX ric_twin ON ric USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
     );
+    for batch in 4..8 {
+        dblink_exec(
+            &conninfo,
+            &insert_batch_sql("ric", 1_000, batch),
+        );
+    }
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the second round ended");
+    assert_ne!(oid(), after, "rebuilt again");
+    assert_eq!(
+        rebuilt_schedule(&conninfo),
+        1,
+        "the worker moved the schedule to the copy"
+    );
+    drop_scratch(db);
 }
 
 #[pg_test]
 fn a_failed_worker_rebuild_drops_its_copy() {
     let db = "cubelet_worker_ric_fail";
     let (conninfo, before) = drifted_schedule(db);
+    // An invalid index of the same definition the rebuild did not
+    // leave: it stays.
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX ric_idx_lookalike ON ric USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100); \
+         UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid = \
+         'ric_idx_lookalike'::REGCLASS",
+    );
     // An older snapshot holds the rebuild in its last wait, its
     // copy built, until it is cancelled there.
     Spi::run(&format!(
@@ -740,8 +782,8 @@ fn a_failed_worker_rebuild_drops_its_copy() {
             "SELECT count(*) FROM pg_index WHERE indrelid = \
              'ric'::REGCLASS"
         ),
-        1,
-        "the unfinished copy was dropped"
+        2,
+        "the unfinished copy was dropped, the lookalike kept"
     );
     assert_eq!(
         dblink_i64(
@@ -752,10 +794,7 @@ fn a_failed_worker_rebuild_drops_its_copy() {
         1,
         "the failure was recorded"
     );
-    dblink_exec(
-        &dblink_conninfo(),
-        &format!("DROP DATABASE {db} WITH (FORCE)"),
-    );
+    drop_scratch(db);
 }
 
 #[pg_test]
@@ -787,6 +826,81 @@ fn with_maintain_concurrently_off_the_worker_reindexes_in_place() {
         1,
         "the rebuild recorded"
     );
+    drop_scratch(db);
+}
+
+/// A failed `REINDEX CONCURRENTLY` leaves its copy noted in the
+/// backend; a later plain REINDEX of that copy must not move the
+/// schedule onto it.
+#[pg_test]
+fn a_failed_concurrent_reindex_moves_no_schedule_later() {
+    let db = "cubelet_concurrent_stale";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "stale", 1_000);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX stale_idx ON stale USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100); DO $d$ BEGIN \
+         PERFORM cubelet.schedule_maintenance('stale_idx', 0.3); END \
+         $d$",
+    );
+    Spi::run(&format!(
+        "SELECT dblink_connect('stale_hold', '{conninfo}'), \
+         dblink_connect('stale_ric', '{conninfo}')"
+    ))
+    .expect("connect");
+    for sql in [
+        "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        "DO $d$ BEGIN PERFORM 1; END $d$",
+    ] {
+        Spi::run(&format!(
+            "SELECT dblink_exec('stale_hold', $q${sql}$q$)"
+        ))
+        .expect("the holder's snapshot");
+    }
+    Spi::run(
+        "SELECT dblink_exec('stale_ric', 'SET statement_timeout = \
+         2000')",
+    )
+    .expect("set the timeout");
+    let status = Spi::get_one::<String>(
+        "SELECT dblink_exec('stale_ric', 'REINDEX INDEX CONCURRENTLY \
+         stale_idx', FALSE)",
+    )
+    .expect("the timed-out REINDEX")
+    .unwrap();
+    assert_eq!(status, "ERROR", "the REINDEX timed out");
+    Spi::run("SELECT dblink_exec('stale_hold', 'COMMIT')")
+        .expect("release the holder");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM pg_class WHERE relname = \
+             'stale_idx_ccnew'"
+        ),
+        1,
+        "premise: the copy is left"
+    );
+
+    Spi::run(
+        "SELECT dblink_exec('stale_ric', 'REINDEX INDEX \
+         stale_idx_ccnew')",
+    )
+    .expect("reindex the copy");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = 'stale_idx'::REGCLASS"
+        ),
+        1,
+        "the schedule stays on the index"
+    );
+    Spi::run(
+        "SELECT dblink_disconnect('stale_hold'), \
+         dblink_disconnect('stale_ric')",
+    )
+    .expect("disconnect");
     dblink_exec(
         &dblink_conninfo(),
         &format!("DROP DATABASE {db} WITH (FORCE)"),

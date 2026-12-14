@@ -14,10 +14,10 @@
 
 use std::panic::AssertUnwindSafe;
 
-use pgrx::bgworkers::BackgroundWorker;
+use pgrx::{bgworkers::BackgroundWorker, prelude::*};
 
 use super::schedule::{self, Due};
-use crate::top_level::run_top_level;
+use crate::{guard, top_level::run_top_level};
 
 /// Rebuilds each index of `due`; returns how many succeeded. Call
 /// it outside a transaction.
@@ -26,12 +26,18 @@ pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
 }
 
 fn rebuild(due: &Due) -> bool {
-    let failure = run_top_level(&due.statement(), due.owner)
+    let failure = run_top_level(&due.statement(), due.owner())
         .err()
         .map(|caught| {
             let mut message = caught.message;
-            for drop in in_transaction(|| schedule::leftovers(due)) {
-                if let Err(e) = run_top_level(&drop, due.owner) {
+            let drops = bookkeeping(due, || schedule::leftovers(due));
+            for drop in drops.into_iter().flatten() {
+                if let Err(e) = run_top_level(&drop, due.owner()) {
+                    warning!(
+                        "pg_cubelet: the failed rebuild's copy is \
+                         left: {}; run {drop} as the table's owner",
+                        e.message
+                    );
                     message.push_str(&format!(
                         "; dropping its leftover copy failed: {}",
                         e.message
@@ -40,10 +46,27 @@ fn rebuild(due: &Due) -> bool {
             }
             message
         });
-    in_transaction(|| schedule::settle(due, failure.as_deref()));
+    let _ = bookkeeping(due, || {
+        schedule::settle(due, failure.as_deref())
+    });
     failure.is_none()
 }
 
-fn in_transaction<R>(body: impl FnOnce() -> R) -> R {
-    BackgroundWorker::transaction(AssertUnwindSafe(body))
+/// Runs `body` in a transaction of its own; an ERROR in it is a
+/// WARNING, so one index's bookkeeping cannot end the round.
+fn bookkeeping<R>(
+    due: &Due,
+    body: impl FnOnce() -> R,
+) -> Option<R> {
+    BackgroundWorker::transaction(AssertUnwindSafe(|| {
+        guard::isolated(AssertUnwindSafe(body))
+    }))
+    .inspect_err(|caught| {
+        warning!(
+            "pg_cubelet: maintenance bookkeeping for {} failed: {}",
+            due.statement(),
+            caught.message
+        )
+    })
+    .ok()
 }

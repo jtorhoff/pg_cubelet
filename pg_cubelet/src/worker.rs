@@ -627,6 +627,14 @@ fn pause(duration: Duration) -> bool {
     true
 }
 
+/// Pins the session's `search_path`: statements run as a table's
+/// owner (`crate::top_level`) fire event triggers, which must not
+/// resolve names in a schema that owner controls.
+fn pin_search_path() {
+    Spi::run("SET search_path = pg_catalog, pg_temp")
+        .expect("pg_cubelet: pinning the worker's search_path");
+}
+
 /// One round, `None` if the guard skipped it. Concurrent rebuilds
 /// (`cubelet.maintain_concurrently`) run after its transaction.
 fn round(version_guard: &mut VersionGuard) -> Option<u32> {
@@ -663,10 +671,12 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
 
-    let ready =
-        BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
-            || try_take_singleton_lock() && extension_ready(),
-        ));
+    let ready = BackgroundWorker::transaction(
+        std::panic::AssertUnwindSafe(|| {
+            pin_search_path();
+            try_take_singleton_lock() && extension_ready()
+        }),
+    );
     if !ready {
         return;
     }
@@ -726,7 +736,12 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
-    let _ = round(&mut VersionGuard::new());
+    BackgroundWorker::transaction(pin_search_path);
+    if round(&mut VersionGuard::new()).is_none() {
+        warning!(
+            "pg_cubelet test round: the version guard skipped it"
+        );
+    }
 }
 
 /// Starts [`pg_cubelet_test_round_main`] in `dboid`, reporting to

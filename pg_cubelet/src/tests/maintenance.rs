@@ -382,6 +382,87 @@ fn maintenance_auto_maintain_rebuilds_an_offline_index_far_below_its_threshold()
     assert!(!parked, "the schedule is not parked");
 }
 
+/// The concurrent round rebuilds nothing itself: it returns the
+/// indexes due, an offline one whatever its threshold, and records
+/// the checks that found nothing due.
+#[pg_test]
+fn due_round_returns_what_is_due_and_records_the_rest() {
+    install_am_opclasses();
+    // drift ~0.2308 each
+    for (table, seed, threshold) in [
+        ("due_past", 11, 0.2),
+        ("due_short", 12, 0.5),
+        ("due_offline", 13, 0.5),
+    ] {
+        build_index_with_drift(table, seed, 1000, 300);
+        Spi::run(&format!(
+            "SELECT cubelet.schedule_maintenance('{table}_idx', \
+             {threshold})"
+        ))
+        .expect("schedule_maintenance");
+    }
+    am_format_set("due_offline_idx", 1);
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+
+    let mut due: Vec<String> = crate::maintain::due_round()
+        .iter()
+        .map(|d| d.statement())
+        .collect();
+    due.sort();
+    assert_eq!(due.len(), 2, "{due:?}");
+    assert!(due[0].ends_with(".due_offline_idx"), "{due:?}");
+    assert!(due[1].ends_with(".due_past_idx"), "{due:?}");
+    for table in ["due_past", "due_short"] {
+        let (inserted, ..) = drift_of(&format!("{table}_idx"));
+        assert_eq!(inserted, 300, "{table}: nothing rebuilt");
+    }
+    let checked = Spi::get_one::<i64>(
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.index_maintenance
+            WHERE
+                last_checked_at IS NOT NULL
+                AND attempts = 0
+        "#,
+    )
+    .expect("read the schedules")
+    .unwrap();
+    assert_eq!(checked, 1, "only the check below threshold recorded");
+}
+
+/// Off, parked and gone: the concurrent round returns nothing.
+#[pg_test]
+fn due_round_skips_off_parked_and_gone_schedules() {
+    install_am_opclasses();
+    for (table, seed) in [("due_parked", 14), ("due_gone", 15)] {
+        build_index_with_drift(table, seed, 1000, 300);
+        Spi::run(&format!(
+            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
+        ))
+        .expect("schedule_maintenance");
+    }
+    assert!(
+        crate::maintain::due_round().is_empty(),
+        "auto_maintain is off"
+    );
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+    Spi::run(
+        "UPDATE cubelet.index_maintenance SET queue_parked = TRUE \
+         WHERE index_relid = 'due_parked_idx'::REGCLASS",
+    )
+    .expect("park");
+    Spi::run("DROP INDEX due_gone_idx").expect("drop");
+    assert!(crate::maintain::due_round().is_empty());
+    let rows = Spi::get_one::<i64>(
+        "SELECT COUNT(*) FROM cubelet.index_maintenance",
+    )
+    .expect("count the schedules")
+    .unwrap();
+    assert_eq!(rows, 1, "the gone index's schedule was purged");
+}
+
 /// An older layout tag (tag 1 in test builds) has no counts to
 /// read, so it reports drift 1 and the next round rebuilds it.
 #[pg_test]

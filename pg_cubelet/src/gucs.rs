@@ -39,9 +39,10 @@ pub(crate) static WORKER_DATABASES: GucSetting<Option<CString>> =
 pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
     GucSetting::<bool>::new(false);
 
-/// Whether that REINDEX is `CONCURRENTLY` (`maintain::concurrent`):
-/// on by default, so writes go on during it; off rebuilds faster,
-/// with half the extra disk, under a lock that blocks writes.
+/// Whether the worker's maintenance REINDEX is `CONCURRENTLY`
+/// (`maintain::concurrent`): on by default, so writes go on during
+/// it; off rebuilds faster, with half the extra disk, under a lock
+/// that blocks writes.
 pub(crate) static MAINTAIN_CONCURRENTLY: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 

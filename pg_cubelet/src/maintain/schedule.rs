@@ -280,11 +280,12 @@ fn effective_threshold(
 }
 
 /// One `_maintenance_attempt`: REINDEXes once the drift reaches
-/// `drift_threshold` (never, given infinity).
+/// `reindex_at`; `None` only checks.
 fn attempt(
     index_relid: pg_sys::Oid,
-    drift_threshold: f64,
+    reindex_at: Option<f64>,
 ) -> Attempt {
+    let drift_threshold = reindex_at.unwrap_or(f64::INFINITY);
     Spi::connect(|client| {
         let mut rows = client
             .select(
@@ -367,7 +368,10 @@ fn purge_gone(index_relid: pg_sys::Oid) {
     if deleted > 0 {
         warning!(
             "pg_cubelet: maintenance schedule for index oid \
-             {index_relid} purged — the index no longer exists"
+             {index_relid} purged — the index no longer exists \
+             (a REINDEX CONCURRENTLY next to an index of the same \
+             definition replaces it unscheduled: schedule the new \
+             one)"
         );
     }
 }
@@ -453,7 +457,7 @@ pub(crate) fn run_round() -> u32 {
     for c in candidates() {
         let threshold =
             effective_threshold(c.index_relid, c.drift_threshold);
-        match attempt(c.index_relid, threshold) {
+        match attempt(c.index_relid, Some(threshold)) {
             Attempt::Gone => purge_gone(c.index_relid),
             Attempt::Failed(message) => {
                 record_failure(c.index_relid, &message)
@@ -476,17 +480,22 @@ pub(crate) struct Due {
     index_relid: pg_sys::Oid,
     /// `schema.index`, quoted.
     qualified: String,
+    /// The index's own name, which its leftover copies extend.
+    name: String,
     /// The table's owner, as whom the rebuild runs.
-    pub(crate) owner: pg_sys::Oid,
+    owner: pg_sys::Oid,
     table_relid: pg_sys::Oid,
     relam: pg_sys::Oid,
-    indkey: String,
     /// The table's invalid indexes before the rebuild: none of them
     /// is its leftover.
     invalid_before: Vec<pg_sys::Oid>,
 }
 
 impl Due {
+    pub(crate) fn owner(&self) -> pg_sys::Oid {
+        self.owner
+    }
+
     pub(crate) fn statement(&self) -> String {
         format!("REINDEX INDEX CONCURRENTLY {}", self.qualified)
     }
@@ -502,10 +511,10 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
                         pg_catalog.format(
                             '%I.%I', n.nspname, c.relname
                         ) AS qualified,
+                        c.relname::TEXT AS name,
                         t.relowner AS owner,
                         x.indrelid AS table_relid,
                         c.relam,
-                        x.indkey::TEXT AS indkey,
                         ARRAY (
                             SELECT i.indexrelid
                             FROM pg_catalog.pg_index AS i
@@ -546,10 +555,10 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
                 .get_by_name("qualified")
                 .expect("pg_cubelet: due index name")
                 .expect("pg_cubelet: due index name is NULL"),
-            indkey: row
-                .get_by_name("indkey")
-                .expect("pg_cubelet: due index indkey")
-                .expect("pg_cubelet: due index indkey is NULL"),
+            name: row
+                .get_by_name("name")
+                .expect("pg_cubelet: due index name")
+                .expect("pg_cubelet: due index name is NULL"),
             invalid_before: row
                 .get_by_name("invalid_before")
                 .expect("pg_cubelet: due index invalid indexes")
@@ -558,8 +567,9 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
     })
 }
 
-/// [`run_round`] for `cubelet.maintain_concurrently`: records each
-/// check but REINDEXes nothing, returning the indexes due instead.
+/// [`run_round`] for `cubelet.maintain_concurrently`: records the
+/// checks that found nothing due and returns the indexes due, which
+/// [`settle`] records after their rebuild.
 pub(crate) fn due_round() -> Vec<Due> {
     if !auto_maintain_enabled() {
         return Vec::new();
@@ -568,7 +578,7 @@ pub(crate) fn due_round() -> Vec<Due> {
     for c in candidates() {
         let threshold =
             effective_threshold(c.index_relid, c.drift_threshold);
-        match attempt(c.index_relid, f64::INFINITY) {
+        match attempt(c.index_relid, None) {
             Attempt::Gone => purge_gone(c.index_relid),
             Attempt::Failed(message) => {
                 record_failure(c.index_relid, &message)
@@ -586,9 +596,9 @@ pub(crate) fn due_round() -> Vec<Due> {
 }
 
 /// `DROP INDEX CONCURRENTLY` for each copy a failed rebuild of
-/// `due` left behind: an invalid index of its definition that was
-/// not there before (the unfinished `_ccnew`, or the swapped-out
-/// `_ccold`).
+/// `due` left behind: an invalid `<index>_ccnew` (unfinished) or
+/// `_ccold` (swapped out) of its exact definition that was not
+/// there before. A user's own concurrent build is never one.
 pub(crate) fn leftovers(due: &Due) -> Vec<String> {
     Spi::connect(|client| {
         client
@@ -596,29 +606,50 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
                 r#"
                     SELECT
                         pg_catalog.format(
-                            '%I.%I', n.nspname, c.relname
+                            '%I.%I', ln.nspname, lc.relname
                         )
                     FROM
-                        pg_catalog.pg_index AS i
+                        pg_catalog.pg_index AS n
                     JOIN
-                        pg_catalog.pg_class AS c
-                        ON c.oid = i.indexrelid
+                        pg_catalog.pg_class AS nc
+                        ON nc.oid = n.indexrelid
                     JOIN
-                        pg_catalog.pg_namespace AS n
-                        ON n.oid = c.relnamespace
+                        pg_catalog.pg_index AS l
+                        ON l.indrelid = n.indrelid
+                        AND l.indexrelid <> n.indexrelid
+                    JOIN
+                        pg_catalog.pg_class AS lc
+                        ON lc.oid = l.indexrelid
+                    JOIN
+                        pg_catalog.pg_namespace AS ln
+                        ON ln.oid = lc.relnamespace
                     WHERE
-                        i.indrelid = $1
-                        AND NOT i.indisvalid
-                        AND c.relam = $2
-                        AND i.indkey::TEXT = $3
-                        AND i.indexrelid <> ALL ($4)
+                        n.indexrelid = pg_catalog.to_regclass($1)
+                        AND n.indrelid = $2
+                        AND NOT l.indisvalid
+                        AND l.indexrelid <> ALL ($3)
+                        AND LEFT(lc.relname, LENGTH($4)) = $4
+                        AND SUBSTR(lc.relname, LENGTH($4) + 1)
+                        ~ '^_cc(new|old)[0-9]*$'
+                        AND lc.relam = nc.relam
+                        AND l.indkey::TEXT = n.indkey::TEXT
+                        AND l.indclass::TEXT = n.indclass::TEXT
+                        AND l.indcollation::TEXT
+                        = n.indcollation::TEXT
+                        AND l.indoption::TEXT = n.indoption::TEXT
+                        AND lc.reloptions
+                        IS NOT DISTINCT FROM nc.reloptions
+                        AND l.indexprs::TEXT
+                        IS NOT DISTINCT FROM n.indexprs::TEXT
+                        AND l.indpred::TEXT
+                        IS NOT DISTINCT FROM n.indpred::TEXT
                 "#,
                 None,
                 &[
+                    due.qualified.as_str().into(),
                     due.table_relid.into(),
-                    due.relam.into(),
-                    due.indkey.as_str().into(),
                     due.invalid_before.clone().into(),
+                    due.name.as_str().into(),
                 ],
             )
             .expect("pg_cubelet: rebuild leftover lookup failed")
@@ -663,8 +694,26 @@ pub(crate) fn settle(
                     WHERE
                         index_relid::OID = $2
                 )
+                -- The copy, not a stranger that took its name.
+                AND EXISTS (
+                    SELECT 1
+                    FROM
+                        pg_catalog.pg_class AS c
+                    JOIN
+                        pg_catalog.pg_index AS x
+                        ON x.indexrelid = c.oid
+                    WHERE
+                        c.oid = $2
+                        AND x.indrelid = $3
+                        AND c.relam = $4
+                )
         "#,
-        &[due.index_relid.into(), current.into()],
+        &[
+            due.index_relid.into(),
+            current.into(),
+            due.table_relid.into(),
+            due.relam.into(),
+        ],
     )
     .expect("pg_cubelet: rebuilt schedule move failed");
     // Unscheduled meanwhile: nothing to record.

@@ -183,7 +183,7 @@ rebuild (a long-open transaction holds it up; `pg_stat_progress_create_index` sh
 swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
 copy it left (`<index>_ccnew`) and counts as a failed attempt. A manual `REINDEX INDEX CONCURRENTLY`
 also moves the schedule, except when the table has two pg_cubelet indexes of the same definition
-(columns, operator classes, options): which one the copy replaced is ambiguous, so the worker drops
+(access method, columns, operator classes, collations, ordering, options): which one the copy replaced is ambiguous, so the worker drops
 the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.
 
 With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDEX`, which takes the

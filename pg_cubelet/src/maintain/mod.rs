@@ -8,7 +8,8 @@
 //! the worker calls [`due_round`] and rebuilds what it returns
 //! `CONCURRENTLY` ([`concurrent`]); with
 //! `cubelet.maintain_concurrently` off it calls [`run_round`], whose
-//! REINDEX runs in a function, so it blocks writes.
+//! plain REINDEX runs in a function, where CONCURRENTLY cannot, so
+//! it blocks writes.
 //!
 //! ## Drift
 //! [`index_drift`] works on any pg_cubelet index:

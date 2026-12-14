@@ -7,9 +7,10 @@
 //! copies, the one valid index of its table with its definition,
 //! and keeps the pair in the backend. Once the REINDEX has
 //! succeeded, a `ddl_command_end` trigger moves the schedule of
-//! each copied index it reports to the copy; a REINDEX that fails
-//! moves nothing. Two indexes of one definition on a table are
-//! ambiguous: neither schedule is moved.
+//! each copied index it dropped to the copy; a REINDEX that fails
+//! moves nothing. Every REINDEX drains the pairs. Two indexes of
+//! one definition on a table are ambiguous: neither schedule is
+//! moved.
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +24,8 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// The valid indexes of `$1`'s table with its definition.
+/// The other valid indexes of `$1`'s table with its definition:
+/// the candidates for the index it copies.
 const COPIED_SQL: &str = r#"
     SELECT o.indexrelid
     FROM
@@ -52,16 +54,30 @@ const COPIED_SQL: &str = r#"
 /// Notes the index `copy`, built by `REINDEX CONCURRENTLY`, as the
 /// copy of its table's one valid index of the same definition.
 pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
-    let twins: Vec<pg_sys::Oid> = Spi::connect(|client| {
-        client
-            .select(COPIED_SQL, None, &[copy.into()])
-            .expect("pg_cubelet: the copied index lookup failed")
-            .filter_map(|row| {
-                row.get::<pg_sys::Oid>(1)
-                    .expect("pg_cubelet: the copied index's oid")
-            })
-            .collect()
+    // Best effort: the REINDEX goes on without it.
+    let found = crate::guard::isolated(move || {
+        Spi::connect(|client| {
+            client
+                .select(COPIED_SQL, None, &[copy.into()])
+                .expect("pg_cubelet: the copied index lookup failed")
+                .filter_map(|row| {
+                    row.get::<pg_sys::Oid>(1)
+                        .expect("pg_cubelet: the copied index's oid")
+                })
+                .collect::<Vec<pg_sys::Oid>>()
+        })
     });
+    let twins = match found {
+        Ok(twins) => twins,
+        Err(caught) => {
+            warning!(
+                "pg_cubelet: the copied index's maintenance schedule \
+                 will not move: {}",
+                caught.message
+            );
+            return;
+        }
+    };
     if let [copied] = twins[..] {
         COPIES.with_borrow_mut(|copies| copies.push((copied, copy)));
     }
@@ -81,17 +97,36 @@ extension_sql!(
             SECURITY DEFINER
             SET search_path = pg_catalog, pg_temp
             AS $$
+        DECLARE
+            v_old oid[];
+            v_new oid[];
         BEGIN
-            UPDATE
-                cubelet.index_maintenance AS m
+            -- Drained whole first: stale pairs (a REINDEX that
+            -- failed) must not outlive this statement.
+            SELECT
+                ARRAY_AGG(old_relid),
+                ARRAY_AGG(new_relid)
+            INTO
+                v_old,
+                v_new
+            FROM cubelet._take_concurrent_copies();
+            -- Only a REINDEX CONCURRENTLY drops the copied index.
+            UPDATE cubelet.index_maintenance AS m
             SET
                 index_relid = c.new_relid
             FROM
-                cubelet._take_concurrent_copies () AS c
-                JOIN pg_event_trigger_ddl_commands () AS d ON
-                    d.objid = c.new_relid
+                UNNEST(v_old, v_new) AS c(old_relid, new_relid)
+            JOIN
+                pg_event_trigger_ddl_commands() AS d
+                ON d.objid = c.new_relid
             WHERE
-                m.index_relid::oid = c.old_relid;
+                m.index_relid::OID = c.old_relid
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_class
+                    WHERE
+                        oid = c.old_relid
+                );
         END;
         $$;
 
