@@ -71,8 +71,9 @@ use super::{
 };
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
-/// filter value; it runs only for a clustered index, so a flat insert
-/// never detoasts. `am::aminsert` has skipped NULL vectors.
+/// filter value, once: a flat index calls it only below `f32`, to
+/// check the row, so at `f32` a flat insert never detoasts.
+/// `am::aminsert` has skipped NULL vectors.
 pub(crate) fn insert_row(
     idx: Index,
     decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
@@ -80,23 +81,15 @@ pub(crate) fn insert_row(
     meta: &MetaPage,
 ) {
     scan::report_rejected_paths();
-    // A row the index's precision cannot hold would fail its next
-    // rebuild (REINDEX, VACUUM FULL, CLUSTER): refused now, flat
-    // or not.
     let precision = Precision::from_tag(meta.precision_tag)
         .unwrap_or(Precision::F32);
-    let mut decode = Some(decode);
-    let mut decoded = None;
-    if precision != Precision::F32 {
-        let row = decode.take().expect("decoded once")();
-        precision.check_row(
-            &row.0,
-            || "the inserted vector".to_string(),
-            idx,
-        );
-        decoded = Some(row);
-    }
     if meta.is_flat {
+        // A row the index's precision cannot hold would fail its
+        // next rebuild (REINDEX, VACUUM FULL, CLUSTER): refused
+        // now, flat or not.
+        if precision != Precision::F32 {
+            check_vector(idx, &decode().0, precision);
+        }
         // A flat insert is the counter bump alone.
         let effective_total = bump_inserted_count(idx, meta);
         if should_warn_flat_growth(
@@ -120,8 +113,7 @@ pub(crate) fn insert_row(
 
     // Anything that can fail runs before the bump: the bump is not
     // transactional, so a later error would leave a permanent +1.
-    let (vector, filter) = decoded
-        .unwrap_or_else(|| decode.take().expect("decoded once")());
+    let (vector, filter) = decode();
     // The typmod enforces the dimension, but the page math would
     // mis-size silently on a mismatch.
     if vector.len() != meta.dim as usize {
@@ -133,19 +125,7 @@ pub(crate) fn insert_row(
         .hint(format!("insert a vector of {} elements", meta.dim))
         .raise();
     }
-
-    if let Some(at) = first_non_finite(&vector) {
-        crate::errors::bad_data(format!(
-            "pg_cubelet: cannot index a vector with a non-finite \
-             value (NaN or Infinity) in component {}: the native \
-             engine cannot encode it",
-            at + 1
-        ))
-        .hint(
-            "replace the NaN/Infinity component with a finite value",
-        )
-        .raise();
-    }
+    check_vector(idx, &vector, precision);
 
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
@@ -215,6 +195,33 @@ pub(crate) fn insert_row(
         meta.code_bytes(),
         meta.has_filter(),
         &record,
+    );
+}
+
+/// Refuses `vector` if a component is not finite (no build can
+/// encode it), then if `precision` cannot hold it
+/// ([`Precision::check_row`]).
+fn check_vector(
+    idx: Index,
+    vector: &[f32],
+    precision: Precision,
+) {
+    if let Some(at) = first_non_finite(vector) {
+        crate::errors::bad_data(format!(
+            "pg_cubelet: cannot index a vector with a non-finite \
+             value (NaN or Infinity) in component {}: the native \
+             engine cannot encode it",
+            at + 1
+        ))
+        .hint(
+            "replace the NaN/Infinity component with a finite value",
+        )
+        .raise();
+    }
+    precision.check_row(
+        vector,
+        || "the inserted vector".to_string(),
+        idx,
     );
 }
 

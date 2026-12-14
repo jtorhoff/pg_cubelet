@@ -9,15 +9,16 @@ pg_pinecone's history.
   or one byte a component (an 8-bit UNORM over [-1, 1], for normalized vectors), in memory, in the temporary
   file and in the k-means sample: 900 bytes a row at 768-d with `f8unit`, against 3,204. The table and the
   rescore keep the exact vectors, and calibration ranks its truth on them (the rounded copy only picks the
-  candidates); measured recall matches an `f32` build. At the build and at inserts `f8unit` refuses a row that
-  is not a unit vector, and `f16` a component past ±65504 (22003); a dead version the build still indexes is
-  clipped instead. The metapage records the precision, and
+  candidates); measured recall is within 0.01 of an `f32` build's. At the build and at inserts `f8unit`
+  refuses a row that is not a unit vector, and `f16` a component past ±65504 (22003); a dead version the
+  build still indexes is clipped instead. The metapage records the precision, and
   `cubelet.index_calibration` shows it in a new `build_precision` column.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
-  k-means' assignment and the `halfvec` and `f8unit` conversions, and the CPU features the build assumes rather
-  than detects. It warns when the scan or distance path fails its check against the scalar one (naming the path),
-  or when the CPU or VM lacks a path's features (named for each path). The first index scan, IVF build or insert in
-  a backend logs a rejected scan or distance path.
+  k-means' assignment and the `f16` (`halfvec` rows and `precision = f16`) and `f8unit` conversions, and on
+  x86_64 the CPU features the build assumes and those the paths check at runtime. It warns when a path fails
+  its first-use check against the scalar one (naming the path), when the CPU or VM lacks a path's features
+  (named for each path), or when a path takes the scalar code with its features present. A backend logs
+  each rejected path once, at an index scan, IVF build or insert (a conversion's once the conversion has run).
 - **`cubelet.build_parallelism`'s default is half the cores**, no longer capped at 8: larger machines build
   with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
   cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not

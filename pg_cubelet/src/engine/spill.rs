@@ -277,7 +277,7 @@ impl Values {
     ) -> Values {
         match held {
             Held::FP32 => Values::FP32,
-            Held::FP16 => Values::FP16(vec![0; dim]),
+            Held::FP16 => Values::FP16(vec![FP16::default(); dim]),
             Held::FP8Unit => {
                 Values::FP8Unit(vec![FP8Unit::ZERO; dim])
             }
@@ -389,7 +389,8 @@ impl SpilledRows {
         out: &mut [f32],
     ) {
         // A stack scratch: a batch's halves or bytes would be a
-        // hidden allocation of up to half its `f32`s.
+        // hidden allocation of a half or a quarter of its `f32`s'
+        // size.
         fn converted<C: Component + Plain>(
             file: *mut pg_sys::BufFile,
             out: &mut [f32],
@@ -414,6 +415,7 @@ impl SpilledRows {
         &self,
         rows: &[usize],
     ) -> Vec<C> {
+        debug_assert_eq!(C::HELD, self.held());
         debug_assert_eq!(size_of::<C>(), self.component_bytes());
         let dim = self.dim;
         let mut order: Vec<usize> = (0..rows.len()).collect();
@@ -462,7 +464,8 @@ impl SpilledRows {
 /// A number every bit pattern of its size is one of.
 trait Plain: Copy {}
 impl Plain for f32 {}
-impl Plain for u16 {}
+// `repr(transparent)` over `u16`, every bit pattern a half.
+impl Plain for FP16 {}
 // `repr(transparent)` over `u8`, every byte a value.
 impl Plain for FP8Unit {}
 
@@ -576,7 +579,7 @@ mod tests {
                 } else {
                     0
                 };
-                rng.next_bounded(0x4000) as u16 | sign
+                FP16(rng.next_bounded(0x4000) as u16 | sign)
             })
             .collect();
         let mut values = vec![0f32; halves.len()];

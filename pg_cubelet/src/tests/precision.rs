@@ -183,19 +183,25 @@ fn an_f16_build_refuses_a_component_past_the_half_range() {
     run_sql(
         "INSERT INTO precision_wide VALUES (100, '[65504, 0, 0, 0]')",
     );
-    run_sql(
-        "CREATE INDEX precision_wide_idx ON precision_wide USING \
-         cubelet (embedding vector_l2_ops) WITH (precision = f16)",
-    );
-    let error = sql_error(
-        "INSERT INTO precision_wide VALUES (101, '[0, 0, -1e5, 0]')",
-    );
-    assert_sql_error(
-        &error,
-        "22003",
-        &["component 3 = -100000", "precision = f16"],
-    );
-    assert_sql_hint(&error, "SET (precision = f32)");
+    // Flat (20 rows) and clustered alike refuse the insert.
+    for with in ["", ", small_n_threshold = 10"] {
+        run_sql(&format!(
+            "DROP INDEX IF EXISTS precision_wide_idx; \
+             CREATE INDEX precision_wide_idx ON precision_wide \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (precision = f16{with})"
+        ));
+        let error = sql_error(
+            "INSERT INTO precision_wide VALUES \
+             (101, '[0, 0, -1e5, 0]')",
+        );
+        assert_sql_error(
+            &error,
+            "22003",
+            &["component 3 = -100000", "precision = f16"],
+        );
+        assert_sql_hint(&error, "SET (precision = f32)");
+    }
     run_sql(
         "DROP INDEX precision_wide_idx; \
          INSERT INTO precision_wide VALUES (101, '[0, 0, -1e5, 0]')",
@@ -370,6 +376,9 @@ fn reduced_precision_builds_keep_recall() {
         recalls.push((precision, hits as f64 / 400.0));
         run_sql(&format!("DROP INDEX {table}_idx"));
     }
+    // Each read 1.0 on an M-series runner (2026-12-14): the margins
+    // absorb the k-means a runner with another distance kernel
+    // (AVX-512 or not) trains.
     let full = recalls[0].1;
     assert!(full >= 0.95, "{recalls:?}");
     for &(precision, recall) in &recalls[1..] {
@@ -729,4 +738,56 @@ fn the_precision_hint_fits_the_statement() {
          public.vector_l2_ops) WITH (\"precision\"=f16); or, if an \
          ALTER TABLE rebuilt it",
     );
+}
+
+/// Under SERIALIZABLE a rounded build's calibration, which fetches
+/// rows of the table by TID, takes one predicate lock on the table,
+/// not one a row (promoted to one a page).
+///
+/// `#[ignore]`d, as `am_vacuum_after_tail_delete_keeps_scans_working`
+/// is: only rows another transaction committed take predicate locks,
+/// so `dblink` commits `CREATE EXTENSION vector` and the table into
+/// the shared test database. Run alone with `cargo pgrx test pg19
+/// a_serializable_rounded_build_locks_the_table_once -- --ignored
+/// --test-threads=1`, as CI's dblink step runs it.
+#[pg_test]
+#[ignore = "dblink's CREATE EXTENSION vector and its table genuinely \
+            commit, staying in the shared test database for the rest \
+            of the suite run — see this test's own rustdoc; run \
+            standalone with --ignored --test-threads=1"]
+fn a_serializable_rounded_build_locks_the_table_once() {
+    let conninfo = dblink_conninfo();
+    let table = "precision_serializable";
+    dblink_exec(&conninfo, "CREATE EXTENSION IF NOT EXISTS vector");
+    dblink_exec(
+        &conninfo,
+        "DO $pv$ BEGIN PERFORM cubelet._install_opclasses(); \
+         EXCEPTION WHEN duplicate_object THEN NULL; END $pv$",
+    );
+    dblink_exec(&conninfo, &format!("DROP TABLE IF EXISTS {table}"));
+    // About 15 pages: under the 32 a relation lock replaces.
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "CREATE TABLE {table} AS SELECT g AS id, (SELECT \
+             array_agg(sin(g * 0.37 + i * 1.3)::REAL) FROM \
+             generate_series(1, 16) i)::VECTOR(16) AS embedding \
+             FROM generate_series(1, 1000) g"
+        ),
+    );
+    // One string, one transaction, rolled back as the connection
+    // closes: the build, then its predicate locks on the table.
+    let locks = Spi::get_two::<i64, i64>(&format!(
+        "SELECT * FROM dblink('{conninfo}', $q$ BEGIN ISOLATION \
+         LEVEL SERIALIZABLE; CREATE INDEX ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         precision = f16); SELECT count(*) FILTER (WHERE locktype \
+         <> 'relation'), count(*) FILTER (WHERE locktype = \
+         'relation') FROM pg_locks WHERE mode = 'SIReadLock' AND \
+         pid = pg_backend_pid() AND relation = \
+         '{table}'::REGCLASS $q$) AS t(finer BIGINT, whole BIGINT)"
+    ))
+    .expect("build through dblink");
+    dblink_exec(&conninfo, &format!("DROP TABLE {table}"));
+    assert_eq!(locks, (Some(0), Some(1)));
 }

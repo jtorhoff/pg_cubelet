@@ -79,7 +79,8 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
 }
 
 /// `cpu_paths` names the paths this backend runs, each as its
-/// module reports it, and what the build assumes.
+/// module reports it, and on x86_64 each feature the build enables
+/// as assumed and each other one a path checks as detected.
 #[pg_test]
 fn doctor_names_the_cpu_paths() {
     let (_, detail, _) = doctor_check(&doctor_rows(), "cpu_paths");
@@ -96,7 +97,7 @@ fn doctor_names_the_cpu_paths() {
             scalar(crate::engine::distance::dot_tile_path())
         ),
         format!(
-            "halfvec conversion: {}",
+            "f16 conversion: {}",
             scalar(crate::vector::halves_cpu_path())
         ),
         format!(
@@ -113,46 +114,56 @@ fn doctor_names_the_cpu_paths() {
         "{detail}"
     );
     // A warn's problems follow these parts: find them by prefix.
-    let list = |prefix: &str, end: &str| -> Vec<&str> {
-        how.iter()
-            .find_map(|p| p.strip_prefix(prefix))
-            .map(|rest| {
-                let names = rest.split(end).next().unwrap_or(rest);
-                names.split(", ").collect()
-            })
-            .unwrap_or_default()
+    let part = |prefix: &str| {
+        how.iter().find_map(|p| p.strip_prefix(prefix))
     };
-    let assumed = list("built assuming at least ", " (on a CPU");
-    let detected = list("features detected at runtime: ", "\0");
-    assert_eq!(
-        !assumed.is_empty(),
-        cfg!(any(
-            target_feature = "avx",
-            target_feature = "avx2",
-            target_feature = "fma",
-            target_feature = "f16c"
-        )),
-        "{detail}"
-    );
+    let assumed: Vec<&str> = part("built assuming at least ")
+        .map(|rest| {
+            rest.strip_suffix(
+                " (on a CPU without them the library crashes \
+                 Postgres)",
+            )
+            .unwrap_or_else(|| panic!("{detail}"))
+            .split(", ")
+            .collect()
+        })
+        .unwrap_or_default();
+    let at_runtime: Vec<&str> =
+        part("features detected at runtime: ")
+            .map(|rest| rest.split(", ").collect())
+            .unwrap_or_default();
     if !cfg!(target_arch = "x86_64") {
-        assert!(detected.is_empty(), "{detail}");
+        assert!(assumed.is_empty() && at_runtime.is_empty());
         return;
     }
-    // On x86_64 the lists split the features: each in exactly one,
-    // and nothing else but AVX-512F among the assumed.
-    let features =
-        ["AVX", "AVX2", "FMA", "F16C", "AVX-512 (scan and distance)"];
-    for f in features {
-        let n = assumed.iter().chain(&detected).filter(|x| **x == f);
-        assert_eq!(n.count(), 1, "{f}: {detail}");
-    }
-    for x in assumed.iter().chain(&detected) {
-        assert!(
-            features.contains(x)
-                || (*x == "AVX-512F" && assumed.contains(x)),
-            "{x}: {detail}"
-        );
-    }
+    // Each feature by its `target_feature`; the paths check all but
+    // the first two.
+    let built = [
+        ("SSE4.2", cfg!(target_feature = "sse4.2")),
+        ("POPCNT", cfg!(target_feature = "popcnt")),
+        ("AVX", cfg!(target_feature = "avx")),
+        ("AVX2", cfg!(target_feature = "avx2")),
+        ("FMA", cfg!(target_feature = "fma")),
+        ("F16C", cfg!(target_feature = "f16c")),
+        ("AVX-512F", cfg!(target_feature = "avx512f")),
+        ("AVX-512BW", cfg!(target_feature = "avx512bw")),
+        (
+            "AVX-512 VPOPCNTDQ",
+            cfg!(target_feature = "avx512vpopcntdq"),
+        ),
+    ];
+    let want_assumed: Vec<&str> = built
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(f, _)| *f)
+        .collect();
+    let want_at_runtime: Vec<&str> = built[2..]
+        .iter()
+        .filter(|(_, on)| !on)
+        .map(|(f, _)| *f)
+        .collect();
+    assert_eq!(assumed, want_assumed, "{detail}");
+    assert_eq!(at_runtime, want_at_runtime, "{detail}");
 }
 
 /// The index check names what this build cannot serve: an index

@@ -17,10 +17,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeSet,
-    ops::ControlFlow,
-    sync::{OnceLock},
-    thread,
+    collections::BTreeSet, ops::ControlFlow, sync::OnceLock, thread,
 };
 
 use super::{
@@ -149,8 +146,9 @@ pub(crate) struct Outcome {
 /// NOTICEs; the same at any worker count, as the choice is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Diagnostics {
-    /// Dead rows found (sample rows and candidates), left out of the
-    /// truth and the engine.
+    /// Dead rows found among those read (sample rows and
+    /// candidates), left out of the truth and the engine: not every
+    /// dead row of the table.
     pub(crate) gone: u32,
     /// Why the truth read every row, if it did.
     pub(crate) read_all: Option<ReadAll>,
@@ -902,8 +900,9 @@ pub(crate) enum ReadAll {
     /// The candidates passed their cap (`cap`, across queries) in
     /// `round`.
     Crowded { cap: usize, round: Round },
-    /// A row's rounding has no bound (a zero copy of a nonzero row,
-    /// under cosine): every row is a candidate.
+    /// A row's rounding has no bound: every row is a candidate.
+    /// Only under cosine, where a nonzero row whose copy rounds to
+    /// zero has no angle ([`rounding_bound`]).
     Unbounded,
 }
 

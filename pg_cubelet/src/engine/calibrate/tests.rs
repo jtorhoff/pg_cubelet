@@ -1820,7 +1820,7 @@ fn held_copy(
     exact: &[Vec<f32>],
     held: Held,
 ) -> (Vec<Vec<f32>>, Rounding) {
-    use crate::engine::rows::{Component, FP8Unit, RoundTrip};
+    use crate::engine::rows::{Component, FP8Unit, FP16, RoundTrip};
     let mut rounding = Rounding::default();
     let mut scratch = RoundTrip::default();
     let copy = exact
@@ -1831,7 +1831,7 @@ fn held_copy(
             match held {
                 Held::FP32 => back.copy_from_slice(x),
                 Held::FP16 => {
-                    let mut h = vec![0; x.len()];
+                    let mut h = vec![FP16::default(); x.len()];
                     Component::from_f32s(x, &mut h);
                     Component::to_f32s(&h, &mut back);
                 }

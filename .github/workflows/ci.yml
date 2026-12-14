@@ -129,6 +129,15 @@ jobs:
         working-directory: pg_cubelet
         run: cargo pgrx test pg${{ matrix.pg }} --profile ci-test
 
+      # The #[ignore]d dblink tests commit into the shared test database, so they run alone, after the suite.
+      # The grep fails the step if the flags stop reaching libtest (the suite would run instead).
+      - name: cargo pgrx test (dblink)
+        working-directory: pg_cubelet
+        shell: bash
+        run: |
+          cargo pgrx test pg${{ matrix.pg }} --profile ci-test -- --ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/dblink.log"
+          grep -q 'test result: ok\. 2 passed' "$RUNNER_TEMP/dblink.log"
+
   # Builds the Dockerfile for Postgres 19 and smoke-tests the image (scripts/docker-smoke.sh).
   docker-pg19:
     runs-on: ubuntu-latest

@@ -94,6 +94,10 @@ pub(crate) fn dot_tile(
     }
 }
 
+/// The x86_64 features [`tile_fma`] checks, for `cubelet.doctor()`
+/// to name; its tests hold the two in step.
+pub(crate) const TILE_NEEDS: &[&str] = &["avx2", "fma"];
+
 #[cfg(target_arch = "x86_64")]
 fn tile_fma() -> bool {
     static FMA: OnceLock<bool> = OnceLock::new();
@@ -407,6 +411,19 @@ impl Kernel {
             Kernel::Avx512 => "AVX-512",
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => "NEON",
+        }
+    }
+
+    /// The x86_64 features [`supported`](Self::supported) checks,
+    /// for `cubelet.doctor()` to name; its tests hold the two in
+    /// step.
+    pub(crate) fn needs(self) -> &'static [&'static str] {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => &["avx2", "fma"],
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => &["avx512f"],
+            _ => &[],
         }
     }
 

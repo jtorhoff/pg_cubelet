@@ -1253,8 +1253,9 @@ fn main() {
         is_x86_feature_detected!("avx512vpopcntdq")
     );
     println!(
-        "- built with avx2 {} (x86-64-v3 only when run from this \
-         crate's directory, through its .cargo/config.toml); the \
+        "- built with avx2 {} (x86-64-v3 at most when run from \
+         this crate's directory, through its .cargo/config.toml, \
+         which RUSTFLAGS overrides); the \
          AVX2 variants assume the CPU has it, the AVX-512 ones are \
          detected at runtime; {} mode",
         cfg!(target_feature = "avx2"),
@@ -1270,7 +1271,9 @@ fn main() {
         println!(
             "::warning::no AVX-512 (avx512f, avx512bw, \
              avx512vpopcntdq) on this runner: the AVX-512 variants \
-             will not be checked against scalar"
+             will not be checked against scalar (the historic \
+             dispatch's still is where avx512f and avx512vpopcntdq \
+             are present)"
         );
     }
 

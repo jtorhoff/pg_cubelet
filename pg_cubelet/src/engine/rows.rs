@@ -170,8 +170,9 @@ impl Component for FP32 {
 }
 
 /// A component's binary16 bits, half an `f32`'s bytes: a `halfvec`'s,
-/// or a `vector`'s rounded at `precision = f16`.
-pub(crate) type FP16 = u16;
+/// or a `vector`'s rounded at `precision = f16`. See
+/// [`crate::vector::FP16`].
+pub(crate) use crate::vector::FP16;
 
 impl Component for FP16 {
     const HELD: Held = Held::FP16;
@@ -190,7 +191,7 @@ impl Component for FP16 {
         held: &[Self],
         out: &mut [FP32],
     ) {
-        crate::vector::u16s_to_f32(held, out);
+        crate::vector::fp16s_to_f32(held, out);
     }
 }
 
@@ -252,7 +253,7 @@ impl Held {
         match self {
             Held::FP32 => back.copy_from_slice(x),
             Held::FP16 => {
-                scratch.halves.resize(x.len(), 0);
+                scratch.halves.resize(x.len(), FP16::default());
                 FP16::from_f32s(x, &mut scratch.halves);
                 FP16::to_f32s(&scratch.halves, back);
             }
@@ -290,7 +291,8 @@ pub(crate) struct ChunkedRows<C = FP32> {
     chunks: Vec<Vec<C>>,
 }
 
-/// A chunk's bytes a component of a row: 4,096 rows of `f32`.
+/// A chunk's bytes for each component of its rows: a chunk holds
+/// 4,096 rows of `f32`, whatever the dimension.
 const CHUNK_BYTES: usize = 4096 * size_of::<FP32>();
 
 impl<C: Component> ChunkedRows<C> {

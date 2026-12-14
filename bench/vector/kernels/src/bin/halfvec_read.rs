@@ -273,20 +273,20 @@ fn table(
     }
 }
 
-type Encode = fn(&[f32], &mut [u16]);
+type Encode = fn(&[f32], &mut [halves::FP16]);
 
 fn encode_one_by_one(
     xs: &[f32],
-    out: &mut [u16],
+    out: &mut [halves::FP16],
 ) {
     for (h, &x) in out.iter_mut().zip(xs) {
-        *h = halves::f32_to_f16(x);
+        *h = halves::FP16(halves::f32_to_f16(x));
     }
 }
 
 fn encode_dispatched(
     xs: &[f32],
-    out: &mut [u16],
+    out: &mut [halves::FP16],
 ) {
     halves::f32_to_halves(xs, out);
 }
@@ -299,9 +299,11 @@ fn check_encode(
 ) {
     let xs: Vec<f32> =
         (0..=u16::MAX).map(halves::f16_to_f32).collect();
-    let mut out = vec![0u16; xs.len()];
+    let mut out = vec![halves::FP16::default(); xs.len()];
     encode(&xs, &mut out);
-    for (h, (&got, &x)) in out.iter().zip(&xs).enumerate() {
+    for (h, (&halves::FP16(got), &x)) in
+        out.iter().zip(&xs).enumerate()
+    {
         assert!(
             got == h as u16
                 || (x.is_nan() && halves::f16_to_f32(got).is_nan()),
@@ -436,7 +438,7 @@ fn main() {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut held = vec![0u16; dim];
+    let mut held = vec![halves::FP16::default(); dim];
     println!(
         "\n## Half values to `halfvec` halves, {dim}-d: ns per row \
          (median of {trials} trials)\n"

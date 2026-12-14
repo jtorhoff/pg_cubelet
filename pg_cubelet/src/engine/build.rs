@@ -844,7 +844,16 @@ pub(crate) unsafe fn build_index(
         // fetched by TID under the latest snapshot.
         let snapshot = rounding.map(|_| RegisteredSnapshot::latest());
         let mut table_rows = snapshot.as_ref().map(|snapshot| {
-            // SAFETY: `ambuild` holds the table open and locked.
+            // Under SERIALIZABLE each fetch would take a predicate
+            // lock on its row, up to every row: one on the table
+            // covers them all (the build reads it whole anyway).
+            // Below SERIALIZABLE it is a no-op.
+            // SAFETY: `ambuild` holds the table open and locked; the
+            // snapshot is registered.
+            unsafe {
+                pg_sys::PredicateLockRelation(heap, snapshot.0)
+            };
+            // SAFETY: as above.
             let table = unsafe { snapshot.heap(heap, idx.oid()) };
             TableRows {
                 fetch: table.fetch(),
@@ -1077,7 +1086,8 @@ fn calibrate_defaults(
             ),
             calibrate::ReadAll::Unbounded => (
                 "a near-zero vector rounds to zero at this \
-                 precision, so the copy bounds no distance"
+                 precision, so under cosine the copy bounds no \
+                 distance"
                     .to_string(),
                 Some(format!(
                     "nothing to do; to read fewer rows, ALTER INDEX \
@@ -1114,10 +1124,11 @@ fn calibrate_defaults(
         pg_sys::panic::ErrorReport::new(
             PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
             format!(
-                "pg_cubelet: calibration left out {} dead rows \
-                 (updated or deleted, not yet vacuumed), whose \
-                 entries scans still read until VACUUM, so recall \
-                 may be below the calibrated figure{short}",
+                "pg_cubelet: calibration met {} dead rows \
+                 (updated or deleted, not yet vacuumed) among the \
+                 rows it read and left them out; scans still read \
+                 every dead row's entry until VACUUM, so recall may \
+                 be below the calibrated figure{short}",
                 found.gone
             ),
             pgrx::function_name!(),
