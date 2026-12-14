@@ -12,20 +12,10 @@ use std::sync::OnceLock;
 pub(crate) struct FP16(pub(crate) u16);
 
 impl FP16 {
-    /// `held`'s bits, borrowed as long.
-    pub(crate) fn bits(held: &[FP16]) -> &[u16] {
+    /// `held`'s bits, for as long as `held`.
+    fn bits_mut(held: &mut [FP16]) -> &mut [u16] {
         // SAFETY: `FP16` is a transparent `u16`: the same size, bits
-        // and alignment.
-        unsafe {
-            std::slice::from_raw_parts(
-                held.as_ptr().cast(),
-                held.len(),
-            )
-        }
-    }
-
-    pub(crate) fn bits_mut(held: &mut [FP16]) -> &mut [u16] {
-        // SAFETY: as `bits`, and every `u16` is an `FP16`.
+        // and alignment; and every `u16` is an `FP16`.
         unsafe {
             std::slice::from_raw_parts_mut(
                 held.as_mut_ptr().cast(),
@@ -58,17 +48,17 @@ pub(crate) fn halves_to_f32(
     }
 }
 
-/// [`halves_to_f32`] for halves held as `u16`s.
-pub(crate) fn u16s_to_f32(
-    halves: &[u16],
+/// [`halves_to_f32`] for halves held as [`FP16`]s.
+pub(crate) fn fp16s_to_f32(
+    held: &[FP16],
     out: &mut [f32],
 ) {
-    // SAFETY: the `u16`s' own bytes, borrowed as long; a `u8` needs
-    // no alignment.
+    // SAFETY: the `FP16`s' own bytes (each a transparent `u16`),
+    // for as long as `held`; a `u8` needs no alignment.
     let bytes = unsafe {
         std::slice::from_raw_parts(
-            halves.as_ptr().cast::<u8>(),
-            size_of_val(halves),
+            held.as_ptr().cast::<u8>(),
+            size_of_val(held),
         )
     };
     halves_to_f32(bytes, out);
@@ -81,9 +71,10 @@ pub(crate) fn u16s_to_f32(
 /// `vector` row built with `precision = f16`).
 pub(crate) fn f32_to_halves(
     xs: &[f32],
-    out: &mut [u16],
+    out: &mut [FP16],
 ) {
     assert_eq!(xs.len(), out.len()); // internal
+    let out = FP16::bits_mut(out);
     let done = if cpu_serves() {
         8 * cpu::to_halves(
             xs.as_chunks::<8>().0,
@@ -108,8 +99,9 @@ pub(crate) fn halves_cpu_rejected() -> Option<&'static str> {
     cpu::path().filter(|_| !cpu_serves())
 }
 
-/// `None` until this process first converts, which runs the check;
-/// then [`halves_cpu_rejected`]'s answer. It never runs the check.
+/// `None` until the check has run in this process (a conversion,
+/// [`halves_cpu_path`] or [`halves_cpu_rejected`] runs it); then
+/// the latter's answer. It never runs the check itself.
 pub(crate) fn halves_cpu_checked() -> Option<Option<&'static str>> {
     SERVES.get().map(|&serves| cpu::path().filter(|_| !serves))
 }
@@ -128,7 +120,7 @@ static SERVES: OnceLock<bool> = OnceLock::new();
 
 /// Whether the CPU's conversion serves, resolved once per process:
 /// the CPU has it and it gave the scalar code's values on every
-/// finite half and back.
+/// half that is not NaN, and back.
 fn cpu_serves() -> bool {
     *SERVES.get_or_init(|| {
         cpu::path().is_some() && cpu_agrees_with_scalar()
@@ -142,7 +134,9 @@ fn cpu_agrees_with_scalar() -> bool {
     let mut halves: Vec<u16> = (0..=u16::MAX)
         .filter(|&h| !f16_to_f32(h).is_nan())
         .collect();
-    halves.truncate(halves.len() / 8 * 8);
+    // 63,490 of them: padded with zeros to whole steps, so the last
+    // (-65504, -inf) are checked too.
+    halves.resize(halves.len().next_multiple_of(8), 0);
     let bytes: Vec<u8> =
         halves.iter().flat_map(|h| h.to_ne_bytes()).collect();
     let mut xs = vec![0f32; halves.len()];
@@ -449,14 +443,14 @@ mod tests {
 
     /// Every half's value back to its half through
     /// [`f32_to_halves`], at lengths that leave every tail; and
-    /// through [`u16s_to_f32`] as from a datum's bytes.
+    /// through [`fp16s_to_f32`] as from a datum's bytes.
     #[test]
     fn a_row_of_half_values_converts_back_to_its_halves() {
-        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let all: Vec<FP16> = (0..=u16::MAX).map(FP16).collect();
         let mut xs = vec![0f32; all.len()];
-        u16s_to_f32(&all, &mut xs);
-        let check = |want: &[u16], got: &[u16]| {
-            for (&w, &h) in want.iter().zip(got) {
+        fp16s_to_f32(&all, &mut xs);
+        let check = |want: &[FP16], got: &[FP16]| {
+            for (&FP16(w), &FP16(h)) in want.iter().zip(got) {
                 let nan = f16_to_f32(w).is_nan();
                 assert!(
                     h == w || (nan && f16_to_f32(h).is_nan()),
@@ -464,19 +458,19 @@ mod tests {
                 );
             }
         };
-        for (h, &x) in all.iter().zip(&xs) {
-            let want = f16_to_f32(*h);
+        for (&FP16(h), &x) in all.iter().zip(&xs) {
+            let want = f16_to_f32(h);
             assert!(
                 x.to_bits() == want.to_bits()
                     || (x.is_nan() && want.is_nan()),
                 "{h:#06x}"
             );
         }
-        let mut back = vec![0u16; all.len()];
+        let mut back = vec![FP16::default(); all.len()];
         f32_to_halves(&xs, &mut back);
         check(&all, &back);
         for len in 0..=17 {
-            let mut back = vec![0u16; len];
+            let mut back = vec![FP16::default(); len];
             f32_to_halves(&xs[0xbbf0..][..len], &mut back);
             check(&all[0xbbf0..][..len], &back);
         }

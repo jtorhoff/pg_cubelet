@@ -184,14 +184,14 @@ impl Component for FP16 {
         xs: &[FP32],
         out: &mut [Self],
     ) {
-        crate::vector::f32_to_halves(xs, FP16::bits_mut(out));
+        crate::vector::f32_to_halves(xs, out);
     }
 
     fn to_f32s(
         held: &[Self],
         out: &mut [FP32],
     ) {
-        crate::vector::u16s_to_f32(FP16::bits(held), out);
+        crate::vector::fp16s_to_f32(held, out);
     }
 }
 

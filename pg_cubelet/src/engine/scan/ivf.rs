@@ -178,15 +178,17 @@ pub(crate) fn kernel_for_scan() -> Kernel {
 
 /// Logs once per backend any SIMD path that failed its check
 /// against the scalar one (none on healthy hardware). Index scans,
-/// IVF builds (calibration) and inserts call it. A conversion
-/// (f16, f8unit) checks itself on its first use and is not checked
-/// here: most backends never convert, and one that does is
-/// reported by the first call after it. Main thread only
-/// (`pgrx::log!`).
+/// IVF builds (calibration) and inserts call it, and builds and
+/// inserts again once done. A conversion (f16, f8unit) checks
+/// itself when first used and is not checked here: most backends
+/// never convert, and one that did is reported by the next call.
+/// Main thread only (`pgrx::log!`).
 pub(crate) fn report_rejected_paths() {
     static KERNELS: AtomicBool = AtomicBool::new(false);
     static F16: AtomicBool = AtomicBool::new(false);
     static F8UNIT: AtomicBool = AtomicBool::new(false);
+    // `None` until the conversion's check has run; then the path it
+    // rejected, if any.
     type Checked = fn() -> Option<Option<&'static str>>;
     let conversions: [(&AtomicBool, &str, Checked); 2] = [
         (&F16, "f16 conversion", crate::vector::halves_cpu_checked),
@@ -212,18 +214,31 @@ pub(crate) fn report_rejected_paths() {
         }
     }
     for (reported, what, checked) in conversions {
-        if reported.load(Ordering::Relaxed) {
-            continue;
-        }
-        if let Some(name) = checked()
-            && !reported.swap(true, Ordering::Relaxed)
-        {
-            rejected.extend(name.map(|name| (what, name)));
+        if let Some(name) = conversion_to_report(reported, checked) {
+            rejected.push((what, name));
         }
     }
     for line in rejection_lines(&rejected) {
         pgrx::log!("{line}");
     }
+}
+
+/// A conversion's rejected path to log, once: `checked` gives
+/// `None` until its check has run, then the path it rejected, if
+/// any. `reported` is set by the first answer, so `checked` is not
+/// asked again.
+fn conversion_to_report(
+    reported: &AtomicBool,
+    checked: impl FnOnce() -> Option<Option<&'static str>>,
+) -> Option<&'static str> {
+    if reported.load(Ordering::Relaxed) {
+        return None;
+    }
+    let rejected = checked()?;
+    if reported.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    rejected
 }
 
 /// The log line of each rejected `(what, name)` path.
@@ -803,6 +818,40 @@ fn drop_seen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conversion is reported once its check has run, once: not
+    /// before, not again, and asked no more once answered.
+    #[test]
+    fn a_conversion_is_reported_once_checked_and_once() {
+        let reported = AtomicBool::new(false);
+        let asked = &std::cell::Cell::new(0);
+        let checked = |answer| {
+            move || {
+                asked.set(asked.get() + 1);
+                answer
+            }
+        };
+        assert_eq!(
+            conversion_to_report(&reported, checked(None)),
+            None
+        );
+        let rejected = Some(Some("F16C"));
+        assert_eq!(
+            conversion_to_report(&reported, checked(rejected)),
+            Some("F16C")
+        );
+        assert_eq!(
+            conversion_to_report(&reported, checked(rejected)),
+            None
+        );
+        assert_eq!(asked.get(), 2);
+        let passed = AtomicBool::new(false);
+        assert_eq!(
+            conversion_to_report(&passed, checked(Some(None))),
+            None
+        );
+        assert!(passed.load(Ordering::Relaxed));
+    }
 
     /// One line a rejected path, naming it and what it serves; none
     /// on healthy hardware.

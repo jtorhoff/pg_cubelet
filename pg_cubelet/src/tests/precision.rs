@@ -183,19 +183,25 @@ fn an_f16_build_refuses_a_component_past_the_half_range() {
     run_sql(
         "INSERT INTO precision_wide VALUES (100, '[65504, 0, 0, 0]')",
     );
-    run_sql(
-        "CREATE INDEX precision_wide_idx ON precision_wide USING \
-         cubelet (embedding vector_l2_ops) WITH (precision = f16)",
-    );
-    let error = sql_error(
-        "INSERT INTO precision_wide VALUES (101, '[0, 0, -1e5, 0]')",
-    );
-    assert_sql_error(
-        &error,
-        "22003",
-        &["component 3 = -100000", "precision = f16"],
-    );
-    assert_sql_hint(&error, "SET (precision = f32)");
+    // Flat (20 rows) and clustered alike refuse the insert.
+    for with in ["", ", small_n_threshold = 10"] {
+        run_sql(&format!(
+            "DROP INDEX IF EXISTS precision_wide_idx; \
+             CREATE INDEX precision_wide_idx ON precision_wide \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (precision = f16{with})"
+        ));
+        let error = sql_error(
+            "INSERT INTO precision_wide VALUES \
+             (101, '[0, 0, -1e5, 0]')",
+        );
+        assert_sql_error(
+            &error,
+            "22003",
+            &["component 3 = -100000", "precision = f16"],
+        );
+        assert_sql_hint(&error, "SET (precision = f32)");
+    }
     run_sql(
         "DROP INDEX precision_wide_idx; \
          INSERT INTO precision_wide VALUES (101, '[0, 0, -1e5, 0]')",

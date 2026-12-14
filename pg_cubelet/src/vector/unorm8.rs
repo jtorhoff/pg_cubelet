@@ -109,8 +109,9 @@ pub(crate) fn unorm8_cpu_rejected() -> Option<&'static str> {
     cpu::path().filter(|_| !cpu_serves())
 }
 
-/// `None` until this process first converts, which runs the check;
-/// then [`unorm8_cpu_rejected`]'s answer. It never runs the check.
+/// `None` until the check has run in this process (a conversion,
+/// [`unorm8_cpu_path`] or [`unorm8_cpu_rejected`] runs it); then
+/// the latter's answer. It never runs the check itself.
 pub(crate) fn unorm8_cpu_checked() -> Option<Option<&'static str>> {
     SERVES.get().map(|&serves| cpu::path().filter(|_| !serves))
 }

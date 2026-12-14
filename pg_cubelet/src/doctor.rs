@@ -127,8 +127,10 @@ impl Runs {
 struct CpuPath {
     what: &'static str,
     runs: Runs,
-    /// Its wider paths that disagreed with the scalar one on their
-    /// check in this process, and are not used.
+    /// Its SIMD paths that disagreed with the scalar one on their
+    /// check in this process, and are not used. A path on the
+    /// scalar code that lacks no feature and rejected one is named
+    /// by its rejection alone.
     rejected: Vec<&'static str>,
     /// The x86_64 features its narrowest SIMD path needs that this
     /// CPU lacks.
@@ -273,10 +275,13 @@ struct Needs {
 
 impl Needs {
     fn read() -> Self {
-        use crate::engine::{distance, distance::Kernel, kernel};
-        // `Kernel::ALL` is narrowest first, scalar first of all.
-        let distance =
-            Kernel::ALL.get(1).map_or(&[][..], |k| k.needs());
+        use crate::engine::{distance, kernel};
+        // Distance's narrowest SIMD path. NEON, aarch64's baseline,
+        // needs nothing.
+        #[cfg(target_arch = "x86_64")]
+        let distance = distance::Kernel::Avx2.needs();
+        #[cfg(not(target_arch = "x86_64"))]
+        let distance: &[&str] = &[];
         Needs {
             scan: kernel::needs(kernel::Isa::Avx2),
             distance,
@@ -1340,10 +1345,30 @@ mod tests {
             ),
             has(crate::vector::UNORM8_CPU_NEEDS)
         );
-        // Every name the modules export has a doctor name.
-        for f in Needs::read().checked() {
-            assert!(!f.name().is_empty());
-        }
+        // `Feature::of` panics on a name it lacks: every name the
+        // modules export has a doctor name.
+        Needs::read().checked();
+    }
+
+    /// `Feature::ALL` lists each feature once, in rank order. A new
+    /// variant fails to compile here: list it in `ALL` too, or
+    /// `cpu_paths` drops it unseen.
+    #[test]
+    fn feature_all_lists_each_feature_once() {
+        let rank = |f: Feature| match f {
+            Feature::Sse42 => 0,
+            Feature::Popcnt => 1,
+            Feature::Avx => 2,
+            Feature::Avx2 => 3,
+            Feature::Fma => 4,
+            Feature::F16c => 5,
+            Feature::Avx512f => 6,
+            Feature::Avx512bw => 7,
+            Feature::Avx512vpopcntdq => 8,
+        };
+        let ranks: Vec<usize> =
+            Feature::ALL.iter().map(|&f| rank(f)).collect();
+        assert_eq!(ranks, (0..9).collect::<Vec<_>>());
     }
 
     /// Each path the CPU falls back on warns alone, naming it and

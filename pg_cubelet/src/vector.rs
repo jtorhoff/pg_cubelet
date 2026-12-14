@@ -16,7 +16,7 @@ mod unorm8;
 pub(crate) use halves::{
     FP16, HALVES_CPU_BUILT, HALVES_CPU_NEEDS, f32_to_halves,
     halves_cpu_checked, halves_cpu_path, halves_cpu_rejected,
-    u16s_to_f32,
+    fp16s_to_f32,
 };
 pub(crate) use unorm8::{
     FP8Unit, UNORM8_CPU_BUILT, UNORM8_CPU_NEEDS, f32s_to_unorm8,

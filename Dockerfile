@@ -23,8 +23,9 @@ COPY pg_cubelet/sql /src/pg_cubelet/sql
 WORKDIR /src/pg_cubelet
 ARG TARGETARCH
 # amd64 at the generic x86-64 baseline is ~2.6x slower on the native engine's
-# Hamming scan (no POPCNT), so it is built for x86-64-v3: such an image needs a CPU from
-# about 2015 on (cubelet.doctor()'s cpu_paths names what it assumes). arm64 baseline has CNT.
+# Hamming scan (no POPCNT), so it is built for x86-64-v3: such an image needs AVX2, FMA and
+# F16C, Haswell (2013) or later, though some later low-end CPUs lack them
+# (cubelet.doctor()'s cpu_paths names what it assumes). arm64 baseline has CNT.
 RUN cargo pgrx init --pg${PG_MAJOR} "$(which pg_config)" \
     && if [ "$TARGETARCH" = amd64 ]; then export RUSTFLAGS="-C target-cpu=x86-64-v3"; fi \
     && cargo pgrx install --release --pg-config "$(which pg_config)"

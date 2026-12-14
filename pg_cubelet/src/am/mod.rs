@@ -143,6 +143,8 @@ unsafe extern "C-unwind" fn ambuild(
                 &opts,
                 checked.filter,
             );
+        // The build may have run a conversion's first check.
+        crate::engine::scan::report_rejected_paths();
         let res =
             pg_sys::palloc0(size_of::<pg_sys::IndexBuildResult>())
                 .cast::<pg_sys::IndexBuildResult>();
@@ -271,6 +273,8 @@ unsafe extern "C-unwind" fn aminsert(
             pgrx::itemptr::item_pointer_get_both(*heap_tid),
             &meta,
         );
+        // The insert may have run a conversion's first check.
+        crate::engine::scan::report_rejected_paths();
         false
     }
 }
