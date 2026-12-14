@@ -42,7 +42,10 @@ pub(crate) struct Options {
 /// rescore reads the table, so they trade the codes' and the
 /// calibration's accuracy for build memory (4, 2 or 1 bytes a
 /// component).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Ordered by strictness: each holds a subset of the rows the one
+/// before it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Precision {
     /// The column's own: `f32`s, a `halfvec`'s halves.
     F32,
@@ -67,12 +70,7 @@ impl Precision {
 
     /// `None` for a byte no build of this version writes.
     pub(crate) fn from_tag(tag: u8) -> Option<Precision> {
-        match tag {
-            0x32 => Some(Precision::F32),
-            0x16 => Some(Precision::F16),
-            0x08 => Some(Precision::F8Unit),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|p| p.tag() == tag)
     }
 
     pub(crate) const ALL: [Precision; 3] =
@@ -144,8 +142,9 @@ impl Precision {
             return;
         }
         let (range, wider) = match self {
+            Precision::F32 => return,
+            Precision::F16 => ("+-65504", Precision::F32),
             Precision::F8Unit => ("[-1, 1]", Precision::F16),
-            _ => ("+-65504", Precision::F32),
         };
         let normalize = if self == Precision::F8Unit {
             "store normalized vectors (UPDATE .. SET .. = \
@@ -870,11 +869,11 @@ mod tests {
     }
 
     /// Every precision's tag reads back as it; 0 (from before the
-    /// option) and any other byte are no precision (an insert then
-    /// checks nothing).
+    /// option, see `metapage::precision_of`) and any other byte are
+    /// none.
     #[test]
     fn precision_tags_round_trip() {
-        for p in [Precision::F32, Precision::F16, Precision::F8Unit] {
+        for p in Precision::ALL {
             assert_eq!(Precision::from_tag(p.tag()), Some(p));
         }
         assert_eq!(Precision::from_tag(0), None);

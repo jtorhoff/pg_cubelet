@@ -714,7 +714,7 @@ pub(crate) unsafe fn build_index(
                 filter_heap_attnum,
                 stats_start: INVALID_BLOCK,
                 inserted_since_build: 0,
-                precision_tag: opts.precision.tag(),
+                precision: Some(opts.precision),
             },
         );
         phases.end("write");
@@ -934,7 +934,7 @@ pub(crate) unsafe fn build_index(
                 INVALID_BLOCK
             },
             inserted_since_build: 0,
-            precision_tag: opts.precision.tag(),
+            precision: Some(opts.precision),
         },
     );
 

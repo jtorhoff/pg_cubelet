@@ -70,6 +70,21 @@ use super::{
     scan,
 };
 
+/// What an insert checks its row against: the stricter of the
+/// precision the index was built with and the reloption, which the
+/// next rebuild (REINDEX, VACUUM FULL, CLUSTER, or the
+/// `auto_maintain` worker's) uses. A row either refuses is refused
+/// now, flat or not, so that rebuild never meets a row inserted
+/// since; rows already in the table when the reloption was set are
+/// not checked.
+fn checked_precision(
+    idx: Index,
+    meta: &MetaPage,
+) -> Precision {
+    let built = meta.precision.unwrap_or(Precision::F32);
+    built.max(super::options::effective(idx).precision)
+}
+
 /// `aminsert` (module docs). `decode` reads the row's vector and
 /// filter value, once: a flat index calls it only below `f32`, to
 /// check the row, so at `f32` a flat insert never detoasts.
@@ -81,12 +96,8 @@ pub(crate) fn insert_row(
     meta: &MetaPage,
 ) {
     scan::report_rejected_paths();
-    let precision = Precision::from_tag(meta.precision_tag)
-        .unwrap_or(Precision::F32);
+    let precision = checked_precision(idx, meta);
     if meta.is_flat {
-        // A row the index's precision cannot hold would fail its
-        // next rebuild (REINDEX, VACUUM FULL, CLUSTER): refused
-        // now, flat or not.
         if precision != Precision::F32 {
             check_vector(idx, &decode().0, precision);
         }
