@@ -14,6 +14,7 @@ mod gucs;
 mod maintain;
 mod opclass;
 mod pg;
+mod top_level;
 mod vector;
 mod worker;
 
@@ -306,10 +307,9 @@ mod cubelet {
     /// Schedules `idx` (a pg_cubelet index) for worker-driven
     /// maintenance: with `cubelet.auto_maintain` on, the background
     /// worker REINDEXes it once `cubelet.index_drift(idx)`'s
-    /// `drift_fraction` reaches `drift_threshold`. A plain, blocking
-    /// `REINDEX INDEX`, so run it in a maintenance window. Re-running
-    /// it updates the threshold and clears any park (see
-    /// `maintain`).
+    /// `drift_fraction` reaches `drift_threshold`: `CONCURRENTLY`
+    /// unless `cubelet.maintain_concurrently` is off. Re-running it
+    /// updates the threshold and clears any park (see `maintain`).
     #[pg_extern]
     fn schedule_maintenance(
         idx: PgRelation,

@@ -595,3 +595,200 @@ fn a_listless_flat_index_counts_its_inserts() {
         "{error:?}"
     );
 }
+
+/// A scratch database with `ric_idx`, a cubelet index on a
+/// 1,000-row table `ric` that 200 more rows drifted past its
+/// schedule's 0.05, and the worker's maintenance on; returns the
+/// conninfo and the index oid.
+fn drifted_schedule(db: &str) -> (String, i64) {
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "ric", 1_000);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX ric_idx ON ric USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..4 {
+        dblink_exec(
+            &conninfo,
+            &insert_batch_sql("ric", 1_000, batch),
+        );
+    }
+    dblink_exec(
+        &conninfo,
+        "DO $d$ BEGIN PERFORM \
+         cubelet.schedule_maintenance('ric_idx', 0.05); END $d$",
+    );
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = on"
+        ),
+    );
+    let oid =
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+    (conninfo, oid)
+}
+
+/// The worker round of `db`, started; its pid.
+fn start_round(
+    db: &str
+) -> (pgrx::bgworkers::DynamicBackgroundWorker, i32) {
+    let dboid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT oid FROM pg_database WHERE datname = $1",
+        &[db.into()],
+    )
+    .expect("the database oid")
+    .unwrap();
+    let worker = crate::worker::start_test_round(dboid);
+    let pid = worker.wait_for_startup().expect("the round started");
+    (worker, pid)
+}
+
+#[pg_test]
+fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
+    let db = "cubelet_worker_ric";
+    let (conninfo, before) = drifted_schedule(db);
+    // A twin leaves the copy ambiguous to the REINDEX trigger: the
+    // worker, which knows what it rebuilt, moves the schedule.
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX ric_twin ON ric USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+
+    let after =
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+    assert_ne!(after, before, "rebuilt as a copy: concurrently");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = 'ric_idx'::REGCLASS AND attempts = 0 AND \
+             last_maintained_at IS NOT NULL"
+        ),
+        1,
+        "the schedule moved to the copy, the rebuild recorded"
+    );
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT inserted_since_build FROM \
+             cubelet.index_drift('ric_idx')"
+        ),
+        0,
+        "the copy counts no drift"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+#[pg_test]
+fn a_failed_worker_rebuild_drops_its_copy() {
+    let db = "cubelet_worker_ric_fail";
+    let (conninfo, before) = drifted_schedule(db);
+    // An older snapshot holds the rebuild in its last wait, its
+    // copy built, until it is cancelled there.
+    Spi::run(&format!(
+        "SELECT dblink_connect('ric_hold', '{conninfo}')"
+    ))
+    .expect("connect the holder");
+    for sql in [
+        "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        "DO $d$ BEGIN PERFORM 1; END $d$",
+    ] {
+        Spi::run(&format!(
+            "SELECT dblink_exec('ric_hold', $q${sql}$q$)"
+        ))
+        .expect("the holder's snapshot");
+    }
+    let (worker, pid) = start_round(db);
+    let waiting = format!(
+        "SELECT count(*) FROM pg_stat_progress_create_index WHERE \
+         pid = {pid} AND phase = 'waiting for old snapshots'"
+    );
+    let mut reached = false;
+    for _ in 0..6_000 {
+        if dblink_i64(&conninfo, &waiting) > 0 {
+            reached = true;
+            break;
+        }
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    assert!(reached, "the rebuild never waited for the snapshot");
+    Spi::run(&format!("SELECT pg_cancel_backend({pid})"))
+        .expect("cancel the rebuild");
+    Spi::run(
+        "SELECT dblink_exec('ric_hold', 'COMMIT'), \
+         dblink_disconnect('ric_hold')",
+    )
+    .expect("release the holder");
+    worker.wait_for_shutdown().expect("the round ended");
+
+    assert_eq!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "the index was not replaced"
+    );
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM pg_index WHERE indrelid = \
+             'ric'::REGCLASS"
+        ),
+        1,
+        "the unfinished copy was dropped"
+    );
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             attempts = 1 AND last_error LIKE '%canceling statement%'"
+        ),
+        1,
+        "the failure was recorded"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+#[pg_test]
+fn with_maintain_concurrently_off_the_worker_reindexes_in_place() {
+    let db = "cubelet_worker_ri";
+    let (conninfo, before) = drifted_schedule(db);
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.maintain_concurrently = \
+             off"
+        ),
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+
+    assert_eq!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "a plain REINDEX keeps the index"
+    );
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = 'ric_idx'::REGCLASS AND attempts = 0 AND \
+             last_maintained_at IS NOT NULL"
+        ),
+        1,
+        "the rebuild recorded"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}

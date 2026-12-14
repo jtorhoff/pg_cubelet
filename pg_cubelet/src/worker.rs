@@ -627,6 +627,33 @@ fn pause(duration: Duration) -> bool {
     true
 }
 
+/// One round, `None` if the guard skipped it. Concurrent rebuilds
+/// (`cubelet.maintain_concurrently`) run after its transaction.
+fn round(version_guard: &mut VersionGuard) -> Option<u32> {
+    let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
+    if !concurrently {
+        return BackgroundWorker::transaction(
+            std::panic::AssertUnwindSafe(|| {
+                guarded(
+                    version_guard,
+                    env!("CARGO_PKG_VERSION"),
+                    crate::maintain::run_round,
+                )
+            }),
+        );
+    }
+    let due = BackgroundWorker::transaction(
+        std::panic::AssertUnwindSafe(|| {
+            guarded(
+                version_guard,
+                env!("CARGO_PKG_VERSION"),
+                crate::maintain::due_round,
+            )
+        }),
+    )?;
+    Some(crate::maintain::rebuild_all(due))
+}
+
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
@@ -668,15 +695,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
 
         // Guard first: a skipped round is not idle, so the worker
         // stays up and resumes once the versions agree.
-        let reindexed = BackgroundWorker::transaction(
-            std::panic::AssertUnwindSafe(|| {
-                guarded(
-                    &mut version_guard,
-                    env!("CARGO_PKG_VERSION"),
-                    crate::maintain::run_round,
-                )
-            }),
-        );
+        let reindexed = round(&mut version_guard);
         if let Some(reindexed) = reindexed {
             idle_rounds = if reindexed > 0 {
                 0
@@ -691,6 +710,41 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
             break;
         }
     }
+}
+
+/// One round in database `arg`, then exit: runs the worker's round,
+/// concurrent rebuilds included, while the test cluster keeps the
+/// launcher off ([`start_test_round`]).
+#[cfg(feature = "pg_test")]
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_cubelet_test_round_main(
+    arg: pg_sys::Datum
+) {
+    let dboid = pg_sys::Oid::from(arg.value() as u32);
+    BackgroundWorker::attach_signal_handlers(
+        SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
+    );
+    BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
+    let _ = round(&mut VersionGuard::new());
+}
+
+/// Starts [`pg_cubelet_test_round_main`] in `dboid`, reporting to
+/// this backend.
+#[cfg(feature = "pg_test")]
+pub(crate) fn start_test_round(
+    dboid: pg_sys::Oid
+) -> DynamicBackgroundWorker {
+    BackgroundWorkerBuilder::new("pg_cubelet test round")
+        .set_function("pg_cubelet_test_round_main")
+        .set_library("pg_cubelet")
+        .enable_spi_access()
+        .set_restart_time(None)
+        .set_argument(Some(pg_sys::Datum::from(dboid)))
+        // SAFETY: a backend global, set at startup.
+        .set_notify_pid(unsafe { pg_sys::MyProcPid })
+        .load_dynamic()
+        .expect("pg_cubelet: no slot for the test round's worker")
 }
 
 #[cfg(test)]

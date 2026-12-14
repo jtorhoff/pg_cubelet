@@ -1,12 +1,14 @@
 //! Index maintenance: reading an index's state ([`inspect`]),
 //! rebuilding indexes of an older format ([`reindex`]) and the
 //! worker-driven schedule ([`schedule`]), an opt-in, threshold-gated
-//! `REINDEX INDEX`: blocking, as it runs in a function, where
-//! `REINDEX CONCURRENTLY` cannot.
+//! `REINDEX INDEX`.
 //!
 //! ## Schedule
-//! `cubelet.index_maintenance` is keyed by the index oid; the worker
-//! calls [`run_round`] once per round.
+//! `cubelet.index_maintenance` is keyed by the index oid. Each round
+//! the worker calls [`due_round`] and rebuilds what it returns
+//! `CONCURRENTLY` ([`concurrent`]); with
+//! `cubelet.maintain_concurrently` off it calls [`run_round`], whose
+//! REINDEX runs in a function, so it blocks writes.
 //!
 //! ## Drift
 //! [`index_drift`] works on any pg_cubelet index:
@@ -23,6 +25,8 @@
 //! plpgsql `EXCEPTION` block is a subtransaction: a Rust-level
 //! `PgTryBuilder` catch would leave the round's transaction unusable
 //! for its own bookkeeping (see `error_of` in `tests/support.rs`).
+//! A concurrent rebuild runs in transactions of its own, so its
+//! failure is recorded in the next one.
 //! `cubelet.maintenance_max_attempts` consecutive failures park the
 //! schedule; `schedule_maintenance` again unparks it. A schedule
 //! whose index is gone is purged with a WARNING.
@@ -30,15 +34,20 @@
 #![forbid(unsafe_code)]
 
 mod carry;
+mod concurrent;
 mod inspect;
 pub(crate) mod reindex;
 mod schedule;
 
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
+    concurrent::rebuild_all,
     inspect::{index_calibration, index_drift, index_format},
     reindex::reindex_native_indexes,
-    schedule::{maintenance_status, run_round, schedule_maintenance},
+    schedule::{
+        due_round, maintenance_status, run_round,
+        schedule_maintenance,
+    },
 };
 
 use pgrx::{PgRelation, prelude::*};
