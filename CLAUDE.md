@@ -40,7 +40,7 @@ requirements: fix a warning, don't `allow` it.
 
 CI required checks: `pgrx-tests-pg19`, `docker-pg19`, `lint`.
 Main requires green CI; don't merge red.
-Before opening a PR you **must** run `/review` locally on the branch and fix what it finds.
+Before opening a PR you **must** run `/cubelet-pr-review` locally on the branch and fix what it finds.
 
 Diagnosing an install: `SELECT * FROM cubelet.doctor()` lists version, preload, pgvector, operator
 classes, indexes this build cannot read, the worker and parked maintenance as `ok`/`warn`/`fail` with a

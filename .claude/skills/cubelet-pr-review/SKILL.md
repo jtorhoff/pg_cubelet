@@ -1,5 +1,5 @@
 ---
-name: review
+name: cubelet-pr-review
 description: "Review this branch's changes with specialized agents before a PR"
 argument-hint: "[code|errors|tests|comments|types|simplify]"
 license: "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0). Copyright Anthropic, PBC; modified for pg_cubelet."
