@@ -58,8 +58,10 @@ fn precision_is_stored_in_the_metapage() {
              cubelet (embedding vector_cosine_ops) {with}"
         ));
         assert_eq!(
-            index_meta("precision_tag_idx").precision_tag,
-            tag,
+            index_meta("precision_tag_idx")
+                .precision
+                .map(|p| p.tag()),
+            Some(tag),
             "{with}"
         );
         let shown = Spi::get_one::<String>(
@@ -172,6 +174,119 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
         "ALTER INDEX public.precision_range_ok SET (precision = \
          f16); REINDEX INDEX public.precision_range_ok",
     );
+}
+
+/// An insert is checked against the precision the index was built
+/// with and the reloption, which the next rebuild uses: a narrowed
+/// index refuses the row before its REINDEX, a widened one until
+/// it, with a HINT naming the REINDEX unless the reloption refuses
+/// the row too.
+#[pg_test]
+fn inserts_check_the_stricter_of_built_and_set_precision() {
+    install_am_opclasses();
+    unit_table("precision_set", 4, 20);
+    let insert = |row: &str| {
+        sql_error(&format!(
+            "INSERT INTO precision_set VALUES (100, '{row}')"
+        ))
+    };
+    // Flat (20 rows) and clustered alike.
+    for with in ["", "small_n_threshold = 10"] {
+        let with = if with.is_empty() {
+            String::new()
+        } else {
+            format!("WITH ({with})")
+        };
+        run_sql(&format!(
+            "DROP INDEX IF EXISTS precision_set_idx; \
+             CREATE INDEX precision_set_idx ON precision_set \
+             USING cubelet (embedding vector_l2_ops) {with}"
+        ));
+        run_sql(
+            "ALTER INDEX precision_set_idx SET (precision = f8unit)",
+        );
+        let error = insert("[0, 1.5, 0, 0]");
+        assert_sql_error(
+            &error,
+            "22003",
+            &["the inserted vector", "precision = f8unit"],
+        );
+        assert_sql_hint(&error, "SET (precision = f16)");
+        // Built f8unit, set f16: a row f16 refuses names it.
+        run_sql(
+            "REINDEX INDEX precision_set_idx; \
+             ALTER INDEX precision_set_idx SET (precision = f16)",
+        );
+        let error = insert("[0, 7e4, 0, 0]");
+        assert_sql_error(&error, "22003", &["precision = f16"]);
+        assert_sql_hint(&error, "SET (precision = f32)");
+        // One only the built f8unit refuses: the REINDEX lifts it.
+        let error = insert("[0, 1.5, 0, 0]");
+        assert_sql_error(
+            &error,
+            "22003",
+            &[
+                "precision = f8unit",
+                "as built (precision = f16 applies at the next \
+                 rebuild)",
+            ],
+        );
+        assert_sql_hint(
+            &error,
+            "REINDEX INDEX public.precision_set_idx",
+        );
+        let hint = error.hint.as_deref().unwrap_or_default();
+        assert!(!hint.contains("SET (precision"), "{error:?}");
+        run_sql(
+            "REINDEX INDEX precision_set_idx; \
+             INSERT INTO precision_set VALUES \
+             (100, '[0, 1.5, 0, 0]'); \
+             DELETE FROM precision_set WHERE id = 100",
+        );
+    }
+}
+
+/// A precision byte of 0, from a build before the option, is an
+/// `f32` index: no row is refused, and `build_precision` is NULL.
+/// Any byte no build writes is a corrupt index, at insert too,
+/// not an `f32` one that checks nothing.
+#[pg_test]
+fn a_precision_byte_of_zero_is_from_before_the_option() {
+    install_am_opclasses();
+    unit_table("precision_zero", 4, 20);
+    run_sql(
+        "CREATE INDEX precision_zero_idx ON precision_zero USING \
+         cubelet (embedding vector_l2_ops) WITH \
+         (small_n_threshold = 10)",
+    );
+    let write = |tag: u8| {
+        let oid = Spi::get_one::<pg_sys::Oid>(
+            "SELECT 'precision_zero_idx'::REGCLASS::OID",
+        )
+        .expect("index oid query")
+        .expect("index oid not null");
+        let open = open_index_oid(oid);
+        crate::engine::metapage::test_write_precision(
+            open.index(),
+            tag,
+        );
+    };
+    write(0);
+    assert_eq!(index_meta("precision_zero_idx").precision, None);
+    let shown = Spi::get_one::<String>(
+        "SELECT build_precision FROM \
+         cubelet.index_calibration('precision_zero_idx')",
+    )
+    .expect("index_calibration");
+    assert_eq!(shown, None);
+    run_sql(
+        "INSERT INTO precision_zero VALUES (100, '[0, 1.5, 0, 0]')",
+    );
+    write(0x64);
+    let error = sql_error(
+        "INSERT INTO precision_zero VALUES (101, '[0, 1.5, 0, 0]')",
+    );
+    assert_sql_error(&error, "XX002", &["unknown precision tag"]);
 }
 
 /// f16 holds +-65504: past it a half is infinite, and the row is

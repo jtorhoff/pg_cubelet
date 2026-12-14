@@ -323,6 +323,21 @@ fn a_corrupt_calibration_is_refused_and_every_calibration_this_build_writes_pass
     }
 }
 
+/// 0 is an index from before the option, every tag a build writes
+/// is its precision, and any other byte is refused.
+#[test]
+fn the_precision_byte_is_zero_or_a_tag_a_build_writes() {
+    assert_eq!(precision_of(0), Ok(None));
+    for p in Precision::ALL {
+        assert_eq!(precision_of(p.tag()), Ok(Some(p)));
+    }
+    for tag in (1..=u8::MAX)
+        .filter(|&t| Precision::ALL.iter().all(|p| p.tag() != t))
+    {
+        assert_eq!(precision_of(tag), Err(tag));
+    }
+}
+
 pub(super) fn meta(
     format: u32,
     dim: u32,
@@ -360,7 +375,7 @@ pub(super) fn meta(
         filter_heap_attnum: 0,
         stats_start: INVALID_BLOCK,
         inserted_since_build: 0,
-        precision_tag: 0x32,
+        precision: Some(Precision::F32),
     }
 }
 

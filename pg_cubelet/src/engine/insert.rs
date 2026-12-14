@@ -73,6 +73,21 @@ use super::{
     scan,
 };
 
+/// What an insert checks its row against: `(built, set)`, the
+/// precision the index was built with and the reloption, which the
+/// next rebuild (REINDEX, VACUUM FULL, CLUSTER, or the
+/// `auto_maintain` worker's) uses. A row either refuses is refused
+/// now, flat or not, so that rebuild never meets a row inserted
+/// since; rows already in the table when the reloption was set are
+/// not checked.
+fn checked_precision(
+    idx: Index,
+    meta: &MetaPage,
+) -> (Precision, Precision) {
+    let built = meta.precision.unwrap_or(Precision::F32);
+    (built, super::options::precision(idx))
+}
+
 /// `aminsert` (module docs). `decode` reads the row's vector and
 /// filter value, once: the listless reset image calls it only below
 /// `f32`, to check the row, so there an `f32` insert never detoasts.
@@ -84,13 +99,9 @@ pub(crate) fn insert_row(
     meta: &MetaPage,
 ) {
     scan::report_rejected_paths();
-    let precision = Precision::from_tag(meta.precision_tag)
-        .unwrap_or(Precision::F32);
+    let precision = checked_precision(idx, meta);
     if meta.is_flat && meta.n_lists == 0 {
-        // A row the index's precision cannot hold would fail its
-        // next rebuild (REINDEX, VACUUM FULL, CLUSTER): refused
-        // now, flat or not.
-        if precision != Precision::F32 {
+        if precision.0.max(precision.1) != Precision::F32 {
             check_vector(idx, &decode().0, precision);
         }
         // A listless flat insert is the counter bump alone.
@@ -191,12 +202,14 @@ pub(crate) fn insert_row(
 }
 
 /// Refuses `vector` if a component is not finite (no build can
-/// encode it), then if `precision` cannot hold it
-/// ([`Precision::check_row`]).
+/// encode it), then if either of `(built, set)` cannot hold it
+/// ([`Precision::check_row`]): the reloption first, whose rebuild
+/// would refuse it too, then a stricter built precision, which the
+/// pending REINDEX lifts.
 fn check_vector(
     idx: Index,
     vector: &[f32],
-    precision: Precision,
+    (built, set): (Precision, Precision),
 ) {
     if let Some(at) = first_non_finite(vector) {
         crate::errors::bad_data(format!(
@@ -210,11 +223,11 @@ fn check_vector(
         )
         .raise();
     }
-    precision.check_row(
-        vector,
-        || "the inserted vector".to_string(),
-        idx,
-    );
+    let what = || "the inserted vector".to_string();
+    set.check_row(vector, what, idx, None);
+    if built > set {
+        built.check_row(vector, what, idx, Some(set));
+    }
 }
 
 /// Bumps `inserted_since_build` in its own one-page record and
