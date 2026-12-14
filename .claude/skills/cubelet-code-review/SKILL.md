@@ -1,6 +1,6 @@
 ---
 name: cubelet-code-review
-description: "Review this branch's changes with specialized agents before a PR"
+description: "Review this branch's changes with specialized agents before a PR. Use when asked to review the branch, the diff or the changes, or to run a PR review, code review or pre-PR review (e.g. \"run pr review\", \"review my changes\", \"review before the PR\"), and before opening a PR, as CLAUDE.md requires."
 argument-hint: "[code|errors|tests|comments|types|simplify]"
 license: "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0). Copyright Anthropic, PBC; modified for pg_cubelet."
 allowed-tools: ["Bash", "Glob", "Grep", "Read", "Agent"]
