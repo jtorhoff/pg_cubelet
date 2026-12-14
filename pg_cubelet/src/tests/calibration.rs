@@ -954,11 +954,13 @@ fn native_calib_sample_recall_is_the_recall_of_a_real_scan_of_the_same_rows()
 fn native_calib_reports_a_target_the_pinned_pool_cannot_reach() {
     rq_table("calib_hard", 32, "");
     rq_load("calib_hard", 1, &calib_uniform(0x8D, 5_000, 32), None);
+    // Seed-dependent: the seed picks centroids under which pool 100
+    // misses 0.999; under others it reaches it.
     let (_, notices) = capture_notices(|| {
         Spi::run(
             "CREATE INDEX calib_hard_idx ON calib_hard USING \
              cubelet (embedding vector_l2_ops) WITH \
-             (small_n_threshold = 100, seed = 4, rescore_multiplier \
+             (small_n_threshold = 100, seed = 7, rescore_multiplier \
              = 1, target_recall = 0.999)",
         )
         .expect("create index");

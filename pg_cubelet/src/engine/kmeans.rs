@@ -294,37 +294,26 @@ fn normalize_in_place(v: &mut [f32]) {
 }
 
 /// The rows k-means trains on (at most [`MAX_SAMPLE_SIZE`] of
-/// `rows`, without replacement by a partial Fisher-Yates over row
-/// numbers), and the generator [`KMeans::train_sample`] goes on with.
+/// `rows`, distinct, drawn by [`SplitMix64::distinct`] in memory
+/// proportional to the sample), and the generator
+/// [`KMeans::train_sample`] goes on with. Shuffled: initialization
+/// takes the first `n_lists`, which must be a uniform subset, not
+/// the lowest row numbers.
 pub(crate) fn draw_sample(
     rows: usize,
     seed: u64,
 ) -> (Vec<usize>, SplitMix64) {
-    let sample_size = rows.min(MAX_SAMPLE_SIZE);
-    let mut indices: Vec<usize> = (0..rows).collect();
     // `for_domain`: the seed is shared with the rotation, which must
     // not draw the same sequence (`rng::domain`).
     let mut rng =
         SplitMix64::for_domain(seed, super::rng::domain::KMEANS);
-    partial_shuffle(&mut indices, sample_size, &mut rng);
-    indices.truncate(sample_size);
-    (indices, rng)
-}
-
-/// Shuffles only enough of `indices` (partial Fisher–Yates) that the
-/// first `k` are a uniform random `k`-subset: `k` is far smaller than
-/// the table.
-fn partial_shuffle(
-    indices: &mut [usize],
-    k: usize,
-    rng: &mut SplitMix64,
-) {
-    let n = indices.len();
-    let k = k.min(n);
-    for i in 0..k {
-        let j = i + rng.next_bounded((n - i) as u32) as usize;
-        indices.swap(i, j);
-    }
+    let mut sample: Vec<usize> = rng
+        .distinct(rows, MAX_SAMPLE_SIZE)
+        .into_iter()
+        .map(|r| r as usize)
+        .collect();
+    rng.shuffle(&mut sample);
+    (sample, rng)
 }
 
 /// What [`nearest_rows`] needs of the centroids besides
@@ -685,10 +674,13 @@ mod tests {
         assert_eq!(default_n_lists(2), 2); // ceil(sqrt(2)) = 2
     }
 
+    /// Seed-dependent: random initialization can put two centroids
+    /// in one cluster, which Lloyd's iterations need not undo. The
+    /// seed picks a run that doesn't.
     #[test]
     fn recovers_well_separated_clusters() {
         let data = make_clustered_data(1);
-        let km = KMeans::train(&data, 2, 4, Metric::L2, 7, 0);
+        let km = KMeans::train(&data, 2, 4, Metric::L2, 1, 0);
         assert_eq!(km.centroids.len(), 4);
 
         // Each trained centroid lands near exactly one of the four
@@ -989,6 +981,55 @@ mod tests {
             let mut alone = [0];
             km.assign_rows(&[row], Metric::L2, &mut alone);
             assert_eq!(alone[0], together[i], "row {i}");
+        }
+    }
+
+    /// `u32::MAX` rows, the most a native index holds (`build.rs`):
+    /// a permutation of their row numbers would take 34 GB.
+    #[test]
+    fn sample_of_the_largest_table_takes_memory_in_its_size() {
+        let rows = u32::MAX as usize;
+        let (sample, _) = draw_sample(rows, 3);
+        assert_eq!(sample.len(), MAX_SAMPLE_SIZE);
+        assert!(sample.iter().all(|&r| r < rows));
+        let mut sorted = sample.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), MAX_SAMPLE_SIZE, "distinct");
+    }
+
+    /// Initialization takes the sample's first rows: each row must
+    /// lead it equally often, not the lowest row numbers.
+    #[test]
+    fn every_row_leads_the_sample_equally_often() {
+        const ROWS: usize = 10;
+        const SEEDS: u64 = 20_000;
+        let mut first = [0u32; ROWS];
+        for seed in 0..SEEDS {
+            first[draw_sample(ROWS, seed).0[0]] += 1;
+        }
+        // Expected 2000 each, standard deviation ~42.
+        let expected = (SEEDS / ROWS as u64) as u32;
+        for (row, &n) in first.iter().enumerate() {
+            assert!(
+                n.abs_diff(expected) < 250,
+                "row {row} led {n} of {SEEDS} samples"
+            );
+        }
+        let (sample, _) = draw_sample(MAX_SAMPLE_SIZE * 2, 1);
+        assert!(
+            !sample.is_sorted(),
+            "the sample is drawn ascending and must be shuffled"
+        );
+    }
+
+    /// Up to `MAX_SAMPLE_SIZE` rows the sample is every row.
+    #[test]
+    fn a_small_table_is_sampled_whole() {
+        for rows in [0, 1, 2, 1_000, MAX_SAMPLE_SIZE] {
+            let (mut sample, _) = draw_sample(rows, 9);
+            sample.sort_unstable();
+            assert_eq!(sample, (0..rows).collect::<Vec<_>>());
         }
     }
 

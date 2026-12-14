@@ -16,9 +16,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::BTreeSet, ops::ControlFlow, sync::OnceLock, thread,
-};
+use std::{ops::ControlFlow, sync::OnceLock, thread};
 
 use super::{
     blockscan::nan_last,
@@ -214,23 +212,14 @@ pub(crate) fn query_sample_size(rows: usize) -> usize {
     MAX_SAMPLES.min(budget_samples(rows)).max(MIN_SAMPLES)
 }
 
-/// Floyd's algorithm: `count` distinct rows without building a
-/// permutation of the table.
+/// `count` distinct rows, ascending ([`SplitMix64::distinct`]).
 pub(crate) fn sample_rows(
     rows: usize,
     count: usize,
     seed: u64,
 ) -> Vec<u32> {
-    let count = count.min(rows);
-    let mut rng = SplitMix64::for_domain(seed, domain::CALIBRATION);
-    let mut chosen = BTreeSet::new();
-    for j in rows - count..rows {
-        let t = rng.next_bounded(j as u32 + 1);
-        if !chosen.insert(t) {
-            chosen.insert(j as u32);
-        }
-    }
-    chosen.into_iter().collect()
+    SplitMix64::for_domain(seed, domain::CALIBRATION)
+        .distinct(rows, count)
 }
 
 pub(crate) fn nprobe_levels(n_lists: usize) -> Vec<u32> {
