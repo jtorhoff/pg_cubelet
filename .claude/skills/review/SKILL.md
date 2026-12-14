@@ -1,0 +1,50 @@
+---
+name: review
+description: "Review this branch's changes with specialized agents before a PR"
+argument-hint: "[code|errors|tests|comments|types|simplify|all]"
+license: "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0). Copyright Anthropic, PBC; modified for pg_cubelet."
+allowed-tools: ["Bash", "Glob", "Grep", "Read", "Agent"]
+---
+
+# Review
+
+Aspects requested: "$ARGUMENTS" (empty = every applicable one but
+`simplify`).
+
+1. **Scope, once.** Run
+   `git diff --stat $(git merge-base origin/main HEAD)` and
+   `git status --short`. That is the scope: committed, uncommitted and
+   untracked changes against main. Stop if it is empty.
+
+2. **Pick agents** from what the diff touches:
+
+   | aspect   | agent                 | run when                                   |
+   |----------|-----------------------|--------------------------------------------|
+   | code     | code-reviewer         | always                                     |
+   | errors   | silent-failure-hunter | error paths, `SqlError`, `Result`, fallbacks change |
+   | tests    | pr-test-analyzer      | behavior changes (with or without tests)   |
+   | comments | comment-analyzer      | comments or docs added/changed             |
+   | types    | type-design-analyzer  | a `struct`/`enum`/`trait` is added or reshaped |
+   | simplify | code-simplifier       | only when asked; it edits code             |
+
+   Skip an aspect whose trigger is absent and say so in one line.
+
+3. **Launch the picked agents in parallel**, in one message. Give each
+   the merge-base sha, the file list from step 1 and one line on what
+   the change does. Tell it to read the diff and only the code it
+   needs around it, not whole files.
+
+4. **Merge the findings.** Drop duplicates and anything you can refute
+   from the code. Report:
+
+   ```markdown
+   ## Must fix
+   - file:line: issue (agent). Fix: ...
+   ## Should fix
+   - ...
+   ## Skipped aspects
+   - types: no new types
+   ```
+
+   No strengths section, no restating the diff. "No findings" is a valid
+   report.
