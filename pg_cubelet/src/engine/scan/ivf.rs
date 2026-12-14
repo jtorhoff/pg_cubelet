@@ -178,30 +178,48 @@ pub(crate) fn kernel_for_scan() -> Kernel {
 
 /// Logs once per backend any SIMD path that failed its check
 /// against the scalar one (none on healthy hardware). Index scans,
-/// IVF builds (calibration) and inserts call it. Main thread only
+/// IVF builds (calibration) and inserts call it. A conversion
+/// (f16, f8unit) checks itself on its first use and is not checked
+/// here: most backends never convert, and one that does is
+/// reported by the first call after it. Main thread only
 /// (`pgrx::log!`).
 pub(crate) fn report_rejected_paths() {
-    static REPORTED: AtomicBool = AtomicBool::new(false);
-    // A plain load on the insert path once reported.
-    if REPORTED.load(Ordering::Relaxed) {
-        return;
+    static KERNELS: AtomicBool = AtomicBool::new(false);
+    static F16: AtomicBool = AtomicBool::new(false);
+    static F8UNIT: AtomicBool = AtomicBool::new(false);
+    type Checked = fn() -> Option<Option<&'static str>>;
+    let conversions: [(&AtomicBool, &str, Checked); 2] = [
+        (&F16, "f16 conversion", crate::vector::halves_cpu_checked),
+        (
+            &F8UNIT,
+            "f8unit conversion",
+            crate::vector::unorm8_cpu_checked,
+        ),
+    ];
+    let mut rejected = Vec::new();
+    // Plain loads on the insert path once all are reported.
+    if !KERNELS.load(Ordering::Relaxed) {
+        // Run the checks before taking the flag: one that panics
+        // leaves it for the next call.
+        let scan =
+            kernel::rejected().iter().map(|i| ("scan", i.name()));
+        let distance = crate::engine::distance::Kernel::rejected()
+            .iter()
+            .map(|k| ("distance", k.name()));
+        let found: Vec<_> = scan.chain(distance).collect();
+        if !KERNELS.swap(true, Ordering::Relaxed) {
+            rejected.extend(found);
+        }
     }
-    // Run the checks before taking the flag: one that panics leaves
-    // it for the next call.
-    let scan = kernel::rejected().iter().map(|i| ("scan", i.name()));
-    let distance = crate::engine::distance::Kernel::rejected()
-        .iter()
-        .map(|k| ("distance", k.name()));
-    let conversions = [
-        ("f16 conversion", crate::vector::halves_cpu_rejected()),
-        ("f8unit conversion", crate::vector::unorm8_cpu_rejected()),
-    ]
-    .into_iter()
-    .filter_map(|(what, name)| Some((what, name?)));
-    let rejected: Vec<_> =
-        scan.chain(distance).chain(conversions).collect();
-    if REPORTED.swap(true, Ordering::Relaxed) {
-        return;
+    for (reported, what, checked) in conversions {
+        if reported.load(Ordering::Relaxed) {
+            continue;
+        }
+        if let Some(name) = checked()
+            && !reported.swap(true, Ordering::Relaxed)
+        {
+            rejected.extend(name.map(|name| (what, name)));
+        }
     }
     for line in rejection_lines(&rejected) {
         pgrx::log!("{line}");

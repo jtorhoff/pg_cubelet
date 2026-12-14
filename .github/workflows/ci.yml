@@ -129,6 +129,11 @@ jobs:
         working-directory: pg_cubelet
         run: cargo pgrx test pg${{ matrix.pg }} --profile ci-test
 
+      # The #[ignore]d dblink tests commit into the shared test database, so they run alone, after the suite.
+      - name: cargo pgrx test (dblink)
+        working-directory: pg_cubelet
+        run: cargo pgrx test pg${{ matrix.pg }} --profile ci-test -- --ignored --test-threads=1
+
   # Builds the Dockerfile for Postgres 19 and smoke-tests the image (scripts/docker-smoke.sh).
   docker-pg19:
     runs-on: ubuntu-latest

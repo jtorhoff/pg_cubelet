@@ -108,6 +108,12 @@ pub(crate) fn halves_cpu_rejected() -> Option<&'static str> {
     cpu::path().filter(|_| !cpu_serves())
 }
 
+/// `None` until this process first converts, which runs the check;
+/// then [`halves_cpu_rejected`]'s answer. It never runs the check.
+pub(crate) fn halves_cpu_checked() -> Option<Option<&'static str>> {
+    SERVES.get().map(|&serves| cpu::path().filter(|_| !serves))
+}
+
 /// Whether this build has a CPU conversion for this CPU family (the
 /// CPU may still lack its features).
 pub(crate) const HALVES_CPU_BUILT: bool = cpu::BUILT;
@@ -117,11 +123,13 @@ pub(crate) const HALVES_CPU_BUILT: bool = cpu::BUILT;
 /// [`cpu`]'s check.
 pub(crate) const HALVES_CPU_NEEDS: &[&str] = &["avx", "f16c"];
 
+/// [`cpu_serves`], once resolved.
+static SERVES: OnceLock<bool> = OnceLock::new();
+
 /// Whether the CPU's conversion serves, resolved once per process:
 /// the CPU has it and it gave the scalar code's values on every
 /// finite half and back.
 fn cpu_serves() -> bool {
-    static SERVES: OnceLock<bool> = OnceLock::new();
     *SERVES.get_or_init(|| {
         cpu::path().is_some() && cpu_agrees_with_scalar()
     })
@@ -518,6 +526,7 @@ mod tests {
         assert!(cpu_agrees_with_scalar() || cpu::path().is_none());
         assert_eq!(cpu_serves(), cpu::path().is_some());
         assert_eq!(halves_cpu_rejected(), None);
+        assert_eq!(halves_cpu_checked(), Some(None));
     }
 
     /// On CI the CPU path must run, so the tests compare it, not

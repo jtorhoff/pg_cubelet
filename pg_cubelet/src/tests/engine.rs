@@ -651,8 +651,8 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
 /// `#[ignore]`d: `dblink` commits `CREATE EXTENSION vector` and the
 /// table into the shared test database. Run alone with `cargo pgrx
 /// test pg19 am_vacuum_after_tail_delete_keeps_scans_working --
-/// --ignored --test-threads=1`; the synthetic sweep test above always
-/// runs.
+/// --ignored --test-threads=1`, as CI's dblink step runs it; the
+/// synthetic sweep test above runs in the suite.
 #[pg_test]
 #[ignore = "dblink's CREATE EXTENSION vector and its table genuinely \
             commit, staying in the shared test database for the rest \

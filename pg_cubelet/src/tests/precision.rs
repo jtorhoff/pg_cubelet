@@ -743,7 +743,7 @@ fn the_precision_hint_fits_the_statement() {
 /// so `dblink` commits `CREATE EXTENSION vector` and the table into
 /// the shared test database. Run alone with `cargo pgrx test pg19
 /// a_serializable_rounded_build_locks_the_table_once -- --ignored
-/// --test-threads=1`.
+/// --test-threads=1`, as CI's dblink step runs it.
 #[pg_test]
 #[ignore = "dblink's CREATE EXTENSION vector and its table genuinely \
             commit, staying in the shared test database for the rest \
