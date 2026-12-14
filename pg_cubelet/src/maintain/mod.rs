@@ -29,11 +29,13 @@
 
 #![forbid(unsafe_code)]
 
+mod carry;
 mod inspect;
 pub(crate) mod reindex;
 mod schedule;
 
 pub(crate) use self::{
+    carry::{note_concurrent_copy, take_concurrent_copies},
     inspect::{index_calibration, index_drift, index_format},
     reindex::reindex_native_indexes,
     schedule::{maintenance_status, run_round, schedule_maintenance},

@@ -564,6 +564,10 @@ pub(crate) unsafe fn build_index(
     let rebuild = crate::pg::reindex_is_processing(idx.oid())
         || (concurrent
             && !crate::pg::reports_create_index_concurrently());
+    if rebuild && concurrent {
+        // Its schedule follows it (`maintain::carry`).
+        crate::maintain::note_concurrent_copy(idx.oid());
+    }
     // SAFETY: `ambuild` holds the table open.
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };

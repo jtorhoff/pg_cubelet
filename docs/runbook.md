@@ -183,8 +183,10 @@ that would use this index for the whole rebuild. Turning `cubelet.auto_maintain`
 can trigger that blocking rebuild unattended, on its own naptime cadence; schedule it (or watch
 `cubelet.maintenance_status()`) inside a maintenance window, not against a table serving live traffic
 you can't afford to stall. To rebuild without blocking, run `REINDEX INDEX CONCURRENTLY` by hand
-instead. It swaps in an index with a new oid, so the worker drops the old index's schedule as
-gone: run `cubelet.schedule_maintenance` again afterwards.
+instead. It swaps in an index with a new oid; the schedule moves to it once the REINDEX succeeds.
+Not when the table has two pg_cubelet indexes of the same definition (columns, operator classes,
+options): which one the copy replaced is ambiguous, so the worker drops the old schedule as gone,
+and `cubelet.schedule_maintenance` sets it again.
 
 **Recommended thresholds.** In the churn benchmark (1M x 768d), pgvector's own
 maintenance cost ~2400-2450s per cycle as an in-place VACUUM, or ~97-145s as a full REINDEX of its

@@ -388,8 +388,8 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 - **`CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY` build without blocking writes.**
   Rows written during the build are assigned to the centroids the build trained, as later inserts
   are; the drift counter (`cubelet.index_drift`) counts them. A `REINDEX CONCURRENTLY` gives the index
-  a new oid, so a maintenance schedule must be set again
-  ([runbook](runbook.md#index-maintenance)). To list every row for that, a flat index (below
+  a new oid; its maintenance schedule moves with it, unless the table has another pg_cubelet index of
+  the same definition ([runbook](runbook.md#index-maintenance)). To list every row for that, a flat index (below
   `small_n_threshold`) stores a record per row, as a clustered one does (116 bytes at 768
   dimensions), though its scan still reads the heap.
 - **A native-engine index caps vector dimension at whatever fits one centroid directory entry per

@@ -102,6 +102,16 @@ RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$_debug_list_pages_wrapper$$;
 
+-- pg_cubelet::cubelet::_take_concurrent_copies
+CREATE FUNCTION cubelet._take_concurrent_copies()
+RETURNS TABLE (
+    old_relid oid, /* pg_sys :: Oid */
+    new_relid oid  /* pg_sys :: Oid */
+)
+RETURNS NULL ON NULL INPUT
+LANGUAGE c /* Rust */
+AS $$MODULE_PATHNAME$$, $$_take_concurrent_copies_wrapper$$;
+
 -- pg_cubelet::cubelet::create_index
 CREATE FUNCTION cubelet.create_index(
     tbl regclass,             /* PgRelation */
@@ -350,6 +360,36 @@ CREATE EVENT TRIGGER pg_cubelet_on_create_vector
     ON ddl_command_end WHEN tag IN ('CREATE EXTENSION',
         'ALTER EXTENSION')
     EXECUTE FUNCTION cubelet._on_create_vector();
+
+-- requires:
+--   cubelet
+--   pg_cubelet_index_maintenance
+--   _take_concurrent_copies
+CREATE FUNCTION cubelet._carry_schedules()
+RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog, pg_temp
+AS $$
+        BEGIN
+            UPDATE
+                cubelet.index_maintenance AS m
+            SET
+                index_relid = c.new_relid
+            FROM
+                cubelet._take_concurrent_copies () AS c
+                JOIN pg_event_trigger_ddl_commands () AS d ON
+                    d.objid = c.new_relid
+            WHERE
+                m.index_relid::oid = c.old_relid;
+        END;
+        $$;
+
+REVOKE execute ON FUNCTION cubelet._carry_schedules() FROM public;
+
+REVOKE execute ON FUNCTION cubelet._take_concurrent_copies() FROM public;
+
+CREATE EVENT TRIGGER pg_cubelet_on_reindex
+    ON ddl_command_end WHEN tag IN ('REINDEX')
+    EXECUTE FUNCTION cubelet._carry_schedules();
 
 -- requires:
 --   cubelet

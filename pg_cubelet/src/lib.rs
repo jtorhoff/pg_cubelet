@@ -111,6 +111,21 @@ mod cubelet {
         ))
     }
 
+    /// The `(old_relid, new_relid)` index pairs `REINDEX
+    /// CONCURRENTLY` built in this backend since the last call,
+    /// cleared: for the `_carry_schedules` event trigger
+    /// (`maintain::carry`).
+    #[pg_extern]
+    fn _take_concurrent_copies() -> TableIterator<
+        'static,
+        (
+            name!(old_relid, pg_sys::Oid),
+            name!(new_relid, pg_sys::Oid),
+        ),
+    > {
+        TableIterator::new(crate::maintain::take_concurrent_copies())
+    }
+
     /// Diagnostic: every list page of a pg_cubelet index,
     /// `(list_idx, blkno, next_blkno, n_records, tids)`, `tids`
     /// rendered like `ctid::text` so they can be compared with the

@@ -355,6 +355,72 @@ fn a_concurrent_reindex_outlives_its_calibration_table() {
     );
 }
 
+/// `REINDEX CONCURRENTLY` swaps in a copy under a new oid: the
+/// schedule moves to it, for each index of a `REINDEX TABLE`. Two
+/// indexes of one definition are ambiguous, and keep theirs.
+#[pg_test]
+fn a_concurrent_reindex_carries_the_schedule() {
+    let conninfo = concurrent_db("cubelet_concurrent_sched");
+    concurrent_table(&conninfo, "cic_sched", 1_000);
+    for (index, opclass) in [
+        ("cic_sched_l2", "vector_l2_ops"),
+        ("cic_sched_cos", "vector_cosine_ops"),
+    ] {
+        dblink_exec(
+            &conninfo,
+            &format!(
+                "CREATE INDEX {index} ON cic_sched USING cubelet \
+                 (embedding {opclass}) WITH (small_n_threshold = \
+                 100); DO $d$ BEGIN PERFORM \
+                 cubelet.schedule_maintenance('{index}', 0.3); END \
+                 $d$"
+            ),
+        );
+    }
+    let scheduled = |index: &str| {
+        dblink_i64(
+            &conninfo,
+            &format!(
+                "SELECT count(*) FROM cubelet.index_maintenance \
+                 WHERE index_relid = '{index}'::REGCLASS AND \
+                 drift_threshold = 0.3"
+            ),
+        )
+    };
+    let rows = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance",
+        )
+    };
+
+    dblink_exec(&conninfo, "REINDEX INDEX CONCURRENTLY cic_sched_l2");
+    assert_eq!(scheduled("cic_sched_l2"), 1, "REINDEX INDEX");
+    dblink_exec(&conninfo, "REINDEX TABLE CONCURRENTLY cic_sched");
+    assert_eq!(
+        (scheduled("cic_sched_l2"), scheduled("cic_sched_cos")),
+        (1, 1),
+        "REINDEX TABLE"
+    );
+    assert_eq!(rows(), 2, "no schedule left on a dropped oid");
+
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX cic_sched_twin ON cic_sched USING cubelet \
+         (embedding vector_cosine_ops) WITH (small_n_threshold = \
+         100)",
+    );
+    dblink_exec(
+        &conninfo,
+        "REINDEX INDEX CONCURRENTLY cic_sched_cos",
+    );
+    assert_eq!(scheduled("cic_sched_cos"), 0, "ambiguous: not moved");
+    dblink_exec(
+        &dblink_conninfo(),
+        "DROP DATABASE cubelet_concurrent_sched WITH (FORCE)",
+    );
+}
+
 /// `index`'s listed TIDs, as `ctid::text`, sorted.
 fn listed_tids(index: &str) -> Vec<String> {
     Spi::get_one::<Vec<String>>(&format!(

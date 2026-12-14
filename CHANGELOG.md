@@ -30,7 +30,8 @@ pg_pinecone's history.
 - **`CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`** build a pg_cubelet index without blocking
   writes; both were refused before. A flat index (below `small_n_threshold`) now stores a record per row, as a
   clustered one does, so the build's catch-up step finds the rows it already holds; its scan still reads the
-  heap. The worker's scheduled REINDEX stays blocking. Page layout 3: indexes of layout 2 need a `REINDEX`.
+  heap. A maintenance schedule moves to the index `REINDEX CONCURRENTLY` swaps in. The worker's scheduled
+  REINDEX stays blocking. Page layout 3: indexes of layout 2 need a `REINDEX`.
 - **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
