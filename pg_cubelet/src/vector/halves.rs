@@ -3,6 +3,38 @@
 //! conversion where it has one ([`cpu`]). No pgrx, so
 //! `bench/vector/kernels` can include this file.
 
+use std::sync::OnceLock;
+
+/// A component's binary16 bits. A newtype, as `FP8Unit` is: its
+/// `u16` is bits, not a number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct FP16(pub(crate) u16);
+
+impl FP16 {
+    /// `held`'s bits, borrowed as long.
+    pub(crate) fn bits(held: &[FP16]) -> &[u16] {
+        // SAFETY: `FP16` is a transparent `u16`: the same size, bits
+        // and alignment.
+        unsafe {
+            std::slice::from_raw_parts(
+                held.as_ptr().cast(),
+                held.len(),
+            )
+        }
+    }
+
+    pub(crate) fn bits_mut(held: &mut [FP16]) -> &mut [u16] {
+        // SAFETY: as `bits`, and every `u16` is an `FP16`.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                held.as_mut_ptr().cast(),
+                held.len(),
+            )
+        }
+    }
+}
+
 /// `bytes`' native-endian halves into `out`, which holds as many:
 /// eight at a time by the CPU (`fcvtl` on aarch64, F16C on x86_64),
 /// the rest by [`f16_to_f32`]. Both are exact; a signalling NaN may
@@ -12,10 +44,14 @@ pub(crate) fn halves_to_f32(
     out: &mut [f32],
 ) {
     assert_eq!(bytes.len(), 2 * out.len()); // internal
-    let done = 8 * cpu::from_halves(
-        bytes.as_chunks::<16>().0,
-        out.as_chunks_mut::<8>().0,
-    );
+    let done = if cpu_serves() {
+        8 * cpu::from_halves(
+            bytes.as_chunks::<16>().0,
+            out.as_chunks_mut::<8>().0,
+        )
+    } else {
+        0
+    };
     let (halves, _) = bytes[2 * done..].as_chunks::<2>();
     for (x, &h) in out[done..].iter_mut().zip(halves) {
         *x = f16_to_f32(u16::from_ne_bytes(h));
@@ -48,10 +84,14 @@ pub(crate) fn f32_to_halves(
     out: &mut [u16],
 ) {
     assert_eq!(xs.len(), out.len()); // internal
-    let done = 8 * cpu::to_halves(
-        xs.as_chunks::<8>().0,
-        out.as_chunks_mut::<8>().0,
-    );
+    let done = if cpu_serves() {
+        8 * cpu::to_halves(
+            xs.as_chunks::<8>().0,
+            out.as_chunks_mut::<8>().0,
+        )
+    } else {
+        0
+    };
     for (h, &x) in out[done..].iter_mut().zip(&xs[done..]) {
         *h = f32_to_f16(x);
     }
@@ -59,12 +99,63 @@ pub(crate) fn f32_to_halves(
 
 /// The CPU's conversion of halves this build uses, if any.
 pub(crate) fn halves_cpu_path() -> Option<&'static str> {
-    cpu::path()
+    cpu::path().filter(|_| cpu_serves())
+}
+
+/// The CPU's conversion if it failed its check against the scalar
+/// code and is not used (never on healthy hardware).
+pub(crate) fn halves_cpu_rejected() -> Option<&'static str> {
+    cpu::path().filter(|_| !cpu_serves())
 }
 
 /// Whether this build has a CPU conversion for this CPU family (the
 /// CPU may still lack its features).
 pub(crate) const HALVES_CPU_BUILT: bool = cpu::BUILT;
+
+/// The x86_64 features the CPU's conversion needs, for
+/// `cubelet.doctor()` to name; its tests hold them in step with
+/// [`cpu`]'s check.
+pub(crate) const HALVES_CPU_NEEDS: &[&str] = &["avx", "f16c"];
+
+/// Whether the CPU's conversion serves, resolved once per process:
+/// the CPU has it and it gave the scalar code's values on every
+/// finite half and back.
+fn cpu_serves() -> bool {
+    static SERVES: OnceLock<bool> = OnceLock::new();
+    *SERVES.get_or_init(|| {
+        cpu::path().is_some() && cpu_agrees_with_scalar()
+    })
+}
+
+/// Through [`cpu`], eight a step, against the scalar code, bit for
+/// bit: every half that is not NaN to `f32`, and those `f32`s and
+/// ties and near-ties at every exponent a half spans to halves.
+fn cpu_agrees_with_scalar() -> bool {
+    let mut halves: Vec<u16> = (0..=u16::MAX)
+        .filter(|&h| !f16_to_f32(h).is_nan())
+        .collect();
+    halves.truncate(halves.len() / 8 * 8);
+    let bytes: Vec<u8> =
+        halves.iter().flat_map(|h| h.to_ne_bytes()).collect();
+    let mut xs = vec![0f32; halves.len()];
+    let from =
+        cpu::from_halves(bytes.as_chunks().0, xs.as_chunks_mut().0);
+    let read = 8 * from == halves.len()
+        && halves
+            .iter()
+            .zip(&xs)
+            .all(|(&h, x)| x.to_bits() == f16_to_f32(h).to_bits());
+    for e in 90..=145u32 {
+        for frac in [0x1000, 0x3000, 0x1001, 0xfff, 0x7f_f000] {
+            xs.push(f32::from_bits((e << 23) | frac));
+        }
+    }
+    xs.truncate(xs.len() / 8 * 8);
+    let mut back = vec![0u16; xs.len()];
+    let to = cpu::to_halves(xs.as_chunks().0, back.as_chunks_mut().0);
+    read && 8 * to == xs.len()
+        && xs.iter().zip(&back).all(|(&x, &h)| h == f32_to_f16(x))
+}
 
 /// NEON (the aarch64 baseline), on little-endian targets only:
 /// `fcvtl`/`fcvtl2` and `fcvtn`/`fcvtn2`, eight components a step,
@@ -285,7 +376,7 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
     if e >= 31 {
         return sign | 0x7c00;
     }
-    // Keep `kept` and round on the `drop` bits below it: a carry out
+    // Keep `kept` and round on the `rest` bits below it: a carry out
     // of the fraction steps the exponent, up to infinity.
     let round = |kept: u32, rest: u32, half: u32| {
         let up = rest > half || (rest == half && kept & 1 == 1);
@@ -418,6 +509,15 @@ mod tests {
         ] {
             assert_eq!(f32_to_f16(x), h, "{x}");
         }
+    }
+
+    /// Where the CPU has the path, it passes its first-use check
+    /// and serves: nothing is rejected on healthy hardware.
+    #[test]
+    fn the_cpu_path_passes_its_check() {
+        assert!(cpu_agrees_with_scalar() || cpu::path().is_none());
+        assert_eq!(cpu_serves(), cpu::path().is_some());
+        assert_eq!(halves_cpu_rejected(), None);
     }
 
     /// On CI the CPU path must run, so the tests compare it, not

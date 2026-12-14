@@ -176,10 +176,10 @@ pub(crate) fn kernel_for_scan() -> Kernel {
     Kernel::detect()
 }
 
-/// Logs once per backend any scan or distance path that failed its
-/// check against the scalar one (none on healthy hardware). Index
-/// scans, IVF builds (calibration) and inserts call it. Main thread
-/// only (`pgrx::log!`).
+/// Logs once per backend any SIMD path that failed its check
+/// against the scalar one (none on healthy hardware). Index scans,
+/// IVF builds (calibration) and inserts call it. Main thread only
+/// (`pgrx::log!`).
 pub(crate) fn report_rejected_paths() {
     static REPORTED: AtomicBool = AtomicBool::new(false);
     // A plain load on the insert path once reported.
@@ -192,16 +192,33 @@ pub(crate) fn report_rejected_paths() {
     let distance = crate::engine::distance::Kernel::rejected()
         .iter()
         .map(|k| ("distance", k.name()));
-    let rejected: Vec<_> = scan.chain(distance).collect();
+    let conversions = [
+        ("f16 conversion", crate::vector::halves_cpu_rejected()),
+        ("f8unit conversion", crate::vector::unorm8_cpu_rejected()),
+    ]
+    .into_iter()
+    .filter_map(|(what, name)| Some((what, name?)));
+    let rejected: Vec<_> =
+        scan.chain(distance).chain(conversions).collect();
     if REPORTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    for (what, name) in rejected {
-        pgrx::log!(
-            "pg_cubelet: the {name} {what} path disagrees with the \
-             scalar one and is not used"
-        );
+    for line in rejection_lines(&rejected) {
+        pgrx::log!("{line}");
     }
+}
+
+/// The log line of each rejected `(what, name)` path.
+fn rejection_lines(rejected: &[(&str, &str)]) -> Vec<String> {
+    rejected
+        .iter()
+        .map(|(what, name)| {
+            format!(
+                "pg_cubelet: the {name} {what} path disagrees with \
+                 the scalar one and is not used"
+            )
+        })
+        .collect()
 }
 
 /// Walks one list's chain, handing each page to
@@ -768,6 +785,25 @@ fn drop_seen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One line a rejected path, naming it and what it serves; none
+    /// on healthy hardware.
+    #[test]
+    fn rejected_paths_log_a_line_each() {
+        assert!(rejection_lines(&[]).is_empty());
+        assert_eq!(
+            rejection_lines(&[
+                ("scan", "AVX-512"),
+                ("f16 conversion", "F16C"),
+            ]),
+            [
+                "pg_cubelet: the AVX-512 scan path disagrees with \
+                 the scalar one and is not used",
+                "pg_cubelet: the F16C f16 conversion path disagrees \
+                 with the scalar one and is not used",
+            ]
+        );
+    }
 
     fn candidate(
         block: u32,

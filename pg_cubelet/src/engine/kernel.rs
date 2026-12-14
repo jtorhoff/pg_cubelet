@@ -47,7 +47,7 @@ pub(crate) enum Isa {
 }
 
 impl Isa {
-    /// The path's name, as `cubelet.doctor()` shows it.
+    /// The path's name, as `cubelet.doctor()` and the log show it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Isa::Scalar => "scalar",
@@ -73,6 +73,18 @@ pub(crate) fn valid_block_lanes(lanes: usize) -> bool {
     matches!(lanes, 16 | 32 | 64)
 }
 
+/// The x86_64 features [`supported`] checks for `isa`, for
+/// `cubelet.doctor()` to name; its tests hold the two in step.
+pub(crate) fn needs(isa: Isa) -> &'static [&'static str] {
+    match isa {
+        Isa::Avx2 => &["avx2"],
+        Isa::Avx512 => {
+            &["avx2", "avx512f", "avx512bw", "avx512vpopcntdq"]
+        }
+        Isa::Scalar | Isa::Neon => &[],
+    }
+}
+
 /// Runtime feature detection; [`Isa::Scalar`] is always supported.
 pub(crate) fn supported(isa: Isa) -> bool {
     match isa {
@@ -93,6 +105,9 @@ pub(crate) fn supported(isa: Isa) -> bool {
     }
 }
 
+/// The order [`detect`] tries the paths in.
+const WIDEST_FIRST: [Isa; 3] = [Isa::Avx512, Isa::Neon, Isa::Avx2];
+
 struct Detected {
     isa: Isa,
     rejected: Vec<Isa>,
@@ -102,7 +117,7 @@ fn detected() -> &'static Detected {
     static DETECTED: OnceLock<Detected> = OnceLock::new();
     DETECTED.get_or_init(|| {
         let mut rejected = Vec::new();
-        for isa in [Isa::Avx512, Isa::Neon, Isa::Avx2] {
+        for isa in WIDEST_FIRST {
             if !supported(isa) {
                 continue;
             }
@@ -1361,11 +1376,11 @@ mod tests {
     }
 
     /// On healthy hardware nothing is rejected, and the scan takes
-    /// the first supported path in [`detected`]'s order.
+    /// the first supported path of [`WIDEST_FIRST`].
     #[test]
     fn the_scan_takes_the_first_path_kept() {
         assert!(rejected().is_empty(), "{:?}", rejected());
-        let first = [Isa::Avx512, Isa::Neon, Isa::Avx2]
+        let first = WIDEST_FIRST
             .into_iter()
             .find(|&isa| supported(isa))
             .unwrap_or(Isa::Scalar);

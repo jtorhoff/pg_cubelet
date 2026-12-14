@@ -14,11 +14,12 @@ mod halves;
 mod unorm8;
 
 pub(crate) use halves::{
-    HALVES_CPU_BUILT, f32_to_halves, halves_cpu_path, u16s_to_f32,
+    FP16, HALVES_CPU_BUILT, HALVES_CPU_NEEDS, f32_to_halves,
+    halves_cpu_path, halves_cpu_rejected, u16s_to_f32,
 };
 pub(crate) use unorm8::{
-    FP8Unit, UNORM8_CPU_BUILT, f32s_to_unorm8, unorm8_cpu_path,
-    unorm8_to_f32s,
+    FP8Unit, UNORM8_CPU_BUILT, UNORM8_CPU_NEEDS, f32s_to_unorm8,
+    unorm8_cpu_path, unorm8_cpu_rejected, unorm8_to_f32s,
 };
 
 /// Payload bytes before the components.

@@ -115,8 +115,9 @@ impl Precision {
 
     /// Raises 22003 for `vector` (`what`, e.g. "the inserted
     /// vector") if a component is past what this precision holds, or
-    /// for f8unit if it is no unit vector (norm off 1 by more than
-    /// [`F8_NORM_SLACK`]; a smaller one would round to a few codes):
+    /// for f8unit if it is no unit vector (its norm off 1 by more
+    /// than [`F8_NORM_SLACK`]: a short row would round to a few
+    /// codes, a long one can pass ±1). Such a row is
     /// refused, not clipped or made infinite, at the build and at an
     /// insert alike (a rebuild would refuse the row then). The HINT
     /// ends with the SQL that widens `index` ([`widen`]).
@@ -708,7 +709,14 @@ pub(crate) fn effective(index: Index) -> Options {
             ),
             // Postgres allows only the members' values.
             precision: Precision::from_tag(raw.precision as u8)
-                .unwrap_or(Precision::F32),
+                .unwrap_or_else(|| {
+                    // internal
+                    error!(
+                        "pg_cubelet: unknown precision reloption \
+                         value {}",
+                        raw.precision
+                    )
+                }),
         }
     }
 }

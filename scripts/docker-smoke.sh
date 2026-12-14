@@ -79,16 +79,20 @@ doctor_fail="$(scalar "SELECT coalesce(string_agg(check_name || ': ' || detail, 
 [ -z "$doctor_fail" ] || fail "cubelet.doctor() reports a failure: $doctor_fail"
 echo "PASS: core schema objects present, cubelet.doctor() reports no failure" >&2
 
-# The amd64 image is built for x86-64-v3 (Dockerfile): cpu_paths must say what that build assumes.
+# The amd64 image is built for x86-64-v3 (Dockerfile): cpu_paths must name what that build assumes
+# and, whole, what it detects at runtime.
 image_arch="$(docker image inspect --format '{{.Architecture}}' "$IMAGE")" \
     || fail "cannot inspect the image $IMAGE"
 if [ "$image_arch" = amd64 ]; then
     cpu_paths="$(scalar "SELECT detail FROM cubelet.doctor() WHERE check_name = 'cpu_paths'")"
-    case "$cpu_paths" in
-        *"built assuming at least AVX, AVX2, FMA, F16C (on a CPU"*"features detected at runtime: AVX-512 (scan and distance)"*) ;;
-        *) fail "cpu_paths does not name the x86-64-v3 features: $cpu_paths" ;;
-    esac
-    echo "PASS: cpu_paths names the features the x86-64-v3 build assumes" >&2
+    cpu_parts="$(printf '%s\n' "${cpu_paths//; /$'\n'}")"
+    for want in \
+        "built assuming at least SSE4.2, POPCNT, AVX, AVX2, FMA, F16C (on a CPU without them the library crashes Postgres)" \
+        "features detected at runtime: AVX-512F, AVX-512BW, AVX-512 VPOPCNTDQ"; do
+        printf '%s\n' "$cpu_parts" | grep -Fxq -- "$want" \
+            || fail "cpu_paths lacks '$want' for the x86-64-v3 build: $cpu_paths"
+    done
+    echo "PASS: cpu_paths names what the x86-64-v3 build assumes and what it detects at runtime" >&2
 else
     echo "SKIP: the x86-64-v3 cpu_paths check (image architecture '$image_arch')" >&2
 fi

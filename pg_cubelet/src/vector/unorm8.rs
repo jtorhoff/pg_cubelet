@@ -4,6 +4,8 @@
 //! a time by NEON or AVX2 + FMA ([`cpu`]), byte for byte the same.
 //! No pgrx, so `bench/vector/kernels` can include this file.
 
+use std::sync::OnceLock;
+
 /// A component held as one byte: see the module. Every byte is a
 /// code: the slice casts below and the spill file's reads rely on
 /// it, so reserving one would break them.
@@ -62,10 +64,14 @@ pub(crate) fn f32s_to_unorm8(
 ) {
     assert_eq!(xs.len(), out.len()); // internal
     let bytes = FP8Unit::bytes_mut(out);
-    let done = 8 * cpu::encode(
-        xs.as_chunks::<8>().0,
-        bytes.as_chunks_mut::<8>().0,
-    );
+    let done = if cpu_serves() {
+        8 * cpu::encode(
+            xs.as_chunks::<8>().0,
+            bytes.as_chunks_mut::<8>().0,
+        )
+    } else {
+        0
+    };
     for (o, &x) in out[done..].iter_mut().zip(&xs[done..]) {
         *o = FP8Unit::encode(x);
     }
@@ -79,10 +85,14 @@ pub(crate) fn unorm8_to_f32s(
     out: &mut [f32],
 ) {
     assert_eq!(held.len(), out.len()); // internal
-    let done = 8 * cpu::decode(
-        FP8Unit::bytes(held).as_chunks::<8>().0,
-        out.as_chunks_mut::<8>().0,
-    );
+    let done = if cpu_serves() {
+        8 * cpu::decode(
+            FP8Unit::bytes(held).as_chunks::<8>().0,
+            out.as_chunks_mut::<8>().0,
+        )
+    } else {
+        0
+    };
     for (x, &b) in out[done..].iter_mut().zip(&held[done..]) {
         *x = b.decode();
     }
@@ -90,12 +100,65 @@ pub(crate) fn unorm8_to_f32s(
 
 /// The CPU's f8unit conversion this build uses, if any.
 pub(crate) fn unorm8_cpu_path() -> Option<&'static str> {
-    cpu::path()
+    cpu::path().filter(|_| cpu_serves())
+}
+
+/// The CPU's conversion if it failed its check against the scalar
+/// code and is not used (never on healthy hardware).
+pub(crate) fn unorm8_cpu_rejected() -> Option<&'static str> {
+    cpu::path().filter(|_| !cpu_serves())
 }
 
 /// Whether this build has a CPU conversion for this CPU family (the
 /// CPU may still lack its features).
 pub(crate) const UNORM8_CPU_BUILT: bool = cpu::BUILT;
+
+/// The x86_64 features the CPU's conversion needs, for
+/// `cubelet.doctor()` to name; its tests hold them in step with
+/// [`cpu`]'s check.
+pub(crate) const UNORM8_CPU_NEEDS: &[&str] = &["avx2", "fma"];
+
+/// Whether the CPU's conversion serves, resolved once per process:
+/// the CPU has it and it gave the scalar code's bytes and values on
+/// its check.
+fn cpu_serves() -> bool {
+    static SERVES: OnceLock<bool> = OnceLock::new();
+    *SERVES.get_or_init(|| {
+        cpu::path().is_some() && cpu_agrees_with_scalar()
+    })
+}
+
+/// Through [`cpu`], eight a step, against the scalar code, bit for
+/// bit: every byte decoded, and encoded each code's value, the
+/// midpoints between codes, their neighbouring `f32`s, values out
+/// of range and NaN.
+fn cpu_agrees_with_scalar() -> bool {
+    let bytes: Vec<u8> = (0..=u8::MAX).collect();
+    let mut values = vec![0f32; bytes.len()];
+    let decoded =
+        cpu::decode(bytes.as_chunks().0, values.as_chunks_mut().0);
+    let read = 8 * decoded == bytes.len()
+        && bytes.iter().zip(&values).all(|(&b, x)| {
+            x.to_bits() == FP8Unit(b).decode().to_bits()
+        });
+    let mut xs = Vec::new();
+    for pair in values.windows(2) {
+        let mid = (pair[0] + pair[1]) * 0.5;
+        for x in [pair[0], mid] {
+            xs.extend([x, x.next_up(), x.next_down()]);
+        }
+    }
+    xs.extend([-2.0, 2.0, f32::NAN, f32::INFINITY, -0.0, 0.0]);
+    xs.truncate(xs.len() / 8 * 8);
+    let mut out = vec![0u8; xs.len()];
+    let encoded =
+        cpu::encode(xs.as_chunks().0, out.as_chunks_mut().0);
+    read && 8 * encoded == xs.len()
+        && xs
+            .iter()
+            .zip(&out)
+            .all(|(&x, &b)| b == FP8Unit::encode(x).0)
+}
 
 /// NEON (the aarch64 baseline), on little-endian targets only:
 /// eight components a step, as many steps as both sides hold; each
@@ -426,6 +489,15 @@ mod tests {
 
     fn scalar(xs: &[f32]) -> Vec<u8> {
         xs.iter().map(|&x| FP8Unit::encode(x).0).collect()
+    }
+
+    /// Where the CPU has the path, it passes its first-use check
+    /// and serves: nothing is rejected on healthy hardware.
+    #[test]
+    fn the_cpu_path_passes_its_check() {
+        assert!(cpu_agrees_with_scalar() || cpu::path().is_none());
+        assert_eq!(cpu_serves(), cpu::path().is_some());
+        assert_eq!(unorm8_cpu_rejected(), None);
     }
 
     /// On CI the CPU path must run, so the tests below compare it,
