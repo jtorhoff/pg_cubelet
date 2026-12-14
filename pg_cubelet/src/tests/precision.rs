@@ -176,24 +176,19 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
     );
 }
 
-/// An insert is checked against the stricter of the precision the
-/// index was built with and the reloption, which the next rebuild
-/// uses: a narrowed index refuses the row before its REINDEX, a
-/// widened one until it.
+/// An insert is checked against the precision the index was built
+/// with and the reloption, which the next rebuild uses: a narrowed
+/// index refuses the row before its REINDEX, a widened one until
+/// it, with a HINT naming the REINDEX unless the reloption refuses
+/// the row too.
 #[pg_test]
 fn inserts_check_the_stricter_of_built_and_set_precision() {
     install_am_opclasses();
     unit_table("precision_set", 4, 20);
-    let refused = |id: u32| {
-        let error = sql_error(&format!(
-            "INSERT INTO precision_set VALUES \
-             ({id}, '[0, 1.5, 0, 0]')"
-        ));
-        assert_sql_error(
-            &error,
-            "22003",
-            &["the inserted vector", "precision = f8unit"],
-        );
+    let insert = |row: &str| {
+        sql_error(&format!(
+            "INSERT INTO precision_set VALUES (100, '{row}')"
+        ))
     };
     // Flat (20 rows) and clustered alike.
     for with in ["", "small_n_threshold = 10"] {
@@ -210,13 +205,38 @@ fn inserts_check_the_stricter_of_built_and_set_precision() {
         run_sql(
             "ALTER INDEX precision_set_idx SET (precision = f8unit)",
         );
-        refused(100);
-        // Built f8unit, set f32: refused until the REINDEX.
+        let error = insert("[0, 1.5, 0, 0]");
+        assert_sql_error(
+            &error,
+            "22003",
+            &["the inserted vector", "precision = f8unit"],
+        );
+        assert_sql_hint(&error, "SET (precision = f16)");
+        // Built f8unit, set f16: a row f16 refuses names it.
         run_sql(
             "REINDEX INDEX precision_set_idx; \
-             ALTER INDEX precision_set_idx SET (precision = f32)",
+             ALTER INDEX precision_set_idx SET (precision = f16)",
         );
-        refused(100);
+        let error = insert("[0, 7e4, 0, 0]");
+        assert_sql_error(&error, "22003", &["precision = f16"]);
+        assert_sql_hint(&error, "SET (precision = f32)");
+        // One only the built f8unit refuses: the REINDEX lifts it.
+        let error = insert("[0, 1.5, 0, 0]");
+        assert_sql_error(
+            &error,
+            "22003",
+            &[
+                "precision = f8unit",
+                "as built (precision = f16 applies at the next \
+                 rebuild)",
+            ],
+        );
+        assert_sql_hint(
+            &error,
+            "REINDEX INDEX public.precision_set_idx",
+        );
+        let hint = error.hint.as_deref().unwrap_or_default();
+        assert!(!hint.contains("SET (precision"), "{error:?}");
         run_sql(
             "REINDEX INDEX precision_set_idx; \
              INSERT INTO precision_set VALUES \

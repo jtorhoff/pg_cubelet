@@ -604,6 +604,7 @@ pub(crate) unsafe fn build_index(
                         &vector,
                         || heap_tuple(tid),
                         idx,
+                        None,
                     );
                 }
                 let (fval, fnull) = match row.filter_value() {

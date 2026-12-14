@@ -118,12 +118,15 @@ impl Precision {
     /// codes, a long one can pass ±1). Such a row is
     /// refused, not clipped or made infinite, at the build and at an
     /// insert alike (a rebuild would refuse the row then). The HINT
-    /// ends with the SQL that widens `index` ([`widen`]).
+    /// ends with the SQL that widens `index` ([`widen`]); with
+    /// `pending`, a wider reloption the index was not yet rebuilt
+    /// with (and that holds the row), the `REINDEX` that applies it.
     pub(crate) fn check_row(
         self,
         vector: &[f32],
         what: impl FnOnce() -> String,
         index: Index,
+        pending: Option<Precision>,
     ) {
         let Some(bound) = self.bound() else {
             return;
@@ -163,12 +166,22 @@ impl Precision {
                 norm.unwrap_or_default()
             ),
         };
+        let (built, remedy) = match pending {
+            Some(set) => (
+                format!(
+                    ", as built (precision = {set} applies at the \
+                     next rebuild)"
+                ),
+                crate::errors::reindex_hint(index),
+            ),
+            None => (String::new(), widen(index, wider)),
+        };
         crate::errors::out_of_range(format!(
             "pg_cubelet: {} has {problem} that precision = {self} \
-             holds",
+             holds{built}",
             what(),
         ))
-        .hint(format!("{normalize}{}", widen(index, wider)))
+        .hint(format!("{normalize}{remedy}"))
         .raise();
     }
 }
@@ -675,6 +688,26 @@ pub(crate) unsafe fn amoptions(
     }
 }
 
+/// `index`'s `precision` reloption alone, for the insert path:
+/// [`effective`] copies `calibration_queries` too.
+pub(crate) fn precision(index: Index) -> Precision {
+    let rel = pg_sys::Relation::from(index);
+    // SAFETY: an open relation (`Index`); `rd_options` is null or the
+    // struct `amoptions` built.
+    let raw = unsafe {
+        let ptr = (*rel).rd_options as *const PgCubeletOptionsRaw;
+        if ptr.is_null() {
+            return Precision::F32;
+        }
+        std::ptr::read_unaligned(ptr).precision
+    };
+    // Postgres allows only the members' values.
+    Precision::from_tag(raw as u8).unwrap_or_else(|| {
+        // internal
+        error!("pg_cubelet: unknown precision reloption value {raw}")
+    })
+}
+
 /// Reads `index`'s parsed reloptions (`rd_options`) into an
 /// [`Options`]; defaults if it is null, which the relcache, not this
 /// module, guarantees against.
@@ -706,16 +739,7 @@ pub(crate) fn effective(index: Index) -> Options {
                 ptr.cast(),
                 raw.calibration_queries,
             ),
-            // Postgres allows only the members' values.
-            precision: Precision::from_tag(raw.precision as u8)
-                .unwrap_or_else(|| {
-                    // internal
-                    error!(
-                        "pg_cubelet: unknown precision reloption \
-                         value {}",
-                        raw.precision
-                    )
-                }),
+            precision: precision(index),
         }
     }
 }
