@@ -1,0 +1,52 @@
+---
+name: cubelet-code-review
+description: "Review this branch's changes with specialized agents before a PR. Use when asked to review the branch, the diff or the changes, or to run a PR review, code review or pre-PR review (e.g. \"run pr review\", \"review my changes\", \"review before the PR\"), and before opening a PR, as CLAUDE.md requires."
+argument-hint: "[code|errors|tests|comments|types|simplify]"
+license: "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0). Copyright Anthropic, PBC; modified for pg_cubelet."
+allowed-tools: ["Bash", "Glob", "Grep", "Read", "Agent"]
+---
+
+# Review
+
+Aspects requested: "$ARGUMENTS" (empty = every applicable one but
+`simplify`).
+
+1. **Scope, once.** Run `git fetch -q origin main`, then
+   `git diff --stat $(git merge-base origin/main HEAD)` for committed
+   and uncommitted changes and `git status --short` for untracked
+   files (`??`). Both together are the scope. Stop if it is empty.
+
+2. **Pick agents** from what the diff touches:
+
+   | aspect   | agent                 | run when                                   |
+   |----------|-----------------------|--------------------------------------------|
+   | code     | code-reviewer         | always                                     |
+   | errors   | silent-failure-hunter | error paths, `SqlError`, `Result`, fallbacks change |
+   | tests    | pr-test-analyzer      | behavior changes; flags missing tests      |
+   | comments | comment-analyzer      | comments or docs added/changed             |
+   | types    | type-design-analyzer  | a `struct`/`enum`/`trait` is added or reshaped |
+   | simplify | code-simplifier       | only when asked; it edits code             |
+
+   Skip an aspect whose trigger is absent and say so in one line.
+
+3. **Launch the picked reviewers in parallel**, in one message. Give
+   each the merge-base sha, the file list from step 1 and one line on
+   what the change does. Tell it to read `git diff <sha>` and only the
+   code it needs around it, and to read untracked files whole. Run
+   code-simplifier, if asked, only after the reviewers finish: it edits
+   the files they read.
+
+4. **Merge the findings.** Drop duplicates and anything you can refute
+   from the code. Report:
+
+   ```markdown
+   ## Must fix
+   - file:line: issue (agent). Fix: ...
+   ## Should fix
+   - ...
+   ## Skipped aspects
+   - types: no new types
+   ```
+
+   No strengths section, no restating the diff. "No findings" is a valid
+   report.
