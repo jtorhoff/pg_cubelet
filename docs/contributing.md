@@ -108,7 +108,7 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
 - installs the released tarball (checked against its `.sha256`; a missing one fails the drill unless
   `UPGRADE_ALLOW_UNVERIFIED=1`, for local runs; `UPGRADE_BASE_TARBALL` names a local build) and builds a fixture: a
   clustered native index with a filter column and a maintenance schedule (600 rows over its `small_n_threshold`
-  of 50: a flat one has no codes and no calibration) and a native index `create_index` built;
+  of 50: a flat one has one zero centroid and no calibration) and a native index `create_index` built;
 - builds this tree, swaps its files in, restarts Postgres and runs `ALTER EXTENSION pg_cubelet UPDATE`;
 - **catalog**: `pg_dump --schema-only` of the extension's objects (normalized: comments, OIDs, order, the
   stubs of dropped columns), `extconfig` and the extension's comment are identical to a fresh

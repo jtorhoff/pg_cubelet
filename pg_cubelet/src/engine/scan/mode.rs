@@ -73,8 +73,8 @@ fn estimate_fraction(
     point: Option<i64>,
 ) -> f64 {
     if meta.stats_start == INVALID_BLOCK {
-        // No stats page (shouldn't happen for a filtered clustered
-        // index — ambuild always writes one) — assume
+        // No stats page (shouldn't happen for a filtered index
+        // ambuild wrote — it always writes one) — assume
         // unselective, the mode that degrades gracefully.
         1.0
     } else if let Some(value) = point {

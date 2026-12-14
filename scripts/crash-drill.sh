@@ -30,11 +30,9 @@
 #                            index (each self-findable), uncommitted ones
 #                            must be absent, and a follow-up VACUUM + scans
 #                            must work over the insert-written pages. Also
-#                            asserts CREATE INDEX CONCURRENTLY stays
-#                            rejected (the documented CIC verdict --
-#                            engine::vacuum's docstring) -- checked here, not
-#                            in a #[pg_test], because CIC can't run inside
-#                            the test harness's enclosing transaction.
+#                            asserts CREATE INDEX CONCURRENTLY builds a
+#                            valid index (tests/concurrent.rs covers it
+#                            under concurrent writes).
 #   D8 concurrent inserts -- two parallel backends inserting through
 #                            aminsert into 768-d lists (64 records a page) to
 #                            force constant chain extensions: exercises the
@@ -873,8 +871,7 @@ CONF
 # into the index (each self-findable through an index scan), the one insert
 # possibly in flight at kill time must be all-or-nothing, and a follow-up
 # VACUUM + scans must work over insert-written/extended pages. Also asserts
-# the CIC verdict (CREATE INDEX CONCURRENTLY stays rejected)
-# here, since CIC can't run inside a #[pg_test]'s enclosing transaction.
+# CREATE INDEX CONCURRENTLY builds a valid index.
 # ---------------------------------------------------------------------------
 drill_insert_batch() {
     record D7_INSERT RUNNING "autocommit INSERT batch against a clustered index, kill -9 mid-batch"
@@ -888,20 +885,18 @@ drill_insert_batch() {
         return
     fi
 
-    # CIC verdict check (see leg comment): must fail with the documented
-    # rejection, and the INVALID index a failed CIC leaves behind
-    # must drop cleanly.
+    # CIC check (see leg comment): it must build a valid index, dropped
+    # again so the drill's scans use the plain one.
     local cic_out
-    cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops)" 2>&1)"
-    if [ $? -eq 0 ]; then
-        record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY unexpectedly SUCCEEDED (the documented rejection is gone)"
+    if ! cic_out="$(db -c "CREATE INDEX CONCURRENTLY ${table}_cic ON $table USING cubelet (embedding vector_l2_ops)" 2>&1)"; then
+        record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY failed: $(echo "$cic_out" | tr '\n' ' ')"
         return
     fi
-    if ! echo "$cic_out" | grep -q "not supported for a pg_cubelet index"; then
-        record D7_INSERT FAIL "CIC failed with the wrong error: $(echo "$cic_out" | tr '\n' ' ')"
+    if [ "$(db -tAc "SELECT indisvalid FROM pg_index WHERE indexrelid = '${table}_cic'::regclass")" != "t" ]; then
+        record D7_INSERT FAIL "CREATE INDEX CONCURRENTLY left an invalid index"
         return
     fi
-    db -c "DROP INDEX IF EXISTS ${table}_cic" >/dev/null 2>&1
+    db -c "DROP INDEX ${table}_cic" >/dev/null
 
     # Bound the post-kill recovery to the insert batch's own WAL (the thing
     # this leg tests), not the 100k-row table+index setup's -- same rationale

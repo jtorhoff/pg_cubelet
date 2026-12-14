@@ -7,7 +7,7 @@
 //! unit vector for cosine) as the build would, and append it to that
 //! list's last page, or extend the chain when that page is full. One
 //! GenericXLog record touches the tail (delta: the arrays sit at
-//! fixed offsets, page layout 2) and, when extending, the fresh page:
+//! fixed offsets, `pages`) and, when extending, the fresh page:
 //! within `MAX_GENERIC_XLOG_PAGES`.
 //!
 //! **Empty lists stay empty.** A list empty at build time has no head
@@ -74,8 +74,8 @@ use super::{
 };
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
-/// filter value, once: a flat index calls it only below `f32`, to
-/// check the row, so at `f32` a flat insert never detoasts.
+/// filter value, once: the listless reset image calls it only below
+/// `f32`, to check the row, so there an `f32` insert never detoasts.
 /// `am::aminsert` has skipped NULL vectors.
 pub(crate) fn insert_row(
     idx: Index,
@@ -142,13 +142,13 @@ pub(crate) fn insert_row(
     }
     // k-means centroids come from data, so some list is non-empty;
     // a flat index's one chain always has a head; no chain is ever
-    // removed.
+    // removed. A directory with no head is a corrupt one.
     let Some((entry, head, _)) = best else {
-        // internal
-        error!(
-            "pg_cubelet: clustered index has no non-empty list to \
+        crate::errors::corrupt!(
+            idx,
+            "pg_cubelet: corrupt index — no list has a head page to \
              insert into"
-        );
+        )
     };
 
     // Encoded relative to its list's centroid; the unit vector for

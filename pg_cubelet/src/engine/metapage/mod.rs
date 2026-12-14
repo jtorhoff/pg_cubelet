@@ -621,6 +621,23 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
             super::options::MAX_N_LISTS
         ));
     }
+    // A clustered index has lists, a flat one its one list (or none:
+    // an unlogged index's reset image, `am::ambuildempty`). Inserts
+    // and VACUUM pick their path by `n_lists`.
+    if meta.format == FORMAT_VERSION
+        && (meta.is_flat && meta.n_lists > 1
+            || !meta.is_flat && meta.n_lists == 0)
+    {
+        return Some(format!(
+            "n_lists {} for a {} index",
+            meta.n_lists,
+            if meta.is_flat {
+                "flat"
+            } else {
+                "clustered"
+            }
+        ));
+    }
     // Any other codec would have the readers slice codes of the wrong
     // width.
     if meta.format == FORMAT_VERSION {

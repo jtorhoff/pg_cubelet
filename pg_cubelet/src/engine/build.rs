@@ -4,7 +4,8 @@
 //! - block 1, filtered builds only: the filter-stats page
 //!   ([`super::stats`]);
 //! - the centroid directory ([`pages::dir_page_count`]);
-//! - each list's page chain, lists in order, empty lists none.
+//! - each list's page chain, lists in order, empty lists none (but
+//!   a flat index's one list).
 //!
 //! A flat index (below `small_n_threshold` rows) is one list at a
 //! zero centroid, with no k-means and no calibration. Its scan reads
@@ -554,9 +555,15 @@ pub(crate) unsafe fn build_index(
     // REINDEX, VACUUM FULL, CLUSTER and TRUNCATE rebuild through
     // `reindex_index`, which marks the index; CREATE INDEX does not
     // (nor ALTER TABLE .. TYPE, nor TRUNCATE of a table created in
-    // the same transaction), and the concurrent forms are refused
-    // before this.
-    let rebuild = crate::pg::reindex_is_processing(idx.oid());
+    // the same transaction). REINDEX CONCURRENTLY builds a copy
+    // unmarked: a concurrent build is a rebuild unless it reports
+    // itself as CREATE INDEX CONCURRENTLY (with nothing reported, a
+    // rebuild: its WARNING path redacts what a non-owner sees).
+    // SAFETY: what `ambuild` was handed.
+    let concurrent = unsafe { (*index_info).ii_Concurrent };
+    let rebuild = crate::pg::reindex_is_processing(idx.oid())
+        || (concurrent
+            && !crate::pg::reports_create_index_concurrently());
     // SAFETY: `ambuild` holds the table open.
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };

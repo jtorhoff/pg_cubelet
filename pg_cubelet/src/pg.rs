@@ -39,6 +39,27 @@ pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
     unsafe { pg_sys::ReindexIsProcessingIndex(index) }
 }
 
+/// Whether this backend reports a `CREATE INDEX CONCURRENTLY` in
+/// `pg_stat_progress_create_index`. `REINDEX CONCURRENTLY` reports
+/// itself; with `track_activities` off (superuser-only) nothing is
+/// reported and this is false.
+pub(crate) fn reports_create_index_concurrently() -> bool {
+    use pg_sys::{
+        PROGRESS_CREATEIDX_COMMAND as COMMAND,
+        PROGRESS_CREATEIDX_COMMAND_CREATE_CONCURRENTLY as CIC,
+        ProgressCommandType::PROGRESS_COMMAND_CREATE_INDEX as CREATE,
+    };
+    // SAFETY: this backend's own status entry, which only it writes;
+    // null before the entry exists.
+    unsafe {
+        let entry = pg_sys::MyBEEntry;
+        !entry.is_null()
+            && (*entry).st_progress_command == CREATE
+            && (*entry).st_progress_param[COMMAND as usize]
+                == i64::from(CIC)
+    }
+}
+
 /// `shared_buffers`, in bytes.
 pub(crate) fn shared_buffers_bytes() -> u64 {
     // SAFETY: reads a backend global (buffers).

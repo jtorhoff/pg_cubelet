@@ -905,8 +905,8 @@ fn am_dim_cap_exact_boundary() {
     bulk_insert_vectors(table, &vectors);
     // small_n_threshold below the row count: this must exercise
     // the real IVF path (a one-entry-per-page centroid
-    // directory), not the flat bootstrap that stores no
-    // centroids at all.
+    // directory), not the flat bootstrap's one zero
+    // centroid.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
