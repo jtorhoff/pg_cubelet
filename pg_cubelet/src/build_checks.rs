@@ -1,6 +1,6 @@
 //! The checks `ambuild` runs before it builds: the index's shape
 //! (one vector column of declared dimension, at most one filter
-//! column, no expression, predicate or `CONCURRENTLY`), its operator
+//! column, no expression or predicate), its operator
 //! class, and advice on the vector column's storage.
 
 #![forbid(unsafe_code)]
@@ -20,8 +20,6 @@ pub(crate) struct Shape<'a> {
     pub(crate) key_columns: &'a [i16],
     /// A `WHERE` clause.
     pub(crate) partial: bool,
-    /// `CONCURRENTLY`.
-    pub(crate) concurrent: bool,
 }
 
 /// What the build needs from a shape that passed.
@@ -168,16 +166,6 @@ pub(crate) fn check(
         });
     let metric = metric_for_opclass(&opclass);
 
-    // Concurrent builds stay rejected (`engine::vacuum`'s module
-    // docs).
-    if shape.concurrent {
-        errors::unsupported(
-            "pg_cubelet: CREATE INDEX CONCURRENTLY / REINDEX \
-             CONCURRENTLY is not supported for a pg_cubelet index",
-        )
-        .hint("use a plain CREATE INDEX/REINDEX instead")
-        .raise();
-    }
     // The optional filter key column: validated at DDL time.
     let filter = validate_filter_column(
         heap_relid,

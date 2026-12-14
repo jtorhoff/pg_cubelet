@@ -1002,7 +1002,11 @@ fn build_logs_phases_at_debug1() {
         "{clustered:?}"
     );
     assert_eq!(flat.len(), 1, "{flat:?}");
-    assert_eq!(names(&flat[0]), ["scan", "write"], "{flat:?}");
+    assert_eq!(
+        names(&flat[0]),
+        ["scan", "assign", "write"],
+        "{flat:?}"
+    );
     #[cfg(target_os = "linux")]
     assert!(clustered[0].contains("s (RssAnon "), "{clustered:?}");
     #[cfg(target_os = "linux")]

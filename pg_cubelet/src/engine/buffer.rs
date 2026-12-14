@@ -228,8 +228,10 @@ impl<'rel> Index<'rel> {
     /// order.
     ///
     /// # Safety
-    /// No other backend extends the relation meanwhile: the caller's
-    /// lock excludes them (`CREATE INDEX` on a new relation).
+    /// No other backend extends the relation meanwhile: a new index
+    /// under `CREATE INDEX`'s lock, or under `CONCURRENTLY`, where
+    /// inserts reach the index only once it is marked ready, after
+    /// `ambuild`, and VACUUM's lock conflicts with the build's.
     pub(crate) unsafe fn extend_unshared(self) -> PageBuf {
         // SAFETY: the caller's: no other backend extends the
         // relation.

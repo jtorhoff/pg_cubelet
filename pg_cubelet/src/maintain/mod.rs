@@ -1,8 +1,8 @@
 //! Index maintenance: reading an index's state ([`inspect`]),
 //! rebuilding indexes of an older format ([`reindex`]) and the
 //! worker-driven schedule ([`schedule`]), an opt-in, threshold-gated
-//! `REINDEX INDEX` (blocking; CIC/RIC stays rejected, see
-//! `engine::vacuum`).
+//! `REINDEX INDEX`: blocking, as it runs in a function, where
+//! `REINDEX CONCURRENTLY` cannot.
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid; the worker

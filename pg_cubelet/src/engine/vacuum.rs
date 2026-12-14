@@ -7,22 +7,19 @@
 //! are rewritten (one `GenericXLog` record each), keeping writes and
 //! WAL proportional to churn, not index size.
 //!
-//! Flat indexes store no TIDs (their scan reads the heap), so
-//! [`bulk_delete`] is a no-op for them.
+//! A flat index's one list holds its TIDs too, swept like any
+//! other. Only an unlogged index's reset image has no list
+//! (`am::ambuildempty`): its inserts store no TIDs, so
+//! [`bulk_delete`] has nothing to sweep.
 //!
-//! ## Why `CREATE INDEX CONCURRENTLY` is rejected
+//! ## `CREATE INDEX CONCURRENTLY`
 //!
 //! `validate_index` enumerates the index's TIDs through
-//! `index_bulk_delete` and re-inserts heap rows it doesn't find. That
-//! would work for a clustered index, but:
-//! 1. A flat index reports no TIDs, so the whole table is
-//!    re-inserted, inflating `inserted_since_build` and firing
-//!    spurious transition warnings.
-//! 2. Inserts assigned against centroids trained on a snapshot that
-//!    never saw them are untested.
-//!
-//! `build_checks::check` rejects `ii_Concurrent` with a hint to use
-//! plain `CREATE INDEX`/`REINDEX`.
+//! `index_bulk_delete` (a callback that reports none dead) and
+//! re-inserts the heap rows it doesn't find: those written during
+//! the build, assigned to the built centroids as any later insert.
+//! Every index `ambuild` writes, flat ones included, lists every row
+//! it saw, so nothing is re-inserted twice.
 
 #![forbid(unsafe_code)]
 
@@ -55,8 +52,8 @@ pub(crate) fn bulk_delete(
     meta: &MetaPage,
     mut is_dead: impl FnMut(pg_sys::ItemPointerData) -> bool,
 ) -> SweepStats {
-    if meta.is_flat {
-        // A flat index has no list pages: nothing can go stale.
+    if meta.n_lists == 0 {
+        // A listless reset image: nothing can go stale.
         return SweepStats {
             live: meta.total_vectors as u64,
             dead: 0,
@@ -235,14 +232,14 @@ pub(crate) fn dead_set_predicate(
 pub(crate) type DebugListPage = (i32, i64, i64, i32, Vec<String>);
 
 /// Walks every list chain read-only and reports each page, for
-/// `cubelet._debug_list_pages`'s chain-integrity checks. Flat indexes
-/// report no rows.
+/// `cubelet._debug_list_pages`'s chain-integrity checks. A listless
+/// reset image (`am::ambuildempty`) reports no rows.
 pub(crate) fn debug_list_pages(
     index: Index,
     meta: &MetaPage,
 ) -> Vec<DebugListPage> {
     let mut out = Vec::new();
-    if meta.is_flat {
+    if meta.n_lists == 0 {
         return out;
     }
     let code_bytes = meta.code_bytes();

@@ -1,13 +1,20 @@
 //! `ambuild`'s body. The block layout is computed before any page is
 //! written, so each page is written once, in increasing block order:
 //! - block 0: the metapage ([`metapage::write`]);
-//! - block 1, filtered clustered builds only: the filter-stats page
+//! - block 1, filtered builds only: the filter-stats page
 //!   ([`super::stats`]);
 //! - the centroid directory ([`pages::dir_page_count`]);
 //! - each list's page chain, lists in order, empty lists none.
 //!
+//! A flat index (below `small_n_threshold` rows) is one list at a
+//! zero centroid, with no k-means and no calibration. Its scan reads
+//! the heap, so the codes go unread. The list holds every row's TID
+//! for VACUUM and for `CREATE INDEX CONCURRENTLY`'s `validate_index`,
+//! which re-inserts the heap rows the index does not list. Its chain
+//! has a head page even when empty, so an insert always has one.
+//!
 //! `Index::extend_unshared` hands out sequential blocks to the new
-//! relation under `CREATE INDEX`'s exclusive lock, so the directory's
+//! relation, which no other backend writes yet, so the directory's
 //! list heads are known arithmetically before any list page exists.
 //!
 //! Each row is encoded (`rabitq::encode_into`) against its centroid;
@@ -673,55 +680,14 @@ pub(crate) unsafe fn build_index(
         None => (FilterKind::None, 0),
     };
 
-    if is_flat {
-        if opts.calibration_queries.is_some() && !rebuild {
-            notice!(
-                "pg_cubelet: calibration_queries is not used: the \
-                 index is flat ({total} rows, fewer than \
-                 small_n_threshold = {})",
-                opts.small_n_threshold
-            );
-        }
-        // A flat index has no record pages and so no stats page: its
-        // scan reads the filter column from the heap.
-        metapage::write(
-            idx,
-            &MetaPage {
-                tag: metapage::Stored::CURRENT.tag(),
-                metric,
-                is_flat: true,
-                heap_attnum,
-                dim,
-                n_lists: 0,
-                format: metapage::FORMAT_VERSION,
-                layout: metapage::LAYOUT_VERSION,
-                rotation_rounds,
-                bq_bits,
-                code_bits,
-                rescore_multiplier: opts.rescore_multiplier,
-                small_n_threshold: opts.small_n_threshold,
-                calib_nprobe: 0,
-                calib_pool: 0,
-                calib_samples: 0,
-                calib_reached: false,
-                calib_recall: 0.0,
-                calib_queries: QueriesSource::Rows,
-                target_recall: 0.0,
-                total_vectors: total as u32,
-                seed: 0,
-                centroid_dir_start: INVALID_BLOCK,
-                filter_kind,
-                filter_heap_attnum,
-                stats_start: INVALID_BLOCK,
-                inserted_since_build: 0,
-                precision_tag: opts.precision.tag(),
-            },
+    if is_flat && opts.calibration_queries.is_some() && !rebuild {
+        notice!(
+            "pg_cubelet: calibration_queries is not used: the index \
+             is flat ({total} rows, fewer than small_n_threshold = \
+             {})",
+            opts.small_n_threshold
         );
-        phases.end("write");
-        phases.report();
-        return (total as f64, total as f64);
     }
-
     let seed = if opts.seed == 0 {
         derive_seed(idx.oid())
     } else {
@@ -729,7 +695,9 @@ pub(crate) unsafe fn build_index(
     };
     // Before k-means, so a table of queries that cannot be used fails
     // a CREATE INDEX early.
-    let (drawn, queries_source) = if total < calibrate::MIN_ROWS {
+    let (drawn, queries_source) = if is_flat {
+        (None, QueriesSource::Rows)
+    } else if total < calibrate::MIN_ROWS {
         if opts.calibration_queries.is_some() && !rebuild {
             notice!(
                 "pg_cubelet: calibration_queries is not used: \
@@ -753,44 +721,29 @@ pub(crate) unsafe fn build_index(
         let source = draw.source();
         (draw.into_drawn(), source)
     };
-    let n_lists_requested = if opts.n_lists == 0 {
-        kmeans::default_n_lists(total)
-    } else {
-        opts.n_lists
-    };
     // Worker threads for k-means and the assign/encode pass
     // (`options::build_parallelism`).
     let parallelism = crate::engine::options::build_parallelism();
 
-    let (sample, rng) = kmeans::draw_sample(total, seed);
-    // Copied out of halves or the file: the sample counts again.
-    if vectors.copies_rows()
-        && budget.hold(
-            (sample.len() * dim as usize * vectors.component_bytes())
-                as u64,
+    let km = if is_flat {
+        KMeans {
+            centroids: vec![vec![0.0; dim as usize]],
+        }
+    } else {
+        train_centroids(
+            &vectors,
+            &mut budget,
+            total,
+            seed,
+            opts,
+            metric,
+            parallelism,
         )
-    {
-        budget.notice_over(
-            &format!(
-                "copying its k-means sample of {} of its \
-                 {total} rows",
-                sample.len()
-            ),
-            OVER_BUDGET_HINT,
-        );
-    }
-    let sample = vectors.sample_of(&sample);
-    let km = KMeans::train_sample(
-        &sample,
-        dim as usize,
-        n_lists_requested,
-        metric,
-        rng,
-        parallelism,
-    );
-    drop(sample);
+    };
     let n_lists = km.centroids.len();
-    phases.end("kmeans");
+    if !is_flat {
+        phases.end("kmeans");
+    }
 
     let rotation = Rotation::new(seed, dim as usize);
     let code_bytes = pages::code_bytes(dim as usize);
@@ -830,16 +783,21 @@ pub(crate) unsafe fn build_index(
     let d_pages = pages::dir_page_count(n_lists, dim as usize);
     let mut list_heads = vec![INVALID_BLOCK; n_lists];
     let mut next_block: u32 = dir_start + d_pages as u32;
+    // A flat index's one chain has a head even when empty.
+    let min_pages = is_flat as usize;
     for (i, &count) in list_counts.iter().enumerate() {
         let pc =
-            pages::list_page_count(count, code_bytes, has_filter);
+            pages::list_page_count(count, code_bytes, has_filter)
+                .max(min_pages);
         if pc > 0 {
             list_heads[i] = next_block;
             next_block += pc as u32;
         }
     }
 
-    let calibration = {
+    let calibration = if is_flat {
+        None
+    } else {
         // A rounded copy's truth is ranked on the table's rows,
         // fetched by TID under the latest snapshot.
         let snapshot = rounding.map(|_| RegisteredSnapshot::latest());
@@ -898,14 +856,16 @@ pub(crate) unsafe fn build_index(
         ),
         None => (0, 0, 0, false, 0.0, QueriesSource::Rows),
     };
-    phases.end("calibrate");
+    if !is_flat {
+        phases.end("calibrate");
+    }
 
     metapage::write(
         idx,
         &MetaPage {
             tag: metapage::Stored::CURRENT.tag(),
             metric,
-            is_flat: false,
+            is_flat,
             heap_attnum,
             dim,
             n_lists: n_lists as u32,
@@ -922,7 +882,11 @@ pub(crate) unsafe fn build_index(
             calib_reached,
             calib_recall,
             calib_queries,
-            target_recall: opts.target_recall as f32,
+            target_recall: if is_flat {
+                0.0
+            } else {
+                opts.target_recall as f32
+            },
             total_vectors: total as u32,
             seed,
             centroid_dir_start: dir_start,
@@ -962,15 +926,64 @@ pub(crate) unsafe fn build_index(
         has_filter,
     };
     for (i, rows) in lists.iter().enumerate() {
-        if rows.is_empty() {
+        if list_heads[i] == INVALID_BLOCK {
             continue;
         }
-        write_list_pages(idx, &source, list_heads[i], rows);
+        write_list_pages(
+            idx,
+            &source,
+            list_heads[i],
+            rows,
+            min_pages,
+        );
     }
     phases.end("write");
     phases.report();
 
     (total as f64, total as f64)
+}
+
+/// A clustered index's centroids: k-means on a sample of the rows.
+fn train_centroids(
+    vectors: &Spool,
+    budget: &mut MemoryBudget,
+    total: usize,
+    seed: u64,
+    opts: &Options,
+    metric: Metric,
+    parallelism: usize,
+) -> KMeans {
+    let n_lists_requested = if opts.n_lists == 0 {
+        kmeans::default_n_lists(total)
+    } else {
+        opts.n_lists
+    };
+    let dim = vectors.dim();
+    let (sample, rng) = kmeans::draw_sample(total, seed);
+    // Copied out of halves or the file: the sample counts again.
+    if vectors.copies_rows()
+        && budget.hold(
+            (sample.len() * dim * vectors.component_bytes()) as u64,
+        )
+    {
+        budget.notice_over(
+            &format!(
+                "copying its k-means sample of {} of its \
+                 {total} rows",
+                sample.len()
+            ),
+            OVER_BUDGET_HINT,
+        );
+    }
+    let sample = vectors.sample_of(&sample);
+    KMeans::train_sample(
+        &sample,
+        dim,
+        n_lists_requested,
+        metric,
+        rng,
+        parallelism,
+    )
 }
 
 /// The SQL that clears dead rows and calibrates on the rest: they
@@ -1384,12 +1397,13 @@ fn write_dir_pages(
 }
 
 /// Writes one list's page chain (`rows` index into `source`, in build
-/// order; layout in [`pages`]).
+/// order; layout in [`pages`]), at least `min_pages` pages.
 fn write_list_pages(
     index: Index,
     source: &ListSource<'_>,
     head_block: pg_sys::BlockNumber,
     rows: &[u32],
+    min_pages: usize,
 ) {
     let capacity = pages::list_entries_per_page(
         source.code_bytes,
@@ -1399,7 +1413,8 @@ fn write_list_pages(
         rows.len(),
         source.code_bytes,
         source.has_filter,
-    );
+    )
+    .max(min_pages);
 
     for page_idx in 0..n_pages {
         let start = page_idx * capacity;
@@ -1431,8 +1446,9 @@ fn write_page(
     index: Index,
     body: &[u8],
 ) {
-    // SAFETY: only `ambuild` writes pages here, under `CREATE
-    // INDEX`'s exclusive lock on the new relation.
+    // SAFETY: only `ambuild` writes pages here, to a new relation
+    // no other backend writes until the build marks it ready
+    // (`buffer::Index::extend_unshared`).
     let mut page = unsafe { index.extend_unshared() };
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(body)

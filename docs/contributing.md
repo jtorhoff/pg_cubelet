@@ -69,7 +69,7 @@ has to follow the restart immediately. Within a cycle:
   extension script runs with `client_min_messages = warning`, so a NOTICE would not reach the operator) and
   a runbook step.
   While a format is unreleased, a change to its list pages bumps `LAYOUT_VERSION` instead, the second byte
-  of the same word (pg_cubelet 0.1.0 writes layout 2): the refusals are the older format's, with the layout
+  of the same word (pg_cubelet 0.1.0 writes layout 3): the refusals are the older format's, with the layout
   in the message (`Stored::is_older`), and no format number is spent. Once a format ships, a layout change
   takes a new one. The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to the
   metapage's own fields that a reader could misread takes a new tag.

@@ -77,8 +77,9 @@ pub(crate) const INVALID_BLOCK: u32 = 0xFFFFFFFF;
 /// docs, "Format version").
 pub(crate) const FORMAT_VERSION: u32 = 3;
 /// The list page layout this build writes and reads within format 3
-/// (module docs): the second byte of the format word.
-pub(crate) const LAYOUT_VERSION: u32 = 2;
+/// (module docs): the second byte of the format word. 3: a flat
+/// index's one list holds its TIDs.
+pub(crate) const LAYOUT_VERSION: u32 = 3;
 
 /// What block 0 says: its layout tag, and from the format word the
 /// format version and, within it, the list page layout.
@@ -874,8 +875,9 @@ pub(crate) fn write(
     meta: &MetaPage,
 ) {
     let payload = payload_of(meta);
-    // SAFETY: `ambuild` is the only caller, under `CREATE INDEX`'s
-    // exclusive lock on the new relation.
+    // SAFETY: `ambuild` is the only caller, on a new relation no
+    // other backend writes until the build marks it ready
+    // (`buffer::Index::extend_unshared`).
     let mut page = unsafe { index.extend_unshared() };
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(&payload)

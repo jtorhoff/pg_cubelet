@@ -176,16 +176,15 @@ A scheduled index that is offline (built by an older index format, see [Upgradin
 later](#upgrading-pg_cubelet)) counts as drift 1.0: with `auto_maintain` on, the worker rebuilds
 it in its next round, whatever its threshold.
 
-**The blocking-REINDEX caveat (read this before turning `auto_maintain` on).** There is no
-`REINDEX CONCURRENTLY` here — the build has real reasons to reject it (see
-`engine/vacuum.rs`'s "Why `CREATE INDEX CONCURRENTLY` is rejected": a flat/bootstrap index has no TIDs to enumerate, and the k-means
-snapshot/catch-up-insert interplay is unvalidated). A maintenance REINDEX therefore takes the
-**same locks as any plain `REINDEX INDEX`** — it blocks writes to the table and blocks reads that
-would use this index for the whole rebuild. Turning `cubelet.auto_maintain` on means the worker can
-trigger that blocking rebuild unattended, on its own naptime cadence; schedule it (or watch
-`cubelet.maintenance_status()` and REINDEX by hand) inside a maintenance window, not against a table
-serving live traffic you can't afford to stall. This module's value is the drift *visibility* and
-the *evidence-gated trigger*, never a non-blocking rebuild.
+**The blocking-REINDEX caveat (read this before turning `auto_maintain` on).** The worker's REINDEX
+is a plain `REINDEX INDEX`: it runs inside a function, where `REINDEX CONCURRENTLY` cannot. It
+takes the **same locks as any plain `REINDEX INDEX`**: it blocks writes to the table and blocks reads
+that would use this index for the whole rebuild. Turning `cubelet.auto_maintain` on means the worker
+can trigger that blocking rebuild unattended, on its own naptime cadence; schedule it (or watch
+`cubelet.maintenance_status()`) inside a maintenance window, not against a table serving live traffic
+you can't afford to stall. To rebuild without blocking, run `REINDEX INDEX CONCURRENTLY` by hand
+instead. It swaps in an index with a new oid, so the worker drops the old index's schedule as
+gone: run `cubelet.schedule_maintenance` again afterwards.
 
 **Recommended thresholds.** In the churn benchmark (1M x 768d), pgvector's own
 maintenance cost ~2400-2450s per cycle as an in-place VACUUM, or ~97-145s as a full REINDEX of its
@@ -225,8 +224,7 @@ scheduling and the attempt). A split shows up as a repeated `must be owner of in
 `ALTER TABLE ... OWNER TO <role>` (which reassigns the table's indexes with it), then re-run
 `schedule_maintenance` to unpark.
 
-**What this does NOT do.** No `REINDEX CONCURRENTLY` (see above — a considered rejection, not a
-gap). No incremental per-list re-cluster/split-merge: a scheduled REINDEX always rebuilds the
+**What this does NOT do.** No `REINDEX CONCURRENTLY` from the worker (see above). No incremental per-list re-cluster/split-merge: a scheduled REINDEX always rebuilds the
 whole index from the live heap, never patches individual IVF lists in place. No adaptive/
 self-tuning threshold — `drift_threshold` is whatever you set it to, forever, until you
 reschedule. Background re-cluster below the full-rebuild threshold stays evidence-gated: the churn
