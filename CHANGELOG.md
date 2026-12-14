@@ -11,8 +11,10 @@ pg_pinecone's history.
   rescore keep the exact vectors, and calibration ranks its truth on them (the rounded copy only picks the
   candidates); measured recall is within 0.01 of an `f32` build's. At the build and at inserts `f8unit`
   refuses a row that is not a unit vector, and `f16` a component past ±65504 (22003); a dead version the
-  build still indexes is clipped instead. The metapage records the precision, and
-  `cubelet.index_calibration` shows it in a new `build_precision` column.
+  build still indexes is clipped instead. Inserts are checked against the stricter of the built precision and
+  the current reloption, so a pending `REINDEX` meets no row inserted since that it would refuse. The metapage
+  records the precision (an unknown byte is a corrupt index), and `cubelet.index_calibration` shows it in a new
+  `build_precision` column.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
   k-means' assignment and the `f16` (`halfvec` rows and `precision = f16`) and `f8unit` conversions, and on
   x86_64 the CPU features the build assumes and those the paths check at runtime. It warns when a path fails

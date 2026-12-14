@@ -28,7 +28,7 @@ fn maintenance_index_drift_build_1000_insert_300() {
 #[pg_test]
 fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
     type Write = fn(crate::engine::buffer::Index, u8);
-    let cases: [(&str, Write, u8, &str); 2] = [
+    let cases: [(&str, Write, u8, &str); 3] = [
         (
             "meta_bad_metric",
             crate::engine::metapage::test_write_metric,
@@ -40,6 +40,12 @@ fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
             crate::engine::metapage::test_write_filter_kind,
             9,
             "unknown filter kind 9",
+        ),
+        (
+            "meta_bad_precision",
+            crate::engine::metapage::test_write_precision,
+            0x64,
+            "unknown precision tag 0x64",
         ),
     ];
     for (table, write, byte, message) in cases {

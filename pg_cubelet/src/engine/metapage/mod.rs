@@ -45,6 +45,7 @@ use super::{
     buffer::{self, Image, Index, Lock},
     filter::FilterKind,
     metric::Metric,
+    options::Precision,
 };
 
 mod layout;
@@ -225,9 +226,9 @@ pub(crate) struct MetaPage {
     /// readers use [`read_inserted_count_fresh`] or
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
-    /// What the build held its rows as
-    /// ([`Precision::tag`](super::options::Precision::tag)).
-    pub(crate) precision_tag: u8,
+    /// What the build held its rows as; `None` for an index built
+    /// before the option (stored as 0), which held `f32`s.
+    pub(crate) precision: Option<Precision>,
 }
 
 impl MetaPage {
@@ -412,8 +413,7 @@ pub(crate) struct CalibrationReport {
     /// sample when `queries_source` is `table`, else 0.
     pub(crate) queries_count: i32,
     /// What the build held its rows as (`f32`, `f16` or `f8unit`);
-    /// `None` for a tag this build does not know (zero: built before
-    /// the option).
+    /// `None` for an index built before the option.
     pub(crate) precision: Option<&'static str>,
 }
 
@@ -464,10 +464,7 @@ impl MetaPage {
             } else {
                 0
             },
-            precision: super::options::Precision::from_tag(
-                self.precision_tag,
-            )
-            .map(super::options::Precision::name),
+            precision: self.precision.map(Precision::name),
         }
     }
 }
@@ -480,6 +477,17 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
         super::rabitq::QUERY_BITS,
         super::pages::code_bits(dim as usize) as u32,
     )
+}
+
+/// The precision byte's meaning: `Ok(None)` for 0 (built before
+/// the option), `Err` with a byte no build writes (corrupt, or a
+/// later build's), which is refused rather than read as `f32`: an
+/// insert would then check nothing.
+fn precision_of(tag: u8) -> Result<Option<Precision>, u8> {
+    match tag {
+        0 => Ok(None),
+        _ => Precision::from_tag(tag).map(Some).ok_or(tag),
+    }
 }
 
 /// Reads and validates block 0 (module docs). Cached per relcache
@@ -562,7 +570,14 @@ pub(crate) fn read_or_older_tag(
                     filter_heap_attnum: raw.filter_heap_attnum as i16,
                     stats_start: raw.stats_start,
                     inserted_since_build: raw.inserted_since_build,
-                    precision_tag: raw.precision,
+                    precision: precision_of(raw.precision)
+                        .unwrap_or_else(|tag| {
+                            crate::errors::corrupt!(
+                                index,
+                                "pg_cubelet: corrupt metapage — \
+                                 unknown precision tag {tag:#04x}"
+                            )
+                        }),
                 }
             }
             other => {
@@ -842,7 +857,7 @@ fn payload_of(meta: &MetaPage) -> Payload {
         metric: meta.metric.as_u8(),
         is_flat: meta.is_flat as u8,
         filter_kind: meta.filter_kind.as_u8(),
-        precision: meta.precision_tag,
+        precision: meta.precision.map_or(0, Precision::tag),
         heap_attnum: meta.heap_attnum as i32,
         dim: meta.dim,
         n_lists: meta.n_lists,
@@ -987,6 +1002,19 @@ pub(crate) fn test_write_metric(
         index,
         std::mem::offset_of!(MetaPageRaw, metric),
         &[code],
+    )
+}
+
+/// TEST-ONLY: stores `tag` as the precision byte.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_write_precision(
+    index: Index,
+    tag: u8,
+) {
+    test_write_bytes(
+        index,
+        std::mem::offset_of!(MetaPageRaw, precision),
+        &[tag],
     )
 }
 

@@ -42,7 +42,10 @@ pub(crate) struct Options {
 /// rescore reads the table, so they trade the codes' and the
 /// calibration's accuracy for build memory (4, 2 or 1 bytes a
 /// component).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Ordered by strictness: each holds a subset of the rows the one
+/// before it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Precision {
     /// The column's own: `f32`s, a `halfvec`'s halves.
     F32,
@@ -67,12 +70,7 @@ impl Precision {
 
     /// `None` for a byte no build of this version writes.
     pub(crate) fn from_tag(tag: u8) -> Option<Precision> {
-        match tag {
-            0x32 => Some(Precision::F32),
-            0x16 => Some(Precision::F16),
-            0x08 => Some(Precision::F8Unit),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|p| p.tag() == tag)
     }
 
     pub(crate) const ALL: [Precision; 3] =
@@ -120,12 +118,15 @@ impl Precision {
     /// codes, a long one can pass ±1). Such a row is
     /// refused, not clipped or made infinite, at the build and at an
     /// insert alike (a rebuild would refuse the row then). The HINT
-    /// ends with the SQL that widens `index` ([`widen`]).
+    /// ends with the SQL that widens `index` ([`widen`]); with
+    /// `pending`, a wider reloption the index was not yet rebuilt
+    /// with (and that holds the row), the `REINDEX` that applies it.
     pub(crate) fn check_row(
         self,
         vector: &[f32],
         what: impl FnOnce() -> String,
         index: Index,
+        pending: Option<Precision>,
     ) {
         let Some(bound) = self.bound() else {
             return;
@@ -144,8 +145,9 @@ impl Precision {
             return;
         }
         let (range, wider) = match self {
+            Precision::F32 => return,
+            Precision::F16 => ("+-65504", Precision::F32),
             Precision::F8Unit => ("[-1, 1]", Precision::F16),
-            _ => ("+-65504", Precision::F32),
         };
         let normalize = if self == Precision::F8Unit {
             "store normalized vectors (UPDATE .. SET .. = \
@@ -164,12 +166,22 @@ impl Precision {
                 norm.unwrap_or_default()
             ),
         };
+        let (built, remedy) = match pending {
+            Some(set) => (
+                format!(
+                    ", as built (precision = {set} applies at the \
+                     next rebuild)"
+                ),
+                crate::errors::reindex_hint(index),
+            ),
+            None => (String::new(), widen(index, wider)),
+        };
         crate::errors::out_of_range(format!(
             "pg_cubelet: {} has {problem} that precision = {self} \
-             holds",
+             holds{built}",
             what(),
         ))
-        .hint(format!("{normalize}{}", widen(index, wider)))
+        .hint(format!("{normalize}{remedy}"))
         .raise();
     }
 }
@@ -676,6 +688,26 @@ pub(crate) unsafe fn amoptions(
     }
 }
 
+/// `index`'s `precision` reloption alone, for the insert path:
+/// [`effective`] copies `calibration_queries` too.
+pub(crate) fn precision(index: Index) -> Precision {
+    let rel = pg_sys::Relation::from(index);
+    // SAFETY: an open relation (`Index`); `rd_options` is null or the
+    // struct `amoptions` built.
+    let raw = unsafe {
+        let ptr = (*rel).rd_options as *const PgCubeletOptionsRaw;
+        if ptr.is_null() {
+            return Precision::F32;
+        }
+        std::ptr::read_unaligned(ptr).precision
+    };
+    // Postgres allows only the members' values.
+    Precision::from_tag(raw as u8).unwrap_or_else(|| {
+        // internal
+        error!("pg_cubelet: unknown precision reloption value {raw}")
+    })
+}
+
 /// Reads `index`'s parsed reloptions (`rd_options`) into an
 /// [`Options`]; defaults if it is null, which the relcache, not this
 /// module, guarantees against.
@@ -707,16 +739,7 @@ pub(crate) fn effective(index: Index) -> Options {
                 ptr.cast(),
                 raw.calibration_queries,
             ),
-            // Postgres allows only the members' values.
-            precision: Precision::from_tag(raw.precision as u8)
-                .unwrap_or_else(|| {
-                    // internal
-                    error!(
-                        "pg_cubelet: unknown precision reloption \
-                         value {}",
-                        raw.precision
-                    )
-                }),
+            precision: precision(index),
         }
     }
 }
@@ -870,11 +893,11 @@ mod tests {
     }
 
     /// Every precision's tag reads back as it; 0 (from before the
-    /// option) and any other byte are no precision (an insert then
-    /// checks nothing).
+    /// option, see `metapage::precision_of`) and any other byte are
+    /// none.
     #[test]
     fn precision_tags_round_trip() {
-        for p in [Precision::F32, Precision::F16, Precision::F8Unit] {
+        for p in Precision::ALL {
             assert_eq!(Precision::from_tag(p.tag()), Some(p));
         }
         assert_eq!(Precision::from_tag(0), None);
