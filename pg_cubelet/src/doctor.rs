@@ -495,9 +495,15 @@ fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
              answers; {REPORT_A_BUG}"
         ));
     }
-    // The fallen paths, grouped by the features they lack.
+    // The fallen paths, grouped by the features they lack. One
+    // whose features are present and whose SIMD paths all failed
+    // their check is named above.
     let mut fallen: Vec<(&[&str], Vec<&str>)> = Vec::new();
-    for p in paths.paths.iter().filter(|p| p.runs == Runs::Scalar) {
+    let unnamed = |p: &&CpuPath| {
+        p.runs == Runs::Scalar
+            && !(p.lacks.is_empty() && !p.rejected.is_empty())
+    };
+    for p in paths.paths.iter().filter(unnamed) {
         match fallen.iter_mut().find(|(l, _)| *l == &p.lacks[..]) {
             Some((_, whats)) => whats.push(p.what),
             None => fallen.push((&p.lacks, vec![p.what])),
@@ -1453,6 +1459,26 @@ mod tests {
             ),
             "{two:?}"
         );
+    }
+
+    /// A path whose only SIMD path failed its check is named once,
+    /// as rejected, not also as an unexplained fallback.
+    #[test]
+    fn cpu_paths_name_a_rejected_only_path_once() {
+        let mut names = ALL;
+        names[3] = None;
+        let mut paths = x86(names);
+        paths.paths[3].rejected = vec!["F16C"];
+        let row = cpu_paths_check(&paths);
+        assert_eq!(status_of(&row), "warn");
+        assert!(
+            parts(&row).contains(
+                &"f16 conversion F16C failed the check against the \
+                  scalar path in this process and is not used"
+            ),
+            "{row:?}"
+        );
+        assert!(!row.2.contains("takes the scalar code"), "{row:?}");
     }
 
     /// A built path on the scalar code with its features present and
