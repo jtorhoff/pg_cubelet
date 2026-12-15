@@ -808,6 +808,7 @@ pub(crate) struct DeadCopy {
     qualified: String,
     /// The table's owner, as whom the drop runs.
     owner: pg_sys::Oid,
+    table: pg_sys::Oid,
 }
 
 impl DeadCopy {
@@ -815,8 +816,16 @@ impl DeadCopy {
         self.owner
     }
 
+    pub(crate) fn table(&self) -> pg_sys::Oid {
+        self.table
+    }
+
+    /// `IF EXISTS`: a client may drop it first.
     pub(crate) fn statement(&self) -> String {
-        format!("DROP INDEX CONCURRENTLY {}", self.qualified)
+        format!(
+            "DROP INDEX CONCURRENTLY IF EXISTS {}",
+            self.qualified
+        )
     }
 }
 
@@ -839,7 +848,8 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                         pg_catalog.format(
                             '%I.%I', ln.nspname, lc.relname
                         ) AS qualified,
-                        t.relowner AS owner
+                        t.relowner AS owner,
+                        n.indrelid AS table_relid
                     FROM
                         cubelet.index_maintenance AS m
                     JOIN
@@ -929,6 +939,10 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                     .get_by_name("owner")
                     .expect("pg_cubelet: dead copy owner")
                     .expect("pg_cubelet: dead copy owner NULL"),
+                table: row
+                    .get_by_name("table_relid")
+                    .expect("pg_cubelet: dead copy table")
+                    .expect("pg_cubelet: dead copy table NULL"),
             })
             .collect()
     })

@@ -8,8 +8,8 @@
 //!
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
-//! one. Any other dead copy of a scheduled index (a shutdown's, a
-//! client's), [`drop_dead_copies`] drops after the next round's
+//! one. [`drop_dead_copies`] drops any other dead copy of a
+//! scheduled index (a shutdown's, a client's) after each round's
 //! rebuilds.
 
 #![forbid(unsafe_code)]
@@ -18,7 +18,7 @@ use std::panic::AssertUnwindSafe;
 
 use pgrx::{bgworkers::BackgroundWorker, prelude::*, spi::Spi};
 
-use super::schedule::{self, DeadCopy, Due};
+use super::schedule::{self, Due};
 use crate::{guard, top_level::run_top_level};
 
 /// Rebuilds each index of `due`; returns how many succeeded. Call
@@ -32,20 +32,22 @@ pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
 /// the worker's rounds.
 const DROP_LOCK_WAIT_MS: i32 = 5_000;
 
-/// Runs each drop of `dead`, waiting at most [`DROP_LOCK_WAIT_MS`]
-/// for each lock; a failed one is a WARNING, retried next round.
-/// Call it outside a transaction.
-pub(crate) fn drop_dead_copies(dead: Vec<DeadCopy>) {
+/// Failed drops after which a round drops no more: a table's owner
+/// could otherwise add [`DROP_LOCK_WAIT_MS`] to every round per
+/// copy, delaying every other table's rebuilds.
+const DROP_FAILURES_PER_ROUND: u32 = 3;
+
+/// Drops the dead copies of the scheduled indexes
+/// ([`schedule::dead_copies`]), each waiting at most
+/// [`DROP_LOCK_WAIT_MS`] for a lock. A failed drop is a WARNING,
+/// retried next round, and skips its table's other copies. Call it
+/// outside a transaction; an ERROR outside a drop ends the worker,
+/// so `lock_timeout` needs no reset on that path.
+pub(crate) fn drop_dead_copies() {
+    let dead = BackgroundWorker::transaction(schedule::dead_copies);
     if dead.is_empty() {
         return;
     }
-    let previous = BackgroundWorker::transaction(|| {
-        Spi::get_one::<String>(
-            "SELECT pg_catalog.current_setting('lock_timeout')",
-        )
-        .expect("pg_cubelet: reading lock_timeout failed")
-        .expect("pg_cubelet: lock_timeout is never NULL")
-    });
     BackgroundWorker::transaction(|| {
         Spi::run(&format!(
             r#"
@@ -71,7 +73,14 @@ pub(crate) fn drop_dead_copies(dead: Vec<DeadCopy>) {
         ))
         .expect("pg_cubelet: capping lock_timeout failed")
     });
+    let mut failed: Vec<pg_sys::Oid> = Vec::new();
     for copy in dead {
+        if failed.len() as u32 >= DROP_FAILURES_PER_ROUND {
+            break;
+        }
+        if failed.contains(&copy.table()) {
+            continue;
+        }
         let drop = copy.statement();
         if let Err(e) = run_top_level(&drop, copy.owner()) {
             warning!(
@@ -80,14 +89,14 @@ pub(crate) fn drop_dead_copies(dead: Vec<DeadCopy>) {
                  table's owner",
                 e.message
             );
+            failed.push(copy.table());
         }
     }
+    // RESET, not the old value: that would pin it as a session
+    // SET, which a reload of the configuration does not change.
     BackgroundWorker::transaction(|| {
-        Spi::run_with_args(
-            "SELECT pg_catalog.set_config('lock_timeout', $1, FALSE)",
-            &[previous.as_str().into()],
-        )
-        .expect("pg_cubelet: restoring lock_timeout failed")
+        Spi::run("RESET lock_timeout")
+            .expect("pg_cubelet: resetting lock_timeout failed")
     });
 }
 

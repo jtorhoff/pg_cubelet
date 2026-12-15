@@ -1047,6 +1047,18 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
         "(embedding vector_ip_ops) WITH (small_n_threshold = 100)",
     );
     invalid_index(&conninfo, "ric_other_ccnew", RIC_IDX);
+    // Its base, `ric`, only begins ric_idx's name.
+    invalid_index(&conninfo, "ric_ccnew", RIC_IDX);
+    dblink_exec(
+        &conninfo,
+        "ALTER TABLE ric ADD COLUMN e2 VECTOR(16); UPDATE ric SET \
+         e2 = embedding",
+    );
+    invalid_index(
+        &conninfo,
+        "ric_idx_ccnew4",
+        "(e2 vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
     invalid_index(&conninfo, "ric_idx_ccold", RIC_IDX);
     dblink_exec(
         &conninfo,
@@ -1059,10 +1071,12 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
          (embedding vector_l2_ops) WITH (small_n_threshold = 100)",
     );
     let all = [
+        "ric_ccnew",
         "ric_idx_ccnew",
         "ric_idx_ccnew1",
         "ric_idx_ccnew2",
         "ric_idx_ccnew3",
+        "ric_idx_ccnew4",
         "ric_idx_ccold",
         "ric_other_ccnew",
     ];
@@ -1092,11 +1106,11 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!(
         existing(&conninfo, &all),
-        "ric_idx_ccnew1,ric_idx_ccnew2,ric_idx_ccnew3,ric_idx_ccold,\
-         ric_other_ccnew",
+        "ric_ccnew,ric_idx_ccnew1,ric_idx_ccnew2,ric_idx_ccnew3,\
+         ric_idx_ccnew4,ric_idx_ccold,ric_other_ccnew",
         "only the dead copy of ric_idx's definition dropped: not one \
-         of other options or operator class, a valid one, a \
-         scheduled one or one of another name"
+         of other options, operator class or column, a valid one, \
+         a scheduled one or one of another name"
     );
     drop_scratch(db);
 }
@@ -1189,9 +1203,96 @@ fn a_round_retries_a_drop_that_waits_too_long() {
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!(kept, "ric_idx_ccnew", "the drop gave up");
 
+    // A longer lock_timeout is capped too.
+    dblink_exec(
+        &conninfo,
+        &format!("ALTER DATABASE {db} SET lock_timeout = '10min'"),
+    );
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
+    );
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
+    release();
+    assert!(ended, "the round waited out the reader, 10min");
+    worker.wait_for_shutdown().expect("the round ended");
+
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");
     assert_eq!(invalid_indexes(&conninfo), 0, "then dropped");
+    drop_scratch(db);
+}
+
+#[pg_test]
+fn sigterm_ends_a_drop_of_a_dead_copy() {
+    let db = "cubelet_worker_drop_term";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
+    );
+    let (worker, pid) = start_round(db);
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT \
+         granted",
+        pid,
+    );
+    let exited = terminated_promptly(&worker, pid);
+    release();
+    assert!(exited, "the drop outlived a SIGTERM");
+    worker.wait_for_shutdown().expect("the round ended");
+    drop_scratch(db);
+}
+
+/// A build on the table itself: the drop would wait for it.
+#[pg_test]
+fn a_round_spares_a_copy_while_its_table_builds() {
+    let db = "cubelet_worker_busy";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    hold(&conninfo, &OLD_SNAPSHOT);
+    Spi::run(&format!(
+        "SELECT dblink_connect('cic', '{conninfo}'), \
+         dblink_send_query('cic', 'CREATE INDEX CONCURRENTLY ric_x \
+         ON ric USING cubelet {RIC_IDX}')"
+    ))
+    .expect("start the build");
+    wait_for_build(&conninfo, "phase = 'waiting for old snapshots'");
+    let (worker, pid) = start_round(db);
+    let waits = format!(
+        "SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT \
+         granted"
+    );
+    let mut waited = false;
+    for _ in 0..3_000 {
+        if worker.pid().is_err() {
+            break;
+        }
+        waited |= dblink_i64(&conninfo, &waits) > 0;
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    let kept = existing(&conninfo, &["ric_idx_ccnew"]);
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    wait_for_build(&conninfo, "false");
+    Spi::run(
+        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT); \
+         SELECT dblink_disconnect('cic')",
+    )
+    .expect("the build ended");
+    assert!(!waited, "the round tried to drop the copy");
+    assert_eq!(kept, "ric_idx_ccnew", "kept during the build");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(
+        existing(&conninfo, &["ric_idx_ccnew"]),
+        "",
+        "then dropped"
+    );
     drop_scratch(db);
 }
 

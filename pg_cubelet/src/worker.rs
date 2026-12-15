@@ -638,36 +638,33 @@ fn pin_search_path() {
 }
 
 /// One round, `None` if the guard skipped it. Concurrent rebuilds
-/// (`cubelet.maintain_concurrently`), then the drops of dead
-/// copies, run after its transaction.
+/// (`cubelet.maintain_concurrently`) run after its transaction,
+/// then, in both modes, the drops of dead copies.
 fn round(version_guard: &mut VersionGuard) -> Option<u32> {
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
-    if !concurrently {
-        let (reindexed, dead) = BackgroundWorker::transaction(
+    let reindexed = if concurrently {
+        let due = BackgroundWorker::transaction(
             std::panic::AssertUnwindSafe(|| {
                 guarded(
                     version_guard,
                     env!("CARGO_PKG_VERSION"),
-                    || {
-                        let reindexed = crate::maintain::run_round();
-                        (reindexed, crate::maintain::dead_copies())
-                    },
+                    crate::maintain::due_round,
                 )
             }),
         )?;
-        crate::maintain::drop_dead_copies(dead);
-        return Some(reindexed);
-    }
-    let (due, dead) = BackgroundWorker::transaction(
-        std::panic::AssertUnwindSafe(|| {
-            guarded(version_guard, env!("CARGO_PKG_VERSION"), || {
-                let due = crate::maintain::due_round();
-                (due, crate::maintain::dead_copies())
-            })
-        }),
-    )?;
-    let reindexed = crate::maintain::rebuild_all(due);
-    crate::maintain::drop_dead_copies(dead);
+        crate::maintain::rebuild_all(due)
+    } else {
+        BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
+            || {
+                guarded(
+                    version_guard,
+                    env!("CARGO_PKG_VERSION"),
+                    crate::maintain::run_round,
+                )
+            },
+        ))?
+    };
+    crate::maintain::drop_dead_copies();
     Some(reindexed)
 }
 
@@ -701,7 +698,8 @@ fn interruptible_round(
         return ControlFlow::Break(());
     }
     let reindexed = round(version_guard);
-    // pgrx's handler again, whose flag `pause` reads.
+    // pgrx's handler again, whose flag `pause` reads. An ERROR in
+    // the round ends the worker, so that path needs none.
     BackgroundWorker::attach_signal_handlers(
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
