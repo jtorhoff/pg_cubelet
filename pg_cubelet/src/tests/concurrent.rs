@@ -906,3 +906,96 @@ fn a_failed_concurrent_reindex_moves_no_schedule_later() {
         &format!("DROP DATABASE {db} WITH (FORCE)"),
     );
 }
+
+/// A `REINDEX CONCURRENTLY` that fails after its swap leaves the
+/// schedule on `<index>_ccold`; the worker moves it to the index
+/// that took the name, before the leftover is dropped.
+#[pg_test]
+fn a_schedule_left_on_ccold_moves_to_the_new_index() {
+    let db = "cubelet_worker_ccold";
+    let (conninfo, before) = drifted_schedule(db);
+    // A lock on the table, no snapshot: the REINDEX waits for it
+    // only after the swap, before marking the original dead, and is
+    // cancelled there.
+    Spi::run(&format!(
+        "SELECT dblink_connect('ccold_hold', '{conninfo}'), \
+         dblink_connect('ccold_ric', '{conninfo}')"
+    ))
+    .expect("connect");
+    for sql in ["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"] {
+        Spi::run(&format!(
+            "SELECT dblink_exec('ccold_hold', $q${sql}$q$)"
+        ))
+        .expect("the holder's lock");
+    }
+    let pid = Spi::get_one::<i32>(
+        "SELECT v FROM dblink('ccold_ric', 'SELECT \
+         pg_backend_pid()') AS t(v INT)",
+    )
+    .expect("the REINDEX backend")
+    .unwrap();
+    Spi::run(
+        "SELECT dblink_send_query('ccold_ric', 'REINDEX INDEX \
+         CONCURRENTLY ric_idx')",
+    )
+    .expect("start the REINDEX");
+    let waiting = format!(
+        "SELECT count(*) FROM pg_stat_progress_create_index WHERE \
+         pid = {pid} AND phase = 'waiting for readers before \
+         marking dead'"
+    );
+    let mut reached = false;
+    for _ in 0..6_000 {
+        if dblink_i64(&conninfo, &waiting) > 0 {
+            reached = true;
+            break;
+        }
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    assert!(reached, "the REINDEX never waited after its swap");
+    Spi::run(&format!("SELECT pg_cancel_backend({pid})"))
+        .expect("cancel the REINDEX");
+    for _ in 0..6_000 {
+        let busy =
+            Spi::get_one::<i32>("SELECT dblink_is_busy('ccold_ric')")
+                .expect("dblink_is_busy")
+                .unwrap();
+        if busy == 0 {
+            break;
+        }
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    Spi::run(
+        "SELECT dblink_exec('ccold_hold', 'COMMIT'), \
+         dblink_disconnect('ccold_hold'), \
+         dblink_disconnect('ccold_ric')",
+    )
+    .expect("release the holder");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT 'ric_idx_ccold'::REGCLASS::OID"
+        ),
+        before,
+        "premise: swapped, the original left as ric_idx_ccold"
+    );
+    let on = |index: &str| {
+        dblink_i64(
+            &conninfo,
+            &format!(
+                "SELECT count(*) FROM cubelet.index_maintenance \
+                 WHERE index_relid = '{index}'::REGCLASS"
+            ),
+        )
+    };
+    assert_eq!(on("ric_idx_ccold"), 1, "premise: left behind");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(on("ric_idx"), 1, "moved to the new index");
+    dblink_exec(&conninfo, "DROP INDEX ric_idx_ccold");
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the second round ended");
+    assert_eq!(on("ric_idx"), 1, "the drop purged nothing");
+    drop_scratch(db);
+}

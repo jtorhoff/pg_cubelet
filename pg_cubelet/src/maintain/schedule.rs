@@ -376,6 +376,128 @@ fn purge_gone(index_relid: pg_sys::Oid) {
     }
 }
 
+/// Moves each schedule left on an invalid `<index>_ccold` to the
+/// index that took its name: a `REINDEX CONCURRENTLY` that failed
+/// after its swap keeps the schedule on the swapped-out original,
+/// and dropping that would purge it. Only to an unscheduled valid
+/// index of the same definition on the same table, if it is the
+/// one.
+fn rekey_swapped_out() {
+    Spi::connect_mut(|client| {
+        let moved = client
+            .update(
+                r#"
+                    WITH old AS (
+                        SELECT
+                            x.indexrelid,
+                            x.indrelid,
+                            x.indkey,
+                            x.indclass,
+                            x.indcollation,
+                            x.indoption,
+                            x.indexprs,
+                            x.indpred,
+                            c.relnamespace,
+                            c.relam,
+                            c.reloptions,
+                            OCTET_LENGTH(c.relname) AS name_bytes,
+                            SUBSTRING(
+                                c.relname FROM '^(.*)_ccold[0-9]*$'
+                            ) AS base
+                        FROM
+                            cubelet.index_maintenance AS m
+                        JOIN
+                            pg_catalog.pg_index AS x
+                            ON x.indexrelid = m.index_relid::OID
+                        JOIN
+                            pg_catalog.pg_class AS c
+                            ON c.oid = x.indexrelid
+                        WHERE
+                            NOT x.indisvalid
+                    ),
+                    pair AS (
+                        SELECT
+                            o.indexrelid AS old_relid,
+                            MIN(n.indexrelid) AS new_relid
+                        FROM
+                            old AS o
+                        JOIN
+                            pg_catalog.pg_index AS n
+                            ON n.indrelid = o.indrelid
+                        JOIN
+                            pg_catalog.pg_class AS nc
+                            ON nc.oid = n.indexrelid
+                        WHERE
+                            n.indisvalid
+                            AND nc.relnamespace = o.relnamespace
+                            AND STARTS_WITH(nc.relname, o.base)
+                            -- Postgres clips a long name to fit
+                            -- the suffix.
+                            AND (
+                                nc.relname = o.base
+                                OR o.name_bytes >= 60
+                            )
+                            AND nc.relam = o.relam
+                            AND n.indkey::TEXT = o.indkey::TEXT
+                            AND n.indclass::TEXT = o.indclass::TEXT
+                            AND n.indcollation::TEXT
+                            = o.indcollation::TEXT
+                            AND n.indoption::TEXT
+                            = o.indoption::TEXT
+                            AND nc.reloptions
+                            IS NOT DISTINCT FROM o.reloptions
+                            AND n.indexprs::TEXT
+                            IS NOT DISTINCT FROM o.indexprs::TEXT
+                            AND n.indpred::TEXT
+                            IS NOT DISTINCT FROM o.indpred::TEXT
+                            AND NOT EXISTS (
+                                SELECT 1
+                                FROM cubelet.index_maintenance
+                                WHERE
+                                    index_relid::OID = n.indexrelid
+                            )
+                        GROUP BY o.indexrelid
+                        HAVING
+                            COUNT(*) = 1
+                    )
+                    UPDATE cubelet.index_maintenance AS m
+                    SET
+                        index_relid = p.new_relid::REGCLASS
+                    FROM pair AS p
+                    WHERE
+                        m.index_relid::OID = p.old_relid
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM pair AS q
+                            WHERE
+                                q.new_relid = p.new_relid
+                                AND q.old_relid <> p.old_relid
+                        )
+                    RETURNING
+                        p.old_relid::REGCLASS::TEXT,
+                        p.new_relid::REGCLASS::TEXT
+                "#,
+                None,
+                &[],
+            )
+            .expect("pg_cubelet: swapped-out schedule move failed");
+        for row in moved {
+            let name = |i| {
+                row.get::<String>(i)
+                    .expect("pg_cubelet: moved schedule name")
+                    .expect("pg_cubelet: moved schedule name is NULL")
+            };
+            log!(
+                "pg_cubelet: maintenance schedule moved from {} to \
+                 {}, which replaced it in a failed REINDEX \
+                 CONCURRENTLY",
+                name(1),
+                name(2)
+            );
+        }
+    });
+}
+
 /// Records a failed attempt: increments `attempts`, sets
 /// `last_error`, and — past `cubelet.maintenance_max_attempts`
 /// consecutive failures — parks the schedule.
@@ -453,6 +575,7 @@ pub(crate) fn run_round() -> u32 {
     if !auto_maintain_enabled() {
         return 0;
     }
+    rekey_swapped_out();
     let mut reindexed = 0u32;
     for c in candidates() {
         let threshold =
@@ -574,6 +697,7 @@ pub(crate) fn due_round() -> Vec<Due> {
     if !auto_maintain_enabled() {
         return Vec::new();
     }
+    rekey_swapped_out();
     let mut due_now = Vec::new();
     for c in candidates() {
         let threshold =

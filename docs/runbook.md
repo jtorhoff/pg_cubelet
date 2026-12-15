@@ -185,6 +185,10 @@ copy it left (`<index>_ccnew`) and counts as a failed attempt. A manual `REINDEX
 also moves the schedule, except when the table has two pg_cubelet indexes of the same definition
 (access method, columns, operator classes, collations, ordering, options): which one the copy replaced is ambiguous, so the worker drops
 the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.
+A manual one that fails after its swap (cancelled, or timed out waiting to drop the original) leaves
+the new index under the original name and the schedule on the invalid `<index>_ccold`; the worker's
+next round moves the schedule to the new index. Drop `<index>_ccold` after that round, or set the
+schedule again with `cubelet.schedule_maintenance`.
 
 With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDEX`, which takes the
 **same locks as any plain `REINDEX INDEX`**: it blocks writes to the table and reads that would use

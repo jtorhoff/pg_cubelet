@@ -33,7 +33,8 @@ pg_pinecone's history.
   writes; both were refused before. A flat index (below `small_n_threshold`) now stores a record per row, as a
   clustered one does, so the build's catch-up step finds the rows it already holds; its scan still reads the
   heap. A maintenance schedule moves to the index `REINDEX CONCURRENTLY` swaps in, unless the table has
-  another index of the same definition. Page layout 3: indexes of layout 2 need a `REINDEX`.
+  another index of the same definition; one that fails after its swap leaves the schedule on `<index>_ccold`,
+  and the worker's next round moves it to the new index. Page layout 3: indexes of layout 2 need a `REINDEX`.
 - **The worker's scheduled REINDEX is `CONCURRENTLY`**, so writes go on during it; a failed one drops the
   copy it left. `cubelet.maintain_concurrently = off` restores the plain, blocking REINDEX, which is faster
   and needs half the extra disk.
