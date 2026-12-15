@@ -1877,6 +1877,12 @@ fn a_rounding_is_the_distance_to_the_nearest_value() {
         ] {
             let (_, got) =
                 held_copy(std::slice::from_ref(&x), precision);
+            // Rounded up, never below (a half decodes exactly).
+            assert!(f64::from(got.norm) >= norm);
+            if precision == Precision::F16 {
+                assert!(f64::from(got.abs) >= err);
+                assert!(f64::from(got.rel) >= err / norm);
+            }
             for (got, want) in [
                 (got.abs, err),
                 (got.rel, err / norm),
@@ -2408,4 +2414,53 @@ fn a_mostly_dead_table_is_not_calibrated() {
         }
         other => panic!("{:?}", other.map(|o| o.samples)),
     }
+}
+
+/// A sample short of live rows says how many it wanted; the user's
+/// own queries are all it wants.
+#[test]
+fn a_short_sample_says_how_many_it_wanted() {
+    let f = mixture_fixture(16, 5_000, 10, Metric::L2);
+    let refs: Vec<&[f32]> =
+        f.vectors.iter().map(Vec::as_slice).collect();
+    let built = Built {
+        metric: f.metric,
+        seed: f.seed,
+        kernel: Kernel::detect(),
+        dim: 16,
+        centroids: &f.centroids,
+        lists: &f.lists,
+        codes: &f.codes,
+        rnorm: &f.rnorm,
+        dot: &f.dot,
+        rc: &f.rc,
+    };
+    let settings = Settings {
+        target: 0.9,
+        pinned_pool: None,
+        workers: 1,
+    };
+    let queries = &refs[..7];
+    let own =
+        calibrate_on(&built, &refs, &settings, queries, &|| {}, None)
+            .expect("calibrated");
+    assert_eq!((own.samples, own.diagnostics.wanted), (7, 7));
+    // A sample of 100, so 1,600 rows tried: about 80 live.
+    let gone: Vec<u32> = (0..5_000).filter(|r| r % 20 != 0).collect();
+    let drawn = calibrate(
+        &built,
+        &refs,
+        &settings,
+        &|| {},
+        Some(Exact {
+            rows: &mut VecRows {
+                rows: &f.vectors,
+                gone: &gone,
+            },
+            rounding: Rounding::default(),
+        }),
+    )
+    .expect("live rows enough");
+    assert_eq!(drawn.diagnostics.wanted as usize, sample_size(5_000));
+    assert!(drawn.samples < drawn.diagnostics.wanted);
 }
