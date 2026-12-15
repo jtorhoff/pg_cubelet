@@ -1,7 +1,7 @@
 ---
 name: cubelet-code-review
 description: "Review this branch's changes with specialized agents before a PR. Use when asked to review the branch, the diff or the changes, or to run a PR review, code review, security review or pre-PR review (e.g. \"run pr review\", \"review my changes\", \"security review my changes\", \"review before the PR\"), and before opening a PR, as CLAUDE.md requires."
-argument-hint: "[code|security|errors|tests|comments|types|simplify]"
+argument-hint: "[bugs|rules|security|errors|tests|comments|types|simplify]"
 license: "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0). Copyright Anthropic, PBC; modified for pg_cubelet."
 allowed-tools: ["Bash", "Glob", "Grep", "Read", "Agent"]
 ---
@@ -9,7 +9,7 @@ allowed-tools: ["Bash", "Glob", "Grep", "Read", "Agent"]
 # Review
 
 Aspects requested: "$ARGUMENTS" (empty = every applicable one but
-`simplify`).
+`simplify`). `code`, the old name, means `bugs` and `rules`.
 
 1. **Scope, once.** Run `git fetch -q origin main`, then
    `git diff --stat $(git merge-base origin/main HEAD)` for committed
@@ -20,7 +20,8 @@ Aspects requested: "$ARGUMENTS" (empty = every applicable one but
 
    | aspect   | agent                 | run when                                   |
    |----------|-----------------------|--------------------------------------------|
-   | code     | code-reviewer         | always                                     |
+   | bugs     | bug-hunter            | always                                     |
+   | rules    | rules-checker         | always                                     |
    | security | security-reviewer     | ACLs, SQL text, page reads, `unsafe`, GUCs |
    | errors   | silent-failure-hunter | error paths, `SqlError`, `Result`, fallbacks change |
    | tests    | pr-test-analyzer      | behavior changes; flags missing tests      |
