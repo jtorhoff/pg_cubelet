@@ -274,17 +274,26 @@ const NO_SPILL_HINT: &str = "temp_file_limit is too small for the \
      temp_file_limit = -1, superuser), or build on a machine with \
      more memory";
 
-/// Whether a file of every row's vector, as many rows as the
-/// planner estimates the table holds or the scan has shown, fits
-/// `temp_file_limit`.
+/// Whether a file of every row's vector fits `temp_file_limit`: as
+/// many rows as the planner estimates the table holds, in at most
+/// `table_bytes`, never fewer than the scan has shown.
 fn spill_fits(
     rows_seen: usize,
     estimated_rows: f64,
+    table_bytes: u64,
     row_bytes: usize,
 ) -> bool {
-    let rows = (estimated_rows.max(0.0) as u64).max(rows_seen as u64);
+    let row_bytes = row_bytes as u64;
+    // Never analyzed, the planner takes a vector to be 32 bytes
+    // wide and overcounts the rows of an inline one. The table's
+    // bytes bound the file unless it compresses its vectors: then
+    // the write's 53400 names the limit.
+    let estimated = (estimated_rows.max(0.0) as u64)
+        .saturating_mul(row_bytes)
+        .min(table_bytes);
+    let bytes = estimated.max(rows_seen as u64 * row_bytes);
     crate::pg::temp_file_limit_bytes()
-        .is_none_or(|limit| rows * row_bytes as u64 <= limit)
+        .is_none_or(|limit| bytes <= limit)
 }
 
 /// What the build holds for one row by the time its pages are
@@ -575,6 +584,8 @@ pub(crate) unsafe fn build_index(
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
     // SAFETY: `ambuild` holds the table open and locked.
     let estimated_rows = unsafe { crate::pg::estimated_rows(heap) };
+    // SAFETY: as above.
+    let table_bytes = unsafe { crate::pg::table_bytes(heap) };
 
     // A NULL vector is skipped: nothing to score it against. A NULL
     // filter value is indexed (unfiltered scans return the row) and
@@ -651,6 +662,7 @@ pub(crate) unsafe fn build_index(
                     && !spill_fits(
                         collected.len(),
                         estimated_rows,
+                        table_bytes,
                         dim as usize * vectors.component_bytes(),
                     )
                 {

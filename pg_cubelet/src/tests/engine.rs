@@ -1262,6 +1262,106 @@ fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
     }
 }
 
+/// A build of a never-analyzed `table` of `n` `vector(dim)` rows,
+/// spilling past `over` rows under `temp_file_limit = limit`: its
+/// reports.
+fn unanalyzed_spill_build(
+    table: &str,
+    dim: usize,
+    n: usize,
+    over: u64,
+    limit: &str,
+) -> Vec<LogReport> {
+    spill_table(table, dim, n);
+    let reltuples = Spi::get_one::<f32>(&format!(
+        r#"
+            SELECT reltuples
+            FROM pg_class
+            WHERE
+                oid = '{table}'::REGCLASS
+        "#
+    ))
+    .expect("reltuples")
+    .expect("a row");
+    assert!(reltuples < 0.0, "never analyzed: {reltuples}");
+
+    Spi::run(&format!("SET temp_file_limit = '{limit}'"))
+        .expect("set limit");
+    Spi::run("SET log_min_messages = debug1")
+        .expect("set log_min_messages");
+    let per_row = crate::engine::build::held_bytes_per_row(dim, 4);
+    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(over * per_row));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100)"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+    Spi::run("RESET log_min_messages")
+        .expect("reset log_min_messages");
+    Spi::run("RESET temp_file_limit").expect("reset limit");
+    reports
+}
+
+/// The planner overcounts the inline vectors of a table never
+/// analyzed (it takes one to be 32 bytes wide), past the 16 MB
+/// limit; the table's size caps that, so the spill is tried.
+#[pg_test]
+fn a_spill_check_caps_the_rows_of_a_table_never_analyzed() {
+    install_am_opclasses();
+    let reports = unanalyzed_spill_build(
+        "spill_unanalyzed",
+        384,
+        2_000,
+        500,
+        "16MB",
+    );
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("vectors to a temporary file")
+                && m.contains("at 501 rows")),
+        "{messages:?}"
+    );
+    assert!(
+        !reports.iter().any(|r| r.hint.contains("temp_file_limit")),
+        "{messages:?}"
+    );
+}
+
+/// Out-of-line vectors are in the TOAST table, not the heap: the cap
+/// counts both, so a file past the limit is still not tried.
+#[pg_test]
+fn a_spill_check_counts_the_toast_table() {
+    install_am_opclasses();
+    // 300 x 6 KB vectors, a 1.8 MB file; the heap holds pointers.
+    let reports = unanalyzed_spill_build(
+        "spill_toasted",
+        1536,
+        300,
+        20,
+        "512kB",
+    );
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.contains("vectors to a temporary file")),
+        "{messages:?}"
+    );
+    assert!(
+        reports.iter().any(|r| r.message.contains("at 21 rows")
+            && r.hint.contains("temp_file_limit")),
+        "{messages:?}"
+    );
+}
+
 /// A spilled build reads its k-means sample back into memory, and
 /// counts it: past the budget, the NOTICE says so.
 #[pg_test]
