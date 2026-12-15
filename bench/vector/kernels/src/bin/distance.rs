@@ -550,19 +550,25 @@ fn prototypes(
          one-pair kernel on that path; a scan ranks its centroids so \
          on the CPU's best path (then takes L2's square root). \
          `error`: the largest against an f64 oracle, relative to the \
-         value (cosine: absolute). `error near`: the same for a \
-         query {NEAR} a component or less from one centroid, whose \
-         L2 from norms cancels.\n"
+         value (cosine: absolute). `error near`: the same over \
+         100 queries, each {NEAR} a component or less from its \
+         centroid, where L2 from norms cancels.\n"
     );
     println!(
         "| path | op | how | ns | speedup | error | error near |"
     );
     println!("|---|---|---|---|---|---|---|");
-    let near: Vec<f32> = inputs
+    // Every tenth centroid and a query near it.
+    let near: Vec<(usize, Vec<f32>)> = inputs
         .centroids
-        .iter()
-        .zip(&inputs.b)
-        .map(|(c, noise)| c + NEAR * noise)
+        .chunks_exact(inputs.dim)
+        .enumerate()
+        .step_by(10)
+        .map(|(i, c)| {
+            let noise = inputs.b.iter().cycle().skip(i);
+            let q = c.iter().zip(noise).map(|(c, n)| c + NEAR * n);
+            (i, q.collect())
+        })
         .collect();
     let sq: Vec<f32> = inputs
         .centroids
@@ -597,10 +603,15 @@ fn prototypes(
                     check(op, got, &inputs.a, c, how);
                     worst = worst.max(error(op, got, &inputs.a, c));
                 }
-                rank(&near, &mut out);
-                let first = &inputs.centroids[..inputs.dim];
-                check(op, out[0], &near, first, how);
-                let worst_near = error(op, out[0], &near, first);
+                // Only reported: L2 from norms may be far off here.
+                let mut worst_near = 0f64;
+                for (i, q) in &near {
+                    rank(q, &mut out);
+                    let c = &inputs.centroids[i * inputs.dim..]
+                        [..inputs.dim];
+                    worst_near =
+                        worst_near.max(error(op, out[*i], q, c));
+                }
                 let ns = ns_per_distance(quick, CENTROIDS, || {
                     rank(black_box(&inputs.a), &mut out);
                     black_box(&out)[0]

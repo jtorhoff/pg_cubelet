@@ -529,7 +529,8 @@ bench/vector/
                             after them, not in the extension, prototypes of faster centroid ranking (`src/batch.rs`);
                             `cargo run --release --bin halfvec_read` a `halfvec` row's conversion to f32 (any architecture);
                             `cargo run --release --bin kmeans` k-means training and nearest-centroid assignment (any architecture);
-                            CI's `simd-bench` job runs these quick and `summary.py` condenses the output to SIMD speedups
+                            CI's `simd-bench` job runs every bin but the default one with `--quick`, and `summary.py`
+                            condenses their output to SIMD speedups
   cleanup.sh                stops leftover scratch Postgres instances
   REPORT-*.md               write-ups
   results/                  timestamped JSON + markdown (gitignored)
