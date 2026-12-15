@@ -148,3 +148,59 @@ jobs:
         run: docker build --build-arg PG_MAJOR=19 --tag pg_cubelet:pg19 --platform linux/amd64/v3 .
       - name: Smoke test
         run: ./scripts/docker-smoke.sh pg_cubelet:pg19 19
+
+  # SIMD against scalar speed per runner CPU: a plain-text table in the log and the job summary, with
+  # the benches' own tables below it. Not a required check: no timing fails it, only a bench that finds
+  # a path's answers wrong (or crashes), or output summary.py cannot read.
+  simd-bench:
+    name: simd-bench-${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    defaults:
+      run:
+        shell: bash
+        # Its .cargo/config.toml applies only from here: x86-64-v3, as the Docker image is built.
+        working-directory: bench/vector/kernels
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Runner CPU
+        run: |
+          {
+            echo '```'
+            lscpu | grep -E '^(Architecture|Model name|CPU\(s\))'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: cargo build --release --locked --bin distance --bin block_scan --bin and_popcount --bin halfvec_read --bin unorm8 --bin kmeans
+      # A failed bench does not stop the others. kmeans is slow even with --quick: fewer rows, one list count.
+      - name: Run the benches
+        run: |
+          failed=()
+          results=$RUNNER_TEMP/results.md
+          # Only whole outputs: a half-printed table would give wrong speedups.
+          passed=$RUNNER_TEMP/passed.md
+          : > "$passed"
+          for bench in distance block_scan and_popcount halfvec_read unorm8 'kmeans --rows 20000 --lists 317'; do
+            echo "::group::$bench"
+            # shellcheck disable=SC2086 # the flags are words of their own
+            if target/release/$bench --quick | tee "$RUNNER_TEMP/one.md"; then
+              tee -a "$passed" < "$RUNNER_TEMP/one.md" >> "$results"
+            else
+              cat "$RUNNER_TEMP/one.md" >> "$results"
+              failed+=("$bench")
+              echo "**\`$bench\` failed: see the job log.**" >> "$results"
+            fi
+            echo | tee -a "$passed" >> "$results"
+            echo '::endgroup::'
+          done
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python3 summary.py "$passed" | tee -a "$GITHUB_STEP_SUMMARY" || failed+=(summary.py)
+          { echo '```'; echo; cat "$results"; } >> "$GITHUB_STEP_SUMMARY"
+          if ((${#failed[@]})); then
+            printf '::error::bench failed: %s\n' "${failed[@]}"
+            exit 1
+          fi
