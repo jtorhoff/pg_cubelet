@@ -100,6 +100,36 @@ pub(crate) unsafe fn estimated_rows(rel: pg_sys::Relation) -> f64 {
     tuples
 }
 
+/// `rel`'s pages and its TOAST table's, in bytes.
+///
+/// # Safety
+/// `rel` is an open table.
+pub(crate) unsafe fn table_bytes(rel: pg_sys::Relation) -> u64 {
+    let blocks = |rel: pg_sys::Relation| {
+        // SAFETY: an open relation.
+        let n = unsafe {
+            pg_sys::RelationGetNumberOfBlocksInFork(
+                rel,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+            )
+        };
+        u64::from(n)
+    };
+    // SAFETY: the caller's open table.
+    let toast = unsafe { (*(*rel).rd_rel).reltoastrelid };
+    let mut total = blocks(rel);
+    if toast != pg_sys::InvalidOid {
+        let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        // SAFETY: the open table's TOAST table, closed here.
+        unsafe {
+            let toast = pg_sys::relation_open(toast, lock);
+            total += blocks(toast);
+            pg_sys::relation_close(toast, lock);
+        }
+    }
+    total * u64::from(pg_sys::BLCKSZ)
+}
+
 /// `maintenance_work_mem`, in bytes.
 pub(crate) fn maintenance_work_mem_bytes() -> u64 {
     // SAFETY: reads a backend global (kB).
