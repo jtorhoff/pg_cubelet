@@ -851,7 +851,7 @@ fn am_build_and_insert_tolerate_inf_overflow_vectors() {
 /// A query vector engineered so the
 /// RaBitQ distance ESTIMATE overflows to `Infinity -
 /// Infinity` (NaN) for essentially every candidate must never
-/// abort the scan — `total_cmp` (not
+/// abort the scan — `nan_last` (not
 /// `partial_cmp().expect(...)`) sorts a NaN candidate to
 /// the "worse" end instead of panicking mid-sort/mid-selection.
 #[pg_test]

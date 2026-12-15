@@ -93,8 +93,8 @@ fn checked_precision(
 }
 
 /// The non-empty list whose centroid is nearest to `vector` (module
-/// docs) and its head block. A NaN distance (`inf - inf` from finite
-/// inputs) wins over no number.
+/// docs) and its head block. A list at a NaN distance (`inf - inf`
+/// from finite inputs) is picked only if every one is.
 fn nearest_list(
     directory: &Directory,
     metric: Metric,
@@ -493,12 +493,13 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for nan in [f32::NAN, -f32::NAN] {
                 let mut directory =
-                    Directory::try_with_capacity(2, 64, 4).unwrap();
+                    Directory::try_with_capacity(2, 64, 5).unwrap();
                 for (centroid, head) in [
                     ([nan; 2], 10),
                     ([1.0, 0.0], INVALID_BLOCK),
                     ([-1.0, 0.0], 12),
                     ([1.0, 0.5], 13),
+                    ([nan; 2], 14),
                 ] {
                     directory.push(centroid, head, |_, _| ());
                 }

@@ -25,7 +25,7 @@ pg_pinecone's history.
   centroid's norm kept in the backend's cache (4 bytes a list) instead of recomputed per query. No reindex.
   On x86_64 a list at a NaN distance (a centroid or query so large its square overflows) is now probed last,
   not first, in scans and in calibration.
-- **A NaN distance sorts last in exact scans and inserts too.** A row or centroid so large its products
+- **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
 - **`cubelet.build_parallelism`'s default is half the cores**, no longer capped at 8: larger machines build

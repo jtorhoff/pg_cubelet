@@ -421,7 +421,7 @@ fn heap_tuple(tid: pg_sys::ItemPointerData) -> String {
 /// native engine cannot encode: pgvector stores finite components
 /// only. (A finite vector whose square overflows `f32`, 1e20 per
 /// component, is stored: its code has an infinite `rnorm` and a zero
-/// `dot`, its keys are NaN, and `total_cmp` sorts them last, so it is
+/// `dot`, its keys are NaN, and `nan_last` sorts them last, so it is
 /// never a candidate and never an error.)
 fn reject_non_finite(
     vector: &[f32],
