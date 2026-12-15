@@ -181,18 +181,24 @@ jobs:
         run: |
           failed=()
           results=$RUNNER_TEMP/results.md
+          # Only whole outputs: a half-printed table would give wrong speedups.
+          passed=$RUNNER_TEMP/passed.md
+          : > "$passed"
           for bench in distance block_scan and_popcount halfvec_read unorm8 'kmeans --rows 20000 --lists 317'; do
             echo "::group::$bench"
             # shellcheck disable=SC2086 # the flags are words of their own
-            if ! target/release/$bench --quick | tee -a "$results"; then
+            if target/release/$bench --quick | tee "$RUNNER_TEMP/one.md"; then
+              tee -a "$passed" < "$RUNNER_TEMP/one.md" >> "$results"
+            else
+              cat "$RUNNER_TEMP/one.md" >> "$results"
               failed+=("$bench")
               echo "**\`$bench\` failed: see the job log.**" >> "$results"
             fi
-            echo >> "$results"
+            echo | tee -a "$passed" >> "$results"
             echo '::endgroup::'
           done
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          python3 summary.py "$results" | tee -a "$GITHUB_STEP_SUMMARY" || failed+=(summary.py)
+          python3 summary.py "$passed" | tee -a "$GITHUB_STEP_SUMMARY" || failed+=(summary.py)
           { echo '```'; echo; cat "$results"; } >> "$GITHUB_STEP_SUMMARY"
           if ((${#failed[@]})); then
             printf '::error::bench failed: %s\n' "${failed[@]}"

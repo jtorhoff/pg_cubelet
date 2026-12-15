@@ -2,7 +2,7 @@
 
 `python3 summary.py results.md`: how many times faster the path the
 CPU runs is than the scalar one, in cache and over a longer pass.
-Exits 1 if a row it expects is missing.
+Takes whole outputs only; exits 1 if a bench's rows are missing.
 """
 
 import re
