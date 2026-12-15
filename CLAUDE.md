@@ -74,8 +74,9 @@ point at it.
   Stable rustfmt neither wraps comments nor splits strings, so wrap those by hand; count characters, not
   bytes.
 - SQL in a Rust string literal goes through `pgfmt --style mozilla`: pipe the statement through
-  it and paste the result back at the literal's indentation. It leaves `--` comments alone: wrap those
-  at 70 columns too, counting the Rust indentation.
+  it and paste the result back at the literal's indentation. Then always re-check the result: every line,
+  `--` comments included, within 70 columns counting the Rust indentation (pgfmt joins lines wrapped by
+  hand), and the comments still in place and in order (it can move them).
 - New behavior ships with a `#[pg_test]`; a bug fix ships with a test that fails without it.
 - User-facing changes get a `CHANGELOG.md` entry under Unreleased; a new SQL function or GUC also goes in
   [docs/reference.md](docs/reference.md).

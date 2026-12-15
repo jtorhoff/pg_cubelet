@@ -13,12 +13,13 @@ Check every error path the diff adds or changes:
   ignores `Err`.
 - Fallbacks that hide a problem the user should hear about.
 - `unwrap`/`expect`/`panic!` reachable from user input.
-- User-facing errors that are not `errors::SqlError` with a real
-  SQLSTATE and a HINT naming the next SQL to run; `error!()` (XX000)
-  used for something other than a can't-happen internal.
-- A setup failure whose message doesn't point at `cubelet.doctor()`.
+- A caught Postgres error that also swallows a cancel or a
+  termination, or carries on without the cleanup an abort needs.
+- A worker failure that reaches neither the server log nor
+  `cubelet.maintenance_status()`.
 
-For each, name what goes unreported and what the user then sees.
+For each, name what goes unreported and what the user then sees. The
+`SqlError`, HINT and `doctor()` rules are rules-checker's.
 
 ## Output
 
@@ -26,3 +27,6 @@ Findings only, most severe first, at most 10. One line each:
 `file:line: issue. Fix: ...`, marked **must** or **should**. No
 summary, praise or restated diff. Report only what you are at least
 80% sure of; if nothing qualifies, say "No findings".
+
+End with one line, `Checked: ...`: the files you read beyond the diff
+and the commands you ran.

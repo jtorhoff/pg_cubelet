@@ -14,6 +14,10 @@ Flag:
   fails without it.
 - Untested error paths, boundaries, upgrade-path or concurrency cases.
 - Tests that only pin implementation details.
+- Tests that cannot fail: one that copies the formula it checks,
+  compares the code with its own output instead of an independent
+  oracle, or tests an index scan without checking that the plan uses
+  the index.
 
 Don't ask for tests of trivial code. Name the regression each missing
 test would catch.
@@ -24,3 +28,6 @@ Findings only, most severe first, at most 10. One line each:
 `file:line: issue. Fix: ...`, marked **must** or **should**. No
 summary, praise or restated diff. Report only what you are at least
 80% sure of; if nothing qualifies, say "No findings".
+
+End with one line, `Checked: ...`: the files you read beyond the diff
+and the commands you ran.
