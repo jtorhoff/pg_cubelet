@@ -114,4 +114,12 @@ fn guc_defaults() {
             .expect("SHOW databases"),
         Some(String::new())
     );
+    for guc in ["auto_maintain", "maintain_concurrently"] {
+        assert_eq!(
+            Spi::get_one::<String>(&format!("SHOW cubelet.{guc}"))
+                .expect("SHOW"),
+            Some("on".to_string()),
+            "cubelet.{guc}"
+        );
+    }
 }

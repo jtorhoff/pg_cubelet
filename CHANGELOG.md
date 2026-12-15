@@ -35,6 +35,10 @@ pg_pinecone's history.
   heap. A maintenance schedule moves to the index `REINDEX CONCURRENTLY` swaps in, unless the table has
   another index of the same definition; one that fails after its swap leaves the schedule on `<index>_ccold`,
   and the worker's next round moves it to the new index. Page layout 3: indexes of layout 2 need a `REINDEX`.
+- **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
+  `cubelet.schedule_maintenance` once its drift reaches the threshold, without a separate opt-in; an
+  unscheduled index is never rebuilt. To keep scheduled indexes reporting drift only, `ALTER SYSTEM SET
+  cubelet.auto_maintain = off` (or `ALTER DATABASE .. SET`) before upgrading.
 - **The worker's scheduled REINDEX is `CONCURRENTLY`**, so writes go on during it; a failed one drops the
   copy it left. `cubelet.maintain_concurrently = off` restores the plain, blocking REINDEX, which is faster
   and needs half the extra disk.

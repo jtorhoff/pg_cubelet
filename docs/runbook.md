@@ -132,9 +132,9 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 **When centroids are rebuilt.** The IVF centroids (and the calibrated probe count and pool) are computed
 once at `CREATE INDEX` and recomputed **only** by a full build/REINDEX — there is no incremental or
 scheduled centroid refresh, and `aminsert` never moves them (it assigns each new row to the nearest
-existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none by
-default** (`cubelet.auto_maintain` is `off`, so centroids never change after the initial build until
-you `REINDEX` by hand), or — with drift-gated maintenance enabled — once a scheduled index reaches
+existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none for an
+unscheduled index** (its centroids never change after the initial build until you `REINDEX` by hand),
+or — once `cubelet.schedule_maintenance` schedules it — once it reaches
 `drift_threshold` inserts (default `0.2`, i.e. roughly every 20% of net row growth; see below).
 Deletes don't count toward drift and never trigger a recompute on their own.
 
@@ -164,11 +164,11 @@ SELECT * FROM cubelet.maintenance_status();  -- per-scheduled-index drift, cheap
 
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
 background worker evaluates every scheduled index each round and REINDEXes it once
-`drift_fraction >= drift_threshold`, but **only if `cubelet.auto_maintain` is `on`** (default
-`off`):
+`drift_fraction >= drift_threshold`, **while `cubelet.auto_maintain` is `on`** (the default). Turn it
+off to keep scheduled indexes reporting drift without rebuilding them:
 
 ```sql
-ALTER SYSTEM SET cubelet.auto_maintain = on;   -- or: SET cubelet.auto_maintain = on; (session-scoped)
+ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET
 SELECT pg_reload_conf();
 ```
 

@@ -202,6 +202,8 @@ fn doctor_flags_scheduled_maintenance_without_a_worker_and_a_parked_schedule()
         "SELECT cubelet.schedule_maintenance('doctor_maint_idx')",
     )
     .expect("schedule");
+    Spi::run("SET cubelet.auto_maintain = off")
+        .expect("disable auto_maintain");
     let (status, _, _) = doctor_check(&doctor_rows(), "worker");
     assert_eq!(
         status, "ok",

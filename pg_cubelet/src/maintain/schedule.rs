@@ -194,8 +194,8 @@ pub(crate) fn schedule_maintenance(
     .expect("pg_cubelet: schedule_maintenance upsert failed");
 }
 
-/// `cubelet.auto_maintain`, off by default: without it scheduling
-/// only reports drift and never REINDEXes unannounced.
+/// `cubelet.auto_maintain`, on by default: off, scheduling only
+/// reports drift.
 fn auto_maintain_enabled() -> bool {
     crate::gucs::AUTO_MAINTAIN.get()
 }

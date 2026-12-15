@@ -448,6 +448,8 @@ fn due_round_skips_off_parked_and_gone_schedules() {
         ))
         .expect("schedule_maintenance");
     }
+    Spi::run("SET cubelet.auto_maintain = off")
+        .expect("disable auto_maintain");
     assert!(
         crate::maintain::due_round().is_empty(),
         "auto_maintain is off"
@@ -510,8 +512,8 @@ fn maintenance_auto_maintain_off_never_fires() {
         "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
     ))
     .expect("schedule_maintenance");
-    // `cubelet.auto_maintain` is left at its coded default (off)
-    // — deliberately no `SET` here.
+    Spi::run("SET cubelet.auto_maintain = off")
+        .expect("disable auto_maintain");
 
     let reindexed = crate::maintain::run_round();
     assert_eq!(reindexed, 0, "auto_maintain=off must never reindex");
