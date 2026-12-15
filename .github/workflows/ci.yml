@@ -149,8 +149,9 @@ jobs:
       - name: Smoke test
         run: ./scripts/docker-smoke.sh pg_cubelet:pg19 19
 
-  # SIMD against scalar speed per runner CPU, as tables in the job summary. Not a required check:
-  # no timing fails it, only a bench that finds a path's answers wrong (or crashes).
+  # SIMD against scalar speed per runner CPU: a plain-text table in the log and the job summary, with
+  # the benches' own tables below it. Not a required check: no timing fails it, only a bench that finds
+  # a path's answers wrong (or crashes), or output summary.py cannot read.
   simd-bench:
     name: simd-bench-${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
@@ -179,16 +180,20 @@ jobs:
       - name: Run the benches
         run: |
           failed=()
+          results=$RUNNER_TEMP/results.md
           for bench in distance block_scan and_popcount halfvec_read unorm8 'kmeans --rows 20000 --lists 317'; do
             echo "::group::$bench"
             # shellcheck disable=SC2086 # the flags are words of their own
-            if ! target/release/$bench --quick | tee -a "$GITHUB_STEP_SUMMARY"; then
+            if ! target/release/$bench --quick | tee -a "$results"; then
               failed+=("$bench")
-              echo "**\`$bench\` failed: see the job log.**" >> "$GITHUB_STEP_SUMMARY"
+              echo "**\`$bench\` failed: see the job log.**" >> "$results"
             fi
-            echo >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$results"
             echo '::endgroup::'
           done
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python3 summary.py "$results" | tee -a "$GITHUB_STEP_SUMMARY" || failed+=(summary.py)
+          { echo '```'; echo; cat "$results"; } >> "$GITHUB_STEP_SUMMARY"
           if ((${#failed[@]})); then
             printf '::error::bench failed: %s\n' "${failed[@]}"
             exit 1
