@@ -47,5 +47,9 @@ Ignore what predates the diff and what needs superuser already.
 Findings only, most severe first, at most 10. One line each:
 `file:line: issue. Attack: who does what, and gets what. Fix: ...`,
 marked **must** or **should**. No summary, praise or restated diff.
-Report only what you are at least 80% sure of; if nothing qualifies,
-say "No findings".
+Report what you are at least 80% sure of. Mark a severe flaw you are
+less sure of **check** and say what would settle it. If nothing
+qualifies, say "No findings".
+
+End with one line, `Checked: ...`: the files you read beyond the diff
+and the commands you ran.
