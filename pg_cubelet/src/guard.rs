@@ -5,6 +5,7 @@
 //! [`isolated`] confines an ERROR to its step; [`rolled_back_caught`]
 //! runs one read, gives its locks back and hands an ERROR back as an
 //! answer ([`rolled_back_caught_unless`]: or raises it again).
+//! [`caught`] only catches: the caller aborts the transaction.
 
 use std::panic::UnwindSafe;
 
@@ -147,6 +148,16 @@ pub(crate) fn rolled_back_caught<T>(
         .execute();
     end(frame, false);
     result
+}
+
+/// Runs `body` and hands an ERROR back as `Err`, with no
+/// subtransaction: the caller must abort the transaction after one.
+pub(crate) fn caught<T>(
+    body: impl FnOnce() -> T + UnwindSafe
+) -> Result<T, Caught> {
+    PgTryBuilder::new(|| Ok(body()))
+        .catch_others(|caught| Err(Caught::new(&caught)))
+        .execute()
 }
 
 /// [`rolled_back_caught`], except that an ERROR `raise` picks is

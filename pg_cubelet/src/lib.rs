@@ -14,6 +14,7 @@ mod gucs;
 mod maintain;
 mod opclass;
 mod pg;
+mod top_level;
 mod vector;
 mod worker;
 
@@ -111,11 +112,28 @@ mod cubelet {
         ))
     }
 
-    /// Diagnostic: every list page of a clustered pg_cubelet index,
+    /// The `(old_relid, new_relid)` index pairs `REINDEX
+    /// CONCURRENTLY` built in this backend since the last call,
+    /// cleared: for the `_carry_schedules` event trigger
+    /// (`maintain::carry`).
+    #[pg_extern]
+    fn _take_concurrent_copies() -> TableIterator<
+        'static,
+        (
+            name!(old_relid, pg_sys::Oid),
+            name!(new_relid, pg_sys::Oid),
+            name!(ambiguous, bool),
+        ),
+    > {
+        TableIterator::new(crate::maintain::take_concurrent_copies())
+    }
+
+    /// Diagnostic: every list page of a pg_cubelet index,
     /// `(list_idx, blkno, next_blkno, n_records, tids)`, `tids`
     /// rendered like `ctid::text` so they can be compared with the
-    /// heap's ctids in SQL. `next_blkno = -1` marks a chain tail; a
-    /// flat index reports no rows. Read-only, for chain-integrity
+    /// heap's ctids in SQL. `next_blkno = -1` marks a chain tail; an
+    /// unlogged index reset by a crash reports no rows until it is
+    /// rebuilt. Read-only, for chain-integrity
     /// checks and support triage.
     #[pg_extern]
     fn _debug_list_pages(
@@ -290,10 +308,9 @@ mod cubelet {
     /// Schedules `idx` (a pg_cubelet index) for worker-driven
     /// maintenance: with `cubelet.auto_maintain` on, the background
     /// worker REINDEXes it once `cubelet.index_drift(idx)`'s
-    /// `drift_fraction` reaches `drift_threshold`. A plain, blocking
-    /// `REINDEX INDEX` (not `CONCURRENTLY`, see `engine::vacuum`), so
-    /// run it in a maintenance window. Re-running it updates the
-    /// threshold and clears any park (see `maintain`).
+    /// `drift_fraction` reaches `drift_threshold`: `CONCURRENTLY`
+    /// unless `cubelet.maintain_concurrently` is off. Re-running it
+    /// updates the threshold and clears any park (see `maintain`).
     #[pg_extern]
     fn schedule_maintenance(
         idx: PgRelation,
@@ -405,6 +422,7 @@ mod tests {
     include!("tests/blockscan.rs");
     include!("tests/errors.rs");
     include!("tests/catalog.rs");
+    include!("tests/concurrent.rs");
 }
 
 /// This module is required by `cargo pgrx test` invocations.

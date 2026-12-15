@@ -161,7 +161,7 @@ fn am_insert_null_vector_skipped() {
     assert_eq!(top1, vec![1], "scans unaffected by the NULL insert");
 }
 
-/// Flat-mode insert: a flat index stores nothing per record, so
+/// Flat-mode insert: a flat index's scan reads the heap, so
 /// inserted rows appear in flat scans; the counter advances, and a
 /// REINDEX past the threshold builds clustered with the counter
 /// reset. (The WARNING's arithmetic is unit-tested in

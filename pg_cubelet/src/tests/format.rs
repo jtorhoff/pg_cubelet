@@ -270,7 +270,7 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
     let table = "am_fmt_newer_layout";
     let vectors = am_format_native(table, false);
     let index = format!("{table}_idx");
-    am_format_set(&index, 3 | 3 << 8);
+    am_format_set(&index, 3 | 4 << 8);
     // The metric, flat, filter-kind and pad bytes.
     am_format_write(&index, 4, 0xFF);
     Spi::run("SET enable_seqscan = OFF").expect("force the index");
@@ -285,7 +285,7 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
         assert_sql_error(
             &error,
             "55000",
-            &["format version 3 with page layout 3", "REINDEX it"],
+            &["format version 3 with page layout 4", "REINDEX it"],
         );
     };
     refused(error);

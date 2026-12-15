@@ -388,6 +388,89 @@ fn maintenance_auto_maintain_rebuilds_an_offline_index_far_below_its_threshold()
     assert!(!parked, "the schedule is not parked");
 }
 
+/// The concurrent round rebuilds nothing itself: it returns the
+/// indexes due, an offline one whatever its threshold, and records
+/// the checks that found nothing due.
+#[pg_test]
+fn due_round_returns_what_is_due_and_records_the_rest() {
+    install_am_opclasses();
+    // drift ~0.2308 each
+    for (table, seed, threshold) in [
+        ("due_past", 11, 0.2),
+        ("due_short", 12, 0.5),
+        ("due_offline", 13, 0.5),
+    ] {
+        build_index_with_drift(table, seed, 1000, 300);
+        Spi::run(&format!(
+            "SELECT cubelet.schedule_maintenance('{table}_idx', \
+             {threshold})"
+        ))
+        .expect("schedule_maintenance");
+    }
+    am_format_set("due_offline_idx", 1);
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+
+    let mut due: Vec<String> = crate::maintain::due_round()
+        .iter()
+        .map(|d| d.statement())
+        .collect();
+    due.sort();
+    assert_eq!(due.len(), 2, "{due:?}");
+    assert!(due[0].ends_with(".due_offline_idx"), "{due:?}");
+    assert!(due[1].ends_with(".due_past_idx"), "{due:?}");
+    for table in ["due_past", "due_short"] {
+        let (inserted, ..) = drift_of(&format!("{table}_idx"));
+        assert_eq!(inserted, 300, "{table}: nothing rebuilt");
+    }
+    let checked = Spi::get_one::<i64>(
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.index_maintenance
+            WHERE
+                last_checked_at IS NOT NULL
+                AND attempts = 0
+        "#,
+    )
+    .expect("read the schedules")
+    .unwrap();
+    assert_eq!(checked, 1, "only the check below threshold recorded");
+}
+
+/// Off, parked and gone: the concurrent round returns nothing.
+#[pg_test]
+fn due_round_skips_off_parked_and_gone_schedules() {
+    install_am_opclasses();
+    for (table, seed) in [("due_parked", 14), ("due_gone", 15)] {
+        build_index_with_drift(table, seed, 1000, 300);
+        Spi::run(&format!(
+            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
+        ))
+        .expect("schedule_maintenance");
+    }
+    Spi::run("SET cubelet.auto_maintain = off")
+        .expect("disable auto_maintain");
+    assert!(
+        crate::maintain::due_round().is_empty(),
+        "auto_maintain is off"
+    );
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+    Spi::run(
+        "UPDATE cubelet.index_maintenance SET queue_parked = TRUE \
+         WHERE index_relid = 'due_parked_idx'::REGCLASS",
+    )
+    .expect("park");
+    Spi::run("DROP INDEX due_gone_idx").expect("drop");
+    assert!(crate::maintain::due_round().is_empty());
+    let rows = Spi::get_one::<i64>(
+        "SELECT COUNT(*) FROM cubelet.index_maintenance",
+    )
+    .expect("count the schedules")
+    .unwrap();
+    assert_eq!(rows, 1, "the gone index's schedule was purged");
+}
+
 /// An older layout tag (tag 1 in test builds) has no counts to
 /// read, so it reports drift 1 and the next round rebuilds it.
 #[pg_test]
@@ -429,8 +512,8 @@ fn maintenance_auto_maintain_off_never_fires() {
         "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
     ))
     .expect("schedule_maintenance");
-    // `cubelet.auto_maintain` is left at its coded default (off)
-    // — deliberately no `SET` here.
+    Spi::run("SET cubelet.auto_maintain = off")
+        .expect("disable auto_maintain");
 
     let reindexed = crate::maintain::run_round();
     assert_eq!(reindexed, 0, "auto_maintain=off must never reindex");
@@ -635,4 +718,76 @@ fn maintenance_status_reports_scheduled_indexes() {
         drift_fraction.is_some_and(|f| (f - 0.230769).abs() < 1e-5)
     );
     assert!(!queue_parked);
+}
+
+/// A schedule left on an invalid `<index>_ccold` moves only to the
+/// one valid, unscheduled index of its definition that took the
+/// name, clipped or not.
+#[pg_test]
+fn a_ccold_schedule_moves_only_to_its_own_replacement() {
+    install_am_opclasses();
+    let long = format!("ccold_long_idx_{}", "x".repeat(45));
+    assert_eq!(long.len(), 60);
+    // (table, index, the replacement's opclass, the replacement
+    // already scheduled, moves)
+    let cases = [
+        ("ccold_t1", "ccold_ok_idx", "vector_l2_ops", false, true),
+        ("ccold_t2", "ccold_taken_idx", "vector_l2_ops", true, false),
+        (
+            "ccold_t3",
+            "ccold_other_idx",
+            "vector_cosine_ops",
+            false,
+            false,
+        ),
+        ("ccold_t4", long.as_str(), "vector_l2_ops", false, true),
+    ];
+    let mut olds = Vec::new();
+    for (table, index, opclass, taken, _) in cases {
+        build_index_with_drift(table, 21, 200, 1);
+        // Postgres clips the name so `_ccold` fits in 63 bytes.
+        let old = format!("{}_ccold", &index[..index.len().min(57)]);
+        for sql in [
+            format!("ALTER INDEX {table}_idx RENAME TO {index}"),
+            format!("SELECT cubelet.schedule_maintenance('{index}')"),
+            format!("ALTER INDEX {index} RENAME TO {old}"),
+            format!(
+                "UPDATE pg_index SET indisvalid = FALSE WHERE \
+                 indexrelid = '{old}'::REGCLASS"
+            ),
+            format!(
+                "CREATE INDEX {index} ON {table} USING cubelet \
+                 (embedding {opclass})"
+            ),
+        ] {
+            Spi::run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        if taken {
+            Spi::run(&format!(
+                "SELECT cubelet.schedule_maintenance('{index}')"
+            ))
+            .expect("schedule the replacement");
+        }
+        olds.push(old);
+    }
+    // Moved even with maintenance off: the user may drop `_ccold`.
+    Spi::run("SET cubelet.auto_maintain = off").expect("off");
+    crate::maintain::due_round();
+    let keyed = |index: &str| {
+        Spi::get_one::<i64>(&format!(
+            "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = '{index}'::REGCLASS"
+        ))
+        .expect("count")
+        .unwrap()
+    };
+    for ((_, index, _, taken, moves), old) in cases.iter().zip(&olds)
+    {
+        assert_eq!(keyed(old), i64::from(!moves), "{old}");
+        assert_eq!(
+            keyed(index),
+            i64::from(*moves || *taken),
+            "{index}"
+        );
+    }
 }

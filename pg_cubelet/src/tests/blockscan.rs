@@ -1116,7 +1116,7 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
 }
 
 /// An insert into a tail page that already holds records writes
-/// the record's slots in place (page layout 2): it logs about
+/// the record's slots in place (page layout 2 on): it logs about
 /// a record's bytes for the list page, not an image of it.
 #[pg_test]
 fn an_insert_into_a_tail_page_logs_its_record_not_the_page() {

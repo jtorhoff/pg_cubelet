@@ -78,8 +78,9 @@ pub(crate) const INVALID_BLOCK: u32 = 0xFFFFFFFF;
 /// docs, "Format version").
 pub(crate) const FORMAT_VERSION: u32 = 3;
 /// The list page layout this build writes and reads within format 3
-/// (module docs): the second byte of the format word.
-pub(crate) const LAYOUT_VERSION: u32 = 2;
+/// (module docs): the second byte of the format word. 3: a flat
+/// index's one list holds its TIDs.
+pub(crate) const LAYOUT_VERSION: u32 = 3;
 
 /// What block 0 says: its layout tag, and from the format word the
 /// format version and, within it, the list page layout.
@@ -606,7 +607,8 @@ pub(crate) fn read_or_older_tag(
 }
 
 /// Raises a corrupt index for a field outside what a build writes
-/// (see the call site). Zero dimensions or lists pass.
+/// (see the call site). Only a flat index may have no lists (an
+/// unlogged index's reset image).
 fn validate_untrusted_fields(
     index: Index,
     meta: &MetaPage,
@@ -633,6 +635,23 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
             "n_lists {} exceeds the maximum {}",
             meta.n_lists,
             super::options::MAX_N_LISTS
+        ));
+    }
+    // A clustered index has lists, a flat one its one list (or none:
+    // an unlogged index's reset image, `am::ambuildempty`). Inserts
+    // and VACUUM pick their path by `n_lists`.
+    if meta.format == FORMAT_VERSION
+        && (meta.is_flat && meta.n_lists > 1
+            || !meta.is_flat && meta.n_lists == 0)
+    {
+        return Some(format!(
+            "n_lists {} for a {} index",
+            meta.n_lists,
+            if meta.is_flat {
+                "flat"
+            } else {
+                "clustered"
+            }
         ));
     }
     // Any other codec would have the readers slice codes of the wrong
@@ -889,8 +908,9 @@ pub(crate) fn write(
     meta: &MetaPage,
 ) {
     let payload = payload_of(meta);
-    // SAFETY: `ambuild` is the only caller, under `CREATE INDEX`'s
-    // exclusive lock on the new relation.
+    // SAFETY: `ambuild` is the only caller, on a new relation no
+    // other backend writes until the build marks it ready
+    // (`buffer::Index::extend_unshared`).
     let mut page = unsafe { index.extend_unshared() };
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(&payload)

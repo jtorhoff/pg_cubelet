@@ -102,6 +102,17 @@ RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$_debug_list_pages_wrapper$$;
 
+-- pg_cubelet::cubelet::_take_concurrent_copies
+CREATE FUNCTION cubelet._take_concurrent_copies()
+RETURNS TABLE (
+    old_relid oid, /* pg_sys :: Oid */
+    new_relid oid, /* pg_sys :: Oid */
+    ambiguous bool /* bool */
+)
+RETURNS NULL ON NULL INPUT
+LANGUAGE c /* Rust */
+AS $$MODULE_PATHNAME$$, $$_take_concurrent_copies_wrapper$$;
+
 -- pg_cubelet::cubelet::create_index
 CREATE FUNCTION cubelet.create_index(
     tbl regclass,             /* PgRelation */
@@ -350,6 +361,104 @@ CREATE EVENT TRIGGER pg_cubelet_on_create_vector
     ON ddl_command_end WHEN tag IN ('CREATE EXTENSION',
         'ALTER EXTENSION')
     EXECUTE FUNCTION cubelet._on_create_vector();
+
+-- requires:
+--   cubelet
+--   pg_cubelet_index_maintenance
+--   _take_concurrent_copies
+CREATE FUNCTION cubelet._carry_schedules()
+RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog, pg_temp
+AS $$
+        DECLARE
+            v_old oid[];
+            v_new oid[];
+            v_ambiguous boolean[];
+            v_rebuilt text[];
+            v_threshold double precision;
+        BEGIN
+            -- Drained whole first: stale pairs (a REINDEX that
+            -- failed) must not outlive this statement.
+            SELECT
+                ARRAY_AGG(old_relid),
+                ARRAY_AGG(new_relid),
+                ARRAY_AGG(ambiguous)
+            INTO
+                v_old,
+                v_new,
+                v_ambiguous
+            FROM cubelet._take_concurrent_copies();
+            -- Only a REINDEX CONCURRENTLY drops the copied index.
+            UPDATE cubelet.index_maintenance AS m
+            SET
+                index_relid = c.new_relid
+            FROM
+                UNNEST(v_old, v_new, v_ambiguous)
+                    AS c(old_relid, new_relid, ambiguous)
+            JOIN
+                pg_event_trigger_ddl_commands() AS d
+                ON d.objid = c.new_relid
+            WHERE
+                m.index_relid::OID = c.old_relid
+                AND NOT c.ambiguous
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_class
+                    WHERE
+                        oid = c.old_relid
+                );
+            -- A scheduled index one of several copies replaced: its
+            -- schedule stays behind, to be purged.
+            FOR v_rebuilt, v_threshold IN
+                SELECT
+                    ARRAY_AGG(DISTINCT c.new_relid::REGCLASS::TEXT),
+                    m.drift_threshold
+                FROM
+                    UNNEST(v_old, v_new, v_ambiguous)
+                        AS c(old_relid, new_relid, ambiguous)
+                JOIN
+                    pg_event_trigger_ddl_commands() AS d
+                    ON d.objid = c.new_relid
+                JOIN
+                    cubelet.index_maintenance AS m
+                    ON m.index_relid::OID = c.old_relid
+                WHERE
+                    c.ambiguous
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_class
+                        WHERE
+                            oid = c.old_relid
+                    )
+                GROUP BY c.old_relid, m.drift_threshold
+            LOOP
+                RAISE NOTICE USING
+                    MESSAGE = 'pg_cubelet: the table has another '
+                        || 'index of the same definition, so the '
+                        || 'maintenance schedule did not follow '
+                        || 'REINDEX CONCURRENTLY to '
+                        || ARRAY_TO_STRING(v_rebuilt, ' or '),
+                    HINT = FORMAT(
+                        'Schedule the rebuilt index again: SELECT '
+                            || 'cubelet.schedule_maintenance(%s, %s)',
+                        CASE
+                            WHEN CARDINALITY(v_rebuilt) = 1
+                                THEN QUOTE_LITERAL(v_rebuilt[1])
+                            ELSE '''<index>'''
+                        END,
+                        v_threshold
+                    );
+            END LOOP;
+        END;
+        $$;
+
+REVOKE execute ON FUNCTION cubelet._carry_schedules() FROM public;
+
+REVOKE execute ON FUNCTION cubelet._take_concurrent_copies() FROM public;
+
+CREATE EVENT TRIGGER pg_cubelet_on_reindex
+    ON ddl_command_end WHEN tag IN ('REINDEX')
+    EXECUTE FUNCTION cubelet._carry_schedules();
 
 -- requires:
 --   cubelet

@@ -18,8 +18,8 @@ The [reference](reference.md#cubeletdoctor) lists what each check looks at.
 
 ## Scheduled maintenance does not run
 
-The background worker runs scheduled maintenance and nothing else, so it matters only once
-`cubelet.auto_maintain` is on and an index is scheduled ([Index maintenance](#index-maintenance)).
+The background worker runs scheduled maintenance and nothing else, so it matters only while an
+index is scheduled and `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
 **Symptom**: `cubelet.maintenance_status()` shows an index past its `drift_threshold` that is never
 rebuilt, or `cubelet.doctor()` warns on `worker`. Checklist, in order:
 
@@ -132,9 +132,10 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 **When centroids are rebuilt.** The IVF centroids (and the calibrated probe count and pool) are computed
 once at `CREATE INDEX` and recomputed **only** by a full build/REINDEX — there is no incremental or
 scheduled centroid refresh, and `aminsert` never moves them (it assigns each new row to the nearest
-existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none by
-default** (`cubelet.auto_maintain` is `off`, so centroids never change after the initial build until
-you `REINDEX` by hand), or — with drift-gated maintenance enabled — once a scheduled index reaches
+existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none for an
+unscheduled index** (its centroids never change after the initial build until you `REINDEX` by hand),
+or — once `cubelet.schedule_maintenance` schedules it and `cubelet.auto_maintain` is on (the
+default) — once it reaches
 `drift_threshold` inserts (default `0.2`, i.e. roughly every 20% of net row growth; see below).
 Deletes don't count toward drift and never trigger a recompute on their own.
 
@@ -164,11 +165,11 @@ SELECT * FROM cubelet.maintenance_status();  -- per-scheduled-index drift, cheap
 
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
 background worker evaluates every scheduled index each round and REINDEXes it once
-`drift_fraction >= drift_threshold`, but **only if `cubelet.auto_maintain` is `on`** (default
-`off`):
+`drift_fraction >= drift_threshold`, **while `cubelet.auto_maintain` is `on`** (the default). Turn it
+off to keep scheduled indexes reporting drift without rebuilding them:
 
 ```sql
-ALTER SYSTEM SET cubelet.auto_maintain = on;   -- or: SET cubelet.auto_maintain = on; (session-scoped)
+ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET
 SELECT pg_reload_conf();
 ```
 
@@ -176,16 +177,25 @@ A scheduled index that is offline (built by an older index format, see [Upgradin
 later](#upgrading-pg_cubelet)) counts as drift 1.0: with `auto_maintain` on, the worker rebuilds
 it in its next round, whatever its threshold.
 
-**The blocking-REINDEX caveat (read this before turning `auto_maintain` on).** There is no
-`REINDEX CONCURRENTLY` here — the build has real reasons to reject it (see
-`engine/vacuum.rs`'s "Why `CREATE INDEX CONCURRENTLY` is rejected": a flat/bootstrap index has no TIDs to enumerate, and the k-means
-snapshot/catch-up-insert interplay is unvalidated). A maintenance REINDEX therefore takes the
-**same locks as any plain `REINDEX INDEX`** — it blocks writes to the table and blocks reads that
-would use this index for the whole rebuild. Turning `cubelet.auto_maintain` on means the worker can
-trigger that blocking rebuild unattended, on its own naptime cadence; schedule it (or watch
-`cubelet.maintenance_status()` and REINDEX by hand) inside a maintenance window, not against a table
-serving live traffic you can't afford to stall. This module's value is the drift *visibility* and
-the *evidence-gated trigger*, never a non-blocking rebuild.
+**How the worker rebuilds.** By default (`cubelet.maintain_concurrently` on) the worker runs
+`REINDEX INDEX CONCURRENTLY` as the table's owner: writes and reads go on, at the cost of a slower
+rebuild, room for two copies of the index while it runs, and waits for transactions older than the
+rebuild (a long-open transaction holds it up; `pg_stat_progress_create_index` shows the phase). It
+swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
+copy it left (`<index>_ccnew`, or `<index>_ccold` if it failed after its swap) and counts as a failed
+attempt. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table has two
+pg_cubelet indexes of the same definition (access method, columns, operator classes, collations,
+ordering, options): which one the copy replaced is ambiguous, so the REINDEX says so in a NOTICE, the
+worker drops the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.
+A manual `REINDEX CONCURRENTLY` that fails after its swap (cancelled, or timed out waiting to drop the original) leaves
+the new index under the original name and the schedule on the invalid `<index>_ccold`; the worker's
+next round moves the schedule to the new index. Drop `<index>_ccold` after that round, or set the
+schedule again with `cubelet.schedule_maintenance`.
+
+With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDEX`, which takes the
+**same locks as any plain `REINDEX INDEX`**: it blocks writes to the table and reads that would use
+this index for the whole rebuild, unattended, on the worker's naptime cadence. Use it only inside a
+maintenance window.
 
 **Recommended thresholds.** In the churn benchmark (1M x 768d), pgvector's own
 maintenance cost ~2400-2450s per cycle as an in-place VACUUM, or ~97-145s as a full REINDEX of its
@@ -225,8 +235,7 @@ scheduling and the attempt). A split shows up as a repeated `must be owner of in
 `ALTER TABLE ... OWNER TO <role>` (which reassigns the table's indexes with it), then re-run
 `schedule_maintenance` to unpark.
 
-**What this does NOT do.** No `REINDEX CONCURRENTLY` (see above — a considered rejection, not a
-gap). No incremental per-list re-cluster/split-merge: a scheduled REINDEX always rebuilds the
+**What this does NOT do.** No incremental per-list re-cluster/split-merge: a scheduled REINDEX always rebuilds the
 whole index from the live heap, never patches individual IVF lists in place. No adaptive/
 self-tuning threshold — `drift_threshold` is whatever you set it to, forever, until you
 reschedule. Background re-cluster below the full-rebuild threshold stays evidence-gated: the churn

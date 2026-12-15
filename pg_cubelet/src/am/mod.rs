@@ -126,7 +126,6 @@ unsafe extern "C-unwind" fn ambuild(
                 key_columns: &info.ii_IndexAttrNumbers[..n_key_atts
                     .min(info.ii_IndexAttrNumbers.len())],
                 partial: !info.ii_Predicate.is_null(),
-                concurrent: info.ii_Concurrent,
             },
         );
         let opts =

@@ -905,8 +905,8 @@ fn am_dim_cap_exact_boundary() {
     bulk_insert_vectors(table, &vectors);
     // small_n_threshold below the row count: this must exercise
     // the real IVF path (a one-entry-per-page centroid
-    // directory), not the flat bootstrap that stores no
-    // centroids at all.
+    // directory), not the flat bootstrap's one zero
+    // centroid.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
@@ -1002,7 +1002,11 @@ fn build_logs_phases_at_debug1() {
         "{clustered:?}"
     );
     assert_eq!(flat.len(), 1, "{flat:?}");
-    assert_eq!(names(&flat[0]), ["scan", "write"], "{flat:?}");
+    assert_eq!(
+        names(&flat[0]),
+        ["scan", "assign", "write"],
+        "{flat:?}"
+    );
     #[cfg(target_os = "linux")]
     assert!(clustered[0].contains("s (RssAnon "), "{clustered:?}");
     #[cfg(target_os = "linux")]

@@ -69,7 +69,7 @@ has to follow the restart immediately. Within a cycle:
   extension script runs with `client_min_messages = warning`, so a NOTICE would not reach the operator) and
   a runbook step.
   While a format is unreleased, a change to its list pages bumps `LAYOUT_VERSION` instead, the second byte
-  of the same word (pg_cubelet 0.1.0 writes layout 2): the refusals are the older format's, with the layout
+  of the same word (pg_cubelet 0.1.0 writes layout 3): the refusals are the older format's, with the layout
   in the message (`Stored::is_older`), and no format number is spent. Once a format ships, a layout change
   takes a new one. The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to the
   metapage's own fields that a reader could misread takes a new tag.
@@ -108,7 +108,7 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
 - installs the released tarball (checked against its `.sha256`; a missing one fails the drill unless
   `UPGRADE_ALLOW_UNVERIFIED=1`, for local runs; `UPGRADE_BASE_TARBALL` names a local build) and builds a fixture: a
   clustered native index with a filter column and a maintenance schedule (600 rows over its `small_n_threshold`
-  of 50: a flat one has no codes and no calibration) and a native index `create_index` built;
+  of 50: a flat one has one zero centroid and no calibration) and a native index `create_index` built;
 - builds this tree, swaps its files in, restarts Postgres and runs `ALTER EXTENSION pg_cubelet UPDATE`;
 - **catalog**: `pg_dump --schema-only` of the extension's objects (normalized: comments, OIDs, order, the
   stubs of dropped columns), `extconfig` and the extension's comment are identical to a fresh

@@ -7,7 +7,7 @@
 //! unit vector for cosine) as the build would, and append it to that
 //! list's last page, or extend the chain when that page is full. One
 //! GenericXLog record touches the tail (delta: the arrays sit at
-//! fixed offsets, page layout 2) and, when extending, the fresh page:
+//! fixed offsets, `pages`) and, when extending, the fresh page:
 //! within `MAX_GENERIC_XLOG_PAGES`.
 //!
 //! **Empty lists stay empty.** A list empty at build time has no head
@@ -46,8 +46,11 @@
 //! for the whole append, serializing every inserter.
 //!
 //! ## Flat index
-//! A flat index stores no records: its scan reads the heap, so an
-//! insert is only the counter bump. Past 2x `small_n_threshold` it
+//! A flat index's scan reads the heap, but its one list holds every
+//! row's TID (`build`'s module docs), so an insert appends as a
+//! clustered one does. The reset image of an unlogged index
+//! (`am::ambuildempty`) has no list: there an insert is only the
+//! counter bump. Past 2x `small_n_threshold` either kind
 //! WARNs to REINDEX ([`should_warn_flat_growth`]) instead of building
 //! inside the user's `INSERT` (seconds of k-means, unasked-for
 //! locks). A flat scan stays exact at any size; ignoring the warning
@@ -86,8 +89,8 @@ fn checked_precision(
 }
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
-/// filter value, once: a flat index calls it only below `f32`, to
-/// check the row, so at `f32` a flat insert never detoasts.
+/// filter value, once: the listless reset image calls it only below
+/// `f32`, to check the row, so there an `f32` insert never detoasts.
 /// `am::aminsert` has skipped NULL vectors.
 pub(crate) fn insert_row(
     idx: Index,
@@ -97,27 +100,12 @@ pub(crate) fn insert_row(
 ) {
     scan::report_rejected_paths();
     let precision = checked_precision(idx, meta);
-    if meta.is_flat {
+    if meta.is_flat && meta.n_lists == 0 {
         if precision.0.max(precision.1) != Precision::F32 {
             check_vector(idx, &decode().0, precision);
         }
-        // A flat insert is the counter bump alone.
-        let effective_total = bump_inserted_count(idx, meta);
-        if should_warn_flat_growth(
-            effective_total,
-            meta.small_n_threshold,
-        ) {
-            warning!(
-                "pg_cubelet: index \"{}\" bootstrapped as a flat \
-                 (exact) index below small_n_threshold = {} rows \
-                 and has now grown to ~{} rows via inserts — scans \
-                 remain exact but pay a full heap scan per query; \
-                 REINDEX it to build the IVF structure",
-                idx.name(),
-                meta.small_n_threshold,
-                effective_total,
-            );
-        }
+        // A listless flat insert is the counter bump alone.
+        warn_flat_growth(idx, meta, bump_inserted_count(idx, meta));
         // The heap scan sees the row without an index write.
         return;
     }
@@ -163,14 +151,15 @@ pub(crate) fn insert_row(
             best = Some((i, head, dist));
         }
     }
-    // k-means centroids come from data, so some list is non-empty,
-    // and no chain is ever removed.
+    // k-means centroids come from data, so some list is non-empty;
+    // a flat index's one chain always has a head; no chain is ever
+    // removed. A directory with no head is a corrupt one.
     let Some((entry, head, _)) = best else {
-        // internal
-        error!(
-            "pg_cubelet: clustered index has no non-empty list to \
+        crate::errors::corrupt!(
+            idx,
+            "pg_cubelet: corrupt index — no list has a head page to \
              insert into"
-        );
+        )
     };
 
     // Encoded relative to its list's centroid; the unit vector for
@@ -198,7 +187,10 @@ pub(crate) fn insert_row(
     };
 
     // After validation, before the append (module docs).
-    bump_inserted_count(idx, meta);
+    let effective_total = bump_inserted_count(idx, meta);
+    if meta.is_flat {
+        warn_flat_growth(idx, meta, effective_total);
+    }
 
     append_to_chain(
         idx,
@@ -263,6 +255,30 @@ fn bump_inserted_count(
         },
     );
     meta.total_vectors as u64 + new_count as u64
+}
+
+/// Warns that a flat index has outgrown `small_n_threshold`
+/// ([`should_warn_flat_growth`]).
+fn warn_flat_growth(
+    idx: Index,
+    meta: &MetaPage,
+    effective_total: u64,
+) {
+    if should_warn_flat_growth(
+        effective_total,
+        meta.small_n_threshold,
+    ) {
+        warning!(
+            "pg_cubelet: index \"{}\" bootstrapped as a flat \
+             (exact) index below small_n_threshold = {} rows and has \
+             now grown to ~{} rows via inserts — scans remain exact \
+             but pay a full heap scan per query; REINDEX it to build \
+             the IVF structure",
+            idx.name(),
+            meta.small_n_threshold,
+            effective_total,
+        );
+    }
 }
 
 /// Whether the flat warning fires: at 2x `small_n_threshold` rows and

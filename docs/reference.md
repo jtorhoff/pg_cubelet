@@ -12,7 +12,8 @@ every GUC and function, the error-message table, and known limits.
 | `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. `SIGHUP`. |
 | `cubelet.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
-| `cubelet.auto_maintain` | `off` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index of an older format counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
+| `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index of an older format counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
+| `cubelet.maintain_concurrently` | `on` | Whether that worker `REINDEX` is `CONCURRENTLY`, letting writes go on. `off`: a plain `REINDEX`, faster and with half the extra disk, that blocks writes to the table for the rebuild. Superuser only (`ALTER SYSTEM` or `ALTER DATABASE .. SET`). |
 | `cubelet.build_parallelism` | `-1` (auto: half the cores) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
 | `cubelet.rescore_multiplier` | `0` (no override) | Overrides every native-engine index's rescore pool (this times 100 rows) for scans in this session. The pool is the most rows a scan rescores: `iterative_scan = off` rescores all of it, the first batch of `auto` fewer when the estimator's bound shows the rest cannot matter ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). Without it a scan uses the index's `rescore_multiplier` reloption if one was set, else the pool its build calibrated, else 1,000 rows (a scan with a pushed key: 1,000 rows unless the reloption pins one). See [Calibrated defaults](#native-engine-calibrated-defaults). |
 | `cubelet.scan_prune` | `on` | Whether the first batch of an `auto` scan stops rescoring early (see the [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)); `off` rescores its whole pool. An explicit `iterative_scan = off`, `relaxed_order`, `strict_order` and what `auto` goes on with never stop early. |
@@ -27,7 +28,7 @@ every GUC and function, the error-message table, and known limits.
 
 ### Native engine: RaBitQ codes
 
-A native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions. The pages are on-disk format 3, page layout 2 (see [Index format version](#index-format-version)).
+A native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions. The pages are on-disk format 3, page layout 3 (see [Index format version](#index-format-version)).
 
 A `halfvec` column (pgvector 0.7.0 on) takes `halfvec_cosine_ops`, `halfvec_l2_ops` or `halfvec_ip_ops`. Every half is an `f32` exactly, so the index of a `halfvec` column is the index of a `vector` column holding the same values: same codes, same calibration, same answers. The build holds the halves at 2 bytes a component, half a `vector`'s ([build memory](#native-engine-probe-count-pool-and-storage-plain)). The rescore computes the exact distance in `f32` from those halves, as for `vector`; pgvector's own `halfvec` and `vector` operators can differ from it, and from each other, in the last bits, so a near-tie can rank the other way.
 
@@ -289,14 +290,14 @@ takes the reloptions too.
 ### Index format version
 
 An access-method index records its on-disk format in its metapage. pg_cubelet writes format 3 (RaBitQ codes)
-with page layout 2, and `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION
+with page layout 3, and `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION
 pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format; the refusals below guard the next
 format change:
 
 - **An index of an older format or page layout** is **offline until `REINDEX`**, from the restart on. The
   planner walks away from it (one WARNING per backend and index); a scan, forced or chosen, and every
   `INSERT` into its table raise SQLSTATE 55000, `pg_cubelet index '...' has format version N (this build
-  reads 3): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 2): REINDEX
+  reads 3): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 3): REINDEX
   it` for an older layout); `VACUUM` skips it with a WARNING and completes; `index_drift`,
   `schedule_maintenance` and `maintenance_status()` still answer, with a WARNING. `index_format` never
   raises: it answers `readable = false`. The layout is the second byte of the format word, so the layout
@@ -348,7 +349,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
 | 55000 | `pg_cubelet index '...' has format version N (this build reads up to M): REINDEX it` | An index a newer release built, after a downgrade. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
-| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout N (this build reads layout 2): REINDEX it`) | An index of an older format or page layout (none yet: pg_cubelet has written only format 3, layout 2): offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout N (this build reads layout 3): REINDEX it`) | An index of an older format or page layout (none yet: pg_cubelet has written only format 3, layout 3): offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
 | 22000 | `pg_cubelet: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |
 | 22000 | `pg_cubelet: heap tuple (b,o) of ... has vector dimension N, the index M` | A scan's heap fetch met a row whose vector has another dimension than the index: a corrupt row, since the column's `vector(n)` forbids it. `REINDEX` cannot fix it. | `inspect the row (its ctid as of this statement; an update since moves it): SELECT * FROM ... WHERE ctid = '(b,o)'`; fix or delete it. A row updated since has another ctid: find it by its key, or run the failing query again for the current one. |
 | 22000 | `pg_cubelet: the vector ... is malformed: dimension N in M payload bytes` | A `vector` value whose dimension its length does not hold: corrupt data, or another type's value. Names the heap tuple, the query vector or the inserted vector. | Fix or delete the row the message names; pass the query as a `vector`. |
@@ -385,6 +386,13 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   `cubelet.worker_version()` returns `(compiled, installed, idle)`. Every other call has no guard:
   it runs the loaded library against whatever catalog is installed. See "After `ALTER EXTENSION
   pg_cubelet UPDATE`" in [`docs/runbook.md`](runbook.md#after-alter-extension-pg_cubelet-update).
+- **`CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY` build without blocking writes.**
+  Rows written during the build are assigned to the centroids the build trained, as later inserts
+  are; the drift counter (`cubelet.index_drift`) counts them. A `REINDEX CONCURRENTLY` gives the index
+  a new oid; its maintenance schedule moves with it, unless the table has another pg_cubelet index of
+  the same definition ([runbook](runbook.md#index-maintenance)). To list every row for that, a flat index (below
+  `small_n_threshold`) stores a record per row, as a clustered one does (116 bytes at 768
+  dimensions), though its scan still reads the heap.
 - **A native-engine index caps vector dimension at whatever fits one centroid directory entry per
   page** (page-format-derived, similar order of magnitude to pgvector's own `ivfflat` cap) —
   enforced with a clear error at `CREATE INDEX`/`REINDEX` time, regardless of table size.

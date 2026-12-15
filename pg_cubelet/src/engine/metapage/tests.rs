@@ -85,7 +85,7 @@ fn only_an_index_below_this_format_needs_a_reindex() {
 #[test]
 fn the_layout_rides_in_the_second_byte_of_the_format_word() {
     assert_eq!(Stored::CURRENT, at(3, LAYOUT_VERSION));
-    assert_eq!(Stored::CURRENT.word(), 3 | 2 << 8);
+    assert_eq!(Stored::CURRENT.word(), 3 | 3 << 8);
     for (word, format, layout) in [
         (0, 0, 0),
         (1, 1, 0),
@@ -93,6 +93,7 @@ fn the_layout_rides_in_the_second_byte_of_the_format_word() {
         (3, 3, 0),
         (0x103, 3, 1),
         (0x203, 3, 2),
+        (0x303, 3, 3),
         (0x1_0003, 0x1_0003, 0),
         (u32::MAX, u32::MAX, 0),
     ] {
@@ -103,7 +104,7 @@ fn the_layout_rides_in_the_second_byte_of_the_format_word() {
         );
     }
     for stored in
-        [Stored::CURRENT, at(3, 0), at(3, 1), at(2, 0), at(3, 3)]
+        [Stored::CURRENT, at(3, 0), at(3, 2), at(2, 0), at(3, 4)]
     {
         assert_eq!(
             Stored::from_word(META_TAG, stored.word()),
@@ -116,15 +117,15 @@ fn the_layout_rides_in_the_second_byte_of_the_format_word() {
 fn a_native_index_of_an_older_page_layout_needs_a_reindex_a_newer_one_is_not_readable()
  {
     // Layout 0: record-major pages; 1: arrays packed to the
-    // page's record count.
-    for old_layout in [at(3, 0), at(3, 1)] {
+    // page's record count; 2: a flat index without its list.
+    for old_layout in [at(3, 0), at(3, 1), at(3, 2)] {
         assert!(old_layout.is_older() && !old_layout.is_newer());
     }
-    assert!(at(3, 3).is_newer() && !at(3, 3).is_older());
+    assert!(at(3, 4).is_newer() && !at(3, 4).is_older());
     assert!(
         at(4, 0).is_newer()
-            && !at(3, 2).is_newer()
-            && !at(3, 2).is_older()
+            && !at(3, 3).is_newer()
+            && !at(3, 3).is_older()
     );
     assert!(!meta(3, 8).needs_reindex());
     assert!(
@@ -144,7 +145,8 @@ fn describe_format_reads_only_an_index_of_this_format_and_layout() {
         (at(4, 0), (Some(4), false)),
         (at(u32::MAX, 0), (Some(i32::MAX), false)),
         (at(3, 1), (Some(3), false)),
-        (at(3, 3), (Some(3), false)),
+        (at(3, 2), (Some(3), false)),
+        (at(3, 4), (Some(3), false)),
     ] {
         assert_eq!(
             describe_format(Some(stored)),
@@ -433,12 +435,12 @@ fn the_refusal_text_names_the_index_the_format_and_reindex() {
     assert_eq!(
         old_format_message("docs_idx", at(3, 0)),
         "pg_cubelet index 'docs_idx' has format version 3 with \
-         page layout 0 (this build reads layout 2): REINDEX it"
+         page layout 0 (this build reads layout 3): REINDEX it"
     );
     assert_eq!(
         old_format_message("docs_idx", at(3, 1)),
         "pg_cubelet index 'docs_idx' has format version 3 with \
-         page layout 1 (this build reads layout 2): REINDEX it"
+         page layout 1 (this build reads layout 3): REINDEX it"
     );
 }
 

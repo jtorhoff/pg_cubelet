@@ -29,6 +29,19 @@ pg_pinecone's history.
   AVX2+FMA) and let the exact distance decide wherever the fast key's rounding leaves doubt, and k-means stops at
   a fixed point: the same index as before, faster. 100,000 x 768-d, 1,000 lists, 4 threads (M1): k-means
   training 21.9 s to 11.7 s (L2) and 32.6 s to 6.6 s (cosine).
+- **`CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`** build a pg_cubelet index without blocking
+  writes; both were refused before. A flat index (below `small_n_threshold`) now stores a record per row, as a
+  clustered one does, so the build's catch-up step finds the rows it already holds; its scan still reads the
+  heap. A maintenance schedule moves to the index `REINDEX CONCURRENTLY` swaps in, unless the table has
+  another index of the same definition; one that fails after its swap leaves the schedule on `<index>_ccold`,
+  and the worker's next round moves it to the new index. Page layout 3: indexes of layout 2 need a `REINDEX`.
+- **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
+  `cubelet.schedule_maintenance` once its drift reaches the threshold, without a separate opt-in; an
+  unscheduled index is never rebuilt. To keep scheduled indexes reporting drift only, `ALTER SYSTEM SET
+  cubelet.auto_maintain = off` (or `ALTER DATABASE .. SET`) before upgrading.
+- **The worker's scheduled REINDEX is `CONCURRENTLY`**, so writes go on during it; a failed one drops the
+  copy it left. `cubelet.maintain_concurrently = off` (superuser only) restores the plain, blocking
+  REINDEX, which is faster and needs half the extra disk.
 - **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's

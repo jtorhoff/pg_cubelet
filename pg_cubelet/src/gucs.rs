@@ -35,9 +35,17 @@ pub(crate) static WORKER_DATABASES: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c""));
 
 /// Whether the worker REINDEXes an index whose drift reached its
-/// schedule's threshold; off by default (auto-REINDEX is opt-in).
+/// schedule's threshold. On by default: scheduling an index is the
+/// opt-in.
 pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
-    GucSetting::<bool>::new(false);
+    GucSetting::<bool>::new(true);
+
+/// Whether the worker's maintenance REINDEX is `CONCURRENTLY`
+/// (`maintain::concurrent`): on by default, so writes go on during
+/// it; off rebuilds faster, with half the extra disk, under a lock
+/// that blocks writes.
+pub(crate) static MAINTAIN_CONCURRENTLY: GucSetting<bool> =
+    GucSetting::<bool>::new(true);
 
 // ---- the access method ----
 
@@ -183,14 +191,24 @@ pub(crate) fn init() {
         c"Whether the pg_cubelet background worker automatically \
           REINDEXes a pg_cubelet index once \
           cubelet.schedule_maintenance's drift threshold is reached. \
-          A maintenance REINDEX is a plain, blocking rebuild (same \
-          locks as any REINDEX) — off by default so it never fires \
-          unannounced; \
-          schedule_maintenance/index_drift/maintenance_status work \
-          regardless of this GUC.",
+          Only scheduled indexes are rebuilt; off, \
+          schedule_maintenance/index_drift/maintenance_status still \
+          report drift.",
         c"",
         &AUTO_MAINTAIN,
         GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"cubelet.maintain_concurrently",
+        c"Whether the pg_cubelet worker's maintenance REINDEX is \
+          CONCURRENTLY, letting writes go on. Off: a plain REINDEX, \
+          faster and with half the extra disk, that blocks writes.",
+        c"",
+        &MAINTAIN_CONCURRENTLY,
+        // Superuser only: a database owner could otherwise make the
+        // worker block writes to other roles' tables.
+        GucContext::Suset,
         GucFlags::default(),
     );
     GucRegistry::define_bool_guc(
