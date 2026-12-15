@@ -16,8 +16,8 @@
 //! `naptime` wait. It exits when `cubelet.worker_enabled` goes off,
 //! the extension is dropped, or after [`IDLE_EXIT_ROUNDS`] idle
 //! rounds (freeing its `max_worker_processes` slot; the launcher
-//! respawns one on demand). A SIGTERM ends a round at once
-//! ([`interruptible_round`]).
+//! respawns one on demand). A SIGTERM ends a round at its next
+//! interrupt check ([`interruptible_round`]).
 //!
 //! Version guard ([`VersionGuard`]): while the installed version
 //! differs from the compiled one (a preloaded library keeps its code
@@ -683,8 +683,8 @@ unsafe extern "C-unwind" {
 /// [`round`] with Postgres's `die` as the SIGTERM handler, as a
 /// client backend has: pgrx's only sets a flag, read between
 /// rounds, so a shutdown waited out a REINDEX. The next interrupt
-/// check now ends the worker (FATAL), its transaction aborted.
-/// `Break`: a SIGTERM came before the swap.
+/// check ends the worker (FATAL), its transaction aborted.
+/// `Break`: a SIGTERM came before the handler change.
 fn interruptible_round(
     version_guard: &mut VersionGuard
 ) -> ControlFlow<(), Option<u32>> {
@@ -695,7 +695,7 @@ fn interruptible_round(
             Some(backend_die),
         );
     }
-    // One before the swap set only pgrx's flag.
+    // One before the handler change set only pgrx's flag.
     if BackgroundWorker::sigterm_received() {
         return ControlFlow::Break(());
     }
@@ -753,6 +753,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
         let ControlFlow::Continue(reindexed) =
             interruptible_round(&mut version_guard)
         else {
+            log!("pg_cubelet worker: SIGTERM received — exiting");
             break;
         };
         if let Some(reindexed) = reindexed {
@@ -786,12 +787,14 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
     BackgroundWorker::transaction(pin_search_path);
-    if interruptible_round(&mut VersionGuard::new())
-        == ControlFlow::Continue(None)
-    {
-        warning!(
+    match interruptible_round(&mut VersionGuard::new()) {
+        ControlFlow::Continue(Some(_)) => {}
+        ControlFlow::Continue(None) => warning!(
             "pg_cubelet test round: the version guard skipped it"
-        );
+        ),
+        ControlFlow::Break(()) => warning!(
+            "pg_cubelet test round: SIGTERM before the round"
+        ),
     }
 }
 

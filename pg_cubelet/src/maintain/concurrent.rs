@@ -8,8 +8,8 @@
 //!
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
-//! one. One a shutdown left, the next round drops
-//! ([`drop_dead_copies`]).
+//! one. A copy a shutdown left, [`drop_dead_copies`] drops in the
+//! next round.
 
 #![forbid(unsafe_code)]
 
@@ -30,10 +30,11 @@ pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
 /// next round. Call it outside a transaction.
 pub(crate) fn drop_dead_copies(dead: Vec<DeadCopy>) {
     for copy in dead {
-        if let Err(e) = run_top_level(&copy.statement, copy.owner) {
+        let drop = copy.statement();
+        if let Err(e) = run_top_level(&drop, copy.owner()) {
             warning!(
-                "pg_cubelet: {} failed: {}",
-                copy.statement,
+                "pg_cubelet: dropping a dead index copy failed: {}; \
+                 run {drop} as the table's owner",
                 e.message
             );
         }

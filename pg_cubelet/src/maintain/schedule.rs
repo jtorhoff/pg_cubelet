@@ -802,19 +802,31 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
     })
 }
 
-/// A `DROP INDEX CONCURRENTLY` of a dead copy, to run as its
-/// table's owner.
+/// A dead copy of a scheduled index, which [`dead_copies`] found.
 pub(crate) struct DeadCopy {
-    pub(crate) statement: String,
-    pub(crate) owner: pg_sys::Oid,
+    /// `schema.index`, quoted.
+    qualified: String,
+    /// The table's owner, as whom the drop runs.
+    owner: pg_sys::Oid,
+}
+
+impl DeadCopy {
+    pub(crate) fn owner(&self) -> pg_sys::Oid {
+        self.owner
+    }
+
+    pub(crate) fn statement(&self) -> String {
+        format!("DROP INDEX CONCURRENTLY {}", self.qualified)
+    }
 }
 
 /// The dead copies of the scheduled indexes: each invalid
 /// `<index>_ccnew` or `_ccold` of a valid scheduled index's exact
-/// definition, unscheduled, on a table no index build runs on. A
-/// worker that shutdown ended mid-rebuild leaves one, as does a
-/// user's failed `REINDEX CONCURRENTLY`: Postgres's docs drop
-/// either. None while `cubelet.auto_maintain` is off.
+/// definition, itself unscheduled. A rebuild a shutdown cut short
+/// leaves one, as does anyone's failed `REINDEX CONCURRENTLY`;
+/// Postgres's docs say to drop it. Skips a table with an index
+/// build running, which may be the copy's own. None while
+/// `cubelet.auto_maintain` is off.
 pub(crate) fn dead_copies() -> Vec<DeadCopy> {
     if !auto_maintain_enabled() {
         return Vec::new();
@@ -825,10 +837,8 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                 r#"
                     SELECT
                         pg_catalog.format(
-                            'DROP INDEX CONCURRENTLY %I.%I',
-                            ln.nspname,
-                            lc.relname
-                        ) AS statement,
+                            '%I.%I', ln.nspname, lc.relname
+                        ) AS qualified,
                         t.relowner AS owner
                     FROM
                         cubelet.index_maintenance AS m
@@ -886,14 +896,23 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                             WHERE
                                 index_relid::OID = l.indexrelid
                         )
-                        -- A build in progress may be the copy's.
+                        -- A build in progress may be the copy's: a
+                        -- REINDEX TABLE reports the TOAST table
+                        -- once past its indexes.
                         AND NOT EXISTS (
                             SELECT 1
                             FROM
                                 pg_catalog
-                                .pg_stat_progress_create_index
+                                .pg_stat_progress_create_index AS p
+                            JOIN
+                                pg_catalog.pg_database AS d
+                                ON d.oid = p.datid
                             WHERE
-                                relid = n.indrelid
+                                d.datname
+                                = pg_catalog.current_database()
+                                AND p.relid IN (
+                                    n.indrelid, t.reltoastrelid
+                                )
                         )
                     ORDER BY ln.nspname, lc.relname
                 "#,
@@ -902,10 +921,10 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
             )
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {
-                statement: row
-                    .get_by_name("statement")
-                    .expect("pg_cubelet: dead copy statement")
-                    .expect("pg_cubelet: dead copy statement NULL"),
+                qualified: row
+                    .get_by_name("qualified")
+                    .expect("pg_cubelet: dead copy name")
+                    .expect("pg_cubelet: dead copy name NULL"),
                 owner: row
                     .get_by_name("owner")
                     .expect("pg_cubelet: dead copy owner")

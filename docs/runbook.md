@@ -187,8 +187,9 @@ attempt. A shutdown or `pg_terminate_backend` ends a rebuild at once; the next r
 it left, as it does any invalid `_ccnew` or `_ccold` of a scheduled index's definition (with
 `auto_maintain` on, and no build running on the table). A manual `REINDEX INDEX CONCURRENTLY` also
 moves the schedule, except when the table has two pg_cubelet indexes of the same definition (access
-method, columns, operator classes, collations, ordering, options): which one the copy replaced is ambiguous, so the REINDEX says so in a NOTICE, the
-worker drops the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.
+method, columns, operator classes, collations, ordering, options): which one the copy replaced is
+ambiguous, so the REINDEX says so in a NOTICE, the worker drops the old schedule as gone, and
+`cubelet.schedule_maintenance` sets it again.
 A manual `REINDEX CONCURRENTLY` that fails after its swap (cancelled, or timed out waiting to drop the original) leaves
 the new index under the original name and the schedule on the invalid `<index>_ccold`; the worker's
 next round moves the schedule to the new index and drops `<index>_ccold`. With `auto_maintain` off,
