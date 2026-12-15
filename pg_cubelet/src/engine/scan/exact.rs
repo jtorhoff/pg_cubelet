@@ -4,6 +4,7 @@
 use pgrx::prelude::*;
 
 use crate::engine::{
+    blockscan::nan_last,
     buffer::{Index, Lock},
     heap::Heap,
     metapage::{self, INVALID_BLOCK, MetaPage},
@@ -50,9 +51,9 @@ pub(super) fn exact_scan_all(
         }
     }
 
-    // `total_cmp`: a NaN distance (e.g. `Inf - Inf` from an
+    // `nan_last`: a NaN distance (e.g. `Inf - Inf` from an
     // engineered query) sorts last instead of aborting the scan.
-    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out.sort_by(|a, b| nan_last(a.1, b.1));
     out
 }
 

@@ -357,8 +357,8 @@ pub(super) fn rescore_and_sort(
     }
     drop(fetch);
 
-    // `total_cmp`: a NaN distance sorts last instead of aborting.
-    rescored.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // `nan_last`: a NaN distance sorts last instead of aborting.
+    rescored.sort_by(|a, b| nan_last(a.1, b.1));
     rescored
 }
 

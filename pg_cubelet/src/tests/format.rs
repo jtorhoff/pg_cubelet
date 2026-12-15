@@ -851,7 +851,7 @@ fn am_build_and_insert_tolerate_inf_overflow_vectors() {
 /// A query vector engineered so the
 /// RaBitQ distance ESTIMATE overflows to `Infinity -
 /// Infinity` (NaN) for essentially every candidate must never
-/// abort the scan — `total_cmp` (not
+/// abort the scan — `nan_last` (not
 /// `partial_cmp().expect(...)`) sorts a NaN candidate to
 /// the "worse" end instead of panicking mid-sort/mid-selection.
 #[pg_test]
@@ -910,6 +910,77 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
             .collect()
     });
     assert!(!ids.is_empty(), "must still return some rows, not zero");
+}
+
+/// A row at a NaN distance (`inf - inf` in the dot product) comes
+/// last from both exact scans: a flat index's and a selective
+/// filter's. x86 gives that NaN a sign bit and aarch64 does not, and
+/// inner product negates it, so one metric or the other has the
+/// negative one `total_cmp` alone would put first.
+#[pg_test]
+fn exact_scans_return_a_row_at_a_nan_distance_last() {
+    install_am_opclasses();
+    let table = "exact_nan";
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(4),
+                tenant BIGINT
+            )
+        "#
+    ))
+    .expect("create table");
+    let vectors = deterministic_clustered_vectors(91, 400, 4, 4);
+    bulk_insert_vectors_with_tenant(table, &vectors, |i| {
+        (i % 100).to_string()
+    });
+    Spi::run(&format!(
+        r#"
+            INSERT INTO {table} (id, embedding, tenant)
+            VALUES
+                (9001, '[1e20,-1e20,0,0]', 7)
+        "#
+    ))
+    .expect("insert the overflowing row");
+    Spi::run("SET enable_seqscan = OFF").expect("seqscan off");
+    Spi::run("SET cubelet.force_scan_mode = 'l'").expect("mode l");
+    for (ops, op) in
+        [("vector_cosine_ops", "<=>"), ("vector_ip_ops", "<#>")]
+    {
+        for (small_n, filter, mode, rows) in [
+            (10_000, "TRUE", "flat", 401),
+            (10, "tenant = 7", "l", 5),
+        ] {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding {ops}, tenant) WITH (small_n_threshold \
+                 = {small_n}, seed = 91)"
+            ))
+            .expect("create index");
+            let ids = Spi::get_one::<Vec<i64>>(&format!(
+                r#"
+                    SELECT ARRAY_AGG(id)
+                    FROM (
+                        SELECT id
+                        FROM {table}
+                        WHERE
+                            {filter}
+                        ORDER BY embedding {op}
+                            '[1e20,1e20,0,0]'::VECTOR
+                        LIMIT 500
+                    ) AS s
+                "#
+            ))
+            .expect("scan")
+            .expect("rows");
+            assert_eq!(last_scan_mode(), mode, "{ops}");
+            assert_eq!(ids.len(), rows, "{ops}, mode {mode}");
+            assert_eq!(ids.last(), Some(&9001), "{ops}, mode {mode}");
+            Spi::run(&format!("DROP INDEX {table}_idx"))
+                .expect("drop index");
+        }
+    }
 }
 
 // ---- format 3, and what a build that reads 3 does with older
