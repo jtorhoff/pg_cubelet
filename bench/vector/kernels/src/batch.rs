@@ -1,7 +1,30 @@
 //! Prototypes beside pg_cubelet's one-pair kernels, for the
-//! `distance` bench: one query against four centroids a call, and
-//! the cosine sums with more accumulators or without the query's own
-//! norm. Nothing in the extension uses them.
+//! `distance` bench: one query against four centroids a call, held
+//! as `f32`s or halves, and the cosine sums with more accumulators
+//! or without the query's own norm. Nothing in the extension uses
+//! them.
+
+use crate::halves::{f16_to_f32, FP16};
+
+/// A centroid's component as it is held.
+pub trait Component: Copy {
+    const HALF: bool;
+    fn value(self) -> f32;
+}
+
+impl Component for f32 {
+    const HALF: bool = false;
+    fn value(self) -> f32 {
+        self
+    }
+}
+
+impl Component for FP16 {
+    const HALF: bool = true;
+    fn value(self) -> f32 {
+        f16_to_f32(self.0)
+    }
+}
 
 /// One SIMD width's prototypes. Slices of one call are of one
 /// length; whole vectors are summed in SIMD, the tail one by one
@@ -9,8 +32,9 @@
 /// tail these look a little worse than they could be).
 macro_rules! prototypes {
     (
-        $name:ident, $features:literal, $lanes:literal,
-        $zero:expr, $load:ident, $add:ident, $sub:ident,
+        $name:ident, $vector:ident, $features:literal, $lanes:literal,
+        $zero:expr, $load:ident, $load_half:expr,
+        $add:ident, $sub:ident,
         $fma:expr, $sum:expr
     ) => {
         pub mod $name {
@@ -19,7 +43,25 @@ macro_rules! prototypes {
             #[cfg(target_arch = "x86_64")]
             use std::arch::x86_64::*;
 
+            use super::Component;
+
             const LANES: usize = $lanes;
+            type V = $vector;
+
+            /// A vector of components at `p` as `f32`s.
+            ///
+            /// # Safety
+            /// The CPU has the module's features, and `LANES` of `C`
+            /// (an `f32`, or a half if `C::HALF`) are at `p`.
+            #[inline]
+            #[target_feature(enable = $features)]
+            unsafe fn load<C: Component>(p: *const C) -> V {
+                if C::HALF {
+                    $load_half(p.cast::<u16>())
+                } else {
+                    $load(p.cast::<f32>())
+                }
+            }
 
             /// `q`'s dot product with each of `cs`, or with `L2` the
             /// squared distance. `U` accumulators a centroid.
@@ -27,9 +69,13 @@ macro_rules! prototypes {
             /// # Safety
             /// The CPU has the module's features.
             #[target_feature(enable = $features)]
-            pub unsafe fn four<const L2: bool, const U: usize>(
+            pub unsafe fn four<
+                C: Component,
+                const L2: bool,
+                const U: usize,
+            >(
                 q: &[f32],
-                cs: [&[f32]; 4],
+                cs: [&[C]; 4],
             ) -> [f32; 4] {
                 let n = q.len();
                 assert!(cs.iter().all(|c| c.len() == n));
@@ -40,7 +86,7 @@ macro_rules! prototypes {
                         let at = i + LANES * u;
                         let x = $load(q.as_ptr().add(at));
                         for (s, c) in acc.iter_mut().zip(cs) {
-                            let y = $load(c.as_ptr().add(at));
+                            let y = load(c.as_ptr().add(at));
                             *s = if L2 {
                                 let d = $sub(x, y);
                                 $fma(d, d, *s)
@@ -54,7 +100,7 @@ macro_rules! prototypes {
                 while i + LANES <= n {
                     let x = $load(q.as_ptr().add(i));
                     for (s, c) in acc[0].iter_mut().zip(cs) {
-                        let y = $load(c.as_ptr().add(i));
+                        let y = load(c.as_ptr().add(i));
                         *s = if L2 {
                             let d = $sub(x, y);
                             $fma(d, d, *s)
@@ -73,6 +119,7 @@ macro_rules! prototypes {
                     }
                     *o = $sum(v);
                     for (&x, &y) in q[i..].iter().zip(&c[i..]) {
+                        let y = y.value();
                         *o += if L2 {
                             (x - y) * (x - y)
                         } else {
@@ -144,10 +191,12 @@ macro_rules! prototypes {
 #[cfg(target_arch = "x86_64")]
 prototypes!(
     avx2,
-    "avx2,fma",
+    __m256,
+    "avx2,fma,f16c",
     8,
     _mm256_setzero_ps(),
     _mm256_loadu_ps,
+    |p: *const u16| _mm256_cvtph_ps(_mm_loadu_si128(p.cast())),
     _mm256_add_ps,
     _mm256_sub_ps,
     |x, y, s| _mm256_fmadd_ps(x, y, s),
@@ -161,10 +210,12 @@ prototypes!(
 #[cfg(target_arch = "x86_64")]
 prototypes!(
     avx512,
+    __m512,
     "avx512f",
     16,
     _mm512_setzero_ps(),
     _mm512_loadu_ps,
+    |p: *const u16| _mm512_cvtph_ps(_mm256_loadu_si256(p.cast())),
     _mm512_add_ps,
     _mm512_sub_ps,
     |x, y, s| _mm512_fmadd_ps(x, y, s),
@@ -174,10 +225,12 @@ prototypes!(
 #[cfg(target_arch = "aarch64")]
 prototypes!(
     neon,
+    float32x4_t,
     "neon",
     4,
     vdupq_n_f32(0.0),
     vld1q_f32,
+    |p: *const u16| vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p))),
     vaddq_f32,
     vsubq_f32,
     |x, y, s| vfmaq_f32(s, x, y),

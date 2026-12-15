@@ -4,18 +4,23 @@
 //! sequential loops. `cargo run --release --bin distance -- [--dim
 //! 768] [--cpu N] [--quick]` prints Markdown. Then prototypes of
 //! faster centroid ranking (`src/batch.rs`), which the extension does
-//! not use, on the same centroids.
+//! not use, on the same centroids and on the first few of them.
 
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
 #[path = "../batch.rs"]
 mod batch;
+#[path = "../../../../../pg_cubelet/src/vector/halves.rs"]
+#[allow(dead_code)]
+mod halves;
 
 use distance::Kernel;
 use std::hint::black_box;
 use std::time::Instant;
 
 const CENTROIDS: usize = 1_000;
+/// Few enough for an L2 cache: 307 KB at 768-d.
+const FEW_CENTROIDS: usize = 100;
 
 struct Rng(u64);
 
@@ -389,6 +394,11 @@ fn main() {
         );
     }
     prototypes(&inputs, quick);
+    let few = Inputs {
+        centroids: inputs.centroids[..dim * FEW_CENTROIDS].to_vec(),
+        ..inputs
+    };
+    prototypes(&few, quick);
 }
 
 /// A way to score one query against every centroid, in order: the
@@ -409,20 +419,20 @@ fn one_by_one<'a>(
 }
 
 /// `key(i, value)` of `f`'s value for each centroid `i`.
-fn by_four<'a>(
-    inputs: &'a Inputs,
-    f: impl Fn(&[f32], [&[f32]; 4]) -> [f32; 4] + 'a,
+fn by_four<'a, C>(
+    centroids: &'a [C],
+    f: impl Fn(&[f32], [&[C]; 4]) -> [f32; 4] + 'a,
     key: impl Fn(&[f32]) -> Box<dyn Fn(usize, f32) -> f32 + 'a> + 'a,
 ) -> Rank<'a> {
-    assert_eq!(CENTROIDS % 4, 0);
     Box::new(move |q, out| {
-        let (key, dim) = (key(q), inputs.dim);
+        let (key, dim) = (key(q), q.len());
+        assert_eq!(out.len() % 4, 0);
         for (i, o) in
             out.as_chunks_mut::<4>().0.iter_mut().enumerate()
         {
             let at = |j: usize| {
                 let from = (4 * i + j) * dim;
-                &inputs.centroids[from..from + dim]
+                &centroids[from..from + dim]
             };
             let got = f(q, [at(0), at(1), at(2), at(3)]);
             for (j, (o, v)) in o.iter_mut().zip(got).enumerate() {
@@ -442,17 +452,58 @@ fn cosine_of((ab, aa, bb): (f32, f32, f32)) -> f32 {
     }
 }
 
-/// One path's prototypes: (op, how, ranking).
+/// The centroids held at 2 bytes a component.
+struct Halves {
+    held: Vec<halves::FP16>,
+    /// What `held` stands for.
+    rounded: Vec<f32>,
+    /// `rounded`'s squared norms.
+    sq: Vec<f32>,
+}
+
+impl Halves {
+    fn of(inputs: &Inputs) -> Self {
+        let n = inputs.centroids.len();
+        let mut held = vec![halves::FP16::default(); n];
+        halves::f32_to_halves(&inputs.centroids, &mut held);
+        let mut rounded = vec![0f32; n];
+        halves::fp16s_to_f32(&held, &mut rounded);
+        let sq = squared_norms(&rounded, inputs.dim);
+        Halves { held, rounded, sq }
+    }
+}
+
+fn squared_norms(
+    vectors: &[f32],
+    dim: usize,
+) -> Vec<f32> {
+    vectors
+        .chunks_exact(dim)
+        .map(|c| distance::dot(c, c))
+        .collect()
+}
+
+/// One path's prototypes: (op, how, whether on halves, ranking).
 macro_rules! path {
-    ($inputs:expr, $sq:expr, $path:ident) => {{
+    ($inputs:expr, $sq:expr, $halves:expr, $path:ident) => {{
         let (inputs, sq): (&Inputs, &[f32]) = ($inputs, $sq);
+        let halves: &Halves = $halves;
+        let cs = &inputs.centroids[..];
         let four = |q: &[f32], cs: [&[f32]; 4]| {
             // SAFETY: the caller checked the path's features.
-            unsafe { batch::$path::four::<false, 2>(q, cs) }
+            unsafe { batch::$path::four::<f32, false, 2>(q, cs) }
         };
         let four_l2 = |q: &[f32], cs: [&[f32]; 4]| {
             // SAFETY: as above.
-            unsafe { batch::$path::four::<true, 2>(q, cs) }
+            unsafe { batch::$path::four::<f32, true, 2>(q, cs) }
+        };
+        let half = |q: &[f32], cs: [&[halves::FP16]; 4]| {
+            // SAFETY: as above.
+            unsafe { batch::$path::four::<_, false, 2>(q, cs) }
+        };
+        let half_l2 = |q: &[f32], cs: [&[halves::FP16]; 4]| {
+            // SAFETY: as above.
+            unsafe { batch::$path::four::<_, true, 2>(q, cs) }
         };
         let plain = |_: &[f32]| -> Box<dyn Fn(usize, f32) -> f32> {
             Box::new(|_, v| v)
@@ -467,16 +518,18 @@ macro_rules! path {
                 })
             };
         }
-        let rows: Vec<(Op, &str, Rank)> = vec![
+        let rows: Vec<(Op, &str, bool, Rank)> = vec![
             (
                 Op::L2Sq,
                 "4 at a time, direct",
-                by_four(inputs, four_l2, plain),
+                false,
+                by_four(cs, four_l2, plain),
             ),
             (
                 Op::L2Sq,
                 "4 at a time, dot and stored norms",
-                by_four(inputs, four, move |q| {
+                false,
+                by_four(cs, four, move |q| {
                     let qq = distance::dot(q, q);
                     // Rounding can take it below 0 near a centroid.
                     Box::new(move |i, v| {
@@ -484,13 +537,26 @@ macro_rules! path {
                     })
                 }),
             ),
-            (Op::Dot, "4 at a time", by_four(inputs, four, plain)),
-            (Op::Cosine, "2 accumulators", cosine!(2)),
-            (Op::Cosine, "3 accumulators", cosine!(3)),
-            (Op::Cosine, "4 accumulators", cosine!(4)),
+            (
+                Op::L2Sq,
+                "halves, 4 at a time, direct",
+                true,
+                by_four(&halves.held, half_l2, plain),
+            ),
+            (Op::Dot, "4 at a time", false, by_four(cs, four, plain)),
+            (
+                Op::Dot,
+                "halves, 4 at a time",
+                true,
+                by_four(&halves.held, half, plain),
+            ),
+            (Op::Cosine, "2 accumulators", false, cosine!(2)),
+            (Op::Cosine, "3 accumulators", false, cosine!(3)),
+            (Op::Cosine, "4 accumulators", false, cosine!(4)),
             (
                 Op::Cosine,
                 "query norm once, 4 accumulators",
+                false,
                 Box::new(move |q, out| {
                     let aa = distance::dot(q, q);
                     let cs =
@@ -507,8 +573,19 @@ macro_rules! path {
             (
                 Op::Cosine,
                 "4 at a time, stored norms",
-                by_four(inputs, four, move |q| {
+                false,
+                by_four(cs, four, move |q| {
                     let qq = distance::dot(q, q);
+                    Box::new(move |i, v| cosine_of((v, qq, sq[i])))
+                }),
+            ),
+            (
+                Op::Cosine,
+                "halves, 4 at a time, stored norms",
+                true,
+                by_four(&halves.held, half, move |q| {
+                    let qq = distance::dot(q, q);
+                    let sq = &halves.sq;
                     Box::new(move |i, v| cosine_of((v, qq, sq[i])))
                 }),
             ),
@@ -540,9 +617,11 @@ fn prototypes(
     inputs: &Inputs,
     quick: bool,
 ) {
+    let n = inputs.centroids.len() / inputs.dim;
     println!(
-        "\n## Prototypes: ranking {CENTROIDS} centroids, {}-d: ns \
-         per centroid\n",
+        "\n## Prototypes: ranking {n} centroids ({:.1} MB), {}-d: \
+         ns per centroid\n",
+        (inputs.centroids.len() * 4) as f64 / 1e6,
         inputs.dim
     );
     println!(
@@ -552,38 +631,40 @@ fn prototypes(
          `error`: the largest against an f64 oracle, relative to the \
          value (cosine: absolute). `error near`: the same over \
          100 queries, each {NEAR} a component or less from its \
-         centroid, where L2 from norms cancels.\n"
+         centroid, where L2 from norms cancels. `halves`: the \
+         centroids rounded to `f16`, half the bytes; their errors \
+         are against the unrounded ones.\n"
     );
     println!(
         "| path | op | how | ns | speedup | error | error near |"
     );
     println!("|---|---|---|---|---|---|---|");
-    // Every tenth centroid and a query near it.
+    // 100 centroids, evenly spread, and a query near each.
     let near: Vec<(usize, Vec<f32>)> = inputs
         .centroids
         .chunks_exact(inputs.dim)
         .enumerate()
-        .step_by(10)
+        .step_by((n / 100).max(1))
         .map(|(i, c)| {
             let noise = inputs.b.iter().cycle().skip(i);
             let q = c.iter().zip(noise).map(|(c, n)| c + NEAR * n);
             (i, q.collect())
         })
         .collect();
-    let sq: Vec<f32> = inputs
-        .centroids
-        .chunks_exact(inputs.dim)
-        .map(|c| distance::dot(c, c))
-        .collect();
+    let sq = squared_norms(&inputs.centroids, inputs.dim);
+    let halves = Halves::of(inputs);
+    // Every CPU with AVX2 has it; the `avx2` prototypes need it.
+    #[cfg(target_arch = "x86_64")]
+    assert!(is_x86_feature_detected!("f16c"), "no F16C");
     for &kernel in Kernel::ALL.iter().filter(|k| k.supported()) {
         let rows = match kernel {
             Kernel::Scalar => continue,
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx2 => path!(inputs, &sq, avx2),
+            Kernel::Avx2 => path!(inputs, &sq, &halves, avx2),
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => path!(inputs, &sq, avx512),
+            Kernel::Avx512 => path!(inputs, &sq, &halves, avx512),
             #[cfg(target_arch = "aarch64")]
-            Kernel::Neon => path!(inputs, &sq, neon),
+            Kernel::Neon => path!(inputs, &sq, &halves, neon),
         };
         for op in Op::ALL {
             let now = one_by_one(inputs, move |a, b| {
@@ -591,16 +672,26 @@ fn prototypes(
             });
             let mut base = None;
             let mine = rows.iter().filter(|r| r.0 == op);
-            for (how, rank) in
-                std::iter::once(("one at a time", &now))
-                    .chain(mine.map(|(_, how, rank)| (*how, rank)))
+            for (how, half, rank) in
+                std::iter::once(("one at a time", false, &now)).chain(
+                    mine.map(|(_, how, half, rank)| {
+                        (*how, *half, rank)
+                    }),
+                )
             {
-                let mut out = vec![0f32; CENTROIDS];
+                let mut out = vec![0f32; n];
                 rank(&inputs.a, &mut out);
                 let mut worst = 0f64;
                 let cs = inputs.centroids.chunks_exact(inputs.dim);
-                for (&got, c) in out.iter().zip(cs) {
-                    check(op, got, &inputs.a, c, how);
+                let held = if half {
+                    &halves.rounded
+                } else {
+                    &inputs.centroids
+                };
+                let held = held.chunks_exact(inputs.dim);
+                for ((&got, c), held) in out.iter().zip(cs).zip(held)
+                {
+                    check(op, got, &inputs.a, held, how);
                     worst = worst.max(error(op, got, &inputs.a, c));
                 }
                 // Only reported: L2 from norms may be far off here.
@@ -612,7 +703,7 @@ fn prototypes(
                     worst_near =
                         worst_near.max(error(op, out[*i], q, c));
                 }
-                let ns = ns_per_distance(quick, CENTROIDS, || {
+                let ns = ns_per_distance(quick, n, || {
                     rank(black_box(&inputs.a), &mut out);
                     black_box(&out)[0]
                 });
