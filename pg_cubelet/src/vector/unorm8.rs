@@ -8,13 +8,15 @@ use std::sync::OnceLock;
 
 /// A component held as one byte: see the module. Every byte is a
 /// code: the slice casts below and the spill file's reads rely on
-/// it, so reserving one would break them.
+/// it, so reserving one would break them. `Default` is byte 0,
+/// [`NEG_ONE`](Self::NEG_ONE): filler for scratch, not a zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct FP8Unit(pub(crate) u8);
 
 impl FP8Unit {
-    pub(crate) const ZERO: FP8Unit = FP8Unit(0);
+    /// Byte 0, which reads as -1: no code reads as 0.
+    pub(crate) const NEG_ONE: FP8Unit = FP8Unit(0);
 
     /// The byte nearest `255 u` for `u = (x + 1) / 2`, ties to even
     /// (`255 u` is exact in `f64`); below 0 and NaN 0, past 1 255.
@@ -627,7 +629,7 @@ mod tests {
                     len < 2 || codes.windows(2).any(|w| w[0] != w[1]),
                     "{start}+{len}: one code"
                 );
-                let mut out = vec![FP8Unit::ZERO; len];
+                let mut out = vec![FP8Unit::NEG_ONE; len];
                 f32s_to_unorm8(row, &mut out);
                 let got: Vec<u8> = out.iter().map(|b| b.0).collect();
                 assert_eq!(got, codes, "{start}+{len}");
@@ -643,7 +645,7 @@ mod tests {
             }
         }
         let all = encode_inputs();
-        let mut held = vec![FP8Unit::ZERO; all.len()];
+        let mut held = vec![FP8Unit::NEG_ONE; all.len()];
         f32s_to_unorm8(&all, &mut held);
         assert!(held.iter().map(|b| b.0).eq(scalar(&all)));
     }

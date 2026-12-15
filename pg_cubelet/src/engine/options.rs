@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use pgrx::prelude::*;
 
 use super::buffer::Index;
+use super::rows::Held;
 
 /// The parsed, defaulted reloptions every build and scan reads, via
 /// [`effective`].
@@ -39,9 +40,9 @@ pub(crate) struct Options {
 
 /// `precision`: what a build holds each row as while it builds. `f16`
 /// and `f8unit` round the build's copy, never the table's: the
-/// rescore reads the table, so they trade the codes' and the
-/// calibration's accuracy for build memory (4, 2 or 1 bytes a
-/// component).
+/// rescore and calibration's truth read the table, so they trade
+/// only the centroids' and the codes' accuracy for build memory (4,
+/// 2 or 1 bytes a component).
 ///
 /// Ordered by strictness: each holds a subset of the rows the one
 /// before it holds.
@@ -83,6 +84,19 @@ impl Precision {
             Precision::F32 => "f32",
             Precision::F16 => "f16",
             Precision::F8Unit => "f8unit",
+        }
+    }
+
+    /// What a build holds a row of the column as (`half`: a
+    /// `halfvec`'s).
+    pub(crate) fn held(
+        self,
+        half: bool,
+    ) -> Held {
+        match self {
+            Precision::F32 => Held::native(half),
+            Precision::F16 => Held::FP16,
+            Precision::F8Unit => Held::FP8Unit,
         }
     }
 
@@ -322,36 +336,6 @@ impl std::fmt::Display for Precision {
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
         f.write_str(self.name())
-    }
-}
-
-/// A precision name no build knows.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct UnknownPrecision(pub(crate) String);
-
-impl std::fmt::Display for UnknownPrecision {
-    fn fmt(
-        &self,
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        write!(
-            f,
-            "unknown precision \"{}\": f32, f16 or f8unit",
-            self.0
-        )
-    }
-}
-
-/// A [`Display`](std::fmt::Display) name back, case ignored as
-/// Postgres ignores it in an enum option.
-impl std::str::FromStr for Precision {
-    type Err = UnknownPrecision;
-
-    fn from_str(s: &str) -> Result<Precision, UnknownPrecision> {
-        Precision::ALL
-            .into_iter()
-            .find(|p| p.to_string().eq_ignore_ascii_case(s))
-            .ok_or_else(|| UnknownPrecision(s.to_string()))
     }
 }
 
@@ -902,18 +886,6 @@ mod tests {
         }
         assert_eq!(Precision::from_tag(0), None);
         assert_eq!(Precision::from_tag(0x64), None);
-    }
-
-    #[test]
-    fn precision_names_round_trip_case_ignored() {
-        for p in Precision::ALL {
-            assert_eq!(p.to_string().parse(), Ok(p));
-            assert_eq!(p.to_string().to_uppercase().parse(), Ok(p));
-        }
-        assert_eq!(
-            "f64".parse::<Precision>(),
-            Err(UnknownPrecision("f64".into()))
-        );
     }
 
     #[test]

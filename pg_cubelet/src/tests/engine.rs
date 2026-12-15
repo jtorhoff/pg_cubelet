@@ -1415,7 +1415,8 @@ fn spilled_rows_read_back_across_file_segments() {
     let n = boundary + 3;
     let mut spool = crate::engine::spill::Spool::new(
         dim,
-        crate::engine::rows::Held::FP32,
+        crate::engine::options::Precision::F32,
+        false,
     );
     spool.spill();
     let row = |i: usize| {
