@@ -90,8 +90,9 @@ jobs:
 
       # Workspace clippy lives here because the extension crate needs $PGRX_HOME.
       # The pg_test run also covers the test module.
-      - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }} -- -D warnings
-      - run: cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg${{ matrix.pg }},pg_cubelet/pg_test -- -D warnings
+      # Clippy, the schema check and the tests share ci-test, so pgrx-pg-sys's bindings are generated once.
+      - run: cargo clippy --workspace --all-targets --profile ci-test --no-default-features --features pg_cubelet/pg${{ matrix.pg }} -- -D warnings
+      - run: cargo clippy --workspace --all-targets --profile ci-test --no-default-features --features pg_cubelet/pg${{ matrix.pg }},pg_cubelet/pg_test -- -D warnings
       # The benches, which include pg_cubelet's kernel files verbatim: this catches a change that
       # would break only them. Every bin on x86_64; on arm64 all but the x86-only `kernels`.
       # Run from the repo root, the bench's .cargo/config.toml (x86-64-v3) does not apply: this
@@ -123,6 +124,8 @@ jobs:
           echo "LIBPG_QUERY=$RUNNER_TEMP/libpg_query" >> "$GITHUB_ENV"
       - name: Schema snapshot is current
         if: matrix.pg == 19 && matrix.arch == 'x86_64'
+        env:
+          CARGO_PGRX_SCHEMA_FLAGS: --profile ci-test
         run: ./scripts/schema-snapshot.sh --check pg19
 
       - name: cargo pgrx test
