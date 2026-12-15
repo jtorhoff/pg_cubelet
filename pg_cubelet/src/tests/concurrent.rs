@@ -808,6 +808,62 @@ fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
     drop_scratch(db);
 }
 
+/// Opens a transaction on `ric_hold`, a connection to `conninfo`,
+/// that runs `sql`: what holds the worker's rebuild.
+fn hold(
+    conninfo: &str,
+    sql: &[&str],
+) {
+    Spi::run(&format!(
+        "SELECT dblink_connect('ric_hold', '{conninfo}')"
+    ))
+    .expect("connect the holder");
+    for sql in sql {
+        Spi::run(&format!(
+            "SELECT dblink_exec('ric_hold', $q${sql}$q$)"
+        ))
+        .expect("the holder's transaction");
+    }
+}
+
+/// Ends [`hold`]'s transaction and connection.
+fn release() {
+    Spi::run(
+        "SELECT dblink_exec('ric_hold', 'COMMIT'), \
+         dblink_disconnect('ric_hold')",
+    )
+    .expect("release the holder");
+}
+
+/// [`hold`]'s snapshot, which holds a concurrent rebuild in its
+/// last wait, its copy built.
+const OLD_SNAPSHOT: [&str; 2] = [
+    "BEGIN ISOLATION LEVEL REPEATABLE READ",
+    "DO $d$ BEGIN PERFORM 1; END $d$",
+];
+
+/// Polls `count`, a query run through `conninfo` with `{pid}`
+/// replaced by `pid`, until it counts a row.
+fn wait_until(
+    conninfo: &str,
+    count: &str,
+    pid: i32,
+) {
+    let count = count.replace("{pid}", &pid.to_string());
+    for _ in 0..6_000 {
+        if dblink_i64(conninfo, &count) > 0 {
+            return;
+        }
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    panic!("never true: {count}");
+}
+
+/// Counts a row while backend `{pid}` waits out [`OLD_SNAPSHOT`].
+const WAITING_FOR_SNAPSHOTS: &str = "SELECT count(*) FROM \
+     pg_stat_progress_create_index WHERE pid = {pid} AND phase = \
+     'waiting for old snapshots'";
+
 /// A worker round of `db` whose rebuild fails: an older snapshot
 /// holds it in its last wait, its copy built, until it is cancelled
 /// there.
@@ -815,41 +871,429 @@ fn fail_a_round(
     db: &str,
     conninfo: &str,
 ) {
-    Spi::run(&format!(
-        "SELECT dblink_connect('ric_hold', '{conninfo}')"
-    ))
-    .expect("connect the holder");
-    for sql in [
-        "BEGIN ISOLATION LEVEL REPEATABLE READ",
-        "DO $d$ BEGIN PERFORM 1; END $d$",
-    ] {
-        Spi::run(&format!(
-            "SELECT dblink_exec('ric_hold', $q${sql}$q$)"
-        ))
-        .expect("the holder's snapshot");
-    }
+    hold(conninfo, &OLD_SNAPSHOT);
     let (worker, pid) = start_round(db);
-    let waiting = format!(
-        "SELECT count(*) FROM pg_stat_progress_create_index WHERE \
-         pid = {pid} AND phase = 'waiting for old snapshots'"
-    );
-    let mut reached = false;
-    for _ in 0..6_000 {
-        if dblink_i64(conninfo, &waiting) > 0 {
-            reached = true;
-            break;
+    wait_until(conninfo, WAITING_FOR_SNAPSHOTS, pid);
+    Spi::run(&format!("SELECT pg_cancel_backend({pid})"))
+        .expect("cancel the rebuild");
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+}
+
+/// Terminates `worker`, backend `pid`; whether it exits within
+/// 30 s.
+fn terminated_promptly(
+    worker: &pgrx::bgworkers::DynamicBackgroundWorker,
+    pid: i32,
+) -> bool {
+    Spi::run(&format!("SELECT pg_terminate_backend({pid})"))
+        .expect("terminate the worker");
+    ends_within_30s(worker)
+}
+
+/// Whether `worker` exits within 30 s.
+fn ends_within_30s(
+    worker: &pgrx::bgworkers::DynamicBackgroundWorker
+) -> bool {
+    for _ in 0..3_000 {
+        if worker.pid().is_err() {
+            return true;
         }
         Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
     }
-    assert!(reached, "the rebuild never waited for the snapshot");
-    Spi::run(&format!("SELECT pg_cancel_backend({pid})"))
-        .expect("cancel the rebuild");
-    Spi::run(
-        "SELECT dblink_exec('ric_hold', 'COMMIT'), \
-         dblink_disconnect('ric_hold')",
+    false
+}
+
+/// Invalid indexes on `ric`.
+fn invalid_indexes(conninfo: &str) -> i64 {
+    dblink_i64(
+        conninfo,
+        "SELECT count(*) FROM pg_index WHERE indrelid = \
+         'ric'::REGCLASS AND NOT indisvalid",
     )
-    .expect("release the holder");
+}
+
+#[pg_test]
+fn sigterm_ends_a_concurrent_rebuild_and_a_round_drops_its_copy() {
+    let db = "cubelet_worker_ric_term";
+    let (conninfo, before) = drifted_schedule(db);
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, pid);
+    let exited = terminated_promptly(&worker, pid);
+    release();
+    assert!(exited, "the rebuild outlived a SIGTERM");
     worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(invalid_indexes(&conninfo), 1, "its copy is left");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(invalid_indexes(&conninfo), 0, "the copy dropped");
+    assert_ne!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "rebuilt"
+    );
+    assert_eq!(rebuilt_schedule(&conninfo), 1, "and recorded");
+    drop_scratch(db);
+}
+
+#[pg_test]
+fn sigterm_ends_a_plain_reindex() {
+    let db = "cubelet_worker_ri_term";
+    let (conninfo, _) = drifted_schedule(db);
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.maintain_concurrently = \
+             off"
+        ),
+    );
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ROW EXCLUSIVE MODE"],
+    );
+    let (worker, pid) = start_round(db);
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT \
+         granted",
+        pid,
+    );
+    let exited = terminated_promptly(&worker, pid);
+    release();
+    assert!(exited, "the REINDEX outlived a SIGTERM");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             last_maintained_at IS NULL AND attempts = 0"
+        ),
+        1,
+        "nothing recorded: the round's transaction aborted"
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(rebuilt_schedule(&conninfo), 1, "the next rebuilt");
+    drop_scratch(db);
+}
+
+/// [`drifted_schedule`] with nothing due: its threshold is 1.
+fn idle_schedule(db: &str) -> String {
+    let (conninfo, _) = drifted_schedule(db);
+    dblink_exec(
+        &conninfo,
+        "DO $d$ BEGIN PERFORM \
+         cubelet.schedule_maintenance('ric_idx', 1.0); END $d$",
+    );
+    conninfo
+}
+
+/// `ric_idx`'s definition, after `USING cubelet`.
+const RIC_IDX: &str =
+    "(embedding vector_l2_ops) WITH (small_n_threshold = 100)";
+
+/// An invalid cubelet index `name` on `ric`, `spec` following
+/// `USING cubelet`.
+fn invalid_index(
+    conninfo: &str,
+    name: &str,
+    spec: &str,
+) {
+    dblink_exec(
+        conninfo,
+        &format!(
+            "CREATE INDEX {name} ON ric USING cubelet {spec}; UPDATE \
+             pg_index SET indisvalid = FALSE WHERE indexrelid = \
+             '{name}'::REGCLASS"
+        ),
+    );
+}
+
+/// Which of `names` are indexes, comma-separated.
+fn existing(
+    conninfo: &str,
+    names: &[&str],
+) -> String {
+    let list = names
+        .iter()
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Spi::get_one::<String>(&format!(
+        "SELECT v FROM dblink('{conninfo}', $q$SELECT \
+         coalesce(string_agg(relname, ',' ORDER BY relname COLLATE \
+         \"C\"), '') FROM pg_class WHERE relname IN \
+         ({list})$q$) AS t(v TEXT)"
+    ))
+    .expect("the index names")
+    .unwrap()
+}
+
+#[pg_test]
+fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
+    let db = "cubelet_worker_dead";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    invalid_index(
+        &conninfo,
+        "ric_idx_ccnew1",
+        "(embedding vector_l2_ops) WITH (small_n_threshold = 50)",
+    );
+    invalid_index(
+        &conninfo,
+        "ric_idx_ccnew3",
+        "(embedding vector_ip_ops) WITH (small_n_threshold = 100)",
+    );
+    invalid_index(&conninfo, "ric_other_ccnew", RIC_IDX);
+    // Its base, `ric`, only begins ric_idx's name.
+    invalid_index(&conninfo, "ric_ccnew", RIC_IDX);
+    dblink_exec(
+        &conninfo,
+        "ALTER TABLE ric ADD COLUMN e2 VECTOR(16); UPDATE ric SET \
+         e2 = embedding",
+    );
+    invalid_index(
+        &conninfo,
+        "ric_idx_ccnew4",
+        "(e2 vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    invalid_index(&conninfo, "ric_idx_ccold", RIC_IDX);
+    dblink_exec(
+        &conninfo,
+        "DO $d$ BEGIN PERFORM \
+         cubelet.schedule_maintenance('ric_idx_ccold', 1.0); END $d$",
+    );
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX ric_idx_ccnew2 ON ric USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    let all = [
+        "ric_ccnew",
+        "ric_idx_ccnew",
+        "ric_idx_ccnew1",
+        "ric_idx_ccnew2",
+        "ric_idx_ccnew3",
+        "ric_idx_ccnew4",
+        "ric_idx_ccold",
+        "ric_other_ccnew",
+    ];
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = off"
+        ),
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        existing(&conninfo, &all),
+        all.join(","),
+        "auto_maintain off: nothing dropped"
+    );
+
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = on; \
+             ALTER DATABASE {db} SET cubelet.maintain_concurrently \
+             = off"
+        ),
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        existing(&conninfo, &all),
+        "ric_ccnew,ric_idx_ccnew1,ric_idx_ccnew2,ric_idx_ccnew3,\
+         ric_idx_ccnew4,ric_idx_ccold,ric_other_ccnew",
+        "only the dead copy of ric_idx's definition dropped: not one \
+         of other options, operator class or column, a valid one, \
+         a scheduled one or one of another name"
+    );
+    drop_scratch(db);
+}
+
+/// A `REINDEX TABLE CONCURRENTLY` reports its TOAST table once past
+/// the table's own indexes, with their copies still invalid.
+#[pg_test]
+fn a_round_spares_a_copy_while_its_toast_table_builds() {
+    let db = "cubelet_worker_toast";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    let toast_index = Spi::get_one::<String>(&format!(
+        "SELECT v FROM dblink('{conninfo}', $q$SELECT \
+         indexrelid::REGCLASS::TEXT FROM pg_index WHERE indrelid = \
+         (SELECT reltoastrelid FROM pg_class WHERE relname = \
+         'ric')$q$) AS t(v TEXT)"
+    ))
+    .expect("the TOAST index")
+    .expect("ric has a TOAST table");
+    hold(&conninfo, &OLD_SNAPSHOT);
+    Spi::run(&format!(
+        "SELECT dblink_connect('cic', '{conninfo}'), \
+         dblink_send_query('cic', 'REINDEX INDEX CONCURRENTLY \
+         {toast_index}')"
+    ))
+    .expect("start the TOAST REINDEX");
+    wait_for_build(&conninfo, "phase = 'waiting for old snapshots'");
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    let kept = existing(&conninfo, &["ric_idx_ccnew"]);
+    release();
+    wait_for_build(&conninfo, "false");
+    Spi::run(
+        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT); \
+         SELECT dblink_disconnect('cic')",
+    )
+    .expect("the TOAST REINDEX ended");
+    assert_eq!(kept, "ric_idx_ccnew", "kept during the build");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(invalid_indexes(&conninfo), 0, "then dropped");
+    drop_scratch(db);
+}
+
+#[pg_test]
+fn a_round_drops_the_clipped_dead_copy_of_a_long_name() {
+    let db = "cubelet_worker_clip";
+    let conninfo = idle_schedule(db);
+    let long = format!("ric_idx_{}", "x".repeat(55));
+    assert_eq!(long.len(), 63, "premise: the longest name");
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "CREATE INDEX {long} ON ric USING cubelet {RIC_IDX}; DO \
+             $d$ BEGIN PERFORM \
+             cubelet.schedule_maintenance('{long}', 1.0); END $d$"
+        ),
+    );
+    // Postgres clips the base to fit the suffix in 63 bytes.
+    let clipped = format!("{}_ccnew", &long[..57]);
+    let other = format!("ric_idy_{}_ccnew", "x".repeat(49));
+    invalid_index(&conninfo, &clipped, RIC_IDX);
+    invalid_index(&conninfo, &other, RIC_IDX);
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        existing(&conninfo, &[&clipped, &other]),
+        other,
+        "the clipped copy dropped, not a long name of another base"
+    );
+    drop_scratch(db);
+}
+
+#[pg_test]
+fn a_round_retries_a_drop_that_waits_too_long() {
+    let db = "cubelet_worker_slow";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    // A reader the drop waits out.
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
+    );
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
+    let kept = existing(&conninfo, &["ric_idx_ccnew"]);
+    release();
+    assert!(ended, "the round waited out the reader");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(kept, "ric_idx_ccnew", "the drop gave up");
+
+    // A longer lock_timeout is capped too.
+    dblink_exec(
+        &conninfo,
+        &format!("ALTER DATABASE {db} SET lock_timeout = '10min'"),
+    );
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
+    );
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
+    release();
+    assert!(ended, "the round waited out the reader, 10min");
+    worker.wait_for_shutdown().expect("the round ended");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(invalid_indexes(&conninfo), 0, "then dropped");
+    drop_scratch(db);
+}
+
+#[pg_test]
+fn sigterm_ends_a_drop_of_a_dead_copy() {
+    let db = "cubelet_worker_drop_term";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
+    );
+    let (worker, pid) = start_round(db);
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT \
+         granted",
+        pid,
+    );
+    let exited = terminated_promptly(&worker, pid);
+    release();
+    assert!(exited, "the drop outlived a SIGTERM");
+    worker.wait_for_shutdown().expect("the round ended");
+    drop_scratch(db);
+}
+
+/// A build on the table itself: the drop would wait for it.
+#[pg_test]
+fn a_round_spares_a_copy_while_its_table_builds() {
+    let db = "cubelet_worker_busy";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    hold(&conninfo, &OLD_SNAPSHOT);
+    Spi::run(&format!(
+        "SELECT dblink_connect('cic', '{conninfo}'), \
+         dblink_send_query('cic', 'CREATE INDEX CONCURRENTLY ric_x \
+         ON ric USING cubelet {RIC_IDX}')"
+    ))
+    .expect("start the build");
+    wait_for_build(&conninfo, "phase = 'waiting for old snapshots'");
+    let (worker, pid) = start_round(db);
+    let waits = format!(
+        "SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT \
+         granted"
+    );
+    let mut waited = false;
+    for _ in 0..3_000 {
+        if worker.pid().is_err() {
+            break;
+        }
+        waited |= dblink_i64(&conninfo, &waits) > 0;
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    let kept = existing(&conninfo, &["ric_idx_ccnew"]);
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    wait_for_build(&conninfo, "false");
+    Spi::run(
+        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT); \
+         SELECT dblink_disconnect('cic')",
+    )
+    .expect("the build ended");
+    assert!(!waited, "the round tried to drop the copy");
+    assert_eq!(kept, "ric_idx_ccnew", "kept during the build");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(
+        existing(&conninfo, &["ric_idx_ccnew"]),
+        "",
+        "then dropped"
+    );
+    drop_scratch(db);
 }
 
 #[pg_test]
@@ -1089,10 +1533,18 @@ fn a_schedule_left_on_ccold_moves_to_the_new_index() {
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!(on("ric_idx"), 1, "moved to the new index");
-    dblink_exec(&conninfo, "DROP INDEX ric_idx_ccold");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM pg_class WHERE relname = \
+             'ric_idx_ccold'"
+        ),
+        0,
+        "then ric_idx_ccold dropped"
+    );
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the second round ended");
-    assert_eq!(on("ric_idx"), 1, "the drop purged nothing");
+    assert_eq!(on("ric_idx"), 1, "the second round kept it");
     drop_scratch(db);
 }
 

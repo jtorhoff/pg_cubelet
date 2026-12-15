@@ -9,7 +9,9 @@
 //! `CONCURRENTLY` ([`concurrent`]); with
 //! `cubelet.maintain_concurrently` off it calls [`run_round`], whose
 //! plain REINDEX runs in a function, where CONCURRENTLY cannot, so
-//! it blocks writes.
+//! it blocks writes. Then it drops the dead copies of scheduled
+//! indexes a failed or cut-short `REINDEX CONCURRENTLY` left
+//! ([`drop_dead_copies`]).
 //!
 //! ## Drift
 //! [`index_drift`] works on any pg_cubelet index:
@@ -42,7 +44,7 @@ mod schedule;
 
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
-    concurrent::rebuild_all,
+    concurrent::{drop_dead_copies, rebuild_all},
     inspect::{index_calibration, index_drift, index_format},
     reindex::reindex_native_indexes,
     schedule::{

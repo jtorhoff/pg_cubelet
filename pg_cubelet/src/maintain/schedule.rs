@@ -576,7 +576,7 @@ fn record_success(
 /// Returns how many indexes were REINDEXed.
 pub(crate) fn run_round() -> u32 {
     // Even with maintenance off: a schedule left on `_ccold` is
-    // purged once the user drops that.
+    // purged once that is dropped.
     rekey_swapped_out();
     if !auto_maintain_enabled() {
         return 0;
@@ -798,6 +798,152 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
                     .expect("pg_cubelet: rebuild leftover name")
             })
             .map(|name| format!("DROP INDEX CONCURRENTLY {name}"))
+            .collect()
+    })
+}
+
+/// A dead copy of a scheduled index, which [`dead_copies`] found.
+pub(crate) struct DeadCopy {
+    /// `schema.index`, quoted.
+    qualified: String,
+    /// The table's owner, as whom the drop runs.
+    owner: pg_sys::Oid,
+    table: pg_sys::Oid,
+}
+
+impl DeadCopy {
+    pub(crate) fn owner(&self) -> pg_sys::Oid {
+        self.owner
+    }
+
+    pub(crate) fn table(&self) -> pg_sys::Oid {
+        self.table
+    }
+
+    /// `IF EXISTS`: a client may drop it first.
+    pub(crate) fn statement(&self) -> String {
+        format!(
+            "DROP INDEX CONCURRENTLY IF EXISTS {}",
+            self.qualified
+        )
+    }
+}
+
+/// The dead copies of the scheduled indexes: each invalid
+/// `<index>_ccnew` or `_ccold` of a valid scheduled index's exact
+/// definition, itself unscheduled. A rebuild a shutdown cut short
+/// leaves one, as does anyone's failed `REINDEX CONCURRENTLY`;
+/// Postgres's docs say to drop it. Skips a table with an index
+/// build running, which may be the copy's own. Empty while
+/// `cubelet.auto_maintain` is off.
+pub(crate) fn dead_copies() -> Vec<DeadCopy> {
+    if !auto_maintain_enabled() {
+        return Vec::new();
+    }
+    Spi::connect(|client| {
+        client
+            .select(
+                r#"
+                    SELECT
+                        pg_catalog.format(
+                            '%I.%I', ln.nspname, lc.relname
+                        ) AS qualified,
+                        t.relowner AS owner,
+                        n.indrelid AS table_relid
+                    FROM
+                        cubelet.index_maintenance AS m
+                    JOIN
+                        pg_catalog.pg_index AS n
+                        ON n.indexrelid = m.index_relid::OID
+                    JOIN
+                        pg_catalog.pg_class AS nc
+                        ON nc.oid = n.indexrelid
+                    JOIN
+                        pg_catalog.pg_class AS t
+                        ON t.oid = n.indrelid
+                    JOIN
+                        pg_catalog.pg_index AS l
+                        ON l.indrelid = n.indrelid
+                        AND l.indexrelid <> n.indexrelid
+                    JOIN
+                        pg_catalog.pg_class AS lc
+                        ON lc.oid = l.indexrelid
+                    JOIN
+                        pg_catalog.pg_namespace AS ln
+                        ON ln.oid = lc.relnamespace
+                    CROSS JOIN LATERAL (
+                        SELECT
+                            SUBSTRING(
+                                lc.relname
+                                FROM '^(.*)_cc(new|old)[0-9]{0,9}$'
+                            ) AS base
+                    ) AS b
+                    WHERE
+                        n.indisvalid
+                        AND NOT l.indisvalid
+                        AND STARTS_WITH(nc.relname, b.base)
+                        -- Postgres clips a long name to fit the
+                        -- suffix.
+                        AND (
+                            b.base = nc.relname
+                            OR OCTET_LENGTH(lc.relname) >= 60
+                        )
+                        AND lc.relam = nc.relam
+                        AND l.indkey::TEXT = n.indkey::TEXT
+                        AND l.indclass::TEXT = n.indclass::TEXT
+                        AND l.indcollation::TEXT
+                        = n.indcollation::TEXT
+                        AND l.indoption::TEXT = n.indoption::TEXT
+                        AND lc.reloptions
+                        IS NOT DISTINCT FROM nc.reloptions
+                        AND l.indexprs::TEXT
+                        IS NOT DISTINCT FROM n.indexprs::TEXT
+                        AND l.indpred::TEXT
+                        IS NOT DISTINCT FROM n.indpred::TEXT
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM cubelet.index_maintenance
+                            WHERE
+                                index_relid::OID = l.indexrelid
+                        )
+                        -- A build in progress may be the copy's: a
+                        -- REINDEX TABLE reports the TOAST table
+                        -- once past its indexes.
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM
+                                pg_catalog
+                                .pg_stat_progress_create_index AS p
+                            JOIN
+                                pg_catalog.pg_database AS d
+                                ON d.oid = p.datid
+                            WHERE
+                                d.datname
+                                = pg_catalog.current_database()
+                                AND p.relid IN (
+                                    n.indrelid, t.reltoastrelid
+                                )
+                        )
+                    ORDER BY ln.nspname, lc.relname
+                "#,
+                None,
+                &[],
+            )
+            .expect("pg_cubelet: dead copy lookup failed")
+            .map(|row| DeadCopy {
+                qualified: row
+                    .get_by_name("qualified")
+                    .expect("pg_cubelet: dead copy name")
+                    .expect("pg_cubelet: dead copy name NULL"),
+                owner: row
+                    .get_by_name("owner")
+                    .expect("pg_cubelet: dead copy owner")
+                    .expect("pg_cubelet: dead copy owner NULL"),
+                table: row
+                    .get_by_name("table_relid")
+                    .expect("pg_cubelet: dead copy table")
+                    .expect("pg_cubelet: dead copy table NULL"),
+            })
             .collect()
     })
 }
