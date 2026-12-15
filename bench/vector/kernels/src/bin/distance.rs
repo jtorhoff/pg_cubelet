@@ -2,10 +2,14 @@
 //! (`pg_cubelet/src/engine/distance.rs`, included verbatim):
 //! ns per distance for every path this CPU has, against the 0.9.0
 //! sequential loops. `cargo run --release --bin distance -- [--dim
-//! 768] [--cpu N] [--quick]` prints Markdown.
+//! 768] [--cpu N] [--quick]` prints Markdown. Then prototypes of
+//! faster centroid ranking (`src/batch.rs`), which the extension does
+//! not use, on the same centroids.
 
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
+#[path = "../batch.rs"]
+mod batch;
 
 use distance::Kernel;
 use std::hint::black_box;
@@ -383,5 +387,201 @@ fn main() {
             inputs.stream(|a, b| dispatched(op, a, b), quick),
             base / l1
         );
+    }
+    prototypes(&inputs, quick);
+}
+
+/// A way to score one query against every centroid: the ranking's
+/// keys (`exact_distance`, but squared for L2), in order.
+type Rank<'a> = Box<dyn Fn(&[f32], &mut [f32]) + 'a>;
+
+fn one_by_one<'a>(
+    inputs: &'a Inputs,
+    f: impl Fn(&[f32], &[f32]) -> f32 + 'a,
+) -> Rank<'a> {
+    Box::new(move |q, out| {
+        let cs = inputs.centroids.chunks_exact(inputs.dim);
+        for (o, c) in out.iter_mut().zip(cs) {
+            *o = f(q, c);
+        }
+    })
+}
+
+/// `key(i, value)` of `f`'s value for each centroid `i`.
+fn by_four<'a>(
+    inputs: &'a Inputs,
+    f: impl Fn(&[f32], [&[f32]; 4]) -> [f32; 4] + 'a,
+    key: impl Fn(&[f32]) -> Box<dyn Fn(usize, f32) -> f32 + 'a> + 'a,
+) -> Rank<'a> {
+    assert_eq!(CENTROIDS % 4, 0);
+    Box::new(move |q, out| {
+        let (key, dim) = (key(q), inputs.dim);
+        for (i, o) in
+            out.as_chunks_mut::<4>().0.iter_mut().enumerate()
+        {
+            let at = |j: usize| {
+                let from = (4 * i + j) * dim;
+                &inputs.centroids[from..from + dim]
+            };
+            let got = f(q, [at(0), at(1), at(2), at(3)]);
+            for (j, (o, v)) in o.iter_mut().zip(got).enumerate() {
+                *o = key(4 * i + j, v);
+            }
+        }
+    })
+}
+
+/// Cosine distance from `(a.b, a.a, b.b)`.
+fn cosine_of((ab, aa, bb): (f32, f32, f32)) -> f32 {
+    let denom = aa.sqrt() * bb.sqrt();
+    if denom == 0.0 {
+        1.0
+    } else {
+        1.0 - ab / denom
+    }
+}
+
+/// One path's prototypes: (metric, what, how).
+macro_rules! path {
+    ($inputs:expr, $sq:expr, $path:ident) => {{
+        let (inputs, sq): (&Inputs, &[f32]) = ($inputs, $sq);
+        let four = |q: &[f32], cs: [&[f32]; 4]| {
+            // SAFETY: the caller checked the path's features.
+            unsafe { batch::$path::four::<false, 2>(q, cs) }
+        };
+        let four_l2 = |q: &[f32], cs: [&[f32]; 4]| {
+            // SAFETY: as above.
+            unsafe { batch::$path::four::<true, 2>(q, cs) }
+        };
+        let plain = |_: &[f32]| -> Box<dyn Fn(usize, f32) -> f32> {
+            Box::new(|_, v| v)
+        };
+        macro_rules! cosine {
+            ($u:literal) => {
+                one_by_one(inputs, |a, b| {
+                    // SAFETY: as above.
+                    cosine_of(unsafe {
+                        batch::$path::dot3::<true, $u>(a, b)
+                    })
+                })
+            };
+        }
+        let rows: Vec<(Op, &str, Rank)> = vec![
+            (
+                Op::L2Sq,
+                "4 at a time, direct",
+                by_four(inputs, four_l2, plain),
+            ),
+            (
+                Op::L2Sq,
+                "4 at a time, dot and stored norms",
+                by_four(inputs, four, move |q| {
+                    let qq = distance::dot(q, q);
+                    Box::new(move |i, v| qq + sq[i] - 2.0 * v)
+                }),
+            ),
+            (Op::Dot, "4 at a time", by_four(inputs, four, plain)),
+            (Op::Cosine, "2 accumulators", cosine!(2)),
+            (Op::Cosine, "3 accumulators", cosine!(3)),
+            (Op::Cosine, "4 accumulators", cosine!(4)),
+            (
+                Op::Cosine,
+                "query norm once, 4 accumulators",
+                Box::new(move |q, out| {
+                    let aa = distance::dot(q, q);
+                    let cs =
+                        inputs.centroids.chunks_exact(inputs.dim);
+                    for (o, c) in out.iter_mut().zip(cs) {
+                        // SAFETY: as above.
+                        let (ab, _, bb) = unsafe {
+                            batch::$path::dot3::<false, 4>(q, c)
+                        };
+                        *o = cosine_of((ab, aa, bb));
+                    }
+                }),
+            ),
+            (
+                Op::Cosine,
+                "4 at a time, stored norms",
+                by_four(inputs, four, move |q| {
+                    let qq = distance::dot(q, q);
+                    Box::new(move |i, v| cosine_of((v, qq, sq[i])))
+                }),
+            ),
+        ];
+        rows
+    }};
+}
+
+fn prototypes(
+    inputs: &Inputs,
+    quick: bool,
+) {
+    println!(
+        "\n## Prototypes: ranking {CENTROIDS} centroids, {}-d: ns \
+         per centroid\n",
+        inputs.dim
+    );
+    println!(
+        "Not in the extension. `one at a time` is what a scan runs \
+         now. `worst error`: the key's largest error against an f64 \
+         oracle, relative to the key (cosine: absolute).\n"
+    );
+    println!("| path | op | how | ns | vs now | worst error |");
+    println!("|---|---|---|---|---|---|");
+    let sq: Vec<f32> = inputs
+        .centroids
+        .chunks_exact(inputs.dim)
+        .map(|c| distance::dot(c, c))
+        .collect();
+    for &kernel in Kernel::ALL.iter().filter(|k| k.supported()) {
+        let rows = match kernel {
+            Kernel::Scalar => continue,
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => path!(inputs, &sq, avx2),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => path!(inputs, &sq, avx512),
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => path!(inputs, &sq, neon),
+        };
+        for op in Op::ALL {
+            let now = one_by_one(inputs, move |a, b| {
+                kernel_call(kernel, op, a, b)
+            });
+            let mut base = None;
+            let mine = rows.iter().filter(|r| r.0 == op);
+            for (how, rank) in
+                std::iter::once(("one at a time", &now))
+                    .chain(mine.map(|(_, how, rank)| (*how, rank)))
+            {
+                let mut out = vec![0f32; CENTROIDS];
+                rank(&inputs.a, &mut out);
+                let mut worst = 0f64;
+                let cs = inputs.centroids.chunks_exact(inputs.dim);
+                for (&got, c) in out.iter().zip(cs) {
+                    check(op, got, &inputs.a, c, how);
+                    let want = oracle(op, &inputs.a, c);
+                    let scale = if op == Op::Cosine {
+                        1.0
+                    } else {
+                        want.abs()
+                    };
+                    worst =
+                        worst.max((got as f64 - want).abs() / scale);
+                }
+                let ns = ns_per_distance(quick, CENTROIDS, || {
+                    rank(black_box(&inputs.a), &mut out);
+                    black_box(&out)[0]
+                });
+                let base = *base.get_or_insert(ns);
+                println!(
+                    "| {} | {} | {how} | {ns:.1} | {:.2}x | \
+                     {worst:.0e} |",
+                    kernel.name(),
+                    op.name(),
+                    base / ns
+                );
+            }
+        }
     }
 }
