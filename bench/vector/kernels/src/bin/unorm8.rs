@@ -55,8 +55,10 @@ fn cpu_path() -> &'static str {
 fn check_encode(step: u64) -> u64 {
     const BLOCK: usize = 1 << 20;
     let mut xs = Vec::with_capacity(BLOCK);
-    let (mut want, mut got) =
-        (vec![FP8Unit::ZERO; BLOCK], vec![FP8Unit::ZERO; BLOCK]);
+    let (mut want, mut got) = (
+        vec![FP8Unit::NEG_ONE; BLOCK],
+        vec![FP8Unit::NEG_ONE; BLOCK],
+    );
     let mut checked = 0;
     let mut bits = 0u64;
     while bits <= u64::from(u32::MAX) {
@@ -224,10 +226,10 @@ fn main() {
     let mut rng = Rng(0x0F8_0517);
     let floats: Vec<f32> =
         (0..ROWS * dim).map(|_| rng.unit()).collect();
-    let mut bytes = vec![FP8Unit::ZERO; ROWS * dim];
+    let mut bytes = vec![FP8Unit::NEG_ONE; ROWS * dim];
     encode_scalar(&floats, &mut bytes);
     let (mut held, mut out) =
-        (vec![FP8Unit::ZERO; dim], vec![0f32; dim]);
+        (vec![FP8Unit::NEG_ONE; dim], vec![0f32; dim]);
 
     println!(
         "## `f8unit` encode and decode, {dim}-d: ns per row (median \

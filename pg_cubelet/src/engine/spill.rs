@@ -14,7 +14,9 @@ use pgrx::{
     PgSqlErrorCode, PgTryBuilder, pg_sys, pg_sys::panic::CaughtError,
 };
 
+use super::calibrate::Rounding;
 use super::kmeans;
+use super::options::Precision;
 use super::rows::{
     ChunkedRows, Component, FP16, Held, Rows, FP8Unit,
     converted_batches, gather,
@@ -23,7 +25,16 @@ use super::rows::{
 /// `<stdio.h>`'s, 0 wherever Postgres runs; `pg_sys` lacks it.
 const SEEK_SET: i32 = 0;
 
-pub(crate) enum Spool {
+pub(crate) struct Spool {
+    rows: Stored,
+    /// How far the rows pushed are from their held copies; `None`
+    /// if those are the column's own values.
+    rounding: Option<Rounding>,
+    /// Scratch: the last row pushed, read back.
+    back: Vec<f32>,
+}
+
+enum Stored {
     FP32(ChunkedRows),
     FP16(ChunkedRows<FP16>),
     FP8Unit(ChunkedRows<FP8Unit>),
@@ -31,23 +42,41 @@ pub(crate) enum Spool {
 }
 
 impl Spool {
+    /// For rows of a column (`half`: a `halfvec`'s) built at
+    /// `precision`.
     pub(crate) fn new(
         dim: usize,
-        held: Held,
+        precision: Precision,
+        half: bool,
     ) -> Self {
-        match held {
-            Held::FP32 => Spool::FP32(ChunkedRows::new(dim)),
-            Held::FP16 => Spool::FP16(ChunkedRows::new(dim)),
-            Held::FP8Unit => Spool::FP8Unit(ChunkedRows::new(dim)),
+        let held = precision.held(half);
+        Spool {
+            rows: match held {
+                Held::FP32 => Stored::FP32(ChunkedRows::new(dim)),
+                Held::FP16 => Stored::FP16(ChunkedRows::new(dim)),
+                Held::FP8Unit => {
+                    Stored::FP8Unit(ChunkedRows::new(dim))
+                }
+            },
+            rounding: (held != Held::native(half))
+                .then(Rounding::default),
+            back: Vec::new(),
         }
     }
 
+    /// How far the held copy strays from the rows pushed, for
+    /// calibration on the table's exact rows; `None` if it does not
+    /// (it is the column's values).
+    pub(crate) fn rounding(&self) -> Option<Rounding> {
+        self.rounding
+    }
+
     fn held(&self) -> Held {
-        match self {
-            Spool::FP32(_) => Held::FP32,
-            Spool::FP16(_) => Held::FP16,
-            Spool::FP8Unit(_) => Held::FP8Unit,
-            Spool::Spilled(rows) => rows.held(),
+        match &self.rows {
+            Stored::FP32(_) => Held::FP32,
+            Stored::FP16(_) => Held::FP16,
+            Stored::FP8Unit(_) => Held::FP8Unit,
+            Stored::Spilled(rows) => rows.held(),
         }
     }
 
@@ -56,27 +85,32 @@ impl Spool {
         self.held().component_bytes()
     }
 
+    /// The only way in: every row is observed ([`Rounding`]).
     pub(crate) fn push(
         &mut self,
         vector: &[f32],
     ) {
-        match self {
-            Spool::FP32(rows) => rows.push(vector),
-            Spool::FP16(rows) => rows.push(vector),
-            Spool::FP8Unit(rows) => rows.push(vector),
-            Spool::Spilled(rows) => rows.push(vector),
+        match &mut self.rows {
+            Stored::FP32(rows) => rows.push(vector),
+            Stored::FP16(rows) => rows.push(vector),
+            Stored::FP8Unit(rows) => rows.push(vector),
+            Stored::Spilled(rows) => rows.push(vector),
+        }
+        if let Some(rounding) = &mut self.rounding {
+            self.rows.read_last(&mut self.back);
+            rounding.observe(vector, &self.back);
         }
     }
 
     pub(crate) fn is_spilled(&self) -> bool {
-        matches!(self, Spool::Spilled(_))
+        matches!(self.rows, Stored::Spilled(_))
     }
 
     /// Whether [`Spool::sample_of`] copies rows out, at
     /// [`Spool::component_bytes`] a component, rather than borrowing
     /// them.
     pub(crate) fn copies_rows(&self) -> bool {
-        !matches!(self, Spool::FP32(_))
+        !matches!(self.rows, Stored::FP32(_))
     }
 
     /// `rows`' vectors in `rows`' order, for k-means: borrowed from
@@ -86,19 +120,19 @@ impl Spool {
         rows: &[usize],
     ) -> Sample<'_> {
         let dim = self.dim();
-        match self {
-            Spool::FP32(m) => Sample::Borrowed(
+        match &self.rows {
+            Stored::FP32(m) => Sample::Borrowed(
                 rows.iter().map(|&r| m.row(r)).collect(),
             ),
-            Spool::FP16(m) => Sample::FP16 {
+            Stored::FP16(m) => Sample::FP16 {
                 values: m.gather_held(rows),
                 dim,
             },
-            Spool::FP8Unit(m) => Sample::FP8Unit {
+            Stored::FP8Unit(m) => Sample::FP8Unit {
                 values: m.gather_held(rows),
                 dim,
             },
-            Spool::Spilled(file) => match file.held() {
+            Stored::Spilled(file) => match file.held() {
                 Held::FP32 => Sample::FP32 {
                     values: gather(self, rows),
                     dim,
@@ -116,7 +150,7 @@ impl Spool {
     }
 
     /// Moves the rows held so far to a temporary file, where later
-    /// rows go too.
+    /// rows go too. They were observed when pushed.
     pub(crate) fn spill(&mut self) {
         if self.is_spilled() {
             return;
@@ -129,35 +163,51 @@ impl Spool {
             }
             pgrx::prelude::check_for_interrupts();
         });
-        *self = Spool::Spilled(file);
+        self.rows = Stored::Spilled(file);
     }
 
     /// Writes out what the file still buffers, while a full disk or
     /// `temp_file_limit` is still raised as pg_cubelet's: before the
     /// first read, which would write it otherwise.
     pub(crate) fn flush(&self) {
-        if let Spool::Spilled(rows) = self {
+        if let Stored::Spilled(rows) = &self.rows {
             rows.flush();
+        }
+    }
+}
+
+impl Stored {
+    /// The row last pushed, without reading the file for a rounded
+    /// one: its scratch still holds it.
+    fn read_last(
+        &self,
+        out: &mut Vec<f32>,
+    ) {
+        match self {
+            Stored::FP32(rows) => rows.read(rows.len() - 1, out),
+            Stored::FP16(rows) => rows.read(rows.len() - 1, out),
+            Stored::FP8Unit(rows) => rows.read(rows.len() - 1, out),
+            Stored::Spilled(rows) => rows.read_last(out),
         }
     }
 }
 
 impl Rows for Spool {
     fn len(&self) -> usize {
-        match self {
-            Spool::FP32(rows) => rows.len(),
-            Spool::FP16(rows) => rows.len(),
-            Spool::FP8Unit(rows) => rows.len(),
-            Spool::Spilled(rows) => rows.rows,
+        match &self.rows {
+            Stored::FP32(rows) => rows.len(),
+            Stored::FP16(rows) => rows.len(),
+            Stored::FP8Unit(rows) => rows.len(),
+            Stored::Spilled(rows) => rows.rows,
         }
     }
 
     fn dim(&self) -> usize {
-        match self {
-            Spool::FP32(rows) => rows.dim(),
-            Spool::FP16(rows) => rows.dim(),
-            Spool::FP8Unit(rows) => rows.dim(),
-            Spool::Spilled(rows) => rows.dim,
+        match &self.rows {
+            Stored::FP32(rows) => rows.dim(),
+            Stored::FP16(rows) => rows.dim(),
+            Stored::FP8Unit(rows) => rows.dim(),
+            Stored::Spilled(rows) => rows.dim,
         }
     }
 
@@ -166,11 +216,11 @@ impl Rows for Spool {
         row: usize,
         out: &mut Vec<f32>,
     ) {
-        match self {
-            Spool::FP32(rows) => rows.read(row, out),
-            Spool::FP16(rows) => rows.read(row, out),
-            Spool::FP8Unit(rows) => rows.read(row, out),
-            Spool::Spilled(rows) => rows.read(row, out),
+        match &self.rows {
+            Stored::FP32(rows) => rows.read(row, out),
+            Stored::FP16(rows) => rows.read(row, out),
+            Stored::FP8Unit(rows) => rows.read(row, out),
+            Stored::Spilled(rows) => rows.read(row, out),
         }
     }
 
@@ -179,11 +229,11 @@ impl Rows for Spool {
         batch: usize,
         f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
     ) {
-        match self {
-            Spool::FP32(rows) => rows.batches_while(batch, f),
-            Spool::FP16(rows) => rows.batches_while(batch, f),
-            Spool::FP8Unit(rows) => rows.batches_while(batch, f),
-            Spool::Spilled(rows) => rows.batches_while(batch, f),
+        match &self.rows {
+            Stored::FP32(rows) => rows.batches_while(batch, f),
+            Stored::FP16(rows) => rows.batches_while(batch, f),
+            Stored::FP8Unit(rows) => rows.batches_while(batch, f),
+            Stored::Spilled(rows) => rows.batches_while(batch, f),
         }
     }
 }
@@ -279,7 +329,7 @@ impl Values {
             Held::FP32 => Values::FP32,
             Held::FP16 => Values::FP16(vec![FP16::default(); dim]),
             Held::FP8Unit => {
-                Values::FP8Unit(vec![FP8Unit::ZERO; dim])
+                Values::FP8Unit(vec![FP8Unit::NEG_ONE; dim])
             }
         }
     }
@@ -341,6 +391,20 @@ impl SpilledRows {
             }
         }
         self.rows += 1;
+    }
+
+    /// [`Stored::read_last`].
+    fn read_last(
+        &self,
+        out: &mut Vec<f32>,
+    ) {
+        out.clear();
+        out.resize(self.dim, 0.0);
+        match &self.values {
+            Values::FP32 => self.read(self.rows - 1, out),
+            Values::FP16(halves) => FP16::to_f32s(halves, out),
+            Values::FP8Unit(bytes) => FP8Unit::to_f32s(bytes, out),
+        }
     }
 
     fn flush(&self) {

@@ -2,9 +2,10 @@ use super::*;
 use crate::engine::{
     kmeans::KMeans,
     metric::{exact_distance, normalise_into},
-    options::fallback_nprobe,
+    options::{Precision, fallback_nprobe},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
+    spill::Spool,
     testkit::{self as tk, MixtureSpec},
 };
 
@@ -1826,36 +1827,71 @@ fn unit_rows(
         .collect()
 }
 
-/// `exact` held as `held`, and the [`Rounding`] the build observes.
+/// `exact` as a `vector` build at `precision` (a rounding one) holds
+/// it, and the [`Rounding`] it observes.
 fn held_copy(
     exact: &[Vec<f32>],
-    held: Held,
+    precision: Precision,
 ) -> (Vec<Vec<f32>>, Rounding) {
-    use crate::engine::rows::{Component, FP8Unit, FP16, RoundTrip};
-    let mut rounding = Rounding::default();
-    let mut scratch = RoundTrip::default();
-    let copy = exact
-        .iter()
-        .map(|x| {
-            rounding.observe(held, x, &mut scratch);
-            let mut back = vec![0f32; x.len()];
-            match held {
-                Held::FP32 => back.copy_from_slice(x),
-                Held::FP16 => {
-                    let mut h = vec![FP16::default(); x.len()];
-                    Component::from_f32s(x, &mut h);
-                    Component::to_f32s(&h, &mut back);
-                }
-                Held::FP8Unit => {
-                    let mut b = vec![FP8Unit::ZERO; x.len()];
-                    Component::from_f32s(x, &mut b);
-                    Component::to_f32s(&b, &mut back);
-                }
-            }
+    let mut spool = Spool::new(exact[0].len(), precision, false);
+    for x in exact {
+        spool.push(x);
+    }
+    let copy = (0..exact.len())
+        .map(|row| {
+            let mut back = Vec::new();
+            spool.read(row, &mut back);
             back
         })
         .collect();
-    (copy, rounding)
+    (copy, spool.rounding().expect("a rounding precision"))
+}
+
+/// The distance to the nearest half (ties to even, a subnormal's
+/// step below 2^-14) and to the nearest of 255 steps over [-1, 1].
+#[test]
+fn a_rounding_is_the_distance_to_the_nearest_value() {
+    let half = |x: f64| {
+        let e = x.abs().log2().floor().max(-14.0);
+        let step = (e - 10.0).exp2();
+        (x / step).round_ties_even() * step
+    };
+    let byte =
+        |x: f64| ((x + 1.0) * 127.5).round_ties_even() / 127.5 - 1.0;
+    let mut rng = SplitMix64::new(3);
+    for _ in 0..200 {
+        let x: Vec<f32> = (0..33)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .map(|x| x * x * x)
+            .collect();
+        let length = |f: &dyn Fn(f64) -> f64| {
+            x.iter()
+                .map(|&v| f(f64::from(v)).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let norm = length(&|v| v);
+        for (precision, err) in [
+            (Precision::F16, length(&|v| half(v) - v)),
+            (Precision::F8Unit, length(&|v| byte(v) - v)),
+        ] {
+            let (_, got) =
+                held_copy(std::slice::from_ref(&x), precision);
+            for (got, want) in [
+                (got.abs, err),
+                (got.rel, err / norm),
+                (got.norm, norm),
+            ] {
+                // The decode is in `f32`: its rounding, absolute,
+                // over a norm above 1.
+                assert!(
+                    (f64::from(got) - want).abs()
+                        <= 2e-6 * want + 1e-6,
+                    "{precision}: {got} vs {want}"
+                );
+            }
+        }
+    }
 }
 
 /// [`rescored_neighbours`] against the brute force over the rows
@@ -1863,13 +1899,13 @@ fn held_copy(
 /// gone are among `gone`, and its `read_all` is `read_all`.
 fn assert_rescored(
     exact: &[Vec<f32>],
-    held: Held,
+    precision: Precision,
     queries: &[Query],
     gone: &[u32],
     metrics: &[Metric],
     read_all: Option<ReadAll>,
 ) {
-    let (copy, rounding) = held_copy(exact, held);
+    let (copy, rounding) = held_copy(exact, precision);
     let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
     for &metric in metrics {
         for workers in [1, 3] {
@@ -1888,7 +1924,7 @@ fn assert_rescored(
                 assert_eq!(
                     *got,
                     exact_truth_of(exact, metric, q, gone),
-                    "{held:?} {metric:?}, {workers} workers"
+                    "{precision} {metric:?}, {workers} workers"
                 );
             }
             assert!(got.gone.iter().all(|r| gone.contains(r)));
@@ -1943,12 +1979,14 @@ fn rescored_truth_is_the_exact_truth() {
     gone.sort_unstable();
     gone.dedup();
     let all = [Metric::L2, Metric::Cosine, Metric::Ip];
-    for held in [Held::FP8Unit, Held::FP16] {
-        assert_rescored(&exact, held, &queries, &gone, &all, None);
-        assert_rescored(&exact, held, &queries, &[], &all, None);
+    for precision in [Precision::F8Unit, Precision::F16] {
+        assert_rescored(
+            &exact, precision, &queries, &gone, &all, None,
+        );
+        assert_rescored(&exact, precision, &queries, &[], &all, None);
     }
     // The copy's own truth differs: the rescoring is what fixes it.
-    let (copy, _) = held_copy(&exact, Held::FP8Unit);
+    let (copy, _) = held_copy(&exact, Precision::F8Unit);
     let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
     let rounded = exact_neighbours_of(
         &refs,
@@ -1987,7 +2025,7 @@ fn rescored_truth_keeps_ties_past_the_prune() {
     ];
     assert_rescored(
         &exact,
-        Held::FP8Unit,
+        Precision::F8Unit,
         &queries,
         &[2, 4_999],
         &[Metric::L2, Metric::Cosine],
@@ -2004,7 +2042,7 @@ fn an_unbounded_rounding_reads_every_row() {
     let mut rng = SplitMix64::new(9);
     let mut exact = unit_rows(&mut rng, 9_000, 24);
     exact[10] = vec![1e-9; 24];
-    let (_, rounding) = held_copy(&exact, Held::FP16);
+    let (_, rounding) = held_copy(&exact, Precision::F16);
     assert!(
         rounding_bound(Metric::Cosine, &exact[0], rounding)
             .is_infinite()
@@ -2020,7 +2058,7 @@ fn an_unbounded_rounding_reads_every_row() {
     gone.extend(8_192..9_000);
     assert_rescored(
         &exact,
-        Held::FP16,
+        Precision::F16,
         &queries,
         &gone,
         &[Metric::Cosine],
@@ -2052,7 +2090,7 @@ fn crowded_candidates_read_every_row() {
         .collect();
     assert_rescored(
         &exact,
-        Held::FP8Unit,
+        Precision::F8Unit,
         &queries,
         &[3, 7_000],
         &[Metric::L2],
@@ -2091,7 +2129,7 @@ fn a_crowded_second_round_reads_every_row() {
         .collect();
     assert_rescored(
         &exact,
-        Held::FP8Unit,
+        Precision::F8Unit,
         &queries,
         &gone,
         &[Metric::L2],
@@ -2158,7 +2196,7 @@ fn the_engine_leaves_out_gone_rows() {
 fn candidates_do_not_depend_on_the_batching() {
     let mut rng = SplitMix64::new(23);
     let exact = unit_rows(&mut rng, 2_500, 32);
-    let (copy, rounding) = held_copy(&exact, Held::FP8Unit);
+    let (copy, rounding) = held_copy(&exact, Precision::F8Unit);
     let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
     let queries: Vec<Query> = (0..8u32)
         .map(|i| Query {
@@ -2257,7 +2295,7 @@ fn inner_product_slack_covers_cancelling_rows() {
             leave_out: None,
         })
         .collect();
-    let (_, rounding) = held_copy(&exact, Held::FP16);
+    let (_, rounding) = held_copy(&exact, Precision::F16);
     assert!(
         rounding_bound(Metric::Ip, queries[0].vector, rounding)
             < 0.01,
@@ -2265,7 +2303,7 @@ fn inner_product_slack_covers_cancelling_rows() {
     );
     assert_rescored(
         &exact,
-        Held::FP16,
+        Precision::F16,
         &queries,
         &[],
         &[Metric::Ip],
@@ -2339,7 +2377,6 @@ fn a_mostly_dead_table_is_not_calibrated() {
     };
     // Every row but every 50th.
     let gone: Vec<u32> = (0..1_000).filter(|r| r % 50 != 0).collect();
-    let (_, rounding) = held_copy(&f.vectors, Held::FP32);
     let interrupts = std::cell::Cell::new(0);
     let got = calibrate(
         &built,
@@ -2355,7 +2392,7 @@ fn a_mostly_dead_table_is_not_calibrated() {
                 rows: &f.vectors,
                 gone: &gone,
             },
-            rounding,
+            rounding: Rounding::default(),
         }),
     );
     // A sample of 50, so 800 rows tried: about 16 of the 20 live.

@@ -733,16 +733,48 @@ fn crowded_candidates_read_every_row_and_say_so() {
     );
 }
 
+/// A spool observes the rows pushed before it spills and those after:
+/// its rounding is that of one held in memory, wherever the row that
+/// strays most is.
+#[pg_test]
+fn a_spilled_spool_observes_every_row() {
+    use crate::engine::{options::Precision, spill::Spool};
+    for precision in [Precision::F16, Precision::F8Unit] {
+        for strays in [3, 17] {
+            let rounding = |spill: bool| {
+                let mut spool = Spool::new(2, precision, false);
+                for i in 0..20 {
+                    if spill && i == 10 {
+                        spool.spill();
+                    }
+                    // 1 and -1 are held exactly.
+                    spool.push(&if i == strays {
+                        [0.3001, 0.7003]
+                    } else {
+                        [1.0, -1.0]
+                    });
+                }
+                assert_eq!(spool.is_spilled(), spill);
+                spool.rounding().expect("a rounded copy")
+            };
+            let held = rounding(false);
+            assert_ne!(held, Default::default());
+            assert_eq!(
+                rounding(true),
+                held,
+                "{precision}, row {strays}"
+            );
+        }
+    }
+}
+
 /// A spilled spool's batches stop where they break, and read again
 /// from the start after.
 #[pg_test]
 fn spilled_batches_stop_where_they_break() {
-    use crate::engine::{
-        rows::{Held, Rows},
-        spill::Spool,
-    };
+    use crate::engine::{options::Precision, rows::Rows, spill::Spool};
     use std::ops::ControlFlow;
-    let mut spool = Spool::new(3, Held::FP8Unit);
+    let mut spool = Spool::new(3, Precision::F8Unit, false);
     for i in 0..50 {
         spool.push(&[
             1.0,

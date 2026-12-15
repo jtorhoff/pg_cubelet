@@ -42,11 +42,11 @@ use super::{
     metapage::{self, INVALID_BLOCK, MetaPage, QueriesSource},
     buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
-    options::{Options, Precision},
+    options::Options,
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
-    rows::{Held, RoundTrip, Rows},
+    rows::Rows,
     scan::ASSUMED_TOP_K,
     spill::Spool,
     stats::FilterStats,
@@ -593,21 +593,7 @@ pub(crate) unsafe fn build_index(
     let filter_kind = filter.as_ref().map(|f| f.kind);
     let mut phases = Phases::start();
     let mut collected = Vec::new();
-    let held = match opts.precision {
-        Precision::F8Unit => Held::FP8Unit,
-        Precision::F16 => Held::FP16,
-        // The column's own: a `halfvec`'s halves.
-        Precision::F32 if half => Held::FP16,
-        Precision::F32 => Held::FP32,
-    };
-    let mut vectors = Spool::new(dim as usize, held);
-    // A held copy that is not the column's values (f8unit, or f16 on
-    // a `vector` column) is calibrated against the table's exact
-    // rows, with how far the copy strays (`calibrate::Rounding`).
-    let mut rounding = (opts.precision == Precision::F8Unit
-        || (opts.precision == Precision::F16 && !half))
-        .then(calibrate::Rounding::default);
-    let mut round_trip = RoundTrip::default();
+    let mut vectors = Spool::new(dim as usize, opts.precision, half);
     let mut budget = MemoryBudget::new();
     let mut row_bytes =
         held_bytes_per_row(dim as usize, vectors.component_bytes());
@@ -645,9 +631,6 @@ pub(crate) unsafe fn build_index(
                 let over = budget.hold(row_bytes);
                 if collected.len().is_multiple_of(SCAN_SAMPLE_ROWS) {
                     phases.sample();
-                }
-                if let Some(rounding) = &mut rounding {
-                    rounding.observe(held, &vector, &mut round_trip);
                 }
                 vectors.push(&vector);
                 collected.push(CollectedRow {
@@ -826,6 +809,7 @@ pub(crate) unsafe fn build_index(
     } else {
         // A rounded copy's truth is ranked on the table's rows,
         // fetched by TID under the latest snapshot.
+        let rounding = vectors.rounding();
         let snapshot = rounding.map(|_| RegisteredSnapshot::latest());
         let mut table_rows = snapshot.as_ref().map(|snapshot| {
             // Under SERIALIZABLE each fetch would take a predicate

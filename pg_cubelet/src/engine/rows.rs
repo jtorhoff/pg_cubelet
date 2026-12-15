@@ -230,47 +230,15 @@ pub(crate) enum Held {
     FP8Unit,
 }
 
-/// Scratch for [`Held::round_trip_error`].
-#[derive(Default)]
-pub(crate) struct RoundTrip {
-    halves: Vec<FP16>,
-    bytes: Vec<FP8Unit>,
-    back: Vec<FP32>,
-}
-
 impl Held {
-    /// `(|x' - x|, |x|)` in `f64` for `x` held as this (`x'`): how
-    /// far the held copy is from the row, for calibration's bound
-    /// (`calibrate::Rounding`).
-    pub(crate) fn round_trip_error(
-        self,
-        x: &[FP32],
-        scratch: &mut RoundTrip,
-    ) -> (f64, f64) {
-        let back = &mut scratch.back;
-        back.clear();
-        back.resize(x.len(), 0.0);
-        match self {
-            Held::FP32 => back.copy_from_slice(x),
-            Held::FP16 => {
-                scratch.halves.resize(x.len(), FP16::default());
-                FP16::from_f32s(x, &mut scratch.halves);
-                FP16::to_f32s(&scratch.halves, back);
-            }
-            Held::FP8Unit => {
-                scratch.bytes.resize(x.len(), FP8Unit::ZERO);
-                FP8Unit::from_f32s(x, &mut scratch.bytes);
-                FP8Unit::to_f32s(&scratch.bytes, back);
-            }
+    /// The column's own values: a `halfvec`'s halves (`half`), a
+    /// `vector`'s `f32`s.
+    pub(crate) const fn native(half: bool) -> Held {
+        if half {
+            Held::FP16
+        } else {
+            Held::FP32
         }
-        let square = |a: f64| a * a;
-        let err: f64 = x
-            .iter()
-            .zip(back.iter())
-            .map(|(&a, &b)| square(f64::from(a) - f64::from(b)))
-            .sum();
-        let norm: f64 = x.iter().map(|&a| square(f64::from(a))).sum();
-        (err.sqrt(), norm.sqrt())
     }
 
     pub(crate) const fn component_bytes(self) -> usize {
@@ -647,13 +615,13 @@ mod tests {
         let all: Vec<FP8Unit> = (0..=255).map(FP8Unit).collect();
         let mut values = vec![0f32; all.len()];
         FP8Unit::to_f32s(&all, &mut values);
-        let mut back = vec![FP8Unit::ZERO; all.len()];
+        let mut back = vec![FP8Unit::NEG_ONE; all.len()];
         FP8Unit::from_f32s(&values, &mut back);
         assert_eq!(back, all);
         assert_eq!((values[0], values[255]), (-1.0, 1.0));
         let xs: Vec<f32> =
             (0..=2000).map(|i| i as f32 / 1000.0 - 1.0).collect();
-        let mut held = vec![FP8Unit::ZERO; xs.len()];
+        let mut held = vec![FP8Unit::NEG_ONE; xs.len()];
         FP8Unit::from_f32s(&xs, &mut held);
         let mut out = vec![0f32; xs.len()];
         FP8Unit::to_f32s(&held, &mut out);
@@ -705,56 +673,6 @@ mod tests {
         ]);
         for x in xs {
             assert_eq!(FP8Unit::encode(x).0, clamped(x), "{x:e}");
-        }
-    }
-
-    /// The round trip's error against an arithmetic oracle: none for
-    /// `f32`, the nearest half (ties to even, a subnormal's step
-    /// below 2^-14) and the nearest of 255 steps over [-1, 1].
-    #[test]
-    fn round_trip_error_is_the_distance_to_the_nearest_value() {
-        let half = |x: f64| {
-            let e = x.abs().log2().floor().max(-14.0);
-            let step = (e - 10.0).exp2();
-            (x / step).round_ties_even() * step
-        };
-        let byte = |x: f64| {
-            ((x + 1.0) * 127.5).round_ties_even() / 127.5 - 1.0
-        };
-        let mut rng = crate::engine::rng::SplitMix64::new(3);
-        let mut scratch = RoundTrip::default();
-        for _ in 0..200 {
-            let x: Vec<f32> = (0..33)
-                .map(|_| rng.next_f32() * 2.0 - 1.0)
-                .map(|x| x * x * x)
-                .collect();
-            let norm = x
-                .iter()
-                .map(|&v| f64::from(v).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            let off = |f: &dyn Fn(f64) -> f64| {
-                x.iter()
-                    .map(|&v| {
-                        (f(f64::from(v)) - f64::from(v)).powi(2)
-                    })
-                    .sum::<f64>()
-                    .sqrt()
-            };
-            for (held, want) in [
-                (Held::FP32, 0.0),
-                (Held::FP16, off(&half)),
-                (Held::FP8Unit, off(&byte)),
-            ] {
-                let (err, n) =
-                    held.round_trip_error(&x, &mut scratch);
-                // The decode is in `f32`: its rounding, absolute.
-                assert!(
-                    (err - want).abs() <= 1e-6 * want + 1e-6,
-                    "{held:?}: {err} vs {want}"
-                );
-                assert!((n - norm).abs() <= 1e-12 * norm);
-            }
         }
     }
 }

@@ -24,7 +24,7 @@ use super::{
     metric::{Metric, exact_distance},
     rng::{SplitMix64, domain},
     rotation::Rotation,
-    rows::{Held, RoundTrip, Rows},
+    rows::Rows,
     scan::Scorer,
 };
 
@@ -150,7 +150,8 @@ pub(crate) struct Diagnostics {
     pub(crate) gone: u32,
     /// Why the truth read every row, if it did.
     pub(crate) read_all: Option<ReadAll>,
-    /// The sample wanted, of which [`Outcome::samples`] were live.
+    /// The queries wanted, of which [`Outcome::samples`] were run:
+    /// fewer if too few sample rows were live.
     pub(crate) wanted: u32,
 }
 
@@ -476,8 +477,8 @@ pub(crate) trait ExactRows {
 
 /// How far the held copy may be from the exact rows: the largest
 /// `|x' - x|`, `|x' - x| / |x|` and `|x|` over them (`x'` held, `x`
-/// exact), each rounded up, so a bound. Built by
-/// [`Rounding::observe`] alone.
+/// exact), each rounded up, so a bound if every row was observed:
+/// `Spool::push` does it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Rounding {
     abs: f32,
@@ -486,14 +487,26 @@ pub(crate) struct Rounding {
 }
 
 impl Rounding {
-    /// Takes in row `x`, held as `held`.
+    /// Takes in row `x`, which reads back from the held copy as
+    /// `back`.
     pub(crate) fn observe(
         &mut self,
-        held: Held,
         x: &[f32],
-        scratch: &mut RoundTrip,
+        back: &[f32],
     ) {
-        let (err, norm) = held.round_trip_error(x, scratch);
+        debug_assert_eq!(x.len(), back.len());
+        let square = |a: f64| a * a;
+        let err = x
+            .iter()
+            .zip(back)
+            .map(|(&a, &b)| square(f64::from(a) - f64::from(b)))
+            .sum::<f64>()
+            .sqrt();
+        let norm = x
+            .iter()
+            .map(|&a| square(f64::from(a)))
+            .sum::<f64>()
+            .sqrt();
         // Up past `as f32`'s rounding.
         let up = |x: f64| (x * (1.0 + 1e-6)) as f32;
         let rel = if norm > 0.0 {
@@ -1721,11 +1734,14 @@ pub(crate) fn calibrate(
             leave_out: Some(*row),
         })
         .collect();
-    let mut outcome = calibrate_queries(
-        built, vectors, settings, &queries, interrupt, exact, gone,
-    );
-    outcome.diagnostics.wanted = want as u32;
-    Ok(outcome)
+    let drawn = DrawnQueries {
+        queries: &queries,
+        wanted: want as u32,
+        gone,
+    };
+    Ok(calibrate_queries(
+        built, vectors, settings, drawn, interrupt, exact,
+    ))
 }
 
 /// [`calibrate`] against the user's own `queries` instead of table
@@ -1748,14 +1764,13 @@ pub(crate) fn calibrate_on(
         return Err(Skipped::Small);
     }
     let queries = external_queries(queries);
+    let drawn = DrawnQueries {
+        queries: &queries,
+        wanted: queries.len() as u32,
+        gone: Vec::new(),
+    };
     Ok(calibrate_queries(
-        built,
-        vectors,
-        settings,
-        &queries,
-        interrupt,
-        exact,
-        Vec::new(),
+        built, vectors, settings, drawn, interrupt, exact,
     ))
 }
 
@@ -1773,16 +1788,28 @@ pub(crate) fn external_queries<'a>(
         .collect()
 }
 
-/// `gone`: rows already found gone, ascending.
+/// What [`calibrate_queries`] runs, and how it was drawn.
+struct DrawnQueries<'a> {
+    queries: &'a [Query<'a>],
+    /// How many were wanted ([`Diagnostics::wanted`]).
+    wanted: u32,
+    /// Rows found gone while drawing them, ascending.
+    gone: Vec<u32>,
+}
+
 fn calibrate_queries(
     built: &Built,
     vectors: &dyn Rows,
     settings: &Settings,
-    queries: &[Query],
+    drawn: DrawnQueries,
     interrupt: &dyn Fn(),
     exact: Option<Exact>,
-    gone: Vec<u32>,
 ) -> Outcome {
+    let DrawnQueries {
+        queries,
+        wanted,
+        mut gone,
+    } = drawn;
     let rows = vectors.len();
     debug_assert_eq!(vectors.dim(), built.dim);
     debug_assert_eq!(
@@ -1810,12 +1837,10 @@ fn calibrate_queries(
             read_all: None,
         },
     };
-    let mut gone = gone;
     gone.extend(truth.gone);
     gone.sort_unstable();
     gone.dedup();
     let read_all = truth.read_all;
-    let queried = queries.len() as u32;
     let engine = Engine::new(built, &gone);
     let scans: Vec<QueryScan> = queries
         .iter()
@@ -1876,7 +1901,7 @@ fn calibrate_queries(
         diagnostics: Diagnostics {
             gone: gone.len() as u32,
             read_all,
-            wanted: queried,
+            wanted,
         },
     }
 }
