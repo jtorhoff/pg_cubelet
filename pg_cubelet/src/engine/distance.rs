@@ -49,6 +49,32 @@ pub(crate) fn cosine(
     unsafe { Kernel::best().cosine_unchecked(a, b) }
 }
 
+/// Cosine distance from a dot product and the two norms; 1.0 when
+/// either is zero.
+pub(crate) fn cosine_from(
+    ab: f32,
+    a_norm: f32,
+    b_norm: f32,
+) -> f32 {
+    let denom = a_norm * b_norm;
+    if denom == 0.0 {
+        1.0
+    } else {
+        1.0 - ab / denom
+    }
+}
+
+/// `<q, c>` for each of `cs`, all of `q`'s length: `q`'s lanes are
+/// loaded once for the four. A pair's bits do not depend on its slot
+/// or on the other vectors, but may differ from [`dot`]'s.
+pub(crate) fn dot_four(
+    q: &[f32],
+    cs: [&[f32]; 4],
+) -> [f32; 4] {
+    // SAFETY: `best` only returns a kernel this CPU supports.
+    unsafe { Kernel::best().dot_four_unchecked(q, cs) }
+}
+
 /// Rows and vectors one [`dot_tile`] takes.
 pub(crate) const TILE_ROWS: usize = 4;
 pub(crate) const TILE_COLS: usize = 2;
@@ -397,7 +423,13 @@ impl Kernel {
             ) && close(
                 self.cosine_unchecked(&a, &b),
                 Kernel::Scalar.cosine_unchecked(&a, &b),
-            )
+            ) && {
+                let cs = [&a[..], &b, &b, &a];
+                self.dot_four_unchecked(&a, cs)
+                    .into_iter()
+                    .zip(Kernel::Scalar.dot_four_unchecked(&a, cs))
+                    .all(|(x, y)| close(x, y))
+            }
         }
     }
 
@@ -565,11 +597,32 @@ impl Kernel {
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { neon::dot3(a, b) },
         };
-        let denom = aa.sqrt() * bb.sqrt();
-        if denom == 0.0 {
-            1.0
-        } else {
-            1.0 - ab / denom
+        cosine_from(ab, aa.sqrt(), bb.sqrt())
+    }
+
+    /// [`dot_four`] on this path. The caller must have checked
+    /// [`Kernel::supported`].
+    pub(crate) unsafe fn dot_four_unchecked(
+        self,
+        q: &[f32],
+        cs: [&[f32]; 4],
+    ) -> [f32; 4] {
+        assert!(
+            cs.iter().all(|c| c.len() == q.len()),
+            "pg_cubelet: dot_four of unequal lengths"
+        ); // internal
+        match self {
+            Kernel::Scalar => cs.map(|c| scalar::sum::<false>(q, c)),
+            // SAFETY: the caller checked `Kernel::supported`, as this
+            // function requires; the lengths are equal.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => unsafe { x86::dot_four_avx2(q, cs) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe { x86::dot_four_avx512(q, cs) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => unsafe { neon::dot_four(q, cs) },
         }
     }
 }
@@ -807,6 +860,92 @@ mod x86 {
                 i += 1;
             }
             (ab, aa, bb)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn dot_four_avx2(
+        q: &[f32],
+        cs: [&[f32]; 4],
+    ) -> [f32; 4] {
+        // SAFETY: the caller checked `Kernel::supported` and that
+        // `cs` are of `q`'s length `n`; every load stays below it.
+        unsafe {
+            let n = q.len();
+            let mut acc = [[_mm256_setzero_ps(); 4]; 2];
+            let mut i = 0;
+            while i + 16 <= n {
+                for (j, acc) in acc.iter_mut().enumerate() {
+                    let at = i + 8 * j;
+                    let x = _mm256_loadu_ps(q.as_ptr().add(at));
+                    for (s, c) in acc.iter_mut().zip(cs) {
+                        let y = _mm256_loadu_ps(c.as_ptr().add(at));
+                        *s = _mm256_fmadd_ps(x, y, *s);
+                    }
+                }
+                i += 16;
+            }
+            if i + 8 <= n {
+                let x = _mm256_loadu_ps(q.as_ptr().add(i));
+                for (s, c) in acc[0].iter_mut().zip(cs) {
+                    let y = _mm256_loadu_ps(c.as_ptr().add(i));
+                    *s = _mm256_fmadd_ps(x, y, *s);
+                }
+                i += 8;
+            }
+            std::array::from_fn(|c| {
+                let mut total =
+                    hsum256(_mm256_add_ps(acc[0][c], acc[1][c]));
+                for (&p, &q) in q[i..].iter().zip(&cs[c][i..]) {
+                    total += p * q;
+                }
+                total
+            })
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn dot_four_avx512(
+        q: &[f32],
+        cs: [&[f32]; 4],
+    ) -> [f32; 4] {
+        // SAFETY: the caller checked `Kernel::supported` and that
+        // `cs` are of `q`'s length `n`; every load stays below it
+        // (the last one masked).
+        unsafe {
+            let n = q.len();
+            let mut acc = [[_mm512_setzero_ps(); 4]; 2];
+            let mut i = 0;
+            while i + 32 <= n {
+                for (j, acc) in acc.iter_mut().enumerate() {
+                    let at = i + 16 * j;
+                    let x = _mm512_loadu_ps(q.as_ptr().add(at));
+                    for (s, c) in acc.iter_mut().zip(cs) {
+                        let y = _mm512_loadu_ps(c.as_ptr().add(at));
+                        *s = _mm512_fmadd_ps(x, y, *s);
+                    }
+                }
+                i += 32;
+            }
+            while i < n {
+                let left = (n - i).min(16);
+                let mask = ((1u32 << left) - 1) as u16;
+                let x =
+                    _mm512_maskz_loadu_ps(mask, q.as_ptr().add(i));
+                for (s, c) in acc[0].iter_mut().zip(cs) {
+                    let y = _mm512_maskz_loadu_ps(
+                        mask,
+                        c.as_ptr().add(i),
+                    );
+                    *s = _mm512_fmadd_ps(x, y, *s);
+                }
+                i += left;
+            }
+            std::array::from_fn(|c| {
+                _mm512_reduce_add_ps(_mm512_add_ps(
+                    acc[0][c], acc[1][c],
+                ))
+            })
         }
     }
 
@@ -1069,6 +1208,47 @@ mod neon {
             (ab, aa, bb)
         }
     }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn dot_four(
+        q: &[f32],
+        cs: [&[f32]; 4],
+    ) -> [f32; 4] {
+        // SAFETY: the caller checked `Kernel::supported` and that
+        // `cs` are of `q`'s length `n`; every load stays below it.
+        unsafe {
+            let n = q.len();
+            let mut acc = [[vdupq_n_f32(0.0); 4]; 2];
+            let mut i = 0;
+            while i + 8 <= n {
+                for (j, acc) in acc.iter_mut().enumerate() {
+                    let at = i + 4 * j;
+                    let x = vld1q_f32(q.as_ptr().add(at));
+                    for (s, c) in acc.iter_mut().zip(cs) {
+                        let y = vld1q_f32(c.as_ptr().add(at));
+                        *s = vfmaq_f32(*s, x, y);
+                    }
+                }
+                i += 8;
+            }
+            if i + 4 <= n {
+                let x = vld1q_f32(q.as_ptr().add(i));
+                for (s, c) in acc[0].iter_mut().zip(cs) {
+                    let y = vld1q_f32(c.as_ptr().add(i));
+                    *s = vfmaq_f32(*s, x, y);
+                }
+                i += 4;
+            }
+            std::array::from_fn(|c| {
+                let mut total =
+                    vaddvq_f32(vaddq_f32(acc[0][c], acc[1][c]));
+                for (&p, &q) in q[i..].iter().zip(&cs[c][i..]) {
+                    total += p * q;
+                }
+                total
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1275,6 +1455,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each of the four against an f64 oracle at every length (so
+    /// every tail), and the same bits in any slot beside any others.
+    #[test]
+    fn dot_four_sums_each_vector_alike_in_any_slot() {
+        let mut rng = Rng(0x5EED_0005);
+        let dims = (0..=70).chain(DIMS).chain(TAIL_DIMS);
+        for dim in dims {
+            let mut v =
+                || vector(&mut rng, dim, Shape::MixedSigns, 0);
+            let (q, vs) = (v(), [v(), v(), v(), v()]);
+            for kernel in supported_kernels() {
+                let name = kernel.name();
+                let four = |cs| {
+                    // SAFETY: a supported kernel.
+                    unsafe { kernel.dot_four_unchecked(&q, cs) }
+                };
+                let got = four(vs.each_ref().map(|v| &v[..]));
+                for (slot, v) in vs.iter().enumerate() {
+                    let (got, want) =
+                        (got[slot] as f64, dot64(&q, v));
+                    let scale = abs_dot64(&q, v);
+                    assert!(
+                        (got - want).abs() <= TOLERANCE * scale,
+                        "{name} dim {dim} slot {slot}: got {got}, \
+                         want {want}"
+                    );
+                    let alone = four([v; 4]);
+                    assert!(
+                        alone
+                            .iter()
+                            .all(|x| x.to_bits()
+                                == (got as f32).to_bits()),
+                        "{name} dim {dim} slot {slot}: {alone:?} \
+                         beside itself, {got} beside others"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "dot_four of unequal lengths")]
+    fn dot_four_refuses_unequal_lengths() {
+        dot_four(
+            &[0.0; 8],
+            [&[0.0; 8], &[0.0; 8], &[0.0; 7], &[0.0; 8]],
+        );
     }
 
     #[test]

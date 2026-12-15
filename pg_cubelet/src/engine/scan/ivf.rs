@@ -504,26 +504,8 @@ impl IvfCont {
 
         let directory = cached_directory(index, meta);
 
-        // Score every centroid (`n_lists` is about `sqrt(rows)`).
-        // Empty lists go before ranking: a probe slot spent on one
-        // returns nothing, and at `nprobe = 1` would return no rows
-        // at all.
-        let mut ranked_lists: Vec<(usize, f32)> = (0..directory
-            .n_entries())
-            .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
-            .map(|i| {
-                (
-                    i,
-                    exact_distance(
-                        meta.metric,
-                        &query,
-                        directory.centroid(i),
-                    ),
-                )
-            })
-            .collect();
-        // `total_cmp`: a NaN centroid distance ranks last.
-        ranked_lists.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // `n_lists` is about `sqrt(rows)`.
+        let ranked_lists = directory.ranked(meta.metric, &query);
 
         let nprobe = effective_nprobe(
             meta,

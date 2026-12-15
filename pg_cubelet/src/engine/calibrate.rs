@@ -1396,6 +1396,8 @@ impl QueryScan {
         truth: Vec<u32>,
     ) -> QueryScan {
         let built = engine.built;
+        // As `Directory::ranked` for a scan, but for a cosine's last
+        // bits: only lists all but tied can swap.
         let mut ranked: Vec<(u32, f32)> = (0..built.centroids.len())
             .filter(|&l| {
                 engine.list_start[l] < engine.list_start[l + 1]
@@ -1411,7 +1413,7 @@ impl QueryScan {
                 )
             })
             .collect();
-        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        ranked.sort_by(|a, b| nan_last(a.1, b.1));
         QueryScan {
             leave_out: query.leave_out,
             scorer: Scorer::build(

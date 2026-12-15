@@ -139,10 +139,10 @@ struct CpuPath {
 
 /// The SIMD paths this backend runs.
 struct CpuPaths {
-    /// The scan kernel, the exact distances (rescore, exact scans,
-    /// inserts, calibration, k-means' norms), k-means' assignment
-    /// tile, the halves conversion (`halfvec` rows and `precision =
-    /// f16`'s rounding) and `precision = f8unit`'s.
+    /// The scan kernel, the exact distances (list ranking, rescore,
+    /// exact scans, inserts, calibration, k-means' norms), k-means'
+    /// assignment tile, the halves conversion (`halfvec` rows and
+    /// `precision = f16`'s rounding) and `precision = f8unit`'s.
     paths: Vec<CpuPath>,
     chosen: Chosen,
 }

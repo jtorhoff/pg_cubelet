@@ -479,7 +479,7 @@ fn naive_hits(
         .filter(|(l, _)| !f.lists[*l].is_empty())
         .map(|(l, c)| (l, exact_distance(f.metric, query, c)))
         .collect();
-    ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+    ranked.sort_by(|a, b| nan_last(a.1, b.1));
     let code_bytes = rotation.padded() / 8;
     let mut cands: Vec<(f32, u32)> = Vec::new();
     for &(list, _) in ranked.iter().take(nprobe) {
@@ -794,6 +794,22 @@ fn nan(negative: bool) -> f32 {
     } else {
         0x7FC0_0000
     })
+}
+
+/// As the scan's own ranking (`Directory::ranked`).
+#[test]
+fn a_list_at_a_nan_distance_is_probed_last_whatever_its_sign() {
+    for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+        for negative in [false, true] {
+            let mut f = mixture_fixture(16, 700, 20, metric);
+            f.centroids[3].fill(nan(negative));
+            let (refs, built) = (refs_of(&f), built_of(&f));
+            let engine = Engine::new(&built, &[]);
+            let query = sample_query(&refs, 0);
+            let scan = QueryScan::new(&engine, query, Vec::new());
+            assert_eq!(scan.ranked.last(), Some(&3), "{metric:?}");
+        }
+    }
 }
 
 /// `total_cmp` puts a NaN with the sign bit set before every
