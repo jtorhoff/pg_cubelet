@@ -23,7 +23,9 @@ not all of them:
   reader branch or refusal, except the `LAYOUT_VERSION` and
   `META_TAG` cases in contributing.md's Rules.
 - A user-facing error that is not `SqlError` with a real SQLSTATE and
-  a HINT naming the next SQL to run. A new setup or failure check
+  a HINT naming the next SQL to run. An `error!()` marked
+  `// internal` that a user can reach: the script checks only that
+  the mark is there. A new setup or failure check
   outside `doctor.rs`, or a setup error not pointing at it.
 - Provenance: an algorithm module without a paper and the clean-room
   line in its header, or code taken from another implementation.

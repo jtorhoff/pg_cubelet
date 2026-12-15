@@ -23,3 +23,6 @@ Findings only, most severe first, at most 10. One line each:
 `file:line: issue. Fix: ...`, marked **must** or **should**. No
 summary, praise or restated diff. Report only what you are at least
 80% sure of; if nothing qualifies, say "No findings".
+
+End with one line, `Checked: ...`: the files you read beyond the diff
+and the commands you ran.

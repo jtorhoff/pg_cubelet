@@ -24,8 +24,8 @@ Aspects requested: "$ARGUMENTS" (empty = every applicable one but
    | rules    | rules-checker         | always                                     |
    | security | security-reviewer     | ACLs, SQL text, page reads, `unsafe`, GUCs |
    | errors   | silent-failure-hunter | error paths, `SqlError`, `Result`, fallbacks change |
-   | tests    | pr-test-analyzer      | behavior changes; flags missing tests      |
-   | comments | comment-analyzer      | comments, docs or behavior change          |
+   | tests    | pr-test-analyzer      | behavior or tests change                   |
+   | comments | comment-analyzer      | comments or docs change, or behavior does  |
    | types    | type-design-analyzer  | a `struct`/`enum`/`trait` is added or reshaped |
    | simplify | code-simplifier       | only when asked; it edits code             |
 
@@ -60,4 +60,6 @@ Aspects requested: "$ARGUMENTS" (empty = every applicable one but
 
 5. **Review the fixes.** If you are asked to fix the findings and a fix
    changes behavior, rerun the reviewers it concerns on the fix diff
-   alone, once. Report anything they find.
+   alone, once. If the reviewed tree was clean, that is `git diff` from
+   the reviewed HEAD; if not, give them the files and lines you changed.
+   Report anything they find.
