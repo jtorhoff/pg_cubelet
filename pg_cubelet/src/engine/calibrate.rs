@@ -1413,7 +1413,7 @@ impl QueryScan {
                 )
             })
             .collect();
-        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        ranked.sort_by(|a, b| nan_last(a.1, b.1));
         QueryScan {
             leave_out: query.leave_out,
             scorer: Scorer::build(
