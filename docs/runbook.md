@@ -183,14 +183,17 @@ rebuild, room for two copies of the index while it runs, and waits for transacti
 rebuild (a long-open transaction holds it up; `pg_stat_progress_create_index` shows the phase). It
 swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
 copy it left (`<index>_ccnew`, or `<index>_ccold` if it failed after its swap) and counts as a failed
-attempt. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table has two
-pg_cubelet indexes of the same definition (access method, columns, operator classes, collations,
-ordering, options): which one the copy replaced is ambiguous, so the REINDEX says so in a NOTICE, the
+attempt. A shutdown or `pg_terminate_backend` ends a rebuild at once; the next round drops the copy
+it left, as it does any invalid `_ccnew` or `_ccold` of a scheduled index's definition (with
+`auto_maintain` on, and no build running on the table). A manual `REINDEX INDEX CONCURRENTLY` also
+moves the schedule, except when the table has two pg_cubelet indexes of the same definition (access
+method, columns, operator classes, collations, ordering, options): which one the copy replaced is ambiguous, so the REINDEX says so in a NOTICE, the
 worker drops the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.
 A manual `REINDEX CONCURRENTLY` that fails after its swap (cancelled, or timed out waiting to drop the original) leaves
 the new index under the original name and the schedule on the invalid `<index>_ccold`; the worker's
-next round moves the schedule to the new index. Drop `<index>_ccold` after that round, or set the
-schedule again with `cubelet.schedule_maintenance`.
+next round moves the schedule to the new index and drops `<index>_ccold`. With `auto_maintain` off,
+drop `<index>_ccold` yourself after that round, or set the schedule again with
+`cubelet.schedule_maintenance`.
 
 With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDEX`, which takes the
 **same locks as any plain `REINDEX INDEX`**: it blocks writes to the table and reads that would use

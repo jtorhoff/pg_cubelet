@@ -42,6 +42,10 @@ pg_pinecone's history.
 - **The worker's scheduled REINDEX is `CONCURRENTLY`**, so writes go on during it; a failed one drops the
   copy it left. `cubelet.maintain_concurrently = off` (superuser only) restores the plain, blocking
   REINDEX, which is faster and needs half the extra disk.
+- **A shutdown or `pg_terminate_backend` ends the worker's REINDEX** at once, aborting it; it used to wait
+  until the rebuild finished, minutes per million rows. The next round drops the invalid `<index>_ccnew` or
+  `<index>_ccold` an interrupted or failed `REINDEX CONCURRENTLY` of a scheduled index left, a user's
+  included, unless a build is running on the table.
 - **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's

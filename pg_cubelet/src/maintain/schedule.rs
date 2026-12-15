@@ -802,6 +802,119 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
     })
 }
 
+/// A `DROP INDEX CONCURRENTLY` of a dead copy, to run as its
+/// table's owner.
+pub(crate) struct DeadCopy {
+    pub(crate) statement: String,
+    pub(crate) owner: pg_sys::Oid,
+}
+
+/// The dead copies of the scheduled indexes: each invalid
+/// `<index>_ccnew` or `_ccold` of a valid scheduled index's exact
+/// definition, unscheduled, on a table no index build runs on. A
+/// worker that shutdown ended mid-rebuild leaves one, as does a
+/// user's failed `REINDEX CONCURRENTLY`: Postgres's docs drop
+/// either. None while `cubelet.auto_maintain` is off.
+pub(crate) fn dead_copies() -> Vec<DeadCopy> {
+    if !auto_maintain_enabled() {
+        return Vec::new();
+    }
+    Spi::connect(|client| {
+        client
+            .select(
+                r#"
+                    SELECT
+                        pg_catalog.format(
+                            'DROP INDEX CONCURRENTLY %I.%I',
+                            ln.nspname,
+                            lc.relname
+                        ) AS statement,
+                        t.relowner AS owner
+                    FROM
+                        cubelet.index_maintenance AS m
+                    JOIN
+                        pg_catalog.pg_index AS n
+                        ON n.indexrelid = m.index_relid::OID
+                    JOIN
+                        pg_catalog.pg_class AS nc
+                        ON nc.oid = n.indexrelid
+                    JOIN
+                        pg_catalog.pg_class AS t
+                        ON t.oid = n.indrelid
+                    JOIN
+                        pg_catalog.pg_index AS l
+                        ON l.indrelid = n.indrelid
+                        AND l.indexrelid <> n.indexrelid
+                    JOIN
+                        pg_catalog.pg_class AS lc
+                        ON lc.oid = l.indexrelid
+                    JOIN
+                        pg_catalog.pg_namespace AS ln
+                        ON ln.oid = lc.relnamespace
+                    CROSS JOIN LATERAL (
+                        SELECT
+                            SUBSTRING(
+                                lc.relname
+                                FROM '^(.*)_cc(new|old)[0-9]{0,9}$'
+                            ) AS base
+                    ) AS b
+                    WHERE
+                        n.indisvalid
+                        AND NOT l.indisvalid
+                        AND STARTS_WITH(nc.relname, b.base)
+                        -- Postgres clips a long name to fit the
+                        -- suffix.
+                        AND (
+                            b.base = nc.relname
+                            OR OCTET_LENGTH(lc.relname) >= 60
+                        )
+                        AND lc.relam = nc.relam
+                        AND l.indkey::TEXT = n.indkey::TEXT
+                        AND l.indclass::TEXT = n.indclass::TEXT
+                        AND l.indcollation::TEXT
+                        = n.indcollation::TEXT
+                        AND l.indoption::TEXT = n.indoption::TEXT
+                        AND lc.reloptions
+                        IS NOT DISTINCT FROM nc.reloptions
+                        AND l.indexprs::TEXT
+                        IS NOT DISTINCT FROM n.indexprs::TEXT
+                        AND l.indpred::TEXT
+                        IS NOT DISTINCT FROM n.indpred::TEXT
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM cubelet.index_maintenance
+                            WHERE
+                                index_relid::OID = l.indexrelid
+                        )
+                        -- A build in progress may be the copy's.
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM
+                                pg_catalog
+                                .pg_stat_progress_create_index
+                            WHERE
+                                relid = n.indrelid
+                        )
+                    ORDER BY ln.nspname, lc.relname
+                "#,
+                None,
+                &[],
+            )
+            .expect("pg_cubelet: dead copy lookup failed")
+            .map(|row| DeadCopy {
+                statement: row
+                    .get_by_name("statement")
+                    .expect("pg_cubelet: dead copy statement")
+                    .expect("pg_cubelet: dead copy statement NULL"),
+                owner: row
+                    .get_by_name("owner")
+                    .expect("pg_cubelet: dead copy owner")
+                    .expect("pg_cubelet: dead copy owner NULL"),
+            })
+            .collect()
+    })
+}
+
 /// Records how `due`'s rebuild ended (`failure`: its message). A
 /// rebuild that swapped the copy in moves the schedule to it, unless
 /// the REINDEX trigger already did (`super::carry`).

@@ -42,11 +42,11 @@ mod schedule;
 
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
-    concurrent::rebuild_all,
+    concurrent::{drop_dead_copies, rebuild_all},
     inspect::{index_calibration, index_drift, index_format},
     reindex::reindex_native_indexes,
     schedule::{
-        due_round, maintenance_status, run_round,
+        dead_copies, due_round, maintenance_status, run_round,
         schedule_maintenance,
     },
 };

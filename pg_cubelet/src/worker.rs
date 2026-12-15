@@ -16,7 +16,8 @@
 //! `naptime` wait. It exits when `cubelet.worker_enabled` goes off,
 //! the extension is dropped, or after [`IDLE_EXIT_ROUNDS`] idle
 //! rounds (freeing its `max_worker_processes` slot; the launcher
-//! respawns one on demand).
+//! respawns one on demand). A SIGTERM ends a round at once
+//! ([`interruptible_round`]).
 //!
 //! Version guard ([`VersionGuard`]): while the installed version
 //! differs from the compiled one (a preloaded library keeps its code
@@ -25,6 +26,7 @@
 
 use std::{
     collections::HashMap,
+    ops::ControlFlow,
     time::{Duration, Instant},
 };
 
@@ -636,30 +638,73 @@ fn pin_search_path() {
 }
 
 /// One round, `None` if the guard skipped it. Concurrent rebuilds
-/// (`cubelet.maintain_concurrently`) run after its transaction.
+/// (`cubelet.maintain_concurrently`) and the drops of dead copies
+/// run after its transaction.
 fn round(version_guard: &mut VersionGuard) -> Option<u32> {
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
     if !concurrently {
-        return BackgroundWorker::transaction(
+        let (reindexed, dead) = BackgroundWorker::transaction(
             std::panic::AssertUnwindSafe(|| {
                 guarded(
                     version_guard,
                     env!("CARGO_PKG_VERSION"),
-                    crate::maintain::run_round,
+                    || {
+                        let reindexed = crate::maintain::run_round();
+                        (reindexed, crate::maintain::dead_copies())
+                    },
                 )
             }),
-        );
+        )?;
+        crate::maintain::drop_dead_copies(dead);
+        return Some(reindexed);
     }
-    let due = BackgroundWorker::transaction(
+    let (due, dead) = BackgroundWorker::transaction(
         std::panic::AssertUnwindSafe(|| {
-            guarded(
-                version_guard,
-                env!("CARGO_PKG_VERSION"),
-                crate::maintain::due_round,
-            )
+            guarded(version_guard, env!("CARGO_PKG_VERSION"), || {
+                let due = crate::maintain::due_round();
+                (due, crate::maintain::dead_copies())
+            })
         }),
     )?;
+    crate::maintain::drop_dead_copies(dead);
     Some(crate::maintain::rebuild_all(due))
+}
+
+unsafe extern "C-unwind" {
+    /// Postgres's backend SIGTERM handler: `pg_sys::die` is pgrx's
+    /// Rust wrapper, no handler.
+    #[link_name = "die"]
+    fn backend_die(
+        signal: std::ffi::c_int,
+        info: *const pg_sys::pg_signal_info,
+    );
+}
+
+/// [`round`] with Postgres's `die` as the SIGTERM handler, as a
+/// client backend has: pgrx's only sets a flag, read between
+/// rounds, so a shutdown waited out a REINDEX. The next interrupt
+/// check now ends the worker (FATAL), its transaction aborted.
+/// `Break`: a SIGTERM came before the swap.
+fn interruptible_round(
+    version_guard: &mut VersionGuard
+) -> ControlFlow<(), Option<u32>> {
+    // SAFETY: `die` is the handler Postgres gives a backend.
+    unsafe {
+        pg_sys::pqsignal_be(
+            pg_sys::SIGTERM as i32,
+            Some(backend_die),
+        );
+    }
+    // One before the swap set only pgrx's flag.
+    if BackgroundWorker::sigterm_received() {
+        return ControlFlow::Break(());
+    }
+    let reindexed = round(version_guard);
+    // pgrx's handler again, whose flag `pause` reads.
+    BackgroundWorker::attach_signal_handlers(
+        SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
+    );
+    ControlFlow::Continue(reindexed)
 }
 
 #[unsafe(no_mangle)]
@@ -705,7 +750,11 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
 
         // Guard first: a skipped round is not idle, so the worker
         // stays up and resumes once the versions agree.
-        let reindexed = round(&mut version_guard);
+        let ControlFlow::Continue(reindexed) =
+            interruptible_round(&mut version_guard)
+        else {
+            break;
+        };
         if let Some(reindexed) = reindexed {
             idle_rounds = if reindexed > 0 {
                 0
@@ -737,7 +786,9 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
     BackgroundWorker::transaction(pin_search_path);
-    if round(&mut VersionGuard::new()).is_none() {
+    if interruptible_round(&mut VersionGuard::new())
+        == ControlFlow::Continue(None)
+    {
         warning!(
             "pg_cubelet test round: the version guard skipped it"
         );

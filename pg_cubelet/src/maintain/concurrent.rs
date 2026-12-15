@@ -8,7 +8,8 @@
 //!
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
-//! one.
+//! one. One a shutdown left, the next round drops
+//! ([`drop_dead_copies`]).
 
 #![forbid(unsafe_code)]
 
@@ -16,13 +17,27 @@ use std::panic::AssertUnwindSafe;
 
 use pgrx::{bgworkers::BackgroundWorker, prelude::*};
 
-use super::schedule::{self, Due};
+use super::schedule::{self, DeadCopy, Due};
 use crate::{guard, top_level::run_top_level};
 
 /// Rebuilds each index of `due`; returns how many succeeded. Call
 /// it outside a transaction.
 pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
     due.iter().map(|d| u32::from(rebuild(d))).sum()
+}
+
+/// Runs each drop of `dead`; a failed one is a WARNING, retried
+/// next round. Call it outside a transaction.
+pub(crate) fn drop_dead_copies(dead: Vec<DeadCopy>) {
+    for copy in dead {
+        if let Err(e) = run_top_level(&copy.statement, copy.owner) {
+            warning!(
+                "pg_cubelet: {} failed: {}",
+                copy.statement,
+                e.message
+            );
+        }
+    }
 }
 
 fn rebuild(due: &Due) -> bool {
