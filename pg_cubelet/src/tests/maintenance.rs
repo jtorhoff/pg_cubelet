@@ -719,3 +719,75 @@ fn maintenance_status_reports_scheduled_indexes() {
     );
     assert!(!queue_parked);
 }
+
+/// A schedule left on an invalid `<index>_ccold` moves only to the
+/// one valid, unscheduled index of its definition that took the
+/// name, clipped or not.
+#[pg_test]
+fn a_ccold_schedule_moves_only_to_its_own_replacement() {
+    install_am_opclasses();
+    let long = format!("ccold_long_idx_{}", "x".repeat(45));
+    assert_eq!(long.len(), 60);
+    // (table, index, the replacement's opclass, the replacement
+    // already scheduled, moves)
+    let cases = [
+        ("ccold_t1", "ccold_ok_idx", "vector_l2_ops", false, true),
+        ("ccold_t2", "ccold_taken_idx", "vector_l2_ops", true, false),
+        (
+            "ccold_t3",
+            "ccold_other_idx",
+            "vector_cosine_ops",
+            false,
+            false,
+        ),
+        ("ccold_t4", long.as_str(), "vector_l2_ops", false, true),
+    ];
+    let mut olds = Vec::new();
+    for (table, index, opclass, taken, _) in cases {
+        build_index_with_drift(table, 21, 200, 1);
+        // Postgres clips the name so `_ccold` fits in 63 bytes.
+        let old = format!("{}_ccold", &index[..index.len().min(57)]);
+        for sql in [
+            format!("ALTER INDEX {table}_idx RENAME TO {index}"),
+            format!("SELECT cubelet.schedule_maintenance('{index}')"),
+            format!("ALTER INDEX {index} RENAME TO {old}"),
+            format!(
+                "UPDATE pg_index SET indisvalid = FALSE WHERE \
+                 indexrelid = '{old}'::REGCLASS"
+            ),
+            format!(
+                "CREATE INDEX {index} ON {table} USING cubelet \
+                 (embedding {opclass})"
+            ),
+        ] {
+            Spi::run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        if taken {
+            Spi::run(&format!(
+                "SELECT cubelet.schedule_maintenance('{index}')"
+            ))
+            .expect("schedule the replacement");
+        }
+        olds.push(old);
+    }
+    // Moved even with maintenance off: the user may drop `_ccold`.
+    Spi::run("SET cubelet.auto_maintain = off").expect("off");
+    crate::maintain::due_round();
+    let keyed = |index: &str| {
+        Spi::get_one::<i64>(&format!(
+            "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = '{index}'::REGCLASS"
+        ))
+        .expect("count")
+        .unwrap()
+    };
+    for ((_, index, _, taken, moves), old) in cases.iter().zip(&olds)
+    {
+        assert_eq!(keyed(old), i64::from(!moves), "{old}");
+        assert_eq!(
+            keyed(index),
+            i64::from(*moves || *taken),
+            "{index}"
+        );
+    }
+}

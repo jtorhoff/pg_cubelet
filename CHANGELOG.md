@@ -40,8 +40,8 @@ pg_pinecone's history.
   unscheduled index is never rebuilt. To keep scheduled indexes reporting drift only, `ALTER SYSTEM SET
   cubelet.auto_maintain = off` (or `ALTER DATABASE .. SET`) before upgrading.
 - **The worker's scheduled REINDEX is `CONCURRENTLY`**, so writes go on during it; a failed one drops the
-  copy it left. `cubelet.maintain_concurrently = off` restores the plain, blocking REINDEX, which is faster
-  and needs half the extra disk.
+  copy it left. `cubelet.maintain_concurrently = off` (superuser only) restores the plain, blocking
+  REINDEX, which is faster and needs half the extra disk.
 - **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's

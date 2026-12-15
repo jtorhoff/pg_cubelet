@@ -1,7 +1,7 @@
 //! Index maintenance: reading an index's state ([`inspect`]),
 //! rebuilding indexes of an older format ([`reindex`]) and the
-//! worker-driven schedule ([`schedule`]), an opt-in, threshold-gated
-//! `REINDEX INDEX`.
+//! worker-driven schedule ([`schedule`]): a threshold-gated
+//! `REINDEX INDEX`, of scheduled indexes only.
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round

@@ -555,10 +555,11 @@ pub(crate) unsafe fn build_index(
     // REINDEX, VACUUM FULL, CLUSTER and TRUNCATE rebuild through
     // `reindex_index`, which marks the index; CREATE INDEX does not
     // (nor ALTER TABLE .. TYPE, nor TRUNCATE of a table created in
-    // the same transaction). REINDEX CONCURRENTLY builds a copy
-    // unmarked: a concurrent build is a rebuild unless it reports
-    // itself as CREATE INDEX CONCURRENTLY (with nothing reported, a
-    // rebuild: its WARNING path redacts what a non-owner sees).
+    // the same transaction). REINDEX CONCURRENTLY builds an
+    // unmarked copy, so a concurrent build that does not report
+    // itself as CREATE INDEX CONCURRENTLY is a rebuild. With
+    // `track_activities` off nothing is reported: the safe side,
+    // as a rebuild's WARNING redacts what a non-owner sees.
     // SAFETY: what `ambuild` was handed.
     let concurrent = unsafe { (*index_info).ii_Concurrent };
     let rebuild = crate::pg::reindex_is_processing(idx.oid())

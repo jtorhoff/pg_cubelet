@@ -122,6 +122,7 @@ mod cubelet {
         (
             name!(old_relid, pg_sys::Oid),
             name!(new_relid, pg_sys::Oid),
+            name!(ambiguous, bool),
         ),
     > {
         TableIterator::new(crate::maintain::take_concurrent_copies())

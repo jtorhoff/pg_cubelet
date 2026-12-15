@@ -30,8 +30,17 @@ fn rebuild(due: &Due) -> bool {
         .err()
         .map(|caught| {
             let mut message = caught.message;
-            let drops = bookkeeping(due, || schedule::leftovers(due));
-            for drop in drops.into_iter().flatten() {
+            let drops =
+                match bookkeeping(due, || schedule::leftovers(due)) {
+                    Ok(drops) => drops,
+                    Err(e) => {
+                        message.push_str(&format!(
+                        "; looking up its leftover copy failed: {e}"
+                    ));
+                        Vec::new()
+                    }
+                };
+            for drop in drops {
                 if let Err(e) = run_top_level(&drop, due.owner()) {
                     warning!(
                         "pg_cubelet: the failed rebuild's copy is \
@@ -46,27 +55,47 @@ fn rebuild(due: &Due) -> bool {
             }
             message
         });
-    let _ = bookkeeping(due, || {
-        schedule::settle(due, failure.as_deref())
-    });
+    // Unrecorded, a failing rebuild would never park: retry once,
+    // as a failure.
+    if let Err(e) =
+        bookkeeping(due, || schedule::settle(due, failure.as_deref()))
+    {
+        let message = match &failure {
+            Some(f) => format!("{f}; recording it failed: {e}"),
+            None => format!("recording the rebuild failed: {e}"),
+        };
+        if bookkeeping(due, || schedule::settle(due, Some(&message)))
+            .is_err()
+        {
+            warning!(
+                "pg_cubelet: {} is not recorded, so its schedule \
+                 will neither count it nor park: {message}; \
+                 cubelet.maintenance_status() shows the schedule, \
+                 cubelet.doctor() the setup",
+                due.statement()
+            );
+        }
+        return false;
+    }
     failure.is_none()
 }
 
 /// Runs `body` in a transaction of its own; an ERROR in it is a
-/// WARNING, so one index's bookkeeping cannot end the round.
+/// WARNING and its message, so one index's bookkeeping cannot end
+/// the round.
 fn bookkeeping<R>(
     due: &Due,
     body: impl FnOnce() -> R,
-) -> Option<R> {
+) -> Result<R, String> {
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
         guard::isolated(AssertUnwindSafe(body))
     }))
-    .inspect_err(|caught| {
+    .map_err(|caught| {
         warning!(
             "pg_cubelet: maintenance bookkeeping for {} failed: {}",
             due.statement(),
             caught.message
-        )
+        );
+        caught.message
     })
-    .ok()
 }

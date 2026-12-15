@@ -123,3 +123,17 @@ fn guc_defaults() {
         );
     }
 }
+
+/// Only the worker reads `cubelet.maintain_concurrently`: a
+/// database owner must not make it block writes to other roles'
+/// tables.
+#[pg_test]
+fn maintain_concurrently_is_superuser_only() {
+    Spi::run("CREATE ROLE guc_non_superuser").expect("create role");
+    let error = error_of(|| {
+        Spi::run("SET ROLE guc_non_superuser").expect("SET ROLE");
+        Spi::run("SET cubelet.maintain_concurrently = off")
+            .expect("should raise ERROR");
+    });
+    assert_eq!(error.sqlstate, "42501", "{error:?}");
+}

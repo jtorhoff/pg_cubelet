@@ -10,7 +10,9 @@
 //! each copied index it dropped to the copy; a REINDEX that fails
 //! moves nothing. Every REINDEX drains the pairs. Two indexes of
 //! one definition on a table are ambiguous: neither schedule is
-//! moved.
+//! moved, and the trigger raises a NOTICE to a client whose REINDEX
+//! replaced a scheduled one (the worker settles its own rebuild,
+//! `schedule::settle`).
 
 #![forbid(unsafe_code)]
 
@@ -19,8 +21,9 @@ use std::cell::RefCell;
 use pgrx::{prelude::*, spi::Spi};
 
 thread_local! {
-    /// `(copied, copy)` index oids noted since the last trigger.
-    static COPIES: RefCell<Vec<(pg_sys::Oid, pg_sys::Oid)>> =
+    /// `(copied, copy, ambiguous)` index oids noted since the last
+    /// trigger; ambiguous: one of several candidates.
+    static COPIES: RefCell<Vec<(pg_sys::Oid, pg_sys::Oid, bool)>> =
         const { RefCell::new(Vec::new()) };
 }
 
@@ -52,7 +55,8 @@ const COPIED_SQL: &str = r#"
 "#;
 
 /// Notes the index `copy`, built by `REINDEX CONCURRENTLY`, as the
-/// copy of its table's one valid index of the same definition.
+/// copy of its table's valid index of the same definition, or as
+/// an ambiguous copy of each of several.
 pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
     // Best effort: the REINDEX goes on without it.
     let found = crate::guard::isolated(move || {
@@ -70,22 +74,42 @@ pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
     let twins = match found {
         Ok(twins) => twins,
         Err(caught) => {
-            warning!(
-                "pg_cubelet: the copied index's maintenance schedule \
-                 will not move: {}",
-                caught.message
-            );
+            pg_sys::panic::ErrorReport::new(
+                PgSqlErrorCode::ERRCODE_WARNING,
+                format!(
+                    "pg_cubelet: the copied index's maintenance \
+                     schedule will not move: {}",
+                    caught.message
+                ),
+                pgrx::function_name!(),
+            )
+            .set_hint(
+                "if the index was scheduled, run \
+                 cubelet.schedule_maintenance(idx) on it again after \
+                 the REINDEX; cubelet.maintenance_status() lists the \
+                 schedules",
+            )
+            .report(PgLogLevel::WARNING);
             return;
         }
     };
-    if let [copied] = twins[..] {
-        COPIES.with_borrow_mut(|copies| copies.push((copied, copy)));
+    let ambiguous = twins.len() > 1;
+    // The worker moves its own rebuild's schedule (`settle`): an
+    // ambiguous pair would only tell it to.
+    if ambiguous && !crate::pg::is_client_backend() {
+        return;
     }
+    COPIES.with_borrow_mut(|copies| {
+        copies.extend(
+            twins.into_iter().map(|copied| (copied, copy, ambiguous)),
+        )
+    });
 }
 
-/// The `(copied, copy)` pairs noted since the last call, cleared.
+/// The `(copied, copy, ambiguous)` pairs noted since the last call,
+/// cleared.
 pub(crate) fn take_concurrent_copies()
--> Vec<(pg_sys::Oid, pg_sys::Oid)> {
+-> Vec<(pg_sys::Oid, pg_sys::Oid, bool)> {
     COPIES.with_borrow_mut(std::mem::take)
 }
 
@@ -100,33 +124,82 @@ extension_sql!(
         DECLARE
             v_old oid[];
             v_new oid[];
+            v_ambiguous boolean[];
+            v_rebuilt text[];
+            v_threshold double precision;
         BEGIN
             -- Drained whole first: stale pairs (a REINDEX that
             -- failed) must not outlive this statement.
             SELECT
                 ARRAY_AGG(old_relid),
-                ARRAY_AGG(new_relid)
+                ARRAY_AGG(new_relid),
+                ARRAY_AGG(ambiguous)
             INTO
                 v_old,
-                v_new
+                v_new,
+                v_ambiguous
             FROM cubelet._take_concurrent_copies();
             -- Only a REINDEX CONCURRENTLY drops the copied index.
             UPDATE cubelet.index_maintenance AS m
             SET
                 index_relid = c.new_relid
             FROM
-                UNNEST(v_old, v_new) AS c(old_relid, new_relid)
+                UNNEST(v_old, v_new, v_ambiguous)
+                    AS c(old_relid, new_relid, ambiguous)
             JOIN
                 pg_event_trigger_ddl_commands() AS d
                 ON d.objid = c.new_relid
             WHERE
                 m.index_relid::OID = c.old_relid
+                AND NOT c.ambiguous
                 AND NOT EXISTS (
                     SELECT 1
                     FROM pg_catalog.pg_class
                     WHERE
                         oid = c.old_relid
                 );
+            -- A scheduled index one of several copies replaced: its
+            -- schedule stays behind, to be purged.
+            FOR v_rebuilt, v_threshold IN
+                SELECT
+                    ARRAY_AGG(DISTINCT c.new_relid::REGCLASS::TEXT),
+                    m.drift_threshold
+                FROM
+                    UNNEST(v_old, v_new, v_ambiguous)
+                        AS c(old_relid, new_relid, ambiguous)
+                JOIN
+                    pg_event_trigger_ddl_commands() AS d
+                    ON d.objid = c.new_relid
+                JOIN
+                    cubelet.index_maintenance AS m
+                    ON m.index_relid::OID = c.old_relid
+                WHERE
+                    c.ambiguous
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_class
+                        WHERE
+                            oid = c.old_relid
+                    )
+                GROUP BY c.old_relid, m.drift_threshold
+            LOOP
+                RAISE NOTICE USING
+                    MESSAGE = 'pg_cubelet: the table has another '
+                        || 'index of the same definition, so the '
+                        || 'maintenance schedule did not follow '
+                        || 'REINDEX CONCURRENTLY to '
+                        || ARRAY_TO_STRING(v_rebuilt, ' or '),
+                    HINT = FORMAT(
+                        'Schedule the rebuilt index again: SELECT '
+                            || 'cubelet.schedule_maintenance(%s, %s)',
+                        CASE
+                            WHEN CARDINALITY(v_rebuilt) = 1
+                                THEN QUOTE_LITERAL(v_rebuilt[1])
+                            ELSE '''<index>'''
+                        END,
+                        v_threshold
+                    );
+            END LOOP;
         END;
         $$;
 

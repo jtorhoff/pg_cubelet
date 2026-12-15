@@ -607,7 +607,8 @@ pub(crate) fn read_or_older_tag(
 }
 
 /// Raises a corrupt index for a field outside what a build writes
-/// (see the call site). Zero dimensions or lists pass.
+/// (see the call site). Only a flat index may have no lists (an
+/// unlogged index's reset image).
 fn validate_untrusted_fields(
     index: Index,
     meta: &MetaPage,

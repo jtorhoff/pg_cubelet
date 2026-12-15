@@ -379,9 +379,10 @@ fn purge_gone(index_relid: pg_sys::Oid) {
 /// Moves each schedule left on an invalid `<index>_ccold` to the
 /// index that took its name: a `REINDEX CONCURRENTLY` that failed
 /// after its swap keeps the schedule on the swapped-out original,
-/// and dropping that would purge it. Only to an unscheduled valid
-/// index of the same definition on the same table, if it is the
-/// one.
+/// and dropping that would purge it. Only to the one valid,
+/// unscheduled index of the same table and definition that has the
+/// original name (a prefix of it, the name clipped, when long); with
+/// none or several, it stays.
 fn rekey_swapped_out() {
     Spi::connect_mut(|client| {
         let moved = client
@@ -402,7 +403,8 @@ fn rekey_swapped_out() {
                             c.reloptions,
                             OCTET_LENGTH(c.relname) AS name_bytes,
                             SUBSTRING(
-                                c.relname FROM '^(.*)_ccold[0-9]*$'
+                                c.relname
+                                FROM '^(.*)_ccold[0-9]{0,9}$'
                             ) AS base
                         FROM
                             cubelet.index_maintenance AS m
@@ -569,13 +571,16 @@ fn record_success(
     .expect("pg_cubelet: maintenance success record update failed");
 }
 
-/// One worker round; a no-op while `cubelet.auto_maintain` is off.
+/// One worker round; only [`rekey_swapped_out`] while
+/// `cubelet.auto_maintain` is off.
 /// Returns how many indexes were REINDEXed.
 pub(crate) fn run_round() -> u32 {
+    // Even with maintenance off: a schedule left on `_ccold` is
+    // purged once the user drops that.
+    rekey_swapped_out();
     if !auto_maintain_enabled() {
         return 0;
     }
-    rekey_swapped_out();
     let mut reindexed = 0u32;
     for c in candidates() {
         let threshold =
@@ -694,10 +699,10 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
 /// checks that found nothing due and returns the indexes due, which
 /// [`settle`] records after their rebuild.
 pub(crate) fn due_round() -> Vec<Due> {
+    rekey_swapped_out();
     if !auto_maintain_enabled() {
         return Vec::new();
     }
-    rekey_swapped_out();
     let mut due_now = Vec::new();
     for c in candidates() {
         let threshold =
@@ -747,14 +752,25 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
                     JOIN
                         pg_catalog.pg_namespace AS ln
                         ON ln.oid = lc.relnamespace
+                    CROSS JOIN LATERAL (
+                        SELECT
+                            SUBSTRING(
+                                lc.relname
+                                FROM '^(.*)_cc(new|old)[0-9]{0,9}$'
+                            ) AS base
+                    ) AS b
                     WHERE
                         n.indexrelid = pg_catalog.to_regclass($1)
                         AND n.indrelid = $2
                         AND NOT l.indisvalid
                         AND l.indexrelid <> ALL ($3)
-                        AND LEFT(lc.relname, LENGTH($4)) = $4
-                        AND SUBSTR(lc.relname, LENGTH($4) + 1)
-                        ~ '^_cc(new|old)[0-9]*$'
+                        AND STARTS_WITH($4, b.base)
+                        -- Postgres clips a long name to fit the
+                        -- suffix.
+                        AND (
+                            b.base = $4
+                            OR OCTET_LENGTH(lc.relname) >= 60
+                        )
                         AND lc.relam = nc.relam
                         AND l.indkey::TEXT = n.indkey::TEXT
                         AND l.indclass::TEXT = n.indclass::TEXT

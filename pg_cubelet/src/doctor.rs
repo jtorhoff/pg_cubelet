@@ -780,9 +780,15 @@ impl Indexes {
                             JOIN
                                 pg_catalog.pg_am AS a
                                 ON a.oid = c.relam
+                            JOIN
+                                pg_catalog.pg_index AS x
+                                ON x.indexrelid = c.oid
                             WHERE
                                 a.amname = 'cubelet'
                                 AND c.relkind = 'i'
+                                -- A concurrent build's index has
+                                -- no metapage until it is ready.
+                                AND x.indisready
                             ORDER BY n.nspname, c.relname
                         "#,
                         None,
@@ -885,8 +891,8 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
 }
 
 /// The worker runs scheduled maintenance only, so a stopped launcher
-/// matters only once `cubelet.auto_maintain` is on with an index
-/// scheduled.
+/// matters only while an index is scheduled and
+/// `cubelet.auto_maintain` is on (the default).
 fn worker_check(
     running: bool,
     enabled: bool,

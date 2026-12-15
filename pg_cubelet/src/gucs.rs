@@ -206,7 +206,9 @@ pub(crate) fn init() {
           faster and with half the extra disk, that blocks writes.",
         c"",
         &MAINTAIN_CONCURRENTLY,
-        GucContext::Userset,
+        // Superuser only: a database owner could otherwise make the
+        // worker block writes to other roles' tables.
+        GucContext::Suset,
         GucFlags::default(),
     );
     GucRegistry::define_bool_guc(

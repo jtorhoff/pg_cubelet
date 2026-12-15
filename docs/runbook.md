@@ -18,8 +18,8 @@ The [reference](reference.md#cubeletdoctor) lists what each check looks at.
 
 ## Scheduled maintenance does not run
 
-The background worker runs scheduled maintenance and nothing else, so it matters only once
-`cubelet.auto_maintain` is on and an index is scheduled ([Index maintenance](#index-maintenance)).
+The background worker runs scheduled maintenance and nothing else, so it matters only while an
+index is scheduled and `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
 **Symptom**: `cubelet.maintenance_status()` shows an index past its `drift_threshold` that is never
 rebuilt, or `cubelet.doctor()` warns on `worker`. Checklist, in order:
 
@@ -134,7 +134,8 @@ once at `CREATE INDEX` and recomputed **only** by a full build/REINDEX — there
 scheduled centroid refresh, and `aminsert` never moves them (it assigns each new row to the nearest
 existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none for an
 unscheduled index** (its centroids never change after the initial build until you `REINDEX` by hand),
-or — once `cubelet.schedule_maintenance` schedules it — once it reaches
+or — once `cubelet.schedule_maintenance` schedules it and `cubelet.auto_maintain` is on (the
+default) — once it reaches
 `drift_threshold` inserts (default `0.2`, i.e. roughly every 20% of net row growth; see below).
 Deletes don't count toward drift and never trigger a recompute on their own.
 
@@ -181,11 +182,12 @@ it in its next round, whatever its threshold.
 rebuild, room for two copies of the index while it runs, and waits for transactions older than the
 rebuild (a long-open transaction holds it up; `pg_stat_progress_create_index` shows the phase). It
 swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
-copy it left (`<index>_ccnew`) and counts as a failed attempt. A manual `REINDEX INDEX CONCURRENTLY`
-also moves the schedule, except when the table has two pg_cubelet indexes of the same definition
-(access method, columns, operator classes, collations, ordering, options): which one the copy replaced is ambiguous, so the worker drops
-the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.
-A manual one that fails after its swap (cancelled, or timed out waiting to drop the original) leaves
+copy it left (`<index>_ccnew`, or `<index>_ccold` if it failed after its swap) and counts as a failed
+attempt. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table has two
+pg_cubelet indexes of the same definition (access method, columns, operator classes, collations,
+ordering, options): which one the copy replaced is ambiguous, so the REINDEX says so in a NOTICE, the
+worker drops the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.
+A manual `REINDEX CONCURRENTLY` that fails after its swap (cancelled, or timed out waiting to drop the original) leaves
 the new index under the original name and the schedule on the invalid `<index>_ccold`; the worker's
 next round moves the schedule to the new index. Drop `<index>_ccold` after that round, or set the
 schedule again with `cubelet.schedule_maintenance`.

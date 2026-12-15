@@ -1568,8 +1568,7 @@ fn rq_decode(
                     "a list page is written with a record"
                 );
                 let block_bytes = lanes * code_bytes;
-                // Page layout 2: each array has room for
-                // `capacity` records.
+                // Each array has room for `capacity` records.
                 let c = capacity;
                 let rnorm_at =
                     RQ_CODES_AT + c.div_ceil(lanes) * block_bytes;

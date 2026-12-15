@@ -39,6 +39,12 @@ pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
     unsafe { pg_sys::ReindexIsProcessingIndex(index) }
 }
 
+/// Whether this is a client's backend (not a background worker).
+pub(crate) fn is_client_backend() -> bool {
+    // SAFETY: reads backend state.
+    unsafe { pg_sys::MyBackendType == pg_sys::BackendType::B_BACKEND }
+}
+
 /// Whether this backend reports a `CREATE INDEX CONCURRENTLY` in
 /// `pg_stat_progress_create_index`. `REINDEX CONCURRENTLY` reports
 /// itself; with `track_activities` off (superuser-only) nothing is

@@ -320,7 +320,8 @@ fn concurrent_builds_list_every_live_row() {
 
 /// `REINDEX CONCURRENTLY` is a rebuild: `calibration_queries` naming
 /// a table dropped since is a WARNING and the build calibrates on
-/// table rows, as at a plain REINDEX, not an ERROR.
+/// table rows, as at a plain REINDEX, not an ERROR. `CREATE INDEX
+/// CONCURRENTLY` is not: it fails, as a plain CREATE INDEX does.
 #[pg_test]
 fn a_concurrent_reindex_outlives_its_calibration_table() {
     let conninfo = concurrent_db("cubelet_concurrent_calib");
@@ -349,6 +350,15 @@ fn a_concurrent_reindex_outlives_its_calibration_table() {
         ),
         1
     );
+    let status = Spi::get_one::<String>(&format!(
+        "SELECT dblink_exec('{conninfo}', $q$CREATE INDEX \
+         CONCURRENTLY cic_calib_new ON cic_calib USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         calibration_queries = 'public.cic_queries')$q$, FALSE)"
+    ))
+    .expect("the CIC")
+    .unwrap();
+    assert_eq!(status, "ERROR", "a CIC is no rebuild");
     dblink_exec(
         &dblink_conninfo(),
         "DROP DATABASE cubelet_concurrent_calib WITH (FORCE)",
@@ -410,11 +420,35 @@ fn a_concurrent_reindex_carries_the_schedule() {
          (embedding vector_cosine_ops) WITH (small_n_threshold = \
          100)",
     );
-    dblink_exec(
-        &conninfo,
-        "REINDEX INDEX CONCURRENTLY cic_sched_cos",
-    );
+    // dblink re-raises a remote NOTICE as a LOG.
+    let ((), notices) = capture_level(pg_sys::LOG, || {
+        dblink_exec(
+            &conninfo,
+            "REINDEX INDEX CONCURRENTLY cic_sched_cos",
+        )
+    });
     assert_eq!(scheduled("cic_sched_cos"), 0, "ambiguous: not moved");
+    let followed = |notices: &[String]| {
+        notices.iter().any(|n| {
+            n.contains("did not follow REINDEX CONCURRENTLY to")
+                && n.contains("cic_sched_cos")
+        })
+    };
+    assert!(
+        followed(&notices),
+        "the REINDEX says the schedule did not follow: {notices:?}"
+    );
+    // Unscheduled, the twin's REINDEX has nothing to say.
+    let ((), notices) = capture_level(pg_sys::LOG, || {
+        dblink_exec(
+            &conninfo,
+            "REINDEX INDEX CONCURRENTLY cic_sched_twin",
+        )
+    });
+    assert!(
+        !notices.iter().any(|n| n.contains("did not follow")),
+        "{notices:?}"
+    );
     dblink_exec(
         &dblink_conninfo(),
         "DROP DATABASE cubelet_concurrent_sched WITH (FORCE)",
@@ -579,19 +613,73 @@ fn a_listless_flat_index_counts_its_inserts() {
          vector_l2_ops) WITH (small_n_threshold = 100)",
     )
     .expect("a clustered index");
-    {
+    let n_lists = {
         let open = open_index_oid(am_format_oid("ivf_nolists_idx"));
+        let n = crate::engine::metapage::read(open.index()).n_lists;
         crate::engine::metapage::test_corrupt_n_lists(
             open.index(),
             0,
         );
-    }
+        n
+    };
     let error = sql_error(
         "INSERT INTO ivf_nolists VALUES (301, array_fill(1::REAL, \
          ARRAY[8])::VECTOR(8))",
     );
     assert!(
         error.message.contains("n_lists 0 for a clustered index"),
+        "{error:?}"
+    );
+
+    // Lists but no head: a corrupt directory, not an internal error.
+    {
+        let open = open_index_oid(am_format_oid("ivf_nolists_idx"));
+        let index = open.index();
+        crate::engine::metapage::test_corrupt_n_lists(index, n_lists);
+        let meta = crate::engine::metapage::read(index);
+        for entry in 0..meta.n_lists as usize {
+            crate::engine::build::test_overwrite_directory_entry(
+                index,
+                &meta,
+                entry,
+                &[0.0; 8],
+                crate::engine::metapage::INVALID_BLOCK,
+            );
+        }
+    }
+    let error = sql_error(
+        "INSERT INTO ivf_nolists VALUES (302, array_fill(1::REAL, \
+         ARRAY[8])::VECTOR(8))",
+    );
+    assert!(
+        error.message.contains("no list has a head page"),
+        "{error:?}"
+    );
+    assert_ne!(error.sqlstate, "XX000", "{error:?}");
+
+    // A flat index has one list.
+    Spi::run(
+        "CREATE TABLE flat_lists (id BIGINT, embedding VECTOR(8)); \
+         INSERT INTO flat_lists SELECT g, (SELECT \
+         array_agg(cos(g + i)::REAL) FROM generate_series(1, 8) \
+         i)::VECTOR(8) FROM generate_series(1, 50) g; CREATE INDEX \
+         flat_lists_idx ON flat_lists USING cubelet (embedding \
+         vector_l2_ops)",
+    )
+    .expect("a flat index");
+    {
+        let open = open_index_oid(am_format_oid("flat_lists_idx"));
+        crate::engine::metapage::test_corrupt_n_lists(
+            open.index(),
+            2,
+        );
+    }
+    let error = sql_error(
+        "INSERT INTO flat_lists VALUES (51, array_fill(1::REAL, \
+         ARRAY[8])::VECTOR(8))",
+    );
+    assert!(
+        error.message.contains("n_lists 2 for a flat index"),
         "{error:?}"
     );
 }
@@ -720,21 +808,13 @@ fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
     drop_scratch(db);
 }
 
-#[pg_test]
-fn a_failed_worker_rebuild_drops_its_copy() {
-    let db = "cubelet_worker_ric_fail";
-    let (conninfo, before) = drifted_schedule(db);
-    // An invalid index of the same definition the rebuild did not
-    // leave: it stays.
-    dblink_exec(
-        &conninfo,
-        "CREATE INDEX ric_idx_lookalike ON ric USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100); \
-         UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid = \
-         'ric_idx_lookalike'::REGCLASS",
-    );
-    // An older snapshot holds the rebuild in its last wait, its
-    // copy built, until it is cancelled there.
+/// A worker round of `db` whose rebuild fails: an older snapshot
+/// holds it in its last wait, its copy built, until it is cancelled
+/// there.
+fn fail_a_round(
+    db: &str,
+    conninfo: &str,
+) {
     Spi::run(&format!(
         "SELECT dblink_connect('ric_hold', '{conninfo}')"
     ))
@@ -755,7 +835,7 @@ fn a_failed_worker_rebuild_drops_its_copy() {
     );
     let mut reached = false;
     for _ in 0..6_000 {
-        if dblink_i64(&conninfo, &waiting) > 0 {
+        if dblink_i64(conninfo, &waiting) > 0 {
             reached = true;
             break;
         }
@@ -770,6 +850,22 @@ fn a_failed_worker_rebuild_drops_its_copy() {
     )
     .expect("release the holder");
     worker.wait_for_shutdown().expect("the round ended");
+}
+
+#[pg_test]
+fn a_failed_worker_rebuild_drops_its_copy() {
+    let db = "cubelet_worker_ric_fail";
+    let (conninfo, before) = drifted_schedule(db);
+    // An invalid index of the same definition the rebuild did not
+    // leave: it stays.
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX ric_idx_lookalike ON ric USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100); \
+         UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid = \
+         'ric_idx_lookalike'::REGCLASS",
+    );
+    fail_a_round(db, &conninfo);
 
     assert_eq!(
         dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
@@ -998,4 +1094,158 @@ fn a_schedule_left_on_ccold_moves_to_the_new_index() {
     worker.wait_for_shutdown().expect("the second round ended");
     assert_eq!(on("ric_idx"), 1, "the drop purged nothing");
     drop_scratch(db);
+}
+
+/// A copy of a long index name has its name clipped to fit the
+/// suffix: a failed rebuild finds and drops it all the same.
+#[pg_test]
+fn a_failed_rebuild_drops_the_clipped_copy_of_a_long_name() {
+    let db = "cubelet_worker_long";
+    let (conninfo, _) = drifted_schedule(db);
+    let long = format!("ric_idx_{}", "x".repeat(52));
+    assert_eq!(long.len(), 60);
+    dblink_exec(
+        &conninfo,
+        &format!("ALTER INDEX ric_idx RENAME TO {long}"),
+    );
+    fail_a_round(db, &conninfo);
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM pg_index WHERE indrelid = \
+             'ric'::REGCLASS"
+        ),
+        1,
+        "the clipped copy was dropped"
+    );
+    drop_scratch(db);
+}
+
+/// A concurrent build's index has no metapage until it is ready:
+/// `cubelet.doctor()` does not call it unreadable meanwhile.
+#[pg_test]
+fn doctor_passes_over_an_index_still_being_built() {
+    let db = "cubelet_doctor_cic";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "cic_doc", 1_000);
+    // An open write holds the build before it starts.
+    Spi::run(&format!(
+        "SELECT dblink_connect('cic', '{conninfo}'), \
+         dblink_connect('hold', '{conninfo}')"
+    ))
+    .expect("connect the builder and the holder");
+    for sql in [
+        "BEGIN",
+        "INSERT INTO cic_doc SELECT 0, embedding FROM cic_doc \
+         LIMIT 1",
+    ] {
+        Spi::run(&format!("SELECT dblink_exec('hold', $q${sql}$q$)"))
+            .expect("the held insert");
+    }
+    Spi::run(
+        "SELECT dblink_send_query('cic', 'CREATE INDEX CONCURRENTLY \
+         cic_doc_idx ON cic_doc USING cubelet (embedding \
+         vector_l2_ops)')",
+    )
+    .expect("start the build");
+    wait_for_build(
+        &conninfo,
+        "phase = 'waiting for writers before build'",
+    );
+    let status = dblink_i64(
+        &conninfo,
+        "SELECT count(*) FROM cubelet.doctor() WHERE check_name = \
+         'index_format' AND status = 'ok'",
+    );
+    Spi::run(
+        "SELECT dblink_exec('hold', 'COMMIT'), \
+         dblink_disconnect('hold')",
+    )
+    .expect("release the holder");
+    wait_for_build(&conninfo, "false");
+    Spi::run("SELECT dblink_disconnect('cic')").expect("disconnect");
+    assert_eq!(status, 1, "the index being built is not unreadable");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// One failed rebuild does not end the round: the next due index,
+/// of another owner, is rebuilt and keeps its schedule.
+#[pg_test]
+fn a_failed_rebuild_leaves_the_rest_of_the_round() {
+    let db = "cubelet_worker_two";
+    let (conninfo, before) = drifted_schedule(db);
+    let blocked = format!("{db}_other");
+    let here = dblink_conninfo();
+    dblink_exec(&here, &format!("DROP ROLE IF EXISTS {blocked}"));
+    dblink_exec(&here, &format!("CREATE ROLE {blocked}"));
+    concurrent_table(&conninfo, "ric_b", 1_000);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX ric_b_idx ON ric_b USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..4 {
+        dblink_exec(
+            &conninfo,
+            &insert_batch_sql("ric_b", 1_000, batch),
+        );
+    }
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "DO $d$ BEGIN PERFORM \
+             cubelet.schedule_maintenance('ric_b_idx', 0.05); END \
+             $d$; ALTER TABLE ric_b OWNER TO {blocked}"
+        ),
+    );
+    // The REINDEX of ric_b waits for this lock, and times out.
+    dblink_exec(
+        &conninfo,
+        &format!("ALTER DATABASE {db} SET lock_timeout = '500ms'"),
+    );
+    Spi::run(&format!(
+        "SELECT dblink_connect('two_hold', '{conninfo}')"
+    ))
+    .expect("connect the holder");
+    for sql in
+        ["BEGIN", "LOCK TABLE ric_b IN SHARE UPDATE EXCLUSIVE MODE"]
+    {
+        Spi::run(&format!(
+            "SELECT dblink_exec('two_hold', $q${sql}$q$)"
+        ))
+        .expect("the holder's lock");
+    }
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    Spi::run(
+        "SELECT dblink_exec('two_hold', 'COMMIT'), \
+         dblink_disconnect('two_hold')",
+    )
+    .expect("release the holder");
+
+    assert_ne!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "ric_idx rebuilt"
+    );
+    assert_eq!(
+        rebuilt_schedule(&conninfo),
+        1,
+        "and its schedule kept"
+    );
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = 'ric_b_idx'::REGCLASS AND attempts = 1 \
+             AND last_error LIKE '%lock timeout%'"
+        ),
+        1,
+        "ric_b_idx's failure recorded"
+    );
+    drop_scratch(db);
+    dblink_exec(&here, &format!("DROP ROLE {blocked}"));
 }
