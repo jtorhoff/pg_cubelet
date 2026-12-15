@@ -21,6 +21,8 @@ pg_pinecone's history.
   its first-use check against the scalar one (naming the path), when the CPU or VM lacks a path's features
   (named for each path), or when a path takes the scalar code with its features present. A backend logs
   each rejected path once, at an index scan, IVF build or insert (a conversion's once the conversion has run).
+- **Cosine scans rank their lists faster.** The query is scored against four centroids at a time, with each
+  centroid's norm kept in the backend's cache (4 bytes a list) instead of recomputed per query. No reindex.
 - **`cubelet.build_parallelism`'s default is half the cores**, no longer capped at 8: larger machines build
   with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
   cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not
