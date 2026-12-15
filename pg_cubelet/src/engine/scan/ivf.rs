@@ -504,7 +504,7 @@ impl IvfCont {
 
         let directory = cached_directory(index, meta);
 
-        // Every centroid (`n_lists` is about `sqrt(rows)`).
+        // `n_lists` is about `sqrt(rows)`.
         let ranked_lists = directory.ranked(meta.metric, &query);
 
         let nprobe = effective_nprobe(

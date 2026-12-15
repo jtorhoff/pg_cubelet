@@ -25,15 +25,16 @@ use std::{
 use pgrx::pg_sys;
 
 use super::{
+    blockscan::nan_last,
     buffer::Index,
     distance,
     metapage::{INVALID_BLOCK, MetaPage},
     metric::{Metric, exact_distance, l2_norm},
 };
 
-/// An index's centroid directory: per entry the centroid, its list's
-/// first block and the rotated centroid `P^T c` the per-list query
-/// prep subtracts.
+/// An index's centroid directory: per entry the centroid, its norm,
+/// its list's first block and the rotated centroid `P^T c` the
+/// per-list query prep subtracts.
 pub(crate) struct Directory {
     dim: usize,
     padded: usize,
@@ -130,8 +131,8 @@ impl Directory {
         let mut ranked: Vec<(usize, f32)> =
             Vec::with_capacity(live.len());
         match metric {
-            // Four a call against the kept norms, faster than
-            // `exact_distance` on AVX2 and NEON.
+            // The query is loaded once for four centroids, and no
+            // norm is recomputed.
             Metric::Cosine => {
                 let norm = l2_norm(query);
                 for four in live.chunks(4) {
@@ -157,7 +158,7 @@ impl Directory {
                 }));
             }
         }
-        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        ranked.sort_by(|a, b| nan_last(a.1, b.1));
         ranked
     }
 }
@@ -398,5 +399,38 @@ mod tests {
                 .take(3)
                 .all(|r| r.1 == 1.0)
         );
+    }
+
+    /// x86 arithmetic makes NaNs with the sign bit set, which
+    /// `total_cmp` alone would rank first.
+    #[test]
+    fn ranked_puts_a_nan_of_either_sign_last() {
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            for nan in [f32::NAN, -f32::NAN] {
+                let centroids =
+                    [vec![nan; 4], vec![1.0; 4], vec![2.0; 4]];
+                let got = directory(&centroids, &[])
+                    .ranked(metric, &[1.0; 4]);
+                assert_eq!(got[2].0, 0, "{metric:?}: {got:?}");
+                assert!(got[2].1.is_nan());
+            }
+        }
+    }
+
+    /// Enough of them that an unstable sort would reorder some.
+    #[test]
+    fn ranked_keeps_tied_lists_in_entry_order() {
+        let centroids: Vec<Vec<f32>> = (0..101)
+            .map(|i| vec![1.0, (i % 3) as f32, 0.5])
+            .collect();
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            let got = directory(&centroids, &[])
+                .ranked(metric, &[1.0, 0.0, 0.0]);
+            assert!(
+                got.windows(2).all(|w| w[0].1 < w[1].1
+                    || (w[0].1 == w[1].1 && w[0].0 < w[1].0)),
+                "{metric:?}: {got:?}"
+            );
+        }
     }
 }
