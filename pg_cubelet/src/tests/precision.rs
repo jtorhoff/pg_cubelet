@@ -733,37 +733,74 @@ fn crowded_candidates_read_every_row_and_say_so() {
     );
 }
 
+/// A build holds other than the column's values at f8unit, and at f16
+/// on a `vector` column: then alone the spool observes its rows.
+#[pg_test]
+fn a_spool_observes_unless_it_holds_the_columns_values() {
+    use crate::engine::{
+        options::Precision::{F8Unit, F16, F32},
+        rows::Held,
+        spill::Spool,
+    };
+    for (precision, half, held, rounded) in [
+        (F32, false, Held::FP32, false),
+        (F32, true, Held::FP16, false),
+        (F16, false, Held::FP16, true),
+        (F16, true, Held::FP16, false),
+        (F8Unit, false, Held::FP8Unit, true),
+        (F8Unit, true, Held::FP8Unit, true),
+    ] {
+        let spool = Spool::new(4, precision, half);
+        assert_eq!(precision.held(half), held);
+        assert_eq!(
+            spool.rounding().is_some(),
+            rounded,
+            "{precision}, half {half}"
+        );
+    }
+}
+
 /// A spool observes the rows pushed before it spills and those after:
-/// its rounding is that of one held in memory, wherever the row that
-/// strays most is.
+/// its rounding is that of its rows as read back, wherever the row
+/// that strays most is.
 #[pg_test]
 fn a_spilled_spool_observes_every_row() {
-    use crate::engine::{options::Precision, spill::Spool};
+    use crate::engine::{
+        calibrate::Rounding, options::Precision, rows::Rows,
+        spill::Spool,
+    };
     for precision in [Precision::F16, Precision::F8Unit] {
         for strays in [3, 17] {
-            let rounding = |spill: bool| {
+            for spill in [false, true] {
+                let row = |i: usize| {
+                    // 1 and -1 are held exactly.
+                    if i == strays {
+                        [0.3001, 0.7003]
+                    } else {
+                        [1.0, -1.0]
+                    }
+                };
                 let mut spool = Spool::new(2, precision, false);
                 for i in 0..20 {
                     if spill && i == 10 {
                         spool.spill();
                     }
-                    // 1 and -1 are held exactly.
-                    spool.push(&if i == strays {
-                        [0.3001, 0.7003]
-                    } else {
-                        [1.0, -1.0]
-                    });
+                    spool.push(&row(i));
                 }
                 assert_eq!(spool.is_spilled(), spill);
-                spool.rounding().expect("a rounded copy")
-            };
-            let held = rounding(false);
-            assert_ne!(held, Default::default());
-            assert_eq!(
-                rounding(true),
-                held,
-                "{precision}, row {strays}"
-            );
+                let mut want = Rounding::default();
+                let mut back = Vec::new();
+                for i in 0..20 {
+                    spool.read(i, &mut back);
+                    assert_eq!(back == row(i), i != strays);
+                    want.observe(&row(i), &back);
+                }
+                assert_eq!(
+                    spool.rounding(),
+                    Some(want),
+                    "{precision}, row {strays}, spilled {spill}"
+                );
+            }
         }
     }
 }

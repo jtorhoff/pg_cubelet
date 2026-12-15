@@ -5,7 +5,7 @@ use crate::engine::{
     options::{Precision, fallback_nprobe},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
-    spill::Spool,
+    rows::{ChunkedRows, Converted, FP8Unit, FP16, Held},
     testkit::{self as tk, MixtureSpec},
 };
 
@@ -1828,23 +1828,35 @@ fn unit_rows(
 }
 
 /// `exact` as a `vector` build at `precision` (a rounding one) holds
-/// it, and the [`Rounding`] it observes.
+/// it, and the [`Rounding`] it observes. Not through `Spool`: its
+/// Postgres calls do not link in a plain test on Linux.
 fn held_copy(
     exact: &[Vec<f32>],
     precision: Precision,
 ) -> (Vec<Vec<f32>>, Rounding) {
-    let mut spool = Spool::new(exact[0].len(), precision, false);
-    for x in exact {
-        spool.push(x);
+    fn held_as<C: Converted>(
+        exact: &[Vec<f32>]
+    ) -> (Vec<Vec<f32>>, Rounding) {
+        let mut rows = ChunkedRows::<C>::new(exact[0].len());
+        let mut rounding = Rounding::default();
+        let copy = exact
+            .iter()
+            .enumerate()
+            .map(|(row, x)| {
+                let mut back = Vec::new();
+                rows.push(x);
+                rows.read(row, &mut back);
+                rounding.observe(x, &back);
+                back
+            })
+            .collect();
+        (copy, rounding)
     }
-    let copy = (0..exact.len())
-        .map(|row| {
-            let mut back = Vec::new();
-            spool.read(row, &mut back);
-            back
-        })
-        .collect();
-    (copy, spool.rounding().expect("a rounding precision"))
+    match precision.held(false) {
+        Held::FP16 => held_as::<FP16>(exact),
+        Held::FP8Unit => held_as::<FP8Unit>(exact),
+        Held::FP32 => panic!("{precision} does not round"),
+    }
 }
 
 /// The distance to the nearest half (ties to even, a subnormal's

@@ -731,7 +731,7 @@ pub(crate) fn effective(index: Index) -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{scan::ASSUMED_TOP_K, spill::Spool};
+    use crate::engine::scan::ASSUMED_TOP_K;
 
     /// The option is found quoted or not, first, between or last,
     /// with a quoted value, and before a `WHERE` or tablespace;
@@ -886,29 +886,6 @@ mod tests {
         }
         assert_eq!(Precision::from_tag(0), None);
         assert_eq!(Precision::from_tag(0x64), None);
-    }
-
-    /// A build holds other than the column's values at f8unit, and at
-    /// f16 on a `vector` column.
-    #[test]
-    fn a_precision_rounds_unless_it_holds_the_columns_values() {
-        use Precision::{F8Unit, F16, F32};
-        for (precision, half, held, rounded) in [
-            (F32, false, Held::FP32, false),
-            (F32, true, Held::FP16, false),
-            (F16, false, Held::FP16, true),
-            (F16, true, Held::FP16, false),
-            (F8Unit, false, Held::FP8Unit, true),
-            (F8Unit, true, Held::FP8Unit, true),
-        ] {
-            let spool = Spool::new(4, precision, half);
-            assert_eq!(precision.held(half), held);
-            assert_eq!(
-                spool.rounding().is_some(),
-                rounded,
-                "{precision}, half {half}"
-            );
-        }
     }
 
     #[test]
