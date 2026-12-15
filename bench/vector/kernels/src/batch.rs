@@ -4,7 +4,9 @@
 //! norm. Nothing in the extension uses them.
 
 /// One SIMD width's prototypes. Slices of one call are of one
-/// length; whole vectors are summed in SIMD, the tail one by one.
+/// length; whole vectors are summed in SIMD, the tail one by one
+/// (the extension's AVX-512 kernels mask it: at a `--dim` with a
+/// tail these look a little worse than they could be).
 macro_rules! prototypes {
     (
         $name:ident, $features:literal, $lanes:literal,
@@ -48,6 +50,19 @@ macro_rules! prototypes {
                         }
                     }
                     i += LANES * U;
+                }
+                while i + LANES <= n {
+                    let x = $load(q.as_ptr().add(i));
+                    for (s, c) in acc[0].iter_mut().zip(cs) {
+                        let y = $load(c.as_ptr().add(i));
+                        *s = if L2 {
+                            let d = $sub(x, y);
+                            $fma(d, d, *s)
+                        } else {
+                            $fma(x, y, *s)
+                        };
+                    }
+                    i += LANES;
                 }
                 let mut out = [0f32; 4];
                 for (j, (o, c)) in out.iter_mut().zip(cs).enumerate()
@@ -94,6 +109,17 @@ macro_rules! prototypes {
                         s[2] = $fma(y, y, s[2]);
                     }
                     i += LANES * U;
+                }
+                while i + LANES <= n {
+                    let x = $load(a.as_ptr().add(i));
+                    let y = $load(b.as_ptr().add(i));
+                    let s = &mut acc[0];
+                    s[0] = $fma(x, y, s[0]);
+                    if AA {
+                        s[1] = $fma(x, x, s[1]);
+                    }
+                    s[2] = $fma(y, y, s[2]);
+                    i += LANES;
                 }
                 let mut v = acc[0];
                 for a in &acc[1..] {

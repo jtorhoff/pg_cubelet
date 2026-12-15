@@ -391,8 +391,9 @@ fn main() {
     prototypes(&inputs, quick);
 }
 
-/// A way to score one query against every centroid: the ranking's
-/// keys (`exact_distance`, but squared for L2), in order.
+/// A way to score one query against every centroid, in order: the
+/// squared distance for L2, the dot product (not negated) and the
+/// cosine distance.
 type Rank<'a> = Box<dyn Fn(&[f32], &mut [f32]) + 'a>;
 
 fn one_by_one<'a>(
@@ -441,7 +442,7 @@ fn cosine_of((ab, aa, bb): (f32, f32, f32)) -> f32 {
     }
 }
 
-/// One path's prototypes: (metric, what, how).
+/// One path's prototypes: (op, how, ranking).
 macro_rules! path {
     ($inputs:expr, $sq:expr, $path:ident) => {{
         let (inputs, sq): (&Inputs, &[f32]) = ($inputs, $sq);
@@ -477,7 +478,10 @@ macro_rules! path {
                 "4 at a time, dot and stored norms",
                 by_four(inputs, four, move |q| {
                     let qq = distance::dot(q, q);
-                    Box::new(move |i, v| qq + sq[i] - 2.0 * v)
+                    // Rounding can take it below 0 near a centroid.
+                    Box::new(move |i, v| {
+                        (qq + sq[i] - 2.0 * v).max(0.0)
+                    })
                 }),
             ),
             (Op::Dot, "4 at a time", by_four(inputs, four, plain)),
@@ -513,6 +517,25 @@ macro_rules! path {
     }};
 }
 
+/// `got`'s error, relative to the value (cosine: absolute).
+fn error(
+    op: Op,
+    got: f32,
+    a: &[f32],
+    b: &[f32],
+) -> f64 {
+    let want = oracle(op, a, b);
+    let scale = if op == Op::Cosine {
+        1.0
+    } else {
+        want.abs()
+    };
+    (got as f64 - want).abs() / scale
+}
+
+/// The largest difference a component of the query near a centroid.
+const NEAR: f32 = 0.01;
+
 fn prototypes(
     inputs: &Inputs,
     quick: bool,
@@ -523,12 +546,24 @@ fn prototypes(
         inputs.dim
     );
     println!(
-        "Not in the extension. `one at a time` is what a scan runs \
-         now. `worst error`: the key's largest error against an f64 \
-         oracle, relative to the key (cosine: absolute).\n"
+        "Not in the extension. `one at a time`: the extension's \
+         one-pair kernel on that path; a scan ranks its centroids so \
+         on the CPU's best path (then takes L2's square root). \
+         `error`: the largest against an f64 oracle, relative to the \
+         value (cosine: absolute). `error near`: the same for a \
+         query {NEAR} a component or less from one centroid, whose \
+         L2 from norms cancels.\n"
     );
-    println!("| path | op | how | ns | vs now | worst error |");
-    println!("|---|---|---|---|---|---|");
+    println!(
+        "| path | op | how | ns | speedup | error | error near |"
+    );
+    println!("|---|---|---|---|---|---|---|");
+    let near: Vec<f32> = inputs
+        .centroids
+        .iter()
+        .zip(&inputs.b)
+        .map(|(c, noise)| c + NEAR * noise)
+        .collect();
     let sq: Vec<f32> = inputs
         .centroids
         .chunks_exact(inputs.dim)
@@ -560,15 +595,12 @@ fn prototypes(
                 let cs = inputs.centroids.chunks_exact(inputs.dim);
                 for (&got, c) in out.iter().zip(cs) {
                     check(op, got, &inputs.a, c, how);
-                    let want = oracle(op, &inputs.a, c);
-                    let scale = if op == Op::Cosine {
-                        1.0
-                    } else {
-                        want.abs()
-                    };
-                    worst =
-                        worst.max((got as f64 - want).abs() / scale);
+                    worst = worst.max(error(op, got, &inputs.a, c));
                 }
+                rank(&near, &mut out);
+                let first = &inputs.centroids[..inputs.dim];
+                check(op, out[0], &near, first, how);
+                let worst_near = error(op, out[0], &near, first);
                 let ns = ns_per_distance(quick, CENTROIDS, || {
                     rank(black_box(&inputs.a), &mut out);
                     black_box(&out)[0]
@@ -576,7 +608,7 @@ fn prototypes(
                 let base = *base.get_or_insert(ns);
                 println!(
                     "| {} | {} | {how} | {ns:.1} | {:.2}x | \
-                     {worst:.0e} |",
+                     {worst:.0e} | {worst_near:.0e} |",
                     kernel.name(),
                     op.name(),
                     base / ns
