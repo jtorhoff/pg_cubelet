@@ -63,9 +63,13 @@ use std::borrow::Cow;
 use pgrx::prelude::*;
 
 use super::{
+    blockscan::nan_last,
     buffer::{self, Image, Index, Lock},
+    cache::Directory,
     metapage::{self, INVALID_BLOCK, MetaPage},
-    metric::{Metric, first_non_finite, normalise_into},
+    metric::{
+        Metric, exact_distance, first_non_finite, normalise_into,
+    },
     options::Precision,
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq,
@@ -86,6 +90,32 @@ fn checked_precision(
 ) -> (Precision, Precision) {
     let built = meta.precision.unwrap_or(Precision::F32);
     (built, super::options::precision(idx))
+}
+
+/// The non-empty list whose centroid is nearest to `vector` (module
+/// docs) and its head block. A NaN distance (`inf - inf` from finite
+/// inputs) wins over no number.
+fn nearest_list(
+    directory: &Directory,
+    metric: Metric,
+    vector: &[f32],
+) -> Option<(usize, pg_sys::BlockNumber)> {
+    let mut best: Option<(usize, pg_sys::BlockNumber, f32)> = None;
+    for i in 0..directory.n_entries() {
+        let head = directory.list_head(i);
+        if head == INVALID_BLOCK {
+            continue;
+        }
+        let dist = exact_distance(
+            metric.partition(),
+            vector,
+            directory.centroid(i),
+        );
+        if best.is_none_or(|(_, _, d)| nan_last(dist, d).is_lt()) {
+            best = Some((i, head, dist));
+        }
+    }
+    best.map(|(i, head, _)| (i, head))
 }
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
@@ -129,32 +159,13 @@ pub(crate) fn insert_row(
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
 
-    // Nearest centroid with a non-empty list (module docs).
     let directory = scan::cached_directory(idx, meta);
-    let mut best: Option<(usize, pg_sys::BlockNumber, f32)> = None;
-    for i in 0..directory.n_entries() {
-        let head = directory.list_head(i);
-        if head == INVALID_BLOCK {
-            continue;
-        }
-        let dist = super::metric::exact_distance(
-            meta.metric.partition(),
-            &vector,
-            directory.centroid(i),
-        );
-        // `total_cmp`: a NaN distance (Inf - Inf from finite inputs)
-        // must not win the assignment (nothing compares less than it)
-        // or panic.
-        if best.is_none_or(|(_, _, d)| {
-            dist.total_cmp(&d) == std::cmp::Ordering::Less
-        }) {
-            best = Some((i, head, dist));
-        }
-    }
     // k-means centroids come from data, so some list is non-empty;
     // a flat index's one chain always has a head; no chain is ever
     // removed. A directory with no head is a corrupt one.
-    let Some((entry, head, _)) = best else {
+    let Some((entry, head)) =
+        nearest_list(&directory, meta.metric, &vector)
+    else {
         crate::errors::corrupt!(
             idx,
             "pg_cubelet: corrupt index — no list has a head page to \
@@ -469,7 +480,36 @@ pub(crate) fn test_set_pd_lower(
 
 #[cfg(test)]
 mod tests {
-    use super::should_warn_flat_growth;
+    use super::{nearest_list, should_warn_flat_growth};
+    use crate::engine::{
+        cache::Directory, metapage::INVALID_BLOCK, metric::Metric,
+    };
+
+    /// A NaN list never wins over a number, whatever its sign (x86
+    /// arithmetic sets it, which `total_cmp` puts first), and an
+    /// empty list never wins.
+    #[test]
+    fn the_nearest_list_is_not_a_nan_or_an_empty_one() {
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            for nan in [f32::NAN, -f32::NAN] {
+                let mut directory =
+                    Directory::try_with_capacity(2, 64, 4).unwrap();
+                for (centroid, head) in [
+                    ([nan; 2], 10),
+                    ([1.0, 0.0], INVALID_BLOCK),
+                    ([-1.0, 0.0], 12),
+                    ([1.0, 0.5], 13),
+                ] {
+                    directory.push(centroid, head, |_, _| ());
+                }
+                assert_eq!(
+                    nearest_list(&directory, metric, &[1.0, 0.0]),
+                    Some((3, 13)),
+                    "{metric:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn flat_growth_warning_fires_at_2x_then_every_threshold_multiple()
