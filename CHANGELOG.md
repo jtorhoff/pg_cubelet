@@ -34,8 +34,8 @@ pg_pinecone's history.
   clustered one does, so the build's catch-up step finds the rows it already holds; its scan still reads the
   heap. A maintenance schedule moves to the index `REINDEX CONCURRENTLY` swaps in, unless the table has
   another index of the same definition; one that fails after its swap leaves the schedule on `<index>_ccold`,
-  and the worker's next round moves it to the new index and drops `<index>_ccold`. Page layout 3: indexes
-  of layout 2 need a `REINDEX`.
+  and the worker's next round moves it to the new index (and, with `auto_maintain` on, drops
+  `<index>_ccold`). Page layout 3: indexes of layout 2 need a `REINDEX`.
 - **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
   `cubelet.schedule_maintenance` once its drift reaches the threshold, without a separate opt-in; an
   unscheduled index is never rebuilt. To keep scheduled indexes reporting drift only, `ALTER SYSTEM SET
@@ -43,10 +43,11 @@ pg_pinecone's history.
 - **The worker's scheduled REINDEX is `CONCURRENTLY`**, so writes go on during it; a failed one drops the
   copy it left. `cubelet.maintain_concurrently = off` (superuser only) restores the plain, blocking
   REINDEX, which is faster and needs half the extra disk.
-- **A shutdown or `pg_terminate_backend` ends the worker's REINDEX** at once, aborting it; it used to wait
-  until the rebuild finished, minutes per million rows. With `auto_maintain` on, the next round drops the
-  invalid `<index>_ccnew` or `<index>_ccold` an interrupted or failed `REINDEX CONCURRENTLY` of a scheduled
-  index left, whoever ran it, unless an index build is running on the table.
+- **A shutdown or `pg_terminate_backend` ends the worker's REINDEX** at its next interrupt check, aborting
+  it; it used to wait until the rebuild finished. With `auto_maintain` on, the next round drops the invalid
+  `<index>_ccnew` or `<index>_ccold` an interrupted or failed `REINDEX CONCURRENTLY` of a scheduled index
+  left, whoever ran it, unless an index build is running on the table. A drop waits at most 5 s for a
+  lock, then is retried the next round.
 - **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's

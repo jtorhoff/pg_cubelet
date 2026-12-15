@@ -576,7 +576,7 @@ fn record_success(
 /// Returns how many indexes were REINDEXed.
 pub(crate) fn run_round() -> u32 {
     // Even with maintenance off: a schedule left on `_ccold` is
-    // purged once the user drops that.
+    // purged once that is dropped.
     rekey_swapped_out();
     if !auto_maintain_enabled() {
         return 0;
@@ -825,7 +825,7 @@ impl DeadCopy {
 /// definition, itself unscheduled. A rebuild a shutdown cut short
 /// leaves one, as does anyone's failed `REINDEX CONCURRENTLY`;
 /// Postgres's docs say to drop it. Skips a table with an index
-/// build running, which may be the copy's own. None while
+/// build running, which may be the copy's own. Empty while
 /// `cubelet.auto_maintain` is off.
 pub(crate) fn dead_copies() -> Vec<DeadCopy> {
     if !auto_maintain_enabled() {

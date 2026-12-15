@@ -638,8 +638,8 @@ fn pin_search_path() {
 }
 
 /// One round, `None` if the guard skipped it. Concurrent rebuilds
-/// (`cubelet.maintain_concurrently`) and the drops of dead copies
-/// run after its transaction.
+/// (`cubelet.maintain_concurrently`), then the drops of dead
+/// copies, run after its transaction.
 fn round(version_guard: &mut VersionGuard) -> Option<u32> {
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
     if !concurrently {
@@ -666,13 +666,14 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
             })
         }),
     )?;
+    let reindexed = crate::maintain::rebuild_all(due);
     crate::maintain::drop_dead_copies(dead);
-    Some(crate::maintain::rebuild_all(due))
+    Some(reindexed)
 }
 
 unsafe extern "C-unwind" {
-    /// Postgres's backend SIGTERM handler: `pg_sys::die` is pgrx's
-    /// Rust wrapper, no handler.
+    /// Postgres's backend SIGTERM handler. pgrx's `pg_sys::die`
+    /// wraps it in a Rust function, which no signal can call.
     #[link_name = "die"]
     fn backend_die(
         signal: std::ffi::c_int,
@@ -695,7 +696,7 @@ fn interruptible_round(
             Some(backend_die),
         );
     }
-    // One before the handler change set only pgrx's flag.
+    // A SIGTERM before the handler change set only pgrx's flag.
     if BackgroundWorker::sigterm_received() {
         return ControlFlow::Break(());
     }

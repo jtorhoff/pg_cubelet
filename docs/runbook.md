@@ -183,10 +183,11 @@ rebuild, room for two copies of the index while it runs, and waits for transacti
 rebuild (a long-open transaction holds it up; `pg_stat_progress_create_index` shows the phase). It
 swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
 copy it left (`<index>_ccnew`, or `<index>_ccold` if it failed after its swap) and counts as a failed
-attempt. A shutdown or `pg_terminate_backend` ends a rebuild at once; the next round drops the copy
-it left, as it does any invalid `_ccnew` or `_ccold` of a scheduled index's definition (with
-`auto_maintain` on, and no build running on the table). A manual `REINDEX INDEX CONCURRENTLY` also
-moves the schedule, except when the table has two pg_cubelet indexes of the same definition (access
+attempt. A shutdown or `pg_terminate_backend` ends a rebuild at its next interrupt check, leaving its
+copy. With `auto_maintain` on, each round then drops any invalid `_ccnew` or `_ccold` of a scheduled
+index's definition, unless an index build is running on the table; a drop waits at most 5 s for a
+transaction on the table to end, and is retried the next round. A manual `REINDEX INDEX CONCURRENTLY`
+also moves the schedule, except when the table has two pg_cubelet indexes of the same definition (access
 method, columns, operator classes, collations, ordering, options): which one the copy replaced is
 ambiguous, so the REINDEX says so in a NOTICE, the worker drops the old schedule as gone, and
 `cubelet.schedule_maintenance` sets it again.

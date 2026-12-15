@@ -888,6 +888,13 @@ fn terminated_promptly(
 ) -> bool {
     Spi::run(&format!("SELECT pg_terminate_backend({pid})"))
         .expect("terminate the worker");
+    ends_within_30s(worker)
+}
+
+/// Whether `worker` exits within 30 s.
+fn ends_within_30s(
+    worker: &pgrx::bgworkers::DynamicBackgroundWorker
+) -> bool {
     for _ in 0..3_000 {
         if worker.pid().is_err() {
             return true;
@@ -983,19 +990,22 @@ fn idle_schedule(db: &str) -> String {
     conninfo
 }
 
-/// An invalid index `name` on `ric`, of `ric_idx`'s definition
-/// with `options`.
+/// `ric_idx`'s definition, after `USING cubelet`.
+const RIC_IDX: &str =
+    "(embedding vector_l2_ops) WITH (small_n_threshold = 100)";
+
+/// An invalid cubelet index `name` on `ric`, `spec` following
+/// `USING cubelet`.
 fn invalid_index(
     conninfo: &str,
     name: &str,
-    options: &str,
+    spec: &str,
 ) {
     dblink_exec(
         conninfo,
         &format!(
-            "CREATE INDEX {name} ON ric USING cubelet (embedding \
-             vector_l2_ops) WITH ({options}); UPDATE pg_index SET \
-             indisvalid = FALSE WHERE indexrelid = \
+            "CREATE INDEX {name} ON ric USING cubelet {spec}; UPDATE \
+             pg_index SET indisvalid = FALSE WHERE indexrelid = \
              '{name}'::REGCLASS"
         ),
     );
@@ -1025,15 +1035,19 @@ fn existing(
 fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     let db = "cubelet_worker_dead";
     let conninfo = idle_schedule(db);
-    let same = "small_n_threshold = 100";
-    invalid_index(&conninfo, "ric_idx_ccnew", same);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
     invalid_index(
         &conninfo,
         "ric_idx_ccnew1",
-        "small_n_threshold = 50",
+        "(embedding vector_l2_ops) WITH (small_n_threshold = 50)",
     );
-    invalid_index(&conninfo, "ric_other_ccnew", same);
-    invalid_index(&conninfo, "ric_idx_ccold", same);
+    invalid_index(
+        &conninfo,
+        "ric_idx_ccnew3",
+        "(embedding vector_ip_ops) WITH (small_n_threshold = 100)",
+    );
+    invalid_index(&conninfo, "ric_other_ccnew", RIC_IDX);
+    invalid_index(&conninfo, "ric_idx_ccold", RIC_IDX);
     dblink_exec(
         &conninfo,
         "DO $d$ BEGIN PERFORM \
@@ -1048,6 +1062,7 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
         "ric_idx_ccnew",
         "ric_idx_ccnew1",
         "ric_idx_ccnew2",
+        "ric_idx_ccnew3",
         "ric_idx_ccold",
         "ric_other_ccnew",
     ];
@@ -1077,10 +1092,11 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!(
         existing(&conninfo, &all),
-        "ric_idx_ccnew1,ric_idx_ccnew2,ric_idx_ccold,ric_other_ccnew",
+        "ric_idx_ccnew1,ric_idx_ccnew2,ric_idx_ccnew3,ric_idx_ccold,\
+         ric_other_ccnew",
         "only the dead copy of ric_idx's definition dropped: not one \
-         of other options, a valid one, a scheduled one or one of \
-         another name"
+         of other options or operator class, a valid one, a \
+         scheduled one or one of another name"
     );
     drop_scratch(db);
 }
@@ -1091,11 +1107,7 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
 fn a_round_spares_a_copy_while_its_toast_table_builds() {
     let db = "cubelet_worker_toast";
     let conninfo = idle_schedule(db);
-    invalid_index(
-        &conninfo,
-        "ric_idx_ccnew",
-        "small_n_threshold = 100",
-    );
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
     let toast_index = Spi::get_one::<String>(&format!(
         "SELECT v FROM dblink('{conninfo}', $q$SELECT \
          indexrelid::REGCLASS::TEXT FROM pg_index WHERE indrelid = \
@@ -1123,6 +1135,59 @@ fn a_round_spares_a_copy_while_its_toast_table_builds() {
     )
     .expect("the TOAST REINDEX ended");
     assert_eq!(kept, "ric_idx_ccnew", "kept during the build");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(invalid_indexes(&conninfo), 0, "then dropped");
+    drop_scratch(db);
+}
+
+#[pg_test]
+fn a_round_drops_the_clipped_dead_copy_of_a_long_name() {
+    let db = "cubelet_worker_clip";
+    let conninfo = idle_schedule(db);
+    let long = format!("ric_idx_{}", "x".repeat(55));
+    assert_eq!(long.len(), 63, "premise: the longest name");
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "CREATE INDEX {long} ON ric USING cubelet {RIC_IDX}; DO \
+             $d$ BEGIN PERFORM \
+             cubelet.schedule_maintenance('{long}', 1.0); END $d$"
+        ),
+    );
+    // Postgres clips the base to fit the suffix in 63 bytes.
+    let clipped = format!("{}_ccnew", &long[..57]);
+    let other = format!("ric_idy_{}_ccnew", "x".repeat(49));
+    invalid_index(&conninfo, &clipped, RIC_IDX);
+    invalid_index(&conninfo, &other, RIC_IDX);
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        existing(&conninfo, &[&clipped, &other]),
+        other,
+        "the clipped copy dropped, not a long name of another base"
+    );
+    drop_scratch(db);
+}
+
+#[pg_test]
+fn a_round_retries_a_drop_that_waits_too_long() {
+    let db = "cubelet_worker_slow";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    // A reader the drop waits out.
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
+    );
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
+    let kept = existing(&conninfo, &["ric_idx_ccnew"]);
+    release();
+    assert!(ended, "the round waited out the reader");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(kept, "ric_idx_ccnew", "the drop gave up");
 
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");
