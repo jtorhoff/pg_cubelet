@@ -5,21 +5,20 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
-- **`precision` reloption.** `WITH (precision = f16)` or `f8unit` holds the build's copy of each row as halves
-  or one byte a component (an 8-bit UNORM over [-1, 1], for normalized vectors), in memory, in the temporary
-  file and in the k-means sample: 900 bytes a row at 768-d with `f8unit`, against 3,204. The table and the
-  rescore keep the exact vectors, and calibration ranks its truth on them (the rounded copy only picks the
-  candidates); measured recall is within 0.01 of an `f32` build's. At the build and at inserts `f8unit`
-  refuses a row that is not a unit vector, and `f16` a component past ±65504 (22003); a dead version the
-  build still indexes is clipped instead. Inserts are checked against the stricter of the built precision and
-  the current reloption, so a pending `REINDEX` meets no row inserted since that it would refuse. The metapage
-  records the precision (an unknown byte is a corrupt index), and `cubelet.index_calibration` shows it in a new
-  `build_precision` column.
-  A rounded build's calibration says when it falls back, in a NOTICE (a WARNING from the `auto_maintain` worker):
-  `not calibrated: N of M sampled rows are live`, when the index takes the uncalibrated defaults; dead rows it
-  left out, when recall may be below the calibrated figure; and `calibration reads all N rows by TID`, slower,
-  before it starts. `cubelet.index_calibration` keeps the first two in a new `calib_fallback` column
-  (`too_few_live`, `dead_rows`), and `cubelet.doctor()` warns of the first in a new `calibration` row.
+- **`precision` reloption.** `WITH (precision = f16)` or `f8unit` holds the build's k-means sample as halves
+  or one byte a component (an 8-bit UNORM over [-1, 1], for normalized vectors), so a small
+  `maintenance_work_mem` trains on more rows. The codes, the rescore and calibration read the table's exact
+  vectors. At the build and at inserts `f8unit` refuses a row that is not a unit vector, and `f16` a
+  component past ±65504 (22003); a dead version the build still indexes is taken as it is. Inserts are
+  checked against the stricter of the built precision and the current reloption, so a pending `REINDEX` meets
+  no row inserted since that it would refuse. The metapage records the precision (an unknown byte is a
+  corrupt index), and `cubelet.index_calibration` shows it in a new `build_precision` column.
+- **A build with fewer than 500 live rows says it did not calibrate**, in a NOTICE (a WARNING from the
+  `auto_maintain` worker): `not calibrated: N of the table's M rows are live`, with the VACUUM and REINDEX
+  that calibrate. `cubelet.index_calibration` keeps it in a new `calib_fallback` column (`too_few_live`), and
+  `cubelet.doctor()` warns of it in a new `calibration` row. Dead rows (updated or deleted, not yet
+  vacuumed) stay indexed; calibration ranks them as candidates, as a scan does, but never as queries or true
+  neighbours.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
   k-means' assignment and the `f16` (`halfvec` rows and `precision = f16`) and `f8unit` conversions, and on
   x86_64 the CPU features the build assumes and those the paths check at runtime. It warns when a path fails
@@ -62,12 +61,10 @@ pg_pinecone's history.
   lock, then is retried the next round.
 - **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
-- **Calibration no longer copies the codes.** It held each one twice: 112 bytes a row at 768-d on top of the
-  132 a spilled build keeps (11.2 GB at 100M rows). Same defaults, same index.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
   `halfvec` (0.7.0 on), and `cubelet.create_index` picks them for a `halfvec` column. The index is the one a
-  `vector` column of the same values gets; the build holds the halves, and its k-means sample, at 2 bytes a
-  component (1.7 GB a million rows at 768-d, against 3.2 GB), and the planner prices its heap fetches as
+  `vector` column of the same values gets; the build holds its k-means sample at 2 bytes a component, and
+  the planner prices its heap fetches as
   inline up to 1,000 dimensions, where a `halfvec` stays out of TOAST. `ALTER EXTENSION vector UPDATE` to
   0.7.0 adds the opclasses; `cubelet.doctor()` warns when pgvector has `halfvec` but they are missing: run
   `SELECT cubelet._install_opclasses()`.
@@ -162,18 +159,18 @@ pg_pinecone's history.
 - **`cubelet.index_drift` and `index_calibration` name a table dropped mid-call.** They raised Postgres's
   `relation with OID N does not exist`; it is now `42P01` naming the index, with a hint to check it.
 - **A build logs its phases at `DEBUG1`.** With `client_min_messages = debug1`, `CREATE INDEX` and `REINDEX`
-  print one line with each phase's wall time (scan, k-means, assign, calibrate, write; a flat index: scan,
-  write) and, on Linux, the backend's `RssAnon` at its end and its peak, to size build memory. Nothing new at the default
-  level.
-- **A build spills its vectors to disk before it runs out of memory.** It holds every row until its pages
-  are written (3.2 GB a million rows at 768-d); once that passes half the memory available to Postgres
-  beyond `shared_buffers` (physical memory, or the cgroup v1 or v2 limit if lower), or `maintenance_work_mem`
-  if larger but never more than what `shared_buffers` leaves, it moves the vectors to a temporary file and
-  keeps the rest (132 MB a million rows at 768-d), for the same index. If that passes too, it prints a
-  NOTICE. Linux only. A build within the budget is unchanged. A file `temp_file_limit` cannot hold (by the
-  planner's estimate of the table's rows, capped by the table's heap and TOAST size: the estimate of a table
-  never analyzed runs many times high) is not tried: the build keeps its rows as before, and its NOTICE
-  names the setting; a spill the limit or a full disk stops anyway is `53400` or `53100` with a hint.
+  print one line with each phase's wall time (count, sample, k-means, scan, write, calibrate; a flat index:
+  count, scan, write) and, on Linux, the backend's `RssAnon` at its end and its peak. A second line says
+  whether the build's sort fit in memory or how many kB it wrote to disk. Nothing new at the default level.
+- **A build stays within `maintenance_work_mem`, at most 4 GB.** It used to hold every row until its pages
+  were written (3.2 GB a million rows at 768-d). Now it counts the table, trains k-means on a sample, then
+  encodes the rows in batches into Postgres's external sort, which runs to temporary files past its memory
+  (`temp_tablespaces`; about 126 bytes a row at 768 dimensions, 21 more with a filter column), and writes
+  the lists from the sort. Calibration reads the lists it wrote. A table that fits half the memory is read
+  once and held. If the full k-means sample (100,000 rows) does not fit, k-means trains on fewer, never fewer
+  than 10 a list, and a NOTICE names the `maintenance_work_mem` that fits it. A sort `temp_file_limit` or a
+  full disk stops is `53400` or `53100` with a hint. The same seed, table and `maintenance_work_mem` give the
+  same index at any `build_parallelism`.
 
 ## 0.13.0 — 2026-11-16
 

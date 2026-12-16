@@ -100,7 +100,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 -- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count | build_precision | calib_fallback
 ```
 
-- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` means the build measured nothing (a table under 500 rows, a flat index, which scans exactly and shows `NULL`s, or a rounded build, `f8unit` or `f16` on a `vector` column, that met too few live rows: `calib_fallback = too_few_live`, fixed by `VACUUM` and `REINDEX`): the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows.
+- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` means the build measured nothing (a table under 500 rows, a flat index, which scans exactly and shows `NULL`s, or a table of fewer than 500 live rows: `calib_fallback = too_few_live`, fixed by `VACUUM` and `REINDEX`): the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows.
 - `calib_reached = f` means no pair on the grid reached the target (the NOTICE said so) and the cheapest pair near the best recall was kept, which on data with no cluster structure can be a near-exhaustive scan. Lower `target_recall` to trade recall for speed, unset a `rescore_multiplier` that pins the pool too low, or raise `n_lists`.
 - By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET cubelet.am_enabled = off`), sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
 - A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `cubelet.iterative_scan = auto`, up to `cubelet.max_scan_tuples` rescored rows: watch `capped` in `cubelet.last_scan_stats()`; `SET cubelet.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `cubelet.scan_prune`, is `auto`'s first batch only).
@@ -246,13 +246,14 @@ reschedule. Background re-cluster below the full-rebuild threshold stays evidenc
 benchmark found zero recall drift over several cycles, so nothing here tries to recluster
 preemptively — REINDEX past the threshold is the only rebuild path.
 
-**Build-path memory.** `ambuild`/a maintenance `REINDEX` buffers every collected row's vector in
-RAM (roughly 3.2KB/row at 768 dimensions, the raw `f32` vector plus per-row overhead) until that
-passes its memory budget ([reference](reference.md)), then moves the vectors to a temporary file
-and keeps about 132 bytes/row. Give `temp_tablespaces` room for `4 x dimensions` bytes a row, and
-`temp_file_limit` too if set. A `temp_file_limit` too small for the file keeps the rows in memory, with a
-NOTICE. The budget is Linux-only: elsewhere nothing spills, and an allocation
-failure crashes the backend running the build, not just the statement.
+**Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `maintenance_work_mem`,
+capped at 4 GB ([reference](reference.md)): it encodes the rows into Postgres's external sort,
+which writes runs to temporary files past that. Give `temp_tablespaces` room for about 126 bytes a
+row at 768 dimensions (21 more with a filter column), and `temp_file_limit` too if set. Below about
+350 MB at 768 dimensions (the full k-means sample, 100,000 rows), k-means trains on fewer rows and
+a NOTICE names the setting that fits it; a build on 100M rows still holds about 350 MB however
+small the setting. The worker's REINDEX takes the `maintenance_work_mem` it runs with: `ALTER
+SYSTEM` or `ALTER DATABASE .. SET` it for the worker.
 
 **The filtered probe-fraction ramp, and its limits.** A filtered scan in mode H
 automatically probes more IVF lists than an unfiltered one — `min(0.5, 4x the unfiltered
