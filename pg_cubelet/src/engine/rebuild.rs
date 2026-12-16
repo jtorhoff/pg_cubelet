@@ -153,5 +153,12 @@ mod tests {
         assert_eq!(pick(&cut, &[&long, &other]), Some(long.clone()));
         let twin = format!("{}y", &long[..62]);
         assert_eq!(pick(&cut, &[&long, &twin]), None);
+        // Cut between characters, short of 63 bytes.
+        for (letter, kept) in [("\u{e9}", 28), ("\u{1f600}", 14)] {
+            let wide = letter.repeat(63 / letter.len());
+            let cut = format!("{}_ccnew", letter.repeat(kept));
+            assert!((60..63).contains(&cut.len()), "{}", cut.len());
+            assert_eq!(pick(&cut, &[&wide, "a"]), Some(wide.clone()));
+        }
     }
 }

@@ -5,10 +5,9 @@ index maintenance, and upgrades.
 
 ## Start here: `cubelet.doctor()`
 
-`cubelet.doctor()` walks a new install or a broken one in one call: one row per check (library and
-catalog version, `shared_preload_libraries`, pgvector, the operator classes, indexes this build cannot
-serve or dead rows left uncalibrated, the worker, parked maintenance schedules), each `ok`, `warn` or `fail` with a `hint`. It makes no
-network request.
+`cubelet.doctor()` walks a new install or a broken one in one call: one row per
+[check](reference.md#cubeletdoctor), each `ok`, `warn` or `fail` with a `hint`. It makes no network
+request.
 
 ```sql
 SELECT check_name, status, detail, hint FROM cubelet.doctor() WHERE status <> 'ok';

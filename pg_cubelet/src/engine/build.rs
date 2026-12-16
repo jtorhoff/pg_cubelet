@@ -567,8 +567,9 @@ impl calibrate::ExactRows for TableRows<'_> {
 }
 
 /// Says that a rounded build's calibration fell back: a NOTICE to a
-/// client, a WARNING in the `auto_maintain` worker, where the
-/// default `log_min_messages` drops a NOTICE and no client sees it.
+/// client, a WARNING in any other backend (the `auto_maintain`
+/// worker): no client sees a NOTICE there, and the default
+/// `log_min_messages` drops it.
 fn report_fallback(
     message: String,
     hint: String,
@@ -1575,6 +1576,18 @@ pub(crate) fn test_overwrite_directory_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a precision smaller than the one held is suggested.
+    #[test]
+    fn smaller_rows_names_only_smaller_precisions() {
+        let names = |bytes| {
+            let hint = smaller_rows(bytes);
+            (hint.contains("f16"), hint.contains("f8unit"))
+        };
+        assert_eq!(names(4), (true, true));
+        assert_eq!(names(2), (false, true));
+        assert_eq!(names(1), (false, false));
+    }
 
     /// The hint waits for COMMIT inside a transaction block, and
     /// only for older transactions outside one.

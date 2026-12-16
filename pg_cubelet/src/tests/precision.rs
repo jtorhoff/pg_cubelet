@@ -823,7 +823,11 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
     let (status, detail, _) =
         doctor_check(&doctor_rows(), "calibration");
     run_sql("RESET ROLE");
-    assert_eq!(status, "ok", "{detail}");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(
+        detail.starts_with("not checked, no SELECT on the table: "),
+        "{detail}"
+    );
     run_sql(
         "ALTER INDEX precision_worker_dead_idx SET (precision = \
          f32); REINDEX INDEX precision_worker_dead_idx",

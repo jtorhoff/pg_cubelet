@@ -461,27 +461,60 @@ fn a_concurrent_builds_precision_hint_names_the_index() {
         &conninfo,
         "UPDATE cic_late SET embedding = l2_normalize(embedding)",
     );
-    Spi::run(&format!("SELECT dblink_connect('cic', '{conninfo}')"))
+    // `build`, refusing a row of `batch` inserted during it.
+    let late = |build: &str, batch: i64| {
+        Spi::run(&format!(
+            "SELECT dblink_connect('cic', '{conninfo}')"
+        ))
         .expect("connect the builder");
-    Spi::run(
-        "SELECT dblink_send_query('cic', 'CREATE INDEX CONCURRENTLY \
-         cic_late_idx ON cic_late USING cubelet (embedding \
-         vector_l2_ops) WITH (precision = f8unit, small_n_threshold \
-         = 100)')",
-    )
-    .expect("start the build");
-    wait_for_build(
+        Spi::run(&format!(
+            "SELECT dblink_send_query('cic', $q${build}$q$)"
+        ))
+        .expect("start the build");
+        wait_for_build(
+            &conninfo,
+            "phase NOT IN ('initializing', 'waiting for writers \
+             before build')",
+        );
+        dblink_exec(
+            &conninfo,
+            &insert_batch_sql("cic_late", 20_000, batch),
+        );
+        let error = sql_error(
+            "SELECT r FROM dblink_get_result('cic') AS t(r TEXT)",
+        );
+        Spi::run("SELECT dblink_disconnect('cic')")
+            .expect("disconnect");
+        assert_sql_error(
+            &error,
+            "22003",
+            &["the vector at heap tuple"],
+        );
+        assert_sql_hint(
+            &error,
+            "UPDATE .. SET .. = l2_normalize(..)",
+        );
+        error
+    };
+    let create = "CREATE INDEX CONCURRENTLY cic_late_idx ON cic_late \
+                  USING cubelet (embedding vector_l2_ops) WITH \
+                  (precision = f8unit, small_n_threshold = 100)";
+    late(create, 0);
+    // Failed in its scan, the index takes no inserts, so it lets a
+    // late row in during the REINDEX too.
+    dblink_exec(&conninfo, "DROP INDEX cic_late_idx");
+    failed(create);
+    dblink_exec(
         &conninfo,
-        "phase NOT IN ('initializing', 'waiting for writers before \
-         build')",
+        "UPDATE cic_late SET embedding = l2_normalize(embedding)",
     );
-    dblink_exec(&conninfo, &insert_batch_sql("cic_late", 20_000, 0));
-    let error = sql_error(
-        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT)",
+    let error = late("REINDEX INDEX CONCURRENTLY cic_late_idx", 1);
+    assert_sql_hint(
+        &error,
+        "DROP INDEX CONCURRENTLY IF EXISTS \
+         public.cic_late_idx_ccnew; ALTER INDEX public.cic_late_idx \
+         SET (precision = f16)",
     );
-    Spi::run("SELECT dblink_disconnect('cic')").expect("disconnect");
-    assert_sql_error(&error, "22003", &["the vector at heap tuple"]);
-    assert_sql_hint(&error, "UPDATE .. SET .. = l2_normalize(..)");
     dblink_exec(
         &dblink_conninfo(),
         &format!("DROP DATABASE {db} WITH (FORCE)"),

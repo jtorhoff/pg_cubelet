@@ -759,9 +759,11 @@ struct Indexes {
     /// unknown layout tag): offline until REINDEX.
     unreadable: Vec<String>,
     /// Clustered, on the uncalibrated defaults: its last build
-    /// found too few live rows. Only of tables the caller may
-    /// `SELECT` from.
+    /// found too few live rows.
     uncalibrated: Vec<String>,
+    /// Not checked for that: the caller may not `SELECT` from the
+    /// table.
+    calibration_unseen: Vec<String>,
     busy: Vec<String>,
 }
 
@@ -836,10 +838,11 @@ impl Indexes {
             let peeked = metapage::peek(open.index());
             let readable = metapage::describe_format(peeked).1;
             // As `index_calibration`, which says the same, asks.
-            let uncalibrated = crate::catalog::has_select_privilege(
+            let may_read = crate::catalog::has_select_privilege(
                 open.index().table_oid(),
-            ) == Some(true)
-                && metapage::peek_too_few_live(open.index());
+            ) == Some(true);
+            let uncalibrated =
+                may_read && metapage::peek_too_few_live(open.index());
             drop(open);
             indexes.total += 1;
             if peeked.is_some_and(|stored| stored.is_older()) {
@@ -848,6 +851,8 @@ impl Indexes {
                 indexes.unreadable.push(name)
             } else if uncalibrated {
                 indexes.uncalibrated.push(name)
+            } else if !may_read {
+                indexes.calibration_unseen.push(name)
             }
         }
         indexes
@@ -907,22 +912,36 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
 /// defaults. One calibrated with dead rows left out is fine once
 /// they are vacuumed, but keeps that record until a REINDEX.
 fn calibration_check(indexes: &Indexes) -> DoctorRow {
-    if indexes.uncalibrated.is_empty() {
+    let mut detail = Vec::new();
+    let mut hint = Vec::new();
+    if !indexes.uncalibrated.is_empty() {
+        detail.push(format!(
+            "on the uncalibrated defaults, too few sampled rows were \
+             live at the last build: {}",
+            indexes.uncalibrated.join(", ")
+        ));
+        hint.push(
+            "VACUUM each one's table once older transactions end, \
+             then REINDEX INDEX CONCURRENTLY it",
+        );
+    }
+    if !indexes.calibration_unseen.is_empty() {
+        detail.push(format!(
+            "not checked, no SELECT on the table: {}",
+            indexes.calibration_unseen.join(", ")
+        ));
+        hint.push(
+            "run cubelet.doctor() as a role that can SELECT from the \
+             unchecked ones' tables",
+        );
+    }
+    if detail.is_empty() {
         return ok(
             "calibration",
             "no index was left uncalibrated by dead rows",
         );
     }
-    warn(
-        "calibration",
-        format!(
-            "on the uncalibrated defaults, too few sampled rows were \
-             live at the last build: {}",
-            indexes.uncalibrated.join(", ")
-        ),
-        "VACUUM each one's table once older transactions end, then \
-         REINDEX INDEX CONCURRENTLY it",
-    )
+    warn("calibration", detail.join("; "), &hint.join("; "))
 }
 
 /// The worker runs scheduled maintenance only, so a stopped launcher
@@ -1678,6 +1697,13 @@ mod tests {
     fn an_index_dead_rows_left_uncalibrated_warns() {
         let row = calibration_check(&Indexes::default());
         assert_eq!(status_of(&row), "ok");
+        let unseen = calibration_check(&Indexes {
+            calibration_unseen: vec!["public.b".into()],
+            ..Indexes::default()
+        });
+        assert_eq!(status_of(&unseen), "warn");
+        assert!(unseen.2.contains("not checked"), "{unseen:?}");
+        assert!(unseen.2.contains("public.b"), "{unseen:?}");
         let row = calibration_check(&Indexes {
             uncalibrated: vec!["public.a".into()],
             ..Indexes::default()
@@ -1689,6 +1715,16 @@ mod tests {
             hint.contains("VACUUM")
                 && hint.contains("REINDEX INDEX CONCURRENTLY"),
             "{hint}"
+        );
+        let both = calibration_check(&Indexes {
+            uncalibrated: vec!["public.a".into()],
+            calibration_unseen: vec!["public.b".into()],
+            ..Indexes::default()
+        });
+        assert!(
+            both.2.contains("last build: public.a; not checked")
+                && both.2.ends_with(": public.b"),
+            "{both:?}"
         );
     }
 
