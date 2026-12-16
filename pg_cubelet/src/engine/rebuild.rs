@@ -174,7 +174,15 @@ mod tests {
         assert_eq!(pick("a_idx", &["a"]), None);
         assert!(is_repack_name("a_repacknew1", "a"));
         assert!(!is_repack_name("a_repacknew", "b"));
+        assert!(!is_repack_name("a_repacknewer", "a"));
+        assert!(!is_repack_name("a", "a"));
+        assert!(is_repack_name(
+            "a_repacknew_repacknew",
+            "a_repacknew"
+        ));
         let long = "x".repeat(63);
+        let cut = format!("{}_repacknew", &long[..53]);
+        assert!(is_repack_name(&cut, &long));
         let cut = format!("{}_ccnew", &long[..57]);
         assert_eq!(pick(&cut, &[&long, "a"]), Some(long.clone()));
         let other = format!("{}_ccold", &long[..57]);

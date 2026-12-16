@@ -570,11 +570,18 @@ fn a_copys_calibration_hint_names_the_index() {
 #[pg_test]
 fn a_repack_copys_hints_name_the_index() {
     install_am_opclasses();
+    run_sql(
+        "CREATE SCHEMA \"Re Pack\"; SET search_path = \"Re Pack\", \
+         public",
+    );
     unit_table("repacked", 16, 1_000);
+    // The first one's name begins the second's, as default names do.
     run_sql(
         "INSERT INTO repacked SELECT 5000, array_fill(1e-9::REAL, \
          ARRAY[16])::VECTOR(16); CREATE INDEX repacked_idx ON \
-         repacked USING cubelet (embedding vector_cosine_ops)",
+         repacked USING cubelet (embedding vector_cosine_ops); \
+         CREATE INDEX repacked_idx1 ON repacked USING cubelet \
+         (embedding vector_cosine_ops)",
     );
     let oid = Spi::get_one::<pg_sys::Oid>(
         "SELECT 'repacked'::REGCLASS::OID",
@@ -582,87 +589,148 @@ fn a_repack_copys_hints_name_the_index() {
     .expect("the table's oid")
     .unwrap()
     .to_u32();
-    let with_copy = |table: &str, precision: &str| {
-        format!(
+    let transient = format!("pg_temp_{oid}");
+    let copy_table = |table: &str| {
+        run_sql(&format!(
             "CREATE TABLE {table} AS TABLE repacked; ALTER TABLE \
-             {table} ADD PRIMARY KEY (id); CREATE INDEX \
-             repacked_idx_repacknew ON {table} USING cubelet \
+             {table} ADD PRIMARY KEY (id)"
+        ))
+    };
+    let copy_index = |index: &str, table: &str, precision: &str| {
+        format!(
+            "CREATE INDEX {index} ON {table} USING cubelet \
              (embedding vector_cosine_ops) WITH (precision = \
              {precision}, small_n_threshold = 100)"
         )
     };
-    let transient = format!("pg_temp_{oid}");
-    let by_tid = |table: &str| {
-        let (_, reports) =
-            capture_reports(|| run_sql(&with_copy(table, "f16")));
-        run_sql(&format!("DROP TABLE {table}"));
+    // The hint of the report containing `part`.
+    let hint_of = |sql: &str, part: &str| {
+        let (_, reports) = capture_reports(|| run_sql(sql));
         reports
             .iter()
-            .find(|r| r.message.contains("by TID"))
-            .unwrap_or_else(|| panic!("{table}: {reports:?}"))
+            .find(|r| r.message.contains(part))
+            .unwrap_or_else(|| panic!("{sql}: {reports:?}"))
             .hint
             .clone()
     };
-    let hint = by_tid(&transient);
+    let rebuild = |index: &str, precision: &str| {
+        format!(
+            "ALTER INDEX \"Re Pack\".{index} SET (precision = \
+             {precision}); REINDEX INDEX CONCURRENTLY \"Re \
+             Pack\".{index}"
+        )
+    };
+
+    copy_table(&transient);
+    for index in ["repacked_idx", "repacked_idx1"] {
+        let copy = format!("{index}_repacknew");
+        // A refusal names no CREATE INDEX on the transient table.
+        let error =
+            sql_error(&copy_index(&copy, &transient, "f8unit"));
+        assert_sql_error(
+            &error,
+            "22003",
+            &["the vector at heap tuple"],
+        );
+        assert_sql_hint(
+            &error,
+            &format!("or {}", rebuild(index, "f16")),
+        );
+        let hint =
+            hint_of(&copy_index(&copy, &transient, "f16"), "by TID");
+        assert!(hint.ends_with(&rebuild(index, "f32")), "{hint}");
+    }
+    // With every copy there, REPACK replays the changes made
+    // meanwhile. The first copy refuses, then the second.
+    let replay = format!(
+        "INSERT INTO {transient} VALUES (6000, array_fill(1e6::REAL, \
+         ARRAY[16])::VECTOR(16))"
+    );
+    for index in ["repacked_idx", "repacked_idx1"] {
+        let error = sql_error(&replay);
+        assert_sql_error(
+            &error,
+            "22003",
+            &["a vector written during the REPACK"],
+        );
+        assert_eq!(
+            error.hint.as_deref(),
+            Some(rebuild(index, "f32").as_str())
+        );
+        // The next copy's turn, this one's place kept.
+        run_sql(&format!(
+            "ALTER INDEX {index}_repacknew RESET (precision); \
+             DELETE FROM {transient} WHERE id = 5000; REINDEX INDEX \
+             {index}_repacknew"
+        ));
+    }
+    run_sql(&replay);
+    run_sql(&format!("DROP TABLE {transient}"));
+
+    // Dead rows: their VACUUM and REINDEX too.
+    copy_table(&transient);
+    run_sql(&format!(
+        "DELETE FROM {transient} WHERE id = 5000; UPDATE {transient} \
+         SET id = id + 1000000 WHERE id % 10 < 4"
+    ));
+    let hint = hint_of(
+        &copy_index("repacked_idx_repacknew", &transient, "f16"),
+        "dead rows",
+    );
     assert!(
         hint.ends_with(
-            ": ALTER INDEX public.repacked_idx SET (precision = \
-             f32); REINDEX INDEX CONCURRENTLY public.repacked_idx"
+            "VACUUM \"Re Pack\".repacked; REINDEX INDEX CONCURRENTLY \
+             \"Re Pack\".repacked_idx"
         ),
         "{hint}"
-    );
-    // A table only named like one is the user's own.
-    let hint = by_tid("pg_temp_1");
-    assert!(
-        hint.ends_with("REINDEX INDEX public.repacked_idx_repacknew"),
-        "{hint}"
-    );
-    // A refusal names no CREATE INDEX on the transient table.
-    let error = sql_error(&with_copy(&transient, "f8unit"));
-    assert_sql_error(&error, "22003", &["the vector at heap tuple"]);
-    assert_sql_hint(
-        &error,
-        "or ALTER INDEX public.repacked_idx SET (precision = f16); \
-         REINDEX INDEX CONCURRENTLY public.repacked_idx",
-    );
-    // So do the dead rows' VACUUM and REINDEX.
-    run_sql("DELETE FROM repacked WHERE id = 5000");
-    let (_, reports) = capture_reports(|| {
-        run_sql(&format!(
-            "CREATE TABLE {transient} AS TABLE repacked; UPDATE \
-             {transient} SET id = id + 1000000 WHERE id % 10 < 4; \
-             ALTER TABLE {transient} ADD PRIMARY KEY (id); \
-             CREATE INDEX repacked_idx_repacknew ON {transient} \
-             USING cubelet (embedding vector_cosine_ops) WITH \
-             (precision = f16, small_n_threshold = 100)"
-        ));
-    });
-    let dead = reports
-        .iter()
-        .find(|r| r.message.contains("dead rows"))
-        .unwrap_or_else(|| panic!("{reports:?}"));
-    assert!(
-        dead.hint.ends_with(
-            "VACUUM public.repacked; REINDEX INDEX CONCURRENTLY \
-             public.repacked_idx"
-        ),
-        "{dead:?}"
     );
     run_sql(&format!("DROP TABLE {transient}"));
 
-    // A table dropped in this transaction is still locked by it.
+    // An index not named after the one at its place, or past the
+    // original's last, is no copy of one: it keeps its own name.
+    copy_table(&transient);
+    for own in ["other_repacknew", "repacked_idx2", "past_repacknew"]
+    {
+        let hint =
+            hint_of(&copy_index(own, &transient, "f16"), "by TID");
+        assert!(
+            hint.ends_with(&rebuild(own, "f32")),
+            "{own}: {hint}"
+        );
+    }
+    run_sql(&format!("DROP TABLE {transient}"));
+
+    // A table only named like REPACK's is the user's own: `<oid>` is
+    // no relation, or one this backend has no such lock on (pg_am).
+    for table in ["pg_temp_1", "pg_temp_2601"] {
+        copy_table(table);
+        let hint = hint_of(
+            &copy_index("repacked_idx_repacknew", table, "f16"),
+            "by TID",
+        );
+        assert!(
+            hint.ends_with(
+                "REINDEX INDEX \"Re Pack\".repacked_idx_repacknew"
+            ),
+            "{table}: {hint}"
+        );
+        run_sql(&format!("DROP TABLE {table}"));
+    }
+    // Or one dropped in this transaction, which still locks it.
     run_sql("DROP TABLE repacked");
     run_sql(&format!(
         "CREATE TABLE {transient} (id BIGINT, embedding VECTOR(16)); \
          INSERT INTO {transient} SELECT 1, array_fill(1::REAL, \
          ARRAY[16])::VECTOR(16)"
     ));
-    let error = sql_error(&format!(
-        "CREATE INDEX gone_repacknew ON {transient} USING cubelet \
-         (embedding vector_cosine_ops) WITH (precision = f8unit)"
+    let error = sql_error(&copy_index(
+        "gone_repacknew",
+        &transient,
+        "f8unit",
     ));
     assert_sql_error(&error, "22003", &["the vector at heap tuple"]);
     assert_sql_hint(&error, "CREATE INDEX gone_repacknew");
+    run_sql("RESET search_path");
 }
 
 /// `REINDEX CONCURRENTLY` swaps in a copy under a new oid: the

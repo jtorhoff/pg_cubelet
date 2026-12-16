@@ -62,7 +62,9 @@ pub(crate) enum Precision {
 /// The row [`Precision::check_row`] refuses.
 #[derive(Clone, Copy)]
 pub(crate) enum CheckedRow {
-    /// A statement's: it is not stored if refused.
+    /// A statement's: it is not stored if refused. Also one REPACK
+    /// replays into its copy ([`Index::is_repack_copy`]), whose
+    /// statement has committed.
     Inserted,
     /// One a build found in the table, at this heap tuple: in its
     /// scan, or after it for a concurrent build.
@@ -185,7 +187,15 @@ impl Precision {
             Precision::F8Unit => "[-1, 1]",
             _ => "+-65504",
         };
+        let stored = "store normalized vectors (UPDATE .. SET .. = \
+                      l2_normalize(..)), or ";
         let (what, normalize) = match row {
+            // REPACK's replay: the statement has committed, and this
+            // tuple goes with the transient table.
+            CheckedRow::Inserted if index.is_repack_copy() => (
+                "a vector written during the REPACK".to_string(),
+                stored,
+            ),
             CheckedRow::Inserted => (
                 "the inserted vector".to_string(),
                 "write l2_normalize(..) of the vector instead, or ",
@@ -194,8 +204,7 @@ impl Precision {
                 format!(
                     "the vector at heap tuple ({block},{offset})"
                 ),
-                "store normalized vectors (UPDATE .. SET .. = \
-                 l2_normalize(..)), or ",
+                stored,
             ),
         };
         let normalize = if self == Precision::F8Unit {

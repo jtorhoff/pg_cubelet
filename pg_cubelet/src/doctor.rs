@@ -843,7 +843,7 @@ impl Indexes {
             };
             let peeked = metapage::peek(open.index());
             let readable = metapage::describe_format(peeked).1;
-            // As `index_calibration`, which says the same, asks.
+            // The check `index_calibration` makes.
             let may_read = crate::catalog::has_select_privilege(
                 open.index().table_oid(),
             ) == Some(true);

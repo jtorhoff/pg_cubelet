@@ -147,12 +147,10 @@ impl<'rel> Index<'rel> {
         })
     }
 
-    /// The table the user knows: the index's own, or the one that a
-    /// `REPACK (CONCURRENTLY)` copies, when the index is of its
-    /// transient table, `pg_temp_<oid>`. This backend then holds a
-    /// lock on the original, which a user's table of that name does
-    /// not bring. (A table dropped earlier in the transaction is
-    /// locked too, so it must still be there.)
+    /// The table the user knows: the index's own, or for an index of
+    /// REPACK's transient table, `pg_temp_<oid>`, the one copied. A
+    /// user may name a table so too: the lock REPACK holds on `<oid>`
+    /// tells (and its kind: a dropped table stays locked).
     fn known_table(self) -> pg_sys::Oid {
         let own = self.table_oid();
         let name = self.with_table(|table| {
@@ -193,17 +191,15 @@ impl<'rel> Index<'rel> {
     }
 
     /// The name of the index that REPACK's copy
-    /// ([`Self::is_repack_copy`]) is of. REPACK builds one copy for
-    /// each index in the original table's list, in its order, so the
-    /// copies made before this one give its place.
+    /// ([`Self::is_repack_copy`]) is of, by its place: REPACK copies
+    /// the table's indexes in list order (`build_new_indexes`).
     pub(crate) fn repacked(self) -> Option<String> {
-        let before = self
+        let place = self
             .with_table(index_list)
             .into_iter()
-            .filter(|&oid| oid != self.oid())
-            .count();
+            .position(|oid| oid == self.oid())?;
         let indexes = self.with_known_table(index_list);
-        rel_name(*indexes.get(before)?)
+        rel_name(*indexes.get(place)?)
     }
 
     /// The names of the other indexes of its table, invalid ones
