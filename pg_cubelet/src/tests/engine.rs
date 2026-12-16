@@ -1498,3 +1498,207 @@ fn five_hundred_live_rows_calibrate_and_499_do_not() {
         .expect("delete");
     assert_eq!(build(), (0, Some("too_few_live".to_string())));
 }
+
+/// A build whose rows are gone by the sample pass (a concurrent
+/// build's table emptied after the count) builds a flat index of
+/// what its scan finds, and says so, naming `calibration_queries`
+/// when it was set.
+#[pg_test]
+fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
+    install_am_opclasses();
+    let table = "stream_gone";
+    stream_table(table, 32, 2_000);
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table}_q AS
+            SELECT
+                embedding
+            FROM {table}
+            WHERE
+                id <= 100
+        "#
+    ))
+    .expect("query table");
+    for (never_hold, with, lost) in [
+        (false, "", false),
+        (true, "", false),
+        (
+            false,
+            ", calibration_queries = 'public.stream_gone_q'",
+            true,
+        ),
+    ] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        crate::engine::build::TEST_LOSE_ROWS.set(true);
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH \
+                 (small_n_threshold = 100{with})"
+            ))
+            .expect("create index");
+        });
+        crate::engine::build::TEST_LOSE_ROWS.set(false);
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        let flat: Vec<&LogReport> = reports
+            .iter()
+            .filter(|r| r.message.contains("the index is flat"))
+            .collect();
+        assert_eq!(flat.len(), 1, "{with}");
+        assert_eq!(
+            flat[0]
+                .message
+                .ends_with("calibration_queries is not used"),
+            lost,
+            "{}",
+            flat[0].message
+        );
+        assert!(flat[0].hint.contains("REINDEX"), "{}", flat[0].hint);
+        let open =
+            open_index_oid(am_format_oid(&format!("{table}_idx")));
+        let meta = crate::engine::metapage::read(open.index());
+        drop(open);
+        assert!(meta.is_flat);
+        assert_eq!(meta.n_lists, 1);
+        assert_eq!(meta.total_vectors, 2_000);
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+}
+
+/// A count whose first random blocks hold too few live rows for the
+/// sample draws more, here up to every block, and builds the pages
+/// a build that held the table does.
+#[pg_test]
+fn a_short_count_widens_to_every_block() {
+    install_am_opclasses();
+    let table = "stream_widen";
+    stream_table(table, 32, 5_000);
+    let blocks = Spi::get_one::<i64>(&format!(
+        "SELECT pg_relation_size('{table}') / 8192"
+    ))
+    .expect("size")
+    .expect("a size");
+    let with = "small_n_threshold = 100, seed = 4";
+    let columns = "embedding vector_l2_ops";
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    let (held, messages, _) = build_and_digest(table, columns, with);
+    assert!(
+        messages.iter().any(|m| m.contains("build holds the table")),
+        "{messages:?}"
+    );
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    // Read alone, the first block is short: 1 of them.
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(1));
+    let (_, short, _) = build_and_digest(table, columns, with);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    let one =
+        format!("pg_cubelet: build count read 1 of {blocks} blocks");
+    assert!(short.contains(&one), "{one}: {short:?}");
+    crate::engine::build::TEST_FIRST_DRAW.set(Some(1));
+    let (widened, messages, state) =
+        build_and_digest(table, columns, with);
+    crate::engine::build::TEST_FIRST_DRAW.set(None);
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    Spi::run("RESET log_min_messages").expect("reset level");
+    let read = format!(
+        "pg_cubelet: build count read {blocks} of {blocks} blocks"
+    );
+    assert!(messages.contains(&read), "{read}: {messages:?}");
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("build streams the table")),
+        "{messages:?}"
+    );
+    assert!(state.0 > 0, "calibrated: {state:?}");
+    assert_eq!(widened, held);
+}
+
+/// A streamed build of HOT-updated rows indexes each chain once, by
+/// its root, as a held build does.
+#[pg_test]
+fn a_streamed_build_of_hot_chains_writes_the_held_pages() {
+    install_am_opclasses();
+    let table = "stream_hot";
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(32),
+                tenant BIGINT GENERATED ALWAYS AS (id % 7) STORED
+            )
+            WITH (fillfactor = 50)
+        "#
+    ))
+    .expect("create table");
+    bulk_insert_vectors(
+        table,
+        &deterministic_clustered_vectors(29, 3_000, 32, 6),
+    );
+    Spi::run(&format!(
+        r#"
+            UPDATE {table}
+            SET
+                embedding = embedding + embedding
+            WHERE
+                id % 4 = 0
+        "#
+    ))
+    .expect("update");
+    let hot = Spi::get_one::<i64>(&format!(
+        "SELECT pg_stat_get_xact_tuples_hot_updated(\
+         '{table}'::regclass)"
+    ))
+    .expect("hot")
+    .expect("a count");
+    assert!(hot > 0, "no HOT update");
+    let with = "small_n_threshold = 100, seed = 12";
+    let columns = "embedding vector_l2_ops, tenant";
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    let mut digests = Vec::new();
+    for never_hold in [false, true] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        let (digest, messages, _) =
+            build_and_digest(table, columns, with);
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        // One entry a chain: its updated versions are not indexed.
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("build sort: 3000 records")),
+            "{messages:?}"
+        );
+        digests.push(digest);
+    }
+    Spi::run("RESET log_min_messages").expect("reset level");
+    assert_eq!(digests[0], digests[1]);
+}
+
+/// `maintenance_work_mem` decides whether a build holds the table:
+/// one that fits half of it is held, a larger one streamed.
+#[pg_test]
+fn maintenance_work_mem_decides_whether_a_build_holds() {
+    install_am_opclasses();
+    let table = "stream_mwm";
+    stream_table(table, 32, 20_000);
+    let with = "small_n_threshold = 100, seed = 6";
+    let columns = "embedding vector_l2_ops";
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    for (mwm, said) in [
+        ("64MB", "build holds the table's rows"),
+        ("1MB", "build streams the table's rows"),
+    ] {
+        Spi::run(&format!("SET maintenance_work_mem = '{mwm}'"))
+            .expect("set mwm");
+        let (_, messages, _) = build_and_digest(table, columns, with);
+        assert!(
+            messages.iter().any(|m| m.contains(said)),
+            "{mwm}: {messages:?}"
+        );
+    }
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET log_min_messages").expect("reset level");
+}

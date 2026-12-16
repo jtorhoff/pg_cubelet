@@ -577,9 +577,9 @@ pub(crate) fn init() {
         pg_sys::add_enum_reloption(
             kind,
             c"precision".as_ptr(),
-            c"What the build holds each row as: f32 (the column's \
-              own), f16 or f8unit (unit vectors only); read at the \
-              next CREATE INDEX or REINDEX."
+            c"What the build holds its k-means sample as: f32 (the \
+              column's own), f16 or f8unit (unit vectors only); read \
+              at the next CREATE INDEX or REINDEX."
                 .as_ptr(),
             precisions.as_mut_ptr(),
             i32::from(Precision::F32.tag()),

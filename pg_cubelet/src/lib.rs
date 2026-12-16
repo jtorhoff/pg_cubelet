@@ -260,8 +260,9 @@ mod cubelet {
     /// k-means sample as (`f32`, `f16` or `f8unit`), `NULL` for an
     /// index built before the option. `calib_fallback`:
     /// `too_few_live` when a clustered build found fewer than 500
-    /// live rows and did not calibrate, else `NULL`. Needs `SELECT`
-    /// on the table. Errors if `index` is not a pg_cubelet index.
+    /// live rows, or fewer than 50 sample rows still live, and did
+    /// not calibrate, else `NULL`. Needs `SELECT` on the table.
+    /// Errors if `index` is not a pg_cubelet index.
     #[pg_extern(stable)]
     #[allow(clippy::type_complexity)]
     fn index_calibration(

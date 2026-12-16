@@ -71,7 +71,7 @@ const ASSIGN_BATCH_ROWS: usize = 65_536;
 
 /// Wall time and `RssAnon` per build phase, logged at `DEBUG1` once
 /// the build is done: at the phase's end and its peak, from samples
-/// the phase takes as it goes ([`Phases::sample`]). `kmeans` includes
+/// the phase takes as it goes ([`Phases::sample`]). `sample` includes
 /// drawing the `calibration_queries` sample.
 struct Phases {
     last: std::time::Instant,
@@ -268,7 +268,7 @@ fn build_memory(maintenance_work_mem: u64) -> u64 {
 const BATCH_BYTES: u64 = 64 << 20;
 
 /// Rows a batch holds in `memory`: at most [`BATCH_BYTES`] and a
-/// quarter of it, at most [`ASSIGN_BATCH_ROWS`].
+/// quarter of `memory`, at most [`ASSIGN_BATCH_ROWS`].
 fn batch_rows(
     dim: usize,
     memory: u64,
@@ -296,6 +296,14 @@ thread_local! {
     /// memory: past them a held build streams.
     pub(crate) static TEST_HOLD_LIMIT: Cell<Option<u64>> =
         const { Cell::new(None) };
+    /// TEST-ONLY: the count's first draw of random blocks, widened
+    /// as any draw is.
+    pub(crate) static TEST_FIRST_DRAW: Cell<Option<u32>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: the sample pass sees no row, as if a concurrent
+    /// build's table lost every row after the count.
+    pub(crate) static TEST_LOSE_ROWS: Cell<bool> =
+        const { Cell::new(false) };
 }
 
 fn never_hold() -> bool {
@@ -310,6 +318,20 @@ fn test_count_blocks() -> Option<u32> {
     return TEST_COUNT_BLOCKS.with(Cell::get);
     #[cfg(not(feature = "pg_test"))]
     None
+}
+
+fn test_first_draw() -> Option<u32> {
+    #[cfg(feature = "pg_test")]
+    return TEST_FIRST_DRAW.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    None
+}
+
+fn test_lose_rows() -> bool {
+    #[cfg(feature = "pg_test")]
+    return TEST_LOSE_ROWS.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    false
 }
 
 fn test_hold_limit() -> Option<u64> {
@@ -406,6 +428,10 @@ impl calibrate::ListPages for WrittenLists<'_> {
         page: u32,
         out: &mut Vec<u8>,
     ) {
+        assert!(
+            page < self.pages[list as usize],
+            "pg_cubelet: a page past list {list}'s chain"
+        );
         let block = self.heads[list as usize] + page;
         let page = self.index.read(block, buffer::Lock::Share);
         out.extend_from_slice(page.contents());
@@ -530,6 +556,7 @@ pub(crate) unsafe fn build_index(
     let hold = !never_hold()
         && table_bytes * (1 + half as u64) <= memory / 2;
     let mut draw = test_count_blocks()
+        .or(test_first_draw())
         .or((!hold && blocks > COUNT_BLOCKS).then_some(COUNT_BLOCKS));
     let (count, count_blocks, held, rows, live) = loop {
         let chosen = draw
@@ -596,6 +623,10 @@ pub(crate) unsafe fn build_index(
         }
     };
     phases.end("count");
+    debug1!(
+        "pg_cubelet: build count read {} of {blocks} blocks",
+        count_blocks.as_ref().map_or(blocks, |c| c.len() as u32)
+    );
     match &held {
         Some(rows) => debug1!(
             "pg_cubelet: build holds the table's rows ({} bytes)",
@@ -696,13 +727,14 @@ pub(crate) unsafe fn build_index(
         };
         let mut sampler =
             Sampler::new(places, query_rows, held_as, dim_n);
+        let lose_rows = test_lose_rows();
         match &held {
             Some(held) => {
                 for batch in held.batches() {
                     for (row, v) in
                         batch.rows().iter().zip(batch.vectors())
                     {
-                        if row.alive {
+                        if row.alive && !lose_rows {
                             sampler.offer(row.tid, || v.to_vec());
                         }
                     }
@@ -711,7 +743,7 @@ pub(crate) unsafe fn build_index(
             None => {
                 let mut offered = 0usize;
                 let mut each = |row: IndexRow<'_>, alive: bool| {
-                    if !alive || !row.has_vector() {
+                    if lose_rows || !alive || !row.has_vector() {
                         return;
                     }
                     offered += 1;
@@ -1061,7 +1093,7 @@ pub(crate) unsafe fn build_index(
         &counts,
         code_bytes,
         has_filter,
-        min_pages,
+        &list_pages,
     );
     drop(records);
     phases.end("write");
@@ -1238,7 +1270,8 @@ fn report_calibration(
 }
 
 /// Writes each list's chain from `records`, which come list by list
-/// (`counts[l]` for list `l`), at least `min_pages` pages a head.
+/// (`counts[l]` for list `l`), `lengths[l]` pages from `heads[l]`:
+/// the pages the directory names and calibration reads.
 fn write_lists(
     index: Index,
     records: &mut Records,
@@ -1246,7 +1279,7 @@ fn write_lists(
     counts: &[u32],
     code_bytes: usize,
     has_filter: bool,
-    min_pages: usize,
+    lengths: &[u32],
 ) {
     let capacity =
         pages::list_entries_per_page(code_bytes, has_filter);
@@ -1257,9 +1290,7 @@ fn write_lists(
             continue;
         }
         let count = count as usize;
-        let n_pages =
-            pages::list_page_count(count, code_bytes, has_filter)
-                .max(min_pages);
+        let n_pages = lengths[list] as usize;
         for page in 0..n_pages {
             check_for_interrupts();
             let n =

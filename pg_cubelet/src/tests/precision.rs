@@ -1,4 +1,4 @@
-// ---- precision: what the build holds each row as ----
+// ---- precision: what a build holds its k-means sample as ----
 
 /// `table (id, embedding vector(dim))` of `n` clustered unit
 /// vectors.

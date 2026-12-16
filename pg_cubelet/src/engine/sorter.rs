@@ -12,8 +12,14 @@ use pgrx::{
 
 use super::pages::ListRecord;
 
-/// A `tuplesort` datum sort, ended on drop.
-struct Sort(*mut pg_sys::Tuplesortstate);
+/// A `tuplesort` datum sort, ended on drop: datums are put, then
+/// sorted once, then read.
+struct Sort {
+    state: *mut pg_sys::Tuplesortstate,
+    /// Whether [`finish`](Self::finish) ran: `tuplesort_getdatum`
+    /// before it, or a put after it, is undefined.
+    sorted: bool,
+}
 
 impl Sort {
     /// Sorts datums of `type_oid` by operator `less` in `memory`
@@ -27,7 +33,7 @@ impl Sort {
         // SAFETY: a plain datum sort; its memory is in the current
         // context and its files with the current resource owner, the
         // build's, until `Drop`.
-        Sort(unsafe {
+        let state = unsafe {
             pg_sys::tuplesort_begin_datum(
                 type_oid,
                 pg_sys::Oid::from(less),
@@ -37,7 +43,11 @@ impl Sort {
                 std::ptr::null_mut(),
                 pg_sys::TUPLESORT_NONE as i32,
             )
-        })
+        };
+        Sort {
+            state,
+            sorted: false,
+        }
     }
 
     /// Copies `datum` in (`tuplesort_putdatum` copies a varlena).
@@ -45,15 +55,20 @@ impl Sort {
         &mut self,
         datum: pg_sys::Datum,
     ) {
-        // SAFETY: a live sort of `datum`'s type.
-        unsafe { pg_sys::tuplesort_putdatum(self.0, datum, false) }
+        assert!(!self.sorted, "pg_cubelet: a put after the sort");
+        // SAFETY: a live, unsorted sort of `datum`'s type.
+        unsafe {
+            pg_sys::tuplesort_putdatum(self.state, datum, false)
+        }
     }
 
     /// Sorts what was put; merging may write runs.
     fn finish(&mut self) {
-        let state = self.0;
+        assert!(!self.sorted, "pg_cubelet: a sort sorted twice");
+        let state = self.state;
         // SAFETY: a live sort, finished once.
         guarded(|| unsafe { pg_sys::tuplesort_performsort(state) });
+        self.sorted = true;
     }
 
     /// The next datum, `None` at the end; a varlena is the sort's
@@ -62,13 +77,14 @@ impl Sort {
     /// so only a failed read of a run can stop it, which Postgres
     /// reports as such.
     fn next(&mut self) -> Option<pg_sys::Datum> {
+        assert!(self.sorted, "pg_cubelet: a read before the sort");
         let mut datum = pg_sys::Datum::from(0);
         let mut null = false;
         // SAFETY: a sort `finish`ed; `copy = false` hands out its
         // memory, which the caller gives up before the next call.
         let found = unsafe {
             pg_sys::tuplesort_getdatum(
-                self.0,
+                self.state,
                 true,
                 false,
                 &mut datum,
@@ -81,9 +97,15 @@ impl Sort {
 
     /// The kB on disk, if the sort spilled.
     fn on_disk(&self) -> Option<i64> {
+        assert!(
+            self.sorted,
+            "pg_cubelet: sort stats before the sort"
+        );
         let mut stats = pg_sys::TuplesortInstrumentation::default();
         // SAFETY: a live sort; the stats are written into `stats`.
-        unsafe { pg_sys::tuplesort_get_stats(self.0, &mut stats) };
+        unsafe {
+            pg_sys::tuplesort_get_stats(self.state, &mut stats)
+        };
         (stats.spaceType
             == pg_sys::TuplesortSpaceType::SORT_SPACE_TYPE_DISK)
             .then_some(stats.spaceUsed)
@@ -96,7 +118,7 @@ impl Drop for Sort {
         // resource owner; a panic unwinding into one is the same.
         if !thread::panicking() {
             // SAFETY: a live sort, ended once.
-            unsafe { pg_sys::tuplesort_end(self.0) }
+            unsafe { pg_sys::tuplesort_end(self.state) }
         }
     }
 }
@@ -220,6 +242,11 @@ impl Records {
     ) {
         guarded(|| {
             for (list, record) in records {
+                assert_eq!(
+                    record.code.len(),
+                    self.code_bytes,
+                    "pg_cubelet: a record's code length"
+                );
                 let n = self.buf.len() * size_of::<u32>();
                 // SAFETY: `u32`s seen as their own bytes.
                 let bytes = unsafe {

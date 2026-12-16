@@ -230,8 +230,9 @@ pub(crate) struct MetaPage {
     /// readers use [`read_inserted_count_fresh`] or
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
-    /// What the build held its rows as; `None` for an index built
-    /// before the option (stored as 0), which held `f32`s.
+    /// What the build held its k-means sample as; `None` for an
+    /// index built before the option (stored as 0), which held
+    /// `f32`s.
     pub(crate) precision: Option<Precision>,
 }
 
@@ -465,8 +466,8 @@ pub(crate) struct CalibrationReport {
     /// Queries drawn from the `calibration_queries` table: the
     /// sample when `queries_source` is `table`, else 0.
     pub(crate) queries_count: i32,
-    /// What the build held its rows as (`f32`, `f16` or `f8unit`);
-    /// `None` for an index built before the option.
+    /// What the build held its k-means sample as (`f32`, `f16` or
+    /// `f8unit`); `None` for an index built before the option.
     pub(crate) precision: Option<&'static str>,
     /// `too_few_live` (see [`Fallback`]).
     pub(crate) fallback: Option<&'static str>,
