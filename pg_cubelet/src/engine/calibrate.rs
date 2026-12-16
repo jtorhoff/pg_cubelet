@@ -1289,19 +1289,18 @@ impl<'a> ExactPass<'a> {
     }
 }
 
-/// What a scan reads, regrouped by list: the build's per-row arrays
-/// in list order, but for rows found gone, and the rotated
-/// centroids, computed once per list when a query first reaches it.
+/// What a scan reads: the build's per-row arrays in place (a copy
+/// in list order would hold every code twice), less the rows found
+/// gone, and the rotated centroids, computed once per list when a
+/// query first reaches it.
 struct Engine<'a> {
     built: &'a Built<'a>,
+    /// Ascending.
+    gone: &'a [u32],
+    /// The lists with a row not gone, ascending.
+    live_lists: Vec<u32>,
     rotation: Rotation,
     words_per_code: usize,
-    list_start: Vec<usize>,
-    rows: Vec<u32>,
-    words: Vec<u64>,
-    dot: Vec<f32>,
-    rnorm: Vec<f32>,
-    rc: Vec<f32>,
     rotated_centroids: Vec<OnceLock<Box<[f32]>>>,
 }
 
@@ -1309,21 +1308,15 @@ impl<'a> Engine<'a> {
     /// `gone` ascending.
     fn new(
         built: &'a Built<'a>,
-        gone: &[u32],
+        gone: &'a [u32],
     ) -> Engine<'a> {
         debug_assert!(gone.is_sorted());
         let rotation = Rotation::new(built.seed, built.dim);
-        let words_per_code = rotation.padded() / 64;
-        let total: usize = built.lists.iter().map(Vec::len).sum();
         let mut engine = Engine {
             built,
-            words_per_code,
-            list_start: Vec::with_capacity(built.lists.len() + 1),
-            rows: Vec::with_capacity(total),
-            words: Vec::with_capacity(total * words_per_code),
-            dot: Vec::with_capacity(total),
-            rnorm: Vec::with_capacity(total),
-            rc: Vec::with_capacity(total),
+            gone,
+            live_lists: Vec::new(),
+            words_per_code: rotation.padded() / 64,
             rotated_centroids: built
                 .centroids
                 .iter()
@@ -1331,30 +1324,35 @@ impl<'a> Engine<'a> {
                 .collect(),
             rotation,
         };
-        let code_bytes = words_per_code * 8;
-        for list in built.lists {
-            engine.list_start.push(engine.rows.len());
-            for &row in list {
-                if gone.binary_search(&row).is_ok() {
-                    continue;
-                }
-                let at = row as usize;
-                engine.rows.push(row);
-                let code = &built.codes
-                    [at * code_bytes..(at + 1) * code_bytes];
-                engine.words.extend(
-                    code.as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|w| u64::from_le_bytes(*w)),
-                );
-                engine.dot.push(built.dot[at]);
-                engine.rnorm.push(built.rnorm[at]);
-                engine.rc.push(built.rc[at]);
-            }
-        }
-        engine.list_start.push(engine.rows.len());
+        engine.live_lists = (0..built.lists.len() as u32)
+            .filter(|&l| {
+                built.lists[l as usize]
+                    .iter()
+                    .any(|&row| !engine.is_gone(row))
+            })
+            .collect();
         engine
+    }
+
+    fn is_gone(
+        &self,
+        row: u32,
+    ) -> bool {
+        self.gone.binary_search(&row).is_ok()
+    }
+
+    /// `row`'s code into `out`, `words_per_code` long.
+    fn read_code(
+        &self,
+        row: usize,
+        out: &mut [u64],
+    ) {
+        let bytes = out.len() * 8;
+        let code = &self.built.codes[row * bytes..(row + 1) * bytes];
+        for (word, le) in out.iter_mut().zip(code.as_chunks::<8>().0)
+        {
+            *word = u64::from_le_bytes(*le);
+        }
     }
 
     fn rotated_centroid(
@@ -1397,17 +1395,16 @@ impl QueryScan {
         let built = engine.built;
         // As `Directory::ranked` for a scan, but for a cosine's last
         // bits: only lists all but tied can swap.
-        let mut ranked: Vec<(u32, f32)> = (0..built.centroids.len())
-            .filter(|&l| {
-                engine.list_start[l] < engine.list_start[l + 1]
-            })
-            .map(|l| {
+        let mut ranked: Vec<(u32, f32)> = engine
+            .live_lists
+            .iter()
+            .map(|&l| {
                 (
-                    l as u32,
+                    l,
                     exact_distance(
                         built.metric,
                         query.vector,
-                        &built.centroids[l],
+                        &built.centroids[l as usize],
                     ),
                 )
             })
@@ -1467,6 +1464,7 @@ impl QueryScan {
     ) -> Vec<u8> {
         let built = engine.built;
         let upto = nprobe.min(self.ranked.len());
+        let mut code = vec![0u64; engine.words_per_code];
         while self.consumed < upto {
             let list = self.ranked[self.consumed] as usize;
             self.scorer.prepare(
@@ -1474,21 +1472,18 @@ impl QueryScan {
                 &built.centroids[list],
                 engine.rotated_centroid(list),
             );
-            let words = engine.words_per_code;
-            for slot in
-                engine.list_start[list]..engine.list_start[list + 1]
-            {
-                let row = engine.rows[slot];
-                if Some(row) == self.leave_out {
+            for &row in &built.lists[list] {
+                if Some(row) == self.leave_out || engine.is_gone(row)
+                {
                     continue;
                 }
-                let code =
-                    &engine.words[slot * words..(slot + 1) * words];
+                let at = row as usize;
+                engine.read_code(at, &mut code);
                 let key = self.scorer.key(
-                    code,
-                    engine.dot[slot],
-                    engine.rnorm[slot],
-                    engine.rc[slot],
+                    &code,
+                    built.dot[at],
+                    built.rnorm[at],
+                    built.rc[at],
                 );
                 self.best.push((key, row));
                 if self.best.len() >= 2 * keep {

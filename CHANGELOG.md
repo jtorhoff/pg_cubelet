@@ -62,6 +62,8 @@ pg_pinecone's history.
   lock, then is retried the next round.
 - **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
+- **Calibration no longer copies the codes.** It held each one twice: 112 bytes a row at 768-d on top of the
+  132 a spilled build keeps (11.2 GB at 100M rows). Same defaults, same index.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
   `halfvec` (0.7.0 on), and `cubelet.create_index` picks them for a `halfvec` column. The index is the one a
   `vector` column of the same values gets; the build holds the halves, and its k-means sample, at 2 bytes a
