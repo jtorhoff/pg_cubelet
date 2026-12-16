@@ -2237,6 +2237,26 @@ fn the_engine_leaves_out_gone_rows() {
     );
 }
 
+/// A list with only gone rows takes no probe, as if it were empty.
+#[test]
+fn a_list_of_gone_rows_is_not_probed() {
+    let f = mixture_fixture(16, 700, 20, Metric::L2);
+    let (refs, built) = (refs_of(&f), built_of(&f));
+    let list = (0..f.lists.len())
+        .find(|&l| !f.lists[l].is_empty())
+        .expect("a list with rows");
+    let ranked = |gone: &[u32]| -> Vec<u32> {
+        let engine = Engine::new(&built, gone);
+        let query = sample_query(&refs, 0);
+        QueryScan::new(&engine, query, Vec::new()).ranked
+    };
+    let mut expected = ranked(&[]);
+    expected.retain(|&l| l as usize != list);
+    assert_eq!(ranked(&f.lists[list]), expected);
+    let all_but_one = &f.lists[list][1..];
+    assert_eq!(ranked(all_but_one), ranked(&[]));
+}
+
 /// The candidate pass keeps the same rows fed in any batches, at
 /// any worker count, and past its cap gives up rather than keep
 /// fewer: every cap gives all the rows or none, the same at every

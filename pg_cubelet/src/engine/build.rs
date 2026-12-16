@@ -182,9 +182,8 @@ fn status_kb(
 /// passes too, says so once. Each row counts what the build holds
 /// for it by the end ([`held_bytes_per_row`], then
 /// [`kept_bytes_per_row`]), and a spilled build its k-means sample
-/// read back; calibration's copy of the codes, chunk slack and other
-/// backends come on top. The other half is what covers them, so do
-/// not raise the limit to all of it.
+/// read back; chunk slack and other backends come on top. The other
+/// half is what covers them, so do not raise the limit to all of it.
 struct MemoryBudget {
     limit: Option<u64>,
     held: u64,
