@@ -1069,7 +1069,8 @@ fn train_centroids(
         opts.n_lists
     };
     let dim = vectors.dim();
-    let (sample, rng) = kmeans::draw_sample(total, seed);
+    let (sample, rng) =
+        kmeans::draw_sample(total, kmeans::MAX_SAMPLE_SIZE, seed);
     // Copied out of halves or the file: the sample counts again.
     if vectors.copies_rows()
         && budget.hold(

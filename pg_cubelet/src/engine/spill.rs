@@ -624,7 +624,7 @@ impl Drop for SpilledRows {
 mod tests {
     use super::*;
     use crate::engine::{
-        kmeans::{KMeans, draw_sample},
+        kmeans::{KMeans, MAX_SAMPLE_SIZE, draw_sample},
         metric::Metric,
         rng::SplitMix64,
     };
@@ -653,7 +653,8 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for parallelism in [0, 4] {
                 let train = |sample: &Sample<'_>| {
-                    let (_, rng) = draw_sample(n, 11);
+                    let (_, rng) =
+                        draw_sample(n, MAX_SAMPLE_SIZE, 11);
                     KMeans::train_sample(
                         sample,
                         dim,
@@ -692,7 +693,8 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for parallelism in [0, 4] {
                 let train = |sample: &Sample<'_>| {
-                    let (_, rng) = draw_sample(n, 11);
+                    let (_, rng) =
+                        draw_sample(n, MAX_SAMPLE_SIZE, 11);
                     KMeans::train_sample(
                         sample,
                         dim,
