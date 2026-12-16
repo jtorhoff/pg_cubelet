@@ -70,7 +70,7 @@ use super::{
     metric::{
         Metric, exact_distance, first_non_finite, normalise_into,
     },
-    options::Precision,
+    options::{CheckedRow, Precision},
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq,
     rotation::Rotation,
@@ -132,7 +132,7 @@ pub(crate) fn insert_row(
     let precision = checked_precision(idx, meta);
     if meta.is_flat && meta.n_lists == 0 {
         if precision.0.max(precision.1) != Precision::F32 {
-            check_vector(idx, &decode().0, precision);
+            check_vector(idx, &decode().0, heap_tid, precision);
         }
         // A listless flat insert is the counter bump alone.
         warn_flat_growth(idx, meta, bump_inserted_count(idx, meta));
@@ -154,7 +154,7 @@ pub(crate) fn insert_row(
         .hint(format!("insert a vector of {} elements", meta.dim))
         .raise();
     }
-    check_vector(idx, &vector, precision);
+    check_vector(idx, &vector, heap_tid, precision);
 
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
@@ -220,6 +220,7 @@ pub(crate) fn insert_row(
 fn check_vector(
     idx: Index,
     vector: &[f32],
+    heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     (built, set): (Precision, Precision),
 ) {
     if let Some(at) = first_non_finite(vector) {
@@ -234,10 +235,14 @@ fn check_vector(
         )
         .raise();
     }
-    let what = || "the inserted vector".to_string();
-    set.check_row(vector, what, idx, None);
+    let row = if crate::pg::reports_concurrent_build() {
+        CheckedRow::Stored(heap_tid)
+    } else {
+        CheckedRow::Inserted
+    };
+    set.check_row(vector, row, idx, None);
     if built > set {
-        built.check_row(vector, what, idx, Some(set));
+        built.check_row(vector, row, idx, Some(set));
     }
 }
 

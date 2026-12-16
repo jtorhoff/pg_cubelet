@@ -89,6 +89,7 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
 
     let indexes = Indexes::read();
     rows.push(index_format_check(&indexes));
+    rows.push(calibration_check(&indexes));
     rows.push(worker_check(
         worker::launcher_lock_held(),
         WORKER_ENABLED.get(),
@@ -757,6 +758,10 @@ struct Indexes {
     /// Any other block 0 this build cannot read (a newer format, an
     /// unknown layout tag): offline until REINDEX.
     unreadable: Vec<String>,
+    /// Clustered, on the uncalibrated defaults: its last build
+    /// found too few live rows. Only of tables the caller may
+    /// `SELECT` from.
+    uncalibrated: Vec<String>,
     busy: Vec<String>,
 }
 
@@ -829,12 +834,20 @@ impl Indexes {
                 continue;
             };
             let peeked = metapage::peek(open.index());
+            let readable = metapage::describe_format(peeked).1;
+            // As `index_calibration`, which says the same, asks.
+            let uncalibrated = crate::catalog::has_select_privilege(
+                open.index().table_oid(),
+            ) == Some(true)
+                && metapage::peek_too_few_live(open.index());
             drop(open);
             indexes.total += 1;
             if peeked.is_some_and(|stored| stored.is_older()) {
                 indexes.stale.push(name)
-            } else if !metapage::describe_format(peeked).1 {
+            } else if !readable {
                 indexes.unreadable.push(name)
+            } else if uncalibrated {
+                indexes.uncalibrated.push(name)
             }
         }
         indexes
@@ -887,6 +900,28 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
             "{} pg_cubelet index(es), all readable",
             indexes.total
         ),
+    )
+}
+
+/// Warns of indexes their last build left on the uncalibrated
+/// defaults. One calibrated with dead rows left out is fine once
+/// they are vacuumed, but keeps that record until a REINDEX.
+fn calibration_check(indexes: &Indexes) -> DoctorRow {
+    if indexes.uncalibrated.is_empty() {
+        return ok(
+            "calibration",
+            "no index was left uncalibrated by dead rows",
+        );
+    }
+    warn(
+        "calibration",
+        format!(
+            "on the uncalibrated defaults, too few sampled rows were \
+             live at the last build: {}",
+            indexes.uncalibrated.join(", ")
+        ),
+        "VACUUM each one's table once older transactions end, then \
+         REINDEX INDEX CONCURRENTLY it",
     )
 }
 
@@ -1636,6 +1671,24 @@ mod tests {
         assert_eq!(status_of(&without_halfvec), "warn");
         assert!(
             without_halfvec.3.unwrap().contains("_install_opclasses")
+        );
+    }
+
+    #[test]
+    fn an_index_dead_rows_left_uncalibrated_warns() {
+        let row = calibration_check(&Indexes::default());
+        assert_eq!(status_of(&row), "ok");
+        let row = calibration_check(&Indexes {
+            uncalibrated: vec!["public.a".into()],
+            ..Indexes::default()
+        });
+        assert_eq!(status_of(&row), "warn");
+        assert!(row.2.contains("public.a"), "{row:?}");
+        let hint = row.3.unwrap();
+        assert!(
+            hint.contains("VACUUM")
+                && hint.contains("REINDEX INDEX CONCURRENTLY"),
+            "{hint}"
         );
     }
 

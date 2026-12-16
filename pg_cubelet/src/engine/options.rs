@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use pgrx::prelude::*;
 
 use super::buffer::Index;
+use super::rebuild::Rebuild;
 use super::rows::Held;
 
 /// The parsed, defaulted reloptions every build and scan reads, via
@@ -58,7 +59,26 @@ pub(crate) enum Precision {
     F8Unit,
 }
 
+/// The row [`Precision::check_row`] refuses.
+#[derive(Clone, Copy)]
+pub(crate) enum CheckedRow {
+    /// A statement's: it is not stored if refused.
+    Inserted,
+    /// One a build found in the table, at this heap tuple: in its
+    /// scan, or after it for a concurrent build.
+    Stored((pg_sys::BlockNumber, pg_sys::OffsetNumber)),
+}
+
 impl Precision {
+    /// The next one that holds more, `None` for `f32`.
+    pub(crate) fn wider(self) -> Option<Precision> {
+        match self {
+            Precision::F32 => None,
+            Precision::F16 => Some(Precision::F32),
+            Precision::F8Unit => Some(Precision::F16),
+        }
+    }
+
     /// The metapage's byte for it, a magic tag that reads as its
     /// width in hex.
     pub(crate) fn tag(self) -> u8 {
@@ -125,20 +145,20 @@ impl Precision {
         }
     }
 
-    /// Raises 22003 for `vector` (`what`, e.g. "the inserted
-    /// vector") if a component is past what this precision holds, or
-    /// for f8unit if it is no unit vector (its norm off 1 by more
-    /// than [`F8_NORM_SLACK`]: a short row would round to a few
-    /// codes, a long one can pass ±1). Such a row is
-    /// refused, not clipped or made infinite, at the build and at an
-    /// insert alike (a rebuild would refuse the row then). The HINT
-    /// ends with the SQL that widens `index` ([`widen`]); with
-    /// `pending`, a wider reloption the index was not yet rebuilt
-    /// with (and that holds the row), the `REINDEX` that applies it.
+    /// Raises 22003 for `vector` (`row`'s) if a component is past
+    /// what this precision holds, or for f8unit if it is no unit
+    /// vector (its norm off 1 by more than [`F8_NORM_SLACK`]: a short
+    /// row would round to a few codes, a long one can pass ±1). Such
+    /// a row is refused, not clipped or made infinite, at the build
+    /// and at an insert alike (a rebuild would refuse the row then).
+    /// The HINT ends with the SQL that widens `index` ([`widen`]);
+    /// with `pending`, a wider reloption the index was not yet
+    /// rebuilt with (and that holds the row), the `REINDEX` that
+    /// applies it.
     pub(crate) fn check_row(
         self,
         vector: &[f32],
-        what: impl FnOnce() -> String,
+        row: CheckedRow,
         index: Index,
         pending: Option<Precision>,
     ) {
@@ -158,14 +178,28 @@ impl Precision {
         if at.is_none() && norm.is_none() {
             return;
         }
-        let (range, wider) = match self {
-            Precision::F32 => return,
-            Precision::F16 => ("+-65504", Precision::F32),
-            Precision::F8Unit => ("[-1, 1]", Precision::F16),
+        let Some(wider) = self.wider() else {
+            return;
+        };
+        let range = match self {
+            Precision::F8Unit => "[-1, 1]",
+            _ => "+-65504",
+        };
+        let (what, normalize) = match row {
+            CheckedRow::Inserted => (
+                "the inserted vector".to_string(),
+                "write l2_normalize(..) of the vector instead, or ",
+            ),
+            CheckedRow::Stored((block, offset)) => (
+                format!(
+                    "the vector at heap tuple ({block},{offset})"
+                ),
+                "store normalized vectors (UPDATE .. SET .. = \
+                 l2_normalize(..)), or ",
+            ),
         };
         let normalize = if self == Precision::F8Unit {
-            "store normalized vectors (UPDATE .. SET .. = \
-             l2_normalize(..)), or "
+            normalize
         } else {
             ""
         };
@@ -188,12 +222,11 @@ impl Precision {
                 ),
                 crate::errors::reindex_hint(index),
             ),
-            None => (String::new(), widen(index, wider)),
+            None => (String::new(), widen(index, wider, row)),
         };
         crate::errors::out_of_range(format!(
-            "pg_cubelet: {} has {problem} that precision = {self} \
-             holds{built}",
-            what(),
+            "pg_cubelet: {what} has {problem} that precision = \
+             {self} holds{built}"
         ))
         .hint(format!("{normalize}{remedy}"))
         .raise();
@@ -205,16 +238,25 @@ impl Precision {
 /// is created again with it. One whose table also got new storage
 /// here may instead be an `ALTER TABLE`'s rebuild, which a TRUNCATE
 /// looks like: that one is altered before the `ALTER TABLE` runs
-/// again, and the hint names both. Any other is altered and rebuilt.
+/// again, and the hint names both. A partition's came with the
+/// `CREATE INDEX` on the partitioned table, or an `ATTACH PARTITION`,
+/// which takes an index the partition already has. A leftover
+/// `REINDEX CONCURRENTLY` copy that refuses an insert is dropped: if
+/// its index refuses the row too, that one's hint widens it. Any
+/// other is altered and rebuilt ([`Rebuild`]).
 fn widen(
     index: Index,
     wider: Precision,
+    row: CheckedRow,
 ) -> String {
-    let name = crate::errors::index_sql_name(index);
-    let alter =
-        format!("ALTER INDEX {name} SET (precision = {wider})");
     if !index.created_in_this_subxact() {
-        return format!("{alter}; REINDEX INDEX {name}");
+        let rebuild = Rebuild::of(index);
+        return match (row, rebuild.drop_copy()) {
+            (CheckedRow::Inserted, Some(drop)) => {
+                format!("{drop}, then the insert again")
+            }
+            _ => rebuild.retry_at_precision(wider),
+        };
     }
     let create = with_precision(&index.definition(), wider)
         .unwrap_or_else(|| {
@@ -222,10 +264,29 @@ fn widen(
                 "the CREATE INDEX again, WITH (precision = {wider})"
             )
         });
+    if index.is_partition() {
+        let hint = format!(
+            "the CREATE INDEX on the partitioned table again, WITH \
+             (precision = {wider}); or, if an ATTACH PARTITION \
+             built it: {create}, then the ATTACH PARTITION again"
+        );
+        if !index.table_rewritten_in_this_subxact() {
+            return hint;
+        }
+        // An ALTER TABLE's rebuild takes the partitioned index's
+        // options, which no ALTER INDEX changes.
+        return format!(
+            "{hint}; or, if an ALTER TABLE rebuilt it: DROP INDEX \
+             the partitioned table's index, run the ALTER TABLE, \
+             then the CREATE INDEX again, WITH (precision = {wider})"
+        );
+    }
     if index.table_rewritten_in_this_subxact() {
         return format!(
-            "{create}; or, if an ALTER TABLE rebuilt it: {alter}, \
-             then the ALTER TABLE again"
+            "{create}; or, if an ALTER TABLE rebuilt it: ALTER INDEX \
+             {} SET (precision = {wider}), then the ALTER TABLE \
+             again",
+            crate::errors::index_sql_name(index)
         );
     }
     create

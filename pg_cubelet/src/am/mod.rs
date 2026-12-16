@@ -184,6 +184,7 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
                 calib_reached: false,
                 calib_recall: 0.0,
                 calib_queries: metapage::QueriesSource::Rows,
+                calib_fallback: metapage::Fallback::None,
                 target_recall: 0.0,
                 total_vectors: 0,
                 seed: 0,

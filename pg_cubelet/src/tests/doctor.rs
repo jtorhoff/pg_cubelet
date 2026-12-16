@@ -57,6 +57,7 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
             "pgvector",
             "operator_classes",
             "index_format",
+            "calibration",
             "worker",
             "maintenance",
             "cpu_paths",

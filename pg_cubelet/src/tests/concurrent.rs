@@ -365,6 +365,129 @@ fn a_concurrent_reindex_outlives_its_calibration_table() {
     );
 }
 
+/// A concurrent build's refusal names SQL that keeps writes going:
+/// a `REINDEX CONCURRENTLY`'s drops the copy it leaves and alters
+/// the index, not the copy; a `CREATE INDEX CONCURRENTLY`'s rebuilds
+/// the invalid index it leaves. Each hint, run, gives a valid index
+/// and leaves no other.
+#[pg_test]
+fn a_concurrent_builds_precision_hint_names_the_index() {
+    let db = "cubelet_concurrent_hint";
+    let conninfo = concurrent_db(db);
+    let failed = |sql: &str| {
+        let error = sql_error(&format!(
+            "SELECT dblink_exec('{conninfo}', $q${sql}$q$)"
+        ));
+        assert_sql_error(&error, "22003", &["heap tuple"]);
+        error
+    };
+    // The hint's statements, each run alone.
+    let follow = |error: &SqlError, from: &str| {
+        let hint = error.hint.as_deref().unwrap_or_default();
+        let at = hint
+            .find(from)
+            .unwrap_or_else(|| panic!("no {from:?}: {error:?}"));
+        for sql in hint[at..].split("; ") {
+            dblink_exec(&conninfo, sql);
+        }
+        assert_eq!(
+            dblink_i64(
+                &conninfo,
+                "SELECT count(*) * 10 + count(*) FILTER (WHERE \
+                 indisvalid) FROM pg_index WHERE indrelid = \
+                 'cic_hint'::REGCLASS"
+            ),
+            11,
+            "one index, valid: {hint}"
+        );
+    };
+    // `sin` rows: none is a unit vector.
+    concurrent_table(&conninfo, "cic_hint", 200);
+    let with = "ON cic_hint USING cubelet (embedding vector_l2_ops)";
+    // A name cut to fit its `_ccnew`, and one that needs quotes.
+    let long = "x".repeat(63);
+    for index in ["cic_hint_idx", "\"Cic Hint\"", long.as_str()] {
+        dblink_exec(
+            &conninfo,
+            &format!("CREATE INDEX {index} {with}"),
+        );
+        dblink_exec(
+            &conninfo,
+            &format!("ALTER INDEX {index} SET (precision = f8unit)"),
+        );
+        let error =
+            failed(&format!("REINDEX INDEX CONCURRENTLY {index}"));
+        assert_sql_hint(
+            &error,
+            &format!(
+                "; ALTER INDEX public.{index} SET (precision = f16); \
+                 REINDEX INDEX CONCURRENTLY public.{index}"
+            ),
+        );
+        follow(&error, "DROP INDEX CONCURRENTLY IF EXISTS public.");
+        dblink_exec(&conninfo, &format!("DROP INDEX {index}"));
+    }
+    let create = format!(
+        "CREATE INDEX CONCURRENTLY cic_hint_new {with} WITH \
+         (precision = f8unit)"
+    );
+    let error = failed(&create);
+    let sql = "ALTER INDEX public.cic_hint_new SET (precision = \
+               f16); REINDEX INDEX CONCURRENTLY public.cic_hint_new";
+    assert_sql_hint(&error, sql);
+    // The hint's rebuild fails in turn past f16's range: its hint
+    // names the index too, though it is invalid.
+    dblink_exec(
+        &conninfo,
+        "INSERT INTO cic_hint SELECT 201, array_fill(1e5::REAL, \
+         ARRAY[16])::VECTOR(16)",
+    );
+    dblink_exec(
+        &conninfo,
+        "ALTER INDEX cic_hint_new SET (precision = f16)",
+    );
+    let error = failed("REINDEX INDEX CONCURRENTLY cic_hint_new");
+    assert_sql_hint(
+        &error,
+        "; ALTER INDEX public.cic_hint_new SET (precision = f32); \
+         REINDEX INDEX CONCURRENTLY public.cic_hint_new",
+    );
+    follow(&error, "DROP INDEX CONCURRENTLY IF EXISTS public.");
+
+    // A row stored after the scan is inserted by the build's last
+    // step: it is in the table, so an UPDATE fixes it.
+    concurrent_table(&conninfo, "cic_late", 20_000);
+    dblink_exec(
+        &conninfo,
+        "UPDATE cic_late SET embedding = l2_normalize(embedding)",
+    );
+    Spi::run(&format!("SELECT dblink_connect('cic', '{conninfo}')"))
+        .expect("connect the builder");
+    Spi::run(
+        "SELECT dblink_send_query('cic', 'CREATE INDEX CONCURRENTLY \
+         cic_late_idx ON cic_late USING cubelet (embedding \
+         vector_l2_ops) WITH (precision = f8unit, small_n_threshold \
+         = 100)')",
+    )
+    .expect("start the build");
+    wait_for_build(
+        &conninfo,
+        "phase NOT IN ('initializing', 'waiting for writers before \
+         build')",
+    );
+    dblink_exec(&conninfo, &insert_batch_sql("cic_late", 20_000, 0));
+    let error = sql_error(
+        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT)",
+    );
+    Spi::run("SELECT dblink_disconnect('cic')").expect("disconnect");
+    assert_sql_error(&error, "22003", &["the vector at heap tuple"]);
+    assert_sql_hint(&error, "UPDATE .. SET .. = l2_normalize(..)");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
 /// `REINDEX CONCURRENTLY` swaps in a copy under a new oid: the
 /// schedule moves to it, for each index of a `REINDEX TABLE`. Two
 /// indexes of one definition are ambiguous, and keep theirs.

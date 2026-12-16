@@ -15,6 +15,11 @@ pg_pinecone's history.
   the current reloption, so a pending `REINDEX` meets no row inserted since that it would refuse. The metapage
   records the precision (an unknown byte is a corrupt index), and `cubelet.index_calibration` shows it in a new
   `build_precision` column.
+  A rounded build's calibration says when it falls back, in a NOTICE (a WARNING from the `auto_maintain` worker):
+  `not calibrated: N of M sampled rows are live`, when the index takes the uncalibrated defaults; dead rows it
+  left out, when recall may be below the calibrated figure; and `calibration reads all N rows by TID`, slower,
+  before it starts. `cubelet.index_calibration` keeps the first two in a new `calib_fallback` column
+  (`too_few_live`, `dead_rows`), and `cubelet.doctor()` warns of the first in a new `calibration` row.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
   k-means' assignment and the `f16` (`halfvec` rows and `precision = f16`) and `f8unit` conversions, and on
   x86_64 the CPU features the build assumes and those the paths check at runtime. It warns when a path fails

@@ -1789,6 +1789,8 @@ fn queries_unlike_the_rows_make_calibration_probe_more_lists_and_reach_the_targe
 struct VecRows<'a> {
     rows: &'a [Vec<f32>],
     gone: &'a [u32],
+    /// What [`ExactRows::reading_all`] was told.
+    read_all: Option<ReadAll>,
 }
 
 impl ExactRows for VecRows<'_> {
@@ -1806,6 +1808,13 @@ impl ExactRows for VecRows<'_> {
         }
         out.clone_from(&self.rows[row as usize]);
         true
+    }
+
+    fn reading_all(
+        &mut self,
+        why: ReadAll,
+    ) {
+        assert_eq!(self.read_all.replace(why), None, "told once");
     }
 }
 
@@ -1930,7 +1939,8 @@ fn a_rounding_is_the_distance_to_the_nearest_value() {
 
 /// [`rescored_neighbours`] against the brute force over the rows
 /// but `gone`, each of `metrics`, 1 and 3 workers; the rows it found
-/// gone are among `gone`, and its `read_all` is `read_all`.
+/// gone are among `gone`, and it says it reads every row for
+/// `read_all`.
 fn assert_rescored(
     exact: &[Vec<f32>],
     precision: Precision,
@@ -1943,6 +1953,11 @@ fn assert_rescored(
     let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
     for &metric in metrics {
         for workers in [1, 3] {
+            let mut rows = VecRows {
+                rows: exact,
+                gone,
+                read_all: None,
+            };
             let got = rescored_neighbours(
                 &refs,
                 metric,
@@ -1950,7 +1965,7 @@ fn assert_rescored(
                 workers,
                 &|| {},
                 Exact {
-                    rows: &mut VecRows { rows: exact, gone },
+                    rows: &mut rows,
                     rounding,
                 },
             );
@@ -1962,7 +1977,7 @@ fn assert_rescored(
                 );
             }
             assert!(got.gone.iter().all(|r| gone.contains(r)));
-            assert_eq!(got.read_all, read_all, "{metric:?}");
+            assert_eq!(rows.read_all, read_all, "{metric:?}");
         }
     }
 }
@@ -2361,6 +2376,7 @@ fn dead_sample_rows_are_replaced_uniformly() {
         &mut VecRows {
             rows: &exact,
             gone: &gone,
+            read_all: None,
         },
         &|| {},
     )
@@ -2379,6 +2395,7 @@ fn dead_sample_rows_are_replaced_uniformly() {
         &mut VecRows {
             rows: &exact,
             gone: &gone,
+            read_all: None,
         },
         &|| {},
     )
@@ -2425,6 +2442,7 @@ fn a_mostly_dead_table_is_not_calibrated() {
             rows: &mut VecRows {
                 rows: &f.vectors,
                 gone: &gone,
+                read_all: None,
             },
             rounding: Rounding::default(),
         }),
@@ -2484,6 +2502,7 @@ fn a_short_sample_says_how_many_it_wanted() {
             rows: &mut VecRows {
                 rows: &f.vectors,
                 gone: &gone,
+                read_all: None,
             },
             rounding: Rounding::default(),
         }),

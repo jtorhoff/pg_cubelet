@@ -15,7 +15,7 @@
 
 use std::marker::PhantomData;
 
-use pgrx::pg_sys;
+use pgrx::{PgList, pg_sys};
 
 use super::{metapage, pages};
 
@@ -53,11 +53,24 @@ impl<'rel> Index<'rel> {
         created == unsafe { pg_sys::GetCurrentSubTransactionId() }
     }
 
+    /// `pg_index.indisvalid`: false while a concurrent build runs,
+    /// and after one failed.
+    pub(crate) fn is_valid(self) -> bool {
+        // SAFETY: an open index's `rd_index`.
+        unsafe { (*(*self.rel).rd_index).indisvalid }
+    }
+
+    /// Whether it is a partition of a partitioned table's index.
+    pub(crate) fn is_partition(self) -> bool {
+        // SAFETY: an open relation's `rd_rel`.
+        unsafe { (*(*self.rel).rd_rel).relispartition }
+    }
+
     /// Runs `f` on the index's table's relcache entry, opened around
     /// the call (an error in `f` leaves it to the abort to close).
     fn with_table<R>(
         self,
-        f: impl FnOnce(&pg_sys::RelationData) -> R,
+        f: impl FnOnce(pg_sys::Relation) -> R,
     ) -> R {
         // SAFETY: an open index's `rd_index`; its table is open and
         // locked by whoever opened the index, so the relcache entry
@@ -73,7 +86,7 @@ impl<'rel> Index<'rel> {
                     self.oid().to_u32()
                 );
             }
-            let r = f(&*table);
+            let r = f(table);
             pg_sys::RelationClose(table);
             r
         }
@@ -86,7 +99,34 @@ impl<'rel> Index<'rel> {
         // SAFETY: plain backend state.
         let now = unsafe { pg_sys::GetCurrentSubTransactionId() };
         self.with_table(|table| {
-            table.rd_newRelfilelocatorSubid == now
+            // SAFETY: an open relation.
+            unsafe { (*table).rd_newRelfilelocatorSubid == now }
+        })
+    }
+
+    /// The names of the other indexes of its table, invalid ones
+    /// included. From the relcache, with no SQL: an insert asks too,
+    /// under its caller's `search_path`.
+    pub(crate) fn sibling_names(self) -> Vec<String> {
+        self.with_table(|table| {
+            // SAFETY: an open relation; the list and each name (NULL
+            // for an index dropped meanwhile) are palloc'd copies,
+            // freed with the memory context.
+            unsafe {
+                let list = pg_sys::RelationGetIndexList(table);
+                PgList::<pg_sys::Oid>::from_pg(list)
+                    .iter_oid()
+                    .filter(|&oid| oid != self.oid())
+                    .filter_map(|oid| {
+                        let name = pg_sys::get_rel_name(oid);
+                        (!name.is_null()).then(|| {
+                            std::ffi::CStr::from_ptr(name)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                    })
+                    .collect()
+            }
         })
     }
 
@@ -104,7 +144,7 @@ impl<'rel> Index<'rel> {
             // NUL-terminated name; `get_namespace_name` gives a
             // palloc'd copy, or NULL for a schema gone.
             unsafe {
-                let rel = table.rd_rel;
+                let rel = (*table).rd_rel;
                 let name = std::ffi::CStr::from_ptr(
                     (*rel).relname.data.as_ptr(),
                 )

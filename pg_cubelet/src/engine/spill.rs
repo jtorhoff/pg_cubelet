@@ -592,8 +592,9 @@ fn spill_stopped(caught: CaughtError) {
          a larger disk; then run the CREATE INDEX or REINDEX again"
     } else {
         "SET temp_file_limit = -1 (superuser), or to more than the \
-         file needs (4 x dimensions bytes a row, 2 for halfvec); \
-         then run the CREATE INDEX or REINDEX again"
+         file needs (4 x dimensions bytes a row, 2 for halfvec or \
+         precision = f16, 1 for f8unit); then run the CREATE INDEX \
+         or REINDEX again"
     };
     let mut error = crate::errors::SqlError::new(
         code,

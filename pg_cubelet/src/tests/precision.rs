@@ -137,7 +137,10 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
             "22003",
             &["the inserted vector", "component 2 = 1.5", "f8unit"],
         );
-        assert_sql_hint(&error, "l2_normalize");
+        // No UPDATE fixes a row the statement did not store.
+        assert_sql_hint(&error, "write l2_normalize(..)");
+        let hint = error.hint.as_deref().unwrap_or_default();
+        assert!(!hint.contains("UPDATE"), "{error:?}");
         assert_sql_hint(&error, "SET (precision = f16)");
         // Inside [-1, 1] but no unit vector: its few codes would
         // be noise.
@@ -165,6 +168,7 @@ fn an_f8_build_refuses_a_component_outside_the_unit_range() {
         "22003",
         &["heap tuple", "component 2 = 1.5", "precision = f8unit"],
     );
+    assert_sql_hint(&error, "UPDATE .. SET .. = l2_normalize(..)");
     // The failed CREATE took the index with it: the hint creates
     // it again, f16.
     assert_sql_hint(
@@ -716,7 +720,7 @@ fn an_unbounded_rounding_reads_every_row_and_says_so() {
         "INSERT INTO precision_unbounded SELECT 5000, \
          array_fill(1e-9::real, ARRAY[16])::vector",
     );
-    let (_, notices) = capture_notices(|| {
+    let (_, reports) = capture_reports(|| {
         run_sql(
             "CREATE INDEX precision_unbounded_idx ON \
              precision_unbounded USING cubelet (embedding \
@@ -725,12 +729,118 @@ fn an_unbounded_rounding_reads_every_row_and_says_so() {
         )
     });
     assert!(
-        notices
-            .iter()
-            .any(|n| n.contains("read all 1001 rows by TID")
-                && n.contains("near-zero")),
-        "{notices:?}"
+        reports.iter().any(|r| r.elevel == pg_sys::NOTICE as i32
+            && r.message.contains("reads all 1001 rows by TID")
+            && r.message.contains("near-zero")
+            && r.hint.contains(
+                "ALTER INDEX public.precision_unbounded_idx SET \
+                 (precision = f32); REINDEX INDEX \
+                 public.precision_unbounded_idx"
+            )),
+        "{reports:?}"
     );
+}
+
+/// In a background worker, whose NOTICEs no one sees, calibration's
+/// fallbacks are WARNINGs: the full read, too few live rows, and
+/// dead rows left out. The index records the last two, and the
+/// doctor warns of the one that left it uncalibrated.
+#[pg_test]
+fn calibration_fallbacks_are_warnings_in_a_worker() {
+    /// Puts the backend's type back, on an ERROR too.
+    struct Restore(pg_sys::BackendType::Type);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: a backend global, on this thread.
+            unsafe { pg_sys::MyBackendType = self.0 };
+        }
+    }
+    install_am_opclasses();
+    unit_table("precision_worker", 16, 1_000);
+    run_sql(
+        "INSERT INTO precision_worker SELECT 5000, \
+         array_fill(1e-9::real, ARRAY[16])::vector",
+    );
+    unit_table("precision_worker_some", 16, 1_000);
+    run_sql(
+        "UPDATE precision_worker_some SET id = id + 1000000 WHERE \
+         id % 10 < 4",
+    );
+    unit_table("precision_worker_dead", 8, 600);
+    for _ in 0..130 {
+        run_sql("UPDATE precision_worker_dead SET id = id + 1000000");
+    }
+    for (table, part, fallback) in [
+        ("precision_worker", "reads all 1001 rows by TID", None),
+        ("precision_worker_some", "dead rows", Some("dead_rows")),
+        (
+            "precision_worker_dead",
+            "not calibrated",
+            Some("too_few_live"),
+        ),
+    ] {
+        // SAFETY: a backend global, on this thread.
+        let restore = Restore(unsafe { pg_sys::MyBackendType });
+        // SAFETY: as above.
+        unsafe {
+            pg_sys::MyBackendType = pg_sys::BackendType::B_BG_WORKER;
+        }
+        let (_, warnings) = capture_warnings(|| {
+            run_sql(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_cosine_ops) WITH \
+                 (small_n_threshold = 100, seed = 5, precision = \
+                 f16)"
+            ))
+        });
+        drop(restore);
+        assert!(
+            warnings.iter().any(|w| w.contains(part)),
+            "{table}: {warnings:?}"
+        );
+        assert_eq!(
+            fallback_of(&format!("{table}_idx")).as_deref(),
+            fallback,
+            "{table}"
+        );
+    }
+    // Only the index left uncalibrated warns, until a rebuild that
+    // calibrates (an f32 one reads no dead row as dead).
+    let (status, detail, hint) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(
+        detail.ends_with(": public.precision_worker_dead_idx"),
+        "{detail}"
+    );
+    assert!(hint.is_some_and(|h| h.contains("VACUUM")));
+    // As `index_calibration`, only for who may read the table.
+    run_sql(
+        "CREATE ROLE precision_stranger; GRANT USAGE ON SCHEMA \
+         cubelet TO precision_stranger",
+    );
+    run_sql("SET ROLE precision_stranger");
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    run_sql("RESET ROLE");
+    assert_eq!(status, "ok", "{detail}");
+    run_sql(
+        "ALTER INDEX precision_worker_dead_idx SET (precision = \
+         f32); REINDEX INDEX precision_worker_dead_idx",
+    );
+    assert_eq!(fallback_of("precision_worker_dead_idx"), None);
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "ok", "{detail}");
+}
+
+/// `calib_fallback` of `cubelet.index_calibration(index)`.
+fn fallback_of(index: &str) -> Option<String> {
+    Spi::get_one(&format!(
+        "SELECT calib_fallback FROM \
+         cubelet.index_calibration('{index}')"
+    ))
+    .expect("index_calibration")
 }
 
 /// Thousands of identical rows crowd every sample query's candidates
@@ -761,7 +871,7 @@ fn crowded_candidates_read_every_row_and_say_so() {
         run_sql(&format!(
             "SET cubelet.build_parallelism = {parallelism}"
         ));
-        let (_, notices) = capture_notices(|| {
+        let (_, reports) = capture_reports(|| {
             run_sql(
                 "CREATE INDEX precision_crowded_idx ON \
                  precision_crowded USING cubelet (embedding \
@@ -770,12 +880,18 @@ fn crowded_candidates_read_every_row_and_say_so() {
             )
         });
         assert!(
-            notices.iter().any(|n| n
-                .contains("read all 9000 rows by TID")
-                && n.contains(
+            reports.iter().any(|r| r
+                .message
+                .contains("reads all 9000 rows by TID")
+                && r.message.contains(
                     "more than 65536 candidates in its first round"
+                )
+                && r.hint.contains(
+                    "ALTER INDEX public.precision_crowded_idx SET \
+                     (precision = f16); REINDEX INDEX \
+                     public.precision_crowded_idx"
                 )),
-            "{parallelism}: {notices:?}"
+            "{parallelism}: {reports:?}"
         );
         built.push((
             pages_digest("precision_crowded_idx"),
@@ -1351,6 +1467,163 @@ fn the_precision_hint_fits_the_statement() {
          public.vector_l2_ops) WITH (\"precision\"=f16); or, if an \
          ALTER TABLE rebuilt it",
     );
+}
+
+/// An invalid index's hint. A `REINDEX CONCURRENTLY` leftover that
+/// refuses an insert is dropped, whatever its index's state and
+/// options, and by a lookup no operator on the `search_path` can
+/// hijack; one whose index is gone is rebuilt itself; and a plain
+/// REINDEX of an invalid index, which makes it valid, stays plain.
+#[pg_test]
+fn the_precision_hint_fits_an_invalid_index() {
+    install_am_opclasses();
+    unit_table("precision_left", 4, 20);
+    run_sql(
+        "CREATE FUNCTION hostile_eq (text[], text[]) RETURNS BOOLEAN \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'hijacked'; \
+         END $$; CREATE OPERATOR = (LEFTARG = text[], RIGHTARG = \
+         text[], FUNCTION = hostile_eq)",
+    );
+    let insert = "INSERT INTO precision_left VALUES (100, '[0, 2, 0, \
+                  0]')";
+    let make_invalid = |index: &str| {
+        run_sql(&format!(
+            "UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid \
+             = '{index}'::REGCLASS"
+        ))
+    };
+    run_sql(
+        "CREATE INDEX precision_left_idx ON precision_left USING \
+         cubelet (embedding vector_l2_ops)",
+    );
+    make_invalid("precision_left_idx");
+    for copy in
+        ["precision_left_idx_ccnew", "precision_left_idx_ccold"]
+    {
+        run_sql(&format!(
+            "CREATE INDEX {copy} ON precision_left USING cubelet \
+             (embedding vector_l2_ops) WITH (precision = f8unit)"
+        ));
+        make_invalid(copy);
+        let error = sql_error(insert);
+        assert_sql_error(&error, "22003", &["the inserted vector"]);
+        assert_eq!(
+            error.hint.as_deref(),
+            Some(
+                format!(
+                    "write l2_normalize(..) of the vector instead, \
+                     or DROP INDEX CONCURRENTLY IF EXISTS \
+                     public.{copy}, then the insert again"
+                )
+                .as_str()
+            )
+        );
+        run_sql(&format!("DROP INDEX {copy}"));
+    }
+    run_sql(
+        "DROP INDEX precision_left_idx; CREATE INDEX \
+         precision_left_idx_ccnew ON precision_left USING cubelet \
+         (embedding vector_l2_ops) WITH (precision = f8unit)",
+    );
+    make_invalid("precision_left_idx_ccnew");
+    assert_sql_hint(
+        &sql_error(insert),
+        "or ALTER INDEX public.precision_left_idx_ccnew SET \
+         (precision = f16); REINDEX INDEX CONCURRENTLY \
+         public.precision_left_idx_ccnew",
+    );
+
+    run_sql(
+        "ALTER INDEX precision_left_idx_ccnew RENAME TO \
+         precision_left_idx; ALTER INDEX precision_left_idx RESET \
+         (precision); REINDEX INDEX precision_left_idx",
+    );
+    run_sql(insert);
+    run_sql(
+        "ALTER INDEX precision_left_idx SET (precision = f8unit)",
+    );
+    make_invalid("precision_left_idx");
+    assert_sql_hint(
+        &sql_error("REINDEX INDEX precision_left_idx"),
+        "or ALTER INDEX public.precision_left_idx SET (precision = \
+         f16); REINDEX INDEX public.precision_left_idx",
+    );
+}
+
+/// A partition's index is built by a statement on the partitioned
+/// table, or by an ATTACH PARTITION: the hint names those, and each
+/// remedy works.
+#[pg_test]
+fn the_precision_hint_fits_a_partition() {
+    install_am_opclasses();
+    run_sql(
+        "CREATE TABLE precision_parted (id BIGINT, embedding \
+         VECTOR(4)) PARTITION BY RANGE (id); CREATE TABLE \
+         precision_parted_a PARTITION OF precision_parted FOR VALUES \
+         FROM (0) TO (10); CREATE TABLE precision_parted_b (id \
+         BIGINT, embedding VECTOR(4)); INSERT INTO precision_parted \
+         VALUES (1, '[0, 2, 0, 0]'); INSERT INTO precision_parted_b \
+         VALUES (11, '[0, 2, 0, 0]')",
+    );
+    let create = |precision: &str| {
+        format!(
+            "CREATE INDEX precision_parted_idx ON precision_parted \
+             USING cubelet (embedding vector_l2_ops) WITH (precision \
+             = {precision})"
+        )
+    };
+    let error = sql_error(&create("f8unit"));
+    assert_sql_error(&error, "22003", &["heap tuple (0,1)"]);
+    assert_sql_hint(
+        &error,
+        "the CREATE INDEX on the partitioned table again, WITH \
+         (precision = f16)",
+    );
+    run_sql(
+        "UPDATE precision_parted SET embedding = \
+         l2_normalize(embedding)",
+    );
+    run_sql(&create("f8unit"));
+    let attach = "ALTER TABLE precision_parted ATTACH PARTITION \
+                  precision_parted_b FOR VALUES FROM (10) TO (20)";
+    let error = sql_error(attach);
+    assert_sql_error(&error, "22003", &["heap tuple (0,1)"]);
+    let hint = error.hint.clone().unwrap_or_default();
+    let (_, rest) = hint
+        .split_once("if an ATTACH PARTITION built it: ")
+        .unwrap_or_else(|| panic!("{error:?}"));
+    let (first, _) = rest
+        .split_once(", then the ATTACH PARTITION again")
+        .unwrap_or_else(|| panic!("{error:?}"));
+    run_sql(first);
+    run_sql(attach);
+    // An index already there is altered itself.
+    let error = sql_error(
+        "INSERT INTO precision_parted VALUES (2, '[0, 2, 0, 0]')",
+    );
+    assert_sql_hint(
+        &error,
+        "ALTER INDEX public.precision_parted_a_embedding_idx SET \
+         (precision = f16); REINDEX INDEX \
+         public.precision_parted_a_embedding_idx",
+    );
+    // An ALTER TABLE rebuilds it with the partitioned index's
+    // options: altering the partition's would not help.
+    let alter = "ALTER TABLE precision_parted ALTER COLUMN embedding \
+                 TYPE vector(2) USING subvector(embedding, 2, 2)";
+    run_sql(
+        "UPDATE precision_parted SET embedding = '[0.6, 0.8, 0, 0]'",
+    );
+    let error = sql_error(alter);
+    assert_sql_error(&error, "22003", &["precision = f8unit"]);
+    assert_sql_hint(
+        &error,
+        "DROP INDEX the partitioned table's index, run the ALTER \
+         TABLE, then the CREATE INDEX again, WITH (precision = f16)",
+    );
+    run_sql("DROP INDEX precision_parted_idx");
+    run_sql(alter);
+    run_sql(&create("f16"));
 }
 
 /// Under SERIALIZABLE a rounded build's calibration, which fetches

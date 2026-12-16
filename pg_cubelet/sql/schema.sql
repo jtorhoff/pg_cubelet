@@ -139,20 +139,21 @@ AS $$MODULE_PATHNAME$$, $$doctor_wrapper$$;
 
 -- pg_cubelet::cubelet::index_calibration
 CREATE FUNCTION cubelet.index_calibration(
-    index regclass       /* PgRelation */
+    index regclass        /* PgRelation */
 )
 RETURNS TABLE (
-    nprobe int,          /* Option < i32 > */
-    pool int,            /* Option < i32 > */
-    calib_nprobe int,    /* Option < i32 > */
-    calib_pool int,      /* Option < i32 > */
-    calib_recall real,   /* Option < f32 > */
-    calib_samples int,   /* i32 */
-    target_recall real,  /* Option < f32 > */
-    calib_reached bool,  /* Option < bool > */
-    queries_source text, /* Option < String > */
-    queries_count int,   /* i32 */
-    build_precision text /* Option < String > */
+    nprobe int,           /* Option < i32 > */
+    pool int,             /* Option < i32 > */
+    calib_nprobe int,     /* Option < i32 > */
+    calib_pool int,       /* Option < i32 > */
+    calib_recall real,    /* Option < f32 > */
+    calib_samples int,    /* i32 */
+    target_recall real,   /* Option < f32 > */
+    calib_reached bool,   /* Option < bool > */
+    queries_source text,  /* Option < String > */
+    queries_count int,    /* i32 */
+    build_precision text, /* Option < String > */
+    calib_fallback text   /* Option < String > */
 )
 RETURNS NULL ON NULL INPUT STABLE
 LANGUAGE c /* Rust */
