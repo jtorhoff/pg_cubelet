@@ -170,7 +170,8 @@ pg_pinecone's history.
   once and held. If the full k-means sample (100,000 rows) does not fit, k-means trains on fewer, never fewer
   than 10 a list, and a NOTICE names the `maintenance_work_mem` that fits it. A sort `temp_file_limit` or a
   full disk stops is `53400` or `53100` with a hint. The same seed, table and `maintenance_work_mem` give the
-  same index at any `build_parallelism`.
+  same index at any `build_parallelism` A concurrent build whose table lost every row
+  between its passes builds a flat index and says so in a NOTICE.
 
 ## 0.13.0 — 2026-11-16
 

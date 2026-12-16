@@ -250,7 +250,7 @@ preemptively — REINDEX past the threshold is the only rebuild path.
 capped at 4 GB ([reference](reference.md)): it encodes the rows into Postgres's external sort,
 which writes runs to temporary files past that. Give `temp_tablespaces` room for about 126 bytes a
 row at 768 dimensions (21 more with a filter column), and `temp_file_limit` too if set. Below about
-350 MB at 768 dimensions (the full k-means sample, 100,000 rows), k-means trains on fewer rows and
+310 MB at 768 dimensions (the full k-means sample, 100,000 rows), k-means trains on fewer rows and
 a NOTICE names the setting that fits it; a build on 100M rows still holds about 350 MB however
 small the setting. The worker's REINDEX takes the `maintenance_work_mem` it runs with: `ALTER
 SYSTEM` or `ALTER DATABASE .. SET` it for the worker.

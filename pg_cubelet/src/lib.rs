@@ -256,13 +256,12 @@ mod cubelet {
     /// `rows` of the table, `table` (`queries_count` rows of
     /// `calibration_queries`) or `fallback` (`calibration_queries`
     /// was set but unreadable, rows were used); `NULL` when nothing
-    /// was measured. `build_precision`: what the build held its rows
-    /// as (`f32`, `f16` or `f8unit`), `NULL` for an index built
-    /// before the option. `calib_fallback`: `too_few_live` when a
-    /// clustered build found fewer than 500 live rows and did not
-    /// calibrate, else `NULL`. Needs
-    /// `SELECT` on the table. Errors if
-    /// `index` is not a pg_cubelet index.
+    /// was measured. `build_precision`: what the build held its
+    /// k-means sample as (`f32`, `f16` or `f8unit`), `NULL` for an
+    /// index built before the option. `calib_fallback`:
+    /// `too_few_live` when a clustered build found fewer than 500
+    /// live rows and did not calibrate, else `NULL`. Needs `SELECT`
+    /// on the table. Errors if `index` is not a pg_cubelet index.
     #[pg_extern(stable)]
     #[allow(clippy::type_complexity)]
     fn index_calibration(

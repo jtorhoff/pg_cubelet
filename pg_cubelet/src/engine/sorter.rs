@@ -57,7 +57,10 @@ impl Sort {
     }
 
     /// The next datum, `None` at the end; a varlena is the sort's
-    /// memory until the next call.
+    /// memory until the next call. Not `guarded`: without random
+    /// access the last merge runs as it is read and writes nothing,
+    /// so only a failed read of a run can stop it, which Postgres
+    /// reports as such.
     fn next(&mut self) -> Option<pg_sys::Datum> {
         let mut datum = pg_sys::Datum::from(0);
         let mut null = false;
@@ -331,12 +334,18 @@ fn sort_stopped(caught: CaughtError) {
     let code = report.sql_error_code();
     let hint = if code == PgSqlErrorCode::ERRCODE_DISK_FULL {
         "free disk space, or SET temp_tablespaces to a tablespace on \
-         a larger disk; then run the CREATE INDEX or REINDEX again"
-    } else {
-        "SET temp_file_limit = -1 (superuser), or to more than the \
+         a larger disk (ALTER SYSTEM or ALTER DATABASE for the \
+         auto_maintain worker); then run the CREATE INDEX or REINDEX \
+         again"
+    } else if report.message().contains("temp_file_limit") {
+        "SET temp_file_limit = -1 (superuser; ALTER SYSTEM or ALTER \
+         DATABASE for the auto_maintain worker), or to more than the \
          sort needs (about 30 bytes a row plus dimensions / 8: 126 \
          at 768 dimensions, 21 more with a filter column); then run \
          the CREATE INDEX or REINDEX again"
+    } else {
+        "the message says which limit stopped the sort: raise it, \
+         then run the CREATE INDEX or REINDEX again"
     };
     let mut error = crate::errors::SqlError::new(
         code,

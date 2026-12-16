@@ -946,7 +946,7 @@ fn calibration_check(indexes: &Indexes) -> DoctorRow {
     if detail.is_empty() {
         return ok(
             "calibration",
-            "no index was left uncalibrated by dead rows",
+            "no index was left uncalibrated for too few live rows",
         );
     }
     warn("calibration", detail.join("; "), &hint.join("; "))
@@ -1702,7 +1702,7 @@ mod tests {
     }
 
     #[test]
-    fn an_index_dead_rows_left_uncalibrated_warns() {
+    fn an_index_with_too_few_live_rows_warns() {
         let row = calibration_check(&Indexes::default());
         assert_eq!(status_of(&row), "ok");
         let unseen = calibration_check(&Indexes {

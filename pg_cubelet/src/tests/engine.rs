@@ -1060,8 +1060,12 @@ fn calibration_state(index: &str) -> (i32, Option<String>) {
         let row = client
             .select(
                 &format!(
-                    "SELECT calib_samples, calib_fallback FROM \
-                     cubelet.index_calibration('{index}')"
+                    r#"
+                        SELECT
+                            calib_samples,
+                            calib_fallback
+                        FROM cubelet.index_calibration('{index}')
+                    "#
                 ),
                 None,
                 &[],
@@ -1198,6 +1202,19 @@ fn a_count_from_random_blocks_builds_and_calibrates() {
     };
     let (lists, total) = (meta.n_lists as i32, meta.total_vectors);
     assert_eq!(total, 5_000);
+    // Held, a count from some blocks still builds from them all.
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
+    Spi::run(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         seed = 9)"
+    ))
+    .expect("create index");
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    let open = open_index_oid(am_format_oid(&format!("{table}_idx")));
+    let held = crate::engine::metapage::read(open.index());
+    assert_eq!(held.total_vectors, 5_000);
     let want = crate::engine::kmeans::default_n_lists(5_000) as i32;
     assert!(
         (lists - want).abs() * 4 <= want,
@@ -1213,15 +1230,16 @@ fn a_small_maintenance_work_mem_trains_on_fewer_rows_and_says_so() {
     install_am_opclasses();
     let table = "stream_small_mwm";
     stream_table(table, 64, 40_000);
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
     Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
+    let create = format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (seed = 3)"
+    );
     let (_, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (seed = 3)"
-        ))
-        .expect("create index");
+        Spi::run(&create).expect("create index");
     });
-    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
     let messages: Vec<&str> =
         reports.iter().map(|r| r.message.as_str()).collect();
     let small: Vec<&LogReport> = reports
@@ -1235,8 +1253,37 @@ fn a_small_maintenance_work_mem_trains_on_fewer_rows_and_says_so() {
         "{}",
         small[0].hint
     );
+    // The sort gets what is left of 1 MB: it writes runs to disk.
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("pg_cubelet: build sort: ")
+                && m.ends_with("on disk")),
+        "{messages:?}"
+    );
     let (samples, _) = calibration_state(&format!("{table}_idx"));
     assert!(samples > 0, "calibrated");
+    // The setting the hint names trains on every row.
+    let set = small[0]
+        .hint
+        .split(';')
+        .next()
+        .and_then(|s| s.split(": ").nth(1))
+        .expect("a SET in the hint")
+        .to_string();
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    Spi::run(&set).expect("the hint's SET");
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&create).expect("create index");
+    });
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET log_min_messages").expect("reset level");
+    assert!(
+        !reports
+            .iter()
+            .any(|r| r.message.contains("k-means trained")),
+        "{set}"
+    );
 }
 
 /// A sort that passes `temp_file_limit` is 53400 naming it.
@@ -1253,6 +1300,12 @@ fn the_sort_stops_at_temp_file_limit_with_a_hint() {
     ));
     crate::engine::build::TEST_SORT_MEMORY.set(None);
     Spi::run("RESET temp_file_limit").expect("reset limit");
+    // The stopped sort let go of its files: a build goes on.
+    Spi::run(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    ))
+    .expect("a build after the stopped one");
     assert_sql_error(
         &error,
         "53400",
@@ -1313,4 +1366,135 @@ fn dead_rows_are_indexed_and_calibrated_around() {
         calibration_state(&format!("{table}_idx"));
     assert!(samples > 0, "calibrated");
     assert_eq!(fallback, None);
+    // The 1,000 dead rows are indexed too.
+    let meta = {
+        let open =
+            open_index_oid(am_format_oid(&format!("{table}_idx")));
+        crate::engine::metapage::read(open.index())
+    };
+    assert_eq!(meta.total_vectors, 3_000);
+}
+
+/// A held build whose rows pass its limit streams from there, and
+/// writes the pages a build that held them all does.
+#[pg_test]
+fn a_held_build_past_its_limit_writes_the_held_pages() {
+    install_am_opclasses();
+    let table = "stream_overflow";
+    stream_table(table, 32, 3_000);
+    let with = "small_n_threshold = 100, seed = 21";
+    let columns = "embedding vector_l2_ops, tenant";
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    let holds = |m: &[String]| {
+        m.iter().any(|l| l.contains("build holds the table's rows"))
+    };
+    let (held, messages, _) = build_and_digest(table, columns, with);
+    assert!(holds(&messages), "{messages:?}");
+    // 500 rows' worth.
+    let row = crate::engine::source::Batch::row_bytes(32);
+    crate::engine::build::TEST_HOLD_LIMIT.set(Some(500 * row));
+    let (overflowed, messages, _) =
+        build_and_digest(table, columns, with);
+    crate::engine::build::TEST_HOLD_LIMIT.set(None);
+    Spi::run("RESET log_min_messages").expect("reset level");
+    assert!(
+        messages.iter().any(|l| l.contains("build streams")),
+        "{messages:?}"
+    );
+    assert_eq!(overflowed, held);
+}
+
+/// NULL vectors (skipped) and NULL filter values (indexed, never
+/// matching) build the same pages held, streamed and spilled.
+#[pg_test]
+fn nulls_build_the_same_pages_held_streamed_and_spilled() {
+    install_am_opclasses();
+    let table = "stream_nulls";
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(32),
+                tenant BIGINT
+            )
+        "#
+    ))
+    .expect("create table");
+    bulk_insert_vectors(
+        table,
+        &deterministic_clustered_vectors(23, 3_000, 32, 6),
+    );
+    Spi::run(&format!(
+        r#"
+            UPDATE {table}
+            SET
+                tenant = id % 7
+            WHERE
+                id % 5 <> 0;
+
+            INSERT INTO {table}
+            SELECT
+                id + 100000,
+                NULL,
+                id % 3
+            FROM {table}
+            WHERE
+                id <= 200;
+        "#
+    ))
+    .expect("nulls");
+    let with = "small_n_threshold = 100, seed = 8";
+    let columns = "embedding vector_cosine_ops, tenant";
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    let mut digests = Vec::new();
+    for (never_hold, memory, path, sort) in [
+        (false, None, "build holds", "in memory"),
+        (true, None, "build streams", "in memory"),
+        (true, Some(64u64 << 10), "build streams", "on disk"),
+    ] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        crate::engine::build::TEST_SORT_MEMORY.set(memory);
+        let (digest, messages, _) =
+            build_and_digest(table, columns, with);
+        crate::engine::build::TEST_SORT_MEMORY.set(None);
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        let said =
+            |part: &str| messages.iter().any(|m| m.contains(part));
+        assert!(said(path) && said(sort), "{messages:?}");
+        // Every row with a vector, NULL filter values and the
+        // UPDATE's 2,400 dead versions included; no NULL vector.
+        assert!(said("build sort: 5400 records"), "{messages:?}");
+        digests.push(digest);
+    }
+    Spi::run("RESET log_min_messages").expect("reset level");
+    assert!(digests.windows(2).all(|w| w[0] == w[1]), "{digests:?}");
+}
+
+/// 499 live rows of a clustered table leave it uncalibrated, 500
+/// calibrate.
+#[pg_test]
+fn five_hundred_live_rows_calibrate_and_499_do_not() {
+    install_am_opclasses();
+    let table = "stream_boundary";
+    stream_table(table, 16, 1_000);
+    let build = || {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100)"
+        ))
+        .expect("create index");
+        let state = calibration_state(&format!("{table}_idx"));
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        state
+    };
+    Spi::run(&format!("DELETE FROM {table} WHERE id > 500"))
+        .expect("delete");
+    let (samples, fallback) = build();
+    assert!(samples > 0 && fallback.is_none(), "{fallback:?}");
+    Spi::run(&format!("DELETE FROM {table} WHERE id = 500"))
+        .expect("delete");
+    assert_eq!(build(), (0, Some("too_few_live".to_string())));
 }

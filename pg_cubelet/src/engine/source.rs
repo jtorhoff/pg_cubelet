@@ -101,7 +101,8 @@ impl Batch {
         row: BatchRow,
         vector: &[f32],
     ) {
-        debug_assert_eq!(vector.len(), self.dim);
+        // A short one would shift every later row.
+        assert_eq!(vector.len(), self.dim, "pg_cubelet: a row's dim");
         self.vectors.extend_from_slice(vector);
         self.rows.push(row);
     }
@@ -219,7 +220,12 @@ impl Sampler {
             .map(|(place, &ordinal)| (ordinal, place))
             .collect();
         train.sort_unstable();
-        debug_assert!(queries.is_sorted());
+        // A repeat would stall the walk past every later draw.
+        assert!(
+            train.windows(2).all(|w| w[0].0 < w[1].0)
+                && queries.windows(2).all(|w| w[0] < w[1]),
+            "pg_cubelet: sample ordinals not distinct"
+        );
         Sampler {
             train,
             next_train: 0,
@@ -330,6 +336,24 @@ mod tests {
         assert_eq!(sample.row(1, &mut buf), [1.0]);
         let tids: Vec<Tid> = found.iter().map(|f| f.0).collect();
         assert_eq!(tids, [(1, 1), (6, 1)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "not distinct")]
+    fn a_repeated_ordinal_is_refused() {
+        Sampler::new(vec![3, 3], Vec::new(), Held::FP32, 1);
+    }
+
+    /// A table that lost every row since the count: nothing left.
+    #[test]
+    fn a_sampler_past_every_row_keeps_none() {
+        let mut s = Sampler::new(vec![4, 9], vec![7], Held::FP32, 1);
+        for ordinal in 0..3u32 {
+            s.offer((ordinal, 1), || unreachable!("not drawn"));
+        }
+        let (sample, found) = s.finish();
+        assert_eq!(sample.len(), 0);
+        assert!(found.is_empty());
     }
 
     #[test]

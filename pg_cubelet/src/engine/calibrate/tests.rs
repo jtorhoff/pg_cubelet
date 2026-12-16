@@ -867,7 +867,8 @@ fn assert_sweep_is_naive(
             .collect();
     let queries = row_queries(&refs, &sample);
     let truth = truth_of(f, &queries, 2, dead);
-    let mut sweep = Sweep::new(&built, &queries, truth, 3, &|| {});
+    let mut sweep =
+        Sweep::new(&built, &queries, truth, pools, 3, &|| {});
     let lists = f.lists.iter().filter(|l| !l.is_empty()).count();
     let up: Vec<usize> = (1..=lists).collect();
     let mut imperfect = 0;
@@ -1023,6 +1024,7 @@ fn a_list_at_a_nan_distance_is_probed_last_whatever_its_sign() {
                 &built,
                 &queries,
                 vec![Vec::new()],
+                &[100],
                 1,
                 &|| {},
             );
@@ -1221,7 +1223,7 @@ fn a_sample_row_is_neither_its_own_neighbour_nor_a_candidate() {
         let pages = MemPages::of(&f);
         let built = built_of(&f, &pages);
         let mut sweep =
-            Sweep::new(&built, &queries, truth, 2, &|| {});
+            Sweep::new(&built, &queries, truth, &[10], 2, &|| {});
         let all = f.centroids.len();
         sweep.scan_to(all);
         for (q, &row) in sample.iter().enumerate() {
@@ -1280,12 +1282,19 @@ fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_r
                 shifted, truth_out[0],
                 "{metric:?}: truth of row {row}"
             );
-            let mut left_out =
-                Sweep::new(&built, &inside, truth_in, 1, &|| {});
+            let mut left_out = Sweep::new(
+                &built,
+                &inside,
+                truth_in,
+                &pools,
+                1,
+                &|| {},
+            );
             let mut alone = Sweep::new(
                 &held_built,
                 &outside,
                 truth_out,
+                &pools,
                 1,
                 &|| {},
             );

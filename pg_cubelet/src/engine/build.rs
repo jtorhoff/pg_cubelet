@@ -1,5 +1,6 @@
 //! `ambuild`'s body. The block layout is computed before any page is
-//! written, so each page is written once, in increasing block order:
+//! written, so each page is written once, in increasing block order
+//! (but the metapage, written again once calibrated):
 //! - block 0: the metapage ([`metapage::write`]);
 //! - block 1, filtered builds only: the filter-stats page
 //!   ([`super::stats`]);
@@ -287,8 +288,13 @@ thread_local! {
     pub(crate) static TEST_COUNT_BLOCKS: Cell<Option<u32>> =
         const { Cell::new(None) };
     /// TEST-ONLY: the sorts' memory in bytes, in place of the share
-    /// of `maintenance_work_mem` (a spill at any table size).
+    /// of `maintenance_work_mem`: a small one forces a sort to write
+    /// its runs to disk.
     pub(crate) static TEST_SORT_MEMORY: Cell<Option<u64>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: the bytes held rows may take, in place of half the
+    /// memory: past them a held build streams.
+    pub(crate) static TEST_HOLD_LIMIT: Cell<Option<u64>> =
         const { Cell::new(None) };
 }
 
@@ -304,6 +310,33 @@ fn test_count_blocks() -> Option<u32> {
     return TEST_COUNT_BLOCKS.with(Cell::get);
     #[cfg(not(feature = "pg_test"))]
     None
+}
+
+fn test_hold_limit() -> Option<u64> {
+    #[cfg(feature = "pg_test")]
+    return TEST_HOLD_LIMIT.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    None
+}
+
+/// After a count of `n` random blocks of `blocks`: `None` to keep
+/// it, else the next draw (`Some(None)`: every block). A count that
+/// looks flat (fewer than `threshold` rows, or none live) or saw
+/// fewer live rows than the full k-means sample draws four times
+/// the blocks.
+fn next_draw(
+    n: u32,
+    blocks: u32,
+    (rows, live, live_seen): (u64, u64, u64),
+    threshold: u32,
+) -> Option<Option<u32>> {
+    let looks_flat = rows < u64::from(threshold) || live == 0;
+    let enough = live_seen >= live.min(MAX_SAMPLE_SIZE as u64);
+    if !looks_flat && enough {
+        return None;
+    }
+    let more = n.saturating_mul(4);
+    Some((more < blocks).then_some(more))
 }
 
 fn test_sort_memory() -> Option<u64> {
@@ -503,8 +536,11 @@ pub(crate) unsafe fn build_index(
             .filter(|&n| n < blocks)
             .map(|n| draw_blocks(blocks, n, seed));
         let mut count = Count::default();
-        let mut held = hold
-            .then(|| HeldRows::new(dim_n, batch_rows, memory / 2));
+        // Rows of some blocks are no table to build from.
+        let mut held = (hold && chosen.is_none()).then(|| {
+            let limit = test_hold_limit().unwrap_or(memory / 2);
+            HeldRows::new(dim_n, batch_rows, limit)
+        });
         let mut each = |row: IndexRow<'_>, alive: bool| {
             if !row.has_vector() {
                 return;
@@ -543,25 +579,36 @@ pub(crate) unsafe fn build_index(
         let read_blocks =
             chosen.as_ref().map_or(blocks, |c| c.len() as u32);
         let (rows, live) = count.table(read_blocks, blocks);
-        let looks_flat =
-            rows < u64::from(opts.small_n_threshold) || live == 0;
-        let enough =
-            count.live_seen >= live.min(MAX_SAMPLE_SIZE as u64);
-        match (chosen, draw) {
-            (Some(chosen), Some(n))
-                if test_count_blocks().is_none()
-                    && (looks_flat || !enough) =>
-            {
-                drop(chosen);
-                let more = n.saturating_mul(4);
-                draw = (more < blocks).then_some(more);
+        let next = match (&chosen, draw) {
+            (Some(_), Some(n)) if test_count_blocks().is_none() => {
+                next_draw(
+                    n,
+                    blocks,
+                    (rows, live, count.live_seen),
+                    opts.small_n_threshold,
+                )
             }
-            (chosen, _) => break (count, chosen, held, rows, live),
+            _ => None,
+        };
+        match next {
+            Some(more) => draw = more,
+            None => break (count, chosen, held, rows, live),
         }
     };
     phases.end("count");
+    match &held {
+        Some(rows) => debug1!(
+            "pg_cubelet: build holds the table's rows ({} bytes)",
+            rows.bytes()
+        ),
+        None => debug1!("pg_cubelet: build streams the table's rows"),
+    }
 
-    check_rows(rows);
+    // A scaled-up count is no exact one: the scan checks the rows
+    // it reads, and an estimate refuses only well past the limit.
+    if count_blocks.is_none() || rows / 2 > u64::from(u32::MAX) {
+        check_rows(rows);
+    }
     let is_flat = rows == 0
         || rows < u64::from(opts.small_n_threshold)
         || live == 0;
@@ -705,6 +752,22 @@ pub(crate) unsafe fn build_index(
         phases.end("sample");
         if sample.rows() == 0 {
             // A concurrent build's table lost every row.
+            let lost = if drawn.is_some() {
+                ", and calibration_queries is not used"
+            } else {
+                ""
+            };
+            report_fallback(
+                format!(
+                    "pg_cubelet: the index is flat: the {seen} live \
+                     rows counted were gone when the build sampled \
+                     them{lost}"
+                ),
+                format!(
+                    "once the table has its rows: {}",
+                    Rebuild::of(idx).reindex()
+                ),
+            );
             is_flat = true;
             None
         } else {
@@ -754,6 +817,8 @@ pub(crate) unsafe fn build_index(
             &idx.table_sql_name(),
             &Rebuild::of(idx).reindex(),
         );
+        // `calibration_queries::draw` refuses fewer than
+        // `MIN_SAMPLES`: only row queries fall short.
         let message = if live < calibrate::MIN_ROWS as u64 {
             format!(
                 "pg_cubelet: not calibrated: {live} of the table's \
@@ -1078,8 +1143,32 @@ fn report_small_sample(
     let lists = (n_lists as usize).clamp(1, full.max(1));
     let need = kmeans::scratch_bytes(lists, dim, workers)
         + full as u64 * kmeans::bytes_per_row(dim, component_bytes);
-    let reindex = Rebuild::of(index).reindex();
-    let hint = if need <= MAX_BUILD_MEMORY {
+    let hint = small_sample_hint(
+        full,
+        need,
+        memory,
+        &Rebuild::of(index).reindex(),
+    );
+    report_fallback(
+        format!(
+            "pg_cubelet: k-means trained on {want} rows, not {full}, \
+             to fit maintenance_work_mem ({} MB)",
+            memory / MB
+        ),
+        hint,
+    );
+}
+
+/// What trains k-means on all `full` rows, which need `need` bytes,
+/// past a build's `memory`.
+fn small_sample_hint(
+    full: usize,
+    need: u64,
+    memory: u64,
+    reindex: &str,
+) -> String {
+    const MB: u64 = 1 << 20;
+    if need <= MAX_BUILD_MEMORY {
         format!(
             "to train on all {full}: SET maintenance_work_mem = \
              '{}MB'; {reindex}",
@@ -1092,15 +1181,7 @@ fn report_small_sample(
         )
     } else {
         "a build uses at most 4 GB".to_string()
-    };
-    report_fallback(
-        format!(
-            "pg_cubelet: k-means trained on {want} rows, not {full}, \
-             to fit maintenance_work_mem ({} MB)",
-            memory / MB
-        ),
-        hint,
-    );
+    }
 }
 
 /// Says what calibration chose in a NOTICE.
@@ -1193,7 +1274,13 @@ fn write_lists(
                          list {list}"
                     );
                 };
-                debug_assert_eq!(at as usize, list);
+                if at as usize != list {
+                    // internal: the sort orders by list.
+                    pgrx::error!(
+                        "pg_cubelet: the build's sort gave list {at} \
+                         inside list {list}"
+                    );
+                }
                 body.push(&record);
             }
             // The list's pages are sequential from `head` (module
@@ -1205,6 +1292,12 @@ fn write_lists(
             };
             write_page(index, &body.finish(next));
         }
+    }
+    if records.next().is_some() {
+        // internal: `counts` sum the records put.
+        pgrx::error!(
+            "pg_cubelet: the build's sort holds more records"
+        );
     }
 }
 
@@ -1511,6 +1604,58 @@ mod tests {
             Some(131_072 * 1024)
         );
         assert_eq!(status_kb("RssFile: 1 kB\n", "RssAnon:"), None);
+    }
+
+    /// A random count widens fourfold while it looks flat or saw
+    /// fewer live rows than the sample, up to every block.
+    #[test]
+    fn a_count_widens_until_it_sees_the_sample() {
+        let enough = (500_000, 400_000, 100_000);
+        assert_eq!(next_draw(10, 1_000, enough, 10_000), None);
+        // Too few live rows seen.
+        let short = (500_000, 400_000, 99_999);
+        assert_eq!(
+            next_draw(10, 1_000, short, 10_000),
+            Some(Some(40))
+        );
+        // Flat-looking: below the threshold, or nothing live.
+        let small = (9_999, 9_999, 9_999);
+        assert_eq!(
+            next_draw(10, 1_000, small, 10_000),
+            Some(Some(40))
+        );
+        let dead = (500_000, 0, 0);
+        assert_eq!(
+            next_draw(10, 1_000, dead, 10_000),
+            Some(Some(40))
+        );
+        // Four times past the table: every block.
+        assert_eq!(next_draw(250, 1_000, short, 10_000), Some(None));
+        // A table below the sample: every live row is enough.
+        let few = (50_000, 30_000, 30_000);
+        assert_eq!(next_draw(10, 1_000, few, 10_000), None);
+    }
+
+    /// The hint for a shrunk sample: the MB that fits, else 4 GB,
+    /// else nothing to set.
+    #[test]
+    fn a_small_sample_hint_names_what_fits() {
+        let mb = 1u64 << 20;
+        let r = "REINDEX INDEX i";
+        assert_eq!(
+            small_sample_hint(100_000, 300 * mb + 1, 64 * mb, r),
+            "to train on all 100000: SET maintenance_work_mem = \
+             '301MB'; REINDEX INDEX i"
+        );
+        let wide = 5u64 << 30;
+        assert!(
+            small_sample_hint(9, wide, 64 * mb, r)
+                .starts_with("SET maintenance_work_mem = '4GB'")
+        );
+        assert_eq!(
+            small_sample_hint(9, wide, 4 << 30, r),
+            "a build uses at most 4 GB"
+        );
     }
 
     /// A build holds `maintenance_work_mem`, at most 4 GB.

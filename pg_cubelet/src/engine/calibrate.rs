@@ -481,7 +481,12 @@ impl<'a> ExactPass<'a> {
         batch: &[&[f32]],
         rows: &[(Tid, u32)],
     ) {
-        debug_assert_eq!(batch.len(), rows.len());
+        // internal: the build feeds a row per vector.
+        assert_eq!(
+            batch.len(),
+            rows.len(),
+            "pg_cubelet: the exact pass got rows without vectors"
+        );
         if self.queries.is_empty() || batch.is_empty() {
             return;
         }
@@ -599,12 +604,22 @@ struct QueryState {
     ranked: Vec<u32>,
     /// Neighbours being keyed (first pass).
     pending: Vec<(Neighbour, Option<f32>)>,
-    /// Neighbours keyed, ascending by `order((key, tid))`; one whose
-    /// record was not found is dropped (it is never a hit).
+    /// Neighbours keyed, ascending by `order((key, tid))`.
     truth: Vec<Truth>,
-    /// Row `p`, entry `j`: the candidates of the lists at places
-    /// `0..=p` that precede `truth[j]`, for `p < scanned`.
+    /// The pools searched.
+    pools: Vec<u32>,
+    /// Row `p - span`, entry `j`: the candidates of the list at
+    /// place `p` that precede `truth[j]` and no earlier neighbour,
+    /// for the places being scanned.
     before: Vec<u32>,
+    span: usize,
+    /// Entry `j`: the candidates of the places scanned that precede
+    /// `truth[j]`.
+    run: Vec<u32>,
+    /// Entry `j * pools + k`: the first place at which `pools[k]`
+    /// candidates precede `truth[j]`, `u32::MAX` while none has.
+    /// Memory in the neighbours and pools, not the lists.
+    reach: Vec<u32>,
     scanned: usize,
 }
 
@@ -627,24 +642,33 @@ impl QueryState {
         }
     }
 
-    /// `truth` from `pending`: keyed ones, with their lists' places,
-    /// sorted.
+    /// `truth` from `pending`: with their keys and lists' places,
+    /// sorted. Every neighbour is a row the build wrote, in a list
+    /// with entries: one not found is a bug, not a miss.
     fn settle(&mut self) {
         let ranked = &self.ranked;
         let mut truth: Vec<Truth> = self
             .pending
             .drain(..)
-            .filter_map(|(n, key)| {
+            .map(|(n, key)| {
+                // internal: its list holds it, so has entries.
                 let position =
-                    ranked.iter().position(|&l| l == n.list)?;
-                Some(Truth {
+                    ranked.iter().position(|&l| l == n.list).expect(
+                        "pg_cubelet: a neighbour's list is ranked",
+                    );
+                Truth {
                     tid: n.tid,
-                    key: key?,
+                    // internal: the scan that found it wrote it.
+                    key: key.expect(
+                        "pg_cubelet: a neighbour is on its pages",
+                    ),
                     position: position as u32,
-                })
+                }
             })
             .collect();
         truth.sort_by(|a, b| order((a.key, a.tid), (b.key, b.tid)));
+        self.run = vec![0; truth.len()];
+        self.reach = vec![u32::MAX; truth.len() * self.pools.len()];
         self.truth = truth;
     }
 
@@ -661,7 +685,8 @@ impl QueryState {
         else {
             return;
         };
-        let row = &mut self.before[position * t..(position + 1) * t];
+        let at = position - self.span;
+        let row = &mut self.before[at * t..(at + 1) * t];
         for (i, &key) in keys.iter().enumerate() {
             let c = (key, page.tid(i));
             if order(c, last).is_gt() || Some(c.1) == self.leave_out {
@@ -676,48 +701,60 @@ impl QueryState {
         }
     }
 
-    /// Rows `from..to` made cumulative: over `j`, then over the
-    /// places.
+    /// Places `span..to`, counted, into `run` and `reach`.
     fn accumulate(
         &mut self,
-        from: usize,
         to: usize,
     ) {
-        let t = self.truth.len();
+        let from = self.span;
+        let (t, pools) = (self.truth.len(), self.pools.len());
         for p in from..to {
-            let mut run = 0;
+            let mut prefix = 0;
             for j in 0..t {
-                run += self.before[p * t + j];
-                let earlier = if p == 0 {
-                    0
-                } else {
-                    self.before[(p - 1) * t + j]
-                };
-                self.before[p * t + j] = run + earlier;
+                prefix += self.before[(p - from) * t + j];
+                self.run[j] += prefix;
+                for k in 0..pools {
+                    let reach = &mut self.reach[j * pools + k];
+                    if *reach == u32::MAX
+                        && self.run[j] >= self.pools[k]
+                    {
+                        *reach = p as u32;
+                    }
+                }
             }
         }
+        self.before.clear();
     }
 
-    /// True neighbours among the best `pool` of the first `nprobe`
-    /// lists, at most [`TOP_K`].
+    /// True neighbours among the best `pool` (one of `pools`) of the
+    /// first `nprobe` lists, at most [`TOP_K`].
     fn hits(
         &self,
         nprobe: usize,
         pool: u32,
     ) -> u8 {
         let probed = nprobe.min(self.ranked.len());
-        let t = self.truth.len();
-        if probed == 0 || t == 0 {
+        if probed == 0 || self.truth.is_empty() {
             return 0;
         }
-        debug_assert!(probed <= self.scanned);
-        let row = &self.before[(probed - 1) * t..probed * t];
-        let found = self
-            .truth
+        // internal: `stats` scans to `nprobe` first.
+        assert!(
+            probed <= self.scanned,
+            "pg_cubelet: calibration counted lists it did not scan"
+        );
+        let pools = self.pools.len();
+        let k = self
+            .pools
             .iter()
-            .zip(row)
-            .filter(|(n, b)| {
-                (n.position as usize) < probed && **b < pool
+            .position(|&p| p == pool)
+            // internal: `stats` asks of the pools searched.
+            .expect(
+                "pg_cubelet: calibration asked of a pool unsearched",
+            );
+        let found = (0..self.truth.len())
+            .filter(|&j| {
+                (self.truth[j].position as usize) < probed
+                    && self.reach[j * pools + k] as usize >= probed
             })
             .count();
         found.min(TOP_K) as u8
@@ -764,9 +801,21 @@ impl<'a> Sweep<'a> {
         built: &'a Built<'a>,
         queries: &[Query],
         truth: Vec<Vec<Neighbour>>,
+        pools: &[u32],
         workers: usize,
         interrupt: &'a dyn Fn(),
     ) -> Sweep<'a> {
+        // internal: the truth is these queries' exact pass.
+        assert_eq!(
+            queries.len(),
+            truth.len(),
+            "pg_cubelet: calibration needs a truth per query"
+        );
+        assert_eq!(
+            built.counts.len(),
+            built.centroids.len(),
+            "pg_cubelet: calibration needs a count per centroid"
+        );
         let rotation = Rotation::new(built.seed, built.dim);
         let geometry =
             Geometry::new(rotation.padded() / 8, built.has_filter);
@@ -810,7 +859,11 @@ impl<'a> Sweep<'a> {
                         .map(|n| (n, None))
                         .collect(),
                     truth: Vec::new(),
+                    pools: pools.to_vec(),
                     before: Vec::new(),
+                    span: 0,
+                    run: Vec::new(),
+                    reach: Vec::new(),
                     scanned: 0,
                 }
             })
@@ -852,10 +905,11 @@ impl<'a> Sweep<'a> {
             let upto = nprobe.min(state.ranked.len());
             let from = state.scanned;
             spans.push((from, upto.max(from)));
+            state.span = from;
             if upto <= from {
                 continue;
             }
-            state.before.resize(upto * state.truth.len(), 0);
+            state.before = vec![0; (upto - from) * state.truth.len()];
             pairs.extend(
                 (from..upto).map(|p| (state.ranked[p], q, p)),
             );
@@ -864,8 +918,8 @@ impl<'a> Sweep<'a> {
         self.rounds(&pairs, &|s, _, p, page, keys| {
             s.count(p, page, keys);
         });
-        for (state, (from, to)) in self.states.iter_mut().zip(spans) {
-            state.accumulate(from, to);
+        for (state, (_, to)) in self.states.iter_mut().zip(spans) {
+            state.accumulate(to);
             state.scanned = to;
         }
     }
@@ -1007,17 +1061,18 @@ pub(crate) fn calibrate(
 ) -> Outcome {
     let entries: u64 =
         built.counts.iter().map(|&c| u64::from(c)).sum();
-    let mut sweep = Sweep::new(
-        built,
-        queries,
-        truth,
-        settings.workers,
-        interrupt,
-    );
     let pools: Vec<u32> = match settings.pinned_pool {
         Some(pool) => vec![pool.min(MAX_TRACKED_POOL as u32)],
         None => POOL_GRID.to_vec(),
     };
+    let mut sweep = Sweep::new(
+        built,
+        queries,
+        truth,
+        &pools,
+        settings.workers,
+        interrupt,
+    );
     let levels = nprobe_levels(built.centroids.len());
     let rows_per_list = entries as f64 / built.centroids.len() as f64;
     let mut chosen = search(
