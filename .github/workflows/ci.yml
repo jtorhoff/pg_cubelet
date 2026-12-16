@@ -106,6 +106,15 @@ jobs:
       - if: matrix.arch == 'x86_64'
         timeout-minutes: 10
         run: cargo run --release --manifest-path bench/vector/kernels/Cargo.toml --locked --bin kernels -- --quick
+      # The `unorm8` bin includes pg_cubelet's f8unit kernels: without --quick it checks the AVX2 encode
+      # against the scalar one on all 2^32 `f32` bit patterns. The grep fails the step if the scalar
+      # loop was dispatched instead, or patterns were skipped.
+      - if: matrix.arch == 'x86_64'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          cargo run --release --manifest-path bench/vector/kernels/Cargo.toml --locked --bin unorm8 | tee "$RUNNER_TEMP/unorm8.md"
+          grep -q 'dispatched path: AVX2 + FMA\. .* bit patterns (all)' "$RUNNER_TEMP/unorm8.md"
       - if: matrix.arch != 'x86_64'
         run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bin unorm8 --bin halfvec_read --bin distance --bin kmeans --bin block_scan --bin and_popcount -- -D warnings
 
