@@ -769,7 +769,7 @@ struct Indexes {
 
 impl Indexes {
     fn read() -> Self {
-        let listed: Vec<(pg_sys::Oid, String)> =
+        let listed: Vec<(pg_sys::Oid, String, bool)> =
             Spi::connect(|client| {
                 client
                     .select(
@@ -778,7 +778,8 @@ impl Indexes {
                                 c.oid,
                                 pg_catalog.quote_ident(n.nspname) ||
                                     '.' || pg_catalog.quote_ident(
-                                    c.relname) AS name
+                                    c.relname) AS name,
+                                x.indisvalid
                             FROM
                                 pg_catalog.pg_class AS c
                             JOIN
@@ -812,6 +813,11 @@ impl Indexes {
                                 row.get_by_name::<String, _>("name")
                                     .ok()
                                     .flatten()?,
+                                row.get_by_name::<bool, _>(
+                                    "indisvalid",
+                                )
+                                .ok()
+                                .flatten()?,
                             ))
                         })
                         .collect()
@@ -821,7 +827,7 @@ impl Indexes {
         let mut indexes = Indexes::default();
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::AccessShareLock as pg_sys::LOCKMODE;
-        for (oid, name) in listed {
+        for (oid, name, valid) in listed {
             if !crate::pg::try_lock_relation(oid, LOCK) {
                 indexes.busy.push(name);
                 continue;
@@ -849,6 +855,9 @@ impl Indexes {
                 indexes.stale.push(name)
             } else if !readable {
                 indexes.unreadable.push(name)
+            } else if !valid {
+                // No scan uses it: its calibration is moot, and a
+                // REINDEX of a leftover copy would keep it.
             } else if uncalibrated {
                 indexes.uncalibrated.push(name)
             } else if !may_read {

@@ -2,13 +2,14 @@
 //! it. `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY` build
 //! an index not yet valid, and the second a copy (`<index>_ccnew`)
 //! that it swaps in and whose place the old index takes as
-//! `<index>_ccold`: the SQL names the index the user knows and keeps
-//! `CONCURRENTLY`.
+//! `<index>_ccold`. `REPACK (CONCURRENTLY)` builds a valid copy
+//! (`<index>_repacknew`) on a transient table. The SQL names the
+//! index the user knows and keeps `CONCURRENTLY`.
 
 #![forbid(unsafe_code)]
 
 use super::{buffer::Index, options::Precision};
-use crate::errors::{index_sql_name, qualified};
+use crate::errors::qualified;
 
 /// How to rebuild an index, its names quoted for SQL.
 pub(crate) struct Rebuild {
@@ -23,7 +24,22 @@ impl Rebuild {
     /// How to rebuild `index`, or the index it is a copy of; a copy
     /// whose index is gone is rebuilt itself.
     pub(crate) fn of(index: Index) -> Rebuild {
-        let name = index_sql_name(index);
+        let own = index.name();
+        let schema = index.schema();
+        if index.is_repack_copy() {
+            let of = index
+                .repacked()
+                .filter(|of| is_repack_name(&own, of));
+            return Rebuild {
+                name: qualified(
+                    schema.as_deref(),
+                    of.as_ref().unwrap_or(&own),
+                ),
+                concurrently: true,
+                copy: None,
+            };
+        }
+        let name = qualified(schema.as_deref(), &own);
         // Built or being rebuilt by a plain statement: the same
         // again. (A plain REINDEX also makes an invalid index valid.)
         if index.is_valid()
@@ -35,12 +51,11 @@ impl Rebuild {
                 copy: None,
             };
         }
-        let own = index.name();
         let copied = copy_stem(&own)
             .and_then(|_| pick_copied(&own, index.sibling_names()));
         match copied {
             Some(copied) => Rebuild {
-                name: qualified(index.schema().as_deref(), &copied),
+                name: qualified(schema.as_deref(), &copied),
                 concurrently: true,
                 copy: Some(name),
             },
@@ -95,6 +110,17 @@ impl Rebuild {
     }
 }
 
+/// Whether REPACK would name its copy of index `of` `copy`: `of`,
+/// cut to fit, then `_repacknew` and perhaps a number.
+fn is_repack_name(
+    copy: &str,
+    of: &str,
+) -> bool {
+    copy.rsplit_once("_repacknew").is_some_and(|(stem, n)| {
+        of.starts_with(stem) && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 /// `name` without the `_ccnew` or `_ccold`, and the number after it,
 /// that Postgres names a copy with.
 fn copy_stem(name: &str) -> Option<&str> {
@@ -146,6 +172,8 @@ mod tests {
         assert_eq!(pick("a_ccnew", &["ab"]), None);
         assert_eq!(pick("a_ccnewer", &["a"]), None);
         assert_eq!(pick("a_idx", &["a"]), None);
+        assert!(is_repack_name("a_repacknew1", "a"));
+        assert!(!is_repack_name("a_repacknew", "b"));
         let long = "x".repeat(63);
         let cut = format!("{}_ccnew", &long[..57]);
         assert_eq!(pick(&cut, &[&long, "a"]), Some(long.clone()));

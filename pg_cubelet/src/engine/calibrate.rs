@@ -140,8 +140,8 @@ pub(crate) struct Outcome {
     pub(crate) diagnostics: Diagnostics,
 }
 
-/// What a rounded build's calibration met in the table, for its
-/// NOTICEs; the same at any worker count, as the choice is.
+/// What a rounded build's calibration met in the table, for what it
+/// reports; the same at any worker count, as the choice is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Diagnostics {
     /// Dead rows found among those read (sample rows and

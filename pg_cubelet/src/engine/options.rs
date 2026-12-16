@@ -220,7 +220,7 @@ impl Precision {
                     ", as built (precision = {set} applies at the \
                      next rebuild)"
                 ),
-                crate::errors::reindex_hint(index),
+                as_set(index, row),
             ),
             None => (String::new(), widen(index, wider, row)),
         };
@@ -230,6 +230,22 @@ impl Precision {
         ))
         .hint(format!("{normalize}{remedy}"))
         .raise();
+    }
+}
+
+/// The SQL that lifts the precision `index` was built with, once
+/// the reloption no longer asks for it: its REINDEX, or for an
+/// insert a leftover copy refuses, the copy's DROP.
+fn as_set(
+    index: Index,
+    row: CheckedRow,
+) -> String {
+    let rebuild = Rebuild::of(index);
+    match (row, rebuild.drop_copy()) {
+        (CheckedRow::Inserted, Some(drop)) => {
+            format!("{drop}, then the insert again")
+        }
+        _ => rebuild.reindex(),
     }
 }
 
@@ -249,7 +265,8 @@ fn widen(
     wider: Precision,
     row: CheckedRow,
 ) -> String {
-    if !index.created_in_this_subxact() {
+    // REPACK's copy is new too, but no CREATE INDEX made it.
+    if index.is_repack_copy() || !index.created_in_this_subxact() {
         let rebuild = Rebuild::of(index);
         return match (row, rebuild.drop_copy()) {
             (CheckedRow::Inserted, Some(drop)) => {

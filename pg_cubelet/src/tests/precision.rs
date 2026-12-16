@@ -582,6 +582,61 @@ fn a_spilled_reduced_precision_build_writes_the_held_pages() {
         .expect("reset log_min_messages");
 }
 
+/// Over its budget, a build suggests only precisions smaller than
+/// its own: where it cannot spill, and at its k-means sample.
+#[pg_test]
+fn the_budget_notice_suggests_a_smaller_precision() {
+    install_am_opclasses();
+    let table = "precision_smaller";
+    let (dim, n) = (24, 3_000);
+    unit_table(table, dim, n);
+    let kept = crate::engine::build::kept_bytes_per_row(dim);
+    for (precision, bytes, smaller) in
+        [("f16", 2, true), ("f8unit", 1, false)]
+    {
+        let row =
+            crate::engine::build::held_bytes_per_row(dim, bytes);
+        for (spill_limit, budget, at) in [
+            ("64kB", 500 * row, "at 501 rows"),
+            ("-1", n as u64 * kept + 1_000, "k-means sample"),
+        ] {
+            run_sql(&format!(
+                "SET temp_file_limit = '{spill_limit}'"
+            ));
+            crate::engine::build::TEST_BUDGET_LIMIT.set(Some(budget));
+            let (_, reports) = capture_reports(|| {
+                run_sql(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING \
+                     cubelet (embedding vector_l2_ops) WITH \
+                     (small_n_threshold = 100, precision = \
+                     {precision})"
+                ));
+            });
+            crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+            run_sql(&format!(
+                "RESET temp_file_limit; DROP INDEX {table}_idx"
+            ));
+            let over = reports
+                .iter()
+                .find(|r| {
+                    r.message.contains("passed its memory budget")
+                })
+                .unwrap_or_else(|| {
+                    panic!("{precision}: {reports:?}")
+                });
+            assert!(over.message.contains(at), "{over:?}");
+            assert_eq!(
+                (
+                    over.hint.contains("precision = f8unit"),
+                    over.hint.contains("f16"),
+                ),
+                (smaller, false),
+                "{precision}: {over:?}"
+            );
+        }
+    }
+}
+
 /// The budget counts an f8unit build's rows, and its k-means sample,
 /// at one byte a component: room for that passes no NOTICE and
 /// spills nothing (rows charged at more would spill quietly).
@@ -828,6 +883,18 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
         detail.starts_with("not checked, no SELECT on the table: "),
         "{detail}"
     );
+    // No scan uses an invalid index, such as a leftover copy.
+    let set_valid = |valid: bool| {
+        run_sql(&format!(
+            "UPDATE pg_index SET indisvalid = {valid} WHERE \
+             indexrelid = 'precision_worker_dead_idx'::REGCLASS"
+        ))
+    };
+    set_valid(false);
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "ok", "{detail}");
+    set_valid(true);
     run_sql(
         "ALTER INDEX precision_worker_dead_idx SET (precision = \
          f32); REINDEX INDEX precision_worker_dead_idx",
@@ -1521,6 +1588,17 @@ fn the_precision_hint_fits_an_invalid_index() {
                 )
                 .as_str()
             )
+        );
+        // The same where only its REINDEX is pending.
+        run_sql(&format!("ALTER INDEX {copy} SET (precision = f16)"));
+        let error = sql_error(insert);
+        assert_sql_error(&error, "22003", &["as built"]);
+        assert_sql_hint(
+            &error,
+            &format!(
+                "or DROP INDEX CONCURRENTLY IF EXISTS public.{copy}, \
+                 then the insert again"
+            ),
         );
         run_sql(&format!("DROP INDEX {copy}"));
     }

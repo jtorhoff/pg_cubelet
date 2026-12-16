@@ -66,26 +66,6 @@ pub(crate) fn reports_create_index_concurrently() -> bool {
     }
 }
 
-/// Whether this backend reports a `CREATE INDEX CONCURRENTLY` or
-/// `REINDEX CONCURRENTLY`, whose last step inserts the rows its scan
-/// missed. False with `track_activities` off, as above.
-pub(crate) fn reports_concurrent_build() -> bool {
-    use pg_sys::{
-        PROGRESS_CREATEIDX_COMMAND as COMMAND,
-        PROGRESS_CREATEIDX_COMMAND_REINDEX_CONCURRENTLY as RIC,
-        ProgressCommandType::PROGRESS_COMMAND_CREATE_INDEX as CREATE,
-    };
-    // SAFETY: as in `reports_create_index_concurrently`.
-    let reindex = unsafe {
-        let entry = pg_sys::MyBEEntry;
-        !entry.is_null()
-            && (*entry).st_progress_command == CREATE
-            && (*entry).st_progress_param[COMMAND as usize]
-                == i64::from(RIC)
-    };
-    reindex || reports_create_index_concurrently()
-}
-
 /// `shared_buffers`, in bytes.
 pub(crate) fn shared_buffers_bytes() -> u64 {
     // SAFETY: reads a backend global (buffers).

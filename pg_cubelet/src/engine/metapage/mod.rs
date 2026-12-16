@@ -338,6 +338,12 @@ const QUERIES_SHIFT: u32 = 29;
 const NOT_REACHED_BIT: u32 = 1 << 31;
 const _: () =
     assert!(super::calibrate::MAX_SAMPLES as u32 <= SAMPLES_MASK);
+// Each field starts where the one below it ends.
+const _: () = assert!(
+    SAMPLES_SHIFT + SAMPLES_MASK.count_ones() == FALLBACK_SHIFT
+        && FALLBACK_SHIFT + 2 == QUERIES_SHIFT
+        && NOT_REACHED_BIT == 1 << (QUERIES_SHIFT + 2)
+);
 
 /// The calibration's words as the metapage stores them: the pool in
 /// the low 16 bits of the first, the sample count in the next 11, the
