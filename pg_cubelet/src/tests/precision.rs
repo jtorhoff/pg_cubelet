@@ -42,25 +42,42 @@ fn pages_digest(index: &str) -> String {
 }
 
 /// Each precision's magic tag in the metapage, and its name in
-/// `cubelet.index_calibration`; none given is `f32`.
+/// `cubelet.index_calibration`; none given is `f32`. Flat (600 rows)
+/// and clustered indexes alike.
 #[pg_test]
 fn precision_is_stored_in_the_metapage() {
     install_am_opclasses();
     unit_table("precision_tag", 16, 600);
-    for (with, tag) in [
-        ("", 0x32u8),
-        ("WITH (precision = f32)", 0x32),
-        ("WITH (precision = f16)", 0x16),
-        ("WITH (precision = f8unit)", 0x08),
+    for (with, tag, flat) in [
+        ("", 0x32u8, true),
+        ("WITH (precision = f32)", 0x32, true),
+        ("WITH (precision = f16)", 0x16, true),
+        ("WITH (precision = f8unit)", 0x08, true),
+        ("WITH (small_n_threshold = 100)", 0x32, false),
+        (
+            "WITH (small_n_threshold = 100, precision = f32)",
+            0x32,
+            false,
+        ),
+        (
+            "WITH (small_n_threshold = 100, precision = f16)",
+            0x16,
+            false,
+        ),
+        (
+            "WITH (small_n_threshold = 100, precision = f8unit)",
+            0x08,
+            false,
+        ),
     ] {
         run_sql(&format!(
             "CREATE INDEX precision_tag_idx ON precision_tag USING \
              cubelet (embedding vector_cosine_ops) {with}"
         ));
+        let meta = index_meta("precision_tag_idx");
+        assert_eq!(meta.is_flat, flat, "{with}");
         assert_eq!(
-            index_meta("precision_tag_idx")
-                .precision
-                .map(|p| p.tag()),
+            meta.precision.map(|p| p.tag()),
             Some(tag),
             "{with}"
         );
@@ -421,8 +438,10 @@ fn a_reduced_precision_build_clips_a_dead_row() {
 /// alike (every list, a 100-row pool, the index's plan checked),
 /// their recall is no more than 4 hits (0.01) below the f32
 /// build's, so rounding alone costs next to nothing. At its own
-/// calibrated defaults each build reaches the target; those defaults
-/// differ by build, so they are not compared. The rows are spread
+/// calibrated defaults each build reaches the target, by its own
+/// account and as measured here against a sequential scan; those
+/// defaults differ by build, so they are not compared. Cosine and
+/// inner product rank unit vectors alike. The rows are spread
 /// over the sphere, unclustered: f8unit moves a 32-d row by about
 /// 0.013, and in `unit_table`'s tight clusters neighbours are that
 /// close, which a 100-row pool does not recover.
@@ -445,64 +464,82 @@ fn reduced_precision_builds_keep_recall() {
         .collect();
     bulk_insert_vectors(table, &rows);
     let queries: Vec<i64> = (1..=40).map(|i| i * 61).collect();
-    let exact: Vec<Vec<i64>> = queries
-        .iter()
-        .map(|&q| nearest_by(table, "embedding", "<=>", q, 10, true))
-        .collect();
-    let mut recalls = Vec::new();
-    for precision in ["f32", "f16", "f8unit"] {
-        run_sql(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_cosine_ops) WITH (small_n_threshold = \
-             100, seed = 7, precision = {precision})"
-        ));
-        let reached = Spi::get_one::<bool>(&format!(
-            "SELECT calib_reached FROM \
-             cubelet.index_calibration('{table}_idx')"
-        ))
-        .expect("index_calibration");
-        assert_eq!(reached, Some(true), "{precision}: calibrated");
-        run_sql(
-            "SET cubelet.scan_fraction = 1.0; \
-             SET cubelet.rescore_multiplier = 1",
-        );
-        let hits: usize = queries
+    for (ops, op) in
+        [("vector_cosine_ops", "<=>"), ("vector_ip_ops", "<#>")]
+    {
+        let exact: Vec<Vec<i64>> = queries
             .iter()
-            .zip(&exact)
-            .map(|(&q, want)| {
-                nearest_by(table, "embedding", "<=>", q, 10, false)
-                    .iter()
-                    .filter(|id| want.contains(id))
-                    .count()
-            })
-            .sum();
-        // The plan `nearest_by` scanned with is the index's, not a
-        // sequential scan, whose answers would be exact.
-        let plan =
-            nearest_plan(table, "embedding", "<=>", 61, 10, false);
-        assert!(
-            plan.iter().any(|l| l.contains(&format!("{table}_idx"))),
-            "{precision}: {plan:?}"
-        );
-        run_sql(
-            "RESET cubelet.scan_fraction; \
-             RESET cubelet.rescore_multiplier",
-        );
-        recalls.push((precision, hits as f64 / 400.0));
-        run_sql(&format!("DROP INDEX {table}_idx"));
-    }
-    // Each read 1.0 on an M-series runner (2026-12-14): the margins
-    // absorb the k-means a runner with another distance kernel
-    // (AVX-512 or not) trains.
-    let full = recalls[0].1;
-    assert!(full >= 0.95, "{recalls:?}");
-    for &(precision, recall) in &recalls[1..] {
-        assert!(recall >= full - 0.01, "{precision}: {recalls:?}");
+            .map(|&q| nearest_by(table, "embedding", op, q, 10, true))
+            .collect();
+        let recall = || {
+            let hits: usize = queries
+                .iter()
+                .zip(&exact)
+                .map(|(&q, want)| {
+                    nearest_by(table, "embedding", op, q, 10, false)
+                        .iter()
+                        .filter(|id| want.contains(id))
+                        .count()
+                })
+                .sum();
+            hits as f64 / 400.0
+        };
+        let mut recalls = Vec::new();
+        for precision in ["f32", "f16", "f8unit"] {
+            run_sql(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding {ops}) WITH (small_n_threshold = 100, \
+                 seed = 7, precision = {precision})"
+            ));
+            let calib = calib_of(&format!("{table}_idx"));
+            assert_eq!(
+                calib.calib_reached,
+                Some(true),
+                "{ops} {precision}: {calib:?}"
+            );
+            // The plan `nearest_by` scans with is the index's, not a
+            // sequential scan, whose answers would be exact.
+            let plan =
+                nearest_plan(table, "embedding", op, 61, 10, false);
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains(&format!("{table}_idx"))),
+                "{ops} {precision}: {plan:?}"
+            );
+            // The target is 0.95: the margin is the noise of 40
+            // queries.
+            let at_defaults = recall();
+            assert!(
+                at_defaults >= 0.9,
+                "{ops} {precision}: {at_defaults} at {calib:?}"
+            );
+            run_sql(
+                "SET cubelet.scan_fraction = 1.0; \
+                 SET cubelet.rescore_multiplier = 1",
+            );
+            recalls.push((precision, recall()));
+            run_sql(
+                "RESET cubelet.scan_fraction; \
+                 RESET cubelet.rescore_multiplier",
+            );
+            run_sql(&format!("DROP INDEX {table}_idx"));
+        }
+        // Each cosine one read 1.0 on an M-series runner
+        // (2026-12-14): the margins absorb the k-means a runner with
+        // another distance kernel (AVX-512 or not) trains.
+        let full = recalls[0].1;
+        assert!(full >= 0.95, "{ops}: {recalls:?}");
+        for &(precision, recall) in &recalls[1..] {
+            assert!(
+                recall >= full - 0.01,
+                "{ops} {precision}: {recalls:?}"
+            );
+        }
     }
 }
 
-/// A spilled f8unit or f16 build writes the pages a held one does:
-/// the file holds the same bytes.
+/// A spilled f8unit or f16 build writes the pages a held one does,
+/// and calibrates the same: the file holds the same bytes.
 #[pg_test]
 fn a_spilled_reduced_precision_build_writes_the_held_pages() {
     install_am_opclasses();
@@ -522,11 +559,13 @@ fn a_spilled_reduced_precision_build_writes_the_held_pages() {
         });
         crate::engine::build::TEST_BUDGET_LIMIT.set(None);
         let digest = pages_digest(&format!("{table}_idx"));
+        let calib = calib_of(&format!("{table}_idx"));
+        assert!(calib.calib_samples > 0, "{precision}: {calib:?}");
         run_sql(&format!("DROP INDEX {table}_idx"));
         let spilled = messages
             .iter()
             .any(|m| m.contains("vectors to a temporary file"));
-        (digest, spilled)
+        ((digest, calib), spilled)
     };
     for (precision, bytes) in [("f8unit", 1), ("f16", 2)] {
         let row =
@@ -695,7 +734,8 @@ fn an_unbounded_rounding_reads_every_row_and_says_so() {
 }
 
 /// Thousands of identical rows crowd every sample query's candidates
-/// past their cap: calibration reads every row and says why.
+/// past their cap: calibration reads every row and says why, at
+/// every parallelism, and the index is the same.
 #[pg_test]
 fn crowded_candidates_read_every_row_and_say_so() {
     install_am_opclasses();
@@ -716,21 +756,410 @@ fn crowded_candidates_read_every_row_and_say_so() {
         })
         .collect();
     bulk_insert_vectors("precision_crowded", &rows);
+    let mut built = Vec::new();
+    for parallelism in [0, 1, 4] {
+        run_sql(&format!(
+            "SET cubelet.build_parallelism = {parallelism}"
+        ));
+        let (_, notices) = capture_notices(|| {
+            run_sql(
+                "CREATE INDEX precision_crowded_idx ON \
+                 precision_crowded USING cubelet (embedding \
+                 vector_l2_ops) WITH (small_n_threshold = 100, \
+                 seed = 5, precision = f8unit)",
+            )
+        });
+        assert!(
+            notices.iter().any(|n| n
+                .contains("read all 9000 rows by TID")
+                && n.contains(
+                    "more than 65536 candidates in its first round"
+                )),
+            "{parallelism}: {notices:?}"
+        );
+        built.push((
+            pages_digest("precision_crowded_idx"),
+            calib_of("precision_crowded_idx"),
+        ));
+        run_sql("DROP INDEX precision_crowded_idx");
+    }
+    run_sql("RESET cubelet.build_parallelism");
+    assert_eq!(built[1], built[0], "one worker");
+    assert_eq!(built[2], built[0], "four workers");
+}
+
+/// f16 and f8unit builds write the same pages and calibrate the same
+/// at every `cubelet.build_parallelism`, as f32 ones do
+/// (`am_build_parallelism_is_byte_identical_to_serial`).
+#[pg_test]
+fn reduced_precision_builds_are_the_same_at_every_parallelism() {
+    install_am_opclasses();
+    let table = "precision_parallel";
+    unit_table(table, 48, 12_000);
+    for precision in ["f16", "f8unit"] {
+        let mut built = Vec::new();
+        for parallelism in [0, 1, 2, 4] {
+            run_sql(&format!(
+                "SET cubelet.build_parallelism = {parallelism}; \
+                 CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold = \
+                 100, seed = 909, n_lists = 41, precision = \
+                 {precision})"
+            ));
+            let calib = calib_of(&format!("{table}_idx"));
+            assert!(calib.calib_samples > 0, "{calib:?}");
+            built.push((
+                parallelism,
+                pages_digest(&format!("{table}_idx")),
+                calib,
+            ));
+            run_sql(&format!("DROP INDEX {table}_idx"));
+        }
+        let (_, pages, calib) = &built[0];
+        for (parallelism, p, c) in &built[1..] {
+            assert_eq!(p, pages, "{precision}, {parallelism}");
+            assert_eq!(c, calib, "{precision}, {parallelism}");
+        }
+    }
+    run_sql("RESET cubelet.build_parallelism");
+}
+
+/// With enough live sample rows to calibrate (50) but fewer than
+/// wanted, a rounded build calibrates on those and says how many.
+#[pg_test]
+fn a_partly_live_sample_calibrates_and_says_so() {
+    install_am_opclasses();
+    let table = "precision_partial";
+    unit_table(table, 8, 600);
+    // 600 live of 16,200 versions (a new `id`: none is HOT): about
+    // 120 live in the 3,200 tried for 200.
+    for _ in 0..26 {
+        run_sql(&format!("UPDATE {table} SET id = id + 1000000"));
+    }
+    let wanted = crate::engine::calibrate::sample_size(16_200);
     let (_, notices) = capture_notices(|| {
-        run_sql(
-            "CREATE INDEX precision_crowded_idx ON precision_crowded \
-             USING cubelet (embedding vector_l2_ops) WITH \
-             (small_n_threshold = 100, precision = f8unit)",
-        )
+        run_sql(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_cosine_ops) WITH (small_n_threshold = \
+             100, seed = 5, precision = f8unit)"
+        ))
     });
+    let calib = calib_of(&format!("{table}_idx"));
+    let live = calib.calib_samples as usize;
     assert!(
-        notices.iter().any(|n| n
-            .contains("read all 9000 rows by TID")
-            && n.contains(
-                "more than 65536 candidates in its first round"
-            )),
+        (crate::engine::calibrate::MIN_SAMPLES..wanted)
+            .contains(&live),
+        "fixture: {live} of {wanted} live"
+    );
+    assert!(calib.calib_recall.is_some(), "{calib:?}");
+    assert!(
+        notices.iter().any(|n| n.contains("dead rows")
+            && n.contains(&format!(
+                "only {live} of the {wanted} sample rows wanted were \
+                 live"
+            ))),
         "{notices:?}"
     );
+}
+
+/// `calibration_queries` on a rounded build: the queries' truth is
+/// ranked on the table's exact rows. It calibrates as the f32 build
+/// does, the recall measured at its defaults agrees, and dead rows
+/// are found gone (the held copy has them) without costing a query.
+#[pg_test]
+fn calibration_queries_rank_a_rounded_build_on_the_tables_rows() {
+    install_am_opclasses();
+    let table = "precision_calq";
+    let data = tk::mixture(&calq_spec(16), 3_000, 150, 0xC5);
+    let unit = |vectors: &[Vec<f32>]| -> Vec<Vec<f32>> {
+        vectors.iter().map(|v| tk::unit_f32(v)).collect()
+    };
+    let queries = unit(&data.queries);
+    rq_table(table, 16, "");
+    rq_load(table, 1, &unit(&data.vectors), None);
+    calq_queries_table(&format!("{table}_q"), 16, &queries);
+    let index = format!("{table}_idx");
+    let build = |precision: &str| {
+        let (_, notices) = capture_notices(|| {
+            run_sql(&format!(
+                "CREATE INDEX {index} ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (seed = 7, \
+                 small_n_threshold = 100, precision = {precision}, \
+                 calibration_queries = 'public.{table}_q')"
+            ))
+        });
+        calq_is(&index, "table", 150);
+        let calib = calib_of(&index);
+        assert_eq!(calib.calib_samples, 150, "{precision}");
+        assert_eq!(
+            calib.calib_reached,
+            Some(true),
+            "{precision}: {calib:?}"
+        );
+        (calib, notices)
+    };
+    let exact: Vec<Vec<i64>> = queries
+        .iter()
+        .map(|q| nearest_ids(table, q, 10, true))
+        .collect();
+    let mut full = None;
+    for precision in ["f32", "f16", "f8unit"] {
+        let (calib, notices) = build(precision);
+        assert!(
+            !notices.iter().any(|n| n.contains("dead rows")),
+            "{precision}: {notices:?}"
+        );
+        let told = f64::from(calib.calib_recall.expect("recall"));
+        let full = *full.get_or_insert(told);
+        assert!(
+            (told - full).abs() <= 0.05,
+            "{precision}: {told}, f32 {full}"
+        );
+        let hits: usize = queries
+            .iter()
+            .zip(&exact)
+            .map(|(q, want)| {
+                nearest_ids(table, q, 10, false)
+                    .iter()
+                    .filter(|id| want.contains(id))
+                    .count()
+            })
+            .sum();
+        let measured = hits as f64 / 1_500.0;
+        assert!(
+            (measured - told).abs() <= CALIB_TOLERANCE,
+            "{precision}: measured {measured}, told {told}"
+        );
+        run_sql(&format!("DROP INDEX {index}"));
+    }
+    // A new `id`, so no update is HOT: each old version indexed.
+    run_sql(&format!(
+        "UPDATE {table} SET id = id + 1000000 WHERE id % 10 < 4"
+    ));
+    for precision in ["f16", "f8unit"] {
+        let (_, notices) = build(precision);
+        assert!(
+            notices.iter().any(|n| n.contains("dead rows")
+                && !n.contains("sample rows wanted")),
+            "{precision}: {notices:?}"
+        );
+        run_sql(&format!("DROP INDEX {index}"));
+    }
+}
+
+/// A HOT-updated row is indexed under its chain's root TID: the
+/// calibration's read by TID follows the chain to the live version.
+/// The index is that of a table that never had the old versions.
+#[pg_test]
+fn a_rounded_build_reads_a_hot_chain_by_its_root() {
+    install_am_opclasses();
+    run_sql("CREATE EXTENSION IF NOT EXISTS pageinspect");
+    unit_table("precision_hot_src", 16, 2_000);
+    let zero = format!("'[0{}]'::vector", ", 0".repeat(15));
+    // Half of each page stays free, so every update fits beside its
+    // row and both tables give a row the same TID.
+    run_sql(&format!(
+        "CREATE TABLE precision_hot (id BIGINT, embedding \
+         VECTOR(16)) WITH (fillfactor = 45); \
+         CREATE TABLE precision_cold (LIKE precision_hot) WITH \
+         (fillfactor = 45); \
+         INSERT INTO precision_hot SELECT id, {zero} - embedding \
+         FROM precision_hot_src ORDER BY id; \
+         INSERT INTO precision_cold SELECT id, {zero} - ({zero} - \
+         embedding) FROM precision_hot_src ORDER BY id; \
+         UPDATE precision_hot SET embedding = {zero} - embedding"
+    ));
+    // HEAP_ONLY_TUPLE: a version no index entry points at.
+    let hot = Spi::get_one::<i64>(
+        r#"
+            SELECT COUNT(*)
+            FROM
+                GENERATE_SERIES(
+                    0, pg_relation_size('precision_hot') / 8192 - 1
+                ) AS b,
+                heap_page_items(
+                    get_raw_page('precision_hot', b::INTEGER)
+                )
+            WHERE
+                t_infomask2 & 32768 <> 0
+        "#,
+    )
+    .expect("count the HOT versions");
+    assert_eq!(hot, Some(2_000), "fixture: every update is HOT");
+    let build = |table: &str, precision: &str| {
+        let index = format!("{table}_idx");
+        let (_, notices) = capture_notices(|| {
+            run_sql(&format!(
+                "CREATE INDEX {index} ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold = \
+                 100, seed = 5, precision = {precision})"
+            ))
+        });
+        assert!(
+            !notices.iter().any(|n| n.contains("dead rows")
+                || n.contains("not calibrated")),
+            "{table}, {precision}: {notices:?}"
+        );
+        let built = (pages_digest(&index), calib_of(&index));
+        assert!(built.1.calib_samples > 0, "{built:?}");
+        run_sql(&format!("DROP INDEX {index}"));
+        built
+    };
+    for precision in ["f16", "f8unit"] {
+        assert_eq!(
+            build("precision_hot", precision),
+            build("precision_cold", precision),
+            "{precision}"
+        );
+    }
+}
+
+/// A crash resets an unlogged index to its init fork: an empty flat
+/// index that still refuses what its precision does not hold. Here
+/// the init fork's metapage is copied over the main fork's, as the
+/// reset does.
+#[pg_test]
+fn an_unlogged_index_keeps_its_precision_through_a_reset() {
+    install_am_opclasses();
+    run_sql("CREATE EXTENSION IF NOT EXISTS pageinspect");
+    for (precision, bad) in
+        [("f16", "[0, 7e4, 0, 0]"), ("f8unit", "[0, 1.5, 0, 0]")]
+    {
+        let table = format!("precision_reset_{precision}");
+        let index = format!("{table}_idx");
+        run_sql(&format!(
+            "CREATE UNLOGGED TABLE {table} (id BIGINT, embedding \
+             VECTOR(4)); \
+             INSERT INTO {table} SELECT g, \
+             l2_normalize(ARRAY[g, 1, 2, 3]::vector) FROM \
+             generate_series(1, 20) g; \
+             CREATE INDEX {index} ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             10, precision = {precision})"
+        ));
+        assert!(!index_meta(&index).is_flat);
+        let init = Spi::get_one::<Vec<u8>>(&format!(
+            "SELECT get_raw_page('{index}', 'init', 0)"
+        ))
+        .expect("read the init fork")
+        .expect("an init fork");
+        // `pd_lower`: the payload's end, past the 24-byte header.
+        let end =
+            usize::from(u16::from_ne_bytes([init[12], init[13]]));
+        {
+            let open = open_index_oid(am_format_oid(&index));
+            for (i, word) in
+                init[24..end].as_chunks::<4>().0.iter().enumerate()
+            {
+                crate::engine::metapage::test_write_u32(
+                    open.index(),
+                    i * 4,
+                    u32::from_ne_bytes(*word),
+                );
+            }
+        }
+        run_sql(&format!("DELETE FROM {table}"));
+        let meta = index_meta(&index);
+        assert!(meta.is_flat && meta.n_lists == 0);
+        assert_eq!(
+            meta.precision.map(|p| p.to_string()).as_deref(),
+            Some(precision)
+        );
+        // Widened, so the refusal is the metapage's, not the
+        // reloption's.
+        run_sql(&format!(
+            "ALTER INDEX {index} SET (precision = f32)"
+        ));
+        let error = sql_error(&format!(
+            "INSERT INTO {table} VALUES (100, '{bad}')"
+        ));
+        assert_sql_error(
+            &error,
+            "22003",
+            &[&format!("precision = {precision}"), "as built"],
+        );
+        run_sql(&format!(
+            "INSERT INTO {table} VALUES (101, '[0, 1, 0, 0]')"
+        ));
+        assert_eq!(
+            nearest_ids(&table, &[0.0, 1.0, 0.0, 0.0], 5, false),
+            [101]
+        );
+    }
+}
+
+/// f8unit takes a norm within 1e-3 of 1 and no further, at the build
+/// and at an insert alike. No component here is near 1, so the norm
+/// alone decides.
+#[pg_test]
+fn f8unit_takes_a_norm_up_to_its_slack() {
+    install_am_opclasses();
+    unit_table("precision_norm", 4, 20);
+    let row = |norm: f64| {
+        let x = norm / 2.0;
+        format!("[{x}, {x}, {x}, {x}]")
+    };
+    let create = "CREATE INDEX precision_norm_idx ON precision_norm \
+                  USING cubelet (embedding vector_l2_ops) WITH \
+                  (precision = f8unit)";
+    run_sql(create);
+    for (id, norm) in [(100, 0.99901), (101, 1.00099)] {
+        run_sql(&format!(
+            "INSERT INTO precision_norm VALUES ({id}, '{}'); \
+             REINDEX INDEX precision_norm_idx",
+            row(norm)
+        ));
+    }
+    for norm in [0.99899, 1.00101] {
+        let insert = format!(
+            "INSERT INTO precision_norm VALUES (200, '{}')",
+            row(norm)
+        );
+        let error = sql_error(&insert);
+        assert_sql_error(
+            &error,
+            "22003",
+            &["the inserted vector", "not the unit length"],
+        );
+        run_sql("DROP INDEX precision_norm_idx");
+        // `sql_error` rolls the row back with the failed build.
+        let error = sql_error(&format!("{insert}; {create}"));
+        assert_sql_error(
+            &error,
+            "22003",
+            &["heap tuple", "not the unit length"],
+        );
+        run_sql(create);
+    }
+}
+
+/// What pgvector's `l2_normalize` returns is a unit vector to f8unit,
+/// at the usual embedding sizes, whatever the input's length.
+#[pg_test]
+fn f8unit_takes_what_l2_normalize_returns() {
+    install_am_opclasses();
+    for dim in [768, 1536] {
+        let table = format!("precision_normalized_{dim}");
+        run_sql(&format!(
+            "CREATE TABLE {table} (id BIGINT, embedding \
+             VECTOR({dim}))"
+        ));
+        let fill = |from: i64, to: i64| {
+            run_sql(&format!(
+                "INSERT INTO {table} SELECT g, \
+                 l2_normalize((SELECT array_agg((sin(g * 7919 + i * \
+                 i) * 10.0 ^ (g % 7 - 3))::real ORDER BY i) FROM \
+                 generate_series(1, {dim}) i)::vector) FROM \
+                 generate_series({from}, {to}) g"
+            ));
+        };
+        fill(1, 70);
+        run_sql(&format!(
+            "CREATE INDEX ON {table} USING cubelet (embedding \
+             vector_cosine_ops) WITH (precision = f8unit)"
+        ));
+        fill(71, 140);
+    }
 }
 
 /// A build holds other than the column's values at f8unit, and at f16
