@@ -814,6 +814,8 @@ struct Sweep<'a> {
     workers: usize,
     /// [`SPAN_BYTES`], or fewer in a test.
     span_bytes: usize,
+    /// [`ROUND_BYTES`], or fewer in a test.
+    round_bytes: usize,
     interrupt: &'a dyn Fn(),
 }
 
@@ -824,6 +826,7 @@ impl<'a> Sweep<'a> {
         truth: Vec<Vec<Neighbour>>,
         pools: &[u32],
         workers: usize,
+        round_bytes: usize,
         interrupt: &'a dyn Fn(),
     ) -> Sweep<'a> {
         // internal: the truth is these queries' exact pass.
@@ -896,6 +899,7 @@ impl<'a> Sweep<'a> {
             states,
             workers,
             span_bytes: SPAN_BYTES,
+            round_bytes,
             interrupt,
         };
         let mut pairs: Vec<Pair> = Vec::new();
@@ -993,7 +997,7 @@ impl<'a> Sweep<'a> {
 
     /// Reads the pages of each list of `pairs` (ascending), in
     /// rounds of about [`ROUND_BYTES`], and visits every pair of
-    /// each round's lists.
+    /// each round's lists. A long list takes several rounds.
     fn rounds(
         &mut self,
         pairs: &[Pair],
@@ -1009,12 +1013,13 @@ impl<'a> Sweep<'a> {
                 let at = bytes.len();
                 self.built.pages.read(list, page, &mut bytes);
                 round.push((list, at..bytes.len()));
-            }
-            if bytes.len() >= ROUND_BYTES {
-                self.score(pairs, &round, &bytes, visit);
-                bytes.clear();
-                round.clear();
-                (self.interrupt)();
+                // Within a list too: one can hold most rows.
+                if bytes.len() >= self.round_bytes {
+                    self.score(pairs, &round, &bytes, visit);
+                    bytes.clear();
+                    round.clear();
+                    (self.interrupt)();
+                }
             }
         }
         if !round.is_empty() {
@@ -1117,6 +1122,7 @@ pub(crate) fn calibrate(
         truth,
         &pools,
         settings.workers,
+        ROUND_BYTES,
         interrupt,
     );
     let levels = nprobe_levels(built.centroids.len());

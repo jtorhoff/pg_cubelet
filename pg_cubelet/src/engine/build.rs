@@ -459,9 +459,27 @@ impl calibrate::ListPages for WrittenLists<'_> {
     }
 }
 
+/// Whether `rows` are more than a native index holds. A scaled-up
+/// count (not `exact`) is over only well past the limit: the scan
+/// checks the rows it reads.
+fn over_row_limit(
+    rows: u64,
+    exact: bool,
+) -> bool {
+    let rows = if exact {
+        rows
+    } else {
+        rows / 2
+    };
+    rows > u64::from(u32::MAX)
+}
+
 /// Raises for more rows than a native index holds.
-fn check_rows(rows: u64) {
-    if u32::try_from(rows).is_err() {
+fn check_rows(
+    rows: u64,
+    exact: bool,
+) {
+    if over_row_limit(rows, exact) {
         crate::errors::limit(format!(
             "pg_cubelet: a native index holds at most {} rows, the \
              table has {rows}",
@@ -655,11 +673,7 @@ pub(crate) unsafe fn build_index(
         None => debug1!("pg_cubelet: build streams the table's rows"),
     }
 
-    // A scaled-up count is no exact one: the scan checks the rows
-    // it reads, and an estimate refuses only well past the limit.
-    if count_blocks.is_none() || rows / 2 > u64::from(u32::MAX) {
-        check_rows(rows);
-    }
+    check_rows(rows, count_blocks.is_none());
     let is_flat = rows == 0
         || rows < u64::from(opts.small_n_threshold)
         || live == 0;
@@ -935,7 +949,7 @@ pub(crate) unsafe fn build_index(
             return;
         }
         total += batch.len() as u64;
-        check_rows(total);
+        check_rows(total, true);
         let vectors = batch.vectors();
         let a = assign_rows_parallel(
             &vectors,
@@ -1368,8 +1382,8 @@ fn vacuum_hint(
     format!("{after}: VACUUM {table}; {reindex}")
 }
 
-/// Every collected row's final-centroid assignment and RaBitQ code,
-/// in `collected`'s order.
+/// A batch's final-centroid assignments and RaBitQ codes, in the
+/// batch's row order.
 struct Assigned {
     cluster: Vec<u32>,
     /// `code_bytes` per row: the code's words, little-endian (the
@@ -1458,23 +1472,23 @@ fn assign_chunk(
 
 /// Assigns and encodes a batch of rows. No reduction, so no fixed
 /// chunk order is needed: row `i`'s result is the same on any thread.
-/// The result keeps `collected`'s order for the caller's positional
-/// zip; the caller's sequential pass decides page offsets.
+/// The result keeps `vectors`' order for the caller's positional
+/// zip.
 fn assign_rows_parallel(
-    collected: &[&[f32]],
+    vectors: &[&[f32]],
     km: &KMeans,
     rotation: &Rotation,
     metric: Metric,
     parallelism: usize,
 ) -> Assigned {
-    if parallelism <= 1 || collected.is_empty() {
-        return assign_chunk(collected, km, rotation, metric);
+    if parallelism <= 1 || vectors.is_empty() {
+        return assign_chunk(vectors, km, rotation, metric);
     }
 
-    let workers = parallelism.min(collected.len()).max(1);
-    let chunk_len = collected.len().div_ceil(workers).max(1);
+    let workers = parallelism.min(vectors.len()).max(1);
+    let chunk_len = vectors.len().div_ceil(workers).max(1);
     thread::scope(|scope| {
-        let handles: Vec<_> = collected
+        let handles: Vec<_> = vectors
             .chunks(chunk_len)
             .map(|chunk| {
                 scope.spawn(move || {
@@ -1482,9 +1496,9 @@ fn assign_rows_parallel(
                 })
             })
             .collect();
-        // Ascending chunk order: `collected`'s row order.
+        // Ascending chunk order: `vectors`' row order.
         let mut all = Assigned::with_capacity(
-            collected.len(),
+            vectors.len(),
             pages::code_bytes(rotation.dim()),
         );
         for handle in handles {
@@ -1671,6 +1685,17 @@ mod tests {
         ] {
             assert_eq!(first_draw(hold, blocks), want, "{blocks}");
         }
+    }
+
+    /// An exact count is refused past `u32::MAX` rows, a scaled-up
+    /// one past twice that.
+    #[test]
+    fn an_estimate_is_refused_only_well_past_the_row_limit() {
+        let max = u64::from(u32::MAX);
+        assert!(!over_row_limit(max, true));
+        assert!(over_row_limit(max + 1, true));
+        assert!(!over_row_limit(2 * max + 1, false));
+        assert!(over_row_limit(2 * max + 2, false));
     }
 
     /// A table is held up to half the memory, a `halfvec` one up to

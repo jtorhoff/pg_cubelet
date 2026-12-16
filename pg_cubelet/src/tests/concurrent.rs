@@ -299,8 +299,12 @@ fn concurrent_builds_list_every_live_row() {
         assert_eq!(
             dblink_i64(
                 &conninfo,
-                "SELECT setting::BIGINT FROM pg_settings WHERE name \
-                 = 'maintenance_work_mem'",
+                r#"
+                    SELECT setting::BIGINT
+                    FROM pg_settings
+                    WHERE
+                        name = 'maintenance_work_mem'
+                "#,
             ),
             mwm_kb
         );
@@ -638,7 +642,13 @@ fn a_repack_copys_hints_name_the_index() {
     // 400 of its 1,001 rows live: not calibrated, and its hint ends
     // with the REINDEX.
     let few_live = |table: &str| {
-        run_sql(&format!("DELETE FROM {table} WHERE id > 400"))
+        run_sql(&format!(
+            r#"
+                DELETE FROM {table}
+                WHERE
+                    id > 400
+            "#
+        ))
     };
     let reindex = |index: &str| {
         format!("REINDEX INDEX CONCURRENTLY \"Re Pack\".{index}")

@@ -883,6 +883,7 @@ fn assert_sweep_is_naive(
                     truth.clone(),
                     pools,
                     3,
+                    ROUND_BYTES,
                     &|| {},
                 );
                 sweep.span_bytes = b;
@@ -897,8 +898,15 @@ fn assert_sweep_is_naive(
             assert!(b.before.capacity() <= 3 * b.truth.len());
         }
     }
-    let mut sweep =
-        Sweep::new(&built, &queries, truth, pools, 3, &|| {});
+    let mut sweep = Sweep::new(
+        &built,
+        &queries,
+        truth,
+        pools,
+        3,
+        ROUND_BYTES,
+        &|| {},
+    );
     let up: Vec<usize> = (1..=lists).collect();
     let mut imperfect = 0;
     for nprobe in up.iter().copied().chain(up.iter().rev().copied()) {
@@ -1055,6 +1063,7 @@ fn a_list_at_a_nan_distance_is_probed_last_whatever_its_sign() {
                 vec![Vec::new()],
                 &[100],
                 1,
+                ROUND_BYTES,
                 &|| {},
             );
             assert_eq!(
@@ -1184,6 +1193,83 @@ fn the_interrupt_hook_runs_between_levels() {
     assert!(calls.get() >= 1, "{} calls", calls.get());
 }
 
+/// Pages that record the most bytes a caller held at a read.
+struct HeldPages {
+    pages: MemPages,
+    most: std::cell::Cell<usize>,
+}
+
+impl ListPages for HeldPages {
+    fn count(
+        &self,
+        list: u32,
+    ) -> u32 {
+        self.pages.count(list)
+    }
+
+    fn read(
+        &self,
+        list: u32,
+        page: u32,
+        out: &mut Vec<u8>,
+    ) {
+        self.most.set(self.most.get().max(out.len()));
+        self.pages.read(list, page, out);
+    }
+}
+
+/// A list longer than a round is scored a round at a time: never
+/// held whole, interruptible within, and counted the same.
+#[test]
+fn a_list_longer_than_a_round_is_scored_in_rounds() {
+    let f = mixture_fixture(32, 1_200, 1, Metric::L2);
+    let pages = HeldPages {
+        pages: MemPages::of(&f),
+        most: std::cell::Cell::new(0),
+    };
+    let list_pages = pages.count(0);
+    assert_eq!(f.lists.len(), 1, "premise: one list");
+    assert!(list_pages > 3, "premise: {list_pages} pages");
+    let built = Built {
+        pages: &pages,
+        ..built_of(&f, &pages.pages)
+    };
+    let refs = refs_of(&f);
+    let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
+    let queries = row_queries(&refs, &sample);
+    let truth = truth_of(&f, &queries, 2, &[]);
+    let calls = std::cell::Cell::new(0);
+    let interrupt = || calls.set(calls.get() + 1);
+    let pools = [10, 12, 100];
+    let scan = |round_bytes: usize| {
+        pages.most.set(0);
+        calls.set(0);
+        let mut sweep = Sweep::new(
+            &built,
+            &queries,
+            truth.clone(),
+            &pools,
+            2,
+            round_bytes,
+            &interrupt,
+        );
+        sweep.scan_to(1);
+        let counts: Vec<_> = sweep
+            .states
+            .into_iter()
+            .map(|s| (s.run, s.reach))
+            .collect();
+        (counts, pages.most.get(), calls.get())
+    };
+    let (whole, _, _) = scan(ROUND_BYTES);
+    // A page fills a round: nothing is held at the next read.
+    let (split, most, interrupts) = scan(1);
+    assert_eq!(whole, split);
+    assert_eq!(most, 0);
+    // The keying pass and the counting pass, once a page.
+    assert_eq!(interrupts, 2 * list_pages);
+}
+
 /// `f` with `row` removed and the rows after it moved up by one.
 fn without_row(
     f: &Fixture,
@@ -1251,8 +1337,15 @@ fn a_sample_row_is_neither_its_own_neighbour_nor_a_candidate() {
         // of its own search would cost a hit.
         let pages = MemPages::of(&f);
         let built = built_of(&f, &pages);
-        let mut sweep =
-            Sweep::new(&built, &queries, truth, &[10], 2, &|| {});
+        let mut sweep = Sweep::new(
+            &built,
+            &queries,
+            truth,
+            &[10],
+            2,
+            ROUND_BYTES,
+            &|| {},
+        );
         let all = f.centroids.len();
         sweep.scan_to(all);
         for (q, &row) in sample.iter().enumerate() {
@@ -1317,6 +1410,7 @@ fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_r
                 truth_in,
                 &pools,
                 1,
+                ROUND_BYTES,
                 &|| {},
             );
             let mut alone = Sweep::new(
@@ -1325,6 +1419,7 @@ fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_r
                 truth_out,
                 &pools,
                 1,
+                ROUND_BYTES,
                 &|| {},
             );
             for nprobe in probe_counts {

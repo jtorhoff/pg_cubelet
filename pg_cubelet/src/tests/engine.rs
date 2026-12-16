@@ -1111,8 +1111,14 @@ fn a_streamed_build_writes_the_pages_a_held_one_does() {
     install_am_opclasses();
     let table = "stream_held";
     stream_table(table, 32, 3_000);
-    Spi::run(&format!("DELETE FROM {table} WHERE id % 10 = 3"))
-        .expect("delete");
+    Spi::run(&format!(
+        r#"
+            DELETE FROM {table}
+            WHERE
+                id % 10 = 3
+        "#
+    ))
+    .expect("delete");
     let mut digests = Vec::new();
     for never_hold in [false, true] {
         for parallelism in [1, 4] {
@@ -1332,8 +1338,14 @@ fn too_few_live_rows_leave_the_index_uncalibrated() {
     install_am_opclasses();
     let table = "stream_few_live";
     stream_table(table, 16, 2_000);
-    Spi::run(&format!("DELETE FROM {table} WHERE id > 400"))
-        .expect("delete");
+    Spi::run(&format!(
+        r#"
+            DELETE FROM {table}
+            WHERE
+                id > 400
+        "#
+    ))
+    .expect("delete");
     let (_, notices) = capture_notices(|| {
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
@@ -1360,8 +1372,14 @@ fn dead_rows_are_indexed_and_calibrated_around() {
     install_am_opclasses();
     let table = "stream_dead";
     stream_table(table, 16, 3_000);
-    Spi::run(&format!("DELETE FROM {table} WHERE id % 3 = 0"))
-        .expect("delete");
+    Spi::run(&format!(
+        r#"
+            DELETE FROM {table}
+            WHERE
+                id % 3 = 0
+        "#
+    ))
+    .expect("delete");
     let (_, notices) = capture_notices(|| {
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
@@ -1501,12 +1519,24 @@ fn five_hundred_live_rows_calibrate_and_499_do_not() {
         Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
         state
     };
-    Spi::run(&format!("DELETE FROM {table} WHERE id > 500"))
-        .expect("delete");
+    Spi::run(&format!(
+        r#"
+            DELETE FROM {table}
+            WHERE
+                id > 500
+        "#
+    ))
+    .expect("delete");
     let (samples, fallback) = build();
     assert!(samples > 0 && fallback.is_none(), "{fallback:?}");
-    Spi::run(&format!("DELETE FROM {table} WHERE id = 500"))
-        .expect("delete");
+    Spi::run(&format!(
+        r#"
+            DELETE FROM {table}
+            WHERE
+                id = 500
+        "#
+    ))
+    .expect("delete");
     assert_eq!(build(), (0, Some("too_few_live".to_string())));
 }
 

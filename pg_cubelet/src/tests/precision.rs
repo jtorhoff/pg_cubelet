@@ -438,6 +438,84 @@ fn a_reduced_precision_build_indexes_a_dead_row_out_of_range() {
     assert_sql_error(&error, "22003", &["heap tuple"]);
 }
 
+/// A streamed build checks the rows it reads as a held one does: a
+/// flat one as it encodes, a clustered one from its k-means sample
+/// on. A dead row out of range is indexed, a live one refused.
+#[pg_test]
+fn a_streamed_build_refuses_a_live_row_out_of_range_only() {
+    install_am_opclasses();
+    unit_table("precision_stream", 4, 300);
+    // A new `id`, so the update is not HOT: the old version is
+    // indexed under its own TID.
+    run_sql(
+        r#"
+            INSERT INTO precision_stream
+            VALUES
+                (500, '[2, 0, 0, 0]'),
+                (501, '[0, 0, -1e5, 0]');
+
+            UPDATE precision_stream
+            SET
+                id = id + 1000,
+                embedding = l2_normalize(embedding)
+            WHERE
+                id IN (500, 501);
+        "#,
+    );
+    let create = |precision: &str, with: &str| {
+        format!(
+            "CREATE INDEX precision_stream_idx ON precision_stream \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (precision = {precision}{with})"
+        )
+    };
+    let never_hold = &crate::engine::build::TEST_NEVER_HOLD;
+    let layouts = ["", ", small_n_threshold = 100"];
+    for precision in ["f8unit", "f16"] {
+        for with in layouts {
+            never_hold.set(true);
+            run_sql(&create(precision, with));
+            never_hold.set(false);
+            let indexed = Spi::get_one::<i64>(
+                r#"
+                    SELECT reltuples::BIGINT
+                    FROM pg_class
+                    WHERE
+                        relname = 'precision_stream_idx'
+                "#,
+            )
+            .expect("reltuples");
+            // 302 live rows and the 2 dead versions.
+            assert_eq!(indexed, Some(304), "{precision}{with}");
+            run_sql("DROP INDEX precision_stream_idx");
+        }
+    }
+    // f16 holds the first row, so its refusal is the second's.
+    for (precision, row, component) in [
+        ("f8unit", "(502, '[0, 1.5, 0, 0]')", "component 2 = 1.5"),
+        ("f16", "(503, '[0, 0, -1e5, 0]')", "component 3 = -100000"),
+    ] {
+        run_sql(&format!(
+            r#"
+                INSERT INTO precision_stream
+                VALUES
+                    {row}
+            "#
+        ));
+        for with in layouts {
+            never_hold.set(true);
+            let error = sql_error(&create(precision, with));
+            never_hold.set(false);
+            assert_sql_error(
+                &error,
+                "22003",
+                &["heap tuple", component],
+            );
+            assert_sql_hint(&error, "CREATE INDEX");
+        }
+    }
+}
+
 /// f16 and f8unit round only the k-means sample: scanned
 /// alike (every list, a 100-row pool, the index's plan checked),
 /// their recall is no more than 4 hits (0.01) below the f32
@@ -703,9 +781,16 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
     set_valid(true);
     // 200 more live rows: 600 of them.
     run_sql(
-        "INSERT INTO precision_worker_dead SELECT id + 2000000, \
-         embedding FROM precision_worker_dead LIMIT 200; \
-         REINDEX INDEX precision_worker_dead_idx",
+        r#"
+            INSERT INTO precision_worker_dead
+            SELECT
+                id + 2000000,
+                embedding
+            FROM precision_worker_dead
+            LIMIT 200;
+
+            REINDEX INDEX precision_worker_dead_idx;
+        "#,
     );
     assert_eq!(fallback_of("precision_worker_dead_idx"), None);
     let (status, detail, _) =

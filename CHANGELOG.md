@@ -15,8 +15,8 @@ pg_pinecone's history.
   corrupt index), and `cubelet.index_calibration` shows it in a new `build_precision` column.
 - **A build with fewer than 500 live rows says it did not calibrate**, in a NOTICE (a WARNING from the
   `auto_maintain` worker): `not calibrated: N of the table's M rows are live`, with the VACUUM and REINDEX
-  that calibrate. A concurrent build that finds fewer than 50 of its sample rows still live also says so and records it.
-  `cubelet.index_calibration` keeps it in a new `calib_fallback` column (`too_few_live`), and
+  that calibrate. A concurrent build that finds fewer than 50 of its sample rows still live also says so and
+  records it. `cubelet.index_calibration` keeps it in a new `calib_fallback` column (`too_few_live`), and
   `cubelet.doctor()` warns of it in a new `calibration` row. Dead rows (updated or deleted, not yet
   vacuumed) stay indexed; calibration ranks them as candidates, as a scan does, but never as queries or true
   neighbours.
