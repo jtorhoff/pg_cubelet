@@ -1109,6 +1109,7 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
         rel,
         || (rows[0].clone(), None),
         (block as u32, offset as u16),
+        false,
         &meta,
     );
     drop(rel_open);

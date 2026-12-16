@@ -42,10 +42,9 @@ CI required checks: `pgrx-tests-pg19`, `docker-pg19`, `lint`.
 Main requires green CI; don't merge red.
 Before opening a PR you **must** run `/cubelet-code-review` locally on the branch and fix what it finds.
 
-Diagnosing an install: `SELECT * FROM cubelet.doctor()` lists version, preload, pgvector, operator
-classes, indexes this build cannot read, the worker and parked maintenance as `ok`/`warn`/`fail` with a
-hint. A new setup or failure check belongs in `pg_cubelet/src/doctor.rs`, and an error about setup should
-point at it.
+Diagnosing an install: `SELECT * FROM cubelet.doctor()` returns one `ok`/`warn`/`fail` row per check, with a
+hint; the checks are listed in [docs/reference.md](docs/reference.md#cubeletdoctor). A new setup or failure
+check belongs in `pg_cubelet/src/doctor.rs` and in that table, and an error about setup should point at it.
 
 ## Invariants that bite
 

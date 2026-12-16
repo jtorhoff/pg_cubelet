@@ -70,7 +70,7 @@ use super::{
     metric::{
         Metric, exact_distance, first_non_finite, normalise_into,
     },
-    options::Precision,
+    options::{CheckedRow, Precision},
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq,
     rotation::Rotation,
@@ -121,18 +121,26 @@ fn nearest_list(
 /// `aminsert` (module docs). `decode` reads the row's vector and
 /// filter value, once: the listless reset image calls it only below
 /// `f32`, to check the row, so there an `f32` insert never detoasts.
+/// `by_build`: a concurrent build adds a row its scan missed, not a
+/// statement a new one.
 /// `am::aminsert` has skipped NULL vectors.
 pub(crate) fn insert_row(
     idx: Index,
     decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
+    by_build: bool,
     meta: &MetaPage,
 ) {
+    let checked = if by_build {
+        CheckedRow::Stored(heap_tid)
+    } else {
+        CheckedRow::Inserted
+    };
     scan::report_rejected_paths();
     let precision = checked_precision(idx, meta);
     if meta.is_flat && meta.n_lists == 0 {
         if precision.0.max(precision.1) != Precision::F32 {
-            check_vector(idx, &decode().0, precision);
+            check_vector(idx, &decode().0, checked, precision);
         }
         // A listless flat insert is the counter bump alone.
         warn_flat_growth(idx, meta, bump_inserted_count(idx, meta));
@@ -154,7 +162,7 @@ pub(crate) fn insert_row(
         .hint(format!("insert a vector of {} elements", meta.dim))
         .raise();
     }
-    check_vector(idx, &vector, precision);
+    check_vector(idx, &vector, checked, precision);
 
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
@@ -220,6 +228,7 @@ pub(crate) fn insert_row(
 fn check_vector(
     idx: Index,
     vector: &[f32],
+    row: CheckedRow,
     (built, set): (Precision, Precision),
 ) {
     if let Some(at) = first_non_finite(vector) {
@@ -234,10 +243,9 @@ fn check_vector(
         )
         .raise();
     }
-    let what = || "the inserted vector".to_string();
-    set.check_row(vector, what, idx, None);
+    set.check_row(vector, row, idx, None);
     if built > set {
-        built.check_row(vector, what, idx, Some(set));
+        built.check_row(vector, row, idx, Some(set));
     }
 }
 

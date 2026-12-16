@@ -89,6 +89,7 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
 
     let indexes = Indexes::read();
     rows.push(index_format_check(&indexes));
+    rows.push(calibration_check(&indexes));
     rows.push(worker_check(
         worker::launcher_lock_held(),
         WORKER_ENABLED.get(),
@@ -757,12 +758,18 @@ struct Indexes {
     /// Any other block 0 this build cannot read (a newer format, an
     /// unknown layout tag): offline until REINDEX.
     unreadable: Vec<String>,
+    /// Clustered, on the uncalibrated defaults: its last build
+    /// found too few live rows.
+    uncalibrated: Vec<String>,
+    /// Not checked for that: the caller may not `SELECT` from the
+    /// table.
+    calibration_unseen: Vec<String>,
     busy: Vec<String>,
 }
 
 impl Indexes {
     fn read() -> Self {
-        let listed: Vec<(pg_sys::Oid, String)> =
+        let listed: Vec<(pg_sys::Oid, String, bool)> =
             Spi::connect(|client| {
                 client
                     .select(
@@ -771,7 +778,8 @@ impl Indexes {
                                 c.oid,
                                 pg_catalog.quote_ident(n.nspname) ||
                                     '.' || pg_catalog.quote_ident(
-                                    c.relname) AS name
+                                    c.relname) AS name,
+                                x.indisvalid
                             FROM
                                 pg_catalog.pg_class AS c
                             JOIN
@@ -805,6 +813,11 @@ impl Indexes {
                                 row.get_by_name::<String, _>("name")
                                     .ok()
                                     .flatten()?,
+                                row.get_by_name::<bool, _>(
+                                    "indisvalid",
+                                )
+                                .ok()
+                                .flatten()?,
                             ))
                         })
                         .collect()
@@ -814,7 +827,7 @@ impl Indexes {
         let mut indexes = Indexes::default();
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::AccessShareLock as pg_sys::LOCKMODE;
-        for (oid, name) in listed {
+        for (oid, name, valid) in listed {
             if !crate::pg::try_lock_relation(oid, LOCK) {
                 indexes.busy.push(name);
                 continue;
@@ -829,12 +842,26 @@ impl Indexes {
                 continue;
             };
             let peeked = metapage::peek(open.index());
+            let readable = metapage::describe_format(peeked).1;
+            // The check `index_calibration` makes.
+            let may_read = crate::catalog::has_select_privilege(
+                open.index().table_oid(),
+            ) == Some(true);
+            let uncalibrated =
+                may_read && metapage::peek_too_few_live(open.index());
             drop(open);
             indexes.total += 1;
             if peeked.is_some_and(|stored| stored.is_older()) {
                 indexes.stale.push(name)
-            } else if !metapage::describe_format(peeked).1 {
+            } else if !readable {
                 indexes.unreadable.push(name)
+            } else if !valid {
+                // No scan uses it: its calibration is moot, and a
+                // REINDEX of a leftover copy would keep it.
+            } else if uncalibrated {
+                indexes.uncalibrated.push(name)
+            } else if !may_read {
+                indexes.calibration_unseen.push(name)
             }
         }
         indexes
@@ -888,6 +915,42 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
             indexes.total
         ),
     )
+}
+
+/// Warns of indexes their last build left on the uncalibrated
+/// defaults. One calibrated with dead rows left out is fine once
+/// they are vacuumed, but keeps that record until a REINDEX.
+fn calibration_check(indexes: &Indexes) -> DoctorRow {
+    let mut detail = Vec::new();
+    let mut hint = Vec::new();
+    if !indexes.uncalibrated.is_empty() {
+        detail.push(format!(
+            "on the uncalibrated defaults, too few sampled rows were \
+             live at the last build: {}",
+            indexes.uncalibrated.join(", ")
+        ));
+        hint.push(
+            "VACUUM each one's table once older transactions end, \
+             then REINDEX INDEX CONCURRENTLY it",
+        );
+    }
+    if !indexes.calibration_unseen.is_empty() {
+        detail.push(format!(
+            "not checked, no SELECT on the table: {}",
+            indexes.calibration_unseen.join(", ")
+        ));
+        hint.push(
+            "run cubelet.doctor() as a role that can SELECT from the \
+             unchecked ones' tables",
+        );
+    }
+    if detail.is_empty() {
+        return ok(
+            "calibration",
+            "no index was left uncalibrated by dead rows",
+        );
+    }
+    warn("calibration", detail.join("; "), &hint.join("; "))
 }
 
 /// The worker runs scheduled maintenance only, so a stopped launcher
@@ -1636,6 +1699,41 @@ mod tests {
         assert_eq!(status_of(&without_halfvec), "warn");
         assert!(
             without_halfvec.3.unwrap().contains("_install_opclasses")
+        );
+    }
+
+    #[test]
+    fn an_index_dead_rows_left_uncalibrated_warns() {
+        let row = calibration_check(&Indexes::default());
+        assert_eq!(status_of(&row), "ok");
+        let unseen = calibration_check(&Indexes {
+            calibration_unseen: vec!["public.b".into()],
+            ..Indexes::default()
+        });
+        assert_eq!(status_of(&unseen), "warn");
+        assert!(unseen.2.contains("not checked"), "{unseen:?}");
+        assert!(unseen.2.contains("public.b"), "{unseen:?}");
+        let row = calibration_check(&Indexes {
+            uncalibrated: vec!["public.a".into()],
+            ..Indexes::default()
+        });
+        assert_eq!(status_of(&row), "warn");
+        assert!(row.2.contains("public.a"), "{row:?}");
+        let hint = row.3.unwrap();
+        assert!(
+            hint.contains("VACUUM")
+                && hint.contains("REINDEX INDEX CONCURRENTLY"),
+            "{hint}"
+        );
+        let both = calibration_check(&Indexes {
+            uncalibrated: vec!["public.a".into()],
+            calibration_unseen: vec!["public.b".into()],
+            ..Indexes::default()
+        });
+        assert!(
+            both.2.contains("last build: public.a; not checked")
+                && both.2.ends_with(": public.b"),
+            "{both:?}"
         );
     }
 

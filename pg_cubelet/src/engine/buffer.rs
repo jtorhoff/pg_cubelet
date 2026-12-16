@@ -15,7 +15,7 @@
 
 use std::marker::PhantomData;
 
-use pgrx::pg_sys;
+use pgrx::{PgList, pg_sys};
 
 use super::{metapage, pages};
 
@@ -24,6 +24,31 @@ use super::{metapage, pages};
 pub(crate) struct Index<'rel> {
     rel: pg_sys::Relation,
     _rel: PhantomData<&'rel pg_sys::RelationData>,
+}
+
+/// The oids of `table`'s indexes, invalid ones included, in order.
+/// `table` is an open relation ([`Index::with_table`] gives one).
+fn index_list(table: pg_sys::Relation) -> Vec<pg_sys::Oid> {
+    // SAFETY: an open relation (above); the list is a palloc'd copy,
+    // freed with the memory context.
+    unsafe {
+        let list = pg_sys::RelationGetIndexList(table);
+        PgList::<pg_sys::Oid>::from_pg(list).iter_oid().collect()
+    }
+}
+
+/// The name of relation `oid`, `None` if it is gone.
+fn rel_name(oid: pg_sys::Oid) -> Option<String> {
+    // SAFETY: NULL or a palloc'd NUL-terminated copy, freed with the
+    // memory context.
+    unsafe {
+        let name = pg_sys::get_rel_name(oid);
+        (!name.is_null()).then(|| {
+            std::ffi::CStr::from_ptr(name)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
 }
 
 impl<'rel> Index<'rel> {
@@ -53,18 +78,49 @@ impl<'rel> Index<'rel> {
         created == unsafe { pg_sys::GetCurrentSubTransactionId() }
     }
 
+    /// `pg_index.indisvalid`: false while a concurrent build runs,
+    /// and after one failed.
+    pub(crate) fn is_valid(self) -> bool {
+        // SAFETY: an open index's `rd_index`.
+        unsafe { (*(*self.rel).rd_index).indisvalid }
+    }
+
+    /// Whether it is a partition of a partitioned table's index.
+    pub(crate) fn is_partition(self) -> bool {
+        // SAFETY: an open relation's `rd_rel`.
+        unsafe { (*(*self.rel).rd_rel).relispartition }
+    }
+
     /// Runs `f` on the index's table's relcache entry, opened around
     /// the call (an error in `f` leaves it to the abort to close).
     fn with_table<R>(
         self,
-        f: impl FnOnce(&pg_sys::RelationData) -> R,
+        f: impl FnOnce(pg_sys::Relation) -> R,
     ) -> R {
-        // SAFETY: an open index's `rd_index`; its table is open and
-        // locked by whoever opened the index, so the relcache entry
-        // is there, valid for the call, and is closed again.
+        self.with_locked(self.table_oid(), f)
+    }
+
+    /// [`Self::with_table`] on [`Self::known_table`].
+    fn with_known_table<R>(
+        self,
+        f: impl FnOnce(pg_sys::Relation) -> R,
+    ) -> R {
+        self.with_locked(self.known_table(), f)
+    }
+
+    /// [`Self::with_table`] on `table`: the index's own or another
+    /// this backend holds a lock on.
+    fn with_locked<R>(
+        self,
+        table: pg_sys::Oid,
+        f: impl FnOnce(pg_sys::Relation) -> R,
+    ) -> R {
+        // SAFETY: the index's table is open and locked by whoever
+        // opened the index, and any other exists and is locked
+        // (above), so the relcache entry is there, valid for the
+        // call, and is closed again.
         unsafe {
-            let table =
-                pg_sys::RelationIdGetRelation(self.table_oid());
+            let table = pg_sys::RelationIdGetRelation(table);
             if table.is_null() {
                 // internal: the caller holds the table open.
                 pgrx::error!(
@@ -73,7 +129,7 @@ impl<'rel> Index<'rel> {
                     self.oid().to_u32()
                 );
             }
-            let r = f(&*table);
+            let r = f(table);
             pg_sys::RelationClose(table);
             r
         }
@@ -86,8 +142,75 @@ impl<'rel> Index<'rel> {
         // SAFETY: plain backend state.
         let now = unsafe { pg_sys::GetCurrentSubTransactionId() };
         self.with_table(|table| {
-            table.rd_newRelfilelocatorSubid == now
+            // SAFETY: an open relation.
+            unsafe { (*table).rd_newRelfilelocatorSubid == now }
         })
+    }
+
+    /// The table the user knows: the index's own, or for an index of
+    /// REPACK's transient table, `pg_temp_<oid>`, the one copied. A
+    /// user may name a table so too: the lock REPACK holds on `<oid>`
+    /// tells (and its kind: a dropped table stays locked).
+    fn known_table(self) -> pg_sys::Oid {
+        let own = self.table_oid();
+        let name = self.with_table(|table| {
+            // SAFETY: an open relation's NUL-terminated name.
+            unsafe {
+                std::ffi::CStr::from_ptr(
+                    (*(*table).rd_rel).relname.data.as_ptr(),
+                )
+                .to_string_lossy()
+                .into_owned()
+            }
+        });
+        let copied = name
+            .strip_prefix("pg_temp_")
+            .and_then(|oid| oid.parse::<u32>().ok())
+            .map(pg_sys::Oid::from)
+            .filter(|&oid| {
+                let lock = pg_sys::ShareUpdateExclusiveLock;
+                // SAFETY: looks in this backend's lock table and the
+                // catalog cache.
+                unsafe {
+                    pg_sys::CheckRelationOidLockedByMe(
+                        oid,
+                        lock as pg_sys::LOCKMODE,
+                        true,
+                    ) && pg_sys::get_rel_relkind(oid) as u8
+                        == pg_sys::RELKIND_RELATION
+                }
+            });
+        copied.unwrap_or(own)
+    }
+
+    /// Whether a `REPACK (CONCURRENTLY)` is building it for its
+    /// transient table. It is gone at the end, its pages moved to
+    /// the index it copies.
+    pub(crate) fn is_repack_copy(self) -> bool {
+        self.known_table() != self.table_oid()
+    }
+
+    /// The name of the index that REPACK's copy
+    /// ([`Self::is_repack_copy`]) is of, by its place: REPACK copies
+    /// the table's indexes in list order (`build_new_indexes`).
+    pub(crate) fn repacked(self) -> Option<String> {
+        let place = self
+            .with_table(index_list)
+            .into_iter()
+            .position(|oid| oid == self.oid())?;
+        let indexes = self.with_known_table(index_list);
+        rel_name(*indexes.get(place)?)
+    }
+
+    /// The names of the other indexes of its table, invalid ones
+    /// included. From the relcache, with no SQL: an insert asks too,
+    /// under its caller's `search_path`.
+    pub(crate) fn sibling_names(self) -> Vec<String> {
+        self.with_table(index_list)
+            .into_iter()
+            .filter(|&oid| oid != self.oid())
+            .filter_map(rel_name)
+            .collect()
     }
 
     /// The OID of the index's table.
@@ -96,15 +219,16 @@ impl<'rel> Index<'rel> {
         unsafe { (*(*self.rel).rd_index).indrelid }
     }
 
-    /// The index's table's name for SQL, schema-qualified (the open
-    /// table holds its schema; unqualified were it gone).
+    /// The index's table's name for SQL (for REPACK's copy, the table
+    /// copied), schema-qualified (the open table holds its schema;
+    /// unqualified were it gone).
     pub(crate) fn table_sql_name(self) -> String {
-        let (schema, name) = self.with_table(|table| {
+        let (schema, name) = self.with_known_table(|table| {
             // SAFETY: an open relation's `rd_rel` and its
             // NUL-terminated name; `get_namespace_name` gives a
             // palloc'd copy, or NULL for a schema gone.
             unsafe {
-                let rel = table.rd_rel;
+                let rel = (*table).rd_rel;
                 let name = std::ffi::CStr::from_ptr(
                     (*rel).relname.data.as_ptr(),
                 )

@@ -72,7 +72,7 @@ pub(super) struct MetaPageRaw {
     /// Bits per query coordinate of the estimator.
     pub(super) bq_bits: u32,
     /// The calibration's pool (low 16 bits), sample count (the next
-    /// 13), queries source (the two above,
+    /// 11), [`Fallback`](super::Fallback) (two), queries source (two,
     /// [`QueriesSource`](super::QueriesSource); the top bit is set
     /// when the target was not reached), the sample recall and the
     /// target as `f32` bits; zero when there is none.

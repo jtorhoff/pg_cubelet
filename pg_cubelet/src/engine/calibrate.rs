@@ -140,16 +140,14 @@ pub(crate) struct Outcome {
     pub(crate) diagnostics: Diagnostics,
 }
 
-/// What a rounded build's calibration met in the table, for its
-/// NOTICEs; the same at any worker count, as the choice is.
+/// What a rounded build's calibration met in the table, for what it
+/// reports; the same at any worker count, as the choice is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Diagnostics {
     /// Dead rows found among those read (sample rows and
     /// candidates), left out of the truth and the engine: not every
     /// dead row of the table.
     pub(crate) gone: u32,
-    /// Why the truth read every row, if it did.
-    pub(crate) read_all: Option<ReadAll>,
     /// The queries wanted, of which [`Outcome::samples`] were run:
     /// fewer if too few sample rows were live.
     pub(crate) wanted: u32,
@@ -473,6 +471,12 @@ pub(crate) trait ExactRows {
         row: u32,
         out: &mut Vec<f32>,
     ) -> bool;
+
+    /// Every row is about to be read, which can take long: says why.
+    fn reading_all(
+        &mut self,
+        why: ReadAll,
+    );
 }
 
 /// How far the held copy may be from the exact rows: the largest
@@ -909,12 +913,10 @@ pub(crate) enum ReadAll {
 }
 
 /// The truth, and the rows found gone (ascending): what the engine
-/// side leaves out too. `read_all`: why every row was read, if it
-/// was.
+/// side leaves out too.
 pub(crate) struct Truth {
     pub(crate) neighbours: Vec<Vec<u32>>,
     pub(crate) gone: Vec<u32>,
-    pub(crate) read_all: Option<ReadAll>,
 }
 
 /// [`exact_neighbours_of`] for a rounded held copy: candidates from
@@ -958,16 +960,15 @@ fn rescored_neighbours(
         pass.finish().ok_or(ReadAll::Crowded { cap, round })
     };
     let read_all = |why: ReadAll, rows: &mut dyn ExactRows| {
-        let mut truth = table_neighbours(
+        rows.reading_all(why);
+        table_neighbours(
             vectors.dim(),
             metric,
             queries,
             workers,
             interrupt,
             rows,
-        );
-        truth.read_all = Some(why);
-        truth
+        )
     };
     let first = match pass(queries, None, Round::First) {
         Ok(first) => first,
@@ -1051,7 +1052,6 @@ fn rescored_neighbours(
     Truth {
         neighbours: nearest.iter().map(Nearest::neighbours).collect(),
         gone,
-        read_all: None,
     }
 }
 
@@ -1141,7 +1141,6 @@ fn table_neighbours(
     Truth {
         neighbours: pass.finish(),
         gone,
-        read_all: None,
     }
 }
 
@@ -1836,13 +1835,11 @@ fn calibrate_queries(
                 interrupt,
             ),
             gone: Vec::new(),
-            read_all: None,
         },
     };
     gone.extend(truth.gone);
     gone.sort_unstable();
     gone.dedup();
-    let read_all = truth.read_all;
     let engine = Engine::new(built, &gone);
     let scans: Vec<QueryScan> = queries
         .iter()
@@ -1902,7 +1899,6 @@ fn calibrate_queries(
         refine_probes,
         diagnostics: Diagnostics {
             gone: gone.len() as u32,
-            read_all,
             wanted,
         },
     }

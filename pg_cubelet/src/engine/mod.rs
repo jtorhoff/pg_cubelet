@@ -25,6 +25,7 @@
 //! - [`stats`]: the per-index filter-value sketch feeding the
 //!   two-mode filtered scan's cardinality estimate.
 //! - [`build`]: `ambuild`'s body.
+//! - [`rebuild`]: the SQL that rebuilds an index, for HINTs.
 //! - [`calibrate`]: the build-time sample that picks the default
 //!   probe count and rescore pool for a recall target.
 //! - [`blockscan`]: the block scan of a list page and the error-bound
@@ -58,6 +59,7 @@ pub(crate) mod metric;
 pub(crate) mod options;
 pub(crate) mod pages;
 pub(crate) mod rabitq;
+pub(crate) mod rebuild;
 pub(crate) mod rng;
 pub(crate) mod rotation;
 pub(crate) mod rows;

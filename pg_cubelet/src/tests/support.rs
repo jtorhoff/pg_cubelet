@@ -29,6 +29,7 @@ fn error_message(caught: CaughtError) -> String {
 }
 
 /// One report `emit_log_hook` saw.
+#[derive(Debug)]
 struct LogReport {
     elevel: i32,
     message: String,

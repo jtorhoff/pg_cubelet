@@ -365,6 +365,374 @@ fn a_concurrent_reindex_outlives_its_calibration_table() {
     );
 }
 
+/// A concurrent build's refusal names SQL that keeps writes going:
+/// a `REINDEX CONCURRENTLY`'s drops the copy it leaves and alters
+/// the index, not the copy; a `CREATE INDEX CONCURRENTLY`'s rebuilds
+/// the invalid index it leaves. Each hint, run, gives a valid index
+/// and leaves no other.
+#[pg_test]
+fn a_concurrent_builds_precision_hint_names_the_index() {
+    let db = "cubelet_concurrent_hint";
+    let conninfo = concurrent_db(db);
+    let failed = |sql: &str| {
+        let error = sql_error(&format!(
+            "SELECT dblink_exec('{conninfo}', $q${sql}$q$)"
+        ));
+        assert_sql_error(&error, "22003", &["heap tuple"]);
+        error
+    };
+    // The hint's statements, each run alone.
+    let follow = |error: &SqlError, from: &str| {
+        let hint = error.hint.as_deref().unwrap_or_default();
+        let at = hint
+            .find(from)
+            .unwrap_or_else(|| panic!("no {from:?}: {error:?}"));
+        for sql in hint[at..].split("; ") {
+            dblink_exec(&conninfo, sql);
+        }
+        assert_eq!(
+            dblink_i64(
+                &conninfo,
+                "SELECT count(*) * 10 + count(*) FILTER (WHERE \
+                 indisvalid) FROM pg_index WHERE indrelid = \
+                 'cic_hint'::REGCLASS"
+            ),
+            11,
+            "one index, valid: {hint}"
+        );
+    };
+    // `sin` rows: none is a unit vector.
+    concurrent_table(&conninfo, "cic_hint", 200);
+    let with = "ON cic_hint USING cubelet (embedding vector_l2_ops)";
+    // A name cut to fit its `_ccnew`, and one that needs quotes.
+    let long = "x".repeat(63);
+    for index in ["cic_hint_idx", "\"Cic Hint\"", long.as_str()] {
+        dblink_exec(
+            &conninfo,
+            &format!("CREATE INDEX {index} {with}"),
+        );
+        dblink_exec(
+            &conninfo,
+            &format!("ALTER INDEX {index} SET (precision = f8unit)"),
+        );
+        let error =
+            failed(&format!("REINDEX INDEX CONCURRENTLY {index}"));
+        assert_sql_hint(
+            &error,
+            &format!(
+                "; ALTER INDEX public.{index} SET (precision = f16); \
+                 REINDEX INDEX CONCURRENTLY public.{index}"
+            ),
+        );
+        follow(&error, "DROP INDEX CONCURRENTLY IF EXISTS public.");
+        dblink_exec(&conninfo, &format!("DROP INDEX {index}"));
+    }
+    let create = format!(
+        "CREATE INDEX CONCURRENTLY cic_hint_new {with} WITH \
+         (precision = f8unit)"
+    );
+    let error = failed(&create);
+    let sql = "ALTER INDEX public.cic_hint_new SET (precision = \
+               f16); REINDEX INDEX CONCURRENTLY public.cic_hint_new";
+    assert_sql_hint(&error, sql);
+    // The hint's rebuild fails in turn past f16's range: its hint
+    // names the index too, though it is invalid.
+    dblink_exec(
+        &conninfo,
+        "INSERT INTO cic_hint SELECT 201, array_fill(1e5::REAL, \
+         ARRAY[16])::VECTOR(16)",
+    );
+    dblink_exec(
+        &conninfo,
+        "ALTER INDEX cic_hint_new SET (precision = f16)",
+    );
+    let error = failed("REINDEX INDEX CONCURRENTLY cic_hint_new");
+    assert_sql_hint(
+        &error,
+        "; ALTER INDEX public.cic_hint_new SET (precision = f32); \
+         REINDEX INDEX CONCURRENTLY public.cic_hint_new",
+    );
+    follow(&error, "DROP INDEX CONCURRENTLY IF EXISTS public.");
+
+    // A row stored after the scan is inserted by the build's last
+    // step: it is in the table, so an UPDATE fixes it.
+    concurrent_table(&conninfo, "cic_late", 20_000);
+    dblink_exec(
+        &conninfo,
+        "UPDATE cic_late SET embedding = l2_normalize(embedding)",
+    );
+    // `build`, refusing a row of `batch` inserted during it.
+    let late = |build: &str, batch: i64| {
+        Spi::run(&format!(
+            "SELECT dblink_connect('cic', '{conninfo}')"
+        ))
+        .expect("connect the builder");
+        Spi::run(&format!(
+            "SELECT dblink_send_query('cic', $q${build}$q$)"
+        ))
+        .expect("start the build");
+        wait_for_build(
+            &conninfo,
+            "phase NOT IN ('initializing', 'waiting for writers \
+             before build')",
+        );
+        dblink_exec(
+            &conninfo,
+            &insert_batch_sql("cic_late", 20_000, batch),
+        );
+        let error = sql_error(
+            "SELECT r FROM dblink_get_result('cic') AS t(r TEXT)",
+        );
+        Spi::run("SELECT dblink_disconnect('cic')")
+            .expect("disconnect");
+        assert_sql_error(
+            &error,
+            "22003",
+            &["the vector at heap tuple"],
+        );
+        assert_sql_hint(
+            &error,
+            "UPDATE .. SET .. = l2_normalize(..)",
+        );
+        error
+    };
+    let create = "CREATE INDEX CONCURRENTLY cic_late_idx ON cic_late \
+                  USING cubelet (embedding vector_l2_ops) WITH \
+                  (precision = f8unit, small_n_threshold = 100)";
+    late(create, 0);
+    // Failed in its scan, the index takes no inserts, so it lets a
+    // late row in during the REINDEX too.
+    dblink_exec(&conninfo, "DROP INDEX cic_late_idx");
+    failed(create);
+    dblink_exec(
+        &conninfo,
+        "UPDATE cic_late SET embedding = l2_normalize(embedding)",
+    );
+    let error = late("REINDEX INDEX CONCURRENTLY cic_late_idx", 1);
+    assert_sql_hint(
+        &error,
+        "DROP INDEX CONCURRENTLY IF EXISTS \
+         public.cic_late_idx_ccnew; ALTER INDEX public.cic_late_idx \
+         SET (precision = f16)",
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// A calibration fallback's hint names the index the user knows, not
+/// the copy a `REINDEX CONCURRENTLY` builds.
+#[pg_test]
+fn a_copys_calibration_hint_names_the_index() {
+    let db = "cubelet_concurrent_calib";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "cic_calib", 1_000);
+    // Rounds to zero at f16: every row is read.
+    dblink_exec(
+        &conninfo,
+        "INSERT INTO cic_calib SELECT 5000, array_fill(1e-9::REAL, \
+         ARRAY[16])::VECTOR(16)",
+    );
+    // dblink logs the other end's NOTICEs, hints included.
+    let hint_of = |sql: &str| {
+        let (_, reports) =
+            capture_reports(|| dblink_exec(&conninfo, sql));
+        reports
+            .iter()
+            .map(|r| r.message.clone())
+            .find(|m| m.contains("by TID"))
+            .unwrap_or_else(|| panic!("{sql}: {reports:?}"))
+    };
+    let rebuild = "ALTER INDEX public.cic_calib_idx SET (precision = \
+                   f32); REINDEX INDEX CONCURRENTLY \
+                   public.cic_calib_idx";
+    let create = hint_of(
+        "CREATE INDEX CONCURRENTLY cic_calib_idx ON cic_calib USING \
+         cubelet (embedding vector_cosine_ops) WITH (precision = \
+         f16, small_n_threshold = 100)",
+    );
+    assert!(create.contains(rebuild), "{create}");
+    let copy = hint_of("REINDEX INDEX CONCURRENTLY cic_calib_idx");
+    assert!(copy.contains(rebuild), "{copy}");
+    assert!(!copy.contains("_ccnew"), "{copy}");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// `REPACK (CONCURRENTLY)` builds `<index>_repacknew` on its
+/// transient table `pg_temp_<oid>`, and drops both: the hints name
+/// the index and the table it copies. Made by hand here: REPACK waits
+/// out every open transaction, this test's too. Like REPACK, it
+/// copies the indexes in order, the primary key's first.
+#[pg_test]
+fn a_repack_copys_hints_name_the_index() {
+    install_am_opclasses();
+    run_sql(
+        "CREATE SCHEMA \"Re Pack\"; SET search_path = \"Re Pack\", \
+         public",
+    );
+    unit_table("repacked", 16, 1_000);
+    // The first one's name begins the second's, as default names do.
+    run_sql(
+        "INSERT INTO repacked SELECT 5000, array_fill(1e-9::REAL, \
+         ARRAY[16])::VECTOR(16); CREATE INDEX repacked_idx ON \
+         repacked USING cubelet (embedding vector_cosine_ops); \
+         CREATE INDEX repacked_idx1 ON repacked USING cubelet \
+         (embedding vector_cosine_ops)",
+    );
+    let oid = Spi::get_one::<pg_sys::Oid>(
+        "SELECT 'repacked'::REGCLASS::OID",
+    )
+    .expect("the table's oid")
+    .unwrap()
+    .to_u32();
+    let transient = format!("pg_temp_{oid}");
+    let copy_table = |table: &str| {
+        run_sql(&format!(
+            "CREATE TABLE {table} AS TABLE repacked; ALTER TABLE \
+             {table} ADD PRIMARY KEY (id)"
+        ))
+    };
+    let copy_index = |index: &str, table: &str, precision: &str| {
+        format!(
+            "CREATE INDEX {index} ON {table} USING cubelet \
+             (embedding vector_cosine_ops) WITH (precision = \
+             {precision}, small_n_threshold = 100)"
+        )
+    };
+    // The hint of the report containing `part`.
+    let hint_of = |sql: &str, part: &str| {
+        let (_, reports) = capture_reports(|| run_sql(sql));
+        reports
+            .iter()
+            .find(|r| r.message.contains(part))
+            .unwrap_or_else(|| panic!("{sql}: {reports:?}"))
+            .hint
+            .clone()
+    };
+    let rebuild = |index: &str, precision: &str| {
+        format!(
+            "ALTER INDEX \"Re Pack\".{index} SET (precision = \
+             {precision}); REINDEX INDEX CONCURRENTLY \"Re \
+             Pack\".{index}"
+        )
+    };
+
+    copy_table(&transient);
+    for index in ["repacked_idx", "repacked_idx1"] {
+        let copy = format!("{index}_repacknew");
+        // A refusal names no CREATE INDEX on the transient table.
+        let error =
+            sql_error(&copy_index(&copy, &transient, "f8unit"));
+        assert_sql_error(
+            &error,
+            "22003",
+            &["the vector at heap tuple"],
+        );
+        assert_sql_hint(
+            &error,
+            &format!("or {}", rebuild(index, "f16")),
+        );
+        let hint =
+            hint_of(&copy_index(&copy, &transient, "f16"), "by TID");
+        assert!(hint.ends_with(&rebuild(index, "f32")), "{hint}");
+    }
+    // With every copy there, REPACK replays the changes made
+    // meanwhile. The first copy refuses, then the second.
+    let replay = format!(
+        "INSERT INTO {transient} VALUES (6000, array_fill(1e6::REAL, \
+         ARRAY[16])::VECTOR(16))"
+    );
+    for index in ["repacked_idx", "repacked_idx1"] {
+        let error = sql_error(&replay);
+        assert_sql_error(
+            &error,
+            "22003",
+            &["a vector written during the REPACK"],
+        );
+        assert_eq!(
+            error.hint.as_deref(),
+            Some(rebuild(index, "f32").as_str())
+        );
+        // The next copy's turn, this one's place kept.
+        run_sql(&format!(
+            "ALTER INDEX {index}_repacknew RESET (precision); \
+             DELETE FROM {transient} WHERE id = 5000; REINDEX INDEX \
+             {index}_repacknew"
+        ));
+    }
+    run_sql(&replay);
+    run_sql(&format!("DROP TABLE {transient}"));
+
+    // Dead rows: their VACUUM and REINDEX too.
+    copy_table(&transient);
+    run_sql(&format!(
+        "DELETE FROM {transient} WHERE id = 5000; UPDATE {transient} \
+         SET id = id + 1000000 WHERE id % 10 < 4"
+    ));
+    let hint = hint_of(
+        &copy_index("repacked_idx_repacknew", &transient, "f16"),
+        "dead rows",
+    );
+    assert!(
+        hint.ends_with(
+            "VACUUM \"Re Pack\".repacked; REINDEX INDEX CONCURRENTLY \
+             \"Re Pack\".repacked_idx"
+        ),
+        "{hint}"
+    );
+    run_sql(&format!("DROP TABLE {transient}"));
+
+    // An index not named after the one at its place, or past the
+    // original's last, is no copy of one: it keeps its own name.
+    copy_table(&transient);
+    for own in ["other_repacknew", "repacked_idx2", "past_repacknew"]
+    {
+        let hint =
+            hint_of(&copy_index(own, &transient, "f16"), "by TID");
+        assert!(
+            hint.ends_with(&rebuild(own, "f32")),
+            "{own}: {hint}"
+        );
+    }
+    run_sql(&format!("DROP TABLE {transient}"));
+
+    // A table only named like REPACK's is the user's own: `<oid>` is
+    // no relation, or one this backend has no such lock on (pg_am).
+    for table in ["pg_temp_1", "pg_temp_2601"] {
+        copy_table(table);
+        let hint = hint_of(
+            &copy_index("repacked_idx_repacknew", table, "f16"),
+            "by TID",
+        );
+        assert!(
+            hint.ends_with(
+                "REINDEX INDEX \"Re Pack\".repacked_idx_repacknew"
+            ),
+            "{table}: {hint}"
+        );
+        run_sql(&format!("DROP TABLE {table}"));
+    }
+    // Or one dropped in this transaction, which still locks it.
+    run_sql("DROP TABLE repacked");
+    run_sql(&format!(
+        "CREATE TABLE {transient} (id BIGINT, embedding VECTOR(16)); \
+         INSERT INTO {transient} SELECT 1, array_fill(1::REAL, \
+         ARRAY[16])::VECTOR(16)"
+    ));
+    let error = sql_error(&copy_index(
+        "gone_repacknew",
+        &transient,
+        "f8unit",
+    ));
+    assert_sql_error(&error, "22003", &["the vector at heap tuple"]);
+    assert_sql_hint(&error, "CREATE INDEX gone_repacknew");
+    run_sql("RESET search_path");
+}
+
 /// `REINDEX CONCURRENTLY` swaps in a copy under a new oid: the
 /// schedule moves to it, for each index of a `REINDEX TABLE`. Two
 /// indexes of one definition are ambiguous, and keep theirs.

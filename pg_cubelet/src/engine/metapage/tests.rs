@@ -162,7 +162,7 @@ fn calibration_words_round_trip() {
     for (pool, samples, reached, recall, target) in [
         (100, 50, true, 0.95_f32, 0.95_f32),
         (2000, 200, false, 0.9873, 0.999),
-        (65_535, 8_191, true, 1.0, 0.5),
+        (65_535, 2_047, true, 1.0, 0.5),
         (300, 133, false, 0.0, 0.0),
     ] {
         let words =
@@ -208,12 +208,12 @@ fn the_queries_source_rides_in_two_bits_above_the_sample_count() {
         );
     }
     let not_reached = with_queries_source(
-        pack_calibration(2000, 8_191, false, 0.9, 0.95),
+        pack_calibration(2000, 2_047, false, 0.9, 0.95),
         QueriesSource::Table,
     );
     assert_eq!(
         unpack_calibration(not_reached),
-        (2000, 8_191, false, 0.9, 0.95)
+        (2000, 2_047, false, 0.9, 0.95)
     );
     assert_eq!(queries_source_in(not_reached), QueriesSource::Table);
     assert_eq!(
@@ -367,6 +367,7 @@ pub(super) fn meta(
         calib_reached: true,
         calib_recall: 0.96,
         calib_queries: QueriesSource::Rows,
+        calib_fallback: Fallback::None,
         target_recall: 0.95,
         total_vectors: 1000,
         seed: 7,
@@ -468,6 +469,7 @@ fn the_report_shows_the_defaults_in_force_and_what_the_build_measured()
             queries_source: Some("rows"),
             queries_count: 0,
             precision: Some("f32"),
+            fallback: None,
         }
     );
 
@@ -598,6 +600,7 @@ fn the_report_is_empty_for_a_flat_and_an_old_index() {
         queries_count: 0,
         // The build's, whatever else it serves.
         precision: Some("f32"),
+        fallback: None,
     };
     let flat = MetaPage {
         is_flat: true,
@@ -611,4 +614,94 @@ fn the_report_is_empty_for_a_flat_and_an_old_index() {
     for page in [flat, old] {
         assert_eq!(page.calibration_report(), empty, "{page:?}");
     }
+}
+
+/// Each fallback survives the payload beside the widest values of
+/// its word, is reported by name for an index that serves the
+/// defaults, and is corrupt where no build writes it.
+#[test]
+fn a_fallback_is_stored_and_reported() {
+    let calibrated = MetaPage {
+        calib_pool: 0xFFFF,
+        calib_samples: super::super::calibrate::MAX_SAMPLES as u32,
+        calib_reached: false,
+        calib_queries: QueriesSource::Fallback,
+        calib_fallback: Fallback::DeadRows,
+        ..meta(3, 128)
+    };
+    let skipped = MetaPage {
+        calib_nprobe: 0,
+        calib_pool: 0,
+        calib_samples: 0,
+        calib_reached: false,
+        calib_recall: 0.0,
+        calib_fallback: Fallback::TooFewLive,
+        ..meta(3, 128)
+    };
+    for (page, name) in
+        [(calibrated, "dead_rows"), (skipped, "too_few_live")]
+    {
+        let raw = MetaPageRaw::decode(&payload_of(&page));
+        let words = [
+            raw.calib_pool_samples,
+            raw.calib_recall_bits,
+            raw.target_recall_bits,
+        ];
+        assert_eq!(fallback_in(words), page.calib_fallback);
+        assert_eq!(queries_source_in(words), page.calib_queries);
+        let (pool, samples, reached, ..) = unpack_calibration(words);
+        assert_eq!(
+            (pool, samples, reached),
+            (page.calib_pool, page.calib_samples, false)
+        );
+        assert_eq!(untrusted_field_problem(&page), None);
+        assert_eq!(page.calibration_report().fallback, Some(name));
+        let flat = MetaPage {
+            is_flat: true,
+            ..page
+        };
+        assert_eq!(flat.calibration_report().fallback, None);
+    }
+    for (page, fallback) in [
+        (calibrated, Fallback::TooFewLive),
+        (skipped, Fallback::DeadRows),
+    ] {
+        let bad = MetaPage {
+            calib_fallback: fallback,
+            ..page
+        };
+        assert!(untrusted_field_problem(&bad).is_some(), "{bad:?}");
+    }
+}
+
+/// The doctor's peek: only a clustered index of this format whose
+/// build did not calibrate, whatever a flat or older page's bits say.
+#[test]
+fn only_a_readable_clustered_index_reads_as_uncalibrated() {
+    let skipped = MetaPage {
+        calib_nprobe: 0,
+        calib_pool: 0,
+        calib_samples: 0,
+        calib_reached: false,
+        calib_recall: 0.0,
+        calib_fallback: Fallback::TooFewLive,
+        ..meta(3, 128)
+    };
+    assert!(too_few_live_in(&payload_of(&skipped)));
+    let flat = MetaPage {
+        is_flat: true,
+        ..skipped
+    };
+    assert!(!too_few_live_in(&payload_of(&flat)));
+    let dead_rows = MetaPage {
+        calib_fallback: Fallback::DeadRows,
+        ..meta(3, 128)
+    };
+    assert!(!too_few_live_in(&payload_of(&dead_rows)));
+    let mut older = payload_of(&skipped);
+    older[FORMAT_OFFSET..].copy_from_slice(&2u32.to_ne_bytes());
+    assert!(!too_few_live_in(&older));
+    let mut unknown = payload_of(&skipped);
+    unknown[..4].copy_from_slice(&99u32.to_ne_bytes());
+    assert!(!too_few_live_in(&unknown));
 }

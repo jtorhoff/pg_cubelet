@@ -1233,11 +1233,9 @@ fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
         .collect();
     assert_eq!(over.len(), 1, "{messages:?}");
     assert!(over[0].message.contains("at 501 rows"), "{messages:?}");
-    assert!(
-        over[0].hint.contains("temp_file_limit"),
-        "{}",
-        over[0].hint
-    );
+    for part in ["temp_file_limit", "precision = f16"] {
+        assert!(over[0].hint.contains(part), "{}", over[0].hint);
+    }
 
     // A stale estimate lets the spill start. 64 kB stops it in the
     // scan; 280 kB, 35 full 8 kB blocks, only at the last write.
@@ -1251,14 +1249,8 @@ fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
             "53400",
             &["temporary file of vectors", "temp_file_limit"],
         );
-        assert!(
-            error
-                .hint
-                .as_deref()
-                .unwrap_or("")
-                .contains("temp_file_limit"),
-            "{limit}: {error:?}"
-        );
+        assert_sql_hint(&error, "SET temp_file_limit = -1");
+        assert_sql_hint(&error, "precision = f16, 1 for f8unit");
     }
 }
 
@@ -1396,6 +1388,11 @@ fn a_spilled_build_counts_its_k_means_sample() {
             "copying its k-means sample of {n} of its {n} rows"
         )),
         "{messages:?}"
+    );
+    assert!(
+        over[0].hint.contains("precision = f16"),
+        "{}",
+        over[0].hint
     );
     assert!(
         over[0].hint.contains("partition the table"),

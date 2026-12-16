@@ -39,12 +39,15 @@ use super::{
     calibrate,
     kmeans::{self, KMeans},
     filter::FilterKind,
-    metapage::{self, INVALID_BLOCK, MetaPage, QueriesSource},
+    metapage::{
+        self, Fallback, INVALID_BLOCK, MetaPage, QueriesSource,
+    },
     buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
-    options::Options,
+    options::{CheckedRow, Options, Precision},
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
+    rebuild::Rebuild,
     rotation::Rotation,
     rows::Rows,
     scan::ASSUMED_TOP_K,
@@ -274,6 +277,24 @@ const NO_SPILL_HINT: &str = "temp_file_limit is too small for the \
      temp_file_limit = -1, superuser), or build on a machine with \
      more memory";
 
+/// Ends a HINT where smaller vectors help, by the bytes a component
+/// the build holds now.
+fn smaller_rows(component_bytes: usize) -> &'static str {
+    match component_bytes {
+        1 => "",
+        2 => {
+            "; or hold 1 byte a component, not 2, with precision = \
+             f8unit (unit vectors only), in CREATE INDEX .. WITH or \
+             ALTER INDEX .. SET"
+        }
+        _ => {
+            "; or hold 2 bytes a component, not 4, with precision = \
+             f16, or 1 with f8unit (unit vectors only), in CREATE \
+             INDEX .. WITH or ALTER INDEX .. SET"
+        }
+    }
+}
+
 /// Whether a file of every row's vector fits `temp_file_limit`: as
 /// many rows as the planner estimates the table holds, in at most
 /// `table_bytes`, never fewer than the scan has shown.
@@ -411,12 +432,6 @@ struct CollectedRow {
     fnull: bool,
 }
 
-/// "the vector at heap tuple (block,offset)", for a refusal.
-fn heap_tuple(tid: pg_sys::ItemPointerData) -> String {
-    let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
-    format!("the vector at heap tuple ({block},{offset})")
-}
-
 /// Raises for a vector with a NaN or infinite component, which the
 /// native engine cannot encode: pgvector stores finite components
 /// only. (A finite vector whose square overflows `f32`, 1e20 per
@@ -492,6 +507,8 @@ struct TableRows<'a> {
     attnum: i16,
     /// `out`'s length: `vector_into` refuses another dimension.
     dim: usize,
+    index: Index<'a>,
+    precision: Precision,
 }
 
 impl calibrate::ExactRows for TableRows<'_> {
@@ -512,6 +529,66 @@ impl calibrate::ExactRows for TableRows<'_> {
             out,
         )
     }
+
+    fn reading_all(
+        &mut self,
+        why: calibrate::ReadAll,
+    ) {
+        let (why, gain, precision) = match why {
+            calibrate::ReadAll::Crowded { cap, round } => (
+                format!(
+                    "more than {cap} candidates in its {round} round"
+                ),
+                "a wider precision may read fewer rows",
+                self.precision.wider().unwrap_or(Precision::F32),
+            ),
+            calibrate::ReadAll::Unbounded => (
+                "a near-zero vector rounds to zero at this \
+                 precision, so under cosine the copy bounds no \
+                 distance"
+                    .to_string(),
+                "to read fewer rows",
+                Precision::F32,
+            ),
+        };
+        report_fallback(
+            format!(
+                "pg_cubelet: calibration reads all {} rows by TID, \
+                 which is slower but finds the same neighbours: \
+                 {why}",
+                self.rows.len()
+            ),
+            format!(
+                "nothing to do; {gain}: {}",
+                Rebuild::of(self.index).at_precision(precision)
+            ),
+        );
+    }
+}
+
+/// Says that a rounded build's calibration fell back: a NOTICE to a
+/// client, a WARNING in any other backend (the `auto_maintain`
+/// worker): no client sees a NOTICE there, and the default
+/// `log_min_messages` drops it.
+fn report_fallback(
+    message: String,
+    hint: String,
+) {
+    let (code, level) = if crate::pg::is_client_backend() {
+        (
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            PgLogLevel::NOTICE,
+        )
+    } else {
+        (PgSqlErrorCode::ERRCODE_WARNING, PgLogLevel::WARNING)
+    };
+    pg_sys::panic::ErrorReport::new(
+        code,
+        message,
+        pgrx::function_name!(),
+    )
+    .set_hint(hint)
+    .report(level);
 }
 
 /// A per-index seed for `seed = 0` (auto): the clock and the index
@@ -616,10 +693,13 @@ pub(crate) unsafe fn build_index(
                 if !alive {
                     opts.precision.clip(&mut vector);
                 } else {
-                    let tid = row.tid();
                     opts.precision.check_row(
                         &vector,
-                        || heap_tuple(tid),
+                        CheckedRow::Stored(
+                            pgrx::itemptr::item_pointer_get_both(
+                                row.tid(),
+                            ),
+                        ),
                         idx,
                         None,
                     );
@@ -649,7 +729,11 @@ pub(crate) unsafe fn build_index(
                         dim as usize * vectors.component_bytes(),
                     )
                 {
-                    budget.notice_over(&at(), NO_SPILL_HINT);
+                    let hint = format!(
+                        "{NO_SPILL_HINT}{}",
+                        smaller_rows(vectors.component_bytes())
+                    );
+                    budget.notice_over(&at(), &hint);
                 } else if over {
                     vectors.spill();
                     let kept = kept_bytes_per_row(dim as usize);
@@ -805,7 +889,7 @@ pub(crate) unsafe fn build_index(
     }
 
     let calibration = if is_flat {
-        None
+        Err(calibrate::Skipped::Small)
     } else {
         // A rounded copy's truth is ranked on the table's rows,
         // fetched by TID under the latest snapshot.
@@ -828,6 +912,8 @@ pub(crate) unsafe fn build_index(
                 rows: &collected,
                 attnum: heap_attnum,
                 dim: dim as usize,
+                index: idx,
+                precision: opts.precision,
             }
         });
         let exact = table_rows.as_mut().zip(rounding).map(
@@ -855,16 +941,30 @@ pub(crate) unsafe fn build_index(
         calib_reached,
         calib_recall,
         calib_queries,
+        calib_fallback,
     ) = match &calibration {
-        Some(c) => (
+        Ok(c) => (
             c.nprobe,
             c.pool,
             c.samples,
             c.reached,
             c.recall as f32,
             queries_source,
+            if c.diagnostics.gone > 0 {
+                Fallback::DeadRows
+            } else {
+                Fallback::None
+            },
         ),
-        None => (0, 0, 0, false, 0.0, QueriesSource::Rows),
+        Err(skipped) => {
+            let fallback = match skipped {
+                calibrate::Skipped::Small => Fallback::None,
+                calibrate::Skipped::Dead { .. } => {
+                    Fallback::TooFewLive
+                }
+            };
+            (0, 0, 0, false, 0.0, QueriesSource::Rows, fallback)
+        }
     };
     if !is_flat {
         phases.end("calibrate");
@@ -892,6 +992,7 @@ pub(crate) unsafe fn build_index(
             calib_reached,
             calib_recall,
             calib_queries,
+            calib_fallback,
             target_recall: if is_flat {
                 0.0
             } else {
@@ -982,7 +1083,10 @@ fn train_centroids(
                  {total} rows",
                 sample.len()
             ),
-            OVER_BUDGET_HINT,
+            &format!(
+                "{OVER_BUDGET_HINT}{}",
+                smaller_rows(vectors.component_bytes())
+            ),
         );
     }
     let sample = vectors.sample_of(&sample);
@@ -1013,9 +1117,10 @@ fn vacuum_hint(
 }
 
 /// The sample the defaults are calibrated on (the `drawn` queries,
-/// else table rows), and what it found: `None` below
+/// else table rows), and what it found: `Err` below
 /// `calibrate::MIN_ROWS`, or for a rounded copy with too few sample
-/// rows left in the table. Says what it chose in a NOTICE.
+/// rows left in the table. Says what it chose in a NOTICE, and a
+/// fallback by [`report_fallback`].
 // one arg per build-resolved input
 #[allow(clippy::too_many_arguments)]
 fn calibrate_defaults(
@@ -1031,7 +1136,7 @@ fn calibrate_defaults(
     phases: &Phases,
     exact: Option<calibrate::Exact<'_>>,
     index: Index,
-) -> Option<calibrate::Outcome> {
+) -> Result<calibrate::Outcome, calibrate::Skipped> {
     let started = std::time::Instant::now();
     let built = calibrate::Built {
         metric,
@@ -1075,14 +1180,13 @@ fn calibrate_defaults(
         vacuum_hint(
             block,
             &index.table_sql_name(),
-            &crate::errors::reindex_hint(index),
+            &Rebuild::of(index).reindex(),
         )
     };
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(calibrate::Skipped::Dead { live, tried }) => {
-            pg_sys::panic::ErrorReport::new(
-                PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+        Err(skipped @ calibrate::Skipped::Dead { live, tried }) => {
+            report_fallback(
                 format!(
                     "pg_cubelet: not calibrated: {live} of {tried} \
                      sampled rows are live, {} needed; the rest are \
@@ -1090,51 +1194,15 @@ fn calibrate_defaults(
                      and the index takes the uncalibrated defaults",
                     calibrate::MIN_SAMPLES
                 ),
-                pgrx::function_name!(),
-            )
-            .set_hint(vacuum())
-            .report(PgLogLevel::NOTICE);
-            return None;
+                vacuum(),
+            );
+            return Err(skipped);
         }
-        Err(calibrate::Skipped::Small) => return None,
+        Err(skipped @ calibrate::Skipped::Small) => {
+            return Err(skipped);
+        }
     };
     let found = outcome.diagnostics;
-    if let Some(why) = found.read_all {
-        let (why, hint) = match why {
-            calibrate::ReadAll::Crowded { cap, round } => (
-                format!(
-                    "more than {cap} candidates in its {round} round"
-                ),
-                None,
-            ),
-            calibrate::ReadAll::Unbounded => (
-                "a near-zero vector rounds to zero at this \
-                 precision, so under cosine the copy bounds no \
-                 distance"
-                    .to_string(),
-                Some(format!(
-                    "nothing to do; to read fewer rows, ALTER INDEX \
-                     {} SET (precision = f32) and REINDEX it",
-                    crate::errors::index_sql_name(index)
-                )),
-            ),
-        };
-        let report = pg_sys::panic::ErrorReport::new(
-            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-            format!(
-                "pg_cubelet: calibration read all {} rows by TID, \
-                 which is slower but finds the same neighbours: \
-                 {why}",
-                vectors.len()
-            ),
-            pgrx::function_name!(),
-        );
-        match hint {
-            Some(hint) => report.set_hint(hint),
-            None => report,
-        }
-        .report(PgLogLevel::NOTICE);
-    }
     if found.gone > 0 {
         let short = if outcome.samples < found.wanted {
             format!(
@@ -1144,8 +1212,7 @@ fn calibrate_defaults(
         } else {
             String::new()
         };
-        pg_sys::panic::ErrorReport::new(
-            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+        report_fallback(
             format!(
                 "pg_cubelet: calibration met {} dead rows \
                  (updated or deleted, not yet vacuumed) among the \
@@ -1154,10 +1221,8 @@ fn calibrate_defaults(
                  be below the calibrated figure{short}",
                 found.gone
             ),
-            pgrx::function_name!(),
-        )
-        .set_hint(vacuum())
-        .report(PgLogLevel::NOTICE);
+            vacuum(),
+        );
     }
     let seconds = started.elapsed().as_secs_f64();
     let (target, n_lists) = (opts.target_recall, km.centroids.len());
@@ -1202,7 +1267,7 @@ fn calibrate_defaults(
         .set_hint(hint)
         .report(PgLogLevel::NOTICE);
     }
-    Some(outcome)
+    Ok(outcome)
 }
 
 /// Every collected row's final-centroid assignment and RaBitQ code,
@@ -1511,6 +1576,18 @@ pub(crate) fn test_overwrite_directory_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a precision smaller than the one held is suggested.
+    #[test]
+    fn smaller_rows_names_only_smaller_precisions() {
+        let names = |bytes| {
+            let hint = smaller_rows(bytes);
+            (hint.contains("f16"), hint.contains("f8unit"))
+        };
+        assert_eq!(names(4), (true, true));
+        assert_eq!(names(2), (false, true));
+        assert_eq!(names(1), (false, false));
+    }
 
     /// The hint waits for COMMIT inside a transaction block, and
     /// only for older transactions outside one.

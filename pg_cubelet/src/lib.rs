@@ -46,10 +46,10 @@ mod cubelet {
     /// (`ok`, `warn` or `fail`), `detail` and a `hint` with the
     /// fix. Covers the library/catalog version,
     /// `shared_preload_libraries`, pgvector and the access
-    /// method's operator classes, indexes this build cannot serve,
-    /// the background worker and parked maintenance schedules.
-    /// Runs as the caller; what the role cannot see is a `warn`,
-    /// not a `fail`.
+    /// method's operator classes, indexes this build cannot serve or
+    /// dead rows left uncalibrated, the CPU paths, the background
+    /// worker and parked maintenance schedules. Runs as the caller;
+    /// what the role cannot see is a `warn`, not a `fail`.
     #[pg_extern]
     fn doctor() -> TableIterator<
         'static,
@@ -257,7 +257,11 @@ mod cubelet {
     /// was set but unreadable, rows were used); `NULL` when nothing
     /// was measured. `build_precision`: what the build held its rows
     /// as (`f32`, `f16` or `f8unit`), `NULL` for an index built
-    /// before the option. Needs `SELECT` on the table. Errors if
+    /// before the option. `calib_fallback`: what dead rows cost the
+    /// calibration of a rounded build (`f8unit`, or `f16` on a
+    /// `vector` column), `too_few_live` (not
+    /// calibrated) or `dead_rows` (left out), else `NULL`. Needs
+    /// `SELECT` on the table. Errors if
     /// `index` is not a pg_cubelet index.
     #[pg_extern(stable)]
     #[allow(clippy::type_complexity)]
@@ -277,6 +281,7 @@ mod cubelet {
             name!(queries_source, Option<String>),
             name!(queries_count, i32),
             name!(build_precision, Option<String>),
+            name!(calib_fallback, Option<String>),
         ),
     > {
         TableIterator::once(crate::maintain::index_calibration(index))

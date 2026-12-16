@@ -212,6 +212,9 @@ pub(crate) struct MetaPage {
     /// Where the calibration's queries came from;
     /// [`QueriesSource::Rows`] when nothing was calibrated.
     pub(crate) calib_queries: QueriesSource,
+    /// What dead rows cost the calibration; a flat index's is
+    /// [`Fallback::None`].
+    pub(crate) calib_fallback: Fallback,
     pub(crate) target_recall: f32,
     /// Rows at build time: the drift base, reported by the flat
     /// VACUUM.
@@ -294,20 +297,60 @@ impl QueriesSource {
     }
 }
 
+/// What dead rows (updated or deleted, not yet vacuumed) cost a
+/// rounded build's calibration, two bits of the first calibration
+/// word. Zero, [`Fallback::None`], in an index built before it was
+/// recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fallback {
+    None = 0,
+    /// Too few sampled rows were live: not calibrated.
+    TooFewLive = 1,
+    /// Calibrated, with dead rows left out: until `VACUUM`, scans
+    /// may recall less than measured.
+    DeadRows = 2,
+}
+
+impl Fallback {
+    fn from_bits(bits: u32) -> Fallback {
+        match bits {
+            1 => Fallback::TooFewLive,
+            2 => Fallback::DeadRows,
+            _ => Fallback::None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> Option<&'static str> {
+        match self {
+            Fallback::None => None,
+            Fallback::TooFewLive => Some("too_few_live"),
+            Fallback::DeadRows => Some("dead_rows"),
+        }
+    }
+}
+
 const SAMPLES_SHIFT: u32 = 16;
-/// The sample count's width: [`QUERIES_SHIFT`] sits above it (a
+/// The sample count's width: [`FALLBACK_SHIFT`] sits above it (a
 /// sample is at most `calibrate::MAX_SAMPLES`, 200).
-const SAMPLES_MASK: u32 = 0x1FFF;
+const SAMPLES_MASK: u32 = 0x7FF;
+const FALLBACK_SHIFT: u32 = 27;
 const QUERIES_SHIFT: u32 = 29;
 const NOT_REACHED_BIT: u32 = 1 << 31;
 const _: () =
     assert!(super::calibrate::MAX_SAMPLES as u32 <= SAMPLES_MASK);
+// Each field starts where the one below it ends.
+const _: () = assert!(
+    SAMPLES_SHIFT + SAMPLES_MASK.count_ones() == FALLBACK_SHIFT
+        && FALLBACK_SHIFT + 2 == QUERIES_SHIFT
+        && NOT_REACHED_BIT == 1 << (QUERIES_SHIFT + 2)
+);
 
 /// The calibration's words as the metapage stores them: the pool in
-/// the low 16 bits of the first, the sample count in the next 13, the
-/// queries source in the two above them (zero, rows, until
-/// [`with_queries_source`]) and a set top bit for a target not
-/// reached, then the sample recall and the target as `f32` bits.
+/// the low 16 bits of the first, the sample count in the next 11, the
+/// fallback and the queries source in two each above them (zero until
+/// [`with_fallback`] and [`with_queries_source`]) and a set
+/// top bit for a target not reached, then the sample recall and the
+/// target as `f32` bits.
 pub(crate) fn pack_calibration(
     pool: u32,
     samples: u32,
@@ -339,6 +382,16 @@ pub(crate) fn with_queries_source(
     words
 }
 
+/// `words` with `fallback` set.
+fn with_fallback(
+    mut words: [u32; 3],
+    fallback: Fallback,
+) -> [u32; 3] {
+    words[0] = words[0] & !(0b11 << FALLBACK_SHIFT)
+        | (fallback as u32) << FALLBACK_SHIFT;
+    words
+}
+
 /// [`pack_calibration`] backwards: `(pool, samples, reached, recall,
 /// target)`; `reached` is false when nothing was measured.
 pub(crate) fn unpack_calibration(
@@ -357,6 +410,11 @@ pub(crate) fn unpack_calibration(
 /// The queries source in the first calibration word.
 fn queries_source_in(words: [u32; 3]) -> QueriesSource {
     QueriesSource::from_bits(words[0] >> QUERIES_SHIFT & 0b11)
+}
+
+/// The fallback in the first calibration word.
+fn fallback_in(words: [u32; 3]) -> Fallback {
+    Fallback::from_bits(words[0] >> FALLBACK_SHIFT & 0b11)
 }
 
 impl MetaPage {
@@ -416,6 +474,8 @@ pub(crate) struct CalibrationReport {
     /// What the build held its rows as (`f32`, `f16` or `f8unit`);
     /// `None` for an index built before the option.
     pub(crate) precision: Option<&'static str>,
+    /// `too_few_live` or `dead_rows` (see [`Fallback`]).
+    pub(crate) fallback: Option<&'static str>,
 }
 
 impl CalibrationReport {
@@ -432,6 +492,7 @@ impl CalibrationReport {
         queries_source: None,
         queries_count: 0,
         precision: None,
+        fallback: None,
     };
 }
 
@@ -466,6 +527,9 @@ impl MetaPage {
                 0
             },
             precision: self.precision.map(Precision::name),
+            fallback: serves_defaults
+                .then(|| self.calib_fallback.as_str())
+                .flatten(),
         }
     }
 }
@@ -560,6 +624,7 @@ pub(crate) fn read_or_older_tag(
                     calib_reached,
                     calib_recall,
                     calib_queries: queries_source_in(calibration),
+                    calib_fallback: fallback_in(calibration),
                     target_recall,
                     total_vectors: raw.total_vectors,
                     seed: raw.seed,
@@ -694,6 +759,12 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
         || (none
             && (meta.calib_reached
                 || meta.calib_queries != QueriesSource::Rows))
+        || meta.calib_fallback
+            == if none {
+                Fallback::DeadRows
+            } else {
+                Fallback::TooFewLive
+            }
     {
         return Some(format!(
             "calibration (probes {}, pool {}, samples {}) is only \
@@ -836,6 +907,25 @@ pub(crate) fn peek(index: Index) -> Option<Stored> {
     stored_of(&payload, tag_of(&payload))
 }
 
+/// Whether the last build of `index` found too few live rows to
+/// calibrate. Read as [`peek`] does, so a corrupt page raises
+/// nothing.
+pub(crate) fn peek_too_few_live(index: Index) -> bool {
+    index.n_blocks() > 0 && too_few_live_in(&read_payload(index))
+}
+
+/// False for a flat index, and for a page [`describe_format`] calls
+/// unreadable.
+fn too_few_live_in(payload: &Payload) -> bool {
+    if !describe_format(stored_of(payload, tag_of(payload))).1 {
+        return false;
+    }
+    let raw = MetaPageRaw::decode(payload);
+    raw.is_flat == 0
+        && fallback_in([raw.calib_pool_samples, 0, 0])
+            == Fallback::TooFewLive
+}
+
 /// `(format_version, readable)` as `cubelet.index_format` reports a
 /// [`peek`] result: readable only for an index of this build's format
 /// and page layout, not for an older or newer one.
@@ -871,6 +961,7 @@ fn payload_of(meta: &MetaPage) -> Payload {
         ),
         meta.calib_queries,
     );
+    let calibration = with_fallback(calibration, meta.calib_fallback);
     MetaPageRaw {
         tag: META_TAG,
         metric: meta.metric.as_u8(),
