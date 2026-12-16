@@ -521,18 +521,26 @@ fn a_concurrent_builds_precision_hint_names_the_index() {
     );
 }
 
-/// A calibration fallback's hint names the index the user knows, not
-/// the copy a `REINDEX CONCURRENTLY` builds.
+/// A build's hint names the index the user knows, not the copy a
+/// `REINDEX CONCURRENTLY` builds.
 #[pg_test]
 fn a_copys_calibration_hint_names_the_index() {
     let db = "cubelet_concurrent_calib";
     let conninfo = concurrent_db(db);
-    concurrent_table(&conninfo, "cic_calib", 1_000);
-    // Rounds to zero at f16: every row is read.
+    // 1,000 rows of 300 dimensions overflow the k-means sample's
+    // room in 1 MB: every build says so, with the REINDEX.
     dblink_exec(
         &conninfo,
-        "INSERT INTO cic_calib SELECT 5000, array_fill(1e-9::REAL, \
-         ARRAY[16])::VECTOR(16)",
+        "CREATE TABLE cic_calib AS SELECT g::BIGINT AS id, (SELECT \
+         array_agg(sin(g * 0.37 + i * 1.3)::REAL) FROM \
+         generate_series(1, 300) i)::VECTOR(300) AS embedding FROM \
+         generate_series(1, 1000) g",
+    );
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET maintenance_work_mem = '1MB'"
+        ),
     );
     // dblink logs the other end's NOTICEs, hints included.
     let hint_of = |sql: &str| {
@@ -541,16 +549,14 @@ fn a_copys_calibration_hint_names_the_index() {
         reports
             .iter()
             .map(|r| r.message.clone())
-            .find(|m| m.contains("by TID"))
+            .find(|m| m.contains("k-means trained on"))
             .unwrap_or_else(|| panic!("{sql}: {reports:?}"))
     };
-    let rebuild = "ALTER INDEX public.cic_calib_idx SET (precision = \
-                   f32); REINDEX INDEX CONCURRENTLY \
-                   public.cic_calib_idx";
+    let rebuild = "REINDEX INDEX CONCURRENTLY public.cic_calib_idx";
     let create = hint_of(
         "CREATE INDEX CONCURRENTLY cic_calib_idx ON cic_calib USING \
-         cubelet (embedding vector_cosine_ops) WITH (precision = \
-         f16, small_n_threshold = 100)",
+         cubelet (embedding vector_cosine_ops) WITH \
+         (small_n_threshold = 100)",
     );
     assert!(create.contains(rebuild), "{create}");
     let copy = hint_of("REINDEX INDEX CONCURRENTLY cic_calib_idx");
@@ -596,6 +602,14 @@ fn a_repack_copys_hints_name_the_index() {
              {table} ADD PRIMARY KEY (id)"
         ))
     };
+    // 400 of its 1,001 rows live: not calibrated, and its hint ends
+    // with the REINDEX.
+    let few_live = |table: &str| {
+        run_sql(&format!("DELETE FROM {table} WHERE id > 400"))
+    };
+    let reindex = |index: &str| {
+        format!("REINDEX INDEX CONCURRENTLY \"Re Pack\".{index}")
+    };
     let copy_index = |index: &str, table: &str, precision: &str| {
         format!(
             "CREATE INDEX {index} ON {table} USING cubelet \
@@ -636,9 +650,8 @@ fn a_repack_copys_hints_name_the_index() {
             &error,
             &format!("or {}", rebuild(index, "f16")),
         );
-        let hint =
-            hint_of(&copy_index(&copy, &transient, "f16"), "by TID");
-        assert!(hint.ends_with(&rebuild(index, "f32")), "{hint}");
+        // The next copy is told by this one's.
+        run_sql(&copy_index(&copy, &transient, "f16"));
     }
     // With every copy there, REPACK replays the changes made
     // meanwhile. The first copy refuses, then the second.
@@ -669,13 +682,10 @@ fn a_repack_copys_hints_name_the_index() {
 
     // Dead rows: their VACUUM and REINDEX too.
     copy_table(&transient);
-    run_sql(&format!(
-        "DELETE FROM {transient} WHERE id = 5000; UPDATE {transient} \
-         SET id = id + 1000000 WHERE id % 10 < 4"
-    ));
+    few_live(&transient);
     let hint = hint_of(
         &copy_index("repacked_idx_repacknew", &transient, "f16"),
-        "dead rows",
+        "not calibrated",
     );
     assert!(
         hint.ends_with(
@@ -689,14 +699,14 @@ fn a_repack_copys_hints_name_the_index() {
     // An index not named after the one at its place, or past the
     // original's last, is no copy of one: it keeps its own name.
     copy_table(&transient);
+    few_live(&transient);
     for own in ["other_repacknew", "repacked_idx2", "past_repacknew"]
     {
-        let hint =
-            hint_of(&copy_index(own, &transient, "f16"), "by TID");
-        assert!(
-            hint.ends_with(&rebuild(own, "f32")),
-            "{own}: {hint}"
+        let hint = hint_of(
+            &copy_index(own, &transient, "f16"),
+            "not calibrated",
         );
+        assert!(hint.ends_with(&reindex(own)), "{own}: {hint}");
     }
     run_sql(&format!("DROP TABLE {transient}"));
 
@@ -704,9 +714,10 @@ fn a_repack_copys_hints_name_the_index() {
     // no relation, or one this backend has no such lock on (pg_am).
     for table in ["pg_temp_1", "pg_temp_2601"] {
         copy_table(table);
+        few_live(table);
         let hint = hint_of(
             &copy_index("repacked_idx_repacknew", table, "f16"),
-            "by TID",
+            "not calibrated",
         );
         assert!(
             hint.ends_with(

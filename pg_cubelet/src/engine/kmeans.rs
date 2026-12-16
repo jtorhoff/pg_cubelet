@@ -318,6 +318,54 @@ pub(crate) fn draw_sample(
     (sample, rng)
 }
 
+/// Sample rows k-means trains on at least, per list: what the full
+/// sample gives 100M rows (100,000 for 10,000 lists).
+pub(crate) const MIN_ROWS_PER_LIST: usize = 10;
+
+/// Bytes k-means holds besides its sample: the centroids, their
+/// sums and each worker's keys ([`nearest_rows`]).
+pub(crate) fn scratch_bytes(
+    n_lists: usize,
+    dim: usize,
+    workers: usize,
+) -> u64 {
+    let centroids = 2 * dim * size_of::<f32>();
+    let keys = workers.max(1) * BLOCK_ROWS * size_of::<f32>();
+    (n_lists * (centroids + keys)) as u64
+}
+
+/// Bytes k-means holds per sample row: the row, `component_bytes` a
+/// component, and three indices and a member slot.
+pub(crate) fn bytes_per_row(
+    dim: usize,
+    component_bytes: usize,
+) -> u64 {
+    (dim * component_bytes
+        + 3 * size_of::<usize>()
+        + size_of::<u32>()) as u64
+}
+
+/// Rows k-means trains on out of `live` within `memory` bytes: all
+/// up to [`MAX_SAMPLE_SIZE`], fewer to fit, never fewer than
+/// [`MIN_ROWS_PER_LIST`] a list.
+pub(crate) fn sample_size(
+    live: usize,
+    n_lists: u32,
+    dim: usize,
+    component_bytes: usize,
+    workers: usize,
+    memory: u64,
+) -> usize {
+    let full = live.min(MAX_SAMPLE_SIZE);
+    let lists = (n_lists as usize).clamp(1, full.max(1));
+    let free =
+        memory.saturating_sub(scratch_bytes(lists, dim, workers));
+    let fits =
+        usize::try_from(free / bytes_per_row(dim, component_bytes))
+            .unwrap_or(usize::MAX);
+    fits.max(MIN_ROWS_PER_LIST * lists).min(full)
+}
+
 /// What [`nearest_rows`] needs of the centroids besides
 /// themselves: each one's norm, and the term of its key (for L2
 /// `|c|^2`, for cosine `1 / |c|`, 0 for a zero centroid).
@@ -925,6 +973,30 @@ mod tests {
             };
             assert_eq!(bits(&sums), bits(&want), "{parallelism}");
         }
+    }
+
+    /// The sample fits the memory given, between the floor of
+    /// [`MIN_ROWS_PER_LIST`] a list and every live row.
+    #[test]
+    fn the_sample_shrinks_to_fit_down_to_its_floor() {
+        let gb = 1u64 << 30;
+        assert_eq!(sample_size(5_000, 71, 768, 4, 8, gb), 5_000);
+        assert_eq!(
+            sample_size(10_000_000, 3_163, 768, 4, 8, 4 * gb),
+            MAX_SAMPLE_SIZE
+        );
+        let mb64 = 64u64 << 20;
+        let free = mb64 - scratch_bytes(1_000, 768, 8);
+        assert_eq!(bytes_per_row(768, 4), 3_100);
+        assert_eq!(
+            sample_size(1_000_000, 1_000, 768, 4, 8, mb64),
+            (free / 3_100) as usize
+        );
+        assert_eq!(
+            sample_size(10_000_000, 3_163, 768, 4, 8, mb64),
+            31_630
+        );
+        assert_eq!(sample_size(20, 71, 768, 4, 8, 0), 20);
     }
 
     fn random_rows(

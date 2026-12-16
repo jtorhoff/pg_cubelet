@@ -626,7 +626,7 @@ fn a_fallback_is_stored_and_reported() {
         calib_samples: super::super::calibrate::MAX_SAMPLES as u32,
         calib_reached: false,
         calib_queries: QueriesSource::Fallback,
-        calib_fallback: Fallback::DeadRows,
+        calib_fallback: Fallback::None,
         ..meta(3, 128)
     };
     let skipped = MetaPage {
@@ -639,7 +639,7 @@ fn a_fallback_is_stored_and_reported() {
         ..meta(3, 128)
     };
     for (page, name) in
-        [(calibrated, "dead_rows"), (skipped, "too_few_live")]
+        [(calibrated, None), (skipped, Some("too_few_live"))]
     {
         let raw = MetaPageRaw::decode(&payload_of(&page));
         let words = [
@@ -655,23 +655,20 @@ fn a_fallback_is_stored_and_reported() {
             (page.calib_pool, page.calib_samples, false)
         );
         assert_eq!(untrusted_field_problem(&page), None);
-        assert_eq!(page.calibration_report().fallback, Some(name));
+        assert_eq!(page.calibration_report().fallback, name);
         let flat = MetaPage {
             is_flat: true,
             ..page
         };
         assert_eq!(flat.calibration_report().fallback, None);
     }
-    for (page, fallback) in [
-        (calibrated, Fallback::TooFewLive),
-        (skipped, Fallback::DeadRows),
-    ] {
-        let bad = MetaPage {
-            calib_fallback: fallback,
-            ..page
-        };
-        assert!(untrusted_field_problem(&bad).is_some(), "{bad:?}");
-    }
+    let bad = MetaPage {
+        calib_fallback: Fallback::TooFewLive,
+        ..calibrated
+    };
+    assert!(untrusted_field_problem(&bad).is_some(), "{bad:?}");
+    // Bits 2, a value no build writes now, read as none.
+    assert_eq!(Fallback::from_bits(2), Fallback::None);
 }
 
 /// The doctor's peek: only a clustered index of this format whose
@@ -693,11 +690,7 @@ fn only_a_readable_clustered_index_reads_as_uncalibrated() {
         ..skipped
     };
     assert!(!too_few_live_in(&payload_of(&flat)));
-    let dead_rows = MetaPage {
-        calib_fallback: Fallback::DeadRows,
-        ..meta(3, 128)
-    };
-    assert!(!too_few_live_in(&payload_of(&dead_rows)));
+    assert!(!too_few_live_in(&payload_of(&meta(3, 128))));
     let mut older = payload_of(&skipped);
     older[FORMAT_OFFSET..].copy_from_slice(&2u32.to_ne_bytes());
     assert!(!too_few_live_in(&older));

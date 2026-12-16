@@ -918,15 +918,14 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
 }
 
 /// Warns of indexes their last build left on the uncalibrated
-/// defaults. One calibrated with dead rows left out is fine once
-/// they are vacuumed, but keeps that record until a REINDEX.
+/// defaults: too few of the table's rows were live.
 fn calibration_check(indexes: &Indexes) -> DoctorRow {
     let mut detail = Vec::new();
     let mut hint = Vec::new();
     if !indexes.uncalibrated.is_empty() {
         detail.push(format!(
-            "on the uncalibrated defaults, too few sampled rows were \
-             live at the last build: {}",
+            "on the uncalibrated defaults, too few rows were live at \
+             the last build: {}",
             indexes.uncalibrated.join(", ")
         ));
         hint.push(

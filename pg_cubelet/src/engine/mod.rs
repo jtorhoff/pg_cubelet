@@ -64,7 +64,8 @@ pub(crate) mod rng;
 pub(crate) mod rotation;
 pub(crate) mod rows;
 pub(crate) mod scan;
-pub(crate) mod spill;
+pub(crate) mod sorter;
+pub(crate) mod source;
 pub(crate) mod stats;
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) mod testkit;

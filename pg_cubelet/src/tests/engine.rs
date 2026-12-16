@@ -998,13 +998,13 @@ fn build_logs_phases_at_debug1() {
     assert_eq!(clustered.len(), 1, "{clustered:?}");
     assert_eq!(
         names(&clustered[0]),
-        ["scan", "kmeans", "assign", "calibrate", "write"],
+        ["count", "sample", "kmeans", "scan", "write", "calibrate"],
         "{clustered:?}"
     );
     assert_eq!(flat.len(), 1, "{flat:?}");
     assert_eq!(
         names(&flat[0]),
-        ["scan", "assign", "write"],
+        ["count", "scan", "write"],
         "{flat:?}"
     );
     #[cfg(target_os = "linux")]
@@ -1013,146 +1013,9 @@ fn build_logs_phases_at_debug1() {
     assert!(clustered[0].contains(" GB; peak "), "{clustered:?}");
 }
 
-/// Past its memory budget a build moves its vectors to a temporary
-/// file; when what stays in memory passes it too, it says so in one
-/// NOTICE, with a hint, and goes on.
-#[pg_test]
-fn build_notices_its_memory_budget_once() {
-    install_am_opclasses();
-    let table = "build_budget";
-    let dim = 16;
-    Spi::run(&format!(
-        r#"
-            CREATE TABLE {table} (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
-            )
-        "#
-    ))
-    .expect("create table");
-    bulk_insert_vectors(
-        table,
-        &deterministic_clustered_vectors(5, 1_000, dim, 4),
-    );
-
-    // 100 rows with their vectors spilled.
-    let per_row = crate::engine::build::kept_bytes_per_row(dim);
-    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(100 * per_row));
-    let (_, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops)"
-        ))
-        .expect("create index");
-    });
-    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-
-    let over: Vec<&LogReport> = reports
-        .iter()
-        .filter(|r| {
-            r.elevel == pg_sys::NOTICE as i32
-                && r.message.contains("passed its memory budget")
-        })
-        .collect();
-    let messages: Vec<&str> =
-        reports.iter().map(|r| r.message.as_str()).collect();
-    assert_eq!(over.len(), 1, "{messages:?}");
-    assert!(over[0].message.contains("at 101 rows"), "{messages:?}");
-    assert!(
-        over[0].hint.contains("partition the table"),
-        "{}",
-        over[0].hint
-    );
-}
-
-/// A build past its memory budget reads its vectors back from a
-/// temporary file and writes the same pages as one that held them:
-/// k-means samples, assignment and calibration read the same rows.
-#[pg_test]
-fn a_spilled_build_writes_the_pages_a_held_build_does() {
-    install_am_opclasses();
-    let table = "build_spill";
-    let dim = 24;
-    Spi::run(&format!(
-        r#"
-            CREATE TABLE {table} (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
-                tenant BIGINT
-            )
-        "#
-    ))
-    .expect("create table");
-    bulk_insert_vectors(
-        table,
-        &deterministic_clustered_vectors(11, 3_000, dim, 12),
-    );
-    Spi::run(&format!("UPDATE {table} SET tenant = id % 7"))
-        .expect("set tenants");
-    Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
-        .expect("create pageinspect");
-    // `emit_log_hook` sees only what passes `log_min_messages`.
-    Spi::run("SET log_min_messages = debug1")
-        .expect("set log_min_messages");
-
-    let index = format!("{table}_idx");
-    // Past the 24-byte page header: `pd_lsn` and `pd_checksum`
-    // differ between builds.
-    let pages = || -> String {
-        Spi::get_one::<String>(&format!(
-            r#"
-                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
-                    '{index}', b::INTEGER), 25), '' ORDER BY b))
-                FROM GENERATE_SERIES(
-                    0, pg_relation_size('{index}') / 8192 - 1
-                ) AS b
-            "#
-        ))
-        .expect("digest query")
-        .expect("digest not NULL")
-    };
-    let spill_line = "vectors to a temporary file";
-    let per_row = crate::engine::build::held_bytes_per_row(dim, 4);
-    for columns in [
-        "embedding vector_l2_ops",
-        "embedding vector_cosine_ops, tenant",
-    ] {
-        let build = |limit: Option<u64>| -> (String, Vec<String>) {
-            crate::engine::build::TEST_BUDGET_LIMIT.set(limit);
-            let (_, messages) = capture_level(pg_sys::DEBUG1, || {
-                Spi::run(&format!(
-                    "CREATE INDEX {index} ON {table} USING cubelet \
-                     ({columns}) WITH (small_n_threshold = 100, \
-                     seed = 77)"
-                ))
-                .expect("create index");
-            });
-            crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-            let digest = pages();
-            Spi::run(&format!("DROP INDEX {index}"))
-                .expect("drop index");
-            (digest, messages)
-        };
-        let (held, messages) = build(None);
-        assert!(
-            !messages.iter().any(|m| m.contains(spill_line)),
-            "{columns}: {messages:?}"
-        );
-        // Rows 1-501 move to the file, later rows go straight in.
-        let (spilled, messages) = build(Some(500 * per_row));
-        assert!(
-            messages.iter().any(|m| m.contains(spill_line)
-                && m.contains("at 501 rows")),
-            "{columns}: {messages:?}"
-        );
-        assert_eq!(spilled, held, "{columns}");
-    }
-    Spi::run("RESET log_min_messages")
-        .expect("reset log_min_messages");
-}
-
-/// `table` of `n` clustered `vector(dim)` rows.
-fn spill_table(
+/// `table` of `n` clustered `vector(dim)` rows and a `tenant`,
+/// every row live.
+fn stream_table(
     table: &str,
     dim: usize,
     n: usize,
@@ -1161,7 +1024,8 @@ fn spill_table(
         r#"
             CREATE TABLE {table} (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR({dim}),
+                tenant BIGINT GENERATED ALWAYS AS (id % 7) STORED
             )
         "#
     ))
@@ -1172,274 +1036,281 @@ fn spill_table(
     );
 }
 
-/// The planner's estimate of `table`'s rows, for the build's
-/// `temp_file_limit` check: as if last counted at `rows`.
-fn set_row_estimate(
-    table: &str,
-    rows: u32,
-) {
-    Spi::run(&format!(
+/// The md5 of `index`'s pages past their 24-byte headers
+/// (`pd_lsn` and `pd_checksum` differ between builds).
+fn index_digest(index: &str) -> String {
+    Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
+        .expect("create pageinspect");
+    Spi::get_one::<String>(&format!(
         r#"
-            UPDATE pg_class
-            SET
-                reltuples = {rows},
-                relpages = pg_relation_size('{table}') / 8192
-            WHERE oid = '{table}'::REGCLASS
+            SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
+                '{index}', b::INTEGER), 25), '' ORDER BY b))
+            FROM GENERATE_SERIES(
+                0, pg_relation_size('{index}') / 8192 - 1
+            ) AS b
         "#
     ))
-    .expect("set the estimate");
+    .expect("digest query")
+    .expect("digest not NULL")
 }
 
-/// A spill the table's estimated rows show `temp_file_limit`
-/// cannot hold is not tried: the build keeps its rows and its NOTICE
-/// names the setting. One the estimate let through and the limit
-/// stops is 53400 naming it, during the scan or at the last write.
-#[pg_test]
-fn a_spill_past_temp_file_limit_names_it_or_is_not_tried() {
-    install_am_opclasses();
-    let table = "spill_limit";
-    let dim = 24;
-    spill_table(table, dim, 3_000);
-    let create = format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
-    );
-    // 288,000 bytes of vectors; spills at row 501.
-    let per_row = crate::engine::build::held_bytes_per_row(dim, 4);
-    let with_limit = |limit: &str, f: &mut dyn FnMut()| {
-        Spi::run(&format!("SET temp_file_limit = '{limit}'"))
-            .expect("set limit");
-        crate::engine::build::TEST_BUDGET_LIMIT
-            .set(Some(500 * per_row));
-        f();
-        crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-        Spi::run("RESET temp_file_limit").expect("reset limit");
-    };
+/// `(calib_samples, calib_fallback)` of `index`.
+fn calibration_state(index: &str) -> (i32, Option<String>) {
+    Spi::connect(|client| {
+        let row = client
+            .select(
+                &format!(
+                    "SELECT calib_samples, calib_fallback FROM \
+                     cubelet.index_calibration('{index}')"
+                ),
+                None,
+                &[],
+            )
+            .expect("index_calibration")
+            .next()
+            .expect("one row");
+        (
+            row.get_by_name::<i32, _>("calib_samples")
+                .unwrap()
+                .unwrap_or(0),
+            row.get_by_name::<String, _>("calib_fallback").unwrap(),
+        )
+    })
+}
 
-    // Never counted: the estimate comes from the table's pages.
-    let mut reports = Vec::new();
-    with_limit("64kB", &mut || {
-        reports = capture_reports(|| {
-            Spi::run(&create).expect("create index");
-        })
-        .1;
+/// Builds `index` on `table` with `with`, returning its digest and
+/// what it logged at DEBUG1 and above; drops it.
+fn build_and_digest(
+    table: &str,
+    columns: &str,
+    with: &str,
+) -> (String, Vec<String>, (i32, Option<String>)) {
+    let index = format!("{table}_idx");
+    let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+        Spi::run(&format!(
+            "CREATE INDEX {index} ON {table} USING cubelet \
+             ({columns}) WITH ({with})"
+        ))
+        .expect("create index");
     });
-    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
-    let messages: Vec<&str> =
-        reports.iter().map(|r| r.message.as_str()).collect();
-    let over: Vec<&LogReport> = reports
-        .iter()
-        .filter(|r| r.message.contains("passed its memory budget"))
-        .collect();
-    assert_eq!(over.len(), 1, "{messages:?}");
-    assert!(over[0].message.contains("at 501 rows"), "{messages:?}");
-    for part in ["temp_file_limit", "precision = f16"] {
-        assert!(over[0].hint.contains(part), "{}", over[0].hint);
-    }
-
-    // A stale estimate lets the spill start. 64 kB stops it in the
-    // scan; 280 kB, 35 full 8 kB blocks, only at the last write.
-    set_row_estimate(table, 100);
-    for limit in ["64kB", "280kB"] {
-        let mut error = None;
-        with_limit(limit, &mut || error = Some(sql_error(&create)));
-        let error = error.expect("an error");
-        assert_sql_error(
-            &error,
-            "53400",
-            &["temporary file of vectors", "temp_file_limit"],
-        );
-        assert_sql_hint(&error, "SET temp_file_limit = -1");
-        assert_sql_hint(&error, "precision = f16, 1 for f8unit");
-    }
+    let digest = index_digest(&index);
+    let state = calibration_state(&index);
+    Spi::run(&format!("DROP INDEX {index}")).expect("drop index");
+    (digest, messages, state)
 }
 
-/// A build of a never-analyzed `table` of `n` `vector(dim)` rows,
-/// spilling past `over` rows under `temp_file_limit = limit`: its
-/// reports.
-fn unanalyzed_spill_build(
-    table: &str,
-    dim: usize,
-    n: usize,
-    over: u64,
-    limit: &str,
-) -> Vec<LogReport> {
-    spill_table(table, dim, n);
-    let reltuples = Spi::get_one::<f32>(&format!(
-        r#"
-            SELECT reltuples
-            FROM pg_class
-            WHERE
-                oid = '{table}'::REGCLASS
-        "#
-    ))
-    .expect("reltuples")
-    .expect("a row");
-    assert!(reltuples < 0.0, "never analyzed: {reltuples}");
+/// A build that streams the table (never holds it) writes the pages
+/// a build that holds it does, at any parallelism, dead rows
+/// (deleted by this transaction) included.
+#[pg_test]
+fn a_streamed_build_writes_the_pages_a_held_one_does() {
+    install_am_opclasses();
+    let table = "stream_held";
+    stream_table(table, 32, 3_000);
+    Spi::run(&format!("DELETE FROM {table} WHERE id % 10 = 3"))
+        .expect("delete");
+    let mut digests = Vec::new();
+    for never_hold in [false, true] {
+        for parallelism in [1, 4] {
+            Spi::run(&format!(
+                "SET cubelet.build_parallelism = {parallelism}"
+            ))
+            .expect("set parallelism");
+            crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+            let (digest, _, state) = build_and_digest(
+                table,
+                "embedding vector_l2_ops, tenant",
+                "small_n_threshold = 100, seed = 77",
+            );
+            crate::engine::build::TEST_NEVER_HOLD.set(false);
+            assert!(state.0 > 0, "calibrated: {state:?}");
+            assert_eq!(state.1, None);
+            digests.push(digest);
+        }
+    }
+    Spi::run("RESET cubelet.build_parallelism").expect("reset");
+    assert!(digests.windows(2).all(|w| w[0] == w[1]), "{digests:?}");
+}
 
-    Spi::run(&format!("SET temp_file_limit = '{limit}'"))
-        .expect("set limit");
+/// A sort that spills to disk writes the pages one in memory does,
+/// and the DEBUG1 line says which it did.
+#[pg_test]
+fn a_spilled_sort_writes_the_pages_an_in_memory_one_does() {
+    install_am_opclasses();
+    let table = "stream_spill";
+    stream_table(table, 32, 20_000);
     Spi::run("SET log_min_messages = debug1")
         .expect("set log_min_messages");
-    let per_row = crate::engine::build::held_bytes_per_row(dim, 4);
-    crate::engine::build::TEST_BUDGET_LIMIT.set(Some(over * per_row));
-    let (_, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100)"
-        ))
-        .expect("create index");
-    });
-    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-    Spi::run("RESET log_min_messages")
-        .expect("reset log_min_messages");
-    Spi::run("RESET temp_file_limit").expect("reset limit");
-    reports
-}
-
-/// The planner overcounts the inline vectors of a table never
-/// analyzed (it takes one to be 32 bytes wide), past the 16 MB
-/// limit; the table's size caps that, so the spill is tried.
-#[pg_test]
-fn a_spill_check_caps_the_rows_of_a_table_never_analyzed() {
-    install_am_opclasses();
-    let reports = unanalyzed_spill_build(
-        "spill_unanalyzed",
-        384,
-        2_000,
-        500,
-        "16MB",
-    );
-    let messages: Vec<&str> =
-        reports.iter().map(|r| r.message.as_str()).collect();
-    assert!(
+    let mut runs = Vec::new();
+    for memory in [Some(64u64 << 10), None] {
+        crate::engine::build::TEST_SORT_MEMORY.set(memory);
+        runs.push(build_and_digest(
+            table,
+            "embedding vector_cosine_ops, tenant",
+            "small_n_threshold = 100, seed = 5",
+        ));
+        crate::engine::build::TEST_SORT_MEMORY.set(None);
+    }
+    Spi::run("RESET log_min_messages").expect("reset");
+    let sort_line = |messages: &[String]| -> String {
         messages
             .iter()
-            .any(|m| m.contains("vectors to a temporary file")
-                && m.contains("at 501 rows")),
-        "{messages:?}"
+            .find(|m| m.starts_with("pg_cubelet: build sort: "))
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert!(
+        sort_line(&runs[0].1).ends_with("on disk"),
+        "{:?}",
+        runs[0].1
     );
     assert!(
-        !reports.iter().any(|r| r.hint.contains("temp_file_limit")),
-        "{messages:?}"
+        sort_line(&runs[1].1).ends_with("in memory"),
+        "{:?}",
+        runs[1].1
+    );
+    assert_eq!(runs[0].0, runs[1].0);
+}
+
+/// A count from a few random blocks scales the table up: the lists
+/// and calibration are sized for every row.
+#[pg_test]
+fn a_count_from_random_blocks_builds_and_calibrates() {
+    install_am_opclasses();
+    let table = "stream_count";
+    stream_table(table, 32, 5_000);
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
+    Spi::run(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         seed = 9)"
+    ))
+    .expect("create index");
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    let (samples, _) = calibration_state(&format!("{table}_idx"));
+    assert!(samples > 0, "calibrated");
+    let meta = {
+        let open =
+            open_index_oid(am_format_oid(&format!("{table}_idx")));
+        crate::engine::metapage::read(open.index())
+    };
+    let (lists, total) = (meta.n_lists as i32, meta.total_vectors);
+    assert_eq!(total, 5_000);
+    let want = crate::engine::kmeans::default_n_lists(5_000) as i32;
+    assert!(
+        (lists - want).abs() * 4 <= want,
+        "{lists} lists, {want} for every row"
     );
 }
 
-/// Out-of-line vectors are in the TOAST table, not the heap: the cap
-/// counts both, so a file past the limit is still not tried.
+/// A `maintenance_work_mem` too small for the full k-means sample
+/// trains on fewer rows, says so with the setting that fits it, and
+/// still calibrates.
 #[pg_test]
-fn a_spill_check_counts_the_toast_table() {
+fn a_small_maintenance_work_mem_trains_on_fewer_rows_and_says_so() {
     install_am_opclasses();
-    // 300 x 6 KB vectors, a 1.8 MB file; the heap holds pointers.
-    let reports = unanalyzed_spill_build(
-        "spill_toasted",
-        1536,
-        300,
-        20,
-        "512kB",
-    );
-    let messages: Vec<&str> =
-        reports.iter().map(|r| r.message.as_str()).collect();
-    assert!(
-        !messages
-            .iter()
-            .any(|m| m.contains("vectors to a temporary file")),
-        "{messages:?}"
-    );
-    assert!(
-        reports.iter().any(|r| r.message.contains("at 21 rows")
-            && r.hint.contains("temp_file_limit")),
-        "{messages:?}"
-    );
-}
-
-/// A spilled build reads its k-means sample back into memory, and
-/// counts it: past the budget, the NOTICE says so.
-#[pg_test]
-fn a_spilled_build_counts_its_k_means_sample() {
-    install_am_opclasses();
-    let table = "spill_sample";
-    let dim = 24;
-    let n = 3_000;
-    spill_table(table, dim, n);
-    // Fits what stays after the spill, not the sample on top.
-    let kept = crate::engine::build::kept_bytes_per_row(dim);
-    crate::engine::build::TEST_BUDGET_LIMIT
-        .set(Some(n as u64 * kept + 1_000));
+    let table = "stream_small_mwm";
+    stream_table(table, 64, 40_000);
+    Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
     let (_, reports) = capture_reports(|| {
         Spi::run(&format!(
             "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100)"
+             (embedding vector_l2_ops) WITH (seed = 3)"
         ))
         .expect("create index");
     });
-    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
     let messages: Vec<&str> =
         reports.iter().map(|r| r.message.as_str()).collect();
-    let over: Vec<&LogReport> = reports
+    let small: Vec<&LogReport> = reports
         .iter()
-        .filter(|r| r.message.contains("passed its memory budget"))
+        .filter(|r| r.message.contains("k-means trained on"))
         .collect();
-    assert_eq!(over.len(), 1, "{messages:?}");
+    assert_eq!(small.len(), 1, "{messages:?}");
+    assert!(small[0].message.contains("not 40000"), "{messages:?}");
     assert!(
-        over[0].message.contains(&format!(
-            "copying its k-means sample of {n} of its {n} rows"
+        small[0].hint.contains("SET maintenance_work_mem"),
+        "{}",
+        small[0].hint
+    );
+    let (samples, _) = calibration_state(&format!("{table}_idx"));
+    assert!(samples > 0, "calibrated");
+}
+
+/// A sort that passes `temp_file_limit` is 53400 naming it.
+#[pg_test]
+fn the_sort_stops_at_temp_file_limit_with_a_hint() {
+    install_am_opclasses();
+    let table = "stream_limit";
+    stream_table(table, 32, 20_000);
+    Spi::run("SET temp_file_limit = '100kB'").expect("set limit");
+    crate::engine::build::TEST_SORT_MEMORY.set(Some(64 << 10));
+    let error = sql_error(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    ));
+    crate::engine::build::TEST_SORT_MEMORY.set(None);
+    Spi::run("RESET temp_file_limit").expect("reset limit");
+    assert_sql_error(
+        &error,
+        "53400",
+        &["sort stopped", "temp_file_limit"],
+    );
+    assert_sql_hint(&error, "SET temp_file_limit = -1");
+}
+
+/// Fewer than 500 live rows in a clustered table: not calibrated,
+/// with a NOTICE that says how many are live.
+#[pg_test]
+fn too_few_live_rows_leave_the_index_uncalibrated() {
+    install_am_opclasses();
+    let table = "stream_few_live";
+    stream_table(table, 16, 2_000);
+    Spi::run(&format!("DELETE FROM {table} WHERE id > 400"))
+        .expect("delete");
+    let (_, notices) = capture_notices(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+        ))
+        .expect("create index");
+    });
+    assert!(
+        notices.iter().any(|n| n.contains(
+            "not calibrated: 400 of the table's 2000 rows are live"
         )),
-        "{messages:?}"
+        "{notices:?}"
     );
-    assert!(
-        over[0].hint.contains("precision = f16"),
-        "{}",
-        over[0].hint
-    );
-    assert!(
-        over[0].hint.contains("partition the table"),
-        "{}",
-        over[0].hint
+    assert_eq!(
+        calibration_state(&format!("{table}_idx")),
+        (0, Some("too_few_live".to_string()))
     );
 }
 
-/// Rows read back across the temporary file's 1 GB segments, one at
-/// a time and in batches capped by bytes, are the rows written.
+/// Dead rows are indexed and calibration ranks around them, without
+/// a NOTICE about them.
 #[pg_test]
-fn spilled_rows_read_back_across_file_segments() {
-    use crate::engine::rows::Rows;
-    let dim = 1_000;
-    // Row `boundary` straddles the first 1 GB segment's end.
-    let boundary = (1usize << 30) / (dim * 4);
-    let n = boundary + 3;
-    let mut spool = crate::engine::spill::Spool::new(
-        dim,
-        crate::engine::options::Precision::F32,
-        false,
-    );
-    spool.spill();
-    let row = |i: usize| {
-        let mut v = vec![i as f32; dim];
-        v[dim - 1] = -(i as f32);
-        v
-    };
-    for i in 0..n {
-        spool.push(&row(i));
-    }
-    let mut out = Vec::new();
-    for i in [0, boundary - 1, boundary, boundary + 1, n - 1, 5] {
-        spool.read(i, &mut out);
-        assert_eq!(out, row(i), "row {i}");
-    }
-    let mut seen = 0;
-    spool.for_each_batch(usize::MAX, &mut |batch| {
-        assert!(batch.len() * dim * 4 <= 64 << 20, "{}", batch.len());
-        for v in batch {
-            assert_eq!(
-                (v[0], v[dim - 1]),
-                (seen as f32, -(seen as f32)),
-                "row {seen}"
-            );
-            seen += 1;
-        }
+fn dead_rows_are_indexed_and_calibrated_around() {
+    install_am_opclasses();
+    let table = "stream_dead";
+    stream_table(table, 16, 3_000);
+    Spi::run(&format!("DELETE FROM {table} WHERE id % 3 = 0"))
+        .expect("delete");
+    let (_, notices) = capture_notices(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+        ))
+        .expect("create index");
     });
-    assert_eq!(seen, n);
+    assert!(
+        !notices.iter().any(|n| n.contains("dead")),
+        "{notices:?}"
+    );
+    let (samples, fallback) =
+        calibration_state(&format!("{table}_idx"));
+    assert!(samples > 0, "calibrated");
+    assert_eq!(fallback, None);
 }

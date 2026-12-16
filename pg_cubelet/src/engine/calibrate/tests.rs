@@ -1,11 +1,13 @@
 use super::*;
+use std::borrow::Cow;
+
 use crate::engine::{
     kmeans::KMeans,
+    metapage::INVALID_BLOCK,
     metric::{exact_distance, normalise_into},
-    options::{Precision, fallback_nprobe},
+    options::fallback_nprobe,
+    pages::{ListBody, ListRecord, list_entries_per_page},
     rabitq::{self, Code, EncodeScratch},
-    rotation::Rotation,
-    rows::{ChunkedRows, Converted, FP8Unit, FP16, Held},
     testkit::{self as tk, MixtureSpec},
 };
 
@@ -398,50 +400,233 @@ fn mixture_fixture(
     fixture_of(data.vectors, data.queries, n_lists, metric)
 }
 
+/// Row `r`'s TID: TID order is row order.
+fn tid(r: u32) -> Tid {
+    (r, 1)
+}
+
+/// A fixture's lists as the pages a build writes, rows in order.
+struct MemPages {
+    counts: Vec<u32>,
+    pages: Vec<Vec<Vec<u8>>>,
+}
+
+impl MemPages {
+    fn of(f: &Fixture) -> MemPages {
+        let code_bytes = f.codes.len() / f.vectors.len();
+        let capacity = list_entries_per_page(code_bytes, false);
+        let pages = f
+            .lists
+            .iter()
+            .map(|rows| {
+                rows.chunks(capacity)
+                    .map(|chunk| {
+                        let mut body = ListBody::with_capacity(
+                            false,
+                            code_bytes,
+                            chunk.len(),
+                        );
+                        for &r in chunk {
+                            let at = r as usize;
+                            body.push(&ListRecord {
+                                code: Cow::Borrowed(
+                                    &f.codes[at * code_bytes
+                                        ..(at + 1) * code_bytes],
+                                ),
+                                rnorm: f.rnorm[at],
+                                dot: f.dot[at],
+                                rc: f.rc[at],
+                                tid: tid(r),
+                                fval: 0,
+                                fnull: false,
+                            });
+                        }
+                        body.finish(INVALID_BLOCK)
+                    })
+                    .collect()
+            })
+            .collect();
+        MemPages {
+            counts: f.lists.iter().map(|l| l.len() as u32).collect(),
+            pages,
+        }
+    }
+}
+
+impl ListPages for MemPages {
+    fn count(
+        &self,
+        list: u32,
+    ) -> u32 {
+        self.pages[list as usize].len() as u32
+    }
+
+    fn read(
+        &self,
+        list: u32,
+        page: u32,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(
+            &self.pages[list as usize][page as usize],
+        );
+    }
+}
+
+fn built_of<'a>(
+    f: &'a Fixture,
+    pages: &'a MemPages,
+) -> Built<'a> {
+    Built {
+        metric: f.metric,
+        seed: f.seed,
+        kernel: Kernel::detect(),
+        dim: f.vectors[0].len(),
+        has_filter: false,
+        centroids: &f.centroids,
+        counts: &pages.counts,
+        pages,
+    }
+}
+
+fn refs_of(f: &Fixture) -> Vec<&[f32]> {
+    f.vectors.iter().map(Vec::as_slice).collect()
+}
+
+/// Each row's list.
+fn list_of(f: &Fixture) -> Vec<u32> {
+    let mut of = vec![0; f.vectors.len()];
+    for (l, rows) in f.lists.iter().enumerate() {
+        for &r in rows {
+            of[r as usize] = l as u32;
+        }
+    }
+    of
+}
+
+/// The queries of sample rows, each left out of its own search.
+fn row_queries<'a>(
+    refs: &[&'a [f32]],
+    sample: &[u32],
+) -> Vec<Query<'a>> {
+    sample
+        .iter()
+        .map(|&row| Query {
+            vector: refs[row as usize],
+            leave_out: Some(tid(row)),
+        })
+        .collect()
+}
+
+/// The exact pass over every row of `vectors` but `dead`, in rows'
+/// order, a batch of 97 at a time; row `r` in list `lists[r]`.
+fn truth_over(
+    vectors: &[&[f32]],
+    lists: &[u32],
+    metric: Metric,
+    queries: &[Query],
+    workers: usize,
+    dead: &[u32],
+) -> Vec<Vec<Neighbour>> {
+    let mut pass = ExactPass::new(metric, queries, workers);
+    let live: Vec<u32> = (0..vectors.len() as u32)
+        .filter(|r| !dead.contains(r))
+        .collect();
+    for chunk in live.chunks(97) {
+        let batch: Vec<&[f32]> =
+            chunk.iter().map(|&r| vectors[r as usize]).collect();
+        let rows: Vec<(Tid, u32)> = chunk
+            .iter()
+            .map(|&r| (tid(r), lists[r as usize]))
+            .collect();
+        pass.feed(&batch, &rows);
+    }
+    pass.finish()
+}
+
+fn truth_of(
+    f: &Fixture,
+    queries: &[Query],
+    workers: usize,
+    dead: &[u32],
+) -> Vec<Vec<Neighbour>> {
+    truth_over(
+        &refs_of(f),
+        &list_of(f),
+        f.metric,
+        queries,
+        workers,
+        dead,
+    )
+}
+
+/// The rows of each query's truth, every row in list 0.
+fn exact_neighbours(
+    vectors: &[&[f32]],
+    metric: Metric,
+    queries: &[Query],
+    workers: usize,
+) -> Vec<Vec<u32>> {
+    let lists = vec![0; vectors.len()];
+    truth_over(vectors, &lists, metric, queries, workers, &[])
+        .into_iter()
+        .map(|t| t.into_iter().map(|n| n.tid.0).collect())
+        .collect()
+}
+
+fn run(
+    f: &Fixture,
+    queries: &[Query],
+    target: f64,
+    pinned_pool: Option<u32>,
+    workers: usize,
+    interrupt: &dyn Fn(),
+) -> Outcome {
+    let pages = MemPages::of(f);
+    let truth = truth_of(f, queries, workers, &[]);
+    calibrate(
+        &built_of(f, &pages),
+        &Settings {
+            target,
+            pinned_pool,
+            workers,
+        },
+        queries,
+        truth,
+        interrupt,
+    )
+}
+
+/// As a build calibrates on its rows.
 fn calibrated(
     f: &Fixture,
     target: f64,
     pinned_pool: Option<u32>,
     workers: usize,
 ) -> Option<Outcome> {
-    let refs: Vec<&[f32]> =
-        f.vectors.iter().map(Vec::as_slice).collect();
-    let built = Built {
-        metric: f.metric,
-        seed: f.seed,
-        kernel: Kernel::detect(),
-        dim: f.vectors[0].len(),
-        centroids: &f.centroids,
-        lists: &f.lists,
-        codes: &f.codes,
-        rnorm: &f.rnorm,
-        dot: &f.dot,
-        rc: &f.rc,
-    };
-    calibrate(
-        &built,
-        &refs,
-        &Settings {
-            target,
-            pinned_pool,
-            workers,
-        },
-        &|| {},
-        None,
-    )
-    .ok()
+    let refs = refs_of(f);
+    let rows = refs.len();
+    let sample = sample_rows(rows, sample_size(rows), f.seed);
+    let queries = row_queries(&refs, &sample);
+    Some(run(f, &queries, target, pinned_pool, workers, &|| {}))
 }
 
+/// The rows within `query`'s tenth distance, ties included, but
+/// `skip` and `not_truth`.
 fn brute_neighbours(
     vectors: &[Vec<f32>],
     metric: Metric,
     query: &[f32],
     skip: Option<u32>,
+    not_truth: &[u32],
 ) -> Vec<u32> {
     let mut all: Vec<(f32, u32)> = vectors
         .iter()
         .enumerate()
-        .filter(|(j, _)| Some(*j as u32) != skip)
+        .filter(|(j, _)| {
+            Some(*j as u32) != skip
+                && !not_truth.contains(&(*j as u32))
+        })
         .map(|(j, v)| (exact_distance(metric, query, v), j as u32))
         .collect();
     all.sort_by(|a, b| nan_last(a.0, b.0).then(a.1.cmp(&b.1)));
@@ -462,6 +647,19 @@ fn naive_hits(
     skip: Option<u32>,
     nprobe: usize,
     pool: usize,
+) -> usize {
+    naive_hits_without(f, query, skip, nprobe, pool, &[])
+}
+
+/// [`naive_hits`] with `not_truth` candidates but never true
+/// neighbours (dead rows).
+fn naive_hits_without(
+    f: &Fixture,
+    query: &[f32],
+    skip: Option<u32>,
+    nprobe: usize,
+    pool: usize,
+    not_truth: &[u32],
 ) -> usize {
     let rotation = Rotation::new(f.seed, query.len());
     let mut unit = Vec::new();
@@ -521,7 +719,9 @@ fn naive_hits(
     }
     cands.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     cands.truncate(pool);
-    let truth = brute_neighbours(&f.vectors, f.metric, query, skip);
+    let truth = brute_neighbours(
+        &f.vectors, f.metric, query, skip, not_truth,
+    );
     cands
         .iter()
         .filter(|(_, r)| truth.binary_search(r).is_ok())
@@ -537,24 +737,31 @@ fn exact_pass_fed_in_uneven_batches_equals_the_one_shot_pass() {
         .collect();
     let refs: Vec<&[f32]> =
         vectors.iter().map(Vec::as_slice).collect();
-    let queries =
-        sample_queries(&refs, &sample_rows(refs.len(), 40, 5));
+    let rows: Vec<(Tid, u32)> =
+        (0..900u32).map(|r| (tid(r), r % 7)).collect();
+    let queries = row_queries(&refs, &sample_rows(refs.len(), 40, 5));
     for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
-        let want =
-            exact_neighbours_of(&refs, metric, &queries, 1, &|| {});
+        let mut whole = ExactPass::new(metric, &queries, 1);
+        whole.feed(&refs, &rows);
+        let want = whole.finish();
         for workers in [0, 1, 3] {
             let mut pass = ExactPass::new(metric, &queries, workers);
             let mut at = 0;
             let sizes = [1, 7, 0, 300, 2]
                 .into_iter()
                 .chain(std::iter::repeat(97));
+            // Batches in reverse: any order gives the same truth.
+            let mut batches = Vec::new();
             for size in sizes {
                 let end = (at + size).min(refs.len());
-                pass.feed(&refs[at..end]);
+                batches.push(at..end);
                 at = end;
                 if at == refs.len() {
                     break;
                 }
+            }
+            for b in batches.into_iter().rev() {
+                pass.feed(&refs[b.clone()], &rows[b]);
             }
             assert_eq!(
                 pass.finish(),
@@ -580,6 +787,7 @@ fn exact_neighbours_equal_a_brute_force_ranking_with_ties_for_any_worker_count()
         let refs: Vec<&[f32]> =
             vectors.iter().map(Vec::as_slice).collect();
         let sample = sample_rows(rows, 50, 3);
+        let queries = row_queries(&refs, &sample);
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let want: Vec<Vec<u32>> = sample
                 .iter()
@@ -589,16 +797,13 @@ fn exact_neighbours_equal_a_brute_force_ranking_with_ties_for_any_worker_count()
                         metric,
                         &vectors[s as usize],
                         Some(s),
+                        &[],
                     )
                 })
                 .collect();
             for workers in [0, 1, 3, 8] {
                 let got = exact_neighbours(
-                    &refs,
-                    metric,
-                    &sample,
-                    workers,
-                    &|| {},
+                    &refs, metric, &queries, workers,
                 );
                 assert_eq!(
                     got, want,
@@ -644,6 +849,53 @@ fn the_calibrated_recall_is_what_a_naive_scan_of_the_same_sample_gets_through_th
     }
 }
 
+/// Every query's hits at every probe count, scanned up and then
+/// down, and every pool, against [`naive_hits_without`]; `dead`
+/// rows are candidates but not in the truth.
+fn assert_sweep_is_naive(
+    f: &Fixture,
+    dead: &[u32],
+    pools: &[u32],
+) -> usize {
+    let refs = refs_of(f);
+    let pages = MemPages::of(f);
+    let built = built_of(f, &pages);
+    let sample: Vec<u32> =
+        sample_rows(refs.len(), MIN_SAMPLES, f.seed)
+            .into_iter()
+            .filter(|r| !dead.contains(r))
+            .collect();
+    let queries = row_queries(&refs, &sample);
+    let truth = truth_of(f, &queries, 2, dead);
+    let mut sweep = Sweep::new(&built, &queries, truth, 3, &|| {});
+    let lists = f.lists.iter().filter(|l| !l.is_empty()).count();
+    let up: Vec<usize> = (1..=lists).collect();
+    let mut imperfect = 0;
+    for nprobe in up.iter().copied().chain(up.iter().rev().copied()) {
+        let stats = sweep.stats(nprobe, pools);
+        for (q, &row) in sample.iter().enumerate() {
+            for &pool in pools {
+                let naive = naive_hits_without(
+                    f,
+                    &f.vectors[row as usize],
+                    Some(row),
+                    nprobe,
+                    pool as usize,
+                    dead,
+                );
+                assert_eq!(
+                    usize::from(sweep.states[q].hits(nprobe, pool)),
+                    naive,
+                    "row {row}, {nprobe} lists, pool {pool}"
+                );
+                imperfect += usize::from(naive < TOP_K);
+            }
+        }
+        assert_eq!(stats.len(), pools.len());
+    }
+    imperfect
+}
+
 #[test]
 fn a_resumed_scan_gets_the_hits_of_a_naive_scan_at_every_probe_count_and_pool()
  {
@@ -653,58 +905,26 @@ fn a_resumed_scan_gets_the_hits_of_a_naive_scan_at_every_probe_count_and_pool()
     };
     let data = tk::mixture(&weak, 1_200, 0, 0x5CA7);
     let f = fixture_of(data.vectors, Vec::new(), 35, Metric::L2);
-    let refs: Vec<&[f32]> =
-        f.vectors.iter().map(Vec::as_slice).collect();
-    let built = Built {
-        metric: f.metric,
-        seed: f.seed,
-        kernel: Kernel::detect(),
-        dim: f.vectors[0].len(),
-        centroids: &f.centroids,
-        lists: &f.lists,
-        codes: &f.codes,
-        rnorm: &f.rnorm,
-        dot: &f.dot,
-        rc: &f.rc,
-    };
-    let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
-    let truth = exact_neighbours(&refs, f.metric, &sample, 2, &|| {});
-    let engine = Engine::new(&built, &[]);
-    let mut scans: Vec<QueryScan> = sample
-        .iter()
-        .zip(truth)
-        .map(|(&row, t)| {
-            QueryScan::new(&engine, sample_query(&refs, row), t)
-        })
-        .collect();
-    let pools = [100u32, 200, 300];
-    let mut imperfect = 0;
-    for nprobe in [1usize, 3, 8, 20, 35] {
-        for (scan, &row) in scans.iter_mut().zip(&sample) {
-            let hits = scan.hits(&engine, nprobe, &pools, 300);
-            for (&hit, &pool) in hits.iter().zip(&pools) {
-                let query = &f.vectors[row as usize];
-                let naive = naive_hits(
-                    &f,
-                    query,
-                    Some(row),
-                    nprobe,
-                    pool as usize,
-                );
-                assert_eq!(
-                    usize::from(hit),
-                    naive,
-                    "row {row}, {nprobe} lists, pool {pool}"
-                );
-                imperfect += usize::from(naive < TOP_K);
-            }
-        }
-    }
+    let imperfect =
+        assert_sweep_is_naive(&f, &[], &[10, 12, 100, 300]);
     assert!(
         imperfect > 10,
         "premise: the settings differ in recall ({imperfect} \
          misses)"
     );
+}
+
+/// A dead row is scanned and ranked as any other, but no query's
+/// true neighbour.
+#[test]
+fn a_dead_row_is_a_candidate_but_never_a_neighbour() {
+    for metric in [Metric::L2, Metric::Cosine] {
+        let f = mixture_fixture(32, 1_200, 35, metric);
+        let dead: Vec<u32> = (0..1_200).step_by(5).collect();
+        let imperfect =
+            assert_sweep_is_naive(&f, &dead, &[10, 12, 100, 300]);
+        assert!(imperfect > 0, "{metric:?}: premise ({imperfect})");
+    }
 }
 
 #[test]
@@ -722,14 +942,6 @@ fn the_outcome_is_the_same_for_every_worker_count() {
         calibrated(&f, 0.95, Some(300), 0).expect("calibrated");
     assert_eq!(pinned.pool, 300);
     assert_eq!(calibrated(&f, 0.95, Some(300), 4), Some(pinned));
-}
-
-#[test]
-fn a_table_below_the_minimum_is_not_calibrated() {
-    let few = mixture_fixture(16, MIN_ROWS - 1, 12, Metric::L2);
-    assert_eq!(calibrated(&few, 0.95, None, 0), None);
-    let enough = mixture_fixture(16, MIN_ROWS, 12, Metric::L2);
-    assert!(calibrated(&enough, 0.95, None, 0).is_some());
 }
 
 #[test]
@@ -803,11 +1015,22 @@ fn a_list_at_a_nan_distance_is_probed_last_whatever_its_sign() {
         for negative in [false, true] {
             let mut f = mixture_fixture(16, 700, 20, metric);
             f.centroids[3].fill(nan(negative));
-            let (refs, built) = (refs_of(&f), built_of(&f));
-            let engine = Engine::new(&built, &[]);
-            let query = sample_query(&refs, 0);
-            let scan = QueryScan::new(&engine, query, Vec::new());
-            assert_eq!(scan.ranked.last(), Some(&3), "{metric:?}");
+            let pages = MemPages::of(&f);
+            let built = built_of(&f, &pages);
+            let refs = refs_of(&f);
+            let queries = row_queries(&refs, &[0]);
+            let sweep = Sweep::new(
+                &built,
+                &queries,
+                vec![Vec::new()],
+                1,
+                &|| {},
+            );
+            assert_eq!(
+                sweep.states[0].ranked.last(),
+                Some(&3),
+                "{metric:?}"
+            );
         }
     }
 }
@@ -825,18 +1048,21 @@ fn the_truth_ranks_a_nan_after_every_number_whatever_its_sign() {
     offers.extend((42..45).map(|row| (nan(true), row)));
     offers.extend((45..48).map(|row| (nan(false), row)));
     let mut rng = tk::Rng::new(0x4A4);
+    let rows_of = |n: &Nearest| -> Vec<u32> {
+        n.kept.iter().map(|e| e.1.0).collect()
+    };
     for round in 0..20 {
         // Any order of arrival gives the same answer.
         for i in (1..offers.len()).rev() {
             offers.swap(i, rng.below(i + 1));
         }
         nearest = Nearest::default();
-        offers.iter().for_each(|&(d, row)| nearest.offer(d, row));
-        let rows: Vec<u32> =
-            nearest.kept.iter().map(|e| e.1).collect();
+        offers
+            .iter()
+            .for_each(|&(d, row)| nearest.offer(d, tid(row), 0));
         let want: Vec<u32> =
             std::iter::once(40).chain(0..=30).collect();
-        assert_eq!(rows, want, "round {round}");
+        assert_eq!(rows_of(&nearest), want, "round {round}");
         assert!(
             nearest.kept.iter().all(|e| !e.0.is_nan()),
             "round {round}"
@@ -844,7 +1070,9 @@ fn the_truth_ranks_a_nan_after_every_number_whatever_its_sign() {
     }
     // The tenth is the 8.0 of row 8: the infinity below it and
     // rows 0..=8 are the neighbours.
-    assert_eq!(nearest.neighbours(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 40]);
+    let rows: Vec<u32> =
+        nearest.neighbours().iter().map(|n| n.tid.0).collect();
+    assert_eq!(rows, [0, 1, 2, 3, 4, 5, 6, 7, 8, 40]);
 
     // With fewer numbers than the cap the NaNs follow them, a
     // negative one before a positive.
@@ -855,12 +1083,9 @@ fn the_truth_ranks_a_nan_after_every_number_whatever_its_sign() {
         (nan(true), 2),
         (f32::INFINITY, 1),
     ] {
-        few.offer(d, row);
+        few.offer(d, tid(row), 0);
     }
-    assert_eq!(
-        few.kept.iter().map(|e| e.1).collect::<Vec<_>>(),
-        [0, 1, 2, 3]
-    );
+    assert_eq!(rows_of(&few), [0, 1, 2, 3]);
 }
 
 /// Rows whose distance to every query is a NaN of either sign
@@ -878,8 +1103,8 @@ fn rows_with_a_nan_distance_are_nobodys_neighbours_whatever_its_sign()
     let sample = sample_rows(clean.len(), 40, 3);
     let mut wrong = Vec::new();
     for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
-        let want =
-            exact_neighbours(&clean_refs, metric, &sample, 2, &|| {});
+        let queries = row_queries(&clean_refs, &sample);
+        let want = exact_neighbours(&clean_refs, metric, &queries, 2);
         for negative in [false, true] {
             let component = nan(negative != (metric == Metric::Ip));
             let mut vectors = clean.clone();
@@ -898,11 +1123,7 @@ fn rows_with_a_nan_distance_are_nobodys_neighbours_whatever_its_sign()
             );
             for workers in [0, 3] {
                 let got = exact_neighbours(
-                    &refs,
-                    metric,
-                    &sample,
-                    workers,
-                    &|| {},
+                    &refs, metric, &queries, workers,
                 );
                 if got != want {
                     wrong.push(format!(
@@ -920,83 +1141,16 @@ fn rows_with_a_nan_distance_are_nobodys_neighbours_whatever_its_sign()
 }
 
 #[test]
-fn the_interrupt_hook_runs_between_phases() {
+fn the_interrupt_hook_runs_between_levels() {
     let f = mixture_fixture(16, 800, 28, Metric::L2);
-    let refs: Vec<&[f32]> =
-        f.vectors.iter().map(Vec::as_slice).collect();
-    let built = Built {
-        metric: f.metric,
-        seed: f.seed,
-        kernel: Kernel::detect(),
-        dim: f.vectors[0].len(),
-        centroids: &f.centroids,
-        lists: &f.lists,
-        codes: &f.codes,
-        rnorm: &f.rnorm,
-        dot: &f.dot,
-        rc: &f.rc,
-    };
+    let refs = refs_of(&f);
+    let sample =
+        sample_rows(refs.len(), sample_size(refs.len()), f.seed);
+    let queries = row_queries(&refs, &sample);
     let calls = std::cell::Cell::new(0u32);
-    let settings = Settings {
-        target: 0.95,
-        pinned_pool: None,
-        workers: 2,
-    };
-    calibrate(
-        &built,
-        &refs,
-        &settings,
-        &|| calls.set(calls.get() + 1),
-        None,
-    )
-    .expect("calibrated");
-    assert!(calls.get() >= 2, "{} calls", calls.get());
-}
-
-fn exact_neighbours(
-    vectors: &[&[f32]],
-    metric: Metric,
-    sample: &[u32],
-    workers: usize,
-    interrupt: &dyn Fn(),
-) -> Vec<Vec<u32>> {
-    let queries = sample_queries(vectors, sample);
-    exact_neighbours_of(
-        &vectors.to_vec(),
-        metric,
-        &queries,
-        workers,
-        interrupt,
-    )
-}
-
-fn sample_query<'a>(
-    refs: &[&'a [f32]],
-    row: u32,
-) -> Query<'a> {
-    Query {
-        vector: refs[row as usize],
-        leave_out: Some(row),
-    }
-}
-
-fn refs_of(f: &Fixture) -> Vec<&[f32]> {
-    f.vectors.iter().map(Vec::as_slice).collect()
-}
-
-fn built_of(f: &Fixture) -> Built<'_> {
-    Built {
-        metric: f.metric,
-        seed: f.seed,
-        kernel: Kernel::detect(),
-        dim: f.vectors[0].len(),
-        centroids: &f.centroids,
-        lists: &f.lists,
-        codes: &f.codes,
-        rnorm: &f.rnorm,
-        dot: &f.dot,
-        rc: &f.rc,
-    }
+    run(&f, &queries, 0.95, None, 2, &|| calls.set(calls.get() + 1));
+    // One a level searched at least.
+    assert!(calls.get() >= 1, "{} calls", calls.get());
 }
 
 /// `f` with `row` removed and the rows after it moved up by one.
@@ -1049,36 +1203,38 @@ fn a_sample_row_is_neither_its_own_neighbour_nor_a_candidate() {
     for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
         let f = mixture_fixture(32, 1200, 35, metric);
         let refs = refs_of(&f);
-        let built = built_of(&f);
         let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
-        let truth =
-            exact_neighbours(&refs, metric, &sample, 2, &|| {});
-        let engine = Engine::new(&built, &[]);
-        for (&row, truth) in sample.iter().zip(truth) {
+        let queries = row_queries(&refs, &sample);
+        let truth = truth_of(&f, &queries, 2, &[]);
+        for (&row, truth) in sample.iter().zip(&truth) {
             assert!(
-                !truth.contains(&row),
+                truth.iter().all(|n| n.tid != tid(row)),
                 "{metric:?}: row {row} in its own truth"
             );
             assert!(
                 truth.len() >= TOP_K,
                 "{metric:?}: row {row}: {truth:?}"
             );
-            let mut scan = QueryScan::new(
-                &engine,
-                sample_query(&refs, row),
-                truth,
-            );
-            scan.hits(&engine, f.centroids.len(), &[300], 2_000);
+        }
+        // Every list probed, a pool of ten: a row that took a slot
+        // of its own search would cost a hit.
+        let pages = MemPages::of(&f);
+        let built = built_of(&f, &pages);
+        let mut sweep =
+            Sweep::new(&built, &queries, truth, 2, &|| {});
+        let all = f.centroids.len();
+        sweep.scan_to(all);
+        for (q, &row) in sample.iter().enumerate() {
             assert_eq!(
-                scan.best.len(),
-                refs.len() - 1,
-                "{metric:?}: every list probed, every other row \
-                 a candidate"
-            );
-            assert!(
-                scan.best.iter().all(|&(_, r)| r != row),
-                "{metric:?}: row {row} is a candidate of its \
-                 own search"
+                usize::from(sweep.states[q].hits(all, 10)),
+                naive_hits(
+                    &f,
+                    &f.vectors[row as usize],
+                    Some(row),
+                    all,
+                    10
+                ),
+                "{metric:?}: row {row}"
             );
         }
     }
@@ -1090,67 +1246,59 @@ fn a_row_left_out_reads_what_the_same_vector_reads_against_a_table_without_the_r
     for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
         let f = mixture_fixture(32, 1200, 35, metric);
         let refs = refs_of(&f);
-        let built = built_of(&f);
-        let engine = Engine::new(&built, &[]);
+        let pages = MemPages::of(&f);
+        let built = built_of(&f, &pages);
         let sample = sample_rows(refs.len(), MIN_SAMPLES, f.seed);
-        let truth =
-            exact_neighbours(&refs, metric, &sample, 2, &|| {});
         // pools of 10 and 12 notice a row that stays among the
         // candidates: it takes a slot
         let pools = [10u32, 12, 100, 300];
         let probe_counts = [1usize, 3, 8, 20, 35];
         let mut imperfect = 0;
-        for (&row, truth_in) in sample.iter().zip(truth) {
+        for &row in &sample {
             let held_out = without_row(&f, row);
-            let held_refs = refs_of(&held_out);
-            let held_built = built_of(&held_out);
-            let outside = Query {
+            let held_pages = MemPages::of(&held_out);
+            let held_built = built_of(&held_out, &held_pages);
+            let inside = row_queries(&refs, &[row]);
+            let outside = [Query {
                 vector: &f.vectors[row as usize],
                 leave_out: None,
-            };
-            let truth_out = exact_neighbours_of(
-                &held_refs,
-                metric,
-                &[outside],
-                2,
-                &|| {},
-            );
-            let truth_out =
-                truth_out.into_iter().next().expect("one query");
-            let shifted: Vec<u32> = truth_in
+            }];
+            let truth_in = truth_of(&f, &inside, 2, &[]);
+            let truth_out = truth_of(&held_out, &outside, 2, &[]);
+            let shifted: Vec<Neighbour> = truth_in[0]
                 .iter()
-                .map(|&r| {
-                    if r > row {
-                        r - 1
+                .map(|n| Neighbour {
+                    tid: if n.tid.0 > row {
+                        tid(n.tid.0 - 1)
                     } else {
-                        r
-                    }
+                        n.tid
+                    },
+                    list: n.list,
                 })
                 .collect();
             assert_eq!(
-                shifted, truth_out,
+                shifted, truth_out[0],
                 "{metric:?}: truth of row {row}"
             );
-
-            let held_engine = Engine::new(&held_built, &[]);
-            let mut left_out = QueryScan::new(
-                &engine,
-                sample_query(&refs, row),
-                truth_in,
+            let mut left_out =
+                Sweep::new(&built, &inside, truth_in, 1, &|| {});
+            let mut alone = Sweep::new(
+                &held_built,
+                &outside,
+                truth_out,
+                1,
+                &|| {},
             );
-            let mut outside =
-                QueryScan::new(&held_engine, outside, truth_out);
             for nprobe in probe_counts {
-                let a = left_out.hits(&engine, nprobe, &pools, 300);
-                let b =
-                    outside.hits(&held_engine, nprobe, &pools, 300);
+                let a = left_out.stats(nprobe, &pools);
+                let b = alone.stats(nprobe, &pools);
                 assert_eq!(
                     a, b,
                     "{metric:?}: row {row}, {nprobe} lists"
                 );
                 imperfect += a
                     .iter()
-                    .filter(|&&h| usize::from(h) < TOP_K)
+                    .filter(|s| (s.sum as usize) < TOP_K)
                     .count();
             }
         }
@@ -1533,6 +1681,7 @@ fn a_calibrated_pair_reaches_the_target_plus_the_offset_on_the_sample()
 
 // ---- calibrating on the user's own queries ----
 
+/// As a build calibrates on the user's `queries`.
 fn calibrated_on(
     f: &Fixture,
     queries: &[Vec<f32>],
@@ -1540,23 +1689,10 @@ fn calibrated_on(
     pinned_pool: Option<u32>,
     workers: usize,
 ) -> Option<Outcome> {
-    let refs = refs_of(f);
-    let built = built_of(f);
-    let queries: Vec<&[f32]> =
+    let vectors: Vec<&[f32]> =
         queries.iter().map(Vec::as_slice).collect();
-    calibrate_on(
-        &built,
-        &refs,
-        &Settings {
-            target,
-            pinned_pool,
-            workers,
-        },
-        &queries,
-        &|| {},
-        None,
-    )
-    .ok()
+    let queries = external_queries(&vectors);
+    Some(run(f, &queries, target, pinned_pool, workers, &|| {}))
 }
 
 /// Hits of `queries` at a pair, none of them left out: what a
@@ -1601,19 +1737,17 @@ fn external_queries_have_the_exact_top_ten_of_the_whole_table_as_truth()
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let want: Vec<Vec<u32>> = queries
                 .iter()
-                .map(|q| brute_neighbours(&vectors, metric, q, None))
+                .map(|q| {
+                    brute_neighbours(&vectors, metric, q, None, &[])
+                })
                 .collect();
             let vector_refs: Vec<&[f32]> =
                 queries.iter().map(Vec::as_slice).collect();
             let external = external_queries(&vector_refs);
             assert!(external.iter().all(|q| q.leave_out.is_none()));
             for workers in [0, 1, 4] {
-                let got = exact_neighbours_of(
-                    &refs,
-                    metric,
-                    &external,
-                    workers,
-                    &|| {},
+                let got = exact_neighbours(
+                    &refs, metric, &external, workers,
                 );
                 assert_eq!(
                     got, want,
@@ -1677,19 +1811,6 @@ fn calibrating_on_queries_gives_one_outcome_for_any_worker_count() {
             "{workers} workers"
         );
     }
-}
-
-#[test]
-fn a_table_below_the_minimum_or_no_queries_is_not_calibrated_on_queries()
- {
-    let small = mixture_fixture(16, MIN_ROWS - 1, 8, Metric::L2);
-    assert_eq!(
-        calibrated_on(&small, &small.queries, 0.95, None, 2),
-        None
-    );
-    let f = mixture_fixture(16, MIN_ROWS, 8, Metric::L2);
-    assert_eq!(calibrated_on(&f, &[], 0.95, None, 2), None);
-    assert!(calibrated_on(&f, &f.queries, 0.95, None, 2).is_some());
 }
 
 #[test]
@@ -1783,751 +1904,4 @@ fn queries_unlike_the_rows_make_calibration_probe_more_lists_and_reach_the_targe
         "{from_queries:?} reads {fresh_queries:.3} on held-out \
          shifted queries ({fresh_rows:.3} for rows)"
     );
-}
-
-/// The table's rows for [`rescored_neighbours`], `gone` ones refused.
-struct VecRows<'a> {
-    rows: &'a [Vec<f32>],
-    gone: &'a [u32],
-    /// What [`ExactRows::reading_all`] was told.
-    read_all: Option<ReadAll>,
-}
-
-impl ExactRows for VecRows<'_> {
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn read(
-        &mut self,
-        row: u32,
-        out: &mut Vec<f32>,
-    ) -> bool {
-        if self.gone.contains(&row) {
-            return false;
-        }
-        out.clone_from(&self.rows[row as usize]);
-        true
-    }
-
-    fn reading_all(
-        &mut self,
-        why: ReadAll,
-    ) {
-        assert_eq!(self.read_all.replace(why), None, "told once");
-    }
-}
-
-/// The exact truth by brute force: rows but `skip`, within the
-/// tenth distance (ties included), ascending by row.
-fn exact_truth_of(
-    rows: &[Vec<f32>],
-    metric: Metric,
-    query: &Query,
-    skip: &[u32],
-) -> Vec<u32> {
-    let mut all = Nearest::default();
-    for (r, v) in rows.iter().enumerate() {
-        let r = r as u32;
-        if query.leave_out != Some(r) && !skip.contains(&r) {
-            all.offer(exact_distance(metric, query.vector, v), r);
-        }
-    }
-    all.neighbours()
-}
-
-fn unit_rows(
-    rng: &mut SplitMix64,
-    n: usize,
-    dim: usize,
-) -> Vec<Vec<f32>> {
-    (0..n)
-        .map(|_| {
-            let v: Vec<f32> = (0..dim)
-                .map(|_| rng.next_f32() * 2.0 - 1.0)
-                .collect();
-            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            v.into_iter().map(|x| x / norm).collect()
-        })
-        .collect()
-}
-
-/// `exact` as a `vector` build at `precision` (a rounding one) holds
-/// it, and the [`Rounding`] it observes. Not through `Spool`: its
-/// Postgres calls do not link in a plain test on Linux.
-fn held_copy(
-    exact: &[Vec<f32>],
-    precision: Precision,
-) -> (Vec<Vec<f32>>, Rounding) {
-    fn held_as<C: Converted>(
-        exact: &[Vec<f32>]
-    ) -> (Vec<Vec<f32>>, Rounding) {
-        let mut rows = ChunkedRows::<C>::new(exact[0].len());
-        let mut rounding = Rounding::default();
-        let copy = exact
-            .iter()
-            .enumerate()
-            .map(|(row, x)| {
-                let mut back = Vec::new();
-                rows.push(x);
-                rows.read(row, &mut back);
-                rounding.observe(x, &back);
-                back
-            })
-            .collect();
-        (copy, rounding)
-    }
-    match precision.held(false) {
-        Held::FP16 => held_as::<FP16>(exact),
-        Held::FP8Unit => held_as::<FP8Unit>(exact),
-        Held::FP32 => panic!("{precision} does not round"),
-    }
-}
-
-/// The distance to the nearest half (ties to even, a subnormal's
-/// step below 2^-14) and to the nearest of 255 steps over [-1, 1].
-#[test]
-fn a_rounding_is_the_distance_to_the_nearest_value() {
-    let half = |x: f64| {
-        let e = x.abs().log2().floor().max(-14.0);
-        let step = (e - 10.0).exp2();
-        (x / step).round_ties_even() * step
-    };
-    let byte =
-        |x: f64| ((x + 1.0) * 127.5).round_ties_even() / 127.5 - 1.0;
-    let mut rng = SplitMix64::new(3);
-    for _ in 0..200 {
-        let x: Vec<f32> = (0..33)
-            .map(|_| rng.next_f32() * 2.0 - 1.0)
-            .map(|x| x * x * x)
-            .collect();
-        let length = |f: &dyn Fn(f64) -> f64| {
-            x.iter()
-                .map(|&v| f(f64::from(v)).powi(2))
-                .sum::<f64>()
-                .sqrt()
-        };
-        let norm = length(&|v| v);
-        for (precision, err) in [
-            (Precision::F16, length(&|v| half(v) - v)),
-            (Precision::F8Unit, length(&|v| byte(v) - v)),
-        ] {
-            let (_, got) =
-                held_copy(std::slice::from_ref(&x), precision);
-            // Rounded up, never below (a half decodes exactly).
-            assert!(f64::from(got.norm) >= norm);
-            if precision == Precision::F16 {
-                assert!(f64::from(got.abs) >= err);
-                assert!(f64::from(got.rel) >= err / norm);
-            }
-            for (got, want) in [
-                (got.abs, err),
-                (got.rel, err / norm),
-                (got.norm, norm),
-            ] {
-                // The decode is in `f32`: its rounding, absolute,
-                // over a norm above 1.
-                assert!(
-                    (f64::from(got) - want).abs()
-                        <= 2e-6 * want + 1e-6,
-                    "{precision}: {got} vs {want}"
-                );
-            }
-        }
-    }
-}
-
-/// [`rescored_neighbours`] against the brute force over the rows
-/// but `gone`, each of `metrics`, 1 and 3 workers; the rows it found
-/// gone are among `gone`, and it says it reads every row for
-/// `read_all`.
-fn assert_rescored(
-    exact: &[Vec<f32>],
-    precision: Precision,
-    queries: &[Query],
-    gone: &[u32],
-    metrics: &[Metric],
-    read_all: Option<ReadAll>,
-) {
-    let (copy, rounding) = held_copy(exact, precision);
-    let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
-    for &metric in metrics {
-        for workers in [1, 3] {
-            let mut rows = VecRows {
-                rows: exact,
-                gone,
-                read_all: None,
-            };
-            let got = rescored_neighbours(
-                &refs,
-                metric,
-                queries,
-                workers,
-                &|| {},
-                Exact {
-                    rows: &mut rows,
-                    rounding,
-                },
-            );
-            for (q, got) in queries.iter().zip(&got.neighbours) {
-                assert_eq!(
-                    *got,
-                    exact_truth_of(exact, metric, q, gone),
-                    "{precision} {metric:?}, {workers} workers"
-                );
-            }
-            assert!(got.gone.iter().all(|r| gone.contains(r)));
-            assert_eq!(rows.read_all, read_all, "{metric:?}");
-        }
-    }
-}
-
-/// Ranked on the exact rows from candidates of a rounded copy, the
-/// truth is the one an exact pass gives, for every metric, row and
-/// outside queries (long ones too, for inner product), any worker
-/// count, and rows gone from the table left out, a query's nearest
-/// ones among them.
-#[test]
-fn rescored_truth_is_the_exact_truth() {
-    let (n, dim) = (3_000, 48);
-    let mut rng = SplitMix64::new(17);
-    let exact = unit_rows(&mut rng, n, dim);
-    let outside: Vec<Vec<f32>> = unit_rows(&mut rng, 5, dim)
-        .into_iter()
-        .zip([1.0, 10.0, 30.0, 60.0, 100.0])
-        .map(|(v, s)| v.into_iter().map(|x| x * s).collect())
-        .collect();
-    let mut queries: Vec<Query> = (0..15u32)
-        .map(|i| Query {
-            vector: &exact[(i * 197) as usize],
-            leave_out: Some(i * 197),
-        })
-        .collect();
-    queries.extend(outside.iter().map(|v| Query {
-        vector: v,
-        leave_out: None,
-    }));
-    // Each query's three nearest gone, and a few others.
-    let mut gone = vec![3u32, 600, 1_999];
-    for q in &queries {
-        let near = exact_truth_of(&exact, Metric::L2, q, &[]);
-        let mut by: Vec<(f32, u32)> = near
-            .iter()
-            .map(|&r| {
-                let d = exact_distance(
-                    Metric::L2,
-                    q.vector,
-                    &exact[r as usize],
-                );
-                (d, r)
-            })
-            .collect();
-        by.sort_by(|a, b| a.0.total_cmp(&b.0));
-        gone.extend(by.iter().take(3).map(|&(_, r)| r));
-    }
-    gone.sort_unstable();
-    gone.dedup();
-    let all = [Metric::L2, Metric::Cosine, Metric::Ip];
-    for precision in [Precision::F8Unit, Precision::F16] {
-        assert_rescored(
-            &exact, precision, &queries, &gone, &all, None,
-        );
-        assert_rescored(&exact, precision, &queries, &[], &all, None);
-    }
-    // The copy's own truth differs: the rescoring is what fixes it.
-    let (copy, _) = held_copy(&exact, Precision::F8Unit);
-    let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
-    let rounded = exact_neighbours_of(
-        &refs,
-        Metric::Cosine,
-        &queries,
-        1,
-        &|| {},
-    );
-    let truths: Vec<Vec<u32>> = queries
-        .iter()
-        .map(|q| exact_truth_of(&exact, Metric::Cosine, q, &[]))
-        .collect();
-    assert_ne!(rounded, truths, "f8unit rounds the neighbours");
-}
-
-/// Thousands of rows tied at a query's distance: kept past the
-/// in-loop prune (4,096), the ties all ranked as the exact pass
-/// ranks them.
-#[test]
-fn rescored_truth_keeps_ties_past_the_prune() {
-    let mut rng = SplitMix64::new(5);
-    let mut exact = unit_rows(&mut rng, 9_000, 16);
-    for r in 1..5_000 {
-        exact[r] = exact[0].clone();
-    }
-    let near: Vec<f32> = exact[0].iter().map(|x| x * 0.99).collect();
-    let queries = [
-        Query {
-            vector: &near,
-            leave_out: None,
-        },
-        Query {
-            vector: &exact[7_000],
-            leave_out: Some(7_000),
-        },
-    ];
-    assert_rescored(
-        &exact,
-        Precision::F8Unit,
-        &queries,
-        &[2, 4_999],
-        &[Metric::L2, Metric::Cosine],
-        None,
-    );
-}
-
-/// A row whose f16 copy is zero makes the cosine bound infinite:
-/// every row is read instead, in rounds of 4,096, the same truth,
-/// with rows gone in later rounds, a last round all gone, a query
-/// whose row ends the second, and one whose row is gone.
-#[test]
-fn an_unbounded_rounding_reads_every_row() {
-    let mut rng = SplitMix64::new(9);
-    let mut exact = unit_rows(&mut rng, 9_000, 24);
-    exact[10] = vec![1e-9; 24];
-    let (_, rounding) = held_copy(&exact, Precision::F16);
-    assert!(
-        rounding_bound(Metric::Cosine, &exact[0], rounding)
-            .is_infinite()
-    );
-    let queries: Vec<Query> = [0u32, 422, 4_500, 8_191]
-        .iter()
-        .map(|&row| Query {
-            vector: &exact[row as usize],
-            leave_out: Some(row),
-        })
-        .collect();
-    let mut gone = vec![5, 422, 5_000, 6_000];
-    gone.extend(8_192..9_000);
-    assert_rescored(
-        &exact,
-        Precision::F16,
-        &queries,
-        &gone,
-        &[Metric::Cosine],
-        Some(ReadAll::Unbounded),
-    );
-}
-
-/// Thousands of rows tied near many queries pass the candidates'
-/// cap (65,536 here): every row is read instead, the same truth.
-#[test]
-fn crowded_candidates_read_every_row() {
-    let mut rng = SplitMix64::new(31);
-    let mut exact = unit_rows(&mut rng, 9_000, 16);
-    for r in 1..5_000 {
-        exact[r] = exact[0].clone();
-    }
-    let near: Vec<Vec<f32>> = (0..16)
-        .map(|i| {
-            let s = 0.99 - i as f32 * 0.001;
-            exact[0].iter().map(|x| x * s).collect()
-        })
-        .collect();
-    let queries: Vec<Query> = near
-        .iter()
-        .map(|v| Query {
-            vector: v,
-            leave_out: None,
-        })
-        .collect();
-    assert_rescored(
-        &exact,
-        Precision::F8Unit,
-        &queries,
-        &[3, 7_000],
-        &[Metric::L2],
-        Some(ReadAll::Crowded {
-            cap: 1 << 16,
-            round: Round::First,
-        }),
-    );
-}
-
-/// Queries whose dozen nearest rows are all gone: the second round
-/// cuts at infinity, keeps every row, passes the cap, and every row
-/// is read instead, the same truth.
-#[test]
-fn a_crowded_second_round_reads_every_row() {
-    let mut rng = SplitMix64::new(37);
-    let mut exact = unit_rows(&mut rng, 9_000, 16);
-    let centres = unit_rows(&mut rng, 8, 16);
-    let mut gone = Vec::new();
-    for (c, centre) in centres.iter().enumerate() {
-        for j in 0..12 {
-            let row = c * 12 + j;
-            exact[row] = centre
-                .iter()
-                .map(|x| x + (j as f32 + 1.0) * 1e-4)
-                .collect();
-            gone.push(row as u32);
-        }
-    }
-    let queries: Vec<Query> = centres
-        .iter()
-        .map(|v| Query {
-            vector: v,
-            leave_out: None,
-        })
-        .collect();
-    assert_rescored(
-        &exact,
-        Precision::F8Unit,
-        &queries,
-        &gone,
-        &[Metric::L2],
-        Some(ReadAll::Crowded {
-            cap: 1 << 16,
-            round: Round::Second,
-        }),
-    );
-}
-
-/// The engine leaves out rows gone from the table: copies of live
-/// rows, gone, would otherwise take half of a ten-row pool, their
-/// codes their twins'.
-#[test]
-fn the_engine_leaves_out_gone_rows() {
-    let data = tk::mixture(&spec(16, 20), 1_000, 0, 0x60E);
-    let mut vectors = data.vectors;
-    let copies: Vec<Vec<f32>> = vectors.clone();
-    vectors.extend(copies);
-    let f = fixture_of(vectors, Vec::new(), 20, Metric::L2);
-    let refs: Vec<&[f32]> =
-        f.vectors.iter().map(Vec::as_slice).collect();
-    let built = Built {
-        metric: f.metric,
-        seed: f.seed,
-        kernel: Kernel::detect(),
-        dim: 16,
-        centroids: &f.centroids,
-        lists: &f.lists,
-        codes: &f.codes,
-        rnorm: &f.rnorm,
-        dot: &f.dot,
-        rc: &f.rc,
-    };
-    let gone: Vec<u32> = (1_000..2_000).collect();
-    let sample: Vec<u32> = (0..50).map(|i| i * 7).collect();
-    let live: Vec<Vec<f32>> = f.vectors[..1_000].to_vec();
-    let hits = |gone: &[u32]| -> usize {
-        let engine = Engine::new(&built, gone);
-        sample
-            .iter()
-            .map(|&row| {
-                let query = sample_query(&refs, row);
-                let truth =
-                    exact_truth_of(&live, f.metric, &query, &[]);
-                let mut scan = QueryScan::new(&engine, query, truth);
-                usize::from(scan.hits(&engine, 20, &[10], 10)[0])
-            })
-            .sum()
-    };
-    let (left_out, kept) = (hits(&gone), hits(&[]));
-    assert!(
-        left_out >= TOP_K * sample.len() * 7 / 10
-            && kept < left_out * 3 / 4,
-        "{left_out} hits without the gone rows, {kept} with"
-    );
-}
-
-/// A list with only gone rows takes no probe, as if it were empty.
-#[test]
-fn a_list_of_gone_rows_is_not_probed() {
-    let f = mixture_fixture(16, 700, 20, Metric::L2);
-    let (refs, built) = (refs_of(&f), built_of(&f));
-    let list = (0..f.lists.len())
-        .find(|&l| !f.lists[l].is_empty())
-        .expect("a list with rows");
-    let ranked = |gone: &[u32]| -> Vec<u32> {
-        let engine = Engine::new(&built, gone);
-        let query = sample_query(&refs, 0);
-        QueryScan::new(&engine, query, Vec::new()).ranked
-    };
-    let mut expected = ranked(&[]);
-    expected.retain(|&l| l as usize != list);
-    assert_eq!(ranked(&f.lists[list]), expected);
-    let all_but_one = &f.lists[list][1..];
-    assert_eq!(ranked(all_but_one), ranked(&[]));
-}
-
-/// The candidate pass keeps the same rows fed in any batches, at
-/// any worker count, and past its cap gives up rather than keep
-/// fewer: every cap gives all the rows or none, the same at every
-/// worker count.
-#[test]
-fn candidates_do_not_depend_on_the_batching() {
-    let mut rng = SplitMix64::new(23);
-    let exact = unit_rows(&mut rng, 2_500, 32);
-    let (copy, rounding) = held_copy(&exact, Precision::F8Unit);
-    let refs: Vec<&[f32]> = copy.iter().map(Vec::as_slice).collect();
-    let queries: Vec<Query> = (0..8u32)
-        .map(|i| Query {
-            vector: &exact[(i * 301) as usize],
-            leave_out: Some(i * 301),
-        })
-        .collect();
-    let run = |chunk: usize, workers: usize, cap: usize| {
-        let mut pass = CandidatePass::new(
-            Metric::Cosine,
-            &queries,
-            rounding,
-            None,
-            32,
-            workers,
-            cap,
-        );
-        for batch in refs.chunks(chunk) {
-            if pass.feed(batch).is_break() {
-                break;
-            }
-        }
-        pass.finish()
-    };
-    let whole =
-        run(refs.len(), 1, usize::MAX).expect("under the cap");
-    for workers in [1, 2] {
-        for chunk in [refs.len(), 700, 1] {
-            assert_eq!(
-                run(chunk, workers, usize::MAX).as_ref(),
-                Some(&whole)
-            );
-        }
-    }
-    let held: usize = whole.iter().map(|(_, rows)| rows.len()).sum();
-    assert!(held > 8 * TOP_K);
-    // Caps between the final count and the scan's peak included:
-    // all rows or none, and the same at every worker count.
-    for cap in [held / 2, held, held + 1, 2 * held, 4 * held, 30_000]
-    {
-        for chunk in [refs.len(), 700] {
-            let one = run(chunk, 1, cap);
-            assert!(
-                one.as_ref().is_none_or(|got| *got == whole),
-                "cap {cap}, {chunk} a batch"
-            );
-            for workers in [2, 3, 8] {
-                assert_eq!(
-                    run(chunk, workers, cap),
-                    one,
-                    "cap {cap}, {workers} workers, {chunk} a batch"
-                );
-            }
-        }
-    }
-    assert_eq!(run(700, 1, held / 2), None);
-}
-
-/// Inner products of large rows that cancel, the answer in one small
-/// component an f16 copy rounds: `f32` rounds the large partial sums
-/// by far more than the copy strays (`|q| |x' - x|`), so only the
-/// slack's `|q|` times the largest row norm keeps the exact top ten
-/// among the candidates.
-#[test]
-fn inner_product_slack_covers_cancelling_rows() {
-    let mut rng = SplitMix64::new(41);
-    let dim = 16;
-    // Seven of the fourteen large components up, seven down: they
-    // cancel against a query that is 1,024 in each, exactly.
-    let exact: Vec<Vec<f32>> = (0..3_000)
-        .map(|_| {
-            let mut signs = [1f32, -1.0].repeat(7);
-            for i in (1..signs.len()).rev() {
-                let j = rng.next_bounded(i as u32 + 1) as usize;
-                signs.swap(i, j);
-            }
-            let mut v: Vec<f32> =
-                signs.iter().map(|s| s * 1_024.0).collect();
-            v.push(0.0);
-            v.push(1e-3 + rng.next_f32() * 1e-3);
-            v
-        })
-        .collect();
-    let queries: Vec<Vec<f32>> = [1_024.0, -1_024.0, 512.0, 2_048.0]
-        .iter()
-        .map(|&last| {
-            let mut q = vec![1_024f32; dim - 2];
-            q.extend([0.0, last]);
-            q
-        })
-        .collect();
-    let queries: Vec<Query> = queries
-        .iter()
-        .map(|v| Query {
-            vector: v,
-            leave_out: None,
-        })
-        .collect();
-    let (_, rounding) = held_copy(&exact, Precision::F16);
-    assert!(
-        rounding_bound(Metric::Ip, queries[0].vector, rounding)
-            < 0.01,
-        "premise: the copy strays little"
-    );
-    assert_rescored(
-        &exact,
-        Precision::F16,
-        &queries,
-        &[],
-        &[Metric::Ip],
-        None,
-    );
-}
-
-/// With the low rows dead, the sample's replacements are drawn from
-/// the rest uniformly, not from its start: the 1,200 newest rows,
-/// nearly half the live ones, get their share of the sample.
-#[test]
-fn dead_sample_rows_are_replaced_uniformly() {
-    let (rows, want) = (4_200, 84);
-    let exact: Vec<Vec<f32>> =
-        (0..rows).map(|i| vec![i as f32]).collect();
-    let gone: Vec<u32> = (0..1_680).collect();
-    let drawn = draw_live(
-        rows,
-        want,
-        5,
-        &mut VecRows {
-            rows: &exact,
-            gone: &gone,
-            read_all: None,
-        },
-        &|| {},
-    )
-    .expect("live rows enough");
-    assert_eq!(drawn.held.len(), want);
-    assert!(drawn.gone.is_sorted());
-    // 1,200 of the 2,520 live rows are past 3,000: about 40 of 84.
-    let newest =
-        drawn.held.iter().filter(|(r, _)| *r >= 3_000).count();
-    assert!((25..=55).contains(&newest), "{newest} of {want}");
-    // The same rows for the same seed.
-    let again = draw_live(
-        rows,
-        want,
-        5,
-        &mut VecRows {
-            rows: &exact,
-            gone: &gone,
-            read_all: None,
-        },
-        &|| {},
-    )
-    .expect("live rows enough");
-    let rows_of = |d: &LiveSample| -> Vec<u32> {
-        d.held.iter().map(|(r, _)| *r).collect()
-    };
-    assert_eq!(rows_of(&drawn), rows_of(&again));
-}
-
-/// With nearly every row dead the build tries 16 times the sample,
-/// checking for a cancel every 256 rows, finds too few live ones,
-/// and says how many of how many.
-#[test]
-fn a_mostly_dead_table_is_not_calibrated() {
-    let f = mixture_fixture(16, 1_000, 10, Metric::L2);
-    let refs: Vec<&[f32]> =
-        f.vectors.iter().map(Vec::as_slice).collect();
-    let built = Built {
-        metric: f.metric,
-        seed: f.seed,
-        kernel: Kernel::detect(),
-        dim: 16,
-        centroids: &f.centroids,
-        lists: &f.lists,
-        codes: &f.codes,
-        rnorm: &f.rnorm,
-        dot: &f.dot,
-        rc: &f.rc,
-    };
-    // Every row but every 50th.
-    let gone: Vec<u32> = (0..1_000).filter(|r| r % 50 != 0).collect();
-    let interrupts = std::cell::Cell::new(0);
-    let got = calibrate(
-        &built,
-        &refs,
-        &Settings {
-            target: 0.9,
-            pinned_pool: None,
-            workers: 1,
-        },
-        &|| interrupts.set(interrupts.get() + 1),
-        Some(Exact {
-            rows: &mut VecRows {
-                rows: &f.vectors,
-                gone: &gone,
-                read_all: None,
-            },
-            rounding: Rounding::default(),
-        }),
-    );
-    // A sample of 50, so 800 rows tried: about 16 of the 20 live.
-    let tried = sample_size(1_000) * SAMPLE_REDRAWS;
-    match got {
-        Err(Skipped::Dead { live, tried: t }) => {
-            assert_eq!(t, tried);
-            assert!(live < MIN_SAMPLES && live > 0, "{live} live");
-            assert_eq!(
-                interrupts.get(),
-                tried / SAMPLE_INTERRUPT_ROWS
-            );
-        }
-        other => panic!("{:?}", other.map(|o| o.samples)),
-    }
-}
-
-/// A sample short of live rows says how many it wanted; the user's
-/// own queries are all it wants.
-#[test]
-fn a_short_sample_says_how_many_it_wanted() {
-    let f = mixture_fixture(16, 5_000, 10, Metric::L2);
-    let refs: Vec<&[f32]> =
-        f.vectors.iter().map(Vec::as_slice).collect();
-    let built = Built {
-        metric: f.metric,
-        seed: f.seed,
-        kernel: Kernel::detect(),
-        dim: 16,
-        centroids: &f.centroids,
-        lists: &f.lists,
-        codes: &f.codes,
-        rnorm: &f.rnorm,
-        dot: &f.dot,
-        rc: &f.rc,
-    };
-    let settings = Settings {
-        target: 0.9,
-        pinned_pool: None,
-        workers: 1,
-    };
-    let queries = &refs[..7];
-    let own =
-        calibrate_on(&built, &refs, &settings, queries, &|| {}, None)
-            .expect("calibrated");
-    assert_eq!((own.samples, own.diagnostics.wanted), (7, 7));
-    // A sample of 100, so 1,600 rows tried: about 80 live.
-    let gone: Vec<u32> = (0..5_000).filter(|r| r % 20 != 0).collect();
-    let drawn = calibrate(
-        &built,
-        &refs,
-        &settings,
-        &|| {},
-        Some(Exact {
-            rows: &mut VecRows {
-                rows: &f.vectors,
-                gone: &gone,
-                read_all: None,
-            },
-            rounding: Rounding::default(),
-        }),
-    )
-    .expect("live rows enough");
-    assert_eq!(drawn.diagnostics.wanted as usize, sample_size(5_000));
-    assert!(drawn.samples < drawn.diagnostics.wanted);
 }

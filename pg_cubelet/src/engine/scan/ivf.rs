@@ -149,6 +149,7 @@ impl Scorer {
     /// last [`prepare`](Self::prepare)d: `code` is its `D / 64`
     /// words, `dot`, `rnorm` and `rc` its stored scalars. What a
     /// scan ranks its candidates by.
+    #[cfg(feature = "pg_test")]
     #[inline]
     pub(crate) fn key(
         &self,

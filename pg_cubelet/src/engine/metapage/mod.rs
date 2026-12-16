@@ -212,7 +212,7 @@ pub(crate) struct MetaPage {
     /// Where the calibration's queries came from;
     /// [`QueriesSource::Rows`] when nothing was calibrated.
     pub(crate) calib_queries: QueriesSource,
-    /// What dead rows cost the calibration; a flat index's is
+    /// Why the build did not calibrate; a flat index's is
     /// [`Fallback::None`].
     pub(crate) calib_fallback: Fallback,
     pub(crate) target_recall: f32,
@@ -297,25 +297,20 @@ impl QueriesSource {
     }
 }
 
-/// What dead rows (updated or deleted, not yet vacuumed) cost a
-/// rounded build's calibration, two bits of the first calibration
-/// word. Zero, [`Fallback::None`], in an index built before it was
-/// recorded.
+/// Why a clustered build did not calibrate, two bits of the first
+/// calibration word. Zero, [`Fallback::None`], in an index built
+/// before it was recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fallback {
     None = 0,
-    /// Too few sampled rows were live: not calibrated.
+    /// Too few live rows: not calibrated.
     TooFewLive = 1,
-    /// Calibrated, with dead rows left out: until `VACUUM`, scans
-    /// may recall less than measured.
-    DeadRows = 2,
 }
 
 impl Fallback {
     fn from_bits(bits: u32) -> Fallback {
         match bits {
             1 => Fallback::TooFewLive,
-            2 => Fallback::DeadRows,
             _ => Fallback::None,
         }
     }
@@ -324,7 +319,6 @@ impl Fallback {
         match self {
             Fallback::None => None,
             Fallback::TooFewLive => Some("too_few_live"),
-            Fallback::DeadRows => Some("dead_rows"),
         }
     }
 }
@@ -474,7 +468,7 @@ pub(crate) struct CalibrationReport {
     /// What the build held its rows as (`f32`, `f16` or `f8unit`);
     /// `None` for an index built before the option.
     pub(crate) precision: Option<&'static str>,
-    /// `too_few_live` or `dead_rows` (see [`Fallback`]).
+    /// `too_few_live` (see [`Fallback`]).
     pub(crate) fallback: Option<&'static str>,
 }
 
@@ -759,12 +753,7 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
         || (none
             && (meta.calib_reached
                 || meta.calib_queries != QueriesSource::Rows))
-        || meta.calib_fallback
-            == if none {
-                Fallback::DeadRows
-            } else {
-                Fallback::TooFewLive
-            }
+        || (!none && meta.calib_fallback == Fallback::TooFewLive)
     {
         return Some(format!(
             "calibration (probes {}, pool {}, samples {}) is only \
@@ -1003,6 +992,19 @@ pub(crate) fn write(
     // other backend writes until the build marks it ready
     // (`buffer::Index::extend_unshared`).
     let mut page = unsafe { index.extend_unshared() };
+    buffer::write(index, [(&mut page, Image::Full)], |[image]| {
+        image.write_body(&payload)
+    });
+}
+
+/// Writes `meta` over block 0, which [`write`] made: the build's
+/// last write, once calibration has read the lists.
+pub(crate) fn rewrite(
+    index: Index,
+    meta: &MetaPage,
+) {
+    let payload = payload_of(meta);
+    let mut page = index.read(0, Lock::Exclusive);
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(&payload)
     });

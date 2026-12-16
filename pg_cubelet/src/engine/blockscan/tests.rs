@@ -769,3 +769,43 @@ fn the_scalar_arrays_are_native_values_per_block() {
     }
     assert_eq!(SCALAR_SIZE, 4);
 }
+
+/// `page_keys` gives every record's estimate, in record order, as
+/// the record-major path scores it, filtered pages included.
+#[test]
+fn page_keys_are_every_records_estimate_in_order() {
+    let mut rng = Rng::new(8);
+    for (d, metric) in [(100, Metric::L2), (768, Metric::Cosine)] {
+        for has_filter in [false, true] {
+            let cap =
+                Geometry::new(padded_dim(d) / 8, has_filter).capacity;
+            for n in [1, 64, 65, cap + 3] {
+                let s = setup(&mut rng, d, n, metric);
+                let scoring = Scoring {
+                    kernel: Kernel::detect(),
+                    prep: &s.prep,
+                    metric: s.metric,
+                    dp: s.dp,
+                    with_lo: false,
+                };
+                let (mut all, mut keys) = (Vec::new(), Vec::new());
+                for page in pages_of(&s.r, has_filter) {
+                    let parsed = ListPage::parse(
+                        &page.0[..8168],
+                        s.dp / 8,
+                        has_filter,
+                    )
+                    .expect("page");
+                    page_keys(&parsed, &scoring, &mut keys);
+                    assert_eq!(keys.len(), parsed.n);
+                    all.extend_from_slice(&keys);
+                }
+                let want: Vec<u32> =
+                    s.rows.iter().map(|r| r.0.to_bits()).collect();
+                let got: Vec<u32> =
+                    all.iter().map(|k| k.to_bits()).collect();
+                assert_eq!(got, want, "d = {d}, n = {n}");
+            }
+        }
+    }
+}
