@@ -10,8 +10,8 @@ use super::kmeans;
 /// [`FP16`] and [`FP8Unit`].
 pub(crate) type FP32 = f32;
 
-/// How the build holds one component: a row at a time, into and
-/// out of `f32`s.
+/// How the k-means sample holds one component: a row at a time,
+/// into and out of `f32`s.
 pub(crate) trait Component: Copy + Default {
     /// `xs` into `out`, which holds as many.
     fn from_f32s(
@@ -89,7 +89,7 @@ impl Component for FP8Unit {
     }
 }
 
-/// How the build holds a row's components.
+/// How the k-means sample holds a row's components.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Held {
     FP32,

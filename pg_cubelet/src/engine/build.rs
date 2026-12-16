@@ -341,6 +341,27 @@ fn test_hold_limit() -> Option<u64> {
     None
 }
 
+/// Whether a table of `table_bytes` is held: its rows, twice the
+/// table's bytes for a `halfvec` (`half`: batches are `f32`s), take
+/// at most half the `memory`.
+fn holds(
+    table_bytes: u64,
+    half: bool,
+    memory: u64,
+) -> bool {
+    table_bytes * (1 + u64::from(half)) <= memory / 2
+}
+
+/// How many random blocks a count of a table of `blocks` reads
+/// first: `None`, every block, for a held table or one of at most
+/// [`COUNT_BLOCKS`].
+fn first_draw(
+    hold: bool,
+    blocks: u32,
+) -> Option<u32> {
+    (!hold && blocks > COUNT_BLOCKS).then_some(COUNT_BLOCKS)
+}
+
 /// After a count of `n` random blocks of `blocks`: `None` to keep
 /// it, else the next draw (`Some(None)`: every block). A count that
 /// looks flat (fewer than `threshold` rows, or none live) or saw
@@ -553,11 +574,10 @@ pub(crate) unsafe fn build_index(
     let table_bytes = unsafe { crate::pg::table_bytes(heap) };
     // SAFETY: as above.
     let blocks = unsafe { crate::pg::heap_blocks(heap) };
-    let hold = !never_hold()
-        && table_bytes * (1 + half as u64) <= memory / 2;
+    let hold = !never_hold() && holds(table_bytes, half, memory);
     let mut draw = test_count_blocks()
         .or(test_first_draw())
-        .or((!hold && blocks > COUNT_BLOCKS).then_some(COUNT_BLOCKS));
+        .or(first_draw(hold, blocks));
     let (count, count_blocks, held, rows, live) = loop {
         let chosen = draw
             .filter(|&n| n < blocks)
@@ -1635,6 +1655,32 @@ mod tests {
             Some(131_072 * 1024)
         );
         assert_eq!(status_kb("RssFile: 1 kB\n", "RssAnon:"), None);
+    }
+
+    /// A held table is counted whole, a streamed one from random
+    /// blocks past `COUNT_BLOCKS`.
+    #[test]
+    fn a_count_draws_blocks_only_of_a_large_streamed_table() {
+        let max = COUNT_BLOCKS;
+        for (hold, blocks, want) in [
+            (false, 0, None),
+            (false, max, None),
+            (false, max + 1, Some(max)),
+            (false, u32::MAX, Some(max)),
+            (true, max + 1, None),
+        ] {
+            assert_eq!(first_draw(hold, blocks), want, "{blocks}");
+        }
+    }
+
+    /// A table is held up to half the memory, a `halfvec` one up to
+    /// a quarter.
+    #[test]
+    fn a_table_is_held_up_to_half_the_memory() {
+        assert!(holds(500, false, 1_000));
+        assert!(!holds(501, false, 1_000));
+        assert!(holds(250, true, 1_000));
+        assert!(!holds(251, true, 1_000));
     }
 
     /// A random count widens fourfold while it looks flat or saw

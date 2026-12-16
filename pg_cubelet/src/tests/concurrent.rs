@@ -271,15 +271,48 @@ fn assert_finds_rows(
 /// every live row once, flat (below `small_n_threshold`) or
 /// clustered, and so does a concurrent rebuild. `validate_index`
 /// re-inserts only the rows written during the build: the drift
-/// counter stays far below the index's size.
+/// counter stays far below the index's size. A `maintenance_work_mem`
+/// that holds less than the table streams it, in several scans.
 #[pg_test]
 fn concurrent_builds_list_every_live_row() {
     let conninfo = concurrent_db("cubelet_concurrent");
-    for (table, rows, with) in [
-        ("cic_flat", 2_000, "small_n_threshold = 10000, seed = 3"),
-        ("cic_ivf", 20_000, "small_n_threshold = 100, seed = 3"),
+    let clustered = "small_n_threshold = 100, seed = 3";
+    for (table, rows, with, mwm_kb) in [
+        (
+            "cic_flat",
+            2_000,
+            "small_n_threshold = 10000, seed = 3",
+            65_536,
+        ),
+        ("cic_ivf", 20_000, clustered, 65_536),
+        ("cic_stream", 20_000, clustered, 1_024),
     ] {
         concurrent_table(&conninfo, table, rows);
+        // For the builder's connection, opened after this.
+        dblink_exec(
+            &conninfo,
+            &format!(
+                "ALTER DATABASE cubelet_concurrent SET \
+                 maintenance_work_mem = {mwm_kb}"
+            ),
+        );
+        assert_eq!(
+            dblink_i64(
+                &conninfo,
+                "SELECT setting::BIGINT FROM pg_settings WHERE name \
+                 = 'maintenance_work_mem'",
+            ),
+            mwm_kb
+        );
+        let bytes = dblink_i64(
+            &conninfo,
+            &format!("SELECT pg_table_size('{table}')"),
+        );
+        assert_eq!(
+            bytes > mwm_kb * 1024 / 2,
+            table == "cic_stream",
+            "{table}: {bytes} bytes"
+        );
         let index = format!("{table}_idx");
         build_under_writes(
             &conninfo,

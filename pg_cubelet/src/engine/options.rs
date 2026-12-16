@@ -109,8 +109,8 @@ impl Precision {
         }
     }
 
-    /// What a build holds a row of the column as (`half`: a
-    /// `halfvec`'s).
+    /// What a build holds a k-means sample row as (`half`: of a
+    /// `halfvec` column).
     pub(crate) fn held(
         self,
         half: bool,

@@ -437,10 +437,10 @@ pub(crate) enum ScanRange {
 }
 
 /// Runs the build's heap scan (`table_index_build_range_scan`) over
-/// `range`, handing
-/// `each` every row it indexes and whether that row is alive: a dead
-/// one (an older snapshot may still see it, or this transaction
-/// deleted it) is indexed too, but no new scan returns it.
+/// `range`, handing `each` every row it indexes and whether that row
+/// is alive: a dead one (an older snapshot may still see it, or this
+/// transaction deleted it) is indexed too, but no new scan returns
+/// it.
 ///
 /// # Safety
 /// `heap`, `index` and `info` are what Postgres handed `ambuild`,

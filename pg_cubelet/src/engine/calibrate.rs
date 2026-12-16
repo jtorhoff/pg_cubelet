@@ -584,6 +584,25 @@ const MAX_TRACKED_POOL: usize = 20_000;
 /// Bytes of pages scored at once: `interrupt` runs between rounds.
 const ROUND_BYTES: usize = 16 << 20;
 
+/// Bytes [`Sweep::scan_to`] counts in at once: the pairs and
+/// [`QueryState::before`] of the places it scans together.
+const SPAN_BYTES: usize = 64 << 20;
+
+/// A (list, query, place in the query's ranking) to scan.
+type Pair = (u32, usize, usize);
+
+/// Places scanned together in `bytes`, for `queries` queries with
+/// `neighbours` true neighbours among them: at least one.
+fn places_at_once(
+    queries: usize,
+    neighbours: usize,
+    bytes: usize,
+) -> usize {
+    let place =
+        queries * size_of::<Pair>() + neighbours * size_of::<u32>();
+    (bytes / place.max(1)).max(1)
+}
+
 /// A true neighbour as its query's scan keys it.
 struct Truth {
     tid: Tid,
@@ -793,6 +812,8 @@ struct Sweep<'a> {
     geometry: Geometry,
     states: Vec<QueryState>,
     workers: usize,
+    /// [`SPAN_BYTES`], or fewer in a test.
+    span_bytes: usize,
     interrupt: &'a dyn Fn(),
 }
 
@@ -874,9 +895,10 @@ impl<'a> Sweep<'a> {
             geometry,
             states,
             workers,
+            span_bytes: SPAN_BYTES,
             interrupt,
         };
-        let mut pairs: Vec<(u32, usize, usize)> = Vec::new();
+        let mut pairs: Vec<Pair> = Vec::new();
         for (q, state) in sweep.states.iter().enumerate() {
             let mut lists: Vec<u32> =
                 state.pending.iter().map(|(n, _)| n.list).collect();
@@ -894,12 +916,36 @@ impl<'a> Sweep<'a> {
         sweep
     }
 
-    /// Scans every query's lists up to `nprobe`.
+    /// Scans every query's lists up to `nprobe`, as many places at
+    /// once as [`places_at_once`] says: a jump of thousands of lists
+    /// takes no more pairs and counts in memory than that.
     fn scan_to(
         &mut self,
         nprobe: usize,
     ) {
-        let mut pairs: Vec<(u32, usize, usize)> = Vec::new();
+        let step = places_at_once(
+            self.states.len(),
+            self.states.iter().map(|s| s.truth.len()).sum(),
+            self.span_bytes,
+        );
+        // Every query ranks the same lists, so all are as far.
+        let Some(first) = self.states.first() else {
+            return;
+        };
+        let to = nprobe.min(first.ranked.len());
+        let mut at = first.scanned;
+        while at < to {
+            at = at.saturating_add(step).min(to);
+            self.scan_span(at);
+        }
+    }
+
+    /// Scans every query's lists from where it is up to `nprobe`.
+    fn scan_span(
+        &mut self,
+        nprobe: usize,
+    ) {
+        let mut pairs: Vec<Pair> = Vec::new();
         let mut spans = Vec::with_capacity(self.states.len());
         for (q, state) in self.states.iter_mut().enumerate() {
             let upto = nprobe.min(state.ranked.len());
@@ -950,7 +996,7 @@ impl<'a> Sweep<'a> {
     /// each round's lists.
     fn rounds(
         &mut self,
-        pairs: &[(u32, usize, usize)],
+        pairs: &[Pair],
         visit: &impl Visit,
     ) {
         let mut bytes = Vec::new();
@@ -980,7 +1026,7 @@ impl<'a> Sweep<'a> {
     /// queries split among the workers.
     fn score(
         &mut self,
-        pairs: &[(u32, usize, usize)],
+        pairs: &[Pair],
         round: &[(u32, std::ops::Range<usize>)],
         bytes: &[u8],
         visit: &impl Visit,

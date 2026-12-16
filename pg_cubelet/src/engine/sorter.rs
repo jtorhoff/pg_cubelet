@@ -352,19 +352,18 @@ fn guarded(write: impl FnOnce()) {
         .execute();
 }
 
-fn sort_stopped(caught: CaughtError) {
-    let report = match &caught {
-        CaughtError::PostgresError(e)
-        | CaughtError::ErrorReport(e)
-        | CaughtError::RustPanic { ereport: e, .. } => e,
-    };
-    let code = report.sql_error_code();
-    let hint = if code == PgSqlErrorCode::ERRCODE_DISK_FULL {
+/// What to change once a full disk (`disk_full`) or the limit that
+/// `message` names stopped a sort.
+fn stopped_hint(
+    disk_full: bool,
+    message: &str,
+) -> &'static str {
+    if disk_full {
         "free disk space, or SET temp_tablespaces to a tablespace on \
          a larger disk (ALTER SYSTEM or ALTER DATABASE for the \
          auto_maintain worker); then run the CREATE INDEX or REINDEX \
          again"
-    } else if report.message().contains("temp_file_limit") {
+    } else if message.contains("temp_file_limit") {
         "SET temp_file_limit = -1 (superuser; ALTER SYSTEM or ALTER \
          DATABASE for the auto_maintain worker), or to more than the \
          sort needs (about 30 bytes a row plus dimensions / 8: 126 \
@@ -373,7 +372,20 @@ fn sort_stopped(caught: CaughtError) {
     } else {
         "the message says which limit stopped the sort: raise it, \
          then run the CREATE INDEX or REINDEX again"
+    }
+}
+
+fn sort_stopped(caught: CaughtError) {
+    let report = match &caught {
+        CaughtError::PostgresError(e)
+        | CaughtError::ErrorReport(e)
+        | CaughtError::RustPanic { ereport: e, .. } => e,
     };
+    let code = report.sql_error_code();
+    let hint = stopped_hint(
+        code == PgSqlErrorCode::ERRCODE_DISK_FULL,
+        report.message(),
+    );
     let mut error = crate::errors::SqlError::new(
         code,
         format!(
@@ -425,6 +437,24 @@ mod tests {
             } else {
                 assert_eq!((back.fval, back.fnull), (0, false));
             }
+        }
+    }
+
+    /// The hint names what stopped the sort: the disk whatever the
+    /// message says, `temp_file_limit`, else the message's limit.
+    #[test]
+    fn a_stopped_sort_hints_at_what_stopped_it() {
+        let limit = "temporary file size exceeds \"temp_file_limit\"";
+        let full = "could not write to file: No space left on device";
+        for (disk_full, message, says) in [
+            (true, full, "free disk space"),
+            (true, limit, "free disk space"),
+            (false, limit, "SET temp_file_limit = -1"),
+            (false, "another limit", "the message says which limit"),
+        ] {
+            let hint = stopped_hint(disk_full, message);
+            assert!(hint.starts_with(says), "{message}: {hint}");
+            assert!(hint.contains("REINDEX"), "{hint}");
         }
     }
 

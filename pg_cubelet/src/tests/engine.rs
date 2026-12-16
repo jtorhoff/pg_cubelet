@@ -1200,26 +1200,37 @@ fn a_count_from_random_blocks_builds_and_calibrates() {
             open_index_oid(am_format_oid(&format!("{table}_idx")));
         crate::engine::metapage::read(open.index())
     };
-    let (lists, total) = (meta.n_lists as i32, meta.total_vectors);
-    assert_eq!(total, 5_000);
-    // Held, a count from some blocks still builds from them all.
+    assert_eq!(meta.total_vectors, 5_000);
+    // A table small enough to hold streams all the same once some
+    // of its blocks are counted: they are no table to build from.
     Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
     crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 9)"
-    ))
-    .expect("create index");
+    let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = 9)"
+        ))
+        .expect("create index");
+    });
     crate::engine::build::TEST_COUNT_BLOCKS.set(None);
-    let open = open_index_oid(am_format_oid(&format!("{table}_idx")));
-    let held = crate::engine::metapage::read(open.index());
-    assert_eq!(held.total_vectors, 5_000);
-    let want = crate::engine::kmeans::default_n_lists(5_000) as i32;
+    Spi::run("RESET log_min_messages").expect("reset level");
     assert!(
-        (lists - want).abs() * 4 <= want,
-        "{lists} lists, {want} for every row"
+        messages.iter().any(|m| m.contains("build streams")),
+        "{messages:?}"
     );
+    let open = open_index_oid(am_format_oid(&format!("{table}_idx")));
+    let small = crate::engine::metapage::read(open.index());
+    assert_eq!(small.total_vectors, 5_000);
+    let want = crate::engine::kmeans::default_n_lists(5_000) as i32;
+    for lists in [meta.n_lists as i32, small.n_lists as i32] {
+        assert!(
+            (lists - want).abs() * 4 <= want,
+            "{lists} lists, {want} for every row"
+        );
+    }
 }
 
 /// A `maintenance_work_mem` too small for the full k-means sample
@@ -1701,4 +1712,223 @@ fn maintenance_work_mem_decides_whether_a_build_holds() {
     }
     Spi::run("RESET maintenance_work_mem").expect("reset mwm");
     Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// A `halfvec` table's rows take twice its bytes as a batch's
+/// `f32`s: with three times the table's bytes a `vector` build
+/// holds its rows and a `halfvec` one streams.
+#[pg_test]
+fn a_halfvec_build_holds_half_the_table_a_vector_one_does() {
+    install_am_opclasses();
+    stream_table("stream_full", 32, 20_000);
+    Spi::run(
+        r#"
+            CREATE TABLE stream_half AS
+            SELECT
+                id,
+                embedding::HALFVEC(32) AS embedding
+            FROM stream_full
+        "#,
+    )
+    .expect("halfvec table");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    for (table, ops, said) in [
+        ("stream_full", "vector_l2_ops", "build holds"),
+        ("stream_half", "halfvec_l2_ops", "build streams"),
+    ] {
+        let kb = Spi::get_one::<i64>(&format!(
+            "SELECT pg_table_size('{table}') * 3 / 1024"
+        ))
+        .expect("size")
+        .expect("a size");
+        Spi::run(&format!("SET maintenance_work_mem = {kb}"))
+            .expect("set mwm");
+        let (_, messages, _) = build_and_digest(
+            table,
+            &format!("embedding {ops}"),
+            "small_n_threshold = 100, seed = 6",
+        );
+        assert!(
+            messages.iter().any(|m| m.contains(said)),
+            "{table}, {kb} kB: {messages:?}"
+        );
+    }
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// Dead rows are in neither sample nor truth, held or streamed. Each
+/// live row has 30 dead copies: as neighbours they would be found at
+/// once, but as candidates they crowd the live ones out of a pool
+/// of 100. The dead rows far off would draw a centroid: they come
+/// before the live ones, as the sample counts rows in scan order.
+#[pg_test]
+fn dead_rows_are_no_sample_and_no_neighbours() {
+    install_am_opclasses();
+    let table = "stream_crowd";
+    stream_table("stream_crowd_seed", 16, 600);
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} AS
+            SELECT
+                100000 + g AS id,
+                ARRAY_FILL(1000 + g % 7, ARRAY[16])::VECTOR(16)
+                    AS embedding
+            FROM GENERATE_SERIES(1, 2000) AS g;
+
+            INSERT INTO {table}
+            SELECT
+                l.id + 1000 * g,
+                l.embedding
+            FROM
+                stream_crowd_seed AS l,
+                GENERATE_SERIES(0, 30) AS g;
+
+            DELETE FROM {table}
+            WHERE
+                id NOT BETWEEN 30001 AND 30600;
+        "#
+    ))
+    .expect("dead rows");
+    for never_hold in [false, true] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, rescore_multiplier = 1, seed = 2)"
+        ))
+        .expect("create index");
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        // A scan caches the directory.
+        let query = deterministic_clustered_vectors(17, 1, 16, 6);
+        nearest_ids(table, &query[0], 1, false);
+        let open =
+            open_index_oid(am_format_oid(&format!("{table}_idx")));
+        let meta = crate::engine::metapage::read(open.index());
+        assert_eq!(meta.total_vectors, 600 * 31 + 2_000);
+        assert!(meta.calib_samples > 0, "calibrated");
+        assert!(
+            meta.calib_recall < 0.5,
+            "never held {never_hold}: recall {}",
+            meta.calib_recall
+        );
+        let directory = crate::engine::cache::directory(open.index())
+            .expect("a cached directory");
+        for i in 0..directory.n_entries() {
+            let far = directory.centroid(i)[0];
+            assert!(
+                far.abs() < 500.0,
+                "never held {never_hold}: centroid {i} at {far}"
+            );
+        }
+        drop(open);
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+}
+
+/// The stats page counts every filter value as `GROUP BY` does, the
+/// `BIGINT` extremes, negative ones and NULLs included, from a sort
+/// in memory and one on disk.
+#[pg_test]
+fn the_stats_page_counts_negative_and_extreme_values() {
+    install_am_opclasses();
+    let table = "stream_i64";
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(8),
+                tenant BIGINT
+            )
+        "#
+    ))
+    .expect("create table");
+    bulk_insert_vectors_with_tenant(
+        table,
+        &deterministic_clustered_vectors(31, 20_000, 8, 6),
+        |i| match i % 11 {
+            0 => "'-9223372036854775808'".to_string(),
+            1 | 2 => "9223372036854775807".to_string(),
+            3 => "NULL".to_string(),
+            4 => "-1".to_string(),
+            _ => (i as i64 % 40 - 20).to_string(),
+        },
+    );
+    let mut want: Vec<(i64, u32)> = Spi::connect(|client| {
+        client
+            .select(
+                &format!(
+                    r#"
+                        SELECT
+                            tenant,
+                            COUNT(*) AS n
+                        FROM {table}
+                        WHERE
+                            tenant IS NOT NULL
+                        GROUP BY tenant
+                    "#
+                ),
+                None,
+                &[],
+            )
+            .expect("group by")
+            .map(|row| {
+                let tenant: i64 =
+                    row.get_by_name("tenant").unwrap().unwrap();
+                let n: i64 = row.get_by_name("n").unwrap().unwrap();
+                (tenant, n as u32)
+            })
+            .collect()
+    });
+    want.sort_unstable();
+    assert_eq!(want[0].0, i64::MIN);
+    assert_eq!(want[want.len() - 1].0, i64::MAX);
+    let nulls = 20_000 - want.iter().map(|v| v.1).sum::<u32>();
+    assert!(nulls > 0);
+    for memory in [None, Some(64u64 << 10)] {
+        crate::engine::build::TEST_NEVER_HOLD.set(true);
+        crate::engine::build::TEST_SORT_MEMORY.set(memory);
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops, tenant) WITH \
+             (small_n_threshold = 100)"
+        ))
+        .expect("create index");
+        crate::engine::build::TEST_SORT_MEMORY.set(None);
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        let open =
+            open_index_oid(am_format_oid(&format!("{table}_idx")));
+        let meta = crate::engine::metapage::read(open.index());
+        let mut stats = crate::engine::stats::read(
+            open.index(),
+            meta.stats_start,
+        );
+        stats.entries.sort_unstable();
+        assert_eq!(stats.entries, want, "{memory:?}");
+        assert_eq!(stats.null_count, nulls);
+        assert_eq!(stats.total, 20_000);
+        assert_eq!(stats.residual_count, 0);
+        drop(open);
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+}
+
+/// The filter values' sort stops at `temp_file_limit` as the
+/// records' does.
+#[pg_test]
+fn the_filter_values_sort_stops_at_temp_file_limit() {
+    Spi::run("SET temp_file_limit = '100kB'").expect("set limit");
+    let error = error_of(|| {
+        let mut values = crate::engine::sorter::Values::new(64 << 10);
+        values.put((0..200_000).rev());
+        values.finish();
+    });
+    Spi::run("RESET temp_file_limit").expect("reset limit");
+    assert_sql_error(
+        &error,
+        "53400",
+        &["sort stopped", "temp_file_limit"],
+    );
+    assert_sql_hint(&error, "SET temp_file_limit = -1");
 }

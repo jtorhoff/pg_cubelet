@@ -867,9 +867,38 @@ fn assert_sweep_is_naive(
             .collect();
     let queries = row_queries(&refs, &sample);
     let truth = truth_of(f, &queries, 2, dead);
+    let lists = f.lists.iter().filter(|l| !l.is_empty()).count();
+    assert!(lists > 3, "{lists} lists take one span");
+    // One jump to every list, a place and a few places at a time,
+    // counts what scanning them all at once does.
+    let neighbours: usize = truth.iter().map(Vec::len).sum();
+    let place_bytes = queries.len() * size_of::<Pair>()
+        + neighbours * size_of::<u32>();
+    for span_bytes in [1, 3 * place_bytes] {
+        let [mut whole, mut spans] =
+            [SPAN_BYTES, span_bytes].map(|b| {
+                let mut sweep = Sweep::new(
+                    &built,
+                    &queries,
+                    truth.clone(),
+                    pools,
+                    3,
+                    &|| {},
+                );
+                sweep.span_bytes = b;
+                sweep
+            });
+        whole.scan_to(lists);
+        spans.scan_to(lists);
+        for (a, b) in whole.states.iter().zip(&spans.states) {
+            assert_eq!((&a.run, &a.reach), (&b.run, &b.reach));
+            assert_eq!((a.scanned, b.scanned), (lists, lists));
+            // What the last span took, 1 or at most 3 places.
+            assert!(b.before.capacity() <= 3 * b.truth.len());
+        }
+    }
     let mut sweep =
         Sweep::new(&built, &queries, truth, pools, 3, &|| {});
-    let lists = f.lists.iter().filter(|l| !l.is_empty()).count();
     let up: Vec<usize> = (1..=lists).collect();
     let mut imperfect = 0;
     for nprobe in up.iter().copied().chain(up.iter().rev().copied()) {
@@ -1913,4 +1942,14 @@ fn queries_unlike_the_rows_make_calibration_probe_more_lists_and_reach_the_targe
         "{from_queries:?} reads {fresh_queries:.3} on held-out \
          shifted queries ({fresh_rows:.3} for rows)"
     );
+}
+
+/// The places scanned together fit the bytes given, at least one.
+#[test]
+fn places_at_once_fit_the_bytes() {
+    let place = 200 * size_of::<Pair>() + 2_000 * 4;
+    assert_eq!(places_at_once(200, 2_000, 10 * place), 10);
+    assert_eq!(places_at_once(200, 2_000, 10 * place - 1), 9);
+    assert_eq!(places_at_once(200, 2_000, 1), 1);
+    assert_eq!(places_at_once(0, 0, 7), 7);
 }
