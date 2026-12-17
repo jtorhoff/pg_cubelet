@@ -586,8 +586,162 @@ fn check_rows(
     }
 }
 
+/// What every build phase reads, resolved by [`build_index`], the
+/// only place that builds one: the relations behind `heap`, `index`
+/// and `index_info` stay open and locked for as long as it lives.
+struct BuildCtx<'a> {
+    heap: pg_sys::Relation,
+    index: pg_sys::Relation,
+    index_info: *mut pg_sys::IndexInfo,
+    idx: Index<'a>,
+    heap_id: pg_sys::Oid,
+    owner: pg_sys::Oid,
+    heap_attnum: i16,
+    dim: u32,
+    /// `dim`, as a length.
+    dim_n: usize,
+    /// The column is `halfvec`.
+    half: bool,
+    metric: Metric,
+    opts: &'a Options,
+    rebuild: bool,
+    memory: u64,
+    seed: u64,
+    /// Worker threads for k-means and the assign/encode pass
+    /// (`options::build_parallelism`).
+    parallelism: usize,
+    batch_rows: usize,
+    code_bytes: usize,
+    /// The filter column's kind and heap attribute, if any.
+    filter: Option<(FilterKind, i16)>,
+}
+
+impl BuildCtx<'_> {
+    fn has_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// The filter's kind for the heap scan. A NULL vector is
+    /// skipped: nothing to score it against. A NULL filter value is
+    /// indexed (unfiltered scans return the row) and never matches
+    /// (`fnull`).
+    fn scan_filter(&self) -> Option<FilterKind> {
+        self.filter.map(|(kind, _)| kind)
+    }
+
+    /// The filter's kind and heap attribute, as the metapage
+    /// stores them.
+    fn meta_filter(&self) -> (FilterKind, i16) {
+        self.filter.unwrap_or((FilterKind::None, 0))
+    }
+
+    /// Scans the heap.
+    fn scan(
+        &self,
+        range: ScanRange,
+        each: &mut dyn FnMut(IndexRow<'_>, bool),
+    ) {
+        // SAFETY: the relations are open and locked (`BuildCtx`).
+        unsafe {
+            super::heap::build_scan(
+                self.heap,
+                self.index,
+                self.index_info,
+                self.scan_filter(),
+                self.half,
+                range,
+                each,
+            );
+        }
+    }
+
+    fn read(
+        &self,
+        row: &IndexRow<'_>,
+        alive: bool,
+    ) -> Option<(BatchRow, Vec<f32>)> {
+        read_row(row, alive, self.scan_filter())
+    }
+
+    /// Scans the heap's `chosen` blocks, run by run.
+    fn scan_chosen(
+        &self,
+        chosen: &[u32],
+        each: &mut dyn FnMut(IndexRow<'_>, bool),
+    ) {
+        for (i, (start, count)) in
+            runs(chosen).into_iter().enumerate()
+        {
+            let first = i == 0;
+            self.scan(
+                ScanRange::Blocks {
+                    start,
+                    count,
+                    first,
+                },
+                each,
+            );
+            check_for_interrupts();
+        }
+    }
+}
+
+/// What the count phase found.
+struct Counted {
+    count: Count,
+    /// The random blocks it read, or `None` for every block.
+    chosen: Option<Vec<u32>>,
+    /// The table's rows with a vector, and the live ones.
+    rows: u64,
+    live: u64,
+}
+
+/// Whether and how the build calibrates.
+struct Plan {
+    /// Flat by the counts; [`train`] can still find it flat, if the
+    /// table lost its rows.
+    planned_flat: bool,
+    calibrating: bool,
+    drawn: Option<Drawn>,
+    queries_source: QueriesSource,
+}
+
+/// What [`train`] left for the later phases.
+struct Trained {
+    /// A flat index gets one zero centroid.
+    km: KMeans,
+    /// The rows the sampler kept for calibration.
+    found: Vec<(calibrate::Tid, Vec<f32>)>,
+    /// Planned flat, or the counted rows were gone by the sample.
+    is_flat: bool,
+}
+
+/// What the assign/encode pass left for the write.
+struct Encoded {
+    records: Records,
+    values: Option<Values>,
+    counts: Vec<u32>,
+    nulls: u32,
+    total: u64,
+}
+
+/// What the write left: for calibration, and the row total for
+/// `build_index`'s result.
+struct Written {
+    meta: MetaPage,
+    heads: Vec<u32>,
+    /// Each list's page count.
+    pages: Vec<u32>,
+    counts: Vec<u32>,
+    total: u64,
+}
+
 /// The `ambuild` body (module docs). Returns `(heap_tuples,
 /// index_tuples)` for `IndexBuildResult`.
+///
+/// # Safety
+/// `heap`, `index` and `index_info` are what `ambuild` was handed:
+/// open and locked for the call.
 // one arg per ambuild-resolved build input
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn build_index(
@@ -603,9 +757,91 @@ pub(crate) unsafe fn build_index(
 ) -> (f64, f64) {
     // SAFETY: `ambuild` holds the new index open and locked.
     let idx = unsafe { Index::from_raw(index) };
-    // At every size, and before the heap scan: a table that builds
-    // flat today becomes clustered at a later REINDEX, which would
-    // fail then instead of now (`pages::max_centroid_dimension`).
+    check_dimension(dim);
+    // SAFETY: what `ambuild` was handed.
+    let rebuild = unsafe { is_rebuild(idx, index_info) };
+    // SAFETY: `ambuild` holds the table open.
+    let (heap_id, owner) =
+        unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
+    let dim_n = dim as usize;
+    let memory =
+        build_memory(crate::pg::maintenance_work_mem_bytes());
+    let ctx = BuildCtx {
+        heap,
+        index,
+        index_info,
+        idx,
+        heap_id,
+        owner,
+        heap_attnum,
+        dim,
+        dim_n,
+        half,
+        metric,
+        opts,
+        rebuild,
+        memory,
+        seed: if opts.seed == 0 {
+            derive_seed(idx.oid())
+        } else {
+            opts.seed as u64
+        },
+        parallelism: crate::engine::options::build_parallelism(),
+        batch_rows: batch_rows(dim_n, memory),
+        code_bytes: pages::code_bytes(dim_n),
+        filter: filter.as_ref().map(|f| (f.kind, f.heap_attnum)),
+    };
+    let mut phases = Phases::start();
+
+    let (counted, held) = count_rows(&ctx, &mut phases);
+    let plan = plan_calibration(&ctx, &counted);
+    let trained =
+        train(&ctx, &counted, &plan, held.as_ref(), &mut phases);
+    let queries =
+        calibration_rows(plan.drawn.as_ref(), &trained.found);
+    let calibrate_now = plan.calibrating
+        && !trained.is_flat
+        && queries.len() >= calibrate::MIN_SAMPLES;
+    let fallback = pick_fallback(
+        &ctx,
+        &counted,
+        &trained,
+        calibrate_now,
+        &queries,
+    );
+
+    let pass_queries: &[calibrate::Query] = if calibrate_now {
+        &queries
+    } else {
+        &[]
+    };
+    let (encoded, pass) =
+        encode(&ctx, &trained.km, held, pass_queries, &mut phases);
+    let written =
+        write_index(&ctx, encoded, &trained, fallback, &mut phases);
+    let total = written.total;
+    if calibrate_now {
+        calibrate_written(
+            &ctx,
+            written,
+            pass,
+            &trained.km,
+            &queries,
+            &plan,
+            &mut phases,
+        );
+    }
+    phases.report();
+
+    (total as f64, total as f64)
+}
+
+/// Raises for more dimensions than a centroid page holds. Checked
+/// whatever the table's size, and before the heap scan: a table
+/// that builds flat today becomes clustered at a later REINDEX,
+/// which would fail then instead of now
+/// (`pages::max_centroid_dimension`).
+fn check_dimension(dim: u32) {
     if pages::dir_entries_per_page(dim as usize) == 0 {
         crate::errors::limit(format!(
             "pg_cubelet: an index supports at most {} dimensions (a \
@@ -616,19 +852,27 @@ pub(crate) unsafe fn build_index(
         .hint("reduce the dimension")
         .raise();
     }
+}
 
-    let (rotation_rounds, bq_bits, code_bits) =
-        metapage::native_codec(dim);
-
-    // REINDEX, VACUUM FULL, CLUSTER and TRUNCATE rebuild through
-    // `reindex_index`, which marks the index; CREATE INDEX does not
-    // (nor ALTER TABLE .. TYPE, nor TRUNCATE of a table created in
-    // the same transaction). REINDEX CONCURRENTLY builds an
-    // unmarked copy, so a concurrent build that does not report
-    // itself as CREATE INDEX CONCURRENTLY is a rebuild. With
-    // `track_activities` off nothing is reported: the safe side,
-    // as a rebuild's WARNING redacts what a non-owner sees.
-    // SAFETY: what `ambuild` was handed.
+/// Whether this build is a rebuild. A concurrent one also notes
+/// the copy it replaces (`maintain::note_concurrent_copy`).
+///
+/// REINDEX, VACUUM FULL, CLUSTER and TRUNCATE rebuild through
+/// `reindex_index`, which marks the index; CREATE INDEX does not
+/// (nor ALTER TABLE .. TYPE, nor TRUNCATE of a table created in
+/// the same transaction). REINDEX CONCURRENTLY builds an
+/// unmarked copy, so a concurrent build that does not report
+/// itself as CREATE INDEX CONCURRENTLY is a rebuild. With
+/// `track_activities` off nothing is reported: the safe side,
+/// as a rebuild's WARNING redacts what a non-owner sees.
+///
+/// # Safety
+/// `index_info` is what `ambuild` was handed, for the call.
+unsafe fn is_rebuild(
+    idx: Index,
+    index_info: *mut pg_sys::IndexInfo,
+) -> bool {
+    // SAFETY: the caller's.
     let concurrent = unsafe { (*index_info).ii_Concurrent };
     let rebuild = crate::pg::reindex_is_processing(idx.oid())
         || (concurrent
@@ -638,69 +882,35 @@ pub(crate) unsafe fn build_index(
         // to this copy (`maintain::carry`).
         crate::maintain::note_concurrent_copy(idx.oid());
     }
-    // SAFETY: `ambuild` holds the table open.
-    let (heap_id, owner) =
-        unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
+    rebuild
+}
 
-    let dim_n = dim as usize;
-    let memory =
-        build_memory(crate::pg::maintenance_work_mem_bytes());
-    let seed = if opts.seed == 0 {
-        derive_seed(idx.oid())
-    } else {
-        opts.seed as u64
-    };
-    // Worker threads for k-means and the assign/encode pass
-    // (`options::build_parallelism`).
-    let parallelism = crate::engine::options::build_parallelism();
-    let batch_rows = batch_rows(dim_n, memory);
-    let code_bytes = pages::code_bytes(dim_n);
-    let has_filter = filter.is_some();
-    // A NULL vector is skipped: nothing to score it against. A NULL
-    // filter value is indexed (unfiltered scans return the row) and
-    // never matches (`fnull`).
-    let filter_kind = filter.as_ref().map(|f| f.kind);
-    let scan =
-        |range: ScanRange,
-         each: &mut dyn FnMut(IndexRow<'_>, bool)| {
-            // SAFETY: what `ambuild` was handed.
-            unsafe {
-                super::heap::build_scan(
-                    heap,
-                    index,
-                    index_info,
-                    filter_kind,
-                    half,
-                    range,
-                    each,
-                );
-            }
-        };
-    let read = |row: &IndexRow<'_>, alive: bool| {
-        read_row(row, alive, filter_kind)
-    };
-    let mut phases = Phases::start();
-
-    // Count: rows with a vector and live rows, from every block or
-    // from random ones; a table that fits half the memory is read
-    // and held here, and never read again.
+/// The `count` phase: rows with a vector and live rows, from every
+/// block or from random ones; a table that fits half the memory is
+/// read and held, returned for the later phases, and never read
+/// again.
+fn count_rows(
+    ctx: &BuildCtx,
+    phases: &mut Phases,
+) -> (Counted, Option<HeldRows>) {
     // SAFETY: `ambuild` holds the table open and locked.
-    let table_bytes = unsafe { crate::pg::table_bytes(heap) };
+    let table_bytes = unsafe { crate::pg::table_bytes(ctx.heap) };
     // SAFETY: as above.
-    let blocks = unsafe { crate::pg::heap_blocks(heap) };
-    let hold = !never_hold() && holds(table_bytes, half, memory);
+    let blocks = unsafe { crate::pg::heap_blocks(ctx.heap) };
+    let hold =
+        !never_hold() && holds(table_bytes, ctx.half, ctx.memory);
     let mut draw = test_count_blocks()
         .or(test_first_draw())
         .or(first_draw(hold, blocks));
-    let (count, count_blocks, held, rows, live) = loop {
+    let (counted, held) = loop {
         let chosen = draw
             .filter(|&n| n < blocks)
-            .map(|n| draw_blocks(blocks, n, seed));
+            .map(|n| draw_blocks(blocks, n, ctx.seed));
         let mut count = Count::default();
         // Rows of some blocks are no table to build from.
         let mut held = (hold && chosen.is_none()).then(|| {
-            let limit = test_hold_limit().unwrap_or(memory / 2);
-            HeldRows::new(dim_n, batch_rows, limit)
+            let limit = test_hold_limit().unwrap_or(ctx.memory / 2);
+            HeldRows::new(ctx.dim_n, ctx.batch_rows, limit)
         });
         // A held table is not read again.
         let progress = held.is_some();
@@ -714,31 +924,19 @@ pub(crate) unsafe fn build_index(
                 phases.sample();
             }
             if let Some(rows) = held.as_mut() {
-                let (entry, vector) =
-                    read(&row, alive).expect("a row with a vector");
+                let (entry, vector) = ctx
+                    .read(&row, alive)
+                    .expect("a row with a vector");
                 if !rows.push(entry, &vector) {
                     held = None;
                 }
             }
         };
         match &chosen {
-            None => scan(ScanRange::InOrder { progress }, &mut each),
-            Some(chosen) => {
-                for (i, (start, count)) in
-                    runs(chosen).into_iter().enumerate()
-                {
-                    let first = i == 0;
-                    scan(
-                        ScanRange::Blocks {
-                            start,
-                            count,
-                            first,
-                        },
-                        &mut each,
-                    );
-                    check_for_interrupts();
-                }
+            None => {
+                ctx.scan(ScanRange::InOrder { progress }, &mut each)
             }
+            Some(chosen) => ctx.scan_chosen(chosen, &mut each),
         }
         let read_blocks =
             chosen.as_ref().map_or(blocks, |c| c.len() as u32);
@@ -749,20 +947,29 @@ pub(crate) unsafe fn build_index(
                     n,
                     blocks,
                     (rows, live, count.live_seen),
-                    opts.small_n_threshold,
+                    ctx.opts.small_n_threshold,
                 )
             }
             _ => None,
         };
-        match next {
-            Some(more) => draw = more,
-            None => break (count, chosen, held, rows, live),
+        if let Some(more) = next {
+            draw = more;
+            continue;
         }
+        break (
+            Counted {
+                count,
+                chosen,
+                rows,
+                live,
+            },
+            held,
+        );
     };
     phases.end("count");
     debug1!(
         "pg_cubelet: build count read {} of {blocks} blocks",
-        count_blocks.as_ref().map_or(blocks, |c| c.len() as u32)
+        counted.chosen.as_ref().map_or(blocks, |c| c.len() as u32)
     );
     match &held {
         Some(rows) => debug1!(
@@ -772,20 +979,29 @@ pub(crate) unsafe fn build_index(
         None => debug1!("pg_cubelet: build streams the table's rows"),
     }
 
-    let counted = if count_blocks.is_none() {
+    let kind = if counted.chosen.is_none() {
         RowCount::Exact
     } else {
         RowCount::Estimate
     };
-    check_rows(rows, counted);
+    check_rows(counted.rows, kind);
+    (counted, held)
+}
+
+/// Plans flat or clustered, and whether to calibrate; [`train`] can
+/// still find the index flat. Says when `calibration_queries` goes
+/// unused. Draws its sample before k-means, so a table of queries
+/// that cannot be used fails a CREATE INDEX early.
+fn plan_calibration(
+    ctx: &BuildCtx,
+    counted: &Counted,
+) -> Plan {
+    let opts = ctx.opts;
+    let (rows, live) = (counted.rows, counted.live);
     let is_flat = rows == 0
         || rows < u64::from(opts.small_n_threshold)
         || live == 0;
-    let (filter_kind, filter_heap_attnum) = match &filter {
-        Some(f) => (f.kind, f.heap_attnum),
-        None => (FilterKind::None, 0),
-    };
-    if is_flat && opts.calibration_queries.is_some() && !rebuild {
+    if is_flat && opts.calibration_queries.is_some() && !ctx.rebuild {
         let why = if rows > 0 && live == 0 {
             format!("none of the table's {rows} rows is live")
         } else {
@@ -800,10 +1016,10 @@ pub(crate) unsafe fn build_index(
         );
     }
     let calibrating = !is_flat && live >= calibrate::MIN_ROWS as u64;
-    // Before k-means, so a table of queries that cannot be used fails
-    // a CREATE INDEX early.
     let (drawn, queries_source) = if !calibrating {
-        if !is_flat && opts.calibration_queries.is_some() && !rebuild
+        if !is_flat
+            && opts.calibration_queries.is_some()
+            && !ctx.rebuild
         {
             notice!(
                 "pg_cubelet: calibration_queries is not used: \
@@ -816,160 +1032,177 @@ pub(crate) unsafe fn build_index(
     } else {
         let draw = calibration_queries::draw(
             opts.calibration_queries.as_deref(),
-            heap_id,
-            owner,
-            heap_attnum,
-            dim,
-            seed,
+            ctx.heap_id,
+            ctx.owner,
+            ctx.heap_attnum,
+            ctx.dim,
+            ctx.seed,
             calibrate::query_sample_size(live as usize),
-            rebuild,
+            ctx.rebuild,
         );
         let source = draw.source();
         (draw.into_drawn(), source)
     };
+    Plan {
+        planned_flat: is_flat,
+        calibrating,
+        drawn,
+        queries_source,
+    }
+}
 
-    // Sample, then k-means.
-    let mut is_flat = is_flat;
-    let mut found: Vec<(calibrate::Tid, Vec<f32>)> = Vec::new();
-    let km = if is_flat {
-        None
+/// Sample, then k-means. A flat index, planned so or because the
+/// counted rows were gone by the sample, gets one zero centroid.
+fn train(
+    ctx: &BuildCtx,
+    counted: &Counted,
+    plan: &Plan,
+    held: Option<&HeldRows>,
+    phases: &mut Phases,
+) -> Trained {
+    let (km, found) = if plan.planned_flat {
+        (None, Vec::new())
     } else {
-        let n_lists = if opts.n_lists == 0 {
-            kmeans::default_n_lists(rows as usize)
-        } else {
-            opts.n_lists
-        };
-        let held_as = Held::native(half);
-        let seen = count.live_seen as usize;
-        let want = kmeans::sample_size(
-            seen,
+        sample_and_train(ctx, counted, plan, held, phases)
+    };
+    let is_flat = km.is_none();
+    let km = km.unwrap_or_else(|| KMeans {
+        centroids: vec![vec![0.0; ctx.dim_n]],
+    });
+    Trained { km, found, is_flat }
+}
+
+/// The clustered half of [`train`]: `None` for the centroids if the
+/// table lost every row.
+fn sample_and_train(
+    ctx: &BuildCtx,
+    counted: &Counted,
+    plan: &Plan,
+    held: Option<&HeldRows>,
+    phases: &mut Phases,
+) -> (Option<KMeans>, Vec<(calibrate::Tid, Vec<f32>)>) {
+    let dim_n = ctx.dim_n;
+    let live = counted.live as usize;
+    let n_lists = if ctx.opts.n_lists == 0 {
+        kmeans::default_n_lists(counted.rows as usize)
+    } else {
+        ctx.opts.n_lists
+    };
+    let held_as = Held::native(ctx.half);
+    let seen = counted.count.live_seen as usize;
+    let want = kmeans::sample_size(
+        seen,
+        n_lists,
+        dim_n,
+        held_as.component_bytes(),
+        ctx.memory,
+    );
+    let full = seen.min(MAX_SAMPLE_SIZE);
+    if want < full {
+        report_small_sample(
+            want,
+            full,
+            ctx.memory,
             n_lists,
             dim_n,
             held_as.component_bytes(),
-            memory,
+            ctx.idx,
         );
-        let full = seen.min(MAX_SAMPLE_SIZE);
-        if want < full {
-            report_small_sample(
-                want,
-                full,
-                memory,
-                n_lists,
-                dim_n,
-                held_as.component_bytes(),
-                idx,
-            );
-        }
-        let (places, rng) = kmeans::draw_sample(seen, want, seed);
-        let query_rows = if calibrating && drawn.is_none() {
-            let n = calibrate::sample_size(live as usize).min(seen);
-            calibrate::sample_rows(seen, n, seed)
-        } else {
-            Vec::new()
-        };
-        let mut sampler =
-            Sampler::new(places, query_rows, held_as, dim_n);
-        let keep = test_keep_rows().unwrap_or(usize::MAX);
-        let mut offered = 0usize;
-        match &held {
-            Some(held) => {
-                for batch in held.batches() {
-                    for (row, v) in
-                        batch.rows().iter().zip(batch.vectors())
-                    {
-                        if row.alive && offered < keep {
-                            offered += 1;
-                            sampler.offer(row.tid, || v.to_vec());
-                        }
-                    }
-                }
-            }
-            None => {
-                let mut each = |row: IndexRow<'_>, alive: bool| {
-                    if offered >= keep || !alive || !row.has_vector()
-                    {
-                        return;
-                    }
-                    offered += 1;
-                    if offered.is_multiple_of(SCAN_SAMPLE_ROWS) {
-                        phases.sample();
-                    }
-                    let tid = pgrx::itemptr::item_pointer_get_both(
-                        row.tid(),
-                    );
-                    sampler.offer(tid, || {
-                        read(&row, true)
-                            .expect("a row with a vector")
-                            .1
-                    });
-                };
-                match &count_blocks {
-                    None => scan(
-                        ScanRange::InOrder { progress: false },
-                        &mut each,
-                    ),
-                    Some(chosen) => {
-                        for (i, (start, count)) in
-                            runs(chosen).into_iter().enumerate()
-                        {
-                            let first = i == 0;
-                            scan(
-                                ScanRange::Blocks {
-                                    start,
-                                    count,
-                                    first,
-                                },
-                                &mut each,
-                            );
-                            check_for_interrupts();
-                        }
-                    }
-                }
-            }
-        }
-        let (sample, rows_found) = sampler.finish();
-        found = rows_found;
-        phases.end("sample");
-        if sample.rows() == 0 {
-            // A concurrent build's table lost every row.
-            let lost = if drawn.is_some() {
-                ", and calibration_queries is not used"
-            } else {
-                ""
-            };
-            report_fallback(
-                format!(
-                    "pg_cubelet: the index is flat: the {seen} live \
-                     rows counted were gone when the build sampled \
-                     them{lost}"
-                ),
-                format!(
-                    "once the table has its rows: {}",
-                    Rebuild::of(idx).reindex()
-                ),
-            );
-            is_flat = true;
-            None
-        } else {
-            let km = KMeans::train_sample(
-                &sample,
-                dim_n,
-                n_lists,
-                metric,
-                rng,
-                parallelism,
-            );
-            drop(sample);
-            phases.end("kmeans");
-            Some(km)
-        }
+    }
+    let (places, rng) = kmeans::draw_sample(seen, want, ctx.seed);
+    let query_rows = if plan.calibrating && plan.drawn.is_none() {
+        let n = calibrate::sample_size(live).min(seen);
+        calibrate::sample_rows(seen, n, ctx.seed)
+    } else {
+        Vec::new()
     };
-    let km = km.unwrap_or_else(|| KMeans {
-        centroids: vec![vec![0.0; dim_n]],
-    });
-    let n_lists = km.centroids.len();
+    let mut sampler =
+        Sampler::new(places, query_rows, held_as, dim_n);
+    fill_sampler(ctx, counted, held, &mut sampler, phases);
+    let (sample, found) = sampler.finish();
+    phases.end("sample");
+    if sample.rows() == 0 {
+        // A concurrent build's table lost every row.
+        let lost = if plan.drawn.is_some() {
+            ", and calibration_queries is not used"
+        } else {
+            ""
+        };
+        report_fallback(
+            format!(
+                "pg_cubelet: the index is flat: the {seen} live \
+                 rows counted were gone when the build sampled \
+                 them{lost}"
+            ),
+            format!(
+                "once the table has its rows: {}",
+                Rebuild::of(ctx.idx).reindex()
+            ),
+        );
+        return (None, found);
+    }
+    let km = KMeans::train_sample(
+        &sample,
+        dim_n,
+        n_lists,
+        ctx.metric,
+        rng,
+        ctx.parallelism,
+    );
+    drop(sample);
+    phases.end("kmeans");
+    (Some(km), found)
+}
 
-    let queries: Vec<calibrate::Query> = match &drawn {
+/// Offers the live rows to `sampler`, from the held table or a
+/// second read of the counted blocks.
+fn fill_sampler(
+    ctx: &BuildCtx,
+    counted: &Counted,
+    held: Option<&HeldRows>,
+    sampler: &mut Sampler,
+    phases: &Phases,
+) {
+    let keep = test_keep_rows().unwrap_or(usize::MAX);
+    let mut offered = 0usize;
+    if let Some(held) = held {
+        for batch in held.batches() {
+            for (row, v) in batch.rows().iter().zip(batch.vectors()) {
+                if row.alive && offered < keep {
+                    offered += 1;
+                    sampler.offer(row.tid, || v.to_vec());
+                }
+            }
+        }
+        return;
+    }
+    let mut each = |row: IndexRow<'_>, alive: bool| {
+        if offered >= keep || !alive || !row.has_vector() {
+            return;
+        }
+        offered += 1;
+        if offered.is_multiple_of(SCAN_SAMPLE_ROWS) {
+            phases.sample();
+        }
+        let tid = pgrx::itemptr::item_pointer_get_both(row.tid());
+        sampler.offer(tid, || {
+            ctx.read(&row, true).expect("a row with a vector").1
+        });
+    };
+    match &counted.chosen {
+        None => ctx
+            .scan(ScanRange::InOrder { progress: false }, &mut each),
+        Some(chosen) => ctx.scan_chosen(chosen, &mut each),
+    }
+}
+
+/// The queries calibration runs: the drawn table's, else the rows
+/// the sampler kept (each leaves itself out).
+fn calibration_rows<'a>(
+    drawn: Option<&'a Drawn>,
+    found: &'a [(calibrate::Tid, Vec<f32>)],
+) -> Vec<calibrate::Query<'a>> {
+    match drawn {
         Some(drawn) => {
             let vectors: Vec<&[f32]> =
                 drawn.vectors().iter().map(Vec::as_slice).collect();
@@ -982,61 +1215,83 @@ pub(crate) unsafe fn build_index(
                 leave_out: Some(*tid),
             })
             .collect(),
-    };
-    let calibrate_now = calibrating
-        && !is_flat
-        && queries.len() >= calibrate::MIN_SAMPLES;
-    let fallback = if !is_flat
-        && rows >= calibrate::MIN_ROWS as u64
-        && !calibrate_now
-    {
-        // SAFETY: plain backend state.
-        let block = unsafe { pg_sys::IsTransactionBlock() };
-        let hint = vacuum_hint(
-            block,
-            &idx.table_sql_name(),
-            &Rebuild::of(idx).reindex(),
-        );
-        // `calibration_queries::draw` refuses fewer than
-        // `MIN_SAMPLES`: only row queries fall short.
-        let message = if live < calibrate::MIN_ROWS as u64 {
-            format!(
-                "pg_cubelet: not calibrated: {live} of the table's \
-                 {rows} rows are live, {} needed; the rest are dead \
-                 (updated or deleted, not yet vacuumed), and the \
-                 index takes the uncalibrated defaults",
-                calibrate::MIN_ROWS
-            )
-        } else {
-            format!(
-                "pg_cubelet: not calibrated: {} of {} sample rows \
-                 were still live when the build read them, {} \
-                 needed, and the index takes the uncalibrated \
-                 defaults",
-                queries.len(),
-                calibrate::sample_size(live as usize),
-                calibrate::MIN_SAMPLES
-            )
-        };
-        report_fallback(message, hint);
-        Fallback::TooFewLive
-    } else {
-        Fallback::None
-    };
+    }
+}
 
-    // Scan: assign and encode every row, live rows into the exact
-    // pass, every record into the sort.
-    let rotation = Rotation::new(seed, dim_n);
-    let pass_queries: &[calibrate::Query] = if calibrate_now {
-        &queries
+/// Says why a clustered index of enough rows goes uncalibrated, if
+/// it does.
+fn pick_fallback(
+    ctx: &BuildCtx,
+    counted: &Counted,
+    trained: &Trained,
+    calibrate_now: bool,
+    queries: &[calibrate::Query],
+) -> Fallback {
+    let (rows, live) = (counted.rows, counted.live);
+    if trained.is_flat
+        || rows < calibrate::MIN_ROWS as u64
+        || calibrate_now
+    {
+        return Fallback::None;
+    }
+    // SAFETY: plain backend state.
+    let block = unsafe { pg_sys::IsTransactionBlock() };
+    let hint = vacuum_hint(
+        block,
+        &ctx.idx.table_sql_name(),
+        &Rebuild::of(ctx.idx).reindex(),
+    );
+    // `calibration_queries::draw` refuses fewer than `MIN_SAMPLES`:
+    // only row queries fall short.
+    let message = if live < calibrate::MIN_ROWS as u64 {
+        format!(
+            "pg_cubelet: not calibrated: {live} of the table's \
+             {rows} rows are live, {} needed; the rest are dead \
+             (updated or deleted, not yet vacuumed), and the \
+             index takes the uncalibrated defaults",
+            calibrate::MIN_ROWS
+        )
     } else {
-        &[]
+        format!(
+            "pg_cubelet: not calibrated: {} of {} sample rows \
+             were still live when the build read them, {} \
+             needed, and the index takes the uncalibrated \
+             defaults",
+            queries.len(),
+            calibrate::sample_size(live as usize),
+            calibrate::MIN_SAMPLES
+        )
     };
+    report_fallback(message, hint);
+    Fallback::TooFewLive
+}
+
+/// The `scan` phase: assigns and encodes every row, live rows into
+/// the exact pass, every record into the sort.
+fn encode<'q>(
+    ctx: &BuildCtx,
+    km: &KMeans,
+    held: Option<HeldRows>,
+    pass_queries: &'q [calibrate::Query<'q>],
+    phases: &mut Phases,
+) -> (Encoded, calibrate::ExactPass<'q>) {
+    let (dim_n, code_bytes, has_filter) =
+        (ctx.dim_n, ctx.code_bytes, ctx.has_filter());
+    let (metric, parallelism) = (ctx.metric, ctx.parallelism);
+    let n_lists = km.centroids.len();
+    // Only a calibrating build is handed queries.
+    let calibrating = !pass_queries.is_empty();
+    let rotation = Rotation::new(ctx.seed, dim_n);
     let mut pass =
         calibrate::ExactPass::new(metric, pass_queries, parallelism);
     let held_bytes = held.as_ref().map_or(0, HeldRows::bytes);
     let (records_memory, values_memory) = sort_memory(
-        memory, held_bytes, batch_rows, dim_n, n_lists, code_bytes,
+        ctx.memory,
+        held_bytes,
+        ctx.batch_rows,
+        dim_n,
+        n_lists,
+        code_bytes,
         has_filter,
     );
     let mut records = Records::new(
@@ -1059,12 +1314,12 @@ pub(crate) unsafe fn build_index(
         let vectors = batch.vectors();
         let a = assign_rows_parallel(
             &vectors,
-            &km,
+            km,
             &rotation,
             metric,
             parallelism,
         );
-        if calibrate_now {
+        if calibrating {
             let (mut live_vectors, mut live_rows) =
                 (Vec::new(), Vec::new());
             for (i, row) in batch.rows().iter().enumerate() {
@@ -1117,9 +1372,10 @@ pub(crate) unsafe fn build_index(
             }
         }
         None => {
+            let batch_rows = ctx.batch_rows;
             let mut batch = Batch::with_capacity(dim_n, batch_rows);
-            scan(ScanRange::Table, &mut |row, alive| {
-                if let Some((entry, vector)) = read(&row, alive) {
+            ctx.scan(ScanRange::Table, &mut |row, alive| {
+                if let Some((entry, vector)) = ctx.read(&row, alive) {
                     batch.push(entry, &vector);
                     if batch.len() >= batch_rows {
                         process(&batch);
@@ -1132,9 +1388,68 @@ pub(crate) unsafe fn build_index(
     }
     drop(held);
     phases.end("scan");
+    (
+        Encoded {
+            records,
+            values,
+            counts,
+            nulls,
+            total,
+        },
+        pass,
+    )
+}
 
-    // Write: the metapage (uncalibrated), the stats page, the
-    // directory, then each list's pages in sort order.
+/// Returns each list's head block (`INVALID_BLOCK` if it has no
+/// page) and page count, laid out in list order from block
+/// `first`. A flat index's one chain has a head even when empty.
+fn layout_lists(
+    counts: &[u32],
+    code_bytes: usize,
+    has_filter: bool,
+    is_flat: bool,
+    first: u32,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut heads = vec![INVALID_BLOCK; counts.len()];
+    let mut lengths = vec![0u32; counts.len()];
+    let mut next_block = first;
+    let min_pages = is_flat as usize;
+    for (i, &count) in counts.iter().enumerate() {
+        let page_count = pages::list_page_count(
+            count as usize,
+            code_bytes,
+            has_filter,
+        )
+        .max(min_pages) as u32;
+        if page_count > 0 {
+            heads[i] = next_block;
+            lengths[i] = page_count;
+            next_block += page_count;
+        }
+    }
+    (heads, lengths)
+}
+
+/// The `write` phase: the metapage (uncalibrated), the stats page,
+/// the directory, then each list's pages in sort order.
+fn write_index(
+    ctx: &BuildCtx,
+    encoded: Encoded,
+    trained: &Trained,
+    fallback: Fallback,
+    phases: &mut Phases,
+) -> Written {
+    let Encoded {
+        mut records,
+        values,
+        counts,
+        nulls,
+        total,
+    } = encoded;
+    let (idx, dim_n) = (ctx.idx, ctx.dim_n);
+    let (code_bytes, has_filter) = (ctx.code_bytes, ctx.has_filter());
+    let (km, is_flat) = (&trained.km, trained.is_flat);
+    let n_lists = km.centroids.len();
     records.finish();
     match records.on_disk() {
         Some(kb) => debug1!(
@@ -1151,30 +1466,23 @@ pub(crate) unsafe fn build_index(
     let stats_pages = has_filter as usize;
     let dir_start = 1 + stats_pages as u32;
     let d_pages = pages::dir_page_count(n_lists, dim_n);
-    let mut list_heads = vec![INVALID_BLOCK; n_lists];
-    let mut list_pages = vec![0u32; n_lists];
-    let mut next_block: u32 = dir_start + d_pages as u32;
-    // A flat index's one chain has a head even when empty.
-    let min_pages = is_flat as usize;
-    for (i, &count) in counts.iter().enumerate() {
-        let pc = pages::list_page_count(
-            count as usize,
-            code_bytes,
-            has_filter,
-        )
-        .max(min_pages);
-        if pc > 0 {
-            list_heads[i] = next_block;
-            list_pages[i] = pc as u32;
-            next_block += pc as u32;
-        }
-    }
-    let mut meta = MetaPage {
-        tag: metapage::Stored::CURRENT.tag(),
-        metric,
+    let (heads, lengths) = layout_lists(
+        &counts,
+        code_bytes,
+        has_filter,
         is_flat,
-        heap_attnum,
-        dim,
+        dir_start + d_pages as u32,
+    );
+    let (rotation_rounds, bq_bits, code_bits) =
+        metapage::native_codec(ctx.dim);
+    let opts = ctx.opts;
+    let (filter_kind, filter_heap_attnum) = ctx.meta_filter();
+    let meta = MetaPage {
+        tag: metapage::Stored::CURRENT.tag(),
+        metric: ctx.metric,
+        is_flat,
+        heap_attnum: ctx.heap_attnum,
+        dim: ctx.dim,
         n_lists: n_lists as u32,
         format: metapage::FORMAT_VERSION,
         layout: metapage::LAYOUT_VERSION,
@@ -1196,7 +1504,7 @@ pub(crate) unsafe fn build_index(
             opts.target_recall as f32
         },
         total_vectors: total as u32,
-        seed,
+        seed: ctx.seed,
         centroid_dir_start: dir_start,
         filter_kind,
         filter_heap_attnum,
@@ -1220,7 +1528,7 @@ pub(crate) unsafe fn build_index(
         idx,
         dim_n,
         &km.centroids,
-        &list_heads,
+        &heads,
         &counts,
         d_pages,
         dir_start,
@@ -1228,72 +1536,91 @@ pub(crate) unsafe fn build_index(
     write_lists(
         idx,
         &mut records,
-        &list_heads,
+        &heads,
         &counts,
         code_bytes,
         has_filter,
-        &list_pages,
+        &lengths,
     );
     drop(records);
     phases.end("write");
-
-    // Calibrate on the written lists, then write the metapage
-    // again.
-    if calibrate_now {
-        let started = std::time::Instant::now();
-        let written = WrittenLists {
-            index: idx,
-            heads: &list_heads,
-            pages: list_pages,
-        };
-        let built = calibrate::Built {
-            metric,
-            seed,
-            kernel: super::scan::kernel_for_scan(),
-            dim: dim_n,
-            has_filter,
-            centroids: &km.centroids,
-            counts: &counts,
-            pages: &written,
-        };
-        let pinned_pool = (opts.rescore_multiplier > 0)
-            .then(|| opts.rescore_multiplier * ASSUMED_TOP_K as u32);
-        let settings = calibrate::Settings {
-            target: opts.target_recall,
-            pinned_pool,
-            workers: parallelism,
-        };
-        let interrupt = || {
-            check_for_interrupts();
-            phases.sample();
-        };
-        let outcome = calibrate::calibrate(
-            &built,
-            &settings,
-            &queries,
-            pass.finish(),
-            &interrupt,
-        );
-        report_calibration(
-            &outcome,
-            opts,
-            n_lists,
-            drawn.as_ref(),
-            pinned_pool.is_some(),
-            started.elapsed().as_secs_f64(),
-        );
-        meta.calib_nprobe = outcome.nprobe;
-        meta.calib_pool = outcome.pool;
-        meta.calib_samples = outcome.samples;
-        meta.calib_reached = outcome.reached;
-        meta.calib_recall = outcome.recall as f32;
-        meta.calib_queries = queries_source;
-        metapage::rewrite(idx, &meta);
-        phases.end("calibrate");
+    Written {
+        meta,
+        heads,
+        pages: lengths,
+        counts,
+        total,
     }
-    phases.report();
+}
 
-    (total as f64, total as f64)
+/// Calibrate on the written lists, then write the metapage again.
+fn calibrate_written(
+    ctx: &BuildCtx,
+    written: Written,
+    pass: calibrate::ExactPass,
+    km: &KMeans,
+    queries: &[calibrate::Query],
+    plan: &Plan,
+    phases: &mut Phases,
+) {
+    let Written {
+        mut meta,
+        heads,
+        pages,
+        counts,
+        ..
+    } = written;
+    let opts = ctx.opts;
+    let started = std::time::Instant::now();
+    let lists = WrittenLists {
+        index: ctx.idx,
+        heads: &heads,
+        pages,
+    };
+    let built = calibrate::Built {
+        metric: ctx.metric,
+        seed: ctx.seed,
+        kernel: super::scan::kernel_for_scan(),
+        dim: ctx.dim_n,
+        has_filter: ctx.has_filter(),
+        centroids: &km.centroids,
+        counts: &counts,
+        pages: &lists,
+    };
+    let pinned_pool = (opts.rescore_multiplier > 0)
+        .then(|| opts.rescore_multiplier * ASSUMED_TOP_K as u32);
+    let settings = calibrate::Settings {
+        target: opts.target_recall,
+        pinned_pool,
+        workers: ctx.parallelism,
+    };
+    let interrupt = || {
+        check_for_interrupts();
+        phases.sample();
+    };
+    let outcome = calibrate::calibrate(
+        &built,
+        &settings,
+        queries,
+        pass.finish(),
+        &interrupt,
+    );
+    report_calibration(
+        &outcome,
+        opts,
+        km.centroids.len(),
+        plan.drawn.as_ref(),
+        pinned_pool.is_some(),
+        started.elapsed().as_secs_f64(),
+    );
+    meta.calib_nprobe = outcome.nprobe;
+    meta.calib_pool = outcome.pool;
+    meta.calib_samples = outcome.samples;
+    meta.calib_reached = outcome.reached;
+    meta.calib_recall = outcome.recall as f32;
+    meta.calib_queries = plan.queries_source;
+    metapage::rewrite(ctx.idx, &meta);
+    phases.end("calibrate");
 }
 
 /// Says that k-means trained on fewer rows than the full sample, to
