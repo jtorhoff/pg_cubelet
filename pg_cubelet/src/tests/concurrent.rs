@@ -555,8 +555,8 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         assert_eq!(indexes(), (0, 1), "the index, invalid");
         // A plain REINDEX of it is rebuilt the same way.
         tear(2);
-        let hint = refused(&format!("REINDEX INDEX {index}"));
-        assert_eq!(hint, format!("REINDEX INDEX public.{index}"));
+        let plain = refused(&format!("REINDEX INDEX {index}"));
+        assert_eq!(plain, format!("REINDEX INDEX public.{index}"));
         assert_eq!(indexes(), (0, 1), "the index, still invalid");
         // No list page: the hint's own statement works.
         tear(0);
