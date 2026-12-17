@@ -161,7 +161,8 @@ pub(crate) fn schedule_maintenance(
     idx: PgRelation,
     drift_threshold: f64,
 ) {
-    // Any pg_cubelet index this build reads.
+    // 55000 for an index this build cannot read, before the owner
+    // check.
     let _ =
         require_native_index(&idx, "cubelet.schedule_maintenance");
     require_table_owner(&idx, "cubelet.schedule_maintenance");
@@ -1099,10 +1100,11 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
         .map(|r| {
             let (index_name, drift) = live_drift(r.index_relid);
             let (inserted, total, fraction) = match drift {
-                Some(drift) => {
-                    let (inserted, total, fraction) = drift.columns();
-                    (inserted, total, Some(fraction))
-                }
+                Some(drift) => (
+                    Some(drift.inserted),
+                    Some(drift.total),
+                    Some(drift.fraction),
+                ),
                 None => (None, None, None),
             };
             MaintenanceStatusRow {
@@ -1120,7 +1122,9 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
 }
 
 /// `(index_name, drift)` for `index_relid` — `drift = None` (and a
-/// `'<dropped:OID>'` name) if it no longer resolves.
+/// `'<dropped:OID>'` name) if it no longer resolves, and `None` for
+/// an index this build cannot read, so one such index leaves the
+/// other rows and its own `last_error` readable.
 fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
     let exists = Spi::get_one_with_args::<bool>(
         r#"
@@ -1143,6 +1147,9 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
         return (format!("<dropped:{index_relid}>"), None);
     };
     let index = open.index();
+    if !metapage::describe_format(metapage::peek(index)).1 {
+        return (index.name(), None);
+    }
     let meta = metapage::read(index);
 
     (index.name(), Some(compute_drift(index, &meta)))

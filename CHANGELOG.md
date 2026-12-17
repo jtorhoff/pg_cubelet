@@ -6,12 +6,13 @@ pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones
 pg_pinecone's history.
 
 - **One way to refuse an index of another format, and no `reindex_native_indexes()`.** A later format
-  keeps reading and writing every format a release wrote, as btree and GIN do, so no index goes offline at
-  an upgrade. An index of a format or page layout this build does not read (a newer release's after a
+  keeps reading and writing every format a release wrote, as btree and GIN do, so an upgrade refuses no
+  index. An index of a format or page layout this build does not read (a newer release's after a
   downgrade, or a development build's) now fails every entry point with SQLSTATE 55000 `REINDEX it`, the
-  planner included: the planner no longer walks away from it with a WARNING, `VACUUM` no longer skips it,
-  the maintenance readers no longer answer for it, and a scheduled one is no longer rebuilt as fully
-  drifted. `pinecone.reindex_native_indexes()` is not carried over: `REINDEX INDEX` such an index.
+  planner and autovacuum included, with a HINT naming its `REINDEX INDEX`: the planner no longer walks away
+  from it with a WARNING, `VACUUM` no longer skips it, `index_drift` and `index_calibration` no longer
+  answer for it, and a scheduled one is no longer rebuilt as fully drifted (`maintenance_status()` lists it
+  with NULL drift). `pinecone.reindex_native_indexes()` is not carried over: `REINDEX INDEX` such an index.
 - **`cubelet.doctor()` reports a failed index listing** in its `index_format` row (a `fail` naming the error)
   and its `calibration` row (a `warn`), where it used to report no indexes and pass; a cancel or a
   termination still ends the call.

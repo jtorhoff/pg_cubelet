@@ -173,7 +173,7 @@ SELECT pg_reload_conf();
 ```
 
 A scheduled index of a format this build does not read (a development build's, or a newer release's after a
-downgrade) fails its attempt each round until it parks; `REINDEX INDEX` it
+downgrade) fails its attempt each round until it parks; the worker does not rebuild it, so `REINDEX INDEX` it
 ([reference](reference.md#index-format-version)).
 
 **How the worker rebuilds.** By default (`cubelet.maintain_concurrently` on) the worker runs
@@ -286,7 +286,7 @@ A changed function signature or default lives in the catalog, so it takes effect
 
 **A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
 
-**An index a development build wrote with another format or page layout is offline from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and `VACUUM` fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 3): REINDEX it` (SQLSTATE 55000), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
+**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and `VACUUM` (autovacuum too) fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 3): REINDEX it` (SQLSTATE 55000), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 

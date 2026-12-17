@@ -103,7 +103,7 @@ pub(super) fn require_native_index(
     (open, meta)
 }
 
-/// [`Drift::Counted`] with `total = total_vectors + inserted` and
+/// [`Drift`] with `total = total_vectors + inserted` and
 /// `fraction = inserted / total`. Pure, for plain `#[test]`s.
 fn drift_from_counts(
     total_vectors: u32,
@@ -117,35 +117,20 @@ fn drift_from_counts(
         inserted as f64 / total as f64
     };
 
-    Drift::Counted {
+    Drift {
         inserted,
         total,
         fraction,
     }
 }
 
-/// How far inserts have moved an index from its build.
+/// How far inserts have moved an index from its build: the rows
+/// inserted since, all rows, and their ratio.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Drift {
-    Counted {
-        inserted: i64,
-        total: i64,
-        fraction: f64,
-    },
-}
-
-impl Drift {
-    /// `(inserted_since_build, total, drift_fraction)` as SQL
-    /// reports them.
-    pub(super) fn columns(self) -> (Option<i64>, Option<i64>, f64) {
-        match self {
-            Self::Counted {
-                inserted,
-                total,
-                fraction,
-            } => (Some(inserted), Some(total), fraction),
-        }
-    }
+pub(super) struct Drift {
+    pub(super) inserted: i64,
+    pub(super) total: i64,
+    pub(super) fraction: f64,
 }
 
 pub(super) fn compute_drift(
@@ -166,7 +151,7 @@ mod tests {
         total: i64,
         fraction: f64,
     ) -> Drift {
-        Drift::Counted {
+        Drift {
             inserted,
             total,
             fraction,
@@ -175,18 +160,15 @@ mod tests {
 
     #[test]
     fn drift_from_counts_build_1000_insert_300() {
-        let (Some(inserted), Some(total), drift_fraction) =
-            drift_from_counts(1000, 300).columns()
-        else {
-            panic!("counted drift has counts");
-        };
-        assert_eq!(inserted, 300);
-        assert_eq!(total, 1300);
+        let drift = drift_from_counts(1000, 300);
+        assert_eq!(drift.inserted, 300);
+        assert_eq!(drift.total, 1300);
         assert!(
-            (drift_fraction - 300.0 / 1300.0).abs() < 1e-9,
-            "drift_fraction = {drift_fraction}"
+            (drift.fraction - 300.0 / 1300.0).abs() < 1e-9,
+            "drift_fraction = {}",
+            drift.fraction
         );
-        assert!((drift_fraction - 0.230769).abs() < 1e-5);
+        assert!((drift.fraction - 0.230769).abs() < 1e-5);
     }
 
     #[test]
@@ -205,13 +187,5 @@ mod tests {
         // An index built empty and filled by inserts keeps
         // `total_vectors` 0: drift is 1.0.
         assert_eq!(drift_from_counts(0, 500), counted(500, 500, 1.0));
-    }
-
-    #[test]
-    fn drift_columns_report_the_counts() {
-        assert_eq!(
-            counted(3, 10, 0.3).columns(),
-            (Some(3), Some(10), 0.3)
-        );
     }
 }

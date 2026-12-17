@@ -85,6 +85,14 @@ fn public_objects_carry_a_comment() {
         commented >= 10,
         "{commented} commented functions in schema cubelet"
     );
+    // Gone with the degraded mode of older formats.
+    assert_eq!(
+        Spi::get_one::<bool>(
+            "SELECT to_regproc('cubelet.reindex_native_indexes') \
+             IS NULL"
+        ),
+        Ok(Some(true))
+    );
 }
 
 #[pg_test]

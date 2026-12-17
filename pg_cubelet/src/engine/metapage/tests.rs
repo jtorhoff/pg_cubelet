@@ -185,7 +185,7 @@ fn the_queries_source_rides_in_two_bits_above_the_sample_count() {
 #[test]
 fn the_defaults_are_the_calibrated_pair_the_reloption_or_the_fallback()
  {
-    let calibrated = meta(3, 128);
+    let calibrated = meta(128);
     assert!(calibrated.calibrated());
     assert_eq!(
         (calibrated.default_nprobe(), calibrated.default_pool()),
@@ -237,7 +237,7 @@ fn the_defaults_are_the_calibrated_pair_the_reloption_or_the_fallback()
 #[test]
 fn a_corrupt_calibration_is_refused_and_every_calibration_this_build_writes_passes()
  {
-    let good = meta(3, 128);
+    let good = meta(128);
     assert_eq!(untrusted_field_problem(&good), None);
     let none = MetaPage {
         calib_nprobe: 0,
@@ -274,10 +274,7 @@ fn a_corrupt_calibration_is_refused_and_every_calibration_this_build_writes_pass
     }
 }
 
-pub(super) fn meta(
-    format: u32,
-    dim: u32,
-) -> MetaPage {
+pub(super) fn meta(dim: u32) -> MetaPage {
     let (rotation_rounds, bq_bits, code_bits) = native_codec(dim);
 
     MetaPage {
@@ -286,7 +283,6 @@ pub(super) fn meta(
         heap_attnum: 1,
         dim,
         n_lists: 10,
-        format,
         rotation_rounds,
         bq_bits,
         code_bits,
@@ -313,7 +309,7 @@ pub(super) fn meta(
 #[test]
 fn a_page_of_this_format_must_carry_this_builds_codec() {
     for dim in [1, 8, 64, 65, 768, 2037] {
-        let good = meta(3, dim);
+        let good = meta(dim);
         assert_eq!(untrusted_field_problem(&good), None, "d = {dim}");
         assert_eq!(good.code_bytes() * 8, good.code_bits as usize);
         for tweak in [
@@ -329,27 +325,18 @@ fn a_page_of_this_format_must_carry_this_builds_codec() {
             assert!(problem.contains("codec fields"), "{problem}");
         }
     }
-    let mut no_dim = meta(3, 8);
+    let mut no_dim = meta(8);
     no_dim.dim = 0;
     no_dim.code_bits = 0;
     assert!(untrusted_field_problem(&no_dim).is_some());
 }
 
-/// The codec check is this format's: an older one is refused
-/// by format, not as corrupt.
-#[test]
-fn an_older_format_is_not_held_to_this_codec() {
-    let mut old = meta(2, 128);
-    (old.rotation_rounds, old.bq_bits, old.code_bits) = (0, 0, 512);
-    assert_eq!(untrusted_field_problem(&old), None);
-}
-
 #[test]
 fn dimension_and_list_bounds_still_apply() {
-    let mut m = meta(3, 8);
+    let mut m = meta(8);
     m.n_lists = super::super::options::MAX_N_LISTS + 1;
     assert!(untrusted_field_problem(&m).unwrap().contains("n_lists"));
-    let mut m = meta(3, 8);
+    let mut m = meta(8);
     m.dim = super::super::pages::max_centroid_dimension() as u32 + 1;
     assert!(untrusted_field_problem(&m).unwrap().contains("dim"));
 }
@@ -381,7 +368,7 @@ fn the_refusal_text_names_the_index_the_format_and_reindex() {
 #[test]
 fn the_report_shows_the_defaults_in_force_and_what_the_build_measured()
  {
-    let calibrated = meta(3, 128);
+    let calibrated = meta(128);
     assert_eq!(
         calibrated.calibration_report(),
         CalibrationReport {
@@ -450,7 +437,7 @@ fn the_report_shows_the_defaults_in_force_and_what_the_build_measured()
 #[test]
 fn the_report_names_where_the_queries_came_from_and_how_many_were_drawn()
  {
-    let calibrated = meta(3, 128);
+    let calibrated = meta(128);
     for (source, label, count) in [
         (QueriesSource::Rows, "rows", 0),
         (QueriesSource::Table, "table", 100),
@@ -490,7 +477,7 @@ fn a_queries_source_without_a_calibration_is_a_partly_set_one() {
         calib_samples: 0,
         calib_reached: false,
         calib_recall: 0.0,
-        ..meta(3, 128)
+        ..meta(128)
     };
     assert_eq!(untrusted_field_problem(&none), None);
     for source in [QueriesSource::Table, QueriesSource::Fallback] {
@@ -505,14 +492,14 @@ fn a_queries_source_without_a_calibration_is_a_partly_set_one() {
     }
     let with_table = MetaPage {
         calib_queries: QueriesSource::Table,
-        ..meta(3, 128)
+        ..meta(128)
     };
     assert_eq!(untrusted_field_problem(&with_table), None);
 }
 
 #[test]
 fn the_report_is_empty_for_a_flat_index() {
-    let calibrated = meta(3, 128);
+    let calibrated = meta(128);
     let empty = CalibrationReport {
         nprobe: None,
         pool: None,
@@ -546,7 +533,7 @@ fn a_fallback_is_stored_and_reported() {
         calib_reached: false,
         calib_queries: QueriesSource::Fallback,
         calib_fallback: Fallback::None,
-        ..meta(3, 128)
+        ..meta(128)
     };
     let skipped = MetaPage {
         calib_nprobe: 0,
@@ -555,7 +542,7 @@ fn a_fallback_is_stored_and_reported() {
         calib_reached: false,
         calib_recall: 0.0,
         calib_fallback: Fallback::TooFewLive,
-        ..meta(3, 128)
+        ..meta(128)
     };
     for (page, name) in
         [(calibrated, None), (skipped, Some("too_few_live"))]
@@ -601,7 +588,7 @@ fn only_a_readable_clustered_index_reads_as_uncalibrated() {
         calib_reached: false,
         calib_recall: 0.0,
         calib_fallback: Fallback::TooFewLive,
-        ..meta(3, 128)
+        ..meta(128)
     };
     assert!(too_few_live_in(&payload_of(&skipped)));
     let flat = MetaPage {
@@ -609,7 +596,7 @@ fn only_a_readable_clustered_index_reads_as_uncalibrated() {
         ..skipped
     };
     assert!(!too_few_live_in(&payload_of(&flat)));
-    assert!(!too_few_live_in(&payload_of(&meta(3, 128))));
+    assert!(!too_few_live_in(&payload_of(&meta(128))));
     let mut older = payload_of(&skipped);
     older[FORMAT_OFFSET..].copy_from_slice(&2u32.to_ne_bytes());
     assert!(!too_few_live_in(&older));

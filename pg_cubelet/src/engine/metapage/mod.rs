@@ -142,10 +142,6 @@ pub(crate) struct MetaPage {
     pub(crate) heap_attnum: i16,
     pub(crate) dim: u32,
     pub(crate) n_lists: u32,
-    /// Block 0's format as read, always [`FORMAT_VERSION`] ([`read`]
-    /// refuses any other); a writer's is ignored: every build stamps
-    /// [`Stored::CURRENT`].
-    pub(crate) format: u32,
     /// RaBitQ codec: `rotation_rounds` (4), `bq_bits` (4) and
     /// `code_bits` (`D`).
     pub(crate) rotation_rounds: u32,
@@ -473,11 +469,12 @@ pub(crate) fn read(index: Index) -> MetaPage {
     {
         let payload = read_payload(index);
         let version = tag_of(&payload);
-        let stored = stored_of(&payload, version)
-            .unwrap_or(Stored::from_word(version, 0));
         // Another format or page layout is refused before any field
         // is read: its codes may be ones this build does not know.
-        if version == META_TAG && !stored.is_current() {
+        // Any other tag is refused below.
+        if let Some(stored) = stored_of(&payload, version)
+            && !stored.is_current()
+        {
             refuse_format(index, stored);
         }
 
@@ -502,7 +499,6 @@ pub(crate) fn read(index: Index) -> MetaPage {
                     heap_attnum: raw.heap_attnum as i16,
                     dim: raw.dim,
                     n_lists: raw.n_lists,
-                    format: stored.format,
                     rotation_rounds: raw.rotation_rounds,
                     bq_bits: raw.bq_bits,
                     code_bits: raw.code_bits,
@@ -588,9 +584,8 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
     // A clustered index has lists, a flat one its one list (or none:
     // an unlogged index's reset image, `am::ambuildempty`). Inserts
     // and VACUUM pick their path by `n_lists`.
-    if meta.format == FORMAT_VERSION
-        && (meta.is_flat && meta.n_lists > 1
-            || !meta.is_flat && meta.n_lists == 0)
+    if meta.is_flat && meta.n_lists > 1
+        || !meta.is_flat && meta.n_lists == 0
     {
         return Some(format!(
             "n_lists {} for a {} index",
@@ -604,17 +599,14 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
     }
     // Any other codec would have the readers slice codes of the wrong
     // width.
-    if meta.format == FORMAT_VERSION {
-        let want = native_codec(meta.dim);
-        let have =
-            (meta.rotation_rounds, meta.bq_bits, meta.code_bits);
-        if meta.dim == 0 || have != want {
-            return Some(format!(
-                "codec fields (rotation_rounds, bq_bits, code_bits) \
-                 are {have:?} for dim {}, this build writes {want:?}",
-                meta.dim
-            ));
-        }
+    let want = native_codec(meta.dim);
+    let have = (meta.rotation_rounds, meta.bq_bits, meta.code_bits);
+    if meta.dim == 0 || have != want {
+        return Some(format!(
+            "codec fields (rotation_rounds, bq_bits, code_bits) are \
+             {have:?} for dim {}, this build writes {want:?}",
+            meta.dim
+        ));
     }
 
     calibration_problem(meta)
@@ -656,8 +648,7 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
 }
 
 /// What a metapage whose layout tag is `tag` and payload `payload`
-/// stores ([`Stored::from_word`]; the older layouts kept the
-/// format word at the same offset). `None` for a tag this build does
+/// stores ([`Stored::from_word`]). `None` for a tag this build does
 /// not know.
 fn stored_of(
     payload: &Payload,
@@ -688,10 +679,7 @@ fn refuse_format(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         format_message(&name, stored),
         None,
-        Some(
-            "a newer release built it, or a development build: \
-             REINDEX INDEX it",
-        ),
+        Some(&crate::errors::reindex_hint(index)),
     )
 }
 
@@ -1035,7 +1023,7 @@ pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
 /// 1,000 rows), for other modules' tests.
 #[cfg(test)]
 pub(crate) fn sample(dim: u32) -> MetaPage {
-    tests::meta(FORMAT_VERSION, dim)
+    tests::meta(dim)
 }
 
 #[cfg(test)]

@@ -186,85 +186,115 @@ fn am_format_older_index_is_refused_until_reindex() {
     }
 }
 
-/// A newer format (4) is refused on scan, insert, vacuum and the
-/// drift readers with 55000 and the REINDEX hint (a row with a NULL
-/// vector, which has no index record, still inserts), `index_format`
-/// still reports it, and REINDEX repairs the index.
+/// Any format or page layout but this build's, newer (4, layout 4
+/// below) or older (2, layout 2), is refused at every entry point
+/// with 55000 and a HINT naming the REINDEX: scan, insert (a NULL
+/// vector, which has no index record, still inserts), VACUUM, the
+/// drift and calibration readers, scheduling and the page lister.
+/// `maintenance_status` still lists it, with NULL drift;
+/// `index_format` reports it, and REINDEX repairs the index.
 #[pg_test]
-fn am_format_newer_native_index_is_refused_until_reindex() {
-    let table = "am_fmt_newer";
-    let vectors = am_format_native(table, false);
-    let index = format!("{table}_idx");
-    let query = vector_literal(&vectors[7]);
-    let before = nearest_ids(table, &vectors[7], 10, false);
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{index}')"
-    ))
-    .expect("schedule maintenance");
+fn am_format_another_format_is_refused_until_reindex() {
+    for (word, what) in [
+        (4, "has format version 4 (this build reads 3)"),
+        (2, "has format version 2 (this build reads 3)"),
+        (
+            3 | 2 << 8,
+            "has format version 3 with page layout 2 (this build \
+             reads layout 3)",
+        ),
+    ] {
+        let table = format!("am_fmt_other_{word}");
+        let vectors = am_format_native(&table, false);
+        let index = format!("{table}_idx");
+        let query = vector_literal(&vectors[7]);
+        let before = nearest_ids(&table, &vectors[7], 10, false);
+        run_sql(&format!(
+            "SELECT cubelet.schedule_maintenance('{index}')"
+        ));
 
-    am_format_set(&index, 4);
-    assert_eq!(am_format_of(&index), (Some(4), false));
-
-    let named =
-        format!("pg_cubelet index '{index}' has format version 4");
-    let refused = |error: SqlError| {
-        assert_sql_error(
-            &error,
-            "55000",
-            &[&named, "this build reads 3", "REINDEX it"],
+        am_format_set(&index, word);
+        assert_eq!(
+            am_format_of(&index),
+            (Some((word & 0xFF) as i32), false),
+            "{what}"
         );
-    };
-    Spi::run("SET enable_seqscan = OFF").expect("force the index");
-    refused(sql_error(&format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{query}'::VECTOR
-            LIMIT 3
-        "#
-    )));
-    Spi::run("SET enable_seqscan = on")
-        .expect("restore enable_seqscan");
-    refused(sql_error(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (9000, '{query}'::VECTOR)
-        "#
-    )));
-    Spi::run(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (9001, NULL)
-        "#
-    ))
-    .expect("a NULL vector reads no metapage");
-    refused(error_of(|| vacuum_pass(&index, table, false)));
-    refused(sql_error(&format!(
-        r#"
-            SELECT *
-            FROM cubelet.index_drift('{index}')
-        "#
-    )));
-    refused(sql_error(
-        r#"
-            SELECT *
-            FROM cubelet.maintenance_status()
-        "#,
-    ));
 
-    Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    assert_eq!(nearest_ids(table, &vectors[7], 10, false), before);
-    Spi::run(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (9000, '{query}'::VECTOR)
-        "#
-    ))
-    .expect("insert after REINDEX");
+        let named = format!("pg_cubelet index '{index}' {what}");
+        let refused = |error: SqlError| {
+            assert_sql_error(
+                &error,
+                "55000",
+                &[&named, "REINDEX it"],
+            );
+            assert_sql_hint(&error, "REINDEX INDEX");
+        };
+        Spi::run("SET enable_seqscan = OFF")
+            .expect("force the index");
+        refused(sql_error(&format!(
+            r#"
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{query}'::VECTOR
+                LIMIT 3
+            "#
+        )));
+        Spi::run("SET enable_seqscan = on")
+            .expect("restore enable_seqscan");
+        refused(sql_error(&format!(
+            r#"
+                INSERT INTO {table} (id, embedding)
+                VALUES
+                    (9000, '{query}'::VECTOR)
+            "#
+        )));
+        run_sql(&format!(
+            r#"
+                INSERT INTO {table} (id, embedding)
+                VALUES
+                    (9001, NULL)
+            "#
+        ));
+        refused(error_of(|| vacuum_pass(&index, &table, false)));
+        for reader in [
+            "index_drift",
+            "index_calibration",
+            "schedule_maintenance",
+            "_debug_list_pages",
+        ] {
+            refused(sql_error(&format!(
+                "SELECT * FROM cubelet.{reader}('{index}')"
+            )));
+        }
+        assert_eq!(
+            Spi::get_one::<i64>(&format!(
+                r#"
+                    SELECT COUNT(*)
+                    FROM cubelet.maintenance_status()
+                    WHERE
+                        index_name LIKE '%{index}'
+                        AND inserted_since_build IS NULL
+                "#
+            ))
+            .expect("maintenance_status lists it"),
+            Some(1),
+            "{what}"
+        );
+
+        run_sql(&format!("REINDEX INDEX {index}"));
+        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(
+            nearest_ids(&table, &vectors[7], 10, false),
+            before
+        );
+        run_sql(&format!(
+            r#"
+                INSERT INTO {table} (id, embedding)
+                VALUES
+                    (9000, '{query}'::VECTOR)
+            "#
+        ));
+    }
 }
 
 /// A newer page layout is refused before any field is read: a

@@ -1507,7 +1507,6 @@ fn write_index(
         heap_attnum: ctx.heap_attnum,
         dim: ctx.dim,
         n_lists: n_lists as u32,
-        format: metapage::FORMAT_VERSION,
         rotation_rounds,
         bq_bits,
         code_bits,

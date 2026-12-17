@@ -261,14 +261,14 @@ All live in schema `cubelet`.
 | `index_drift(idx)` | `(inserted_since_build, total, drift_fraction)`: how far inserts have moved the index from its build |
 | `schedule_maintenance(idx, drift_threshold => 0.2)` | Lets the background worker `REINDEX` the index once `drift_fraction` reaches the threshold (with `cubelet.auto_maintain` on); owner only, see [Privileges](#privileges). Re-running it updates the threshold and clears a park |
 | `maintenance_status()` | One row per scheduled index: threshold, a fresh drift read, `queue_parked`, `last_error`, `last_maintained_at` |
-| `index_format(idx)` | `(format_version, readable)` of any `pg_cubelet` index, without raising on an old or unservable one; see [Index format version](#index-format-version) |
+| `index_format(idx)` | `(format_version, readable)` of any `pg_cubelet` index, without raising on one this build does not read; see [Index format version](#index-format-version) |
 | `index_calibration(idx)` | The probe count and pool a scan uses, what the build measured and what its sample was made of, and whether too few live rows left it uncalibrated (`calib_fallback`); `NULL`s and zero counts for a flat or old index. Needs `SELECT` on the table; see [Calibrated defaults](#native-engine-calibrated-defaults) |
 | `last_scan_mode()` / `last_scan_stats()` | This session's last scan: its path (`flat`, `h`, `l`) and its batch and scan counters; see [Iterative scan](#iterative-scan) |
 | `doctor()` | One row per install check; see [below](#cubeletdoctor) |
 | `worker_version()` | `(compiled, installed, idle)` of the background worker's version guard; any role, see [Limits](#limits) |
 
-`index_drift`, `index_calibration`, `schedule_maintenance` and `maintenance_status()` fail with 55000 for an
-index of a format this build does not read ([Index format version](#index-format-version)).
+`index_drift`, `index_calibration` and `schedule_maintenance` fail with 55000 for an index of a format this
+build does not read; `maintenance_status()` lists it with NULL drift ([Index format version](#index-format-version)).
 
 ### `create_index`
 
@@ -295,19 +295,18 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
   the restart and the update without a `REINDEX`. A `REINDEX` only gains what the new format adds, which its
   changelog says.
 - **Any other format or page layout**, newer (a downgrade after a newer release built the index) or older but
-  written by no release (a development build's), is **offline until `REINDEX`**: a query the index could
-  serve (the planner reads its block 0), an `INSERT` into its table, `VACUUM` of dead rows, `index_drift`,
-  `index_calibration`, `schedule_maintenance` and `maintenance_status()` fail with SQLSTATE 55000,
-  `pg_cubelet index '...' has format version N (this build reads 3): REINDEX it` (`... has format version 3
-  with page layout N (this build reads layout 3): REINDEX it` for another layout). A scheduled one fails its
-  maintenance attempt each round. `index_format` still answers (`readable = false`), and `REINDEX` repairs
-  it. The layout is the second byte of the format word, so the layout changes of a format that has not
+  written by no release (a development build's), is **refused until `REINDEX`**: a query the index could
+  serve (the planner reads its block 0), an `INSERT` into its table, `VACUUM` of dead rows (autovacuum of the
+  table too), `index_drift`, `index_calibration`, `schedule_maintenance` and `_debug_list_pages` fail with
+  SQLSTATE 55000, `pg_cubelet index '...' has format version N (this build reads 3): REINDEX it` (`... has
+  format version 3 with page layout N (this build reads layout 3): REINDEX it` for another layout) and a
+  HINT naming the `REINDEX INDEX`. A scheduled one fails its maintenance attempt each round until it parks
+  (the worker does not rebuild it); `maintenance_status()` lists it with NULL drift. `index_format` still
+  answers (`readable = false`), and `REINDEX` repairs it. The layout is the second byte of the format word, so the layout changes of a format that has not
   shipped need no new format number; once a format ships, a layout change takes a new format, which keeps
   the old one readable.
-- **A layout tag other than 4**: pg_cubelet has written only tag 4, and a later tag keeps reading it, as a
-  later format keeps reading a released one.
-- **A block 0 of no known layout** (pg_pinecone's tags 2 and 3, or a corrupt one) fails every scan and
-  insert with SQLSTATE 55000,
+- **A block 0 of no known layout tag** (pg_cubelet has written only tag 4; pg_pinecone's 2 and 3, or a
+  corrupt page) fails every entry point above with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
   repairs it.
 
@@ -322,7 +321,7 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 | `shared_preload_libraries` | whether it names `pg_cubelet` | `warn`: it does not while scheduled maintenance needs the worker, or the role may not read the setting |
 | `pgvector` | `CREATE EXTENSION vector` in this database | `fail`: not installed |
 | `operator_classes` | the access method's operator classes for pgvector's `vector`, and for `halfvec` where pgvector has it | `fail`: a `vector` one is missing (the hint names `cubelet._install_opclasses()`, or `CREATE EXTENSION vector` first); `warn`: only `halfvec` ones are, as when the opclasses could not be added as pgvector gained `halfvec` (`ALTER EXTENSION vector UPDATE` adds them) |
-| `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of a format or page layout this build does not read (or a block 0 it does not know), offline until `REINDEX`; listing the indexes failed (the error is in the row); `warn`: an index locked by a running `REINDEX` or DDL, not checked |
+| `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of a format or page layout this build does not read (or a block 0 it does not know), refused until `REINDEX`; listing the indexes failed (the error is in the row); `warn`: an index locked by a running `REINDEX` or DDL, not checked |
 | `calibration` | whether too few live rows left a valid clustered index uncalibrated (`calib_fallback = too_few_live`) | `warn`: the last build of an index found too few live rows to calibrate; `VACUUM` its table and `REINDEX` it; or the role cannot `SELECT` from an index's table, not checked; listing the indexes failed, not checked |
 | `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down) while `cubelet.auto_maintain` is on and an index is scheduled |
 | `maintenance` | `cubelet.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table |

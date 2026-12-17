@@ -740,7 +740,7 @@ fn opclass_check(
 struct Indexes {
     total: usize,
     /// A block 0 this build cannot read (another format or page
-    /// layout, an unknown layout tag): offline until REINDEX.
+    /// layout, an unknown layout tag): refused until REINDEX.
     unreadable: Vec<String>,
     /// Clustered, on the uncalibrated defaults: its last build
     /// found too few live rows.
@@ -910,7 +910,7 @@ fn index_format_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
         return fail(
             "index_format",
             format!(
-                "offline until REINDEX (a format, page layout or \
+                "refused until REINDEX (a format, page layout or \
                  block 0 this build cannot read): {}",
                 indexes.unreadable.join(", ")
             ),
