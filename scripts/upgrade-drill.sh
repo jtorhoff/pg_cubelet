@@ -384,7 +384,7 @@ assert_worker_version "$BASE_VERSION" "$BASE_VERSION" f
 for index in $NATIVE_INDEXES; do
     # An older format must stay readable and writable (contributing.md): the format change adds that check here.
     [ "$(format_word "$index")" = "$HEAD_FORMAT_WORD" ] \
-        || fail "$index, built by $BASE_VERSION, stores format word $(format_word "$index"), not this tree's $HEAD_FORMAT_WORD: the drill has no branch for an older format"
+        || fail "$index, built by $BASE_VERSION, stores format word $(format_word "$index"), not this tree's $HEAD_FORMAT_WORD: the drill has no check yet that an older format stays readable and writable"
     [ "$(layout_tag "$index")" = "$HEAD_LAYOUT_TAG" ] \
         || fail "$index, built by $BASE_VERSION, has metapage layout tag $(layout_tag "$index"), not this tree's $HEAD_LAYOUT_TAG: the drill has no branch for an older layout"
 done

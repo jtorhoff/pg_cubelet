@@ -68,12 +68,13 @@ has to follow the restart immediately. Within a cycle:
   format at each entry point. A build meeting a newer format (a downgrade) still raises 55000 `REINDEX it`
   rather than misread it.
   While a format is unreleased, a change to its list pages bumps `LAYOUT_VERSION` instead, the second byte
-  of the same word (pg_cubelet 0.1.0 writes layout 3), and no format number is spent. This is the one
-  refusal of an older index left: no release wrote an unreleased layout, so it is refused
-  (`MetaPage::needs_reindex`, `Stored::is_older`, with the layout in the message) rather than read. The first
-  older format a release wrote needs those helpers to tell it apart. Once a format ships, a layout change
-  takes a new one. The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to the
-  metapage's own fields that a reader could misread takes a new tag.
+  of the same word (pg_cubelet 0.1.0 writes layout 3), and no format number is spent. An older index is
+  refused only if no release wrote its format, layout or tag (a development build's): it is offline until
+  `REINDEX` (`MetaPage::needs_reindex`, `Stored::is_older`, `OLDER_TAGS`, with the layout in the message)
+  rather than read. Once a format ships, `Stored::is_older` must stop counting it, and a layout change
+  takes a new format. The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to
+  the metapage's own fields that a reader could misread takes a new tag, which keeps reading the released
+  ones.
 - A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is
   idempotent and adds missing opclasses, with the new library: the update runs after the restart). Existing
   indexes keep the opclasses they were built with. A member added to an existing operator class cannot pass

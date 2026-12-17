@@ -38,17 +38,17 @@ pub(crate) fn sqlstate(code: PgSqlErrorCode) -> String {
     (0..5).map(digit).collect()
 }
 
-/// Deadlocks and serialization failures (class 40), exhausted
-/// resources (class 53), I/O and system errors (class 58), connection
-/// errors (class 08), a lock that was not available (55P03),
-/// a cancelled statement (57014) and a server that cannot accept work
-/// now (57P03) say nothing about the data.
 /// [`Caught::ends_the_call`] by SQLSTATE.
 fn ends_the_call(sqlstate: &str) -> bool {
     sqlstate == "57014"
         || (sqlstate.starts_with("57P") && sqlstate != "57P03")
 }
 
+/// Deadlocks and serialization failures (class 40), exhausted
+/// resources (class 53), I/O and system errors (class 58), connection
+/// errors (class 08), a lock that was not available (55P03),
+/// a cancelled statement (57014) and a server that cannot accept work
+/// now (57P03) say nothing about the data.
 fn is_transient(sqlstate: &str) -> bool {
     ["08", "40", "53", "58"]
         .iter()
