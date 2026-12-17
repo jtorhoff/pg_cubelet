@@ -654,9 +654,8 @@ fn the_stale_pass_backs_off_an_index_its_child_did_not_rebuild() {
         (am_format_oid("sp_a_idx"), am_format_oid("sp_b_idx"));
     let mut backoff = crate::maintain::StaleBackoff::new();
     let pass = |finished, backoff: &mut _| {
-        let found = crate::maintain::pick_stale(
-            finished, backoff, true, false,
-        );
+        let found =
+            crate::maintain::pick_stale(finished, backoff, true);
 
         (found.pending, found.next.map(|due| due.index_relid()))
     };
@@ -677,18 +676,8 @@ fn the_stale_pass_backs_off_an_index_its_child_did_not_rebuild() {
     assert_eq!(backoff.failures(b), 0);
     // Not asked to pick: the count only.
     let found =
-        crate::maintain::pick_stale(None, &mut backoff, false, false);
+        crate::maintain::pick_stale(None, &mut backoff, false);
     assert!(found.pending == 1 && found.next.is_none());
-
-    // Crowded, an index left as it was is no failure: its child
-    // may have given way.
-    let found = crate::maintain::pick_stale(
-        Some(a),
-        &mut crate::maintain::StaleBackoff::new(),
-        true,
-        true,
-    );
-    assert_eq!(found.next.map(|due| due.index_relid()), Some(a));
 }
 
 /// A busy table's index is left alone by the plain round too:

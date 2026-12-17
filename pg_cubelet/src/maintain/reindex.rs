@@ -93,7 +93,7 @@ pub(crate) fn stale_native_indexes() -> Vec<QuotedName> {
 /// format. Skips what a rebuild cannot or need not replace: an
 /// invalid or unfinished index (a leftover copy), a temporary one,
 /// and one under an `AccessExclusiveLock` (a REINDEX or DDL), which
-/// it does not wait for but counts ([`Stale::locked`]).
+/// it does not wait for but lists apart ([`Stale::locked`]).
 pub(crate) fn stale_for_worker() -> Stale {
     stale_of(Listing::Valid)
 }
@@ -111,9 +111,9 @@ pub(crate) fn stale_leftovers() -> Vec<pg_sys::Oid> {
 pub(crate) struct Stale {
     /// The indexes of an older format, in name order.
     pub(crate) found: Vec<pg_sys::Oid>,
-    /// Indexes it could not read for a lock another command holds:
-    /// perhaps stale, so the worker keeps waiting for them.
-    pub(crate) locked: u32,
+    /// Indexes it could not read for a lock another command holds,
+    /// with their names.
+    pub(crate) locked: Vec<(pg_sys::Oid, String)>,
 }
 
 /// The indexes of `listing` whose block 0 is of an older format. An
@@ -124,11 +124,11 @@ fn stale_of(listing: Listing) -> Stale {
     const LOCK: pg_sys::LOCKMODE = ACCESS_SHARE;
     let mut stale = Stale {
         found: Vec::new(),
-        locked: 0,
+        locked: Vec::new(),
     };
     for (oid, name) in native_indexes(listing) {
         if !pg::try_lock_relation(oid, LOCK) {
-            stale.locked += 1;
+            stale.locked.push((oid, name.as_str().to_string()));
             continue;
         }
         let peeked = guard::isolated_unless(

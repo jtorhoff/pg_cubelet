@@ -106,6 +106,7 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
         wants_worker,
     ));
     rows.push(worker_slots_check(
+        WORKER_ENABLED.get() && preloaded != Some(false),
         crate::pg::max_worker_processes(),
         crate::gucs::MAX_REBUILD_WORKERS.get(),
     ));
@@ -1189,11 +1190,19 @@ fn worker_check(
 /// Whether `max_worker_processes` (`max`) leaves a slot for a
 /// database's worker beside the launcher's own and the `reserve`
 /// (`cubelet.max_rebuild_workers`) it keeps for stale rebuilds.
+/// Moot unless the `launcher` can run (enabled and preloaded).
 fn worker_slots_check(
+    launcher: bool,
     max: i32,
     reserve: i32,
 ) -> DoctorRow {
     let room = i64::from(max) - 1 - i64::from(reserve);
+    if !launcher {
+        return ok(
+            "worker_slots",
+            "not checked: the launcher does not run (see worker)",
+        );
+    }
     if room < 1 {
         return fail(
             "worker_slots",
@@ -1944,12 +1953,17 @@ mod tests {
 
     #[test]
     fn worker_slots_fail_only_without_room_for_a_worker() {
-        assert_eq!(status_of(&worker_slots_check(8, 1)), "ok");
-        assert_eq!(status_of(&worker_slots_check(3, 1)), "ok");
-        let row = worker_slots_check(2, 1);
+        assert_eq!(status_of(&worker_slots_check(true, 8, 1)), "ok");
+        assert_eq!(status_of(&worker_slots_check(true, 3, 1)), "ok");
+        let row = worker_slots_check(true, 2, 1);
         assert_eq!(status_of(&row), "fail");
         assert!(row.3.unwrap().contains("max_rebuild_workers"));
-        assert_eq!(status_of(&worker_slots_check(8, 64)), "fail");
+        assert_eq!(
+            status_of(&worker_slots_check(true, 8, 64)),
+            "fail"
+        );
+        // No launcher: moot.
+        assert_eq!(status_of(&worker_slots_check(false, 2, 1)), "ok");
     }
 
     #[test]

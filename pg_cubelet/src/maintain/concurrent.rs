@@ -54,15 +54,21 @@ struct Failure {
 /// Stale indexes whose rebuild failed, with their failures and when
 /// the worker tries them again: a rebuild that cannot succeed must
 /// not be retried every naptime, each try waiting out the table's
-/// transactions.
+/// transactions. Also the indexes last seen stale: one another
+/// command locks still waits only if it was ([`pick_stale`]).
 pub(crate) struct StaleBackoff {
     failed: HashMap<pg_sys::Oid, Failure>,
+    seen_stale: Vec<pg_sys::Oid>,
+    /// The locked ones a LOG named, once each.
+    logged_locked: Vec<pg_sys::Oid>,
 }
 
 impl StaleBackoff {
     pub(crate) fn new() -> Self {
         Self {
             failed: HashMap::new(),
+            seen_stale: Vec::new(),
+            logged_locked: Vec::new(),
         }
     }
 
@@ -144,20 +150,15 @@ pub(crate) struct StalePass {
 /// index the last child was given, ended: still there, it was not
 /// rebuilt (a rebuild swaps in a new oid), which is a WARNING with
 /// the retry delay; the child's own WARNING, if it got that far,
-/// says why. Unless `crowded`: then the child may have given way to
-/// another rebuild at its start, which is no failure. Then, if
-/// `pick`, picks the next stale index. Call it in a transaction,
-/// with `cubelet.auto_reindex` on.
+/// says why. Then, if `pick`, picks the next stale index. Call it
+/// in a transaction, with `cubelet.auto_reindex` on.
 pub(crate) fn pick_stale(
     finished: Option<pg_sys::Oid>,
     backoff: &mut StaleBackoff,
     pick: bool,
-    crowded: bool,
 ) -> StalePass {
     if let Some(index) = finished {
         match schedule::due(index) {
-            // The child may have given way: its LOG says so.
-            Some(_) if crowded => {}
             Some(due) => {
                 let delay = backoff.failed(index);
                 warning!(
@@ -175,8 +176,28 @@ pub(crate) fn pick_stale(
         }
     }
     let stale = reindex::stale_for_worker();
-    backoff.retain_listed(&stale.found);
-    let pending = stale.found.len() as u32 + stale.locked;
+    // A locked index still waits if it was stale when last read: a
+    // lock on a current one must not keep the worker up.
+    let mut waiting = stale.found.clone();
+    for (index, name) in &stale.locked {
+        if !backoff.seen_stale.contains(index) {
+            continue;
+        }
+        waiting.push(*index);
+        if !backoff.logged_locked.contains(index) {
+            backoff.logged_locked.push(*index);
+            log!(
+                "pg_cubelet: the stale index {name} is locked by \
+                 another command; its rebuild waits for the lock"
+            );
+        }
+    }
+    backoff.retain_listed(&waiting);
+    backoff
+        .logged_locked
+        .retain(|index| waiting.contains(index));
+    backoff.seen_stale.clone_from(&waiting);
+    let pending = waiting.len() as u32;
     let next = if pick {
         stale
             .found

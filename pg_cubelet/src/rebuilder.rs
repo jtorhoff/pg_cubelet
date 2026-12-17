@@ -162,15 +162,10 @@ impl StaleRebuilds {
                     None
                 }
             };
-        let cap = MAX_REBUILD_WORKERS.get();
-        let others = rebuild_backends();
         let found = crate::maintain::pick_stale(
             finished,
             &mut self.backoff,
             !running,
-            // Crowded now, the child may well have given way at its
-            // start: no failure of the index's.
-            may_start(others, cap).is_err(),
         );
         if running {
             return found.pending.max(1);
@@ -178,7 +173,8 @@ impl StaleRebuilds {
         let Some(due) = found.next else {
             return found.pending;
         };
-        match may_start(others, cap) {
+        let others = rebuild_backends(false);
+        match may_start(others, MAX_REBUILD_WORKERS.get()) {
             Ok(()) => {
                 self.cap_logged = false;
                 self.spawn(&due);
@@ -301,11 +297,14 @@ fn may_start(
     Ok(())
 }
 
-/// The other rebuild backends ([`Others`]). One that has waited on
-/// a lock for [`WAIT_WARN`] (`pg_locks.waitstart`) counts no more:
-/// an open transaction in one database must not hold up the
-/// others'. Call it in a transaction.
-fn rebuild_backends() -> Others {
+/// The other rebuild backends ([`Others`]), with `earlier`, only
+/// those that started before this one: of two children starting at
+/// once, the later waits for the earlier, never both for each
+/// other. One that has waited on a lock for [`WAIT_WARN`]
+/// (`pg_locks.waitstart`) counts no more: an open transaction in
+/// one database must not hold up the others'. Call it in a
+/// transaction.
+fn rebuild_backends(earlier: bool) -> Others {
     Spi::connect(|client| {
         let row = client
             .select(
@@ -331,12 +330,23 @@ fn rebuild_backends() -> Others {
                     WHERE
                         a.backend_type = $1
                         AND a.pid <> pg_catalog.pg_backend_pid()
+                        AND (
+                            NOT $4
+                            OR (a.backend_start, a.pid) < (
+                                SELECT s.backend_start, s.pid
+                                FROM pg_catalog.pg_stat_activity AS s
+                                WHERE
+                                    s.pid
+                                    = pg_catalog.pg_backend_pid()
+                            )
+                        )
                 "#,
                 None,
                 &[
                     REBUILD_BACKEND.into(),
                     crate::pg::current_database().into(),
                     format!("{} seconds", WAIT_WARN.as_secs()).into(),
+                    earlier.into(),
                 ],
             )
             .expect("pg_cubelet: counting the rebuilds failed")
@@ -568,22 +578,48 @@ pub extern "C-unwind" fn pg_cubelet_rebuild_main(arg: pg_sys::Datum) {
                     "the extension is {installed}, this library \
                      {compiled}"
                 )),
-                // Two children starting at once both give way.
-                Some(_) => may_start(
-                    rebuild_backends(),
-                    MAX_REBUILD_WORKERS.get(),
-                )
-                .err(),
+                Some(_) => None,
             }
         }));
-    match blocked {
-        Some(why) => log!(
+    if let Some(why) = blocked {
+        warning!(
             "pg_cubelet rebuild: index {} not rebuilt: {why}",
             index.to_u32()
-        ),
-        None => crate::maintain::rebuild_stale_in_child(index),
+        );
+
+        return;
     }
+    // Two children starting at once: the later waits its turn,
+    // rather than give way, which would read as a failure.
+    let mut announced = false;
+    loop {
+        let turn = BackgroundWorker::transaction(|| {
+            may_start(
+                rebuild_backends(true),
+                MAX_REBUILD_WORKERS.get(),
+            )
+        });
+        let Err(why) = turn else {
+            break;
+        };
+        if !announced {
+            announced = true;
+            log!(
+                "pg_cubelet rebuild: index {} waits its turn: {why}",
+                index.to_u32()
+            );
+        }
+        // `false`: the postmaster died; a SIGTERM ends it at the
+        // interrupt check inside.
+        if !BackgroundWorker::wait_latch(Some(TURN_POLL)) {
+            return;
+        }
+    }
+    crate::maintain::rebuild_stale_in_child(index);
 }
+
+/// How often a child that waits its turn looks again.
+const TURN_POLL: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
