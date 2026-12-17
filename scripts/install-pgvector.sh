@@ -9,7 +9,7 @@
 # already present for the pinned version; pass --force to rebuild anyway.
 set -euo pipefail
 
-PGVECTOR_TAG=v0.8.7
+PGVECTOR_TAG=v1.0.0
 PGVECTOR_VERSION="${PGVECTOR_TAG#v}"
 
 FORCE=0
