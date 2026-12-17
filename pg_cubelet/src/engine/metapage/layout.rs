@@ -30,8 +30,8 @@ pub(super) struct MetaPageRaw {
     pub(super) metric: u8,
     pub(super) is_flat: u8,
     pub(super) filter_kind: u8,
-    /// Written as zero, never read: development builds of 0.1.0
-    /// stored a tag here.
+    /// Padding: written as zero, ignored on read; may be nonzero in
+    /// older indexes.
     pub(super) _pad0: u8,
     /// The heap attnum of the vector column: rescoring reads the
     /// vector back from the heap.

@@ -1090,6 +1090,19 @@ pub(crate) fn test_write_metric(
     )
 }
 
+/// TEST-ONLY: stores `byte` in the padding.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_write_pad(
+    index: Index,
+    byte: u8,
+) {
+    test_write_bytes(
+        index,
+        std::mem::offset_of!(MetaPageRaw, _pad0),
+        &[byte],
+    )
+}
+
 /// TEST-ONLY: stores `code` as the filter-kind byte.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_write_filter_kind(

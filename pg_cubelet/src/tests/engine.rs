@@ -500,6 +500,76 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
 
 /// `engine::vacuum`: the sweep removes entries from the index's own
 /// pages, not just hides them behind heap visibility. Calls
+/// A crash resets an unlogged index to its init fork: an empty flat
+/// index without a list, which takes inserts and finds them. Here
+/// the init fork's metapage is copied over the main fork's, as the
+/// reset does.
+#[pg_test]
+fn an_unlogged_index_serves_after_a_reset() {
+    install_am_opclasses();
+    run_sql(
+        "CREATE EXTENSION IF NOT EXISTS pageinspect; \
+         CREATE UNLOGGED TABLE am_reset (id BIGINT, embedding \
+         VECTOR(4)); \
+         INSERT INTO am_reset SELECT g, ARRAY[g, 1, 2, 3]::VECTOR \
+         FROM generate_series(1, 20) g; \
+         CREATE INDEX am_reset_idx ON am_reset USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10)",
+    );
+    assert!(!index_meta("am_reset_idx").is_flat);
+    let init = Spi::get_one::<Vec<u8>>(
+        "SELECT get_raw_page('am_reset_idx', 'init', 0)",
+    )
+    .expect("read the init fork")
+    .expect("an init fork");
+    // `pd_lower`: the payload's end, past the 24-byte header.
+    let end = usize::from(u16::from_ne_bytes([init[12], init[13]]));
+    {
+        let open = open_index_oid(am_format_oid("am_reset_idx"));
+        for (i, word) in
+            init[24..end].as_chunks::<4>().0.iter().enumerate()
+        {
+            crate::engine::metapage::test_write_u32(
+                open.index(),
+                i * 4,
+                u32::from_ne_bytes(*word),
+            );
+        }
+    }
+    run_sql("DELETE FROM am_reset");
+    let meta = index_meta("am_reset_idx");
+    assert!(meta.is_flat && meta.n_lists == 0);
+    run_sql("INSERT INTO am_reset VALUES (101, '[0, 1, 0, 0]')");
+    assert_eq!(
+        nearest_ids("am_reset", &[0.0, 1.0, 0.0, 0.0], 5, false),
+        [101]
+    );
+}
+
+/// The metapage's padding byte is ignored: an index with another
+/// value there scans and takes inserts as before.
+#[pg_test]
+fn a_nonzero_metapage_pad_is_ignored() {
+    install_am_opclasses();
+    stream_table("am_pad", 16, 600);
+    run_sql(
+        "CREATE INDEX am_pad_idx ON am_pad USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    let query = [9.0; 16];
+    let before = nearest_ids("am_pad", &query, 10, false);
+    {
+        let open = open_index_oid(am_format_oid("am_pad_idx"));
+        crate::engine::metapage::test_write_pad(open.index(), 0x32);
+    }
+    assert_eq!(nearest_ids("am_pad", &query, 10, false), before);
+    run_sql(
+        "INSERT INTO am_pad (id, embedding) VALUES (9999, \
+         array_fill(9::REAL, ARRAY[16])::VECTOR(16))",
+    );
+    assert_eq!(nearest_ids("am_pad", &query, 1, false), [9999]);
+}
+
 /// `bulk_delete` with a synthetic dead-TID predicate while the heap
 /// rows stay live: afterwards the AM no longer finds a "dead" row by
 /// its own vector (impossible once its entry is gone), while a
