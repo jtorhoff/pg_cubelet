@@ -88,8 +88,9 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     ));
 
     let indexes = Indexes::read();
-    rows.push(index_format_check(&indexes));
-    rows.push(calibration_check(&indexes));
+    let listed = indexes.as_ref().map_err(String::as_str);
+    rows.push(index_format_check(listed));
+    rows.push(calibration_check(listed));
     rows.push(worker_check(
         worker::launcher_lock_held(),
         WORKER_ENABLED.get(),
@@ -756,9 +757,35 @@ struct Indexes {
     busy: Vec<String>,
 }
 
+/// An index [`Indexes::read`] lists: its oid, quoted
+/// `schema.index` and `indisvalid`.
+pub(crate) type Listed = (pg_sys::Oid, String, bool);
+
+/// Runs the listing in a subtransaction, rolled back: an ERROR (a
+/// lock timeout, out of memory) becomes the failure `index_format`
+/// reports, so the other rows still come. A cancel, which a
+/// statement timeout is too, and a termination are raised again.
+pub(crate) fn guarded(
+    run: impl FnOnce() -> Result<Vec<Listed>, String>
+    + std::panic::UnwindSafe
+) -> Result<Vec<Listed>, String> {
+    match crate::guard::rolled_back_caught_unless(
+        run,
+        crate::guard::Caught::ends_the_call,
+    ) {
+        Ok(listed) => listed,
+        Err(caught) => Err(format!(
+            "{} (SQLSTATE {})",
+            caught.message,
+            crate::guard::sqlstate(caught.code)
+        )),
+    }
+}
+
 impl Indexes {
-    fn read() -> Self {
-        let listed: Vec<(pg_sys::Oid, String, bool)> =
+    /// `Err`: listing the indexes failed, nothing is known.
+    fn read() -> Result<Self, String> {
+        let listed = guarded(|| {
             Spi::connect(|client| {
                 client
                     .select(
@@ -791,28 +818,37 @@ impl Indexes {
                         None,
                         &[],
                     )
-                    .map(|rows| {
-                        rows.filter_map(|row| {
-                            Some((
-                                row.get_by_name::<pg_sys::Oid, _>(
-                                    "oid",
-                                )
-                                .ok()
-                                .flatten()?,
-                                row.get_by_name::<String, _>("name")
+                    .map_err(|e| e.to_string())
+                    .and_then(|rows| {
+                        rows.map(|row| {
+                            (|| {
+                                Some((
+                                    row.get_by_name::<pg_sys::Oid, _>(
+                                        "oid",
+                                    )
                                     .ok()
                                     .flatten()?,
-                                row.get_by_name::<bool, _>(
-                                    "indisvalid",
-                                )
-                                .ok()
-                                .flatten()?,
-                            ))
+                                    row.get_by_name::<String, _>(
+                                        "name",
+                                    )
+                                    .ok()
+                                    .flatten()?,
+                                    row.get_by_name::<bool, _>(
+                                        "indisvalid",
+                                    )
+                                    .ok()
+                                    .flatten()?,
+                                ))
+                            })()
+                            .ok_or_else(|| {
+                                "a row could not be decoded"
+                                    .to_owned()
+                            })
                         })
                         .collect()
                     })
-                    .unwrap_or_default()
-            });
+            })
+        })?;
         let mut indexes = Indexes::default();
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::AccessShareLock as pg_sys::LOCKMODE;
@@ -854,11 +890,23 @@ impl Indexes {
             }
         }
 
-        indexes
+        Ok(indexes)
     }
 }
 
-fn index_format_check(indexes: &Indexes) -> DoctorRow {
+fn index_format_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
+    let indexes = match indexes {
+        Ok(indexes) => indexes,
+        Err(message) => {
+            return fail(
+                "index_format",
+                format!("listing the indexes failed: {message}"),
+                "the cause is in this row; a lock timeout or low \
+                 memory passes, so run cubelet.doctor() again, else \
+                 fix what it names",
+            );
+        }
+    };
     if !indexes.stale.is_empty() || !indexes.unreadable.is_empty() {
         let mut detail = Vec::new();
         let mut hint = Vec::new();
@@ -911,7 +959,14 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
 
 /// Warns of indexes their last build left on the uncalibrated
 /// defaults: too few of the table's rows were live.
-fn calibration_check(indexes: &Indexes) -> DoctorRow {
+fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
+    let Ok(indexes) = indexes else {
+        return warn(
+            "calibration",
+            "not checked, listing the indexes failed",
+            "see index_format",
+        );
+    };
     let mut detail = Vec::new();
     let mut hint = Vec::new();
     if !indexes.uncalibrated.is_empty() {
@@ -1683,19 +1738,19 @@ mod tests {
 
     #[test]
     fn an_index_with_too_few_live_rows_warns() {
-        let row = calibration_check(&Indexes::default());
+        let row = calibration_check(Ok(&Indexes::default()));
         assert_eq!(status_of(&row), "ok");
-        let unseen = calibration_check(&Indexes {
+        let unseen = calibration_check(Ok(&Indexes {
             calibration_unseen: vec!["public.b".into()],
             ..Indexes::default()
-        });
+        }));
         assert_eq!(status_of(&unseen), "warn");
         assert!(unseen.2.contains("not checked"), "{unseen:?}");
         assert!(unseen.2.contains("public.b"), "{unseen:?}");
-        let row = calibration_check(&Indexes {
+        let row = calibration_check(Ok(&Indexes {
             uncalibrated: vec!["public.a".into()],
             ..Indexes::default()
-        });
+        }));
         assert_eq!(status_of(&row), "warn");
         assert!(row.2.contains("public.a"), "{row:?}");
         let hint = row.3.unwrap();
@@ -1704,11 +1759,11 @@ mod tests {
                 && hint.contains("REINDEX INDEX CONCURRENTLY"),
             "{hint}"
         );
-        let both = calibration_check(&Indexes {
+        let both = calibration_check(Ok(&Indexes {
             uncalibrated: vec!["public.a".into()],
             calibration_unseen: vec!["public.b".into()],
             ..Indexes::default()
-        });
+        }));
         assert!(
             both.2.contains("last build: public.a; not checked")
                 && both.2.ends_with(": public.b"),
@@ -1722,14 +1777,17 @@ mod tests {
             total: 2,
             ..Indexes::default()
         };
-        assert_eq!(status_of(&index_format_check(&healthy)), "ok");
+        assert_eq!(
+            status_of(&index_format_check(Ok(&healthy))),
+            "ok"
+        );
 
         let stale = Indexes {
             stale: vec!["public.a".into()],
             busy: vec!["public.b".into()],
             ..Indexes::default()
         };
-        let row = index_format_check(&stale);
+        let row = index_format_check(Ok(&stale));
         assert_eq!(status_of(&row), "fail");
         let hint = row.3.unwrap();
         assert!(
@@ -1742,7 +1800,13 @@ mod tests {
             unreadable: vec!["public.c".into()],
             ..Indexes::default()
         };
-        let row = index_format_check(&unreadable);
+        let failed = Err("boom");
+        let row = index_format_check(failed);
+        assert_eq!(status_of(&row), "fail");
+        assert!(row.2.contains("boom"), "{row:?}");
+        assert_eq!(status_of(&calibration_check(failed)), "warn");
+
+        let row = index_format_check(Ok(&unreadable));
         assert_eq!(status_of(&row), "fail");
         assert!(row.2.contains("public.c"));
         let hint = row.3.unwrap();
@@ -1756,7 +1820,7 @@ mod tests {
             busy: vec!["public.b".into()],
             ..Indexes::default()
         };
-        assert_eq!(status_of(&index_format_check(&busy)), "warn");
+        assert_eq!(status_of(&index_format_check(Ok(&busy))), "warn");
     }
 
     #[test]

@@ -71,6 +71,16 @@ impl Caught {
         }
     }
 
+    /// A cancel, which a statement timeout is too, or a termination
+    /// (57P01, 57P02, 57P04, 57P05; not 57P03, which says only "try
+    /// later"): an error that ends the call, not a step's failure.
+    pub(crate) fn ends_the_call(&self) -> bool {
+        let state = sqlstate(self.code);
+
+        state == "57014"
+            || state.starts_with("57P") && state != "57P03"
+    }
+
     /// Whether the error says a relation, or the schema it was named
     /// in, does not exist.
     pub(crate) fn names_a_missing_relation(&self) -> bool {
