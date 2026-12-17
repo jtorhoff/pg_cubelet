@@ -631,10 +631,19 @@ impl Due {
     pub(crate) fn statement(&self) -> String {
         format!("REINDEX INDEX CONCURRENTLY {}", self.qualified)
     }
+
+    /// `schema.index`, quoted.
+    pub(crate) fn qualified(&self) -> &str {
+        &self.qualified
+    }
+
+    pub(crate) fn index_relid(&self) -> pg_sys::Oid {
+        self.index_relid
+    }
 }
 
 /// Reads what [`Due`] needs of `index_relid`; `None` if it is gone.
-fn due(index_relid: pg_sys::Oid) -> Option<Due> {
+pub(super) fn due(index_relid: pg_sys::Oid) -> Option<Due> {
     Spi::connect(|client| {
         let row = client
             .select(
@@ -839,10 +848,13 @@ impl DeadCopy {
 /// definition, itself unscheduled. A rebuild a shutdown cut short
 /// leaves one, as does anyone's failed `REINDEX CONCURRENTLY`;
 /// Postgres's docs say to drop it. Skips a table with an index
-/// build running, which may be the copy's own. Empty while
-/// `cubelet.auto_maintain` is off.
-pub(crate) fn dead_copies() -> Vec<DeadCopy> {
-    if !auto_maintain_enabled() {
+/// build running, which may be the copy's own. Also those of the
+/// `stale` indexes, scheduled or not, which the worker rebuilds
+/// (`cubelet.auto_reindex`). Scheduled ones only while
+/// `cubelet.auto_maintain` is on.
+pub(crate) fn dead_copies(stale: &[pg_sys::Oid]) -> Vec<DeadCopy> {
+    let scheduled = auto_maintain_enabled();
+    if !scheduled && stale.is_empty() {
         return Vec::new();
     }
 
@@ -857,10 +869,7 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                         t.relowner AS owner,
                         n.indrelid AS table_relid
                     FROM
-                        cubelet.index_maintenance AS m
-                    JOIN
                         pg_catalog.pg_index AS n
-                        ON n.indexrelid = m.index_relid::OID
                     JOIN
                         pg_catalog.pg_class AS nc
                         ON nc.oid = n.indexrelid
@@ -886,6 +895,20 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                     ) AS b
                     WHERE
                         n.indisvalid
+                        AND (
+                            (
+                                $1
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM
+                                        cubelet.index_maintenance AS m
+                                    WHERE
+                                        m.index_relid::OID
+                                        = n.indexrelid
+                                )
+                            )
+                            OR n.indexrelid = ANY ($2)
+                        )
                         AND NOT l.indisvalid
                         AND STARTS_WITH(nc.relname, b.base)
                         -- Postgres clips a long name to fit the
@@ -933,7 +956,7 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                     ORDER BY ln.nspname, lc.relname
                 "#,
                 None,
-                &[],
+                &[scheduled.into(), stale.to_vec().into()],
             )
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {

@@ -64,63 +64,7 @@ pub(crate) fn reindex_native_indexes(
 /// The indexes [`reindex_native_indexes`] would rebuild, in name
 /// order. Rebuilds follow by minutes, so one can be gone by then.
 pub(crate) fn stale_native_indexes() -> Vec<QuotedName> {
-    let candidates: Vec<(pg_sys::Oid, QuotedName)> =
-        Spi::connect(|client| {
-            client
-                .select(
-                    r#"
-                        SELECT
-                            c.oid,
-                            pg_catalog.quote_ident(n.nspname) || '.'
-                                || pg_catalog.quote_ident(c.relname)
-                                AS name
-                        FROM
-                            pg_catalog.pg_class AS c
-                        JOIN
-                            pg_catalog.pg_namespace AS n
-                            ON n.oid = c.relnamespace
-                        JOIN
-                            pg_catalog.pg_am AS a
-                            ON a.oid = c.relam
-                        WHERE
-                            a.amname = 'cubelet'
-                            AND c.relkind = 'i'
-                        ORDER BY n.nspname, c.relname
-                    "#,
-                    None,
-                    &[],
-                )
-                .expect(
-                    "pg_cubelet: reindex_native_indexes catalog \
-                     query failed",
-                )
-                .map(|row| {
-                    (
-                        row.get_by_name::<pg_sys::Oid, _>("oid")
-                            .expect(
-                                "pg_cubelet: reindex_native_indexes \
-                                 oid read failed",
-                            )
-                            .expect(
-                                "pg_cubelet: pg_class.oid is never \
-                                 NULL",
-                            ),
-                        QuotedName(
-                            row.get_by_name::<String, _>("name")
-                                .expect(
-                                    "pg_cubelet: \
-                                     reindex_native_indexes name \
-                                     read failed",
-                                )
-                                .expect(
-                                    "pg_cubelet: a quoted name is \
-                                     never NULL",
-                                ),
-                        ),
-                    )
-                })
-                .collect()
-        });
+    let candidates = native_indexes(false);
 
     let caller = pg::current_user();
     let mut listed = Vec::new();
@@ -142,6 +86,108 @@ pub(crate) fn stale_native_indexes() -> Vec<QuotedName> {
     }
 
     listed
+}
+
+/// The indexes the worker rebuilds without being asked
+/// (`cubelet.auto_reindex`): any owner's, in name order, of an older
+/// format. Skips what a rebuild cannot or need not replace: an
+/// invalid or unfinished index (a leftover copy), a temporary one,
+/// and one another session holds a lock on, which it does not wait
+/// for.
+pub(crate) fn stale_for_worker() -> Vec<pg_sys::Oid> {
+    const LOCK: pg_sys::LOCKMODE = ACCESS_SHARE;
+    let mut stale = Vec::new();
+    for (oid, _) in native_indexes(true) {
+        if !pg::try_lock_relation(oid, LOCK) {
+            continue;
+        }
+        let is_stale =
+            OpenIndex::open(oid, pg_sys::NoLock as pg_sys::LOCKMODE)
+                .is_some_and(|open| {
+                    metapage::stale_native_format(open.index())
+                        .is_some()
+                });
+        pg::unlock_relation(oid, LOCK);
+        if is_stale {
+            stale.push(oid);
+        }
+    }
+
+    stale
+}
+
+/// Every pg_cubelet index with its quoted name, in name order;
+/// `rebuildable` keeps only the valid, ready, non-temporary ones.
+fn native_indexes(
+    rebuildable: bool
+) -> Vec<(pg_sys::Oid, QuotedName)> {
+    Spi::connect(|client| {
+        client
+            .select(
+                r#"
+                        SELECT
+                            c.oid,
+                            pg_catalog.quote_ident(n.nspname) || '.'
+                                || pg_catalog.quote_ident(c.relname)
+                                AS name
+                        FROM
+                            pg_catalog.pg_class AS c
+                        JOIN
+                            pg_catalog.pg_namespace AS n
+                            ON n.oid = c.relnamespace
+                        JOIN
+                            pg_catalog.pg_am AS a
+                            ON a.oid = c.relam
+                        JOIN
+                            pg_catalog.pg_index AS x
+                            ON x.indexrelid = c.oid
+                        WHERE
+                            a.amname = 'cubelet'
+                            AND c.relkind = 'i'
+                            AND (
+                                NOT $1
+                                OR (
+                                    x.indisvalid
+                                    AND x.indisready
+                                    AND c.relpersistence <> 't'
+                                )
+                            )
+                        ORDER BY n.nspname, c.relname
+                    "#,
+                None,
+                &[rebuildable.into()],
+            )
+            .expect(
+                "pg_cubelet: reindex_native_indexes catalog \
+                     query failed",
+            )
+            .map(|row| {
+                (
+                    row.get_by_name::<pg_sys::Oid, _>("oid")
+                        .expect(
+                            "pg_cubelet: reindex_native_indexes \
+                                 oid read failed",
+                        )
+                        .expect(
+                            "pg_cubelet: pg_class.oid is never \
+                                 NULL",
+                        ),
+                    QuotedName(
+                        row.get_by_name::<String, _>("name")
+                            .expect(
+                                "pg_cubelet: \
+                                     reindex_native_indexes name \
+                                     read failed",
+                            )
+                            .expect(
+                                "pg_cubelet: a quoted name is \
+                                     never NULL",
+                            ),
+                    ),
+                )
+            })
+            .collect()
+    })
 }
 
 /// Rebuilds `names` in order, each in a subtransaction: an index that

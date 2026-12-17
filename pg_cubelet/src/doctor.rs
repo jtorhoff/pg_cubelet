@@ -7,7 +7,7 @@
 use pgrx::{pg_sys, spi::Spi};
 
 use crate::{
-    gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
+    gucs::{AUTO_MAINTAIN, AUTO_REINDEX, WORKER_ENABLED},
     engine::metapage,
     worker,
 };
@@ -59,9 +59,12 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     )];
 
     let schedules = Schedules::read();
+    let indexes = Indexes::read();
     let auto_maintain = AUTO_MAINTAIN.get();
-    let wants_worker =
-        auto_maintain && schedules.count.is_none_or(|n| n > 0);
+    let auto_reindex = AUTO_REINDEX.get();
+    let wants_worker = auto_maintain
+        && schedules.count.is_none_or(|n| n > 0)
+        || auto_reindex && !indexes.stale.is_empty();
 
     // `pg_settings` shows NULL where `current_setting` would raise
     // for a role without the grant.
@@ -87,11 +90,15 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
         missing_opclasses(&expected),
     ));
 
-    let indexes = Indexes::read();
-    rows.push(index_format_check(&indexes));
+    let launcher = worker::launcher_lock_held();
+    // Rebuilding once the extension is updated: until then the
+    // worker idles (`worker_version().idle`).
+    let rebuilding =
+        auto_reindex && launcher && !worker::worker_version().2;
+    rows.push(index_format_check(&indexes, rebuilding));
     rows.push(calibration_check(&indexes));
     rows.push(worker_check(
-        worker::launcher_lock_held(),
+        launcher,
         WORKER_ENABLED.get(),
         preloaded,
         wants_worker,
@@ -858,10 +865,41 @@ impl Indexes {
     }
 }
 
-fn index_format_check(indexes: &Indexes) -> DoctorRow {
+/// `rebuilding`: the worker rebuilds the stale indexes
+/// (`cubelet.auto_reindex` on, launcher up, versions in step).
+fn index_format_check(
+    indexes: &Indexes,
+    rebuilding: bool,
+) -> DoctorRow {
     if !indexes.stale.is_empty() || !indexes.unreadable.is_empty() {
         let mut detail = Vec::new();
         let mut hint = Vec::new();
+        if !indexes.stale.is_empty() && rebuilding {
+            let mut detail = format!(
+                "offline until the worker rebuilds them \
+                 (cubelet.auto_reindex; an older format or page \
+                 layout): {}",
+                indexes.stale.join(", ")
+            );
+            let mut hint = String::from(
+                "pg_stat_progress_create_index shows the rebuild; a \
+                 failed one is a WARNING in the server log, and \
+                 SELECT * FROM cubelet.reindex_native_indexes() \
+                 rebuilds by hand (runbook: Upgrading)",
+            );
+            if !indexes.unreadable.is_empty() {
+                detail.push_str(&format!(
+                    "; offline until REINDEX (a block 0 this build \
+                     cannot read): {}",
+                    indexes.unreadable.join(", ")
+                ));
+                hint.push_str("; REINDEX INDEX each unreadable one");
+
+                return fail("index_format", detail, &hint);
+            }
+
+            return warn("index_format", detail, &hint);
+        }
         if !indexes.stale.is_empty() {
             detail.push(format!(
                 "offline until REINDEX (an older format or page \
@@ -870,7 +908,8 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
             ));
             hint.push(
                 "SELECT * FROM cubelet.reindex_native_indexes() \
-                 rebuilds the older ones (runbook: Upgrading)",
+                 rebuilds the older ones (runbook: Upgrading), or \
+                 turn cubelet.auto_reindex on, with the worker up",
             );
         }
         if !indexes.unreadable.is_empty() {
@@ -945,9 +984,10 @@ fn calibration_check(indexes: &Indexes) -> DoctorRow {
     warn("calibration", detail.join("; "), &hint.join("; "))
 }
 
-/// The worker runs scheduled maintenance only, so a stopped launcher
-/// matters only while an index is scheduled and
-/// `cubelet.auto_maintain` is on (the default).
+/// The worker runs scheduled maintenance and the rebuilds of stale
+/// indexes only, so a stopped launcher matters only while an index
+/// is scheduled and `cubelet.auto_maintain` is on (the default), or
+/// a stale one waits and `cubelet.auto_reindex` is on.
 fn worker_check(
     running: bool,
     enabled: bool,
@@ -979,7 +1019,10 @@ fn worker_check(
     if wants_worker {
         warn(
             "worker",
-            format!("{detail}; scheduled maintenance does not run"),
+            format!(
+                "{detail}; scheduled maintenance and the rebuilds \
+                 of stale indexes do not run"
+            ),
             hint,
         )
     } else {
@@ -987,7 +1030,7 @@ fn worker_check(
             "worker",
             format!(
                 "{detail} (nothing needs it: no scheduled \
-                 maintenance is due to run)"
+                 maintenance or stale index is waiting)"
             ),
         )
     }
@@ -1722,14 +1765,17 @@ mod tests {
             total: 2,
             ..Indexes::default()
         };
-        assert_eq!(status_of(&index_format_check(&healthy)), "ok");
+        assert_eq!(
+            status_of(&index_format_check(&healthy, false)),
+            "ok"
+        );
 
         let stale = Indexes {
             stale: vec!["public.a".into()],
             busy: vec!["public.b".into()],
             ..Indexes::default()
         };
-        let row = index_format_check(&stale);
+        let row = index_format_check(&stale, false);
         assert_eq!(status_of(&row), "fail");
         let hint = row.3.unwrap();
         assert!(
@@ -1738,11 +1784,32 @@ mod tests {
             "{hint}"
         );
 
+        // The worker rebuilding them: a warn, naming where to watch
+        // and the way by hand; an unreadable one still fails.
+        let row = index_format_check(&stale, true);
+        assert_eq!(status_of(&row), "warn");
+        assert!(row.2.contains("cubelet.auto_reindex"), "{row:?}");
+        assert!(
+            row.3.unwrap().contains("reindex_native_indexes"),
+            "the hint keeps the manual way"
+        );
+        let both = Indexes {
+            unreadable: vec!["public.c".into()],
+            ..Indexes {
+                stale: vec!["public.a".into()],
+                ..Indexes::default()
+            }
+        };
+        assert_eq!(
+            status_of(&index_format_check(&both, true)),
+            "fail"
+        );
+
         let unreadable = Indexes {
             unreadable: vec!["public.c".into()],
             ..Indexes::default()
         };
-        let row = index_format_check(&unreadable);
+        let row = index_format_check(&unreadable, false);
         assert_eq!(status_of(&row), "fail");
         assert!(row.2.contains("public.c"));
         let hint = row.3.unwrap();
@@ -1756,7 +1823,10 @@ mod tests {
             busy: vec!["public.b".into()],
             ..Indexes::default()
         };
-        assert_eq!(status_of(&index_format_check(&busy)), "warn");
+        assert_eq!(
+            status_of(&index_format_check(&busy, false)),
+            "warn"
+        );
     }
 
     #[test]

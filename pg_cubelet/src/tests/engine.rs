@@ -2069,6 +2069,21 @@ fn a_page_corrupted_before_calibration_is_a_corrupt_index() {
     }
 }
 
+/// TEST-ONLY: stores `word` as the format word of `index`, which a
+/// worker test makes stale through `dblink`.
+#[pg_extern]
+fn set_format_word(
+    index: pgrx::PgRelation,
+    word: i32,
+) {
+    let open = open_index_oid(index.oid());
+    crate::engine::metapage::test_write_u32(
+        open.index(),
+        crate::engine::metapage::FORMAT_OFFSET,
+        word as u32,
+    );
+}
+
 /// TEST-ONLY: a backend's [`TEST_PAGE_ENTRIES`], for tests that build
 /// through `dblink`.
 ///

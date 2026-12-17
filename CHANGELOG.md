@@ -5,6 +5,14 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **The worker rebuilds indexes of an older format by itself**, with `REINDEX INDEX CONCURRENTLY`, one index
+  per round and database, scheduled or not, once `ALTER EXTENSION UPDATE` has run: new setting
+  `cubelet.auto_reindex` (on by default). An `INSERT` into an index of an older format now skips the index
+  instead of failing with 55000, so writes go on until the rebuild; the first skip sets bit 16 of the index's
+  format word, which a build without the flag refuses as a newer format. Scans of such an index still fail.
+  `cubelet.doctor()`'s `index_format` row is a `warn` (not a `fail`) while the worker rebuilds, and its `worker`
+  row warns when a stale index waits and the launcher is down. `cubelet.reindex_native_indexes()` still
+  rebuilds them by hand. No catalog change.
 - **PGXN recommends pgvector 1.0.0** (was 0.8.7), and `scripts/install-pgvector.sh` builds that tag. No
   catalog change.
 - **A clustered build of 500 rows or more, fewer than 500 of them live, says it did not calibrate**, in a

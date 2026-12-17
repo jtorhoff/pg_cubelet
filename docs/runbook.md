@@ -17,8 +17,9 @@ The [reference](reference.md#cubeletdoctor) lists what each check looks at.
 
 ## Scheduled maintenance does not run
 
-The background worker runs scheduled maintenance and nothing else, so it matters only while an
-index is scheduled and `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
+The background worker runs scheduled maintenance and the rebuilds of stale indexes, so it matters only while an
+index is scheduled and `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)), or an
+index of an older format waits and `cubelet.auto_reindex` is on ([Upgrading](#upgrading-pg_cubelet)).
 **Symptom**: `cubelet.maintenance_status()` shows an index past its `drift_threshold` that is never
 rebuilt, or `cubelet.doctor()` warns on `worker`. Checklist, in order:
 
@@ -284,7 +285,11 @@ In place from 0.1.0 on: no drop, tables keep their indexes. The only downtime is
 
 A changed function signature or default lives in the catalog, so it takes effect at step 3, not at the restart.
 
-**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (pg_cubelet writes format 3 and has never written another, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_cubelet index '...' has format version 1 (this build reads 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `cubelet.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_cubelet UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
+**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (pg_cubelet writes format 3 and has never written another, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced fails with `pg_cubelet index '...' has format version 1 (this build reads 3): REINDEX it` (SQLSTATE 55000); an `INSERT` into its table skips the index and succeeds; `VACUUM` skips it with a WARNING and completes; `cubelet.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_cubelet UPDATE` prints a WARNING listing these indexes.
+
+**The worker rebuilds them.** With `cubelet.auto_reindex` on (the default) and the launcher running, within a naptime of the `ALTER EXTENSION UPDATE` the worker runs `REINDEX INDEX CONCURRENTLY` on each stale index, as its table's owner, one index per round in each database: reads and writes go on, at the cost of room for a second copy of the index and a wait for older transactions. `cubelet.doctor()` shows `index_format` as `warn` while it works (`pg_stat_progress_create_index` shows the rebuild) and as `ok` when done. A rebuild that fails is a WARNING in the server log with the statement to run by hand, and is tried again after a minute, then after twice as long, up to an hour. Writes made while an index was stale are in the rebuilt one: the rebuild reads the table. A downgrade or an older standby that meets such an index (its format word carries bit 16) refuses it as a newer format.
+
+To rebuild by hand instead (`cubelet.auto_reindex = off`, no worker, or a failed rebuild):
 
 ```sql
 SELECT * FROM cubelet.reindex_native_indexes(dry_run => true);   -- (index_name, 'stale'): what it would rebuild
@@ -298,7 +303,7 @@ An index dropped or renamed while the call runs (a rebuild takes minutes) comes 
 SELECT format('REINDEX INDEX %s', index_name) FROM cubelet.reindex_native_indexes(dry_run => true) \gexec
 ```
 
-A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 768-d rows (the pg_pinecone 0.9.0 box build took 235 s). The new index is calibrated for `target_recall` instead of probing 127 lists and rescoring 1,000 rows at 1M rows (a NOTICE says what it chose and `cubelet.index_calibration()` shows it: [reference](reference.md#native-engine-calibrated-defaults)); the calibration adds about 2 s per million 768-d rows to the rebuild with eight workers. Writes to a table with a native index fail from the restart until that index is rebuilt, so run the update and the REINDEX together, one table at a time with `REINDEX INDEX` if the writers cannot all wait.
+A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 768-d rows (the pg_pinecone 0.9.0 box build took 235 s). The new index is calibrated for `target_recall` instead of probing 127 lists and rescoring 1,000 rows at 1M rows (a NOTICE says what it chose and `cubelet.index_calibration()` shows it: [reference](reference.md#native-engine-calibrated-defaults)); the calibration adds about 2 s per million 768-d rows to the rebuild with eight workers. A stale index is not read until it is rebuilt, so scans fall back to a sequential scan from the restart; run the update and let the worker (or the statements above) rebuild, one table at a time with `REINDEX INDEX` if the writers cannot all wait.
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 

@@ -398,8 +398,8 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
 }
 
 /// An older layout tag (tag 1 in test builds) reads as needing a
-/// REINDEX, with no field decoded: scans and inserts refuse the
-/// index, the planner, VACUUM and the drift readers warn and go on
+/// REINDEX, with no field decoded: scans refuse the index, inserts
+/// skip it, the planner, VACUUM and the drift readers warn and go on
 /// (counts NULL, drift 1), `doctor` lists it for
 /// `reindex_native_indexes`, which rebuilds it.
 #[pg_test]
@@ -439,10 +439,10 @@ fn am_format_an_older_layout_tag_needs_a_reindex() {
     refused(sql_error(&sql));
     Spi::run("SET enable_seqscan = on")
         .expect("restore enable_seqscan");
-    refused(sql_error(&format!(
+    run_sql(&format!(
         "INSERT INTO {table} (id, embedding) VALUES (9000, \
          '{query}'::VECTOR)"
-    )));
+    ));
     run_sql(&format!(
         "INSERT INTO {table} (id, embedding) VALUES (9001, NULL)"
     ));
@@ -495,7 +495,13 @@ fn am_format_an_older_layout_tag_needs_a_reindex() {
         [(format!("public.{index}"), "rebuilt".to_string())]
     );
     assert_eq!(am_format_of(&index), (Some(3), true));
-    assert_eq!(nearest_ids(table, &vectors[7], 10, false), before);
+    // The row inserted meanwhile (9000) is a neighbour now.
+    let after: Vec<_> = nearest_ids(table, &vectors[7], 11, false)
+        .into_iter()
+        .filter(|id| *id != 9000)
+        .take(10)
+        .collect();
+    assert_eq!(after, before);
 }
 
 /// pg_pinecone's layout tags (2, 3) are unknown: refused like a
@@ -1020,12 +1026,76 @@ fn nf_refused(
     );
 }
 
+/// An insert into the older-format `index` succeeds without
+/// indexing the row, and the first one marks block 0 (bit 16 of the
+/// format word, so a build before the flag refuses the index): the
+/// format `index_format` reports stays. Afterwards `REINDEX` finds
+/// the row in an index scan.
+fn nf_insert_skips_then_reindex_finds(
+    table: &str,
+    index: &str,
+    format: u32,
+    query: &str,
+) {
+    let skipped = |expected: bool| {
+        assert_eq!(
+            am_format_stored(index, "main"),
+            i64::from(format | u32::from(expected) << 16),
+            "the skipped flag"
+        );
+    };
+    skipped(false);
+    for id in [9000, 9001] {
+        Spi::run(&format!(
+            r#"
+                INSERT INTO {table} (id, embedding)
+                VALUES
+                    ({id}, '{query}'::VECTOR)
+            "#
+        ))
+        .expect("an insert into an older index is skipped");
+        skipped(true);
+    }
+    assert_eq!(
+        am_format_of(index),
+        (Some(format as i32), false),
+        "still offline, as the format it was"
+    );
+
+    Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
+    assert_eq!(am_format_of(index), (Some(3), true));
+    assert_eq!(
+        am_format_stored(index, "main"),
+        current_format_word()
+    );
+    Spi::run("SET enable_seqscan = OFF").expect("force the index");
+    let found = Spi::get_one::<i64>(&format!(
+        r#"
+            SELECT COUNT(*)
+            FROM (
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{query}'::VECTOR
+                LIMIT 10
+            ) AS nearest
+            WHERE
+                id IN (9000, 9001)
+        "#
+    ))
+    .expect("index scan after REINDEX")
+    .expect("a count");
+    Spi::run("SET enable_seqscan = on")
+        .expect("restore enable_seqscan");
+    assert_eq!(found, 2, "the rebuild indexed the skipped rows");
+}
+
 /// A native clustered index below format 3 (forced through the
 /// metapage word) is
 /// refused per entry point, mode-aware: the planner walks away
-/// with one WARNING, scans and inserts raise 55000 with the
-/// REINDEX text, VACUUM warns and completes, `index_format`
-/// reports it without raising, and REINDEX repairs it.
+/// with one WARNING, scans raise 55000 with the REINDEX text,
+/// inserts skip it (`nf_insert_skips_then_reindex_finds`), VACUUM
+/// warns and completes, `index_format` reports it without raising,
+/// and REINDEX repairs it.
 #[pg_test]
 fn native_format_old_clustered_index_is_refused_per_entry_point_until_reindex()
  {
@@ -1063,18 +1133,6 @@ fn native_format_old_clustered_index_is_refused_per_entry_point_until_reindex()
     nf_refused(sql_error(&sql), &index, 2);
     Spi::run("SET enable_seqscan = on")
         .expect("restore enable_seqscan");
-    nf_refused(
-        sql_error(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    (9000, '{query}'::VECTOR)
-            "#
-        )),
-        &index,
-        2,
-    );
-
     let (_, warnings) =
         capture_warnings(|| vacuum_pass(&index, table, true));
     nf_warns_to_reindex(&warnings, &index, "VACUUM");
@@ -1097,14 +1155,19 @@ fn native_format_old_clustered_index_is_refused_per_entry_point_until_reindex()
     drift.expect("index_drift skips an unreadable index");
     nf_warns_to_reindex(&warnings, &index, "index_drift");
 
-    Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    assert_eq!(nearest_ids(table, &vectors[7], 10, false), before);
+    nf_insert_skips_then_reindex_finds(table, &index, 2, &query);
+    // The same neighbours, the two rows written meanwhile aside.
+    let after: Vec<_> = nearest_ids(table, &vectors[7], 12, false)
+        .into_iter()
+        .filter(|id| ![9000, 9001].contains(id))
+        .take(10)
+        .collect();
+    assert_eq!(after, before);
     Spi::run(&format!(
         r#"
             INSERT INTO {table} (id, embedding)
             VALUES
-                (9000, '{query}'::VECTOR)
+                (9002, '{query}'::VECTOR)
         "#
     ))
     .expect("insert after REINDEX");
@@ -1165,22 +1228,8 @@ fn native_format_old_flat_index_is_refused_too() {
     nf_refused(sql_error(&sql), &index, 2);
     Spi::run("SET enable_seqscan = on")
         .expect("restore enable_seqscan");
-    nf_refused(
-        sql_error(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    (9000, '{query}'::VECTOR)
-            "#
-        )),
-        &index,
-        2,
-    );
-
-    Spi::run(&format!("REINDEX INDEX {index}"))
-        .expect("REINDEX is instant for a flat index");
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    assert_eq!(nearest_ids(table, &vectors[3], 1, false), vec![4]);
+    nf_insert_skips_then_reindex_finds(table, &index, 2, &query);
+    assert_eq!(nearest_ids(table, &vectors[3], 1, false).len(), 1);
 }
 
 /// Where the planner picks the index (50k x 16-d, as in

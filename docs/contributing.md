@@ -62,8 +62,10 @@ has to follow the restart immediately. Within a cycle:
   `format_version` (`FORMAT_VERSION` in `engine/metapage/mod.rs`; pg_cubelet 0.1.0 writes 3). A change to
   the layout of any index page bumps it and adds a reader branch for the old format or a refusal, per entry
   point: a build meeting a newer format raises 55000 `REINDEX it` rather than misread it; an older format is
-  refused by `MetaPage::needs_reindex` at the planner, the scan, the insert, VACUUM and the maintenance
-  readers, and `cubelet.index_format` reports it without raising. An update rewrites no index, so an index
+  refused by `MetaPage::needs_reindex` at the planner, the scan, VACUUM and the maintenance readers (the
+  insert skips it and sets bit 16 of the format word, `INSERTS_SKIPPED`, which a build before the flag reads
+  as a newer format), and `cubelet.index_format` reports it without raising. The worker rebuilds such
+  indexes with `REINDEX INDEX CONCURRENTLY` (`cubelet.auto_reindex`). An update rewrites no index, so an index
   keeps its format until `REINDEX`; a change that refuses old indexes ships with
   `cubelet.reindex_native_indexes()`, a WARNING listing the affected indexes in the upgrade script (an
   extension script runs with `client_min_messages = warning`, so a NOTICE would not reach the operator) and

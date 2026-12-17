@@ -384,6 +384,29 @@ fn maintenance_auto_maintain_rebuilds_an_offline_index_far_below_its_threshold()
     assert!(!parked, "the schedule is not parked");
 }
 
+/// The worker's listing of indexes to rebuild: only the stale ones
+/// that are valid, scheduled or not.
+#[pg_test]
+fn stale_for_worker_lists_only_valid_stale_indexes() {
+    install_am_opclasses();
+    for table in ["sfw_stale", "sfw_fresh", "sfw_invalid"] {
+        am_format_native(table, false);
+    }
+    am_format_set("sfw_stale_idx", 2);
+    am_format_set("sfw_invalid_idx", 2);
+    Spi::run(
+        "UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid = \
+         'sfw_invalid_idx'::REGCLASS",
+    )
+    .expect("invalidate");
+
+    assert_eq!(
+        crate::maintain::reindex::stale_for_worker(),
+        [am_format_oid("sfw_stale_idx")],
+        "a current-format or an invalid index is no work"
+    );
+}
+
 /// The concurrent round rebuilds nothing itself: it returns the
 /// indexes due, an offline one whatever its threshold, and records
 /// the checks that found nothing due.

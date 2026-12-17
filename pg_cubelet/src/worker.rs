@@ -648,10 +648,16 @@ fn pin_search_path() {
 
 /// One round, `None` if the guard skipped it. Concurrent rebuilds
 /// (`cubelet.maintain_concurrently`) run after its transaction,
-/// then, in both modes, the drops of dead copies.
-fn round(version_guard: &mut VersionGuard) -> Option<u32> {
+/// then, in both modes, the drops of dead copies and one rebuild of
+/// a stale index (`cubelet.auto_reindex`). The count
+/// is the work done or waiting, which keeps the worker from an idle
+/// exit.
+fn round(
+    version_guard: &mut VersionGuard,
+    stale: &mut crate::maintain::StaleBackoff,
+) -> Option<u32> {
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
-    let reindexed = if concurrently {
+    let (mut reindexed, tried) = if concurrently {
         let due = BackgroundWorker::transaction(
             std::panic::AssertUnwindSafe(|| {
                 guarded(
@@ -661,19 +667,29 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
                 )
             }),
         )?;
-        crate::maintain::rebuild_all(due)
+        let tried: Vec<_> =
+            due.iter().map(|d| d.index_relid()).collect();
+
+        (crate::maintain::rebuild_all(due), tried)
     } else {
-        BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
-            || {
+        let reindexed = BackgroundWorker::transaction(
+            std::panic::AssertUnwindSafe(|| {
                 guarded(
                     version_guard,
                     env!("CARGO_PKG_VERSION"),
                     crate::maintain::run_round,
                 )
-            },
-        ))?
+            }),
+        )?;
+
+        (reindexed, Vec::new())
     };
+    // Before the stale rebuild: a replaced index has no copy of its
+    // name to find any more.
     crate::maintain::drop_dead_copies();
+    if crate::gucs::AUTO_REINDEX.get() {
+        reindexed += crate::maintain::rebuild_stale(&tried, stale);
+    }
 
     Some(reindexed)
 }
@@ -694,7 +710,8 @@ unsafe extern "C-unwind" {
 /// check ends the worker (FATAL), its transaction aborted.
 /// `Break`: a SIGTERM came before the handler change.
 fn interruptible_round(
-    version_guard: &mut VersionGuard
+    version_guard: &mut VersionGuard,
+    stale: &mut crate::maintain::StaleBackoff,
 ) -> ControlFlow<(), Option<u32>> {
     // SAFETY: `die` is the handler Postgres gives a backend.
     unsafe {
@@ -707,7 +724,7 @@ fn interruptible_round(
     if BackgroundWorker::sigterm_received() {
         return ControlFlow::Break(());
     }
-    let reindexed = round(version_guard);
+    let reindexed = round(version_guard, stale);
     // pgrx's handler again, whose flag `pause` reads. An ERROR in
     // the round ends the worker, so that path needs none.
     BackgroundWorker::attach_signal_handlers(
@@ -737,6 +754,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     }
 
     let mut version_guard = VersionGuard::new();
+    let mut stale = crate::maintain::StaleBackoff::new();
     let mut idle_rounds = 0u32;
     let mut round_num: u64 = 0;
 
@@ -762,7 +780,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
         // Guard first: a skipped round is not idle, so the worker
         // stays up and resumes once the versions agree.
         let ControlFlow::Continue(reindexed) =
-            interruptible_round(&mut version_guard)
+            interruptible_round(&mut version_guard, &mut stale)
         else {
             log!("pg_cubelet worker: SIGTERM received — exiting");
             break;
@@ -799,7 +817,10 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
     BackgroundWorker::transaction(pin_search_path);
 
-    match interruptible_round(&mut VersionGuard::new()) {
+    match interruptible_round(
+        &mut VersionGuard::new(),
+        &mut crate::maintain::StaleBackoff::new(),
+    ) {
         ControlFlow::Continue(Some(_)) => {}
         ControlFlow::Continue(None) => warning!(
             "pg_cubelet test round: the version guard skipped it"

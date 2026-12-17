@@ -73,7 +73,38 @@ fn at(
         tag: META_TAG,
         format,
         layout,
+        skipped: false,
     }
+}
+
+/// Bit 16 marks an older index an insert skipped: it stays older,
+/// never newer, so this build still rebuilds it, while a build
+/// without the flag reads the word as a newer format.
+#[test]
+fn a_skipped_flag_keeps_an_older_index_older() {
+    for old in [at(1, 0), at(2, 0), at(3, 0), at(3, 2)] {
+        let flagged = Stored {
+            skipped: true,
+            ..old
+        };
+        assert_eq!(flagged.word(), old.word() | 1 << 16);
+        let read = Stored::from_word(META_TAG, flagged.word());
+        assert_eq!(read, flagged);
+        assert!(read.is_older() && !read.is_newer(), "{read:?}");
+        assert!(read.inserts_skipped());
+        assert_eq!(
+            describe_format(Some(read)),
+            (Some(old.format as i32), false)
+        );
+        // What a build before the flag decodes.
+        assert!(flagged.word() > 0xFFFF);
+    }
+    // Only the flag is known above 16 bits.
+    assert!(
+        Stored::from_word(META_TAG, 0x3_0003).is_newer()
+            && !Stored::from_word(META_TAG, 0x3_0003).is_older()
+    );
+    assert!(!Stored::CURRENT.inserts_skipped());
 }
 
 #[test]
@@ -95,7 +126,7 @@ fn the_layout_rides_in_the_second_byte_of_the_format_word() {
         (0x103, 3, 1),
         (0x203, 3, 2),
         (0x303, 3, 3),
-        (0x1_0003, 0x1_0003, 0),
+        (0x2_0003, 0x2_0003, 0),
         (u32::MAX, u32::MAX, 0),
     ] {
         assert_eq!(

@@ -220,8 +220,10 @@ unsafe extern "C-unwind" fn aminsert(
             return false;
         }
         let idx = Index::from_raw(index);
-        let meta = metapage::read(idx);
-        refuse_unservable(idx, &meta);
+        let meta = match metapage::read_or_older_tag(idx) {
+            Ok(meta) if !meta.needs_reindex() => meta,
+            _ => return skip_stale(idx),
+        };
         let columns = (*(*index).rd_att).natts as usize;
         if meta.has_filter() && columns < 2 {
             crate::errors::corrupt!(
@@ -279,8 +281,8 @@ unsafe extern "C-unwind" fn aminsert(
     }
 }
 
-/// Raises `55000` for an index of an older format: inserts into its
-/// table fail until REINDEX.
+/// Raises `55000` for an index of an older format: scans of it fail
+/// until REINDEX.
 fn refuse_unservable(
     index: Index,
     meta: &MetaPage,
@@ -288,6 +290,17 @@ fn refuse_unservable(
     if meta.needs_reindex() {
         metapage::refuse_old_format(index, meta.stored());
     }
+}
+
+/// An insert into an index of an older format skips it, so writes go
+/// on until the rebuild (the worker's `REINDEX CONCURRENTLY`, which
+/// reads every row from the table). The first skip is marked in block
+/// 0, so a build that predates the flag refuses the index instead of
+/// serving it with rows missing.
+fn skip_stale(index: Index) -> bool {
+    metapage::mark_inserts_skipped(index);
+
+    false
 }
 
 /// Dead-tuple purge (`engine::vacuum::bulk_delete`; see there for why

@@ -14,17 +14,124 @@
 
 #![forbid(unsafe_code)]
 
-use std::panic::AssertUnwindSafe;
+use std::{
+    collections::HashMap,
+    panic::AssertUnwindSafe,
+    time::{Duration, Instant},
+};
 
 use pgrx::{bgworkers::BackgroundWorker, prelude::*, spi::Spi};
 
-use super::schedule::{self, Due};
+use super::{
+    reindex,
+    schedule::{self, Due},
+};
 use crate::{guard, top_level::run_top_level};
 
 /// Rebuilds each index of `due`; returns how many succeeded. Call
 /// it outside a transaction.
 pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
-    due.iter().map(|d| u32::from(rebuild(d))).sum()
+    due.iter().map(|d| u32::from(rebuild(d).is_ok())).sum()
+}
+
+/// The first retry delay of a stale index whose rebuild failed; it
+/// doubles per failure, up to [`MAX_RETRY`].
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+const MAX_RETRY: Duration = Duration::from_secs(3600);
+
+/// Stale indexes whose rebuild failed, with their failures and when
+/// the worker tries them again: a rebuild that cannot succeed must
+/// not be retried every naptime, each try waiting out the table's
+/// transactions.
+pub(crate) struct StaleBackoff {
+    failed: HashMap<pg_sys::Oid, (u32, Instant)>,
+}
+
+impl StaleBackoff {
+    pub(crate) fn new() -> Self {
+        Self {
+            failed: HashMap::new(),
+        }
+    }
+
+    fn waiting(
+        &self,
+        index: pg_sys::Oid,
+    ) -> bool {
+        self.failed
+            .get(&index)
+            .is_some_and(|(_, retry_at)| Instant::now() < *retry_at)
+    }
+
+    /// Records a failure; the delay before the next try.
+    fn failed(
+        &mut self,
+        index: pg_sys::Oid,
+    ) -> Duration {
+        let failures = self.failed.get(&index).map_or(0, |f| f.0) + 1;
+        let delay = FIRST_RETRY
+            .saturating_mul(1 << (failures - 1).min(16))
+            .min(MAX_RETRY);
+        self.failed
+            .insert(index, (failures, Instant::now() + delay));
+
+        delay
+    }
+}
+
+/// Rebuilds one index of an older format that `tried` (this round's
+/// due rebuilds) did not, with `REINDEX INDEX CONCURRENTLY` as its
+/// table's owner: at most one per round, so a database rebuilds one
+/// at a time and the worker sees its signals between rebuilds. A
+/// failure is a WARNING and a [`StaleBackoff`] delay. Returns the
+/// stale indexes still waiting plus the one rebuilt, so a worker with
+/// work does not idle-exit. Call it outside a
+/// transaction, with `cubelet.auto_reindex` on.
+pub(crate) fn rebuild_stale(
+    tried: &[pg_sys::Oid],
+    backoff: &mut StaleBackoff,
+) -> u32 {
+    let listed =
+        BackgroundWorker::transaction(reindex::stale_for_worker);
+    backoff.failed.retain(|index, _| listed.contains(index));
+    let mut pending = listed.len() as u32;
+    for index in listed {
+        if tried.contains(&index) || backoff.waiting(index) {
+            continue;
+        }
+        let due =
+            BackgroundWorker::transaction(AssertUnwindSafe(|| {
+                schedule::due(index)
+            }));
+        // Dropped since the listing.
+        let Some(due) = due else {
+            pending -= 1;
+            continue;
+        };
+        match rebuild(&due) {
+            Ok(()) => {
+                backoff.failed.remove(&index);
+
+                return pending;
+            }
+            Err(message) => {
+                let delay = backoff.failed(index);
+                warning!(
+                    "pg_cubelet: rebuilding the stale index {} \
+                     failed: {message}; the next try is in {} s, or \
+                     run {} as the table's owner, or SELECT * FROM \
+                     cubelet.reindex_native_indexes()",
+                    due.qualified(),
+                    delay.as_secs(),
+                    due.statement()
+                );
+
+                return pending;
+            }
+        }
+    }
+
+    pending
 }
 
 /// The longest a drop waits for a lock, in ms: it waits out every
@@ -44,7 +151,15 @@ const DROP_FAILURES_PER_ROUND: u32 = 3;
 /// outside a transaction; an ERROR outside a drop ends the worker,
 /// so `lock_timeout` needs no reset on that path.
 pub(crate) fn drop_dead_copies() {
-    let dead = BackgroundWorker::transaction(schedule::dead_copies);
+    let dead = BackgroundWorker::transaction(|| {
+        let stale = if crate::gucs::AUTO_REINDEX.get() {
+            reindex::stale_for_worker()
+        } else {
+            Vec::new()
+        };
+
+        schedule::dead_copies(&stale)
+    });
     if dead.is_empty() {
         return;
     }
@@ -100,7 +215,9 @@ pub(crate) fn drop_dead_copies() {
     });
 }
 
-fn rebuild(due: &Due) -> bool {
+/// Rebuilds `due`'s index, drops what a failure leaves and records
+/// the outcome in its schedule, if it has one. `Err`: why it failed.
+fn rebuild(due: &Due) -> Result<(), String> {
     let failure = run_top_level(&due.statement(), due.owner())
         .err()
         .map(|caught| {
@@ -151,10 +268,10 @@ fn rebuild(due: &Due) -> bool {
             );
         }
 
-        return false;
+        return Err(message);
     }
 
-    failure.is_none()
+    failure.map_or(Ok(()), Err)
 }
 
 /// Runs `body` in a transaction of its own; an ERROR in it is a

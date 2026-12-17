@@ -2088,3 +2088,161 @@ fn a_failed_rebuild_leaves_the_rest_of_the_round() {
     drop_scratch(db);
     dblink_exec(&here, &format!("DROP ROLE {blocked}"));
 }
+
+/// `ric` with the unscheduled indexes `names`, each made stale (an
+/// older format) as `tests.set_format_word` does, and one batch of
+/// rows inserted afterwards, which the stale indexes skip.
+fn stale_unscheduled(
+    db: &str,
+    names: &[&str],
+) -> String {
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "ric", 1_000);
+    for name in names {
+        dblink_exec(
+            &conninfo,
+            &format!(
+                "CREATE INDEX {name} ON ric USING cubelet {RIC_IDX}"
+            ),
+        );
+        dblink_exec(
+            &conninfo,
+            &format!(
+                "DO $d$ BEGIN PERFORM \
+                 tests.set_format_word('{name}', 2); END $d$"
+            ),
+        );
+    }
+    dblink_exec(&conninfo, &insert_batch_sql("ric", 1_000, 0));
+
+    conninfo
+}
+
+/// `index_format(index)`'s `readable`, 1 or 0.
+fn readable(
+    conninfo: &str,
+    index: &str,
+) -> i64 {
+    dblink_i64(
+        conninfo,
+        &format!(
+            "SELECT readable::INT FROM \
+             cubelet.index_format('{index}')"
+        ),
+    )
+}
+
+/// An unscheduled index of an older format is offline, writes to
+/// its table go on (they skip it), and a worker round with
+/// `cubelet.auto_reindex` rebuilds it concurrently, one index per
+/// round, listing every row.
+#[pg_test]
+fn the_worker_rebuilds_a_stale_unscheduled_index_one_per_round() {
+    let db = "cubelet_worker_stale";
+    let conninfo = stale_unscheduled(db, &["ric_a", "ric_b"]);
+    let oid = |name: &str| {
+        dblink_i64(
+            &conninfo,
+            &format!("SELECT '{name}'::REGCLASS::OID"),
+        )
+    };
+    let (a, b) = (oid("ric_a"), oid("ric_b"));
+    assert_eq!(readable(&conninfo, "ric_a"), 0, "premise: stale");
+
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_reindex = off"
+        ),
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the idle round ended");
+    assert_eq!(
+        (oid("ric_a"), oid("ric_b")),
+        (a, b),
+        "off: untouched"
+    );
+
+    dblink_exec(
+        &conninfo,
+        &format!("ALTER DATABASE {db} RESET cubelet.auto_reindex"),
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the first round ended");
+    let rebuilt = [oid("ric_a") != a, oid("ric_b") != b];
+    assert_eq!(
+        rebuilt.iter().filter(|r| **r).count(),
+        1,
+        "one index per round: {rebuilt:?}"
+    );
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the second round ended");
+    assert!(oid("ric_a") != a && oid("ric_b") != b);
+    for name in ["ric_a", "ric_b"] {
+        assert_eq!(readable(&conninfo, name), 1, "{name}");
+        assert_eq!(
+            dblink_i64(
+                &conninfo,
+                &format!(
+                    "SELECT total FROM cubelet.index_drift('{name}')"
+                )
+            ),
+            1_050,
+            "{name} lists the rows written while it was stale"
+        );
+    }
+    assert_eq!(invalid_indexes(&conninfo), 0);
+    drop_db(db);
+}
+
+/// An invalid copy of an unscheduled stale index, as a cut-short
+/// rebuild leaves, is dropped by the round that rebuilds the index;
+/// a failed rebuild drops its own copy and the next round retries.
+#[pg_test]
+fn a_round_drops_the_dead_copy_of_a_stale_unscheduled_index() {
+    let db = "cubelet_worker_stale_dead";
+    let conninfo = stale_unscheduled(db, &["ric_idx"]);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    assert_eq!(invalid_indexes(&conninfo), 1, "premise: a copy");
+    let before =
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_ne!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "rebuilt"
+    );
+    assert_eq!(readable(&conninfo, "ric_idx"), 1);
+    assert_eq!(invalid_indexes(&conninfo), 0, "the copy dropped");
+    drop_db(db);
+
+    let db = "cubelet_worker_stale_fail";
+    let conninfo = stale_unscheduled(db, &["ric_idx"]);
+    let before =
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+    fail_a_round(db, &conninfo);
+    assert_eq!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "not replaced"
+    );
+    assert_eq!(invalid_indexes(&conninfo), 0, "its copy dropped");
+    assert_eq!(readable(&conninfo, "ric_idx"), 0, "still stale");
+
+    // A new worker has no backoff: it tries again.
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(readable(&conninfo, "ric_idx"), 1);
+    drop_db(db);
+}
+
+/// Drops the scratch database `db`, which has no owner role.
+fn drop_db(db: &str) {
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}

@@ -47,6 +47,13 @@ pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
 pub(crate) static MAINTAIN_CONCURRENTLY: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 
+/// Whether the worker rebuilds every index of an older format
+/// (`maintain::reindex::stale_for_worker`) with `REINDEX INDEX
+/// CONCURRENTLY`, scheduled or not. On by default: a format change
+/// then needs no manual step.
+pub(crate) static AUTO_REINDEX: GucSetting<bool> =
+    GucSetting::<bool>::new(true);
+
 // ---- the access method ----
 
 /// `SHOW cubelet.am_enabled`'s default — the AM planner-visibility
@@ -209,6 +216,18 @@ pub(crate) fn init() {
         // Superuser only: a database owner could otherwise make the
         // worker block writes to other roles' tables.
         GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"cubelet.auto_reindex",
+        c"Whether the pg_cubelet background worker rebuilds every \
+          pg_cubelet index of an older on-disk format with REINDEX \
+          INDEX CONCURRENTLY, one at a time per database, after \
+          ALTER EXTENSION UPDATE. Off: run \
+          cubelet.reindex_native_indexes() or REINDEX by hand.",
+        c"",
+        &AUTO_REINDEX,
+        GucContext::Userset,
         GucFlags::default(),
     );
     GucRegistry::define_bool_guc(

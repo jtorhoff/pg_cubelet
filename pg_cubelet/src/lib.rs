@@ -231,8 +231,8 @@ mod cubelet {
     /// The on-disk format of pg_cubelet index `index` and whether
     /// this build reads it (`format_version` is 3 for one built by
     /// this release). A newer, older (see `reindex_native_indexes`)
-    /// or unknown one has `readable = false`: scans and inserts fail
-    /// until it is rebuilt. `NULL` `format_version`: block 0 is not a
+    /// or unknown one has `readable = false`: scans fail (inserts
+    /// into an older one skip it) until it is rebuilt. `NULL` `format_version`: block 0 is not a
     /// metapage this build knows. Errors if `index` is not a
     /// pg_cubelet index.
     #[pg_extern(stable)]
@@ -289,9 +289,11 @@ mod cubelet {
     /// REINDEXes the pg_cubelet indexes below this build's on-disk
     /// format and returns each with its outcome: `rebuilt`, or
     /// `skipped` if it was dropped or renamed since the listing.
-    /// Those indexes are offline until rebuilt (scans and inserts
-    /// raise 55000, the planner avoids them). Runs as the caller, for
-    /// indexes on tables the caller owns (any, for a superuser).
+    /// Those indexes are offline until rebuilt (scans raise 55000,
+    /// inserts skip them, the planner avoids them; the worker
+    /// rebuilds them itself with `cubelet.auto_reindex`). Runs as
+    /// the caller, for indexes on tables the caller owns (any, for a
+    /// superuser).
     /// `dry_run => true` only lists them, outcome `stale`. A blocking
     /// REINDEX per index (about 4 minutes per million 768-d rows), in
     /// one transaction: the rebuilt indexes stay locked until the

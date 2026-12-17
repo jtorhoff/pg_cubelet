@@ -13,6 +13,12 @@
 //! indexes a failed or cut-short `REINDEX CONCURRENTLY` left
 //! ([`drop_dead_copies`]).
 //!
+//! ## Stale indexes
+//! With `cubelet.auto_reindex` on, the worker also rebuilds every
+//! index of an older on-disk format, scheduled or not
+//! ([`rebuild_stale`]): `REINDEX INDEX CONCURRENTLY`, one per round.
+//! Inserts skip such an index meanwhile (`engine::metapage`).
+//!
 //! ## Drift
 //! [`index_drift`] works on any pg_cubelet index:
 //! `inserted_since_build / (total_vectors + inserted_since_build)`,
@@ -44,7 +50,9 @@ mod schedule;
 
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
-    concurrent::{drop_dead_copies, rebuild_all},
+    concurrent::{
+        StaleBackoff, drop_dead_copies, rebuild_all, rebuild_stale,
+    },
     inspect::{index_calibration, index_drift, index_format},
     reindex::reindex_native_indexes,
     schedule::{

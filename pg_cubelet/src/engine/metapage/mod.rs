@@ -21,9 +21,14 @@
 //! planner walks away, scans and inserts raise `55000`, VACUUM and
 //! the maintenance readers warn ([`refuse_old_format`],
 //! [`warn_old_format`]), until REINDEX writes the current format.
-//! Only a build (`CREATE INDEX`, `REINDEX`) stamps the word: the
-//! in-place page update ([`bump_inserted_on_page`]) keeps what it
-//! read, so an upgrade rewrites no index.
+//! Only a build (`CREATE INDEX`, `REINDEX`) stamps the word, but for
+//! one flag: an insert skips an older index so writes go on until
+//! the worker's `REINDEX CONCURRENTLY` replaces it, and the first
+//! skip sets bit 16 ([`mark_inserts_skipped`]). A build that predates
+//! the flag reads such a word as a newer format and refuses the
+//! index, rather than serve it with rows missing. The in-place page
+//! update ([`bump_inserted_on_page`]) keeps what it read, so an
+//! upgrade rewrites no index.
 //!
 //! The word's second byte is the **list page layout**
 //! ([`LAYOUT_VERSION`]) within the format: an index of an older
@@ -80,6 +85,10 @@ pub(crate) const FORMAT_VERSION: u32 = 3;
 /// (module docs): the second byte of the format word. 3: a flat
 /// index's one list holds its TIDs.
 pub(crate) const LAYOUT_VERSION: u32 = 3;
+/// Bit 16 of the format word, set on an older index once an insert
+/// skipped it (module docs). A build that predates the flag reads a
+/// word above 16 bits as a newer format and refuses the index.
+const INSERTS_SKIPPED: u32 = 1 << 16;
 
 /// What block 0 says: its layout tag, and from the format word the
 /// format version and, within it, the list page layout.
@@ -88,6 +97,8 @@ pub(crate) struct Stored {
     tag: u32,
     format: u32,
     layout: u32,
+    /// [`INSERTS_SKIPPED`]: an insert skipped the index.
+    skipped: bool,
 }
 
 /// What block 0 of an index of an older layout tag stores: only
@@ -110,26 +121,31 @@ impl Stored {
         tag: META_TAG,
         format: FORMAT_VERSION,
         layout: LAYOUT_VERSION,
+        skipped: false,
     };
 
-    /// The low byte of `word` is the format, the next the layout. A
-    /// word above 16 bits is none this build wrote: it reads as that
-    /// format number, which is newer than any this build knows.
+    /// The low byte of `word` is the format, the next the layout,
+    /// and [`INSERTS_SKIPPED`] the flag. Any other bit above 16
+    /// is none this build wrote: the word reads as that format
+    /// number, which is newer than any this build knows.
     pub(crate) fn from_word(
         tag: u32,
         word: u32,
     ) -> Stored {
-        if word > 0xFFFF {
+        let known = word & !INSERTS_SKIPPED;
+        if known > 0xFFFF {
             Stored {
                 tag,
                 format: word,
                 layout: 0,
+                skipped: false,
             }
         } else {
             Stored {
                 tag,
-                format: word & 0xFF,
-                layout: word >> 8,
+                format: known & 0xFF,
+                layout: known >> 8,
+                skipped: word & INSERTS_SKIPPED != 0,
             }
         }
     }
@@ -140,13 +156,26 @@ impl Stored {
     }
 
     pub(crate) fn word(self) -> u32 {
-        self.format | self.layout << 8
+        self.format
+            | self.layout << 8
+            | if self.skipped {
+                INSERTS_SKIPPED
+            } else {
+                0
+            }
+    }
+
+    /// Whether an insert skipped this (older) index.
+    pub(crate) fn inserts_skipped(self) -> bool {
+        self.skipped
     }
 
     /// Older than this build reads: an older layout tag, an older
-    /// format, or the format's own older page layout.
+    /// format, the format's own older page layout, or an index
+    /// that skipped inserts.
     pub(crate) fn is_older(self) -> bool {
         self.has_older_tag()
+            || self.skipped
             || self.format < FORMAT_VERSION
             || (self.format == FORMAT_VERSION
                 && self.layout < LAYOUT_VERSION)
@@ -254,6 +283,7 @@ impl MetaPage {
             tag: self.tag,
             format: self.format,
             layout: self.layout,
+            skipped: false,
         }
     }
 
@@ -824,8 +854,9 @@ pub(crate) fn old_format_message(
 }
 
 const OLD_FORMAT_HINT: &str = "indexes built by an older format \
-     or page layout are offline until REINDEX; \
-     cubelet.reindex_native_indexes() rebuilds them all";
+     or page layout are offline until REINDEX; the worker rebuilds \
+     them (cubelet.auto_reindex), or run \
+     cubelet.reindex_native_indexes()";
 
 /// Raises `55000` for an index older than this build reads: its
 /// pages are in a layout this build cannot read (scans, inserts and
@@ -867,6 +898,29 @@ pub(crate) fn stale_native_format(index: Index) -> Option<Stored> {
     let stored = peek(index)?;
 
     stored.is_older().then_some(stored)
+}
+
+/// Sets [`INSERTS_SKIPPED`] in `index`'s format word, once: the
+/// first insert that skips an older index (`am::aminsert`).
+/// WAL-logged as a delta of block 0, which no reader caches past its
+/// relcache entry, so no invalidation.
+pub(crate) fn mark_inserts_skipped(index: Index) {
+    if peek(index).is_none_or(Stored::inserts_skipped) {
+        return;
+    }
+    let at = FORMAT_OFFSET;
+    let mut page = index.read(0, Lock::Exclusive);
+    let word = u32::from_ne_bytes(
+        // internal
+        page.contents()[at..at + 4].try_into().expect("four bytes"),
+    );
+    if word & INSERTS_SKIPPED != 0 {
+        return;
+    }
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        image.contents_mut()[at..at + 4]
+            .copy_from_slice(&(word | INSERTS_SKIPPED).to_ne_bytes())
+    });
 }
 
 /// What block 0 of `index` says about its format, read fresh: no
