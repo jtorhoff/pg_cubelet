@@ -1978,3 +1978,26 @@ fn stat_line(line: &str) {
         None => eprintln!("{line}"),
     }
 }
+
+/// `table (id, embedding vector(dim))` of `n` clustered unit
+/// vectors.
+fn unit_table(
+    table: &str,
+    dim: usize,
+    n: usize,
+) {
+    run_sql(&format!(
+        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, \
+         embedding VECTOR({dim}))"
+    ));
+    let rows: Vec<Vec<f32>> =
+        deterministic_clustered_vectors(29, n, dim, 8)
+            .into_iter()
+            .map(|v| {
+                let norm =
+                    v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.into_iter().map(|x| x / norm).collect()
+            })
+            .collect();
+    bulk_insert_vectors(table, &rows);
+}

@@ -1381,6 +1381,108 @@ fn too_few_live_rows_leave_the_index_uncalibrated() {
     );
 }
 
+/// In a background worker, whose NOTICEs no one sees, calibration's
+/// fallback, too few live rows, is a WARNING. The index records it,
+/// and the doctor warns of it.
+#[pg_test]
+fn calibration_fallbacks_are_warnings_in_a_worker() {
+    /// Puts the backend's type back, on an ERROR too.
+    struct Restore(pg_sys::BackendType::Type);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: a backend global, on this thread.
+            unsafe { pg_sys::MyBackendType = self.0 };
+        }
+    }
+    install_am_opclasses();
+    unit_table("worker_dead", 8, 400);
+    for _ in 0..2 {
+        run_sql("UPDATE worker_dead SET id = id + 1000000");
+    }
+    let table = "worker_dead";
+    // SAFETY: a backend global, on this thread.
+    let restore = Restore(unsafe { pg_sys::MyBackendType });
+    // SAFETY: as above.
+    unsafe {
+        pg_sys::MyBackendType = pg_sys::BackendType::B_BG_WORKER;
+    }
+    let (_, warnings) = capture_warnings(|| {
+        run_sql(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_cosine_ops) WITH (small_n_threshold \
+             = 100, seed = 5)"
+        ))
+    });
+    drop(restore);
+    assert!(
+        warnings.iter().any(|w| w.contains("not calibrated")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        fallback_of(&format!("{table}_idx")).as_deref(),
+        Some("too_few_live")
+    );
+    // The index left uncalibrated warns, until a rebuild that
+    // calibrates.
+    let (status, detail, hint) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(detail.ends_with(": public.worker_dead_idx"), "{detail}");
+    assert!(hint.is_some_and(|h| h.contains("VACUUM")));
+    // As `index_calibration`, only for who may read the table.
+    run_sql(
+        "CREATE ROLE calib_stranger; GRANT USAGE ON SCHEMA \
+         cubelet TO calib_stranger",
+    );
+    run_sql("SET ROLE calib_stranger");
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    run_sql("RESET ROLE");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(
+        detail.starts_with("not checked, no SELECT on the table: "),
+        "{detail}"
+    );
+    // No scan uses an invalid index, such as a leftover copy.
+    let set_valid = |valid: bool| {
+        run_sql(&format!(
+            "UPDATE pg_index SET indisvalid = {valid} WHERE \
+             indexrelid = 'worker_dead_idx'::REGCLASS"
+        ))
+    };
+    set_valid(false);
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "ok", "{detail}");
+    set_valid(true);
+    // 200 more live rows: 600 of them.
+    run_sql(
+        r#"
+            INSERT INTO worker_dead
+            SELECT
+                id + 2000000,
+                embedding
+            FROM worker_dead
+            LIMIT 200;
+
+            REINDEX INDEX worker_dead_idx;
+        "#,
+    );
+    assert_eq!(fallback_of("worker_dead_idx"), None);
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "ok", "{detail}");
+}
+
+/// `calib_fallback` of `cubelet.index_calibration(index)`.
+fn fallback_of(index: &str) -> Option<String> {
+    Spi::get_one(&format!(
+        "SELECT calib_fallback FROM \
+         cubelet.index_calibration('{index}')"
+    ))
+    .expect("index_calibration")
+}
+
 /// Dead rows are indexed, and the index calibrated without a NOTICE
 /// about them.
 #[pg_test]

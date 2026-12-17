@@ -142,8 +142,7 @@ struct CpuPath {
 struct CpuPaths {
     /// The scan kernel, the exact distances (list ranking, rescore,
     /// exact scans, inserts, calibration, k-means' norms), k-means'
-    /// assignment tile, the halves conversion (`halfvec` rows and
-    /// `precision = f16`'s rounding) and `precision = f8unit`'s.
+    /// assignment tile and the halves conversion (`halfvec` rows).
     paths: Vec<CpuPath>,
     chosen: Chosen,
 }
@@ -271,7 +270,6 @@ struct Needs {
     distance: &'static [&'static str],
     tile: &'static [&'static str],
     halves: &'static [&'static str],
-    unorm8: &'static [&'static str],
 }
 
 impl Needs {
@@ -288,7 +286,6 @@ impl Needs {
             distance,
             tile: distance::TILE_NEEDS,
             halves: crate::vector::HALVES_CPU_NEEDS,
-            unorm8: crate::vector::UNORM8_CPU_NEEDS,
         }
     }
 
@@ -299,18 +296,12 @@ impl Needs {
             .iter()
             .map(|k| k.needs())
             .chain([kernel::needs(kernel::Isa::Avx512)]);
-        [
-            self.scan,
-            self.distance,
-            self.tile,
-            self.halves,
-            self.unorm8,
-        ]
-        .into_iter()
-        .chain(wider)
-        .flatten()
-        .map(|rust| Feature::of(rust))
-        .collect()
+        [self.scan, self.distance, self.tile, self.halves]
+            .into_iter()
+            .chain(wider)
+            .flatten()
+            .map(|rust| Feature::of(rust))
+            .collect()
     }
 }
 
@@ -367,17 +358,6 @@ impl CpuPaths {
                     .into_iter()
                     .collect(),
                 lacks: lacks(needs.halves),
-            },
-            CpuPath {
-                what: "f8unit conversion",
-                runs: Runs::of(
-                    vector::UNORM8_CPU_BUILT,
-                    vector::unorm8_cpu_path(),
-                ),
-                rejected: vector::unorm8_cpu_rejected()
-                    .into_iter()
-                    .collect(),
-                lacks: lacks(needs.unorm8),
             },
         ];
         let chosen = if cfg!(target_arch = "x86_64") {
@@ -1104,17 +1084,12 @@ fn maintenance_check(
 mod tests {
     use super::*;
 
-    const WHATS: [&str; 5] = [
-        "scan",
-        "distance",
-        "k-means",
-        "f16 conversion",
-        "f8unit conversion",
-    ];
+    const WHATS: [&str; 4] =
+        ["scan", "distance", "k-means", "f16 conversion"];
 
     /// x86_64 paths: `Some` runs that SIMD path, `None` falls back
     /// to the scalar code (lacking nothing unless the case says).
-    fn x86(names: [Option<&'static str>; 5]) -> CpuPaths {
+    fn x86(names: [Option<&'static str>; 4]) -> CpuPaths {
         CpuPaths {
             paths: WHATS
                 .into_iter()
@@ -1141,12 +1116,11 @@ mod tests {
         }
     }
 
-    const ALL: [Option<&str>; 5] = [
+    const ALL: [Option<&str>; 4] = [
         Some("AVX2"),
         Some("AVX2 + FMA"),
         Some("AVX2 + FMA"),
         Some("F16C"),
-        Some("AVX2 + FMA"),
     ];
 
     fn parts(row: &DoctorRow) -> Vec<&str> {
@@ -1192,7 +1166,6 @@ mod tests {
                 "distance: AVX2 + FMA",
                 "k-means: AVX2 + FMA",
                 "f16 conversion: F16C",
-                "f8unit conversion: AVX2 + FMA",
                 "features detected at runtime: AVX, AVX2, FMA, F16C, \
                  AVX-512F, AVX-512BW, AVX-512 VPOPCNTDQ",
             ]
@@ -1255,7 +1228,7 @@ mod tests {
             how(Chosen::Baseline("NEON")),
             ["NEON is the CPU's baseline"]
         );
-        let mut neon = x86([Some("NEON"); 5]);
+        let mut neon = x86([Some("NEON"); 4]);
         neon.chosen = Chosen::Baseline("NEON");
         let arm = cpu_paths_check(&neon);
         assert_eq!(status_of(&arm), "ok");
@@ -1266,11 +1239,10 @@ mod tests {
                 "distance: NEON",
                 "k-means: NEON",
                 "f16 conversion: NEON",
-                "f8unit conversion: NEON",
                 "NEON is the CPU's baseline",
             ]
         );
-        let mut none = x86([None; 5]);
+        let mut none = x86([None; 4]);
         none.chosen = Chosen::Nothing;
         for path in &mut none.paths {
             path.runs = Runs::NotBuilt;
@@ -1284,7 +1256,6 @@ mod tests {
                 "distance: scalar",
                 "k-means: scalar",
                 "f16 conversion: scalar",
-                "f8unit conversion: scalar",
             ]
         );
     }
@@ -1406,13 +1377,6 @@ mod tests {
             ),
             has(crate::vector::HALVES_CPU_NEEDS)
         );
-        assert_eq!(
-            built(
-                crate::vector::unorm8_cpu_path(),
-                crate::vector::unorm8_cpu_rejected()
-            ),
-            has(crate::vector::UNORM8_CPU_NEEDS)
-        );
         // `Feature::of` panics on a name it lacks: every name the
         // modules export has a doctor name.
         Needs::read().checked();
@@ -1467,7 +1431,7 @@ mod tests {
                  expose the host CPU's FMA (e.g. -cpu host)"
             );
         }
-        let mut none = x86([None; 5]);
+        let mut none = x86([None; 4]);
         for path in &mut none.paths {
             path.runs = Runs::NotBuilt;
             path.lacks = vec!["AVX2"];
@@ -1479,9 +1443,9 @@ mod tests {
     /// together, and the hint names each feature once.
     #[test]
     fn cpu_paths_group_the_paths_a_vm_hides() {
-        let mut paths = x86([None, None, None, Some("F16C"), None]);
+        let mut paths = x86([None, None, None, Some("F16C")]);
         paths.paths[0].lacks = vec!["AVX2"];
-        for i in [1, 2, 4] {
+        for i in [1, 2] {
             paths.paths[i].lacks = vec!["AVX2", "FMA"];
         }
         let row = cpu_paths_check(&paths);
@@ -1495,8 +1459,8 @@ mod tests {
         );
         assert!(
             parts.contains(
-                &"distance, k-means, f8unit conversion take the \
-                  scalar code: the CPU lacks AVX2, FMA"
+                &"distance, k-means take the scalar code: the CPU \
+                  lacks AVX2, FMA"
             ),
             "{row:?}"
         );
@@ -1516,7 +1480,6 @@ mod tests {
             Some("AVX2 + FMA"),
             Some("AVX2 + FMA"),
             None,
-            Some("AVX2 + FMA"),
         ]);
         paths.paths[0].rejected = vec!["AVX-512"];
         paths.paths[3].lacks = vec!["F16C"];

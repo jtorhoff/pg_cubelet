@@ -140,7 +140,6 @@ above. `scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `er
 |---|---|---|---|
 | bad argument value or unknown name | 22023 | `invalid` | `metric 'bogus' is not supported` |
 | vector content (dimension, non-finite) | 22000 | `bad_data` | `cannot index a vector with a non-finite value` |
-| a component outside what `precision` holds | 22003 | `out_of_range` | `outside the [-1, 1] that precision = f8unit holds` |
 | indexed, but in the wrong state | 55000 | `wrong_state` | `index metapage has unknown version` |
 | refused by design | 0A000 | `unsupported` | `partial indexes are not supported` |
 | privilege | 42501 | `no_privilege` | `must own the table` |

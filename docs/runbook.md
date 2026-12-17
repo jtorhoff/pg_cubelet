@@ -97,7 +97,7 @@ VACUUM FULL items;   -- ACCESS EXCLUSIVE for the rewrite; rebuilds the pg_cubele
 
 ```sql
 SELECT * FROM cubelet.index_calibration('items_idx');
--- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count | build_precision | calib_fallback
+-- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count | calib_fallback
 ```
 
 - `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` on a clustered index means the build measured nothing and the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows. `calib_fallback` says why: `NULL` for a table under 500 rows; `too_few_live` for a clustered table of 500 rows or more with fewer than 500 live, or a concurrent build that found fewer than 50 of its sample rows still live. `VACUUM` and `REINDEX` fix the latter. A flat index scans exactly and shows `NULL`s.

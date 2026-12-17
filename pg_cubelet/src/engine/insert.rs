@@ -70,27 +70,11 @@ use super::{
     metric::{
         Metric, exact_distance, first_non_finite, normalise_into,
     },
-    options::{CheckedRow, Precision},
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq,
     rotation::Rotation,
     scan,
 };
-
-/// What an insert checks its row against: `(built, set)`, the
-/// precision the index was built with and the reloption, which the
-/// next rebuild (REINDEX, VACUUM FULL, CLUSTER, or the
-/// `auto_maintain` worker's) uses. A row either refuses is refused
-/// now, flat or not, so that rebuild never meets a row inserted
-/// since; rows already in the table when the reloption was set are
-/// not checked.
-fn checked_precision(
-    idx: Index,
-    meta: &MetaPage,
-) -> (Precision, Precision) {
-    let built = meta.precision.unwrap_or(Precision::F32);
-    (built, super::options::precision(idx))
-}
 
 /// The non-empty list whose centroid is nearest to `vector` (module
 /// docs) and its head block. A list at a NaN distance (`inf - inf`
@@ -119,29 +103,17 @@ fn nearest_list(
 }
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
-/// filter value, once: the listless reset image calls it only below
-/// `f32`, to check the row, so there an `f32` insert never detoasts.
-/// `by_build`: a concurrent build adds a row its scan missed, not a
-/// statement a new one.
+/// filter value; the listless reset image never calls it, so there
+/// an insert never detoasts.
 /// `am::aminsert` has skipped NULL vectors.
 pub(crate) fn insert_row(
     idx: Index,
     decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
-    by_build: bool,
     meta: &MetaPage,
 ) {
-    let checked = if by_build {
-        CheckedRow::Stored(heap_tid)
-    } else {
-        CheckedRow::Inserted
-    };
     scan::report_rejected_paths();
-    let precision = checked_precision(idx, meta);
     if meta.is_flat && meta.n_lists == 0 {
-        if precision.0.max(precision.1) != Precision::F32 {
-            check_vector(idx, &decode().0, checked, precision);
-        }
         // A listless flat insert is the counter bump alone.
         warn_flat_growth(idx, meta, bump_inserted_count(idx, meta));
         // The heap scan sees the row without an index write.
@@ -162,7 +134,7 @@ pub(crate) fn insert_row(
         .hint(format!("insert a vector of {} elements", meta.dim))
         .raise();
     }
-    check_vector(idx, &vector, checked, precision);
+    reject_non_finite(&vector);
 
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
@@ -220,17 +192,9 @@ pub(crate) fn insert_row(
     );
 }
 
-/// Refuses `vector` if a component is not finite (no build can
-/// encode it), then if either of `(built, set)` cannot hold it
-/// ([`Precision::check_row`]): the reloption first, whose rebuild
-/// would refuse it too, then a stricter built precision, which the
-/// pending REINDEX lifts.
-fn check_vector(
-    idx: Index,
-    vector: &[f32],
-    row: CheckedRow,
-    (built, set): (Precision, Precision),
-) {
+/// Refuses `vector` if a component is not finite: no build can
+/// encode it.
+fn reject_non_finite(vector: &[f32]) {
     if let Some(at) = first_non_finite(vector) {
         crate::errors::bad_data(format!(
             "pg_cubelet: cannot index a vector with a non-finite \
@@ -242,10 +206,6 @@ fn check_vector(
             "replace the NaN/Infinity component with a finite value",
         )
         .raise();
-    }
-    set.check_row(vector, row, idx, None);
-    if built > set {
-        built.check_row(vector, row, idx, Some(set));
     }
 }
 

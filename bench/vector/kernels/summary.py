@@ -46,9 +46,6 @@ def speedups(text):
             one = next(r for r in rows if r[0].startswith("one by one"))
             fn, path = rows[-1][0].split(": ")
             add(fn.strip("`"), path.split(",")[0], one, rows[-1], (1, 2))
-        elif head[:2] == ["step", "path"]:
-            for scalar, simd in zip(rows[::2], rows[1::2]):
-                add(f"f8unit {scalar[0]}", simd[1], scalar, simd, (2, 3))
     return found
 
 
@@ -60,8 +57,6 @@ KERNELS = [
     "block scan",
     "halves_to_f32",
     "f32_to_halves",
-    "f8unit encode",
-    "f8unit decode",
 ]
 
 

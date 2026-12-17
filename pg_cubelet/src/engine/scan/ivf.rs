@@ -180,25 +180,13 @@ pub(crate) fn kernel_for_scan() -> Kernel {
 /// Logs once per backend any SIMD path that failed its check
 /// against the scalar one (none on healthy hardware). Index scans,
 /// IVF builds (calibration) and inserts call it, and builds and
-/// inserts again once done. A conversion (f16, f8unit) checks
-/// itself when first used and is not checked here: most backends
-/// never convert, and one that did is reported by the next call.
+/// inserts again once done. The f16 conversion checks itself when
+/// first used and is not checked here: most backends never convert,
+/// and one that did is reported by the next call.
 /// Main thread only (`pgrx::log!`).
 pub(crate) fn report_rejected_paths() {
     static KERNELS: AtomicBool = AtomicBool::new(false);
     static F16: AtomicBool = AtomicBool::new(false);
-    static F8UNIT: AtomicBool = AtomicBool::new(false);
-    // `None` until the conversion's check has run; then the path it
-    // rejected, if any.
-    type Checked = fn() -> Option<Option<&'static str>>;
-    let conversions: [(&AtomicBool, &str, Checked); 2] = [
-        (&F16, "f16 conversion", crate::vector::halves_cpu_checked),
-        (
-            &F8UNIT,
-            "f8unit conversion",
-            crate::vector::unorm8_cpu_checked,
-        ),
-    ];
     let mut rejected = Vec::new();
     // Plain loads on the insert path once all are reported.
     if !KERNELS.load(Ordering::Relaxed) {
@@ -214,10 +202,10 @@ pub(crate) fn report_rejected_paths() {
             rejected.extend(found);
         }
     }
-    for (reported, what, checked) in conversions {
-        if let Some(name) = conversion_to_report(reported, checked) {
-            rejected.push((what, name));
-        }
+    if let Some(name) =
+        conversion_to_report(&F16, crate::vector::halves_cpu_checked)
+    {
+        rejected.push(("f16 conversion", name));
     }
     for line in rejection_lines(&rejected) {
         pgrx::log!("{line}");

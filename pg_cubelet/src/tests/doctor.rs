@@ -101,10 +101,6 @@ fn doctor_names_the_cpu_paths() {
             "f16 conversion: {}",
             scalar(crate::vector::halves_cpu_path())
         ),
-        format!(
-            "f8unit conversion: {}",
-            scalar(crate::vector::unorm8_cpu_path())
-        ),
     ];
     assert!(parts.len() > want.len(), "{detail}");
     assert_eq!(parts[..want.len()], want, "{detail}");

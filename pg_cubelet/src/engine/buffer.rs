@@ -203,8 +203,8 @@ impl<'rel> Index<'rel> {
     }
 
     /// The names of the other indexes of its table, invalid ones
-    /// included. From the relcache, with no SQL: an insert asks too,
-    /// under its caller's `search_path`.
+    /// included. From the relcache, with no SQL to run under the
+    /// caller's `search_path`.
     pub(crate) fn sibling_names(self) -> Vec<String> {
         self.with_table(index_list)
             .into_iter()
