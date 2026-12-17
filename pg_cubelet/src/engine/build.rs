@@ -496,7 +496,9 @@ impl calibrate::ListPages for WrittenLists<'_> {
 
 /// What builds `index` after its build failed: the statement that
 /// made it, which the error undoes, or the rebuild, once any copy it
-/// leaves is dropped.
+/// leaves is dropped. A CREATE INDEX and an ALTER TABLE that rebuilds
+/// the index (after which the old one is back) look alike here: the
+/// hint holds for both.
 fn retry_hint(index: Index) -> String {
     // REPACK's copy is new too, but no CREATE INDEX made it.
     if index.is_repack_copy() || !index.created_in_this_subxact() {
@@ -506,14 +508,13 @@ fn retry_hint(index: Index) -> String {
             None => rebuild.reindex(),
         };
     }
-    // Made by a statement on the partitioned table, or by an ALTER
-    // TABLE.
-    if index.is_partition() || index.table_rewritten_in_this_subxact()
-    {
-        return "run the statement that built the index again"
-            .to_string();
+    let again = "run the failed statement again";
+    // Not its definition: a statement on the partitioned table, or an
+    // ATTACH PARTITION, made it.
+    if index.is_partition() {
+        return again.to_string();
     }
-    format!("run it again: {}", index.definition())
+    format!("{again} (if a CREATE INDEX: {})", index.definition())
 }
 
 /// The bytes the records' sort and the filter values' take: what

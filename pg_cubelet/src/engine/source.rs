@@ -9,8 +9,8 @@ use super::calibrate::Tid;
 use super::rng::{SplitMix64, domain};
 use super::rows::{Held, Sample};
 
-/// Blocks a count reads at random before it reads the whole table:
-/// 1.6 GB of pages.
+/// Blocks a count first reads at random (1.6 GB of pages): one that
+/// comes up short reads more (`build::next_draw`).
 pub(crate) const COUNT_BLOCKS: u32 = 200_000;
 
 /// `count` distinct blocks of `blocks`, ascending, seeded.

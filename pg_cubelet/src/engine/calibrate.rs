@@ -23,7 +23,7 @@ use super::{
     blockscan::{nan_last, page_keys},
     kernel::Kernel,
     metric::{Metric, exact_distance},
-    pages::{Geometry, ListPage, list_entries_per_page},
+    pages::{Geometry, ListPage},
     rng::{SplitMix64, domain},
     rotation::Rotation,
     scan::Scorer,
@@ -576,8 +576,9 @@ pub(crate) trait ListPages {
         out: &mut Vec<u8>,
     );
 
-    /// Raises for list `list`, unreadable at `page` if known: a page
-    /// can come back from disk other than it was written.
+    /// Raises for list `list`, at `page` if known: its pages came
+    /// back other than the build wrote them (unreadable, or with rows
+    /// missing).
     fn corrupt(
         &self,
         list: u32,
@@ -1054,10 +1055,6 @@ impl<'a> Sweep<'a> {
         visit: &impl Visit,
     ) {
         let geometry = self.geometry;
-        let capacity = list_entries_per_page(
-            self.rotation.padded() / 8,
-            self.built.has_filter,
-        );
         let pages: Vec<(u32, ListPage<'_>)> = round
             .iter()
             .map(|(list, at, range)| {
@@ -1075,8 +1072,8 @@ impl<'a> Sweep<'a> {
                 // Rows lost here would only skew the recall.
                 let wrote = (self.built.counts[*list as usize]
                     as usize)
-                    .saturating_sub(*at as usize * capacity)
-                    .min(capacity);
+                    .saturating_sub(*at as usize * geometry.capacity)
+                    .min(geometry.capacity);
                 if page.n != wrote {
                     self.built.pages.corrupt(
                         *list,

@@ -605,6 +605,61 @@ fn a_copys_calibration_hint_names_the_index() {
     );
 }
 
+/// A concurrent build that fails on a corrupt page leaves its index
+/// invalid, which its hint rebuilds, and a `REINDEX CONCURRENTLY` its
+/// copy, which the hint drops first.
+#[pg_test]
+fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
+    let db = "cubelet_concurrent_torn";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "cic_torn", 1_000);
+    // One session: the page is torn in its backend.
+    Spi::run(&format!("SELECT dblink_connect('torn', '{conninfo}')"))
+        .expect("connect");
+    let tear = |block: i32| {
+        dblink_exec(
+            "torn",
+            &format!(
+                "DO $$ BEGIN PERFORM tests.tear_list_page({block}, \
+                 0); END $$"
+            ),
+        );
+    };
+    let refused = |sql: &str| {
+        let error = sql_error(&format!(
+            "SELECT dblink_exec('torn', '{sql}')"
+        ));
+        assert_sql_error(&error, "XX002", &["0 rows, not"]);
+        error.hint.expect("a hint")
+    };
+    let rebuild = "REINDEX INDEX CONCURRENTLY public.cic_torn_idx";
+    // The first list's head.
+    tear(2);
+    let hint = refused(
+        "CREATE INDEX CONCURRENTLY cic_torn_idx ON cic_torn USING \
+         cubelet (embedding vector_l2_ops) WITH (small_n_threshold = \
+         100)",
+    );
+    assert_eq!(hint, rebuild);
+    // No such block: the hint's own statement works.
+    tear(0);
+    dblink_exec("torn", &hint);
+    tear(2);
+    let hint = refused("REINDEX INDEX CONCURRENTLY cic_torn_idx");
+    let drop = "DROP INDEX CONCURRENTLY IF EXISTS \
+                public.cic_torn_idx_ccnew";
+    assert_eq!(hint, format!("{drop}; {rebuild}"));
+    tear(0);
+    for sql in hint.split("; ") {
+        dblink_exec("torn", sql);
+    }
+    Spi::run("SELECT dblink_disconnect('torn')").expect("disconnect");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
 /// `REPACK (CONCURRENTLY)` builds `<index>_repacknew` on its
 /// transient table `pg_temp_<oid>`, and drops both: the hints name
 /// the index and the table it copies. Made by hand here: REPACK waits

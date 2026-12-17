@@ -1701,13 +1701,122 @@ fn a_page_corrupted_before_calibration_is_a_corrupt_index() {
     Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     for entries in [0, u32::MAX] {
         let error = refused(&create, entries);
-        assert_sql_hint(&error, "run it again: CREATE INDEX");
+        assert_sql_hint(&error, "(if a CREATE INDEX: CREATE INDEX");
+        // The count is checked on a page that parses.
+        let said = if entries == 0 {
+            "0 rows, not"
+        } else {
+            "exceeds this page's capacity"
+        };
+        assert!(error.message.contains(said), "{error:?}");
+    }
+}
+
+/// TEST-ONLY: a backend's [`TEST_PAGE_ENTRIES`], for tests that build
+/// through `dblink`.
+///
+/// [`TEST_PAGE_ENTRIES`]: crate::engine::build::TEST_PAGE_ENTRIES
+#[pg_extern]
+fn tear_list_page(
+    block: i32,
+    entries: i32,
+) {
+    crate::engine::build::TEST_PAGE_ENTRIES
+        .set(Some((block as u32, entries as u32)));
+}
+
+/// The hint of a build that failed on a corrupt page holds for what
+/// made the index: a CREATE INDEX, also on a table this transaction
+/// truncated, an ALTER TABLE that rebuilds the index and not the
+/// table, and a partition's, which is not created by itself.
+#[pg_test]
+fn a_failed_builds_hint_names_what_to_run_again() {
+    install_am_opclasses();
+    stream_table("torn_rows", 32, 2_000);
+    run_sql(
+        r#"
+            CREATE TABLE torn_text AS
+            SELECT
+                id,
+                embedding,
+                (id % 7)::TEXT AS tag
+            FROM torn_rows;
+
+            CREATE INDEX torn_text_idx ON torn_text USING cubelet
+                (embedding vector_l2_ops, tag)
+                WITH (small_n_threshold = 100);
+
+            CREATE TABLE torn_new (
+                id BIGINT,
+                embedding VECTOR(32)
+            );
+
+            TRUNCATE torn_new;
+
+            INSERT INTO torn_new
+            SELECT
+                id,
+                embedding
+            FROM torn_rows;
+
+            CREATE TABLE torn_part (
+                id BIGINT,
+                embedding VECTOR(32)
+            )
+            PARTITION BY RANGE (id);
+
+            CREATE TABLE torn_part_1 PARTITION OF torn_part
+            FOR VALUES FROM (0) TO (100000);
+
+            INSERT INTO torn_part
+            SELECT
+                id,
+                embedding
+            FROM torn_rows;
+        "#,
+    );
+    let again = "run the failed statement again";
+    // The first list's head: past the metapage, any stats page and
+    // the directory's one.
+    for (block, sql, definition) in [
+        (
+            2,
+            "CREATE INDEX torn_new_idx ON torn_new USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100)",
+            Some("CREATE INDEX torn_new_idx ON public.torn_new"),
+        ),
+        (
+            3,
+            "ALTER TABLE torn_text ALTER COLUMN tag TYPE TEXT \
+             COLLATE \"C\"",
+            Some("CREATE INDEX torn_text_idx ON public.torn_text"),
+        ),
+        (
+            2,
+            "CREATE INDEX torn_part_idx ON torn_part USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100)",
+            None,
+        ),
+    ] {
+        tear_list_page(block, 0);
+        let error = sql_error(sql);
+        crate::engine::build::TEST_PAGE_ENTRIES.set(None);
+        assert_sql_error(&error, "XX002", &["0 rows, not"]);
+        match definition {
+            Some(definition) => assert_sql_hint(
+                &error,
+                &format!("{again} (if a CREATE INDEX: {definition}"),
+            ),
+            None => assert_eq!(error.hint.as_deref(), Some(again)),
+        }
     }
 }
 
 /// A build that holds the table reads it once, in its count, and
-/// reports that scan; one that streams it reports its later scan,
-/// not the count. A view of queries looks in between.
+/// reports that scan; one that streams it does not report its count,
+/// as it scans the table again. A view of queries looks in between.
 #[pg_test]
 fn a_held_build_reports_its_heap_scan() {
     install_am_opclasses();
