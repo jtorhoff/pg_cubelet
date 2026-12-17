@@ -64,7 +64,9 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     let auto_reindex = AUTO_REINDEX.get();
     let wants_worker = auto_maintain
         && schedules.count.is_none_or(|n| n > 0)
-        || auto_reindex && !indexes.stale.is_empty();
+        || auto_reindex
+            && (indexes.listing_failed.is_some()
+                || !indexes.stale.is_empty());
 
     // `pg_settings` shows NULL where `current_setting` would raise
     // for a role without the grant.
@@ -770,7 +772,8 @@ struct Indexes {
 
 impl Indexes {
     fn read() -> Self {
-        let listed: Result<Vec<(pg_sys::Oid, String, bool)>, String> =
+        type Listed = (pg_sys::Oid, String, bool, bool, bool);
+        let listed: Result<Vec<Listed>, String> =
             Spi::connect(|client| {
                 client
                     .select(
@@ -793,7 +796,19 @@ impl Indexes {
                                 pg_catalog.quote_ident(n.nspname) ||
                                     '.' || pg_catalog.quote_ident(
                                     c.relname) AS name,
-                                x.indisvalid
+                                x.indisvalid,
+                                -- A rebuild owns its invalid copy.
+                                NOT x.indisvalid AND EXISTS (
+                                    SELECT 1
+                                    FROM building AS b
+                                    WHERE b.relid = x.indrelid
+                                ) AS building,
+                                -- A build the caller may not see.
+                                NOT x.indisvalid AND EXISTS (
+                                    SELECT 1
+                                    FROM building AS b
+                                    WHERE b.relid IS NULL
+                                ) AS unseen
                             FROM
                                 pg_catalog.pg_class AS c
                             JOIN
@@ -814,20 +829,6 @@ impl Indexes {
                                 AND (
                                     x.indisready
                                     OR NOT x.indisvalid
-                                )
-                                -- A rebuild in progress owns its
-                                -- invalid copy.
-                                AND (
-                                    x.indisvalid
-                                    OR NOT EXISTS (
-                                        SELECT 1
-                                        FROM building AS b
-                                        WHERE
-                                            b.relid = x.indrelid
-                                            -- A build the caller
-                                            -- may not see.
-                                            OR b.relid IS NULL
-                                    )
                                 )
                             ORDER BY n.nspname, c.relname
                         "#,
@@ -852,6 +853,14 @@ impl Indexes {
                                 )
                                 .ok()
                                 .flatten()?,
+                                row.get_by_name::<bool, _>(
+                                    "building",
+                                )
+                                .ok()
+                                .flatten()?,
+                                row.get_by_name::<bool, _>("unseen")
+                                    .ok()
+                                    .flatten()?,
                             ))
                             })()
                             .ok_or_else(|| {
@@ -873,8 +882,12 @@ impl Indexes {
         };
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::AccessShareLock as pg_sys::LOCKMODE;
-        for (oid, name, valid) in listed {
-            if !crate::pg::try_lock_relation(oid, LOCK) {
+        for (oid, name, valid, building, unseen) in listed {
+            if building {
+                continue;
+            }
+            // Perhaps that build's copy, which only its owner sees.
+            if unseen || !crate::pg::try_lock_relation(oid, LOCK) {
                 indexes.busy.push(name);
                 continue;
             }
@@ -935,8 +948,8 @@ fn index_format_check(
         return fail(
             "index_format",
             format!("listing the indexes failed: {message}"),
-            "run cubelet.doctor() again; if it persists, check the \
-             server log",
+            "run cubelet.doctor() again; the cause is in this row \
+             only",
         );
     }
     if !indexes.stale.is_empty()
@@ -1009,11 +1022,11 @@ fn index_format_check(
         return warn(
             "index_format",
             format!(
-                "locked, not checked: {}",
+                "locked or perhaps being built, not checked: {}",
                 indexes.busy.join(", ")
             ),
-            "run cubelet.doctor() again once the REINDEX or DDL \
-             holding them finishes",
+            "run cubelet.doctor() again once the REINDEX, build or \
+             DDL holding them finishes",
         );
     }
 
@@ -1029,6 +1042,13 @@ fn index_format_check(
 /// Warns of indexes their last build left on the uncalibrated
 /// defaults: too few of the table's rows were live.
 fn calibration_check(indexes: &Indexes) -> DoctorRow {
+    if indexes.listing_failed.is_some() {
+        return warn(
+            "calibration",
+            "not checked, listing the indexes failed",
+            "see index_format",
+        );
+    }
     let mut detail = Vec::new();
     let mut hint = Vec::new();
     if !indexes.uncalibrated.is_empty() {
@@ -1916,6 +1936,7 @@ mod tests {
         };
         let row = index_format_check(&failed, false);
         assert_eq!(status_of(&row), "fail");
+        assert_eq!(status_of(&calibration_check(&failed)), "warn");
         assert!(row.2.contains("boom"), "{row:?}");
 
         let unreadable = Indexes {
