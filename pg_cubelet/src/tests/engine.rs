@@ -20,6 +20,7 @@ fn dblink_conninfo() -> String {
     let user = Spi::get_one::<String>("SELECT CURRENT_USER::TEXT")
         .expect("current_user")
         .unwrap();
+
     format!("host=127.0.0.1 port={port} dbname={dbname} user={user}")
 }
 
@@ -151,6 +152,7 @@ fn am_scan_results_are_sorted_by_true_distance() {
         .expect("restore enable_seqscan");
 
     assert!(!distances.is_empty());
+
     for pair in distances.windows(2) {
         assert!(
             pair[0] <= pair[1] + 1e-6,
@@ -833,6 +835,7 @@ fn am_vacuum_after_tail_delete_keeps_scans_working() {
         !approx.is_empty(),
         "a post-VACUUM scan must still return live rows"
     );
+
     for id in approx {
         assert!(
             id < tail_start,
@@ -1125,6 +1128,7 @@ fn stream_table(
 fn index_digest(index: &str) -> String {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
+
     Spi::get_one::<String>(&format!(
         r#"
             SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
@@ -1184,6 +1188,7 @@ fn build_and_digest(
     let digest = index_digest(&index);
     let state = calibration_state(&index);
     Spi::run(&format!("DROP INDEX {index}")).expect("drop index");
+
     (digest, messages, state)
 }
 
@@ -1315,6 +1320,7 @@ fn a_count_from_random_blocks_builds_and_calibrates() {
     let small = crate::engine::metapage::read(open.index());
     assert_eq!(small.total_vectors, 5_000);
     let want = crate::engine::kmeans::default_n_lists(5_000) as i32;
+
     for lists in [meta.n_lists as i32, small.n_lists as i32] {
         assert!(
             (lists - want).abs() * 4 <= want,
@@ -1814,6 +1820,7 @@ fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
         "#
     ))
     .expect("query table");
+
     for (never_hold, with, lost) in [
         (false, "", false),
         (true, "", false),
@@ -1875,6 +1882,7 @@ fn a_build_with_too_few_sample_rows_left_is_not_calibrated() {
             .into_iter()
             .filter(|&row| row < 1_000)
             .count();
+
     for never_hold in [false, true] {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
         crate::engine::build::TEST_KEEP_ROWS.set(Some(1_000));
@@ -1926,6 +1934,7 @@ fn a_build_with_fifty_sample_rows_left_is_calibrated() {
     assert!(sample > 51, "{sample}");
     let rows =
         crate::engine::calibrate::sample_rows(6_000, sample, 15);
+
     for (never_hold, left) in
         [(false, 50), (true, 50), (false, 51), (true, 51)]
     {
@@ -2046,6 +2055,7 @@ fn a_page_corrupted_before_calibration_is_a_corrupt_index() {
         &format!("REINDEX INDEX public.{table}_idx"),
     );
     Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+
     for entries in [0, u32::MAX] {
         let error = refused(&create, entries);
         assert_sql_hint(&error, "(if a CREATE INDEX: CREATE INDEX");
@@ -2182,6 +2192,7 @@ fn a_failed_builds_hint_names_what_to_run_again() {
     }
     let reindex = "REINDEX INDEX public.torn_text_idx";
     let rewritten = format!("{again} (if a REINDEX: {reindex})");
+
     for (sql, want) in [
         (reindex, reindex),
         // `id` is not in the index.
@@ -2523,6 +2534,7 @@ fn dead_rows_are_no_sample_and_no_neighbours() {
         "#
     ))
     .expect("dead rows");
+
     for never_hold in [false, true] {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
         Spi::run(&format!(
@@ -2618,6 +2630,7 @@ fn the_stats_page_counts_negative_and_extreme_values() {
     assert_eq!(want[want.len() - 1].0, i64::MAX);
     let nulls = 20_000 - want.iter().map(|v| v.1).sum::<u32>();
     assert!(nulls > 0);
+
     for memory in [None, Some(64u64 << 10)] {
         crate::engine::build::TEST_NEVER_HOLD.set(true);
         crate::engine::build::TEST_SORT_MEMORY.set(memory);

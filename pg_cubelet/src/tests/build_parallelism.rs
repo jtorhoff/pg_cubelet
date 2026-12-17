@@ -129,6 +129,7 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
         .expect("restore default");
 
     let (_, serial_blocks, serial_digest) = &digests[0];
+
     for (parallelism, nblocks, digest) in &digests[1..] {
         assert_eq!(
             nblocks, serial_blocks,

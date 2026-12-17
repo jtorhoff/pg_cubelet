@@ -34,6 +34,7 @@ fn rq_built(name: &str) -> Built {
     set_iterative_scan("auto");
     let queries =
         data.queries.iter().map(|q| rq_literal(q)).collect();
+
     Built {
         case,
         data,
@@ -87,6 +88,7 @@ fn rq_run_where(
         rescored.push(scan_stats().rescored);
     }
     Spi::run("SET enable_seqscan = on").expect("seqscan on");
+
     (ids, rescored)
 }
 
@@ -649,6 +651,7 @@ fn native_prune_iterative_scan_fills_limit_100_with_the_ids_of_the_unpruned_scan
         &queries[0],
     );
     Spi::run("SET enable_seqscan = OFF").expect("index scans only");
+
     for (key, share) in [(7, "1 %"), (8, "10 %")] {
         let where_sql = format!("WHERE tenant = {key}");
         let run = |on: bool| -> Vec<(Vec<i64>, i64)> {
@@ -913,6 +916,7 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
         })
         .collect();
     let truth = rq_exact("blk_vac", RQ_L2, "", &queries, 10);
+
     for on in [false, true] {
         rq_prune(on);
         assert_eq!(
@@ -954,6 +958,7 @@ fn native_block_insert_into_the_tail_block() {
     Spi::run("SET cubelet.scan_fraction = 1.0")
         .expect("probe the list");
     rq_set_pool(10);
+
     for id in built + 1..=total {
         rq_load(
             "blk_ins",
@@ -1409,6 +1414,7 @@ fn an_error_in_the_bulk_delete_callback_unwinds_through_the_sweep() {
         // SAFETY: deliberately raises: a request above
         // `MaxAllocSize` never allocates.
         unsafe { raw_palloc(usize::MAX) };
+
         false
     }
 
@@ -1544,6 +1550,7 @@ fn native_block_scan_matches_the_record_major_reference() {
         kernel::Kernel, metric::exact_distance, rotation::Rotation,
         scan::Scorer,
     };
+
     for name in [
         "unnormalised_128_l2",
         "unnormalised_cosine_200",

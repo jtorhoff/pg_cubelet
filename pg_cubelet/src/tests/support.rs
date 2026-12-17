@@ -87,6 +87,7 @@ fn capture_reports<T>(f: impl FnOnce() -> T) -> (T, Vec<LogReport>) {
     let reports = std::mem::take(
         &mut *CAPTURED.lock().expect("captured lock poisoned"),
     );
+
     (result, reports)
 }
 
@@ -101,6 +102,7 @@ fn capture_level<T>(
         .filter(|r| r.elevel == elevel as i32)
         .map(|r| r.message)
         .collect();
+
     (result, messages)
 }
 
@@ -142,6 +144,7 @@ fn error_of(f: impl FnOnce() + std::panic::UnwindSafe) -> SqlError {
     let caught = crate::guard::rolled_back_caught(f).expect_err(
         "expected the statement to raise an ERROR, but it succeeded",
     );
+
     SqlError {
         message: caught.message,
         hint: caught.hint,
@@ -167,6 +170,7 @@ fn assert_sql_error(
     message_parts: &[&str],
 ) {
     assert_eq!(error.sqlstate, sqlstate, "wrong SQLSTATE: {error:?}");
+
     for part in message_parts {
         assert!(
             error.message.contains(part),
@@ -269,6 +273,7 @@ fn explain_lines(sql: &str) -> Vec<String> {
 fn vector_literal(v: &[f32]) -> String {
     let parts: Vec<String> =
         v.iter().map(|x| format!("{x:.6}")).collect();
+
     format!("[{}]", parts.join(","))
 }
 
@@ -290,6 +295,7 @@ fn deterministic_clustered_vectors(
             (0..dim).map(|_| rng.next_f32() * 20.0 - 10.0).collect()
         })
         .collect();
+
     (0..n)
         .map(|i| {
             let center = &centers[i % n_clusters];
@@ -375,6 +381,7 @@ fn nearest_ids(
         .expect("restore enable_seqscan");
     Spi::run("SET cubelet.am_enabled = on")
         .expect("restore cubelet.am_enabled");
+
     ids
 }
 
@@ -489,6 +496,7 @@ fn filtered_nearest_ids(
         .expect("restore enable_seqscan");
     Spi::run("SET cubelet.am_enabled = on")
         .expect("restore cubelet.am_enabled");
+
     ids
 }
 
@@ -542,6 +550,7 @@ fn uniform_random_vectors(
     dim: usize,
 ) -> Vec<Vec<f32>> {
     let mut rng = crate::engine::rng::SplitMix64::new(seed);
+
     (0..n)
         .map(|_| {
             (0..dim).map(|_| rng.next_f32() * 20.0 - 10.0).collect()
@@ -558,6 +567,7 @@ impl GaussianNoise {
     fn next(&mut self) -> f32 {
         let u1 = self.0.next_f32().max(1e-7);
         let u2 = self.0.next_f32();
+
         (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
     }
 }
@@ -579,6 +589,7 @@ fn gaussian_mixture(
             (0..dim).map(|_| noise.next() * separation).collect()
         })
         .collect();
+
     (0..n)
         .map(|i| {
             centers[i % components]
@@ -625,6 +636,7 @@ fn index_meta(index_name: &str) -> crate::engine::metapage::MetaPage {
     ))
     .expect("index oid query")
     .expect("index oid not null");
+
     {
         let index_open = open_index_oid(oid);
         let index = index_open.index();
@@ -648,6 +660,7 @@ fn last_scan_stats() -> (i32, i64, bool) {
             "#,
         )
         .expect("last_scan_stats query");
+
     (
         batches.expect("batches is never NULL"),
         rescored.expect("rescored is never NULL"),
@@ -722,6 +735,7 @@ fn ranked_rows(
         .expect("restore enable_seqscan");
     Spi::run("SET cubelet.am_enabled = on")
         .expect("restore cubelet.am_enabled");
+
     rows
 }
 
@@ -736,6 +750,7 @@ fn recall_of(
 ) -> f64 {
     let got: std::collections::HashSet<i64> =
         got.iter().copied().collect();
+
     exact.iter().filter(|id| got.contains(id)).count() as f64
         / exact.len() as f64
 }
@@ -817,6 +832,7 @@ fn build_pool_100_table(table: &str) -> Vec<Vec<f32>> {
         7,
         "seed = 203, rescore_multiplier = 1",
     );
+
     vectors
 }
 
@@ -890,6 +906,7 @@ fn build_index_with_drift(
     ))
     .expect("create pg_cubelet index");
     insert_more_vectors(table, &vectors, n_build, n_build + n_extra);
+
     vectors
 }
 
@@ -965,6 +982,7 @@ fn am_format_of(index: &str) -> (Option<i32>, bool) {
         "#
     ))
     .expect("index_format query");
+
     (format, readable.expect("readable is not NULL"))
 }
 
@@ -1041,6 +1059,7 @@ fn am_format_native(
          10, seed = 91)"
     ))
     .expect("create native pg_cubelet index");
+
     vectors
 }
 
@@ -1122,6 +1141,7 @@ const RQ_IP: RqMetric = RqMetric {
 
 fn rq_literal(v: &[f32]) -> String {
     let parts: Vec<String> = v.iter().map(f32::to_string).collect();
+
     format!("[{}]", parts.join(","))
 }
 
@@ -1159,6 +1179,7 @@ fn rq_load(
     } else {
         ""
     };
+
     for (chunk_no, chunk) in vectors.chunks(CHUNK).enumerate() {
         let mut sql = format!(
             "INSERT INTO {table} (id, embedding{columns}) VALUES "
@@ -1201,6 +1222,7 @@ fn rq_index(
         metric.opclass
     ))
     .expect("create native pg_cubelet index");
+
     index
 }
 
@@ -1257,6 +1279,7 @@ fn rq_exact(
         })
         .collect();
     Spi::run("SET cubelet.am_enabled = on").expect("am on");
+
     out
 }
 
@@ -1278,6 +1301,7 @@ fn rq_via_index(
         })
         .collect();
     Spi::run("SET enable_seqscan = on").expect("seqscan on");
+
     out
 }
 
@@ -1308,6 +1332,7 @@ fn rq_recall(
         hits += t.iter().filter(|id| f.contains(id)).count();
         slots += t.len();
     }
+
     hits as f64 / slots as f64
 }
 
@@ -1366,6 +1391,7 @@ fn rq_case(name: &str) -> RqCase {
         }
     };
     const DATA_LIKE: &[RqQueries] = &[RqQueries::DataLike];
+
     match name {
         "mixture_768_cosine" => RqCase {
             spec: spec(768, 20, 1.0, 6.0, 128, 0.7, 1.5, None),
@@ -1492,6 +1518,7 @@ fn rq_block_geometry(
             best = (lanes, c);
         }
     }
+
     best
 }
 
@@ -1647,6 +1674,7 @@ fn rq_decode(
             records
         })
         .collect();
+
     RqPages {
         dim,
         seed,
@@ -1808,6 +1836,7 @@ fn rq_assert_pages_hold_reference_codes(
             want.rc
         );
     }
+
     pages
 }
 
@@ -1851,6 +1880,7 @@ fn rq_native_table(
         },
     );
     rq_load(table, 1, &data.vectors, tenant);
+
     data
 }
 

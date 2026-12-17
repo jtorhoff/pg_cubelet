@@ -17,6 +17,7 @@ fn stats_at(permille: u32) -> Stats {
         ((total / 1000) as u8, (total % 1000) as usize);
     let mut hits = vec![base + 1; extra];
     hits.resize(1000, base);
+
     Stats::of_hits(&hits)
 }
 
@@ -62,6 +63,7 @@ fn the_sample_is_two_percent_of_the_rows_between_50_and_200_within_the_exact_pas
         assert_eq!(sample_size(rows), want, "rows = {rows}");
     }
     let mut previous = usize::MAX;
+
     for rows in (MIN_ROWS..=20_000_000).step_by(7_919) {
         let s = sample_size(rows);
         assert!(
@@ -177,6 +179,7 @@ fn run_search_for(
             .map(|&p| stats_at(recall(levels[i], p)))
             .collect()
     });
+
     (chosen, scanned)
 }
 
@@ -386,6 +389,7 @@ fn fixture_of(
         f.rc.push(code.rc);
     }
     f.vectors = vectors;
+
     f
 }
 
@@ -397,6 +401,7 @@ fn mixture_fixture(
 ) -> Fixture {
     let data =
         tk::mixture(&spec(dim, 20), rows, 100, 0xDA7A + dim as u64);
+
     fixture_of(data.vectors, data.queries, n_lists, metric)
 }
 
@@ -446,6 +451,7 @@ impl MemPages {
                     .collect()
             })
             .collect();
+
         MemPages {
             counts: f.lists.iter().map(|l| l.len() as u32).collect(),
             pages,
@@ -510,6 +516,7 @@ fn list_of(f: &Fixture) -> Vec<u32> {
             of[r as usize] = l as u32;
         }
     }
+
     of
 }
 
@@ -550,6 +557,7 @@ fn truth_over(
             .collect();
         pass.feed(&batch, &rows);
     }
+
     pass.finish()
 }
 
@@ -577,6 +585,7 @@ fn exact_neighbours(
     workers: usize,
 ) -> Vec<Vec<u32>> {
     let lists = vec![0; vectors.len()];
+
     truth_over(vectors, &lists, metric, queries, workers, &[])
         .into_iter()
         .map(|t| t.into_iter().map(|n| n.tid.0).collect())
@@ -593,6 +602,7 @@ fn run(
 ) -> Outcome {
     let pages = MemPages::of(f);
     let truth = truth_of(f, queries, workers, &[]);
+
     calibrate(
         &built_of(f, &pages),
         &Settings {
@@ -617,6 +627,7 @@ fn calibrated(
     let rows = refs.len();
     let sample = sample_rows(rows, sample_size(rows), f.seed);
     let queries = row_queries(&refs, &sample);
+
     Some(run(f, &queries, target, pinned_pool, workers, &|| {}))
 }
 
@@ -647,6 +658,7 @@ fn brute_neighbours(
         .map(|&(_, j)| j)
         .collect();
     rows.sort_unstable();
+
     rows
 }
 
@@ -731,6 +743,7 @@ fn naive_hits_without(
     let truth = brute_neighbours(
         &f.vectors, f.metric, query, skip, not_truth,
     );
+
     cands
         .iter()
         .filter(|(_, r)| truth.binary_search(r).is_ok())
@@ -749,6 +762,7 @@ fn exact_pass_fed_in_uneven_batches_equals_the_one_shot_pass() {
     let rows: Vec<(Tid, u32)> =
         (0..900u32).map(|r| (tid(r), r % 7)).collect();
     let queries = row_queries(&refs, &sample_rows(refs.len(), 40, 5));
+
     for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
         let mut whole = ExactPass::new(metric, &queries, 1);
         whole.feed(&refs, &rows);
@@ -785,6 +799,7 @@ fn exact_pass_fed_in_uneven_batches_equals_the_one_shot_pass() {
 fn exact_neighbours_equal_a_brute_force_ranking_with_ties_for_any_worker_count()
  {
     let mut rng = tk::Rng::new(7);
+
     for (rows, dims, values) in
         [(700usize, 5usize, 3usize), (600, 12, 40)]
     {
@@ -940,6 +955,7 @@ fn assert_sweep_is_naive(
         }
         assert_eq!(stats.len(), pools.len());
     }
+
     imperfect
 }
 
@@ -1330,6 +1346,7 @@ fn without_row(
     };
     let mut vectors = f.vectors.clone();
     vectors.remove(at);
+
     Fixture {
         vectors,
         queries: Vec::new(),
@@ -1607,6 +1624,7 @@ fn a_target_nothing_reaches_stays_a_best_effort_with_the_offset_too()
 fn refinement_finds_the_smallest_reaching_probe_count_of_a_bracket_in_at_most_four_probes()
  {
     let (reaching, missing) = (stats_at(980), stats_at(900));
+
     for (lo, hi) in
         [(8u32, 12u32), (12, 16), (16, 25), (25, 37), (37, 50)]
     {
@@ -1643,6 +1661,7 @@ fn refinement_finds_the_smallest_reaching_probe_count_of_a_bracket_in_at_most_fo
 fn a_bracket_too_wide_for_four_probes_ends_within_a_sixteenth_of_its_width_of_the_smallest()
  {
     let (reaching, missing) = (stats_at(980), stats_at(900));
+
     for (lo, hi) in [(50u32, 75u32), (100, 150), (200, 300)] {
         for first in lo + 1..=hi {
             let refined = refine(lo, hi, reaching, 0.95, |m| {
@@ -1670,6 +1689,7 @@ fn refinement_returns_a_count_it_saw_reach_even_when_recall_wobbles()
 {
     let (reaching, missing) = (stats_at(980), stats_at(900));
     let wobble = |m: u32| (m * 7 + 3) % 5 < 2;
+
     for (lo, hi) in [(8u32, 12u32), (16, 25), (25, 37)] {
         let mut seen_reaching = vec![hi];
         let refined = refine(lo, hi, reaching, 0.95, |m| {
@@ -1716,6 +1736,7 @@ fn refinement_holds_a_probe_count_to_the_margin_and_not_to_the_mean()
 #[test]
 fn a_bracket_without_room_costs_no_probes() {
     let reaching = stats_at(980);
+
     for (lo, hi) in [(11u32, 12u32), (12, 12), (13, 12)] {
         let refined =
             refine(lo, hi, reaching, 0.95, |m| panic!("probed {m}"));
@@ -1869,6 +1890,7 @@ fn calibrated_on(
     let vectors: Vec<&[f32]> =
         queries.iter().map(Vec::as_slice).collect();
     let queries = external_queries(&vectors);
+
     Some(run(f, &queries, target, pinned_pool, workers, &|| {}))
 }
 
@@ -1886,6 +1908,7 @@ fn fresh_recall(
             naive_hits(f, q, None, nprobe as usize, pool as usize)
         })
         .sum();
+
     hits as f64 / (TOP_K * queries.len()) as f64
 }
 
@@ -1893,6 +1916,7 @@ fn fresh_recall(
 fn external_queries_have_the_exact_top_ten_of_the_whole_table_as_truth()
  {
     let mut rng = tk::Rng::new(11);
+
     for (rows, dims, values) in
         [(700usize, 5usize, 3usize), (600, 12, 40)]
     {
@@ -1981,6 +2005,7 @@ fn calibrating_on_queries_gives_one_outcome_for_any_worker_count() {
     let f = mixture_fixture(32, 1200, 30, Metric::L2);
     let first = calibrated_on(&f, &f.queries, 0.95, None, 0)
         .expect("calibrated");
+
     for workers in [1, 2, 5, 16] {
         assert_eq!(
             calibrated_on(&f, &f.queries, 0.95, None, workers),

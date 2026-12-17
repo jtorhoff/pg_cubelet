@@ -44,6 +44,7 @@ pub(super) fn choose_filtered_mode(
             "pg_cubelet: filtered scan mode={name} (forced by \
              cubelet.force_scan_mode)"
         );
+
         return forced;
     }
     let est = estimate_fraction(index, meta, pred.point());
@@ -61,6 +62,7 @@ pub(super) fn choose_filtered_mode(
             ScanMode::H => "H",
         }
     );
+
     mode
 }
 
@@ -114,5 +116,6 @@ pub(crate) fn planned_filtered_mode(
             ScanMode::H
         },
     );
+
     PlannedFilter { mode, fraction }
 }

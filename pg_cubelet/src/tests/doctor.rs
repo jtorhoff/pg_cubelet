@@ -37,6 +37,7 @@ fn doctor_check(
         .iter()
         .find(|row| row.0 == name)
         .unwrap_or_else(|| panic!("no {name} row in {rows:?}"));
+
     (row.1.clone(), row.2.clone(), row.3.clone())
 }
 
@@ -63,6 +64,7 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
             "cpu_paths",
         ]
     );
+
     for row in &rows {
         // Off CI, a CPU without a path's features may warn; not a
         // rejected path, nor a fallback with the features present
@@ -131,6 +133,7 @@ fn doctor_names_the_cpu_paths() {
             .unwrap_or_default();
     if !cfg!(target_arch = "x86_64") {
         assert!(assumed.is_empty() && at_runtime.is_empty());
+
         return;
     }
     // Each feature by its `target_feature`; the paths check all but

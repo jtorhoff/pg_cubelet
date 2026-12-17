@@ -62,6 +62,7 @@ impl SplitMix64 {
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+
         z ^ (z >> 31)
     }
 
@@ -112,6 +113,7 @@ impl SplitMix64 {
                 chosen.insert(j as u32);
             }
         }
+
         chosen.into_iter().collect()
     }
 
@@ -135,6 +137,7 @@ mod tests {
     fn deterministic_given_same_seed() {
         let mut a = SplitMix64::new(42);
         let mut b = SplitMix64::new(42);
+
         for _ in 0..100 {
             assert_eq!(a.next_u64(), b.next_u64());
         }
@@ -155,6 +158,7 @@ mod tests {
             draws(domain::CALIBRATION),
             draws(domain::BLOCKS),
         ];
+
         for i in 0..all.len() {
             for j in i + 1..all.len() {
                 assert_ne!(all[i], all[j], "domains {i} and {j}");
@@ -174,6 +178,7 @@ mod tests {
     #[test]
     fn next_bounded_stays_in_range() {
         let mut rng = SplitMix64::new(7);
+
         for _ in 0..10_000 {
             let v = rng.next_bounded(17);
             assert!(v < 17);
@@ -205,6 +210,7 @@ mod tests {
     #[test]
     fn next_f32_in_unit_range() {
         let mut rng = SplitMix64::new(3);
+
         for _ in 0..1000 {
             let v = rng.next_f32();
             assert!((0.0..1.0).contains(&v), "v = {v}");

@@ -153,6 +153,7 @@ impl Phases {
                 ));
             }
         }
+
         line
     }
 }
@@ -162,6 +163,7 @@ impl Phases {
 #[cfg(target_os = "linux")]
 fn rss_anon_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
+
     status_kb(&status, "RssAnon:")
 }
 
@@ -184,6 +186,7 @@ fn status_kb(
         .trim()
         .parse::<u64>()
         .ok()?;
+
     Some(kb * 1024)
 }
 
@@ -254,6 +257,7 @@ fn derive_seed(index_relid: pg_sys::Oid) -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
+
     nanos
         ^ (index_relid.to_u32() as u64)
             .wrapping_mul(0x9E3779B97F4A7C15)
@@ -276,6 +280,7 @@ fn batch_rows(
     memory: u64,
 ) -> usize {
     let bytes = BATCH_BYTES.min(memory / 4) / Batch::row_bytes(dim);
+
     usize::try_from(bytes)
         .unwrap_or(usize::MAX)
         .clamp(1, ASSIGN_BATCH_ROWS)
@@ -315,6 +320,7 @@ thread_local! {
 fn never_hold() -> bool {
     #[cfg(feature = "pg_test")]
     return TEST_NEVER_HOLD.with(Cell::get);
+
     #[cfg(not(feature = "pg_test"))]
     false
 }
@@ -322,6 +328,7 @@ fn never_hold() -> bool {
 fn test_count_blocks() -> Option<u32> {
     #[cfg(feature = "pg_test")]
     return TEST_COUNT_BLOCKS.with(Cell::get);
+
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -329,6 +336,7 @@ fn test_count_blocks() -> Option<u32> {
 fn test_first_draw() -> Option<u32> {
     #[cfg(feature = "pg_test")]
     return TEST_FIRST_DRAW.with(Cell::get);
+
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -336,6 +344,7 @@ fn test_first_draw() -> Option<u32> {
 fn test_keep_rows() -> Option<usize> {
     #[cfg(feature = "pg_test")]
     return TEST_KEEP_ROWS.with(Cell::get);
+
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -343,6 +352,7 @@ fn test_keep_rows() -> Option<usize> {
 fn test_hold_limit() -> Option<u64> {
     #[cfg(feature = "pg_test")]
     return TEST_HOLD_LIMIT.with(Cell::get);
+
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -389,12 +399,14 @@ fn next_draw(
         return None;
     }
     let more = n.saturating_mul(4);
+
     Some((more < blocks && more <= MAX_DRAW).then_some(more))
 }
 
 fn test_sort_memory() -> Option<u64> {
     #[cfg(feature = "pg_test")]
     return TEST_SORT_MEMORY.with(Cell::get);
+
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -413,6 +425,7 @@ fn read_row(
         Some(value) => (value, false),
         None => (0, filter.is_some()),
     };
+
     Some((
         BatchRow {
             tid,
@@ -455,6 +468,7 @@ impl calibrate::ListPages for WrittenLists<'_> {
         #[cfg(feature = "pg_test")]
         let at = out.len();
         out.extend_from_slice(page.contents());
+
         #[cfg(feature = "pg_test")]
         if let Some((torn, n)) = TEST_PAGE_ENTRIES.with(Cell::get)
             && torn == block
@@ -474,6 +488,7 @@ impl calibrate::ListPages for WrittenLists<'_> {
             Some(page) => format!("page at block {}", head + page),
             None => format!("pages from block {head}"),
         };
+
         crate::errors::corrupt_index(format!(
             "pg_cubelet: corrupt list {place} — {problem}"
         ))
@@ -504,6 +519,7 @@ fn retry_hint(index: Index) -> String {
         if index.table_rewritten_in_this_subxact() {
             return format!("{again} (if a REINDEX: {sql})");
         }
+
         return sql;
     }
     // Not its definition: a statement on the partitioned table, or an
@@ -511,6 +527,7 @@ fn retry_hint(index: Index) -> String {
     if index.is_partition() {
         return again.to_string();
     }
+
     format!("{again} (if a CREATE INDEX: {})", index.definition())
 }
 
@@ -539,6 +556,7 @@ fn sort_memory(
     } else {
         0
     };
+
     (left - values, values)
 }
 
@@ -565,6 +583,7 @@ fn over_row_limit(
         RowCount::Estimate => (rows / 2, "about "),
         RowCount::SoFar => (rows, "at least "),
     };
+
     (least > u64::from(u32::MAX)).then(|| {
         format!(
             "pg_cubelet: a native index holds at most {} rows, the \
@@ -882,6 +901,7 @@ unsafe fn is_rebuild(
         // to this copy (`maintain::carry`).
         crate::maintain::note_concurrent_copy(idx.oid());
     }
+
     rebuild
 }
 
@@ -985,6 +1005,7 @@ fn count_rows(
         RowCount::Estimate
     };
     check_rows(counted.rows, kind);
+
     (counted, held)
 }
 
@@ -1043,6 +1064,7 @@ fn plan_calibration(
         let source = draw.source();
         (draw.into_drawn(), source)
     };
+
     Plan {
         planned_flat: is_flat,
         calibrating,
@@ -1069,6 +1091,7 @@ fn train(
     let km = km.unwrap_or_else(|| KMeans {
         centroids: vec![vec![0.0; ctx.dim_n]],
     });
+
     Trained { km, found, is_flat }
 }
 
@@ -1139,6 +1162,7 @@ fn sample_and_train(
                 Rebuild::of(ctx.idx).reindex()
             ),
         );
+
         return (None, found);
     }
     let km = KMeans::train_sample(
@@ -1151,6 +1175,7 @@ fn sample_and_train(
     );
     drop(sample);
     phases.end("kmeans");
+
     (Some(km), found)
 }
 
@@ -1174,6 +1199,7 @@ fn fill_sampler(
                 }
             }
         }
+
         return;
     }
     let mut each = |row: IndexRow<'_>, alive: bool| {
@@ -1189,6 +1215,7 @@ fn fill_sampler(
             ctx.read(&row, true).expect("a row with a vector").1
         });
     };
+
     match &counted.chosen {
         None => ctx
             .scan(ScanRange::InOrder { progress: false }, &mut each),
@@ -1263,6 +1290,7 @@ fn pick_fallback(
         )
     };
     report_fallback(message, hint);
+
     Fallback::TooFewLive
 }
 
@@ -1388,6 +1416,7 @@ fn encode<'q>(
     }
     drop(held);
     phases.end("scan");
+
     (
         Encoded {
             records,
@@ -1427,6 +1456,7 @@ fn layout_lists(
             next_block += page_count;
         }
     }
+
     (heads, lengths)
 }
 
@@ -1544,6 +1574,7 @@ fn write_index(
     );
     drop(records);
     phases.end("write");
+
     Written {
         meta,
         heads,
@@ -1680,6 +1711,7 @@ fn small_sample_hint(
             )
         }
     };
+
     if need <= MAX_BUILD_MEMORY {
         format!(
             "to train on all {full}: {}{reindex}",
@@ -1716,6 +1748,7 @@ fn report_calibration(
         }
         None => format!("{} sample queries", outcome.samples),
     };
+
     if outcome.reached {
         notice!(
             "pg_cubelet: calibrated for recall@10 {target}: probing \
@@ -1804,6 +1837,7 @@ fn write_lists(
             write_page(index, &body.finish(next));
         }
     }
+
     if records.next().is_some() {
         // internal: `counts` sum the records put.
         pgrx::error!(
@@ -1825,6 +1859,7 @@ fn vacuum_hint(
     } else {
         "once older transactions end"
     };
+
     format!("{after}: VACUUM {table}; {reindex}")
 }
 
@@ -1913,6 +1948,7 @@ fn assign_chunk(
         out.dot.push(code.dot);
         out.rc.push(code.rc);
     }
+
     out
 }
 
@@ -1933,6 +1969,7 @@ fn assign_rows_parallel(
 
     let workers = parallelism.min(vectors.len()).max(1);
     let chunk_len = vectors.len().div_ceil(workers).max(1);
+
     thread::scope(|scope| {
         let handles: Vec<_> = vectors
             .chunks(chunk_len)
@@ -2122,6 +2159,7 @@ mod tests {
     #[test]
     fn a_count_draws_blocks_only_of_a_large_streamed_table() {
         let max = COUNT_BLOCKS;
+
         for (hold, blocks, want) in [
             (false, 0, None),
             (false, max, None),
@@ -2138,6 +2176,7 @@ mod tests {
     #[test]
     fn an_estimate_is_refused_only_well_past_the_row_limit() {
         let max = u64::from(u32::MAX);
+
         for (last, count, has) in [
             (max, RowCount::Exact, "has 4294967296"),
             (max, RowCount::SoFar, "has at least 4294967296"),

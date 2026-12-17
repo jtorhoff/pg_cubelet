@@ -115,6 +115,7 @@ struct Detected {
 
 fn detected() -> &'static Detected {
     static DETECTED: OnceLock<Detected> = OnceLock::new();
+
     DETECTED.get_or_init(|| {
         let mut rejected = Vec::new();
         for isa in WIDEST_FIRST {
@@ -160,6 +161,7 @@ fn agrees_with_scalar(isa: Isa) -> bool {
         state ^= state << 17;
         state
     };
+
     (0..=40).chain([124, 125, 253]).all(|len| {
         let ones = vec![u64::MAX; len];
         let code: Vec<u64> = if len > 100 {
@@ -210,6 +212,7 @@ where
             }
         }
     }
+
     true
 }
 
@@ -229,6 +232,7 @@ fn extreme_cases(lanes: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
             }
         })
         .collect();
+
     [[0xFFu8, 0xFF], [0xFF, 0], [0, 0xFF]]
         .iter()
         .map(|fill| {
@@ -253,6 +257,7 @@ pub(crate) fn and_popcount_4_with(
         supported(isa),
         "kernel: {isa:?} is not supported on this CPU"
     );
+
     and_popcount_4_on(isa, code, plane_array(code, planes))
 }
 
@@ -282,6 +287,7 @@ pub(crate) fn popcount_with(
         supported(isa),
         "kernel: {isa:?} is not supported on this CPU"
     );
+
     popcount_on(isa, code)
 }
 
@@ -474,6 +480,7 @@ fn plane_array<'a>(
         [p0, p1, p2, p3].iter().all(|p| p.len() >= n),
         "kernel: a plane is shorter than the code"
     );
+
     [p0, p1, p2, p3]
 }
 
@@ -543,6 +550,7 @@ mod scalar {
                 .map(|(c, p)| (c & p).count_ones())
                 .sum();
         }
+
         counts
     }
 
@@ -557,6 +565,7 @@ mod scalar {
         out: &mut [u32; super::BLOCK_MAX_LANES],
     ) {
         out[..lanes].fill(0);
+
         for (row, tables) in
             rows.chunks_exact(lanes).zip(lut.as_chunks::<32>().0)
         {
@@ -589,6 +598,7 @@ mod x86 {
         let low = _mm256_set1_epi8(0x0f);
         let lo = _mm256_and_si256(v, low);
         let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), low);
+
         _mm256_add_epi8(
             _mm256_shuffle_epi8(table, lo),
             _mm256_shuffle_epi8(table, hi),
@@ -869,6 +879,7 @@ mod x86 {
     ) -> __m256i {
         let lo = _mm256_and_si256(v, mask);
         let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask);
+
         _mm256_add_epi8(
             _mm256_shuffle_epi8(low, lo),
             _mm256_shuffle_epi8(high, hi),
@@ -934,6 +945,7 @@ mod x86 {
         out: &mut [u32; 64],
     ) {
         const { assert!(V == 1 || V == 2) };
+
         // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let lanes = 32 * V;
@@ -1083,6 +1095,7 @@ mod x86 {
     ) -> __m512i {
         let lo = _mm512_and_si512(v, mask);
         let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(v), mask);
+
         _mm512_add_epi8(
             _mm512_shuffle_epi8(low, lo),
             _mm512_shuffle_epi8(high, hi),
@@ -1262,6 +1275,7 @@ mod neon {
         out: &mut [u32; 64],
     ) {
         const { assert!(CHUNKS >= 1 && CHUNKS <= 4) };
+
         // SAFETY: the caller upholds this function's `# Safety`.
         unsafe {
             let lanes = 16 * CHUNKS;
@@ -1357,6 +1371,7 @@ mod tests {
                 }
             }
         }
+
         out
     }
 
@@ -1422,6 +1437,7 @@ mod tests {
         let isa = detect();
         assert!(host_supports(isa), "{isa:?} is not supported here");
         assert_eq!(isa, detect(), "resolved once per process");
+
         if host_supports(Isa::Avx512) {
             assert_eq!(isa, Isa::Avx512);
         } else if cfg!(target_arch = "aarch64") {
@@ -1496,6 +1512,7 @@ mod tests {
      {
         let mut rng = Rng::new(7);
         let paths = supported_paths();
+
         for dim in [64usize, 128, 192, 768, 832, 1024, 1536, 2048] {
             let len = dim / 64;
             for offset in 0..4 {
@@ -1524,6 +1541,7 @@ mod tests {
     #[test]
     fn popcount_counts_the_set_bits_at_every_length() {
         let mut rng = Rng::new(11);
+
         for len in 0..70 {
             let code = random_words(&mut rng, len);
             let want: u32 = code.iter().map(|w| w.count_ones()).sum();
@@ -1551,6 +1569,7 @@ mod hot_path_tests {
     #[test]
     fn popcount_with_every_supported_path_equals_the_scalar_count() {
         let mut rng = Rng::new(21);
+
         for len in 0..140 {
             let code = words(&mut rng, len);
             let want: u32 = code.iter().map(|w| w.count_ones()).sum();
@@ -1596,6 +1615,7 @@ mod hot_path_tests {
     #[test]
     fn paths_agree_beyond_one_byte_accumulator_block() {
         let mut rng = Rng::new(22);
+
         for len in [248usize, 249, 250, 251, 500, 997] {
             let code = vec![u64::MAX; len];
             let ones = vec![u64::MAX; len];
@@ -1707,6 +1727,7 @@ mod block_tests {
                 );
             }
         }
+
         lut
     }
 
@@ -1732,6 +1753,7 @@ mod block_tests {
         let views: [&[u64]; 4] =
             std::array::from_fn(|j| planes[j].as_slice());
         let counts = scalar::and_popcount_4(code, views);
+
         counts[0] + 2 * counts[1] + 4 * counts[2] + 8 * counts[3]
     }
 
@@ -1749,6 +1771,7 @@ mod block_tests {
                     code[j / 8].to_le_bytes()[j % 8];
             }
         }
+
         rows
     }
 
@@ -1763,6 +1786,7 @@ mod block_tests {
                 );
             }
         });
+
         ALL.into_iter().filter(|isa| supported(*isa)).collect()
     }
 
@@ -1826,6 +1850,7 @@ mod block_tests {
     ) -> [u32; BLOCK_MAX_LANES] {
         let mut out = [u32::MAX; BLOCK_MAX_LANES];
         acc_block_with(isa, lut, rows, lanes, &mut out);
+
         out
     }
 
@@ -1833,6 +1858,7 @@ mod block_tests {
     fn block_acc_equals_the_plane_popcounts_on_every_supported_path()
     {
         let mut rng = Rng::new(0xB10C);
+
         for d in [256usize, 512, 768, 832, 1536, 2048] {
             let (words, code_bytes) = (d / 64, d / 8);
             for lanes in [16usize, 32, 64] {
@@ -1883,6 +1909,7 @@ mod block_tests {
         let mut rng = Rng::new(0xFA57);
         let paths = supported_paths();
         eprintln!("kernel: block paths run: {paths:?}");
+
         for lanes in [16usize, 32, 64] {
             for rows in
                 [0usize, 2, 4, 6, 14, 32, 34, 96, 104, 192, 256, 258]
@@ -1990,6 +2017,7 @@ mod block_tests {
     fn unaligned_rows_and_tables_give_the_same_sums() {
         let mut rng = Rng::new(0xA11);
         let paths = supported_paths();
+
         for lanes in [16usize, 32, 64] {
             for rows in [2usize, 32, 96] {
                 let lut = edge_entries(&mut rng, rows * 32);
@@ -2022,6 +2050,7 @@ mod block_tests {
     #[test]
     fn repeated_calls_into_one_out_leak_no_state() {
         let mut rng = Rng::new(0x5EED);
+
         for isa in supported_paths() {
             let kernel = Kernel::new(isa).unwrap();
             let mut out = [7u32; BLOCK_MAX_LANES];
@@ -2110,6 +2139,7 @@ mod block_tests {
                 "{isa:?}: 4 rows of 1 + 1"
             );
         }
+
         for isa in ALL.into_iter().filter(|isa| !supported(*isa)) {
             assert!(Kernel::new(isa).is_none());
             let mut out = [0u32; BLOCK_MAX_LANES];
@@ -2169,6 +2199,7 @@ mod block_tests {
                 );
             }),
         ];
+
         for (name, candidate) in broken {
             assert!(!block_agrees(&mut next, candidate), "{name}");
         }
@@ -2180,6 +2211,7 @@ mod block_tests {
     fn the_startup_extremes_are_lopsided_between_even_and_odd_lanes()
     {
         let full = (SEGMENT_ROWS * 126) as u32;
+
         for lanes in [16usize, 32, 64] {
             let cases = extreme_cases(lanes);
             assert_eq!(cases.len(), 3);
@@ -2209,6 +2241,7 @@ mod block_tests {
      {
         let mut rng = Rng::new(0xF00D);
         let kernel = Kernel::detect();
+
         for round in 0..120 {
             let lanes = [16usize, 32, 64][rng.below(3)];
             let rows = 2 * rng.below(700);

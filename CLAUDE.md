@@ -69,6 +69,8 @@ check belongs in `pg_cubelet/src/doctor.rs` and in that table, and an error abou
 
 - Keep comments and PR text short; state the why in as few words as possible.
 - Match the surrounding code's idiom and comment density.
+- Blank line before a `return` and before a function's tail expression, unless it is the first statement in
+  its block (e.g. a body that is only the returned value). Any comments on it stay attached below the blank line.
 - 70 columns for every Rust source line, comments and string literals included (`max_width = 70`).
   Stable rustfmt neither wraps comments nor splits strings, so wrap those by hand; count characters, not
   bytes.

@@ -9,6 +9,7 @@ fn meta_inserted_since_build(index: &str) -> i64 {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
     let off = 24 + 60;
+
     Spi::get_one::<i64>(&format!(
         r#"
             SELECT get_byte(p, {off})::BIGINT + (get_byte(p,
@@ -565,6 +566,7 @@ fn am_insert_then_vacuum_sweep_interop() {
              index"
         );
     }
+
     for i in [1i64, 3, 5, 21, 39] {
         let live_id = n as i64 + i;
         let v = &vectors[(live_id - 1) as usize];

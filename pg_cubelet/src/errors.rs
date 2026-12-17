@@ -33,6 +33,7 @@ impl SqlError {
         hint: impl Into<String>,
     ) -> Self {
         self.hint = Some(hint.into());
+
         self
     }
 
@@ -136,5 +137,6 @@ pub(crate) fn error_with_code(
         report = report.set_hint(hint);
     }
     report.report(pgrx::PgLogLevel::ERROR);
+
     unreachable!()
 }

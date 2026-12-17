@@ -47,6 +47,7 @@ fn nearest_ids_by(
         .expect("restore enable_seqscan");
     Spi::run("SET cubelet.am_enabled = on")
         .expect("restore cubelet.am_enabled");
+
     ids
 }
 
@@ -72,6 +73,7 @@ fn probe_run(
         let stats = scan_stats();
         last = (stats.lists_probed, stats.rescored);
     }
+
     ProbeRun {
         recall: recall / queries.len() as f64,
         lists_probed: last.0,
@@ -180,6 +182,7 @@ fn calibrated_against_fallback_defaults(
         ),
         "the calibrated pair must cost less than the fallback"
     );
+
     calibrated
 }
 
@@ -233,6 +236,7 @@ fn recall_over(
             &filtered_nearest_ids(table, where_sql, query, k, false),
         );
     }
+
     recall / queries.len() as f64
 }
 
@@ -254,6 +258,7 @@ fn am_filtered_mode_h_keeps_the_fallback_pool_and_its_recall() {
         SEPARATION_128D,
     );
     let (rows, queries) = all.split_at(n);
+
     for (table, tenants) in
         [("am_filtered_1pct", 100usize), ("am_filtered_10pct", 10)]
     {
@@ -435,6 +440,7 @@ fn capture_notice_reports<T>(
         .into_iter()
         .filter(|r| r.elevel == pg_sys::NOTICE as i32)
         .collect();
+
     (result, notices)
 }
 
@@ -476,6 +482,7 @@ fn create_index_notices(
         ))
         .expect("create index");
     });
+
     reports
 }
 
@@ -605,6 +612,7 @@ fn create_index_shape(index: &str) -> (String, Option<String>) {
             "#
     ))
     .expect("index shape query");
+
     (
         opclass.expect("opclass is not NULL"),
         filter.filter(|f| !f.is_empty()),
@@ -681,6 +689,7 @@ fn create_index_refuses_a_bad_metric_column_or_filter_column() {
         "#,
     )
     .expect("create table");
+
     for (sql, sqlstate, message, hint) in [
         (
             "SELECT cubelet.create_index('ci_bad', 'embedding', \
@@ -736,6 +745,7 @@ fn create_index_missing_column_hint_quotes_the_table() {
             )
         "#,
     );
+
     for sql in [
         "SELECT cubelet.create_index('\"CI Items\"', 'missing')",
         "SELECT cubelet.create_index('\"CI Items\"', 'embedding', \

@@ -90,6 +90,7 @@ pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
                  schedules",
             )
             .report(PgLogLevel::WARNING);
+
             return;
         }
     };

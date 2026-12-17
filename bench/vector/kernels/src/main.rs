@@ -47,6 +47,7 @@ impl Rng {
         x ^= x << 25;
         x ^= x >> 27;
         self.0 = x;
+
         x.wrapping_mul(0x2545F4914F6CDD1D)
     }
 }
@@ -61,6 +62,7 @@ impl Aligned {
     fn new(len: usize) -> Self {
         let buf = vec![0u64; len + 8];
         let skip = ((64 - (buf.as_ptr() as usize % 64)) % 64) / 8;
+
         Aligned { buf, skip, len }
     }
 
@@ -70,6 +72,7 @@ impl Aligned {
 
     fn words_mut(&mut self) -> &mut [u64] {
         let (skip, len) = (self.skip, self.len);
+
         &mut self.buf[skip..skip + len]
     }
 
@@ -94,6 +97,7 @@ fn popcnt(x: u64) -> u64 {
             options(pure, nomem, nostack)
         )
     };
+
     r
 }
 
@@ -105,6 +109,7 @@ fn has_avx512() -> bool {
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
     v[v.len() / 2]
 }
 
@@ -151,6 +156,7 @@ fn measure<F: FnMut() -> u64>(
         .collect();
     black_box(sink);
     let ns_per_item = median(samples);
+
     Timing {
         ns_per_item,
         gb_per_s: bytes_per_item as f64 / ns_per_item,
@@ -171,6 +177,7 @@ mod historic {
         b: &[u8],
     ) -> u32 {
         static DISPATCH: OnceLock<HammingFn> = OnceLock::new();
+
         (DISPATCH.get_or_init(detect))(a, b)
     }
 
@@ -410,6 +417,7 @@ struct ListLayout {
 fn list_layout(n: usize) -> ListLayout {
     let codes = LIST_HEADER_BYTES;
     let norms = codes + n * SKETCH_BYTES;
+
     ListLayout {
         codes,
         norms,
@@ -1007,6 +1015,7 @@ fn part_b(
         out[n / 2] as u64
     });
     push(rows, "AVX2 pshufb", "block64", t);
+
     if has_avx512() {
         unsafe {
             blocks_avx512(blocks.words(), nblocks, &q, &mut out)
@@ -1100,6 +1109,7 @@ fn read_roofline(
     } else {
         0.0
     };
+
     (avx2, avx512)
 }
 
@@ -1122,6 +1132,7 @@ fn add_chain_ghz(iters: u64) -> f64 {
         );
     }
     black_box((x, n));
+
     8.0 * iters as f64 / t.elapsed().as_nanos() as f64
 }
 
@@ -1191,6 +1202,7 @@ fn frequency_probe(cfg: &Cfg) -> Vec<(String, f64)> {
         ),
     ));
     black_box(&out);
+
     res
 }
 
@@ -1217,12 +1229,14 @@ fn cache_sizes() -> String {
             size.trim()
         ));
     }
+
     parts.join(", ")
 }
 
 fn cpu_model() -> String {
     let cpuinfo =
         std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+
     cpuinfo
         .lines()
         .find(|l| l.starts_with("model name"))

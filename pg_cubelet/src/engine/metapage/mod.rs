@@ -165,6 +165,7 @@ impl Stored {
 /// error it raises, runs with the buffer released.
 fn read_payload(index: Index) -> Payload {
     let page = index.read(0, Lock::Share);
+
     page.contents()[..PAYLOAD_LEN]
         .try_into()
         .expect("a page holds a metapage payload") // internal
@@ -349,6 +350,7 @@ pub(crate) fn pack_calibration(
     target: f32,
 ) -> [u32; 3] {
     debug_assert!(pool <= 0xFFFF && samples <= SAMPLES_MASK);
+
     [
         pool.min(0xFFFF)
             | samples.min(SAMPLES_MASK) << SAMPLES_SHIFT
@@ -369,6 +371,7 @@ pub(crate) fn with_queries_source(
 ) -> [u32; 3] {
     words[0] = words[0] & !(0b11 << QUERIES_SHIFT)
         | (source as u32) << QUERIES_SHIFT;
+
     words
 }
 
@@ -379,6 +382,7 @@ fn with_fallback(
 ) -> [u32; 3] {
     words[0] = words[0] & !(0b11 << FALLBACK_SHIFT)
         | (fallback as u32) << FALLBACK_SHIFT;
+
     words
 }
 
@@ -388,6 +392,7 @@ pub(crate) fn unpack_calibration(
     words: [u32; 3]
 ) -> (u32, u32, bool, f32, f32) {
     let samples = words[0] >> SAMPLES_SHIFT & SAMPLES_MASK;
+
     (
         words[0] & 0xFFFF,
         samples,
@@ -486,6 +491,7 @@ impl MetaPage {
     pub(crate) fn calibration_report(&self) -> CalibrationReport {
         let serves_defaults = !self.is_flat && !self.needs_reindex();
         let measured = serves_defaults && self.calibrated();
+
         CalibrationReport {
             nprobe: serves_defaults
                 .then(|| self.default_nprobe() as i32),
@@ -549,6 +555,7 @@ pub(crate) fn read_or_older_tag(
     if let Some(meta) = super::cache::meta(index) {
         return Ok(meta);
     }
+
     {
         let payload = read_payload(index);
         let version = tag_of(&payload);
@@ -699,6 +706,7 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
             ));
         }
     }
+
     calibration_problem(meta)
 }
 
@@ -733,6 +741,7 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
             meta.calib_nprobe, meta.calib_pool, meta.calib_samples
         ));
     }
+
     None
 }
 
@@ -777,6 +786,7 @@ fn refuse_format(
             stored.format, stored.layout
         )
     };
+
     crate::errors::error_with_code(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         format!("pg_cubelet index '{name}' has {what}: REINDEX it"),
@@ -825,6 +835,7 @@ pub(crate) fn refuse_old_format(
     stored: Stored,
 ) -> ! {
     let name = index.name();
+
     crate::errors::error_with_code(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         old_format_message(&name, stored),
@@ -854,6 +865,7 @@ pub(crate) fn warn_old_format(
 /// skips).
 pub(crate) fn stale_native_format(index: Index) -> Option<Stored> {
     let stored = peek(index)?;
+
     stored.is_older().then_some(stored)
 }
 
@@ -865,6 +877,7 @@ pub(crate) fn peek(index: Index) -> Option<Stored> {
         return None;
     }
     let payload = read_payload(index);
+
     stored_of(&payload, tag_of(&payload))
 }
 
@@ -882,6 +895,7 @@ fn too_few_live_in(payload: &Payload) -> bool {
         return false;
     }
     let raw = MetaPageRaw::decode(payload);
+
     raw.is_flat == 0
         && fallback_in([raw.calib_pool_samples, 0, 0])
             == Fallback::TooFewLive
@@ -923,6 +937,7 @@ fn payload_of(meta: &MetaPage) -> Payload {
         meta.calib_queries,
     );
     let calibration = with_fallback(calibration, meta.calib_fallback);
+
     MetaPageRaw {
         tag: META_TAG,
         metric: meta.metric.as_u8(),
@@ -1145,6 +1160,7 @@ pub(crate) fn bump_inserted_on_page(
         u32::from_ne_bytes((&*word).try_into().expect("four bytes"))
             .saturating_add(1);
     word.copy_from_slice(&count.to_ne_bytes());
+
     count
 }
 
@@ -1154,6 +1170,7 @@ pub(crate) fn bump_inserted_on_page(
 /// page uncached anyway, and the drift readers.
 pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
     let payload = read_payload(index);
+
     match tag_of(&payload) {
         META_TAG => {
             MetaPageRaw::decode(&payload).inserted_since_build

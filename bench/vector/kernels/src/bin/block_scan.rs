@@ -54,6 +54,7 @@ impl Rng {
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+
         z ^ (z >> 31)
     }
 
@@ -69,6 +70,7 @@ struct Cfg {
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
     v[v.len() / 2]
 }
 
@@ -104,6 +106,7 @@ fn measure(
         })
         .collect();
     black_box(sink);
+
     median(samples)
 }
 
@@ -146,6 +149,7 @@ fn cpu_model() -> String {
         .map(|o| {
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         });
+
     linux.or(mac).unwrap_or_else(|| "unknown".into())
 }
 
@@ -165,6 +169,7 @@ fn records(
     dim: usize,
 ) -> Records {
     let words = padded_dim(dim) / 64;
+
     Records {
         words,
         codes: (0..n * words).map(|_| rng.next()).collect(),
@@ -185,6 +190,7 @@ fn pages_of(
     let code_bytes = r.words * 8;
     let cap = Geometry::new(code_bytes, has_filter).capacity;
     let n = r.rnorm.len();
+
     (0..n)
         .step_by(cap)
         .map(|start| {
@@ -226,6 +232,7 @@ fn prep_for(
     let c: Vec<f32> = (0..dim).map(|_| 3.0 * rng.unit()).collect();
     let q: Vec<f32> =
         c.iter().map(|v| 0.9 * v + 0.2 * rng.unit()).collect();
+
     (
         rabitq::prepare_query(
             metric,

@@ -64,6 +64,7 @@ fn brute_capacity(
         } else {
             0
         };
+
     (0..=usable)
         .rev()
         .find(|&n| {
@@ -141,6 +142,7 @@ fn the_code_blocks_start_on_a_cache_line_of_an_aligned_page() {
         "MAXALIGN(sizeof(PageHeaderData))"
     );
     assert!((CONTENTS + CODES_OFFSET).is_multiple_of(64));
+
     for dim in (256..=2048usize).step_by(64) {
         let geo = Geometry::new(dim / 8, false);
         assert!(geo.block_bytes().is_multiple_of(64), "D = {dim}");
@@ -247,6 +249,7 @@ fn sample(
 ) -> (Vec<u8>, f32, f32, f32, (u32, u16), i64, bool) {
     let code: Vec<u8> =
         (0..code_bytes).map(|b| (i * 31 + b * 7) as u8).collect();
+
     (
         code,
         i as f32 + 0.5,
@@ -265,6 +268,7 @@ fn record_of(
 ) -> ListRecord<'static> {
     let (code, rnorm, dot, rc, tid, fval, fnull) =
         sample(i, code_bytes);
+
     ListRecord {
         code: Cow::Owned(code),
         rnorm,
@@ -290,6 +294,7 @@ fn body_of(
     for i in 0..n {
         body.push(&record_of(i, code_bytes, has_filter));
     }
+
     body.finish(next)
 }
 
@@ -301,6 +306,7 @@ struct Page([u8; 8192]);
 fn page_with(body: &[u8]) -> Box<Page> {
     let mut page = Box::new(Page([0; 8192]));
     page.0[..body.len()].copy_from_slice(body);
+
     page
 }
 
@@ -598,6 +604,7 @@ fn filter_masks_select_the_non_null_values_inside_the_range() {
     let page = page_with(&body_of(n, code_bytes, true, 0));
     let parsed = parse(&page, code_bytes, true);
     let lanes = parsed.lanes();
+
     for (lo, hi) in
         [(i64::MIN, i64::MAX), (0, 5_000_000_000), (7, 7), (1, 0)]
     {
@@ -646,6 +653,7 @@ fn a_code_width_that_is_not_whole_words_or_does_not_fit_is_refused() {
     assert!(ListPage::parse(&buf, 12, false).is_err());
     assert!(ListPage::parse(&buf, 0, false).is_err());
     assert!(ListPage::parse(&buf[..4], 8, false).is_err());
+
     for width in [usize::MAX & !7, 1 << 62, 8 * 1024, USABLE + 8] {
         assert!(
             ListPage::parse(&buf, width, true).is_err(),
@@ -693,6 +701,7 @@ fn exercise(
             let _ = page.block_filter_mask(b, i64::MIN, i64::MAX);
         }
     }
+
     for i in 0..page.n {
         let (_, _, _, _, _) = (
             page.rnorm(i),
@@ -797,6 +806,7 @@ fn list_page_parse_survives_random_and_mutated_pages() {
 #[test]
 fn list_page_parse_survives_odd_code_widths() {
     let mut rng = Rng::new(0x0DD);
+
     for _ in 0..2_000 {
         let width = [
             0usize,

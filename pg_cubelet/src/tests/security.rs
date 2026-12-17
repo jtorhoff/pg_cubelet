@@ -238,6 +238,7 @@ fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
         "UPDATE pg_index SET indrelid = 4294967290 WHERE indexrelid \
          = '{table}_idx'::regclass"
     ));
+
     for func in ["index_drift", "index_calibration"] {
         let error = sql_error(&format!(
             "SELECT * FROM cubelet.{func}('{table}_idx')"

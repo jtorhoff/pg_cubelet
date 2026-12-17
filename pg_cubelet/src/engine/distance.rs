@@ -57,6 +57,7 @@ pub(crate) fn cosine_from(
     b_norm: f32,
 ) -> f32 {
     let denom = a_norm * b_norm;
+
     if denom == 0.0 {
         1.0
     } else {
@@ -111,6 +112,7 @@ pub(crate) fn dot_tile(
         }
         dot_tile_portable(xs, cs)
     }
+
     #[cfg(not(any(
         target_arch = "x86_64",
         target_arch = "aarch64"
@@ -127,6 +129,7 @@ pub(crate) const TILE_NEEDS: &[&str] = &["avx2", "fma"];
 #[cfg(target_arch = "x86_64")]
 fn tile_fma() -> bool {
     static FMA: OnceLock<bool> = OnceLock::new();
+
     *FMA.get_or_init(|| {
         is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("fma")
@@ -145,6 +148,7 @@ pub(crate) fn dot_tile_path() -> Option<&'static str> {
     {
         tile_fma().then_some("AVX2 + FMA")
     }
+
     #[cfg(not(any(
         target_arch = "x86_64",
         target_arch = "aarch64"
@@ -171,6 +175,7 @@ impl<'a> TileRows<'a> {
             "pg_cubelet: dot_tile of unequal lengths"
         );
         let (m, tail) = tile_tails(xs);
+
         TileRows { xs, m, tail }
     }
 }
@@ -198,6 +203,7 @@ fn tile_tails<const N: usize>(
             out
         })
     });
+
     (m, tail)
 }
 
@@ -231,6 +237,7 @@ fn dot_tile_portable(
             c.each_ref().map(|v| &v[..]),
         );
     }
+
     acc.map(|row| row.map(lane_tree))
 }
 
@@ -273,6 +280,7 @@ mod tile_neon {
     ) -> [[f32; TILE_COLS]; TILE_ROWS] {
         let TileRows { xs, m, tail } = rows;
         let (_, ctail) = tile_tails(cs);
+
         // SAFETY: NEON is baseline on aarch64. Chunk `i < m` reads
         // floats `8i..8i + 8` of slices at least `8m` long; the
         // tail reads 8-float arrays.
@@ -346,6 +354,7 @@ mod tile_avx2 {
     ) -> [[f32; TILE_COLS]; TILE_ROWS] {
         let TileRows { xs, m, tail } = rows;
         let (_, ctail) = tile_tails(cs);
+
         // SAFETY: the caller's features. Chunk `i < m` reads floats
         // `8i..8i + 8` of slices at least `8m` long; the tail reads
         // 8-float arrays.
@@ -411,6 +420,7 @@ impl Kernel {
             .collect();
         let close =
             |x: f32, y: f32| (x - y).abs() <= 1e-4 * y.abs().max(1.0);
+
         // SAFETY: callers pass a supported kernel; scalar is always
         // supported.
         unsafe {
@@ -504,6 +514,7 @@ impl Kernel {
         b: &[f32],
     ) -> f32 {
         self.require_supported();
+
         // SAFETY: just checked.
         unsafe { self.l2_sq_unchecked(a, b) }
     }
@@ -514,6 +525,7 @@ impl Kernel {
         b: &[f32],
     ) -> f32 {
         self.require_supported();
+
         // SAFETY: just checked.
         unsafe { self.dot_unchecked(a, b) }
     }
@@ -524,6 +536,7 @@ impl Kernel {
         b: &[f32],
     ) -> f32 {
         self.require_supported();
+
         // SAFETY: just checked.
         unsafe { self.cosine_unchecked(a, b) }
     }
@@ -536,6 +549,7 @@ impl Kernel {
         b: &[f32],
     ) -> f32 {
         debug_assert_eq!(a.len(), b.len());
+
         match self {
             Kernel::Scalar => scalar::sum::<true>(a, b),
             // SAFETY: the caller checked `Kernel::supported`, as this
@@ -560,6 +574,7 @@ impl Kernel {
         b: &[f32],
     ) -> f32 {
         debug_assert_eq!(a.len(), b.len());
+
         match self {
             Kernel::Scalar => scalar::sum::<false>(a, b),
             // SAFETY: the caller checked `Kernel::supported`, as this
@@ -597,6 +612,7 @@ impl Kernel {
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => unsafe { neon::dot3(a, b) },
         };
+
         cosine_from(ab, aa.sqrt(), bb.sqrt())
     }
 
@@ -611,6 +627,7 @@ impl Kernel {
             cs.iter().all(|c| c.len() == q.len()),
             "pg_cubelet: dot_four of unequal lengths"
         ); // internal
+
         match self {
             Kernel::Scalar => cs.map(|c| scalar::sum::<false>(q, c)),
             // SAFETY: the caller checked `Kernel::supported`, as this
@@ -637,6 +654,7 @@ struct Detected {
 /// has no pgrx: the bench includes it).
 fn detected() -> &'static Detected {
     static DETECTED: OnceLock<Detected> = OnceLock::new();
+
     DETECTED.get_or_init(|| {
         let mut rejected = Vec::new();
         for &kernel in Kernel::ALL.iter().rev() {
@@ -677,6 +695,7 @@ mod scalar {
     fn reduce(v: [f32; LANES]) -> f32 {
         let h: [f32; 8] = std::array::from_fn(|i| v[i] + v[i + 8]);
         let q: [f32; 4] = std::array::from_fn(|i| h[i] + h[i + 4]);
+
         (q[0] + q[2]) + (q[1] + q[3])
     }
 
@@ -697,6 +716,7 @@ mod scalar {
         for (&p, &q) in ta.iter().zip(tb) {
             total += term::<L2>(p, q);
         }
+
         total
     }
 
@@ -723,6 +743,7 @@ mod scalar {
             saa += p * p;
             sbb += q * q;
         }
+
         (sab, saa, sbb)
     }
 }
@@ -755,6 +776,7 @@ mod x86 {
             _mm256_extractf128_ps::<1>(v),
         );
         let d = _mm_add_ps(q, _mm_movehl_ps(q, q));
+
         _mm_cvtss_f32(_mm_add_ss(d, _mm_shuffle_ps::<1>(d, d)))
     }
 
@@ -1263,6 +1285,7 @@ mod tests {
             let mut z = self.0;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+
             z ^ (z >> 31)
         }
 
@@ -1334,6 +1357,7 @@ mod tests {
         b: &[f32],
     ) -> f64 {
         let denom = dot64(a, a).sqrt() * dot64(b, b).sqrt();
+
         if denom == 0.0 {
             1.0
         } else {
@@ -1434,6 +1458,7 @@ mod tests {
     #[test]
     fn every_length_is_exact_on_small_integers() {
         let mut rng = Rng(0x5EED_0002);
+
         for kernel in supported_kernels() {
             for n in 0..=300 {
                 let a: Vec<f32> = (0..n)
@@ -1463,6 +1488,7 @@ mod tests {
     fn dot_four_sums_each_vector_alike_in_any_slot() {
         let mut rng = Rng(0x5EED_0005);
         let dims = (0..=70).chain(DIMS).chain(TAIL_DIMS);
+
         for dim in dims {
             let mut v =
                 || vector(&mut rng, dim, Shape::MixedSigns, 0);
@@ -1511,6 +1537,7 @@ mod tests {
         let mut rng = Rng(0x5EED_0003);
         let a: Vec<f32> = (0..2100).map(|_| rng.unit()).collect();
         let b: Vec<f32> = (0..2100).map(|_| rng.unit()).collect();
+
         for kernel in supported_kernels() {
             for offset in 0..16 {
                 let x = &a[offset..offset + 2000];
@@ -1681,6 +1708,7 @@ mod tests {
     #[test]
     fn dot_tile_sums_each_pair_alike_in_any_slot() {
         let mut rng = Rng(0x5EED_0005);
+
         for n in 0..=40 {
             let vs: Vec<Vec<f32>> = (0..6)
                 .map(|_| (0..n).map(|_| rng.unit()).collect())

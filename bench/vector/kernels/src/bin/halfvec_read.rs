@@ -40,6 +40,7 @@ fn branchless_f16_to_f32(h: u16) -> f32 {
     } else {
         scaled.to_bits()
     };
+
     f32::from_bits(bits | sign)
 }
 
@@ -53,6 +54,7 @@ fn oracle(h: u16) -> f64 {
     };
     let exp = i32::from((h >> 10) & 0x1f);
     let frac = f64::from(h & 0x3ff);
+
     sign * match exp {
         0 => frac / 1024.0 * 2f64.powi(-14),
         31 if frac == 0.0 => f64::INFINITY,
@@ -66,6 +68,7 @@ fn vector_copy(
     out: &mut [f32],
 ) {
     let (words, _) = bytes.as_chunks::<4>();
+
     for (x, &w) in out.iter_mut().zip(words) {
         *x = f32::from_ne_bytes(w);
     }
@@ -76,6 +79,7 @@ fn one_by_one(
     out: &mut [f32],
 ) {
     let (halves, _) = bytes.as_chunks::<2>();
+
     for (x, &h) in out.iter_mut().zip(halves) {
         *x = halves::f16_to_f32(u16::from_ne_bytes(h));
     }
@@ -86,6 +90,7 @@ fn branchless(
     out: &mut [f32],
 ) {
     let (halves, _) = bytes.as_chunks::<2>();
+
     for (x, &h) in out.iter_mut().zip(halves) {
         *x = branchless_f16_to_f32(u16::from_ne_bytes(h));
     }
@@ -128,6 +133,7 @@ fn check(
     buf.extend((0..=u16::MAX).flat_map(u16::to_ne_bytes));
     let mut out = vec![0f32; 1 << 16];
     convert(&buf[PAYLOAD_AT..], &mut out);
+
     for (h, &got) in out.iter().enumerate() {
         let want = oracle(h as u16);
         assert!(
@@ -149,6 +155,7 @@ impl Rng {
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+
         (((z ^ (z >> 31)) >> 40) as u32) as f32 / (1u32 << 23) as f32
             - 1.0
     }
@@ -168,6 +175,7 @@ fn to_half(x: f32) -> u16 {
     } else {
         0
     };
+
     sign | h
 }
 
@@ -206,6 +214,7 @@ impl Rows {
                 }
             }
         }
+
         Rows { buf, stride, len }
     }
 
@@ -251,6 +260,7 @@ fn time(
         })
         .collect();
     samples.sort_by(f64::total_cmp);
+
     samples[trials / 2]
 }
 
@@ -263,6 +273,7 @@ fn table(
     let base = measured[base].2;
     println!("| path | L1 | stream | per 1M rows | vs one by one |");
     println!("|---|---|---|---|---|");
+
     for &(name, l1, stream) in measured {
         // ns a row x 1e6 rows = ms.
         println!(
@@ -301,6 +312,7 @@ fn check_encode(
         (0..=u16::MAX).map(halves::f16_to_f32).collect();
     let mut out = vec![halves::FP16::default(); xs.len()];
     encode(&xs, &mut out);
+
     for (h, (&halves::FP16(got), &x)) in
         out.iter().zip(&xs).enumerate()
     {
@@ -325,6 +337,7 @@ fn cpu_model() -> String {
                 .into();
         }
     }
+
     std::process::Command::new("sysctl")
         .args(["-n", "machdep.cpu.brand_string"])
         .output()

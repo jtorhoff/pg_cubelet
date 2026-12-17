@@ -51,6 +51,7 @@ impl Rng {
         let radius = (-2.0 * u1.ln()).sqrt();
         let angle = std::f64::consts::TAU * u2;
         self.spare = Some(radius * angle.sin());
+
         radius * angle.cos()
     }
 
@@ -90,6 +91,7 @@ pub(crate) fn norm64(a: &[f64]) -> f64 {
 
 pub(crate) fn unit64(a: &[f64]) -> Vec<f64> {
     let n = norm64(a);
+
     a.iter().map(|x| x / n).collect()
 }
 
@@ -116,6 +118,7 @@ pub(crate) fn to_f64(v: &[f32]) -> Vec<f64> {
 
 pub(crate) fn unit_f32(v: &[f32]) -> Vec<f32> {
     let n = normf(v);
+
     v.iter().map(|x| (*x as f64 / n) as f32).collect()
 }
 
@@ -125,6 +128,7 @@ pub(crate) fn mean(v: &[f64]) -> f64 {
 
 pub(crate) fn std_dev(v: &[f64]) -> f64 {
     let m = mean(v);
+
     (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>()
         / (v.len() - 1) as f64)
         .sqrt()
@@ -158,6 +162,7 @@ pub(crate) fn oracle_rotation(
         rng.shuffle(&mut perm);
         perms.push(perm);
     }
+
     OracleRotation {
         d,
         dp,
@@ -197,6 +202,7 @@ impl OracleRotation {
                 x[self.perms[round][i]] = value;
             }
         }
+
         x
     }
 }
@@ -246,6 +252,7 @@ pub(crate) fn oracle_encode(
         }
     }
     let sqrt_d = (rot.dp as f64).sqrt();
+
     OracleCode {
         bits,
         rnorm,
@@ -316,6 +323,7 @@ pub(crate) fn exact_est(
         rr += r * r;
         gg += g * g;
     }
+
     if rr == 0.0 || gg == 0.0 {
         0.0
     } else {
@@ -506,6 +514,7 @@ pub(crate) fn structured_unit_vectors(
         }
         out.push((format!("rank-3 {k}"), unit64(&v)));
     }
+
     out
 }
 
@@ -596,6 +605,7 @@ pub(crate) fn mixture(
         (0..n).map(|_| sample(&mut rng)).unzip();
     let (queries, query_component) =
         (0..n_queries).map(|_| sample(&mut rng)).unzip();
+
     Mixture {
         vectors,
         queries,

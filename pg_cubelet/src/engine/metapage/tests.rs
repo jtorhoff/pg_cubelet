@@ -7,6 +7,7 @@ fn payload(
     let mut page = [0u8; FORMAT_OFFSET + 4];
     page[..4].copy_from_slice(&tag.to_ne_bytes());
     page[FORMAT_OFFSET..].copy_from_slice(&format_word.to_ne_bytes());
+
     page
 }
 
@@ -103,6 +104,7 @@ fn the_layout_rides_in_the_second_byte_of_the_format_word() {
             "{word:#x}"
         );
     }
+
     for stored in
         [Stored::CURRENT, at(3, 0), at(3, 2), at(2, 0), at(3, 4)]
     {
@@ -311,6 +313,7 @@ fn a_corrupt_calibration_is_refused_and_every_calibration_this_build_writes_pass
         tweak(&mut bad);
         assert!(untrusted_field_problem(&bad).is_some(), "{bad:?}");
     }
+
     for tweak in [
         |m: &mut MetaPage| m.calib_nprobe = 5,
         |m: &mut MetaPage| m.calib_pool = 100,
@@ -328,6 +331,7 @@ pub(super) fn meta(
     dim: u32,
 ) -> MetaPage {
     let (rotation_rounds, bq_bits, code_bits) = native_codec(dim);
+
     MetaPage {
         tag: META_TAG,
         metric: Metric::L2,
@@ -592,6 +596,7 @@ fn the_report_is_empty_for_a_flat_and_an_old_index() {
         format: 2,
         ..calibrated
     };
+
     for page in [flat, old] {
         assert_eq!(page.calibration_report(), empty, "{page:?}");
     }

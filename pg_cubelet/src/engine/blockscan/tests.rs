@@ -49,6 +49,7 @@ fn synthetic(
         .enumerate()
         .map(|(i, r)| cand(i, r.0, r.1))
         .collect();
+
     (cands, rows.iter().map(|r| r.2).collect())
 }
 
@@ -60,6 +61,7 @@ fn top_ids(
     v.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut ids: Vec<usize> = v.iter().take(k).map(|x| x.0).collect();
     ids.sort_unstable();
+
     ids
 }
 
@@ -381,6 +383,7 @@ fn an_empty_slice_and_a_zero_batch_are_handled() {
 fn a_bounded_buffer_keeps_the_best_cap_by_estimate_whatever_the_arrival_order()
  {
     let mut rng = Rng::new(4);
+
     for cap in [1usize, 7, 100, 300] {
         let ests: Vec<f32> =
             (0..3_000).map(|_| rng.uniform() as f32).collect();
@@ -471,6 +474,7 @@ fn records(
             encode(rot, &x, c)
         })
         .collect();
+
     Records {
         codes,
         tids: (0..n)
@@ -491,6 +495,7 @@ fn pages_of(
 ) -> Vec<Box<Page>> {
     let code_bytes = r.codes[0].bits.len() * 8;
     let cap = Geometry::new(code_bytes, has_filter).capacity;
+
     (0..r.codes.len())
         .step_by(cap)
         .map(|start| {
@@ -580,6 +585,7 @@ fn setup(
             )
         })
         .collect();
+
     Setup {
         r,
         prep,
@@ -611,6 +617,7 @@ fn scan_all(
                 .expect("page");
         scan_page(&parsed, &scoring, filter, &mut buf, &mut counters);
     }
+
     (buf.into_candidates(), counters)
 }
 
@@ -620,6 +627,7 @@ use crate::engine::rabitq;
 #[test]
 fn scanning_pages_scores_every_record_like_the_record_major_path() {
     let mut rng = Rng::new(5);
+
     for (d, metric) in [
         (100, Metric::L2),
         (768, Metric::Cosine),
@@ -680,6 +688,7 @@ fn a_pushed_filter_scores_only_the_records_that_pass_it_and_skips_empty_blocks()
  {
     let mut rng = Rng::new(7);
     let s = setup(&mut rng, 768, 300, Metric::L2);
+
     for (lo, hi) in
         [(i64::MIN, i64::MAX), (0, 0), (-3, -2), (6, 99), (50, 60)]
     {
@@ -724,6 +733,7 @@ fn a_pushed_filter_scores_only_the_records_that_pass_it_and_skips_empty_blocks()
 fn a_bounded_buffer_ends_with_the_best_estimates_of_everything_scanned()
  {
     let mut rng = Rng::new(8);
+
     for cap in [10usize, 64, 100] {
         let s = setup(&mut rng, 256, 2_500, Metric::Cosine);
         let (mut cands, counters) =
@@ -775,6 +785,7 @@ fn the_scalar_arrays_are_native_values_per_block() {
 #[test]
 fn page_keys_are_every_records_estimate_in_order() {
     let mut rng = Rng::new(8);
+
     for (d, metric) in [(100, Metric::L2), (768, Metric::Cosine)] {
         for has_filter in [false, true] {
             let cap =

@@ -65,6 +65,7 @@ fn install_opclasses() {
              cubelet._install_opclasses(); before CREATE INDEX ... \
              USING cubelet"
         );
+
         return;
     };
     let ns_ident = quote_identifier(&ns);
@@ -332,6 +333,7 @@ fn join_extension(names: &[&str]) {
                 .collect()
         },
     );
+
     for (kind, schema, name) in loose {
         let object = quote_qualified_identifier(&schema, &name);
         Spi::run(&format!(

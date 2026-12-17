@@ -38,6 +38,7 @@ fn require_readable(
         ))
         .raise()
     };
+
     if !readable {
         errors::no_privilege(format!(
             "{func}: insufficient privilege — SELECT on \"{}\"'s \
@@ -60,6 +61,7 @@ pub(crate) fn index_drift(
     require_readable(&idx, "cubelet.index_drift");
     let (inserted, total, drift) =
         compute_drift(open.index(), &meta).columns();
+
     (inserted, total, Some(drift))
 }
 
@@ -68,6 +70,7 @@ pub(crate) fn index_drift(
 /// rejects; `AccessShareLock` lets a running REINDEX finish first.
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
     let open = open_native(&idx, "cubelet.index_format");
+
     metapage::describe_format(metapage::peek(open.index()))
 }
 
@@ -97,6 +100,7 @@ pub(crate) fn index_calibration(
         .map_or(metapage::CalibrationReport::NONE, |meta| {
             meta.calibration_report()
         });
+
     (
         report.nprobe,
         report.pool,

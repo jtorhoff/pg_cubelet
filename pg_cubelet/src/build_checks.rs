@@ -183,6 +183,7 @@ pub(crate) fn check(
         dimension as usize,
         component_bytes,
     );
+
     Checked {
         attnum,
         dimension: dimension as u32,
@@ -221,6 +222,7 @@ fn metric_for_opclass(opclass: &str) -> Metric {
         )
         .raise(),
     };
+
     Metric::from_opclass_metric(metric)
 }
 
@@ -305,6 +307,7 @@ fn validate_filter_column(
             display,
         );
     }
+
     Some(FilterSpec {
         heap_attnum: f_attnum,
         kind,
@@ -332,6 +335,7 @@ fn plain_storage_advice(
         _ => return None,
     };
     let toasted = crate::engine::cost::TOASTED_DATUM_BYTES;
+
     (datum_bytes > toasted && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
         .then_some(name)
 }

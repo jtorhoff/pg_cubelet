@@ -95,6 +95,7 @@ pub(crate) fn bulk_delete(
             );
         }
     }
+
     SweepStats { live, dead }
 }
 
@@ -150,6 +151,7 @@ pub(crate) fn read_list_heads(
         );
         block = dir_page.next_block;
     }
+
     out
 }
 
@@ -197,6 +199,7 @@ fn sweep_page(
     let dropped = n_in_page - keep.len();
     if dropped == 0 {
         *live += n_in_page as u64;
+
         return next_block;
     }
 
@@ -212,6 +215,7 @@ fn sweep_page(
 
     *live += keep.len() as u64;
     *dead += dropped as u64;
+
     next_block
 }
 
@@ -300,6 +304,7 @@ pub(crate) fn debug_list_pages(
             block = next_block;
         }
     }
+
     out
 }
 
@@ -350,6 +355,7 @@ pub(crate) fn test_overwrite_tid(
     to: pg_sys::ItemPointerData,
 ) -> bool {
     let (block, offset) = pgrx::itemptr::item_pointer_get_both(to);
+
     test_edit_record(index, meta, tid, |contents, layout, i| {
         let at = layout.tids_off + i * pages::TID_SIZE;
         contents[at..at + 4].copy_from_slice(&block.to_le_bytes());
@@ -394,10 +400,12 @@ fn test_edit_record(
                     [(&mut page, Image::Delta)],
                     |[image]| edit(image.contents_mut(), &layout, i),
                 );
+
                 return true;
             }
             block = next_block;
         }
     }
+
     false
 }

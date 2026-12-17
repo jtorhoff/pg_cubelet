@@ -10,6 +10,7 @@ fn am_format_stored(
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
     let at = 24 + crate::engine::metapage::FORMAT_OFFSET;
+
     Spi::get_one::<i64>(&format!(
         r#"
             SELECT get_byte(p, {at})::BIGINT + (get_byte(p,
@@ -43,6 +44,7 @@ fn vacuum_pass(
     }
     const LOCK: pg_sys::LOCKMODE =
         pg_sys::RowExclusiveLock as pg_sys::LOCKMODE;
+
     // SAFETY: opened and closed here under one lock; `info` is
     // zeroed but for the fields `index_bulk_delete` reads.
     unsafe {
@@ -311,6 +313,7 @@ fn vacuum_stats(
     }
     const LOCK: pg_sys::LOCKMODE =
         pg_sys::RowExclusiveLock as pg_sys::LOCKMODE;
+
     // SAFETY: as `vacuum_pass`.
     unsafe {
         let index_rel =
@@ -511,6 +514,7 @@ fn am_format_pg_pinecone_layout_tags_are_unknown() {
         "#,
         vector_literal(&vectors[7])
     );
+
     for tag in [2, 3] {
         am_format_write(&index, 0, tag);
         assert_eq!(am_format_of(&index), (None, false), "tag {tag}");
@@ -945,6 +949,7 @@ fn exact_scans_return_a_row_at_a_nan_distance_last() {
     .expect("insert the overflowing row");
     Spi::run("SET enable_seqscan = OFF").expect("seqscan off");
     Spi::run("SET cubelet.force_scan_mode = 'l'").expect("mode l");
+
     for (ops, op) in
         [("vector_cosine_ops", "<=>"), ("vector_ip_ops", "<#>")]
     {

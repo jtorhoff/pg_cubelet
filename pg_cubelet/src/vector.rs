@@ -44,6 +44,7 @@ impl Components<'_> {
         out: &mut [f32],
     ) {
         assert_eq!(out.len(), self.dim()); // internal
+
         if self.half {
             halves::halves_to_f32(self.bytes, out);
         } else {
@@ -57,6 +58,7 @@ impl Components<'_> {
     pub(crate) fn to_vec(&self) -> Vec<f32> {
         let mut out = vec![0.0; self.dim()];
         self.copy_to(&mut out);
+
         out
     }
 }
@@ -120,6 +122,7 @@ fn components_of(
     } else {
         4
     };
+
     match usize::try_from(dim) {
         Ok(d) if d > 0 && bytes.len() == d * width => {
             Ok(Components { bytes, half })
@@ -144,6 +147,7 @@ pub(crate) unsafe fn with_components<R>(
     f: impl FnOnce(Components<'_>) -> R,
 ) -> Result<R, Malformed> {
     let orig = d.cast_mut_ptr::<pg_sys::varlena>();
+
     // SAFETY: the caller's: `d` is a non-NULL varlena datum, so
     // detoasting it yields a complete, uncompressed varlena that
     // lives until it is freed below (or the memory context resets).
@@ -185,6 +189,7 @@ mod tests {
         for x in components {
             bytes.extend(x.to_ne_bytes());
         }
+
         bytes
     }
 

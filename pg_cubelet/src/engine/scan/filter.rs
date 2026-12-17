@@ -117,6 +117,7 @@ pub(super) fn extract_filter(
             },
         };
     }
+
     pred.map_or(FilterState::None, FilterState::Match)
 }
 
@@ -232,6 +233,7 @@ mod tests {
             extract_filter(&[Some(3), Some(3)], true),
             FilterState::Match(p) if p == Predicate::eq(3, true)
         ));
+
         // Conflicting equalities and `= NULL` match nothing.
         for keys in
             [&[Some(3), Some(4)][..], &[None], &[Some(3), None]]

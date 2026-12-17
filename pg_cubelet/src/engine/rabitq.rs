@@ -144,6 +144,7 @@ fn lane_sum(
         }
     }
     let tail: f32 = ra.iter().zip(rb).map(|(x, y)| f(*x, *y)).sum();
+
     fold(lanes) + tail
 }
 
@@ -180,6 +181,7 @@ fn dot_f64(
         .zip(rb)
         .map(|(x, y)| f64::from(*x) * f64::from(*y))
         .sum();
+
     ((lanes[0] + lanes[4]) + (lanes[1] + lanes[5]))
         + ((lanes[2] + lanes[6]) + (lanes[3] + lanes[7]))
         + tail
@@ -197,6 +199,7 @@ fn min_max(a: &[f32]) -> (f32, f32) {
             *h = h.max(*v);
         }
     }
+
     finish_min_max(lo, hi, tail.iter().copied())
 }
 
@@ -219,6 +222,7 @@ fn min_max_diff(
             *h = h.max(v);
         }
     }
+
     finish_min_max(lo, hi, ra.iter().zip(rb).map(|(x, y)| x - y))
 }
 
@@ -229,6 +233,7 @@ fn finish_min_max(
 ) -> (f32, f32) {
     let lo_all = lo.into_iter().fold(f32::INFINITY, f32::min);
     let hi_all = hi.into_iter().fold(f32::NEG_INFINITY, f32::max);
+
     tail.fold((lo_all, hi_all), |(l, h), v| (l.min(v), h.max(v)))
 }
 
@@ -251,6 +256,7 @@ pub(crate) fn encode(
         rc: 0.0,
     };
     encode_into(rot, x, c, &mut EncodeScratch::default(), &mut code);
+
     code
 }
 
@@ -271,6 +277,7 @@ pub(crate) fn encode_into(
     let rr = lane_sum(x, c, |a, b| (a - b) * (a - b));
     if rr == 0.0 {
         (code.rnorm, code.dot, code.rc) = (0.0, 1.0, 0.0);
+
         return;
     }
     let rnorm = rr.sqrt();
@@ -312,6 +319,7 @@ pub(crate) fn prepare_query(
 ) -> QueryPrep {
     let mut prep = QueryPrep::new(ptq.len());
     prepare_query_into(&mut prep, metric, q, ptq, c, ptc, seed, list);
+
     prep
 }
 
@@ -367,6 +375,7 @@ pub(crate) fn prepare_query_into(
     }
     prep.lut.clear();
     prep.lut.resize(dp * 4, 0);
+
     if prep.gnorm > 0.0 {
         quantise(prep, ptq, ptc, seed, list);
     }
@@ -381,6 +390,7 @@ fn rounding_seed(
 ) -> u64 {
     let base =
         SplitMix64::for_domain(seed, domain::ROUNDING).next_u64();
+
     SplitMix64::new(base.wrapping_add(u64::from(list))).next_u64()
 }
 
@@ -463,6 +473,7 @@ fn rounding_bytes(rng: &mut SplitMix64) -> [u8; 64] {
     for eight in bytes.as_chunks_mut::<8>().0 {
         *eight = rng.next_u64().to_le_bytes();
     }
+
     bytes
 }
 
@@ -488,6 +499,7 @@ fn word_levels<const CENTRED: bool>(
         *level = ((value - lo) * scale + rounding)
             .min(QUERY_LEVELS as f32) as u8;
     }
+
     levels
 }
 
@@ -526,6 +538,7 @@ fn pack_planes(levels: &[u8; 64]) -> [u64; 4] {
             *plane |= gather_bit(eight, j as u32) << (8 * g);
         }
     }
+
     planes
 }
 
@@ -557,6 +570,7 @@ pub(crate) fn estimate_bits(
     let acc =
         counts[0] + 2 * counts[1] + 4 * counts[2] + 8 * counts[3];
     let pb = kernel.popcount(bits);
+
     estimate_from_counts(prep, acc, pb, bits.len() as i32 * 64, dot)
 }
 
@@ -572,6 +586,7 @@ fn estimate_from_counts(
     dot: f32,
 ) -> (f32, f32) {
     let (est, inv_dot) = estimate_of(prep, acc, pb, dp, dot);
+
     (est, error_of(prep, dot, inv_dot))
 }
 
@@ -593,6 +608,7 @@ fn estimate_of(
         + prep.v_l * signed_pb as f32)
         * prep.inv_sqrt_d;
     let inv_dot = 1.0 / dot;
+
     (
         if usable {
             ip * inv_dot
@@ -613,6 +629,7 @@ fn error_of(
 ) -> f32 {
     let err =
         prep.err_scale * (1.0 - dot * dot).max(0.0).sqrt() * inv_dot;
+
     if dot >= MIN_DOT {
         err
     } else {
@@ -628,6 +645,7 @@ fn cross(
     est: f32,
 ) -> f32 {
     let scale = prep.gnorm * rnorm;
+
     if scale == 0.0 {
         0.0
     } else {
@@ -673,6 +691,7 @@ pub(crate) fn key_from_parts(
     est: f32,
 ) -> f32 {
     let cross = cross(prep, rnorm, est);
+
     match metric {
         Metric::L2 => {
             prep.gnorm * prep.gnorm + rnorm * rnorm - 2.0 * cross
@@ -708,6 +727,7 @@ pub(crate) fn lo_from_parts(
 ) -> f32 {
     let optimistic =
         key_from_parts(metric, prep, rnorm, rc, est + err);
+
     match metric {
         Metric::L2 => optimistic.max(0.0),
         Metric::Ip | Metric::Cosine => optimistic,
@@ -771,6 +791,7 @@ pub(crate) fn score_block_keys(
         (e[i], inv_dot[i]) =
             estimate_of(prep, acc[i], u32::from(pb[i]), dp, dot[i]);
     }
+
     match metric {
         Metric::L2 => keys::<L2>(prep, rnorm, rc, e, est),
         Metric::Ip => keys::<IP>(prep, rnorm, rc, e, est),
@@ -802,6 +823,7 @@ pub(crate) fn score_block_bounds(
     for i in 0..n {
         err[i] = error_of(prep, dot[i], inv_dot[i]);
     }
+
     match metric {
         Metric::L2 => {
             bounds::<L2>(prep, margin, rnorm, rc, e, err, lo)
@@ -833,6 +855,7 @@ pub(crate) fn score_block(
     let mut scores = BlockScores::new();
     score_block_keys(metric, prep, dp, input, &mut scores);
     est[..n].copy_from_slice(&scores.est[..n]);
+
     if let Some(lo) = lo {
         score_block_bounds(metric, prep, margin, input, &scores, lo);
     }
@@ -851,6 +874,7 @@ fn key_lane<const M: u8>(
     est: f32,
 ) -> f32 {
     let cross = cross(prep, rnorm, est);
+
     match M {
         L2 => prep.gnorm * prep.gnorm + rnorm * rnorm - 2.0 * cross,
         IP => -inner(prep, rc, cross),

@@ -50,6 +50,7 @@ impl<'scan> Heap<'scan> {
     pub(crate) fn qualified_name(self) -> String {
         // SAFETY: an open relation (`from_raw`).
         let rel = unsafe { pgrx::PgRelation::from_pg(self.rel) };
+
         pgrx::spi::quote_qualified_identifier(
             rel.namespace(),
             rel.name(),
@@ -186,6 +187,7 @@ impl Fetch<'_> {
                 })
             });
         }
+
         true
     }
 
@@ -203,6 +205,7 @@ impl Fetch<'_> {
         let table = self.heap.qualified_name();
         let (block, offset) =
             pgrx::itemptr::item_pointer_get_both(found);
+
         crate::errors::bad_data(message(&format!(
             "heap tuple ({block},{offset}) of {table}"
         )))
@@ -220,6 +223,7 @@ impl Drop for Fetch<'_> {
         if std::thread::panicking() {
             return;
         }
+
         // SAFETY: made by `Heap::fetch`, ended once.
         unsafe {
             pg_sys::ExecDropSingleTupleTableSlot(self.slot);
@@ -272,6 +276,7 @@ impl SeqScan<'_> {
                 };
             }
         }
+
         // SAFETY: the columns the index was built on (module docs),
         // valid until the next call.
         Some(unsafe {
@@ -292,6 +297,7 @@ impl Drop for SeqScan<'_> {
         if std::thread::panicking() {
             return;
         }
+
         // SAFETY: made by `Heap::seq_scan`, ended once.
         unsafe {
             pg_sys::ExecDropSingleTupleTableSlot(self.slot);
@@ -355,6 +361,7 @@ impl IndexRow<'_> {
         };
         row.values[..columns].copy_from_slice(&values[..columns]);
         row.isnull[..columns].copy_from_slice(&isnull[..columns]);
+
         row
     }
 
@@ -392,6 +399,7 @@ impl IndexRow<'_> {
     /// the index has none.
     pub(crate) fn filter_value(&self) -> Option<i64> {
         let kind = self.filter?;
+
         (!self.isnull[1]).then(|| {
             // SAFETY: a Datum of `kind`'s type (`from_raw`).
             unsafe { kind.datum_to_value(self.values[1]) }
@@ -412,6 +420,7 @@ pub(crate) fn malformed_at(
             pgrx::spi::quote_qualified_identifier(schema, name)
         },
     );
+
     malformed.raise(
         &format!(
             "the vector at heap tuple ({block},{offset}) of {table}"

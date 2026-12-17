@@ -101,6 +101,7 @@ mod cubelet {
         ),
     > {
         let stats = crate::engine::scan::last_scan_stats();
+
         TableIterator::once((
             stats.batches as i32,
             stats.rescored as i64,
@@ -184,6 +185,7 @@ mod cubelet {
             open.index(),
             &meta,
         );
+
         TableIterator::new(pages)
     }
 
@@ -302,6 +304,7 @@ mod cubelet {
         (name!(index_name, String), name!(outcome, String)),
     > {
         let done = crate::maintain::reindex_native_indexes(dry_run);
+
         TableIterator::new(done.into_iter().map(|(name, outcome)| {
             (name, outcome.as_str().to_string())
         }))

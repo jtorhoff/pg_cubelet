@@ -30,6 +30,7 @@ impl Rebuild {
             let of = index
                 .repacked()
                 .filter(|of| is_repack_name(&own, of));
+
             return Rebuild {
                 name: qualified(
                     schema.as_deref(),
@@ -53,6 +54,7 @@ impl Rebuild {
         }
         let copied = copy_stem(&own)
             .and_then(|_| pick_copied(&own, index.sibling_names()));
+
         match copied {
             Some(copied) => Rebuild {
                 name: qualified(schema.as_deref(), &copied),
@@ -73,6 +75,7 @@ impl Rebuild {
         } else {
             ""
         };
+
         format!("REINDEX INDEX {how}{}", self.name)
     }
 
@@ -122,6 +125,7 @@ fn pick_copied(
             && copy_stem(n).is_none()
     });
     let only = cut.next()?;
+
     cut.next().is_none().then_some(only)
 }
 
@@ -164,6 +168,7 @@ mod tests {
         assert_eq!(pick(&cut, &[&long, &other]), Some(long.clone()));
         let twin = format!("{}y", &long[..62]);
         assert_eq!(pick(&cut, &[&long, &twin]), None);
+
         // Cut between characters, short of 63 bytes.
         for (letter, kept) in [("\u{e9}", 28), ("\u{1f600}", 14)] {
             let wide = letter.repeat(63 / letter.len());

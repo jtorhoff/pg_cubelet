@@ -150,8 +150,10 @@ fn rebuild(due: &Due) -> bool {
                 due.statement()
             );
         }
+
         return false;
     }
+
     failure.is_none()
 }
 

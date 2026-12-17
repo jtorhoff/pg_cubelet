@@ -242,6 +242,7 @@ impl<'a> Scan<'a> {
                  index with no filter column — should be unreachable"
             );
         }
+
         self.keys
             .iter()
             .map(|key| {
@@ -405,6 +406,7 @@ pub(crate) fn amgettuple(
         if state.cursor < results.len() {
             let (tid, _dist) = results[state.cursor];
             state.cursor += 1;
+
             return Some(tid);
         }
         // The executor wants more: an iterative scan goes on (a batch
@@ -433,6 +435,7 @@ fn next_iterative_batch(
     let cont = state.cont.as_mut()?;
     if cont.exhausted() {
         state.cont = None;
+
         return None;
     }
     let left = cont.cands.len() - cont.rescored_upto;
@@ -448,6 +451,7 @@ fn next_iterative_batch(
             cont.heads.len()
         );
         state.cont = None;
+
         return None;
     }
     check_for_interrupts();
@@ -462,5 +466,6 @@ fn next_iterative_batch(
         cont.next,
         cont.heads.len()
     );
+
     Some(batch)
 }

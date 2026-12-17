@@ -42,6 +42,7 @@ fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
             "unknown filter kind 9",
         ),
     ];
+
     for (table, write, byte, message) in cases {
         am_format_native(table, true);
         let index = format!("{table}_idx");
@@ -250,6 +251,7 @@ fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
             )
         "#,
     );
+
     // With a filter column too: the domain is already first, so
     // the hint is not the column-order one.
     for key in ["", ", tenant"] {
@@ -775,6 +777,7 @@ fn a_ccold_schedule_moves_only_to_its_own_replacement() {
         .expect("count")
         .unwrap()
     };
+
     for ((_, index, _, taken, moves), old) in cases.iter().zip(&olds)
     {
         assert_eq!(keyed(old), i64::from(!moves), "{old}");

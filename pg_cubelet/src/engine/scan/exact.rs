@@ -54,6 +54,7 @@ pub(super) fn exact_scan_all(
     // `nan_last`: a NaN distance (e.g. `Inf - Inf` from an
     // engineered query) sorts last instead of aborting the scan.
     out.sort_by(|a, b| nan_last(a.1, b.1));
+
     out
 }
 
@@ -75,6 +76,7 @@ pub(super) fn mode_l_scan(
         heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
     );
     let matches = matching_tids(idx, meta, pred, &heads);
+
     rescore_and_sort(heap, meta, query, matches.into_iter())
 }
 
@@ -129,5 +131,6 @@ fn matching_tids(
             block = list_page.next_block;
         }
     }
+
     matches
 }

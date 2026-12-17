@@ -23,6 +23,7 @@ fn on_path<T>(
     let out = f();
     Spi::run("RESET enable_seqscan; RESET cubelet.am_enabled")
         .expect("reset the path");
+
     out
 }
 
@@ -160,6 +161,7 @@ fn a_halfvec_index_answers_as_a_vector_index_on_its_values() {
     let table = "halfvec_vs_vector";
     let dim = 32;
     halfvec_table(table, dim, 3_000);
+
     for (metric, op) in
         [("l2", "<->"), ("cosine", "<=>"), ("ip", "<#>")]
     {
@@ -313,6 +315,7 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
         Spi::run(&format!("DROP INDEX {index}")).expect("drop index");
         digest
     };
+
     for metric in ["l2", "cosine", "ip"] {
         let full =
             pages(&format!("embedding vector_{metric}_ops"), false);

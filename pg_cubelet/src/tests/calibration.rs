@@ -16,6 +16,7 @@ fn calib_measure(
     let queries = calib_literals(queries);
     rq_assert_uses_index(table, metric, "", &queries[0]);
     let truth = rq_exact(table, metric, "", &queries, 10);
+
     rq_recall(&rq_via_index(table, metric, "", &queries, 10), &truth)
 }
 
@@ -58,6 +59,7 @@ fn calib_assert_reaches_target(
         "{label}: recall@10 at the calibrated defaults is \
          {recall:.4} ({row:?})"
     );
+
     row
 }
 
@@ -129,6 +131,7 @@ fn calib_uniform(
     dim: usize,
 ) -> Vec<Vec<f32>> {
     let mut rng = tk::Rng::new(seed);
+
     (0..n)
         .map(|_| (0..dim).map(|_| rng.uniform() as f32).collect())
         .collect()
@@ -181,6 +184,7 @@ fn calib_raw_u32(
     ))
     .expect("raw page bytes")
     .expect("not NULL");
+
     u32::from_le_bytes(bytes.try_into().expect("4 bytes"))
 }
 
@@ -221,6 +225,7 @@ fn native_calib_min_code_width_64d_ranks_at_pool_300_like_a_wide_code()
 fn native_calib_min_code_width_stored_codes_are_256_bits_up_to_256_dimensions()
  {
     install_am_opclasses();
+
     for (dim, bits, per_page) in [
         (8usize, 256u32, 150i32),
         (24, 256, 150),
@@ -292,6 +297,7 @@ fn calib_clustered_table(
     let data = tk::mixture(&spec, n, 100, seed);
     rq_table(table, dim, "");
     rq_load(table, 1, &data.vectors, None);
+
     data
 }
 
@@ -438,6 +444,7 @@ fn calib_scan_stats(
         10,
     );
     let stats = scan_stats();
+
     (stats.lists_probed, stats.rescored)
 }
 
@@ -545,6 +552,7 @@ fn calib_assert_matches_sql(index: &str) -> CalibRow {
         current_format_word(),
         "the format word is where it was"
     );
+
     row
 }
 
@@ -1055,6 +1063,7 @@ fn calib_seed_runs(
         .expect("no iterative scan");
     let queries = calib_literals(&data.queries);
     let truth = rq_exact(&table, case.metric, "", &queries, 10);
+
     seeds
         .iter()
         .map(|&seed| {

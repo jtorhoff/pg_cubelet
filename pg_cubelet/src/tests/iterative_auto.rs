@@ -160,6 +160,7 @@ fn am_iterative_scan_auto_limit_10_is_what_off_returns() {
         .expect("rescore the whole pool");
     Spi::run("SET cubelet.rescore_multiplier = 3")
         .expect("a pool of 300");
+
     for query in queries.iter().take(5) {
         for k in [150usize, 300] {
             set_iterative_scan("off");
@@ -284,6 +285,7 @@ fn am_iterative_scan_auto_fills_limit_100_behind_a_one_percent_key() {
         );
     }
     reset_iterative_scan();
+
     for query in queries.iter().take(20) {
         let (rows, (batches, rescored, capped)) = limit_100(query);
         assert!(
@@ -645,6 +647,7 @@ fn am_iterative_scan_auto_rescans_start_fresh() {
     install_am_opclasses();
     let table = "am_auto_rescan";
     let vectors = build_pool_100_table(table);
+
     for limit in [10usize, 150] {
         Spi::run("SET enable_seqscan = OFF")
             .expect("set enable_seqscan off");
@@ -738,6 +741,7 @@ fn relaxed_residual_rows_and_recall(
         rows += got.len() as f64;
         recall += recall_of(&exact, &got);
     }
+
     (rows / queries.len() as f64, recall / queries.len() as f64)
 }
 
@@ -823,6 +827,7 @@ fn first_probed_set(
     let set = ranked_rows(table, "true", query, 4_000, false);
     Spi::run("RESET cubelet.rescore_multiplier")
         .expect("reset rescore_multiplier");
+
     set
 }
 
@@ -935,6 +940,7 @@ fn am_iterative_scan_cap_ends_the_scan_between_deepened_slices() {
 
     Spi::run("SET cubelet.max_scan_tuples = 150")
         .expect("set max_scan_tuples");
+
     for mode in ["relaxed_order", "strict_order"] {
         set_iterative_scan(mode);
         let rows = ranked_rows(table, "true", query, 1_000, false);
@@ -1088,6 +1094,7 @@ fn am_iterative_scan_rescan_discards_the_unserved_candidates() {
         .expect("restore enable_seqscan");
 
     assert_eq!(rows.len(), 3);
+
     for (id, ids) in rows {
         let fresh = ranked_rows(
             table,
@@ -1813,6 +1820,7 @@ fn am_iterative_scan_serves_cursor_fetch_move_and_scroll() {
     let query = &vectors[3];
     Spi::run("SET cubelet.scan_fraction = 0.1")
         .expect("set scan_fraction");
+
     // `auto` serves the same stream through its continuation (the
     // first batch, then a relaxed_order scan that leaves it out).
     for mode in ["relaxed_order", "auto"] {

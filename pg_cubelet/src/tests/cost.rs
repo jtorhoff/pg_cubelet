@@ -128,6 +128,7 @@ fn index_scan_cost(plan: &[String]) -> (f64, f64) {
         .expect("a cost= in the plan line");
     let (startup, total) =
         costs.split_once("..").expect("startup..total");
+
     (
         startup.parse().expect("startup cost"),
         total.parse().expect("total cost"),

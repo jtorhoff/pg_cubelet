@@ -38,6 +38,7 @@ fn rq_recall_case(name: &str) {
     let literals = |queries: &[Vec<f32>]| -> Vec<String> {
         queries.iter().map(|q| rq_literal(q)).collect()
     };
+
     for kind in case.queries {
         let (label, queries, floor_only) = match kind {
             RqQueries::DataLike => {
@@ -109,6 +110,7 @@ fn rq_check_recall(
             recall_1000 >= 0.97,
             "{label}: recall@10 at pool 1000 is {recall_1000:.4}"
         );
+
         return;
     }
 
@@ -610,6 +612,7 @@ fn rabitq_iterative_scan_fills_limit_100_under_a_one_percent_filter()
         "WHERE tenant = 7",
         &queries[0],
     );
+
     for query in queries.iter().take(4) {
         Spi::run("SET enable_seqscan = OFF").expect("seqscan off");
         let ids = rq_ids(&rq_query_sql(
@@ -799,6 +802,7 @@ fn rabitq_codes_are_identical_across_build_parallelism() {
         digests.push((parallelism, digest(&index)));
     }
     Spi::run("RESET cubelet.build_parallelism").expect("restore");
+
     for (parallelism, d) in &digests[1..] {
         assert_eq!(
             d, &digests[0].1,

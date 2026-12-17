@@ -46,6 +46,7 @@ impl ListBody {
         } else {
             (0, 0)
         };
+
         ListBody {
             geo,
             n: 0,
@@ -93,6 +94,7 @@ impl ListBody {
         self.pb.extend_from_slice(&popcount(&r.code).to_le_bytes());
         self.tids.extend_from_slice(&r.tid.0.to_le_bytes());
         self.tids.extend_from_slice(&r.tid.1.to_le_bytes());
+
         if self.geo.has_filter {
             self.fvals.extend_from_slice(&r.fval.to_le_bytes());
             self.fnulls.push(r.fnull as u8);
@@ -128,6 +130,7 @@ impl ListBody {
                 body[off..off + array.len()].copy_from_slice(array);
             }
         }
+
         body
     }
 }
@@ -191,6 +194,7 @@ pub(crate) fn append_in_place(
         put(l.fnulls_off + n * FILTER_FLAG_SIZE, &[r.fnull as u8]);
     }
     put(4, &((n + 1) as u32).to_le_bytes());
+
     Ok(())
 }
 
@@ -249,6 +253,7 @@ impl<'a> ListPage<'a> {
                  number of words that fits a page"
             ));
         }
+
         ListPage::parse_with(
             buf,
             &Geometry::checked(code_bytes, has_filter)?,
@@ -303,6 +308,7 @@ impl<'a> ListPage<'a> {
         } else {
             (&[], &[])
         };
+
         Ok(ListPage {
             next_block,
             n,
@@ -349,6 +355,7 @@ impl<'a> ListPage<'a> {
         b: usize,
     ) -> &'a [u8] {
         let size = self.geo.block_bytes();
+
         &self.codes[b * size..(b + 1) * size]
     }
 
@@ -374,6 +381,7 @@ impl<'a> ListPage<'a> {
         }
         let bytes =
             &self.pb[first * PB_SIZE..(first + live) * PB_SIZE];
+
         for (d, s) in out.pb.iter_mut().zip(bytes.as_chunks::<2>().0)
         {
             *d = u16::from_le_bytes(*s);
@@ -390,6 +398,7 @@ impl<'a> ListPage<'a> {
         hi: i64,
     ) -> u64 {
         let first = b * self.geo.lanes;
+
         (0..self.block_live(b)).fold(0u64, |mask, r| {
             let i = first + r;
             let v = self.fval(i);
@@ -433,6 +442,7 @@ impl<'a> ListPage<'a> {
         i: usize,
     ) -> (u32, u16) {
         let at = i * TID_SIZE;
+
         (read_u32(self.tids, at), read_u16(self.tids, at + 4))
     }
 
@@ -463,6 +473,7 @@ impl<'a> ListPage<'a> {
             (self.geo.lanes, self.geo.code_bytes);
         let (block, lane) = (i / lanes, i % lanes);
         let rows = self.block_rows(block);
+
         (0..code_bytes).map(|j| rows[j * lanes + lane]).collect()
     }
 
