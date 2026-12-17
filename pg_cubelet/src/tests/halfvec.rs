@@ -336,9 +336,13 @@ fn a_halfvec_build_trains_k_means_on_more_rows() {
     let (rows, dim, lists) = (12_000, 64, 20);
     unit_table("halfvec_sample_src", dim, rows);
     run_sql(&format!(
-        "CREATE TABLE halfvec_sample AS SELECT embedding, \
-         embedding::HALFVEC({dim}) AS h FROM halfvec_sample_src; \
-         SET maintenance_work_mem = '1MB'"
+        r#"
+            CREATE TABLE halfvec_sample AS
+            SELECT embedding, embedding::HALFVEC({dim}) AS h
+            FROM halfvec_sample_src;
+
+            SET maintenance_work_mem = '1MB';
+        "#
     ));
     for (column, bytes) in
         [("embedding vector_l2_ops", 4), ("h halfvec_l2_ops", 2)]

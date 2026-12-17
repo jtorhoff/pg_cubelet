@@ -494,8 +494,10 @@ fn the_vacuum_hint_names_the_commit_only_in_a_block() {
 
 /// A concurrent build that fails on a corrupt page leaves its index
 /// invalid, which its hint rebuilds, and a `REINDEX CONCURRENTLY` its
-/// copy, which the hint drops first. So for a name that needs quotes,
-/// and one Postgres cuts to fit the copy's suffix.
+/// copy, which the hint drops first. A plain REINDEX of an invalid
+/// index stays plain, and a copy whose index is gone is rebuilt
+/// itself. So for a name that needs quotes, and one Postgres cuts to
+/// fit the copy's suffix.
 #[pg_test]
 fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
     let db = "cubelet_concurrent_torn";
@@ -551,6 +553,11 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         ));
         assert_eq!(hint, rebuild);
         assert_eq!(indexes(), (0, 1), "the index, invalid");
+        // A plain REINDEX of it is rebuilt the same way.
+        tear(2);
+        let hint = refused(&format!("REINDEX INDEX {index}"));
+        assert_eq!(hint, format!("REINDEX INDEX public.{index}"));
+        assert_eq!(indexes(), (0, 1), "the index, still invalid");
         // No list page: the hint's own statement works.
         tear(0);
         dblink_exec("torn", &hint);
@@ -570,6 +577,18 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         dblink_exec("torn", rebuild);
         assert_eq!(indexes(), (1, 0), "the index, rebuilt");
         dblink_exec("torn", &format!("DROP INDEX {index}"));
+        // A copy whose index is gone is rebuilt itself.
+        tear(2);
+        let hint = refused(&format!(
+            "CREATE INDEX CONCURRENTLY {copy} ON cic_torn USING \
+             cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100)"
+        ));
+        assert_eq!(
+            hint,
+            format!("REINDEX INDEX CONCURRENTLY public.{copy}")
+        );
+        dblink_exec("torn", &format!("DROP INDEX {copy}"));
     }
     Spi::run("SELECT dblink_disconnect('torn')").expect("disconnect");
     dblink_exec(

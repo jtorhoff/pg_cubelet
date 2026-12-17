@@ -506,13 +506,24 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
 fn an_unlogged_index_serves_after_a_reset() {
     install_am_opclasses();
     run_sql(
-        "CREATE EXTENSION IF NOT EXISTS pageinspect; \
-         CREATE UNLOGGED TABLE am_reset (id BIGINT, embedding \
-         VECTOR(4)); \
-         INSERT INTO am_reset SELECT g, ARRAY[g, 1, 2, 3]::VECTOR \
-         FROM generate_series(1, 20) g; \
-         CREATE INDEX am_reset_idx ON am_reset USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10)",
+        r#"
+            CREATE EXTENSION IF NOT EXISTS pageinspect;
+
+            CREATE UNLOGGED TABLE am_reset (
+                id BIGINT,
+                embedding VECTOR(4)
+            );
+
+            INSERT INTO am_reset
+            SELECT
+                g,
+                ARRAY[g, 1, 2, 3]::VECTOR
+            FROM GENERATE_SERIES(1, 20) AS g;
+
+            CREATE INDEX am_reset_idx ON am_reset USING cubelet (
+                embedding vector_l2_ops
+            ) WITH (small_n_threshold = 10);
+        "#,
     );
     assert!(!index_meta("am_reset_idx").is_flat);
     let init = Spi::get_one::<Vec<u8>>(
@@ -562,8 +573,11 @@ fn a_nonzero_metapage_pad_is_ignored() {
     }
     assert_eq!(nearest_ids("am_pad", &query, 10, false), before);
     run_sql(
-        "INSERT INTO am_pad (id, embedding) VALUES (9999, \
-         array_fill(9::REAL, ARRAY[16])::VECTOR(16))",
+        r#"
+            INSERT INTO am_pad (id, embedding)
+            VALUES
+                (9999, array_fill(9::REAL, ARRAY[16])::VECTOR(16));
+        "#,
     );
     assert_eq!(nearest_ids("am_pad", &query, 1, false), [9999]);
 }
@@ -1451,6 +1465,48 @@ fn too_few_live_rows_leave_the_index_uncalibrated() {
     );
 }
 
+/// The NOTICE's hint quotes a schema and table that need it.
+#[pg_test]
+fn the_too_few_live_hint_quotes_names() {
+    install_am_opclasses();
+    run_sql("CREATE SCHEMA \"Dead Rows\"");
+    let dead = "\"Dead Rows\".\"Mostly\"";
+    unit_table(dead, 8, 400);
+    // 400 live of 1,200 versions: each update's old one is indexed.
+    for _ in 0..2 {
+        run_sql(&format!("UPDATE {dead} SET id = id + 1000000"));
+    }
+    let (_, reports) = capture_reports(|| {
+        run_sql(
+            r#"
+                CREATE INDEX mostly_idx ON "Dead Rows"."Mostly"
+                USING cubelet (embedding vector_l2_ops)
+                WITH (small_n_threshold = 100);
+            "#,
+        )
+    });
+    let notice = reports
+        .iter()
+        .find(|r| {
+            r.elevel == pg_sys::NOTICE as i32
+                && r.message.contains("not calibrated")
+        })
+        .expect("a NOTICE");
+    assert!(
+        notice.message.contains(
+            "400 of the table's 1200 rows are live, 500 needed"
+        ),
+        "{notice:?}"
+    );
+    assert!(
+        notice.hint.contains("VACUUM \"Dead Rows\".\"Mostly\";")
+            && notice
+                .hint
+                .contains("REINDEX INDEX \"Dead Rows\".mostly_idx"),
+        "{notice:?}"
+    );
+}
+
 /// In a background worker, whose NOTICEs no one sees, calibration's
 /// fallback, too few live rows, is a WARNING. The index records it,
 /// and the doctor warns of it.
@@ -1501,8 +1557,11 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
     assert!(hint.is_some_and(|h| h.contains("VACUUM")));
     // As `index_calibration`, only for who may read the table.
     run_sql(
-        "CREATE ROLE calib_stranger; GRANT USAGE ON SCHEMA \
-         cubelet TO calib_stranger",
+        r#"
+            CREATE ROLE calib_stranger;
+
+            GRANT USAGE ON SCHEMA cubelet TO calib_stranger;
+        "#,
     );
     run_sql("SET ROLE calib_stranger");
     let (status, detail, _) =
@@ -1516,8 +1575,13 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
     // No scan uses an invalid index, such as a leftover copy.
     let set_valid = |valid: bool| {
         run_sql(&format!(
-            "UPDATE pg_index SET indisvalid = {valid} WHERE \
-             indexrelid = 'worker_dead_idx'::REGCLASS"
+            r#"
+                UPDATE pg_index
+                SET
+                    indisvalid = {valid}
+                WHERE
+                    indexrelid = 'worker_dead_idx'::REGCLASS;
+            "#
         ))
     };
     set_valid(false);
@@ -1547,8 +1611,10 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
 /// `calib_fallback` of `cubelet.index_calibration(index)`.
 fn fallback_of(index: &str) -> Option<String> {
     Spi::get_one(&format!(
-        "SELECT calib_fallback FROM \
-         cubelet.index_calibration('{index}')"
+        r#"
+            SELECT calib_fallback
+            FROM cubelet.index_calibration('{index}');
+        "#
     ))
     .expect("index_calibration")
 }
