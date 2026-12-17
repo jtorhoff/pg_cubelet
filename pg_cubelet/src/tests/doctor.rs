@@ -282,3 +282,18 @@ fn doctor_says_the_worker_rebuilds_a_stale_index_only_when_it_can() {
     Spi::run(&format!("SELECT pg_advisory_unlock({magic}, 0)"))
         .expect("release");
 }
+
+#[pg_test]
+fn doctor_keeps_going_when_the_index_listing_raises() {
+    let listed = crate::doctor::guarded(|| {
+        crate::errors::error_with_code(
+            PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+            "listing boom",
+            None,
+            None,
+        )
+    });
+    assert_eq!(listed.unwrap_err(), "listing boom");
+    // The transaction survived it.
+    assert_eq!(Spi::get_one::<i32>("SELECT 1").unwrap(), Some(1));
+}

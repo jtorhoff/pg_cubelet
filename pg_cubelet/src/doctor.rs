@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use pgrx::{pg_sys, spi::Spi};
+use pgrx::{PgSqlErrorCode, pg_sys, spi::Spi};
 
 use crate::{
     gucs::{AUTO_MAINTAIN, AUTO_REINDEX, WORKER_ENABLED},
@@ -770,10 +770,40 @@ struct Indexes {
     listing_failed: Option<String>,
 }
 
+/// An index [`Indexes::read`] lists: oid, quoted name, valid, a
+/// visible build owns it, a build the caller may not see may.
+type Listed = (pg_sys::Oid, String, bool, bool, bool);
+
+/// Runs the listing in a subtransaction: an ERROR (a statement
+/// timeout, say) becomes the failure `index_format` reports, so the
+/// other rows still come. A cancel or shutdown is raised again.
+pub(crate) fn guarded(
+    run: impl FnOnce() -> Result<Vec<Listed>, String>
+    + std::panic::UnwindSafe
+) -> Result<Vec<Listed>, String> {
+    match crate::guard::isolated(run) {
+        Ok(listed) => listed,
+        Err(caught)
+            if matches!(
+                caught.code,
+                PgSqlErrorCode::ERRCODE_QUERY_CANCELED
+                    | PgSqlErrorCode::ERRCODE_ADMIN_SHUTDOWN
+            ) =>
+        {
+            crate::errors::error_with_code(
+                caught.code,
+                caught.message,
+                None,
+                None,
+            )
+        }
+        Err(caught) => Err(caught.message),
+    }
+}
+
 impl Indexes {
     fn read() -> Self {
-        type Listed = (pg_sys::Oid, String, bool, bool, bool);
-        let listed: Result<Vec<Listed>, String> =
+        let listed = guarded(|| {
             Spi::connect(|client| {
                 client
                     .select(
@@ -870,7 +900,8 @@ impl Indexes {
                         })
                         .collect()
                     })
-            });
+            })
+        });
         let mut indexes = Indexes::default();
         let listed = match listed {
             Ok(listed) => listed,
