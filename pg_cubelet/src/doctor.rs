@@ -764,11 +764,13 @@ struct Indexes {
     /// table.
     calibration_unseen: Vec<String>,
     busy: Vec<String>,
+    /// The catalog query failed: nothing above is known.
+    listing_failed: Option<String>,
 }
 
 impl Indexes {
     fn read() -> Self {
-        let listed: Vec<(pg_sys::Oid, String, bool)> =
+        let listed: Result<Vec<(pg_sys::Oid, String, bool)>, String> =
             Spi::connect(|client| {
                 client
                     .select(
@@ -832,9 +834,11 @@ impl Indexes {
                         None,
                         &[],
                     )
-                    .map(|rows| {
-                        rows.filter_map(|row| {
-                            Some((
+                    .map_err(|e| e.to_string())
+                    .and_then(|rows| {
+                        rows.map(|row| {
+                            (|| {
+                                Some((
                                 row.get_by_name::<pg_sys::Oid, _>(
                                     "oid",
                                 )
@@ -849,12 +853,24 @@ impl Indexes {
                                 .ok()
                                 .flatten()?,
                             ))
+                            })()
+                            .ok_or_else(|| {
+                                "a row could not be decoded"
+                                    .to_owned()
+                            })
                         })
                         .collect()
                     })
-                    .unwrap_or_default()
             });
         let mut indexes = Indexes::default();
+        let listed = match listed {
+            Ok(listed) => listed,
+            Err(message) => {
+                indexes.listing_failed = Some(message);
+
+                return indexes;
+            }
+        };
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::AccessShareLock as pg_sys::LOCKMODE;
         for (oid, name, valid) in listed {
@@ -915,6 +931,14 @@ fn index_format_check(
     indexes: &Indexes,
     rebuilding: bool,
 ) -> DoctorRow {
+    if let Some(message) = &indexes.listing_failed {
+        return fail(
+            "index_format",
+            format!("listing the indexes failed: {message}"),
+            "run cubelet.doctor() again; if it persists, check the \
+             server log",
+        );
+    }
     if !indexes.stale.is_empty()
         || !indexes.stale_invalid.is_empty()
         || !indexes.unreadable.is_empty()
@@ -1885,6 +1909,14 @@ mod tests {
                 && hint.contains("DROP INDEX CONCURRENTLY IF EXISTS"),
             "{hint}"
         );
+
+        let failed = Indexes {
+            listing_failed: Some("boom".into()),
+            ..Indexes::default()
+        };
+        let row = index_format_check(&failed, false);
+        assert_eq!(status_of(&row), "fail");
+        assert!(row.2.contains("boom"), "{row:?}");
 
         let unreadable = Indexes {
             unreadable: vec!["public.c".into()],
