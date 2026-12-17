@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{buffer::Index, options::Precision};
+use super::buffer::Index;
 use crate::errors::qualified;
 
 /// How to rebuild an index, its names quoted for SQL.
@@ -74,31 +74,6 @@ impl Rebuild {
             ""
         };
         format!("REINDEX INDEX {how}{}", self.name)
-    }
-
-    /// Sets `precision`, then rebuilds.
-    pub(crate) fn at_precision(
-        &self,
-        precision: Precision,
-    ) -> String {
-        format!(
-            "ALTER INDEX {} SET (precision = {precision}); {}",
-            self.name,
-            self.reindex()
-        )
-    }
-
-    /// [`Self::at_precision`] after a failed build, whose copy is
-    /// dropped first.
-    pub(crate) fn retry_at_precision(
-        &self,
-        precision: Precision,
-    ) -> String {
-        let sql = self.at_precision(precision);
-        match self.drop_copy() {
-            Some(drop) => format!("{drop}; {sql}"),
-            None => sql,
-        }
     }
 
     /// Drops the copy, if it is one (`IF EXISTS`: the worker drops

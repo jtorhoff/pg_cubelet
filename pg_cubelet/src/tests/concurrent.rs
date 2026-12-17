@@ -402,162 +402,6 @@ fn a_concurrent_reindex_outlives_its_calibration_table() {
     );
 }
 
-/// A concurrent build's refusal names SQL that keeps writes going:
-/// a `REINDEX CONCURRENTLY`'s drops the copy it leaves and alters
-/// the index, not the copy; a `CREATE INDEX CONCURRENTLY`'s rebuilds
-/// the invalid index it leaves. Each hint, run, gives a valid index
-/// and leaves no other.
-#[pg_test]
-fn a_concurrent_builds_precision_hint_names_the_index() {
-    let db = "cubelet_concurrent_hint";
-    let conninfo = concurrent_db(db);
-    let failed = |sql: &str| {
-        let error = sql_error(&format!(
-            "SELECT dblink_exec('{conninfo}', $q${sql}$q$)"
-        ));
-        assert_sql_error(&error, "22003", &["heap tuple"]);
-        error
-    };
-    // The hint's statements, each run alone.
-    let follow = |error: &SqlError, from: &str| {
-        let hint = error.hint.as_deref().unwrap_or_default();
-        let at = hint
-            .find(from)
-            .unwrap_or_else(|| panic!("no {from:?}: {error:?}"));
-        for sql in hint[at..].split("; ") {
-            dblink_exec(&conninfo, sql);
-        }
-        assert_eq!(
-            dblink_i64(
-                &conninfo,
-                "SELECT count(*) * 10 + count(*) FILTER (WHERE \
-                 indisvalid) FROM pg_index WHERE indrelid = \
-                 'cic_hint'::REGCLASS"
-            ),
-            11,
-            "one index, valid: {hint}"
-        );
-    };
-    // `sin` rows: none is a unit vector.
-    concurrent_table(&conninfo, "cic_hint", 200);
-    let with = "ON cic_hint USING cubelet (embedding vector_l2_ops)";
-    // A name cut to fit its `_ccnew`, and one that needs quotes.
-    let long = "x".repeat(63);
-    for index in ["cic_hint_idx", "\"Cic Hint\"", long.as_str()] {
-        dblink_exec(
-            &conninfo,
-            &format!("CREATE INDEX {index} {with}"),
-        );
-        dblink_exec(
-            &conninfo,
-            &format!("ALTER INDEX {index} SET (precision = f8unit)"),
-        );
-        let error =
-            failed(&format!("REINDEX INDEX CONCURRENTLY {index}"));
-        assert_sql_hint(
-            &error,
-            &format!(
-                "; ALTER INDEX public.{index} SET (precision = f16); \
-                 REINDEX INDEX CONCURRENTLY public.{index}"
-            ),
-        );
-        follow(&error, "DROP INDEX CONCURRENTLY IF EXISTS public.");
-        dblink_exec(&conninfo, &format!("DROP INDEX {index}"));
-    }
-    let create = format!(
-        "CREATE INDEX CONCURRENTLY cic_hint_new {with} WITH \
-         (precision = f8unit)"
-    );
-    let error = failed(&create);
-    let sql = "ALTER INDEX public.cic_hint_new SET (precision = \
-               f16); REINDEX INDEX CONCURRENTLY public.cic_hint_new";
-    assert_sql_hint(&error, sql);
-    // The hint's rebuild fails in turn past f16's range: its hint
-    // names the index too, though it is invalid.
-    dblink_exec(
-        &conninfo,
-        "INSERT INTO cic_hint SELECT 201, array_fill(1e5::REAL, \
-         ARRAY[16])::VECTOR(16)",
-    );
-    dblink_exec(
-        &conninfo,
-        "ALTER INDEX cic_hint_new SET (precision = f16)",
-    );
-    let error = failed("REINDEX INDEX CONCURRENTLY cic_hint_new");
-    assert_sql_hint(
-        &error,
-        "; ALTER INDEX public.cic_hint_new SET (precision = f32); \
-         REINDEX INDEX CONCURRENTLY public.cic_hint_new",
-    );
-    follow(&error, "DROP INDEX CONCURRENTLY IF EXISTS public.");
-
-    // A row stored after the scan is inserted by the build's last
-    // step: it is in the table, so an UPDATE fixes it.
-    concurrent_table(&conninfo, "cic_late", 20_000);
-    dblink_exec(
-        &conninfo,
-        "UPDATE cic_late SET embedding = l2_normalize(embedding)",
-    );
-    // `build`, refusing a row of `batch` inserted during it.
-    let late = |build: &str, batch: i64| {
-        Spi::run(&format!(
-            "SELECT dblink_connect('cic', '{conninfo}')"
-        ))
-        .expect("connect the builder");
-        Spi::run(&format!(
-            "SELECT dblink_send_query('cic', $q${build}$q$)"
-        ))
-        .expect("start the build");
-        wait_for_build(
-            &conninfo,
-            "phase NOT IN ('initializing', 'waiting for writers \
-             before build')",
-        );
-        dblink_exec(
-            &conninfo,
-            &insert_batch_sql("cic_late", 20_000, batch),
-        );
-        let error = sql_error(
-            "SELECT r FROM dblink_get_result('cic') AS t(r TEXT)",
-        );
-        Spi::run("SELECT dblink_disconnect('cic')")
-            .expect("disconnect");
-        assert_sql_error(
-            &error,
-            "22003",
-            &["the vector at heap tuple"],
-        );
-        assert_sql_hint(
-            &error,
-            "UPDATE .. SET .. = l2_normalize(..)",
-        );
-        error
-    };
-    let create = "CREATE INDEX CONCURRENTLY cic_late_idx ON cic_late \
-                  USING cubelet (embedding vector_l2_ops) WITH \
-                  (precision = f8unit, small_n_threshold = 100)";
-    late(create, 0);
-    // Failed in its scan, the index takes no inserts, so it lets a
-    // late row in during the REINDEX too.
-    dblink_exec(&conninfo, "DROP INDEX cic_late_idx");
-    failed(create);
-    dblink_exec(
-        &conninfo,
-        "UPDATE cic_late SET embedding = l2_normalize(embedding)",
-    );
-    let error = late("REINDEX INDEX CONCURRENTLY cic_late_idx", 1);
-    assert_sql_hint(
-        &error,
-        "DROP INDEX CONCURRENTLY IF EXISTS \
-         public.cic_late_idx_ccnew; ALTER INDEX public.cic_late_idx \
-         SET (precision = f16)",
-    );
-    dblink_exec(
-        &dblink_conninfo(),
-        &format!("DROP DATABASE {db} WITH (FORCE)"),
-    );
-}
-
 /// A build's hint names the index the user knows, not the copy a
 /// `REINDEX CONCURRENTLY` builds.
 #[pg_test]
@@ -650,7 +494,10 @@ fn the_vacuum_hint_names_the_commit_only_in_a_block() {
 
 /// A concurrent build that fails on a corrupt page leaves its index
 /// invalid, which its hint rebuilds, and a `REINDEX CONCURRENTLY` its
-/// copy, which the hint drops first.
+/// copy, which the hint drops first. A plain REINDEX of an invalid
+/// index stays plain, and a copy whose index is gone is rebuilt
+/// itself. So for a name that needs quotes, and one Postgres cuts to
+/// fit the copy's suffix.
 #[pg_test]
 fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
     let db = "cubelet_concurrent_torn";
@@ -670,7 +517,7 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
     };
     let refused = |sql: &str| {
         let error = sql_error(&format!(
-            "SELECT dblink_exec('torn', '{sql}')"
+            "SELECT dblink_exec('torn', $q${sql}$q$)"
         ));
         assert_sql_error(&error, "XX002", &["0 rows, not"]);
         error.hint.expect("a hint")
@@ -688,32 +535,61 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         };
         (count("indisvalid"), count("NOT indisvalid"))
     };
-    let rebuild = "REINDEX INDEX CONCURRENTLY public.cic_torn_idx";
-    // The first list's head.
-    tear(2);
-    let hint = refused(
-        "CREATE INDEX CONCURRENTLY cic_torn_idx ON cic_torn USING \
-         cubelet (embedding vector_l2_ops) WITH (small_n_threshold = \
-         100)",
-    );
-    assert_eq!(hint, rebuild);
-    assert_eq!(indexes(), (0, 1), "the index, invalid");
-    // No list page: the hint's own statement works.
-    tear(0);
-    dblink_exec("torn", &hint);
-    assert_eq!(indexes(), (1, 0), "the index, rebuilt");
-    tear(2);
-    let hint = refused("REINDEX INDEX CONCURRENTLY cic_torn_idx");
-    let drop = "DROP INDEX CONCURRENTLY IF EXISTS \
-                public.cic_torn_idx_ccnew";
-    assert_eq!(hint, format!("{drop}; {rebuild}"));
-    assert_eq!(indexes(), (1, 1), "the index and its copy");
-    tear(0);
-    let (drop, rebuild) = hint.split_once("; ").expect("two");
-    dblink_exec("torn", drop);
-    assert_eq!(indexes(), (1, 0), "the copy, dropped");
-    dblink_exec("torn", rebuild);
-    assert_eq!(indexes(), (1, 0), "the index, rebuilt");
+    let long = "x".repeat(63);
+    let cut = format!("{}_ccnew", &long[..57]);
+    for (index, copy) in [
+        ("cic_torn_idx", "cic_torn_idx_ccnew"),
+        ("\"Cic Torn\"", "\"Cic Torn_ccnew\""),
+        (&long, &cut),
+    ] {
+        let rebuild =
+            format!("REINDEX INDEX CONCURRENTLY public.{index}");
+        // The first list's head.
+        tear(2);
+        let hint = refused(&format!(
+            "CREATE INDEX CONCURRENTLY {index} ON cic_torn USING \
+             cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100)"
+        ));
+        assert_eq!(hint, rebuild);
+        assert_eq!(indexes(), (0, 1), "the index, invalid");
+        // A plain REINDEX of it is rebuilt the same way.
+        tear(2);
+        let plain = refused(&format!("REINDEX INDEX {index}"));
+        assert_eq!(plain, format!("REINDEX INDEX public.{index}"));
+        assert_eq!(indexes(), (0, 1), "the index, still invalid");
+        // No list page: the hint's own statement works.
+        tear(0);
+        dblink_exec("torn", &hint);
+        assert_eq!(indexes(), (1, 0), "the index, rebuilt");
+        tear(2);
+        let hint =
+            refused(&format!("REINDEX INDEX CONCURRENTLY {index}"));
+        let drop = format!(
+            "DROP INDEX CONCURRENTLY IF EXISTS public.{copy}"
+        );
+        assert_eq!(hint, format!("{drop}; {rebuild}"));
+        assert_eq!(indexes(), (1, 1), "the index and its copy");
+        tear(0);
+        let (drop, rebuild) = hint.split_once("; ").expect("two");
+        dblink_exec("torn", drop);
+        assert_eq!(indexes(), (1, 0), "the copy, dropped");
+        dblink_exec("torn", rebuild);
+        assert_eq!(indexes(), (1, 0), "the index, rebuilt");
+        dblink_exec("torn", &format!("DROP INDEX {index}"));
+        // A copy whose index is gone is rebuilt itself.
+        tear(2);
+        let hint = refused(&format!(
+            "CREATE INDEX CONCURRENTLY {copy} ON cic_torn USING \
+             cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100)"
+        ));
+        assert_eq!(
+            hint,
+            format!("REINDEX INDEX CONCURRENTLY public.{copy}")
+        );
+        dblink_exec("torn", &format!("DROP INDEX {copy}"));
+    }
     Spi::run("SELECT dblink_disconnect('torn')").expect("disconnect");
     dblink_exec(
         &dblink_conninfo(),
@@ -769,11 +645,11 @@ fn a_repack_copys_hints_name_the_index() {
     let reindex = |index: &str| {
         format!("REINDEX INDEX CONCURRENTLY \"Re Pack\".{index}")
     };
-    let copy_index = |index: &str, table: &str, precision: &str| {
+    let copy_index = |index: &str, table: &str| {
         format!(
             "CREATE INDEX {index} ON {table} USING cubelet \
-             (embedding vector_cosine_ops) WITH (precision = \
-             {precision}, small_n_threshold = 100)"
+             (embedding vector_cosine_ops) WITH (small_n_threshold = \
+             100)"
         )
     };
     // The hint of the report containing `part`.
@@ -786,83 +662,40 @@ fn a_repack_copys_hints_name_the_index() {
             .hint
             .clone()
     };
-    let rebuild = |index: &str, precision: &str| {
-        format!(
-            "ALTER INDEX \"Re Pack\".{index} SET (precision = \
-             {precision}); REINDEX INDEX CONCURRENTLY \"Re \
-             Pack\".{index}"
-        )
-    };
 
     copy_table(&transient);
     for index in ["repacked_idx", "repacked_idx1"] {
         let copy = format!("{index}_repacknew");
-        // A refusal names no CREATE INDEX on the transient table.
-        let error =
-            sql_error(&copy_index(&copy, &transient, "f8unit"));
-        assert_sql_error(
-            &error,
-            "22003",
-            &["the vector at heap tuple"],
-        );
-        assert_sql_hint(
-            &error,
-            &format!("or {}", rebuild(index, "f16")),
-        );
         // A corrupt page: the index copied is intact, the REPACK
         // is to run again.
         tear_list_page(2, 0);
-        let error = sql_error(&copy_index(&copy, &transient, "f16"));
+        let error = sql_error(&copy_index(&copy, &transient));
         crate::engine::build::TEST_PAGE_ENTRIES.set(None);
         assert_sql_error(&error, "XX002", &["0 rows, not"]);
         assert_eq!(
             error.hint.as_deref(),
             Some("run the failed statement again")
         );
-        // The next copy is told by this one's.
-        run_sql(&copy_index(&copy, &transient, "f16"));
     }
-    // With every copy there, REPACK replays the changes made
-    // meanwhile. The first copy refuses, then the second.
-    let replay = format!(
-        "INSERT INTO {transient} VALUES (6000, array_fill(1e6::REAL, \
-         ARRAY[16])::VECTOR(16))"
-    );
-    for index in ["repacked_idx", "repacked_idx1"] {
-        let error = sql_error(&replay);
-        assert_sql_error(
-            &error,
-            "22003",
-            &["a vector written during the REPACK"],
-        );
-        assert_eq!(
-            error.hint.as_deref(),
-            Some(rebuild(index, "f32").as_str())
-        );
-        // The next copy's turn, this one's place kept.
-        run_sql(&format!(
-            "ALTER INDEX {index}_repacknew RESET (precision); \
-             DELETE FROM {transient} WHERE id = 5000; REINDEX INDEX \
-             {index}_repacknew"
-        ));
-    }
-    run_sql(&replay);
     run_sql(&format!("DROP TABLE {transient}"));
 
-    // Dead rows: their VACUUM and REINDEX too.
+    // Dead rows: their VACUUM and REINDEX too. The second copy is
+    // told by its place after the first's.
     copy_table(&transient);
     few_live(&transient);
-    let hint = hint_of(
-        &copy_index("repacked_idx_repacknew", &transient, "f16"),
-        "not calibrated",
-    );
-    assert!(
-        hint.ends_with(
-            "VACUUM \"Re Pack\".repacked; REINDEX INDEX CONCURRENTLY \
-             \"Re Pack\".repacked_idx"
-        ),
-        "{hint}"
-    );
+    for index in ["repacked_idx", "repacked_idx1"] {
+        let hint = hint_of(
+            &copy_index(&format!("{index}_repacknew"), &transient),
+            "not calibrated",
+        );
+        assert!(
+            hint.ends_with(&format!(
+                "VACUUM \"Re Pack\".repacked; {}",
+                reindex(index)
+            )),
+            "{hint}"
+        );
+    }
     run_sql(&format!("DROP TABLE {transient}"));
 
     // An index not named after the one at its place, or past the
@@ -871,10 +704,8 @@ fn a_repack_copys_hints_name_the_index() {
     few_live(&transient);
     for own in ["other_repacknew", "repacked_idx2", "past_repacknew"]
     {
-        let hint = hint_of(
-            &copy_index(own, &transient, "f16"),
-            "not calibrated",
-        );
+        let hint =
+            hint_of(&copy_index(own, &transient), "not calibrated");
         assert!(hint.ends_with(&reindex(own)), "{own}: {hint}");
     }
     run_sql(&format!("DROP TABLE {transient}"));
@@ -885,7 +716,7 @@ fn a_repack_copys_hints_name_the_index() {
         copy_table(table);
         few_live(table);
         let hint = hint_of(
-            &copy_index("repacked_idx_repacknew", table, "f16"),
+            &copy_index("repacked_idx_repacknew", table),
             "not calibrated",
         );
         assert!(
@@ -897,19 +728,17 @@ fn a_repack_copys_hints_name_the_index() {
         run_sql(&format!("DROP TABLE {table}"));
     }
     // Or one dropped in this transaction, which still locks it.
+    copy_table(&transient);
+    few_live(&transient);
     run_sql("DROP TABLE repacked");
-    run_sql(&format!(
-        "CREATE TABLE {transient} (id BIGINT, embedding VECTOR(16)); \
-         INSERT INTO {transient} SELECT 1, array_fill(1::REAL, \
-         ARRAY[16])::VECTOR(16)"
-    ));
-    let error = sql_error(&copy_index(
-        "gone_repacknew",
-        &transient,
-        "f8unit",
-    ));
-    assert_sql_error(&error, "22003", &["the vector at heap tuple"]);
-    assert_sql_hint(&error, "CREATE INDEX gone_repacknew");
+    let hint = hint_of(
+        &copy_index("gone_repacknew", &transient),
+        "not calibrated",
+    );
+    assert!(
+        hint.ends_with("REINDEX INDEX \"Re Pack\".gone_repacknew"),
+        "{hint}"
+    );
     run_sql("RESET search_path");
 }
 

@@ -30,12 +30,9 @@ pub(super) struct MetaPageRaw {
     pub(super) metric: u8,
     pub(super) is_flat: u8,
     pub(super) filter_kind: u8,
-    /// [`Precision::tag`](crate::engine::options::Precision::tag):
-    /// what the build held its k-means sample as (`_pad0`, zero,
-    /// before the option: no known tag). Any other byte is refused
-    /// as corrupt (`metapage::precision_of`): inserts check rows
-    /// against it.
-    pub(super) precision: u8,
+    /// Padding: written as zero, ignored on read; may be nonzero in
+    /// older indexes.
+    pub(super) _pad0: u8,
     /// The heap attnum of the vector column: rescoring reads the
     /// vector back from the heap.
     pub(super) heap_attnum: i32,
@@ -158,7 +155,7 @@ payload_codec!(MetaPageRaw {
     metric,
     is_flat,
     filter_kind,
-    precision,
+    _pad0,
     heap_attnum,
     dim,
     n_lists,
@@ -233,7 +230,7 @@ mod tests {
             metric: 1,
             is_flat: 2,
             filter_kind: 3,
-            precision: 4,
+            _pad0: 4,
             heap_attnum: -5,
             dim: 6,
             n_lists: 7,

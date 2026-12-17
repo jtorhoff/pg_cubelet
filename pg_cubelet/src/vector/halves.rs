@@ -5,8 +5,8 @@
 
 use std::sync::OnceLock;
 
-/// A component's binary16 bits. A newtype, as `FP8Unit` is: its
-/// `u16` is bits, not a number.
+/// A component's binary16 bits. A newtype: its `u16` is bits, not a
+/// number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct FP16(pub(crate) u16);
@@ -67,8 +67,7 @@ pub(crate) fn fp16s_to_f32(
 /// `xs` to the nearest halves (ties to even) into `out`, which holds
 /// as many: eight at a time by the CPU (`fcvtn` on aarch64, F16C on
 /// x86_64), the rest by [`f32_to_f16`], which rounds alike. A half's
-/// own value comes back exact (a `halfvec` row); any other rounds (a
-/// `vector` row built with `precision = f16`).
+/// own value comes back exact (a `halfvec` row); any other rounds.
 pub(crate) fn f32_to_halves(
     xs: &[f32],
     out: &mut [FP16],

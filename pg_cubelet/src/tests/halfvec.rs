@@ -74,20 +74,6 @@ fn nearest_by(
     })
 }
 
-/// The `EXPLAIN` plan of the query `nearest_by` runs, on its path.
-fn nearest_plan(
-    table: &str,
-    column: &str,
-    op: &str,
-    of: i64,
-    k: usize,
-    exact: bool,
-) -> Vec<String> {
-    on_path(exact, || {
-        explain_lines(&nearest_sql(table, column, op, of, k))
-    })
-}
-
 /// `id`, `embedding vector(dim)` and `h halfvec(dim)` holding the
 /// same values, rounded to halves, plus a `tenant`. One `INSERT`: an
 /// `UPDATE` would leave old versions a `CREATE INDEX` in the same
@@ -340,4 +326,48 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
         assert_eq!(held, full, "{metric}");
         assert_eq!(streamed, filtered, "{metric}");
     }
+}
+
+/// The k-means sample holds a `vector`'s `f32`s and a `halfvec`'s
+/// halves: the smaller its rows, the more train in as much memory.
+#[pg_test]
+fn a_halfvec_build_trains_k_means_on_more_rows() {
+    install_am_opclasses();
+    let (rows, dim, lists) = (12_000, 64, 20);
+    unit_table("halfvec_sample_src", dim, rows);
+    run_sql(&format!(
+        r#"
+            CREATE TABLE halfvec_sample AS
+            SELECT embedding, embedding::HALFVEC({dim}) AS h
+            FROM halfvec_sample_src;
+
+            SET maintenance_work_mem = '1MB';
+        "#
+    ));
+    for (column, bytes) in
+        [("embedding vector_l2_ops", 4), ("h halfvec_l2_ops", 2)]
+    {
+        let (_, notices) = capture_notices(|| {
+            run_sql(&format!(
+                "CREATE INDEX halfvec_sample_idx ON halfvec_sample \
+                 USING cubelet ({column}) WITH (small_n_threshold = \
+                 100, seed = 5, n_lists = {lists})"
+            ))
+        });
+        run_sql("DROP INDEX halfvec_sample_idx");
+        let want = crate::engine::kmeans::sample_size(
+            rows,
+            lists,
+            dim,
+            bytes,
+            1 << 20,
+        );
+        assert!(want < rows, "{want}");
+        let said = format!("k-means trained on {want} rows, not");
+        assert!(
+            notices.iter().any(|n| n.contains(&said)),
+            "{column}, {want}: {notices:?}"
+        );
+    }
+    run_sql("RESET maintenance_work_mem");
 }

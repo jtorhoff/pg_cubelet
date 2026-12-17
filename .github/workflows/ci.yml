@@ -106,17 +106,8 @@ jobs:
       - if: matrix.arch == 'amd64'
         timeout-minutes: 10
         run: cargo run --release --manifest-path bench/vector/kernels/Cargo.toml --locked --bin kernels -- --quick
-      # The `unorm8` bin includes pg_cubelet's f8unit kernels: without --quick it checks the AVX2 encode
-      # against the scalar one on all 2^32 `f32` bit patterns. The grep fails the step if the scalar
-      # loop was dispatched instead, or patterns were skipped.
-      - if: matrix.arch == 'amd64'
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          cargo run --release --manifest-path bench/vector/kernels/Cargo.toml --locked --bin unorm8 | tee "$RUNNER_TEMP/unorm8.md"
-          grep -q 'dispatched path: AVX2 + FMA\. .* bit patterns (all)' "$RUNNER_TEMP/unorm8.md"
       - if: matrix.arch != 'amd64'
-        run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bin unorm8 --bin halfvec_read --bin distance --bin kmeans --bin block_scan --bin and_popcount -- -D warnings
+        run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bin halfvec_read --bin distance --bin kmeans --bin block_scan --bin and_popcount -- -D warnings
 
       # pg_cubelet/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
       # libpg_query 18.1.0 (built from its release tarball, checked against its sha256), which
@@ -187,7 +178,7 @@ jobs:
             lscpu | grep -E '^(Architecture|Model name|CPU\(s\))'
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: cargo build --release --locked --bin distance --bin block_scan --bin and_popcount --bin halfvec_read --bin unorm8 --bin kmeans
+      - run: cargo build --release --locked --bin distance --bin block_scan --bin and_popcount --bin halfvec_read --bin kmeans
       # A failed bench does not stop the others. kmeans is slow even with --quick: fewer rows, one list count.
       - name: Run the benches
         run: |
@@ -196,7 +187,7 @@ jobs:
           # Only whole outputs: a half-printed table would give wrong speedups.
           passed=$RUNNER_TEMP/passed.md
           : > "$passed"
-          for bench in distance block_scan and_popcount halfvec_read unorm8 'kmeans --rows 20000 --lists 317'; do
+          for bench in distance block_scan and_popcount halfvec_read 'kmeans --rows 20000 --lists 317'; do
             echo "::group::$bench"
             # shellcheck disable=SC2086 # the flags are words of their own
             if target/release/$bench --quick | tee "$RUNNER_TEMP/one.md"; then

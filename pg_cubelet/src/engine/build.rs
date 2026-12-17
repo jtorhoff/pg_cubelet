@@ -52,11 +52,12 @@ use super::{
     },
     buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
-    options::{CheckedRow, Options},
+    options::Options,
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rebuild::Rebuild,
     rotation::Rotation,
+    rows::Held,
     scan::ASSUMED_TOP_K,
     sorter::{Records, Values},
     source::{
@@ -398,29 +399,16 @@ fn test_sort_memory() -> Option<u64> {
     None
 }
 
-/// `row`'s entry, checked as every row a build reads: finite, and
-/// for a live row in the precision's range; `None` for a NULL
+/// `row`'s entry, its vector checked finite; `None` for a NULL
 /// vector.
 fn read_row(
     row: &IndexRow<'_>,
     alive: bool,
-    opts: &Options,
-    index: Index,
     filter: Option<FilterKind>,
 ) -> Option<(BatchRow, Vec<f32>)> {
     let vector = row.vector()?;
     reject_non_finite(&vector, row.tid());
     let tid = pgrx::itemptr::item_pointer_get_both(row.tid());
-    // A dead row is not refused: no scan returns it, and an older
-    // snapshot can keep it after the UPDATE a refusal asks for.
-    if alive {
-        opts.precision.check_row(
-            &vector,
-            CheckedRow::Stored(tid),
-            index,
-            None,
-        );
-    }
     let (fval, fnull) = match row.filter_value() {
         Some(value) => (value, false),
         None => (0, filter.is_some()),
@@ -689,7 +677,7 @@ pub(crate) unsafe fn build_index(
             }
         };
     let read = |row: &IndexRow<'_>, alive: bool| {
-        read_row(row, alive, opts, idx, filter_kind)
+        read_row(row, alive, filter_kind)
     };
     let mut phases = Phases::start();
 
@@ -851,7 +839,7 @@ pub(crate) unsafe fn build_index(
         } else {
             opts.n_lists
         };
-        let held_as = opts.precision.held(half);
+        let held_as = Held::native(half);
         let seen = count.live_seen as usize;
         let want = kmeans::sample_size(
             seen,
@@ -1218,7 +1206,6 @@ pub(crate) unsafe fn build_index(
             INVALID_BLOCK
         },
         inserted_since_build: 0,
-        precision: Some(opts.precision),
     };
     metapage::write(idx, &meta);
     if let Some(mut values) = values {

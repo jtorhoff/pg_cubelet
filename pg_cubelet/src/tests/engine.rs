@@ -498,6 +498,90 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     );
 }
 
+/// A crash resets an unlogged index to its init fork: an empty flat
+/// index without a list, which takes inserts and finds them. Here
+/// the init fork's metapage is copied over the main fork's, as the
+/// reset does.
+#[pg_test]
+fn an_unlogged_index_serves_after_a_reset() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE EXTENSION IF NOT EXISTS pageinspect;
+
+            CREATE UNLOGGED TABLE am_reset (
+                id BIGINT,
+                embedding VECTOR(4)
+            );
+
+            INSERT INTO am_reset
+            SELECT
+                g,
+                ARRAY[g, 1, 2, 3]::VECTOR
+            FROM GENERATE_SERIES(1, 20) AS g;
+
+            CREATE INDEX am_reset_idx ON am_reset USING cubelet (
+                embedding vector_l2_ops
+            ) WITH (small_n_threshold = 10);
+        "#,
+    );
+    assert!(!index_meta("am_reset_idx").is_flat);
+    let init = Spi::get_one::<Vec<u8>>(
+        "SELECT get_raw_page('am_reset_idx', 'init', 0)",
+    )
+    .expect("read the init fork")
+    .expect("an init fork");
+    // `pd_lower`: the payload's end, past the 24-byte header.
+    let end = usize::from(u16::from_ne_bytes([init[12], init[13]]));
+    {
+        let open = open_index_oid(am_format_oid("am_reset_idx"));
+        for (i, word) in
+            init[24..end].as_chunks::<4>().0.iter().enumerate()
+        {
+            crate::engine::metapage::test_write_u32(
+                open.index(),
+                i * 4,
+                u32::from_ne_bytes(*word),
+            );
+        }
+    }
+    run_sql("DELETE FROM am_reset");
+    let meta = index_meta("am_reset_idx");
+    assert!(meta.is_flat && meta.n_lists == 0);
+    run_sql("INSERT INTO am_reset VALUES (101, '[0, 1, 0, 0]')");
+    assert_eq!(
+        nearest_ids("am_reset", &[0.0, 1.0, 0.0, 0.0], 5, false),
+        [101]
+    );
+}
+
+/// The metapage's padding byte is ignored: an index with another
+/// value there scans and takes inserts as before.
+#[pg_test]
+fn a_nonzero_metapage_pad_is_ignored() {
+    install_am_opclasses();
+    stream_table("am_pad", 16, 600);
+    run_sql(
+        "CREATE INDEX am_pad_idx ON am_pad USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    let query = [9.0; 16];
+    let before = nearest_ids("am_pad", &query, 10, false);
+    {
+        let open = open_index_oid(am_format_oid("am_pad_idx"));
+        crate::engine::metapage::test_write_pad(open.index(), 0x32);
+    }
+    assert_eq!(nearest_ids("am_pad", &query, 10, false), before);
+    run_sql(
+        r#"
+            INSERT INTO am_pad (id, embedding)
+            VALUES
+                (9999, array_fill(9::REAL, ARRAY[16])::VECTOR(16));
+        "#,
+    );
+    assert_eq!(nearest_ids("am_pad", &query, 1, false), [9999]);
+}
+
 /// `engine::vacuum`: the sweep removes entries from the index's own
 /// pages, not just hides them behind heap visibility. Calls
 /// `bulk_delete` with a synthetic dead-TID predicate while the heap
@@ -1379,6 +1463,160 @@ fn too_few_live_rows_leave_the_index_uncalibrated() {
         calibration_state(&format!("{table}_idx")),
         (0, Some("too_few_live".to_string()))
     );
+}
+
+/// The NOTICE's hint quotes a schema and table that need it.
+#[pg_test]
+fn the_too_few_live_hint_quotes_names() {
+    install_am_opclasses();
+    run_sql("CREATE SCHEMA \"Dead Rows\"");
+    let dead = "\"Dead Rows\".\"Mostly\"";
+    unit_table(dead, 8, 400);
+    // 400 live of 1,200 versions: each update's old one is indexed.
+    for _ in 0..2 {
+        run_sql(&format!("UPDATE {dead} SET id = id + 1000000"));
+    }
+    let (_, reports) = capture_reports(|| {
+        run_sql(
+            r#"
+                CREATE INDEX mostly_idx ON "Dead Rows"."Mostly"
+                USING cubelet (embedding vector_l2_ops)
+                WITH (small_n_threshold = 100);
+            "#,
+        )
+    });
+    let notice = reports
+        .iter()
+        .find(|r| {
+            r.elevel == pg_sys::NOTICE as i32
+                && r.message.contains("not calibrated")
+        })
+        .expect("a NOTICE");
+    assert!(
+        notice.message.contains(
+            "400 of the table's 1200 rows are live, 500 needed"
+        ),
+        "{notice:?}"
+    );
+    assert!(
+        notice.hint.contains("VACUUM \"Dead Rows\".\"Mostly\";")
+            && notice
+                .hint
+                .contains("REINDEX INDEX \"Dead Rows\".mostly_idx"),
+        "{notice:?}"
+    );
+}
+
+/// In a background worker, whose NOTICEs no one sees, calibration's
+/// fallback, too few live rows, is a WARNING. The index records it,
+/// and the doctor warns of it.
+#[pg_test]
+fn calibration_fallbacks_are_warnings_in_a_worker() {
+    /// Puts the backend's type back, on an ERROR too.
+    struct Restore(pg_sys::BackendType::Type);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: a backend global, on this thread.
+            unsafe { pg_sys::MyBackendType = self.0 };
+        }
+    }
+    install_am_opclasses();
+    unit_table("worker_dead", 8, 400);
+    for _ in 0..2 {
+        run_sql("UPDATE worker_dead SET id = id + 1000000");
+    }
+    let table = "worker_dead";
+    // SAFETY: a backend global, on this thread.
+    let restore = Restore(unsafe { pg_sys::MyBackendType });
+    // SAFETY: as above.
+    unsafe {
+        pg_sys::MyBackendType = pg_sys::BackendType::B_BG_WORKER;
+    }
+    let (_, warnings) = capture_warnings(|| {
+        run_sql(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_cosine_ops) WITH (small_n_threshold \
+             = 100, seed = 5)"
+        ))
+    });
+    drop(restore);
+    assert!(
+        warnings.iter().any(|w| w.contains("not calibrated")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        fallback_of(&format!("{table}_idx")).as_deref(),
+        Some("too_few_live")
+    );
+    // The index left uncalibrated warns, until a rebuild that
+    // calibrates.
+    let (status, detail, hint) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(detail.ends_with(": public.worker_dead_idx"), "{detail}");
+    assert!(hint.is_some_and(|h| h.contains("VACUUM")));
+    // As `index_calibration`, only for who may read the table.
+    run_sql(
+        r#"
+            CREATE ROLE calib_stranger;
+
+            GRANT USAGE ON SCHEMA cubelet TO calib_stranger;
+        "#,
+    );
+    run_sql("SET ROLE calib_stranger");
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    run_sql("RESET ROLE");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(
+        detail.starts_with("not checked, no SELECT on the table: "),
+        "{detail}"
+    );
+    // No scan uses an invalid index, such as a leftover copy.
+    let set_valid = |valid: bool| {
+        run_sql(&format!(
+            r#"
+                UPDATE pg_index
+                SET
+                    indisvalid = {valid}
+                WHERE
+                    indexrelid = 'worker_dead_idx'::REGCLASS;
+            "#
+        ))
+    };
+    set_valid(false);
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "ok", "{detail}");
+    set_valid(true);
+    // 200 more live rows: 600 of them.
+    run_sql(
+        r#"
+            INSERT INTO worker_dead
+            SELECT
+                id + 2000000,
+                embedding
+            FROM worker_dead
+            LIMIT 200;
+
+            REINDEX INDEX worker_dead_idx;
+        "#,
+    );
+    assert_eq!(fallback_of("worker_dead_idx"), None);
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "calibration");
+    assert_eq!(status, "ok", "{detail}");
+}
+
+/// `calib_fallback` of `cubelet.index_calibration(index)`.
+fn fallback_of(index: &str) -> Option<String> {
+    Spi::get_one(&format!(
+        r#"
+            SELECT calib_fallback
+            FROM cubelet.index_calibration('{index}');
+        "#
+    ))
+    .expect("index_calibration")
 }
 
 /// Dead rows are indexed, and the index calibrated without a NOTICE

@@ -5,14 +5,6 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
-- **`precision` reloption.** `WITH (precision = f16)` or `f8unit` holds the build's k-means sample as halves
-  or one byte a component (an 8-bit UNORM over [-1, 1], for normalized vectors), so a small
-  `maintenance_work_mem` trains on more rows. The codes, the rescore and calibration read the table's exact
-  vectors. At the build and at inserts `f8unit` refuses a row that is not a unit vector, and `f16` a
-  component past ±65504 (22003); a dead version the build still indexes is taken as it is. Inserts are
-  checked against the stricter of the built precision and the current reloption, so a pending `REINDEX` meets
-  no row inserted since that it would refuse. The metapage records the precision (an unknown byte is a
-  corrupt index), and `cubelet.index_calibration` shows it in a new `build_precision` column.
 - **A clustered build of 500 rows or more, fewer than 500 of them live, says it did not calibrate**, in a
   NOTICE (a WARNING from the `auto_maintain` worker): `not calibrated: N of the table's M rows are live`, with
   the VACUUM and REINDEX that calibrate. A concurrent build that finds fewer than 50 of its sample rows still
@@ -21,11 +13,11 @@ pg_pinecone's history.
   deleted, not yet vacuumed) stay indexed; calibration ranks them as candidates, as a scan does, but never as
   queries or true neighbours.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
-  k-means' assignment and the `f16` (`halfvec` rows and `precision = f16`) and `f8unit` conversions, and on
-  x86_64 the CPU features the build assumes and those the paths check at runtime. It warns when a path fails
-  its first-use check against the scalar one (naming the path), when the CPU or VM lacks a path's features
-  (named for each path), or when a path takes the scalar code with its features present. A backend logs
-  each rejected path once, at an index scan, IVF build or insert (a conversion's once the conversion has run).
+  k-means' assignment and the `f16` conversion (`halfvec` rows), and on x86_64 the CPU features the build
+  assumes and those the paths check at runtime. It warns when a path fails its first-use check against the
+  scalar one (naming the path), when the CPU or VM lacks a path's features (named for each path), or when a
+  path takes the scalar code with its features present. A backend logs each rejected path once, at an index
+  scan, IVF build or insert (the conversion's once it has run).
 - **Cosine scans rank their lists faster.** The query is scored against four centroids at a time, with each
   centroid's norm kept in the backend's cache (4 bytes a list) instead of recomputed per query. No reindex.
   On x86_64 a list at a NaN distance (a centroid or query so large its square overflows) is now probed last,

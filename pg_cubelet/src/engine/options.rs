@@ -11,8 +11,6 @@ use std::sync::OnceLock;
 use pgrx::prelude::*;
 
 use super::buffer::Index;
-use super::rebuild::Rebuild;
-use super::rows::Held;
 
 /// The parsed, defaulted reloptions every build and scan reads, via
 /// [`effective`].
@@ -35,386 +33,7 @@ pub(crate) struct Options {
     /// calibrate on instead of table rows
     /// (`crate::calibration_queries`); `None` when not set.
     pub(crate) calibration_queries: Option<String>,
-    /// What the build holds its k-means sample as.
-    pub(crate) precision: Precision,
 }
-
-/// `precision`: what a build holds its k-means sample as (4, 2 or 1
-/// bytes a component), so a smaller `maintenance_work_mem` trains on
-/// more rows. The codes, calibration's truth, the rescore and
-/// inserts read the table's own values; only the centroids' accuracy
-/// is traded.
-///
-/// Ordered by strictness: each holds a subset of the rows the one
-/// before it holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Precision {
-    /// The column's own: `f32`s, a `halfvec`'s halves.
-    F32,
-    /// Halves, rounded to nearest.
-    F16,
-    /// One byte a component, an 8-bit UNORM over [-1, 1]
-    /// ([`FP8Unit`](super::rows::FP8Unit)): unit vectors only, others
-    /// refused.
-    F8Unit,
-}
-
-/// The row [`Precision::check_row`] refuses.
-#[derive(Clone, Copy)]
-pub(crate) enum CheckedRow {
-    /// A statement's: it is not stored if refused. Also one REPACK
-    /// replays into its copy ([`Index::is_repack_copy`]), whose
-    /// statement has committed.
-    Inserted,
-    /// One a build found in the table, at this heap tuple: in its
-    /// scan, or after it for a concurrent build.
-    Stored((pg_sys::BlockNumber, pg_sys::OffsetNumber)),
-}
-
-impl Precision {
-    /// The next one that holds more, `None` for `f32`.
-    pub(crate) fn wider(self) -> Option<Precision> {
-        match self {
-            Precision::F32 => None,
-            Precision::F16 => Some(Precision::F32),
-            Precision::F8Unit => Some(Precision::F16),
-        }
-    }
-
-    /// The metapage's byte for it, a magic tag that reads as its
-    /// width in hex.
-    pub(crate) fn tag(self) -> u8 {
-        match self {
-            Precision::F32 => 0x32,
-            Precision::F16 => 0x16,
-            Precision::F8Unit => 0x08,
-        }
-    }
-
-    /// `None` for a byte no build of this version writes.
-    pub(crate) fn from_tag(tag: u8) -> Option<Precision> {
-        Self::ALL.into_iter().find(|p| p.tag() == tag)
-    }
-
-    pub(crate) const ALL: [Precision; 3] =
-        [Precision::F32, Precision::F16, Precision::F8Unit];
-
-    /// The option's value, as `CREATE INDEX .. WITH (precision = ..)`
-    /// spells it ([`Display`](std::fmt::Display) writes it).
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Precision::F32 => "f32",
-            Precision::F16 => "f16",
-            Precision::F8Unit => "f8unit",
-        }
-    }
-
-    /// What a build holds a k-means sample row as (`half`: of a
-    /// `halfvec` column).
-    pub(crate) fn held(
-        self,
-        half: bool,
-    ) -> Held {
-        match self {
-            Precision::F32 => Held::native(half),
-            Precision::F16 => Held::FP16,
-            Precision::F8Unit => Held::FP8Unit,
-        }
-    }
-
-    /// The largest component magnitude it holds, `None` for any:
-    /// f8unit's 1 (and the rounding a unit vector's `x / |x|` can
-    /// leave), f16's 65504 (past it a half is infinite).
-    fn bound(self) -> Option<f32> {
-        match self {
-            Precision::F32 => None,
-            Precision::F16 => Some(65504.0),
-            Precision::F8Unit => Some(1.0 + 1e-5),
-        }
-    }
-
-    /// Raises 22003 for `vector` (`row`'s) if a component is past
-    /// what this precision holds, or for f8unit if it is no unit
-    /// vector (its norm off 1 by more than [`F8_NORM_SLACK`]: a short
-    /// row would round to a few codes, a long one can pass ±1). Such
-    /// a row is refused, not clipped or made infinite, at the build
-    /// and at an insert alike (a rebuild would refuse the row then).
-    /// The HINT ends with the SQL that widens `index` ([`widen`]);
-    /// with `pending`, a wider reloption the index was not yet
-    /// rebuilt with (and that holds the row), the `REINDEX` that
-    /// applies it.
-    pub(crate) fn check_row(
-        self,
-        vector: &[f32],
-        row: CheckedRow,
-        index: Index,
-        pending: Option<Precision>,
-    ) {
-        let Some(bound) = self.bound() else {
-            return;
-        };
-        let at = vector.iter().position(|x| x.abs() > bound);
-        let norm = (self == Precision::F8Unit)
-            .then(|| {
-                vector
-                    .iter()
-                    .map(|&x| f64::from(x) * f64::from(x))
-                    .sum::<f64>()
-                    .sqrt()
-            })
-            .filter(|n| (n - 1.0).abs() > F8_NORM_SLACK);
-        if at.is_none() && norm.is_none() {
-            return;
-        }
-        let Some(wider) = self.wider() else {
-            return;
-        };
-        let range = match self {
-            Precision::F8Unit => "[-1, 1]",
-            _ => "+-65504",
-        };
-        let stored = "store normalized vectors (UPDATE .. SET .. = \
-                      l2_normalize(..)), or ";
-        let (what, normalize) = match row {
-            // REPACK's replay: the statement has committed, and this
-            // tuple goes with the transient table.
-            CheckedRow::Inserted if index.is_repack_copy() => (
-                "a vector written during the REPACK".to_string(),
-                stored,
-            ),
-            CheckedRow::Inserted => (
-                "the inserted vector".to_string(),
-                "write l2_normalize(..) of the vector instead, or ",
-            ),
-            CheckedRow::Stored((block, offset)) => (
-                format!(
-                    "the vector at heap tuple ({block},{offset})"
-                ),
-                stored,
-            ),
-        };
-        let normalize = if self == Precision::F8Unit {
-            normalize
-        } else {
-            ""
-        };
-        let problem = match at {
-            Some(at) => format!(
-                "component {} = {}, outside the {range}",
-                at + 1,
-                vector[at]
-            ),
-            None => format!(
-                "norm {:.6}, not the unit length",
-                norm.unwrap_or_default()
-            ),
-        };
-        let (built, remedy) = match pending {
-            Some(set) => (
-                format!(
-                    ", as built (precision = {set} applies at the \
-                     next rebuild)"
-                ),
-                as_set(index, row),
-            ),
-            None => (String::new(), widen(index, wider, row)),
-        };
-        crate::errors::out_of_range(format!(
-            "pg_cubelet: {what} has {problem} that precision = \
-             {self} holds{built}"
-        ))
-        .hint(format!("{normalize}{remedy}"))
-        .raise();
-    }
-}
-
-/// The SQL that lifts the precision `index` was built with, once
-/// the reloption no longer asks for it: its REINDEX, or for an
-/// insert a leftover copy refuses, the copy's DROP.
-fn as_set(
-    index: Index,
-    row: CheckedRow,
-) -> String {
-    let rebuild = Rebuild::of(index);
-    match (row, rebuild.drop_copy()) {
-        (CheckedRow::Inserted, Some(drop)) => {
-            format!("{drop}, then the insert again")
-        }
-        _ => rebuild.reindex(),
-    }
-}
-
-/// The SQL that gives `index` precision `wider`. An index created
-/// in this (sub)transaction goes with the error: a `CREATE INDEX`'s
-/// is created again with it. One whose table also got new storage
-/// here may instead be an `ALTER TABLE`'s rebuild, which a TRUNCATE
-/// looks like: that one is altered before the `ALTER TABLE` runs
-/// again, and the hint names both. A partition's came with the
-/// `CREATE INDEX` on the partitioned table, or an `ATTACH PARTITION`,
-/// which takes an index the partition already has. A leftover
-/// `REINDEX CONCURRENTLY` copy that refuses an insert is dropped: if
-/// its index refuses the row too, that one's hint widens it. Any
-/// other is altered and rebuilt ([`Rebuild`]).
-fn widen(
-    index: Index,
-    wider: Precision,
-    row: CheckedRow,
-) -> String {
-    // REPACK's copy is new too, but no CREATE INDEX made it.
-    if index.is_repack_copy() || !index.created_in_this_subxact() {
-        let rebuild = Rebuild::of(index);
-        return match (row, rebuild.drop_copy()) {
-            (CheckedRow::Inserted, Some(drop)) => {
-                format!("{drop}, then the insert again")
-            }
-            _ => rebuild.retry_at_precision(wider),
-        };
-    }
-    let create = with_precision(&index.definition(), wider)
-        .unwrap_or_else(|| {
-            format!(
-                "the CREATE INDEX again, WITH (precision = {wider})"
-            )
-        });
-    if index.is_partition() {
-        let hint = format!(
-            "the CREATE INDEX on the partitioned table again, WITH \
-             (precision = {wider}); or, if an ATTACH PARTITION \
-             built it: {create}, then the ATTACH PARTITION again"
-        );
-        if !index.table_rewritten_in_this_subxact() {
-            return hint;
-        }
-        // An ALTER TABLE's rebuild takes the partitioned index's
-        // options, which no ALTER INDEX changes.
-        return format!(
-            "{hint}; or, if an ALTER TABLE rebuilt it: DROP INDEX \
-             the partitioned table's index, run the ALTER TABLE, \
-             then the CREATE INDEX again, WITH (precision = {wider})"
-        );
-    }
-    if index.table_rewritten_in_this_subxact() {
-        return format!(
-            "{create}; or, if an ALTER TABLE rebuilt it: ALTER INDEX \
-             {} SET (precision = {wider}), then the ALTER TABLE \
-             again",
-            crate::errors::index_sql_name(index)
-        );
-    }
-    create
-}
-
-/// `def`, a `pg_get_indexdef`, with its precision option set to
-/// `wider`: the option is in the one `WITH (..)` before any `WHERE`,
-/// its name quoted (a keyword) or not. Without one (reset since the
-/// build), it is added there, or in a `WITH (..)` of its own before
-/// any `TABLESPACE` or `WHERE`. Text inside quotes (names, values)
-/// is never taken for either; `None` if the shape is not that.
-fn with_precision(
-    def: &str,
-    wider: Precision,
-) -> Option<String> {
-    let bare = outside_quotes(def);
-    let find = |pat: &str, from: usize, to: usize| {
-        def[from..to]
-            .match_indices(pat)
-            .map(|(at, _)| from + at)
-            .filter(|&at| bare[at..at + pat.len()].iter().all(|&b| b))
-            .collect::<Vec<usize>>()
-    };
-    let head = find(" WHERE ", 0, def.len())
-        .first()
-        .copied()
-        .unwrap_or(def.len());
-    let option = format!("\"precision\"={wider}");
-    let with = match find(" WITH (", 0, head)[..] {
-        [] => {
-            let at = find(" TABLESPACE ", 0, head)
-                .first()
-                .copied()
-                .unwrap_or(head);
-            return Some(format!(
-                "{} WITH ({option}){}",
-                &def[..at],
-                &def[at..]
-            ));
-        }
-        [with] => with,
-        _ => return None,
-    };
-    let options = with + " WITH (".len();
-    let close = *find(")", options, head).first()?;
-    let starts: Vec<usize> = std::iter::once(options)
-        .chain(
-            find(", ", options, close).into_iter().map(|at| at + 2),
-        )
-        .collect();
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .map(|&at| at - 2)
-        .chain(std::iter::once(close))
-        .collect();
-    for (&at, &end) in starts.iter().zip(&ends) {
-        for name in ["\"precision\"=", "precision="] {
-            if def[at..end].starts_with(name) {
-                let value = at + name.len();
-                return Some(format!(
-                    "{}{wider}{}",
-                    &def[..value],
-                    &def[end..]
-                ));
-            }
-        }
-    }
-    Some(format!("{}{option}, {}", &def[..options], &def[options..]))
-}
-
-/// Per byte of `def`, whether it is outside `"..."` and `'...'`
-/// (a doubled quote inside one escapes it); the quotes are inside.
-fn outside_quotes(def: &str) -> Vec<bool> {
-    let bytes = def.as_bytes();
-    let mut out = vec![true; bytes.len()];
-    let mut i = 0;
-    while i < bytes.len() {
-        let q = bytes[i];
-        if q != b'"' && q != b'\'' {
-            i += 1;
-            continue;
-        }
-        out[i] = false;
-        i += 1;
-        while i < bytes.len() {
-            out[i] = false;
-            if bytes[i] == q {
-                if bytes.get(i + 1) == Some(&q) {
-                    out[i + 1] = false;
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                break;
-            }
-            i += 1;
-        }
-    }
-    out
-}
-
-/// The option's value, as `CREATE INDEX .. WITH (precision = ..)`
-/// spells it.
-impl std::fmt::Display for Precision {
-    fn fmt(
-        &self,
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-/// How far from 1 an f8unit row's norm may be: `f32` rounding of `x /
-/// |x|` leaves far less.
-const F8_NORM_SLACK: f64 = 1e-3;
 
 /// `build_reloptions`'s wire struct: `repr(C)`, `vl_len_` first, as
 /// `rd_options` requires. `calibration_queries`, the one text option,
@@ -429,8 +48,6 @@ struct PgCubeletOptionsRaw {
     small_n_threshold: i32,
     seed: i32,
     calibration_queries: i32,
-    /// [`Precision::tag`], the enum option's value.
-    precision: i32,
     target_recall: f64,
 }
 
@@ -545,45 +162,6 @@ pub(crate) fn init() {
                 .as_ptr(),
             std::ptr::null(),
             Some(validate_calibration_queries),
-            pg_sys::AccessExclusiveLock as i32,
-        );
-
-        // `add_enum_reloption` keeps the members, names and detail:
-        // leaked, built once at preload.
-        let leaked = |text: String| {
-            std::ffi::CString::new(text)
-                .expect("no NUL in a precision name")
-                .into_raw()
-                .cast_const()
-        };
-        let precisions: &'static mut [pg_sys::relopt_enum_elt_def] =
-            Precision::ALL
-                .map(|p| pg_sys::relopt_enum_elt_def {
-                    string_val: leaked(p.to_string()),
-                    symbol_val: i32::from(p.tag()),
-                })
-                .into_iter()
-                // The list ends at a null name.
-                .chain([pg_sys::relopt_enum_elt_def {
-                    string_val: std::ptr::null(),
-                    symbol_val: 0,
-                }])
-                .collect::<Vec<_>>()
-                .leak();
-        let names: Vec<String> =
-            Precision::ALL.map(|p| format!("\"{p}\"")).to_vec();
-        let detail =
-            leaked(format!("Valid values are {}.", names.join(", ")));
-        pg_sys::add_enum_reloption(
-            kind,
-            c"precision".as_ptr(),
-            c"What the build holds its k-means sample as: f32 (the \
-              column's own), f16 or f8unit (unit vectors only); read \
-              at the next CREATE INDEX or REINDEX."
-                .as_ptr(),
-            precisions.as_mut_ptr(),
-            i32::from(Precision::F32.tag()),
-            detail,
             pg_sys::AccessExclusiveLock as i32,
         );
 
@@ -710,14 +288,6 @@ pub(crate) unsafe fn amoptions(
             ) as i32,
         },
         pg_sys::relopt_parse_elt {
-            optname: c"precision".as_ptr(),
-            opttype: pg_sys::relopt_type::RELOPT_TYPE_ENUM,
-            offset: std::mem::offset_of!(
-                PgCubeletOptionsRaw,
-                precision
-            ) as i32,
-        },
-        pg_sys::relopt_parse_elt {
             optname: c"target_recall".as_ptr(),
             opttype: pg_sys::relopt_type::RELOPT_TYPE_REAL,
             offset: std::mem::offset_of!(
@@ -745,26 +315,6 @@ pub(crate) unsafe fn amoptions(
     }
 }
 
-/// `index`'s `precision` reloption alone, for the insert path:
-/// [`effective`] copies `calibration_queries` too.
-pub(crate) fn precision(index: Index) -> Precision {
-    let rel = pg_sys::Relation::from(index);
-    // SAFETY: an open relation (`Index`); `rd_options` is null or the
-    // struct `amoptions` built.
-    let raw = unsafe {
-        let ptr = (*rel).rd_options as *const PgCubeletOptionsRaw;
-        if ptr.is_null() {
-            return Precision::F32;
-        }
-        std::ptr::read_unaligned(ptr).precision
-    };
-    // Postgres allows only the members' values.
-    Precision::from_tag(raw as u8).unwrap_or_else(|| {
-        // internal
-        error!("pg_cubelet: unknown precision reloption value {raw}")
-    })
-}
-
 /// Reads `index`'s parsed reloptions (`rd_options`) into an
 /// [`Options`]; defaults if it is null, which the relcache, not this
 /// module, guarantees against.
@@ -782,7 +332,6 @@ pub(crate) fn effective(index: Index) -> Options {
                 seed: DEFAULT_SEED as u32,
                 target_recall: DEFAULT_TARGET_RECALL,
                 calibration_queries: None,
-                precision: Precision::F32,
             };
         }
         let raw = std::ptr::read_unaligned(ptr);
@@ -796,7 +345,6 @@ pub(crate) fn effective(index: Index) -> Options {
                 ptr.cast(),
                 raw.calibration_queries,
             ),
-            precision: precision(index),
         }
     }
 }
@@ -805,107 +353,6 @@ pub(crate) fn effective(index: Index) -> Options {
 mod tests {
     use super::*;
     use crate::engine::scan::ASSUMED_TOP_K;
-
-    /// The option is found quoted or not, first, between or last,
-    /// with a quoted value, and before a `WHERE` or tablespace;
-    /// without one (reset since the build) it is added, to the
-    /// options or in a `WITH` of its own. Quoted names and values
-    /// that look like the structure are left alone.
-    #[test]
-    fn with_precision_sets_the_option_alone() {
-        let head = "CREATE INDEX i ON public.t USING cubelet (v \
-                    public.vector_l2_ops)";
-        for (rest, want) in [
-            (
-                " WITH (\"precision\"=f8unit)",
-                " WITH (\"precision\"=f16)",
-            ),
-            (" WITH (precision=f8unit)", " WITH (precision=f16)"),
-            (
-                " WITH (seed='5', \"precision\"='F8Unit', \
-                 small_n_threshold='10')",
-                " WITH (seed='5', \"precision\"=f16, \
-                 small_n_threshold='10')",
-            ),
-            (
-                " WITH (seed='5', \"precision\"=f8unit) TABLESPACE x",
-                " WITH (seed='5', \"precision\"=f16) TABLESPACE x",
-            ),
-            (
-                " WITH (\"precision\"=f8unit) WHERE (n = ' WITH (')",
-                " WITH (\"precision\"=f16) WHERE (n = ' WITH (')",
-            ),
-            (
-                " WITH (seed='5', x_precision=1)",
-                " WITH (\"precision\"=f16, seed='5', x_precision=1)",
-            ),
-            ("", " WITH (\"precision\"=f16)"),
-            (
-                " TABLESPACE x WHERE (n)",
-                " WITH (\"precision\"=f16) TABLESPACE x WHERE (n)",
-            ),
-            (
-                " WITH (calibration_queries='a, precision=b', \
-                 \"precision\"=f8unit)",
-                " WITH (calibration_queries='a, precision=b', \
-                 \"precision\"=f16)",
-            ),
-            (
-                " WITH (calibration_queries='it''s, \
-                 \"precision\"=x')",
-                " WITH (\"precision\"=f16, \
-                 calibration_queries='it''s, \"precision\"=x')",
-            ),
-        ] {
-            assert_eq!(
-                with_precision(
-                    &format!("{head}{rest}"),
-                    Precision::F16
-                ),
-                Some(format!("{head}{want}")),
-                "{rest}"
-            );
-        }
-        // Names that look like the structure.
-        for (def, want) in [
-            (
-                "CREATE INDEX \"i WHERE x\" ON public.t USING \
-                 cubelet (v public.vector_l2_ops) WITH \
-                 (\"precision\"=f8unit)",
-                "CREATE INDEX \"i WHERE x\" ON public.t USING \
-                 cubelet (v public.vector_l2_ops) WITH \
-                 (\"precision\"=f16)",
-            ),
-            (
-                "CREATE INDEX i ON public.\"t WITH (a\" USING \
-                 cubelet (v public.vector_l2_ops)",
-                "CREATE INDEX i ON public.\"t WITH (a\" USING \
-                 cubelet (v public.vector_l2_ops) WITH \
-                 (\"precision\"=f16)",
-            ),
-            (
-                "CREATE INDEX \"a \"\" TABLESPACE b\" ON public.t \
-                 USING cubelet (v public.vector_l2_ops)",
-                "CREATE INDEX \"a \"\" TABLESPACE b\" ON public.t \
-                 USING cubelet (v public.vector_l2_ops) WITH \
-                 (\"precision\"=f16)",
-            ),
-        ] {
-            assert_eq!(
-                with_precision(def, Precision::F16).as_deref(),
-                Some(want),
-                "{def}"
-            );
-        }
-        // Two option lists: not a definition this reads.
-        assert_eq!(
-            with_precision(
-                &format!("{head} WITH (a=1) WITH (b=2)"),
-                Precision::F16
-            ),
-            None
-        );
-    }
 
     #[test]
     fn fallback_probe_count_is_ceil_4_sqrt_n_lists() {
@@ -947,18 +394,6 @@ mod tests {
     #[test]
     fn the_pool_is_calibrated_unless_the_reloption_is_set() {
         assert_eq!(DEFAULT_RESCORE_MULTIPLIER, 0);
-    }
-
-    /// Every precision's tag reads back as it; 0 (from before the
-    /// option, see `metapage::precision_of`) and any other byte are
-    /// none.
-    #[test]
-    fn precision_tags_round_trip() {
-        for p in Precision::ALL {
-            assert_eq!(Precision::from_tag(p.tag()), Some(p));
-        }
-        assert_eq!(Precision::from_tag(0), None);
-        assert_eq!(Precision::from_tag(0x64), None);
     }
 
     #[test]

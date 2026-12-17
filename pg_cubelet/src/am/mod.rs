@@ -142,7 +142,7 @@ unsafe extern "C-unwind" fn ambuild(
                 &opts,
                 checked.filter,
             );
-        // The build may have run a conversion's first check.
+        // The build may have run the f16 conversion's first check.
         crate::engine::scan::report_rejected_paths();
         let res =
             pg_sys::palloc0(size_of::<pg_sys::IndexBuildResult>())
@@ -210,7 +210,7 @@ unsafe extern "C-unwind" fn aminsert(
     heap: pg_sys::Relation,
     _check_unique: pg_sys::IndexUniqueCheck::Type,
     _index_unchanged: bool,
-    index_info: *mut pg_sys::IndexInfo,
+    _index_info: *mut pg_sys::IndexInfo,
 ) -> bool {
     // SAFETY: Postgres hands `aminsert` the open index and one value
     // and null flag per index column, of the columns' types.
@@ -271,11 +271,9 @@ unsafe extern "C-unwind" fn aminsert(
             idx,
             decode,
             pgrx::itemptr::item_pointer_get_both(*heap_tid),
-            // Set by `validate_index` alone among the inserters.
-            index_info.as_ref().is_some_and(|i| i.ii_Concurrent),
             &meta,
         );
-        // The insert may have run a conversion's first check.
+        // The insert may have run the f16 conversion's first check.
         crate::engine::scan::report_rejected_paths();
         false
     }

@@ -61,8 +61,6 @@ shorthand! {
     /// 22000: vector content (non-finite component, dimension
     /// mismatch).
     bad_data => ERRCODE_DATA_EXCEPTION,
-    /// 22003: a component outside what `precision` holds.
-    out_of_range => ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
     /// 55000: indexed, but in the wrong state.
     wrong_state => ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
     /// 0A000: a combination pg_cubelet refuses by design.
@@ -87,11 +85,6 @@ pub(crate) fn reindex_command(
     name: &str,
 ) -> String {
     format!("REINDEX INDEX {}", qualified(schema, name))
-}
-
-/// `index`'s name for SQL, qualified unless the schema is gone.
-pub(crate) fn index_sql_name(index: Index) -> String {
-    qualified(index.schema().as_deref(), &index.name())
 }
 
 /// `name`, qualified by `schema` if given, quoted for SQL.
