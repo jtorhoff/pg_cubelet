@@ -65,6 +65,9 @@ pub(crate) struct StaleRebuilds {
     child: Child,
     /// A WARNING for a missing slot went out since the last spawn.
     no_slot_warned: bool,
+    /// A LOG that the cap holds a rebuild back went out since the
+    /// last spawn.
+    cap_logged: bool,
 }
 
 impl StaleRebuilds {
@@ -73,6 +76,7 @@ impl StaleRebuilds {
             backoff: StaleBackoff::new(),
             child: Child::Idle,
             no_slot_warned: false,
+            cap_logged: false,
         }
     }
 
@@ -169,14 +173,24 @@ impl StaleRebuilds {
         let Some(due) = found.next else {
             return found.pending;
         };
-        let (total, here) = rebuild_backends();
+        let (counted, here) = rebuild_backends();
         // A child whose worker died still runs here.
         if here {
             return found.pending.max(1);
         }
-        // Its turn comes once another database's child ends.
-        if total < MAX_REBUILD_WORKERS.get() {
+        let cap = MAX_REBUILD_WORKERS.get();
+        if counted < cap {
+            self.cap_logged = false;
             self.spawn(&due);
+        } else if !self.cap_logged {
+            // Its turn comes once another database's child ends.
+            self.cap_logged = true;
+            log!(
+                "pg_cubelet: the rebuild of the stale index {} waits \
+                 its turn: {counted} run, \
+                 cubelet.max_rebuild_workers is {cap}",
+                due.qualified()
+            );
         }
 
         found.pending
@@ -218,13 +232,14 @@ impl StaleRebuilds {
             Err(()) if !self.no_slot_warned => {
                 self.no_slot_warned = true;
                 warning!(
-                    "pg_cubelet: no background worker slot for the \
-                     rebuild of the stale index {}; the next round \
-                     retries; other extensions' workers or parallel \
-                     queries hold the slots \
-                     cubelet.max_rebuild_workers reserves: raise \
+                    "pg_cubelet: no free background worker slot for \
+                     the rebuild of the stale index {}, though the \
+                     launcher keeps {} free \
+                     (cubelet.max_rebuild_workers): other processes \
+                     use them; the next round retries; raise \
                      max_worker_processes (runbook: Upgrading)",
-                    due.qualified()
+                    due.qualified(),
+                    MAX_REBUILD_WORKERS.get()
                 );
             }
             Err(()) => {}
@@ -252,24 +267,37 @@ impl StaleRebuilds {
     }
 }
 
-/// The rebuild backends across the cluster, and whether one runs in
-/// this database. Call it in a transaction.
+/// The other rebuild backends: how many count against
+/// `cubelet.max_rebuild_workers`, and whether one runs in this
+/// database. One that has waited on a lock for [`WAIT_WARN`] counts
+/// no more: an open transaction in one database must not hold up
+/// the others'. Call it in a transaction.
 fn rebuild_backends() -> (i32, bool) {
     Spi::connect(|client| {
         let row = client
             .select(
                 r#"
                     SELECT
-                        COUNT(*)::INTEGER AS total,
+                        (
+                            COUNT(*) FILTER (
+                                WHERE
+                                    a.wait_event_type
+                                    IS DISTINCT FROM 'Lock'
+                                    OR a.query_start
+                                    > pg_catalog.now() - $3::INTERVAL
+                            )
+                        )::INTEGER AS counted,
                         COALESCE(BOOL_OR(a.datid = $2), FALSE) AS here
                     FROM pg_catalog.pg_stat_activity AS a
                     WHERE
                         a.backend_type = $1
+                        AND a.pid <> pg_catalog.pg_backend_pid()
                 "#,
                 None,
                 &[
                     REBUILD_BACKEND.into(),
                     crate::pg::current_database().into(),
+                    format!("{} seconds", WAIT_WARN.as_secs()).into(),
                 ],
             )
             .expect("pg_cubelet: counting the rebuilds failed")
@@ -288,15 +316,51 @@ fn rebuild_backends() -> (i32, bool) {
 }
 
 /// Whether the launcher may start one more database's worker while
-/// `tracked` run: it keeps `reserve` (`cubelet.max_rebuild_workers`)
-/// of `max` (`max_worker_processes`) slots for stale rebuilds, and
-/// one is its own.
+/// `in_use` of `max` (`max_worker_processes`) slots are taken by
+/// other background workers: it keeps `reserve`
+/// (`cubelet.max_rebuild_workers`) of them for stale rebuilds.
 pub(crate) fn room_for_worker(
-    tracked: usize,
+    in_use: i64,
     reserve: i32,
     max: i32,
 ) -> bool {
-    (tracked as i64) + 1 + i64::from(reserve) < i64::from(max)
+    in_use + 1 + i64::from(reserve) <= i64::from(max)
+}
+
+/// The `max_worker_processes` slots in use but by stale rebuilds:
+/// every background worker `pg_stat_activity` shows (the launcher,
+/// the databases' workers, parallel workers, other extensions'),
+/// told apart from the processes that take no slot by their
+/// `backend_type`. Call it in a transaction.
+pub(crate) fn background_workers_in_use() -> i64 {
+    Spi::get_one_with_args::<i64>(
+        r#"
+            SELECT COUNT(*)
+            FROM pg_catalog.pg_stat_activity AS a
+            WHERE
+                a.backend_type NOT IN (
+                    'archiver',
+                    'autovacuum launcher',
+                    'autovacuum worker',
+                    'background writer',
+                    'checkpointer',
+                    'client backend',
+                    'dead-end client backend',
+                    'io worker',
+                    'slotsync worker',
+                    'standalone backend',
+                    'startup',
+                    'walreceiver',
+                    'walsender',
+                    'walsummarizer',
+                    'walwriter',
+                    $1
+                )
+        "#,
+        &[REBUILD_BACKEND.into()],
+    )
+    .expect("pg_cubelet: counting background workers failed")
+    .unwrap_or(0)
 }
 
 impl InFlight {
@@ -428,30 +492,6 @@ impl WaitWatch {
     }
 }
 
-/// Whether another rebuild backend runs in this database: two
-/// children starting at once both give way. Call it in a
-/// transaction.
-fn another_rebuild_here() -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_stat_activity AS a
-                WHERE
-                    a.backend_type = $1
-                    AND a.datid = $2
-                    AND a.pid <> pg_catalog.pg_backend_pid()
-            )
-        "#,
-        &[
-            REBUILD_BACKEND.into(),
-            crate::pg::current_database().into(),
-        ],
-    )
-    .expect("pg_cubelet: looking for another rebuild failed")
-    .expect("pg_cubelet: EXISTS unexpectedly NULL")
-}
-
 /// The child: in database `arg`, rebuilds the index whose oid its
 /// `bgw_extra` holds, then exits. A SIGTERM ends it at its next
 /// interrupt check, as a client backend's. Each early exit says
@@ -488,11 +528,24 @@ pub extern "C-unwind" fn pg_cubelet_rebuild_main(arg: pg_sys::Datum) {
                     "the extension is {installed}, this library \
                      {compiled}"
                 )),
-                Some(_) if another_rebuild_here() => Some(
-                    "another rebuild runs in this database"
-                        .to_string(),
-                ),
-                Some(_) => None,
+                Some(_) => {
+                    // Two children starting at once both give way.
+                    let (counted, here) = rebuild_backends();
+                    let cap = MAX_REBUILD_WORKERS.get();
+                    if here {
+                        Some(
+                            "another rebuild runs in this database"
+                                .to_string(),
+                        )
+                    } else if counted >= cap {
+                        Some(format!(
+                            "{counted} other rebuilds run, \
+                             cubelet.max_rebuild_workers is {cap}"
+                        ))
+                    } else {
+                        None
+                    }
+                }
             }
         }));
     match blocked {
@@ -528,10 +581,14 @@ mod tests {
 
     #[test]
     fn the_launcher_keeps_the_rebuild_slots_free() {
-        // 8 slots: its own, 1 reserved, so 6 databases' workers.
-        assert!(room_for_worker(5, 1, 8));
-        assert!(!room_for_worker(6, 1, 8));
-        assert!(!room_for_worker(4, 3, 8));
-        assert!(!room_for_worker(0, 64, 8), "no overflow");
+        // 8 slots, 1 kept: a 7th worker only while 6 run.
+        assert!(room_for_worker(6, 1, 8));
+        assert!(!room_for_worker(7, 1, 8));
+        assert!(!room_for_worker(5, 3, 8));
+        assert!(!room_for_worker(0, 64, 8));
+        assert!(
+            !room_for_worker(i64::MAX - 70, 64, 8),
+            "no overflow"
+        );
     }
 }

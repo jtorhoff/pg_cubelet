@@ -534,6 +534,9 @@ impl Launcher {
     fn tick(&mut self) {
         self.reap_dead();
         let naptime = naptime();
+        // The slots in use, read once a tick, when a spawn is due:
+        // a worker registered but not started is not shown yet.
+        let mut in_use: Option<i64> = None;
 
         for dboid in discover_databases(&mut self.discovery, naptime)
         {
@@ -547,27 +550,58 @@ impl Launcher {
                 continue;
             }
             let reserve = crate::gucs::MAX_REBUILD_WORKERS.get();
+            let used = *in_use.get_or_insert_with(|| {
+                let starting =
+                    self.workers
+                        .values()
+                        .filter(|handle| {
+                            matches!(
+                            handle.pid(),
+                            Err(BackgroundWorkerStatus::NotYetStarted)
+                        )
+                        })
+                        .count() as i64;
+
+                crate::rebuilder::background_workers_in_use()
+                    + starting
+            });
             if !crate::rebuilder::room_for_worker(
-                self.workers.len(),
+                used,
                 reserve,
                 crate::pg::max_worker_processes(),
             ) {
                 if !self.short_warned {
                     self.short_warned = true;
                     warning!(
-                        "pg_cubelet launcher: database {dboid} gets \
-                         no worker: max_worker_processes leaves no \
-                         slot beside the {reserve} kept for stale \
+                        "pg_cubelet launcher: database {dboid}, and \
+                         any after it, gets no worker: background \
+                         workers use {used} of max_worker_processes \
+                         {}, and {reserve} slots are kept for stale \
                          rebuilds (cubelet.max_rebuild_workers); \
-                         raise max_worker_processes"
+                         raise max_worker_processes or lower \
+                         cubelet.max_rebuild_workers",
+                        crate::pg::max_worker_processes()
                     );
                 }
                 break;
             }
-            if let Ok(handle) = spawn_worker(dboid) {
-                self.short_warned = false;
-                self.respawn_cooldown.record_spawn(dboid);
-                self.workers.insert(dboid, handle);
+            match spawn_worker(dboid) {
+                Ok(handle) => {
+                    self.short_warned = false;
+                    in_use = Some(used + 1);
+                    self.respawn_cooldown.record_spawn(dboid);
+                    self.workers.insert(dboid, handle);
+                }
+                Err(()) if !self.short_warned => {
+                    self.short_warned = true;
+                    warning!(
+                        "pg_cubelet launcher: no free background \
+                         worker slot for database {dboid}'s worker: \
+                         other processes use max_worker_processes; \
+                         retried next tick; raise it"
+                    );
+                }
+                Err(()) => {}
             }
         }
     }

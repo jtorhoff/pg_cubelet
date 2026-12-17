@@ -156,9 +156,11 @@ pub(crate) fn pick_stale(
             Some(due) => {
                 let delay = backoff.failed(index);
                 warning!(
-                    "pg_cubelet: the stale index {} was not rebuilt \
-                     (the server log says why); the next try is in \
-                     {} s, or run {} as the table's owner",
+                    "pg_cubelet: the stale index {} was not rebuilt: \
+                     a WARNING or LOG of its rebuild says why, \
+                     unless the rebuild was terminated or crashed; \
+                     the next try is in {} s, or run {} as the \
+                     table's owner",
                     due.qualified(),
                     delay.as_secs(),
                     due.statement()
