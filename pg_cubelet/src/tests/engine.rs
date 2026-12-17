@@ -498,8 +498,6 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     );
 }
 
-/// `engine::vacuum`: the sweep removes entries from the index's own
-/// pages, not just hides them behind heap visibility. Calls
 /// A crash resets an unlogged index to its init fork: an empty flat
 /// index without a list, which takes inserts and finds them. Here
 /// the init fork's metapage is copied over the main fork's, as the
@@ -570,6 +568,8 @@ fn a_nonzero_metapage_pad_is_ignored() {
     assert_eq!(nearest_ids("am_pad", &query, 1, false), [9999]);
 }
 
+/// `engine::vacuum`: the sweep removes entries from the index's own
+/// pages, not just hides them behind heap visibility. Calls
 /// `bulk_delete` with a synthetic dead-TID predicate while the heap
 /// rows stay live: afterwards the AM no longer finds a "dead" row by
 /// its own vector (impossible once its entry is gone), while a
