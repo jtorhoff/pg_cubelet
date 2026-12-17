@@ -686,10 +686,10 @@ fn the_stale_pass_backs_off_an_index_its_child_did_not_rebuild() {
     assert!(found.pending == 1 && found.next.is_none());
 }
 
-/// With `cubelet.auto_reindex` off, a child that ended stays
-/// unsettled; on again, its index, still stale, is a failure.
+/// With `cubelet.auto_reindex` off, a child that ended is
+/// forgotten, not a failure: it may have ended for that.
 #[pg_test]
-fn an_ended_child_waits_for_auto_reindex_to_be_settled() {
+fn an_ended_child_is_no_failure_with_auto_reindex_off() {
     install_am_opclasses();
     am_format_native("sp_off", false);
     am_format_set("sp_off_idx", 2);
@@ -699,11 +699,8 @@ fn an_ended_child_waits_for_auto_reindex_to_be_settled() {
 
     Spi::run("SET cubelet.auto_reindex = off").expect("off");
     assert_eq!(rebuilds.pass(), 0, "nothing runs");
-    assert_eq!(rebuilds.failures(index), 0, "not settled");
-
-    Spi::run("SET cubelet.auto_reindex = on").expect("on");
-    assert_eq!(rebuilds.pass(), 1, "it still waits");
-    assert_eq!(rebuilds.failures(index), 1, "settled: a failure");
+    assert!(rebuilds.idle(), "forgotten");
+    assert_eq!(rebuilds.failures(index), 0, "no failure");
 }
 
 /// A busy table's index is left alone by the plain round too:

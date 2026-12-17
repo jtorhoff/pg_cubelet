@@ -136,8 +136,9 @@ impl StaleRebuilds {
 
     /// The round's stale pass: settles the child that ended, picks
     /// the next stale index and starts its child, or watches the one
-    /// running. With `cubelet.auto_reindex` off, an ended child waits
-    /// to be settled. Returns the stale indexes waiting, a running
+    /// running. With `cubelet.auto_reindex` off, an ended child is
+    /// forgotten: it may have ended for that, a skip and no failure.
+    /// Returns the stale indexes waiting, a running
     /// child counted, which keeps the worker from an idle exit. Call
     /// it in a transaction.
     pub(crate) fn pass(&mut self) -> u32 {
@@ -149,6 +150,10 @@ impl StaleRebuilds {
             Child::Idle | Child::Ended(_) => false,
         };
         if !crate::gucs::AUTO_REINDEX.get() {
+            if !running {
+                self.child = Child::Idle;
+            }
+
             return u32::from(running);
         }
         let finished =
@@ -267,6 +272,12 @@ impl StaleRebuilds {
         index: pg_sys::Oid,
     ) {
         self.child = Child::Ended(index);
+    }
+
+    /// Whether no child runs or waits to be settled.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn idle(&self) -> bool {
+        matches!(self.child, Child::Idle)
     }
 
     /// How many times in a row `index`'s rebuild failed.

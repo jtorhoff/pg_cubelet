@@ -26,8 +26,8 @@
 //! an older index ([`mark_inserts_skipped`]), so writes go on until
 //! the worker's `REINDEX CONCURRENTLY` replaces it. A build that
 //! predates the flag reads such a word as a newer format and refuses
-//! the index, rather than serve it with rows missing. The in-place page
-//! update ([`bump_inserted_on_page`]) keeps what it read, so an
+//! the index, rather than serve it with rows missing. The in-place
+//! page update ([`bump_inserted_on_page`]) keeps what it read, so an
 //! upgrade rewrites no index.
 //!
 //! The word's second byte is the **list page layout**
