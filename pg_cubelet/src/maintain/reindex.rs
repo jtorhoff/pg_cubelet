@@ -98,7 +98,7 @@ pub(crate) fn stale_for_worker() -> Vec<pg_sys::Oid> {
     stale_of(Listing::Valid)
 }
 
-/// The invalid, ready indexes of an older format that are not
+/// The invalid indexes of an older format that are not
 /// temporary: the swapped-out original a `REINDEX CONCURRENTLY`
 /// cut short after its swap leaves (`<index>_ccold`), which
 /// `schedule::dead_copies` drops once a valid index of its
@@ -180,7 +180,7 @@ enum Listing {
     All,
     /// Valid, ready and not temporary: what a rebuild replaces.
     Valid,
-    /// Invalid, ready and not temporary: a leftover copy.
+    /// Invalid and not temporary: a leftover copy.
     Invalid,
 }
 
@@ -225,14 +225,9 @@ fn native_indexes(
                         AND (
                             $1 = 'all'
                             OR (
-                                (
-                                    x.indisready
-                                    OR (
-                                        NOT x.indisvalid
-                                        AND pg_catalog
-                                        .pg_relation_size(c.oid) > 0
-                                    )
-                                )
+                                -- An unready copy may be empty:
+                                -- `peek` skips it, once locked.
+                                (x.indisready OR NOT x.indisvalid)
                                 AND c.relpersistence <> 't'
                                 AND x.indisvalid = ($1 = 'valid')
                             )

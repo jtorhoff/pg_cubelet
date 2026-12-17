@@ -811,16 +811,16 @@ impl Indexes {
                                 -- swapped-out copy is not ready.
                                 AND (
                                     x.indisready
-                                    OR pg_catalog
-                                    .pg_relation_size(c.oid) > 0
+                                    OR NOT x.indisvalid
                                 )
                                 -- A rebuild in progress owns its
                                 -- invalid copy.
                                 AND (
                                     x.indisvalid
-                                    OR x.indrelid NOT IN (
-                                        SELECT relid
-                                        FROM building
+                                    OR NOT EXISTS (
+                                        SELECT 1
+                                        FROM building AS b
+                                        WHERE b.relid = x.indrelid
                                     )
                                 )
                             ORDER BY n.nspname, c.relname
@@ -868,6 +868,12 @@ impl Indexes {
                 continue;
             };
             let peeked = metapage::peek(open.index());
+            // An unbuilt copy: nothing to read yet.
+            if !valid && open.index().n_blocks() == 0 {
+                drop(open);
+                crate::pg::unlock_relation(oid, LOCK);
+                continue;
+            }
             let readable = metapage::describe_format(peeked).1;
             // The check `index_calibration` makes.
             let may_read = crate::catalog::has_select_privilege(
