@@ -144,6 +144,43 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     }
 }
 
+/// A k-means sample that `maintenance_work_mem` shrinks is the same
+/// rows at any `build_parallelism`, so the pages are too.
+#[pg_test]
+fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
+    install_am_opclasses();
+    let table = "am_parbuild_small_mem";
+    stream_table(table, 32, 12_000);
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = notice").expect("set level");
+    Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
+    let mut digests = Vec::new();
+    for parallelism in [0, 1, 2, 4] {
+        Spi::run(&format!(
+            "SET cubelet.build_parallelism = {parallelism}"
+        ))
+        .expect("set build_parallelism");
+        let (_, notices) = capture_notices(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH \
+                 (small_n_threshold = 100, seed = 909)"
+            ))
+            .expect("create index");
+        });
+        assert!(
+            notices.iter().any(|m| m.contains("k-means trained on")),
+            "premise, a shrunken sample: {notices:?}"
+        );
+        digests.push(index_digest(&format!("{table}_idx")));
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+    Spi::run("RESET cubelet.build_parallelism").expect("reset");
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET log_min_messages").expect("reset level");
+    assert!(digests.windows(2).all(|w| w[0] == w[1]), "{digests:?}");
+}
+
 /// The parallel build must also be correct: the recall bar of
 /// `am_build_and_scan_recall_smoke`, at an explicit
 /// `build_parallelism = 4` so the parallel path runs on any core

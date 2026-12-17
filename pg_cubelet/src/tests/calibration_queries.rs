@@ -223,6 +223,28 @@ fn native_calib_queries_are_drawn_from_the_named_table() {
     calq_is("calq_basic_c", "table", 120);
 }
 
+/// A build that streams the table calibrates on the named queries as
+/// one that holds it does: the same pages.
+#[pg_test]
+fn native_calib_queries_calibrate_a_streamed_build_the_same() {
+    calq_tables("calq_stream", 16, 1_500, 300, 0xC5);
+    let mut built = Vec::new();
+    for never_hold in [false, true] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        calq_create(
+            "calq_stream_idx",
+            "calq_stream",
+            Some("public.calq_stream_q"),
+        );
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        calq_is("calq_stream_idx", "table", 200);
+        assert_eq!(calib_of("calq_stream_idx").calib_samples, 200);
+        built.push(index_digest("calq_stream_idx"));
+        Spi::run("DROP INDEX calq_stream_idx").expect("drop");
+    }
+    assert_eq!(built[0], built[1]);
+}
+
 #[pg_test]
 fn native_calib_queries_name_forms_and_the_default_column() {
     let data = calq_tables("calq_forms", 16, 1_200, 120, 0xC1);

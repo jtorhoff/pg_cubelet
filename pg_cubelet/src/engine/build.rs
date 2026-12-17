@@ -25,15 +25,16 @@
 //! Each page is its own GenericXLog record.
 //!
 //! The build holds at most `maintenance_work_mem`, capped at 4 GB
-//! ([`build_memory`]), and streams the rest through an external sort
-//! ([`Records`]). It runs in phases, each logged at `DEBUG1` with its
-//! wall time ([`Phases`]): `count` (rows and live rows, from every
-//! block or random ones; a table that fits half the memory is held
-//! here), `sample` (the k-means and calibration rows, by place among
-//! the live rows), `kmeans`, `scan` (assign and encode every row into
-//! the sort), `write` (the pages above, in sort order) and
-//! `calibrate` (on the written lists; the metapage is written again
-//! last). A flat build runs `count`, `scan` and `write`.
+//! ([`build_memory`]), unless k-means' least sample takes more
+//! ([`kmeans::MIN_ROWS_PER_LIST`]), and streams the rest through an
+//! external sort ([`Records`]). It runs in phases, each logged at
+//! `DEBUG1` with its wall time ([`Phases`]): `count` (rows and live
+//! rows, from every block or random ones; a table that fits half the
+//! memory is held here), `sample` (the k-means and calibration rows,
+//! by place among the live rows), `kmeans`, `scan` (assign and encode
+//! every row into the sort), `write` (the pages above, in sort order)
+//! and `calibrate` (on the written lists; the metapage is written
+//! again last). A flat build runs `count`, `scan` and `write`.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -300,10 +301,14 @@ thread_local! {
     /// as any draw is.
     pub(crate) static TEST_FIRST_DRAW: Cell<Option<u32>> =
         const { Cell::new(None) };
-    /// TEST-ONLY: the sample pass sees no row, as if a concurrent
-    /// build's table lost every row after the count.
-    pub(crate) static TEST_LOSE_ROWS: Cell<bool> =
-        const { Cell::new(false) };
+    /// TEST-ONLY: the sample pass sees this many live rows, as if a
+    /// concurrent build's table lost the others after the count.
+    pub(crate) static TEST_KEEP_ROWS: Cell<Option<usize>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: `(block, n)`: calibration reads `n` as that list
+    /// page's entry count, as if the disk had changed it.
+    pub(crate) static TEST_PAGE_ENTRIES: Cell<Option<(u32, u32)>> =
+        const { Cell::new(None) };
 }
 
 fn never_hold() -> bool {
@@ -327,11 +332,11 @@ fn test_first_draw() -> Option<u32> {
     None
 }
 
-fn test_lose_rows() -> bool {
+fn test_keep_rows() -> Option<usize> {
     #[cfg(feature = "pg_test")]
-    return TEST_LOSE_ROWS.with(Cell::get);
+    return TEST_KEEP_ROWS.with(Cell::get);
     #[cfg(not(feature = "pg_test"))]
-    false
+    None
 }
 
 fn test_hold_limit() -> Option<u64> {
@@ -362,11 +367,15 @@ fn first_draw(
     (!hold && blocks > COUNT_BLOCKS).then_some(COUNT_BLOCKS)
 }
 
+/// Most random blocks a count reads: past them it reads every block.
+/// A draw is held in memory, and a scan starts at each run of it.
+const MAX_DRAW: u32 = 4 * COUNT_BLOCKS;
+
 /// After a count of `n` random blocks of `blocks`: `None` to keep
 /// it, else the next draw (`Some(None)`: every block). A count that
 /// looks flat (fewer than `threshold` rows, or none live) or saw
 /// fewer live rows than the full k-means sample draws four times
-/// the blocks.
+/// the blocks, up to [`MAX_DRAW`].
 fn next_draw(
     n: u32,
     blocks: u32,
@@ -379,7 +388,7 @@ fn next_draw(
         return None;
     }
     let more = n.saturating_mul(4);
-    Some((more < blocks).then_some(more))
+    Some((more < blocks && more <= MAX_DRAW).then_some(more))
 }
 
 fn test_sort_memory() -> Option<u64> {
@@ -455,8 +464,84 @@ impl calibrate::ListPages for WrittenLists<'_> {
         );
         let block = self.heads[list as usize] + page;
         let page = self.index.read(block, buffer::Lock::Share);
+        #[cfg(feature = "pg_test")]
+        let at = out.len();
         out.extend_from_slice(page.contents());
+        #[cfg(feature = "pg_test")]
+        if let Some((torn, n)) = TEST_PAGE_ENTRIES.with(Cell::get)
+            && torn == block
+        {
+            out[at + 4..at + 8].copy_from_slice(&n.to_le_bytes());
+        }
     }
+
+    fn corrupt(
+        &self,
+        list: u32,
+        page: Option<u32>,
+        problem: &str,
+    ) -> ! {
+        let head = self.heads[list as usize];
+        let place = match page {
+            Some(page) => format!("page at block {}", head + page),
+            None => format!("pages from block {head}"),
+        };
+        crate::errors::corrupt_index(format!(
+            "pg_cubelet: corrupt list {place} — {problem}"
+        ))
+        .hint(retry_hint(self.index))
+        .raise()
+    }
+}
+
+/// What builds `index` after its build failed: the statement that
+/// made it, which the error undoes, or the rebuild, once any copy it
+/// leaves is dropped.
+fn retry_hint(index: Index) -> String {
+    // REPACK's copy is new too, but no CREATE INDEX made it.
+    if index.is_repack_copy() || !index.created_in_this_subxact() {
+        let rebuild = Rebuild::of(index);
+        return match rebuild.drop_copy() {
+            Some(drop) => format!("{drop}; {}", rebuild.reindex()),
+            None => rebuild.reindex(),
+        };
+    }
+    // Made by a statement on the partitioned table, or by an ALTER
+    // TABLE.
+    if index.is_partition() || index.table_rewritten_in_this_subxact()
+    {
+        return "run the statement that built the index again"
+            .to_string();
+    }
+    format!("run it again: {}", index.definition())
+}
+
+/// The bytes the records' sort and the filter values' take: what
+/// `memory` leaves besides `held` bytes of rows, a batch with its
+/// codes and the centroids, at least 1 MB; an eighth for the values.
+fn sort_memory(
+    memory: u64,
+    held: u64,
+    batch_rows: usize,
+    dim: usize,
+    n_lists: usize,
+    code_bytes: usize,
+    has_filter: bool,
+) -> (u64, u64) {
+    let batch = batch_rows as u64
+        * (Batch::row_bytes(dim) + code_bytes as u64 + 16);
+    let centroids = (n_lists * dim * size_of::<f32>()) as u64;
+    let left = memory
+        .saturating_sub(held)
+        .saturating_sub(batch)
+        .saturating_sub(centroids)
+        .max(1 << 20);
+    let values = if has_filter {
+        left / 8
+    } else {
+        0
+    };
+    (left - values, values)
 }
 
 /// Whether `rows` are more than a native index holds. A scaled-up
@@ -606,6 +691,8 @@ pub(crate) unsafe fn build_index(
             let limit = test_hold_limit().unwrap_or(memory / 2);
             HeldRows::new(dim_n, batch_rows, limit)
         });
+        // A held table is not read again.
+        let progress = held.is_some();
         let mut each = |row: IndexRow<'_>, alive: bool| {
             if !row.has_vector() {
                 return;
@@ -624,13 +711,7 @@ pub(crate) unsafe fn build_index(
             }
         };
         match &chosen {
-            None => scan(
-                ScanRange::Blocks {
-                    start: 0,
-                    count: pg_sys::InvalidBlockNumber,
-                },
-                &mut each,
-            ),
+            None => scan(ScanRange::InOrder { progress }, &mut each),
             Some(chosen) => {
                 for (start, n) in runs(chosen) {
                     scan(
@@ -736,7 +817,6 @@ pub(crate) unsafe fn build_index(
             n_lists,
             dim_n,
             held_as.component_bytes(),
-            parallelism,
             memory,
         );
         let full = seen.min(MAX_SAMPLE_SIZE);
@@ -748,7 +828,6 @@ pub(crate) unsafe fn build_index(
                 n_lists,
                 dim_n,
                 held_as.component_bytes(),
-                parallelism,
                 idx,
             );
         }
@@ -761,23 +840,25 @@ pub(crate) unsafe fn build_index(
         };
         let mut sampler =
             Sampler::new(places, query_rows, held_as, dim_n);
-        let lose_rows = test_lose_rows();
+        let keep = test_keep_rows().unwrap_or(usize::MAX);
+        let mut offered = 0usize;
         match &held {
             Some(held) => {
                 for batch in held.batches() {
                     for (row, v) in
                         batch.rows().iter().zip(batch.vectors())
                     {
-                        if row.alive && !lose_rows {
+                        if row.alive && offered < keep {
+                            offered += 1;
                             sampler.offer(row.tid, || v.to_vec());
                         }
                     }
                 }
             }
             None => {
-                let mut offered = 0usize;
                 let mut each = |row: IndexRow<'_>, alive: bool| {
-                    if lose_rows || !alive || !row.has_vector() {
+                    if offered >= keep || !alive || !row.has_vector()
+                    {
                         return;
                     }
                     offered += 1;
@@ -795,10 +876,7 @@ pub(crate) unsafe fn build_index(
                 };
                 match &count_blocks {
                     None => scan(
-                        ScanRange::Blocks {
-                            start: 0,
-                            count: pg_sys::InvalidBlockNumber,
-                        },
+                        ScanRange::InOrder { progress: false },
                         &mut each,
                     ),
                     Some(chosen) => {
@@ -921,22 +999,14 @@ pub(crate) unsafe fn build_index(
     let mut pass =
         calibrate::ExactPass::new(metric, pass_queries, parallelism);
     let held_bytes = held.as_ref().map_or(0, HeldRows::bytes);
-    let centroid_bytes = (n_lists * dim_n * size_of::<f32>()) as u64;
-    let sort_memory = memory
-        .saturating_sub(held_bytes)
-        .saturating_sub(batch_rows as u64 * Batch::row_bytes(dim_n))
-        .saturating_sub(centroid_bytes)
-        .saturating_sub(batch_rows as u64 * (code_bytes as u64 + 16))
-        .max(1 << 20);
-    let values_memory = if has_filter {
-        sort_memory / 8
-    } else {
-        0
-    };
+    let (records_memory, values_memory) = sort_memory(
+        memory, held_bytes, batch_rows, dim_n, n_lists, code_bytes,
+        has_filter,
+    );
     let mut records = Records::new(
         code_bytes,
         has_filter,
-        test_sort_memory().unwrap_or(sort_memory - values_memory),
+        test_sort_memory().unwrap_or(records_memory),
     );
     let mut values = has_filter.then(|| {
         Values::new(test_sort_memory().unwrap_or(values_memory))
@@ -1202,12 +1272,11 @@ fn report_small_sample(
     n_lists: u32,
     dim: usize,
     component_bytes: usize,
-    workers: usize,
     index: Index,
 ) {
     const MB: u64 = 1 << 20;
     let lists = (n_lists as usize).clamp(1, full.max(1));
-    let need = kmeans::scratch_bytes(lists, dim, workers)
+    let need = kmeans::scratch_bytes(lists, dim)
         + full as u64 * kmeans::bytes_per_row(dim, component_bytes);
     let hint = small_sample_hint(
         full,
@@ -1733,6 +1802,16 @@ mod tests {
         );
         // Four times past the table: every block.
         assert_eq!(next_draw(250, 1_000, short, 10_000), Some(None));
+        // Past the most blocks drawn: every block.
+        let max = u32::MAX;
+        assert_eq!(
+            next_draw(COUNT_BLOCKS, max, short, 10_000),
+            Some(Some(MAX_DRAW))
+        );
+        assert_eq!(
+            next_draw(MAX_DRAW, max, short, 10_000),
+            Some(None)
+        );
         // A table below the sample: every live row is enough.
         let few = (50_000, 30_000, 30_000);
         assert_eq!(next_draw(10, 1_000, few, 10_000), None);
@@ -1765,6 +1844,39 @@ mod tests {
     fn a_build_holds_at_most_four_gigabytes() {
         assert_eq!(build_memory(64 << 20), 64 << 20);
         assert_eq!(build_memory(8 << 30), 4 << 30);
+    }
+
+    /// The sorts take what the rest of the build leaves of the
+    /// memory, at least 1 MB, an eighth of it for filter values.
+    #[test]
+    fn the_sorts_fit_what_the_build_leaves() {
+        let mb = 1u64 << 20;
+        // A batch of 1,000 rows and 100 centroids at 768-d.
+        let rest = 1_000 * (3_096 + 96 + 16) + 100 * 768 * 4;
+        assert_eq!(Batch::row_bytes(768), 3_096);
+        for held in [0, 20 * mb] {
+            let (records, values) =
+                sort_memory(64 * mb, held, 1_000, 768, 100, 96, true);
+            assert_eq!(records + values + held + rest, 64 * mb);
+            assert_eq!(values, (records + values) / 8);
+            assert_eq!(
+                sort_memory(
+                    64 * mb,
+                    held,
+                    1_000,
+                    768,
+                    100,
+                    96,
+                    false
+                ),
+                (records + values, 0)
+            );
+        }
+        // Nothing left: the floor.
+        assert_eq!(
+            sort_memory(mb, mb, 1_000, 768, 100, 96, true),
+            (mb - mb / 8, mb / 8)
+        );
     }
 
     /// A batch holds at most 64 MB of vectors and a quarter of the

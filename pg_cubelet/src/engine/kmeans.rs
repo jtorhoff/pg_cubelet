@@ -20,14 +20,13 @@ use super::{
 pub(crate) const MAX_SAMPLE_SIZE: usize = 100_000;
 pub(crate) const MAX_ITERATIONS: usize = 10;
 
-/// Chunk size of the update phase's reduction, fixed independently of
+/// Chunk size of the update phase's sums, fixed independently of
 /// `parallelism`. Float addition is not associative, so the chunk
-/// grid and the combine order decide the last bits; with both fixed,
-/// `parallelism` only changes which thread sums which chunk, and
-/// every worker count trains the same centroids
+/// grid and the combine order decide the last bits: a cluster adds
+/// its rows' per-chunk sums in chunk order, whichever thread owns
+/// the cluster, and every worker count trains the same centroids
 /// (`options::build_parallelism`; `tests/build_parallelism.rs`). 2048
-/// makes dispatch negligible and still gives ~48 chunks at
-/// `MAX_SAMPLE_SIZE`.
+/// gives ~48 chunks at `MAX_SAMPLE_SIZE`.
 const UPDATE_CHUNK_SIZE: usize = 2048;
 
 /// The rows k-means trains on, in the order drawn, read one at a
@@ -322,16 +321,15 @@ pub(crate) fn draw_sample(
 /// sample gives 100M rows (100,000 for 10,000 lists).
 pub(crate) const MIN_ROWS_PER_LIST: usize = 10;
 
-/// Bytes k-means holds besides its sample: the centroids, their
-/// sums and each worker's keys ([`nearest_rows`]).
+/// Bytes k-means holds besides its sample: the centroids and their
+/// sums. Each worker's keys ([`nearest_rows`]), small beside them,
+/// are left out: the sample, so the index, must not depend on
+/// `parallelism`.
 pub(crate) fn scratch_bytes(
     n_lists: usize,
     dim: usize,
-    workers: usize,
 ) -> u64 {
-    let centroids = 2 * dim * size_of::<f32>();
-    let keys = workers.max(1) * BLOCK_ROWS * size_of::<f32>();
-    (n_lists * (centroids + keys)) as u64
+    (n_lists * 2 * dim * size_of::<f32>()) as u64
 }
 
 /// Bytes k-means holds per sample row: the row, `component_bytes` a
@@ -353,13 +351,11 @@ pub(crate) fn sample_size(
     n_lists: u32,
     dim: usize,
     component_bytes: usize,
-    workers: usize,
     memory: u64,
 ) -> usize {
     let full = live.min(MAX_SAMPLE_SIZE);
     let lists = (n_lists as usize).clamp(1, full.max(1));
-    let free =
-        memory.saturating_sub(scratch_bytes(lists, dim, workers));
+    let free = memory.saturating_sub(scratch_bytes(lists, dim));
     let fits =
         usize::try_from(free / bytes_per_row(dim, component_bytes))
             .unwrap_or(usize::MAX);
@@ -980,23 +976,23 @@ mod tests {
     #[test]
     fn the_sample_shrinks_to_fit_down_to_its_floor() {
         let gb = 1u64 << 30;
-        assert_eq!(sample_size(5_000, 71, 768, 4, 8, gb), 5_000);
+        assert_eq!(sample_size(5_000, 71, 768, 4, gb), 5_000);
         assert_eq!(
-            sample_size(10_000_000, 3_163, 768, 4, 8, 4 * gb),
+            sample_size(10_000_000, 3_163, 768, 4, 4 * gb),
             MAX_SAMPLE_SIZE
         );
         let mb64 = 64u64 << 20;
-        let free = mb64 - scratch_bytes(1_000, 768, 8);
+        let free = mb64 - scratch_bytes(1_000, 768);
         assert_eq!(bytes_per_row(768, 4), 3_100);
         assert_eq!(
-            sample_size(1_000_000, 1_000, 768, 4, 8, mb64),
+            sample_size(1_000_000, 1_000, 768, 4, mb64),
             (free / 3_100) as usize
         );
         assert_eq!(
-            sample_size(10_000_000, 3_163, 768, 4, 8, mb64),
+            sample_size(10_000_000, 3_163, 768, 4, mb64),
             31_630
         );
-        assert_eq!(sample_size(20, 71, 768, 4, 8, 0), 20);
+        assert_eq!(sample_size(20, 71, 768, 4, 0), 20);
     }
 
     fn random_rows(

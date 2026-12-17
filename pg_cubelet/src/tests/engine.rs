@@ -1570,7 +1570,7 @@ fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
         ),
     ] {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
-        crate::engine::build::TEST_LOSE_ROWS.set(true);
+        crate::engine::build::TEST_KEEP_ROWS.set(Some(0));
         let (_, reports) = capture_reports(|| {
             Spi::run(&format!(
                 "CREATE INDEX {table}_idx ON {table} USING cubelet \
@@ -1579,7 +1579,7 @@ fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
             ))
             .expect("create index");
         });
-        crate::engine::build::TEST_LOSE_ROWS.set(false);
+        crate::engine::build::TEST_KEEP_ROWS.set(None);
         crate::engine::build::TEST_NEVER_HOLD.set(false);
         let flat: Vec<&LogReport> = reports
             .iter()
@@ -1604,6 +1604,169 @@ fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
         assert_eq!(meta.total_vectors, 2_000);
         Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     }
+}
+
+/// A build that still trains k-means but finds fewer than 50 of its
+/// sample rows live (a concurrent build's table lost the others
+/// after the count) is clustered, uncalibrated, and says so.
+#[pg_test]
+fn a_build_with_too_few_sample_rows_left_is_not_calibrated() {
+    install_am_opclasses();
+    let table = "stream_few_left";
+    stream_table(table, 32, 3_000);
+    let sample = crate::engine::calibrate::sample_size(3_000);
+    // The sample's places among the 1,000 rows kept.
+    let left =
+        crate::engine::calibrate::sample_rows(3_000, sample, 15)
+            .into_iter()
+            .filter(|&row| row < 1_000)
+            .count();
+    for never_hold in [false, true] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        crate::engine::build::TEST_KEEP_ROWS.set(Some(1_000));
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH \
+                 (small_n_threshold = 100, seed = 15)"
+            ))
+            .expect("create index");
+        });
+        crate::engine::build::TEST_KEEP_ROWS.set(None);
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        let said: Vec<&LogReport> = reports
+            .iter()
+            .filter(|r| r.message.contains("not calibrated"))
+            .collect();
+        assert_eq!(said.len(), 1, "{reports:?}");
+        assert!(
+            said[0].message.contains(&format!(
+                "not calibrated: {left} of {sample} sample rows were"
+            )),
+            "{}",
+            said[0].message
+        );
+        assert!(said[0].hint.contains("VACUUM"), "{}", said[0].hint);
+        assert_eq!(
+            calibration_state(&format!("{table}_idx")),
+            (0, Some("too_few_live".to_string()))
+        );
+        let open =
+            open_index_oid(am_format_oid(&format!("{table}_idx")));
+        let meta = crate::engine::metapage::read(open.index());
+        drop(open);
+        assert!(!meta.is_flat && meta.n_lists > 1);
+        assert_eq!(meta.total_vectors, 3_000);
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+}
+
+/// A list page that comes back from disk changed, unreadable or with
+/// rows missing, stops calibration with the corrupt-index error
+/// every reader raises. It names the block, and what to run: the
+/// failed CREATE INDEX left no index to REINDEX.
+#[pg_test]
+fn a_page_corrupted_before_calibration_is_a_corrupt_index() {
+    install_am_opclasses();
+    let table = "stream_torn";
+    stream_table(table, 32, 2_000);
+    // Four lists of several pages: the last block is no list's head.
+    let create = format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         seed = 2, n_lists = 4)"
+    );
+    Spi::run(&create).expect("create index");
+    let last = Spi::get_one::<i64>(&format!(
+        "SELECT pg_relation_size('{table}_idx') / 8192 - 1"
+    ))
+    .expect("size")
+    .expect("a size") as u32;
+    let refused = |sql: &str, entries: u32| {
+        crate::engine::build::TEST_PAGE_ENTRIES
+            .set(Some((last, entries)));
+        let error = sql_error(sql);
+        crate::engine::build::TEST_PAGE_ENTRIES.set(None);
+        let block = format!("corrupt list page at block {last} ");
+        assert_sql_error(&error, "XX002", &[&block]);
+        error
+    };
+    let reindex = format!("REINDEX INDEX {table}_idx");
+    let error = refused(&reindex, 0);
+    assert!(error.message.contains("0 rows, not"), "{error:?}");
+    assert_sql_hint(
+        &error,
+        &format!("REINDEX INDEX public.{table}_idx"),
+    );
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    for entries in [0, u32::MAX] {
+        let error = refused(&create, entries);
+        assert_sql_hint(&error, "run it again: CREATE INDEX");
+    }
+}
+
+/// A build that holds the table reads it once, in its count, and
+/// reports that scan; one that streams it reports its later scan,
+/// not the count. A view of queries looks in between.
+#[pg_test]
+fn a_held_build_reports_its_heap_scan() {
+    install_am_opclasses();
+    let table = "stream_progress";
+    stream_table(table, 32, 2_000);
+    Spi::run(&format!(
+        r#"
+            CREATE FUNCTION public.note_progress() RETURNS BOOLEAN
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                PERFORM pg_stat_clear_snapshot();
+                RAISE NOTICE 'scanned %', (
+                    SELECT blocks_done || ' of ' || blocks_total
+                    FROM pg_stat_progress_create_index
+                    WHERE pid = pg_backend_pid()
+                );
+                RETURN TRUE;
+            END
+            $$;
+
+            CREATE VIEW public.{table}_q AS
+            SELECT embedding
+            FROM public.{table}
+            WHERE
+                id <= 100
+                AND (SELECT public.note_progress());
+        "#
+    ))
+    .expect("a view that reports");
+    let blocks = Spi::get_one::<i64>(&format!(
+        "SELECT pg_relation_size('{table}') / 8192"
+    ))
+    .expect("size")
+    .expect("a size");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = notice").expect("set level");
+    for (never_hold, want) in [
+        (false, format!("scanned {blocks} of {blocks}")),
+        (true, "scanned 0 of 0".to_string()),
+    ] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH \
+                 (small_n_threshold = 100, calibration_queries = \
+                 'public.{table}_q')"
+            ))
+            .expect("create index");
+        });
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        assert!(
+            reports.iter().any(|r| r.message == want),
+            "{want}: {reports:?}"
+        );
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+    Spi::run("RESET log_min_messages").expect("reset level");
 }
 
 /// A count whose first random blocks hold too few live rows for the

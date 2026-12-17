@@ -13,13 +13,13 @@ pg_pinecone's history.
   checked against the stricter of the built precision and the current reloption, so a pending `REINDEX` meets
   no row inserted since that it would refuse. The metapage records the precision (an unknown byte is a
   corrupt index), and `cubelet.index_calibration` shows it in a new `build_precision` column.
-- **A build with fewer than 500 live rows says it did not calibrate**, in a NOTICE (a WARNING from the
-  `auto_maintain` worker): `not calibrated: N of the table's M rows are live`, with the VACUUM and REINDEX
-  that calibrate. A concurrent build that finds fewer than 50 of its sample rows still live also says so and
-  records it. `cubelet.index_calibration` keeps it in a new `calib_fallback` column (`too_few_live`), and
-  `cubelet.doctor()` warns of it in a new `calibration` row. Dead rows (updated or deleted, not yet
-  vacuumed) stay indexed; calibration ranks them as candidates, as a scan does, but never as queries or true
-  neighbours.
+- **A clustered build of 500 rows or more, fewer than 500 of them live, says it did not calibrate**, in a
+  NOTICE (a WARNING from the `auto_maintain` worker): `not calibrated: N of the table's M rows are live`, with
+  the VACUUM and REINDEX that calibrate. A concurrent build that finds fewer than 50 of its sample rows still
+  live also says so and records it. `cubelet.index_calibration` keeps it in a new `calib_fallback` column
+  (`too_few_live`), and `cubelet.doctor()` warns of it in a new `calibration` row. Dead rows (updated or
+  deleted, not yet vacuumed) stay indexed; calibration ranks them as candidates, as a scan does, but never as
+  queries or true neighbours.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
   k-means' assignment and the `f16` (`halfvec` rows and `precision = f16`) and `f8unit` conversions, and on
   x86_64 the CPU features the build assumes and those the paths check at runtime. It warns when a path fails
@@ -163,16 +163,17 @@ pg_pinecone's history.
   print one line with each phase's wall time (count, sample, k-means, scan, write, calibrate; a flat index:
   count, scan, write) and, on Linux, the backend's `RssAnon` at its end and its peak. A second line says
   whether the build's sort fit in memory or how many kB it wrote to disk. Nothing new at the default level.
-- **A build stays within `maintenance_work_mem`, at most 4 GB.** It used to hold every row until its pages
-  were written (3.2 GB a million rows at 768-d). Now it counts the table, trains k-means on a sample, then
-  encodes the rows in batches into Postgres's external sort, which runs to temporary files past its memory
-  (`temp_tablespaces`; about 126 bytes a row at 768 dimensions, 21 more with a filter column), and writes
-  the lists from the sort. Calibration reads the lists it wrote. A table that fits half the memory is read
-  once and held. If the full k-means sample (100,000 rows) does not fit, k-means trains on fewer, never fewer
-  than 10 a list, and a NOTICE names the `maintenance_work_mem` that fits it. A sort `temp_file_limit` or a
-  full disk stops is `53400` or `53100` with a hint. The same seed, table and `maintenance_work_mem` give the
-  same index at any `build_parallelism`. A concurrent build whose table lost every row
-  between its passes builds a flat index and says so in a NOTICE.
+- **A build stays within `maintenance_work_mem`, at most 4 GB**, except that k-means keeps at least 10 sample
+  rows a list: about 350 MB at 100M rows of 768-d, whatever the setting. It used to hold every row until its
+  pages were written (3.2 GB a million rows at 768-d). Now it counts the table, trains k-means on a sample,
+  then encodes the rows in batches into Postgres's external sort, which runs to temporary files past its
+  memory (`temp_tablespaces`; about 126 bytes a row at 768 dimensions, 21 more with a filter column), and
+  writes the lists from the sort. Calibration reads the lists it wrote. A table that fits half the memory is
+  read once and held. If the full k-means sample (100,000 rows) does not fit, k-means trains on fewer, and a
+  NOTICE names the `maintenance_work_mem` that fits it. A sort `temp_file_limit` or a full disk stops is
+  `53400` or `53100` with a hint. The same seed, table and `maintenance_work_mem` give the same index at any
+  `build_parallelism`. A concurrent build whose table lost every row between its passes builds a flat index
+  and says so in a NOTICE.
 
 ## 0.13.0 — 2026-11-16
 

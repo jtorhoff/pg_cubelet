@@ -23,7 +23,7 @@ use super::{
     blockscan::{nan_last, page_keys},
     kernel::Kernel,
     metric::{Metric, exact_distance},
-    pages::{Geometry, ListPage},
+    pages::{Geometry, ListPage, list_entries_per_page},
     rng::{SplitMix64, domain},
     rotation::Rotation,
     scan::Scorer,
@@ -575,7 +575,19 @@ pub(crate) trait ListPages {
         page: u32,
         out: &mut Vec<u8>,
     );
+
+    /// Raises for list `list`, unreadable at `page` if known: a page
+    /// can come back from disk other than it was written.
+    fn corrupt(
+        &self,
+        list: u32,
+        page: Option<u32>,
+        problem: &str,
+    ) -> !;
 }
+
+/// A page read: its list, its place there and its bytes.
+type ReadPage = (u32, u32, std::ops::Range<usize>);
 
 /// Pools beyond this are scored as this one: a pool that size
 /// rescores most of what is probed.
@@ -663,8 +675,11 @@ impl QueryState {
 
     /// `truth` from `pending`: with their keys and lists' places,
     /// sorted. Every neighbour is a row the build wrote, in a list
-    /// with entries: one not found is a bug, not a miss.
-    fn settle(&mut self) {
+    /// with entries: one not found is a corrupt page, not a miss.
+    fn settle(
+        &mut self,
+        pages: &dyn ListPages,
+    ) {
         let ranked = &self.ranked;
         let mut truth: Vec<Truth> = self
             .pending
@@ -677,10 +692,13 @@ impl QueryState {
                     );
                 Truth {
                     tid: n.tid,
-                    // internal: the scan that found it wrote it.
-                    key: key.expect(
-                        "pg_cubelet: a neighbour is on its pages",
-                    ),
+                    key: key.unwrap_or_else(|| {
+                        pages.corrupt(
+                            n.list,
+                            None,
+                            "a row the build wrote is missing",
+                        )
+                    }),
                     position: position as u32,
                 }
             })
@@ -915,7 +933,7 @@ impl<'a> Sweep<'a> {
             s.key(list, page, keys);
         });
         for state in &mut sweep.states {
-            state.settle();
+            state.settle(built.pages);
         }
         sweep
     }
@@ -1004,15 +1022,14 @@ impl<'a> Sweep<'a> {
         visit: &impl Visit,
     ) {
         let mut bytes = Vec::new();
-        let mut round: Vec<(u32, std::ops::Range<usize>)> =
-            Vec::new();
+        let mut round: Vec<ReadPage> = Vec::new();
         let mut lists: Vec<u32> = pairs.iter().map(|p| p.0).collect();
         lists.dedup();
         for list in lists {
             for page in 0..self.built.pages.count(list) {
                 let at = bytes.len();
                 self.built.pages.read(list, page, &mut bytes);
-                round.push((list, at..bytes.len()));
+                round.push((list, page, at..bytes.len()));
                 // Within a list too: one can hold most rows.
                 if bytes.len() >= self.round_bytes {
                     self.score(pairs, &round, &bytes, visit);
@@ -1032,19 +1049,41 @@ impl<'a> Sweep<'a> {
     fn score(
         &mut self,
         pairs: &[Pair],
-        round: &[(u32, std::ops::Range<usize>)],
+        round: &[ReadPage],
         bytes: &[u8],
         visit: &impl Visit,
     ) {
         let geometry = self.geometry;
+        let capacity = list_entries_per_page(
+            self.rotation.padded() / 8,
+            self.built.has_filter,
+        );
         let pages: Vec<(u32, ListPage<'_>)> = round
             .iter()
-            .map(|(list, range)| {
+            .map(|(list, at, range)| {
                 let page = ListPage::parse_with(
                     &bytes[range.clone()],
                     &geometry,
                 )
-                .expect("pg_cubelet: the build just wrote the page");
+                .unwrap_or_else(|problem| {
+                    self.built.pages.corrupt(
+                        *list,
+                        Some(*at),
+                        &problem,
+                    )
+                });
+                // Rows lost here would only skew the recall.
+                let wrote = (self.built.counts[*list as usize]
+                    as usize)
+                    .saturating_sub(*at as usize * capacity)
+                    .min(capacity);
+                if page.n != wrote {
+                    self.built.pages.corrupt(
+                        *list,
+                        Some(*at),
+                        &format!("{} rows, not {wrote}", page.n),
+                    )
+                }
                 (*list, page)
             })
             .collect();

@@ -471,6 +471,15 @@ impl ListPages for MemPages {
             &self.pages[list as usize][page as usize],
         );
     }
+
+    fn corrupt(
+        &self,
+        list: u32,
+        page: Option<u32>,
+        problem: &str,
+    ) -> ! {
+        panic!("corrupt list {list}, page {page:?}: {problem}")
+    }
 }
 
 fn built_of<'a>(
@@ -1216,6 +1225,15 @@ impl ListPages for HeldPages {
         self.most.set(self.most.get().max(out.len()));
         self.pages.read(list, page, out);
     }
+
+    fn corrupt(
+        &self,
+        list: u32,
+        page: Option<u32>,
+        problem: &str,
+    ) -> ! {
+        self.pages.corrupt(list, page, problem)
+    }
 }
 
 /// A list longer than a round is scored a round at a time: never
@@ -1268,6 +1286,32 @@ fn a_list_longer_than_a_round_is_scored_in_rounds() {
     assert_eq!(most, 0);
     // The keying pass and the counting pass, once a page.
     assert_eq!(interrupts, 2 * list_pages);
+}
+
+/// A neighbour whose row is on none of its list's pages is a corrupt
+/// page, not a miss.
+#[test]
+#[should_panic(expected = "a row the build wrote is missing")]
+fn a_neighbour_missing_from_its_pages_is_corrupt() {
+    let f = mixture_fixture(16, 700, 20, Metric::L2);
+    let pages = MemPages::of(&f);
+    let built = built_of(&f, &pages);
+    let refs = refs_of(&f);
+    let queries = row_queries(&refs, &[0]);
+    let list = f.lists.iter().position(|l| !l.is_empty());
+    let gone = Neighbour {
+        tid: tid(700),
+        list: list.expect("a list with rows") as u32,
+    };
+    Sweep::new(
+        &built,
+        &queries,
+        vec![vec![gone]],
+        &[100],
+        1,
+        ROUND_BYTES,
+        &|| {},
+    );
 }
 
 /// `f` with `row` removed and the rows after it moved up by one.
