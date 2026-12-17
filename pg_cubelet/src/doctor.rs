@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use pgrx::{PgSqlErrorCode, pg_sys, spi::Spi};
+use pgrx::{pg_sys, spi::Spi};
 
 use crate::{
     gucs::{AUTO_MAINTAIN, AUTO_REINDEX, WORKER_ENABLED},
@@ -774,30 +774,31 @@ struct Indexes {
 /// visible build owns it, a build the caller may not see may.
 type Listed = (pg_sys::Oid, String, bool, bool, bool);
 
-/// Runs the listing in a subtransaction: an ERROR (a statement
-/// timeout, say) becomes the failure `index_format` reports, so the
-/// other rows still come. A cancel or shutdown is raised again.
+/// Runs the listing in a subtransaction: an ERROR (a lock timeout,
+/// out of memory) becomes the failure `index_format` reports, so
+/// the other rows still come. A cancel, which a statement timeout
+/// is too, and a termination (57P01, 57P02, 57P04, 57P05; not
+/// 57P03, which says only "try later") are raised again. On a
+/// standby a recovery conflict ends the session here, as in any
+/// subtransaction.
 pub(crate) fn guarded(
     run: impl FnOnce() -> Result<Vec<Listed>, String>
     + std::panic::UnwindSafe
 ) -> Result<Vec<Listed>, String> {
-    match crate::guard::isolated(run) {
+    let ends_the_call = |caught: &crate::guard::Caught| {
+        let state = crate::guard::sqlstate(caught.code);
+
+        state == "57014"
+            || state.starts_with("57P") && state != "57P03"
+    };
+
+    match crate::guard::isolated_unless(run, ends_the_call) {
         Ok(listed) => listed,
-        Err(caught)
-            if matches!(
-                caught.code,
-                PgSqlErrorCode::ERRCODE_QUERY_CANCELED
-                    | PgSqlErrorCode::ERRCODE_ADMIN_SHUTDOWN
-            ) =>
-        {
-            crate::errors::error_with_code(
-                caught.code,
-                caught.message,
-                None,
-                None,
-            )
-        }
-        Err(caught) => Err(caught.message),
+        Err(caught) => Err(format!(
+            "{} (SQLSTATE {})",
+            caught.message,
+            crate::guard::sqlstate(caught.code)
+        )),
     }
 }
 
@@ -979,8 +980,9 @@ fn index_format_check(
         return fail(
             "index_format",
             format!("listing the indexes failed: {message}"),
-            "run cubelet.doctor() again; the cause is in this row \
-             only",
+            "the cause is in this row; a lock timeout or low memory \
+             passes, so run cubelet.doctor() again, else fix what \
+             it names",
         );
     }
     if !indexes.stale.is_empty()

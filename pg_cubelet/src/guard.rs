@@ -137,6 +137,28 @@ pub(crate) fn isolated<T>(
     result
 }
 
+/// [`isolated`], except that an ERROR `raise` picks is raised again
+/// after the rollback, unchanged: its detail, hint and context
+/// included.
+pub(crate) fn isolated_unless<T>(
+    body: impl FnOnce() -> T + UnwindSafe,
+    raise: impl Fn(&Caught) -> bool,
+) -> Result<T, Caught> {
+    let frame = begin();
+    let result = PgTryBuilder::new(|| Ok(body()))
+        .catch_others(|error| Err(Box::new(error)))
+        .execute();
+    end(frame, result.is_ok());
+
+    result.map_err(|error| {
+        let caught = Caught::new(&error);
+        if raise(&caught) {
+            (*error).rethrow();
+        }
+        caught
+    })
+}
+
 /// Runs `body`, which must only read, in a subtransaction that is
 /// always rolled back, which releases the locks it took (a
 /// statement's locks otherwise live to the end of the transaction).
