@@ -632,6 +632,19 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         assert_sql_error(&error, "XX002", &["0 rows, not"]);
         error.hint.expect("a hint")
     };
+    // How many of the table's indexes are valid, and are not.
+    let indexes = || {
+        let count = |valid: &str| {
+            dblink_i64(
+                &conninfo,
+                &format!(
+                    "SELECT count(*) FROM pg_index WHERE indrelid = \
+                     'cic_torn'::regclass AND {valid}"
+                ),
+            )
+        };
+        (count("indisvalid"), count("NOT indisvalid"))
+    };
     let rebuild = "REINDEX INDEX CONCURRENTLY public.cic_torn_idx";
     // The first list's head.
     tear(2);
@@ -641,18 +654,23 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
          100)",
     );
     assert_eq!(hint, rebuild);
-    // No such block: the hint's own statement works.
+    assert_eq!(indexes(), (0, 1), "the index, invalid");
+    // No list page: the hint's own statement works.
     tear(0);
     dblink_exec("torn", &hint);
+    assert_eq!(indexes(), (1, 0), "the index, rebuilt");
     tear(2);
     let hint = refused("REINDEX INDEX CONCURRENTLY cic_torn_idx");
     let drop = "DROP INDEX CONCURRENTLY IF EXISTS \
                 public.cic_torn_idx_ccnew";
     assert_eq!(hint, format!("{drop}; {rebuild}"));
+    assert_eq!(indexes(), (1, 1), "the index and its copy");
     tear(0);
-    for sql in hint.split("; ") {
-        dblink_exec("torn", sql);
-    }
+    let (drop, rebuild) = hint.split_once("; ").expect("two");
+    dblink_exec("torn", drop);
+    assert_eq!(indexes(), (1, 0), "the copy, dropped");
+    dblink_exec("torn", rebuild);
+    assert_eq!(indexes(), (1, 0), "the index, rebuilt");
     Spi::run("SELECT dblink_disconnect('torn')").expect("disconnect");
     dblink_exec(
         &dblink_conninfo(),

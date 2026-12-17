@@ -1726,9 +1726,12 @@ fn tear_list_page(
 }
 
 /// The hint of a build that failed on a corrupt page holds for what
-/// made the index: a CREATE INDEX, also on a table this transaction
-/// truncated, an ALTER TABLE that rebuilds the index and not the
-/// table, and a partition's, which is not created by itself.
+/// made the index: a CREATE INDEX, also on a table the same
+/// (sub)transaction truncated, an ALTER TABLE that rebuilds the index
+/// with or without the table, and a partition's, which is not created
+/// by itself; a REINDEX, and an ALTER TABLE or CLUSTER that rewrites
+/// the table and reindexes the index it has. Run again on good pages,
+/// each statement works.
 #[pg_test]
 fn a_failed_builds_hint_names_what_to_run_again() {
     install_am_opclasses();
@@ -1746,18 +1749,12 @@ fn a_failed_builds_hint_names_what_to_run_again() {
                 (embedding vector_l2_ops, tag)
                 WITH (small_n_threshold = 100);
 
+            CREATE INDEX torn_text_id ON torn_text (id);
+
             CREATE TABLE torn_new (
                 id BIGINT,
                 embedding VECTOR(32)
             );
-
-            TRUNCATE torn_new;
-
-            INSERT INTO torn_new
-            SELECT
-                id,
-                embedding
-            FROM torn_rows;
 
             CREATE TABLE torn_part (
                 id BIGINT,
@@ -1778,19 +1775,33 @@ fn a_failed_builds_hint_names_what_to_run_again() {
     let again = "run the failed statement again";
     // The first list's head: past the metapage, any stats page and
     // the directory's one.
-    for (block, sql, definition) in [
+    for (block, sql, index) in [
         (
             2,
-            "CREATE INDEX torn_new_idx ON torn_new USING cubelet \
+            "CREATE INDEX torn_rows_idx ON torn_rows USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
              100)",
-            Some("CREATE INDEX torn_new_idx ON public.torn_new"),
+            Some("torn_rows_idx"),
+        ),
+        (
+            2,
+            "TRUNCATE torn_new; INSERT INTO torn_new SELECT id, \
+             embedding FROM torn_rows; CREATE INDEX torn_new_idx ON \
+             torn_new USING cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100)",
+            Some("torn_new_idx"),
         ),
         (
             3,
             "ALTER TABLE torn_text ALTER COLUMN tag TYPE TEXT \
              COLLATE \"C\"",
-            Some("CREATE INDEX torn_text_idx ON public.torn_text"),
+            Some("torn_text_idx"),
+        ),
+        (
+            3,
+            "ALTER TABLE torn_text ALTER COLUMN tag TYPE TEXT \
+             COLLATE \"C\" USING tag || 'x'",
+            Some("torn_text_idx"),
         ),
         (
             2,
@@ -1804,13 +1815,41 @@ fn a_failed_builds_hint_names_what_to_run_again() {
         let error = sql_error(sql);
         crate::engine::build::TEST_PAGE_ENTRIES.set(None);
         assert_sql_error(&error, "XX002", &["0 rows, not"]);
-        match definition {
-            Some(definition) => assert_sql_hint(
-                &error,
-                &format!("{again} (if a CREATE INDEX: {definition}"),
-            ),
-            None => assert_eq!(error.hint.as_deref(), Some(again)),
-        }
+        run_sql(sql);
+        let want = match index {
+            Some(index) => {
+                // Every name qualified, as the hint's are.
+                run_sql("SET search_path = pg_catalog");
+                let definition = Spi::get_one::<String>(&format!(
+                    "SELECT pg_get_indexdef('public.{index}'\
+                     ::REGCLASS)"
+                ))
+                .expect("pg_get_indexdef")
+                .expect("a definition");
+                run_sql("RESET search_path");
+                format!("{again} (if a CREATE INDEX: {definition})")
+            }
+            None => again.to_string(),
+        };
+        assert_eq!(error.hint, Some(want), "{sql}");
+    }
+    let reindex = "REINDEX INDEX public.torn_text_idx";
+    let rewritten = format!("{again} (if a REINDEX: {reindex})");
+    for (sql, want) in [
+        (reindex, reindex),
+        // `id` is not in the index.
+        (
+            "ALTER TABLE torn_text ALTER COLUMN id TYPE INTEGER",
+            rewritten.as_str(),
+        ),
+        ("CLUSTER torn_text USING torn_text_id", &rewritten),
+    ] {
+        tear_list_page(3, 0);
+        let error = sql_error(sql);
+        crate::engine::build::TEST_PAGE_ENTRIES.set(None);
+        assert_sql_error(&error, "XX002", &["0 rows, not"]);
+        run_sql(sql);
+        assert_eq!(error.hint.as_deref(), Some(want), "{sql}");
     }
 }
 

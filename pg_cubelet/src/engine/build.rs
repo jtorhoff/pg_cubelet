@@ -498,17 +498,25 @@ impl calibrate::ListPages for WrittenLists<'_> {
 /// made it, which the error undoes, or the rebuild, once any copy it
 /// leaves is dropped. A CREATE INDEX and an ALTER TABLE that rebuilds
 /// the index (after which the old one is back) look alike here: the
-/// hint holds for both.
+/// hint holds for both. So do, on a table with new storage, a REINDEX
+/// and the ALTER TABLE, VACUUM FULL or CLUSTER that rewrote it.
 fn retry_hint(index: Index) -> String {
+    let again = "run the failed statement again";
     // REPACK's copy is new too, but no CREATE INDEX made it.
     if index.is_repack_copy() || !index.created_in_this_subxact() {
         let rebuild = Rebuild::of(index);
-        return match rebuild.drop_copy() {
+        let sql = match rebuild.drop_copy() {
             Some(drop) => format!("{drop}; {}", rebuild.reindex()),
             None => rebuild.reindex(),
         };
+        // A REINDEX alone would not redo what rewrote the table.
+        if !index.is_repack_copy()
+            && index.table_rewritten_in_this_subxact()
+        {
+            return format!("{again} (if a REINDEX: {sql})");
+        }
+        return sql;
     }
-    let again = "run the failed statement again";
     // Not its definition: a statement on the partitioned table, or an
     // ATTACH PARTITION, made it.
     if index.is_partition() {

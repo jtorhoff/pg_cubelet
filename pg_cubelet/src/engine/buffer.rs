@@ -136,8 +136,8 @@ impl<'rel> Index<'rel> {
     }
 
     /// Whether the index's table got new storage in the current
-    /// (sub)transaction: an `ALTER TABLE` rewriting it, or a
-    /// `TRUNCATE`.
+    /// (sub)transaction: an `ALTER TABLE`, `VACUUM FULL` or
+    /// `CLUSTER` rewriting it, or a `TRUNCATE`.
     pub(crate) fn table_rewritten_in_this_subxact(self) -> bool {
         // SAFETY: plain backend state.
         let now = unsafe { pg_sys::GetCurrentSubTransactionId() };
