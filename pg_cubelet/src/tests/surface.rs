@@ -82,7 +82,7 @@ fn public_objects_carry_a_comment() {
     .expect("count")
     .expect("count is NOT NULL");
     assert!(
-        commented >= 11,
+        commented >= 10,
         "{commented} commented functions in schema cubelet"
     );
 }

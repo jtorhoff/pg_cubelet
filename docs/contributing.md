@@ -65,14 +65,13 @@ has to follow the restart immediately. Within a cycle:
   insert, VACUUM and the maintenance readers each get a branch for it, so an index works across the update
   without a REINDEX. A REINDEX only gains what the new format adds, which the changelog says. An update
   rewrites no index, so an index keeps its format until `REINDEX`; the change ships tests of each released
-  format at each entry point. A build meeting a newer format (a downgrade) still raises 55000 `REINDEX it`
-  rather than misread it.
+  format at each entry point. Any format or page layout a build does not read (a newer one after a
+  downgrade, an older one only a development build wrote) raises 55000 `REINDEX it` (`metapage::read`)
+  rather than misread it; there is no offline mode and no rebuild helper.
   While a format is unreleased, a change to its list pages bumps `LAYOUT_VERSION` instead, the second byte
-  of the same word (pg_cubelet 0.1.0 writes layout 3), and no format number is spent. An older index is
-  refused only if no release wrote its format, layout or tag (a development build's): it is offline until
-  `REINDEX` (`MetaPage::needs_reindex`, `Stored::is_older`, `OLDER_TAGS`, with the layout in the message)
-  rather than read. Once a format ships, `Stored::is_older` must stop counting it, and a layout change
-  takes a new format. The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to
+  of the same word (pg_cubelet 0.1.0 writes layout 3), and no format number is spent: no release wrote
+  the older layout, so a build refuses it like any format it does not read. Once a format ships, a layout
+  change takes a new format, and `Stored::is_current` grows into a reader per released format. The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to
   the metapage's own fields that a reader could misread takes a new tag, which keeps reading the released
   ones.
 - A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is
@@ -123,8 +122,7 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
   there and equal after the update; after it, `create_index` builds a native index, the native index takes
   inserts and `doctor()` reports no failure;
 - **native indexes**: each keeps the format word the base wrote, its calibration and its `relfilenode` (the update
-  rebuilds nothing), reads as format 3 through `cubelet.index_format()`, and `cubelet.reindex_native_indexes()`
-  finds nothing; the update warns of nothing. A new index writes format 3. A base whose native indexes have an
+  rebuilds nothing), reads as format 3 through `cubelet.index_format()`; the update warns of nothing. A new index writes format 3. A base whose native indexes have an
   older format word fails the drill: the next format change adds the check that they still read and write.
 
 CI does not run the drill; it runs by hand. Until a release follows 0.1.0 there is no base: `pick-base.py derive`

@@ -1884,38 +1884,6 @@ fn rq_native_table(
     data
 }
 
-/// `(index_name, outcome)` of every row
-/// `cubelet.reindex_native_indexes(dry_run)` returns.
-fn reindex_rows(dry_run: bool) -> Vec<(String, String)> {
-    Spi::connect(|client| {
-        let rows = client
-            .select(
-                &format!(
-                    r#"
-                        SELECT
-                            index_name,
-                            outcome
-                        FROM cubelet.reindex_native_indexes(
-                            {dry_run})
-                    "#
-                ),
-                None,
-                &[],
-            )
-            .expect("reindex_native_indexes");
-        rows.map(|row| {
-            let text = |column| {
-                let value = row
-                    .get_by_name::<String, _>(column)
-                    .expect("read the row");
-                value.expect("a text column is never NULL here")
-            };
-            (text("index_name"), text("outcome"))
-        })
-        .collect()
-    })
-}
-
 #[derive(Debug, PartialEq)]
 struct CalibRow {
     nprobe: Option<i32>,

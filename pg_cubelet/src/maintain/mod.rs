@@ -1,5 +1,4 @@
-//! Index maintenance: reading an index's state ([`inspect`]),
-//! rebuilding indexes of an older format ([`reindex`]) and the
+//! Index maintenance: reading an index's state ([`inspect`]) and the
 //! worker-driven schedule ([`schedule`]): a threshold-gated
 //! `REINDEX INDEX`, of scheduled indexes only.
 //!
@@ -39,14 +38,12 @@
 mod carry;
 mod concurrent;
 mod inspect;
-pub(crate) mod reindex;
 mod schedule;
 
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{drop_dead_copies, rebuild_all},
     inspect::{index_calibration, index_drift, index_format},
-    reindex::reindex_native_indexes,
     schedule::{
         due_round, maintenance_status, run_round,
         schedule_maintenance,
@@ -94,48 +91,16 @@ pub(super) fn open_native(
         })
 }
 
-/// What these readers get from block 0: the metapage, or for an
-/// older layout tag only what it stores
-/// (`metapage::read_or_older_tag`).
-pub(super) type Meta = Result<metapage::MetaPage, metapage::OlderTag>;
-
-/// [`open_native`] and the metapage, warning if the index is offline.
+/// [`open_native`] and the metapage; 55000 for an index this build
+/// cannot read.
 pub(super) fn require_native_index(
     idx: &PgRelation,
     func: &'static str,
-) -> (OpenIndex, Meta) {
+) -> (OpenIndex, metapage::MetaPage) {
     let open = open_native(idx, func);
-    let meta = metapage::read_or_older_tag(open.index());
-    warn_if_offline(open.index(), &meta, func);
+    let meta = metapage::read(open.index());
 
     (open, meta)
-}
-
-/// An offline index (older format) still gets answers, with a
-/// WARNING; once per backend, index and `site`, since the worker asks
-/// every round.
-pub(super) fn warn_if_offline(
-    index: Index,
-    meta: &Meta,
-    site: &'static str,
-) {
-    use std::{cell::RefCell, collections::HashSet};
-    thread_local! {
-        static WARNED: RefCell<HashSet<(u32, &'static str)>> =
-            RefCell::new(HashSet::new());
-    }
-    let stored = match meta {
-        Ok(meta) => meta.stored(),
-        Err(older) => older.stored(),
-    };
-
-    if stored.is_older()
-        && WARNED.with_borrow_mut(|w| {
-            w.insert((index.oid().to_u32(), site))
-        })
-    {
-        metapage::warn_old_format(index, stored);
-    }
 }
 
 /// [`Drift::Counted`] with `total = total_vectors + inserted` and
@@ -162,9 +127,6 @@ fn drift_from_counts(
 /// How far inserts have moved an index from its build.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Drift {
-    /// An older layout tag: no count is decoded, and drift 1.0 so
-    /// that scheduled maintenance rebuilds it whatever its threshold.
-    OlderTag,
     Counted {
         inserted: i64,
         total: i64,
@@ -177,7 +139,6 @@ impl Drift {
     /// reports them.
     pub(super) fn columns(self) -> (Option<i64>, Option<i64>, f64) {
         match self {
-            Self::OlderTag => (None, None, 1.0),
             Self::Counted {
                 inserted,
                 total,
@@ -189,11 +150,8 @@ impl Drift {
 
 pub(super) fn compute_drift(
     index: Index,
-    meta: &Meta,
+    meta: &metapage::MetaPage,
 ) -> Drift {
-    let Ok(meta) = meta else {
-        return Drift::OlderTag;
-    };
     let inserted = metapage::read_inserted_count_fresh(index);
 
     drift_from_counts(meta.total_vectors, inserted)
@@ -250,9 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn drift_columns_are_null_counts_and_full_drift_for_an_older_tag()
-    {
-        assert_eq!(Drift::OlderTag.columns(), (None, None, 1.0));
+    fn drift_columns_report_the_counts() {
         assert_eq!(
             counted(3, 10, 0.3).columns(),
             (Some(3), Some(10), 0.3)

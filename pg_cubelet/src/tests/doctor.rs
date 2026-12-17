@@ -167,8 +167,8 @@ fn doctor_names_the_cpu_paths() {
 }
 
 /// The index check names what this build cannot serve: an index
-/// of an older format (`reindex_native_indexes` rebuilds it) and
-/// one with a layout tag no build wrote (`REINDEX INDEX` it).
+/// of another format and one with a layout tag no build wrote,
+/// each to `REINDEX INDEX`.
 #[pg_test]
 fn doctor_names_unreadable_indexes() {
     am_format_native("doctor_old", false);
@@ -184,11 +184,7 @@ fn doctor_names_unreadable_indexes() {
         "{detail}"
     );
     let hint = hint.unwrap_or_default();
-    assert!(
-        hint.contains("reindex_native_indexes")
-            && hint.contains("REINDEX INDEX"),
-        "{hint}"
-    );
+    assert!(hint.contains("REINDEX INDEX"), "{hint}");
 }
 
 /// With `cubelet.auto_maintain` on and an index scheduled, a

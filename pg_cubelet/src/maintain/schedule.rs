@@ -5,10 +5,7 @@
 
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
-use super::{
-    ACCESS_SHARE, Drift, compute_drift, require_native_index,
-    warn_if_offline,
-};
+use super::{ACCESS_SHARE, Drift, compute_drift, require_native_index};
 use crate::{
     engine::{buffer::OpenIndex, metapage},
     errors, pg,
@@ -164,7 +161,7 @@ pub(crate) fn schedule_maintenance(
     idx: PgRelation,
     drift_threshold: f64,
 ) {
-    // Any pg_cubelet index, offline included (it warns).
+    // Any pg_cubelet index this build reads.
     let _ =
         require_native_index(&idx, "cubelet.schedule_maintenance");
     require_table_owner(&idx, "cubelet.schedule_maintenance");
@@ -256,28 +253,6 @@ enum Attempt {
     Failed(String),
     /// Checked; `drift` is what `index_drift` reported.
     Checked { reindexed: bool, drift: f64 },
-}
-
-/// Whether the index is offline (older than this build reads). A
-/// gone index is not: the attempt reports it.
-fn is_offline(index_relid: pg_sys::Oid) -> bool {
-    OpenIndex::open(index_relid, ACCESS_SHARE).is_some_and(|open| {
-        metapage::stale_native_format(open.index()).is_some()
-    })
-}
-
-/// The threshold the round applies to `index_relid`: 0 for an
-/// offline index, which any drift rebuilds (a REINDEX is the only
-/// way back online).
-fn effective_threshold(
-    index_relid: pg_sys::Oid,
-    drift_threshold: f64,
-) -> f64 {
-    if is_offline(index_relid) {
-        0.0
-    } else {
-        drift_threshold
-    }
 }
 
 /// One `_maintenance_attempt`: REINDEXes once the drift reaches
@@ -586,9 +561,7 @@ pub(crate) fn run_round() -> u32 {
     }
     let mut reindexed = 0u32;
     for c in candidates() {
-        let threshold =
-            effective_threshold(c.index_relid, c.drift_threshold);
-        match attempt(c.index_relid, Some(threshold)) {
+        match attempt(c.index_relid, Some(c.drift_threshold)) {
             Attempt::Gone => purge_gone(c.index_relid),
             Attempt::Failed(message) => {
                 record_failure(c.index_relid, &message)
@@ -709,14 +682,14 @@ pub(crate) fn due_round() -> Vec<Due> {
     }
     let mut due_now = Vec::new();
     for c in candidates() {
-        let threshold =
-            effective_threshold(c.index_relid, c.drift_threshold);
         match attempt(c.index_relid, None) {
             Attempt::Gone => purge_gone(c.index_relid),
             Attempt::Failed(message) => {
                 record_failure(c.index_relid, &message)
             }
-            Attempt::Checked { drift, .. } if drift < threshold => {
+            Attempt::Checked { drift, .. }
+                if drift < c.drift_threshold =>
+            {
                 record_success(c.index_relid, false, drift)
             }
             Attempt::Checked { .. } => match due(c.index_relid) {
@@ -1170,8 +1143,7 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
         return (format!("<dropped:{index_relid}>"), None);
     };
     let index = open.index();
-    let meta = metapage::read_or_older_tag(index);
-    warn_if_offline(index, &meta, "maintenance_status");
+    let meta = metapage::read(index);
 
     (index.name(), Some(compute_drift(index, &meta)))
 }

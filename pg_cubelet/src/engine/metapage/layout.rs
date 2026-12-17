@@ -3,17 +3,6 @@
 
 /// The payload's layout tag, its first word.
 pub(super) const META_TAG: u32 = 4;
-/// Layout tags older than [`META_TAG`] that read as needing a
-/// REINDEX, with no other field decoded. None yet: a tag bump lists
-/// the tag it replaces here. Any other tag (pg_pinecone's 2 and 3) is
-/// unknown.
-#[cfg(not(any(test, feature = "pg_test")))]
-pub(super) const OLDER_TAGS: &[u32] = &[];
-/// Tests stand tag 1 in for an older tag, so the path stays
-/// exercised.
-#[cfg(any(test, feature = "pg_test"))]
-pub(super) const OLDER_TAGS: &[u32] = &[1];
-
 /// Offset of the `format_version` word in the metapage payload: the
 /// last of its 88 bytes.
 pub(crate) const FORMAT_OFFSET: usize = 84;
