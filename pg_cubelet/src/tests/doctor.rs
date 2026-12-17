@@ -234,3 +234,51 @@ fn doctor_flags_scheduled_maintenance_without_a_worker_and_a_parked_schedule()
     assert_eq!(status, "fail", "{detail}");
     assert!(detail.contains("doctor_maint_idx"), "{detail}");
 }
+
+/// With a stale index, `index_format` is a `warn` only while the
+/// worker rebuilds it (`cubelet.auto_reindex` on and the launcher
+/// running), a `fail` with the manual hint otherwise; `worker`
+/// warns while the launcher is down and a stale index waits, and
+/// not with `cubelet.auto_reindex` off.
+#[pg_test]
+fn doctor_says_the_worker_rebuilds_a_stale_index_only_when_it_can() {
+    am_format_native("doctor_reb", false);
+    am_format_set("doctor_reb_idx", 2);
+    Spi::run("SET cubelet.auto_maintain = off")
+        .expect("nothing scheduled needs the worker");
+    let checks = || {
+        let rows = doctor_rows();
+
+        (
+            doctor_check(&rows, "index_format"),
+            doctor_check(&rows, "worker"),
+        )
+    };
+
+    let (format, worker) = checks();
+    assert_eq!(format.0, "fail", "no launcher: {format:?}");
+    assert_eq!(worker.0, "warn", "a stale index waits: {worker:?}");
+    assert!(worker.1.contains("do not run"), "{worker:?}");
+
+    let magic = crate::worker::LAUNCHER_LOCK_MAGIC;
+    Spi::run(&format!("SELECT pg_advisory_lock({magic}, 0)"))
+        .expect("stand in for the launcher");
+    let (format, worker) = checks();
+    assert_eq!(format.0, "warn", "the worker rebuilds: {format:?}");
+    assert!(format.1.contains("cubelet.auto_reindex"), "{format:?}");
+    assert_eq!(worker.0, "ok", "{worker:?}");
+
+    Spi::run("SET cubelet.auto_reindex = off").expect("switch off");
+    let (format, worker) = checks();
+    assert_eq!(format.0, "fail", "auto_reindex off: {format:?}");
+    assert!(
+        format.2.unwrap_or_default().contains("auto_reindex"),
+        "the hint names the setting"
+    );
+    assert_eq!(
+        worker.0, "ok",
+        "nothing needs the worker: {worker:?}"
+    );
+    Spi::run(&format!("SELECT pg_advisory_unlock({magic}, 0)"))
+        .expect("release");
+}

@@ -232,9 +232,9 @@ mod cubelet {
     /// this build reads it (`format_version` is 3 for one built by
     /// this release). A newer, older (see `reindex_native_indexes`)
     /// or unknown one has `readable = false`: scans fail (inserts
-    /// into an older one skip it) until it is rebuilt. `NULL` `format_version`: block 0 is not a
-    /// metapage this build knows. Errors if `index` is not a
-    /// pg_cubelet index.
+    /// into an older one skip it) until it is rebuilt. `NULL`
+    /// `format_version`: block 0 is not a metapage this build knows.
+    /// Errors if `index` is not a pg_cubelet index.
     #[pg_extern(stable)]
     fn index_format(
         index: PgRelation

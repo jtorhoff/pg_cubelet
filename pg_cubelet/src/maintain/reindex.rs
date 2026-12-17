@@ -64,7 +64,7 @@ pub(crate) fn reindex_native_indexes(
 /// The indexes [`reindex_native_indexes`] would rebuild, in name
 /// order. Rebuilds follow by minutes, so one can be gone by then.
 pub(crate) fn stale_native_indexes() -> Vec<QuotedName> {
-    let candidates = native_indexes(false);
+    let candidates = native_indexes(Listing::All);
 
     let caller = pg::current_user();
     let mut listed = Vec::new();
@@ -92,96 +92,140 @@ pub(crate) fn stale_native_indexes() -> Vec<QuotedName> {
 /// (`cubelet.auto_reindex`): any owner's, in name order, of an older
 /// format. Skips what a rebuild cannot or need not replace: an
 /// invalid or unfinished index (a leftover copy), a temporary one,
-/// and one another session holds a lock on, which it does not wait
-/// for.
+/// and one under an `AccessExclusiveLock` (a REINDEX or DDL), which
+/// it does not wait for.
 pub(crate) fn stale_for_worker() -> Vec<pg_sys::Oid> {
+    stale_of(Listing::Valid)
+}
+
+/// The invalid, ready indexes of an older format that are not
+/// temporary: the swapped-out original a `REINDEX CONCURRENTLY`
+/// cut short after its swap leaves (`<index>_ccold`), which
+/// `schedule::dead_copies` drops once a valid index of its
+/// definition replaced it.
+pub(crate) fn stale_leftovers() -> Vec<pg_sys::Oid> {
+    stale_of(Listing::Invalid)
+}
+
+/// The indexes of `listing` whose block 0 is of an older format. An
+/// index whose block 0 cannot be read is a WARNING and skipped, so
+/// one corrupt index does not end the worker's every round.
+fn stale_of(listing: Listing) -> Vec<pg_sys::Oid> {
     const LOCK: pg_sys::LOCKMODE = ACCESS_SHARE;
     let mut stale = Vec::new();
-    for (oid, _) in native_indexes(true) {
+    for (oid, name) in native_indexes(listing) {
         if !pg::try_lock_relation(oid, LOCK) {
             continue;
         }
-        let is_stale =
+        let peeked = guard::isolated(AssertUnwindSafe(|| {
             OpenIndex::open(oid, pg_sys::NoLock as pg_sys::LOCKMODE)
                 .is_some_and(|open| {
                     metapage::stale_native_format(open.index())
                         .is_some()
-                });
+                })
+        }));
         pg::unlock_relation(oid, LOCK);
-        if is_stale {
-            stale.push(oid);
+        match peeked {
+            Ok(true) => stale.push(oid),
+            Ok(false) => {}
+            Err(caught) => warning!(
+                "pg_cubelet: reading the format of {} failed: {}; \
+                 skipped",
+                name.as_str(),
+                caught.message
+            ),
         }
     }
 
     stale
 }
 
-/// Every pg_cubelet index with its quoted name, in name order;
-/// `rebuildable` keeps only the valid, ready, non-temporary ones.
+/// Which indexes [`native_indexes`] lists.
+#[derive(Clone, Copy)]
+enum Listing {
+    /// Every one.
+    All,
+    /// Valid, ready and not temporary: what a rebuild replaces.
+    Valid,
+    /// Invalid, ready and not temporary: a leftover copy.
+    Invalid,
+}
+
+impl Listing {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Valid => "valid",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+/// Every pg_cubelet index of `listing` with its quoted name, in name
+/// order.
 fn native_indexes(
-    rebuildable: bool
+    listing: Listing
 ) -> Vec<(pg_sys::Oid, QuotedName)> {
     Spi::connect(|client| {
         client
             .select(
                 r#"
-                        SELECT
-                            c.oid,
-                            pg_catalog.quote_ident(n.nspname) || '.'
-                                || pg_catalog.quote_ident(c.relname)
-                                AS name
-                        FROM
-                            pg_catalog.pg_class AS c
-                        JOIN
-                            pg_catalog.pg_namespace AS n
-                            ON n.oid = c.relnamespace
-                        JOIN
-                            pg_catalog.pg_am AS a
-                            ON a.oid = c.relam
-                        JOIN
-                            pg_catalog.pg_index AS x
-                            ON x.indexrelid = c.oid
-                        WHERE
-                            a.amname = 'cubelet'
-                            AND c.relkind = 'i'
-                            AND (
-                                NOT $1
-                                OR (
-                                    x.indisvalid
-                                    AND x.indisready
-                                    AND c.relpersistence <> 't'
-                                )
+                    SELECT
+                        c.oid,
+                        pg_catalog.quote_ident(n.nspname) || '.'
+                            || pg_catalog.quote_ident(c.relname)
+                            AS name
+                    FROM
+                        pg_catalog.pg_class AS c
+                    JOIN
+                        pg_catalog.pg_namespace AS n
+                        ON n.oid = c.relnamespace
+                    JOIN
+                        pg_catalog.pg_am AS a
+                        ON a.oid = c.relam
+                    JOIN
+                        pg_catalog.pg_index AS x
+                        ON x.indexrelid = c.oid
+                    WHERE
+                        a.amname = 'cubelet'
+                        AND c.relkind = 'i'
+                        AND (
+                            $1 = 'all'
+                            OR (
+                                x.indisready
+                                AND c.relpersistence <> 't'
+                                AND x.indisvalid = ($1 = 'valid')
                             )
-                        ORDER BY n.nspname, c.relname
-                    "#,
+                        )
+                    ORDER BY n.nspname, c.relname
+                "#,
                 None,
-                &[rebuildable.into()],
+                &[listing.as_str().into()],
             )
             .expect(
-                "pg_cubelet: reindex_native_indexes catalog \
-                     query failed",
+                "pg_cubelet: reindex_native_indexes catalog query \
+                 failed",
             )
             .map(|row| {
                 (
                     row.get_by_name::<pg_sys::Oid, _>("oid")
                         .expect(
-                            "pg_cubelet: reindex_native_indexes \
-                                 oid read failed",
+                            "pg_cubelet: reindex_native_indexes oid \
+                             read failed",
                         )
                         .expect(
-                            "pg_cubelet: pg_class.oid is never \
-                                 NULL",
+                            "pg_cubelet: pg_class.oid is never NULL",
                         ),
                     QuotedName(
                         row.get_by_name::<String, _>("name")
                             .expect(
                                 "pg_cubelet: \
-                                     reindex_native_indexes name \
-                                     read failed",
+                                 reindex_native_indexes name read \
+                                 failed",
                             )
                             .expect(
-                                "pg_cubelet: a quoted name is \
-                                     never NULL",
+                                "pg_cubelet: a quoted name is never \
+                                 NULL",
                             ),
                     ),
                 )

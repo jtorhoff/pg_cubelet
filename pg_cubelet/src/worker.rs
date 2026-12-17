@@ -12,11 +12,14 @@
 //!
 //! Per-database worker: takes the database's singleton advisory lock
 //! (exits if held), checks `pg_cubelet` is installed, then loops
-//! [`crate::maintain::run_round`] with a commit per round and a
-//! `naptime` wait. It exits when `cubelet.worker_enabled` goes off,
-//! the extension is dropped, or after [`IDLE_EXIT_ROUNDS`] idle
-//! rounds (freeing its `max_worker_processes` slot; the launcher
-//! respawns one on demand). A SIGTERM ends a round at its next
+//! [`crate::maintain::run_round`] (or the concurrent equivalent) and,
+//! with `cubelet.auto_reindex`, one rebuild of an index of an older
+//! format, with a commit per round and a `naptime` wait. It exits
+//! when `cubelet.worker_enabled` goes off, the extension is
+//! dropped, or after [`IDLE_EXIT_ROUNDS`] idle rounds (stale
+//! indexes waiting, in backoff too, are not idle; freeing its
+//! `max_worker_processes` slot; the launcher respawns one on
+//! demand). A SIGTERM ends a round at its next
 //! interrupt check ([`interruptible_round`]).
 //!
 //! Version guard ([`VersionGuard`]): while the installed version
@@ -649,9 +652,9 @@ fn pin_search_path() {
 /// One round, `None` if the guard skipped it. Concurrent rebuilds
 /// (`cubelet.maintain_concurrently`) run after its transaction,
 /// then, in both modes, the drops of dead copies and one rebuild of
-/// a stale index (`cubelet.auto_reindex`). The count
-/// is the work done or waiting, which keeps the worker from an idle
-/// exit.
+/// a stale index (`cubelet.auto_reindex`), always `CONCURRENTLY`.
+/// The count is the work done or waiting, which keeps the worker
+/// from an idle exit.
 fn round(
     version_guard: &mut VersionGuard,
     stale: &mut crate::maintain::StaleBackoff,

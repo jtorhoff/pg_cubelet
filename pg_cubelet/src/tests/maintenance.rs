@@ -385,7 +385,8 @@ fn maintenance_auto_maintain_rebuilds_an_offline_index_far_below_its_threshold()
 }
 
 /// The worker's listing of indexes to rebuild: only the stale ones
-/// that are valid, scheduled or not.
+/// that are valid, ready and not temporary, scheduled or not; an
+/// invalid stale one is a leftover.
 #[pg_test]
 fn stale_for_worker_lists_only_valid_stale_indexes() {
     install_am_opclasses();
@@ -399,12 +400,116 @@ fn stale_for_worker_lists_only_valid_stale_indexes() {
          'sfw_invalid_idx'::REGCLASS",
     )
     .expect("invalidate");
+    Spi::run(
+        "CREATE TEMP TABLE sfw_temp (id BIGINT, embedding VECTOR(4))",
+    )
+    .expect("temp table");
+    Spi::run(
+        "CREATE INDEX sfw_temp_idx ON sfw_temp USING cubelet \
+         (embedding vector_l2_ops)",
+    )
+    .expect("temp index");
+    am_format_set("sfw_temp_idx", 2);
+    Spi::run(
+        "UPDATE pg_index SET indisready = FALSE WHERE indexrelid = \
+         'sfw_fresh_idx'::REGCLASS",
+    )
+    .expect("unready");
+    am_format_set("sfw_fresh_idx", 2);
 
     assert_eq!(
         crate::maintain::reindex::stale_for_worker(),
         [am_format_oid("sfw_stale_idx")],
-        "a current-format or an invalid index is no work"
+        "a current-format, invalid, unready or temporary index is \
+         no work"
     );
+    assert_eq!(
+        crate::maintain::reindex::stale_leftovers(),
+        [am_format_oid("sfw_invalid_idx")],
+        "the invalid one is a leftover"
+    );
+}
+
+/// An invalid copy `{index}_ccnew` (or `_ccold`) of `table_idx`'s
+/// definition, as a failed or cut-short REINDEX CONCURRENTLY leaves.
+fn dead_copy_of(
+    table: &str,
+    suffix: &str,
+) -> pg_sys::Oid {
+    let copy = format!("{table}_idx_{suffix}");
+    Spi::run(&format!(
+        "CREATE INDEX {copy} ON {table} USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10, seed = 91)"
+    ))
+    .expect("create the copy");
+    Spi::run(&format!(
+        "UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid = \
+         '{copy}'::REGCLASS"
+    ))
+    .expect("invalidate the copy");
+
+    am_format_oid(&copy)
+}
+
+/// The dead copies `dead_copies` finds for the stale indexes the
+/// worker rebuilds and the leftovers it drops, scheduled or not: a
+/// copy of an index not in the list is none, and with
+/// `cubelet.auto_maintain` off an unscheduled index's copy is found
+/// only through the list.
+#[pg_test]
+fn dead_copies_include_those_of_stale_indexes_and_leftovers() {
+    install_am_opclasses();
+    for table in ["dc_stale", "dc_fresh", "dc_old"] {
+        am_format_native(table, false);
+    }
+    dead_copy_of("dc_stale", "ccnew");
+    dead_copy_of("dc_fresh", "ccnew");
+    let leftover = dead_copy_of("dc_old", "ccold");
+    am_format_set("dc_old_idx_ccold", 2);
+    am_format_set("dc_stale_idx", 2);
+    let stale = am_format_oid("dc_stale_idx");
+    let found = |stale: &[pg_sys::Oid], leftovers: &[pg_sys::Oid]| {
+        let mut found: Vec<String> =
+            crate::maintain::dead_copies(stale, leftovers)
+                .iter()
+                .map(|copy| copy.statement())
+                .collect();
+        found.sort();
+
+        found
+    };
+
+    for auto_maintain in ["off", "on"] {
+        Spi::run(&format!(
+            "SET cubelet.auto_maintain = {auto_maintain}"
+        ))
+        .expect("set auto_maintain");
+        assert_eq!(
+            found(&[], &[]),
+            Vec::<String>::new(),
+            "auto_maintain {auto_maintain}: nothing is scheduled, \
+             and no index is named"
+        );
+        assert_eq!(
+            found(&[stale], &[]),
+            ["DROP INDEX CONCURRENTLY IF EXISTS \
+              public.dc_stale_idx_ccnew"],
+            "auto_maintain {auto_maintain}: the stale index's copy, \
+             not the fresh index's"
+        );
+        assert_eq!(
+            found(&[], &[leftover]),
+            ["DROP INDEX CONCURRENTLY IF EXISTS \
+              public.dc_old_idx_ccold"],
+            "auto_maintain {auto_maintain}: the leftover"
+        );
+        // An oid that is no index of the copy's definition (the
+        // index was replaced) matches nothing.
+        assert!(
+            found(&[pg_sys::Oid::from(1u32)], &[]).is_empty(),
+            "auto_maintain {auto_maintain}"
+        );
+    }
 }
 
 /// The concurrent round rebuilds nothing itself: it returns the

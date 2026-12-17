@@ -443,6 +443,11 @@ fn am_format_an_older_layout_tag_needs_a_reindex() {
         "INSERT INTO {table} (id, embedding) VALUES (9000, \
          '{query}'::VECTOR)"
     ));
+    assert_eq!(
+        am_format_stored(&index, "main"),
+        current_format_word() | 1 << 16,
+        "the skip marked the older tag's index too"
+    );
     run_sql(&format!(
         "INSERT INTO {table} (id, embedding) VALUES (9001, NULL)"
     ));
@@ -1061,6 +1066,18 @@ fn nf_insert_skips_then_reindex_finds(
         (Some(format as i32), false),
         "still offline, as the format it was"
     );
+    let (_, warnings) =
+        capture_warnings(|| vacuum_pass(index, table, true));
+    nf_warns_to_reindex(
+        &warnings,
+        index,
+        "VACUUM of a skipped index",
+    );
+    // Its WARNING is once per backend and index: not asserted.
+    Spi::run(&format!(
+        "SELECT * FROM cubelet.index_drift('{index}')"
+    ))
+    .expect("index_drift answers");
 
     Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
     assert_eq!(am_format_of(index), (Some(3), true));
@@ -1490,4 +1507,28 @@ fn native_format_reindex_native_indexes_is_owner_gated() {
     Spi::run("SELECT cubelet.reindex_native_indexes()")
         .expect("the owner rebuilds");
     assert_eq!(am_format_of(&index), (Some(3), true));
+}
+
+/// Only an older index is marked, and once: the flag means "older",
+/// so a current index is never taken offline by it.
+#[pg_test]
+fn marking_skipped_inserts_marks_only_an_older_index_once() {
+    am_format_native("mk_skip", false);
+    let mark = || {
+        let open = open_index_oid(am_format_oid("mk_skip_idx"));
+
+        crate::engine::metapage::mark_inserts_skipped(open.index())
+    };
+    assert!(!mark(), "a current index is not marked");
+    assert_eq!(
+        am_format_stored("mk_skip_idx", "main"),
+        current_format_word()
+    );
+    assert_eq!(am_format_of("mk_skip_idx"), (Some(3), true));
+
+    am_format_set("mk_skip_idx", 2);
+    assert!(mark(), "the first call marks");
+    assert_eq!(am_format_stored("mk_skip_idx", "main"), 2 | 1 << 16);
+    assert!(!mark(), "once");
+    assert_eq!(am_format_of("mk_skip_idx"), (Some(2), false));
 }

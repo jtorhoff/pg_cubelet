@@ -14,7 +14,7 @@ every GUC and function, the error-message table, and known limits.
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
 | `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index of an older format counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
 | `cubelet.auto_reindex` | `on` | Whether the background worker rebuilds every index of an older on-disk format (scheduled or not) with `REINDEX INDEX CONCURRENTLY`, one at a time per database, once `ALTER EXTENSION UPDATE` has run. `off`: run `cubelet.reindex_native_indexes()` or `REINDEX` by hand — see [Index format version](#index-format-version). |
-| `cubelet.maintain_concurrently` | `on` | Whether that worker `REINDEX` is `CONCURRENTLY`, letting writes go on. `off`: a plain `REINDEX`, faster and with half the extra disk, that blocks writes to the table for the rebuild. Superuser only (`ALTER SYSTEM` or `ALTER DATABASE .. SET`). |
+| `cubelet.maintain_concurrently` | `on` | Whether that worker `REINDEX` of a scheduled index is `CONCURRENTLY`, letting writes go on (the rebuilds of `cubelet.auto_reindex` always are). `off`: a plain `REINDEX`, faster and with half the extra disk, that blocks writes to the table for the rebuild. Superuser only (`ALTER SYSTEM` or `ALTER DATABASE .. SET`). |
 | `cubelet.build_parallelism` | `-1` (auto: half the cores) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data, maintenance_work_mem)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
 | `cubelet.rescore_multiplier` | `0` (no override) | Overrides every native-engine index's rescore pool (this times 100 rows) for scans in this session. The pool is the most rows a scan rescores: `iterative_scan = off` rescores all of it, the first batch of `auto` fewer when the estimator's bound shows the rest cannot matter ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). Without it a scan uses the index's `rescore_multiplier` reloption if one was set, else the pool its build calibrated, else 1,000 rows (a scan with a pushed key: 1,000 rows unless the reloption pins one). See [Calibrated defaults](#native-engine-calibrated-defaults). |
 | `cubelet.scan_prune` | `on` | Whether the first batch of an `auto` scan stops rescoring early (see the [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)); `off` rescores its whole pool. An explicit `iterative_scan = off`, `relaxed_order`, `strict_order` and what `auto` goes on with never stop early. |
@@ -308,7 +308,8 @@ format change:
   has run, each round it rebuilds one index of an older format with `REINDEX INDEX CONCURRENTLY` as its
   table's owner, scheduled or not, so reads that skip it and writes go on during the rebuild. A rebuild that
   fails is a WARNING in the server log naming the index and the statement to run by hand; the worker retries
-  it after 1 minute, doubling the wait per failure, up to 1 hour. Needs the launcher running
+  it after 1 minute, doubling the wait per failure, up to 1 hour. A rebuild waits at most 5 minutes for a lock or for
+  the transactions on its table, then fails (a cancel by `pg_cancel_backend` is only a LOG line, tried again next round). Needs the launcher running
   (`cubelet.doctor()`'s `worker` and `index_format` rows say so).
 - **`cubelet.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each index of an
   older format or page layout whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,
@@ -326,7 +327,8 @@ format change:
   is treated like one of an older format, without reading any other field of it: `pg_cubelet index '...'
   has older metapage layout N (this build reads 4): REINDEX it`; `index_drift` and `maintenance_status()`
   report its counts as `NULL` and its `drift_fraction` as 1, so scheduled maintenance rebuilds it in its
-  next round, and so does `reindex_native_indexes()`.
+  next round, as does `reindex_native_indexes()`. An `INSERT` skips it, and the worker rebuilds it
+  (`cubelet.auto_reindex`), as it does one of an older format.
 - **A block 0 of no known layout** (pg_pinecone's tags 2 and 3, or a corrupt one) fails every scan and
   insert with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`

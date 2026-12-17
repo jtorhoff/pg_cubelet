@@ -850,11 +850,16 @@ impl DeadCopy {
 /// Postgres's docs say to drop it. Skips a table with an index
 /// build running, which may be the copy's own. Also those of the
 /// `stale` indexes, scheduled or not, which the worker rebuilds
-/// (`cubelet.auto_reindex`). Scheduled ones only while
-/// `cubelet.auto_maintain` is on.
-pub(crate) fn dead_copies(stale: &[pg_sys::Oid]) -> Vec<DeadCopy> {
+/// (`cubelet.auto_reindex`), and the `leftovers`: invalid indexes
+/// of an older format, which a valid index of their definition
+/// replaced. Scheduled ones only while `cubelet.auto_maintain` is
+/// on.
+pub(crate) fn dead_copies(
+    stale: &[pg_sys::Oid],
+    leftovers: &[pg_sys::Oid],
+) -> Vec<DeadCopy> {
     let scheduled = auto_maintain_enabled();
-    if !scheduled && stale.is_empty() {
+    if !scheduled && stale.is_empty() && leftovers.is_empty() {
         return Vec::new();
     }
 
@@ -908,6 +913,7 @@ pub(crate) fn dead_copies(stale: &[pg_sys::Oid]) -> Vec<DeadCopy> {
                                 )
                             )
                             OR n.indexrelid = ANY ($2)
+                            OR l.indexrelid = ANY ($3)
                         )
                         AND NOT l.indisvalid
                         AND STARTS_WITH(nc.relname, b.base)
@@ -956,7 +962,11 @@ pub(crate) fn dead_copies(stale: &[pg_sys::Oid]) -> Vec<DeadCopy> {
                     ORDER BY ln.nspname, lc.relname
                 "#,
                 None,
-                &[scheduled.into(), stale.to_vec().into()],
+                &[
+                    scheduled.into(),
+                    stale.to_vec().into(),
+                    leftovers.to_vec().into(),
+                ],
             )
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {

@@ -9,8 +9,11 @@
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
 //! one. [`drop_dead_copies`] drops any other dead copy of a
-//! scheduled index (a shutdown's, a client's) after each round's
-//! rebuilds.
+//! scheduled index, or of a stale one (`cubelet.auto_reindex`), a
+//! shutdown's or a client's, before the round's stale rebuild.
+//! [`rebuild_stale`] rebuilds an index of an older format the same
+//! way, always `CONCURRENTLY`, whatever
+//! `cubelet.maintain_concurrently` says.
 
 #![forbid(unsafe_code)]
 
@@ -69,23 +72,54 @@ impl StaleBackoff {
         index: pg_sys::Oid,
     ) -> Duration {
         let failures = self.failed.get(&index).map_or(0, |f| f.0) + 1;
-        let delay = FIRST_RETRY
-            .saturating_mul(1 << (failures - 1).min(16))
-            .min(MAX_RETRY);
+        let delay = retry_delay(failures);
         self.failed
             .insert(index, (failures, Instant::now() + delay));
 
         delay
     }
+
+    /// Forgets the indexes that `listed` no longer holds.
+    fn retain_listed(
+        &mut self,
+        listed: &[pg_sys::Oid],
+    ) {
+        self.failed.retain(|index, _| listed.contains(index));
+    }
+
+    /// `index` was rebuilt: its failures are history.
+    fn succeeded(
+        &mut self,
+        index: pg_sys::Oid,
+    ) {
+        self.failed.remove(&index);
+    }
 }
+
+/// The wait after `failures` failures in a row: [`FIRST_RETRY`],
+/// doubling, up to [`MAX_RETRY`].
+fn retry_delay(failures: u32) -> Duration {
+    FIRST_RETRY
+        .saturating_mul(1 << (failures - 1).min(16))
+        .min(MAX_RETRY)
+}
+
+/// The longest a stale rebuild waits for a lock or for the
+/// transactions on its table, in ms. Without a limit a transaction
+/// left open on the table (or a `LOCK TABLE`) holds the worker, and
+/// every other table's rebuilds, for as long as it lasts. Past it
+/// the rebuild fails, into [`StaleBackoff`].
+const STALE_LOCK_WAIT_MS: i32 = 300_000;
 
 /// Rebuilds one index of an older format that `tried` (this round's
 /// due rebuilds) did not, with `REINDEX INDEX CONCURRENTLY` as its
-/// table's owner: at most one per round, so a database rebuilds one
-/// at a time and the worker sees its signals between rebuilds. A
-/// failure is a WARNING and a [`StaleBackoff`] delay. Returns the
-/// stale indexes still waiting plus the one rebuilt, so a worker with
-/// work does not idle-exit. Call it outside a
+/// table's owner, waiting at most [`STALE_LOCK_WAIT_MS`] for a lock:
+/// at most one per round, so a database rebuilds one at a time and
+/// the worker sees its signals between rebuilds. A failure is a
+/// WARNING and a [`StaleBackoff`] delay; a rebuild a client
+/// cancelled is a LOG and no delay. Returns how many stale indexes
+/// were listed and still exist, the one rebuilt included: with
+/// some waiting, the worker does not idle-exit. Call it outside a
 /// transaction, with `cubelet.auto_reindex` on.
 pub(crate) fn rebuild_stale(
     tried: &[pg_sys::Oid],
@@ -93,7 +127,7 @@ pub(crate) fn rebuild_stale(
 ) -> u32 {
     let listed =
         BackgroundWorker::transaction(reindex::stale_for_worker);
-    backoff.failed.retain(|index, _| listed.contains(index));
+    backoff.retain_listed(&listed);
     let mut pending = listed.len() as u32;
     for index in listed {
         if tried.contains(&index) || backoff.waiting(index) {
@@ -108,27 +142,32 @@ pub(crate) fn rebuild_stale(
             pending -= 1;
             continue;
         };
-        match rebuild(&due) {
-            Ok(()) => {
-                backoff.failed.remove(&index);
-
-                return pending;
-            }
-            Err(message) => {
+        cap_lock_timeout(STALE_LOCK_WAIT_MS);
+        let outcome = rebuild(&due);
+        reset_lock_timeout();
+        match outcome {
+            Ok(()) => backoff.succeeded(index),
+            Err(failed) if failed.cancelled => log!(
+                "pg_cubelet: rebuilding the stale index {} was \
+                 cancelled; the next round tries again",
+                due.qualified()
+            ),
+            Err(failed) => {
                 let delay = backoff.failed(index);
                 warning!(
                     "pg_cubelet: rebuilding the stale index {} \
-                     failed: {message}; the next try is in {} s, or \
-                     run {} as the table's owner, or SELECT * FROM \
+                     failed: {}; the next try is in {} s, or run {} \
+                     as the table's owner, or SELECT * FROM \
                      cubelet.reindex_native_indexes()",
                     due.qualified(),
+                    failed.message,
                     delay.as_secs(),
                     due.statement()
                 );
-
-                return pending;
             }
         }
+
+        return pending;
     }
 
     pending
@@ -144,7 +183,7 @@ const DROP_LOCK_WAIT_MS: i32 = 5_000;
 /// copy, delaying every other table's rebuilds.
 const DROP_FAILURES_PER_ROUND: u32 = 3;
 
-/// Drops the dead copies of the scheduled indexes
+/// Drops the dead copies of the scheduled and the stale indexes
 /// ([`schedule::dead_copies`]), each waiting at most
 /// [`DROP_LOCK_WAIT_MS`] for a lock. A failed drop is a WARNING,
 /// retried next round, and skips its table's other copies. Call it
@@ -152,42 +191,18 @@ const DROP_FAILURES_PER_ROUND: u32 = 3;
 /// so `lock_timeout` needs no reset on that path.
 pub(crate) fn drop_dead_copies() {
     let dead = BackgroundWorker::transaction(|| {
-        let stale = if crate::gucs::AUTO_REINDEX.get() {
-            reindex::stale_for_worker()
+        let (stale, leftovers) = if crate::gucs::AUTO_REINDEX.get() {
+            (reindex::stale_for_worker(), reindex::stale_leftovers())
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
-        schedule::dead_copies(&stale)
+        schedule::dead_copies(&stale, &leftovers)
     });
     if dead.is_empty() {
         return;
     }
-    BackgroundWorker::transaction(|| {
-        Spi::run(&format!(
-            r#"
-                SELECT
-                    pg_catalog.set_config(
-                        'lock_timeout',
-                        (
-                            CASE
-                                WHEN
-                                    s.setting::INTEGER = 0
-                                    OR s.setting::INTEGER
-                                    > {DROP_LOCK_WAIT_MS}
-                                    THEN {DROP_LOCK_WAIT_MS}
-                                ELSE s.setting::INTEGER
-                            END
-                        )::TEXT,
-                        FALSE
-                    )
-                FROM pg_catalog.pg_settings AS s
-                WHERE
-                    s.name = 'lock_timeout'
-            "#
-        ))
-        .expect("pg_cubelet: capping lock_timeout failed")
-    });
+    cap_lock_timeout(DROP_LOCK_WAIT_MS);
     let mut failed: Vec<pg_sys::Oid> = Vec::new();
     for copy in dead {
         if failed.len() as u32 >= DROP_FAILURES_PER_ROUND {
@@ -207,20 +222,66 @@ pub(crate) fn drop_dead_copies() {
             failed.push(copy.table());
         }
     }
-    // RESET, not the old value: that would pin it as a session
-    // SET, which a reload of the configuration does not change.
+    reset_lock_timeout();
+}
+
+/// Caps this session's `lock_timeout` at `limit_ms`: a smaller
+/// setting stays. [`reset_lock_timeout`] ends it. Call it outside a
+/// transaction.
+fn cap_lock_timeout(limit_ms: i32) {
+    BackgroundWorker::transaction(|| {
+        Spi::run(&format!(
+            r#"
+                SELECT
+                    pg_catalog.set_config(
+                        'lock_timeout',
+                        (
+                            CASE
+                                WHEN
+                                    s.setting::INTEGER = 0
+                                    OR s.setting::INTEGER
+                                    > {limit_ms}
+                                    THEN {limit_ms}
+                                ELSE s.setting::INTEGER
+                            END
+                        )::TEXT,
+                        FALSE
+                    )
+                FROM pg_catalog.pg_settings AS s
+                WHERE
+                    s.name = 'lock_timeout'
+            "#
+        ))
+        .expect("pg_cubelet: capping lock_timeout failed")
+    });
+}
+
+/// RESET, not the old value: that would pin it as a session SET,
+/// which a reload of the configuration does not change.
+fn reset_lock_timeout() {
     BackgroundWorker::transaction(|| {
         Spi::run("RESET lock_timeout")
             .expect("pg_cubelet: resetting lock_timeout failed")
     });
 }
 
+/// Why a rebuild failed.
+struct Failed {
+    message: String,
+    /// A client cancelled it (`pg_cancel_backend`): no defect of the
+    /// index. A `statement_timeout` is not that.
+    cancelled: bool,
+}
+
 /// Rebuilds `due`'s index, drops what a failure leaves and records
-/// the outcome in its schedule, if it has one. `Err`: why it failed.
-fn rebuild(due: &Due) -> Result<(), String> {
+/// the outcome in its schedule, if it has one.
+fn rebuild(due: &Due) -> Result<(), Failed> {
     let failure = run_top_level(&due.statement(), due.owner())
         .err()
         .map(|caught| {
+            let cancelled = caught.code
+                == PgSqlErrorCode::ERRCODE_QUERY_CANCELED
+                && caught.message.contains("user request");
             let mut message = caught.message;
             let drops =
                 match bookkeeping(due, || schedule::leftovers(due)) {
@@ -245,15 +306,20 @@ fn rebuild(due: &Due) -> Result<(), String> {
                     ));
                 }
             }
-            message
+            Failed { message, cancelled }
         });
     // Unrecorded, a failing rebuild would never park: retry once,
     // as a failure.
-    if let Err(e) =
-        bookkeeping(due, || schedule::settle(due, failure.as_deref()))
-    {
+    if let Err(e) = bookkeeping(due, || {
+        schedule::settle(
+            due,
+            failure.as_ref().map(|f| f.message.as_str()),
+        )
+    }) {
         let message = match &failure {
-            Some(f) => format!("{f}; recording it failed: {e}"),
+            Some(f) => {
+                format!("{}; recording it failed: {e}", f.message)
+            }
             None => format!("recording the rebuild failed: {e}"),
         };
         if bookkeeping(due, || schedule::settle(due, Some(&message)))
@@ -268,7 +334,10 @@ fn rebuild(due: &Due) -> Result<(), String> {
             );
         }
 
-        return Err(message);
+        return Err(Failed {
+            message,
+            cancelled: false,
+        });
     }
 
     failure.map_or(Ok(()), Err)
@@ -292,4 +361,43 @@ fn bookkeeping<R>(
         );
         caught.message
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_doubles_from_a_minute_up_to_an_hour() {
+        let secs: Vec<u64> = (1..=8)
+            .map(|failures| retry_delay(failures).as_secs())
+            .collect();
+        assert_eq!(secs, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
+        // No overflow however long it has failed.
+        assert_eq!(retry_delay(100), MAX_RETRY);
+        assert_eq!(retry_delay(u32::MAX), MAX_RETRY);
+    }
+
+    #[test]
+    fn a_failed_index_waits_until_it_succeeds_or_is_gone() {
+        let (a, b) =
+            (pg_sys::Oid::from(1u32), pg_sys::Oid::from(2u32));
+        let mut backoff = StaleBackoff::new();
+        assert!(!backoff.waiting(a));
+
+        assert_eq!(backoff.failed(a), FIRST_RETRY);
+        assert!(backoff.waiting(a) && !backoff.waiting(b));
+        assert_eq!(backoff.failed(a), FIRST_RETRY * 2);
+
+        // Rebuilt: a later failure starts again.
+        backoff.succeeded(a);
+        assert!(!backoff.waiting(a));
+        assert_eq!(backoff.failed(a), FIRST_RETRY);
+
+        // Gone from the listing (rebuilt by hand, dropped).
+        backoff.failed(b);
+        backoff.retain_listed(&[b]);
+        assert!(!backoff.waiting(a) && backoff.waiting(b));
+        assert_eq!(backoff.failed(a), FIRST_RETRY);
+    }
 }

@@ -2114,6 +2114,14 @@ fn stale_unscheduled(
         );
     }
     dblink_exec(&conninfo, &insert_batch_sql("ric", 1_000, 0));
+    // The table's owner is no superuser: the worker rebuilds as it.
+    let here = dblink_conninfo();
+    dblink_exec(&here, &format!("DROP ROLE IF EXISTS {db}_owner"));
+    dblink_exec(&here, &format!("CREATE ROLE {db}_owner"));
+    dblink_exec(
+        &conninfo,
+        &format!("ALTER TABLE ric OWNER TO {db}_owner"),
+    );
 
     conninfo
 }
@@ -2193,7 +2201,7 @@ fn the_worker_rebuilds_a_stale_unscheduled_index_one_per_round() {
         );
     }
     assert_eq!(invalid_indexes(&conninfo), 0);
-    drop_db(db);
+    drop_scratch(db);
 }
 
 /// An invalid copy of an unscheduled stale index, as a cut-short
@@ -2217,7 +2225,7 @@ fn a_round_drops_the_dead_copy_of_a_stale_unscheduled_index() {
     );
     assert_eq!(readable(&conninfo, "ric_idx"), 1);
     assert_eq!(invalid_indexes(&conninfo), 0, "the copy dropped");
-    drop_db(db);
+    drop_scratch(db);
 
     let db = "cubelet_worker_stale_fail";
     let conninfo = stale_unscheduled(db, &["ric_idx"]);
@@ -2236,13 +2244,64 @@ fn a_round_drops_the_dead_copy_of_a_stale_unscheduled_index() {
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");
     assert_eq!(readable(&conninfo, "ric_idx"), 1);
-    drop_db(db);
+    drop_scratch(db);
 }
 
-/// Drops the scratch database `db`, which has no owner role.
-fn drop_db(db: &str) {
+/// An unscheduled stale index that is due, as a scheduled one it
+/// would be, is rebuilt once: a due rebuild that fails is not
+/// retried by the same round's stale pass.
+#[pg_test]
+fn a_failed_due_rebuild_of_a_stale_index_is_not_retried_that_round() {
+    let db = "cubelet_worker_stale_due";
+    let (conninfo, before) = drifted_schedule(db);
     dblink_exec(
-        &dblink_conninfo(),
-        &format!("DROP DATABASE {db} WITH (FORCE)"),
+        &conninfo,
+        "DO $d$ BEGIN PERFORM tests.set_format_word('ric_idx', 2); \
+         END $d$",
     );
+    fail_a_round(db, &conninfo);
+
+    assert_eq!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "the stale pass did not retry the failed due rebuild"
+    );
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             attempts = 1"
+        ),
+        1,
+        "one failed attempt, recorded"
+    );
+    drop_scratch(db);
+}
+
+/// A rebuild cut short after its swap leaves the swapped-out
+/// original, invalid and still of the older format: the round drops
+/// it, though no stale index lists it.
+#[pg_test]
+fn a_round_drops_a_swapped_out_stale_copy() {
+    let db = "cubelet_worker_stale_old";
+    let conninfo = stale_unscheduled(db, &[]);
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "CREATE INDEX ric_idx ON ric USING cubelet {RIC_IDX}"
+        ),
+    );
+    invalid_index(&conninfo, "ric_idx_ccold", RIC_IDX);
+    dblink_exec(
+        &conninfo,
+        "DO $d$ BEGIN PERFORM \
+         tests.set_format_word('ric_idx_ccold', 2); END $d$",
+    );
+    assert_eq!(invalid_indexes(&conninfo), 1, "premise: a copy");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(invalid_indexes(&conninfo), 0, "the copy dropped");
+    assert_eq!(readable(&conninfo, "ric_idx"), 1, "the index stays");
+    drop_scratch(db);
 }

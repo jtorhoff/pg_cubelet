@@ -298,7 +298,14 @@ fn refuse_unservable(
 /// 0, so a build that predates the flag refuses the index instead of
 /// serving it with rows missing.
 fn skip_stale(index: Index) -> bool {
-    metapage::mark_inserts_skipped(index);
+    if metapage::mark_inserts_skipped(index) {
+        log!(
+            "pg_cubelet index '{}' is of an older format: inserts \
+             skip it until it is rebuilt (cubelet.auto_reindex, or \
+             REINDEX INDEX CONCURRENTLY)",
+            index.name()
+        );
+    }
 
     false
 }

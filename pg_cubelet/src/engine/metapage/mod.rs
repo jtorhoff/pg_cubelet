@@ -18,8 +18,8 @@
 //! `55000` and "REINDEX it" before it interprets a field. An *older*
 //! one holds pages this build cannot read. [`read`] still returns it
 //! ([`MetaPage::needs_reindex`]) and each entry point decides: the
-//! planner walks away, scans and inserts raise `55000`, VACUUM and
-//! the maintenance readers warn ([`refuse_old_format`],
+//! planner walks away, scans raise `55000`, inserts skip it, VACUUM
+//! and the maintenance readers warn ([`refuse_old_format`],
 //! [`warn_old_format`]), until REINDEX writes the current format.
 //! Only a build (`CREATE INDEX`, `REINDEX`) stamps the word, but for
 //! one flag: an insert skips an older index so writes go on until
@@ -837,6 +837,14 @@ pub(crate) fn old_format_message(
              {} (this build reads {META_TAG}): REINDEX it",
             stored.tag
         )
+    } else if stored.skipped {
+        format!(
+            "pg_cubelet index '{name}' is of an older format and \
+             skipped inserts (format version {} with page layout \
+             {}, this build reads {FORMAT_VERSION} with layout \
+             {LAYOUT_VERSION}): REINDEX it",
+            stored.format, stored.layout
+        )
     } else if stored.format < FORMAT_VERSION {
         format!(
             "pg_cubelet index '{name}' has format version {} (this \
@@ -901,26 +909,39 @@ pub(crate) fn stale_native_format(index: Index) -> Option<Stored> {
 }
 
 /// Sets [`INSERTS_SKIPPED`] in `index`'s format word, once: the
-/// first insert that skips an older index (`am::aminsert`).
-/// WAL-logged as a delta of block 0, which no reader caches past its
-/// relcache entry, so no invalidation.
-pub(crate) fn mark_inserts_skipped(index: Index) {
-    if peek(index).is_none_or(Stored::inserts_skipped) {
-        return;
+/// first insert that skips an older index (`am::aminsert`); `true`
+/// if this call set it. Only an older index is marked: the flag
+/// means "older", so one of the current format is never taken
+/// offline, however the call came to be. WAL-logged as a delta of
+/// block 0, which no reader caches past its relcache entry, so no
+/// invalidation.
+pub(crate) fn mark_inserts_skipped(index: Index) -> bool {
+    if peek(index).is_none_or(|stored| {
+        stored.inserts_skipped() || !stored.is_older()
+    }) {
+        return false;
     }
     let at = FORMAT_OFFSET;
     let mut page = index.read(0, Lock::Exclusive);
-    let word = u32::from_ne_bytes(
-        // internal
-        page.contents()[at..at + 4].try_into().expect("four bytes"),
-    );
-    if word & INSERTS_SKIPPED != 0 {
-        return;
+    let payload: Payload = page.contents()[..PAYLOAD_LEN]
+        .try_into()
+        .expect("a page holds a metapage payload"); // internal
+    // Re-checked under the lock: a rebuild or another insert may
+    // have come first.
+    let marked =
+        stored_of(&payload, tag_of(&payload)).is_some_and(|stored| {
+            stored.is_older() && !stored.inserts_skipped()
+        });
+    if !marked {
+        return false;
     }
+    let word = word_at(&payload, at);
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
         image.contents_mut()[at..at + 4]
             .copy_from_slice(&(word | INSERTS_SKIPPED).to_ne_bytes())
     });
+
+    true
 }
 
 /// What block 0 of `index` says about its format, read fresh: no

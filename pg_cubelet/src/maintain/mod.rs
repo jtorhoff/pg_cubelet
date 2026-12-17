@@ -1,7 +1,8 @@
 //! Index maintenance: reading an index's state ([`inspect`]),
 //! rebuilding indexes of an older format ([`reindex`]) and the
 //! worker-driven schedule ([`schedule`]): a threshold-gated
-//! `REINDEX INDEX`, of scheduled indexes only.
+//! `REINDEX INDEX`, of scheduled indexes only, and the rebuilds of
+//! indexes of an older format ([`rebuild_stale`]).
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round
@@ -10,8 +11,8 @@
 //! `cubelet.maintain_concurrently` off it calls [`run_round`], whose
 //! plain REINDEX runs in a function, where CONCURRENTLY cannot, so
 //! it blocks writes. Then it drops the dead copies of scheduled
-//! indexes a failed or cut-short `REINDEX CONCURRENTLY` left
-//! ([`drop_dead_copies`]).
+//! and, with `cubelet.auto_reindex`, stale indexes a failed or
+//! cut-short `REINDEX CONCURRENTLY` left ([`drop_dead_copies`]).
 //!
 //! ## Stale indexes
 //! With `cubelet.auto_reindex` on, the worker also rebuilds every
@@ -48,6 +49,8 @@ mod inspect;
 pub(crate) mod reindex;
 mod schedule;
 
+#[cfg(feature = "pg_test")]
+pub(crate) use self::schedule::dead_copies;
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{

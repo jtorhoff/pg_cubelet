@@ -751,6 +751,9 @@ struct Indexes {
     /// Below this build's format or page layout: what
     /// `cubelet.reindex_native_indexes()` rebuilds.
     stale: Vec<String>,
+    /// Invalid and ready, of an older format: a leftover copy of a
+    /// rebuild cut short, which the worker never rebuilds.
+    stale_invalid: Vec<String>,
     /// Any other block 0 this build cannot read (a newer format, an
     /// unknown layout tag): offline until REINDEX.
     unreadable: Vec<String>,
@@ -848,7 +851,11 @@ impl Indexes {
             drop(open);
             indexes.total += 1;
             if peeked.is_some_and(|stored| stored.is_older()) {
-                indexes.stale.push(name)
+                if valid {
+                    indexes.stale.push(name)
+                } else {
+                    indexes.stale_invalid.push(name)
+                }
             } else if !readable {
                 indexes.unreadable.push(name)
             } else if !valid {
@@ -871,10 +878,16 @@ fn index_format_check(
     indexes: &Indexes,
     rebuilding: bool,
 ) -> DoctorRow {
-    if !indexes.stale.is_empty() || !indexes.unreadable.is_empty() {
+    if !indexes.stale.is_empty()
+        || !indexes.stale_invalid.is_empty()
+        || !indexes.unreadable.is_empty()
+    {
         let mut detail = Vec::new();
         let mut hint = Vec::new();
-        if !indexes.stale.is_empty() && rebuilding {
+        if !indexes.stale.is_empty()
+            && rebuilding
+            && indexes.stale_invalid.is_empty()
+        {
             let mut detail = format!(
                 "offline until the worker rebuilds them \
                  (cubelet.auto_reindex; an older format or page \
@@ -910,6 +923,17 @@ fn index_format_check(
                 "SELECT * FROM cubelet.reindex_native_indexes() \
                  rebuilds the older ones (runbook: Upgrading), or \
                  turn cubelet.auto_reindex on, with the worker up",
+            );
+        }
+        if !indexes.stale_invalid.is_empty() {
+            detail.push(format!(
+                "invalid and of an older format (a rebuild's \
+                 leftover copy): {}",
+                indexes.stale_invalid.join(", ")
+            ));
+            hint.push(
+                "DROP INDEX CONCURRENTLY each one (the worker drops \
+                 the copy of an index it rebuilt)",
             );
         }
         if !indexes.unreadable.is_empty() {
