@@ -60,16 +60,18 @@ has to follow the restart immediately. Within a cycle:
   part of it applied by hand.
 - **An on-disk layout change bumps the index format version.** The access-method metapage carries
   `format_version` (`FORMAT_VERSION` in `engine/metapage/mod.rs`; pg_cubelet 0.1.0 writes 3). A change to
-  the layout of any index page bumps it, and the new build keeps reading and writing every released older
-  format, as Postgres's btree and GIN do: the planner, the scan, the insert, VACUUM and the maintenance
-  readers each get a branch for it, so an index works across the update without a REINDEX. A REINDEX only
-  gains what the new format adds, which the changelog says. An update rewrites no index, so an index keeps
-  its format until `REINDEX`, and the tests cover each released format at each entry point. A build meeting
-  a newer format (a downgrade) still raises 55000 `REINDEX it` rather than misread it.
+  the layout of any index page bumps it, and the new build keeps reading and writing every older format a
+  release wrote (none yet: 0.1.0 is the first), as Postgres's btree and GIN do: the planner, the scan, the
+  insert, VACUUM and the maintenance readers each get a branch for it, so an index works across the update
+  without a REINDEX. A REINDEX only gains what the new format adds, which the changelog says. An update
+  rewrites no index, so an index keeps its format until `REINDEX`; the change ships tests of each released
+  format at each entry point. A build meeting a newer format (a downgrade) still raises 55000 `REINDEX it`
+  rather than misread it.
   While a format is unreleased, a change to its list pages bumps `LAYOUT_VERSION` instead, the second byte
-  of the same word (pg_cubelet 0.1.0 writes layout 3): no released index has an unreleased layout, so an
-  older one is refused (`MetaPage::needs_reindex`, `Stored::is_older`, with the layout in the message) rather
-  than read, and no format number is spent. Once a format ships, a layout change
+  of the same word (pg_cubelet 0.1.0 writes layout 3), and no format number is spent. This is the one
+  refusal of an older index left: no release wrote an unreleased layout, so it is refused
+  (`MetaPage::needs_reindex`, `Stored::is_older`, with the layout in the message) rather than read. The first
+  older format a release wrote needs those helpers to tell it apart. Once a format ships, a layout change
   takes a new one. The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to the
   metapage's own fields that a reader could misread takes a new tag.
 - A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is
@@ -122,7 +124,7 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
 - **native indexes**: each keeps the format word the base wrote, its calibration and its `relfilenode` (the update
   rebuilds nothing), reads as format 3 through `cubelet.index_format()`, and `cubelet.reindex_native_indexes()`
   finds nothing; the update warns of nothing. A new index writes format 3. A base whose native indexes have an
-  older format word fails the drill: the next format change adds that branch, with its helper and warning.
+  older format word fails the drill: the next format change adds the check that they still read and write.
 
 CI does not run the drill; it runs by hand. Until a release follows 0.1.0 there is no base: `pick-base.py derive`
 prints nothing.

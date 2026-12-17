@@ -382,7 +382,7 @@ load_fixture
 assert_worker_version "$BASE_VERSION" "$BASE_VERSION" f
 [ "$(index_ams fx.t_dflt)" = cubelet ] || fail "the base's create_index built '$(index_ams fx.t_dflt)' on fx.t_dflt, not a native index"
 for index in $NATIVE_INDEXES; do
-    # A base at an older format would leave these offline until REINDEX: give the drill that branch with the change.
+    # An older format must stay readable and writable (contributing.md): the format change adds that check here.
     [ "$(format_word "$index")" = "$HEAD_FORMAT_WORD" ] \
         || fail "$index, built by $BASE_VERSION, stores format word $(format_word "$index"), not this tree's $HEAD_FORMAT_WORD: the drill has no branch for an older format"
     [ "$(layout_tag "$index")" = "$HEAD_LAYOUT_TAG" ] \

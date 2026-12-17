@@ -43,6 +43,12 @@ pub(crate) fn sqlstate(code: PgSqlErrorCode) -> String {
 /// errors (class 08), a lock that was not available (55P03),
 /// a cancelled statement (57014) and a server that cannot accept work
 /// now (57P03) say nothing about the data.
+/// [`Caught::ends_the_call`] by SQLSTATE.
+fn ends_the_call(sqlstate: &str) -> bool {
+    sqlstate == "57014"
+        || (sqlstate.starts_with("57P") && sqlstate != "57P03")
+}
+
 fn is_transient(sqlstate: &str) -> bool {
     ["08", "40", "53", "58"]
         .iter()
@@ -75,10 +81,7 @@ impl Caught {
     /// (57P01, 57P02, 57P04, 57P05; not 57P03, which says only "try
     /// later"): an error that ends the call, not a step's failure.
     pub(crate) fn ends_the_call(&self) -> bool {
-        let state = sqlstate(self.code);
-
-        state == "57014"
-            || state.starts_with("57P") && state != "57P03"
+        ends_the_call(&sqlstate(self.code))
     }
 
     /// Whether the error says a relation, or the schema it was named
@@ -199,6 +202,18 @@ pub(crate) fn rolled_back_caught_unless<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_cancel_or_a_termination_ends_the_call() {
+        for ends in ["57014", "57P01", "57P02", "57P04", "57P05"] {
+            assert!(ends_the_call(ends), "{ends}");
+        }
+        for goes_on in
+            ["57P03", "57000", "40001", "22000", "55P03", "XX000"]
+        {
+            assert!(!ends_the_call(goes_on), "{goes_on}");
+        }
+    }
 
     #[test]
     fn the_classes_that_say_nothing_about_the_data_are_transient() {

@@ -284,7 +284,9 @@ In place from 0.1.0 on: no drop, tables keep their indexes. The only downtime is
 
 A changed function signature or default lives in the catalog, so it takes effect at step 3, not at the restart.
 
-**A native index of an older on-disk format is offline from the restart until `REINDEX`.** A release that changes the format says so in its changelog (pg_cubelet writes format 3 and has never written another, so this first applies at the next format change): a native index built before it cannot be read by the new library. Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_cubelet index '...' has format version 1 (this build reads 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `cubelet.index_format()` says `readable = false` and never raises. `ALTER EXTENSION pg_cubelet UPDATE` prints a WARNING listing these indexes. Rebuild them right after the update:
+**A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
+
+**An index a development build wrote with an older page layout is offline from the restart until `REINDEX`** (no release wrote one). Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `cubelet.index_format()` says `readable = false` and never raises. Rebuild them:
 
 ```sql
 SELECT * FROM cubelet.reindex_native_indexes(dry_run => true);   -- (index_name, 'stale'): what it would rebuild

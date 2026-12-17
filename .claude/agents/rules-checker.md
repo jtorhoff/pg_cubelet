@@ -20,8 +20,9 @@ not all of them:
   a new one without `CREATE FUNCTION` in the upgrade script; a
   removed one without `DROP FUNCTION IF EXISTS`.
 - An on-disk layout change without a `FORMAT_VERSION` bump and a
-  reader branch or refusal, except the `LAYOUT_VERSION` and
-  `META_TAG` cases in contributing.md's Rules.
+  reader and writer branch for each released older format (no
+  refusal), except the `LAYOUT_VERSION` and `META_TAG` cases in
+  contributing.md's Rules.
 - A user-facing error that is not `SqlError` with a real SQLSTATE and
   a HINT naming the next SQL to run. An `error!()` marked
   `// internal` that a user can reach: the script checks only that

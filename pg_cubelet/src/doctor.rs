@@ -87,10 +87,7 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
         missing_opclasses(&expected),
     ));
 
-    let indexes = Indexes::read();
-    let listed = indexes.as_ref().map_err(String::as_str);
-    rows.push(index_format_check(listed));
-    rows.push(calibration_check(listed));
+    rows.extend(listing_rows(&Indexes::read()));
     rows.push(worker_check(
         worker::launcher_lock_held(),
         WORKER_ENABLED.get(),
@@ -894,6 +891,13 @@ impl Indexes {
     }
 }
 
+/// The `index_format` and `calibration` rows of a listing.
+fn listing_rows(indexes: &Result<Indexes, String>) -> [DoctorRow; 2] {
+    let listed = indexes.as_ref().map_err(String::as_str);
+
+    [index_format_check(listed), calibration_check(listed)]
+}
+
 fn index_format_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
     let indexes = match indexes {
         Ok(indexes) => indexes,
@@ -901,9 +905,9 @@ fn index_format_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
             return fail(
                 "index_format",
                 format!("listing the indexes failed: {message}"),
-                "the cause is in this row; a lock timeout or low \
-                 memory passes, so run cubelet.doctor() again, else \
-                 fix what it names",
+                "a lock timeout or low memory passes: run SELECT * \
+                 FROM cubelet.doctor() again; else fix what the \
+                 error names",
             );
         }
     };
@@ -1800,11 +1804,20 @@ mod tests {
             unreadable: vec!["public.c".into()],
             ..Indexes::default()
         };
-        let failed = Err("boom");
-        let row = index_format_check(failed);
-        assert_eq!(status_of(&row), "fail");
-        assert!(row.2.contains("boom"), "{row:?}");
-        assert_eq!(status_of(&calibration_check(failed)), "warn");
+        // A failed listing: both rows say so, neither passes.
+        let [format, calibration] =
+            listing_rows(&Err("boom".to_string()));
+        assert_eq!(format.0, "index_format");
+        assert_eq!(status_of(&format), "fail");
+        assert!(format.2.contains("boom"), "{format:?}");
+        assert!(
+            format.3.as_deref().is_some_and(|hint| {
+                hint.contains("SELECT * FROM cubelet.doctor()")
+            }),
+            "{format:?}"
+        );
+        assert_eq!(calibration.0, "calibration");
+        assert_eq!(status_of(&calibration), "warn");
 
         let row = index_format_check(Ok(&unreadable));
         assert_eq!(status_of(&row), "fail");

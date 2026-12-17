@@ -294,5 +294,19 @@ fn doctor_raises_a_cancel_or_termination_during_the_listing() {
             None,
         )
     });
-    assert!(later.is_err());
+    let message = later.unwrap_err();
+    assert!(
+        message.contains("later") && message.contains("57P03"),
+        "{message}"
+    );
+    // A listing passes through as it came.
+    let row = (pg_sys::Oid::from(1u32), "public.i".to_string(), true);
+    assert_eq!(
+        crate::doctor::guarded(|| Ok(vec![row.clone()])),
+        Ok(vec![row])
+    );
+    assert_eq!(
+        crate::doctor::guarded(|| Err("undecoded".to_string())),
+        Err("undecoded".to_string())
+    );
 }
