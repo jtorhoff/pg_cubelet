@@ -399,8 +399,8 @@ fn centroid_terms(
     CentroidTerms { norm, term }
 }
 
-/// Rows [`nearest_rows`] takes past each centroid pair together:
-/// four [`TILE_ROWS`] tiles share each pair read.
+/// Rows [`nearest_rows`] takes past each centroid group together:
+/// four [`TILE_ROWS`] tiles share each [`TILE_COLS`] centroids read.
 const BLOCK_ROWS: usize = 4 * TILE_ROWS;
 
 /// How far a key may be from its exact value, per unit of its scale
@@ -414,18 +414,18 @@ fn key_error_per_scale(dim: usize) -> f32 {
 }
 
 /// The nearest centroid of each row by exact distance, as
-/// [`nearest_centroid`] has it, found fast. Keys come four rows
-/// against two centroids at a time ([`distance::dot_tile`]),
-/// [`BLOCK_ROWS`] rows past each pair: `|c|^2 - 2 x.c` for L2 and
-/// `-x.c / |c|` for cosine, the distance's order for a fixed row
-/// (`|x|` terms dropped). A key's rounding grows with `|c|^2`, not
-/// with the distance (data far from the origin), so a key is only a
-/// filter: every centroid whose key, less twice its error bound, is
-/// within the best key plus twice its own, and any non-finite one,
-/// is ranked by the exact distance ([`nan_last`]; ties to the lower
-/// index). Usually that is one centroid. A row's result does not
-/// depend on its neighbours: a short last tile repeats a row, an
-/// odd last pair a centroid.
+/// [`nearest_centroid`] has it, found fast. Keys come [`TILE_ROWS`]
+/// rows against [`TILE_COLS`] centroids at a time
+/// ([`distance::dot_tile`]), [`BLOCK_ROWS`] rows past each such
+/// group: `|c|^2 - 2 x.c` for L2 and `-x.c / |c|` for cosine, the
+/// distance's order for a fixed row (`|x|` terms dropped). A key's
+/// rounding grows with `|c|^2`, not with the distance (data far from
+/// the origin), so a key is only a filter: every centroid whose key,
+/// less twice its error bound, is within the best key plus twice its
+/// own, and any non-finite one, is ranked by the exact distance
+/// ([`nan_last`]; ties to the lower index). Usually that is one
+/// centroid. A row's result does not depend on its neighbours: a
+/// short last tile repeats a row, a short last group a centroid.
 fn nearest_rows(
     rows: &[&[f32]],
     centroids: &[Vec<f32>],
@@ -1027,7 +1027,7 @@ mod tests {
     }
 
     /// The blocked search picks the centroid exact distances do: 37
-    /// dimensions (a lane tail), 7 centroids (an odd last pair), 23
+    /// dimensions (a lane tail), 7 centroids (a short last group), 23
     /// rows (a short last tile).
     #[test]
     fn blocked_assignment_picks_the_exact_nearest_centroid() {
@@ -1061,6 +1061,21 @@ mod tests {
             let exact: Vec<usize> =
                 refs.iter().map(|r| km.assign(r, metric)).collect();
             assert_eq!(blocked, exact, "{what}, {metric:?}");
+        }
+    }
+
+    /// Every size of the last centroid group, and fewer centroids
+    /// than one group.
+    #[test]
+    fn blocked_assignment_is_exact_for_any_centroid_count() {
+        let rows = random_rows(15, 9, 20);
+
+        for k in 1..=2 * TILE_COLS + 1 {
+            assert_blocked_is_exact(
+                &rows,
+                random_rows(16, k, 20),
+                &format!("{k} centroids"),
+            );
         }
     }
 

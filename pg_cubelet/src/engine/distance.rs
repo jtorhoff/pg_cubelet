@@ -76,21 +76,29 @@ pub(crate) fn dot_four(
     unsafe { Kernel::best().dot_four_unchecked(q, cs) }
 }
 
-/// Rows and vectors one [`dot_tile`] takes.
+/// Rows and vectors one [`dot_tile`] takes. The tile holds as many
+/// sums as keep the FMA units busy: 12 on x86_64 (two units, 5
+/// cycles an FMA on Zen 2, and all 16 registers with the loads), 16
+/// half-width ones on aarch64 (four units, 4 cycles on an M1).
 pub(crate) const TILE_ROWS: usize = 4;
-pub(crate) const TILE_COLS: usize = 2;
+pub(crate) const TILE_COLS: usize = if cfg!(target_arch = "x86_64") {
+    3
+} else {
+    2
+};
 
 /// Lanes a [`dot_tile`] pair sums in.
 const TILE_LANES: usize = 8;
 
-/// `<xs[r], cs[c]>` for every pair of a 4 x 2 tile of vectors of one
-/// length: each `xs` lane loaded serves two products and each `cs`
-/// lane four, where [`dot`] loads two lanes a product. Every pair is
-/// summed alike, wherever it sits in a caller's grid: eight lanes
-/// over whole 8-float chunks, the tail as one more chunk zero-padded,
-/// then [`lane_tree`]. A padded edge tile so gives its real pairs the
-/// bits an inner tile would. NEON on aarch64, AVX2+FMA where the CPU
-/// has it, else portable: one path a process, so every call agrees.
+/// `<xs[r], cs[c]>` for every pair of a tile of vectors of one
+/// length: each `xs` lane loaded serves [`TILE_COLS`] products and
+/// each `cs` lane [`TILE_ROWS`], where [`dot`] loads two lanes a
+/// product. Every pair is summed alike, wherever it sits in a
+/// caller's grid: eight lanes over whole 8-float chunks, the tail as
+/// one more chunk zero-padded, then [`lane_tree`]. A padded edge tile
+/// so gives its real pairs the bits an inner tile would. NEON on
+/// aarch64, AVX2+FMA where the CPU has it, else portable: one path a
+/// process, so every call agrees.
 pub(crate) fn dot_tile(
     xs: &TileRows<'_>,
     cs: [&[f32]; TILE_COLS],
@@ -159,7 +167,7 @@ pub(crate) fn dot_tile_path() -> Option<&'static str> {
 }
 
 /// Four rows of one length ready for [`dot_tile`]: their
-/// zero-padded tail chunks made once, not once a centroid pair.
+/// zero-padded tail chunks made once, not once a centroid group.
 pub(crate) struct TileRows<'a> {
     xs: [&'a [f32]; TILE_ROWS],
     /// Whole 8-float chunks.
@@ -1704,17 +1712,29 @@ mod tests {
 
     /// Every pair of a tile against an f64 oracle, at lengths with
     /// and without a tail chunk; and the same bits for a pair in
-    /// any slot of the tile (a caller's grid cannot change it).
+    /// any slot of the tile (a caller's grid cannot change it). The
+    /// portable path too: CI's CPUs never dispatch to it.
     #[test]
     fn dot_tile_sums_each_pair_alike_in_any_slot() {
+        check_tile(dot_tile);
+        check_tile(dot_tile_portable);
+    }
+
+    fn check_tile(
+        dot_tile: impl Fn(
+            &TileRows<'_>,
+            [&[f32]; TILE_COLS],
+        ) -> [[f32; TILE_COLS]; TILE_ROWS]
+    ) {
         let mut rng = Rng(0x5EED_0005);
 
         for n in 0..=40 {
-            let vs: Vec<Vec<f32>> = (0..6)
+            let vs: Vec<Vec<f32>> = (0..TILE_ROWS + TILE_COLS)
                 .map(|_| (0..n).map(|_| rng.unit()).collect())
                 .collect();
             let xs = [&vs[0][..], &vs[1][..], &vs[2][..], &vs[3][..]];
-            let cs = [&vs[4][..], &vs[5][..]];
+            let cs: [&[f32]; TILE_COLS] =
+                std::array::from_fn(|j| &vs[TILE_ROWS + j][..]);
             let got = dot_tile(&TileRows::new(xs), cs);
             for (r, x) in xs.iter().enumerate() {
                 for (j, c) in cs.iter().enumerate() {
@@ -1732,12 +1752,14 @@ mod tests {
             // Rows and columns rotated one slot.
             let moved = dot_tile(
                 &TileRows::new([xs[3], xs[0], xs[1], xs[2]]),
-                [cs[1], cs[0]],
+                std::array::from_fn(|j| cs[(j + 1) % TILE_COLS]),
             );
             for r in 0..TILE_ROWS {
                 for j in 0..TILE_COLS {
                     assert_eq!(
-                        moved[(r + 1) % TILE_ROWS][1 - j].to_bits(),
+                        moved[(r + 1) % TILE_ROWS]
+                            [(j + TILE_COLS - 1) % TILE_COLS]
+                            .to_bits(),
                         got[r][j].to_bits(),
                         "n {n}, pair ({r}, {j})"
                     );
