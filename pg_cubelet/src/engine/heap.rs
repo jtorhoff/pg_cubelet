@@ -362,6 +362,11 @@ impl IndexRow<'_> {
         self.tid
     }
 
+    /// Whether the vector is not NULL, without reading it.
+    pub(crate) fn has_vector(&self) -> bool {
+        !self.isnull[0]
+    }
+
     /// The vector, `None` if NULL; a malformed one is 22000 naming
     /// the row ([`malformed_at`]).
     pub(crate) fn vector(&self) -> Option<Vec<f32>> {
@@ -420,10 +425,26 @@ pub(crate) fn malformed_at(
 
 type EachRow<'a> = &'a mut dyn FnMut(IndexRow<'_>, bool);
 
-/// Runs the build's heap scan (`table_index_build_scan`), handing
-/// `each` every row it indexes and whether that row is alive: a dead
-/// one (an older snapshot may still see it, or this transaction
-/// deleted it) is indexed too, but no new scan returns it.
+/// What [`build_scan`] reads.
+#[derive(Clone, Copy)]
+pub(crate) enum ScanRange {
+    /// Every block, in any order (a synchronized scan may start
+    /// mid-table), reported to `pg_stat_progress_create_index`.
+    Table,
+    /// Every block, in block order, reported as `Table` is if
+    /// `progress`.
+    InOrder { progress: bool },
+    /// `count` blocks from `start`, in block order, unreported. A
+    /// pass of many such scans counts as one in `seq_scan`
+    /// (`pg_stat_all_tables`): its `first`.
+    Blocks { start: u32, count: u32, first: bool },
+}
+
+/// Runs the build's heap scan (`table_index_build_range_scan`) over
+/// `range`, handing `each` every row it indexes and whether that row
+/// is alive: a dead one (an older snapshot may still see it, or this
+/// transaction deleted it) is indexed too, but no new scan returns
+/// it.
 ///
 /// # Safety
 /// `heap`, `index` and `info` are what Postgres handed `ambuild`,
@@ -436,6 +457,7 @@ pub(crate) unsafe fn build_scan(
     info: *mut pg_sys::IndexInfo,
     filter: Option<FilterKind>,
     half: bool,
+    range: ScanRange,
     mut each: impl FnMut(IndexRow<'_>, bool),
 ) {
     struct State<'a> {
@@ -483,15 +505,38 @@ pub(crate) unsafe fn build_scan(
             filter,
             half,
         };
-        pg_sys::table_index_build_scan(
+        // `Table` passes what `table_index_build_scan` does; a range
+        // needs `allow_sync` off. `anyvisible` is off: a concurrent
+        // build asserts it.
+        let (sync, progress, start, count) = match range {
+            ScanRange::Table => {
+                (true, true, 0, pg_sys::InvalidBlockNumber)
+            }
+            ScanRange::InOrder { progress } => {
+                (false, progress, 0, pg_sys::InvalidBlockNumber)
+            }
+            ScanRange::Blocks { start, count, .. } => {
+                (false, false, start, count)
+            }
+        };
+        pg_sys::table_index_build_range_scan(
             heap,
             index,
             info,
-            true,
-            true,
+            sync,
+            false,
+            progress,
+            start,
+            count,
             Some(callback),
             (&mut state as *mut State<'_>).cast::<std::ffi::c_void>(),
             std::ptr::null_mut(),
         );
+        if matches!(range, ScanRange::Blocks { first: false, .. }) {
+            // Null with `track_counts` off.
+            if let Some(stats) = (*heap).pgstat_info.as_mut() {
+                stats.counts.numscans -= 1;
+            }
+        }
     }
 }

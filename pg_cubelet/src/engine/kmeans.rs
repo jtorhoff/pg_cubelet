@@ -20,14 +20,13 @@ use super::{
 pub(crate) const MAX_SAMPLE_SIZE: usize = 100_000;
 pub(crate) const MAX_ITERATIONS: usize = 10;
 
-/// Chunk size of the update phase's reduction, fixed independently of
+/// Chunk size of the update phase's sums, fixed independently of
 /// `parallelism`. Float addition is not associative, so the chunk
-/// grid and the combine order decide the last bits; with both fixed,
-/// `parallelism` only changes which thread sums which chunk, and
-/// every worker count trains the same centroids
+/// grid and the combine order decide the last bits: a cluster adds
+/// its rows' per-chunk sums in chunk order, whichever thread owns
+/// the cluster, and every worker count trains the same centroids
 /// (`options::build_parallelism`; `tests/build_parallelism.rs`). 2048
-/// makes dispatch negligible and still gives ~48 chunks at
-/// `MAX_SAMPLE_SIZE`.
+/// gives ~48 chunks at `MAX_SAMPLE_SIZE`.
 const UPDATE_CHUNK_SIZE: usize = 2048;
 
 /// The rows k-means trains on, in the order drawn, read one at a
@@ -91,7 +90,8 @@ impl KMeans {
         seed: u64,
         parallelism: usize,
     ) -> Self {
-        let (sample_idx, rng) = draw_sample(vectors.len(), seed);
+        let (sample_idx, rng) =
+            draw_sample(vectors.len(), MAX_SAMPLE_SIZE, seed);
         let sample: Vec<&[f32]> =
             sample_idx.iter().map(|&i| vectors[i].as_ref()).collect();
         Self::train_sample(
@@ -293,14 +293,15 @@ fn normalize_in_place(v: &mut [f32]) {
     }
 }
 
-/// The rows k-means trains on (at most [`MAX_SAMPLE_SIZE`] of
-/// `rows`, distinct, drawn by [`SplitMix64::distinct`] in memory
-/// proportional to the sample), and the generator
+/// The rows k-means trains on (`count` of `rows`, at most
+/// [`MAX_SAMPLE_SIZE`], distinct, drawn by [`SplitMix64::distinct`]
+/// in memory proportional to the sample), and the generator
 /// [`KMeans::train_sample`] goes on with. Shuffled: initialization
 /// takes the first `n_lists`, which must be a uniform subset, not
 /// the lowest row numbers.
 pub(crate) fn draw_sample(
     rows: usize,
+    count: usize,
     seed: u64,
 ) -> (Vec<usize>, SplitMix64) {
     // `for_domain`: the seed is shared with the rotation, which must
@@ -308,12 +309,57 @@ pub(crate) fn draw_sample(
     let mut rng =
         SplitMix64::for_domain(seed, super::rng::domain::KMEANS);
     let mut sample: Vec<usize> = rng
-        .distinct(rows, MAX_SAMPLE_SIZE)
+        .distinct(rows, count.min(MAX_SAMPLE_SIZE))
         .into_iter()
         .map(|r| r as usize)
         .collect();
     rng.shuffle(&mut sample);
     (sample, rng)
+}
+
+/// Sample rows k-means trains on at least, per list: what the full
+/// sample gives 100M rows (100,000 for 10,000 lists).
+pub(crate) const MIN_ROWS_PER_LIST: usize = 10;
+
+/// Bytes k-means holds besides its sample: the centroids and their
+/// sums. Each worker's keys ([`nearest_rows`]), small beside them,
+/// are left out: the sample, so the index, must not depend on
+/// `parallelism`.
+pub(crate) fn scratch_bytes(
+    n_lists: usize,
+    dim: usize,
+) -> u64 {
+    (n_lists * 2 * dim * size_of::<f32>()) as u64
+}
+
+/// Bytes k-means holds per sample row: the row, `component_bytes` a
+/// component, and three indices and a member slot.
+pub(crate) fn bytes_per_row(
+    dim: usize,
+    component_bytes: usize,
+) -> u64 {
+    (dim * component_bytes
+        + 3 * size_of::<usize>()
+        + size_of::<u32>()) as u64
+}
+
+/// Rows k-means trains on out of `live` within `memory` bytes: all
+/// up to [`MAX_SAMPLE_SIZE`], fewer to fit, never fewer than
+/// [`MIN_ROWS_PER_LIST`] a list.
+pub(crate) fn sample_size(
+    live: usize,
+    n_lists: u32,
+    dim: usize,
+    component_bytes: usize,
+    memory: u64,
+) -> usize {
+    let full = live.min(MAX_SAMPLE_SIZE);
+    let lists = (n_lists as usize).clamp(1, full.max(1));
+    let free = memory.saturating_sub(scratch_bytes(lists, dim));
+    let fits =
+        usize::try_from(free / bytes_per_row(dim, component_bytes))
+            .unwrap_or(usize::MAX);
+    fits.max(MIN_ROWS_PER_LIST * lists).min(full)
 }
 
 /// What [`nearest_rows`] needs of the centroids besides
@@ -531,40 +577,12 @@ fn assign_step<S: Sample + ?Sized>(
     });
 }
 
-/// One fixed-size chunk's partial sums and counts ([`update_step`]).
-struct ChunkAccum {
-    sums: Vec<Vec<f32>>,
-    counts: Vec<u32>,
-}
-
-fn accumulate_chunk<S: Sample + ?Sized>(
-    assignment_chunk: &[usize],
-    sample_idx_chunk: &[usize],
-    vectors: &S,
-    n_lists: usize,
-    dim: usize,
-) -> ChunkAccum {
-    let mut sums = vec![vec![0f32; dim]; n_lists];
-    let mut counts = vec![0u32; n_lists];
-    let mut buf = vec![0f32; dim];
-    for (&cluster, &vi) in
-        assignment_chunk.iter().zip(sample_idx_chunk)
-    {
-        counts[cluster] += 1;
-        for (s, x) in
-            sums[cluster].iter_mut().zip(vectors.row(vi, &mut buf))
-        {
-            *s += x;
-        }
-    }
-    ChunkAccum { sums, counts }
-}
-
-/// The update phase: per-cluster sums and counts. Chunks of
-/// [`UPDATE_CHUNK_SIZE`] are summed in isolation
-/// ([`accumulate_chunk`]) and combined in ascending chunk order
-/// whatever thread computed them, so every `parallelism` gives the
-/// same bits.
+/// The update phase: per-cluster sums and counts. Each cluster sums
+/// its rows a chunk of [`UPDATE_CHUNK_SIZE`] sample rows at a time,
+/// ascending, each chunk from zero, and adds the chunks in order:
+/// the bits of per-chunk sums combined in chunk order, which no
+/// `parallelism` changes, in one set of sums. A chunk without a row
+/// of the cluster would add +0.0 (no sum is ever -0.0): skipped.
 fn update_step<S: Sample + ?Sized>(
     assignment: &[usize],
     sample_idx: &[usize],
@@ -573,67 +591,91 @@ fn update_step<S: Sample + ?Sized>(
     dim: usize,
     parallelism: usize,
 ) -> (Vec<Vec<f32>>, Vec<u32>) {
-    let a_chunks: Vec<&[usize]> =
-        assignment.chunks(UPDATE_CHUNK_SIZE).collect();
-    let i_chunks: Vec<&[usize]> =
-        sample_idx.chunks(UPDATE_CHUNK_SIZE).collect();
-    let num_chunks = a_chunks.len();
-
-    let chunk_accums: Vec<ChunkAccum> = if parallelism <= 1
-        || num_chunks <= 1
-    {
-        a_chunks
-            .iter()
-            .zip(&i_chunks)
-            .map(|(&ac, &ic)| {
-                accumulate_chunk(ac, ic, vectors, n_lists, dim)
-            })
-            .collect()
-    } else {
-        let workers = parallelism.min(num_chunks);
-        let group_size = num_chunks.div_ceil(workers);
-        thread::scope(|scope| {
-            let handles: Vec<_> = (0..num_chunks)
-                .step_by(group_size)
-                .map(|start| {
-                    let end = (start + group_size).min(num_chunks);
-                    let a_chunks = &a_chunks;
-                    let i_chunks = &i_chunks;
-                    scope.spawn(move || {
-                        (start..end)
-                            .map(|idx| {
-                                accumulate_chunk(
-                                    a_chunks[idx],
-                                    i_chunks[idx],
-                                    vectors,
-                                    n_lists,
-                                    dim,
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            // Ascending group order: the fixed combine order.
-            handles
-                .into_iter()
-                .flat_map(|h| {
-                    h.join().expect(
-                        "pg_cubelet: k-means update worker thread \
-                         panicked",
-                    )
-                })
-                .collect()
-        })
+    let mut counts = vec![0u32; n_lists];
+    for &c in assignment {
+        counts[c] += 1;
+    }
+    // Each cluster's rows, ascending, back to back.
+    let mut starts = Vec::with_capacity(n_lists + 1);
+    let mut at = 0;
+    for &n in &counts {
+        starts.push(at);
+        at += n as usize;
+    }
+    starts.push(at);
+    let mut next = starts.clone();
+    let mut members = vec![0u32; assignment.len()];
+    for (i, &c) in assignment.iter().enumerate() {
+        members[next[c]] = i as u32;
+        next[c] += 1;
+    }
+    let chunk_of = |i: u32| i as usize / UPDATE_CHUNK_SIZE;
+    let sum_clusters = |first: usize, sums: &mut [Vec<f32>]| {
+        let mut part = vec![0f32; dim];
+        let mut buf = vec![0f32; dim];
+        for (c, sum) in (first..).zip(sums) {
+            let rows = &members[starts[c]..starts[c + 1]];
+            for chunk in
+                rows.chunk_by(|a, b| chunk_of(*a) == chunk_of(*b))
+            {
+                part.fill(0.0);
+                for &i in chunk {
+                    let row =
+                        vectors.row(sample_idx[i as usize], &mut buf);
+                    for (p, x) in part.iter_mut().zip(row) {
+                        *p += x;
+                    }
+                }
+                for (s, p) in sum.iter_mut().zip(&part) {
+                    *s += p;
+                }
+            }
+        }
     };
+    let mut sums = vec![vec![0f32; dim]; n_lists];
+    if parallelism <= 1 || n_lists <= 1 {
+        sum_clusters(0, &mut sums);
+    } else {
+        let share = n_lists.div_ceil(parallelism);
+        thread::scope(|scope| {
+            for (w, part) in sums.chunks_mut(share).enumerate() {
+                let sum_clusters = &sum_clusters;
+                scope.spawn(move || sum_clusters(w * share, part));
+            }
+        });
+    }
+    (sums, counts)
+}
 
+/// TEST-ONLY: the update as chunks of every cluster's sums, added in
+/// chunk order: the oracle of [`update_step`]'s bits.
+#[cfg(test)]
+fn update_in_chunks<S: Sample + ?Sized>(
+    assignment: &[usize],
+    sample_idx: &[usize],
+    vectors: &S,
+    n_lists: usize,
+    dim: usize,
+) -> (Vec<Vec<f32>>, Vec<u32>) {
     let mut sums = vec![vec![0f32; dim]; n_lists];
     let mut counts = vec![0u32; n_lists];
-    for chunk in &chunk_accums {
-        for c in 0..n_lists {
-            counts[c] += chunk.counts[c];
-            for (s, x) in sums[c].iter_mut().zip(&chunk.sums[c]) {
-                *s += x;
+    let mut buf = vec![0f32; dim];
+    for (a, s) in assignment
+        .chunks(UPDATE_CHUNK_SIZE)
+        .zip(sample_idx.chunks(UPDATE_CHUNK_SIZE))
+    {
+        let mut part = vec![vec![0f32; dim]; n_lists];
+        for (&c, &vi) in a.iter().zip(s) {
+            counts[c] += 1;
+            for (p, x) in
+                part[c].iter_mut().zip(vectors.row(vi, &mut buf))
+            {
+                *p += x;
+            }
+        }
+        for (sum, part) in sums.iter_mut().zip(&part) {
+            for (s, p) in sum.iter_mut().zip(part) {
+                *s += p;
             }
         }
     }
@@ -879,6 +921,80 @@ mod tests {
         }
     }
 
+    /// One set of sums gives the bits of chunked sums added in chunk
+    /// order: several chunks, an empty list, magnitudes that show
+    /// the order.
+    #[test]
+    fn the_update_sums_the_bits_the_chunked_reduction_does() {
+        let (n, dim, n_lists) = (2 * UPDATE_CHUNK_SIZE + 77, 8, 13);
+        let mut rng = SplitMix64::new(17);
+        let rows: Vec<Vec<f32>> = (0..n)
+            .map(|_| {
+                (0..dim)
+                    .map(|_| {
+                        let e = rng.next_bounded(8) as i32 - 4;
+                        (rng.next_f32() - 0.5) * 10f32.powi(e)
+                    })
+                    .collect()
+            })
+            .collect();
+        // List 12 is left empty.
+        let assignment: Vec<usize> =
+            (0..n).map(|_| rng.next_bounded(12) as usize).collect();
+        let mut sample_idx: Vec<usize> = (0..n).collect();
+        rng.shuffle(&mut sample_idx);
+        let refs: Vec<&[f32]> =
+            rows.iter().map(Vec::as_slice).collect();
+        let refs = refs.as_slice();
+        let (want, want_counts) = update_in_chunks(
+            &assignment,
+            &sample_idx,
+            refs,
+            n_lists,
+            dim,
+        );
+        assert_eq!(want_counts[12], 0);
+        for parallelism in [0, 1, 3, 8] {
+            let (sums, counts) = update_step(
+                &assignment,
+                &sample_idx,
+                refs,
+                n_lists,
+                dim,
+                parallelism,
+            );
+            assert_eq!(counts, want_counts);
+            let bits = |s: &[Vec<f32>]| -> Vec<u32> {
+                s.iter().flatten().map(|x| x.to_bits()).collect()
+            };
+            assert_eq!(bits(&sums), bits(&want), "{parallelism}");
+        }
+    }
+
+    /// The sample fits the memory given, between the floor of
+    /// [`MIN_ROWS_PER_LIST`] a list and every live row.
+    #[test]
+    fn the_sample_shrinks_to_fit_down_to_its_floor() {
+        let gb = 1u64 << 30;
+        assert_eq!(sample_size(5_000, 71, 768, 4, gb), 5_000);
+        assert_eq!(
+            sample_size(10_000_000, 3_163, 768, 4, 4 * gb),
+            MAX_SAMPLE_SIZE
+        );
+        let mb64 = 64u64 << 20;
+        let free = mb64 - scratch_bytes(1_000, 768);
+        assert_eq!(bytes_per_row(768, 4), 3_100);
+        assert_eq!(
+            sample_size(1_000_000, 1_000, 768, 4, mb64),
+            (free / 3_100) as usize
+        );
+        assert_eq!(
+            sample_size(10_000_000, 3_163, 768, 4, mb64),
+            31_630
+        );
+        assert_eq!(sample_size(20, 71, 768, 4, 0), 20);
+    }
+
     fn random_rows(
         seed: u64,
         n: usize,
@@ -989,7 +1105,7 @@ mod tests {
     #[test]
     fn sample_of_the_largest_table_takes_memory_in_its_size() {
         let rows = u32::MAX as usize;
-        let (sample, _) = draw_sample(rows, 3);
+        let (sample, _) = draw_sample(rows, MAX_SAMPLE_SIZE, 3);
         assert_eq!(sample.len(), MAX_SAMPLE_SIZE);
         assert!(sample.iter().all(|&r| r < rows));
         let mut sorted = sample.clone();
@@ -1006,7 +1122,7 @@ mod tests {
         const SEEDS: u64 = 20_000;
         let mut first = [0u32; ROWS];
         for seed in 0..SEEDS {
-            first[draw_sample(ROWS, seed).0[0]] += 1;
+            first[draw_sample(ROWS, MAX_SAMPLE_SIZE, seed).0[0]] += 1;
         }
         // Expected 2000 each, standard deviation ~42.
         let expected = (SEEDS / ROWS as u64) as u32;
@@ -1016,7 +1132,8 @@ mod tests {
                 "row {row} led {n} of {SEEDS} samples"
             );
         }
-        let (sample, _) = draw_sample(MAX_SAMPLE_SIZE * 2, 1);
+        let (sample, _) =
+            draw_sample(MAX_SAMPLE_SIZE * 2, MAX_SAMPLE_SIZE, 1);
         assert!(
             !sample.is_sorted(),
             "the sample is drawn ascending and must be shuffled"
@@ -1027,7 +1144,8 @@ mod tests {
     #[test]
     fn a_small_table_is_sampled_whole() {
         for rows in [0, 1, 2, 1_000, MAX_SAMPLE_SIZE] {
-            let (mut sample, _) = draw_sample(rows, 9);
+            let (mut sample, _) =
+                draw_sample(rows, MAX_SAMPLE_SIZE, 9);
             sample.sort_unstable();
             assert_eq!(sample, (0..rows).collect::<Vec<_>>());
         }
@@ -1048,7 +1166,8 @@ mod tests {
             let dim = refs[0].len();
             for metric in [Metric::L2, Metric::Cosine] {
                 let train = |stop_early| {
-                    let (_, rng) = draw_sample(refs.len(), 5);
+                    let (_, rng) =
+                        draw_sample(refs.len(), MAX_SAMPLE_SIZE, 5);
                     KMeans::train_until(
                         refs.as_slice(),
                         dim,

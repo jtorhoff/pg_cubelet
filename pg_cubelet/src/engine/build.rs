@@ -1,5 +1,6 @@
 //! `ambuild`'s body. The block layout is computed before any page is
-//! written, so each page is written once, in increasing block order:
+//! written, so each page is written once, in increasing block order
+//! (but the metapage, written again once calibrated):
 //! - block 0: the metapage ([`metapage::write`]);
 //! - block 1, filtered builds only: the filter-stats page
 //!   ([`super::stats`]);
@@ -23,35 +24,45 @@
 //! row, centroid)`, so any `build_parallelism` writes the same bytes.
 //! Each page is its own GenericXLog record.
 //!
-//! The vectors are held in a [`Spool`] until the pages are written:
-//! in memory, or in a temporary file once the rows pass what the
-//! machine can spare ([`MemoryBudget`]). A NOTICE says when
-//! `temp_file_limit` cannot hold the file, or what is left in memory
-//! passes the budget too. Each phase's wall time is logged at
-//! `DEBUG1` ([`Phases`]).
+//! The build holds at most `maintenance_work_mem`, capped at 4 GB
+//! ([`build_memory`]), unless k-means' least sample takes more
+//! ([`kmeans::MIN_ROWS_PER_LIST`]), and streams the rest through an
+//! external sort ([`Records`]). It runs in phases, each logged at
+//! `DEBUG1` with its wall time ([`Phases`]): `count` (rows and live
+//! rows, from every block or random ones; a table that fits half the
+//! memory is held here), `sample` (the k-means and calibration rows,
+//! by place among the live rows), `kmeans`, `scan` (assign and encode
+//! every row into the sort), `write` (the pages above, in sort order)
+//! and `calibrate` (on the written lists; the metapage is written
+//! again last). A flat build runs `count`, `scan` and `write`.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::thread;
 
 use pgrx::prelude::*;
 
 use super::{
     calibrate,
-    kmeans::{self, KMeans},
+    kmeans::{self, KMeans, MAX_SAMPLE_SIZE},
     filter::FilterKind,
+    heap::{IndexRow, ScanRange},
     metapage::{
         self, Fallback, INVALID_BLOCK, MetaPage, QueriesSource,
     },
     buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
-    options::{CheckedRow, Options, Precision},
+    options::{CheckedRow, Options},
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rebuild::Rebuild,
     rotation::Rotation,
-    rows::Rows,
     scan::ASSUMED_TOP_K,
-    spill::Spool,
+    sorter::{Records, Values},
+    source::{
+        Batch, BatchRow, COUNT_BLOCKS, Count, HeldRows, Sampler,
+        draw_blocks, runs,
+    },
     stats::FilterStats,
 };
 use crate::calibration_queries::{self, Drawn};
@@ -61,11 +72,11 @@ const ASSIGN_BATCH_ROWS: usize = 65_536;
 
 /// Wall time and `RssAnon` per build phase, logged at `DEBUG1` once
 /// the build is done: at the phase's end and its peak, from samples
-/// the phase takes as it goes ([`Phases::sample`]). `kmeans` includes
+/// the phase takes as it goes ([`Phases::sample`]). `sample` includes
 /// drawing the `calibration_queries` sample.
 struct Phases {
     last: std::time::Instant,
-    peak: std::cell::Cell<Option<u64>>,
+    peak: Cell<Option<u64>>,
     done: Vec<PhaseTime>,
 }
 
@@ -83,7 +94,7 @@ impl Phases {
     fn start() -> Self {
         Self {
             last: std::time::Instant::now(),
-            peak: std::cell::Cell::new(None),
+            peak: Cell::new(None),
             done: Vec::new(),
         }
     }
@@ -159,6 +170,7 @@ fn rss_anon_bytes() -> Option<u64> {
 }
 
 /// The `<field> <n> kB` line of a `/proc` status file, in bytes.
+#[cfg(any(target_os = "linux", test))]
 fn status_kb(
     text: &str,
     field: &str,
@@ -174,244 +186,6 @@ fn status_kb(
     Some(kb * 1024)
 }
 
-/// A build holds every row until its pages are written. Past half
-/// the memory it can use beyond `shared_buffers` (or
-/// `maintenance_work_mem`, if larger) it risks being killed for
-/// memory: it moves the vectors to a temporary file (or says so
-/// once, if `temp_file_limit` cannot hold it), and if what is left
-/// passes too, says so once. Each row counts what the build holds
-/// for it by the end ([`held_bytes_per_row`], then
-/// [`kept_bytes_per_row`]), and a spilled build its k-means sample
-/// read back; chunk slack and other backends come on top. The other
-/// half is what covers them, so do not raise the limit to all of it.
-struct MemoryBudget {
-    limit: Option<u64>,
-    held: u64,
-    noticed: bool,
-}
-
-#[cfg(feature = "pg_test")]
-thread_local! {
-    /// TEST-ONLY: replaces the budget's limit, to reach it at test
-    /// sizes.
-    pub(crate) static TEST_BUDGET_LIMIT:
-        std::cell::Cell<Option<u64>> = const {
-        std::cell::Cell::new(None)
-    };
-}
-
-impl MemoryBudget {
-    fn new() -> Self {
-        let limit = budget_bytes(
-            usable_memory_bytes(),
-            crate::pg::shared_buffers_bytes(),
-            crate::pg::maintenance_work_mem_bytes(),
-        );
-        #[cfg(feature = "pg_test")]
-        let limit = TEST_BUDGET_LIMIT.get().or(limit);
-        Self {
-            limit,
-            held: 0,
-            noticed: false,
-        }
-    }
-
-    fn release(
-        &mut self,
-        bytes: u64,
-    ) {
-        debug_assert!(bytes <= self.held);
-        self.held = self.held.saturating_sub(bytes);
-    }
-
-    /// The next pass of the limit is reported again.
-    fn rearm(&mut self) {
-        self.noticed = false;
-    }
-
-    /// True the first time the bytes held pass the limit.
-    fn hold(
-        &mut self,
-        bytes: u64,
-    ) -> bool {
-        self.held += bytes;
-        match self.limit {
-            Some(limit) if !self.noticed && self.held > limit => {
-                self.noticed = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// `when` ends the message, e.g. `at 101 rows`.
-    fn notice_over(
-        &self,
-        when: &str,
-        hint: &str,
-    ) {
-        pg_sys::panic::ErrorReport::new(
-            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-            format!(
-                "pg_cubelet: the build passed its memory budget of \
-                 {:.2} GB {when} (half the memory \
-                 available to Postgres beyond shared_buffers, or \
-                 maintenance_work_mem if larger, but at most that \
-                 memory)",
-                self.limit.unwrap_or(0) as f64 / 1e9,
-            ),
-            pgrx::function_name!(),
-        )
-        .set_hint(hint)
-        .report(PgLogLevel::NOTICE);
-    }
-}
-
-const OVER_BUDGET_HINT: &str = "a build that runs out of memory is \
-     killed: build on a machine with more memory, or partition the \
-     table";
-
-const NO_SPILL_HINT: &str = "temp_file_limit is too small for the \
-     build to move its vectors to a temporary file: raise it (SET \
-     temp_file_limit = -1, superuser), or build on a machine with \
-     more memory";
-
-/// Ends a HINT where smaller vectors help, by the bytes a component
-/// the build holds now.
-fn smaller_rows(component_bytes: usize) -> &'static str {
-    match component_bytes {
-        1 => "",
-        2 => {
-            "; or hold 1 byte a component, not 2, with precision = \
-             f8unit (unit vectors only), in CREATE INDEX .. WITH or \
-             ALTER INDEX .. SET"
-        }
-        _ => {
-            "; or hold 2 bytes a component, not 4, with precision = \
-             f16, or 1 with f8unit (unit vectors only), in CREATE \
-             INDEX .. WITH or ALTER INDEX .. SET"
-        }
-    }
-}
-
-/// Whether a file of every row's vector fits `temp_file_limit`: as
-/// many rows as the planner estimates the table holds, in at most
-/// `table_bytes`, never fewer than the scan has shown.
-fn spill_fits(
-    rows_seen: usize,
-    estimated_rows: f64,
-    table_bytes: u64,
-    row_bytes: usize,
-) -> bool {
-    let row_bytes = row_bytes as u64;
-    // Never analyzed, the planner takes a vector to be 32 bytes
-    // wide and overcounts the rows of an inline one. The table's
-    // bytes bound the file unless it compresses its vectors: then
-    // the write's 53400 names the limit.
-    let estimated = (estimated_rows.max(0.0) as u64)
-        .saturating_mul(row_bytes)
-        .min(table_bytes);
-    let bytes = estimated.max(rows_seen as u64 * row_bytes);
-    crate::pg::temp_file_limit_bytes()
-        .is_none_or(|limit| bytes <= limit)
-}
-
-/// What the build holds for one row by the time its pages are
-/// written: the vector, `component_bytes` a component (4, or 2 for a
-/// `halfvec` column), then [`kept_bytes_per_row`].
-pub(crate) fn held_bytes_per_row(
-    dim: usize,
-    component_bytes: usize,
-) -> u64 {
-    (dim * component_bytes) as u64 + kept_bytes_per_row(dim)
-}
-
-/// What the build holds for one row with the vectors spilled: its
-/// [`CollectedRow`], its code and [`Assigned`] scalars, and its
-/// place in a list.
-pub(crate) fn kept_bytes_per_row(dim: usize) -> u64 {
-    let assigned = pages::code_bytes(dim) + 4 * size_of::<f32>();
-    (size_of::<CollectedRow>() + assigned + size_of::<u32>()) as u64
-}
-
-fn budget_bytes(
-    usable: Option<u64>,
-    shared_buffers: u64,
-    maintenance_work_mem: u64,
-) -> Option<u64> {
-    // Never past what is left: a larger `maintenance_work_mem` must
-    // not silence the notice where it matters most. Nothing left
-    // (`shared_buffers` at or past the limit): no budget to compare,
-    // rather than a notice on every row.
-    let free = usable?.saturating_sub(shared_buffers);
-    (free > 0).then(|| (free / 2).max(maintenance_work_mem).min(free))
-}
-
-/// Physical memory, or the cgroup limit if lower: in a container the
-/// cgroup is what the OOM killer enforces, and the limit in force is
-/// the smallest on the way to the root. `None` where neither can be
-/// read (not Linux).
-fn usable_memory_bytes() -> Option<u64> {
-    let total = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| status_kb(&t, "MemTotal:"));
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|t| {
-            cgroup_limit_files(&t)
-                .iter()
-                .filter_map(|f| std::fs::read_to_string(f).ok())
-                .filter_map(|t| cgroup_limit(&t))
-                .min()
-        });
-    match (total, cgroup) {
-        (Some(t), Some(c)) => Some(t.min(c)),
-        (t, c) => t.or(c),
-    }
-}
-
-/// The memory limit files of this process's cgroup and its
-/// ancestors: v2's `memory.max` (the `0::` line), v1's
-/// `memory.limit_in_bytes` (the line naming the `memory`
-/// controller). In a container the cgroup's own path is often not
-/// mounted, but its root, the container's cgroup, is.
-fn cgroup_limit_files(proc_self_cgroup: &str) -> Vec<String> {
-    let mut files = Vec::new();
-    for line in proc_self_cgroup.lines() {
-        let mut parts = line.splitn(3, ':');
-        let (Some(_), Some(controllers), Some(path)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let (root, file) = if controllers.is_empty() {
-            ("", "memory.max")
-        } else if controllers.split(',').any(|c| c == "memory") {
-            ("/memory", "memory.limit_in_bytes")
-        } else {
-            continue;
-        };
-        files.extend(
-            cgroup_and_ancestors(path).map(|dir| {
-                format!("/sys/fs/cgroup{root}{dir}/{file}")
-            }),
-        );
-    }
-    files
-}
-
-fn cgroup_and_ancestors(path: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(Some(path.trim_end_matches('/')), |dir| {
-        (!dir.is_empty()).then(|| &dir[..dir.rfind('/').unwrap_or(0)])
-    })
-}
-
-/// v2's `max` means no limit; v1 writes a huge number instead, which
-/// physical memory then undercuts.
-fn cgroup_limit(memory_max: &str) -> Option<u64> {
-    memory_max.trim().parse().ok()
-}
-
 /// The optional filter key column (`CREATE INDEX ... USING cubelet
 /// (embedding <opclass>, tenant_id)`), validated before the build.
 pub(crate) struct FilterSpec {
@@ -419,16 +193,6 @@ pub(crate) struct FilterSpec {
     pub(crate) heap_attnum: i16,
     /// Never [`FilterKind::None`].
     pub(crate) kind: FilterKind,
-}
-
-/// One heap tuple as [`super::heap::build_scan`] collects it: TID
-/// and, on a filtered index, the filter value (`0` + `fnull = true`
-/// for SQL NULL). Its vector is the same row of the build's
-/// [`Spool`].
-struct CollectedRow {
-    tid: pg_sys::ItemPointerData,
-    fval: i64,
-    fnull: bool,
 }
 
 /// Raises for a vector with a NaN or infinite component, which the
@@ -456,116 +220,7 @@ fn reject_non_finite(
     }
 }
 
-/// A snapshot registered for the build's exact fetches, unregistered
-/// on drop.
-struct RegisteredSnapshot(pg_sys::Snapshot);
-
-impl RegisteredSnapshot {
-    fn latest() -> Self {
-        // SAFETY: the build runs in a transaction; the snapshot is
-        // registered with its resource owner until `drop`.
-        RegisteredSnapshot(unsafe {
-            pg_sys::RegisterSnapshot(pg_sys::GetLatestSnapshot())
-        })
-    }
-
-    /// `heap` under this snapshot, for no longer than it.
-    ///
-    /// # Safety
-    /// `heap` is the open, locked table `cubelet` index `index` is
-    /// on, for as long as the borrow.
-    unsafe fn heap(
-        &self,
-        heap: pg_sys::Relation,
-        index: pg_sys::Oid,
-    ) -> super::heap::Heap<'_> {
-        // SAFETY: the caller's table; the snapshot is registered
-        // for the borrow.
-        unsafe { super::heap::Heap::from_raw(heap, index, self.0) }
-    }
-}
-
-impl Drop for RegisteredSnapshot {
-    fn drop(&mut self) {
-        // Unwinding from an error: the abort releases it.
-        if thread::panicking() {
-            return;
-        }
-        // SAFETY: registered by `latest`, unregistered once.
-        unsafe { pg_sys::UnregisterSnapshot(self.0) };
-    }
-}
-
-/// A rounded copy's exact rows (`calibrate::ExactRows`): each row's
-/// vector fetched from the table by its TID. A row no version of
-/// which the snapshot sees is gone: dead (updated or deleted, not
-/// yet vacuumed), which the build still indexes.
-struct TableRows<'a> {
-    fetch: super::heap::Fetch<'a>,
-    rows: &'a [CollectedRow],
-    attnum: i16,
-    /// `out`'s length: `vector_into` refuses another dimension.
-    dim: usize,
-    index: Index<'a>,
-    precision: Precision,
-}
-
-impl calibrate::ExactRows for TableRows<'_> {
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn read(
-        &mut self,
-        row: u32,
-        out: &mut Vec<f32>,
-    ) -> bool {
-        out.clear();
-        out.resize(self.dim, 0.0);
-        self.fetch.vector_into(
-            self.rows[row as usize].tid,
-            self.attnum,
-            out,
-        )
-    }
-
-    fn reading_all(
-        &mut self,
-        why: calibrate::ReadAll,
-    ) {
-        let (why, gain, precision) = match why {
-            calibrate::ReadAll::Crowded { cap, round } => (
-                format!(
-                    "more than {cap} candidates in its {round} round"
-                ),
-                "a wider precision may read fewer rows",
-                self.precision.wider().unwrap_or(Precision::F32),
-            ),
-            calibrate::ReadAll::Unbounded => (
-                "a near-zero vector rounds to zero at this \
-                 precision, so under cosine the copy bounds no \
-                 distance"
-                    .to_string(),
-                "to read fewer rows",
-                Precision::F32,
-            ),
-        };
-        report_fallback(
-            format!(
-                "pg_cubelet: calibration reads all {} rows by TID, \
-                 which is slower but finds the same neighbours: \
-                 {why}",
-                self.rows.len()
-            ),
-            format!(
-                "nothing to do; {gain}: {}",
-                Rebuild::of(self.index).at_precision(precision)
-            ),
-        );
-    }
-}
-
-/// Says that a rounded build's calibration fell back: a NOTICE to a
+/// Says that a build fell back: a NOTICE to a
 /// client, a WARNING in any other backend (the `auto_maintain`
 /// worker): no client sees a NOTICE there, and the default
 /// `log_min_messages` drops it.
@@ -601,6 +256,346 @@ fn derive_seed(index_relid: pg_sys::Oid) -> u64 {
     nanos
         ^ (index_relid.to_u32() as u64)
             .wrapping_mul(0x9E3779B97F4A7C15)
+}
+
+/// Most a build holds: `maintenance_work_mem`, at most this.
+const MAX_BUILD_MEMORY: u64 = 4 << 30;
+
+fn build_memory(maintenance_work_mem: u64) -> u64 {
+    maintenance_work_mem.min(MAX_BUILD_MEMORY)
+}
+
+/// Bytes of vectors a batch holds at most.
+const BATCH_BYTES: u64 = 64 << 20;
+
+/// Rows a batch holds in `memory`: at most [`BATCH_BYTES`] and a
+/// quarter of `memory`, at most [`ASSIGN_BATCH_ROWS`].
+fn batch_rows(
+    dim: usize,
+    memory: u64,
+) -> usize {
+    let bytes = BATCH_BYTES.min(memory / 4) / Batch::row_bytes(dim);
+    usize::try_from(bytes)
+        .unwrap_or(usize::MAX)
+        .clamp(1, ASSIGN_BATCH_ROWS)
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: never hold the table's rows (a streamed build).
+    pub(crate) static TEST_NEVER_HOLD: Cell<bool> =
+        const { Cell::new(false) };
+    /// TEST-ONLY: the count reads this many random blocks, no more.
+    pub(crate) static TEST_COUNT_BLOCKS: Cell<Option<u32>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: the sorts' memory in bytes, in place of the share
+    /// of `maintenance_work_mem`: a small one forces a sort to write
+    /// its runs to disk.
+    pub(crate) static TEST_SORT_MEMORY: Cell<Option<u64>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: the bytes held rows may take, in place of half the
+    /// memory: past them a held build streams.
+    pub(crate) static TEST_HOLD_LIMIT: Cell<Option<u64>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: the count's first draw of random blocks, widened
+    /// as any draw is.
+    pub(crate) static TEST_FIRST_DRAW: Cell<Option<u32>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: the sample pass sees this many live rows, as if a
+    /// concurrent build's table lost the others after the count.
+    pub(crate) static TEST_KEEP_ROWS: Cell<Option<usize>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: `(block, n)`: calibration reads `n` as that list
+    /// page's entry count, as if the disk had changed it.
+    pub(crate) static TEST_PAGE_ENTRIES: Cell<Option<(u32, u32)>> =
+        const { Cell::new(None) };
+}
+
+fn never_hold() -> bool {
+    #[cfg(feature = "pg_test")]
+    return TEST_NEVER_HOLD.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    false
+}
+
+fn test_count_blocks() -> Option<u32> {
+    #[cfg(feature = "pg_test")]
+    return TEST_COUNT_BLOCKS.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    None
+}
+
+fn test_first_draw() -> Option<u32> {
+    #[cfg(feature = "pg_test")]
+    return TEST_FIRST_DRAW.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    None
+}
+
+fn test_keep_rows() -> Option<usize> {
+    #[cfg(feature = "pg_test")]
+    return TEST_KEEP_ROWS.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    None
+}
+
+fn test_hold_limit() -> Option<u64> {
+    #[cfg(feature = "pg_test")]
+    return TEST_HOLD_LIMIT.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    None
+}
+
+/// Whether a table of `table_bytes` is held: its rows, twice the
+/// table's bytes for a `halfvec` (`half`: batches are `f32`s), take
+/// at most half the `memory`.
+fn holds(
+    table_bytes: u64,
+    half: bool,
+    memory: u64,
+) -> bool {
+    table_bytes * (1 + u64::from(half)) <= memory / 2
+}
+
+/// How many random blocks a count of a table of `blocks` reads
+/// first: `None`, every block, for a held table or one of at most
+/// [`COUNT_BLOCKS`].
+fn first_draw(
+    hold: bool,
+    blocks: u32,
+) -> Option<u32> {
+    (!hold && blocks > COUNT_BLOCKS).then_some(COUNT_BLOCKS)
+}
+
+/// Most random blocks a count reads: past them it reads every block.
+/// A draw is held in memory, and a scan starts at each run of it.
+const MAX_DRAW: u32 = 4 * COUNT_BLOCKS;
+
+/// After a count of `n` random blocks of `blocks`: `None` to keep
+/// it, else the next draw (`Some(None)`: every block). A count that
+/// looks flat (fewer than `threshold` rows, or none live) or saw
+/// fewer live rows than the full k-means sample draws four times
+/// the blocks, up to [`MAX_DRAW`].
+fn next_draw(
+    n: u32,
+    blocks: u32,
+    (rows, live, live_seen): (u64, u64, u64),
+    threshold: u32,
+) -> Option<Option<u32>> {
+    let looks_flat = rows < u64::from(threshold) || live == 0;
+    let enough = live_seen >= live.min(MAX_SAMPLE_SIZE as u64);
+    if !looks_flat && enough {
+        return None;
+    }
+    let more = n.saturating_mul(4);
+    Some((more < blocks && more <= MAX_DRAW).then_some(more))
+}
+
+fn test_sort_memory() -> Option<u64> {
+    #[cfg(feature = "pg_test")]
+    return TEST_SORT_MEMORY.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    None
+}
+
+/// `row`'s entry, checked as every row a build reads: finite, and
+/// for a live row in the precision's range; `None` for a NULL
+/// vector.
+fn read_row(
+    row: &IndexRow<'_>,
+    alive: bool,
+    opts: &Options,
+    index: Index,
+    filter: Option<FilterKind>,
+) -> Option<(BatchRow, Vec<f32>)> {
+    let vector = row.vector()?;
+    reject_non_finite(&vector, row.tid());
+    let tid = pgrx::itemptr::item_pointer_get_both(row.tid());
+    // A dead row is not refused: no scan returns it, and an older
+    // snapshot can keep it after the UPDATE a refusal asks for.
+    if alive {
+        opts.precision.check_row(
+            &vector,
+            CheckedRow::Stored(tid),
+            index,
+            None,
+        );
+    }
+    let (fval, fnull) = match row.filter_value() {
+        Some(value) => (value, false),
+        None => (0, filter.is_some()),
+    };
+    Some((
+        BatchRow {
+            tid,
+            fval,
+            fnull,
+            alive,
+        },
+        vector,
+    ))
+}
+
+/// The lists as the build wrote them: each one's pages are
+/// consecutive from its head ([`write_lists`]).
+struct WrittenLists<'a> {
+    index: Index<'a>,
+    heads: &'a [u32],
+    pages: Vec<u32>,
+}
+
+impl calibrate::ListPages for WrittenLists<'_> {
+    fn count(
+        &self,
+        list: u32,
+    ) -> u32 {
+        self.pages[list as usize]
+    }
+
+    fn read(
+        &self,
+        list: u32,
+        page: u32,
+        out: &mut Vec<u8>,
+    ) {
+        assert!(
+            page < self.pages[list as usize],
+            "pg_cubelet: a page past list {list}'s chain"
+        );
+        let block = self.heads[list as usize] + page;
+        let page = self.index.read(block, buffer::Lock::Share);
+        #[cfg(feature = "pg_test")]
+        let at = out.len();
+        out.extend_from_slice(page.contents());
+        #[cfg(feature = "pg_test")]
+        if let Some((torn, n)) = TEST_PAGE_ENTRIES.with(Cell::get)
+            && torn == block
+        {
+            out[at + 4..at + 8].copy_from_slice(&n.to_le_bytes());
+        }
+    }
+
+    fn corrupt(
+        &self,
+        list: u32,
+        page: Option<u32>,
+        problem: &str,
+    ) -> ! {
+        let head = self.heads[list as usize];
+        let place = match page {
+            Some(page) => format!("page at block {}", head + page),
+            None => format!("pages from block {head}"),
+        };
+        crate::errors::corrupt_index(format!(
+            "pg_cubelet: corrupt list {place} — {problem}"
+        ))
+        .hint(retry_hint(self.index))
+        .raise()
+    }
+}
+
+/// What builds `index` after its build failed: the statement that
+/// made it, which the error undoes, or the rebuild, once any copy it
+/// leaves is dropped. A CREATE INDEX and an ALTER TABLE that rebuilds
+/// the index (after which the old one is back) look alike here: the
+/// hint holds for both. So do, on a table with new storage, a REINDEX
+/// and the ALTER TABLE, VACUUM FULL or CLUSTER that rewrote it. A
+/// REPACK's copy goes with the error: only the statement is named.
+fn retry_hint(index: Index) -> String {
+    let again = "run the failed statement again";
+    if index.is_repack_copy() {
+        return again.to_string();
+    }
+    if !index.created_in_this_subxact() {
+        let rebuild = Rebuild::of(index);
+        let sql = match rebuild.drop_copy() {
+            Some(drop) => format!("{drop}; {}", rebuild.reindex()),
+            None => rebuild.reindex(),
+        };
+        // A REINDEX alone would not redo what rewrote the table.
+        if index.table_rewritten_in_this_subxact() {
+            return format!("{again} (if a REINDEX: {sql})");
+        }
+        return sql;
+    }
+    // Not its definition: a statement on the partitioned table, or an
+    // ATTACH PARTITION, made it.
+    if index.is_partition() {
+        return again.to_string();
+    }
+    format!("{again} (if a CREATE INDEX: {})", index.definition())
+}
+
+/// The bytes the records' sort and the filter values' take: what
+/// `memory` leaves besides `held` bytes of rows, a batch with its
+/// codes and the centroids, at least 1 MB; an eighth for the values.
+fn sort_memory(
+    memory: u64,
+    held: u64,
+    batch_rows: usize,
+    dim: usize,
+    n_lists: usize,
+    code_bytes: usize,
+    has_filter: bool,
+) -> (u64, u64) {
+    let batch = batch_rows as u64
+        * (Batch::row_bytes(dim) + code_bytes as u64 + 16);
+    let centroids = (n_lists * dim * size_of::<f32>()) as u64;
+    let left = memory
+        .saturating_sub(held)
+        .saturating_sub(batch)
+        .saturating_sub(centroids)
+        .max(1 << 20);
+    let values = if has_filter {
+        left / 8
+    } else {
+        0
+    };
+    (left - values, values)
+}
+
+/// What a number of rows says of the table's.
+#[derive(Clone, Copy)]
+enum RowCount {
+    /// It has as many.
+    Exact,
+    /// Scaled up from some of its blocks.
+    Estimate,
+    /// Read so far.
+    SoFar,
+}
+
+/// The error for `rows` more than a native index holds. An estimate
+/// is over only well past the limit: the scan checks the rows it
+/// reads.
+fn over_row_limit(
+    rows: u64,
+    count: RowCount,
+) -> Option<String> {
+    let (least, about) = match count {
+        RowCount::Exact => (rows, ""),
+        RowCount::Estimate => (rows / 2, "about "),
+        RowCount::SoFar => (rows, "at least "),
+    };
+    (least > u64::from(u32::MAX)).then(|| {
+        format!(
+            "pg_cubelet: a native index holds at most {} rows, the \
+             table has {about}{rows}",
+            u32::MAX
+        )
+    })
+}
+
+/// Raises for more rows than a native index holds.
+fn check_rows(
+    rows: u64,
+    count: RowCount,
+) {
+    if let Some(message) = over_row_limit(rows, count) {
+        crate::errors::limit(message)
+            .hint("partition the table")
+            .raise();
+    }
 }
 
 /// The `ambuild` body (module docs). Returns `(heap_tuples,
@@ -658,143 +653,174 @@ pub(crate) unsafe fn build_index(
     // SAFETY: `ambuild` holds the table open.
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
-    // SAFETY: `ambuild` holds the table open and locked.
-    let estimated_rows = unsafe { crate::pg::estimated_rows(heap) };
-    // SAFETY: as above.
-    let table_bytes = unsafe { crate::pg::table_bytes(heap) };
 
-    // A NULL vector is skipped: nothing to score it against. A NULL
-    // filter value is indexed (unfiltered scans return the row) and
-    // never matches (`fnull`).
-    let filter_kind = filter.as_ref().map(|f| f.kind);
-    let mut phases = Phases::start();
-    let mut collected = Vec::new();
-    let mut vectors = Spool::new(dim as usize, opts.precision, half);
-    let mut budget = MemoryBudget::new();
-    let mut row_bytes =
-        held_bytes_per_row(dim as usize, vectors.component_bytes());
-    // SAFETY: what `ambuild` was handed.
-    unsafe {
-        super::heap::build_scan(
-            heap,
-            index,
-            index_info,
-            filter_kind,
-            half,
-            |row, alive| {
-                let Some(mut vector) = row.vector() else {
-                    return;
-                };
-                reject_non_finite(&vector, row.tid());
-                // A dead row is clipped, not refused: no scan returns
-                // it, and an older snapshot can keep it here after
-                // the UPDATE the refusal's HINT asks for.
-                if !alive {
-                    opts.precision.clip(&mut vector);
-                } else {
-                    opts.precision.check_row(
-                        &vector,
-                        CheckedRow::Stored(
-                            pgrx::itemptr::item_pointer_get_both(
-                                row.tid(),
-                            ),
-                        ),
-                        idx,
-                        None,
-                    );
-                }
-                let (fval, fnull) = match row.filter_value() {
-                    Some(value) => (value, false),
-                    None => (0, filter_kind.is_some()),
-                };
-                let over = budget.hold(row_bytes);
-                if collected.len().is_multiple_of(SCAN_SAMPLE_ROWS) {
-                    phases.sample();
-                }
-                vectors.push(&vector);
-                collected.push(CollectedRow {
-                    tid: row.tid(),
-                    fval,
-                    fnull,
-                });
-                let at = || format!("at {} rows", collected.len());
-                if over && vectors.is_spilled() {
-                    budget.notice_over(&at(), OVER_BUDGET_HINT);
-                } else if over
-                    && !spill_fits(
-                        collected.len(),
-                        estimated_rows,
-                        table_bytes,
-                        dim as usize * vectors.component_bytes(),
-                    )
-                {
-                    let hint = format!(
-                        "{NO_SPILL_HINT}{}",
-                        smaller_rows(vectors.component_bytes())
-                    );
-                    budget.notice_over(&at(), &hint);
-                } else if over {
-                    vectors.spill();
-                    let kept = kept_bytes_per_row(dim as usize);
-                    budget.release(
-                        (row_bytes - kept) * collected.len() as u64,
-                    );
-                    // What is left may pass it too.
-                    budget.rearm();
-                    row_bytes = kept;
-                    debug1!(
-                        "pg_cubelet: the build's rows passed its \
-                         memory budget at {} rows: moving their \
-                         vectors to a temporary file",
-                        collected.len()
-                    );
-                }
-            },
-        );
-    }
-    vectors.flush();
-    phases.end("scan");
-
-    let total = collected.len();
-    if u32::try_from(total).is_err() {
-        crate::errors::limit(format!(
-            "pg_cubelet: a native index holds at most {} rows, the \
-             table has {total}",
-            u32::MAX
-        ))
-        .hint("partition the table")
-        .raise();
-    }
-    let is_flat =
-        total == 0 || total < opts.small_n_threshold as usize;
-    let (filter_kind, filter_heap_attnum) = match &filter {
-        Some(f) => (f.kind, f.heap_attnum),
-        None => (FilterKind::None, 0),
-    };
-
-    if is_flat && opts.calibration_queries.is_some() && !rebuild {
-        notice!(
-            "pg_cubelet: calibration_queries is not used: the index \
-             is flat ({total} rows, fewer than small_n_threshold = \
-             {})",
-            opts.small_n_threshold
-        );
-    }
+    let dim_n = dim as usize;
+    let memory =
+        build_memory(crate::pg::maintenance_work_mem_bytes());
     let seed = if opts.seed == 0 {
         derive_seed(idx.oid())
     } else {
         opts.seed as u64
     };
+    // Worker threads for k-means and the assign/encode pass
+    // (`options::build_parallelism`).
+    let parallelism = crate::engine::options::build_parallelism();
+    let batch_rows = batch_rows(dim_n, memory);
+    let code_bytes = pages::code_bytes(dim_n);
+    let has_filter = filter.is_some();
+    // A NULL vector is skipped: nothing to score it against. A NULL
+    // filter value is indexed (unfiltered scans return the row) and
+    // never matches (`fnull`).
+    let filter_kind = filter.as_ref().map(|f| f.kind);
+    let scan =
+        |range: ScanRange,
+         each: &mut dyn FnMut(IndexRow<'_>, bool)| {
+            // SAFETY: what `ambuild` was handed.
+            unsafe {
+                super::heap::build_scan(
+                    heap,
+                    index,
+                    index_info,
+                    filter_kind,
+                    half,
+                    range,
+                    each,
+                );
+            }
+        };
+    let read = |row: &IndexRow<'_>, alive: bool| {
+        read_row(row, alive, opts, idx, filter_kind)
+    };
+    let mut phases = Phases::start();
+
+    // Count: rows with a vector and live rows, from every block or
+    // from random ones; a table that fits half the memory is read
+    // and held here, and never read again.
+    // SAFETY: `ambuild` holds the table open and locked.
+    let table_bytes = unsafe { crate::pg::table_bytes(heap) };
+    // SAFETY: as above.
+    let blocks = unsafe { crate::pg::heap_blocks(heap) };
+    let hold = !never_hold() && holds(table_bytes, half, memory);
+    let mut draw = test_count_blocks()
+        .or(test_first_draw())
+        .or(first_draw(hold, blocks));
+    let (count, count_blocks, held, rows, live) = loop {
+        let chosen = draw
+            .filter(|&n| n < blocks)
+            .map(|n| draw_blocks(blocks, n, seed));
+        let mut count = Count::default();
+        // Rows of some blocks are no table to build from.
+        let mut held = (hold && chosen.is_none()).then(|| {
+            let limit = test_hold_limit().unwrap_or(memory / 2);
+            HeldRows::new(dim_n, batch_rows, limit)
+        });
+        // A held table is not read again.
+        let progress = held.is_some();
+        let mut each = |row: IndexRow<'_>, alive: bool| {
+            if !row.has_vector() {
+                return;
+            }
+            count.add(alive);
+            if count.rows_seen.is_multiple_of(SCAN_SAMPLE_ROWS as u64)
+            {
+                phases.sample();
+            }
+            if let Some(rows) = held.as_mut() {
+                let (entry, vector) =
+                    read(&row, alive).expect("a row with a vector");
+                if !rows.push(entry, &vector) {
+                    held = None;
+                }
+            }
+        };
+        match &chosen {
+            None => scan(ScanRange::InOrder { progress }, &mut each),
+            Some(chosen) => {
+                for (i, (start, count)) in
+                    runs(chosen).into_iter().enumerate()
+                {
+                    let first = i == 0;
+                    scan(
+                        ScanRange::Blocks {
+                            start,
+                            count,
+                            first,
+                        },
+                        &mut each,
+                    );
+                    check_for_interrupts();
+                }
+            }
+        }
+        let read_blocks =
+            chosen.as_ref().map_or(blocks, |c| c.len() as u32);
+        let (rows, live) = count.table(read_blocks, blocks);
+        let next = match (&chosen, draw) {
+            (Some(_), Some(n)) if test_count_blocks().is_none() => {
+                next_draw(
+                    n,
+                    blocks,
+                    (rows, live, count.live_seen),
+                    opts.small_n_threshold,
+                )
+            }
+            _ => None,
+        };
+        match next {
+            Some(more) => draw = more,
+            None => break (count, chosen, held, rows, live),
+        }
+    };
+    phases.end("count");
+    debug1!(
+        "pg_cubelet: build count read {} of {blocks} blocks",
+        count_blocks.as_ref().map_or(blocks, |c| c.len() as u32)
+    );
+    match &held {
+        Some(rows) => debug1!(
+            "pg_cubelet: build holds the table's rows ({} bytes)",
+            rows.bytes()
+        ),
+        None => debug1!("pg_cubelet: build streams the table's rows"),
+    }
+
+    let counted = if count_blocks.is_none() {
+        RowCount::Exact
+    } else {
+        RowCount::Estimate
+    };
+    check_rows(rows, counted);
+    let is_flat = rows == 0
+        || rows < u64::from(opts.small_n_threshold)
+        || live == 0;
+    let (filter_kind, filter_heap_attnum) = match &filter {
+        Some(f) => (f.kind, f.heap_attnum),
+        None => (FilterKind::None, 0),
+    };
+    if is_flat && opts.calibration_queries.is_some() && !rebuild {
+        let why = if rows > 0 && live == 0 {
+            format!("none of the table's {rows} rows is live")
+        } else {
+            format!(
+                "{rows} rows, fewer than small_n_threshold = {}",
+                opts.small_n_threshold
+            )
+        };
+        notice!(
+            "pg_cubelet: calibration_queries is not used: the index \
+             is flat ({why})"
+        );
+    }
+    let calibrating = !is_flat && live >= calibrate::MIN_ROWS as u64;
     // Before k-means, so a table of queries that cannot be used fails
     // a CREATE INDEX early.
-    let (drawn, queries_source) = if is_flat {
-        (None, QueriesSource::Rows)
-    } else if total < calibrate::MIN_ROWS {
-        if opts.calibration_queries.is_some() && !rebuild {
+    let (drawn, queries_source) = if !calibrating {
+        if !is_flat && opts.calibration_queries.is_some() && !rebuild
+        {
             notice!(
                 "pg_cubelet: calibration_queries is not used: \
-                 calibrating needs at least {} rows, the table has \
-                 {total}",
+                 calibrating needs at least {} live rows, the table \
+                 has {live}",
                 calibrate::MIN_ROWS
             );
         }
@@ -807,424 +833,565 @@ pub(crate) unsafe fn build_index(
             heap_attnum,
             dim,
             seed,
-            calibrate::query_sample_size(total),
+            calibrate::query_sample_size(live as usize),
             rebuild,
         );
         let source = draw.source();
         (draw.into_drawn(), source)
     };
-    // Worker threads for k-means and the assign/encode pass
-    // (`options::build_parallelism`).
-    let parallelism = crate::engine::options::build_parallelism();
 
+    // Sample, then k-means.
+    let mut is_flat = is_flat;
+    let mut found: Vec<(calibrate::Tid, Vec<f32>)> = Vec::new();
     let km = if is_flat {
-        KMeans {
-            centroids: vec![vec![0.0; dim as usize]],
-        }
+        None
     } else {
-        train_centroids(
-            &vectors,
-            &mut budget,
-            total,
-            seed,
-            opts,
-            metric,
-            parallelism,
-        )
+        let n_lists = if opts.n_lists == 0 {
+            kmeans::default_n_lists(rows as usize)
+        } else {
+            opts.n_lists
+        };
+        let held_as = opts.precision.held(half);
+        let seen = count.live_seen as usize;
+        let want = kmeans::sample_size(
+            seen,
+            n_lists,
+            dim_n,
+            held_as.component_bytes(),
+            memory,
+        );
+        let full = seen.min(MAX_SAMPLE_SIZE);
+        if want < full {
+            report_small_sample(
+                want,
+                full,
+                memory,
+                n_lists,
+                dim_n,
+                held_as.component_bytes(),
+                idx,
+            );
+        }
+        let (places, rng) = kmeans::draw_sample(seen, want, seed);
+        let query_rows = if calibrating && drawn.is_none() {
+            let n = calibrate::sample_size(live as usize).min(seen);
+            calibrate::sample_rows(seen, n, seed)
+        } else {
+            Vec::new()
+        };
+        let mut sampler =
+            Sampler::new(places, query_rows, held_as, dim_n);
+        let keep = test_keep_rows().unwrap_or(usize::MAX);
+        let mut offered = 0usize;
+        match &held {
+            Some(held) => {
+                for batch in held.batches() {
+                    for (row, v) in
+                        batch.rows().iter().zip(batch.vectors())
+                    {
+                        if row.alive && offered < keep {
+                            offered += 1;
+                            sampler.offer(row.tid, || v.to_vec());
+                        }
+                    }
+                }
+            }
+            None => {
+                let mut each = |row: IndexRow<'_>, alive: bool| {
+                    if offered >= keep || !alive || !row.has_vector()
+                    {
+                        return;
+                    }
+                    offered += 1;
+                    if offered.is_multiple_of(SCAN_SAMPLE_ROWS) {
+                        phases.sample();
+                    }
+                    let tid = pgrx::itemptr::item_pointer_get_both(
+                        row.tid(),
+                    );
+                    sampler.offer(tid, || {
+                        read(&row, true)
+                            .expect("a row with a vector")
+                            .1
+                    });
+                };
+                match &count_blocks {
+                    None => scan(
+                        ScanRange::InOrder { progress: false },
+                        &mut each,
+                    ),
+                    Some(chosen) => {
+                        for (i, (start, count)) in
+                            runs(chosen).into_iter().enumerate()
+                        {
+                            let first = i == 0;
+                            scan(
+                                ScanRange::Blocks {
+                                    start,
+                                    count,
+                                    first,
+                                },
+                                &mut each,
+                            );
+                            check_for_interrupts();
+                        }
+                    }
+                }
+            }
+        }
+        let (sample, rows_found) = sampler.finish();
+        found = rows_found;
+        phases.end("sample");
+        if sample.rows() == 0 {
+            // A concurrent build's table lost every row.
+            let lost = if drawn.is_some() {
+                ", and calibration_queries is not used"
+            } else {
+                ""
+            };
+            report_fallback(
+                format!(
+                    "pg_cubelet: the index is flat: the {seen} live \
+                     rows counted were gone when the build sampled \
+                     them{lost}"
+                ),
+                format!(
+                    "once the table has its rows: {}",
+                    Rebuild::of(idx).reindex()
+                ),
+            );
+            is_flat = true;
+            None
+        } else {
+            let km = KMeans::train_sample(
+                &sample,
+                dim_n,
+                n_lists,
+                metric,
+                rng,
+                parallelism,
+            );
+            drop(sample);
+            phases.end("kmeans");
+            Some(km)
+        }
     };
+    let km = km.unwrap_or_else(|| KMeans {
+        centroids: vec![vec![0.0; dim_n]],
+    });
     let n_lists = km.centroids.len();
-    if !is_flat {
-        phases.end("kmeans");
-    }
 
-    let rotation = Rotation::new(seed, dim as usize);
-    let code_bytes = pages::code_bytes(dim as usize);
-    let has_filter = filter.is_some();
+    let queries: Vec<calibrate::Query> = match &drawn {
+        Some(drawn) => {
+            let vectors: Vec<&[f32]> =
+                drawn.vectors().iter().map(Vec::as_slice).collect();
+            calibrate::external_queries(&vectors)
+        }
+        None => found
+            .iter()
+            .map(|(tid, vector)| calibrate::Query {
+                vector,
+                leave_out: Some(*tid),
+            })
+            .collect(),
+    };
+    let calibrate_now = calibrating
+        && !is_flat
+        && queries.len() >= calibrate::MIN_SAMPLES;
+    let fallback = if !is_flat
+        && rows >= calibrate::MIN_ROWS as u64
+        && !calibrate_now
+    {
+        // SAFETY: plain backend state.
+        let block = unsafe { pg_sys::IsTransactionBlock() };
+        let hint = vacuum_hint(
+            block,
+            &idx.table_sql_name(),
+            &Rebuild::of(idx).reindex(),
+        );
+        // `calibration_queries::draw` refuses fewer than
+        // `MIN_SAMPLES`: only row queries fall short.
+        let message = if live < calibrate::MIN_ROWS as u64 {
+            format!(
+                "pg_cubelet: not calibrated: {live} of the table's \
+                 {rows} rows are live, {} needed; the rest are dead \
+                 (updated or deleted, not yet vacuumed), and the \
+                 index takes the uncalibrated defaults",
+                calibrate::MIN_ROWS
+            )
+        } else {
+            format!(
+                "pg_cubelet: not calibrated: {} of {} sample rows \
+                 were still live when the build read them, {} \
+                 needed, and the index takes the uncalibrated \
+                 defaults",
+                queries.len(),
+                calibrate::sample_size(live as usize),
+                calibrate::MIN_SAMPLES
+            )
+        };
+        report_fallback(message, hint);
+        Fallback::TooFewLive
+    } else {
+        Fallback::None
+    };
 
-    // Assign and encode every row in parallel: each row's result
-    // depends only on its vector and the fixed centroids and
-    // rotation, so order does not matter. Which offset a row takes in
-    // its list does, for identical bytes, so the per-list row lists
-    // are filled by one sequential pass in `collected` order.
-    let mut assigned = Assigned::with_capacity(total, code_bytes);
-    vectors.for_each_batch(ASSIGN_BATCH_ROWS, &mut |batch| {
-        assigned.append(assign_rows_parallel(
-            batch,
+    // Scan: assign and encode every row, live rows into the exact
+    // pass, every record into the sort.
+    let rotation = Rotation::new(seed, dim_n);
+    let pass_queries: &[calibrate::Query] = if calibrate_now {
+        &queries
+    } else {
+        &[]
+    };
+    let mut pass =
+        calibrate::ExactPass::new(metric, pass_queries, parallelism);
+    let held_bytes = held.as_ref().map_or(0, HeldRows::bytes);
+    let (records_memory, values_memory) = sort_memory(
+        memory, held_bytes, batch_rows, dim_n, n_lists, code_bytes,
+        has_filter,
+    );
+    let mut records = Records::new(
+        code_bytes,
+        has_filter,
+        test_sort_memory().unwrap_or(records_memory),
+    );
+    let mut values = has_filter.then(|| {
+        Values::new(test_sort_memory().unwrap_or(values_memory))
+    });
+    let mut counts = vec![0u32; n_lists];
+    let mut nulls = 0u32;
+    let mut total = 0u64;
+    let mut process = |batch: &Batch| {
+        if batch.is_empty() {
+            return;
+        }
+        total += batch.len() as u64;
+        check_rows(total, RowCount::SoFar);
+        let vectors = batch.vectors();
+        let a = assign_rows_parallel(
+            &vectors,
             &km,
             &rotation,
             metric,
             parallelism,
-        ));
+        );
+        if calibrate_now {
+            let (mut live_vectors, mut live_rows) =
+                (Vec::new(), Vec::new());
+            for (i, row) in batch.rows().iter().enumerate() {
+                if row.alive {
+                    live_vectors.push(vectors[i]);
+                    live_rows.push((row.tid, a.cluster[i]));
+                }
+            }
+            pass.feed(&live_vectors, &live_rows);
+        }
+        for &c in &a.cluster {
+            counts[c as usize] += 1;
+        }
+        records.put(batch.rows().iter().enumerate().map(|(i, r)| {
+            (
+                a.cluster[i],
+                ListRecord {
+                    code: Cow::Borrowed(
+                        &a.codes
+                            [i * code_bytes..(i + 1) * code_bytes],
+                    ),
+                    rnorm: a.rnorm[i],
+                    dot: a.dot[i],
+                    rc: a.rc[i],
+                    tid: r.tid,
+                    fval: r.fval,
+                    fnull: r.fnull,
+                },
+            )
+        }));
+        if let Some(values) = values.as_mut() {
+            nulls += batch.rows().iter().filter(|r| r.fnull).count()
+                as u32;
+            values.put(
+                batch
+                    .rows()
+                    .iter()
+                    .filter(|r| !r.fnull)
+                    .map(|r| r.fval),
+            );
+        }
         // On the caller's thread: the workers have joined.
         check_for_interrupts();
         phases.sample();
-    });
-    let mut lists: Vec<Vec<u32>> =
-        (0..n_lists).map(|_| Vec::new()).collect();
-    for (row, &cluster) in assigned.cluster.iter().enumerate() {
-        lists[cluster as usize].push(row as u32);
+    };
+    match &held {
+        Some(held) => {
+            for batch in held.batches() {
+                process(batch);
+            }
+        }
+        None => {
+            let mut batch = Batch::with_capacity(dim_n, batch_rows);
+            scan(ScanRange::Table, &mut |row, alive| {
+                if let Some((entry, vector)) = read(&row, alive) {
+                    batch.push(entry, &vector);
+                    if batch.len() >= batch_rows {
+                        process(&batch);
+                        batch.clear();
+                    }
+                }
+            });
+            process(&batch);
+        }
     }
-    let list_counts: Vec<usize> =
-        lists.iter().map(Vec::len).collect();
-    phases.end("assign");
+    drop(held);
+    phases.end("scan");
 
+    // Write: the metapage (uncalibrated), the stats page, the
+    // directory, then each list's pages in sort order.
+    records.finish();
+    match records.on_disk() {
+        Some(kb) => debug1!(
+            "pg_cubelet: build sort: {} records, {kb} kB on disk",
+            records.count()
+        ),
+        None => debug1!(
+            "pg_cubelet: build sort: {} records in memory",
+            records.count()
+        ),
+    }
     // The stats page sits at block 1, shifting the directory and
     // every list head by `stats_pages`.
     let stats_pages = has_filter as usize;
     let dir_start = 1 + stats_pages as u32;
-    let d_pages = pages::dir_page_count(n_lists, dim as usize);
+    let d_pages = pages::dir_page_count(n_lists, dim_n);
     let mut list_heads = vec![INVALID_BLOCK; n_lists];
+    let mut list_pages = vec![0u32; n_lists];
     let mut next_block: u32 = dir_start + d_pages as u32;
     // A flat index's one chain has a head even when empty.
     let min_pages = is_flat as usize;
-    for (i, &count) in list_counts.iter().enumerate() {
-        let pc =
-            pages::list_page_count(count, code_bytes, has_filter)
-                .max(min_pages);
+    for (i, &count) in counts.iter().enumerate() {
+        let pc = pages::list_page_count(
+            count as usize,
+            code_bytes,
+            has_filter,
+        )
+        .max(min_pages);
         if pc > 0 {
             list_heads[i] = next_block;
+            list_pages[i] = pc as u32;
             next_block += pc as u32;
         }
     }
-
-    let calibration = if is_flat {
-        Err(calibrate::Skipped::Small)
-    } else {
-        // A rounded copy's truth is ranked on the table's rows,
-        // fetched by TID under the latest snapshot.
-        let rounding = vectors.rounding();
-        let snapshot = rounding.map(|_| RegisteredSnapshot::latest());
-        let mut table_rows = snapshot.as_ref().map(|snapshot| {
-            // Under SERIALIZABLE each fetch would take a predicate
-            // lock on its row, up to every row: one on the table
-            // covers them all (the build reads it whole anyway).
-            // Below SERIALIZABLE it is a no-op.
-            // SAFETY: `ambuild` holds the table open and locked; the
-            // snapshot is registered.
-            unsafe {
-                pg_sys::PredicateLockRelation(heap, snapshot.0)
-            };
-            // SAFETY: as above.
-            let table = unsafe { snapshot.heap(heap, idx.oid()) };
-            TableRows {
-                fetch: table.fetch(),
-                rows: &collected,
-                attnum: heap_attnum,
-                dim: dim as usize,
-                index: idx,
-                precision: opts.precision,
-            }
-        });
-        let exact = table_rows.as_mut().zip(rounding).map(
-            |(rows, rounding)| calibrate::Exact { rows, rounding },
-        );
-        calibrate_defaults(
-            opts,
-            metric,
-            seed,
-            &vectors,
-            &km,
-            &lists,
-            &assigned,
-            parallelism,
-            drawn.as_ref(),
-            &phases,
-            exact,
-            idx,
-        )
-    };
-    let (
-        calib_nprobe,
-        calib_pool,
-        calib_samples,
-        calib_reached,
-        calib_recall,
-        calib_queries,
-        calib_fallback,
-    ) = match &calibration {
-        Ok(c) => (
-            c.nprobe,
-            c.pool,
-            c.samples,
-            c.reached,
-            c.recall as f32,
-            queries_source,
-            if c.diagnostics.gone > 0 {
-                Fallback::DeadRows
-            } else {
-                Fallback::None
-            },
-        ),
-        Err(skipped) => {
-            let fallback = match skipped {
-                calibrate::Skipped::Small => Fallback::None,
-                calibrate::Skipped::Dead { .. } => {
-                    Fallback::TooFewLive
-                }
-            };
-            (0, 0, 0, false, 0.0, QueriesSource::Rows, fallback)
-        }
-    };
-    if !is_flat {
-        phases.end("calibrate");
-    }
-
-    metapage::write(
-        idx,
-        &MetaPage {
-            tag: metapage::Stored::CURRENT.tag(),
-            metric,
-            is_flat,
-            heap_attnum,
-            dim,
-            n_lists: n_lists as u32,
-            format: metapage::FORMAT_VERSION,
-            layout: metapage::LAYOUT_VERSION,
-            rotation_rounds,
-            bq_bits,
-            code_bits,
-            rescore_multiplier: opts.rescore_multiplier,
-            small_n_threshold: opts.small_n_threshold,
-            calib_nprobe,
-            calib_pool,
-            calib_samples,
-            calib_reached,
-            calib_recall,
-            calib_queries,
-            calib_fallback,
-            target_recall: if is_flat {
-                0.0
-            } else {
-                opts.target_recall as f32
-            },
-            total_vectors: total as u32,
-            seed,
-            centroid_dir_start: dir_start,
-            filter_kind,
-            filter_heap_attnum,
-            stats_start: if has_filter {
-                1
-            } else {
-                INVALID_BLOCK
-            },
-            inserted_since_build: 0,
-            precision: Some(opts.precision),
+    let mut meta = MetaPage {
+        tag: metapage::Stored::CURRENT.tag(),
+        metric,
+        is_flat,
+        heap_attnum,
+        dim,
+        n_lists: n_lists as u32,
+        format: metapage::FORMAT_VERSION,
+        layout: metapage::LAYOUT_VERSION,
+        rotation_rounds,
+        bq_bits,
+        code_bits,
+        rescore_multiplier: opts.rescore_multiplier,
+        small_n_threshold: opts.small_n_threshold,
+        calib_nprobe: 0,
+        calib_pool: 0,
+        calib_samples: 0,
+        calib_reached: false,
+        calib_recall: 0.0,
+        calib_queries: QueriesSource::Rows,
+        calib_fallback: fallback,
+        target_recall: if is_flat {
+            0.0
+        } else {
+            opts.target_recall as f32
         },
-    );
-
-    if has_filter {
-        let stats = FilterStats::compute(
-            collected.iter().map(|r| (r.fval, r.fnull)),
+        total_vectors: total as u32,
+        seed,
+        centroid_dir_start: dir_start,
+        filter_kind,
+        filter_heap_attnum,
+        stats_start: if has_filter {
+            1
+        } else {
+            INVALID_BLOCK
+        },
+        inserted_since_build: 0,
+        precision: Some(opts.precision),
+    };
+    metapage::write(idx, &meta);
+    if let Some(mut values) = values {
+        values.finish();
+        let stats = FilterStats::from_sorted(
+            std::iter::from_fn(|| values.next()),
+            nulls,
         );
         write_page(idx, &stats.page_body());
     }
-
     write_dir_pages(
         idx,
-        dim as usize,
+        dim_n,
         &km.centroids,
         &list_heads,
-        &list_counts,
+        &counts,
         d_pages,
         dir_start,
     );
-
-    let source = ListSource {
-        collected: &collected,
-        assigned: &assigned,
+    write_lists(
+        idx,
+        &mut records,
+        &list_heads,
+        &counts,
         code_bytes,
         has_filter,
-    };
-    for (i, rows) in lists.iter().enumerate() {
-        if list_heads[i] == INVALID_BLOCK {
-            continue;
-        }
-        write_list_pages(
-            idx,
-            &source,
-            list_heads[i],
-            rows,
-            min_pages,
-        );
-    }
+        &list_pages,
+    );
+    drop(records);
     phases.end("write");
+
+    // Calibrate on the written lists, then write the metapage
+    // again.
+    if calibrate_now {
+        let started = std::time::Instant::now();
+        let written = WrittenLists {
+            index: idx,
+            heads: &list_heads,
+            pages: list_pages,
+        };
+        let built = calibrate::Built {
+            metric,
+            seed,
+            kernel: super::scan::kernel_for_scan(),
+            dim: dim_n,
+            has_filter,
+            centroids: &km.centroids,
+            counts: &counts,
+            pages: &written,
+        };
+        let pinned_pool = (opts.rescore_multiplier > 0)
+            .then(|| opts.rescore_multiplier * ASSUMED_TOP_K as u32);
+        let settings = calibrate::Settings {
+            target: opts.target_recall,
+            pinned_pool,
+            workers: parallelism,
+        };
+        let interrupt = || {
+            check_for_interrupts();
+            phases.sample();
+        };
+        let outcome = calibrate::calibrate(
+            &built,
+            &settings,
+            &queries,
+            pass.finish(),
+            &interrupt,
+        );
+        report_calibration(
+            &outcome,
+            opts,
+            n_lists,
+            drawn.as_ref(),
+            pinned_pool.is_some(),
+            started.elapsed().as_secs_f64(),
+        );
+        meta.calib_nprobe = outcome.nprobe;
+        meta.calib_pool = outcome.pool;
+        meta.calib_samples = outcome.samples;
+        meta.calib_reached = outcome.reached;
+        meta.calib_recall = outcome.recall as f32;
+        meta.calib_queries = queries_source;
+        metapage::rewrite(idx, &meta);
+        phases.end("calibrate");
+    }
     phases.report();
 
     (total as f64, total as f64)
 }
 
-/// A clustered index's centroids: k-means on a sample of the rows.
-fn train_centroids(
-    vectors: &Spool,
-    budget: &mut MemoryBudget,
-    total: usize,
-    seed: u64,
-    opts: &Options,
-    metric: Metric,
-    parallelism: usize,
-) -> KMeans {
-    let n_lists_requested = if opts.n_lists == 0 {
-        kmeans::default_n_lists(total)
-    } else {
-        opts.n_lists
-    };
-    let dim = vectors.dim();
-    let (sample, rng) = kmeans::draw_sample(total, seed);
-    // Copied out of halves or the file: the sample counts again.
-    if vectors.copies_rows()
-        && budget.hold(
-            (sample.len() * dim * vectors.component_bytes()) as u64,
-        )
-    {
-        budget.notice_over(
-            &format!(
-                "copying its k-means sample of {} of its \
-                 {total} rows",
-                sample.len()
-            ),
-            &format!(
-                "{OVER_BUDGET_HINT}{}",
-                smaller_rows(vectors.component_bytes())
-            ),
-        );
-    }
-    let sample = vectors.sample_of(&sample);
-    KMeans::train_sample(
-        &sample,
-        dim,
-        n_lists_requested,
-        metric,
-        rng,
-        parallelism,
-    )
+/// Says that k-means trained on fewer rows than the full sample, to
+/// fit `memory`, and what setting trains on them all.
+// one arg per sizing input
+#[allow(clippy::too_many_arguments)]
+fn report_small_sample(
+    want: usize,
+    full: usize,
+    memory: u64,
+    n_lists: u32,
+    dim: usize,
+    component_bytes: usize,
+    index: Index,
+) {
+    const MB: u64 = 1 << 20;
+    let lists = (n_lists as usize).clamp(1, full.max(1));
+    let need = kmeans::scratch_bytes(lists, dim)
+        + full as u64 * kmeans::bytes_per_row(dim, component_bytes);
+    let hint = small_sample_hint(
+        full,
+        need,
+        memory,
+        crate::pg::is_client_backend(),
+        &Rebuild::of(index).reindex(),
+    );
+    report_fallback(
+        format!(
+            "pg_cubelet: k-means trained on {want} rows, not {full}, \
+             to fit maintenance_work_mem ({} MB)",
+            memory / MB
+        ),
+        hint,
+    );
 }
 
-/// The SQL that clears dead rows and calibrates on the rest: they
-/// are removable once older transactions end, and this one if
-/// `block` (a transaction block).
-fn vacuum_hint(
-    block: bool,
-    table: &str,
+/// What trains k-means on all `full` rows, which need `need` bytes,
+/// past a build's `memory`. No session's SET reaches a build that is
+/// no `client`'s (the `auto_maintain` worker's).
+fn small_sample_hint(
+    full: usize,
+    need: u64,
+    memory: u64,
+    client: bool,
     reindex: &str,
 ) -> String {
-    let after = if block {
-        "after COMMIT, once older transactions end"
-    } else {
-        "once older transactions end"
+    const MB: u64 = 1 << 20;
+    let set = |value: String| {
+        let set = format!("SET maintenance_work_mem = '{value}'");
+        if client {
+            format!("{set}; ")
+        } else {
+            // A session open since before may not have it yet.
+            format!(
+                "ALTER SYSTEM {set}; SELECT pg_reload_conf(); then, \
+                 in a new session: "
+            )
+        }
     };
-    format!("{after}: VACUUM {table}; {reindex}")
+    if need <= MAX_BUILD_MEMORY {
+        format!(
+            "to train on all {full}: {}{reindex}",
+            set(format!("{}MB", need.div_ceil(MB)))
+        )
+    } else if memory < MAX_BUILD_MEMORY {
+        format!(
+            "to train on more, up to the 4 GB a build uses: {}\
+             {reindex}",
+            set("4GB".to_string())
+        )
+    } else {
+        "a build uses at most 4 GB".to_string()
+    }
 }
 
-/// The sample the defaults are calibrated on (the `drawn` queries,
-/// else table rows), and what it found: `Err` below
-/// `calibrate::MIN_ROWS`, or for a rounded copy with too few sample
-/// rows left in the table. Says what it chose in a NOTICE, and a
-/// fallback by [`report_fallback`].
-// one arg per build-resolved input
-#[allow(clippy::too_many_arguments)]
-fn calibrate_defaults(
+/// Says what calibration chose in a NOTICE.
+fn report_calibration(
+    outcome: &calibrate::Outcome,
     opts: &Options,
-    metric: Metric,
-    seed: u64,
-    vectors: &dyn Rows,
-    km: &KMeans,
-    lists: &[Vec<u32>],
-    assigned: &Assigned,
-    parallelism: usize,
+    n_lists: usize,
     drawn: Option<&Drawn>,
-    phases: &Phases,
-    exact: Option<calibrate::Exact<'_>>,
-    index: Index,
-) -> Result<calibrate::Outcome, calibrate::Skipped> {
-    let started = std::time::Instant::now();
-    let built = calibrate::Built {
-        metric,
-        seed,
-        kernel: super::scan::kernel_for_scan(),
-        dim: vectors.dim(),
-        centroids: &km.centroids,
-        lists,
-        codes: &assigned.codes,
-        rnorm: &assigned.rnorm,
-        dot: &assigned.dot,
-        rc: &assigned.rc,
-    };
-    let pinned_pool = (opts.rescore_multiplier > 0)
-        .then(|| opts.rescore_multiplier * ASSUMED_TOP_K as u32);
-    let settings = calibrate::Settings {
-        target: opts.target_recall,
-        pinned_pool,
-        workers: parallelism,
-    };
-    let interrupt = || {
-        check_for_interrupts();
-        phases.sample();
-    };
-    let outcome = match drawn {
-        Some(drawn) => {
-            let queries: Vec<&[f32]> =
-                drawn.vectors().iter().map(Vec::as_slice).collect();
-            calibrate::calibrate_on(
-                &built, vectors, &settings, &queries, &interrupt,
-                exact,
-            )
-        }
-        None => calibrate::calibrate(
-            &built, vectors, &settings, &interrupt, exact,
-        ),
-    };
-    let vacuum = || {
-        // SAFETY: plain backend state.
-        let block = unsafe { pg_sys::IsTransactionBlock() };
-        vacuum_hint(
-            block,
-            &index.table_sql_name(),
-            &Rebuild::of(index).reindex(),
-        )
-    };
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(skipped @ calibrate::Skipped::Dead { live, tried }) => {
-            report_fallback(
-                format!(
-                    "pg_cubelet: not calibrated: {live} of {tried} \
-                     sampled rows are live, {} needed; the rest are \
-                     dead (updated or deleted, not yet vacuumed), \
-                     and the index takes the uncalibrated defaults",
-                    calibrate::MIN_SAMPLES
-                ),
-                vacuum(),
-            );
-            return Err(skipped);
-        }
-        Err(skipped @ calibrate::Skipped::Small) => {
-            return Err(skipped);
-        }
-    };
-    let found = outcome.diagnostics;
-    if found.gone > 0 {
-        let short = if outcome.samples < found.wanted {
-            format!(
-                "; only {} of the {} sample rows wanted were live",
-                outcome.samples, found.wanted
-            )
-        } else {
-            String::new()
-        };
-        report_fallback(
-            format!(
-                "pg_cubelet: calibration met {} dead rows \
-                 (updated or deleted, not yet vacuumed) among the \
-                 rows it read and left them out; scans still read \
-                 every dead row's entry until VACUUM, so recall may \
-                 be below the calibrated figure{short}",
-                found.gone
-            ),
-            vacuum(),
-        );
-    }
-    let seconds = started.elapsed().as_secs_f64();
-    let (target, n_lists) = (opts.target_recall, km.centroids.len());
+    pinned: bool,
+    seconds: f64,
+) {
+    let target = opts.target_recall;
     let sample = match drawn {
         Some(drawn) => {
             format!(
@@ -1245,7 +1412,7 @@ fn calibrate_defaults(
             outcome.recall
         );
     } else {
-        let hint = if pinned_pool.is_some() {
+        let hint = if pinned {
             "rescore_multiplier pins the pool: unset it to let the \
              build raise the pool, or lower target_recall"
         } else {
@@ -1266,11 +1433,89 @@ fn calibrate_defaults(
         .set_hint(hint)
         .report(PgLogLevel::NOTICE);
     }
-    Ok(outcome)
 }
 
-/// Every collected row's final-centroid assignment and RaBitQ code,
-/// in `collected`'s order.
+/// Writes each list's chain from `records`, which come list by list
+/// (`counts[l]` for list `l`), `lengths[l]` pages from `heads[l]`:
+/// the pages the directory names and calibration reads.
+fn write_lists(
+    index: Index,
+    records: &mut Records,
+    heads: &[u32],
+    counts: &[u32],
+    code_bytes: usize,
+    has_filter: bool,
+    lengths: &[u32],
+) {
+    let capacity =
+        pages::list_entries_per_page(code_bytes, has_filter);
+    for (list, (&head, &count)) in
+        heads.iter().zip(counts).enumerate()
+    {
+        if head == INVALID_BLOCK {
+            continue;
+        }
+        let count = count as usize;
+        let n_pages = lengths[list] as usize;
+        for page in 0..n_pages {
+            check_for_interrupts();
+            let n =
+                capacity.min(count.saturating_sub(page * capacity));
+            let mut body =
+                ListBody::with_capacity(has_filter, code_bytes, n);
+            for _ in 0..n {
+                let Some((at, record)) = records.next() else {
+                    // internal: the sort holds `counts`' records.
+                    pgrx::error!(
+                        "pg_cubelet: the build's sort ended inside \
+                         list {list}"
+                    );
+                };
+                if at as usize != list {
+                    // internal: the sort orders by list.
+                    pgrx::error!(
+                        "pg_cubelet: the build's sort gave list {at} \
+                         inside list {list}"
+                    );
+                }
+                body.push(&record);
+            }
+            // The list's pages are sequential from `head` (module
+            // docs), so the next block is arithmetic.
+            let next = if page + 1 < n_pages {
+                head + page as u32 + 1
+            } else {
+                INVALID_BLOCK
+            };
+            write_page(index, &body.finish(next));
+        }
+    }
+    if records.next().is_some() {
+        // internal: `counts` sum the records put.
+        pgrx::error!(
+            "pg_cubelet: the build's sort holds more records"
+        );
+    }
+}
+
+/// The SQL that clears dead rows and calibrates on the rest: they
+/// are removable once older transactions end, and this one if
+/// `block` (a transaction block).
+fn vacuum_hint(
+    block: bool,
+    table: &str,
+    reindex: &str,
+) -> String {
+    let after = if block {
+        "after COMMIT, once older transactions end"
+    } else {
+        "once older transactions end"
+    };
+    format!("{after}: VACUUM {table}; {reindex}")
+}
+
+/// A batch's final-centroid assignments and RaBitQ codes, in the
+/// batch's row order.
 struct Assigned {
     cluster: Vec<u32>,
     /// `code_bytes` per row: the code's words, little-endian (the
@@ -1359,23 +1604,23 @@ fn assign_chunk(
 
 /// Assigns and encodes a batch of rows. No reduction, so no fixed
 /// chunk order is needed: row `i`'s result is the same on any thread.
-/// The result keeps `collected`'s order for the caller's positional
-/// zip; the caller's sequential pass decides page offsets.
+/// The result keeps `vectors`' order for the caller's positional
+/// zip.
 fn assign_rows_parallel(
-    collected: &[&[f32]],
+    vectors: &[&[f32]],
     km: &KMeans,
     rotation: &Rotation,
     metric: Metric,
     parallelism: usize,
 ) -> Assigned {
-    if parallelism <= 1 || collected.is_empty() {
-        return assign_chunk(collected, km, rotation, metric);
+    if parallelism <= 1 || vectors.is_empty() {
+        return assign_chunk(vectors, km, rotation, metric);
     }
 
-    let workers = parallelism.min(collected.len()).max(1);
-    let chunk_len = collected.len().div_ceil(workers).max(1);
+    let workers = parallelism.min(vectors.len()).max(1);
+    let chunk_len = vectors.len().div_ceil(workers).max(1);
     thread::scope(|scope| {
-        let handles: Vec<_> = collected
+        let handles: Vec<_> = vectors
             .chunks(chunk_len)
             .map(|chunk| {
                 scope.spawn(move || {
@@ -1383,9 +1628,9 @@ fn assign_rows_parallel(
                 })
             })
             .collect();
-        // Ascending chunk order: `collected`'s row order.
+        // Ascending chunk order: `vectors`' row order.
         let mut all = Assigned::with_capacity(
-            collected.len(),
+            vectors.len(),
             pages::code_bytes(rotation.dim()),
         );
         for handle in handles {
@@ -1397,36 +1642,6 @@ fn assign_rows_parallel(
     })
 }
 
-/// What the page writer reads a list's records from.
-struct ListSource<'a> {
-    collected: &'a [CollectedRow],
-    assigned: &'a Assigned,
-    code_bytes: usize,
-    has_filter: bool,
-}
-
-impl ListSource<'_> {
-    fn record(
-        &self,
-        row: usize,
-    ) -> ListRecord<'_> {
-        let a = self.assigned;
-        let r = &self.collected[row];
-        ListRecord {
-            code: Cow::Borrowed(
-                &a.codes[row * self.code_bytes
-                    ..(row + 1) * self.code_bytes],
-            ),
-            rnorm: a.rnorm[row],
-            dot: a.dot[row],
-            rc: a.rc[row],
-            tid: pgrx::itemptr::item_pointer_get_both(r.tid),
-            fval: r.fval,
-            fnull: r.fnull,
-        }
-    }
-}
-
 /// Writes the `d_pages`-page centroid directory (blocks
 /// `dir_start..dir_start + d_pages`).
 fn write_dir_pages(
@@ -1434,7 +1649,7 @@ fn write_dir_pages(
     dim: usize,
     centroids: &[Vec<f32>],
     list_heads: &[u32],
-    list_counts: &[usize],
+    list_counts: &[u32],
     d_pages: usize,
     dir_start: u32,
 ) {
@@ -1461,55 +1676,10 @@ fn write_dir_pages(
                 body.extend_from_slice(&f.to_le_bytes());
             }
             body.extend_from_slice(&list_heads[i].to_le_bytes());
-            body.extend_from_slice(
-                &(list_counts[i] as u32).to_le_bytes(),
-            );
+            body.extend_from_slice(&list_counts[i].to_le_bytes());
         }
 
         write_page(index, &body);
-    }
-}
-
-/// Writes one list's page chain (`rows` index into `source`, in build
-/// order; layout in [`pages`]), at least `min_pages` pages.
-fn write_list_pages(
-    index: Index,
-    source: &ListSource<'_>,
-    head_block: pg_sys::BlockNumber,
-    rows: &[u32],
-    min_pages: usize,
-) {
-    let capacity = pages::list_entries_per_page(
-        source.code_bytes,
-        source.has_filter,
-    );
-    let n_pages = pages::list_page_count(
-        rows.len(),
-        source.code_bytes,
-        source.has_filter,
-    )
-    .max(min_pages);
-
-    for page_idx in 0..n_pages {
-        let start = page_idx * capacity;
-        let end = (start + capacity).min(rows.len());
-        // The list's pages are sequential from `head_block` (module
-        // docs), so the next block is arithmetic.
-        let next = if page_idx + 1 < n_pages {
-            head_block + page_idx as u32 + 1
-        } else {
-            INVALID_BLOCK
-        };
-
-        let mut body = ListBody::with_capacity(
-            source.has_filter,
-            source.code_bytes,
-            end - start,
-        );
-        for &row in &rows[start..end] {
-            body.push(&source.record(row as usize));
-        }
-        write_page(index, &body.finish(next));
     }
 }
 
@@ -1576,18 +1746,6 @@ pub(crate) fn test_overwrite_directory_entry(
 mod tests {
     use super::*;
 
-    /// Only a precision smaller than the one held is suggested.
-    #[test]
-    fn smaller_rows_names_only_smaller_precisions() {
-        let names = |bytes| {
-            let hint = smaller_rows(bytes);
-            (hint.contains("f16"), hint.contains("f8unit"))
-        };
-        assert_eq!(names(4), (true, true));
-        assert_eq!(names(2), (false, true));
-        assert_eq!(names(1), (false, false));
-    }
-
     /// The hint waits for COMMIT inside a transaction block, and
     /// only for older transactions outside one.
     #[test]
@@ -1605,60 +1763,10 @@ mod tests {
     }
 
     #[test]
-    fn budget_is_half_of_memory_beyond_shared_buffers_or_mwm_capped()
-    {
-        const GB: u64 = 1 << 30;
-        // Half of what shared_buffers leaves.
-        assert_eq!(
-            budget_bytes(Some(128 * GB), 0, 64 << 20),
-            Some(64 * GB)
-        );
-        assert_eq!(
-            budget_bytes(Some(32 * GB), 8 * GB, 64 << 20),
-            Some(12 * GB)
-        );
-        // maintenance_work_mem if larger, never past what is left.
-        assert_eq!(
-            budget_bytes(Some(8 * GB), 0, 6 * GB),
-            Some(6 * GB)
-        );
-        assert_eq!(
-            budget_bytes(Some(16 * GB), 0, 32 * GB),
-            Some(16 * GB)
-        );
-        assert_eq!(
-            budget_bytes(Some(16 * GB), 4 * GB, 32 * GB),
-            Some(12 * GB)
-        );
-        // shared_buffers takes it all: no budget.
-        assert_eq!(budget_bytes(Some(GB), 2 * GB, 0), None);
-        assert_eq!(budget_bytes(Some(GB), GB, 64 << 20), None);
-        assert_eq!(budget_bytes(None, 0, 16 * GB), None);
-    }
-
-    #[test]
-    fn a_row_holds_its_vector_record_code_and_assignment() {
-        let dim = 768;
-        let held = held_bytes_per_row(dim, 4) as usize;
-        let floats = dim * 4;
-        let code = pages::code_bytes(dim);
-        assert_eq!(
-            held,
-            floats + size_of::<CollectedRow>() + code + 16 + 4
-        );
-        // The figures docs/reference.md quotes.
-        assert_eq!(held, 3_204);
-        assert_eq!(held - floats, kept_bytes_per_row(dim) as usize);
-        assert_eq!(kept_bytes_per_row(dim), 132);
-        // A halfvec(768) column's.
-        assert_eq!(held_bytes_per_row(dim, 2), 1_668);
-    }
-
-    #[test]
     fn a_phase_line_splits_into_its_phases_with_rss_present() {
         let phases = Phases {
             last: std::time::Instant::now(),
-            peak: std::cell::Cell::new(None),
+            peak: Cell::new(None),
             done: ["scan", "kmeans", "write"]
                 .into_iter()
                 .map(|name| PhaseTime {
@@ -1683,82 +1791,179 @@ mod tests {
     }
 
     #[test]
-    fn hold_reports_crossing_the_limit_once() {
-        let mut b = MemoryBudget {
-            limit: Some(100),
-            held: 0,
-            noticed: false,
-        };
-        assert!(!b.hold(60));
-        assert!(!b.hold(40));
-        assert!(b.hold(1));
-        assert!(!b.hold(1_000));
-        let mut unknown = MemoryBudget {
-            limit: None,
-            held: 0,
-            noticed: false,
-        };
-        assert!(!unknown.hold(u64::MAX / 2));
+    fn reads_a_status_field_in_bytes() {
+        let status = concat!(
+            "RssAnon:       131072 kB\n",
+            "RssFile:         1000 kB\n",
+        );
+        assert_eq!(
+            status_kb(status, "RssAnon:"),
+            Some(131_072 * 1024)
+        );
+        assert_eq!(status_kb("RssFile: 1 kB\n", "RssAnon:"), None);
     }
 
+    /// A held table is counted whole, a streamed one from random
+    /// blocks past `COUNT_BLOCKS`.
     #[test]
-    fn reads_memtotal_and_the_cgroup_v2_limit() {
-        let meminfo = concat!(
-            "MemTotal:       131072000 kB\n",
-            "MemFree:         1000 kB\n",
-        );
-        assert_eq!(
-            status_kb(meminfo, "MemTotal:"),
-            Some(131_072_000 * 1024)
-        );
-        assert_eq!(status_kb("MemFree: 1 kB\n", "MemTotal:"), None);
+    fn a_count_draws_blocks_only_of_a_large_streamed_table() {
+        let max = COUNT_BLOCKS;
+        for (hold, blocks, want) in [
+            (false, 0, None),
+            (false, max, None),
+            (false, max + 1, Some(max)),
+            (false, u32::MAX, Some(max)),
+            (true, max + 1, None),
+        ] {
+            assert_eq!(first_draw(hold, blocks), want, "{blocks}");
+        }
+    }
 
-        assert_eq!(
-            cgroup_limit_files("0::/system.slice/pg.service\n"),
-            [
-                "/sys/fs/cgroup/system.slice/pg.service/memory.max",
-                "/sys/fs/cgroup/system.slice/memory.max",
-                "/sys/fs/cgroup/memory.max",
-            ]
-        );
-        // cgroup v1 (and hybrid): the memory controller's line.
-        let v1 = concat!(
-            "12:cpu,cpuacct:/docker/abc\n",
-            "4:memory:/docker/abc\n",
-            "0::/docker/abc\n",
-        );
-        let files = cgroup_limit_files(v1);
-        let root = "/sys/fs/cgroup/memory";
-        assert!(
-            files.contains(&format!(
-                "{root}/docker/abc/memory.limit_in_bytes"
-            )),
-            "{files:?}"
-        );
-        assert!(
-            files.contains(&format!("{root}/memory.limit_in_bytes")),
-            "{files:?}"
-        );
-        assert!(
-            !files.iter().any(|f| f.contains("cpu")),
-            "{files:?}"
-        );
-        assert!(cgroup_limit_files("bogus\n").is_empty());
-        assert_eq!(
-            cgroup_limit("9223372036854771712\n"),
-            Some(9_223_372_036_854_771_712)
-        );
+    /// An exact count is refused past `u32::MAX` rows, a scaled-up
+    /// one past twice that; the error says which count it was.
+    #[test]
+    fn an_estimate_is_refused_only_well_past_the_row_limit() {
+        let max = u64::from(u32::MAX);
+        for (last, count, has) in [
+            (max, RowCount::Exact, "has 4294967296"),
+            (max, RowCount::SoFar, "has at least 4294967296"),
+            (2 * max + 1, RowCount::Estimate, "has about 8589934592"),
+        ] {
+            assert_eq!(over_row_limit(last, count), None);
+            let error = over_row_limit(last + 1, count)
+                .expect("over the limit");
+            assert!(error.ends_with(has), "{error}");
+        }
+    }
 
-        assert_eq!(cgroup_limit("2147483648\n"), Some(2_147_483_648));
+    /// A table is held up to half the memory, a `halfvec` one up to
+    /// a quarter.
+    #[test]
+    fn a_table_is_held_up_to_half_the_memory() {
+        assert!(holds(500, false, 1_000));
+        assert!(!holds(501, false, 1_000));
+        assert!(holds(250, true, 1_000));
+        assert!(!holds(251, true, 1_000));
+    }
+
+    /// A random count widens fourfold while it looks flat or saw
+    /// fewer live rows than the sample, up to every block.
+    #[test]
+    fn a_count_widens_until_it_sees_the_sample() {
+        let enough = (500_000, 400_000, 100_000);
+        assert_eq!(next_draw(10, 1_000, enough, 10_000), None);
+        // Too few live rows seen.
+        let short = (500_000, 400_000, 99_999);
         assert_eq!(
-            cgroup_and_ancestors("/system.slice/postgresql.service")
-                .collect::<Vec<_>>(),
-            ["/system.slice/postgresql.service", "/system.slice", ""]
+            next_draw(10, 1_000, short, 10_000),
+            Some(Some(40))
+        );
+        // Flat-looking: below the threshold, or nothing live.
+        let small = (9_999, 9_999, 9_999);
+        assert_eq!(
+            next_draw(10, 1_000, small, 10_000),
+            Some(Some(40))
+        );
+        let dead = (500_000, 0, 0);
+        assert_eq!(
+            next_draw(10, 1_000, dead, 10_000),
+            Some(Some(40))
+        );
+        // Four times past the table: every block.
+        assert_eq!(next_draw(250, 1_000, short, 10_000), Some(None));
+        // Past the most blocks drawn: every block.
+        let max = u32::MAX;
+        assert_eq!(
+            next_draw(COUNT_BLOCKS, max, short, 10_000),
+            Some(Some(MAX_DRAW))
         );
         assert_eq!(
-            cgroup_and_ancestors("/").collect::<Vec<_>>(),
-            [""]
+            next_draw(MAX_DRAW, max, short, 10_000),
+            Some(None)
         );
-        assert_eq!(cgroup_limit("max\n"), None);
+        // A table below the sample: every live row is enough.
+        let few = (50_000, 30_000, 30_000);
+        assert_eq!(next_draw(10, 1_000, few, 10_000), None);
+    }
+
+    /// The hint for a shrunk sample: the MB that fits, else 4 GB,
+    /// else nothing to set.
+    #[test]
+    fn a_small_sample_hint_names_what_fits() {
+        let mb = 1u64 << 20;
+        let r = "REINDEX INDEX i";
+        assert_eq!(
+            small_sample_hint(9, 300 * mb + 1, 64 * mb, true, r),
+            "to train on all 9: SET maintenance_work_mem = '301MB'; \
+             REINDEX INDEX i"
+        );
+        // The worker's.
+        assert_eq!(
+            small_sample_hint(9, 300 * mb + 1, 64 * mb, false, r),
+            "to train on all 9: ALTER SYSTEM SET \
+             maintenance_work_mem = '301MB'; SELECT \
+             pg_reload_conf(); then, in a new session: REINDEX \
+             INDEX i"
+        );
+        let wide = 5u64 << 30;
+        assert_eq!(
+            small_sample_hint(9, wide, 64 * mb, true, r),
+            "to train on more, up to the 4 GB a build uses: SET \
+             maintenance_work_mem = '4GB'; REINDEX INDEX i"
+        );
+        assert_eq!(
+            small_sample_hint(9, wide, 4 << 30, true, r),
+            "a build uses at most 4 GB"
+        );
+    }
+
+    /// A build holds `maintenance_work_mem`, at most 4 GB.
+    #[test]
+    fn a_build_holds_at_most_four_gigabytes() {
+        assert_eq!(build_memory(64 << 20), 64 << 20);
+        assert_eq!(build_memory(8 << 30), 4 << 30);
+    }
+
+    /// The sorts take what the rest of the build leaves of the
+    /// memory, at least 1 MB, an eighth of it for filter values.
+    #[test]
+    fn the_sorts_fit_what_the_build_leaves() {
+        let mb = 1u64 << 20;
+        // A batch of 1,000 rows and 100 centroids at 768-d.
+        let rest = 1_000 * (3_096 + 96 + 16) + 100 * 768 * 4;
+        assert_eq!(Batch::row_bytes(768), 3_096);
+        for held in [0, 20 * mb] {
+            let (records, values) =
+                sort_memory(64 * mb, held, 1_000, 768, 100, 96, true);
+            assert_eq!(records + values + held + rest, 64 * mb);
+            assert_eq!(values, (records + values) / 8);
+            assert_eq!(
+                sort_memory(
+                    64 * mb,
+                    held,
+                    1_000,
+                    768,
+                    100,
+                    96,
+                    false
+                ),
+                (records + values, 0)
+            );
+        }
+        // Nothing left: the floor.
+        assert_eq!(
+            sort_memory(mb, mb, 1_000, 768, 100, 96, true),
+            (mb - mb / 8, mb / 8)
+        );
+    }
+
+    /// A batch holds at most 64 MB of vectors and a quarter of the
+    /// memory, at least a row, at most 65,536 rows.
+    #[test]
+    fn a_batch_fits_its_share_of_the_memory() {
+        assert_eq!(batch_rows(768, 4 << 30), (64 << 20) / 3_096);
+        assert_eq!(batch_rows(768, 64 << 20), (16 << 20) / 3_096);
+        assert_eq!(batch_rows(2, 4 << 30), ASSIGN_BATCH_ROWS);
+        assert_eq!(batch_rows(1 << 24, 0), 1);
     }
 }

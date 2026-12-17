@@ -271,15 +271,52 @@ fn assert_finds_rows(
 /// every live row once, flat (below `small_n_threshold`) or
 /// clustered, and so does a concurrent rebuild. `validate_index`
 /// re-inserts only the rows written during the build: the drift
-/// counter stays far below the index's size.
+/// counter stays far below the index's size. A `maintenance_work_mem`
+/// that holds less than the table streams it, in several scans.
 #[pg_test]
 fn concurrent_builds_list_every_live_row() {
     let conninfo = concurrent_db("cubelet_concurrent");
-    for (table, rows, with) in [
-        ("cic_flat", 2_000, "small_n_threshold = 10000, seed = 3"),
-        ("cic_ivf", 20_000, "small_n_threshold = 100, seed = 3"),
+    let clustered = "small_n_threshold = 100, seed = 3";
+    for (table, rows, with, mwm_kb) in [
+        (
+            "cic_flat",
+            2_000,
+            "small_n_threshold = 10000, seed = 3",
+            65_536,
+        ),
+        ("cic_ivf", 20_000, clustered, 65_536),
+        ("cic_stream", 20_000, clustered, 1_024),
     ] {
         concurrent_table(&conninfo, table, rows);
+        // For the builder's connection, opened after this.
+        dblink_exec(
+            &conninfo,
+            &format!(
+                "ALTER DATABASE cubelet_concurrent SET \
+                 maintenance_work_mem = {mwm_kb}"
+            ),
+        );
+        assert_eq!(
+            dblink_i64(
+                &conninfo,
+                r#"
+                    SELECT setting::BIGINT
+                    FROM pg_settings
+                    WHERE
+                        name = 'maintenance_work_mem'
+                "#,
+            ),
+            mwm_kb
+        );
+        let bytes = dblink_i64(
+            &conninfo,
+            &format!("SELECT pg_table_size('{table}')"),
+        );
+        assert_eq!(
+            bytes > mwm_kb * 1024 / 2,
+            table == "cic_stream",
+            "{table}: {bytes} bytes"
+        );
         let index = format!("{table}_idx");
         build_under_writes(
             &conninfo,
@@ -521,18 +558,26 @@ fn a_concurrent_builds_precision_hint_names_the_index() {
     );
 }
 
-/// A calibration fallback's hint names the index the user knows, not
-/// the copy a `REINDEX CONCURRENTLY` builds.
+/// A build's hint names the index the user knows, not the copy a
+/// `REINDEX CONCURRENTLY` builds.
 #[pg_test]
 fn a_copys_calibration_hint_names_the_index() {
     let db = "cubelet_concurrent_calib";
     let conninfo = concurrent_db(db);
-    concurrent_table(&conninfo, "cic_calib", 1_000);
-    // Rounds to zero at f16: every row is read.
+    // 1,000 rows of 300 dimensions overflow the k-means sample's
+    // room in 1 MB: every build says so, with the REINDEX.
     dblink_exec(
         &conninfo,
-        "INSERT INTO cic_calib SELECT 5000, array_fill(1e-9::REAL, \
-         ARRAY[16])::VECTOR(16)",
+        "CREATE TABLE cic_calib AS SELECT g::BIGINT AS id, (SELECT \
+         array_agg(sin(g * 0.37 + i * 1.3)::REAL) FROM \
+         generate_series(1, 300) i)::VECTOR(300) AS embedding FROM \
+         generate_series(1, 1000) g",
+    );
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET maintenance_work_mem = '1MB'"
+        ),
     );
     // dblink logs the other end's NOTICEs, hints included.
     let hint_of = |sql: &str| {
@@ -541,21 +586,135 @@ fn a_copys_calibration_hint_names_the_index() {
         reports
             .iter()
             .map(|r| r.message.clone())
-            .find(|m| m.contains("by TID"))
+            .find(|m| m.contains("k-means trained on"))
             .unwrap_or_else(|| panic!("{sql}: {reports:?}"))
     };
-    let rebuild = "ALTER INDEX public.cic_calib_idx SET (precision = \
-                   f32); REINDEX INDEX CONCURRENTLY \
-                   public.cic_calib_idx";
+    let rebuild = "REINDEX INDEX CONCURRENTLY public.cic_calib_idx";
     let create = hint_of(
         "CREATE INDEX CONCURRENTLY cic_calib_idx ON cic_calib USING \
-         cubelet (embedding vector_cosine_ops) WITH (precision = \
-         f16, small_n_threshold = 100)",
+         cubelet (embedding vector_cosine_ops) WITH \
+         (small_n_threshold = 100)",
     );
     assert!(create.contains(rebuild), "{create}");
     let copy = hint_of("REINDEX INDEX CONCURRENTLY cic_calib_idx");
     assert!(copy.contains(rebuild), "{copy}");
     assert!(!copy.contains("_ccnew"), "{copy}");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// The hint for an index left uncalibrated by dead rows waits for
+/// the COMMIT only when the build runs in a transaction block.
+#[pg_test]
+fn the_vacuum_hint_names_the_commit_only_in_a_block() {
+    let db = "cubelet_concurrent_vacuum_hint";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "cic_dead", 2_000);
+    // Its snapshot still sees the rows deleted below, so the builds
+    // index them. It reads no table: its lock would block the DROP.
+    Spi::run(&format!("SELECT dblink_connect('old', '{conninfo}')"))
+        .expect("connect");
+    dblink_exec("old", "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    dblink_i64("old", "SELECT 1");
+    dblink_exec(&conninfo, "DELETE FROM cic_dead WHERE id > 400");
+    let create = "CREATE INDEX cic_dead_idx ON cic_dead USING \
+                  cubelet (embedding vector_l2_ops) WITH \
+                  (small_n_threshold = 100)";
+    for (sql, in_block) in [
+        (create.to_string(), false),
+        (format!("BEGIN; {create}; COMMIT"), true),
+    ] {
+        // dblink logs the other end's NOTICEs, hints included.
+        let (_, reports) =
+            capture_reports(|| dblink_exec(&conninfo, &sql));
+        let said = reports
+            .iter()
+            .map(|r| &r.message)
+            .find(|m| m.contains("not calibrated"))
+            .unwrap_or_else(|| panic!("{sql}: {reports:?}"));
+        assert!(
+            said.contains("once older transactions end"),
+            "{said}"
+        );
+        assert_eq!(said.contains("after COMMIT"), in_block, "{said}");
+        dblink_exec(&conninfo, "DROP INDEX cic_dead_idx");
+    }
+    Spi::run("SELECT dblink_disconnect('old')").expect("disconnect");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// A concurrent build that fails on a corrupt page leaves its index
+/// invalid, which its hint rebuilds, and a `REINDEX CONCURRENTLY` its
+/// copy, which the hint drops first.
+#[pg_test]
+fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
+    let db = "cubelet_concurrent_torn";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "cic_torn", 1_000);
+    // One session: the page is torn in its backend.
+    Spi::run(&format!("SELECT dblink_connect('torn', '{conninfo}')"))
+        .expect("connect");
+    let tear = |block: i32| {
+        dblink_exec(
+            "torn",
+            &format!(
+                "DO $$ BEGIN PERFORM tests.tear_list_page({block}, \
+                 0); END $$"
+            ),
+        );
+    };
+    let refused = |sql: &str| {
+        let error = sql_error(&format!(
+            "SELECT dblink_exec('torn', '{sql}')"
+        ));
+        assert_sql_error(&error, "XX002", &["0 rows, not"]);
+        error.hint.expect("a hint")
+    };
+    // How many of the table's indexes are valid, and are not.
+    let indexes = || {
+        let count = |valid: &str| {
+            dblink_i64(
+                &conninfo,
+                &format!(
+                    "SELECT count(*) FROM pg_index WHERE indrelid = \
+                     'cic_torn'::regclass AND {valid}"
+                ),
+            )
+        };
+        (count("indisvalid"), count("NOT indisvalid"))
+    };
+    let rebuild = "REINDEX INDEX CONCURRENTLY public.cic_torn_idx";
+    // The first list's head.
+    tear(2);
+    let hint = refused(
+        "CREATE INDEX CONCURRENTLY cic_torn_idx ON cic_torn USING \
+         cubelet (embedding vector_l2_ops) WITH (small_n_threshold = \
+         100)",
+    );
+    assert_eq!(hint, rebuild);
+    assert_eq!(indexes(), (0, 1), "the index, invalid");
+    // No list page: the hint's own statement works.
+    tear(0);
+    dblink_exec("torn", &hint);
+    assert_eq!(indexes(), (1, 0), "the index, rebuilt");
+    tear(2);
+    let hint = refused("REINDEX INDEX CONCURRENTLY cic_torn_idx");
+    let drop = "DROP INDEX CONCURRENTLY IF EXISTS \
+                public.cic_torn_idx_ccnew";
+    assert_eq!(hint, format!("{drop}; {rebuild}"));
+    assert_eq!(indexes(), (1, 1), "the index and its copy");
+    tear(0);
+    let (drop, rebuild) = hint.split_once("; ").expect("two");
+    dblink_exec("torn", drop);
+    assert_eq!(indexes(), (1, 0), "the copy, dropped");
+    dblink_exec("torn", rebuild);
+    assert_eq!(indexes(), (1, 0), "the index, rebuilt");
+    Spi::run("SELECT dblink_disconnect('torn')").expect("disconnect");
     dblink_exec(
         &dblink_conninfo(),
         &format!("DROP DATABASE {db} WITH (FORCE)"),
@@ -595,6 +754,20 @@ fn a_repack_copys_hints_name_the_index() {
             "CREATE TABLE {table} AS TABLE repacked; ALTER TABLE \
              {table} ADD PRIMARY KEY (id)"
         ))
+    };
+    // 400 of its 1,001 rows live: not calibrated, and its hint ends
+    // with the REINDEX.
+    let few_live = |table: &str| {
+        run_sql(&format!(
+            r#"
+                DELETE FROM {table}
+                WHERE
+                    id > 400
+            "#
+        ))
+    };
+    let reindex = |index: &str| {
+        format!("REINDEX INDEX CONCURRENTLY \"Re Pack\".{index}")
     };
     let copy_index = |index: &str, table: &str, precision: &str| {
         format!(
@@ -636,9 +809,18 @@ fn a_repack_copys_hints_name_the_index() {
             &error,
             &format!("or {}", rebuild(index, "f16")),
         );
-        let hint =
-            hint_of(&copy_index(&copy, &transient, "f16"), "by TID");
-        assert!(hint.ends_with(&rebuild(index, "f32")), "{hint}");
+        // A corrupt page: the index copied is intact, the REPACK
+        // is to run again.
+        tear_list_page(2, 0);
+        let error = sql_error(&copy_index(&copy, &transient, "f16"));
+        crate::engine::build::TEST_PAGE_ENTRIES.set(None);
+        assert_sql_error(&error, "XX002", &["0 rows, not"]);
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("run the failed statement again")
+        );
+        // The next copy is told by this one's.
+        run_sql(&copy_index(&copy, &transient, "f16"));
     }
     // With every copy there, REPACK replays the changes made
     // meanwhile. The first copy refuses, then the second.
@@ -669,13 +851,10 @@ fn a_repack_copys_hints_name_the_index() {
 
     // Dead rows: their VACUUM and REINDEX too.
     copy_table(&transient);
-    run_sql(&format!(
-        "DELETE FROM {transient} WHERE id = 5000; UPDATE {transient} \
-         SET id = id + 1000000 WHERE id % 10 < 4"
-    ));
+    few_live(&transient);
     let hint = hint_of(
         &copy_index("repacked_idx_repacknew", &transient, "f16"),
-        "dead rows",
+        "not calibrated",
     );
     assert!(
         hint.ends_with(
@@ -689,14 +868,14 @@ fn a_repack_copys_hints_name_the_index() {
     // An index not named after the one at its place, or past the
     // original's last, is no copy of one: it keeps its own name.
     copy_table(&transient);
+    few_live(&transient);
     for own in ["other_repacknew", "repacked_idx2", "past_repacknew"]
     {
-        let hint =
-            hint_of(&copy_index(own, &transient, "f16"), "by TID");
-        assert!(
-            hint.ends_with(&rebuild(own, "f32")),
-            "{own}: {hint}"
+        let hint = hint_of(
+            &copy_index(own, &transient, "f16"),
+            "not calibrated",
         );
+        assert!(hint.ends_with(&reindex(own)), "{own}: {hint}");
     }
     run_sql(&format!("DROP TABLE {transient}"));
 
@@ -704,9 +883,10 @@ fn a_repack_copys_hints_name_the_index() {
     // no relation, or one this backend has no such lock on (pg_am).
     for table in ["pg_temp_1", "pg_temp_2601"] {
         copy_table(table);
+        few_live(table);
         let hint = hint_of(
             &copy_index("repacked_idx_repacknew", table, "f16"),
-            "by TID",
+            "not calibrated",
         );
         assert!(
             hint.ends_with(

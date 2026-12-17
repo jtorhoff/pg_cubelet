@@ -1,143 +1,18 @@
-//! The build's vectors by row number, so k-means, assignment and
-//! calibration need not hold them all, as `precision` says: `f32`s,
-//! halves ([`FP16`]: a `halfvec` column's own values, exactly, or a
+//! The k-means sample as `precision` holds it: `f32`s, halves
+//! ([`FP16`]: a `halfvec` column's own values, exactly, or a
 //! `vector` column's rounded at `f16`) or [`FP8Unit`] bytes.
 
 #![forbid(unsafe_code)]
 
-use std::ops::ControlFlow;
-
-pub(crate) trait Rows {
-    fn len(&self) -> usize;
-
-    fn dim(&self) -> usize;
-
-    fn read(
-        &self,
-        row: usize,
-        out: &mut Vec<f32>,
-    );
-
-    /// Consecutive batches of at most `batch` rows, in row order,
-    /// until `f` breaks.
-    fn batches_while(
-        &self,
-        batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
-    );
-
-    /// Every batch of [`batches_while`](Self::batches_while).
-    fn for_each_batch(
-        &self,
-        batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]),
-    ) {
-        self.batches_while(batch, &mut |b| {
-            f(b);
-            ControlFlow::Continue(())
-        });
-    }
-}
-
-impl Rows for Vec<&[f32]> {
-    fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    fn dim(&self) -> usize {
-        self.first().map_or(0, |v| v.len())
-    }
-
-    fn read(
-        &self,
-        row: usize,
-        out: &mut Vec<f32>,
-    ) {
-        out.clear();
-        out.extend_from_slice(self[row]);
-    }
-
-    fn batches_while(
-        &self,
-        batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
-    ) {
-        for chunk in self.chunks(batch.max(1)) {
-            if f(chunk).is_break() {
-                return;
-            }
-        }
-    }
-}
-
-/// `rows`' vectors back to back, in `rows`' order, read in row
-/// order: a spilled build then reads its file forward.
-pub(crate) fn gather(
-    from: &dyn Rows,
-    rows: &[usize],
-) -> Vec<f32> {
-    let dim = from.dim();
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_unstable_by_key(|&i| rows[i]);
-    let mut out = vec![0.0; rows.len() * dim];
-    let mut v = Vec::with_capacity(dim);
-    for i in order {
-        from.read(rows[i], &mut v);
-        out[i * dim..(i + 1) * dim].copy_from_slice(&v);
-    }
-    out
-}
-
-/// Bytes of `f32`s a batch of rows held as `f32`s is made into at
-/// once, scaled by a narrower component's width (32 MiB for halves,
-/// 16 for bytes): the buffer saves what the held copy saves. A batch
-/// may hold fewer rows than asked.
-const CONVERTED_BATCH_BYTES: usize = 64 << 20;
-
-/// [`Rows::batches_while`] for `rows` rows held as `held`:
-/// `fill(first, out)` writes rows `first..` into `out` as `f32`s,
-/// `dim` a row, first to last.
-pub(crate) fn converted_batches(
-    rows: usize,
-    dim: usize,
-    held: Held,
-    batch: usize,
-    f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
-    fill: &mut dyn FnMut(usize, &mut [f32]),
-) {
-    if rows == 0 {
-        return;
-    }
-    let cap = CONVERTED_BATCH_BYTES * held.component_bytes()
-        / size_of::<f32>();
-    let row_bytes = dim * size_of::<f32>();
-    let batch = batch.min(cap / row_bytes).min(rows).max(1);
-    let mut buf = vec![0.0f32; batch * dim];
-    let mut done = 0;
-    while done < rows {
-        let n = batch.min(rows - done);
-        let out = &mut buf[..n * dim];
-        fill(done, out);
-        let refs: Vec<&[f32]> = out.chunks_exact(dim).collect();
-        if f(&refs).is_break() {
-            return;
-        }
-        done += n;
-    }
-}
+use super::kmeans;
 
 /// A component held as itself: an IEEE 754 binary32, named beside
 /// [`FP16`] and [`FP8Unit`].
 pub(crate) type FP32 = f32;
 
-/// How the build holds one component: a row at a time, into and
-/// out of `f32`s.
+/// How the k-means sample holds one component: a row at a time,
+/// into and out of `f32`s.
 pub(crate) trait Component: Copy + Default {
-    /// This component's [`Held`] kind: the one whose
-    /// [`component_bytes`](Held::component_bytes) is
-    /// `size_of::<Self>()` (checked in [`ChunkedRows::new`]).
-    const HELD: Held;
-
     /// `xs` into `out`, which holds as many.
     fn from_f32s(
         xs: &[FP32],
@@ -152,8 +27,6 @@ pub(crate) trait Component: Copy + Default {
 }
 
 impl Component for FP32 {
-    const HELD: Held = Held::FP32;
-
     fn from_f32s(
         xs: &[FP32],
         out: &mut [Self],
@@ -175,8 +48,6 @@ impl Component for FP32 {
 pub(crate) use crate::vector::FP16;
 
 impl Component for FP16 {
-    const HELD: Held = Held::FP16;
-
     /// Rounded to the nearest halves
     /// ([`crate::vector::f32_to_halves`]): exact for a `halfvec`'s
     /// own values.
@@ -203,8 +74,6 @@ impl Component for FP16 {
 pub(crate) use crate::vector::FP8Unit;
 
 impl Component for FP8Unit {
-    const HELD: Held = Held::FP8Unit;
-
     fn from_f32s(
         xs: &[FP32],
         out: &mut [Self],
@@ -220,7 +89,7 @@ impl Component for FP8Unit {
     }
 }
 
-/// How the build holds a row's components.
+/// How the k-means sample holds a row's components.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Held {
     FP32,
@@ -250,361 +119,220 @@ impl Held {
     }
 }
 
-/// Rows in fixed-size chunks: growing copies at most the first
-/// chunk, unlike one `Vec`. A chunk is the same bytes at every
-/// precision, so a narrower component holds more rows a chunk.
-pub(crate) struct ChunkedRows<C = FP32> {
+/// The k-means sample as `precision` holds it, `dim` components a
+/// row, filled by place ([`set`](Self::set)).
+pub(crate) struct Sample {
     dim: usize,
-    rows: usize,
-    chunks: Vec<Vec<C>>,
+    values: Values,
 }
 
-/// A chunk's bytes for each component of its rows: a chunk holds
-/// 4,096 rows of `f32`, whatever the dimension.
-const CHUNK_BYTES: usize = 4096 * size_of::<FP32>();
+enum Values {
+    FP32(Vec<FP32>),
+    FP16(Vec<FP16>),
+    FP8Unit(Vec<FP8Unit>),
+}
 
-impl<C: Component> ChunkedRows<C> {
-    /// Rows a chunk: 4,096 `f32`, 8,192 halves, 16,384 bytes.
-    const CHUNK_ROWS: usize = CHUNK_BYTES / size_of::<C>();
-
-    /// `C::HELD`'s width is `C`'s: converted batches are sized by
-    /// it.
-    const HELD_IS_C: () =
-        assert!(C::HELD.component_bytes() == size_of::<C>());
-
-    pub(crate) fn new(dim: usize) -> Self {
-        let () = Self::HELD_IS_C;
-        Self {
-            dim,
-            rows: 0,
-            chunks: Vec::new(),
-        }
+impl Sample {
+    /// `rows` rows of zeros, as `held`.
+    pub(crate) fn zeroed(
+        held: Held,
+        dim: usize,
+        rows: usize,
+    ) -> Sample {
+        let n = dim * rows;
+        let values = match held {
+            Held::FP32 => Values::FP32(vec![0.0; n]),
+            Held::FP16 => Values::FP16(vec![FP16::default(); n]),
+            Held::FP8Unit => {
+                Values::FP8Unit(vec![FP8Unit::default(); n])
+            }
+        };
+        Sample { dim, values }
     }
 
-    pub(crate) fn push(
+    /// Row `place` from `vector`.
+    pub(crate) fn set(
         &mut self,
+        place: usize,
         vector: &[f32],
     ) {
-        debug_assert_eq!(vector.len(), self.dim);
-        if self.rows.is_multiple_of(Self::CHUNK_ROWS) {
-            // The first chunk grows as rows come, so a small table
-            // reserves no full chunk; later ones are reserved whole.
-            self.chunks.push(if self.rows == 0 {
-                Vec::new()
-            } else {
-                Vec::with_capacity(Self::CHUNK_ROWS * self.dim)
-            });
-        }
-        let chunk =
-            self.chunks.last_mut().expect("a chunk was just pushed");
-        let at = chunk.len();
-        chunk.resize(at + self.dim, C::default());
-        C::from_f32s(vector, &mut chunk[at..]);
-        self.rows += 1;
-    }
-
-    pub(crate) fn held(
-        &self,
-        row: usize,
-    ) -> &[C] {
-        let at = (row % Self::CHUNK_ROWS) * self.dim;
-        &self.chunks[row / Self::CHUNK_ROWS][at..at + self.dim]
-    }
-
-    /// `rows`' components as held, `dim` a row, in `rows`' order.
-    pub(crate) fn gather_held(
-        &self,
-        rows: &[usize],
-    ) -> Vec<C> {
-        let mut out = Vec::with_capacity(rows.len() * self.dim);
-        for &row in rows {
-            out.extend_from_slice(self.held(row));
-        }
-        out
-    }
-}
-
-impl ChunkedRows {
-    pub(crate) fn row(
-        &self,
-        row: usize,
-    ) -> &[f32] {
-        self.held(row)
-    }
-}
-
-/// A component held in another form than `f32`: its rows read back
-/// converted.
-pub(crate) trait Converted: Component {}
-
-impl Converted for FP16 {}
-impl Converted for FP8Unit {}
-
-impl<C: Converted> Rows for ChunkedRows<C> {
-    fn len(&self) -> usize {
-        self.rows
-    }
-
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn read(
-        &self,
-        row: usize,
-        out: &mut Vec<f32>,
-    ) {
-        out.clear();
-        out.resize(self.dim, 0.0);
-        C::to_f32s(self.held(row), out);
-    }
-
-    fn batches_while(
-        &self,
-        batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
-    ) {
-        converted_batches(
-            self.rows,
-            self.dim,
-            C::HELD,
-            batch,
-            f,
-            &mut |first, out| {
-                for (i, row) in
-                    out.chunks_exact_mut(self.dim).enumerate()
-                {
-                    C::to_f32s(self.held(first + i), row);
-                }
-            },
-        );
-    }
-}
-
-impl Rows for ChunkedRows {
-    fn len(&self) -> usize {
-        self.rows
-    }
-
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn read(
-        &self,
-        row: usize,
-        out: &mut Vec<f32>,
-    ) {
-        out.clear();
-        out.extend_from_slice(self.row(row));
-    }
-
-    fn batches_while(
-        &self,
-        batch: usize,
-        f: &mut dyn FnMut(&[&[f32]]) -> ControlFlow<()>,
-    ) {
-        let batch = batch.max(1);
-        let mut refs: Vec<&[f32]> =
-            Vec::with_capacity(batch.min(self.rows));
-        for row in 0..self.rows {
-            refs.push(self.row(row));
-            if refs.len() == batch {
-                if f(&refs).is_break() {
-                    return;
-                }
-                refs.clear();
+        let at = place * self.dim..(place + 1) * self.dim;
+        match &mut self.values {
+            Values::FP32(v) => FP32::from_f32s(vector, &mut v[at]),
+            Values::FP16(v) => FP16::from_f32s(vector, &mut v[at]),
+            Values::FP8Unit(v) => {
+                FP8Unit::from_f32s(vector, &mut v[at]);
             }
         }
-        if !refs.is_empty() {
-            let _ = f(&refs);
+    }
+
+    /// Keeps the rows `keep` takes, in order.
+    pub(crate) fn retain(
+        &mut self,
+        keep: impl Fn(usize) -> bool,
+    ) {
+        fn retain_rows<C: Copy>(
+            values: &mut Vec<C>,
+            dim: usize,
+            keep: impl Fn(usize) -> bool,
+        ) {
+            let rows = values.len() / dim.max(1);
+            let mut to = 0;
+            for row in 0..rows {
+                if keep(row) {
+                    values.copy_within(
+                        row * dim..(row + 1) * dim,
+                        to * dim,
+                    );
+                    to += 1;
+                }
+            }
+            values.truncate(to * dim);
+        }
+        let dim = self.dim;
+        match &mut self.values {
+            Values::FP32(v) => retain_rows(v, dim, keep),
+            Values::FP16(v) => retain_rows(v, dim, keep),
+            Values::FP8Unit(v) => retain_rows(v, dim, keep),
+        }
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        let n = match &self.values {
+            Values::FP32(v) => v.len(),
+            Values::FP16(v) => v.len(),
+            Values::FP8Unit(v) => v.len(),
+        };
+        n / self.dim.max(1)
+    }
+}
+
+impl kmeans::Sample for Sample {
+    fn len(&self) -> usize {
+        self.rows()
+    }
+
+    fn row<'a>(
+        &'a self,
+        i: usize,
+        buf: &'a mut [f32],
+    ) -> &'a [f32] {
+        let at = i * self.dim..(i + 1) * self.dim;
+        match &self.values {
+            Values::FP32(v) => &v[at],
+            Values::FP16(v) => {
+                FP16::to_f32s(&v[at], buf);
+                buf
+            }
+            Values::FP8Unit(v) => {
+                FP8Unit::to_f32s(&v[at], buf);
+                buf
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        kmeans::{KMeans, MAX_SAMPLE_SIZE, Sample as _, draw_sample},
+        metric::Metric,
+        rng::SplitMix64,
+    };
     use super::*;
 
-    #[test]
-    fn gather_returns_rows_in_the_order_asked() {
-        let rows: Vec<Vec<f32>> =
-            (0..10).map(|i| vec![i as f32, -(i as f32)]).collect();
-        let refs: Vec<&[f32]> =
-            rows.iter().map(Vec::as_slice).collect();
-        assert_eq!(
-            gather(&refs, &[7, 2, 9, 2]),
-            [7.0, -7.0, 2.0, -2.0, 9.0, -9.0, 2.0, -2.0]
-        );
-        assert!(gather(&refs, &[]).is_empty());
-    }
-
-    /// `batches_while` stops at the batch that breaks, for rows held
-    /// as themselves, as `f32`s and converted, and a later call reads
-    /// from the start.
-    #[test]
-    fn batches_stop_where_they_break() {
-        let row = |i: usize| [i as f32, 0.5, -1.0];
-        // Bytes hold [-1, 1]: their first component is the row's
-        // sign, alternating, instead.
-        let sign = |i: usize| {
-            if i.is_multiple_of(2) {
-                1.0
-            } else {
-                -1.0
+    /// `values` as a sample held as `held`, and as `f32` rows.
+    fn trains_as_its_f32s(
+        held: Held,
+        values: &[f32],
+        dim: usize,
+    ) {
+        let n = values.len() / dim;
+        let mut sample = Sample::zeroed(held, dim, n);
+        for (i, row) in values.chunks_exact(dim).enumerate() {
+            sample.set(i, row);
+        }
+        let rows: Vec<&[f32]> = values.chunks_exact(dim).collect();
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            for parallelism in [0, 4] {
+                let rng = || draw_sample(n, MAX_SAMPLE_SIZE, 11).1;
+                let held = KMeans::train_sample(
+                    &sample,
+                    dim,
+                    40,
+                    metric,
+                    rng(),
+                    parallelism,
+                );
+                let exact = KMeans::train_sample(
+                    rows.as_slice(),
+                    dim,
+                    40,
+                    metric,
+                    rng(),
+                    parallelism,
+                );
+                assert_eq!(
+                    held.centroids, exact.centroids,
+                    "{metric:?}, parallelism {parallelism}"
+                );
             }
-        };
-        let mut fp32 = ChunkedRows::<FP32>::new(3);
-        let mut halves = ChunkedRows::<FP16>::new(3);
-        let mut bytes = ChunkedRows::<FP8Unit>::new(3);
-        let owned: Vec<[f32; 3]> = (0..50).map(row).collect();
-        let slice: Vec<&[f32]> =
-            owned.iter().map(|r| r.as_slice()).collect();
-        for r in &owned {
-            fp32.push(r);
-            halves.push(r);
-            bytes.push(&[sign(r[0] as usize), r[1], r[2]]);
         }
-        let all: [&dyn Rows; 4] = [&slice, &fp32, &halves, &bytes];
-        for (i, rows) in all.into_iter().enumerate() {
-            let mut batches = 0;
-            let mut seen = 0;
-            rows.batches_while(7, &mut |b| {
-                batches += 1;
-                seen += b.len();
-                if batches == 3 {
-                    ControlFlow::Break(())
+    }
+
+    #[test]
+    fn a_sample_of_halves_trains_as_its_f32s() {
+        let (dim, n) = (24, 3_000);
+        let mut rng = SplitMix64::new(7);
+        // Halves below 2 in magnitude, either sign: finite, some
+        // subnormal.
+        let halves: Vec<FP16> = (0..n * dim)
+            .map(|_| {
+                let sign = if rng.next_bounded(2) == 1 {
+                    0x8000
                 } else {
-                    ControlFlow::Continue(())
-                }
-            });
-            assert_eq!((batches, seen), (3, 21), "rows {i}");
-            let mut first = Vec::new();
-            rows.for_each_batch(7, &mut |b| first.push(b[0][0]));
-            let want: Vec<f32> = (0..8)
-                .map(|k| {
-                    if i == 3 {
-                        sign(k * 7)
-                    } else {
-                        (k * 7) as f32
-                    }
-                })
-                .collect();
-            assert_eq!(first, want, "rows {i}");
-        }
-    }
-
-    /// A converted batch's `f32`s shrink with the component held:
-    /// 64 MiB of them at f32, 32 at halves, 16 at bytes.
-    #[test]
-    fn converted_batches_shrink_with_the_component() {
-        // 4 MiB a row.
-        let dim = 1 << 20;
-        for (held, most) in
-            [(Held::FP32, 16), (Held::FP16, 8), (Held::FP8Unit, 4)]
-        {
-            let mut largest = 0;
-            let mut seen = 0;
-            converted_batches(
-                40,
-                dim,
-                held,
-                usize::MAX,
-                &mut |b| {
-                    largest = largest.max(b.len());
-                    seen += b.len();
-                    ControlFlow::Continue(())
-                },
-                &mut |_, _| {},
-            );
-            assert_eq!((largest, seen), (most, 40), "{held:?}");
-        }
-    }
-
-    /// A chunk holds the same bytes at every precision; f8unit rows
-    /// read back across one.
-    #[test]
-    fn chunks_hold_the_same_bytes_at_every_precision() {
-        let bytes = |rows: usize, c: usize| rows * c;
-        assert_eq!(
-            bytes(ChunkedRows::<FP32>::CHUNK_ROWS, 4),
-            bytes(ChunkedRows::<FP8Unit>::CHUNK_ROWS, 1)
-        );
-        let chunk = ChunkedRows::<FP8Unit>::CHUNK_ROWS;
-        assert_eq!(chunk, 16_384);
-        // Values a byte holds exactly: 2b/255 - 1.
-        let row = |i: usize| {
-            let b = (i % 256) as f32;
-            [2.0 * b / 255.0 - 1.0, 1.0, -1.0]
-        };
-        let mut bytes = ChunkedRows::<FP8Unit>::new(3);
-        for i in 0..chunk + 9 {
-            bytes.push(&row(i));
-        }
-        assert_eq!(bytes.chunks.len(), 2);
-        let mut out = Vec::new();
-        for i in [chunk - 1, chunk, chunk + 8] {
-            bytes.read(i, &mut out);
-            assert_eq!(out, row(i), "row {i}");
-        }
+                    0
+                };
+                FP16(rng.next_bounded(0x4000) as u16 | sign)
+            })
+            .collect();
+        let mut values = vec![0f32; halves.len()];
+        FP16::to_f32s(&halves, &mut values);
+        trains_as_its_f32s(Held::FP16, &values, dim);
     }
 
     #[test]
-    fn halves_read_back_as_the_f32s_pushed() {
-        let dim = 3;
-        let chunk = ChunkedRows::<FP16>::CHUNK_ROWS;
-        assert_eq!(chunk, 8192);
-        let n = chunk + 7;
-        // Values a half holds exactly.
-        let row = |i: usize| [i as f32, -0.5, 2f32.powi(-20)];
-        let mut halves = ChunkedRows::<FP16>::new(dim);
-        for i in 0..n {
-            halves.push(&row(i % 2048));
-        }
-        let mut out = Vec::new();
-        halves.read(chunk + 3, &mut out);
-        assert_eq!(out, row((chunk + 3) % 2048));
-        for batch in [1, 1000, n + 1] {
-            let mut seen = 0;
-            halves.for_each_batch(batch, &mut |b| {
-                assert!(b.len() <= batch);
-                for v in b {
-                    assert_eq!(*v, row(seen % 2048));
-                    seen += 1;
-                }
-            });
-            assert_eq!(seen, n, "batch {batch}");
-        }
+    fn a_sample_of_f8_bytes_trains_as_its_f32s() {
+        let (dim, n) = (24, 3_000);
+        let mut rng = SplitMix64::new(7);
+        // Every byte is a value in [-1, 1].
+        let bytes: Vec<FP8Unit> = (0..n * dim)
+            .map(|_| FP8Unit(rng.next_bounded(256) as u8))
+            .collect();
+        let mut values = vec![0f32; bytes.len()];
+        FP8Unit::to_f32s(&bytes, &mut values);
+        trains_as_its_f32s(Held::FP8Unit, &values, dim);
     }
 
     #[test]
-    fn chunked_rows_read_back_what_was_pushed_across_chunks() {
-        let dim = 3;
-        let chunk = ChunkedRows::<FP32>::CHUNK_ROWS;
-        let n = chunk * 2 + 5;
-        let mut rows = ChunkedRows::new(dim);
-        for i in 0..n {
-            rows.push(&[i as f32, -(i as f32), 0.5]);
-        }
-        assert_eq!(rows.len(), n);
-        assert_eq!(
-            rows.row(chunk),
-            &[chunk as f32, -(chunk as f32), 0.5]
-        );
-        let mut out = Vec::new();
-        rows.read(n - 1, &mut out);
-        assert_eq!(out, [(n - 1) as f32, -((n - 1) as f32), 0.5]);
-
-        for batch in [1, 7, chunk, n + 1] {
-            let mut seen = 0;
-            rows.for_each_batch(batch, &mut |b| {
-                for v in b {
-                    assert_eq!(v[0], seen as f32);
-                    seen += 1;
-                }
-                assert!(b.len() <= batch);
-            });
-            assert_eq!(seen, n, "batch {batch}");
+    fn retain_keeps_the_rows_in_order() {
+        let row = |i: usize| [1.0 - i as f32 / 4.0, 0.5];
+        for held in [Held::FP32, Held::FP16, Held::FP8Unit] {
+            let mut s = Sample::zeroed(held, 2, 5);
+            for i in 0..5 {
+                s.set(i, &row(i));
+            }
+            s.retain(|i| i.is_multiple_of(2));
+            assert_eq!(s.rows(), 3, "{held:?}");
+            // The same rows as held, set alone.
+            let mut want = Sample::zeroed(held, 2, 3);
+            for (j, i) in [0, 2, 4].into_iter().enumerate() {
+                want.set(j, &row(i));
+            }
+            let (mut a, mut b) = ([0f32; 2], [0f32; 2]);
+            for j in 0..3 {
+                assert_eq!(s.row(j, &mut a), want.row(j, &mut b));
+            }
         }
     }
 

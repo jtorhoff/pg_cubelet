@@ -35,15 +35,15 @@ pub(crate) struct Options {
     /// calibrate on instead of table rows
     /// (`crate::calibration_queries`); `None` when not set.
     pub(crate) calibration_queries: Option<String>,
-    /// What the build holds each row as.
+    /// What the build holds its k-means sample as.
     pub(crate) precision: Precision,
 }
 
-/// `precision`: what a build holds each row as while it builds. `f16`
-/// and `f8unit` round the build's copy, never the table's: the
-/// rescore and calibration's truth read the table, so they trade
-/// only the centroids' and the codes' accuracy for build memory (4,
-/// 2 or 1 bytes a component).
+/// `precision`: what a build holds its k-means sample as (4, 2 or 1
+/// bytes a component), so a smaller `maintenance_work_mem` trains on
+/// more rows. The codes, calibration's truth, the rescore and
+/// inserts read the table's own values; only the centroids' accuracy
+/// is traded.
 ///
 /// Ordered by strictness: each holds a subset of the rows the one
 /// before it holds.
@@ -109,8 +109,8 @@ impl Precision {
         }
     }
 
-    /// What a build holds a row of the column as (`half`: a
-    /// `halfvec`'s).
+    /// What a build holds a k-means sample row as (`half`: of a
+    /// `halfvec` column).
     pub(crate) fn held(
         self,
         half: bool,
@@ -130,20 +130,6 @@ impl Precision {
             Precision::F32 => None,
             Precision::F16 => Some(65504.0),
             Precision::F8Unit => Some(1.0 + 1e-5),
-        }
-    }
-
-    /// Clamps `vector` into what this precision holds: for a dead row
-    /// the build indexes but no scan returns (`check_row` is for the
-    /// rows a scan can).
-    pub(crate) fn clip(
-        self,
-        vector: &mut [f32],
-    ) {
-        if let Some(bound) = self.bound() {
-            for x in vector {
-                *x = x.clamp(-bound, bound);
-            }
         }
     }
 
@@ -591,9 +577,9 @@ pub(crate) fn init() {
         pg_sys::add_enum_reloption(
             kind,
             c"precision".as_ptr(),
-            c"What the build holds each row as: f32 (the column's \
-              own), f16 or f8unit (unit vectors only); read at the \
-              next CREATE INDEX or REINDEX."
+            c"What the build holds its k-means sample as: f32 (the \
+              column's own), f16 or f8unit (unit vectors only); read \
+              at the next CREATE INDEX or REINDEX."
                 .as_ptr(),
             precisions.as_mut_ptr(),
             i32::from(Precision::F32.tag()),

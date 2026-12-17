@@ -197,7 +197,11 @@ fn main() {
         for &n_lists in &lists {
             for &t in &threads {
                 let (train_s, km) = time(trials, || {
-                    let (_, rng) = draw_sample(rows_n, 42);
+                    let (_, rng) = draw_sample(
+                        rows_n,
+                        kmeans::MAX_SAMPLE_SIZE,
+                        42,
+                    );
                     KMeans::train_sample(
                         rows.as_slice(),
                         dim,

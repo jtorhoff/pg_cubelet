@@ -145,7 +145,7 @@ above. `scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `er
 | refused by design | 0A000 | `unsupported` | `partial indexes are not supported` |
 | privilege | 42501 | `no_privilege` | `must own the table` |
 | dimension or row caps | 54000 | `limit` | `supports at most N dimensions` |
-| unreadable native index page | XX002 | `corrupt_index` | `corrupt list page`; the HINT is `REINDEX INDEX <name>` |
+| unreadable native index page | XX002 | `corrupt_index` | `corrupt list page`; the HINT is `REINDEX INDEX <name>`, or during a build the statement to run again |
 
 A shape Postgres already names keeps its code (42703 missing column, 42804 wrong type, 42809 wrong relation
 kind), not `invalid`. Keep the prefix (`cubelet.create_index: ...`) in the message, since docs and tests key
@@ -154,10 +154,10 @@ on it; the fix, which used to follow ` — `, is the HINT.
 ## Unsafe code
 
 Unsafe code lives at the Postgres boundary: the `am/` callbacks and the safe wrappers in `pg.rs`,
-`engine/buffer.rs`, `engine/heap.rs`, `engine/cache.rs`, `vector.rs` and `guard.rs`, plus the SIMD kernels. Everything else
-uses those wrappers. A module with no unsafe code says `#![forbid(unsafe_code)]`; keep it there. Every
-`unsafe` block carries a `// SAFETY:` comment that says why it is sound (clippy's
-`undocumented_unsafe_blocks`, which the `lint` job denies).
+`engine/buffer.rs`, `engine/heap.rs`, `engine/cache.rs`, `engine/sorter.rs`, `vector.rs` and `guard.rs`,
+plus the SIMD kernels. Everything else uses those wrappers. A module with no unsafe code says
+`#![forbid(unsafe_code)]`; keep it there. Every `unsafe` block carries a `// SAFETY:` comment that says why
+it is sound (clippy's `undocumented_unsafe_blocks`, which the `lint` job denies).
 
 ## Provenance
 

@@ -7,15 +7,16 @@
 use std::sync::OnceLock;
 
 /// A component held as one byte: see the module. Every byte is a
-/// code: the slice casts below and the spill file's reads rely on
-/// it, so reserving one would break them. `Default` is byte 0,
-/// [`NEG_ONE`](Self::NEG_ONE): filler for scratch, not a zero.
+/// code: the slice casts below rely on it, so reserving one would
+/// break them. `Default` is byte 0, which reads as -1: filler, not
+/// a zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct FP8Unit(pub(crate) u8);
 
 impl FP8Unit {
     /// Byte 0, which reads as -1: no code reads as 0.
+    #[cfg(test)]
     pub(crate) const NEG_ONE: FP8Unit = FP8Unit(0);
 
     /// The byte nearest `255 u` for `u = (x + 1) / 2`, ties to even

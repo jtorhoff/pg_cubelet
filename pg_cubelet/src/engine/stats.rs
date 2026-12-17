@@ -41,6 +41,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+#[cfg(test)]
 use std::collections::HashMap;
 
 use pgrx::prelude::*;
@@ -78,8 +81,10 @@ pub(crate) struct FilterStats {
 }
 
 impl FilterStats {
-    /// Exact per-value counts over the build's `(value, is_null)`
-    /// pairs, then top-N: O(distinct) memory, fine at `ambuild`.
+    /// Exact per-value counts over `(value, is_null)` pairs, then
+    /// top-N: O(distinct) memory. The oracle of
+    /// [`from_sorted`](Self::from_sorted).
+    #[cfg(test)]
     pub(crate) fn compute(
         values: impl Iterator<Item = (i64, bool)>
     ) -> Self {
@@ -110,6 +115,57 @@ impl FilterStats {
                 .map(|&(_, c)| c as u64)
                 .sum(),
             residual_distinct: residual.len() as u32,
+            total,
+        }
+    }
+
+    /// [`compute`](Self::compute) over the non-null values,
+    /// ascending, and the null count: runs are counted as they pass
+    /// and only the top [`MAX_ENTRIES`] kept, so memory is that, not
+    /// the distinct values.
+    pub(crate) fn from_sorted(
+        values: impl Iterator<Item = i64>,
+        null_count: u32,
+    ) -> Self {
+        // The next to leave on top: fewest rows, then the larger
+        // value.
+        let mut top: BinaryHeap<(Reverse<u32>, i64)> =
+            BinaryHeap::new();
+        let (mut residual_count, mut residual_distinct) =
+            (0u64, 0u32);
+        let mut keep = |value: i64, count: u32| {
+            top.push((Reverse(count), value));
+            if top.len() > MAX_ENTRIES {
+                let (Reverse(count), _) =
+                    top.pop().expect("past the cap");
+                residual_count += u64::from(count);
+                residual_distinct += 1;
+            }
+        };
+        let (mut total, mut run) = (null_count, None::<(i64, u32)>);
+        for value in values {
+            total += 1;
+            run = match run {
+                Some((v, n)) if v == value => Some((v, n + 1)),
+                Some((v, n)) => {
+                    debug_assert!(v < value, "ascending");
+                    keep(v, n);
+                    Some((value, 1))
+                }
+                None => Some((value, 1)),
+            };
+        }
+        if let Some((v, n)) = run {
+            keep(v, n);
+        }
+        let mut entries: Vec<(i64, u32)> =
+            top.into_iter().map(|(Reverse(c), v)| (v, c)).collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        FilterStats {
+            entries,
+            null_count,
+            residual_count,
+            residual_distinct,
             total,
         }
     }
@@ -248,6 +304,47 @@ mod tests {
     use crate::engine::metapage;
     use crate::engine::testkit::Rng;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// Counting sorted runs keeps what exact counts do, with ties
+    /// across the cap and nulls.
+    #[test]
+    fn sorted_runs_give_the_exact_stats() {
+        for seed in 0..6 {
+            let mut rng = Rng::new(seed);
+            let n = 3_000 + 500 * seed as usize;
+            let distinct = 200 + 60 * seed as usize;
+            let pairs: Vec<(i64, bool)> = (0..n)
+                .map(|_| {
+                    let v = (rng.u64() % distinct as u64) as i64;
+                    // Small counts tie around the 256th place.
+                    (v - 100, rng.u64().is_multiple_of(9))
+                })
+                .collect();
+            let want = FilterStats::compute(pairs.iter().copied());
+            let mut values: Vec<i64> =
+                pairs.iter().filter(|p| !p.1).map(|p| p.0).collect();
+            values.sort_unstable();
+            let nulls = pairs.iter().filter(|p| p.1).count() as u32;
+            let got =
+                FilterStats::from_sorted(values.into_iter(), nulls);
+            assert_eq!(got.entries, want.entries, "seed {seed}");
+            assert_eq!(
+                (
+                    got.null_count,
+                    got.residual_count,
+                    got.residual_distinct,
+                    got.total
+                ),
+                (
+                    want.null_count,
+                    want.residual_count,
+                    want.residual_distinct,
+                    want.total
+                ),
+                "seed {seed}"
+            );
+        }
+    }
 
     #[test]
     fn exact_counts_when_under_cap() {

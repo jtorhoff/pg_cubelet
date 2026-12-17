@@ -13,13 +13,18 @@
 //! - [`rng`]: the deterministic generator behind the rotation, the
 //!   query rounding and k-means.
 //! - [`kmeans`]: sample-based IVF training.
-//! - [`rows`]: the build's vectors by row number, read in batches.
+//! - [`rows`]: the k-means sample, held as `precision` says.
+//! - [`source`]: the build's passes over the table: the blocks and
+//!   rows counted, the rows held, the samples drawn.
+//! - [`sorter`]: the build's external sorts (`tuplesort`), of its
+//!   records and filter values.
 //! - [`buffer`]: safe page access — pinned, locked pages released on
 //!   drop, and GenericXLog records.
 //! - [`cache`]: the backend's refcounted cache of each index's
 //!   metapage and centroid directory.
 //! - [`heap`]: safe access to the indexed table's rows — fetches by
-//!   TID for the rescore, and a flat index's sequential scan.
+//!   TID for the rescore, a flat index's sequential scan and the
+//!   build's scan.
 //! - [`pages`]: shared on-disk layout math for the centroid-directory
 //!   and list pages (used by `build`, `scan`, and `vacuum`).
 //! - [`stats`]: the per-index filter-value sketch feeding the
@@ -64,7 +69,8 @@ pub(crate) mod rng;
 pub(crate) mod rotation;
 pub(crate) mod rows;
 pub(crate) mod scan;
-pub(crate) mod spill;
+pub(crate) mod sorter;
+pub(crate) mod source;
 pub(crate) mod stats;
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) mod testkit;

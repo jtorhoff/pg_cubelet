@@ -1,4 +1,4 @@
-// ---- precision: what the build holds each row as ----
+// ---- precision: what a build holds its k-means sample as ----
 
 /// `table (id, embedding vector(dim))` of `n` clustered unit
 /// vectors.
@@ -352,8 +352,8 @@ fn an_f16_build_refuses_a_component_past_the_half_range() {
 
 /// On a `halfvec` column `f16` holds the column's own halves, as
 /// `f32` does, so it writes the same pages. `f8unit` decodes the
-/// halves, checks them, holds bytes and calibrates on the table's
-/// `halfvec` rows fetched by TID; a non-unit insert is refused.
+/// halves, checks them, holds its k-means sample as bytes and
+/// calibrates; a non-unit insert is refused.
 #[pg_test]
 fn precision_on_a_halfvec_column() {
     install_am_opclasses();
@@ -400,11 +400,11 @@ fn precision_on_a_halfvec_column() {
 
 /// A dead version the build still indexes (here the old one of a
 /// row this transaction fixed with the HINT's UPDATE; elsewhere one
-/// an older snapshot keeps) is clipped, not refused: no scan returns
-/// it. Flat and clustered (calibrated) alike; live rows are still
+/// an older snapshot keeps) is indexed as it is, not refused: no
+/// scan returns it. Flat and clustered alike; live rows are still
 /// refused.
 #[pg_test]
-fn a_reduced_precision_build_clips_a_dead_row() {
+fn a_reduced_precision_build_indexes_a_dead_row_out_of_range() {
     install_am_opclasses();
     unit_table("precision_dead", 4, 300);
     // A new `id`, so the update is not HOT: the old version is
@@ -438,7 +438,85 @@ fn a_reduced_precision_build_clips_a_dead_row() {
     assert_sql_error(&error, "22003", &["heap tuple"]);
 }
 
-/// f16 and f8unit round the build's copy, not the table's: scanned
+/// A streamed build checks the rows it reads as a held one does: a
+/// flat one as it encodes, a clustered one from its k-means sample
+/// on. A dead row out of range is indexed, a live one refused.
+#[pg_test]
+fn a_streamed_build_refuses_a_live_row_out_of_range_only() {
+    install_am_opclasses();
+    unit_table("precision_stream", 4, 300);
+    // A new `id`, so the update is not HOT: the old version is
+    // indexed under its own TID.
+    run_sql(
+        r#"
+            INSERT INTO precision_stream
+            VALUES
+                (500, '[2, 0, 0, 0]'),
+                (501, '[0, 0, -1e5, 0]');
+
+            UPDATE precision_stream
+            SET
+                id = id + 1000,
+                embedding = l2_normalize(embedding)
+            WHERE
+                id IN (500, 501);
+        "#,
+    );
+    let create = |precision: &str, with: &str| {
+        format!(
+            "CREATE INDEX precision_stream_idx ON precision_stream \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (precision = {precision}{with})"
+        )
+    };
+    let never_hold = &crate::engine::build::TEST_NEVER_HOLD;
+    let layouts = ["", ", small_n_threshold = 100"];
+    for precision in ["f8unit", "f16"] {
+        for with in layouts {
+            never_hold.set(true);
+            run_sql(&create(precision, with));
+            never_hold.set(false);
+            let indexed = Spi::get_one::<i64>(
+                r#"
+                    SELECT reltuples::BIGINT
+                    FROM pg_class
+                    WHERE
+                        relname = 'precision_stream_idx'
+                "#,
+            )
+            .expect("reltuples");
+            // 302 live rows and the 2 dead versions.
+            assert_eq!(indexed, Some(304), "{precision}{with}");
+            run_sql("DROP INDEX precision_stream_idx");
+        }
+    }
+    // f16 holds the first row, so its refusal is the second's.
+    for (precision, row, component) in [
+        ("f8unit", "(502, '[0, 1.5, 0, 0]')", "component 2 = 1.5"),
+        ("f16", "(503, '[0, 0, -1e5, 0]')", "component 3 = -100000"),
+    ] {
+        run_sql(&format!(
+            r#"
+                INSERT INTO precision_stream
+                VALUES
+                    {row}
+            "#
+        ));
+        for with in layouts {
+            never_hold.set(true);
+            let error = sql_error(&create(precision, with));
+            never_hold.set(false);
+            assert_sql_error(
+                &error,
+                "22003",
+                &["heap tuple", component],
+            );
+            assert_sql_hint(&error, "CREATE INDEX");
+        }
+    }
+}
+
+/// f16 and f8unit round only the k-means sample: scanned
 /// alike (every list, a 100-row pool, the index's plan checked),
 /// their recall is no more than 4 hits (0.01) below the f32
 /// build's, so rounding alone costs next to nothing. At its own
@@ -542,143 +620,12 @@ fn reduced_precision_builds_keep_recall() {
     }
 }
 
-/// A spilled f8unit or f16 build writes the pages a held one does,
-/// and calibrates the same: the file holds the same bytes.
-#[pg_test]
-fn a_spilled_reduced_precision_build_writes_the_held_pages() {
-    install_am_opclasses();
-    let table = "precision_spill";
-    let dim = 24;
-    unit_table(table, dim, 3_000);
-    Spi::run("SET log_min_messages = debug1")
-        .expect("set log_min_messages");
-    let build = |precision: &str, limit: Option<u64>| {
-        crate::engine::build::TEST_BUDGET_LIMIT.set(limit);
-        let (_, messages) = capture_level(pg_sys::DEBUG1, || {
-            run_sql(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 (embedding vector_l2_ops) WITH (small_n_threshold = \
-                 100, seed = 3, precision = {precision})"
-            ));
-        });
-        crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-        let digest = pages_digest(&format!("{table}_idx"));
-        let calib = calib_of(&format!("{table}_idx"));
-        assert!(calib.calib_samples > 0, "{precision}: {calib:?}");
-        run_sql(&format!("DROP INDEX {table}_idx"));
-        let spilled = messages
-            .iter()
-            .any(|m| m.contains("vectors to a temporary file"));
-        ((digest, calib), spilled)
-    };
-    for (precision, bytes) in [("f8unit", 1), ("f16", 2)] {
-        let row =
-            crate::engine::build::held_bytes_per_row(dim, bytes);
-        let held = build(precision, None);
-        let spilled = build(precision, Some(500 * row));
-        assert_eq!(spilled, (held.0, true), "{precision}");
-    }
-    Spi::run("RESET log_min_messages")
-        .expect("reset log_min_messages");
-}
-
-/// Over its budget, a build suggests only precisions smaller than
-/// its own: where it cannot spill, and at its k-means sample.
-#[pg_test]
-fn the_budget_notice_suggests_a_smaller_precision() {
-    install_am_opclasses();
-    let table = "precision_smaller";
-    let (dim, n) = (24, 3_000);
-    unit_table(table, dim, n);
-    let kept = crate::engine::build::kept_bytes_per_row(dim);
-    for (precision, bytes, smaller) in
-        [("f16", 2, true), ("f8unit", 1, false)]
-    {
-        let row =
-            crate::engine::build::held_bytes_per_row(dim, bytes);
-        for (spill_limit, budget, at) in [
-            ("64kB", 500 * row, "at 501 rows"),
-            ("-1", n as u64 * kept + 1_000, "k-means sample"),
-        ] {
-            run_sql(&format!(
-                "SET temp_file_limit = '{spill_limit}'"
-            ));
-            crate::engine::build::TEST_BUDGET_LIMIT.set(Some(budget));
-            let (_, reports) = capture_reports(|| {
-                run_sql(&format!(
-                    "CREATE INDEX {table}_idx ON {table} USING \
-                     cubelet (embedding vector_l2_ops) WITH \
-                     (small_n_threshold = 100, precision = \
-                     {precision})"
-                ));
-            });
-            crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-            run_sql(&format!(
-                "RESET temp_file_limit; DROP INDEX {table}_idx"
-            ));
-            let over = reports
-                .iter()
-                .find(|r| {
-                    r.message.contains("passed its memory budget")
-                })
-                .unwrap_or_else(|| {
-                    panic!("{precision}: {reports:?}")
-                });
-            assert!(over.message.contains(at), "{over:?}");
-            assert_eq!(
-                (
-                    over.hint.contains("precision = f8unit"),
-                    over.hint.contains("f16"),
-                ),
-                (smaller, false),
-                "{precision}: {over:?}"
-            );
-        }
-    }
-}
-
-/// The budget counts an f8unit build's rows, and its k-means sample,
-/// at one byte a component: room for that passes no NOTICE and
-/// spills nothing (rows charged at more would spill quietly).
-#[pg_test]
-fn an_f8_build_counts_a_byte_a_component() {
-    install_am_opclasses();
-    let table = "precision_budget";
-    let (dim, n) = (24, 3_000);
-    unit_table(table, dim, n);
-    let row = crate::engine::build::held_bytes_per_row(dim, 1);
-    let sample = (n * dim) as u64;
-    crate::engine::build::TEST_BUDGET_LIMIT
-        .set(Some(n as u64 * row + sample + 1_000));
-    Spi::run("SET log_min_messages = debug1")
-        .expect("set log_min_messages");
-    let (_, reports) = capture_reports(|| {
-        run_sql(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, precision = f8unit)"
-        ));
-    });
-    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-    let over: Vec<&str> = reports
-        .iter()
-        .map(|r| r.message.as_str())
-        .filter(|m| {
-            m.contains("passed its memory budget")
-                || m.contains("vectors to a temporary file")
-        })
-        .collect();
-    assert!(over.is_empty(), "{over:?}");
-}
-
-/// A rounded build ranks its calibration on the table's exact rows,
-/// fetched by TID: old versions of rows updated in the same
-/// transaction, which the build still indexes, are dead there, so
-/// they are no sample query, and other rows are drawn in their place;
-/// the recall agrees with the f32 build's within a sample's noise,
-/// and a NOTICE says how many dead rows were left out. With nearly
-/// every version dead it does not calibrate and says why, where the
-/// f32 build, which reads its own copy, does.
+/// A rounded build calibrates on the table's rows: old versions of
+/// rows updated in the same transaction, which the build still
+/// indexes, are candidates but no sample query or true neighbour,
+/// and the recall agrees with the f32 build's within a sample's
+/// noise, with no NOTICE about them. With fewer than 500 live rows
+/// neither calibrates, and the NOTICE says why.
 #[pg_test]
 fn an_f8unit_build_calibrates_on_the_tables_rows() {
     install_am_opclasses();
@@ -718,88 +665,46 @@ fn an_f8unit_build_calibrates_on_the_tables_rows() {
     let (samples, recall, notices) =
         calibrated(table, index, "f8unit");
     let (all, full, f32_notices) = calibrated(table, index, "f32");
-    assert!(
-        !f32_notices.iter().any(|n| n.contains("dead rows")),
-        "an f32 build reads its own copy: {f32_notices:?}"
-    );
-    assert_eq!(samples, all, "replaced to the full sample");
+    for n in notices.iter().chain(&f32_notices) {
+        assert!(!n.contains("dead"), "{n}");
+    }
+    assert_eq!(samples, all, "the full sample");
     let (recall, full) =
         (recall.expect("recall"), full.expect("recall"));
     assert!(
         (recall - full).abs() <= 0.05,
         "f8unit {recall}, f32 {full}"
     );
-    assert!(
-        notices.iter().any(|n| n.contains("dead rows")
-            && n.contains("after COMMIT")
-            && n.contains("VACUUM public.precision_calib;")),
-        "{notices:?}"
-    );
-    // 600 live of 78,600 versions: about 24 live in the 3,200 tried,
-    // well under the 50 needed. A schema and name that need quoting.
+    // 400 live of 1,200 versions. A schema and name that need
+    // quoting.
     run_sql("CREATE SCHEMA \"Dead Rows\"");
     let dead = "\"Dead Rows\".\"Mostly\"";
-    unit_table(dead, 8, 600);
-    for _ in 0..130 {
+    unit_table(dead, 8, 400);
+    for _ in 0..2 {
         run_sql(&format!("UPDATE {dead} SET id = id + 1000000"));
     }
-    let create = |precision| {
+    for precision in ["f32", "f8unit"] {
         let index = ("mostly_idx", "\"Dead Rows\".mostly_idx");
         let (samples, _, notices) =
             calibrated(dead, index, precision);
-        (samples, notices)
-    };
-    assert!(create("f32").0 > 0);
-    let (samples, notices) = create("f8unit");
-    let tried = crate::engine::calibrate::sample_size(78_600)
-        * crate::engine::calibrate::SAMPLE_REDRAWS;
-    assert_eq!(samples, 0);
-    assert!(
-        notices.iter().any(|n| n.contains("not calibrated")
-            && n.contains(&format!(
-                "of {tried} sampled rows are live, 50 needed"
-            ))
-            && n.contains("VACUUM \"Dead Rows\".\"Mostly\";")
-            && n.contains("REINDEX INDEX \"Dead Rows\".mostly_idx")),
-        "{notices:?}"
-    );
-}
-
-/// An f16 cosine build on `vector` with a near-zero row has no bound
-/// on its rounding: calibration reads every row and says why.
-#[pg_test]
-fn an_unbounded_rounding_reads_every_row_and_says_so() {
-    install_am_opclasses();
-    unit_table("precision_unbounded", 16, 1_000);
-    run_sql(
-        "INSERT INTO precision_unbounded SELECT 5000, \
-         array_fill(1e-9::real, ARRAY[16])::vector",
-    );
-    let (_, reports) = capture_reports(|| {
-        run_sql(
-            "CREATE INDEX precision_unbounded_idx ON \
-             precision_unbounded USING cubelet (embedding \
-             vector_cosine_ops) WITH (small_n_threshold = 100, \
-             precision = f16)",
-        )
-    });
-    assert!(
-        reports.iter().any(|r| r.elevel == pg_sys::NOTICE as i32
-            && r.message.contains("reads all 1001 rows by TID")
-            && r.message.contains("near-zero")
-            && r.hint.contains(
-                "ALTER INDEX public.precision_unbounded_idx SET \
-                 (precision = f32); REINDEX INDEX \
-                 public.precision_unbounded_idx"
-            )),
-        "{reports:?}"
-    );
+        assert_eq!(samples, 0, "{precision}");
+        assert!(
+            notices.iter().any(|n| n.contains(
+                "not calibrated: 400 of the table's 1200 rows are \
+                 live, 500 needed"
+            ) && n
+                .contains("VACUUM \"Dead Rows\".\"Mostly\";")
+                && n.contains(
+                    "REINDEX INDEX \"Dead Rows\".mostly_idx"
+                )),
+            "{precision}: {notices:?}"
+        );
+    }
 }
 
 /// In a background worker, whose NOTICEs no one sees, calibration's
-/// fallbacks are WARNINGs: the full read, too few live rows, and
-/// dead rows left out. The index records the last two, and the
-/// doctor warns of the one that left it uncalibrated.
+/// fallback, too few live rows, is a WARNING. The index records it,
+/// and the doctor warns of it.
 #[pg_test]
 fn calibration_fallbacks_are_warnings_in_a_worker() {
     /// Puts the backend's type back, on an ERROR too.
@@ -811,56 +716,35 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
         }
     }
     install_am_opclasses();
-    unit_table("precision_worker", 16, 1_000);
-    run_sql(
-        "INSERT INTO precision_worker SELECT 5000, \
-         array_fill(1e-9::real, ARRAY[16])::vector",
-    );
-    unit_table("precision_worker_some", 16, 1_000);
-    run_sql(
-        "UPDATE precision_worker_some SET id = id + 1000000 WHERE \
-         id % 10 < 4",
-    );
-    unit_table("precision_worker_dead", 8, 600);
-    for _ in 0..130 {
+    unit_table("precision_worker_dead", 8, 400);
+    for _ in 0..2 {
         run_sql("UPDATE precision_worker_dead SET id = id + 1000000");
     }
-    for (table, part, fallback) in [
-        ("precision_worker", "reads all 1001 rows by TID", None),
-        ("precision_worker_some", "dead rows", Some("dead_rows")),
-        (
-            "precision_worker_dead",
-            "not calibrated",
-            Some("too_few_live"),
-        ),
-    ] {
-        // SAFETY: a backend global, on this thread.
-        let restore = Restore(unsafe { pg_sys::MyBackendType });
-        // SAFETY: as above.
-        unsafe {
-            pg_sys::MyBackendType = pg_sys::BackendType::B_BG_WORKER;
-        }
-        let (_, warnings) = capture_warnings(|| {
-            run_sql(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 (embedding vector_cosine_ops) WITH \
-                 (small_n_threshold = 100, seed = 5, precision = \
-                 f16)"
-            ))
-        });
-        drop(restore);
-        assert!(
-            warnings.iter().any(|w| w.contains(part)),
-            "{table}: {warnings:?}"
-        );
-        assert_eq!(
-            fallback_of(&format!("{table}_idx")).as_deref(),
-            fallback,
-            "{table}"
-        );
+    let table = "precision_worker_dead";
+    // SAFETY: a backend global, on this thread.
+    let restore = Restore(unsafe { pg_sys::MyBackendType });
+    // SAFETY: as above.
+    unsafe {
+        pg_sys::MyBackendType = pg_sys::BackendType::B_BG_WORKER;
     }
-    // Only the index left uncalibrated warns, until a rebuild that
-    // calibrates (an f32 one reads no dead row as dead).
+    let (_, warnings) = capture_warnings(|| {
+        run_sql(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_cosine_ops) WITH (small_n_threshold \
+             = 100, seed = 5, precision = f16)"
+        ))
+    });
+    drop(restore);
+    assert!(
+        warnings.iter().any(|w| w.contains("not calibrated")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        fallback_of(&format!("{table}_idx")).as_deref(),
+        Some("too_few_live")
+    );
+    // The index left uncalibrated warns, until a rebuild that
+    // calibrates.
     let (status, detail, hint) =
         doctor_check(&doctor_rows(), "calibration");
     assert_eq!(status, "warn", "{detail}");
@@ -895,9 +779,18 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
         doctor_check(&doctor_rows(), "calibration");
     assert_eq!(status, "ok", "{detail}");
     set_valid(true);
+    // 200 more live rows: 600 of them.
     run_sql(
-        "ALTER INDEX precision_worker_dead_idx SET (precision = \
-         f32); REINDEX INDEX precision_worker_dead_idx",
+        r#"
+            INSERT INTO precision_worker_dead
+            SELECT
+                id + 2000000,
+                embedding
+            FROM precision_worker_dead
+            LIMIT 200;
+
+            REINDEX INDEX precision_worker_dead_idx;
+        "#,
     );
     assert_eq!(fallback_of("precision_worker_dead_idx"), None);
     let (status, detail, _) =
@@ -912,67 +805,6 @@ fn fallback_of(index: &str) -> Option<String> {
          cubelet.index_calibration('{index}')"
     ))
     .expect("index_calibration")
-}
-
-/// Thousands of identical rows crowd every sample query's candidates
-/// past their cap: calibration reads every row and says why, at
-/// every parallelism, and the index is the same.
-#[pg_test]
-fn crowded_candidates_read_every_row_and_say_so() {
-    install_am_opclasses();
-    run_sql(
-        "CREATE TABLE precision_crowded (id BIGINT PRIMARY KEY, \
-         embedding VECTOR(8))",
-    );
-    let one = vec![0.5f32, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
-    let rows: Vec<Vec<f32>> = (0..9_000)
-        .map(|i| {
-            if i < 7_000 {
-                one.clone()
-            } else {
-                let mut v = vec![0f32; 8];
-                v[i % 8] = 1.0;
-                v
-            }
-        })
-        .collect();
-    bulk_insert_vectors("precision_crowded", &rows);
-    let mut built = Vec::new();
-    for parallelism in [0, 1, 4] {
-        run_sql(&format!(
-            "SET cubelet.build_parallelism = {parallelism}"
-        ));
-        let (_, reports) = capture_reports(|| {
-            run_sql(
-                "CREATE INDEX precision_crowded_idx ON \
-                 precision_crowded USING cubelet (embedding \
-                 vector_l2_ops) WITH (small_n_threshold = 100, \
-                 seed = 5, precision = f8unit)",
-            )
-        });
-        assert!(
-            reports.iter().any(|r| r
-                .message
-                .contains("reads all 9000 rows by TID")
-                && r.message.contains(
-                    "more than 65536 candidates in its first round"
-                )
-                && r.hint.contains(
-                    "ALTER INDEX public.precision_crowded_idx SET \
-                     (precision = f16); REINDEX INDEX \
-                     public.precision_crowded_idx"
-                )),
-            "{parallelism}: {reports:?}"
-        );
-        built.push((
-            pages_digest("precision_crowded_idx"),
-            calib_of("precision_crowded_idx"),
-        ));
-        run_sql("DROP INDEX precision_crowded_idx");
-    }
-    run_sql("RESET cubelet.build_parallelism");
-    assert_eq!(built[1], built[0], "one worker");
-    assert_eq!(built[2], built[0], "four workers");
 }
 
 /// f16 and f8unit builds write the same pages and calibrate the same
@@ -1011,48 +843,10 @@ fn reduced_precision_builds_are_the_same_at_every_parallelism() {
     run_sql("RESET cubelet.build_parallelism");
 }
 
-/// With enough live sample rows to calibrate (50) but fewer than
-/// wanted, a rounded build calibrates on those and says how many.
-#[pg_test]
-fn a_partly_live_sample_calibrates_and_says_so() {
-    install_am_opclasses();
-    let table = "precision_partial";
-    unit_table(table, 8, 600);
-    // 600 live of 16,200 versions (a new `id`: none is HOT): about
-    // 120 live in the 3,200 tried for 200.
-    for _ in 0..26 {
-        run_sql(&format!("UPDATE {table} SET id = id + 1000000"));
-    }
-    let wanted = crate::engine::calibrate::sample_size(16_200);
-    let (_, notices) = capture_notices(|| {
-        run_sql(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_cosine_ops) WITH (small_n_threshold = \
-             100, seed = 5, precision = f8unit)"
-        ))
-    });
-    let calib = calib_of(&format!("{table}_idx"));
-    let live = calib.calib_samples as usize;
-    assert!(
-        (crate::engine::calibrate::MIN_SAMPLES..wanted)
-            .contains(&live),
-        "fixture: {live} of {wanted} live"
-    );
-    assert!(calib.calib_recall.is_some(), "{calib:?}");
-    assert!(
-        notices.iter().any(|n| n.contains("dead rows")
-            && n.contains(&format!(
-                "only {live} of the {wanted} sample rows wanted were \
-                 live"
-            ))),
-        "{notices:?}"
-    );
-}
-
 /// `calibration_queries` on a rounded build: the queries' truth is
 /// ranked on the table's exact rows. It calibrates as the f32 build
 /// does, the recall measured at its defaults agrees, and dead rows
-/// are found gone (the held copy has them) without costing a query.
+/// cost no query and no NOTICE.
 #[pg_test]
 fn calibration_queries_rank_a_rounded_build_on_the_tables_rows() {
     install_am_opclasses();
@@ -1126,78 +920,10 @@ fn calibration_queries_rank_a_rounded_build_on_the_tables_rows() {
     for precision in ["f16", "f8unit"] {
         let (_, notices) = build(precision);
         assert!(
-            notices.iter().any(|n| n.contains("dead rows")
-                && !n.contains("sample rows wanted")),
+            !notices.iter().any(|n| n.contains("dead")),
             "{precision}: {notices:?}"
         );
         run_sql(&format!("DROP INDEX {index}"));
-    }
-}
-
-/// A HOT-updated row is indexed under its chain's root TID: the
-/// calibration's read by TID follows the chain to the live version.
-/// The index is that of a table that never had the old versions.
-#[pg_test]
-fn a_rounded_build_reads_a_hot_chain_by_its_root() {
-    install_am_opclasses();
-    run_sql("CREATE EXTENSION IF NOT EXISTS pageinspect");
-    unit_table("precision_hot_src", 16, 2_000);
-    let zero = format!("'[0{}]'::vector", ", 0".repeat(15));
-    // Half of each page stays free, so every update fits beside its
-    // row and both tables give a row the same TID.
-    run_sql(&format!(
-        "CREATE TABLE precision_hot (id BIGINT, embedding \
-         VECTOR(16)) WITH (fillfactor = 45); \
-         CREATE TABLE precision_cold (LIKE precision_hot) WITH \
-         (fillfactor = 45); \
-         INSERT INTO precision_hot SELECT id, {zero} - embedding \
-         FROM precision_hot_src ORDER BY id; \
-         INSERT INTO precision_cold SELECT id, {zero} - ({zero} - \
-         embedding) FROM precision_hot_src ORDER BY id; \
-         UPDATE precision_hot SET embedding = {zero} - embedding"
-    ));
-    // HEAP_ONLY_TUPLE: a version no index entry points at.
-    let hot = Spi::get_one::<i64>(
-        r#"
-            SELECT COUNT(*)
-            FROM
-                GENERATE_SERIES(
-                    0, pg_relation_size('precision_hot') / 8192 - 1
-                ) AS b,
-                heap_page_items(
-                    get_raw_page('precision_hot', b::INTEGER)
-                )
-            WHERE
-                t_infomask2 & 32768 <> 0
-        "#,
-    )
-    .expect("count the HOT versions");
-    assert_eq!(hot, Some(2_000), "fixture: every update is HOT");
-    let build = |table: &str, precision: &str| {
-        let index = format!("{table}_idx");
-        let (_, notices) = capture_notices(|| {
-            run_sql(&format!(
-                "CREATE INDEX {index} ON {table} USING cubelet \
-                 (embedding vector_l2_ops) WITH (small_n_threshold = \
-                 100, seed = 5, precision = {precision})"
-            ))
-        });
-        assert!(
-            !notices.iter().any(|n| n.contains("dead rows")
-                || n.contains("not calibrated")),
-            "{table}, {precision}: {notices:?}"
-        );
-        let built = (pages_digest(&index), calib_of(&index));
-        assert!(built.1.calib_samples > 0, "{built:?}");
-        run_sql(&format!("DROP INDEX {index}"));
-        built
-    };
-    for precision in ["f16", "f8unit"] {
-        assert_eq!(
-            build("precision_hot", precision),
-            build("precision_cold", precision),
-            "{precision}"
-        );
     }
 }
 
@@ -1347,127 +1073,6 @@ fn f8unit_takes_what_l2_normalize_returns() {
         ));
         fill(71, 140);
     }
-}
-
-/// A build holds other than the column's values at f8unit, and at f16
-/// on a `vector` column: then alone the spool observes its rows.
-#[pg_test]
-fn a_spool_observes_unless_it_holds_the_columns_values() {
-    use crate::engine::{
-        options::Precision::{F8Unit, F16, F32},
-        rows::Held,
-        spill::Spool,
-    };
-    for (precision, half, held, rounded) in [
-        (F32, false, Held::FP32, false),
-        (F32, true, Held::FP16, false),
-        (F16, false, Held::FP16, true),
-        (F16, true, Held::FP16, false),
-        (F8Unit, false, Held::FP8Unit, true),
-        (F8Unit, true, Held::FP8Unit, true),
-    ] {
-        let spool = Spool::new(4, precision, half);
-        assert_eq!(precision.held(half), held);
-        assert_eq!(
-            spool.rounding().is_some(),
-            rounded,
-            "{precision}, half {half}"
-        );
-    }
-}
-
-/// A spool observes the rows pushed before it spills and those after:
-/// its rounding is that of its rows as read back, wherever the row
-/// that strays most is.
-#[pg_test]
-fn a_spilled_spool_observes_every_row() {
-    use crate::engine::{
-        calibrate::Rounding, options::Precision, rows::Rows,
-        spill::Spool,
-    };
-    for precision in [Precision::F16, Precision::F8Unit] {
-        for strays in [3, 17] {
-            for spill in [false, true] {
-                let row = |i: usize| {
-                    // 1 and -1 are held exactly.
-                    if i == strays {
-                        [0.3001, 0.7003]
-                    } else {
-                        [1.0, -1.0]
-                    }
-                };
-                let mut spool = Spool::new(2, precision, false);
-                for i in 0..20 {
-                    if spill && i == 10 {
-                        spool.spill();
-                    }
-                    spool.push(&row(i));
-                }
-                assert_eq!(spool.is_spilled(), spill);
-                let mut want = Rounding::default();
-                let mut back = Vec::new();
-                for i in 0..20 {
-                    spool.read(i, &mut back);
-                    assert_eq!(back == row(i), i != strays);
-                    want.observe(&row(i), &back);
-                }
-                assert_eq!(
-                    spool.rounding(),
-                    Some(want),
-                    "{precision}, row {strays}, spilled {spill}"
-                );
-            }
-        }
-    }
-}
-
-/// A spilled spool's batches stop where they break, and read again
-/// from the start after.
-#[pg_test]
-fn spilled_batches_stop_where_they_break() {
-    use crate::engine::{options::Precision, rows::Rows, spill::Spool};
-    use std::ops::ControlFlow;
-    let mut spool = Spool::new(3, Precision::F8Unit, false);
-    for i in 0..50 {
-        spool.push(&[
-            1.0,
-            -1.0,
-            if i % 2 == 0 {
-                1.0
-            } else {
-                -1.0
-            },
-        ]);
-    }
-    spool.spill();
-    assert!(spool.is_spilled());
-    let mut batches = 0;
-    spool.batches_while(7, &mut |_| {
-        batches += 1;
-        if batches == 3 {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    });
-    assert_eq!(batches, 3);
-    let mut seen = 0;
-    spool.for_each_batch(7, &mut |b| {
-        for v in b {
-            let want = if seen % 2 == 0 {
-                1.0
-            } else {
-                -1.0
-            };
-            assert_eq!(
-                v,
-                &[1.0, -1.0, want].as_slice(),
-                "row {seen}"
-            );
-            seen += 1;
-        }
-    });
-    assert_eq!(seen, 50);
 }
 
 /// The hint names the SQL for how the index was being built: a
@@ -1708,54 +1313,47 @@ fn the_precision_hint_fits_a_partition() {
     run_sql(&create("f16"));
 }
 
-/// Under SERIALIZABLE a rounded build's calibration, which fetches
-/// rows of the table by TID, takes one predicate lock on the table,
-/// not one a row (promoted to one a page).
-///
-/// `#[ignore]`d, as `am_vacuum_after_tail_delete_keeps_scans_working`
-/// is: only rows another transaction committed take predicate locks,
-/// so `dblink` commits `CREATE EXTENSION vector` and the table into
-/// the shared test database. Run alone with `cargo pgrx test pg19
-/// a_serializable_rounded_build_locks_the_table_once -- --ignored
-/// --test-threads=1`, as CI's dblink step runs it.
+/// The k-means sample is held at the build's precision, a `halfvec`'s
+/// as halves: the smaller its rows, the more train in as much
+/// memory.
 #[pg_test]
-#[ignore = "dblink's CREATE EXTENSION vector and its table genuinely \
-            commit, staying in the shared test database for the rest \
-            of the suite run — see this test's own rustdoc; run \
-            standalone with --ignored --test-threads=1"]
-fn a_serializable_rounded_build_locks_the_table_once() {
-    let conninfo = dblink_conninfo();
-    let table = "precision_serializable";
-    dblink_exec(&conninfo, "CREATE EXTENSION IF NOT EXISTS vector");
-    dblink_exec(
-        &conninfo,
-        "DO $pv$ BEGIN PERFORM cubelet._install_opclasses(); \
-         EXCEPTION WHEN duplicate_object THEN NULL; END $pv$",
-    );
-    dblink_exec(&conninfo, &format!("DROP TABLE IF EXISTS {table}"));
-    // About 15 pages: under the 32 a relation lock replaces.
-    dblink_exec(
-        &conninfo,
-        &format!(
-            "CREATE TABLE {table} AS SELECT g AS id, (SELECT \
-             array_agg(sin(g * 0.37 + i * 1.3)::REAL) FROM \
-             generate_series(1, 16) i)::VECTOR(16) AS embedding \
-             FROM generate_series(1, 1000) g"
-        ),
-    );
-    // One string, one transaction, rolled back as the connection
-    // closes: the build, then its predicate locks on the table.
-    let locks = Spi::get_two::<i64, i64>(&format!(
-        "SELECT * FROM dblink('{conninfo}', $q$ BEGIN ISOLATION \
-         LEVEL SERIALIZABLE; CREATE INDEX ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         precision = f16); SELECT count(*) FILTER (WHERE locktype \
-         <> 'relation'), count(*) FILTER (WHERE locktype = \
-         'relation') FROM pg_locks WHERE mode = 'SIReadLock' AND \
-         pid = pg_backend_pid() AND relation = \
-         '{table}'::REGCLASS $q$) AS t(finer BIGINT, whole BIGINT)"
-    ))
-    .expect("build through dblink");
-    dblink_exec(&conninfo, &format!("DROP TABLE {table}"));
-    assert_eq!(locks, (Some(0), Some(1)));
+fn a_smaller_precision_trains_k_means_on_more_rows() {
+    install_am_opclasses();
+    let (rows, dim, lists) = (12_000, 64, 20);
+    unit_table("precision_sample", dim, rows);
+    run_sql(&format!(
+        "CREATE TABLE precision_sample_half AS SELECT id, \
+         embedding::HALFVEC({dim}) AS embedding FROM \
+         precision_sample; SET maintenance_work_mem = '1MB'"
+    ));
+    for (table, ops, precision, bytes) in [
+        ("precision_sample", "vector_l2_ops", "f32", 4),
+        ("precision_sample", "vector_l2_ops", "f16", 2),
+        ("precision_sample", "vector_l2_ops", "f8unit", 1),
+        ("precision_sample_half", "halfvec_l2_ops", "f32", 2),
+    ] {
+        let (_, notices) = capture_notices(|| {
+            run_sql(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding {ops}) WITH (small_n_threshold = 100, \
+                 seed = 5, n_lists = {lists}, precision = \
+                 {precision})"
+            ))
+        });
+        run_sql(&format!("DROP INDEX {table}_idx"));
+        let want = crate::engine::kmeans::sample_size(
+            rows,
+            lists,
+            dim,
+            bytes,
+            1 << 20,
+        );
+        assert!(want < rows, "{want}");
+        let said = format!("k-means trained on {want} rows, not");
+        assert!(
+            notices.iter().any(|n| n.contains(&said)),
+            "{table}, {precision}, {want}: {notices:?}"
+        );
+    }
+    run_sql("RESET maintenance_work_mem");
 }

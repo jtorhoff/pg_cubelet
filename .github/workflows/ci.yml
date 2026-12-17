@@ -35,13 +35,13 @@ jobs:
 
   # The arm64 leg runs the NEON kernels; nothing else tests them on Linux.
   pgrx-tests:
-    name: pgrx-tests-pg${{ matrix.pg }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}
+    name: pgrx-tests-pg${{ matrix.pg }}-${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         pg: [19]
-        arch: [x86_64]
+        arch: [amd64]
         include:
           - pg: 19
             arch: arm64
@@ -73,7 +73,7 @@ jobs:
       - name: Install pgvector
         run: sudo ./scripts/install-pgvector.sh "$PG_CONFIG"
 
-      # Keyed by arch too: an x86_64 cargo-pgrx restored on the arm64 runner won't execute.
+      # Keyed by arch too: an amd64 cargo-pgrx restored on the arm64 runner won't execute.
       - name: Cache cargo-pgrx
         id: cargo-pgrx-cache
         uses: actions/cache@v6
@@ -94,35 +94,35 @@ jobs:
       - run: cargo clippy --workspace --all-targets --profile ci-test --no-default-features --features pg_cubelet/pg${{ matrix.pg }} -- -D warnings
       - run: cargo clippy --workspace --all-targets --profile ci-test --no-default-features --features pg_cubelet/pg${{ matrix.pg }},pg_cubelet/pg_test -- -D warnings
       # The benches, which include pg_cubelet's kernel files verbatim: this catches a change that
-      # would break only them. Every bin on x86_64; on arm64 all but the x86-only `kernels`.
+      # would break only them. Every bin on amd64; on arm64 all but the x86-only `kernels`.
       # Run from the repo root, the bench's .cargo/config.toml (x86-64-v3) does not apply: this
       # lints the default-target build.
-      - if: matrix.arch == 'x86_64'
+      - if: matrix.arch == 'amd64'
         run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bins -- -D warnings
       # The `kernels` bin checks each of its own SIMD variants (the bench's copies, not pg_cubelet's
       # files) against its scalar one before timing it: run it quick so those checks run. AVX-512
       # ones only on a runner with AVX-512 (a warning says when not); the timings are not looked
       # at (issue #27). Built at the default target, as the clippy step above.
-      - if: matrix.arch == 'x86_64'
+      - if: matrix.arch == 'amd64'
         timeout-minutes: 10
         run: cargo run --release --manifest-path bench/vector/kernels/Cargo.toml --locked --bin kernels -- --quick
       # The `unorm8` bin includes pg_cubelet's f8unit kernels: without --quick it checks the AVX2 encode
       # against the scalar one on all 2^32 `f32` bit patterns. The grep fails the step if the scalar
       # loop was dispatched instead, or patterns were skipped.
-      - if: matrix.arch == 'x86_64'
+      - if: matrix.arch == 'amd64'
         timeout-minutes: 10
         shell: bash
         run: |
           cargo run --release --manifest-path bench/vector/kernels/Cargo.toml --locked --bin unorm8 | tee "$RUNNER_TEMP/unorm8.md"
           grep -q 'dispatched path: AVX2 + FMA\. .* bit patterns (all)' "$RUNNER_TEMP/unorm8.md"
-      - if: matrix.arch != 'x86_64'
+      - if: matrix.arch != 'amd64'
         run: cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bin unorm8 --bin halfvec_read --bin distance --bin kmeans --bin block_scan --bin and_popcount -- -D warnings
 
       # pg_cubelet/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
       # libpg_query 18.1.0 (built from its release tarball, checked against its sha256), which
       # scripts/sql-format.py loads.
       - name: Install libpg_query
-        if: matrix.pg == 19 && matrix.arch == 'x86_64'
+        if: matrix.pg == 19 && matrix.arch == 'amd64'
         run: |
           curl -fsSL -o "$RUNNER_TEMP/libpg_query.tar.gz" https://github.com/pganalyze/libpg_query/archive/refs/tags/18.1.0.tar.gz
           echo "2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d  $RUNNER_TEMP/libpg_query.tar.gz" | sha256sum -c -
@@ -132,7 +132,7 @@ jobs:
           make install prefix="$RUNNER_TEMP/libpg_query"
           echo "LIBPG_QUERY=$RUNNER_TEMP/libpg_query" >> "$GITHUB_ENV"
       - name: Schema snapshot is current
-        if: matrix.pg == 19 && matrix.arch == 'x86_64'
+        if: matrix.pg == 19 && matrix.arch == 'amd64'
         env:
           CARGO_PGRX_SCHEMA_FLAGS: --profile ci-test
         run: ./scripts/schema-snapshot.sh --check pg19
@@ -141,14 +141,14 @@ jobs:
         working-directory: pg_cubelet
         run: cargo pgrx test pg${{ matrix.pg }} --profile ci-test
 
-      # The #[ignore]d dblink tests commit into the shared test database, so they run alone, after the suite.
+      # The #[ignore]d dblink test commits into the shared test database, so it runs alone, after the suite.
       # The grep fails the step if the flags stop reaching libtest (the suite would run instead).
       - name: cargo pgrx test (dblink)
         working-directory: pg_cubelet
         shell: bash
         run: |
           cargo pgrx test pg${{ matrix.pg }} --profile ci-test -- --ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/dblink.log"
-          grep -q 'test result: ok\. 2 passed' "$RUNNER_TEMP/dblink.log"
+          grep -q 'test result: ok\. 1 passed' "$RUNNER_TEMP/dblink.log"
 
   # Builds the Dockerfile for Postgres 19 and smoke-tests the image (scripts/docker-smoke.sh).
   docker-pg19:
@@ -171,7 +171,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, arm64]
+        arch: [amd64, arm64]
     defaults:
       run:
         shell: bash

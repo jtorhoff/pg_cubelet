@@ -34,10 +34,9 @@ pub(crate) mod domain {
     /// (`calibrate.rs`): not on-disk format, they decide which
     /// rows stand in for queries. ASCII "CALIBRAT".
     pub(crate) const CALIBRATION: u64 = 0x4341_4C49_4252_4154;
-    /// The order a rounded build tries its sample rows in, so dead
-    /// ones are replaced uniformly (`calibrate.rs`). ASCII
-    /// "REDRAWS_".
-    pub(crate) const REDRAWS: u64 = 0x5245_4452_4157_535F;
+    /// Which blocks a build's count reads when it does not read
+    /// them all (`source.rs`). ASCII "BLOCKS__".
+    pub(crate) const BLOCKS: u64 = 0x424C_4F43_4B53_5F5F;
 }
 
 /// A SplitMix64 generator, seeded once and then advanced via
@@ -154,6 +153,7 @@ mod tests {
             draws(domain::ROTATION),
             draws(domain::ROUNDING),
             draws(domain::CALIBRATION),
+            draws(domain::BLOCKS),
         ];
         for i in 0..all.len() {
             for j in i + 1..all.len() {

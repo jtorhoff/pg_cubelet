@@ -291,9 +291,9 @@ fn create_index_names_the_install_when_a_halfvec_opclass_is_missing()
     assert_sql_hint(&error, "cubelet._install_opclasses()");
 }
 
-/// A build holds a halfvec column's rows as halves, in memory and
-/// spilled, and loses nothing: past block 0 (which names the heap
-/// column) its pages are a vector index's on the same values.
+/// A build of a halfvec column, held or streamed, loses nothing:
+/// past block 0 (which names the heap column) its pages are a vector
+/// index's on the same values.
 #[pg_test]
 fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
     install_am_opclasses();
@@ -302,20 +302,15 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
     halfvec_table(table, dim, 3_000);
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
-    // `emit_log_hook` sees only what passes `log_min_messages`.
-    Spi::run("SET log_min_messages = debug1")
-        .expect("set log_min_messages");
     let index = format!("{table}_idx");
-    let pages = |columns: &str, limit: Option<u64>| {
-        crate::engine::build::TEST_BUDGET_LIMIT.set(limit);
-        let (_, messages) = capture_level(pg_sys::DEBUG1, || {
-            Spi::run(&format!(
-                "CREATE INDEX {index} ON {table} USING cubelet \
-                 ({columns}) WITH (small_n_threshold = 100, seed = 3)"
-            ))
-            .expect("create index");
-        });
-        crate::engine::build::TEST_BUDGET_LIMIT.set(None);
+    let pages = |columns: &str, never_hold: bool| {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        Spi::run(&format!(
+            "CREATE INDEX {index} ON {table} USING cubelet \
+             ({columns}) WITH (small_n_threshold = 100, seed = 3)"
+        ))
+        .expect("create index");
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
         // Past the 24-byte page header: `pd_lsn` and `pd_checksum`
         // differ between builds.
         let digest = Spi::get_one::<String>(&format!(
@@ -330,91 +325,19 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
         .expect("digest query")
         .expect("digest not NULL");
         Spi::run(&format!("DROP INDEX {index}")).expect("drop index");
-        let spilled = messages
-            .iter()
-            .any(|m| m.contains("vectors to a temporary file"));
-        (digest, spilled)
+        digest
     };
-    let half_row = crate::engine::build::held_bytes_per_row(dim, 2);
     for metric in ["l2", "cosine", "ip"] {
         let full =
-            pages(&format!("embedding vector_{metric}_ops"), None);
-        let held = pages(&format!("h halfvec_{metric}_ops"), None);
-        let spilled = pages(
-            &format!("h halfvec_{metric}_ops, tenant"),
-            Some(500 * half_row),
-        );
+            pages(&format!("embedding vector_{metric}_ops"), false);
+        let held = pages(&format!("h halfvec_{metric}_ops"), false);
+        let streamed =
+            pages(&format!("h halfvec_{metric}_ops, tenant"), true);
         let filtered = pages(
             &format!("embedding vector_{metric}_ops, tenant"),
-            None,
+            false,
         );
-        assert_eq!(held, (full.0.clone(), false), "{metric}");
-        assert_eq!(spilled, (filtered.0, true), "{metric}");
+        assert_eq!(held, full, "{metric}");
+        assert_eq!(streamed, filtered, "{metric}");
     }
-    Spi::run("RESET log_min_messages")
-        .expect("reset log_min_messages");
-}
-
-/// A `halfvec` build held in memory copies its k-means sample out,
-/// and the copy counts against the budget.
-#[pg_test]
-fn a_halfvec_build_counts_its_k_means_sample() {
-    install_am_opclasses();
-    let table = "halfvec_sample";
-    let dim = 24;
-    let n = 3_000;
-    halfvec_table(table, dim, n);
-    // Fits the rows as halves, not the sample on top.
-    let half_row = crate::engine::build::held_bytes_per_row(dim, 2);
-    crate::engine::build::TEST_BUDGET_LIMIT
-        .set(Some(n as u64 * half_row + 1_000));
-    let (_, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (h halfvec_l2_ops) WITH (small_n_threshold = 100)"
-        ))
-        .expect("create index");
-    });
-    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-    let over: Vec<&str> = reports
-        .iter()
-        .map(|r| r.message.as_str())
-        .filter(|m| m.contains("passed its memory budget"))
-        .collect();
-    assert_eq!(over.len(), 1, "{over:?}");
-    assert!(
-        over[0].contains(&format!(
-            "copying its k-means sample of {n} of its {n} rows"
-        )),
-        "{over:?}"
-    );
-}
-
-/// The copy is of halves: a budget with room for the rows and their
-/// sample at 2 bytes a component is not passed.
-#[pg_test]
-fn a_halfvec_build_holds_its_k_means_sample_as_halves() {
-    install_am_opclasses();
-    let table = "halfvec_sample_halves";
-    let dim = 24;
-    let n = 3_000;
-    halfvec_table(table, dim, n);
-    let half_row = crate::engine::build::held_bytes_per_row(dim, 2);
-    let sample = (n * dim * 2) as u64;
-    crate::engine::build::TEST_BUDGET_LIMIT
-        .set(Some(n as u64 * half_row + sample + 1_000));
-    let (_, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (h halfvec_l2_ops) WITH (small_n_threshold = 100)"
-        ))
-        .expect("create index");
-    });
-    crate::engine::build::TEST_BUDGET_LIMIT.set(None);
-    let over: Vec<&str> = reports
-        .iter()
-        .map(|r| r.message.as_str())
-        .filter(|m| m.contains("passed its memory budget"))
-        .collect();
-    assert!(over.is_empty(), "{over:?}");
 }

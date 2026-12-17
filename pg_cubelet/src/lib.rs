@@ -47,9 +47,10 @@ mod cubelet {
     /// fix. Covers the library/catalog version,
     /// `shared_preload_libraries`, pgvector and the access
     /// method's operator classes, indexes this build cannot serve or
-    /// dead rows left uncalibrated, the CPU paths, the background
-    /// worker and parked maintenance schedules. Runs as the caller;
-    /// what the role cannot see is a `warn`, not a `fail`.
+    /// that too few live rows left uncalibrated, the CPU paths, the
+    /// background worker and parked maintenance schedules. Runs as
+    /// the caller; what the role cannot see is a `warn`, not a
+    /// `fail`.
     #[pg_extern]
     fn doctor() -> TableIterator<
         'static,
@@ -255,14 +256,13 @@ mod cubelet {
     /// `rows` of the table, `table` (`queries_count` rows of
     /// `calibration_queries`) or `fallback` (`calibration_queries`
     /// was set but unreadable, rows were used); `NULL` when nothing
-    /// was measured. `build_precision`: what the build held its rows
-    /// as (`f32`, `f16` or `f8unit`), `NULL` for an index built
-    /// before the option. `calib_fallback`: what dead rows cost the
-    /// calibration of a rounded build (`f8unit`, or `f16` on a
-    /// `vector` column), `too_few_live` (not
-    /// calibrated) or `dead_rows` (left out), else `NULL`. Needs
-    /// `SELECT` on the table. Errors if
-    /// `index` is not a pg_cubelet index.
+    /// was measured. `build_precision`: what the build held its
+    /// k-means sample as (`f32`, `f16` or `f8unit`), `NULL` for an
+    /// index built before the option. `calib_fallback`:
+    /// `too_few_live` when a clustered build of 500 rows or more
+    /// found fewer than 500 live, or fewer than 50 sample rows still
+    /// live, and did not calibrate, else `NULL`. Needs `SELECT` on
+    /// the table. Errors if `index` is not a pg_cubelet index.
     #[pg_extern(stable)]
     #[allow(clippy::type_complexity)]
     fn index_calibration(

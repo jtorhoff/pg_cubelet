@@ -323,7 +323,7 @@ pub(crate) fn init() {
           half the cores; 0 = fully serial, for determinism \
           cross-checks; all values, including auto's resolved count, \
           produce byte-identical index pages for the same (seed, \
-          data)).",
+          data, maintenance_work_mem)).",
         c"",
         &BUILD_PARALLELISM,
         -1,

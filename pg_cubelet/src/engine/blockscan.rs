@@ -190,6 +190,45 @@ fn any_admitted(
         != 0
 }
 
+/// Every record's key on `page`, in record order, into `out`: the
+/// estimates [`scan_page`] scores (no filter, nothing dropped), for
+/// the build's calibration.
+pub(crate) fn page_keys(
+    page: &ListPage<'_>,
+    scoring: &Scoring<'_>,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    let mut acc = [0u32; 64];
+    let mut scalars = BlockScalars::new();
+    let mut scores = BlockScores::new();
+    for b in 0..page.n_blocks() {
+        let live = page.block_live(b);
+        scoring.kernel.acc_block(
+            &scoring.prep.lut,
+            page.block_rows(b),
+            page.lanes(),
+            &mut acc,
+        );
+        page.block_scalars(b, &mut scalars);
+        let input = BlockInput {
+            acc: &acc[..live],
+            pb: &scalars.pb[..live],
+            dot: &scalars.dot[..live],
+            rnorm: &scalars.rnorm[..live],
+            rc: &scalars.rc[..live],
+        };
+        rabitq::score_block_keys(
+            scoring.metric,
+            scoring.prep,
+            scoring.dp,
+            &input,
+            &mut scores,
+        );
+        out.extend_from_slice(&scores.est[..live]);
+    }
+}
+
 /// Scores every block of `page` and admits what `buf` takes. `filter`
 /// is the pushed key as an inclusive range of stored filter values (a
 /// NULL never matches); only a filtered index's pages have values to
