@@ -113,6 +113,7 @@ impl Sample {
             Held::FP32 => Values::FP32(vec![0.0; n]),
             Held::FP16 => Values::FP16(vec![FP16::default(); n]),
         };
+
         Sample { dim, values }
     }
 
@@ -123,6 +124,7 @@ impl Sample {
         vector: &[f32],
     ) {
         let at = place * self.dim..(place + 1) * self.dim;
+
         match &mut self.values {
             Values::FP32(v) => FP32::from_f32s(vector, &mut v[at]),
             Values::FP16(v) => FP16::from_f32s(vector, &mut v[at]),
@@ -153,6 +155,7 @@ impl Sample {
             values.truncate(to * dim);
         }
         let dim = self.dim;
+
         match &mut self.values {
             Values::FP32(v) => retain_rows(v, dim, keep),
             Values::FP16(v) => retain_rows(v, dim, keep),
@@ -164,6 +167,7 @@ impl Sample {
             Values::FP32(v) => v.len(),
             Values::FP16(v) => v.len(),
         };
+
         n / self.dim.max(1)
     }
 }
@@ -179,6 +183,7 @@ impl kmeans::Sample for Sample {
         buf: &'a mut [f32],
     ) -> &'a [f32] {
         let at = i * self.dim..(i + 1) * self.dim;
+
         match &self.values {
             Values::FP32(v) => &v[at],
             Values::FP16(v) => {
@@ -210,6 +215,7 @@ mod tests {
             sample.set(i, row);
         }
         let rows: Vec<&[f32]> = values.chunks_exact(dim).collect();
+
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for parallelism in [0, 4] {
                 let rng = || draw_sample(n, MAX_SAMPLE_SIZE, 11).1;
@@ -261,6 +267,7 @@ mod tests {
     #[test]
     fn retain_keeps_the_rows_in_order() {
         let row = |i: usize| [1.0 - i as f32 / 4.0, 0.5];
+
         for held in [Held::FP32, Held::FP16] {
             let mut s = Sample::zeroed(held, 2, 5);
             for i in 0..5 {

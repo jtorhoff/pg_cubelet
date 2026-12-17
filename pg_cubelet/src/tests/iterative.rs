@@ -479,6 +479,7 @@ fn am_iterative_scan_rescan_starts_fresh() {
         "#
     ));
     assert_eq!(rows.len(), 3);
+
     for (id, ids) in rows {
         let fresh = ranked_rows(
             table,
@@ -717,6 +718,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
     let exact =
         ranked_rows(table, "tenant = 3", &vectors[3], 100, true);
     assert_eq!(exact.len(), 30);
+
     for mode in ["off", "auto", "relaxed_order", "strict_order"] {
         set_iterative_scan(mode);
         let rows =

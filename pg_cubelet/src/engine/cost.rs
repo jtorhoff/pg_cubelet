@@ -106,6 +106,7 @@ pub(crate) fn rescore_pool(
 fn records_per_page(inputs: &CostInputs) -> f64 {
     let code_bytes = inputs.code_bits as usize / 8;
     let usable = inputs.usable_page_bytes as usize;
+
     Geometry::within(code_bytes, inputs.has_filter, usable)
         .capacity
         .max(1) as f64
@@ -123,6 +124,7 @@ pub(crate) fn estimate(
         let seq_equivalent = inputs.heap_pages * costs.seq_page
             + inputs.rows * (costs.cpu_operator + costs.cpu_tuple);
         let total = FLAT_OVERHEAD_MULT * seq_equivalent;
+
         // The whole candidate set is computed before the first tuple
         // returns (top-k over the full heap), so startup ≈ total.
         return (total, total, 0.0);
@@ -158,6 +160,7 @@ pub(crate) fn estimate(
             * costs.random_page
         + pool * (costs.cpu_operator + costs.cpu_tuple);
     let total = startup + pool * costs.cpu_index_tuple;
+
     (startup, total, dir_pages + probed_list_pages)
 }
 
@@ -192,6 +195,7 @@ pub(crate) fn plan(
         }) => ((fraction * rows).ceil() as u32, meta.n_lists),
         _ => super::scan::planned_pool_and_nprobe(meta, pushed_key),
     };
+
     Plan {
         rows,
         pool,
@@ -233,6 +237,7 @@ pub(crate) fn inputs(
     let Plan {
         rows, pool, nprobe, ..
     } = *plan;
+
     CostInputs {
         rows,
         heap_pages,
@@ -397,6 +402,7 @@ mod tests {
         pool: u32,
     ) -> CostInputs {
         let pooled = rescore_pool(pool, 1_000_000.0);
+
         CostInputs {
             rows: 1_000_000.0,
             heap_pages: 7_600.0,

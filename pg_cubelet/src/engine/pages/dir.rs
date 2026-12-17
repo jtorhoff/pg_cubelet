@@ -34,6 +34,7 @@ impl<'a> DirPage<'a> {
                  {capacity}"
             ));
         }
+
         Ok(DirPage {
             next_block: read_u32(buf, 0),
             n_entries,

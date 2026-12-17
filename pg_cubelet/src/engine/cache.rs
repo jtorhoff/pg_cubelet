@@ -66,6 +66,7 @@ impl Directory {
         directory.norms.try_reserve_exact(n)?;
         directory.heads.try_reserve_exact(n)?;
         directory.rotated.try_reserve_exact(n * padded)?;
+
         Ok(directory)
     }
 
@@ -159,6 +160,7 @@ impl Directory {
             }
         }
         ranked.sort_by(|a, b| nan_last(a.1, b.1));
+
         ranked
     }
 }
@@ -203,6 +205,7 @@ fn live(
 
 pub(crate) fn meta(index: Index) -> Option<MetaPage> {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
+
     with_cache(|cache| live(cache, oid, relfilenode).map(|e| e.meta))
 }
 
@@ -227,6 +230,7 @@ pub(crate) fn put_meta(
 
 pub(crate) fn directory(index: Index) -> Option<Rc<Directory>> {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
+
     with_cache(|cache| {
         live(cache, oid, relfilenode)
             .and_then(|entry| entry.directory.clone())
@@ -286,6 +290,7 @@ unsafe extern "C-unwind" fn evict(
             }
             Err(_) => false,
         });
+
     if evicted == Ok(false) {
         let _ = FLUSH.try_with(|flush| flush.set(true));
     }
@@ -322,6 +327,7 @@ mod tests {
             };
             directory.push(c.iter().copied(), head, |_, _| ());
         }
+
         directory
     }
 
@@ -344,6 +350,7 @@ mod tests {
     fn ranked_orders_the_live_lists_by_exact_distance() {
         let query: Vec<f32> =
             (0..19).map(|j| (j as f32 * 0.7).sin()).collect();
+
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for n in 1..=13 {
                 let centroids = centroids(n);
@@ -423,6 +430,7 @@ mod tests {
         let centroids: Vec<Vec<f32>> = (0..101)
             .map(|i| vec![1.0, (i % 3) as f32, 0.5])
             .collect();
+
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let got = directory(&centroids, &[])
                 .ranked(metric, &[1.0, 0.0, 0.0]);

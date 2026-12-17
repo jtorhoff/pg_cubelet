@@ -138,6 +138,7 @@ impl Stats {
         if self.queries == 0 {
             return 0.0;
         }
+
         self.sum as f64 / (TOP_K as f64 * f64::from(self.queries))
     }
 
@@ -151,6 +152,7 @@ impl Stats {
         let variance = spread as f64
             / (n * (n - 1)) as f64
             / (TOP_K * TOP_K) as f64;
+
         (variance / n as f64).sqrt()
     }
 
@@ -163,6 +165,7 @@ impl Stats {
 
 pub(crate) fn sample_size(rows: usize) -> usize {
     let by_rows = rows / SAMPLE_ROW_DIVISOR;
+
     MAX_SAMPLES
         .min(by_rows)
         .min(budget_samples(rows))
@@ -213,6 +216,7 @@ pub(crate) fn nprobe_levels(n_lists: usize) -> Vec<u32> {
         .map(|n| n as u32)
         .collect();
     levels.push(n_lists as u32);
+
     levels
 }
 
@@ -308,6 +312,7 @@ pub(crate) fn search(
         level,
         ..
     } = seen[at];
+
     Chosen {
         nprobe,
         pool,
@@ -353,6 +358,7 @@ pub(crate) fn refine(
             lo = mid;
         }
     }
+
     Refined {
         nprobe: hi,
         stats,
@@ -428,6 +434,7 @@ impl Nearest {
             .map(|&(_, tid, list)| Neighbour { tid, list })
             .collect();
         rows.sort_unstable_by_key(|n| n.tid);
+
         rows
     }
 }
@@ -533,6 +540,7 @@ impl<'a> ExactPass<'a> {
                     .collect()
             })
         };
+
         for part in &parts {
             for (all, one) in self.total.iter_mut().zip(part) {
                 all.merge(one);
@@ -613,6 +621,7 @@ fn places_at_once(
 ) -> usize {
     let place =
         queries * size_of::<Pair>() + neighbours * size_of::<u32>();
+
     (bytes / place.max(1)).max(1)
 }
 
@@ -725,6 +734,7 @@ impl QueryState {
         };
         let at = position - self.span;
         let row = &mut self.before[at * t..(at + 1) * t];
+
         for (i, &key) in keys.iter().enumerate() {
             let c = (key, page.tid(i));
             if order(c, last).is_gt() || Some(c.1) == self.leave_out {
@@ -795,6 +805,7 @@ impl QueryState {
                     && self.reach[j * pools + k] as usize >= probed
             })
             .count();
+
         found.min(TOP_K) as u8
     }
 }
@@ -936,6 +947,7 @@ impl<'a> Sweep<'a> {
         for state in &mut sweep.states {
             state.settle(built.pages);
         }
+
         sweep
     }
 
@@ -957,6 +969,7 @@ impl<'a> Sweep<'a> {
         };
         let to = nprobe.min(first.ranked.len());
         let mut at = first.scanned;
+
         while at < to {
             at = at.saturating_add(step).min(to);
             self.scan_span(at);
@@ -987,6 +1000,7 @@ impl<'a> Sweep<'a> {
         self.rounds(&pairs, &|s, _, p, page, keys| {
             s.count(p, page, keys);
         });
+
         for (state, (_, to)) in self.states.iter_mut().zip(spans) {
             state.accumulate(to);
             state.scanned = to;
@@ -1001,6 +1015,7 @@ impl<'a> Sweep<'a> {
         pools: &[u32],
     ) -> Vec<Stats> {
         self.scan_to(nprobe);
+
         pools
             .iter()
             .map(|&pool| {
@@ -1040,6 +1055,7 @@ impl<'a> Sweep<'a> {
                 }
             }
         }
+
         if !round.is_empty() {
             self.score(pairs, &round, &bytes, visit);
         }
@@ -1118,6 +1134,7 @@ impl<'a> Sweep<'a> {
                 }
             }
         };
+
         if self.workers <= 1 || self.states.len() <= 1 {
             work(0, &mut self.states);
         } else {
@@ -1192,6 +1209,7 @@ pub(crate) fn calibrate(
         chosen.stats = refined.stats;
         refine_probes = refined.evaluations;
     }
+
     Outcome {
         nprobe: chosen.nprobe,
         pool: chosen.pool,

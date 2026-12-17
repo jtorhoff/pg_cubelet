@@ -122,6 +122,7 @@ pub(crate) fn normalise_into(
 ) {
     let norm = l2_norm(v);
     out.clear();
+
     if norm > 0.0 && norm.is_finite() {
         out.extend(v.iter().map(|x| x / norm));
     } else {
@@ -221,6 +222,7 @@ mod tests {
         n: usize,
     ) -> Vec<f32> {
         let mut x = seed;
+
         (0..n)
             .map(|_| {
                 x = x
@@ -238,6 +240,7 @@ mod tests {
     ) -> f64 {
         let dot: f64 =
             a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+
         match metric {
             Metric::L2 => a
                 .iter()

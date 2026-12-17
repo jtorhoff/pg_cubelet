@@ -346,6 +346,7 @@ unsafe fn skip_offline(
     metapage::warn_old_format(index, stored);
     // SAFETY: the caller's.
     unsafe { (*stats).estimated_count = true };
+
     stats
 }
 

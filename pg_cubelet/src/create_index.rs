@@ -49,6 +49,7 @@ fn require_filter_column(
             .hint(format!("\\d {table_ident} lists its columns"))
             .raise()
         });
+
     if FilterKind::from_typname(&column_type).is_none() {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
@@ -80,6 +81,7 @@ fn default_pg_index_name(
         end -= 1;
     }
     raw.truncate(end);
+
     raw
 }
 

@@ -98,6 +98,7 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     ));
     rows.push(maintenance_check(&schedules, auto_maintain));
     rows.push(cpu_paths_check(&CpuPaths::read()));
+
     rows
 }
 
@@ -281,6 +282,7 @@ impl Needs {
         let distance = distance::Kernel::Avx2.needs();
         #[cfg(not(target_arch = "x86_64"))]
         let distance: &[&str] = &[];
+
         Needs {
             scan: kernel::needs(kernel::Isa::Avx2),
             distance,
@@ -296,6 +298,7 @@ impl Needs {
             .iter()
             .map(|k| k.needs())
             .chain([kernel::needs(kernel::Isa::Avx512)]);
+
         [self.scan, self.distance, self.tile, self.halves]
             .into_iter()
             .chain(wider)
@@ -367,6 +370,7 @@ impl CpuPaths {
         } else {
             Chosen::Nothing
         };
+
         Self { paths, chosen }
     }
 }
@@ -392,6 +396,7 @@ fn runtime(
             .map(Feature::name)
             .collect()
     };
+
     Chosen::Runtime {
         assumed: named(&|f| assumed(f)),
         at_runtime: named(&|f| checked.contains(&f) && !assumed(f)),
@@ -536,6 +541,7 @@ fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
         return ok("cpu_paths", detail);
     }
     debug_assert!(!hints.is_empty(), "a warn names its next step");
+
     row(
         "cpu_paths",
         "warn",
@@ -650,6 +656,7 @@ fn expected_opclasses() -> Vec<&'static str> {
     {
         expected.extend(HALFVEC_OPCLASSES);
     }
+
     expected
 }
 
@@ -682,6 +689,7 @@ fn missing_opclasses(expected: &[&str]) -> Vec<String> {
             })
             .unwrap_or_default()
     });
+
     expected
         .iter()
         .filter(|name| !present.iter().any(|p| p == *name))
@@ -719,6 +727,7 @@ fn opclass_check(
              runs cubelet._install_opclasses())",
         );
     }
+
     fail(
         "operator_classes",
         detail,
@@ -844,6 +853,7 @@ impl Indexes {
                 indexes.calibration_unseen.push(name)
             }
         }
+
         indexes
     }
 }
@@ -871,6 +881,7 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
             ));
             hint.push("REINDEX INDEX each unreadable one");
         }
+
         return fail(
             "index_format",
             detail.join("; "),
@@ -888,6 +899,7 @@ fn index_format_check(indexes: &Indexes) -> DoctorRow {
              holding them finishes",
         );
     }
+
     ok(
         "index_format",
         format!(
@@ -929,6 +941,7 @@ fn calibration_check(indexes: &Indexes) -> DoctorRow {
             "no index was left uncalibrated for too few live rows",
         );
     }
+
     warn("calibration", detail.join("; "), &hint.join("; "))
 }
 
@@ -962,6 +975,7 @@ fn worker_check(
              (runbook: NO WORKER)",
         )
     };
+
     if wants_worker {
         warn(
             "worker",
@@ -1038,6 +1052,7 @@ impl Schedules {
                 })
                 .unwrap_or_default()
         });
+
         Schedules { count, parked }
     }
 }
@@ -1071,6 +1086,7 @@ fn maintenance_check(
     } else {
         "off"
     };
+
     ok(
         "maintenance",
         format!(
@@ -1135,6 +1151,7 @@ mod tests {
     fn how(chosen: Chosen) -> Vec<String> {
         let row = cpu_paths_check(&CpuPaths { chosen, ..x86(ALL) });
         assert_eq!(status_of(&row), "ok", "{row:?}");
+
         parts(&row)[WHATS.len()..]
             .iter()
             .map(|p| p.to_string())

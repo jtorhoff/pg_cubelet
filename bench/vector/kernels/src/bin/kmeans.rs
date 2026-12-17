@@ -38,6 +38,7 @@ impl Rng {
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+
         z ^ (z >> 31)
     }
 
@@ -70,6 +71,7 @@ fn mixture(
         let middle = &middles[c * dim..][..dim];
         out.extend(middle.iter().map(|&m| m + 0.5 * rng.normal()));
     }
+
     out
 }
 
@@ -98,6 +100,7 @@ fn assign_all(
             });
         }
     });
+
     out
 }
 
@@ -115,6 +118,7 @@ fn objective(
             f64::from(d) * f64::from(d)
         })
         .sum();
+
     total / rows.len() as f64
 }
 
@@ -132,6 +136,7 @@ fn time<T>(
         last = Some(out);
     }
     samples.sort_by(f64::total_cmp);
+
     (samples[trials / 2], last.expect("at least one trial"))
 }
 
@@ -193,6 +198,7 @@ fn main() {
          objective | agree |"
     );
     println!("|---|---|---|---|---|---|---|");
+
     for metric in [Metric::L2, Metric::Cosine] {
         for &n_lists in &lists {
             for &t in &threads {

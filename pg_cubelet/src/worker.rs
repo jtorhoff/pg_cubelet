@@ -264,6 +264,7 @@ fn discover_databases(
     }
     let found = scan_all_databases();
     cache.record(!found.is_empty());
+
     found
 }
 
@@ -342,6 +343,7 @@ pub(crate) fn try_take_singleton_lock() -> bool {
     if worker_lock_held() {
         return false;
     }
+
     Spi::get_one_with_args::<bool>(
         "SELECT pg_catalog.pg_try_advisory_lock($1, $2::INTEGER)",
         &[
@@ -404,12 +406,14 @@ impl VersionGuard {
     ) -> Verdict {
         let Some(installed) = skew(compiled, installed) else {
             self.idle_on = None;
+
             return Verdict::Run;
         };
         if self.idle_on.as_deref() == Some(installed) {
             return Verdict::Skip(None);
         }
         self.idle_on = Some(installed.to_string());
+
         Verdict::Skip(Some(format!(
             "pg_cubelet worker {compiled} idle: extension is \
              {installed} — restart Postgres to load the new worker"
@@ -425,6 +429,7 @@ pub(crate) fn guarded<T>(
     work: impl FnOnce() -> T,
 ) -> Option<T> {
     let installed = catalog::extension_version("pg_cubelet");
+
     match guard.decide(compiled, installed.as_deref()) {
         Verdict::Run => Some(work()),
         Verdict::Skip(announce) => {
@@ -441,6 +446,7 @@ pub(crate) fn worker_version() -> (String, Option<String>, bool) {
     let compiled = env!("CARGO_PKG_VERSION");
     let installed = catalog::extension_version("pg_cubelet");
     let idle = skew(compiled, installed.as_deref()).is_some();
+
     (compiled.to_string(), installed, idle)
 }
 
@@ -509,6 +515,7 @@ impl Launcher {
     fn tick(&mut self) {
         self.reap_dead();
         let naptime = naptime();
+
         for dboid in discover_databases(&mut self.discovery, naptime)
         {
             if self.workers.contains_key(&dboid) {
@@ -560,6 +567,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     // Held while enabled: `cubelet.doctor()` reads it as "maintenance
     // will run" (worker locks come and go with idle exits).
     let mut holds_liveness_lock = false;
+
     loop {
         if worker_enabled() {
             if !holds_liveness_lock {
@@ -626,6 +634,7 @@ fn pause(duration: Duration) -> bool {
     if BackgroundWorker::sighup_received() {
         crate::pg::reload_config();
     }
+
     true
 }
 
@@ -665,6 +674,7 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
         ))?
     };
     crate::maintain::drop_dead_copies();
+
     Some(reindexed)
 }
 
@@ -703,6 +713,7 @@ fn interruptible_round(
     BackgroundWorker::attach_signal_handlers(
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
+
     ControlFlow::Continue(reindexed)
 }
 
@@ -728,6 +739,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     let mut version_guard = VersionGuard::new();
     let mut idle_rounds = 0u32;
     let mut round_num: u64 = 0;
+
     loop {
         // Every round: a disabled worker or a dropped extension must
         // not wait for the idle exit.
@@ -786,6 +798,7 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
     BackgroundWorker::transaction(pin_search_path);
+
     match interruptible_round(&mut VersionGuard::new()) {
         ControlFlow::Continue(Some(_)) => {}
         ControlFlow::Continue(None) => warning!(

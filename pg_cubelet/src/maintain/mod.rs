@@ -107,6 +107,7 @@ pub(super) fn require_native_index(
     let open = open_native(idx, func);
     let meta = metapage::read_or_older_tag(open.index());
     warn_if_offline(open.index(), &meta, func);
+
     (open, meta)
 }
 
@@ -127,6 +128,7 @@ pub(super) fn warn_if_offline(
         Ok(meta) => meta.stored(),
         Err(older) => older.stored(),
     };
+
     if stored.is_older()
         && WARNED.with_borrow_mut(|w| {
             w.insert((index.oid().to_u32(), site))
@@ -149,6 +151,7 @@ fn drift_from_counts(
     } else {
         inserted as f64 / total as f64
     };
+
     Drift::Counted {
         inserted,
         total,
@@ -192,6 +195,7 @@ pub(super) fn compute_drift(
         return Drift::OlderTag;
     };
     let inserted = metapage::read_inserted_count_fresh(index);
+
     drift_from_counts(meta.total_vectors, inserted)
 }
 

@@ -56,6 +56,7 @@ impl Rng {
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+
         z ^ (z >> 31)
     }
 
@@ -80,6 +81,7 @@ struct Cfg {
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
     v[v.len() / 2]
 }
 
@@ -117,6 +119,7 @@ fn measure(
         })
         .collect();
     black_box(sink);
+
     median(samples)
 }
 
@@ -159,6 +162,7 @@ fn cpu_model() -> String {
         .map(|o| {
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         });
+
     linux.or(mac).unwrap_or_else(|| "unknown".into())
 }
 
@@ -211,6 +215,7 @@ fn kernel_rows(
         sizes[0]
     );
     println!("|---|---|---|---|---|");
+
     for (isa, name) in paths() {
         let kernel = Kernel::new(isa).expect("a supported path");
         let mut cells = Vec::new();
@@ -280,6 +285,7 @@ impl Aligned {
             chunk.copy_from_slice(&word[..chunk.len()]);
         }
         let skip = (64 - buf.as_ptr() as usize % 64) % 64 + shift;
+
         Aligned { buf, skip, len }
     }
 
@@ -296,6 +302,7 @@ fn block_lut(
 ) -> Vec<u8> {
     let levels: Vec<u8> =
         (0..d).map(|_| (rng.next() % 16) as u8).collect();
+
     levels
         .as_chunks::<4>()
         .0
@@ -333,6 +340,7 @@ fn block_rows(
          Record-major is the pair of calls the estimator makes per \
          code.\n"
     );
+
     for (d, lanes) in
         [(768usize, 64usize), (1536, 32), (256, 32), (768, 16)]
     {
@@ -462,6 +470,7 @@ fn estimate_rows(
     );
     println!("| path | est and err | with `key` and `lo` (L2) |");
     println!("|---|---|---|");
+
     for (isa, name) in paths() {
         let kernel = Kernel::new(isa).expect("a supported path");
         let est = measure(cfg, n, || {
@@ -520,6 +529,7 @@ fn prep_rows(
         ("IP, centred", Metric::Ip, &near),
         ("IP, uncentred", Metric::Ip, &far),
     ];
+
     for (name, metric, q) in forms {
         let ptq = rot.apply(q);
         let mut prep = QueryPrep::new(padded_dim(d));

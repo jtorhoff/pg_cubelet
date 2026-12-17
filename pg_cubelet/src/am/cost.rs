@@ -169,6 +169,7 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         &inputs,
         &crate::pg::planner_costs(),
     );
+
     Priced::Cost {
         startup,
         total,
@@ -193,6 +194,7 @@ pub(super) unsafe extern "C-unwind" fn amcostestimate(
     // SAFETY: Postgres hands `amcostestimate` its planner state.
     let planned = unsafe { PlannedPath::from_raw(root, path) };
     let priced = price(&planned);
+
     // SAFETY: Postgres hands `amcostestimate` its output pointers and
     // path.
     unsafe {
@@ -241,6 +243,7 @@ unsafe fn planned_key_value(
     let is_a = |node: *mut pg_sys::Node, tag| unsafe {
         pg_sys::Node::is_a_ptr(node, tag)
     };
+
     // SAFETY: the caller's: `path` is the planner's index path.
     unsafe {
         let mut value = None;
@@ -311,5 +314,6 @@ fn offline(
     if first {
         metapage::warn_old_format(index, stored)
     }
+
     Priced::Offline
 }

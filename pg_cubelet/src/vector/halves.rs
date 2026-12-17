@@ -43,6 +43,7 @@ pub(crate) fn halves_to_f32(
         0
     };
     let (halves, _) = bytes[2 * done..].as_chunks::<2>();
+
     for (x, &h) in out[done..].iter_mut().zip(halves) {
         *x = f16_to_f32(u16::from_ne_bytes(h));
     }
@@ -82,6 +83,7 @@ pub(crate) fn f32_to_halves(
     } else {
         0
     };
+
     for (h, &x) in out[done..].iter_mut().zip(&xs[done..]) {
         *h = f32_to_f16(x);
     }
@@ -154,6 +156,7 @@ fn cpu_agrees_with_scalar() -> bool {
     xs.truncate(xs.len() / 8 * 8);
     let mut back = vec![0u16; xs.len()];
     let to = cpu::to_halves(xs.as_chunks().0, back.as_chunks_mut().0);
+
     read && 8 * to == xs.len()
         && xs.iter().zip(&back).all(|(&x, &h)| h == f32_to_f16(x))
 }
@@ -193,6 +196,7 @@ mod cpu {
             }
             n += 1;
         }
+
         n
     }
 
@@ -212,6 +216,7 @@ mod cpu {
             }
             n += 1;
         }
+
         n
     }
 }
@@ -241,6 +246,7 @@ mod cpu {
         if !f16c() {
             return 0;
         }
+
         // SAFETY: both features detected.
         unsafe { from_halves_f16c(bytes, out) }
     }
@@ -252,6 +258,7 @@ mod cpu {
         if !f16c() {
             return 0;
         }
+
         // SAFETY: both features detected.
         unsafe { to_halves_f16c(xs, out) }
     }
@@ -274,6 +281,7 @@ mod cpu {
             }
             n += 1;
         }
+
         n
     }
 
@@ -297,6 +305,7 @@ mod cpu {
             }
             n += 1;
         }
+
         n
     }
 }
@@ -337,6 +346,7 @@ pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
     let exp = u32::from((h >> 10) & 0x1f);
     let frac = u32::from(h & 0x3ff);
+
     match exp {
         // Subnormal (or zero): `frac x 2^-24`, exact in an `f32`.
         0 => {
@@ -370,6 +380,7 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
         } else {
             0x200 | (frac >> 13) as u16
         };
+
         return sign | 0x7c00 | nan;
     }
     // The half's biased exponent.
@@ -402,6 +413,7 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
             )
         }
     };
+
     sign | h as u16
 }
 
@@ -432,6 +444,7 @@ mod tests {
         let mut out = vec![0f32; 1 << 16];
         halves_to_f32(all, &mut out);
         check(all, &out);
+
         for len in 0..=17 {
             let bytes = &all[2 * 0x3bf0..][..2 * len];
             let mut out = vec![0f32; len];
@@ -468,6 +481,7 @@ mod tests {
         let mut back = vec![FP16::default(); all.len()];
         f32_to_halves(&xs, &mut back);
         check(&all, &back);
+
         for len in 0..=17 {
             let mut back = vec![FP16::default(); len];
             f32_to_halves(&xs[0xbbf0..][..len], &mut back);
@@ -531,6 +545,7 @@ mod tests {
             target_arch = "aarch64",
             target_endian = "little"
         ));
+
         if neon || std::env::var_os("CI").is_some() {
             assert!(
                 cpu::path().is_some(),
@@ -567,6 +582,7 @@ mod tests {
             return;
         }
         assert_eq!(8 * steps, xs.len());
+
         for (&x, &h) in xs.iter().zip(&cpu) {
             let scalar = f32_to_f16(x);
             if x.is_nan() {

@@ -131,6 +131,7 @@ pub(crate) fn record_overhead(has_filter: bool) -> usize {
     } else {
         0
     };
+
     SCALARS_PER_RECORD * SCALAR_SIZE + PB_SIZE + TID_SIZE + filter
 }
 
@@ -160,6 +161,7 @@ fn capacity_with(
         }
         best = best.max(n);
     }
+
     best
 }
 
@@ -202,6 +204,7 @@ impl Geometry {
                  number of words that fits a page"
             ));
         }
+
         Ok(Geometry::new(code_bytes, has_filter))
     }
 
@@ -228,6 +231,7 @@ impl Geometry {
                 };
             }
         }
+
         best
     }
 
@@ -269,6 +273,7 @@ impl Geometry {
         } else {
             fvals_off
         };
+
         ListLayout {
             codes_off,
             rnorm_off,

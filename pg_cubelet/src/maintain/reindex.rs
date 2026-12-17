@@ -140,6 +140,7 @@ pub(crate) fn stale_native_indexes() -> Vec<QuotedName> {
             listed.push(name);
         }
     }
+
     listed
 }
 
@@ -183,6 +184,7 @@ pub(crate) fn rebuild_native_indexes(
             ),
         }
     };
+
     names
         .into_iter()
         .map(|name| {

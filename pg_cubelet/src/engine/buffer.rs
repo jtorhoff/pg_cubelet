@@ -74,6 +74,7 @@ impl<'rel> Index<'rel> {
     pub(crate) fn created_in_this_subxact(self) -> bool {
         // SAFETY: an open relation (`from_raw`).
         let created = unsafe { (*self.rel).rd_createSubid };
+
         // SAFETY: plain backend state.
         created == unsafe { pg_sys::GetCurrentSubTransactionId() }
     }
@@ -141,6 +142,7 @@ impl<'rel> Index<'rel> {
     pub(crate) fn table_rewritten_in_this_subxact(self) -> bool {
         // SAFETY: plain backend state.
         let now = unsafe { pg_sys::GetCurrentSubTransactionId() };
+
         self.with_table(|table| {
             // SAFETY: an open relation.
             unsafe { (*table).rd_newRelfilelocatorSubid == now }
@@ -180,6 +182,7 @@ impl<'rel> Index<'rel> {
                         == pg_sys::RELKIND_RELATION
                 }
             });
+
         copied.unwrap_or(own)
     }
 
@@ -199,6 +202,7 @@ impl<'rel> Index<'rel> {
             .into_iter()
             .position(|oid| oid == self.oid())?;
         let indexes = self.with_known_table(index_list);
+
         rel_name(*indexes.get(place)?)
     }
 
@@ -246,6 +250,7 @@ impl<'rel> Index<'rel> {
                 (schema, name)
             }
         });
+
         crate::errors::qualified(schema.as_deref(), &name)
     }
 
@@ -453,6 +458,7 @@ impl Drop for OpenIndex {
             // The abort closes it.
             return;
         }
+
         // SAFETY: opened by `open`.
         unsafe { pg_sys::relation_close(self.rel, self.lock) }
     }
@@ -505,6 +511,7 @@ impl PageBuf {
         lower: u16,
     ) {
         assert_eq!(self.lock, Lock::Exclusive);
+
         // SAFETY: a pinned buffer, locked exclusively.
         unsafe {
             (*self.page().cast::<pg_sys::PageHeaderData>())
@@ -537,6 +544,7 @@ impl PageBuf {
         let used =
             self.lower().saturating_sub(pages::CONTENTS_OFFSET);
         let contents = self.contents();
+
         &contents[..used.min(contents.len())]
     }
 
@@ -550,6 +558,7 @@ impl PageBuf {
                 &*self.page().cast::<pg_sys::PageHeaderData>();
             (header.pd_lower, header.pd_upper, header.pd_special)
         };
+
         (lower > upper
             || upper > special
             || u32::from(special) > pg_sys::BLCKSZ)
@@ -578,6 +587,7 @@ impl Drop for PageBuf {
         if std::thread::panicking() {
             return;
         }
+
         // SAFETY: pinned and locked since `new`.
         unsafe { pg_sys::UnlockReleaseBuffer(self.buffer) }
     }
@@ -607,6 +617,7 @@ impl PageImage {
             self.lower().saturating_sub(pages::CONTENTS_OFFSET);
         let whole = self.whole_mut();
         let used = used.min(whole.len());
+
         &mut whole[..used]
     }
 
@@ -651,6 +662,7 @@ impl PageImage {
         let lower = u16::try_from(lower).unwrap_or_else(|_| {
             panic!("pg_cubelet: pd_lower {lower} out of range") // internal
         });
+
         // SAFETY: as `contents_mut`.
         unsafe {
             (*self.page.cast::<pg_sys::PageHeaderData>()).pd_lower =
@@ -733,6 +745,7 @@ pub(crate) fn try_write<const N: usize, T, E>(
     // SAFETY: started and not yet finished; `record` no longer owns
     // it, so an error inside does not abort it twice.
     unsafe { pg_sys::GenericXLogFinish(state) };
+
     Ok(out)
 }
 

@@ -65,6 +65,7 @@ fn random_vec(
     norm: f64,
 ) -> Vec<f32> {
     let v = rng.unit(d);
+
     to_f32(&v.iter().map(|x| x * norm).collect::<Vec<_>>())
 }
 
@@ -88,6 +89,7 @@ fn prep_for(
 
 fn quantised_levels(prep: &QueryPrep) -> Vec<u32> {
     let dp = prep.planes[0].len() * 64;
+
     (0..dp)
         .map(|i| {
             (0..4)
@@ -135,12 +137,14 @@ fn fixture(
         case.centred(),
         "{case:?}: the fixture geometry must be unambiguous"
     );
+
     (c, x, q)
 }
 
 #[test]
 fn err_is_1_9_sigma_with_the_padded_dimension() {
     assert_eq!(EPSILON, 1.9);
+
     for d in [3usize, 65, 100, 128, 768, 800] {
         let dp = padded_dim(d);
         let rot = Rotation::new(SEED, d);
@@ -780,6 +784,7 @@ fn pairs_for(
             out.push((c.clone(), x, q));
         }
     }
+
     out
 }
 
@@ -813,6 +818,7 @@ fn measure(
             exact_est(metric, x, c, q),
         );
     }
+
     stats
 }
 
@@ -922,6 +928,7 @@ fn calibrate(
     } else {
         &[(Metric::L2, true)]
     };
+
     for &(metric, centred) in forms {
         for &d in dims {
             let rot = Rotation::new(SEED, d);
@@ -1643,6 +1650,7 @@ fn a_constant_rotated_query_has_no_quantisation_step_and_still_estimates()
     let d = 64;
     let q = vec![3.0f32; d];
     let zero = vec![0.0f32; d];
+
     for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
         let prep =
             prepare_query(metric, &q, &q, &zero, &zero, SEED, 0);
@@ -1694,6 +1702,7 @@ fn a_degenerate_dot_gives_zero_est_an_infinite_bound_and_no_nan() {
             prep_for(case.metric, &rot, &vec![0.0; d], &c, &ptc, 0),
         ));
     }
+
     for (metric, prep) in cases {
         let code = Code {
             bits: (0..padded_dim(d) / 64)

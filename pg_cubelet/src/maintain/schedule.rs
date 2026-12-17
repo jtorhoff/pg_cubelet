@@ -144,6 +144,7 @@ fn require_table_owner(
     func: &str,
 ) {
     let table_relid = pg::index_table(idx.oid());
+
     if !pg::owns_relation(table_relid, pg::current_user()) {
         errors::no_privilege(format!(
             "{func}: must own \"{}\"'s underlying table (or be \
@@ -286,6 +287,7 @@ fn attempt(
     reindex_at: Option<f64>,
 ) -> Attempt {
     let drift_threshold = reindex_at.unwrap_or(f64::INFINITY);
+
     Spi::connect(|client| {
         let mut rows = client
             .select(
@@ -365,6 +367,7 @@ fn purge_gone(index_relid: pg_sys::Oid) {
     .expect(
         "pg_cubelet: maintenance purge count(*) unexpectedly NULL",
     );
+
     if deleted > 0 {
         warning!(
             "pg_cubelet: maintenance schedule for index oid \
@@ -599,6 +602,7 @@ pub(crate) fn run_round() -> u32 {
             }
         }
     }
+
     reindexed
 }
 
@@ -721,6 +725,7 @@ pub(crate) fn due_round() -> Vec<Due> {
             },
         }
     }
+
     due_now
 }
 
@@ -840,6 +845,7 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
     if !auto_maintain_enabled() {
         return Vec::new();
     }
+
     Spi::connect(|client| {
         client
             .select(
@@ -1019,6 +1025,7 @@ pub(crate) fn settle(
     .expect("pg_cubelet: rebuilt schedule lookup failed") else {
         return;
     };
+
     match failure {
         None => record_success(keyed, true, 0.0),
         Some(message) => record_failure(keyed, message),
@@ -1165,5 +1172,6 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
     let index = open.index();
     let meta = metapage::read_or_older_tag(index);
     warn_if_offline(index, &meta, "maintenance_status");
+
     (index.name(), Some(compute_drift(index, &meta)))
 }

@@ -55,6 +55,7 @@ pub(crate) fn reports_create_index_concurrently() -> bool {
         PROGRESS_CREATEIDX_COMMAND_CREATE_CONCURRENTLY as CIC,
         ProgressCommandType::PROGRESS_COMMAND_CREATE_INDEX as CREATE,
     };
+
     // SAFETY: this backend's own status entry, which only it writes;
     // null before the entry exists.
     unsafe {
@@ -107,6 +108,7 @@ pub(crate) unsafe fn table_bytes(rel: pg_sys::Relation) -> u64 {
             pg_sys::relation_close(toast, lock);
         }
     }
+
     total * u64::from(pg_sys::BLCKSZ)
 }
 
@@ -114,6 +116,7 @@ pub(crate) unsafe fn table_bytes(rel: pg_sys::Relation) -> u64 {
 pub(crate) fn maintenance_work_mem_bytes() -> u64 {
     // SAFETY: reads a backend global (kB).
     let kb = unsafe { pg_sys::maintenance_work_mem };
+
     kb as u64 * 1024
 }
 
@@ -123,6 +126,7 @@ pub(crate) fn try_index_table(
 ) -> Option<pg_sys::Oid> {
     // SAFETY: a syscache lookup by OID.
     let table = unsafe { pg_sys::IndexGetRelation(index, true) };
+
     (table != pg_sys::InvalidOid).then_some(table)
 }
 
@@ -169,6 +173,7 @@ pub(crate) fn column_collation(
             &mut collation,
         )
     };
+
     collation
 }
 
@@ -188,6 +193,7 @@ pub(crate) fn schema_oid(name: &str) -> Option<pg_sys::Oid> {
     // SAFETY: a NUL-terminated name; `missing_ok`.
     let oid =
         unsafe { pg_sys::get_namespace_oid(name.as_ptr(), true) };
+
     (oid != pg_sys::InvalidOid).then_some(oid)
 }
 
@@ -202,6 +208,7 @@ pub(crate) fn relation_oid(
     let oid = unsafe {
         pg_sys::get_relname_relid(name.as_ptr(), namespace)
     };
+
     (oid != pg_sys::InvalidOid).then_some(oid)
 }
 
@@ -226,6 +233,7 @@ pub(crate) fn char_byte(c: std::ffi::c_char) -> u8 {
 /// A `NameData` as text.
 fn name_of(name: &pg_sys::NameData) -> String {
     let bytes = name.data.map(char_byte);
+
     std::ffi::CStr::from_bytes_until_nul(&bytes)
         .expect("pg_cubelet: a NameData is NUL-terminated") // internal
         .to_string_lossy()
@@ -243,6 +251,7 @@ unsafe fn attribute_of(
     if tuple.is_null() {
         return None;
     }
+
     // SAFETY: the caller's: a `pg_attribute` tuple, released after
     // its fields are copied.
     unsafe {
@@ -271,6 +280,7 @@ pub(crate) fn attribute_by_name(
     name: &str,
 ) -> Option<Attribute> {
     let name = CString::new(name).ok()?;
+
     // SAFETY: a syscache lookup with a NUL-terminated name.
     unsafe {
         attribute_of(pg_sys::SearchSysCacheAttName(
@@ -301,6 +311,7 @@ pub(crate) fn attributes(relid: pg_sys::Oid) -> Vec<Attribute> {
         // SAFETY: a `pg_attribute` syscache tuple.
         out.extend(unsafe { attribute_of(tuple) });
     }
+
     out
 }
 
@@ -360,6 +371,7 @@ unsafe fn take_cstring(
     if name.is_null() {
         return None;
     }
+
     // SAFETY: the caller's.
     unsafe {
         let copy = std::ffi::CStr::from_ptr(name)
@@ -387,6 +399,7 @@ pub(crate) fn relation_name(
     let name = unsafe { take_cstring(pg_sys::get_rel_name(relid)) }?;
     // SAFETY: a syscache lookup by OID.
     let namespace = unsafe { pg_sys::get_rel_namespace(relid) };
+
     Some((schema_name(namespace)?, name))
 }
 
@@ -402,6 +415,7 @@ pub(crate) fn extension_schema(name: &str) -> Option<pg_sys::Oid> {
     }
     // SAFETY: a catalog lookup by OID.
     let schema = unsafe { pg_sys::get_extension_schema(extension) };
+
     (schema != pg_sys::InvalidOid).then_some(schema)
 }
 
@@ -419,6 +433,7 @@ pub(crate) fn can_select(relid: pg_sys::Oid) -> Option<bool> {
             &mut is_missing,
         )
     };
+
     (!is_missing).then_some(result == pg_sys::AclResult::ACLCHECK_OK)
 }
 
@@ -426,6 +441,7 @@ pub(crate) fn can_select(relid: pg_sys::Oid) -> Option<bool> {
 pub(crate) fn relation_kind(relid: pg_sys::Oid) -> char {
     // SAFETY: a syscache lookup by OID.
     let kind = unsafe { pg_sys::get_rel_relkind(relid) };
+
     char_byte(kind).into()
 }
 

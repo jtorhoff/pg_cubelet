@@ -30,6 +30,7 @@ fn concurrent_db(db: &str) -> String {
     dblink_exec(&there, "CREATE SCHEMA tests");
     dblink_exec(&there, "CREATE EXTENSION vector");
     dblink_exec(&there, "CREATE EXTENSION pg_cubelet");
+
     there
 }
 
@@ -99,6 +100,7 @@ fn insert_batch_sql(
     batch: i64,
 ) -> String {
     let from = rows + 1 + batch * 50;
+
     format!(
         "INSERT INTO {table} SELECT g, (SELECT array_agg(cos(g * \
          0.11 + i)::REAL) FROM generate_series(1, 16) i)::VECTOR(16) \
@@ -850,6 +852,7 @@ fn listed_tids(index: &str) -> Vec<String> {
 #[pg_test]
 fn a_flat_index_lists_and_sweeps_its_rows() {
     install_am_opclasses();
+
     for opclass in
         ["vector_l2_ops", "vector_cosine_ops", "vector_ip_ops"]
     {
@@ -1100,6 +1103,7 @@ fn drifted_schedule(db: &str) -> (String, i64) {
     );
     let oid =
         dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+
     (conninfo, oid)
 }
 
@@ -1133,6 +1137,7 @@ fn start_round(
     .unwrap();
     let worker = crate::worker::start_test_round(dboid);
     let pid = worker.wait_for_startup().expect("the round started");
+
     (worker, pid)
 }
 
@@ -1195,6 +1200,7 @@ fn hold(
         "SELECT dblink_connect('ric_hold', '{conninfo}')"
     ))
     .expect("connect the holder");
+
     for sql in sql {
         Spi::run(&format!(
             "SELECT dblink_exec('ric_hold', $q${sql}$q$)"
@@ -1265,6 +1271,7 @@ fn terminated_promptly(
 ) -> bool {
     Spi::run(&format!("SELECT pg_terminate_backend({pid})"))
         .expect("terminate the worker");
+
     ends_within_30s(worker)
 }
 
@@ -1278,6 +1285,7 @@ fn ends_within_30s(
         }
         Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
     }
+
     false
 }
 
@@ -1364,6 +1372,7 @@ fn idle_schedule(db: &str) -> String {
         "DO $d$ BEGIN PERFORM \
          cubelet.schedule_maintenance('ric_idx', 1.0); END $d$",
     );
+
     conninfo
 }
 
@@ -1398,6 +1407,7 @@ fn existing(
         .map(|n| format!("'{n}'"))
         .collect::<Vec<_>>()
         .join(", ");
+
     Spi::get_one::<String>(&format!(
         "SELECT v FROM dblink('{conninfo}', $q$SELECT \
          coalesce(string_agg(relname, ',' ORDER BY relname COLLATE \

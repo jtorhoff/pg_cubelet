@@ -80,6 +80,7 @@ fn probe_count(
     n_lists: u32,
 ) -> u32 {
     let n = f64::from(n_lists);
+
     (((coefficient / n.sqrt()) * n).ceil() as u32)
         .clamp(1, n_lists.max(1))
 }
@@ -182,6 +183,7 @@ pub(crate) fn build_parallelism() -> usize {
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
+
     resolve_parallelism(crate::gucs::BUILD_PARALLELISM.get(), cores)
 }
 
@@ -217,6 +219,7 @@ unsafe extern "C-unwind" fn validate_calibration_queries(
     let text =
         // SAFETY: Postgres passes a NUL-terminated option value.
         unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy();
+
     if !text.trim().is_empty()
         && let Err(problem) = crate::calibration_queries::parse(&text)
     {
@@ -241,6 +244,7 @@ unsafe fn string_option(
     .to_string_lossy()
     .trim()
     .to_string();
+
     (!text.is_empty()).then_some(text)
 }
 
@@ -300,6 +304,7 @@ pub(crate) unsafe fn amoptions(
     let kind = *RELOPT_KIND
         .get()
         .expect("pg_cubelet: engine::options::init not called");
+
     // SAFETY: what Postgres handed `amoptions`; `TAB` describes
     // `PgCubeletOptionsRaw`.
     unsafe {
@@ -320,6 +325,7 @@ pub(crate) unsafe fn amoptions(
 /// module, guarantees against.
 pub(crate) fn effective(index: Index) -> Options {
     let rel = pg_sys::Relation::from(index);
+
     // SAFETY: an open relation (`Index`); `rd_options` is null or the
     // struct `amoptions` built.
     unsafe {

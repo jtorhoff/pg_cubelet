@@ -68,6 +68,7 @@ impl Scorer {
             .raise();
         }
         let rotation = Rotation::new(meta.seed, meta.dim as usize);
+
         Scorer::build(
             meta.metric,
             meta.seed,
@@ -97,6 +98,7 @@ impl Scorer {
             query.to_vec()
         };
         let ptq = rotation.apply(&q);
+
         Scorer {
             metric,
             seed,
@@ -160,6 +162,7 @@ impl Scorer {
     ) -> f32 {
         let (est, _err) =
             rabitq::estimate_bits(self.kernel, &self.prep, code, dot);
+
         rabitq::key_from_parts(
             self.metric,
             &self.prep,
@@ -174,6 +177,7 @@ impl Scorer {
 /// paths ([`report_rejected_paths`]), so main thread only.
 pub(crate) fn kernel_for_scan() -> Kernel {
     report_rejected_paths();
+
     Kernel::detect()
 }
 
@@ -207,6 +211,7 @@ pub(crate) fn report_rejected_paths() {
     {
         rejected.push(("f16 conversion", name));
     }
+
     for line in rejection_lines(&rejected) {
         pgrx::log!("{line}");
     }
@@ -227,6 +232,7 @@ fn conversion_to_report(
     if reported.swap(true, Ordering::Relaxed) {
         return None;
     }
+
     rejected
 }
 
@@ -274,6 +280,7 @@ fn scan_list(
     let max_hops = metapage::max_chain_hops(index);
     let mut hops = 0u64;
     let mut block = head_block;
+
     while block != INVALID_BLOCK {
         // Cancellable during a long walk; the hop count stops a
         // cyclic chain.
@@ -348,6 +355,7 @@ pub(super) fn rescore_and_sort(
 
     // `nan_last`: a NaN distance sorts last instead of aborting.
     rescored.sort_by(|a, b| nan_last(a.1, b.1));
+
     rescored
 }
 
@@ -406,6 +414,7 @@ fn rescore_candidates(
                 .cmp(&pgrx::itemptr::item_pointer_get_both(b.0))
         })
     });
+
     (outcome, rows)
 }
 
@@ -513,6 +522,7 @@ impl IvfCont {
             .take(keep)
             .map(|&(i, _)| (i as u32, directory.list_head(i)))
             .collect();
+
         IvfCont {
             meta: *meta,
             query,
@@ -676,6 +686,7 @@ impl IvfCont {
             self.cands = Vec::new();
             self.rescored_upto = 0;
         }
+
         rows
     }
 
@@ -694,6 +705,7 @@ impl IvfCont {
             nan_last(r.1, self.last_dist).is_lt()
         });
         batch.drain(..dropped);
+
         if let Some(&(_, dist)) = batch.last()
             && !dist.is_nan()
         {
@@ -748,6 +760,7 @@ pub(super) fn ivf_first_batch(
         cont.settle(&mut first);
         state.cont = Some(Box::new(cont));
     }
+
     first
 }
 
@@ -773,6 +786,7 @@ pub(super) fn restart_relaxed(
     cont.past_first = true;
     cont.skip = restart.fetched.iter().map(|c| c.tid).collect();
     cont.skip.sort_unstable();
+
     cont
 }
 

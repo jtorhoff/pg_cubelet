@@ -114,6 +114,7 @@ pub(crate) fn cached_directory(
 
     let directory = Rc::new(directory);
     cache::put_directory(index, directory.clone());
+
     directory
 }
 

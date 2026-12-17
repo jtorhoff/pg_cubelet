@@ -94,6 +94,7 @@ impl KMeans {
             draw_sample(vectors.len(), MAX_SAMPLE_SIZE, seed);
         let sample: Vec<&[f32]> =
             sample_idx.iter().map(|&i| vectors[i].as_ref()).collect();
+
         Self::train_sample(
             sample.as_slice(),
             dim,
@@ -286,6 +287,7 @@ fn nan_last(d: f32) -> f32 {
 
 fn normalize_in_place(v: &mut [f32]) {
     let norm = super::metric::l2_norm(v);
+
     if norm > 0.0 {
         for x in v.iter_mut() {
             *x /= norm;
@@ -314,6 +316,7 @@ pub(crate) fn draw_sample(
         .map(|r| r as usize)
         .collect();
     rng.shuffle(&mut sample);
+
     (sample, rng)
 }
 
@@ -359,6 +362,7 @@ pub(crate) fn sample_size(
     let fits =
         usize::try_from(free / bytes_per_row(dim, component_bytes))
             .unwrap_or(usize::MAX);
+
     fits.max(MIN_ROWS_PER_LIST * lists).min(full)
 }
 
@@ -391,6 +395,7 @@ fn centroid_terms(
             .collect(),
         _ => sq,
     };
+
     CentroidTerms { norm, term }
 }
 
@@ -435,6 +440,7 @@ fn nearest_rows(
     let per_scale = key_error_per_scale(centroids[0].len());
     let mut keys = vec![0f32; BLOCK_ROWS * k];
     let mut candidates = Vec::new();
+
     for (block, slots) in
         rows.chunks(BLOCK_ROWS).zip(out.chunks_mut(BLOCK_ROWS))
     {
@@ -523,6 +529,7 @@ fn assign_chunk<S: Sample + ?Sized>(
 ) {
     let mut bufs: [Vec<f32>; BLOCK_ROWS] =
         std::array::from_fn(|_| vec![0f32; dim]);
+
     for (slots, idx) in assignment
         .chunks_mut(BLOCK_ROWS)
         .zip(sample_idx.chunks(BLOCK_ROWS))
@@ -557,6 +564,7 @@ fn assign_step<S: Sample + ?Sized>(
             assignment, sample_idx, vectors, centroids, &terms,
             metric, dim,
         );
+
         return;
     }
     let workers = parallelism.min(assignment.len()).max(1);
@@ -644,6 +652,7 @@ fn update_step<S: Sample + ?Sized>(
             }
         });
     }
+
     (sums, counts)
 }
 
@@ -679,6 +688,7 @@ fn update_in_chunks<S: Sample + ?Sized>(
             }
         }
     }
+
     (sums, counts)
 }
 
@@ -705,6 +715,7 @@ mod tests {
                 ]);
             }
         }
+
         data
     }
 
@@ -758,6 +769,7 @@ mod tests {
     fn every_vector_gets_assigned_to_some_cluster() {
         let data = make_clustered_data(2);
         let km = KMeans::train(&data, 2, 4, Metric::L2, 3, 0);
+
         for v in &data {
             let c = km.assign(v, Metric::L2);
             assert!(c < 4);
@@ -782,6 +794,7 @@ mod tests {
     fn cosine_centroids_are_unit_norm() {
         let data = make_clustered_data(5);
         let km = KMeans::train(&data, 2, 4, Metric::Cosine, 9, 0);
+
         for c in &km.centroids {
             let n = super::super::metric::l2_norm(c);
             assert!((n - 1.0).abs() < 1e-4, "centroid norm = {n}");
@@ -829,6 +842,7 @@ mod tests {
                 ]
             })
             .collect();
+
         (0..6_000)
             .map(|i| {
                 let c = &centers[i % n_clusters];
@@ -848,6 +862,7 @@ mod tests {
     fn parallelism_never_changes_trained_centroids() {
         let data = make_larger_clustered_data(2024);
         let serial = KMeans::train(&data, 3, 12, Metric::L2, 777, 0);
+
         for parallelism in [1, 2, 3, 4, 8, 64] {
             let parallel = KMeans::train(
                 &data,
@@ -901,6 +916,7 @@ mod tests {
             3,
             0,
         );
+
         for parallelism in [1, 2, 3, 4, 7] {
             let (sums, counts) = update_step(
                 &assignment,
@@ -954,6 +970,7 @@ mod tests {
             dim,
         );
         assert_eq!(want_counts[12], 0);
+
         for parallelism in [0, 1, 3, 8] {
             let (sums, counts) = update_step(
                 &assignment,
@@ -1001,6 +1018,7 @@ mod tests {
         dim: usize,
     ) -> Vec<Vec<f32>> {
         let mut rng = SplitMix64::new(seed);
+
         (0..n)
             .map(|_| {
                 (0..dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect()
@@ -1018,6 +1036,7 @@ mod tests {
         let km = KMeans { centroids };
         let refs: Vec<&[f32]> =
             rows.iter().map(Vec::as_slice).collect();
+
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let mut blocked = vec![0; refs.len()];
             km.assign_rows(&refs, metric, &mut blocked);
@@ -1035,6 +1054,7 @@ mod tests {
         let km = KMeans { centroids };
         let refs: Vec<&[f32]> =
             rows.iter().map(Vec::as_slice).collect();
+
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let mut blocked = vec![0; refs.len()];
             km.assign_rows(&refs, metric, &mut blocked);
@@ -1093,6 +1113,7 @@ mod tests {
             rows.iter().map(Vec::as_slice).collect();
         let mut together = vec![0; refs.len()];
         km.assign_rows(&refs, Metric::L2, &mut together);
+
         for (i, row) in refs.iter().enumerate() {
             let mut alone = [0];
             km.assign_rows(&[row], Metric::L2, &mut alone);

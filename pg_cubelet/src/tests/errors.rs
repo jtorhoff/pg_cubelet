@@ -109,6 +109,7 @@ fn a_malformed_vector_datum_is_refused() {
             pg_sys::Datum::from(v)
         }
     };
+
     // SAFETY: varlena datums (above).
     unsafe {
         assert_eq!(

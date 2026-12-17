@@ -34,6 +34,7 @@ pub(crate) fn sqlstate(code: PgSqlErrorCode) -> String {
     let digit = |at: u32| {
         (((packed >> (6 * at)) & 0x3F) as u8 + b'0') as char
     };
+
     (0..5).map(digit).collect()
 }
 
@@ -56,6 +57,7 @@ impl Caught {
             | CaughtError::ErrorReport(e)
             | CaughtError::RustPanic { ereport: e, .. } => e,
         };
+
         Self {
             message: report.message().to_string(),
             transient: is_transient(&sqlstate(
@@ -131,6 +133,7 @@ pub(crate) fn isolated<T>(
         .catch_others(|caught| Err(Caught::new(&caught)))
         .execute();
     end(frame, result.is_ok());
+
     result
 }
 
@@ -147,6 +150,7 @@ pub(crate) fn rolled_back_caught<T>(
         .catch_others(|caught| Err(Caught::new(&caught)))
         .execute();
     end(frame, false);
+
     result
 }
 
@@ -172,6 +176,7 @@ pub(crate) fn rolled_back_caught_unless<T>(
         .catch_others(|error| Err(Box::new(error)))
         .execute();
     end(frame, false);
+
     result.map_err(|error| {
         let caught = Caught::new(&error);
         if raise(&caught) {
@@ -193,6 +198,7 @@ mod tests {
         ] {
             assert!(is_transient(transient), "{transient}");
         }
+
         for permanent in [
             "22003", "22P02", "42703", "42P01", "XX000", "23505",
             "57P01",
@@ -221,6 +227,7 @@ mod tests {
                 "{missing:?}"
             );
         }
+
         for other in [
             PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
             PgSqlErrorCode::ERRCODE_QUERY_CANCELED,

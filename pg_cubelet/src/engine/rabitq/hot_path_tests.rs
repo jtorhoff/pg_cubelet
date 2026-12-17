@@ -19,6 +19,7 @@ fn levels(prep: &QueryPrep) -> Vec<u32> {
     let bit = |plane: &[u64], i: usize| {
         (plane[i / 64] >> (i % 64) & 1) as u32
     };
+
     (0..prep.planes[0].len() * 64)
         .map(|i| (0..4).map(|j| bit(&prep.planes[j], i) << j).sum())
         .collect()
@@ -28,6 +29,7 @@ fn levels(prep: &QueryPrep) -> Vec<u32> {
 fn prepare_query_into_on_a_dirty_prep_equals_a_fresh_one() {
     let mut rng = Rng::new(11);
     let mut reused = QueryPrep::new(64);
+
     for (round, d) in
         [100usize, 768, 65, 100, 1024].into_iter().enumerate()
     {
@@ -81,6 +83,7 @@ fn encode_into_with_reused_buffers_equals_encode() {
         dot: f32::NAN,
         rc: f32::NAN,
     };
+
     for d in [100usize, 768, 65, 100] {
         let rot = Rotation::new(SEED, d);
         let c = vector(&mut rng, d, 3.0);
@@ -112,6 +115,7 @@ fn estimate_bits_on_every_supported_path_equals_estimate() {
         SEED,
         3,
     );
+
     for _ in 0..50 {
         let x: Vec<f32> =
             c.iter().map(|v| v + 0.4 * rng.normal() as f32).collect();
@@ -133,6 +137,7 @@ fn estimate_bits_on_every_supported_path_equals_estimate() {
 #[test]
 fn key_from_parts_is_key_without_the_code() {
     let mut rng = Rng::new(15);
+
     for d in [100usize, 768] {
         let rot = Rotation::new(SEED, d);
         let c = vector(&mut rng, d, 4.0);
@@ -188,6 +193,7 @@ fn interleave(
                 code.bits[j / 8].to_le_bytes()[j % 8];
         }
     }
+
     rows
 }
 
@@ -225,6 +231,7 @@ fn fixture(
         vec![1.5; d],
         c.clone(),
     ];
+
     Fixture {
         rot,
         c,
@@ -238,6 +245,7 @@ fn the_tables_give_the_plane_counts_for_every_metric_width_and_query()
 {
     let mut rng = Rng::new(31);
     let kernel = Kernel::detect();
+
     for d in [100usize, 200, 768, 1024] {
         let f = fixture(&mut rng, d, 70);
         let ptc = f.rot.apply(&f.c);
@@ -291,6 +299,7 @@ fn score_block_is_bit_identical_to_the_record_major_path() {
     let mut rng = Rng::new(32);
     let kernel = Kernel::detect();
     let degenerate = [0.0f32, f32::NAN, 1e-4, 1.0, 0.5, 2.0];
+
     for d in [100usize, 768] {
         let f = fixture(&mut rng, d, 64);
         let ptc = f.rot.apply(&f.c);
@@ -413,6 +422,7 @@ fn a_wider_margin_never_raises_the_bound_and_the_bound_never_exceeds_the_key()
     let kernel = Kernel::detect();
     let f = fixture(&mut rng, 200, 64);
     let ptc = f.rot.apply(&f.c);
+
     for q in &f.queries {
         for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
             let prep = prepare_query(

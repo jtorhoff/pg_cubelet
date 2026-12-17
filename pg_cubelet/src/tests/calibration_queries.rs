@@ -39,6 +39,7 @@ fn calq_queries_table(
         "#
     ))
     .expect("create the queries table");
+
     for chunk in vectors.chunks(250) {
         let values: Vec<String> = chunk
             .iter()
@@ -65,6 +66,7 @@ fn calq_tables(
     rq_table(table, dim, "");
     rq_load(table, 1, &data.vectors, None);
     calq_queries_table(&format!("{table}_q"), dim, &data.queries);
+
     data
 }
 
@@ -78,6 +80,7 @@ fn calq_create_sql(
     let option = queries
         .map(|q| format!(", calibration_queries = '{q}'"))
         .unwrap_or_default();
+
     format!(
         "CREATE INDEX {index} ON {table} USING cubelet (embedding \
          vector_l2_ops) WITH (seed = 7, small_n_threshold = \
@@ -1033,6 +1036,7 @@ fn native_calib_queries_source_columns_alter_index_and_flat_or_tiny_tables()
     // has its indexes rebuilt in place by plain
     // `index_build`, which does not mark a rebuild.)
     Spi::run("DROP TABLE calq_tiny_q").expect("drop");
+
     for statement in
         ["REINDEX INDEX calq_tiny_idx", "REINDEX TABLE calq_tiny"]
     {
@@ -1373,6 +1377,7 @@ fn native_calib_queries_a_type_called_vector_is_not_the_vector_type()
         "#,
     )
     .expect("rows");
+
     for (table, ty) in [
         ("evil_int.q", "evil_int.vector"),
         ("evil_bytea.q", "evil_bytea.vector"),

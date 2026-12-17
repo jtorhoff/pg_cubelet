@@ -99,6 +99,7 @@ impl Problem {
              again.",
         )
         .report(PgLogLevel::WARNING);
+
         Draw::Fallback
     }
 
@@ -147,6 +148,7 @@ impl Cursor<'_> {
         self.skip_blanks();
         let found = self.chars.get(self.at) == Some(&want);
         self.at += usize::from(found);
+
         found
     }
 
@@ -175,6 +177,7 @@ impl Cursor<'_> {
                     }
                 }
             }
+
             return (!name.is_empty()).then_some(name);
         }
         let first = |c: char| {
@@ -189,6 +192,7 @@ impl Cursor<'_> {
         while self.chars.get(self.at).copied().is_some_and(rest) {
             self.at += 1;
         }
+
         Some(
             self.chars[start..self.at]
                 .iter()
@@ -199,6 +203,7 @@ impl Cursor<'_> {
 
     fn at_end(&mut self) -> bool {
         self.skip_blanks();
+
         self.at == self.chars.len()
     }
 }
@@ -228,6 +233,7 @@ pub(crate) fn parse_spec(raw: &str) -> Result<Spec, String> {
             column,
         })
     })();
+
     parsed.ok_or_else(|| {
         format!(
             "\"{raw}\" must be schema.table or schema.table(column)"
@@ -324,12 +330,14 @@ pub(crate) fn choose_column<'a>(
                  indexed column.",
             ));
         }
+
         return Ok(column);
     }
     let fits: Vec<&Column> = columns
         .iter()
         .filter(|c| c.is_vector && c.typmod == dim as i32)
         .collect();
+
     match fits.as_slice() {
         [one] => Ok(one),
         [] => {
@@ -403,6 +411,7 @@ pub(crate) fn check_vector(
         } else {
             "Infinity"
         };
+
         return Err(Problem::new(
             PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
             format!(
@@ -413,6 +422,7 @@ pub(crate) fn check_vector(
             "Remove the row, or re-embed it.",
         ));
     }
+
     Ok(())
 }
 
@@ -517,6 +527,7 @@ pub(crate) fn draw(
         }),
         is_interruption,
     );
+
     match attempt {
         Ok(Ok(drawn)) => Draw::Drawn(drawn),
         Ok(Err(problem)) => problem.report(rebuild),
@@ -737,6 +748,7 @@ fn fetch(
     if count_past_cap(&name, &column.name) {
         return Err(too_big(&format!("more than {MAX_ROWS:.0}")));
     }
+
     read(&name, &column.name, indexed_type, dim, seed, limit)
 }
 
@@ -762,6 +774,7 @@ fn count_past_cap(
     ))
     .expect("pg_cubelet: counting calibration_queries failed")
     .unwrap_or(0);
+
     counted as f32 > MAX_ROWS
 }
 
@@ -878,6 +891,7 @@ fn read(
                 ),
                 "Retry.",
             ));
+
             return;
         }
         while rows.next().is_some() {
@@ -914,6 +928,7 @@ fn read(
                             seed as i64
                         ),
                     ));
+
                     return;
                 }
             };
@@ -921,6 +936,7 @@ fn read(
                 check_vector(table, &vector, dim as usize)
             {
                 rejected = Some(problem);
+
                 return;
             }
             vectors.push(vector);
@@ -942,6 +958,7 @@ fn read(
              model of the indexed column.",
         ));
     }
+
     Ok(Drawn {
         table: table.to_string(),
         vectors,

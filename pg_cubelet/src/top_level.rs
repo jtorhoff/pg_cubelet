@@ -119,5 +119,6 @@ pub(crate) fn run_top_level(
         pg_sys::MemoryContextSwitchTo(pg_sys::TopMemoryContext);
         pg_sys::MemoryContextDelete(context);
     }
+
     outcome
 }

@@ -44,6 +44,7 @@ impl Sort {
                 pg_sys::TUPLESORT_NONE as i32,
             )
         };
+
         Sort {
             state,
             sorted: false,
@@ -56,6 +57,7 @@ impl Sort {
         datum: pg_sys::Datum,
     ) {
         assert!(!self.sorted, "pg_cubelet: a put after the sort");
+
         // SAFETY: a live, unsorted sort of `datum`'s type.
         unsafe {
             pg_sys::tuplesort_putdatum(self.state, datum, false)
@@ -92,6 +94,7 @@ impl Sort {
                 std::ptr::null_mut(),
             )
         };
+
         found.then_some(datum)
     }
 
@@ -106,6 +109,7 @@ impl Sort {
         unsafe {
             pg_sys::tuplesort_get_stats(self.state, &mut stats)
         };
+
         (stats.spaceType
             == pg_sys::TuplesortSpaceType::SORT_SPACE_TYPE_DISK)
             .then_some(stats.spaceUsed)
@@ -154,6 +158,7 @@ fn encode(
     put(&record.dot.to_le_bytes());
     put(&record.rc.to_le_bytes());
     put(&record.code);
+
     if has_filter {
         put(&record.fval.to_le_bytes());
         put(&[u8::from(record.fnull)]);
@@ -191,6 +196,7 @@ fn decode(
         fval,
         fnull,
     };
+
     (u32_at(0), record)
 }
 
@@ -221,6 +227,7 @@ impl Records {
             } else {
                 0
             };
+
         Records {
             sort: Sort::new(
                 pg_sys::BYTEAOID,
@@ -304,6 +311,7 @@ impl Records {
                 data,
             )
         };
+
         Some(decode(bytes, self.code_bytes, self.has_filter))
     }
 }
@@ -394,6 +402,7 @@ fn sort_stopped(caught: CaughtError) {
     )
     .hint(hint);
     error.detail = report.detail().map(str::to_string);
+
     error.raise()
 }
 
@@ -445,6 +454,7 @@ mod tests {
     fn a_stopped_sort_hints_at_what_stopped_it() {
         let limit = "temporary file size exceeds \"temp_file_limit\"";
         let full = "could not write to file: No space left on device";
+
         for (disk_full, message, says) in [
             (true, full, "free disk space"),
             (true, limit, "free disk space"),

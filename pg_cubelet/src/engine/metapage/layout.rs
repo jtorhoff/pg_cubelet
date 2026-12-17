@@ -215,6 +215,7 @@ pub(crate) fn counter_offset(
             contents.len()
         ));
     }
+
     Ok(at)
 }
 

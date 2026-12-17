@@ -110,6 +110,7 @@ pub(crate) fn planned_pool_and_nprobe(
         pushed_key,
         false,
     );
+
     (pool as u32, nprobe as u32)
 }
 
@@ -129,6 +130,7 @@ fn nprobe_for(
         let unfiltered_fraction =
             4.0 / (n_lists_now.max(1) as f64).sqrt();
         let ramped_fraction = (unfiltered_fraction * 4.0).min(0.5);
+
         return ((ramped_fraction * n_lists_now as f64).ceil()
             as usize)
             .clamp(1, n_lists_now.max(1));
@@ -136,6 +138,7 @@ fn nprobe_for(
     if iterative {
         return fallback_nprobe(n_lists_now as u32) as usize;
     }
+
     (stored as usize).min(n_lists_now)
 }
 
@@ -156,6 +159,7 @@ mod tests {
     fn only_the_first_batch_of_auto_stops_early_and_scan_prune_off_stops_it_everywhere()
      {
         use IterativeScan::{Auto, Off, RelaxedOrder, StrictOrder};
+
         for (setting, scan_prune, want) in [
             (Auto, true, true),
             (Auto, false, false),
@@ -210,6 +214,7 @@ mod tests {
             300,
             "a pinned pool applies to a pushed key too"
         );
+
         for pushed_key in [false, true] {
             assert_eq!(
                 pool_for(7, 3, 300, pushed_key),

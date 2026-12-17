@@ -62,6 +62,7 @@ impl Count {
             (u128::from(n) * u128::from(total))
                 .div_ceil(u128::from(read)) as u64
         };
+
         (scale(self.rows_seen), scale(self.live_seen))
     }
 }
@@ -180,6 +181,7 @@ impl HeldRows {
                 self.batches.push(b);
             }
         }
+
         true
     }
 
@@ -232,6 +234,7 @@ impl Sampler {
                 && queries.windows(2).all(|w| w[0] < w[1]),
             "pg_cubelet: sample ordinals not distinct"
         );
+
         Sampler {
             train,
             next_train: 0,
@@ -269,6 +272,7 @@ impl Sampler {
             self.sample.set(place, &vector);
             self.next_train += 1;
         }
+
         if query {
             self.found.push((tid, vector));
             self.next_query += 1;
@@ -281,6 +285,7 @@ impl Sampler {
         let seen = self.seen;
         let places = &self.places;
         self.sample.retain(|place| places[place] < seen);
+
         (self.sample, self.found)
     }
 }

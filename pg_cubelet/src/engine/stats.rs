@@ -161,6 +161,7 @@ impl FilterStats {
         let mut entries: Vec<(i64, u32)> =
             top.into_iter().map(|(Reverse(c), v)| (v, c)).collect();
         entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
         FilterStats {
             entries,
             null_count,
@@ -191,6 +192,7 @@ impl FilterStats {
         if self.residual_distinct == 0 {
             return 0.0;
         }
+
         (self.residual_count as f64 / self.residual_distinct as f64)
             / denominator
     }
@@ -216,6 +218,7 @@ impl FilterStats {
             body.extend_from_slice(&value.to_le_bytes());
             body.extend_from_slice(&count.to_le_bytes());
         }
+
         body
     }
 
@@ -254,6 +257,7 @@ impl FilterStats {
                 pages::read_u32(buf, off + 8),
             ));
         }
+
         Ok(FilterStats {
             entries,
             null_count,
@@ -270,6 +274,7 @@ pub(crate) fn read(
     block: pg_sys::BlockNumber,
 ) -> FilterStats {
     let page = index.read(block, Lock::Share);
+
     match FilterStats::parse(page.contents()) {
         Ok(stats) => stats,
         Err(problem) => {
@@ -485,6 +490,7 @@ mod tests {
         let mut page = vec![0u8; len];
         let n = body.len().min(len);
         page[..n].copy_from_slice(&body[..n]);
+
         page
     }
 

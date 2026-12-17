@@ -117,6 +117,7 @@ impl Rotation {
                 };
             }
         }
+
         Rotation {
             d,
             dp,
@@ -140,6 +141,7 @@ impl Rotation {
     ) -> Vec<f32> {
         let mut out = vec![0.0; self.dp];
         self.apply_into(v, &mut out);
+
         out
     }
 
@@ -182,6 +184,7 @@ impl Rotation {
             }
         }
         let (mut from, mut to) = (out, scratch);
+
         for (r, targets) in self.targets.chunks_exact(dp).enumerate()
         {
             hadamard_stages(from, nb);
@@ -209,6 +212,7 @@ fn hadamard_stages(
     nb: usize,
 ) {
     let mut width = nb;
+
     while width < x.len() {
         for pair in x.chunks_exact_mut(2 * width) {
             let (lo, hi) = pair.split_at_mut(width);
@@ -269,6 +273,7 @@ mod tests {
             (2000, 2048),
             (2038, 2048),
         ];
+
         for (d, dp) in table {
             assert_eq!(padded_dim(d), dp, "d = {d}");
         }
@@ -278,6 +283,7 @@ mod tests {
     fn padded_dim_is_the_smallest_multiple_of_64_that_holds_the_column_and_the_floor()
      {
         assert_eq!(MIN_CODE_BITS, 256);
+
         for d in 1..=2048usize {
             let dp = padded_dim(d);
             assert!(
@@ -515,6 +521,7 @@ mod tests {
             (768, 0.72),
             (1024, 0.72),
         ];
+
         for (d, floor) in floors {
             for seed in [SEED, SEED + 1, 0xDEAD_BEEF, 42] {
                 let rot = Rotation::new(seed, d);
@@ -691,6 +698,7 @@ mod hot_path_tests {
             }
             x = y;
         }
+
         x
     }
 
@@ -747,6 +755,7 @@ mod hot_path_tests {
         let w = to_f32(&Rng::new(2).normals(1024));
         let (first_small, first_large) =
             (small.apply(&u), large.apply(&w));
+
         for _ in 0..3 {
             assert_eq!(small.apply(&u), first_small);
             assert_eq!(large.apply(&w), first_large);

@@ -21,6 +21,7 @@ impl Rng {
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+
         (((z ^ (z >> 31)) >> 40) as u32) as f32 / (1u32 << 23) as f32
             - 1.0
     }
@@ -89,6 +90,7 @@ fn oracle(
     let dot = |x: &[f32], y: &[f32]| -> f64 {
         x.iter().zip(y).map(|(&p, &q)| p as f64 * q as f64).sum()
     };
+
     match op {
         Op::L2Sq => a
             .iter()
@@ -129,6 +131,7 @@ fn dispatched(
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
     v[v.len() / 2]
 }
 
@@ -164,6 +167,7 @@ fn ns_per_distance(
         })
         .collect();
     black_box(sink);
+
     median(samples)
 }
 
@@ -257,6 +261,7 @@ fn cpu_model() -> String {
                 .to_string();
         }
     }
+
     std::process::Command::new("sysctl")
         .args(["-n", "machdep.cpu.brand_string"])
         .output()

@@ -99,6 +99,7 @@ fn nearest_list(
             best = Some((i, head, dist));
         }
     }
+
     best.map(|(i, head, _)| (i, head))
 }
 
@@ -116,6 +117,7 @@ pub(crate) fn insert_row(
     if meta.is_flat && meta.n_lists == 0 {
         // A listless flat insert is the counter bump alone.
         warn_flat_growth(idx, meta, bump_inserted_count(idx, meta));
+
         // The heap scan sees the row without an index write.
         return;
     }
@@ -233,6 +235,7 @@ fn bump_inserted_count(
             metapage::bump_inserted_on_page(image.contents_mut(), at)
         },
     );
+
     meta.total_vectors as u64 + new_count as u64
 }
 
@@ -268,6 +271,7 @@ fn should_warn_flat_growth(
     small_n_threshold: u32,
 ) -> bool {
     let threshold = small_n_threshold as u64;
+
     threshold > 0
         && effective_total >= 2 * threshold
         && effective_total.is_multiple_of(threshold)
@@ -288,6 +292,7 @@ fn append_to_chain(
     let max_hops = metapage::max_chain_hops(index);
     let mut hops = 0u64;
     let mut block = head;
+
     loop {
         // A corrupt, cyclic chain must raise, not spin holding page
         // locks.
@@ -360,6 +365,7 @@ fn append_to_chain(
                      — {problem}"
                 );
             }
+
             return;
         }
 
@@ -377,6 +383,7 @@ fn append_to_chain(
             appended.push(record);
             let body = appended.finish(next_block);
             write_whole(index, &mut tail, &body);
+
             return;
         }
 
@@ -416,6 +423,7 @@ fn append_to_chain(
                 fresh.write_body(&body);
             },
         );
+
         return;
     }
 }

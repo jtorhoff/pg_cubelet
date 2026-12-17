@@ -152,6 +152,7 @@ impl CandBuf {
                 });
             self.cands.truncate(self.cap);
         }
+
         self.cands
     }
 }
@@ -202,6 +203,7 @@ pub(crate) fn page_keys(
     let mut acc = [0u32; 64];
     let mut scalars = BlockScalars::new();
     let mut scores = BlockScores::new();
+
     for b in 0..page.n_blocks() {
         let live = page.block_live(b);
         scoring.kernel.acc_block(
@@ -245,6 +247,7 @@ pub(crate) fn scan_page(
     let mut scalars = BlockScalars::new();
     let mut scores = BlockScores::new();
     let mut lo = [0f32; 64];
+
     for b in 0..page.n_blocks() {
         let live = page.block_live(b);
         let live_mask = if live == 64 {
@@ -438,6 +441,7 @@ pub(crate) fn rescore_progressive(
             tau = best[k - 1];
         }
     }
+
     out
 }
 

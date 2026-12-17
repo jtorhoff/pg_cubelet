@@ -26,6 +26,7 @@ impl TestSerializeGuard {
              pg_advisory_lock({TEST_SERIALIZE_LOCK_MAGIC})"
         ))
         .expect("acquire test-serialize lock");
+
         Self
     }
 }
@@ -62,6 +63,7 @@ impl WorkerLockTestGuard {
             crate::worker::WORKER_LOCK_MAGIC
         ))
         .expect("acquire worker lock");
+
         Self
     }
 }

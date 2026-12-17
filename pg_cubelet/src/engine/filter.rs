@@ -140,6 +140,7 @@ pub(crate) fn kind_for_subtype(
     if subtype == pg_sys::Oid::INVALID {
         return column_kind;
     }
+
     match subtype {
         pg_sys::INT2OID => FilterKind::Int2,
         pg_sys::INT4OID => FilterKind::Int4,
@@ -164,6 +165,7 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> i64 {
         hash ^= b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
+
     hash as i64
 }
 

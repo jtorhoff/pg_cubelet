@@ -631,6 +631,7 @@ fn am_filtered_text_filter_matches_exactly_with_recheck() {
     Spi::run("SET cubelet.force_scan_mode = 'auto'")
         .expect("restore force");
     assert!(!approx.is_empty(), "mode H must find same-tenant rows");
+
     for id in &approx {
         let tenant: String = Spi::get_one::<String>(&format!(
             r#"
@@ -764,6 +765,7 @@ fn am_filtered_flat_bootstrap_is_exact() {
         &vectors[3],
         10,
     );
+
     for t in [1usize, 3, 9] {
         let query = &vectors[t + 10];
         let where_sql = format!("tenant = {t}");
