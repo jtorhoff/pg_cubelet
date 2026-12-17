@@ -38,7 +38,7 @@ cargo machete   # unused dependencies
 The crate's `[lints]` (`undocumented_unsafe_blocks`, `ptr_as_ptr`, `unused_qualifications`) are
 requirements: fix a warning, don't `allow` it.
 
-CI required checks: `pgrx-tests-pg19`, `docker-pg19`, `lint`.
+CI required checks: `pgrx-tests-pg19-amd64`, `docker-pg19`, `lint`.
 Main requires green CI; don't merge red.
 Before opening a PR you **must** run `/cubelet-code-review` locally on the branch and fix what it finds.
 
