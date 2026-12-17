@@ -423,7 +423,7 @@ fn stale_for_worker_lists_only_valid_stale_indexes() {
     am_format_set("sfw_fresh_idx", 2);
 
     assert_eq!(
-        crate::maintain::reindex::stale_for_worker(),
+        crate::maintain::reindex::stale_for_worker().found,
         [am_format_oid("sfw_stale_idx")],
         "a current-format, invalid, unready or temporary index is \
          no work"
@@ -654,8 +654,9 @@ fn the_stale_pass_backs_off_an_index_its_child_did_not_rebuild() {
         (am_format_oid("sp_a_idx"), am_format_oid("sp_b_idx"));
     let mut backoff = crate::maintain::StaleBackoff::new();
     let pass = |finished, backoff: &mut _| {
-        let found =
-            crate::maintain::pick_stale(finished, backoff, true);
+        let found = crate::maintain::pick_stale(
+            finished, backoff, true, false,
+        );
 
         (found.pending, found.next.map(|due| due.index_relid()))
     };
@@ -676,8 +677,18 @@ fn the_stale_pass_backs_off_an_index_its_child_did_not_rebuild() {
     assert_eq!(backoff.failures(b), 0);
     // Not asked to pick: the count only.
     let found =
-        crate::maintain::pick_stale(None, &mut backoff, false);
+        crate::maintain::pick_stale(None, &mut backoff, false, false);
     assert!(found.pending == 1 && found.next.is_none());
+
+    // Crowded, an index left as it was is no failure: its child
+    // may have given way.
+    let found = crate::maintain::pick_stale(
+        Some(a),
+        &mut crate::maintain::StaleBackoff::new(),
+        true,
+        true,
+    );
+    assert_eq!(found.next.map(|due| due.index_relid()), Some(a));
 }
 
 /// A busy table's index is left alone by the plain round too:
@@ -705,6 +716,31 @@ fn a_round_leaves_a_busy_tables_index_alone() {
     .unwrap();
     assert_eq!(checked, 0, "nothing recorded");
     assert_eq!(crate::maintain::run_round(&[]), 1, "then rebuilt");
+}
+
+/// The same for the concurrent round, the default.
+#[pg_test]
+fn a_concurrent_round_leaves_a_busy_tables_index_alone() {
+    install_am_opclasses();
+    let table = "due_busy";
+    build_index_with_drift(table, 22, 1000, 300);
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
+    ))
+    .expect("schedule_maintenance");
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+
+    let busy = [am_format_oid(table)];
+    assert!(crate::maintain::due_round(&busy).is_empty());
+    let checked = Spi::get_one::<i64>(
+        "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+         last_checked_at IS NOT NULL",
+    )
+    .expect("read the schedule")
+    .unwrap();
+    assert_eq!(checked, 0, "nothing recorded");
+    assert_eq!(crate::maintain::due_round(&[]).len(), 1, "then due");
 }
 
 #[pg_test]

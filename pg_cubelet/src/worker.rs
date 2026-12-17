@@ -579,7 +579,8 @@ impl Launcher {
                          {}, and {reserve} slots are kept for stale \
                          rebuilds (cubelet.max_rebuild_workers); \
                          raise max_worker_processes or lower \
-                         cubelet.max_rebuild_workers",
+                         cubelet.max_rebuild_workers (SELECT * FROM \
+                         cubelet.doctor() checks the slots)",
                         crate::pg::max_worker_processes()
                     );
                 }
@@ -598,7 +599,8 @@ impl Launcher {
                         "pg_cubelet launcher: no free background \
                          worker slot for database {dboid}'s worker: \
                          other processes use max_worker_processes; \
-                         retried next tick; raise it"
+                         retried next tick; raise it (SELECT * FROM \
+                         cubelet.doctor() checks the slots)"
                     );
                 }
                 Err(()) => {}
@@ -634,6 +636,9 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     );
     // SPI needs a database (module docs).
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
+    // `postgres`'s owner may set its search_path: the launcher runs
+    // as superuser.
+    BackgroundWorker::transaction(pin_search_path);
 
     let mut launcher = Launcher::new();
     // Held while enabled: `cubelet.doctor()` reads it as "maintenance

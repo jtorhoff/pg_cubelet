@@ -15,7 +15,8 @@ pg_pinecone's history.
   own, so the worker's other rounds go on; it waits for older transactions as long as they last, with a WARNING
   naming them after 5 minutes, and skips a table another command keeps locked. New setting
   `cubelet.max_rebuild_workers` (1): how many run at once across the cluster; the launcher keeps that many
-  `max_worker_processes` slots free for them. `cubelet.reindex_native_indexes()` still rebuilds them by hand.
+  `max_worker_processes` slots free for them, and `cubelet.doctor()`'s new `worker_slots` row fails when that
+  leaves no slot for a database's worker. `cubelet.reindex_native_indexes()` still rebuilds them by hand.
   No catalog change.
 - **PGXN recommends pgvector 1.0.0** (was 0.8.7), and `scripts/install-pgvector.sh` builds that tag. No
   catalog change.

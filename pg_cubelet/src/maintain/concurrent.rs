@@ -144,15 +144,20 @@ pub(crate) struct StalePass {
 /// index the last child was given, ended: still there, it was not
 /// rebuilt (a rebuild swaps in a new oid), which is a WARNING with
 /// the retry delay; the child's own WARNING, if it got that far,
-/// says why. Then, if `pick`, picks the next stale index. Call it
-/// in a transaction, with `cubelet.auto_reindex` on.
+/// says why. Unless `crowded`: then the child may have given way to
+/// another rebuild at its start, which is no failure. Then, if
+/// `pick`, picks the next stale index. Call it in a transaction,
+/// with `cubelet.auto_reindex` on.
 pub(crate) fn pick_stale(
     finished: Option<pg_sys::Oid>,
     backoff: &mut StaleBackoff,
     pick: bool,
+    crowded: bool,
 ) -> StalePass {
     if let Some(index) = finished {
         match schedule::due(index) {
+            // The child may have given way: its LOG says so.
+            Some(_) if crowded => {}
             Some(due) => {
                 let delay = backoff.failed(index);
                 warning!(
@@ -169,11 +174,12 @@ pub(crate) fn pick_stale(
             None => backoff.succeeded(index),
         }
     }
-    let listed = reindex::stale_for_worker();
-    backoff.retain_listed(&listed);
-    let pending = listed.len() as u32;
+    let stale = reindex::stale_for_worker();
+    backoff.retain_listed(&stale.found);
+    let pending = stale.found.len() as u32 + stale.locked;
     let next = if pick {
-        listed
+        stale
+            .found
             .into_iter()
             .filter(|index| !backoff.waiting(*index))
             .find_map(schedule::due)
@@ -277,7 +283,10 @@ const DROP_FAILURES_PER_ROUND: u32 = 3;
 pub(crate) fn drop_dead_copies(busy: &[pg_sys::Oid]) {
     let mut dead = BackgroundWorker::transaction(|| {
         let (stale, leftovers) = if crate::gucs::AUTO_REINDEX.get() {
-            (reindex::stale_for_worker(), reindex::stale_leftovers())
+            (
+                reindex::stale_for_worker().found,
+                reindex::stale_leftovers(),
+            )
         } else {
             (Vec::new(), Vec::new())
         };
@@ -373,8 +382,13 @@ fn rebuild(due: &Due) -> Result<(), Failed> {
                         Vec::new()
                     }
                 };
-            for drop in drops {
-                if let Err(e) = run_top_level(&drop, due.owner()) {
+            // A stale rebuild's child runs without a lock_timeout:
+            // its drops wait no longer than a round's.
+            if !drops.is_empty() {
+                cap_lock_timeout(DROP_LOCK_WAIT_MS);
+            }
+            for drop in drops.iter() {
+                if let Err(e) = run_top_level(drop, due.owner()) {
                     warning!(
                         "pg_cubelet: the failed rebuild's copy is \
                          left: {}; run {drop} as the table's owner",
@@ -385,6 +399,9 @@ fn rebuild(due: &Due) -> Result<(), Failed> {
                         e.message
                     ));
                 }
+            }
+            if !drops.is_empty() {
+                reset_lock_timeout();
             }
             Failed { message }
         });

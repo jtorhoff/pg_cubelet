@@ -2509,3 +2509,39 @@ fn sigterm_ends_a_stale_rebuild_and_a_round_drops_its_copy() {
     assert_eq!(invalid_indexes(&conninfo), 0, "the copy dropped");
     drop_scratch(db);
 }
+
+/// `cubelet.max_rebuild_workers` (1) holds across databases: while
+/// one database's rebuild waits, another's waits its turn, then
+/// rebuilds.
+#[pg_test]
+fn the_rebuild_cap_holds_across_databases() {
+    let (a, b) = ("cubelet_worker_cap_a", "cubelet_worker_cap_b");
+    let conninfo_a = stale_unscheduled(a, &["ric_idx"]);
+    let conninfo_b = stale_unscheduled(b, &["ric_idx"]);
+    hold(&conninfo_a, &OLD_SNAPSHOT);
+    start_detached_round(a);
+    let child = snapshot_waiter(&conninfo_a);
+
+    let (worker, _) = start_round(b);
+    assert!(ends_within_30s(&worker), "b's round goes on");
+    assert_eq!(readable(&conninfo_b, "ric_idx"), 0, "b waits");
+    assert_eq!(invalid_indexes(&conninfo_b), 0, "nothing built");
+    assert_eq!(
+        dblink_i64(
+            &conninfo_b,
+            "SELECT count(*) FROM pg_stat_activity WHERE \
+             backend_type = 'pg_cubelet rebuild'"
+        ),
+        1,
+        "one rebuild in the cluster"
+    );
+
+    release();
+    wait_readable(&conninfo_a, "ric_idx");
+    assert!(ends_in_30s(&conninfo_a, child), "a's child ended");
+    let (worker, _) = start_round(b);
+    worker.wait_for_shutdown().expect("b's next round ended");
+    assert_eq!(readable(&conninfo_b, "ric_idx"), 1, "b's turn");
+    drop_scratch(a);
+    drop_scratch(b);
+}

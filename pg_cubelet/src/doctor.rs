@@ -105,6 +105,10 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
         preloaded,
         wants_worker,
     ));
+    rows.push(worker_slots_check(
+        crate::pg::max_worker_processes(),
+        crate::gucs::MAX_REBUILD_WORKERS.get(),
+    ));
     rows.push(maintenance_check(&schedules, auto_maintain));
     rows.push(cpu_paths_check(&CpuPaths::read()));
 
@@ -770,9 +774,18 @@ struct Indexes {
     listing_failed: Option<String>,
 }
 
-/// An index [`Indexes::read`] lists: oid, quoted name, valid, a
-/// visible build owns it, a build the caller may not see may.
-type Listed = (pg_sys::Oid, String, bool, bool, bool);
+/// An index [`Indexes::read`] lists.
+#[derive(Debug)]
+pub(crate) struct Listed {
+    oid: pg_sys::Oid,
+    /// `schema.index`, quoted.
+    name: String,
+    valid: bool,
+    /// A build the caller sees runs on its table: its copy.
+    building: bool,
+    /// A build the caller may not see runs: perhaps its copy.
+    unseen: bool,
+}
 
 /// Runs the listing in a subtransaction: an ERROR (a lock timeout,
 /// out of memory) becomes the failure `index_format` reports, so
@@ -866,29 +879,30 @@ impl Indexes {
                     .and_then(|rows| {
                         rows.map(|row| {
                             (|| {
-                                Some((
-                                row.get_by_name::<pg_sys::Oid, _>(
-                                    "oid",
-                                )
-                                .ok()
-                                .flatten()?,
-                                row.get_by_name::<String, _>("name")
+                                let flag = |column: &str| {
+                                    row.get_by_name::<bool, _>(column)
+                                        .ok()
+                                        .flatten()
+                                };
+                                let oid = row
+                                    .get_by_name::<pg_sys::Oid, _>(
+                                        "oid",
+                                    )
                                     .ok()
-                                    .flatten()?,
-                                row.get_by_name::<bool, _>(
-                                    "indisvalid",
-                                )
-                                .ok()
-                                .flatten()?,
-                                row.get_by_name::<bool, _>(
-                                    "building",
-                                )
-                                .ok()
-                                .flatten()?,
-                                row.get_by_name::<bool, _>("unseen")
-                                    .ok()
-                                    .flatten()?,
-                            ))
+                                    .flatten()?;
+
+                                Some(Listed {
+                                    oid,
+                                    name: row
+                                        .get_by_name::<String, _>(
+                                            "name",
+                                        )
+                                        .ok()
+                                        .flatten()?,
+                                    valid: flag("indisvalid")?,
+                                    building: flag("building")?,
+                                    unseen: flag("unseen")?,
+                                })
                             })()
                             .ok_or_else(|| {
                                 "a row could not be decoded"
@@ -910,7 +924,14 @@ impl Indexes {
         };
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::AccessShareLock as pg_sys::LOCKMODE;
-        for (oid, name, valid, building, unseen) in listed {
+        for Listed {
+            oid,
+            name,
+            valid,
+            building,
+            unseen,
+        } in listed
+        {
             if building {
                 continue;
             }
@@ -1163,6 +1184,39 @@ fn worker_check(
             ),
         )
     }
+}
+
+/// Whether `max_worker_processes` (`max`) leaves a slot for a
+/// database's worker beside the launcher's own and the `reserve`
+/// (`cubelet.max_rebuild_workers`) it keeps for stale rebuilds.
+fn worker_slots_check(
+    max: i32,
+    reserve: i32,
+) -> DoctorRow {
+    let room = i64::from(max) - 1 - i64::from(reserve);
+    if room < 1 {
+        return fail(
+            "worker_slots",
+            format!(
+                "max_worker_processes {max} leaves no slot for a \
+                 database's worker beside the launcher and the \
+                 {reserve} kept for stale rebuilds \
+                 (cubelet.max_rebuild_workers)"
+            ),
+            "raise max_worker_processes (a restart), or lower \
+             cubelet.max_rebuild_workers (a reload)",
+        );
+    }
+
+    ok(
+        "worker_slots",
+        format!(
+            "max_worker_processes {max}: the launcher, {reserve} \
+             kept for stale rebuilds and up to {room} databases' \
+             workers, less what parallel queries and other \
+             extensions use"
+        ),
+    )
 }
 
 /// `cubelet.index_maintenance`, as far as this role may read it.
@@ -1886,6 +1940,16 @@ mod tests {
                 && both.2.ends_with(": public.b"),
             "{both:?}"
         );
+    }
+
+    #[test]
+    fn worker_slots_fail_only_without_room_for_a_worker() {
+        assert_eq!(status_of(&worker_slots_check(8, 1)), "ok");
+        assert_eq!(status_of(&worker_slots_check(3, 1)), "ok");
+        let row = worker_slots_check(2, 1);
+        assert_eq!(status_of(&row), "fail");
+        assert!(row.3.unwrap().contains("max_rebuild_workers"));
+        assert_eq!(status_of(&worker_slots_check(8, 64)), "fail");
     }
 
     #[test]

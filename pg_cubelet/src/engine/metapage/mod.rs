@@ -936,6 +936,15 @@ pub(crate) fn mark_inserts_skipped(index: Index) -> bool {
         return false;
     }
     let word = word_at(&payload, at);
+    // The edit reaches only up to `pd_lower`.
+    if page.used_contents().len() < at + 4 {
+        drop(page);
+        crate::errors::corrupt!(
+            index,
+            "pg_cubelet: corrupt metapage — pd_lower ends before \
+             the format word"
+        )
+    }
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
         image.contents_mut()[at..at + 4]
             .copy_from_slice(&(word | INSERTS_SKIPPED).to_ne_bytes())

@@ -60,6 +60,7 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
             "index_format",
             "calibration",
             "worker",
+            "worker_slots",
             "maintenance",
             "cpu_paths",
         ]
@@ -336,4 +337,27 @@ fn doctor_raises_a_cancel_or_termination_during_the_listing() {
         )
     });
     assert!(later.is_err());
+}
+
+/// An invalid copy of an older format, as a cut-short rebuild
+/// leaves, read from the real catalog: `index_format` fails and
+/// names the copy and its DROP.
+#[pg_test]
+fn doctor_fails_on_a_leftover_copy_of_an_older_format() {
+    am_format_native("doctor_left", false);
+    dead_copy_of("doctor_left", "ccold");
+    am_format_set("doctor_left_idx_ccold", 2);
+
+    let (status, detail, hint) =
+        doctor_check(&doctor_rows(), "index_format");
+    assert_eq!(status, "fail", "{detail}");
+    assert!(
+        detail.contains("leftover")
+            && detail.contains("doctor_left_idx_ccold"),
+        "{detail}"
+    );
+    assert!(
+        hint.unwrap_or_default().contains("DROP INDEX CONCURRENTLY"),
+        "the hint names the way out"
+    );
 }

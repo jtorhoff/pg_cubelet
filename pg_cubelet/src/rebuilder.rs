@@ -162,10 +162,15 @@ impl StaleRebuilds {
                     None
                 }
             };
+        let cap = MAX_REBUILD_WORKERS.get();
+        let others = rebuild_backends();
         let found = crate::maintain::pick_stale(
             finished,
             &mut self.backoff,
             !running,
+            // Crowded now, the child may well have given way at its
+            // start: no failure of the index's.
+            may_start(others, cap).is_err(),
         );
         if running {
             return found.pending.max(1);
@@ -173,24 +178,23 @@ impl StaleRebuilds {
         let Some(due) = found.next else {
             return found.pending;
         };
-        let (counted, here) = rebuild_backends();
-        // A child whose worker died still runs here.
-        if here {
-            return found.pending.max(1);
-        }
-        let cap = MAX_REBUILD_WORKERS.get();
-        if counted < cap {
-            self.cap_logged = false;
-            self.spawn(&due);
-        } else if !self.cap_logged {
-            // Its turn comes once another database's child ends.
-            self.cap_logged = true;
-            log!(
-                "pg_cubelet: the rebuild of the stale index {} waits \
-                 its turn: {counted} run, \
-                 cubelet.max_rebuild_workers is {cap}",
-                due.qualified()
-            );
+        match may_start(others, cap) {
+            Ok(()) => {
+                self.cap_logged = false;
+                self.spawn(&due);
+            }
+            // A child whose worker died still runs here.
+            Err(_) if others.here => return found.pending.max(1),
+            Err(why) if !self.cap_logged => {
+                // Its turn comes once another database's ends.
+                self.cap_logged = true;
+                log!(
+                    "pg_cubelet: the rebuild of the stale index {} \
+                     waits its turn: {why}",
+                    due.qualified()
+                );
+            }
+            Err(_) => {}
         }
 
         found.pending
@@ -237,7 +241,8 @@ impl StaleRebuilds {
                      launcher keeps {} free \
                      (cubelet.max_rebuild_workers): other processes \
                      use them; the next round retries; raise \
-                     max_worker_processes (runbook: Upgrading)",
+                     max_worker_processes (SELECT * FROM \
+                     cubelet.doctor() shows the slots)",
                     due.qualified(),
                     MAX_REBUILD_WORKERS.get()
                 );
@@ -267,12 +272,40 @@ impl StaleRebuilds {
     }
 }
 
-/// The other rebuild backends: how many count against
-/// `cubelet.max_rebuild_workers`, and whether one runs in this
-/// database. One that has waited on a lock for [`WAIT_WARN`] counts
-/// no more: an open transaction in one database must not hold up
-/// the others'. Call it in a transaction.
-fn rebuild_backends() -> (i32, bool) {
+/// The rebuild backends other than this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Others {
+    /// How many count against `cubelet.max_rebuild_workers`.
+    counted: i32,
+    /// One runs in this database.
+    here: bool,
+}
+
+/// Whether a rebuild may start beside `others` under `cap`
+/// (`cubelet.max_rebuild_workers`); `Err` says why not.
+fn may_start(
+    others: Others,
+    cap: i32,
+) -> Result<(), String> {
+    if others.here {
+        return Err("another rebuild runs in this database".into());
+    }
+    if others.counted >= cap {
+        return Err(format!(
+            "{} other rebuilds run, cubelet.max_rebuild_workers is \
+             {cap}",
+            others.counted
+        ));
+    }
+
+    Ok(())
+}
+
+/// The other rebuild backends ([`Others`]). One that has waited on
+/// a lock for [`WAIT_WARN`] (`pg_locks.waitstart`) counts no more:
+/// an open transaction in one database must not hold up the
+/// others'. Call it in a transaction.
+fn rebuild_backends() -> Others {
     Spi::connect(|client| {
         let row = client
             .select(
@@ -281,10 +314,16 @@ fn rebuild_backends() -> (i32, bool) {
                         (
                             COUNT(*) FILTER (
                                 WHERE
-                                    a.wait_event_type
-                                    IS DISTINCT FROM 'Lock'
-                                    OR a.query_start
-                                    > pg_catalog.now() - $3::INTERVAL
+                                    NOT EXISTS (
+                                        SELECT 1
+                                        FROM pg_catalog.pg_locks AS l
+                                        WHERE
+                                            l.pid = a.pid
+                                            AND NOT l.granted
+                                            AND l.waitstart
+                                            < pg_catalog.now()
+                                            - $3::INTERVAL
+                                    )
                             )
                         )::INTEGER AS counted,
                         COALESCE(BOOL_OR(a.datid = $2), FALSE) AS here
@@ -302,16 +341,17 @@ fn rebuild_backends() -> (i32, bool) {
             )
             .expect("pg_cubelet: counting the rebuilds failed")
             .first();
-        let total = row
-            .get::<i32>(1)
-            .expect("pg_cubelet: rebuild count column")
-            .unwrap_or(0);
-        let here = row
-            .get::<bool>(2)
-            .expect("pg_cubelet: rebuild here column")
-            .unwrap_or(false);
 
-        (total, here)
+        Others {
+            counted: row
+                .get::<i32>(1)
+                .expect("pg_cubelet: rebuild count column")
+                .unwrap_or(0),
+            here: row
+                .get::<bool>(2)
+                .expect("pg_cubelet: rebuild here column")
+                .unwrap_or(false),
+        }
     })
 }
 
@@ -528,24 +568,12 @@ pub extern "C-unwind" fn pg_cubelet_rebuild_main(arg: pg_sys::Datum) {
                     "the extension is {installed}, this library \
                      {compiled}"
                 )),
-                Some(_) => {
-                    // Two children starting at once both give way.
-                    let (counted, here) = rebuild_backends();
-                    let cap = MAX_REBUILD_WORKERS.get();
-                    if here {
-                        Some(
-                            "another rebuild runs in this database"
-                                .to_string(),
-                        )
-                    } else if counted >= cap {
-                        Some(format!(
-                            "{counted} other rebuilds run, \
-                             cubelet.max_rebuild_workers is {cap}"
-                        ))
-                    } else {
-                        None
-                    }
-                }
+                // Two children starting at once both give way.
+                Some(_) => may_start(
+                    rebuild_backends(),
+                    MAX_REBUILD_WORKERS.get(),
+                )
+                .err(),
             }
         }));
     match blocked {
@@ -577,6 +605,17 @@ mod tests {
         assert_eq!(watch.observe(false, later), None);
         assert_eq!(watch.observe(true, later), None);
         assert!(watch.blockers_changed(vec![3]), "warned again");
+    }
+
+    #[test]
+    fn a_rebuild_starts_only_alone_here_and_under_the_cap() {
+        let others = |counted, here| Others { counted, here };
+        assert_eq!(may_start(others(0, false), 1), Ok(()));
+        assert_eq!(may_start(others(1, false), 2), Ok(()));
+        assert!(may_start(others(1, false), 1).is_err(), "cap");
+        assert!(may_start(others(2, false), 1).is_err());
+        let why = may_start(others(0, true), 4).unwrap_err();
+        assert!(why.contains("this database"), "{why}");
     }
 
     #[test]

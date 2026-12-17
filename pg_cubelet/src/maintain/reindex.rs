@@ -93,8 +93,8 @@ pub(crate) fn stale_native_indexes() -> Vec<QuotedName> {
 /// format. Skips what a rebuild cannot or need not replace: an
 /// invalid or unfinished index (a leftover copy), a temporary one,
 /// and one under an `AccessExclusiveLock` (a REINDEX or DDL), which
-/// it does not wait for.
-pub(crate) fn stale_for_worker() -> Vec<pg_sys::Oid> {
+/// it does not wait for but counts ([`Stale::locked`]).
+pub(crate) fn stale_for_worker() -> Stale {
     stale_of(Listing::Valid)
 }
 
@@ -104,45 +104,50 @@ pub(crate) fn stale_for_worker() -> Vec<pg_sys::Oid> {
 /// `schedule::dead_copies` drops once a valid index of its
 /// definition replaced it.
 pub(crate) fn stale_leftovers() -> Vec<pg_sys::Oid> {
-    stale_of(Listing::Invalid)
+    stale_of(Listing::Invalid).found
+}
+
+/// What [`stale_of`] found.
+pub(crate) struct Stale {
+    /// The indexes of an older format, in name order.
+    pub(crate) found: Vec<pg_sys::Oid>,
+    /// Indexes it could not read for a lock another command holds:
+    /// perhaps stale, so the worker keeps waiting for them.
+    pub(crate) locked: u32,
 }
 
 /// The indexes of `listing` whose block 0 is of an older format. An
 /// index whose block 0 cannot be read is a WARNING and skipped, so
-/// one corrupt index does not end the worker's every round.
-fn stale_of(listing: Listing) -> Vec<pg_sys::Oid> {
+/// one corrupt index does not end the worker's every round; a
+/// cancel or a termination is raised again.
+fn stale_of(listing: Listing) -> Stale {
     const LOCK: pg_sys::LOCKMODE = ACCESS_SHARE;
-    let mut stale = Vec::new();
+    let mut stale = Stale {
+        found: Vec::new(),
+        locked: 0,
+    };
     for (oid, name) in native_indexes(listing) {
         if !pg::try_lock_relation(oid, LOCK) {
+            stale.locked += 1;
             continue;
         }
-        let peeked = guard::isolated(AssertUnwindSafe(|| {
-            OpenIndex::open(oid, pg_sys::NoLock as pg_sys::LOCKMODE)
+        let peeked = guard::isolated_unless(
+            AssertUnwindSafe(|| {
+                OpenIndex::open(
+                    oid,
+                    pg_sys::NoLock as pg_sys::LOCKMODE,
+                )
                 .is_some_and(|open| {
                     metapage::stale_native_format(open.index())
                         .is_some()
                 })
-        }));
+            }),
+            guard::Caught::ends_the_call,
+        );
         pg::unlock_relation(oid, LOCK);
         match peeked {
-            Ok(true) => stale.push(oid),
+            Ok(true) => stale.found.push(oid),
             Ok(false) => {}
-            // A cancel or shutdown meant for the worker is not an
-            // unreadable index.
-            Err(caught)
-                if caught.code
-                    == PgSqlErrorCode::ERRCODE_QUERY_CANCELED
-                    || caught.code
-                        == PgSqlErrorCode::ERRCODE_ADMIN_SHUTDOWN =>
-            {
-                errors::error_with_code(
-                    caught.code,
-                    caught.message,
-                    None,
-                    None,
-                )
-            }
             Err(caught) => {
                 warn_unreadable(oid, &name, &caught.message)
             }
