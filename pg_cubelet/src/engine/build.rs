@@ -320,7 +320,6 @@ thread_local! {
 fn never_hold() -> bool {
     #[cfg(feature = "pg_test")]
     return TEST_NEVER_HOLD.with(Cell::get);
-
     #[cfg(not(feature = "pg_test"))]
     false
 }
@@ -328,7 +327,6 @@ fn never_hold() -> bool {
 fn test_count_blocks() -> Option<u32> {
     #[cfg(feature = "pg_test")]
     return TEST_COUNT_BLOCKS.with(Cell::get);
-
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -336,7 +334,6 @@ fn test_count_blocks() -> Option<u32> {
 fn test_first_draw() -> Option<u32> {
     #[cfg(feature = "pg_test")]
     return TEST_FIRST_DRAW.with(Cell::get);
-
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -344,7 +341,6 @@ fn test_first_draw() -> Option<u32> {
 fn test_keep_rows() -> Option<usize> {
     #[cfg(feature = "pg_test")]
     return TEST_KEEP_ROWS.with(Cell::get);
-
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -352,7 +348,6 @@ fn test_keep_rows() -> Option<usize> {
 fn test_hold_limit() -> Option<u64> {
     #[cfg(feature = "pg_test")]
     return TEST_HOLD_LIMIT.with(Cell::get);
-
     #[cfg(not(feature = "pg_test"))]
     None
 }
@@ -406,7 +401,6 @@ fn next_draw(
 fn test_sort_memory() -> Option<u64> {
     #[cfg(feature = "pg_test")]
     return TEST_SORT_MEMORY.with(Cell::get);
-
     #[cfg(not(feature = "pg_test"))]
     None
 }
