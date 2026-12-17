@@ -309,7 +309,7 @@ format change:
   table's owner, scheduled or not, so reads that skip it and writes go on during the rebuild. A rebuild that
   fails is a WARNING in the server log naming the index and the statement to run by hand; the worker retries
   it after 1 minute, doubling the wait per failure, up to 1 hour. A rebuild waits at most 5 minutes for a lock or for
-  the transactions on its table, then fails (a cancel by `pg_cancel_backend` is only a LOG line, tried again next round). Needs the launcher running
+  older transactions in the database, then fails, into the same retry delay as any failure. Needs the launcher running
   (`cubelet.doctor()`'s `worker` and `index_format` rows say so).
 - **`cubelet.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each index of an
   older format or page layout whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,

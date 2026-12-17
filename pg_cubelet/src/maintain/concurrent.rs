@@ -104,9 +104,9 @@ fn retry_delay(failures: u32) -> Duration {
         .min(MAX_RETRY)
 }
 
-/// The longest a stale rebuild waits for a lock or for the
-/// transactions on its table, in ms. Without a limit a transaction
-/// left open on the table (or a `LOCK TABLE`) holds the worker, and
+/// The longest a stale rebuild waits for a lock or for older
+/// transactions in the database, in ms. Without a limit a
+/// transaction left open (or a `LOCK TABLE`) holds the worker, and
 /// every other table's rebuilds, for as long as it lasts. Past it
 /// the rebuild fails, into [`StaleBackoff`].
 const STALE_LOCK_WAIT_MS: i32 = 300_000;
@@ -116,8 +116,8 @@ const STALE_LOCK_WAIT_MS: i32 = 300_000;
 /// table's owner, waiting at most [`STALE_LOCK_WAIT_MS`] for a lock:
 /// at most one per round, so a database rebuilds one at a time and
 /// the worker sees its signals between rebuilds. A failure is a
-/// WARNING and a [`StaleBackoff`] delay; a rebuild a client
-/// cancelled is a LOG and no delay. Returns how many stale indexes
+/// WARNING and a [`StaleBackoff`] delay, a cancel too: the error's
+/// text is no proof of who raised it. Returns how many stale indexes
 /// were listed and still exist, the one rebuilt included: with
 /// some waiting, the worker does not idle-exit. Call it outside a
 /// transaction, with `cubelet.auto_reindex` on.
@@ -147,11 +147,6 @@ pub(crate) fn rebuild_stale(
         reset_lock_timeout();
         match outcome {
             Ok(()) => backoff.succeeded(index),
-            Err(failed) if failed.cancelled => log!(
-                "pg_cubelet: rebuilding the stale index {} was \
-                 cancelled; the next round tries again",
-                due.qualified()
-            ),
             Err(failed) => {
                 let delay = backoff.failed(index);
                 warning!(
@@ -268,9 +263,6 @@ fn reset_lock_timeout() {
 /// Why a rebuild failed.
 struct Failed {
     message: String,
-    /// A client cancelled it (`pg_cancel_backend`): no defect of the
-    /// index. A `statement_timeout` is not that.
-    cancelled: bool,
 }
 
 /// Rebuilds `due`'s index, drops what a failure leaves and records
@@ -279,9 +271,6 @@ fn rebuild(due: &Due) -> Result<(), Failed> {
     let failure = run_top_level(&due.statement(), due.owner())
         .err()
         .map(|caught| {
-            let cancelled = caught.code
-                == PgSqlErrorCode::ERRCODE_QUERY_CANCELED
-                && caught.message.contains("user request");
             let mut message = caught.message;
             let drops =
                 match bookkeeping(due, || schedule::leftovers(due)) {
@@ -306,7 +295,7 @@ fn rebuild(due: &Due) -> Result<(), Failed> {
                     ));
                 }
             }
-            Failed { message, cancelled }
+            Failed { message }
         });
     // Unrecorded, a failing rebuild would never park: retry once,
     // as a failure.
@@ -334,10 +323,7 @@ fn rebuild(due: &Due) -> Result<(), Failed> {
             );
         }
 
-        return Err(Failed {
-            message,
-            cancelled: false,
-        });
+        return Err(Failed { message });
     }
 
     failure.map_or(Ok(()), Err)

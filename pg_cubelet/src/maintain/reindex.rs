@@ -128,16 +128,49 @@ fn stale_of(listing: Listing) -> Vec<pg_sys::Oid> {
         match peeked {
             Ok(true) => stale.push(oid),
             Ok(false) => {}
-            Err(caught) => warning!(
-                "pg_cubelet: reading the format of {} failed: {}; \
-                 skipped",
-                name.as_str(),
-                caught.message
-            ),
+            // A cancel or shutdown meant for the worker is not an
+            // unreadable index.
+            Err(caught)
+                if caught.code
+                    == PgSqlErrorCode::ERRCODE_QUERY_CANCELED
+                    || caught.code
+                        == PgSqlErrorCode::ERRCODE_ADMIN_SHUTDOWN =>
+            {
+                errors::error_with_code(
+                    caught.code,
+                    caught.message,
+                    None,
+                    None,
+                )
+            }
+            Err(caught) => {
+                warn_unreadable(oid, &name, &caught.message)
+            }
         }
     }
 
     stale
+}
+
+/// A WARNING that `name`'s format cannot be read, once per backend
+/// and index: the worker asks every round, several times.
+fn warn_unreadable(
+    oid: pg_sys::Oid,
+    name: &QuotedName,
+    message: &str,
+) {
+    use std::{cell::RefCell, collections::HashSet};
+    thread_local! {
+        static WARNED: RefCell<HashSet<u32>> =
+            RefCell::new(HashSet::new());
+    }
+    if WARNED.with_borrow_mut(|w| w.insert(oid.to_u32())) {
+        warning!(
+            "pg_cubelet: reading the format of {} failed: {message}; \
+             skipped (cubelet.doctor() lists it)",
+            name.as_str()
+        );
+    }
 }
 
 /// Which indexes [`native_indexes`] lists.
@@ -192,7 +225,14 @@ fn native_indexes(
                         AND (
                             $1 = 'all'
                             OR (
-                                x.indisready
+                                (
+                                    x.indisready
+                                    OR (
+                                        NOT x.indisvalid
+                                        AND pg_catalog
+                                        .pg_relation_size(c.oid) > 0
+                                    )
+                                )
                                 AND c.relpersistence <> 't'
                                 AND x.indisvalid = ($1 = 'valid')
                             )

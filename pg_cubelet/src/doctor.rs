@@ -773,6 +773,19 @@ impl Indexes {
                 client
                     .select(
                         r#"
+                            WITH building AS (
+                                SELECT p.relid
+                                FROM
+                                    pg_catalog
+                                    .pg_stat_progress_create_index
+                                    AS p
+                                JOIN
+                                    pg_catalog.pg_database AS d
+                                    ON d.oid = p.datid
+                                WHERE
+                                    d.datname
+                                    = pg_catalog.current_database()
+                            )
                             SELECT
                                 c.oid,
                                 pg_catalog.quote_ident(n.nspname) ||
@@ -794,8 +807,22 @@ impl Indexes {
                                 a.amname = 'cubelet'
                                 AND c.relkind = 'i'
                                 -- A concurrent build's index has
-                                -- no metapage until it is ready.
-                                AND x.indisready
+                                -- no metapage until it is built; a
+                                -- swapped-out copy is not ready.
+                                AND (
+                                    x.indisready
+                                    OR pg_catalog
+                                    .pg_relation_size(c.oid) > 0
+                                )
+                                -- A rebuild in progress owns its
+                                -- invalid copy.
+                                AND (
+                                    x.indisvalid
+                                    OR x.indrelid NOT IN (
+                                        SELECT relid
+                                        FROM building
+                                    )
+                                )
                             ORDER BY n.nspname, c.relname
                         "#,
                         None,
@@ -884,36 +911,20 @@ fn index_format_check(
     {
         let mut detail = Vec::new();
         let mut hint = Vec::new();
-        if !indexes.stale.is_empty()
-            && rebuilding
-            && indexes.stale_invalid.is_empty()
-        {
-            let mut detail = format!(
+        if !indexes.stale.is_empty() && rebuilding {
+            detail.push(format!(
                 "offline until the worker rebuilds them \
                  (cubelet.auto_reindex; an older format or page \
                  layout): {}",
                 indexes.stale.join(", ")
-            );
-            let mut hint = String::from(
+            ));
+            hint.push(
                 "pg_stat_progress_create_index shows the rebuild; a \
                  failed one is a WARNING in the server log, and \
                  SELECT * FROM cubelet.reindex_native_indexes() \
                  rebuilds by hand (runbook: Upgrading)",
             );
-            if !indexes.unreadable.is_empty() {
-                detail.push_str(&format!(
-                    "; offline until REINDEX (a block 0 this build \
-                     cannot read): {}",
-                    indexes.unreadable.join(", ")
-                ));
-                hint.push_str("; REINDEX INDEX each unreadable one");
-
-                return fail("index_format", detail, &hint);
-            }
-
-            return warn("index_format", detail, &hint);
-        }
-        if !indexes.stale.is_empty() {
+        } else if !indexes.stale.is_empty() {
             detail.push(format!(
                 "offline until REINDEX (an older format or page \
                  layout): {}",
@@ -931,10 +942,12 @@ fn index_format_check(
                  leftover copy): {}",
                 indexes.stale_invalid.join(", ")
             ));
-            hint.push(
-                "DROP INDEX CONCURRENTLY each one (the worker drops \
-                 the copy of an index it rebuilt)",
-            );
+            hint.push(if rebuilding && !indexes.stale.is_empty() {
+                "the worker drops the copy of an index it rebuilt; \
+                 DROP INDEX CONCURRENTLY IF EXISTS one that stays"
+            } else {
+                "DROP INDEX CONCURRENTLY each one"
+            });
         }
         if !indexes.unreadable.is_empty() {
             detail.push(format!(
@@ -944,12 +957,19 @@ fn index_format_check(
             ));
             hint.push("REINDEX INDEX each unreadable one");
         }
+        let detail = detail.join("; ");
+        let hint = hint.join("; ");
+        // Only stale indexes the worker is rebuilding are in
+        // progress, not failed; its leftover copies are dropped.
+        if rebuilding
+            && indexes.unreadable.is_empty()
+            && (indexes.stale_invalid.is_empty()
+                || !indexes.stale.is_empty())
+        {
+            return warn("index_format", detail, &hint);
+        }
 
-        return fail(
-            "index_format",
-            detail.join("; "),
-            &hint.join("; "),
-        );
+        return fail("index_format", detail, &hint);
     }
     if !indexes.busy.is_empty() {
         return warn(
@@ -1827,6 +1847,33 @@ mod tests {
         assert_eq!(
             status_of(&index_format_check(&both, true)),
             "fail"
+        );
+
+        // With stale indexes in the worker's hands a leftover copy
+        // is in progress too; with none it fails.
+        let leftover = Indexes {
+            stale: vec!["public.a".into()],
+            stale_invalid: vec!["public.a_ccold".into()],
+            ..Indexes::default()
+        };
+        let row = index_format_check(&leftover, true);
+        assert_eq!(status_of(&row), "warn");
+        let alone = Indexes {
+            stale_invalid: vec!["public.a_ccold".into()],
+            ..Indexes::default()
+        };
+        let row_alone = index_format_check(&alone, true);
+        assert_eq!(status_of(&row_alone), "fail", "{row_alone:?}");
+        assert!(
+            row.2.contains("worker rebuilds")
+                && row.2.contains("public.a_ccold"),
+            "{row:?}"
+        );
+        let hint = row.3.unwrap();
+        assert!(
+            hint.contains("pg_stat_progress_create_index")
+                && hint.contains("DROP INDEX CONCURRENTLY IF EXISTS"),
+            "{hint}"
         );
 
         let unreadable = Indexes {

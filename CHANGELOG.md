@@ -11,7 +11,7 @@ pg_pinecone's history.
   instead of failing with 55000, so writes go on until the rebuild; the first skip sets bit 16 of the index's
   format word, which a build without the flag refuses as a newer format. Scans of such an index still fail.
   `cubelet.doctor()`'s `index_format` row is a `warn` (not a `fail`) while the worker rebuilds, and its `worker`
-  row warns when a stale index waits and the launcher is down. A stale rebuild waits at most 5 minutes for a lock or for the transactions on its table, then fails and is retried after a growing delay. `cubelet.reindex_native_indexes()` still
+  row warns when a stale index waits and the launcher is down. A stale rebuild waits at most 5 minutes for a lock or for older transactions in the database to end, then fails and is retried after a growing delay. `cubelet.reindex_native_indexes()` still
   rebuilds them by hand. No catalog change.
 - **PGXN recommends pgvector 1.0.0** (was 0.8.7), and `scripts/install-pgvector.sh` builds that tag. No
   catalog change.
