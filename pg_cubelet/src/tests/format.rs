@@ -191,10 +191,26 @@ fn am_format_older_index_is_refused_until_reindex() {
 /// with 55000 and a HINT naming the REINDEX: scan, insert (a NULL
 /// vector, which has no index record, still inserts), VACUUM, the
 /// drift and calibration readers, scheduling and the page lister.
-/// `maintenance_status` still lists it, with NULL drift;
+/// `maintenance_status` still lists it, with NULL drift, beside a
+/// readable index's drift (an unknown layout tag too);
 /// `index_format` reports it, and REINDEX repairs the index.
 #[pg_test]
 fn am_format_another_format_is_refused_until_reindex() {
+    let status_of = |index: &str| {
+        Spi::get_two::<i64, f64>(&format!(
+            r#"
+                SELECT inserted_since_build, drift_fraction
+                FROM cubelet.maintenance_status()
+                WHERE
+                    index_name LIKE '%{index}'
+            "#
+        ))
+        .expect("maintenance_status lists it")
+    };
+    am_format_native("am_fmt_other_ok", false);
+    run_sql(
+        "SELECT cubelet.schedule_maintenance('am_fmt_other_ok_idx')",
+    );
     for (word, what) in [
         (4, "has format version 4 (this build reads 3)"),
         (2, "has format version 2 (this build reads 3)"),
@@ -221,13 +237,14 @@ fn am_format_another_format_is_refused_until_reindex() {
         );
 
         let named = format!("pg_cubelet index '{index}' {what}");
+        let hint = format!("REINDEX INDEX public.{index}");
         let refused = |error: SqlError| {
             assert_sql_error(
                 &error,
                 "55000",
                 &[&named, "REINDEX it"],
             );
-            assert_sql_hint(&error, "REINDEX INDEX");
+            assert_sql_hint(&error, &hint);
         };
         Spi::run("SET enable_seqscan = OFF")
             .expect("force the index");
@@ -266,19 +283,11 @@ fn am_format_another_format_is_refused_until_reindex() {
                 "SELECT * FROM cubelet.{reader}('{index}')"
             )));
         }
+        assert_eq!(status_of(&index), (None, None), "{what}");
         assert_eq!(
-            Spi::get_one::<i64>(&format!(
-                r#"
-                    SELECT COUNT(*)
-                    FROM cubelet.maintenance_status()
-                    WHERE
-                        index_name LIKE '%{index}'
-                        AND inserted_since_build IS NULL
-                "#
-            ))
-            .expect("maintenance_status lists it"),
-            Some(1),
-            "{what}"
+            status_of("am_fmt_other_ok_idx"),
+            (Some(0), Some(0.0)),
+            "the readable one beside it"
         );
 
         run_sql(&format!("REINDEX INDEX {index}"));
@@ -295,6 +304,14 @@ fn am_format_another_format_is_refused_until_reindex() {
             "#
         ));
     }
+
+    // A layout tag no build wrote: listed with NULL drift too.
+    am_format_native("am_fmt_other_tag", false);
+    run_sql(
+        "SELECT cubelet.schedule_maintenance('am_fmt_other_tag_idx')",
+    );
+    am_format_write("am_fmt_other_tag_idx", 0, 99);
+    assert_eq!(status_of("am_fmt_other_tag_idx"), (None, None));
 }
 
 /// A newer page layout is refused before any field is read: a

@@ -161,8 +161,7 @@ pub(crate) fn schedule_maintenance(
     idx: PgRelation,
     drift_threshold: f64,
 ) {
-    // 55000 for an index this build cannot read, before the owner
-    // check.
+    // 55000 for an index this build cannot read.
     let _ =
         require_native_index(&idx, "cubelet.schedule_maintenance");
     require_table_owner(&idx, "cubelet.schedule_maintenance");

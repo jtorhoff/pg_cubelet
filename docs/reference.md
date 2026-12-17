@@ -268,7 +268,8 @@ All live in schema `cubelet`.
 | `worker_version()` | `(compiled, installed, idle)` of the background worker's version guard; any role, see [Limits](#limits) |
 
 `index_drift`, `index_calibration` and `schedule_maintenance` fail with 55000 for an index of a format this
-build does not read; `maintenance_status()` lists it with NULL drift ([Index format version](#index-format-version)).
+build does not read; `maintenance_status()` lists it with NULL drift
+([Index format version](#index-format-version)).
 
 ### `create_index`
 
@@ -302,9 +303,9 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
   format version 3 with page layout N (this build reads layout 3): REINDEX it` for another layout) and a
   HINT naming the `REINDEX INDEX`. A scheduled one fails its maintenance attempt each round until it parks
   (the worker does not rebuild it); `maintenance_status()` lists it with NULL drift. `index_format` still
-  answers (`readable = false`), and `REINDEX` repairs it. The layout is the second byte of the format word, so the layout changes of a format that has not
-  shipped need no new format number; once a format ships, a layout change takes a new format, which keeps
-  the old one readable.
+  answers (`readable = false`), and `REINDEX` repairs it. The layout is the second byte of the format word,
+  so the layout changes of a format that has not shipped need no new format number; once a format ships, a
+  layout change takes a new format, which keeps the old one readable.
 - **A block 0 of no known layout tag** (pg_cubelet has written only tag 4; pg_pinecone's 2 and 3, or a
   corrupt page) fails every entry point above with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
