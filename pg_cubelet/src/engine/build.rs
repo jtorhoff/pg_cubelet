@@ -952,20 +952,19 @@ fn count_rows(
             }
             _ => None,
         };
-        match next {
-            Some(more) => draw = more,
-            None => {
-                break (
-                    Counted {
-                        count,
-                        chosen,
-                        rows,
-                        live,
-                    },
-                    held,
-                );
-            }
+        if let Some(more) = next {
+            draw = more;
+            continue;
         }
+        break (
+            Counted {
+                count,
+                chosen,
+                rows,
+                live,
+            },
+            held,
+        );
     };
     phases.end("count");
     debug1!(
@@ -1386,14 +1385,16 @@ fn encode<'q>(
     }
     drop(held);
     phases.end("scan");
-    let encoded = Encoded {
-        records,
-        values,
-        counts,
-        nulls,
-        total,
-    };
-    (encoded, pass)
+    (
+        Encoded {
+            records,
+            values,
+            counts,
+            nulls,
+            total,
+        },
+        pass,
+    )
 }
 
 /// Each list's first block and page count: lists in order, empty
@@ -1411,16 +1412,16 @@ fn layout_lists(
     let mut next_block = first;
     let min_pages = is_flat as usize;
     for (i, &count) in counts.iter().enumerate() {
-        let pc = pages::list_page_count(
+        let page_count = pages::list_page_count(
             count as usize,
             code_bytes,
             has_filter,
         )
-        .max(min_pages);
-        if pc > 0 {
+        .max(min_pages) as u32;
+        if page_count > 0 {
             heads[i] = next_block;
-            lengths[i] = pc as u32;
-            next_block += pc as u32;
+            lengths[i] = page_count;
+            next_block += page_count;
         }
     }
     (heads, lengths)
@@ -1568,7 +1569,7 @@ fn calibrate_written(
     } = written;
     let opts = ctx.opts;
     let started = std::time::Instant::now();
-    let written = WrittenLists {
+    let lists = WrittenLists {
         index: ctx.idx,
         heads: &heads,
         pages,
@@ -1581,7 +1582,7 @@ fn calibrate_written(
         has_filter: ctx.has_filter(),
         centroids: &km.centroids,
         counts: &counts,
-        pages: &written,
+        pages: &lists,
     };
     let pinned_pool = (opts.rescore_multiplier > 0)
         .then(|| opts.rescore_multiplier * ASSUMED_TOP_K as u32);
