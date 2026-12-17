@@ -5,6 +5,8 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **PGXN recommends pgvector 1.0.0** (was 0.8.7), and `scripts/install-pgvector.sh` builds that tag. No
+  catalog change.
 - **A clustered build of 500 rows or more, fewer than 500 of them live, says it did not calibrate**, in a
   NOTICE (a WARNING from the `auto_maintain` worker): `not calibrated: N of the table's M rows are live`, with
   the VACUUM and REINDEX that calibrate. A concurrent build that finds fewer than 50 of its sample rows still
