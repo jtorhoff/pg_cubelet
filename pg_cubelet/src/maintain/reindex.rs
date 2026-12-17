@@ -121,40 +121,56 @@ pub(crate) struct Stale {
 /// one corrupt index does not end the worker's every round; a
 /// cancel or a termination is raised again.
 fn stale_of(listing: Listing) -> Stale {
-    const LOCK: pg_sys::LOCKMODE = ACCESS_SHARE;
     let mut stale = Stale {
         found: Vec::new(),
         locked: Vec::new(),
     };
     for (oid, name) in native_indexes(listing) {
-        if !pg::try_lock_relation(oid, LOCK) {
-            stale.locked.push((oid, name.as_str().to_string()));
-            continue;
-        }
-        let peeked = guard::isolated_unless(
-            AssertUnwindSafe(|| {
-                OpenIndex::open(
-                    oid,
-                    pg_sys::NoLock as pg_sys::LOCKMODE,
-                )
-                .is_some_and(|open| {
-                    metapage::stale_native_format(open.index())
-                        .is_some()
-                })
-            }),
-            guard::Caught::ends_the_call,
-        );
-        pg::unlock_relation(oid, LOCK);
-        match peeked {
-            Ok(true) => stale.found.push(oid),
-            Ok(false) => {}
-            Err(caught) => {
+        match peek_stale(oid) {
+            None => {
+                stale.locked.push((oid, name.as_str().to_string()))
+            }
+            Some(Ok(true)) => stale.found.push(oid),
+            Some(Ok(false)) => {}
+            Some(Err(caught)) => {
                 warn_unreadable(oid, &name, &caught.message)
             }
         }
     }
 
     stale
+}
+
+/// Whether `index` is still of an older format; `None` if another
+/// command locks it or its block 0 cannot be read. A dropped index
+/// is not.
+pub(crate) fn still_stale(index: pg_sys::Oid) -> Option<bool> {
+    peek_stale(index)?.ok()
+}
+
+/// Whether `oid`'s block 0 is of an older format, read without
+/// waiting on a lock: `None` if another command holds one. A cancel
+/// or a termination is raised again.
+fn peek_stale(
+    oid: pg_sys::Oid
+) -> Option<Result<bool, guard::Caught>> {
+    const LOCK: pg_sys::LOCKMODE = ACCESS_SHARE;
+    if !pg::try_lock_relation(oid, LOCK) {
+        return None;
+    }
+    let peeked = guard::isolated_unless(
+        AssertUnwindSafe(|| {
+            OpenIndex::open(oid, pg_sys::NoLock as pg_sys::LOCKMODE)
+                .is_some_and(|open| {
+                    metapage::stale_native_format(open.index())
+                        .is_some()
+                })
+        }),
+        guard::Caught::ends_the_call,
+    );
+    pg::unlock_relation(oid, LOCK);
+
+    Some(peeked)
 }
 
 /// A WARNING that `name`'s format cannot be read, once per backend
@@ -190,11 +206,12 @@ enum Listing {
 }
 
 impl Listing {
-    fn as_str(self) -> &'static str {
+    /// The `indisvalid` listed, `None` for either.
+    fn valid(self) -> Option<bool> {
         match self {
-            Self::All => "all",
-            Self::Valid => "valid",
-            Self::Invalid => "invalid",
+            Self::All => None,
+            Self::Valid => Some(true),
+            Self::Invalid => Some(false),
         }
     }
 }
@@ -228,19 +245,19 @@ fn native_indexes(
                         a.amname = 'cubelet'
                         AND c.relkind = 'i'
                         AND (
-                            $1 = 'all'
+                            $1::BOOLEAN IS NULL
                             OR (
                                 -- An unready copy may be empty:
                                 -- `peek` skips it, once locked.
                                 (x.indisready OR NOT x.indisvalid)
                                 AND c.relpersistence <> 't'
-                                AND x.indisvalid = ($1 = 'valid')
+                                AND x.indisvalid = $1
                             )
                         )
                     ORDER BY n.nspname, c.relname
                 "#,
                 None,
-                &[listing.as_str().into()],
+                &[listing.valid().into()],
             )
             .expect(
                 "pg_cubelet: reindex_native_indexes catalog query \

@@ -21,12 +21,12 @@
 //! planner walks away, scans raise `55000`, inserts skip it, VACUUM
 //! and the maintenance readers warn ([`refuse_old_format`],
 //! [`warn_old_format`]), until REINDEX writes the current format.
-//! Only a build (`CREATE INDEX`, `REINDEX`) stamps the word, but for
-//! one flag: an insert skips an older index so writes go on until
-//! the worker's `REINDEX CONCURRENTLY` replaces it, and the first
-//! skip sets bit 16 ([`mark_inserts_skipped`]). A build that predates
-//! the flag reads such a word as a newer format and refuses the
-//! index, rather than serve it with rows missing. The in-place page
+//! Only a build (`CREATE INDEX`, `REINDEX`) stamps the format; the
+//! one exception is bit 16, which an insert sets when it first skips
+//! an older index ([`mark_inserts_skipped`]), so writes go on until
+//! the worker's `REINDEX CONCURRENTLY` replaces it. A build that
+//! predates the flag reads such a word as a newer format and refuses
+//! the index, rather than serve it with rows missing. The in-place page
 //! update ([`bump_inserted_on_page`]) keeps what it read, so an
 //! upgrade rewrites no index.
 //!

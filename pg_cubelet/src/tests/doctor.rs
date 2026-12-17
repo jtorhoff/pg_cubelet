@@ -321,11 +321,18 @@ fn doctor_raises_a_cancel_or_termination_during_the_listing() {
         let outcome = crate::guard::rolled_back_caught(|| {
             crate::doctor::guarded(|| {
                 crate::errors::error_with_code(
-                    code, "ended", None, None,
+                    code,
+                    "ended",
+                    Some("the detail"),
+                    Some("the hint"),
                 )
             })
         });
-        assert_eq!(outcome.unwrap_err().code, code, "{code:?}");
+        // Raised again whole.
+        let raised = outcome.unwrap_err();
+        assert_eq!(raised.code, code, "{code:?}");
+        assert_eq!(raised.detail.as_deref(), Some("the detail"));
+        assert_eq!(raised.hint.as_deref(), Some("the hint"));
     }
     // "Try later" is not an end: it is the listing's failure.
     let later = crate::doctor::guarded(|| {

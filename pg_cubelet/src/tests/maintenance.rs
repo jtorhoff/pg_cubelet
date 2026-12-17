@@ -654,8 +654,11 @@ fn the_stale_pass_backs_off_an_index_its_child_did_not_rebuild() {
         (am_format_oid("sp_a_idx"), am_format_oid("sp_b_idx"));
     let mut backoff = crate::maintain::StaleBackoff::new();
     let pass = |finished, backoff: &mut _| {
-        let found =
-            crate::maintain::pick_stale(finished, backoff, true);
+        let found = crate::maintain::pick_stale(
+            finished,
+            backoff,
+            crate::maintain::Then::Pick,
+        );
 
         (found.pending, found.next.map(|due| due.index_relid()))
     };
@@ -675,9 +678,32 @@ fn the_stale_pass_backs_off_an_index_its_child_did_not_rebuild() {
     );
     assert_eq!(backoff.failures(b), 0);
     // Not asked to pick: the count only.
-    let found =
-        crate::maintain::pick_stale(None, &mut backoff, false);
+    let found = crate::maintain::pick_stale(
+        None,
+        &mut backoff,
+        crate::maintain::Then::Count,
+    );
     assert!(found.pending == 1 && found.next.is_none());
+}
+
+/// With `cubelet.auto_reindex` off, a child that ended stays
+/// unsettled; on again, its index, still stale, is a failure.
+#[pg_test]
+fn an_ended_child_waits_for_auto_reindex_to_be_settled() {
+    install_am_opclasses();
+    am_format_native("sp_off", false);
+    am_format_set("sp_off_idx", 2);
+    let index = am_format_oid("sp_off_idx");
+    let mut rebuilds = crate::rebuilder::StaleRebuilds::new();
+    rebuilds.test_ended(index);
+
+    Spi::run("SET cubelet.auto_reindex = off").expect("off");
+    assert_eq!(rebuilds.pass(), 0, "nothing runs");
+    assert_eq!(rebuilds.failures(index), 0, "not settled");
+
+    Spi::run("SET cubelet.auto_reindex = on").expect("on");
+    assert_eq!(rebuilds.pass(), 1, "it still waits");
+    assert_eq!(rebuilds.failures(index), 1, "settled: a failure");
 }
 
 /// A busy table's index is left alone by the plain round too:

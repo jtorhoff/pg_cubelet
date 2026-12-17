@@ -21,7 +21,8 @@ The background worker runs scheduled maintenance and the rebuilds of stale index
 index is scheduled and `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)), or an
 index of an older format waits and `cubelet.auto_reindex` is on ([Upgrading](#upgrading-pg_cubelet)).
 **Symptom**: `cubelet.maintenance_status()` shows an index past its `drift_threshold` that is never
-rebuilt, or `cubelet.doctor()` warns on `worker`. Checklist, in order:
+rebuilt, `cubelet.index_format()` shows `readable = false` for an index nothing rebuilds, or
+`cubelet.doctor()` warns on `worker`. Checklist, in order:
 
 1. **Preloaded?** `SHOW shared_preload_libraries;` must include `pg_cubelet`. Not there → add it and
    restart Postgres (a config reload isn't enough — background workers only register at
@@ -39,8 +40,8 @@ rebuilt, or `cubelet.doctor()` warns on `worker`. Checklist, in order:
    ```
    `false` despite preload + `worker_enabled = on` → check the server log for why the launcher BGW
    itself isn't up (crash-looping, `max_worker_processes` exhausted by other extensions, etc.). The launcher
-   keeps `cubelet.max_rebuild_workers` slots free for stale rebuilds, and warns when that leaves a database
-   without a worker.
+   keeps `cubelet.max_rebuild_workers` slots free for stale rebuilds (more while more run: one stuck on a lock
+   for 5 minutes stops counting against the cap), and warns when that leaves a database without a worker.
 4. **Library and extension out of step?** A preloaded `.so` never swaps itself out from under an
    already-started postmaster, and a restart does not update the extension: the worker idles until the two
    versions match, see [After `ALTER EXTENSION pg_cubelet UPDATE`](#after-alter-extension-pg_cubelet-update).

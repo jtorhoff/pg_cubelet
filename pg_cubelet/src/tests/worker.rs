@@ -221,7 +221,7 @@ fn worker_version_reports_matching_versions_on_a_fresh_install() {
 /// own process among them) and leaves out this client backend.
 #[pg_test]
 fn the_slot_count_takes_in_background_workers_only() {
-    let in_use = crate::rebuilder::background_workers_in_use();
+    let in_use = crate::rebuilder::background_workers_in_use().others;
     let launchers = Spi::get_one::<i64>(
         "SELECT count(*) FROM pg_stat_activity WHERE backend_type = \
          'pg_cubelet launcher'",

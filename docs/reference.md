@@ -8,7 +8,7 @@ every GUC and function, the error-message table, and known limits.
 | GUC | Default | |
 |---|---|---|
 | `cubelet.maintenance_max_attempts` | `10` | Consecutive failed attempts a scheduled maintenance `REINDEX` tolerates before its schedule parks (`cubelet.maintenance_status()` shows `queue_parked`; `cubelet.schedule_maintenance(idx)` clears it). |
-| `cubelet.worker_enabled` | `on` | Whether the launcher spawns per-database background workers, which run scheduled maintenance. `SIGHUP` — `ALTER SYSTEM SET` + reload, not a plain `SET`. |
+| `cubelet.worker_enabled` | `on` | Whether the launcher spawns per-database background workers, which run scheduled maintenance and the rebuilds of stale indexes (`cubelet.auto_reindex`). `SIGHUP` — `ALTER SYSTEM SET` + reload, not a plain `SET`. |
 | `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. `SIGHUP`. |
 | `cubelet.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
@@ -306,13 +306,14 @@ format change:
   raises: it answers `readable = false`. The layout is the second byte of the format word, so the layout
   changes of a format that has not shipped need no new format number.
 - **The worker rebuilds them** while `cubelet.auto_reindex` is on (the default): once `ALTER EXTENSION UPDATE`
-  has run, it rebuilds the indexes of an older format, one at a time per database, with `REINDEX INDEX CONCURRENTLY` as its
-  table's owner, scheduled or not, so reads that skip it and writes go on during the rebuild. A rebuild that
-  fails is a WARNING in the server log naming the index and the statement to run by hand; the worker retries
-  it after 1 minute, doubling the wait per failure, up to 1 hour. The rebuild runs in a background worker of its own
-  (at most `cubelet.max_rebuild_workers` across the cluster, in slots the launcher keeps free), so the worker's other rounds go on and leave
-  its table alone. It skips a table another command keeps locked for 5 s, into the same retry delay, and then waits
-  for older transactions in the database as long as they last; after 5 minutes of waiting a WARNING names them.
+  has run, it rebuilds the indexes of an older format, scheduled or not, one at a time per database, with
+  `REINDEX INDEX CONCURRENTLY` as the table's owner, so scans (the planner skips the index) and writes go on
+  during the rebuild. A rebuild that fails is a WARNING in the server log naming the index and the statement to
+  run by hand; the worker retries it after 1 minute, doubling the wait per failure, up to 1 hour. The rebuild
+  runs in a background worker of its own (at most `cubelet.max_rebuild_workers` across the cluster, in slots
+  the launcher keeps free), so the worker's other rounds go on and leave its table alone. It skips a table
+  another command keeps locked for 5 s, into the same retry delay, and then waits for older transactions in the
+  database as long as they last; after 5 minutes of waiting a WARNING names them.
   Needs the launcher running (`cubelet.doctor()`'s `worker` and `index_format` rows say so).
 - **`cubelet.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each index of an
   older format or page layout whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,

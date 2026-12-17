@@ -57,8 +57,8 @@ pub(crate) use self::schedule::dead_copies;
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{
-        StaleBackoff, drop_dead_copies, pick_stale, rebuild_all,
-        rebuild_stale_in_child,
+        StaleBackoff, Then, drop_dead_copies, pick_stale,
+        rebuild_all, rebuild_stale_in_child,
     },
     inspect::{index_calibration, index_drift, index_format},
     reindex::reindex_native_indexes,

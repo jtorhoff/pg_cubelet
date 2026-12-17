@@ -65,8 +65,7 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     let wants_worker = auto_maintain
         && schedules.count.is_none_or(|n| n > 0)
         || auto_reindex
-            && (indexes.listing_failed.is_some()
-                || !indexes.stale.is_empty());
+            && indexes.as_ref().map_or(true, |i| !i.stale.is_empty());
 
     // `pg_settings` shows NULL where `current_setting` would raise
     // for a role without the grant.
@@ -97,8 +96,9 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     // worker idles (`worker_version().idle`).
     let rebuilding =
         auto_reindex && launcher && !worker::worker_version().2;
-    rows.push(index_format_check(&indexes, rebuilding));
-    rows.push(calibration_check(&indexes));
+    let listed = indexes.as_ref().map_err(String::as_str);
+    rows.push(index_format_check(listed, rebuilding));
+    rows.push(calibration_check(listed));
     rows.push(worker_check(
         launcher,
         WORKER_ENABLED.get(),
@@ -771,8 +771,6 @@ struct Indexes {
     /// table.
     calibration_unseen: Vec<String>,
     busy: Vec<String>,
-    /// The catalog query failed: nothing above is known.
-    listing_failed: Option<String>,
 }
 
 /// An index [`Indexes::read`] lists.
@@ -781,11 +779,37 @@ pub(crate) struct Listed {
     oid: pg_sys::Oid,
     /// `schema.index`, quoted.
     name: String,
-    valid: bool,
-    /// A build the caller sees runs on its table: its copy.
-    building: bool,
-    /// A build the caller may not see runs: perhaps its copy.
-    unseen: bool,
+    state: State,
+}
+
+/// What [`Listed`] says of an index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Valid,
+    /// Invalid, no build running.
+    Invalid,
+    /// Invalid, and a build the caller sees runs on its table: its
+    /// copy.
+    Building,
+    /// Invalid, and a build the caller may not see runs: perhaps
+    /// its copy.
+    Unseen,
+}
+
+impl State {
+    /// From `indisvalid` and the listing's two build columns.
+    fn of(
+        valid: bool,
+        building: bool,
+        unseen: bool,
+    ) -> Self {
+        match (valid, building, unseen) {
+            (true, ..) => Self::Valid,
+            (false, true, _) => Self::Building,
+            (false, false, true) => Self::Unseen,
+            (false, false, false) => Self::Invalid,
+        }
+    }
 }
 
 /// Runs the listing in a subtransaction: an ERROR (a lock timeout,
@@ -813,7 +837,8 @@ pub(crate) fn guarded(
 }
 
 impl Indexes {
-    fn read() -> Self {
+    /// `Err`: the catalog query failed, nothing is known.
+    fn read() -> Result<Self, String> {
         let listed = guarded(|| {
             Spi::connect(|client| {
                 client
@@ -900,9 +925,11 @@ impl Indexes {
                                         )
                                         .ok()
                                         .flatten()?,
-                                    valid: flag("indisvalid")?,
-                                    building: flag("building")?,
-                                    unseen: flag("unseen")?,
+                                    state: State::of(
+                                        flag("indisvalid")?,
+                                        flag("building")?,
+                                        flag("unseen")?,
+                                    ),
                                 })
                             })()
                             .ok_or_else(|| {
@@ -915,29 +942,17 @@ impl Indexes {
             })
         });
         let mut indexes = Indexes::default();
-        let listed = match listed {
-            Ok(listed) => listed,
-            Err(message) => {
-                indexes.listing_failed = Some(message);
-
-                return indexes;
-            }
-        };
         const LOCK: pg_sys::LOCKMODE =
             pg_sys::AccessShareLock as pg_sys::LOCKMODE;
-        for Listed {
-            oid,
-            name,
-            valid,
-            building,
-            unseen,
-        } in listed
-        {
-            if building {
+        for Listed { oid, name, state } in listed? {
+            if state == State::Building {
                 continue;
             }
+            let valid = state == State::Valid;
             // Perhaps that build's copy, which only its owner sees.
-            if unseen || !crate::pg::try_lock_relation(oid, LOCK) {
+            if state == State::Unseen
+                || !crate::pg::try_lock_relation(oid, LOCK)
+            {
                 indexes.busy.push(name);
                 continue;
             }
@@ -984,25 +999,28 @@ impl Indexes {
             }
         }
 
-        indexes
+        Ok(indexes)
     }
 }
 
 /// `rebuilding`: the worker rebuilds the stale indexes
 /// (`cubelet.auto_reindex` on, launcher up, versions in step).
 fn index_format_check(
-    indexes: &Indexes,
+    indexes: Result<&Indexes, &str>,
     rebuilding: bool,
 ) -> DoctorRow {
-    if let Some(message) = &indexes.listing_failed {
-        return fail(
-            "index_format",
-            format!("listing the indexes failed: {message}"),
-            "the cause is in this row; a lock timeout or low memory \
-             passes, so run cubelet.doctor() again, else fix what \
-             it names",
-        );
-    }
+    let indexes = match indexes {
+        Ok(indexes) => indexes,
+        Err(message) => {
+            return fail(
+                "index_format",
+                format!("listing the indexes failed: {message}"),
+                "the cause is in this row; a lock timeout or low \
+                 memory passes, so run cubelet.doctor() again, else \
+                 fix what it names",
+            );
+        }
+    };
     if !indexes.stale.is_empty()
         || !indexes.stale_invalid.is_empty()
         || !indexes.unreadable.is_empty()
@@ -1094,14 +1112,14 @@ fn index_format_check(
 
 /// Warns of indexes their last build left on the uncalibrated
 /// defaults: too few of the table's rows were live.
-fn calibration_check(indexes: &Indexes) -> DoctorRow {
-    if indexes.listing_failed.is_some() {
+fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
+    let Ok(indexes) = indexes else {
         return warn(
             "calibration",
             "not checked, listing the indexes failed",
             "see index_format",
         );
-    }
+    };
     let mut detail = Vec::new();
     let mut hint = Vec::new();
     if !indexes.uncalibrated.is_empty() {
@@ -1918,19 +1936,19 @@ mod tests {
 
     #[test]
     fn an_index_with_too_few_live_rows_warns() {
-        let row = calibration_check(&Indexes::default());
+        let row = calibration_check(Ok(&Indexes::default()));
         assert_eq!(status_of(&row), "ok");
-        let unseen = calibration_check(&Indexes {
+        let unseen = calibration_check(Ok(&Indexes {
             calibration_unseen: vec!["public.b".into()],
             ..Indexes::default()
-        });
+        }));
         assert_eq!(status_of(&unseen), "warn");
         assert!(unseen.2.contains("not checked"), "{unseen:?}");
         assert!(unseen.2.contains("public.b"), "{unseen:?}");
-        let row = calibration_check(&Indexes {
+        let row = calibration_check(Ok(&Indexes {
             uncalibrated: vec!["public.a".into()],
             ..Indexes::default()
-        });
+        }));
         assert_eq!(status_of(&row), "warn");
         assert!(row.2.contains("public.a"), "{row:?}");
         let hint = row.3.unwrap();
@@ -1939,16 +1957,24 @@ mod tests {
                 && hint.contains("REINDEX INDEX CONCURRENTLY"),
             "{hint}"
         );
-        let both = calibration_check(&Indexes {
+        let both = calibration_check(Ok(&Indexes {
             uncalibrated: vec!["public.a".into()],
             calibration_unseen: vec!["public.b".into()],
             ..Indexes::default()
-        });
+        }));
         assert!(
             both.2.contains("last build: public.a; not checked")
                 && both.2.ends_with(": public.b"),
             "{both:?}"
         );
+    }
+
+    #[test]
+    fn a_listed_index_is_building_before_unseen_and_valid_first() {
+        assert_eq!(State::of(true, true, true), State::Valid);
+        assert_eq!(State::of(false, true, true), State::Building);
+        assert_eq!(State::of(false, false, true), State::Unseen);
+        assert_eq!(State::of(false, false, false), State::Invalid);
     }
 
     #[test]
@@ -1973,7 +1999,7 @@ mod tests {
             ..Indexes::default()
         };
         assert_eq!(
-            status_of(&index_format_check(&healthy, false)),
+            status_of(&index_format_check(Ok(&healthy), false)),
             "ok"
         );
 
@@ -1982,7 +2008,7 @@ mod tests {
             busy: vec!["public.b".into()],
             ..Indexes::default()
         };
-        let row = index_format_check(&stale, false);
+        let row = index_format_check(Ok(&stale), false);
         assert_eq!(status_of(&row), "fail");
         let hint = row.3.unwrap();
         assert!(
@@ -1993,7 +2019,7 @@ mod tests {
 
         // The worker rebuilding them: a warn, naming where to watch
         // and the way by hand; an unreadable one still fails.
-        let row = index_format_check(&stale, true);
+        let row = index_format_check(Ok(&stale), true);
         assert_eq!(status_of(&row), "warn");
         assert!(row.2.contains("cubelet.auto_reindex"), "{row:?}");
         assert!(
@@ -2008,7 +2034,7 @@ mod tests {
             }
         };
         assert_eq!(
-            status_of(&index_format_check(&both, true)),
+            status_of(&index_format_check(Ok(&both), true)),
             "fail"
         );
 
@@ -2019,13 +2045,13 @@ mod tests {
             stale_invalid: vec!["public.a_ccold".into()],
             ..Indexes::default()
         };
-        let row = index_format_check(&leftover, true);
+        let row = index_format_check(Ok(&leftover), true);
         assert_eq!(status_of(&row), "warn");
         let alone = Indexes {
             stale_invalid: vec!["public.a_ccold".into()],
             ..Indexes::default()
         };
-        let row_alone = index_format_check(&alone, true);
+        let row_alone = index_format_check(Ok(&alone), true);
         assert_eq!(status_of(&row_alone), "fail", "{row_alone:?}");
         assert!(
             row.2.contains("worker rebuilds")
@@ -2039,20 +2065,17 @@ mod tests {
             "{hint}"
         );
 
-        let failed = Indexes {
-            listing_failed: Some("boom".into()),
-            ..Indexes::default()
-        };
-        let row = index_format_check(&failed, false);
+        let failed = Err("boom");
+        let row = index_format_check(failed, false);
         assert_eq!(status_of(&row), "fail");
-        assert_eq!(status_of(&calibration_check(&failed)), "warn");
+        assert_eq!(status_of(&calibration_check(failed)), "warn");
         assert!(row.2.contains("boom"), "{row:?}");
 
         let unreadable = Indexes {
             unreadable: vec!["public.c".into()],
             ..Indexes::default()
         };
-        let row = index_format_check(&unreadable, false);
+        let row = index_format_check(Ok(&unreadable), false);
         assert_eq!(status_of(&row), "fail");
         assert!(row.2.contains("public.c"));
         let hint = row.3.unwrap();
@@ -2067,7 +2090,7 @@ mod tests {
             ..Indexes::default()
         };
         assert_eq!(
-            status_of(&index_format_check(&busy, false)),
+            status_of(&index_format_check(Ok(&busy), false)),
             "warn"
         );
     }

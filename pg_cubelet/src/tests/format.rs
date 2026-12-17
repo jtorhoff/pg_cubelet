@@ -1532,3 +1532,32 @@ fn marking_skipped_inserts_marks_only_an_older_index_once() {
     assert!(!mark(), "once");
     assert_eq!(am_format_of("mk_skip_idx"), (Some(2), false));
 }
+
+/// A block 0 whose `pd_lower` ends inside the format word is
+/// refused as corrupt, not marked past it.
+#[pg_test]
+fn marking_skipped_inserts_refuses_a_short_pd_lower() {
+    am_format_native("mk_short", false);
+    am_format_set("mk_short_idx", 2);
+    let oid = am_format_oid("mk_short_idx");
+    {
+        let open = open_index_oid(oid);
+        // Halfway into the format word: a write zeroes what lies
+        // above `pd_lower`, and the word's low half still reads 2.
+        let lower = 24 + crate::engine::metapage::FORMAT_OFFSET + 2;
+        crate::engine::insert::test_set_pd_lower(
+            open.index(),
+            0,
+            lower as u16,
+        );
+    }
+    let error = error_of(|| {
+        let open = open_index_oid(oid);
+        crate::engine::metapage::mark_inserts_skipped(open.index());
+    });
+    assert_sql_error(
+        &error,
+        "XX002",
+        &["pd_lower ends before the format word"],
+    );
+}

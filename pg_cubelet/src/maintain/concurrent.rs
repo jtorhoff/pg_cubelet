@@ -99,12 +99,42 @@ impl StaleBackoff {
         delay
     }
 
-    /// Forgets the indexes that `listed` no longer holds.
-    fn retain_listed(
+    /// Notes what the stale pass found: returns the indexes that
+    /// wait, `stale`'s found ones and the locked ones last seen
+    /// stale (a lock on a current index must not keep the worker
+    /// up), and forgets every other index. A locked one is a LOG,
+    /// once.
+    fn observe(
         &mut self,
-        listed: &[pg_sys::Oid],
+        stale: &reindex::Stale,
+    ) -> Vec<pg_sys::Oid> {
+        let mut waiting = stale.found.clone();
+        for (index, name) in &stale.locked {
+            if !self.seen_stale.contains(index) {
+                continue;
+            }
+            waiting.push(*index);
+            if !self.logged_locked.contains(index) {
+                self.logged_locked.push(*index);
+                log!(
+                    "pg_cubelet: the stale index {name} is locked by \
+                     another command; its rebuild waits for the lock"
+                );
+            }
+        }
+        self.keep_only(&waiting);
+
+        waiting
+    }
+
+    /// Forgets every index but those `waiting`.
+    fn keep_only(
+        &mut self,
+        waiting: &[pg_sys::Oid],
     ) {
-        self.failed.retain(|index, _| listed.contains(index));
+        self.failed.retain(|index, _| waiting.contains(index));
+        self.logged_locked.retain(|index| waiting.contains(index));
+        self.seen_stale = waiting.to_vec();
     }
 
     /// How many times in a row `index`'s rebuild failed.
@@ -128,7 +158,7 @@ impl StaleBackoff {
 /// doubling, up to [`MAX_RETRY`].
 fn retry_delay(failures: u32) -> Duration {
     FIRST_RETRY
-        .saturating_mul(1 << (failures - 1).min(16))
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
         .min(MAX_RETRY)
 }
 
@@ -136,6 +166,14 @@ fn retry_delay(failures: u32) -> Duration {
 /// starts, in ms: a table locked by another command is skipped
 /// into [`StaleBackoff`] before anything is built.
 const STALE_LOCK_PROBE_MS: i32 = 5_000;
+
+/// Whether [`pick_stale`] picks the next index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Then {
+    Pick,
+    /// A child still runs: count the stale indexes only.
+    Count,
+}
 
 /// What [`pick_stale`] found.
 pub(crate) struct StalePass {
@@ -150,15 +188,19 @@ pub(crate) struct StalePass {
 /// index the last child was given, ended: still there, it was not
 /// rebuilt (a rebuild swaps in a new oid), which is a WARNING with
 /// the retry delay; the child's own WARNING, if it got that far,
-/// says why. Then, if `pick`, picks the next stale index. Call it
-/// in a transaction, with `cubelet.auto_reindex` on.
+/// says why. Still there but current (a plain REINDEX meanwhile),
+/// it needs no rebuild. Then, on [`Then::Pick`], picks the next
+/// stale index. Call it in a transaction, with
+/// `cubelet.auto_reindex` on.
 pub(crate) fn pick_stale(
     finished: Option<pg_sys::Oid>,
     backoff: &mut StaleBackoff,
-    pick: bool,
+    then: Then,
 ) -> StalePass {
     if let Some(index) = finished {
-        match schedule::due(index) {
+        let left = schedule::due(index)
+            .filter(|_| reindex::still_stale(index) != Some(false));
+        match left {
             Some(due) => {
                 let delay = backoff.failed(index);
                 warning!(
@@ -176,29 +218,8 @@ pub(crate) fn pick_stale(
         }
     }
     let stale = reindex::stale_for_worker();
-    // A locked index still waits if it was stale when last read: a
-    // lock on a current one must not keep the worker up.
-    let mut waiting = stale.found.clone();
-    for (index, name) in &stale.locked {
-        if !backoff.seen_stale.contains(index) {
-            continue;
-        }
-        waiting.push(*index);
-        if !backoff.logged_locked.contains(index) {
-            backoff.logged_locked.push(*index);
-            log!(
-                "pg_cubelet: the stale index {name} is locked by \
-                 another command; its rebuild waits for the lock"
-            );
-        }
-    }
-    backoff.retain_listed(&waiting);
-    backoff
-        .logged_locked
-        .retain(|index| waiting.contains(index));
-    backoff.seen_stale.clone_from(&waiting);
-    let pending = waiting.len() as u32;
-    let next = if pick {
+    let pending = backoff.observe(&stale).len() as u32;
+    let next = if then == Then::Pick {
         stale
             .found
             .into_iter()
@@ -216,12 +237,24 @@ pub(crate) fn pick_stale(
 /// most [`STALE_LOCK_PROBE_MS`]; then nothing caps the wait for
 /// older transactions, which would throw the built copy away. A
 /// skip or a failure is a WARNING saying why; the worker then
-/// records it ([`pick_stale`]). Call it outside a transaction.
+/// records it ([`pick_stale`]). An index rebuilt meanwhile, or
+/// `cubelet.auto_reindex` turned off, ends it early. Call it outside
+/// a transaction.
 pub(crate) fn rebuild_stale_in_child(index: pg_sys::Oid) {
     let due = BackgroundWorker::transaction(AssertUnwindSafe(|| {
+        if !crate::gucs::AUTO_REINDEX.get() {
+            log!(
+                "pg_cubelet: index {} not rebuilt: \
+                 cubelet.auto_reindex is off",
+                index.to_u32()
+            );
+
+            return None;
+        }
+        // Dropped or rebuilt since the worker picked it.
         schedule::due(index)
+            .filter(|_| reindex::still_stale(index) != Some(false))
     }));
-    // Dropped since the worker picked it.
     let Some(due) = due else {
         return;
     };
@@ -403,8 +436,8 @@ fn rebuild(due: &Due) -> Result<(), Failed> {
                         Vec::new()
                     }
                 };
-            // A stale rebuild's child runs without a lock_timeout:
-            // its drops wait no longer than a round's.
+            // A stale child has lock_timeout 0: cap it so its drops
+            // wait no longer than a round's.
             if !drops.is_empty() {
                 cap_lock_timeout(DROP_LOCK_WAIT_MS);
             }
@@ -511,7 +544,7 @@ mod tests {
 
         // Gone from the listing (rebuilt by hand, dropped).
         backoff.failed(b);
-        backoff.retain_listed(&[b]);
+        backoff.keep_only(&[b]);
         assert!(!backoff.waiting(a) && backoff.waiting(b));
         assert_eq!(backoff.failed(a), FIRST_RETRY);
     }

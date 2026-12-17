@@ -536,7 +536,7 @@ impl Launcher {
         let naptime = naptime();
         // The slots in use, read once a tick, when a spawn is due:
         // a worker registered but not started is not shown yet.
-        let mut in_use: Option<i64> = None;
+        let mut in_use: Option<crate::rebuilder::Slots> = None;
 
         for dboid in discover_databases(&mut self.discovery, naptime)
         {
@@ -562,8 +562,11 @@ impl Launcher {
                         })
                         .count() as i64;
 
-                crate::rebuilder::background_workers_in_use()
-                    + starting
+                let mut slots =
+                    crate::rebuilder::background_workers_in_use();
+                slots.others += starting;
+
+                slots
             });
             if !crate::rebuilder::room_for_worker(
                 used,
@@ -575,13 +578,16 @@ impl Launcher {
                     warning!(
                         "pg_cubelet launcher: database {dboid}, and \
                          any after it, gets no worker: background \
-                         workers use {used} of max_worker_processes \
-                         {}, and {reserve} slots are kept for stale \
-                         rebuilds (cubelet.max_rebuild_workers); \
+                         workers use {} of max_worker_processes {}, \
+                         and {} slots are kept for stale rebuilds \
+                         (cubelet.max_rebuild_workers, or more \
+                         while more run); \
                          raise max_worker_processes or lower \
                          cubelet.max_rebuild_workers (SELECT * FROM \
                          cubelet.doctor() checks the slots)",
-                        crate::pg::max_worker_processes()
+                        used.others + used.rebuilds,
+                        crate::pg::max_worker_processes(),
+                        used.rebuilds.max(i64::from(reserve))
                     );
                 }
                 break;
@@ -589,7 +595,10 @@ impl Launcher {
             match spawn_worker(dboid) {
                 Ok(handle) => {
                     self.short_warned = false;
-                    in_use = Some(used + 1);
+                    in_use = Some(crate::rebuilder::Slots {
+                        others: used.others + 1,
+                        ..used
+                    });
                     self.respawn_cooldown.record_spawn(dboid);
                     self.workers.insert(dboid, handle);
                 }
@@ -765,9 +774,8 @@ fn round(
     // Before the stale pass: a replaced index has no copy of its
     // name to find any more.
     crate::maintain::drop_dead_copies(&busy);
-    let pick = crate::gucs::AUTO_REINDEX.get();
     reindexed += BackgroundWorker::transaction(
-        std::panic::AssertUnwindSafe(|| rebuilds.pass(pick)),
+        std::panic::AssertUnwindSafe(|| rebuilds.pass()),
     );
 
     Some(reindexed)

@@ -29,7 +29,7 @@ use pgrx::{
 
 use crate::{
     gucs::MAX_REBUILD_WORKERS,
-    maintain::{Due, StaleBackoff},
+    maintain::{Due, StaleBackoff, Then},
 };
 
 /// The children's `backend_type` (`bgw_type`).
@@ -136,14 +136,11 @@ impl StaleRebuilds {
 
     /// The round's stale pass: settles the child that ended, picks
     /// the next stale index and starts its child, or watches the one
-    /// running. `pick`: `cubelet.auto_reindex` is on; off, an ended
-    /// child waits to be settled. Returns the stale indexes waiting,
-    /// a running child counted, which keeps the worker from an idle
-    /// exit. Call it in a transaction.
-    pub(crate) fn pass(
-        &mut self,
-        pick: bool,
-    ) -> u32 {
+    /// running. With `cubelet.auto_reindex` off, an ended child waits
+    /// to be settled. Returns the stale indexes waiting, a running
+    /// child counted, which keeps the worker from an idle exit. Call
+    /// it in a transaction.
+    pub(crate) fn pass(&mut self) -> u32 {
         let running = match &mut self.child {
             Child::Running(child) => {
                 child.monitor();
@@ -151,7 +148,7 @@ impl StaleRebuilds {
             }
             Child::Idle | Child::Ended(_) => false,
         };
-        if !pick {
+        if !crate::gucs::AUTO_REINDEX.get() {
             return u32::from(running);
         }
         let finished =
@@ -165,7 +162,11 @@ impl StaleRebuilds {
         let found = crate::maintain::pick_stale(
             finished,
             &mut self.backoff,
-            !running,
+            if running {
+                Then::Count
+            } else {
+                Then::Pick
+            },
         );
         if running {
             return found.pending.max(1);
@@ -173,14 +174,16 @@ impl StaleRebuilds {
         let Some(due) = found.next else {
             return found.pending;
         };
-        let others = rebuild_backends(false);
+        let others = rebuild_backends(Among::All);
         match may_start(others, MAX_REBUILD_WORKERS.get()) {
             Ok(()) => {
                 self.cap_logged = false;
                 self.spawn(&due);
             }
             // A child whose worker died still runs here.
-            Err(_) if others.here => return found.pending.max(1),
+            Err(Refusal::ThisDatabase) => {
+                return found.pending.max(1);
+            }
             Err(why) if !self.cap_logged => {
                 // Its turn comes once another database's ends.
                 self.cap_logged = true;
@@ -257,6 +260,24 @@ impl StaleRebuilds {
         }
     }
 
+    /// As if a child had rebuilt `index` and ended.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn test_ended(
+        &mut self,
+        index: pg_sys::Oid,
+    ) {
+        self.child = Child::Ended(index);
+    }
+
+    /// How many times in a row `index`'s rebuild failed.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn failures(
+        &self,
+        index: pg_sys::Oid,
+    ) -> u32 {
+        self.backoff.failures(index)
+    }
+
     /// Waits for the child to end: the test round's.
     #[cfg(feature = "pg_test")]
     pub(crate) fn wait(&mut self) {
@@ -277,34 +298,77 @@ struct Others {
     here: bool,
 }
 
+/// Why a rebuild may not start yet.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// Another rebuild runs in this database.
+    ThisDatabase,
+    /// `counted` others run, at `cap`
+    /// (`cubelet.max_rebuild_workers`).
+    Cap { counted: i32, cap: i32 },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        match self {
+            Self::ThisDatabase => {
+                f.write_str("another rebuild runs in this database")
+            }
+            Self::Cap { counted, cap } => write!(
+                f,
+                "{counted} other rebuilds run, \
+                 cubelet.max_rebuild_workers is {cap}"
+            ),
+        }
+    }
+}
+
 /// Whether a rebuild may start beside `others` under `cap`
-/// (`cubelet.max_rebuild_workers`); `Err` says why not.
+/// (`cubelet.max_rebuild_workers`).
 fn may_start(
     others: Others,
     cap: i32,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     if others.here {
-        return Err("another rebuild runs in this database".into());
+        return Err(Refusal::ThisDatabase);
     }
     if others.counted >= cap {
-        return Err(format!(
-            "{} other rebuilds run, cubelet.max_rebuild_workers is \
-             {cap}",
-            others.counted
-        ));
+        return Err(Refusal::Cap {
+            counted: others.counted,
+            cap,
+        });
     }
 
     Ok(())
 }
 
-/// The other rebuild backends ([`Others`]), with `earlier`, only
-/// those that started before this one: of two children starting at
-/// once, the later waits for the earlier, never both for each
-/// other. One that has waited on a lock for [`WAIT_WARN`]
-/// (`pg_locks.waitstart`) counts no more: an open transaction in
-/// one database must not hold up the others'. Call it in a
-/// transaction.
-fn rebuild_backends(earlier: bool) -> Others {
+/// The `application_name` of a child past its turn.
+const PAST_TURN: &str = "rebuilding";
+
+/// Which other rebuild backends [`rebuild_backends`] counts.
+#[derive(Clone, Copy)]
+enum Among {
+    /// All: the worker's, before it starts a child.
+    All,
+    /// Those that started before this child, and later ones past
+    /// their turn ([`PAST_TURN`]): of two starting at once, the
+    /// later waits for the earlier, never both for each other.
+    Ahead,
+    /// Only those that started before it: its check once it marked
+    /// itself past its turn, for an earlier one that showed in
+    /// `pg_stat_activity` too late for both checks to see the
+    /// other.
+    Earlier,
+}
+
+/// The other rebuild backends ([`Others`]) `among`. One that has
+/// waited on a lock for [`WAIT_WARN`] (`pg_locks.waitstart`) counts
+/// no more: an open transaction in one database must not hold up
+/// the others'. Call it in a transaction.
+fn rebuild_backends(among: Among) -> Others {
     Spi::connect(|client| {
         let row = client
             .select(
@@ -332,6 +396,7 @@ fn rebuild_backends(earlier: bool) -> Others {
                         AND a.pid <> pg_catalog.pg_backend_pid()
                         AND (
                             NOT $4
+                            OR ($5 AND a.application_name = $6)
                             OR (a.backend_start, a.pid) < (
                                 SELECT s.backend_start, s.pid
                                 FROM pg_catalog.pg_stat_activity AS s
@@ -346,7 +411,9 @@ fn rebuild_backends(earlier: bool) -> Others {
                     REBUILD_BACKEND.into(),
                     crate::pg::current_database().into(),
                     format!("{} seconds", WAIT_WARN.as_secs()).into(),
-                    earlier.into(),
+                    (!matches!(among, Among::All)).into(),
+                    matches!(among, Among::Ahead).into(),
+                    PAST_TURN.into(),
                 ],
             )
             .expect("pg_cubelet: counting the rebuilds failed")
@@ -366,51 +433,81 @@ fn rebuild_backends(earlier: bool) -> Others {
 }
 
 /// Whether the launcher may start one more database's worker while
-/// `in_use` of `max` (`max_worker_processes`) slots are taken by
-/// other background workers: it keeps `reserve`
-/// (`cubelet.max_rebuild_workers`) of them for stale rebuilds.
+/// `slots` of `max` (`max_worker_processes`) are taken: it keeps
+/// `reserve` (`cubelet.max_rebuild_workers`) of them for stale
+/// rebuilds, more while more run, as children stuck on a lock do
+/// not count against the cap.
 pub(crate) fn room_for_worker(
-    in_use: i64,
+    slots: Slots,
     reserve: i32,
     max: i32,
 ) -> bool {
-    in_use + 1 + i64::from(reserve) <= i64::from(max)
+    slots.others + 1 + slots.rebuilds.max(i64::from(reserve))
+        <= i64::from(max)
 }
 
-/// The `max_worker_processes` slots in use but by stale rebuilds:
-/// every background worker `pg_stat_activity` shows (the launcher,
-/// the databases' workers, parallel workers, other extensions'),
-/// told apart from the processes that take no slot by their
-/// `backend_type`. Call it in a transaction.
-pub(crate) fn background_workers_in_use() -> i64 {
-    Spi::get_one_with_args::<i64>(
-        r#"
-            SELECT COUNT(*)
-            FROM pg_catalog.pg_stat_activity AS a
-            WHERE
-                a.backend_type NOT IN (
-                    'archiver',
-                    'autovacuum launcher',
-                    'autovacuum worker',
-                    'background writer',
-                    'checkpointer',
-                    'client backend',
-                    'dead-end client backend',
-                    'io worker',
-                    'slotsync worker',
-                    'standalone backend',
-                    'startup',
-                    'walreceiver',
-                    'walsender',
-                    'walsummarizer',
-                    'walwriter',
-                    $1
-                )
-        "#,
-        &[REBUILD_BACKEND.into()],
-    )
-    .expect("pg_cubelet: counting background workers failed")
-    .unwrap_or(0)
+/// The `max_worker_processes` slots in use.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Slots {
+    /// By stale rebuilds.
+    pub(crate) rebuilds: i64,
+    /// By every other background worker.
+    pub(crate) others: i64,
+}
+
+/// The slots in use ([`Slots`]): every background worker
+/// `pg_stat_activity` shows (the launcher, the databases' workers,
+/// stale rebuilds, parallel workers, other extensions'), told apart
+/// from the processes that take no slot by their `backend_type`.
+/// Call it in a transaction.
+pub(crate) fn background_workers_in_use() -> Slots {
+    Spi::connect(|client| {
+        let row = client
+            .select(
+                r#"
+                    SELECT
+                        COUNT(*) FILTER (
+                            WHERE a.backend_type = $1
+                        ) AS rebuilds,
+                        COUNT(*) FILTER (
+                            WHERE a.backend_type <> $1
+                        ) AS others
+                    FROM pg_catalog.pg_stat_activity AS a
+                    WHERE
+                        a.backend_type NOT IN (
+                            'archiver',
+                            'autovacuum launcher',
+                            'autovacuum worker',
+                            'background writer',
+                            'checkpointer',
+                            'client backend',
+                            'dead-end client backend',
+                            'io worker',
+                            'slotsync worker',
+                            'standalone backend',
+                            'startup',
+                            'walreceiver',
+                            'walsender',
+                            'walsummarizer',
+                            'walwriter'
+                        )
+                "#,
+                None,
+                &[REBUILD_BACKEND.into()],
+            )
+            .expect("pg_cubelet: counting background workers failed")
+            .first();
+        let count = |column: usize| {
+            row.get::<i64>(column)
+                .expect("pg_cubelet: slot count column")
+                .unwrap_or(0)
+        };
+
+        Slots {
+            rebuilds: count(1),
+            others: count(2),
+        }
+    })
 }
 
 impl InFlight {
@@ -589,17 +686,14 @@ pub extern "C-unwind" fn pg_cubelet_rebuild_main(arg: pg_sys::Datum) {
 
         return;
     }
-    // Two children starting at once: the later waits its turn,
-    // rather than give way, which would read as a failure.
+    // Two children starting at once: the later waits its turn;
+    // exiting early would be recorded as a failure.
     let mut announced = false;
     loop {
-        let turn = BackgroundWorker::transaction(|| {
-            may_start(
-                rebuild_backends(true),
-                MAX_REBUILD_WORKERS.get(),
-            )
-        });
-        let Err(why) = turn else {
+        if BackgroundWorker::sighup_received() {
+            crate::pg::reload_config();
+        }
+        let Err(why) = take_turn() else {
             break;
         };
         if !announced {
@@ -616,6 +710,39 @@ pub extern "C-unwind" fn pg_cubelet_rebuild_main(arg: pg_sys::Datum) {
         }
     }
     crate::maintain::rebuild_stale_in_child(index);
+}
+
+/// Whether this child's turn has come: under the cap, alone in its
+/// database. Marked past its turn ([`PAST_TURN`]) before it checks
+/// the earlier ones again, so of two that missed each other in
+/// `pg_stat_activity` one sees the other.
+fn take_turn() -> Result<(), Refusal> {
+    let check = |among| {
+        BackgroundWorker::transaction(|| {
+            may_start(
+                rebuild_backends(among),
+                MAX_REBUILD_WORKERS.get(),
+            )
+        })
+    };
+    let name = |value: &str| {
+        BackgroundWorker::transaction(|| {
+            Spi::run_with_args(
+                "SELECT pg_catalog.set_config('application_name', \
+                 $1, FALSE)",
+                &[value.into()],
+            )
+            .expect("pg_cubelet: setting application_name failed")
+        })
+    };
+    check(Among::Ahead)?;
+    name(PAST_TURN);
+    let again = check(Among::Earlier);
+    if again.is_err() {
+        name("");
+    }
+
+    again
 }
 
 /// How often a child that waits its turn looks again.
@@ -650,19 +777,30 @@ mod tests {
         assert_eq!(may_start(others(1, false), 2), Ok(()));
         assert!(may_start(others(1, false), 1).is_err(), "cap");
         assert!(may_start(others(2, false), 1).is_err());
-        let why = may_start(others(0, true), 4).unwrap_err();
-        assert!(why.contains("this database"), "{why}");
+        assert_eq!(
+            may_start(others(0, true), 4),
+            Err(Refusal::ThisDatabase)
+        );
+        assert_eq!(
+            may_start(others(2, false), 2),
+            Err(Refusal::Cap { counted: 2, cap: 2 })
+        );
     }
 
     #[test]
     fn the_launcher_keeps_the_rebuild_slots_free() {
+        let slots = |others, rebuilds| Slots { rebuilds, others };
         // 8 slots, 1 kept: a 7th worker only while 6 run.
-        assert!(room_for_worker(6, 1, 8));
-        assert!(!room_for_worker(7, 1, 8));
-        assert!(!room_for_worker(5, 3, 8));
-        assert!(!room_for_worker(0, 64, 8));
+        assert!(room_for_worker(slots(6, 0), 1, 8));
+        assert!(room_for_worker(slots(6, 1), 1, 8), "in the reserve");
+        assert!(!room_for_worker(slots(7, 0), 1, 8));
+        assert!(!room_for_worker(slots(5, 0), 3, 8));
+        assert!(!room_for_worker(slots(0, 0), 64, 8));
+        // Two rebuilds past a cap of 1, one stuck on a lock.
+        assert!(!room_for_worker(slots(6, 2), 1, 8));
+        assert!(room_for_worker(slots(5, 2), 1, 8));
         assert!(
-            !room_for_worker(i64::MAX - 70, 64, 8),
+            !room_for_worker(slots(i64::MAX - 70, 0), 64, 8),
             "no overflow"
         );
     }
