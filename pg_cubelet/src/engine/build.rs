@@ -706,6 +706,16 @@ struct Plan {
     queries_source: QueriesSource,
 }
 
+/// What [`train`] left for the later phases.
+struct Trained {
+    /// A flat index gets one zero centroid.
+    km: KMeans,
+    /// The rows the sampler kept for calibration.
+    found: Vec<(calibrate::Tid, Vec<f32>)>,
+    /// Planned flat, or the counted rows were gone by the sample.
+    is_flat: bool,
+}
+
 /// What the assign/encode pass left for the write.
 struct Encoded {
     records: Records,
@@ -720,6 +730,7 @@ struct Encoded {
 struct Written {
     meta: MetaPage,
     heads: Vec<u32>,
+    /// Each list's page count.
     pages: Vec<u32>,
     counts: Vec<u32>,
     total: u64,
@@ -784,16 +795,17 @@ pub(crate) unsafe fn build_index(
 
     let (counted, held) = count_rows(&ctx, &mut phases);
     let plan = plan_calibration(&ctx, &counted);
-    let (km, found, is_flat) =
+    let trained =
         train(&ctx, &counted, &plan, held.as_ref(), &mut phases);
-    let queries = calibration_rows(plan.drawn.as_ref(), &found);
+    let queries =
+        calibration_rows(plan.drawn.as_ref(), &trained.found);
     let calibrate_now = plan.calibrating
-        && !is_flat
+        && !trained.is_flat
         && queries.len() >= calibrate::MIN_SAMPLES;
     let fallback = pick_fallback(
         &ctx,
         &counted,
-        is_flat,
+        &trained,
         calibrate_now,
         &queries,
     );
@@ -803,29 +815,17 @@ pub(crate) unsafe fn build_index(
     } else {
         &[]
     };
-    let (encoded, pass) = encode(
-        &ctx,
-        &km,
-        held,
-        calibrate_now,
-        pass_queries,
-        &mut phases,
-    );
-    let written = write_index(
-        &ctx,
-        encoded,
-        &km,
-        is_flat,
-        fallback,
-        &mut phases,
-    );
+    let (encoded, pass) =
+        encode(&ctx, &trained.km, held, pass_queries, &mut phases);
+    let written =
+        write_index(&ctx, encoded, &trained, fallback, &mut phases);
     let total = written.total;
     if calibrate_now {
         calibrate_written(
             &ctx,
             written,
             pass,
-            &km,
+            &trained.km,
             &queries,
             &plan,
             &mut phases,
@@ -1051,16 +1051,15 @@ fn plan_calibration(
     }
 }
 
-/// Sample, then k-means. Returns the centroids, the rows kept for
-/// calibration, and whether the index is flat: planned so, or the
-/// counted rows were gone by the sample.
+/// Sample, then k-means. A flat index, planned so or because the
+/// counted rows were gone by the sample, gets one zero centroid.
 fn train(
     ctx: &BuildCtx,
     counted: &Counted,
     plan: &Plan,
     held: Option<&HeldRows>,
     phases: &mut Phases,
-) -> (KMeans, Vec<(calibrate::Tid, Vec<f32>)>, bool) {
+) -> Trained {
     let (km, found) = if plan.planned_flat {
         (None, Vec::new())
     } else {
@@ -1070,7 +1069,7 @@ fn train(
     let km = km.unwrap_or_else(|| KMeans {
         centroids: vec![vec![0.0; ctx.dim_n]],
     });
-    (km, found, is_flat)
+    Trained { km, found, is_flat }
 }
 
 /// The clustered half of [`train`]: `None` for the centroids if the
@@ -1224,12 +1223,15 @@ fn calibration_rows<'a>(
 fn pick_fallback(
     ctx: &BuildCtx,
     counted: &Counted,
-    is_flat: bool,
+    trained: &Trained,
     calibrate_now: bool,
     queries: &[calibrate::Query],
 ) -> Fallback {
     let (rows, live) = (counted.rows, counted.live);
-    if is_flat || rows < calibrate::MIN_ROWS as u64 || calibrate_now {
+    if trained.is_flat
+        || rows < calibrate::MIN_ROWS as u64
+        || calibrate_now
+    {
         return Fallback::None;
     }
     // SAFETY: plain backend state.
@@ -1270,7 +1272,6 @@ fn encode<'q>(
     ctx: &BuildCtx,
     km: &KMeans,
     held: Option<HeldRows>,
-    calibrate_now: bool,
     pass_queries: &'q [calibrate::Query<'q>],
     phases: &mut Phases,
 ) -> (Encoded, calibrate::ExactPass<'q>) {
@@ -1278,6 +1279,8 @@ fn encode<'q>(
         (ctx.dim_n, ctx.code_bytes, ctx.has_filter());
     let (metric, parallelism) = (ctx.metric, ctx.parallelism);
     let n_lists = km.centroids.len();
+    // Only a calibrating build is handed queries.
+    let calibrating = !pass_queries.is_empty();
     let rotation = Rotation::new(ctx.seed, dim_n);
     let mut pass =
         calibrate::ExactPass::new(metric, pass_queries, parallelism);
@@ -1316,7 +1319,7 @@ fn encode<'q>(
             metric,
             parallelism,
         );
-        if calibrate_now {
+        if calibrating {
             let (mut live_vectors, mut live_rows) =
                 (Vec::new(), Vec::new());
             for (i, row) in batch.rows().iter().enumerate() {
@@ -1397,9 +1400,9 @@ fn encode<'q>(
     )
 }
 
-/// Each list's first block and page count: lists in order, empty
-/// lists none, from block `first`. A flat index's one chain has a
-/// head even when empty.
+/// Returns each list's head block (`INVALID_BLOCK` if it has no
+/// page) and page count, laid out in list order from block
+/// `first`. A flat index's one chain has a head even when empty.
 fn layout_lists(
     counts: &[u32],
     code_bytes: usize,
@@ -1432,8 +1435,7 @@ fn layout_lists(
 fn write_index(
     ctx: &BuildCtx,
     encoded: Encoded,
-    km: &KMeans,
-    is_flat: bool,
+    trained: &Trained,
     fallback: Fallback,
     phases: &mut Phases,
 ) -> Written {
@@ -1446,6 +1448,7 @@ fn write_index(
     } = encoded;
     let (idx, dim_n) = (ctx.idx, ctx.dim_n);
     let (code_bytes, has_filter) = (ctx.code_bytes, ctx.has_filter());
+    let (km, is_flat) = (&trained.km, trained.is_flat);
     let n_lists = km.centroids.len();
     records.finish();
     match records.on_disk() {
