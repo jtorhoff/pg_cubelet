@@ -1247,6 +1247,27 @@ const WAITING_FOR_SNAPSHOTS: &str = "SELECT count(*) FROM \
      pg_stat_progress_create_index WHERE pid = {pid} AND phase = \
      'waiting for old snapshots'";
 
+/// The backend of `conninfo`'s database that waits out
+/// [`OLD_SNAPSHOT`], once one does: a round's REINDEX, or a stale
+/// rebuild's child.
+fn snapshot_waiter(conninfo: &str) -> i32 {
+    for _ in 0..6_000 {
+        let pid = dblink_i64(
+            conninfo,
+            "SELECT coalesce(max(p.pid), 0) FROM \
+             pg_stat_progress_create_index AS p JOIN pg_database AS \
+             d ON d.oid = p.datid WHERE d.datname = \
+             current_database() AND p.phase = 'waiting for old \
+             snapshots'",
+        );
+        if pid > 0 {
+            return pid as i32;
+        }
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    panic!("no rebuild waits for old snapshots");
+}
+
 /// A worker round of `db` whose rebuild fails: an older snapshot
 /// holds it in its last wait, its copy built, until it is cancelled
 /// there.
@@ -1255,8 +1276,8 @@ fn fail_a_round(
     conninfo: &str,
 ) {
     hold(conninfo, &OLD_SNAPSHOT);
-    let (worker, pid) = start_round(db);
-    wait_until(conninfo, WAITING_FOR_SNAPSHOTS, pid);
+    let (worker, _) = start_round(db);
+    let pid = snapshot_waiter(conninfo);
     Spi::run(&format!("SELECT pg_cancel_backend({pid})"))
         .expect("cancel the rebuild");
     release();
@@ -2247,11 +2268,11 @@ fn a_round_drops_the_dead_copy_of_a_stale_unscheduled_index() {
     drop_scratch(db);
 }
 
-/// An unscheduled stale index that is due, as a scheduled one it
-/// would be, is rebuilt once: a due rebuild that fails is not
-/// retried by the same round's stale pass.
+/// A scheduled index that is stale goes to the stale pass, which
+/// rebuilds it once a round and records the outcome in its
+/// schedule, a failure too.
 #[pg_test]
-fn a_failed_due_rebuild_of_a_stale_index_is_not_retried_that_round() {
+fn a_scheduled_stale_index_is_rebuilt_by_the_stale_pass() {
     let db = "cubelet_worker_stale_due";
     let (conninfo, before) = drifted_schedule(db);
     dblink_exec(
@@ -2264,7 +2285,7 @@ fn a_failed_due_rebuild_of_a_stale_index_is_not_retried_that_round() {
     assert_eq!(
         dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
         before,
-        "the stale pass did not retry the failed due rebuild"
+        "tried once, not again that round"
     );
     assert_eq!(
         dblink_i64(
@@ -2275,6 +2296,11 @@ fn a_failed_due_rebuild_of_a_stale_index_is_not_retried_that_round() {
         1,
         "one failed attempt, recorded"
     );
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(readable(&conninfo, "ric_idx"), 1, "rebuilt");
+    assert_eq!(rebuilt_schedule(&conninfo), 1, "and recorded");
     drop_scratch(db);
 }
 
@@ -2303,5 +2329,174 @@ fn a_round_drops_a_swapped_out_stale_copy() {
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!(invalid_indexes(&conninfo), 0, "the copy dropped");
     assert_eq!(readable(&conninfo, "ric_idx"), 1, "the index stays");
+    drop_scratch(db);
+}
+
+/// [`start_round`] that ends without waiting for its stale
+/// rebuild's child.
+fn start_detached_round(db: &str) {
+    let dboid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT oid FROM pg_database WHERE datname = $1",
+        &[db.into()],
+    )
+    .expect("the database oid")
+    .unwrap();
+    crate::worker::start_detached_test_round(dboid)
+        .wait_for_shutdown()
+        .expect("the round ended");
+}
+
+/// Waits until `index` is readable: its rebuild, in a child, ended.
+fn wait_readable(
+    conninfo: &str,
+    index: &str,
+) {
+    for _ in 0..6_000 {
+        if readable(conninfo, index) == 1 {
+            return;
+        }
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    panic!("{index} never rebuilt");
+}
+
+/// Whether backend `pid` ends within 30 s, as a fresh connection to
+/// `conninfo` sees it: this transaction's view of
+/// `pg_stat_activity` is a snapshot.
+fn ends_in_30s(
+    conninfo: &str,
+    pid: i32,
+) -> bool {
+    for _ in 0..3_000 {
+        let alive = dblink_i64(
+            conninfo,
+            &format!(
+                "SELECT count(*) FROM pg_stat_activity WHERE pid = \
+                 {pid}"
+            ),
+        );
+        if alive == 0 {
+            return true;
+        }
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+
+    false
+}
+
+/// A stale rebuild waits out an older transaction however long it
+/// takes, a `lock_timeout` notwithstanding, in a child the round
+/// leaves running; the rounds go on meanwhile and start no second
+/// rebuild in the database.
+#[pg_test]
+fn a_stale_rebuild_outwaits_an_old_transaction_in_its_own_worker() {
+    let db = "cubelet_worker_stale_wait";
+    let conninfo = stale_unscheduled(db, &["ric_a", "ric_b"]);
+    dblink_exec(
+        &conninfo,
+        &format!("ALTER DATABASE {db} SET lock_timeout = '500ms'"),
+    );
+    hold(&conninfo, &OLD_SNAPSHOT);
+    start_detached_round(db);
+    let child = snapshot_waiter(&conninfo);
+    Spi::run("SELECT pg_sleep(2)").expect("sleep");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            &WAITING_FOR_SNAPSHOTS
+                .replace("{pid}", &child.to_string())
+        ),
+        1,
+        "still waiting, past lock_timeout"
+    );
+    assert_eq!(invalid_indexes(&conninfo), 1, "its copy, built");
+
+    let (worker, _) = start_round(db);
+    assert!(ends_within_30s(&worker), "a round goes on meanwhile");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM pg_stat_progress_create_index \
+             WHERE datname = current_database()"
+        ),
+        1,
+        "one rebuild at a time"
+    );
+    assert_eq!(invalid_indexes(&conninfo), 1, "its copy is spared");
+
+    let blockers = crate::rebuilder::blockers(child);
+    assert_eq!(blockers.len(), 1, "{blockers:?}");
+    assert!(
+        blockers[0].1.contains("idle in transaction"),
+        "{blockers:?}"
+    );
+
+    release();
+    let rebuilt = || {
+        readable(&conninfo, "ric_a") + readable(&conninfo, "ric_b")
+    };
+    for _ in 0..6_000 {
+        if rebuilt() == 1 {
+            break;
+        }
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    assert!(ends_in_30s(&conninfo, child), "the child ended");
+    assert_eq!(rebuilt(), 1, "the waiting one is rebuilt");
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the last round ended");
+    assert_eq!(rebuilt(), 2, "then the other");
+    assert_eq!(invalid_indexes(&conninfo), 0);
+    drop_scratch(db);
+}
+
+/// A table another command keeps locked is skipped before anything
+/// is built; the next round rebuilds its index.
+#[pg_test]
+fn a_stale_rebuild_skips_a_locked_table_without_building() {
+    let db = "cubelet_worker_stale_locked";
+    let conninfo = stale_unscheduled(db, &["ric_idx"]);
+    let before =
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN SHARE UPDATE EXCLUSIVE MODE"],
+    );
+    let (worker, _) = start_round(db);
+    assert!(ends_within_30s(&worker), "skipped within the probe");
+    release();
+    assert_eq!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "not rebuilt"
+    );
+    assert_eq!(invalid_indexes(&conninfo), 0, "nothing built");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(readable(&conninfo, "ric_idx"), 1);
+    drop_scratch(db);
+}
+
+/// A SIGTERM ends a stale rebuild's child at once; the next round
+/// drops its copy and rebuilds the index.
+#[pg_test]
+fn sigterm_ends_a_stale_rebuild_and_a_round_drops_its_copy() {
+    let db = "cubelet_worker_stale_term";
+    let conninfo = stale_unscheduled(db, &["ric_idx"]);
+    hold(&conninfo, &OLD_SNAPSHOT);
+    start_detached_round(db);
+    let child = snapshot_waiter(&conninfo);
+    Spi::run(&format!("SELECT pg_terminate_backend({child})"))
+        .expect("terminate the child");
+    let exited = ends_in_30s(&conninfo, child);
+    release();
+    assert!(exited, "the rebuild outlived a SIGTERM");
+    assert_eq!(invalid_indexes(&conninfo), 1, "its copy is left");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    wait_readable(&conninfo, "ric_idx");
+    assert_eq!(invalid_indexes(&conninfo), 0, "the copy dropped");
     drop_scratch(db);
 }

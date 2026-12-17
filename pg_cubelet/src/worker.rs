@@ -13,11 +13,13 @@
 //! Per-database worker: takes the database's singleton advisory lock
 //! (exits if held), checks `pg_cubelet` is installed, then loops
 //! [`crate::maintain::run_round`] (or the concurrent equivalent) and,
-//! with `cubelet.auto_reindex`, one rebuild of an index of an older
-//! format, with a commit per round and a `naptime` wait. It exits
-//! when `cubelet.worker_enabled` goes off, the extension is
-//! dropped, or after [`IDLE_EXIT_ROUNDS`] idle rounds (stale
-//! indexes waiting, in backoff too, are not idle; freeing its
+//! with `cubelet.auto_reindex`, the stale pass, whose rebuild of an
+//! index of an older format runs in a child worker
+//! (`crate::rebuilder`), with a commit per round and a `naptime`
+//! wait. It exits when `cubelet.worker_enabled` goes off or the
+//! extension is dropped (ending the child), or after
+//! [`IDLE_EXIT_ROUNDS`] idle rounds (stale indexes waiting, in
+//! backoff too, and a running child are not idle; freeing its
 //! `max_worker_processes` slot; the launcher respawns one on
 //! demand). A SIGTERM ends a round at its next
 //! interrupt check ([`interruptible_round`]).
@@ -47,6 +49,7 @@ use pgrx::{
 use crate::{
     catalog,
     gucs::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS},
+    rebuilder::StaleRebuilds,
 };
 
 /// First key of the per-database worker's advisory lock; the second
@@ -470,29 +473,36 @@ pub(crate) fn register_launcher() {
 /// Registers a worker for `dboid`. `set_restart_time(None)`: an
 /// exited worker frees its slot and the launcher decides next tick
 /// whether to spawn another.
-///
-/// `RegisterDynamicBackgroundWorker` pallocs the handle in the
-/// current context, which is `tick`'s transaction; the launcher keeps
-/// the handle across ticks, so it is allocated in `TopMemoryContext`,
-/// or `reap_dead` reads freed memory and crashes the postmaster.
 fn spawn_worker(
     dboid: pg_sys::Oid
 ) -> Result<DynamicBackgroundWorker, ()> {
-    // SAFETY: the closure only builds and registers the worker; the
-    // switch is undone on return.
+    load_in_top_context(
+        BackgroundWorkerBuilder::new(&format!(
+            "pg_cubelet worker (database {dboid})"
+        ))
+        .set_function("pg_cubelet_worker_main")
+        .set_library("pg_cubelet")
+        .enable_spi_access()
+        .set_restart_time(None)
+        .set_argument(Some(pg_sys::Datum::from(dboid))),
+    )
+}
+
+/// Registers `builder`'s worker; `Err` without a free slot.
+///
+/// `RegisterDynamicBackgroundWorker` pallocs the handle in the
+/// current context, a transaction's; the caller keeps the handle
+/// across transactions, so it is allocated in `TopMemoryContext`,
+/// or a later `pid()` reads freed memory and crashes the
+/// postmaster.
+pub(crate) fn load_in_top_context(
+    builder: BackgroundWorkerBuilder
+) -> Result<DynamicBackgroundWorker, ()> {
+    // SAFETY: the closure only registers the worker; the switch is
+    // undone on return.
     unsafe {
-        PgMemoryContexts::TopMemoryContext.switch_to(|_cxt| {
-            BackgroundWorkerBuilder::new(&format!(
-                "pg_cubelet worker (database {dboid})"
-            ))
-            .set_function("pg_cubelet_worker_main")
-            .set_library("pg_cubelet")
-            .enable_spi_access()
-            .set_restart_time(None)
-            .set_argument(Some(pg_sys::Datum::from(dboid)))
-            .load_dynamic()
-            .map_err(|_| ())
-        })
+        PgMemoryContexts::TopMemoryContext
+            .switch_to(|_cxt| builder.load_dynamic().map_err(|_| ()))
     }
 }
 
@@ -644,55 +654,57 @@ fn pause(duration: Duration) -> bool {
 /// Pins the session's `search_path`: statements run as a table's
 /// owner (`crate::top_level`) fire event triggers, which must not
 /// resolve names in a schema that owner controls.
-fn pin_search_path() {
+pub(crate) fn pin_search_path() {
     Spi::run("SET search_path = pg_catalog, pg_temp")
         .expect("pg_cubelet: pinning the worker's search_path");
 }
 
 /// One round, `None` if the guard skipped it. Concurrent rebuilds
 /// (`cubelet.maintain_concurrently`) run after its transaction,
-/// then, in both modes, the drops of dead copies and one rebuild of
-/// a stale index (`cubelet.auto_reindex`), always `CONCURRENTLY`.
-/// The count is the work done or waiting, which keeps the worker
-/// from an idle exit.
+/// then, in both modes, the drops of dead copies and the stale pass
+/// (`cubelet.auto_reindex`), whose rebuild runs in a background
+/// worker of its own (`crate::rebuilder`); the round leaves that
+/// one's table alone. The count is the work done or waiting, which
+/// keeps the worker from an idle exit.
 fn round(
     version_guard: &mut VersionGuard,
-    stale: &mut crate::maintain::StaleBackoff,
+    rebuilds: &mut StaleRebuilds,
 ) -> Option<u32> {
+    rebuilds.reap();
+    let busy = BackgroundWorker::transaction(
+        std::panic::AssertUnwindSafe(|| rebuilds.busy_tables()),
+    );
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
-    let (mut reindexed, tried) = if concurrently {
+    let mut reindexed = if concurrently {
         let due = BackgroundWorker::transaction(
             std::panic::AssertUnwindSafe(|| {
                 guarded(
                     version_guard,
                     env!("CARGO_PKG_VERSION"),
-                    crate::maintain::due_round,
+                    || crate::maintain::due_round(&busy),
                 )
             }),
         )?;
-        let tried: Vec<_> =
-            due.iter().map(|d| d.index_relid()).collect();
 
-        (crate::maintain::rebuild_all(due), tried)
+        crate::maintain::rebuild_all(due)
     } else {
-        let reindexed = BackgroundWorker::transaction(
-            std::panic::AssertUnwindSafe(|| {
+        BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
+            || {
                 guarded(
                     version_guard,
                     env!("CARGO_PKG_VERSION"),
-                    crate::maintain::run_round,
+                    || crate::maintain::run_round(&busy),
                 )
-            }),
-        )?;
-
-        (reindexed, Vec::new())
+            },
+        ))?
     };
-    // Before the stale rebuild: a replaced index has no copy of its
+    // Before the stale pass: a replaced index has no copy of its
     // name to find any more.
-    crate::maintain::drop_dead_copies();
-    if crate::gucs::AUTO_REINDEX.get() {
-        reindexed += crate::maintain::rebuild_stale(&tried, stale);
-    }
+    crate::maintain::drop_dead_copies(&busy);
+    let pick = crate::gucs::AUTO_REINDEX.get();
+    reindexed += BackgroundWorker::transaction(
+        std::panic::AssertUnwindSafe(|| rebuilds.pass(pick)),
+    );
 
     Some(reindexed)
 }
@@ -707,15 +719,11 @@ unsafe extern "C-unwind" {
     );
 }
 
-/// [`round`] with Postgres's `die` as the SIGTERM handler, as a
-/// client backend has: pgrx's only sets a flag, read between
-/// rounds, so a shutdown waited out a REINDEX. The next interrupt
-/// check ends the worker (FATAL), its transaction aborted.
-/// `Break`: a SIGTERM came before the handler change.
-fn interruptible_round(
-    version_guard: &mut VersionGuard,
-    stale: &mut crate::maintain::StaleBackoff,
-) -> ControlFlow<(), Option<u32>> {
+/// Makes Postgres's `die` the SIGTERM handler, as a client backend
+/// has: pgrx's only sets a flag, which a REINDEX never reads. The
+/// next interrupt check then ends the process (FATAL), its
+/// transaction aborted.
+pub(crate) fn use_backend_die() {
     // SAFETY: `die` is the handler Postgres gives a backend.
     unsafe {
         pg_sys::pqsignal_be(
@@ -723,11 +731,21 @@ fn interruptible_round(
             Some(backend_die),
         );
     }
+}
+
+/// [`round`] with [`use_backend_die`]: pgrx's handler sets a flag
+/// read between rounds, so a shutdown waited out a REINDEX.
+/// `Break`: a SIGTERM came before the handler change.
+fn interruptible_round(
+    version_guard: &mut VersionGuard,
+    rebuilds: &mut StaleRebuilds,
+) -> ControlFlow<(), Option<u32>> {
+    use_backend_die();
     // A SIGTERM before the handler change set only pgrx's flag.
     if BackgroundWorker::sigterm_received() {
         return ControlFlow::Break(());
     }
-    let reindexed = round(version_guard, stale);
+    let reindexed = round(version_guard, rebuilds);
     // pgrx's handler again, whose flag `pause` reads. An ERROR in
     // the round ends the worker, so that path needs none.
     BackgroundWorker::attach_signal_handlers(
@@ -757,7 +775,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     }
 
     let mut version_guard = VersionGuard::new();
-    let mut stale = crate::maintain::StaleBackoff::new();
+    let mut rebuilds = StaleRebuilds::new();
     let mut idle_rounds = 0u32;
     let mut round_num: u64 = 0;
 
@@ -769,6 +787,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
                 "pg_cubelet worker: cubelet.worker_enabled is now \
                  off — exiting"
             );
+            rebuilds.terminate();
             break;
         }
         round_num += 1;
@@ -777,13 +796,14 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
                 std::panic::AssertUnwindSafe(extension_ready),
             )
         {
+            rebuilds.terminate();
             break;
         }
 
         // Guard first: a skipped round is not idle, so the worker
         // stays up and resumes once the versions agree.
         let ControlFlow::Continue(reindexed) =
-            interruptible_round(&mut version_guard, &mut stale)
+            interruptible_round(&mut version_guard, &mut rebuilds)
         else {
             log!("pg_cubelet worker: SIGTERM received — exiting");
             break;
@@ -806,7 +826,9 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
 
 /// One round in database `arg`, then exit: runs the worker's round,
 /// concurrent rebuilds included, while the test cluster keeps the
-/// launcher off ([`start_test_round`]).
+/// launcher off ([`start_test_round`]). It waits for its stale
+/// rebuild's child, unless its `bgw_extra` says `detach`
+/// ([`start_detached_test_round`]).
 #[cfg(feature = "pg_test")]
 #[unsafe(no_mangle)]
 #[pg_guard]
@@ -820,10 +842,9 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
     BackgroundWorker::transaction(pin_search_path);
 
-    match interruptible_round(
-        &mut VersionGuard::new(),
-        &mut crate::maintain::StaleBackoff::new(),
-    ) {
+    let mut rebuilds = StaleRebuilds::new();
+    match interruptible_round(&mut VersionGuard::new(), &mut rebuilds)
+    {
         ControlFlow::Continue(Some(_)) => {}
         ControlFlow::Continue(None) => warning!(
             "pg_cubelet test round: the version guard skipped it"
@@ -831,6 +852,9 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
         ControlFlow::Break(()) => warning!(
             "pg_cubelet test round: SIGTERM before the round"
         ),
+    }
+    if BackgroundWorker::get_extra() != "detach" {
+        rebuilds.wait();
     }
 }
 
@@ -840,12 +864,30 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
 pub(crate) fn start_test_round(
     dboid: pg_sys::Oid
 ) -> DynamicBackgroundWorker {
+    test_round(dboid, "")
+}
+
+/// [`start_test_round`] whose round ends without waiting for its
+/// stale rebuild's child.
+#[cfg(feature = "pg_test")]
+pub(crate) fn start_detached_test_round(
+    dboid: pg_sys::Oid
+) -> DynamicBackgroundWorker {
+    test_round(dboid, "detach")
+}
+
+#[cfg(feature = "pg_test")]
+fn test_round(
+    dboid: pg_sys::Oid,
+    extra: &str,
+) -> DynamicBackgroundWorker {
     BackgroundWorkerBuilder::new("pg_cubelet test round")
         .set_function("pg_cubelet_test_round_main")
         .set_library("pg_cubelet")
         .enable_spi_access()
         .set_restart_time(None)
         .set_argument(Some(pg_sys::Datum::from(dboid)))
+        .set_extra(extra)
         // SAFETY: a backend global, set at startup.
         .set_notify_pid(unsafe { pg_sys::MyProcPid })
         .load_dynamic()

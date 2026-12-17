@@ -574,10 +574,24 @@ fn record_success(
     .expect("pg_cubelet: maintenance success record update failed");
 }
 
+/// Whether the round leaves `index` alone: a stale rebuild runs on
+/// its table (`busy`), whose locks its REINDEX would wait out, or
+/// it is offline and that rebuild is its (`cubelet.auto_reindex`).
+/// Nothing is recorded for it, so it stays due.
+fn left_to_stale_pass(
+    index: pg_sys::Oid,
+    busy: &[pg_sys::Oid],
+) -> bool {
+    pg::try_index_table(index)
+        .is_some_and(|table| busy.contains(&table))
+        || crate::gucs::AUTO_REINDEX.get() && is_offline(index)
+}
+
 /// One worker round; only [`rekey_swapped_out`] while
-/// `cubelet.auto_maintain` is off.
+/// `cubelet.auto_maintain` is off. `busy`: the tables of the stale
+/// rebuilds running ([`left_to_stale_pass`]).
 /// Returns how many indexes were REINDEXed.
-pub(crate) fn run_round() -> u32 {
+pub(crate) fn run_round(busy: &[pg_sys::Oid]) -> u32 {
     // Even with maintenance off: a schedule left on `_ccold` is
     // purged once that is dropped.
     rekey_swapped_out();
@@ -586,6 +600,9 @@ pub(crate) fn run_round() -> u32 {
     }
     let mut reindexed = 0u32;
     for c in candidates() {
+        if left_to_stale_pass(c.index_relid, busy) {
+            continue;
+        }
         let threshold =
             effective_threshold(c.index_relid, c.drift_threshold);
         match attempt(c.index_relid, Some(threshold)) {
@@ -639,6 +656,10 @@ impl Due {
 
     pub(crate) fn index_relid(&self) -> pg_sys::Oid {
         self.index_relid
+    }
+
+    pub(crate) fn table(&self) -> pg_sys::Oid {
+        self.table_relid
     }
 }
 
@@ -711,13 +732,16 @@ pub(super) fn due(index_relid: pg_sys::Oid) -> Option<Due> {
 /// [`run_round`] for `cubelet.maintain_concurrently`: records the
 /// checks that found nothing due and returns the indexes due, which
 /// [`settle`] records after their rebuild.
-pub(crate) fn due_round() -> Vec<Due> {
+pub(crate) fn due_round(busy: &[pg_sys::Oid]) -> Vec<Due> {
     rekey_swapped_out();
     if !auto_maintain_enabled() {
         return Vec::new();
     }
     let mut due_now = Vec::new();
     for c in candidates() {
+        if left_to_stale_pass(c.index_relid, busy) {
+            continue;
+        }
         let threshold =
             effective_threshold(c.index_relid, c.drift_threshold);
         match attempt(c.index_relid, None) {

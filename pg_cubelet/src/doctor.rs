@@ -785,14 +785,10 @@ pub(crate) fn guarded(
     run: impl FnOnce() -> Result<Vec<Listed>, String>
     + std::panic::UnwindSafe
 ) -> Result<Vec<Listed>, String> {
-    let ends_the_call = |caught: &crate::guard::Caught| {
-        let state = crate::guard::sqlstate(caught.code);
-
-        state == "57014"
-            || state.starts_with("57P") && state != "57P03"
-    };
-
-    match crate::guard::isolated_unless(run, ends_the_call) {
+    match crate::guard::isolated_unless(
+        run,
+        crate::guard::Caught::ends_the_call,
+    ) {
         Ok(listed) => listed,
         Err(caught) => Err(format!(
             "{} (SQLSTATE {})",
@@ -999,10 +995,12 @@ fn index_format_check(
                 indexes.stale.join(", ")
             ));
             hint.push(
-                "pg_stat_progress_create_index shows the rebuild; a \
-                 failed one is a WARNING in the server log, and \
-                 SELECT * FROM cubelet.reindex_native_indexes() \
-                 rebuilds by hand (runbook: Upgrading)",
+                "pg_stat_progress_create_index shows the rebuild, \
+                 which needs a free max_worker_processes slot; the \
+                 server log names what it waits for and has a \
+                 failure's WARNING; SELECT * FROM \
+                 cubelet.reindex_native_indexes() rebuilds by hand \
+                 (runbook: Upgrading)",
             );
         } else if !indexes.stale.is_empty() {
             detail.push(format!(

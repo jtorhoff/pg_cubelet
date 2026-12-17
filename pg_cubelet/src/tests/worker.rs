@@ -141,11 +141,9 @@ fn worker_version_guard_skips_maintenance_while_the_versions_differ()
 
     let mut guard = crate::worker::VersionGuard::new();
     let (skipped, warnings) = capture_warnings(|| {
-        crate::worker::guarded(
-            &mut guard,
-            "0.0.0-forced",
-            crate::maintain::run_round,
-        )
+        crate::worker::guarded(&mut guard, "0.0.0-forced", || {
+            crate::maintain::run_round(&[])
+        })
     });
     assert_eq!(
         skipped, None,
@@ -164,7 +162,7 @@ fn worker_version_guard_skips_maintenance_while_the_versions_differ()
     let ran = crate::worker::guarded(
         &mut guard,
         env!("CARGO_PKG_VERSION"),
-        crate::maintain::run_round,
+        || crate::maintain::run_round(&[]),
     );
     assert_eq!(ran, Some(1), "matching versions run the round");
     assert_eq!(drift_of(&index).0, 0);

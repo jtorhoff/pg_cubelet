@@ -2,7 +2,7 @@
 //! rebuilding indexes of an older format ([`reindex`]) and the
 //! worker-driven schedule ([`schedule`]): a threshold-gated
 //! `REINDEX INDEX`, of scheduled indexes only, and the rebuilds of
-//! indexes of an older format ([`rebuild_stale`]).
+//! indexes of an older format ([`pick_stale`]).
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round
@@ -16,9 +16,12 @@
 //!
 //! ## Stale indexes
 //! With `cubelet.auto_reindex` on, the worker also rebuilds every
-//! index of an older on-disk format, scheduled or not
-//! ([`rebuild_stale`]): `REINDEX INDEX CONCURRENTLY`, one per round.
-//! Inserts skip such an index meanwhile (`engine::metapage`).
+//! index of an older on-disk format, scheduled or not: it picks one
+//! ([`pick_stale`]) and a background worker of its own
+//! (`crate::rebuilder`) runs its `REINDEX INDEX CONCURRENTLY`
+//! ([`rebuild_stale_in_child`]), one at a time per database, while
+//! the rounds go on and leave its table alone. Inserts skip such an
+//! index meanwhile (`engine::metapage`).
 //!
 //! ## Drift
 //! [`index_drift`] works on any pg_cubelet index:
@@ -54,12 +57,13 @@ pub(crate) use self::schedule::dead_copies;
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{
-        StaleBackoff, drop_dead_copies, rebuild_all, rebuild_stale,
+        StaleBackoff, drop_dead_copies, pick_stale, rebuild_all,
+        rebuild_stale_in_child,
     },
     inspect::{index_calibration, index_drift, index_format},
     reindex::reindex_native_indexes,
     schedule::{
-        due_round, maintenance_status, run_round,
+        Due, due_round, maintenance_status, run_round,
         schedule_maintenance,
     },
 };

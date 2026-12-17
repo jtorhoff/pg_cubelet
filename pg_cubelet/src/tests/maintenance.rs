@@ -290,7 +290,7 @@ fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
 
-    let reindexed = crate::maintain::run_round();
+    let reindexed = crate::maintain::run_round(&[]);
     assert_eq!(
         reindexed, 1,
         "one scheduled index over threshold must be reindexed this \
@@ -325,7 +325,7 @@ fn maintenance_threshold_not_reached_skips_reindex() {
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
 
-    let reindexed = crate::maintain::run_round();
+    let reindexed = crate::maintain::run_round(&[]);
     assert_eq!(
         reindexed, 0,
         "drift below threshold must not reindex"
@@ -361,8 +361,13 @@ fn maintenance_auto_maintain_rebuilds_an_offline_index_far_below_its_threshold()
         (Some(1), false),
         "premise: offline"
     );
+    // With cubelet.auto_reindex on, the stale pass rebuilds it.
+    Spi::run("SET cubelet.auto_reindex = on").expect("auto_reindex");
+    assert_eq!(crate::maintain::run_round(&[]), 0, "left alone");
+    assert_eq!(am_format_of(&index), (Some(1), false));
+    Spi::run("SET cubelet.auto_reindex = off").expect("auto_reindex");
 
-    let reindexed = crate::maintain::run_round();
+    let reindexed = crate::maintain::run_round(&[]);
 
     assert_eq!(
         reindexed, 1,
@@ -534,8 +539,18 @@ fn due_round_returns_what_is_due_and_records_the_rest() {
     am_format_set("due_offline_idx", 1);
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
+    // With cubelet.auto_reindex on, the stale pass has the offline
+    // one, and a busy table is left alone; neither is recorded.
+    Spi::run("SET cubelet.auto_reindex = on").expect("auto_reindex");
+    let busy = [Spi::get_one::<pg_sys::Oid>(
+        "SELECT 'due_past'::REGCLASS::OID",
+    )
+    .expect("the table")
+    .unwrap()];
+    assert!(crate::maintain::due_round(&busy).is_empty());
+    Spi::run("SET cubelet.auto_reindex = off").expect("auto_reindex");
 
-    let mut due: Vec<String> = crate::maintain::due_round()
+    let mut due: Vec<String> = crate::maintain::due_round(&[])
         .iter()
         .map(|d| d.statement())
         .collect();
@@ -575,7 +590,7 @@ fn due_round_skips_off_parked_and_gone_schedules() {
     Spi::run("SET cubelet.auto_maintain = off")
         .expect("disable auto_maintain");
     assert!(
-        crate::maintain::due_round().is_empty(),
+        crate::maintain::due_round(&[]).is_empty(),
         "auto_maintain is off"
     );
     Spi::run("SET cubelet.auto_maintain = on")
@@ -586,7 +601,7 @@ fn due_round_skips_off_parked_and_gone_schedules() {
     )
     .expect("park");
     Spi::run("DROP INDEX due_gone_idx").expect("drop");
-    assert!(crate::maintain::due_round().is_empty());
+    assert!(crate::maintain::due_round(&[]).is_empty());
     let rows = Spi::get_one::<i64>(
         "SELECT COUNT(*) FROM cubelet.index_maintenance",
     )
@@ -616,8 +631,10 @@ fn maintenance_auto_maintain_rebuilds_an_older_layout_tag() {
         (Some(3), false),
         "premise: offline"
     );
+    // On, the stale pass would rebuild it instead.
+    Spi::run("SET cubelet.auto_reindex = off").expect("auto_reindex");
 
-    let reindexed = crate::maintain::run_round();
+    let reindexed = crate::maintain::run_round(&[]);
 
     assert_eq!(reindexed, 1, "rebuilt in the next round");
     assert_eq!(am_format_of(&index), (Some(3), true));
@@ -639,7 +656,7 @@ fn maintenance_auto_maintain_off_never_fires() {
     Spi::run("SET cubelet.auto_maintain = off")
         .expect("disable auto_maintain");
 
-    let reindexed = crate::maintain::run_round();
+    let reindexed = crate::maintain::run_round(&[]);
     assert_eq!(reindexed, 0, "auto_maintain=off must never reindex");
 
     let (inserted, ..) = drift_of(&format!("{table}_idx"));
@@ -706,7 +723,7 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
     .expect("maintenance_max_attempts is never NULL");
 
     for i in 0..max_attempts {
-        let reindexed = crate::maintain::run_round();
+        let reindexed = crate::maintain::run_round(&[]);
         assert_eq!(
             reindexed, 0,
             "attempt {i}: an owner lacking schema USAGE must never \
@@ -761,7 +778,7 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
     // A parked schedule is skipped even though drift still clears
     // the threshold — the poison escape valve, not a
     // silent infinite retry.
-    let reindexed = crate::maintain::run_round();
+    let reindexed = crate::maintain::run_round(&[]);
     assert_eq!(reindexed, 0, "a parked schedule must be skipped");
 
     // The operator fixes the actual underlying problem (grants
@@ -776,7 +793,7 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
         "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
     ))
     .expect("re-schedule clears the park");
-    let reindexed = crate::maintain::run_round();
+    let reindexed = crate::maintain::run_round(&[]);
     assert_eq!(
         reindexed, 1,
         "re-scheduling must clear the park and let the next round \
@@ -896,7 +913,7 @@ fn a_ccold_schedule_moves_only_to_its_own_replacement() {
     }
     // Moved even with maintenance off: the user may drop `_ccold`.
     Spi::run("SET cubelet.auto_maintain = off").expect("off");
-    crate::maintain::due_round();
+    crate::maintain::due_round(&[]);
     let keyed = |index: &str| {
         Spi::get_one::<i64>(&format!(
             "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE \

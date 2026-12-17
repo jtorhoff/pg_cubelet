@@ -308,9 +308,11 @@ format change:
   has run, each round it rebuilds one index of an older format with `REINDEX INDEX CONCURRENTLY` as its
   table's owner, scheduled or not, so reads that skip it and writes go on during the rebuild. A rebuild that
   fails is a WARNING in the server log naming the index and the statement to run by hand; the worker retries
-  it after 1 minute, doubling the wait per failure, up to 1 hour. A rebuild waits at most 5 minutes for a lock or for
-  older transactions in the database, then fails, into the same retry delay as any failure. Needs the launcher running
-  (`cubelet.doctor()`'s `worker` and `index_format` rows say so).
+  it after 1 minute, doubling the wait per failure, up to 1 hour. The rebuild runs in a background worker of its own
+  (one more `max_worker_processes` slot, one per database at a time), so the worker's other rounds go on and leave
+  its table alone. It skips a table another command keeps locked for 5 s, into the same retry delay, and then waits
+  for older transactions in the database as long as they last; after 5 minutes of waiting a WARNING names them.
+  Needs the launcher running (`cubelet.doctor()`'s `worker` and `index_format` rows say so).
 - **`cubelet.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each index of an
   older format or page layout whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,
   or `skipped` if the index was dropped or renamed since the listing (a rebuild takes minutes, so one can

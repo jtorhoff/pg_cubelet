@@ -455,6 +455,15 @@ pub(crate) fn try_lock_relation(
     unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
 }
 
+/// Takes `lock` on `relid`, waiting as `lock_timeout` allows.
+pub(crate) fn lock_relation(
+    relid: pg_sys::Oid,
+    lock: pg_sys::LOCKMODE,
+) {
+    // SAFETY: a lock-manager call by OID; raises on a timeout.
+    unsafe { pg_sys::LockRelationOid(relid, lock) }
+}
+
 /// Releases a lock [`try_lock_relation`] took.
 pub(crate) fn unlock_relation(
     relid: pg_sys::Oid,

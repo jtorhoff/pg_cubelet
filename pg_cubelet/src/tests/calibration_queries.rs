@@ -1201,7 +1201,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
     assert_eq!(
-        crate::maintain::run_round(),
+        crate::maintain::run_round(&[]),
         1,
         "the round rebuilt the index"
     );

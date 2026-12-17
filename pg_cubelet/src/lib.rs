@@ -14,6 +14,7 @@ mod gucs;
 mod maintain;
 mod opclass;
 mod pg;
+mod rebuilder;
 mod top_level;
 mod vector;
 mod worker;
@@ -445,6 +446,9 @@ pub mod pg_test {
         vec![
             "shared_preload_libraries = 'pg_cubelet'",
             "cubelet.worker_enabled = off",
+            // A worker round and its stale rebuild's child, several
+            // tests at a time.
+            "max_worker_processes = 32",
             // Throw-away cluster: skip durability work.
             "fsync = off",
             "synchronous_commit = off",
