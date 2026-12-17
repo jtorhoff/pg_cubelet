@@ -1312,3 +1312,48 @@ fn the_precision_hint_fits_a_partition() {
     run_sql(alter);
     run_sql(&create("f16"));
 }
+
+/// The k-means sample is held at the build's precision, a `halfvec`'s
+/// as halves: the smaller its rows, the more train in as much
+/// memory.
+#[pg_test]
+fn a_smaller_precision_trains_k_means_on_more_rows() {
+    install_am_opclasses();
+    let (rows, dim, lists) = (12_000, 64, 20);
+    unit_table("precision_sample", dim, rows);
+    run_sql(&format!(
+        "CREATE TABLE precision_sample_half AS SELECT id, \
+         embedding::HALFVEC({dim}) AS embedding FROM \
+         precision_sample; SET maintenance_work_mem = '1MB'"
+    ));
+    for (table, ops, precision, bytes) in [
+        ("precision_sample", "vector_l2_ops", "f32", 4),
+        ("precision_sample", "vector_l2_ops", "f16", 2),
+        ("precision_sample", "vector_l2_ops", "f8unit", 1),
+        ("precision_sample_half", "halfvec_l2_ops", "f32", 2),
+    ] {
+        let (_, notices) = capture_notices(|| {
+            run_sql(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding {ops}) WITH (small_n_threshold = 100, \
+                 seed = 5, n_lists = {lists}, precision = \
+                 {precision})"
+            ))
+        });
+        run_sql(&format!("DROP INDEX {table}_idx"));
+        let want = crate::engine::kmeans::sample_size(
+            rows,
+            lists,
+            dim,
+            bytes,
+            1 << 20,
+        );
+        assert!(want < rows, "{want}");
+        let said = format!("k-means trained on {want} rows, not");
+        assert!(
+            notices.iter().any(|n| n.contains(&said)),
+            "{table}, {precision}, {want}: {notices:?}"
+        );
+    }
+    run_sql("RESET maintenance_work_mem");
+}

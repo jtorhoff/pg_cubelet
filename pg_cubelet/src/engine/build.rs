@@ -499,20 +499,21 @@ impl calibrate::ListPages for WrittenLists<'_> {
 /// leaves is dropped. A CREATE INDEX and an ALTER TABLE that rebuilds
 /// the index (after which the old one is back) look alike here: the
 /// hint holds for both. So do, on a table with new storage, a REINDEX
-/// and the ALTER TABLE, VACUUM FULL or CLUSTER that rewrote it.
+/// and the ALTER TABLE, VACUUM FULL or CLUSTER that rewrote it. A
+/// REPACK's copy goes with the error: only the statement is named.
 fn retry_hint(index: Index) -> String {
     let again = "run the failed statement again";
-    // REPACK's copy is new too, but no CREATE INDEX made it.
-    if index.is_repack_copy() || !index.created_in_this_subxact() {
+    if index.is_repack_copy() {
+        return again.to_string();
+    }
+    if !index.created_in_this_subxact() {
         let rebuild = Rebuild::of(index);
         let sql = match rebuild.drop_copy() {
             Some(drop) => format!("{drop}; {}", rebuild.reindex()),
             None => rebuild.reindex(),
         };
         // A REINDEX alone would not redo what rewrote the table.
-        if !index.is_repack_copy()
-            && index.table_rewritten_in_this_subxact()
-        {
+        if index.table_rewritten_in_this_subxact() {
             return format!("{again} (if a REINDEX: {sql})");
         }
         return sql;
@@ -553,34 +554,47 @@ fn sort_memory(
     (left - values, values)
 }
 
-/// Whether `rows` are more than a native index holds. A scaled-up
-/// count (not `exact`) is over only well past the limit: the scan
-/// checks the rows it reads.
+/// What a number of rows says of the table's.
+#[derive(Clone, Copy)]
+enum RowCount {
+    /// It has as many.
+    Exact,
+    /// Scaled up from some of its blocks.
+    Estimate,
+    /// Read so far.
+    SoFar,
+}
+
+/// The error for `rows` more than a native index holds. An estimate
+/// is over only well past the limit: the scan checks the rows it
+/// reads.
 fn over_row_limit(
     rows: u64,
-    exact: bool,
-) -> bool {
-    let rows = if exact {
-        rows
-    } else {
-        rows / 2
+    count: RowCount,
+) -> Option<String> {
+    let (least, about) = match count {
+        RowCount::Exact => (rows, ""),
+        RowCount::Estimate => (rows / 2, "about "),
+        RowCount::SoFar => (rows, "at least "),
     };
-    rows > u64::from(u32::MAX)
+    (least > u64::from(u32::MAX)).then(|| {
+        format!(
+            "pg_cubelet: a native index holds at most {} rows, the \
+             table has {about}{rows}",
+            u32::MAX
+        )
+    })
 }
 
 /// Raises for more rows than a native index holds.
 fn check_rows(
     rows: u64,
-    exact: bool,
+    count: RowCount,
 ) {
-    if over_row_limit(rows, exact) {
-        crate::errors::limit(format!(
-            "pg_cubelet: a native index holds at most {} rows, the \
-             table has {rows}",
-            u32::MAX
-        ))
-        .hint("partition the table")
-        .raise();
+    if let Some(message) = over_row_limit(rows, count) {
+        crate::errors::limit(message)
+            .hint("partition the table")
+            .raise();
     }
 }
 
@@ -722,9 +736,16 @@ pub(crate) unsafe fn build_index(
         match &chosen {
             None => scan(ScanRange::InOrder { progress }, &mut each),
             Some(chosen) => {
-                for (start, n) in runs(chosen) {
+                for (i, (start, count)) in
+                    runs(chosen).into_iter().enumerate()
+                {
+                    let first = i == 0;
                     scan(
-                        ScanRange::Blocks { start, count: n },
+                        ScanRange::Blocks {
+                            start,
+                            count,
+                            first,
+                        },
                         &mut each,
                     );
                     check_for_interrupts();
@@ -763,7 +784,12 @@ pub(crate) unsafe fn build_index(
         None => debug1!("pg_cubelet: build streams the table's rows"),
     }
 
-    check_rows(rows, count_blocks.is_none());
+    let counted = if count_blocks.is_none() {
+        RowCount::Exact
+    } else {
+        RowCount::Estimate
+    };
+    check_rows(rows, counted);
     let is_flat = rows == 0
         || rows < u64::from(opts.small_n_threshold)
         || live == 0;
@@ -772,11 +798,17 @@ pub(crate) unsafe fn build_index(
         None => (FilterKind::None, 0),
     };
     if is_flat && opts.calibration_queries.is_some() && !rebuild {
+        let why = if rows > 0 && live == 0 {
+            format!("none of the table's {rows} rows is live")
+        } else {
+            format!(
+                "{rows} rows, fewer than small_n_threshold = {}",
+                opts.small_n_threshold
+            )
+        };
         notice!(
             "pg_cubelet: calibration_queries is not used: the index \
-             is flat ({rows} rows, fewer than small_n_threshold = \
-             {})",
-            opts.small_n_threshold
+             is flat ({why})"
         );
     }
     let calibrating = !is_flat && live >= calibrate::MIN_ROWS as u64;
@@ -889,9 +921,16 @@ pub(crate) unsafe fn build_index(
                         &mut each,
                     ),
                     Some(chosen) => {
-                        for (start, n) in runs(chosen) {
+                        for (i, (start, count)) in
+                            runs(chosen).into_iter().enumerate()
+                        {
+                            let first = i == 0;
                             scan(
-                                ScanRange::Blocks { start, count: n },
+                                ScanRange::Blocks {
+                                    start,
+                                    count,
+                                    first,
+                                },
                                 &mut each,
                             );
                             check_for_interrupts();
@@ -1028,7 +1067,7 @@ pub(crate) unsafe fn build_index(
             return;
         }
         total += batch.len() as u64;
-        check_rows(total, true);
+        check_rows(total, RowCount::SoFar);
         let vectors = batch.vectors();
         let a = assign_rows_parallel(
             &vectors,
@@ -1090,7 +1129,7 @@ pub(crate) unsafe fn build_index(
             }
         }
         None => {
-            let mut batch = Batch::new(dim_n);
+            let mut batch = Batch::with_capacity(dim_n, batch_rows);
             scan(ScanRange::Table, &mut |row, alive| {
                 if let Some((entry, vector)) = read(&row, alive) {
                     batch.push(entry, &vector);
@@ -1291,6 +1330,7 @@ fn report_small_sample(
         full,
         need,
         memory,
+        crate::pg::is_client_backend(),
         &Rebuild::of(index).reindex(),
     );
     report_fallback(
@@ -1304,24 +1344,38 @@ fn report_small_sample(
 }
 
 /// What trains k-means on all `full` rows, which need `need` bytes,
-/// past a build's `memory`.
+/// past a build's `memory`. No session's SET reaches a build that is
+/// no `client`'s (the `auto_maintain` worker's).
 fn small_sample_hint(
     full: usize,
     need: u64,
     memory: u64,
+    client: bool,
     reindex: &str,
 ) -> String {
     const MB: u64 = 1 << 20;
+    let set = |value: String| {
+        let set = format!("SET maintenance_work_mem = '{value}'");
+        if client {
+            format!("{set}; ")
+        } else {
+            // A session open since before may not have it yet.
+            format!(
+                "ALTER SYSTEM {set}; SELECT pg_reload_conf(); then, \
+                 in a new session: "
+            )
+        }
+    };
     if need <= MAX_BUILD_MEMORY {
         format!(
-            "to train on all {full}: SET maintenance_work_mem = \
-             '{}MB'; {reindex}",
-            need.div_ceil(MB)
+            "to train on all {full}: {}{reindex}",
+            set(format!("{}MB", need.div_ceil(MB)))
         )
     } else if memory < MAX_BUILD_MEMORY {
         format!(
-            "SET maintenance_work_mem = '4GB', the most a build \
-             uses; {reindex}"
+            "to train on more, up to the 4 GB a build uses: {}\
+             {reindex}",
+            set("4GB".to_string())
         )
     } else {
         "a build uses at most 4 GB".to_string()
@@ -1766,14 +1820,20 @@ mod tests {
     }
 
     /// An exact count is refused past `u32::MAX` rows, a scaled-up
-    /// one past twice that.
+    /// one past twice that; the error says which count it was.
     #[test]
     fn an_estimate_is_refused_only_well_past_the_row_limit() {
         let max = u64::from(u32::MAX);
-        assert!(!over_row_limit(max, true));
-        assert!(over_row_limit(max + 1, true));
-        assert!(!over_row_limit(2 * max + 1, false));
-        assert!(over_row_limit(2 * max + 2, false));
+        for (last, count, has) in [
+            (max, RowCount::Exact, "has 4294967296"),
+            (max, RowCount::SoFar, "has at least 4294967296"),
+            (2 * max + 1, RowCount::Estimate, "has about 8589934592"),
+        ] {
+            assert_eq!(over_row_limit(last, count), None);
+            let error = over_row_limit(last + 1, count)
+                .expect("over the limit");
+            assert!(error.ends_with(has), "{error}");
+        }
     }
 
     /// A table is held up to half the memory, a `halfvec` one up to
@@ -1833,17 +1893,26 @@ mod tests {
         let mb = 1u64 << 20;
         let r = "REINDEX INDEX i";
         assert_eq!(
-            small_sample_hint(100_000, 300 * mb + 1, 64 * mb, r),
-            "to train on all 100000: SET maintenance_work_mem = \
-             '301MB'; REINDEX INDEX i"
+            small_sample_hint(9, 300 * mb + 1, 64 * mb, true, r),
+            "to train on all 9: SET maintenance_work_mem = '301MB'; \
+             REINDEX INDEX i"
+        );
+        // The worker's.
+        assert_eq!(
+            small_sample_hint(9, 300 * mb + 1, 64 * mb, false, r),
+            "to train on all 9: ALTER SYSTEM SET \
+             maintenance_work_mem = '301MB'; SELECT \
+             pg_reload_conf(); then, in a new session: REINDEX \
+             INDEX i"
         );
         let wide = 5u64 << 30;
-        assert!(
-            small_sample_hint(9, wide, 64 * mb, r)
-                .starts_with("SET maintenance_work_mem = '4GB'")
+        assert_eq!(
+            small_sample_hint(9, wide, 64 * mb, true, r),
+            "to train on more, up to the 4 GB a build uses: SET \
+             maintenance_work_mem = '4GB'; REINDEX INDEX i"
         );
         assert_eq!(
-            small_sample_hint(9, wide, 4 << 30, r),
+            small_sample_hint(9, wide, 4 << 30, true, r),
             "a build uses at most 4 GB"
         );
     }

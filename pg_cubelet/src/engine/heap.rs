@@ -434,8 +434,10 @@ pub(crate) enum ScanRange {
     /// Every block, in block order, reported as `Table` is if
     /// `progress`.
     InOrder { progress: bool },
-    /// `count` blocks from `start`, in block order, unreported.
-    Blocks { start: u32, count: u32 },
+    /// `count` blocks from `start`, in block order, unreported. A
+    /// pass of many such scans counts as one in `seq_scan`
+    /// (`pg_stat_all_tables`): its `first`.
+    Blocks { start: u32, count: u32, first: bool },
 }
 
 /// Runs the build's heap scan (`table_index_build_range_scan`) over
@@ -513,7 +515,7 @@ pub(crate) unsafe fn build_scan(
             ScanRange::InOrder { progress } => {
                 (false, progress, 0, pg_sys::InvalidBlockNumber)
             }
-            ScanRange::Blocks { start, count } => {
+            ScanRange::Blocks { start, count, .. } => {
                 (false, false, start, count)
             }
         };
@@ -530,5 +532,11 @@ pub(crate) unsafe fn build_scan(
             (&mut state as *mut State<'_>).cast::<std::ffi::c_void>(),
             std::ptr::null_mut(),
         );
+        if matches!(range, ScanRange::Blocks { first: false, .. }) {
+            // Null with `track_counts` off.
+            if let Some(stats) = (*heap).pgstat_info.as_mut() {
+                stats.counts.numscans -= 1;
+            }
+        }
     }
 }

@@ -605,6 +605,49 @@ fn a_copys_calibration_hint_names_the_index() {
     );
 }
 
+/// The hint for an index left uncalibrated by dead rows waits for
+/// the COMMIT only when the build runs in a transaction block.
+#[pg_test]
+fn the_vacuum_hint_names_the_commit_only_in_a_block() {
+    let db = "cubelet_concurrent_vacuum_hint";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "cic_dead", 2_000);
+    // Its snapshot still sees the rows deleted below, so the builds
+    // index them. It reads no table: its lock would block the DROP.
+    Spi::run(&format!("SELECT dblink_connect('old', '{conninfo}')"))
+        .expect("connect");
+    dblink_exec("old", "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    dblink_i64("old", "SELECT 1");
+    dblink_exec(&conninfo, "DELETE FROM cic_dead WHERE id > 400");
+    let create = "CREATE INDEX cic_dead_idx ON cic_dead USING \
+                  cubelet (embedding vector_l2_ops) WITH \
+                  (small_n_threshold = 100)";
+    for (sql, in_block) in [
+        (create.to_string(), false),
+        (format!("BEGIN; {create}; COMMIT"), true),
+    ] {
+        // dblink logs the other end's NOTICEs, hints included.
+        let (_, reports) =
+            capture_reports(|| dblink_exec(&conninfo, &sql));
+        let said = reports
+            .iter()
+            .map(|r| &r.message)
+            .find(|m| m.contains("not calibrated"))
+            .unwrap_or_else(|| panic!("{sql}: {reports:?}"));
+        assert!(
+            said.contains("once older transactions end"),
+            "{said}"
+        );
+        assert_eq!(said.contains("after COMMIT"), in_block, "{said}");
+        dblink_exec(&conninfo, "DROP INDEX cic_dead_idx");
+    }
+    Spi::run("SELECT dblink_disconnect('old')").expect("disconnect");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
 /// A concurrent build that fails on a corrupt page leaves its index
 /// invalid, which its hint rebuilds, and a `REINDEX CONCURRENTLY` its
 /// copy, which the hint drops first.
@@ -765,6 +808,16 @@ fn a_repack_copys_hints_name_the_index() {
         assert_sql_hint(
             &error,
             &format!("or {}", rebuild(index, "f16")),
+        );
+        // A corrupt page: the index copied is intact, the REPACK
+        // is to run again.
+        tear_list_page(2, 0);
+        let error = sql_error(&copy_index(&copy, &transient, "f16"));
+        crate::engine::build::TEST_PAGE_ENTRIES.set(None);
+        assert_sql_error(&error, "XX002", &["0 rows, not"]);
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("run the failed statement again")
         );
         // The next copy is told by this one's.
         run_sql(&copy_index(&copy, &transient, "f16"));

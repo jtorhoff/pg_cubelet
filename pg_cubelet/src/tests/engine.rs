@@ -1303,7 +1303,22 @@ fn a_small_maintenance_work_mem_trains_on_fewer_rows_and_says_so() {
     );
 }
 
-/// A sort that passes `temp_file_limit` is 53400 naming it.
+/// This backend's temporary files.
+fn temp_files() -> i64 {
+    Spi::get_one::<i64>(
+        r#"
+            SELECT COUNT(*)
+            FROM pg_ls_tmpdir()
+            WHERE
+                name LIKE 'pgsql_tmp' || pg_backend_pid() || '.%'
+        "#,
+    )
+    .expect("pg_ls_tmpdir")
+    .expect("a count")
+}
+
+/// A sort that passes `temp_file_limit` is 53400 naming it, and
+/// leaves no file behind.
 #[pg_test]
 fn the_sort_stops_at_temp_file_limit_with_a_hint() {
     install_am_opclasses();
@@ -1317,7 +1332,8 @@ fn the_sort_stops_at_temp_file_limit_with_a_hint() {
     ));
     crate::engine::build::TEST_SORT_MEMORY.set(None);
     Spi::run("RESET temp_file_limit").expect("reset limit");
-    // The stopped sort let go of its files: a build goes on.
+    assert_eq!(temp_files(), 0);
+    // A build goes on.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
@@ -1365,10 +1381,10 @@ fn too_few_live_rows_leave_the_index_uncalibrated() {
     );
 }
 
-/// Dead rows are indexed and calibration ranks around them, without
-/// a NOTICE about them.
+/// Dead rows are indexed, and the index calibrated without a NOTICE
+/// about them.
 #[pg_test]
-fn dead_rows_are_indexed_and_calibrated_around() {
+fn an_index_with_dead_rows_is_calibrated_without_a_notice() {
     install_am_opclasses();
     let table = "stream_dead";
     stream_table(table, 16, 3_000);
@@ -1659,6 +1675,99 @@ fn a_build_with_too_few_sample_rows_left_is_not_calibrated() {
         assert_eq!(meta.total_vectors, 3_000);
         Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     }
+}
+
+/// A sample that lost rows since the count still calibrates down to
+/// 50 of them, on the ones left.
+#[pg_test]
+fn a_build_with_fifty_sample_rows_left_is_calibrated() {
+    install_am_opclasses();
+    let table = "stream_enough_left";
+    stream_table(table, 32, 6_000);
+    let sample = crate::engine::calibrate::sample_size(6_000);
+    assert!(sample > 51, "{sample}");
+    let rows =
+        crate::engine::calibrate::sample_rows(6_000, sample, 15);
+    for (never_hold, left) in
+        [(false, 50), (true, 50), (false, 51), (true, 51)]
+    {
+        // Up to the last sample row that stays.
+        let keep = rows[left - 1] as usize + 1;
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        crate::engine::build::TEST_KEEP_ROWS.set(Some(keep));
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = 15)"
+        ))
+        .expect("create index");
+        crate::engine::build::TEST_KEEP_ROWS.set(None);
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        assert_eq!(
+            calibration_state(&format!("{table}_idx")),
+            (left as i32, None)
+        );
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+}
+
+/// A pass over random blocks is one sequential scan to
+/// `pg_stat_all_tables`, however many runs of blocks it reads.
+#[pg_test]
+fn a_pass_over_random_blocks_counts_as_one_scan() {
+    install_am_opclasses();
+    let table = "stream_scans";
+    stream_table(table, 32, 5_000);
+    let scans = || {
+        Spi::get_one::<i64>(&format!(
+            "SELECT pg_stat_get_xact_numscans('{table}'::REGCLASS)"
+        ))
+        .expect("numscans")
+        .expect("a count")
+    };
+    let before = scans();
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
+    Spi::run(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
+         seed = 9)"
+    ))
+    .expect("create index");
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    // The count, the sample and the scan.
+    assert_eq!(scans() - before, 3);
+}
+
+/// A filtered build in 1 MB, its two sorts sharing what is left,
+/// writes the pages one in 64 MB does. The k-means sample fits both.
+#[pg_test]
+fn a_filtered_build_in_little_memory_writes_the_same_pages() {
+    install_am_opclasses();
+    let table = "stream_small_filter";
+    stream_table(table, 16, 9_000);
+    let mut digests = Vec::new();
+    for mwm in ["1MB", "64MB"] {
+        Spi::run(&format!("SET maintenance_work_mem = '{mwm}'"))
+            .expect("set mwm");
+        let (_, notices) = capture_notices(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops, tenant) WITH \
+                 (small_n_threshold = 100, seed = 6)"
+            ))
+            .expect("create index");
+        });
+        assert!(
+            !notices.iter().any(|n| n.contains("k-means trained")),
+            "{mwm}: {notices:?}"
+        );
+        digests.push(index_digest(&format!("{table}_idx")));
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    assert_eq!(digests[0], digests[1]);
 }
 
 /// A list page that comes back from disk changed, unreadable or with
@@ -2055,6 +2164,50 @@ fn maintenance_work_mem_decides_whether_a_build_holds() {
     Spi::run("RESET log_min_messages").expect("reset level");
 }
 
+/// Whether a build holds the table counts its TOAST pages: one in
+/// memory that its rows would fit and its pages do not, streams.
+#[pg_test]
+fn a_tables_toast_counts_toward_holding_it() {
+    install_am_opclasses();
+    let (table, dim, n) = ("stream_toast", 800, 1_000);
+    stream_table(table, dim, n);
+    let size = |sql: &str| {
+        Spi::get_one::<i64>(sql).expect("size").expect("a size")
+    };
+    let heap = size(&format!("SELECT pg_relation_size('{table}')"));
+    let toast = size(&format!(
+        "SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE \
+         oid = '{table}'::REGCLASS"
+    ));
+    let rows = n as i64
+        * crate::engine::source::Batch::row_bytes(dim) as i64;
+    // Between the rows and the pages, so that a build that took the
+    // table for its heap alone would hold every row.
+    let half = (rows + heap + toast) / 2;
+    assert!(
+        heap < half && rows < half && half < heap + toast,
+        "heap {heap}, TOAST {toast}, rows {rows}"
+    );
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    Spi::run(&format!(
+        "SET maintenance_work_mem = {}",
+        2 * half / 1024
+    ))
+    .expect("set mwm");
+    let (_, messages, _) = build_and_digest(
+        table,
+        "embedding vector_l2_ops",
+        "small_n_threshold = 100, seed = 6",
+    );
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET log_min_messages").expect("reset level");
+    assert!(
+        messages.iter().any(|m| m.contains("build streams")),
+        "{messages:?}"
+    );
+}
+
 /// A `halfvec` table's rows take twice its bytes as a batch's
 /// `f32`s: with three times the table's bytes a `vector` build
 /// holds its rows and a `halfvec` one streams.
@@ -2266,6 +2419,7 @@ fn the_filter_values_sort_stops_at_temp_file_limit() {
         values.finish();
     });
     Spi::run("RESET temp_file_limit").expect("reset limit");
+    assert_eq!(temp_files(), 0);
     assert_sql_error(
         &error,
         "53400",

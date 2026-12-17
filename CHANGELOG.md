@@ -65,10 +65,9 @@ pg_pinecone's history.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
   `halfvec` (0.7.0 on), and `cubelet.create_index` picks them for a `halfvec` column. The index is the one a
   `vector` column of the same values gets; the build holds its k-means sample at 2 bytes a component, and
-  the planner prices its heap fetches as
-  inline up to 1,000 dimensions, where a `halfvec` stays out of TOAST. `ALTER EXTENSION vector UPDATE` to
-  0.7.0 adds the opclasses; `cubelet.doctor()` warns when pgvector has `halfvec` but they are missing: run
-  `SELECT cubelet._install_opclasses()`.
+  the planner prices its heap fetches as inline up to 1,000 dimensions, where a `halfvec` stays out of
+  TOAST. `ALTER EXTENSION vector UPDATE` to 0.7.0 adds the opclasses; `cubelet.doctor()` warns when pgvector
+  has `halfvec` but they are missing: run `SELECT cubelet._install_opclasses()`.
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the

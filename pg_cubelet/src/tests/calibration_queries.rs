@@ -994,6 +994,22 @@ fn native_calib_queries_source_columns_alter_index_and_flat_or_tiny_tables()
     );
     assert_eq!(calq_source_of("calq_alt_flat"), (None, 0));
 
+    // Flat because every row is dead, not for being few.
+    calq_tables("calq_dead", 16, 400, 100, 0xC7);
+    Spi::run("DELETE FROM calq_dead").expect("delete");
+    let (_, notices) = capture_notices(|| {
+        calq_create(
+            "calq_dead_idx",
+            "calq_dead",
+            Some("public.calq_dead_q"),
+        );
+    });
+    assert!(
+        notices.iter().any(|m| m
+            .contains("flat (none of the table's 400 rows is live)")),
+        "{notices:?}"
+    );
+
     calq_tables("calq_tiny", 16, 400, 100, 0xC6);
     let (_, notices) = capture_notices(|| {
         calq_create(

@@ -83,11 +83,16 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn new(dim: usize) -> Batch {
+    /// Room for `rows` rows: grown as they come, a batch could take
+    /// twice its [`Self::row_bytes`].
+    pub(crate) fn with_capacity(
+        dim: usize,
+        rows: usize,
+    ) -> Batch {
         Batch {
             dim,
-            vectors: Vec::new(),
-            rows: Vec::new(),
+            vectors: Vec::with_capacity(rows * dim),
+            rows: Vec::with_capacity(rows),
         }
     }
 
@@ -169,7 +174,8 @@ impl HeldRows {
                 b.push(row, vector)
             }
             _ => {
-                let mut b = Batch::new(self.dim);
+                let mut b =
+                    Batch::with_capacity(self.dim, self.batch_rows);
                 b.push(row, vector);
                 self.batches.push(b);
             }
@@ -354,6 +360,24 @@ mod tests {
         let (sample, found) = s.finish();
         assert_eq!(sample.len(), 0);
         assert!(found.is_empty());
+    }
+
+    /// A full batch holds what it is charged.
+    #[test]
+    fn a_held_batch_takes_no_more_than_its_rows() {
+        let row = BatchRow {
+            tid: (0, 1),
+            fval: 0,
+            fnull: false,
+            alive: true,
+        };
+        let mut held = HeldRows::new(3, 100, u64::MAX);
+        for _ in 0..100 {
+            assert!(held.push(row, &[1.0; 3]));
+        }
+        let batch = &held.batches()[0];
+        assert_eq!(batch.vectors.capacity(), 300);
+        assert_eq!(batch.rows.capacity(), 100);
     }
 
     #[test]

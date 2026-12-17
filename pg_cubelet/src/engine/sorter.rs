@@ -361,17 +361,16 @@ fn stopped_hint(
     if disk_full {
         "free disk space, or SET temp_tablespaces to a tablespace on \
          a larger disk (ALTER SYSTEM or ALTER DATABASE for the \
-         auto_maintain worker); then run the CREATE INDEX or REINDEX \
-         again"
+         auto_maintain worker); then run the failed statement again"
     } else if message.contains("temp_file_limit") {
         "SET temp_file_limit = -1 (superuser; ALTER SYSTEM or ALTER \
          DATABASE for the auto_maintain worker), or to more than the \
          sort needs (about 30 bytes a row plus dimensions / 8: 126 \
          at 768 dimensions, 21 more with a filter column); then run \
-         the CREATE INDEX or REINDEX again"
+         the failed statement again"
     } else {
         "the message says which limit stopped the sort: raise it, \
-         then run the CREATE INDEX or REINDEX again"
+         then run the failed statement again"
     }
 }
 
@@ -454,7 +453,10 @@ mod tests {
         ] {
             let hint = stopped_hint(disk_full, message);
             assert!(hint.starts_with(says), "{message}: {hint}");
-            assert!(hint.contains("REINDEX"), "{hint}");
+            assert!(
+                hint.ends_with("then run the failed statement again"),
+                "{hint}"
+            );
         }
     }
 
