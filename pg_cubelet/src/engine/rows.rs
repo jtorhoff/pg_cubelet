@@ -46,9 +46,7 @@ impl Component for FP32 {
 pub(crate) use crate::vector::FP16;
 
 impl Component for FP16 {
-    /// Rounded to the nearest halves
-    /// ([`crate::vector::f32_to_halves`]): exact for a `halfvec`'s
-    /// own values.
+    /// Exact: `xs` are a `halfvec`'s own values.
     fn from_f32s(
         xs: &[FP32],
         out: &mut [Self],
@@ -91,7 +89,7 @@ impl Held {
     }
 }
 
-/// The k-means sample as [`Held`] says, `dim` components a
+/// The k-means sample, held as [`Held`] says: `dim` components a
 /// row, filled by place ([`set`](Self::set)).
 pub(crate) struct Sample {
     dim: usize,
