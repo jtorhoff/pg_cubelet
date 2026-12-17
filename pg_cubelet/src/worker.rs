@@ -512,6 +512,9 @@ struct Launcher {
     workers: HashMap<pg_sys::Oid, DynamicBackgroundWorker>,
     discovery: DiscoveryCache,
     respawn_cooldown: RespawnCooldown,
+    /// A WARNING for a database left without a worker went out since
+    /// the last spawn.
+    short_warned: bool,
 }
 
 impl Launcher {
@@ -520,11 +523,14 @@ impl Launcher {
             workers: HashMap::new(),
             discovery: DiscoveryCache::new(),
             respawn_cooldown: RespawnCooldown::new(),
+            short_warned: false,
         }
     }
 
     /// Reaps exited workers, then spawns one for each discovered
-    /// database without a tracked worker, cooldown or held lock.
+    /// database without a tracked worker, cooldown or held lock,
+    /// while slots for `cubelet.max_rebuild_workers` stale rebuilds
+    /// stay free ([`crate::rebuilder::room_for_worker`]).
     fn tick(&mut self) {
         self.reap_dead();
         let naptime = naptime();
@@ -540,7 +546,26 @@ impl Launcher {
             if worker_lock_held_for(dboid) {
                 continue;
             }
+            let reserve = crate::gucs::MAX_REBUILD_WORKERS.get();
+            if !crate::rebuilder::room_for_worker(
+                self.workers.len(),
+                reserve,
+                crate::pg::max_worker_processes(),
+            ) {
+                if !self.short_warned {
+                    self.short_warned = true;
+                    warning!(
+                        "pg_cubelet launcher: database {dboid} gets \
+                         no worker: max_worker_processes leaves no \
+                         slot beside the {reserve} kept for stale \
+                         rebuilds (cubelet.max_rebuild_workers); \
+                         raise max_worker_processes"
+                    );
+                }
+                break;
+            }
             if let Ok(handle) = spawn_worker(dboid) {
+                self.short_warned = false;
                 self.respawn_cooldown.record_spawn(dboid);
                 self.workers.insert(dboid, handle);
             }

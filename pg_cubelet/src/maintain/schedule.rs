@@ -574,10 +574,11 @@ fn record_success(
     .expect("pg_cubelet: maintenance success record update failed");
 }
 
-/// Whether the round leaves `index` alone: a stale rebuild runs on
-/// its table (`busy`), whose locks its REINDEX would wait out, or
-/// it is offline and that rebuild is its (`cubelet.auto_reindex`).
-/// Nothing is recorded for it, so it stays due.
+/// Whether the round leaves `index` alone: a stale rebuild is
+/// running on its table (`busy`), whose locks a REINDEX of it would
+/// wait for, or the index is offline and, with
+/// `cubelet.auto_reindex` on, the stale pass rebuilds it. Nothing
+/// is recorded, so it stays due.
 fn left_to_stale_pass(
     index: pg_sys::Oid,
     busy: &[pg_sys::Oid],

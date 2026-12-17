@@ -640,6 +640,73 @@ fn maintenance_auto_maintain_rebuilds_an_older_layout_tag() {
     assert_eq!(am_format_of(&index), (Some(3), true));
 }
 
+/// The worker settles a child's index from the catalog: still
+/// there, it was not rebuilt, and it waits out its retry delay while
+/// the next is picked; gone, its failures are forgotten.
+#[pg_test]
+fn the_stale_pass_backs_off_an_index_its_child_did_not_rebuild() {
+    install_am_opclasses();
+    for table in ["sp_a", "sp_b"] {
+        am_format_native(table, false);
+        am_format_set(&format!("{table}_idx"), 2);
+    }
+    let (a, b) =
+        (am_format_oid("sp_a_idx"), am_format_oid("sp_b_idx"));
+    let mut backoff = crate::maintain::StaleBackoff::new();
+    let pass = |finished, backoff: &mut _| {
+        let found =
+            crate::maintain::pick_stale(finished, backoff, true);
+
+        (found.pending, found.next.map(|due| due.index_relid()))
+    };
+
+    assert_eq!(pass(None, &mut backoff), (2, Some(a)));
+    assert_eq!(
+        pass(Some(a), &mut backoff),
+        (2, Some(b)),
+        "a's child left it: b goes next"
+    );
+    assert_eq!(backoff.failures(a), 1);
+    Spi::run("DROP INDEX sp_b_idx").expect("drop");
+    assert_eq!(
+        pass(Some(b), &mut backoff),
+        (1, None),
+        "b gone; a waits out its delay"
+    );
+    assert_eq!(backoff.failures(b), 0);
+    // Not asked to pick: the count only.
+    let found =
+        crate::maintain::pick_stale(None, &mut backoff, false);
+    assert!(found.pending == 1 && found.next.is_none());
+}
+
+/// A busy table's index is left alone by the plain round too:
+/// nothing rebuilt, nothing recorded.
+#[pg_test]
+fn a_round_leaves_a_busy_tables_index_alone() {
+    install_am_opclasses();
+    let table = "maint_busy";
+    build_index_with_drift(table, 21, 1000, 300);
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
+    ))
+    .expect("schedule_maintenance");
+    Spi::run("SET cubelet.auto_maintain = on")
+        .expect("enable auto_maintain");
+
+    let busy = [am_format_oid(table)];
+    assert_eq!(crate::maintain::run_round(&busy), 0);
+    assert_eq!(drift_of(&format!("{table}_idx")).0, 300);
+    let checked = Spi::get_one::<i64>(
+        "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+         last_checked_at IS NOT NULL",
+    )
+    .expect("read the schedule")
+    .unwrap();
+    assert_eq!(checked, 0, "nothing recorded");
+    assert_eq!(crate::maintain::run_round(&[]), 1, "then rebuilt");
+}
+
 #[pg_test]
 fn maintenance_auto_maintain_off_never_fires() {
     install_am_opclasses();

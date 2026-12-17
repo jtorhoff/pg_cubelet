@@ -455,13 +455,35 @@ pub(crate) fn try_lock_relation(
     unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
 }
 
-/// Takes `lock` on `relid`, waiting as `lock_timeout` allows.
+/// Takes `lock` on `relid` until the transaction ends, waiting as
+/// `lock_timeout` allows. Outside a transaction the lock would have
+/// no owner and last until the process exits: that raises.
 pub(crate) fn lock_relation(
     relid: pg_sys::Oid,
     lock: pg_sys::LOCKMODE,
 ) {
-    // SAFETY: a lock-manager call by OID; raises on a timeout.
+    // SAFETY: reads backend state.
+    if !unsafe { pg_sys::IsTransactionState() } {
+        // internal
+        pgrx::error!(
+            "pg_cubelet: lock_relation outside a transaction"
+        );
+    }
+    // SAFETY: a lock-manager call by OID, in a transaction; raises
+    // on a timeout.
     unsafe { pg_sys::LockRelationOid(relid, lock) }
+}
+
+/// This process's pid (`MyProcPid`).
+pub(crate) fn my_proc_pid() -> i32 {
+    // SAFETY: reads a backend global, set at startup.
+    unsafe { pg_sys::MyProcPid }
+}
+
+/// The `max_worker_processes` setting.
+pub(crate) fn max_worker_processes() -> i32 {
+    // SAFETY: reads a postmaster-time setting.
+    unsafe { pg_sys::max_worker_processes }
 }
 
 /// Releases a lock [`try_lock_relation`] took.

@@ -54,6 +54,13 @@ pub(crate) static MAINTAIN_CONCURRENTLY: GucSetting<bool> =
 pub(crate) static AUTO_REINDEX: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 
+/// How many stale rebuilds run at once across the cluster, each in
+/// a background worker of its own (`crate::rebuilder`); the
+/// launcher keeps that many `max_worker_processes` slots free for
+/// them. `Sighup`: a cluster-wide budget.
+pub(crate) static MAX_REBUILD_WORKERS: GucSetting<i32> =
+    GucSetting::<i32>::new(1);
+
 // ---- the access method ----
 
 /// `SHOW cubelet.am_enabled`'s default — the AM planner-visibility
@@ -228,6 +235,19 @@ pub(crate) fn init() {
         c"",
         &AUTO_REINDEX,
         GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"cubelet.max_rebuild_workers",
+        c"How many stale pg_cubelet indexes are rebuilt at once \
+          across the cluster, each in a background worker of its \
+          own; the launcher keeps that many max_worker_processes \
+          slots free for them.",
+        c"",
+        &MAX_REBUILD_WORKERS,
+        1,
+        64,
+        GucContext::Sighup,
         GucFlags::default(),
     );
     GucRegistry::define_bool_guc(

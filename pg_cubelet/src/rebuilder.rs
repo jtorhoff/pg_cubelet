@@ -1,13 +1,16 @@
 //! A stale index's rebuild in a background worker of its own
-//! ([`pg_cubelet_rebuild_main`]): its `REINDEX INDEX CONCURRENTLY`
-//! waits for older transactions as long as they last, and the
-//! database's worker ([`StaleRebuilds`]) goes on with its rounds
-//! meanwhile, leaving the child's table alone. One child at a time
-//! per database: it holds the [`REBUILD_LOCK_MAGIC`] advisory lock,
-//! which outlives a worker that dies. The worker learns the outcome
-//! from the catalog (`crate::maintain::pick_stale`) and, once the
-//! child has waited on a lock for [`WAIT_WARN`], names what it
-//! waits for in a WARNING.
+//! ([`pg_cubelet_rebuild_main`], `backend_type`
+//! [`REBUILD_BACKEND`]): its `REINDEX INDEX CONCURRENTLY` waits for
+//! older transactions as long as they last, and the database's
+//! worker ([`StaleRebuilds`]) goes on with its rounds meanwhile,
+//! leaving the child's table alone. One child at a time per
+//! database, and at most `cubelet.max_rebuild_workers` across the
+//! cluster, for which the launcher keeps slots free: the worker
+//! counts the rebuild backends, which no SQL session can pass for,
+//! a child whose worker died included. The worker learns the
+//! outcome from the catalog (`crate::maintain::pick_stale`) and,
+//! once the child has waited on a lock for [`WAIT_WARN`], names
+//! what it waits for in a WARNING.
 
 use std::{
     panic::AssertUnwindSafe,
@@ -24,11 +27,13 @@ use pgrx::{
     spi::Spi,
 };
 
-use crate::maintain::{Due, StaleBackoff};
+use crate::{
+    gucs::MAX_REBUILD_WORKERS,
+    maintain::{Due, StaleBackoff},
+};
 
-/// First key of the advisory lock a stale rebuild's child holds;
-/// the second is the database oid.
-pub(crate) const REBUILD_LOCK_MAGIC: i32 = 0x4342_5242; // b"CBRB"
+/// The children's `backend_type` (`bgw_type`).
+pub(crate) const REBUILD_BACKEND: &str = "pg_cubelet rebuild";
 
 /// How long the child waits on a lock before the worker names what
 /// it waits for.
@@ -44,13 +49,20 @@ struct InFlight {
     watch: WaitWatch,
 }
 
-/// The worker's side of the stale rebuilds: their retry delays, the
-/// child in flight and the index of the one that ended.
+/// The worker's child.
+enum Child {
+    Idle,
+    Running(InFlight),
+    /// It stopped; the next [`StaleRebuilds::pass`] settles how its
+    /// index's rebuild ended.
+    Ended(pg_sys::Oid),
+}
+
+/// The worker's side of the stale rebuilds: their retry delays and
+/// its child.
 pub(crate) struct StaleRebuilds {
     backoff: StaleBackoff,
-    child: Option<InFlight>,
-    /// The index whose child stopped, for the next pass to settle.
-    finished: Option<pg_sys::Oid>,
+    child: Child,
     /// A WARNING for a missing slot went out since the last spawn.
     no_slot_warned: bool,
 }
@@ -59,30 +71,28 @@ impl StaleRebuilds {
     pub(crate) fn new() -> Self {
         Self {
             backoff: StaleBackoff::new(),
-            child: None,
-            finished: None,
+            child: Child::Idle,
             no_slot_warned: false,
         }
     }
 
     /// Lets go of a child that stopped; [`Self::pass`] settles it.
     pub(crate) fn reap(&mut self) {
-        let stopped = self.child.as_ref().is_some_and(|child| {
-            matches!(
-                child.handle.pid(),
-                Err(BackgroundWorkerStatus::Stopped
-                    | BackgroundWorkerStatus::PostmasterDied)
-            )
-        });
-        if stopped {
-            self.finished =
-                self.child.take().map(|child| child.index);
+        let Child::Running(child) = &self.child else {
+            return;
+        };
+        if matches!(
+            child.handle.pid(),
+            Err(BackgroundWorkerStatus::Stopped
+                | BackgroundWorkerStatus::PostmasterDied)
+        ) {
+            self.child = Child::Ended(child.index);
         }
     }
 
-    /// The tables a stale rebuild runs on: the child's, and the one
-    /// the lock's holder reports building, a child whose worker
-    /// died. Call it in a transaction.
+    /// The tables a stale rebuild runs on in this database: its
+    /// child's, and the one a child whose worker died reports
+    /// building. Call it in a transaction.
     pub(crate) fn busy_tables(&self) -> Vec<pg_sys::Oid> {
         let mut busy: Vec<pg_sys::Oid> = Spi::connect(|client| {
             client
@@ -93,19 +103,16 @@ impl StaleRebuilds {
                             pg_catalog.pg_stat_progress_create_index
                             AS p
                         JOIN
-                            pg_catalog.pg_locks AS l
-                            ON l.pid = p.pid
+                            pg_catalog.pg_stat_activity AS a
+                            ON a.pid = p.pid
                         WHERE
-                            l.locktype = 'advisory'
-                            AND l.granted
-                            AND l.objsubid = 2
-                            AND l.classid = $1
-                            AND l.objid = $2::INTEGER
+                            a.backend_type = $1
+                            AND p.datid = $2
                             AND p.relid IS NOT NULL
                     "#,
                     None,
                     &[
-                        REBUILD_LOCK_MAGIC.into(),
+                        REBUILD_BACKEND.into(),
                         crate::pg::current_database().into(),
                     ],
                 )
@@ -116,56 +123,78 @@ impl StaleRebuilds {
                 })
                 .collect()
         });
-        busy.extend(self.child.as_ref().map(|child| child.table));
+        if let Child::Running(child) = &self.child {
+            busy.push(child.table);
+        }
 
         busy
     }
 
     /// The round's stale pass: settles the child that ended, picks
     /// the next stale index and starts its child, or watches the one
-    /// in flight. `pick`: `cubelet.auto_reindex` is on. Returns the
-    /// stale indexes waiting, a running child counted, which keeps
-    /// the worker from an idle exit. Call it in a transaction.
+    /// running. `pick`: `cubelet.auto_reindex` is on; off, an ended
+    /// child waits to be settled. Returns the stale indexes waiting,
+    /// a running child counted, which keeps the worker from an idle
+    /// exit. Call it in a transaction.
     pub(crate) fn pass(
         &mut self,
         pick: bool,
     ) -> u32 {
-        let finished = self.finished.take();
-        let (pending, due) = if pick {
-            crate::maintain::pick_stale(finished, &mut self.backoff)
-        } else {
-            (0, None)
+        let running = match &mut self.child {
+            Child::Running(child) => {
+                child.monitor();
+                true
+            }
+            Child::Idle | Child::Ended(_) => false,
         };
-        if let Some(child) = &mut self.child {
-            child.monitor();
-
-            return pending.max(1);
+        if !pick {
+            return u32::from(running);
         }
-        let Some(due) = due else {
-            return pending;
+        let finished =
+            match std::mem::replace(&mut self.child, Child::Idle) {
+                Child::Ended(index) => Some(index),
+                other => {
+                    self.child = other;
+                    None
+                }
+            };
+        let found = crate::maintain::pick_stale(
+            finished,
+            &mut self.backoff,
+            !running,
+        );
+        if running {
+            return found.pending.max(1);
+        }
+        let Some(due) = found.next else {
+            return found.pending;
         };
-        // A child whose worker died still runs.
-        if rebuild_lock_held() {
-            return pending.max(1);
+        let (total, here) = rebuild_backends();
+        // A child whose worker died still runs here.
+        if here {
+            return found.pending.max(1);
         }
-        self.spawn(&due);
+        // Its turn comes once another database's child ends.
+        if total < MAX_REBUILD_WORKERS.get() {
+            self.spawn(&due);
+        }
 
-        pending
+        found.pending
     }
 
     /// Starts the child rebuilding `due`'s index. Without a free
-    /// `max_worker_processes` slot, a WARNING, once until a child
-    /// starts again; the next round retries.
+    /// `max_worker_processes` slot, despite the launcher's reserve,
+    /// a WARNING, once until a child starts again; the next round
+    /// retries.
     fn spawn(
         &mut self,
         due: &Due,
     ) {
         let index = due.index_relid();
-        let failures = self.backoff.failures(index);
         let builder = BackgroundWorkerBuilder::new(&format!(
             "pg_cubelet rebuild (index {index})"
         ))
-        .set_type("pg_cubelet rebuild")
+        .set_type(REBUILD_BACKEND)
         .set_function("pg_cubelet_rebuild_main")
         .set_library("pg_cubelet")
         .enable_spi_access()
@@ -173,13 +202,12 @@ impl StaleRebuilds {
         .set_argument(Some(pg_sys::Datum::from(
             crate::pg::current_database(),
         )))
-        .set_extra(&encode_extra(index, failures))
-        // SAFETY: a backend global, set at startup.
-        .set_notify_pid(unsafe { pg_sys::MyProcPid });
+        .set_extra(&index.to_u32().to_string())
+        .set_notify_pid(crate::pg::my_proc_pid());
         match crate::worker::load_in_top_context(builder) {
             Ok(handle) => {
                 self.no_slot_warned = false;
-                self.child = Some(InFlight {
+                self.child = Child::Running(InFlight {
                     handle,
                     index,
                     table: due.table(),
@@ -192,8 +220,10 @@ impl StaleRebuilds {
                 warning!(
                     "pg_cubelet: no background worker slot for the \
                      rebuild of the stale index {}; the next round \
-                     retries; raise max_worker_processes (runbook: \
-                     Upgrading)",
+                     retries; other extensions' workers or parallel \
+                     queries hold the slots \
+                     cubelet.max_rebuild_workers reserves: raise \
+                     max_worker_processes (runbook: Upgrading)",
                     due.qualified()
                 );
             }
@@ -204,7 +234,9 @@ impl StaleRebuilds {
     /// Ends the child (`cubelet.worker_enabled` off, the extension
     /// gone); the next worker drops the copy it leaves.
     pub(crate) fn terminate(&mut self) {
-        if let Some(child) = self.child.take() {
+        if let Child::Running(child) =
+            std::mem::replace(&mut self.child, Child::Idle)
+        {
             child.handle.terminate();
         }
     }
@@ -212,10 +244,59 @@ impl StaleRebuilds {
     /// Waits for the child to end: the test round's.
     #[cfg(feature = "pg_test")]
     pub(crate) fn wait(&mut self) {
-        if let Some(child) = self.child.take() {
+        if let Child::Running(child) =
+            std::mem::replace(&mut self.child, Child::Idle)
+        {
             let _ = child.handle.wait_for_shutdown();
         }
     }
+}
+
+/// The rebuild backends across the cluster, and whether one runs in
+/// this database. Call it in a transaction.
+fn rebuild_backends() -> (i32, bool) {
+    Spi::connect(|client| {
+        let row = client
+            .select(
+                r#"
+                    SELECT
+                        COUNT(*)::INTEGER AS total,
+                        COALESCE(BOOL_OR(a.datid = $2), FALSE) AS here
+                    FROM pg_catalog.pg_stat_activity AS a
+                    WHERE
+                        a.backend_type = $1
+                "#,
+                None,
+                &[
+                    REBUILD_BACKEND.into(),
+                    crate::pg::current_database().into(),
+                ],
+            )
+            .expect("pg_cubelet: counting the rebuilds failed")
+            .first();
+        let total = row
+            .get::<i32>(1)
+            .expect("pg_cubelet: rebuild count column")
+            .unwrap_or(0);
+        let here = row
+            .get::<bool>(2)
+            .expect("pg_cubelet: rebuild here column")
+            .unwrap_or(false);
+
+        (total, here)
+    })
+}
+
+/// Whether the launcher may start one more database's worker while
+/// `tracked` run: it keeps `reserve` (`cubelet.max_rebuild_workers`)
+/// of `max` (`max_worker_processes`) slots for stale rebuilds, and
+/// one is its own.
+pub(crate) fn room_for_worker(
+    tracked: usize,
+    reserve: i32,
+    max: i32,
+) -> bool {
+    (tracked as i64) + 1 + i64::from(reserve) < i64::from(max)
 }
 
 impl InFlight {
@@ -237,10 +318,11 @@ impl InFlight {
         )
         .expect("pg_cubelet: reading the rebuild's wait failed")
         .unwrap_or(false);
-        let now = Instant::now();
-        if !self.watch.waited_long(waiting, now) {
+        let Some(waited) =
+            self.watch.observe(waiting, Instant::now())
+        else {
             return;
-        }
+        };
         let blockers = blockers(pid);
         let pids = blockers.iter().map(|(pid, _)| *pid).collect();
         if !self.watch.blockers_changed(pids) {
@@ -255,7 +337,7 @@ impl InFlight {
              pg_cancel_backend({pid}) gives the rebuild up until its \
              next try",
             self.qualified,
-            self.watch.waited(now).as_secs() / 60,
+            waited.as_secs() / 60,
             named.join(", ")
         );
     }
@@ -303,49 +385,6 @@ pub(crate) fn blockers(pid: i32) -> Vec<(i32, String)> {
     })
 }
 
-/// Whether a child holds this database's rebuild lock. Call it in a
-/// transaction.
-fn rebuild_lock_held() -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_locks
-                WHERE
-                    locktype = 'advisory'
-                    AND granted
-                    AND objsubid = 2
-                    AND classid = $1
-                    AND objid = $2::INTEGER
-            )
-        "#,
-        &[
-            REBUILD_LOCK_MAGIC.into(),
-            crate::pg::current_database().into(),
-        ],
-    )
-    .expect("pg_cubelet: rebuild lock probe failed")
-    .expect("pg_cubelet: EXISTS unexpectedly NULL")
-}
-
-/// The child's `bgw_extra`: the index and its failures so far.
-fn encode_extra(
-    index: pg_sys::Oid,
-    failures: u32,
-) -> String {
-    format!("{} {failures}", index.to_u32())
-}
-
-/// [`encode_extra`]'s inverse; `None` for anything else.
-fn decode_extra(extra: &str) -> Option<(pg_sys::Oid, u32)> {
-    let (index, failures) = extra.split_once(' ')?;
-
-    Some((
-        pg_sys::Oid::from(index.parse::<u32>().ok()?),
-        failures.parse().ok()?,
-    ))
-}
-
 /// How long the child has waited on a lock, as the worker's rounds
 /// see it, and whom the last WARNING named.
 #[derive(Default)]
@@ -355,28 +394,22 @@ struct WaitWatch {
 }
 
 impl WaitWatch {
-    /// Whether the child, `waiting` now, has waited for
-    /// [`WAIT_WARN`]; a round that finds it not waiting starts over.
-    fn waited_long(
+    /// Notes whether the child is `waiting` now; how long it has,
+    /// once that is [`WAIT_WARN`] or more. A round that finds it not
+    /// waiting starts over.
+    fn observe(
         &mut self,
         waiting: bool,
         now: Instant,
-    ) -> bool {
+    ) -> Option<Duration> {
         if !waiting {
             *self = Self::default();
 
-            return false;
+            return None;
         }
+        let waited = now - *self.since.get_or_insert(now);
 
-        now.duration_since(*self.since.get_or_insert(now))
-            >= WAIT_WARN
-    }
-
-    fn waited(
-        &self,
-        now: Instant,
-    ) -> Duration {
-        self.since.map_or(Duration::ZERO, |since| now - since)
+        (waited >= WAIT_WARN).then_some(waited)
     }
 
     /// Whether `blockers` are others than the last WARNING named;
@@ -395,23 +428,34 @@ impl WaitWatch {
     }
 }
 
-/// Whether this database's rebuild lock was free and is now this
-/// session's, held until it exits.
-fn take_rebuild_lock() -> bool {
+/// Whether another rebuild backend runs in this database: two
+/// children starting at once both give way. Call it in a
+/// transaction.
+fn another_rebuild_here() -> bool {
     Spi::get_one_with_args::<bool>(
-        "SELECT pg_catalog.pg_try_advisory_lock($1, $2::INTEGER)",
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_stat_activity AS a
+                WHERE
+                    a.backend_type = $1
+                    AND a.datid = $2
+                    AND a.pid <> pg_catalog.pg_backend_pid()
+            )
+        "#,
         &[
-            REBUILD_LOCK_MAGIC.into(),
+            REBUILD_BACKEND.into(),
             crate::pg::current_database().into(),
         ],
     )
-    .expect("pg_cubelet: rebuild lock attempt failed")
-    .expect("pg_cubelet: pg_try_advisory_lock unexpectedly NULL")
+    .expect("pg_cubelet: looking for another rebuild failed")
+    .expect("pg_cubelet: EXISTS unexpectedly NULL")
 }
 
-/// The child: in database `arg`, rebuilds the index its
-/// `bgw_extra` names ([`encode_extra`]), then exits. A SIGTERM ends
-/// it at its next interrupt check, as a client backend's.
+/// The child: in database `arg`, rebuilds the index whose oid its
+/// `bgw_extra` holds, then exits. A SIGTERM ends it at its next
+/// interrupt check, as a client backend's. Each early exit says
+/// why in the server log; the worker then records a failure.
 // `no_mangle` + `pub`: Postgres `dlsym`s the entry point by name.
 #[unsafe(no_mangle)]
 #[pg_guard]
@@ -421,24 +465,42 @@ pub extern "C-unwind" fn pg_cubelet_rebuild_main(arg: pg_sys::Datum) {
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
     crate::worker::use_backend_die();
-    let Some((index, failures)) =
-        decode_extra(BackgroundWorker::get_extra())
+    let extra = BackgroundWorker::get_extra();
+    let Ok(index) = extra.parse::<u32>().map(pg_sys::Oid::from)
     else {
-        warning!("pg_cubelet rebuild: no index to rebuild");
+        warning!(
+            "pg_cubelet rebuild: bgw_extra {extra:?} names no index"
+        );
 
         return;
     };
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
-    let ready =
+    let blocked =
         BackgroundWorker::transaction(AssertUnwindSafe(|| {
             crate::worker::pin_search_path();
-            let (_, installed, idle) =
+            let (compiled, installed, idle) =
                 crate::worker::worker_version();
-
-            installed.is_some() && !idle && take_rebuild_lock()
+            match installed {
+                None => {
+                    Some("pg_cubelet is not installed".to_string())
+                }
+                Some(installed) if idle => Some(format!(
+                    "the extension is {installed}, this library \
+                     {compiled}"
+                )),
+                Some(_) if another_rebuild_here() => Some(
+                    "another rebuild runs in this database"
+                        .to_string(),
+                ),
+                Some(_) => None,
+            }
         }));
-    if ready {
-        crate::maintain::rebuild_stale_in_child(index, failures);
+    match blocked {
+        Some(why) => log!(
+            "pg_cubelet rebuild: index {} not rebuilt: {why}",
+            index.to_u32()
+        ),
+        None => crate::maintain::rebuild_stale_in_child(index),
     }
 }
 
@@ -447,33 +509,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_extra_round_trips_and_rejects_anything_else() {
-        let index = pg_sys::Oid::from(16_384u32);
-        assert_eq!(
-            decode_extra(&encode_extra(index, 3)),
-            Some((index, 3))
-        );
-        for bad in ["", "16384", "x 1", "16384 y", "detach"] {
-            assert_eq!(decode_extra(bad), None, "{bad:?}");
-        }
-    }
-
-    #[test]
     fn a_wait_warns_after_the_threshold_once_per_blocker_set() {
         let start = Instant::now();
         let mut watch = WaitWatch::default();
-        assert!(!watch.waited_long(true, start));
+        assert_eq!(watch.observe(true, start), None);
         let later = start + WAIT_WARN;
-        assert!(watch.waited_long(true, later));
-        assert_eq!(watch.waited(later), WAIT_WARN);
+        assert_eq!(watch.observe(true, later), Some(WAIT_WARN));
         assert!(watch.blockers_changed(vec![7, 3]));
         assert!(!watch.blockers_changed(vec![3, 7]), "same set");
         assert!(watch.blockers_changed(vec![3]), "one ended");
         assert!(!watch.blockers_changed(Vec::new()), "none");
 
         // A round that finds it not waiting starts over.
-        assert!(!watch.waited_long(false, later));
-        assert!(!watch.waited_long(true, later));
+        assert_eq!(watch.observe(false, later), None);
+        assert_eq!(watch.observe(true, later), None);
         assert!(watch.blockers_changed(vec![3]), "warned again");
+    }
+
+    #[test]
+    fn the_launcher_keeps_the_rebuild_slots_free() {
+        // 8 slots: its own, 1 reserved, so 6 databases' workers.
+        assert!(room_for_worker(5, 1, 8));
+        assert!(!room_for_worker(6, 1, 8));
+        assert!(!room_for_worker(4, 3, 8));
+        assert!(!room_for_worker(0, 64, 8), "no overflow");
     }
 }

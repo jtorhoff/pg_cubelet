@@ -2202,7 +2202,7 @@ fn the_worker_rebuilds_a_stale_unscheduled_index_one_per_round() {
     assert_eq!(
         rebuilt.iter().filter(|r| **r).count(),
         1,
-        "one index per round: {rebuilt:?}"
+        "one index at a time: {rebuilt:?}"
     );
 
     let (worker, _) = start_round(db);
@@ -2423,6 +2423,15 @@ fn a_stale_rebuild_outwaits_an_old_transaction_in_its_own_worker() {
         "one rebuild at a time"
     );
     assert_eq!(invalid_indexes(&conninfo), 1, "its copy is spared");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM pg_stat_activity WHERE \
+             backend_type = 'pg_cubelet rebuild'"
+        ),
+        1,
+        "no second child"
+    );
 
     let blockers = crate::rebuilder::blockers(child);
     assert_eq!(blockers.len(), 1, "{blockers:?}");

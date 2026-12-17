@@ -10,7 +10,7 @@
 //! written to: [`rebuild_all`] drops it, or every retry would add
 //! one. [`drop_dead_copies`] drops any other dead copy of a
 //! scheduled index, or of a stale one (`cubelet.auto_reindex`), a
-//! shutdown's or a client's, before the round's stale rebuild.
+//! shutdown's or a client's, before the round's stale pass.
 //! An index of an older format is rebuilt the same way, always
 //! `CONCURRENTLY`, whatever `cubelet.maintain_concurrently` says,
 //! but in a background worker of its own (`crate::rebuilder`), as
@@ -44,12 +44,19 @@ pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
 const FIRST_RETRY: Duration = Duration::from_secs(60);
 const MAX_RETRY: Duration = Duration::from_secs(3600);
 
+/// A stale index's failed rebuilds in a row, and when the worker
+/// tries it again.
+struct Failure {
+    count: u32,
+    retry_at: Instant,
+}
+
 /// Stale indexes whose rebuild failed, with their failures and when
 /// the worker tries them again: a rebuild that cannot succeed must
 /// not be retried every naptime, each try waiting out the table's
 /// transactions.
 pub(crate) struct StaleBackoff {
-    failed: HashMap<pg_sys::Oid, (u32, Instant)>,
+    failed: HashMap<pg_sys::Oid, Failure>,
 }
 
 impl StaleBackoff {
@@ -65,7 +72,7 @@ impl StaleBackoff {
     ) -> bool {
         self.failed
             .get(&index)
-            .is_some_and(|(_, retry_at)| Instant::now() < *retry_at)
+            .is_some_and(|f| Instant::now() < f.retry_at)
     }
 
     /// Records a failure; the delay before the next try.
@@ -73,10 +80,15 @@ impl StaleBackoff {
         &mut self,
         index: pg_sys::Oid,
     ) -> Duration {
-        let failures = self.failed.get(&index).map_or(0, |f| f.0) + 1;
-        let delay = retry_delay(failures);
-        self.failed
-            .insert(index, (failures, Instant::now() + delay));
+        let count = self.failures(index) + 1;
+        let delay = retry_delay(count);
+        self.failed.insert(
+            index,
+            Failure {
+                count,
+                retry_at: Instant::now() + delay,
+            },
+        );
 
         delay
     }
@@ -94,7 +106,7 @@ impl StaleBackoff {
         &self,
         index: pg_sys::Oid,
     ) -> u32 {
-        self.failed.get(&index).map_or(0, |f| f.0)
+        self.failed.get(&index).map_or(0, |f| f.count)
     }
 
     /// `index` was rebuilt: its failures are history.
@@ -119,59 +131,84 @@ fn retry_delay(failures: u32) -> Duration {
 /// into [`StaleBackoff`] before anything is built.
 const STALE_LOCK_PROBE_MS: i32 = 5_000;
 
-/// The parent's half of the stale pass: records how `finished`, the
-/// index the last child rebuilt, ended (its oid still there: it
-/// failed; a rebuild swaps in a new one), then picks the next stale
-/// index outside its retry delay. Returns how many stale indexes
-/// are listed, which keeps the worker from an idle exit, and the
-/// pick. Call it in a transaction, with `cubelet.auto_reindex` on.
+/// What [`pick_stale`] found.
+pub(crate) struct StalePass {
+    /// The stale indexes listed: with some, the worker does not
+    /// idle-exit.
+    pub(crate) pending: u32,
+    /// The index to rebuild next, outside its retry delay.
+    pub(crate) next: Option<Due>,
+}
+
+/// The worker's half of the stale pass. Records how `finished`, the
+/// index the last child was given, ended: still there, it was not
+/// rebuilt (a rebuild swaps in a new oid), which is a WARNING with
+/// the retry delay; the child's own WARNING, if it got that far,
+/// says why. Then, if `pick`, picks the next stale index. Call it
+/// in a transaction, with `cubelet.auto_reindex` on.
 pub(crate) fn pick_stale(
     finished: Option<pg_sys::Oid>,
     backoff: &mut StaleBackoff,
-) -> (u32, Option<Due>) {
+    pick: bool,
+) -> StalePass {
     if let Some(index) = finished {
-        if schedule::due(index).is_some() {
-            backoff.failed(index);
-        } else {
-            backoff.succeeded(index);
+        match schedule::due(index) {
+            Some(due) => {
+                let delay = backoff.failed(index);
+                warning!(
+                    "pg_cubelet: the stale index {} was not rebuilt \
+                     (the server log says why); the next try is in \
+                     {} s, or run {} as the table's owner",
+                    due.qualified(),
+                    delay.as_secs(),
+                    due.statement()
+                );
+            }
+            None => backoff.succeeded(index),
         }
     }
     let listed = reindex::stale_for_worker();
     backoff.retain_listed(&listed);
     let pending = listed.len() as u32;
-    let pick = listed
-        .into_iter()
-        .filter(|index| !backoff.waiting(*index))
-        .find_map(schedule::due);
+    let next = if pick {
+        listed
+            .into_iter()
+            .filter(|index| !backoff.waiting(*index))
+            .find_map(schedule::due)
+    } else {
+        None
+    };
 
-    (pending, pick)
+    StalePass { pending, next }
 }
 
 /// The child's half: rebuilds `index` with `REINDEX INDEX
-/// CONCURRENTLY` as its table's owner, after `failures` failed
-/// tries. Its locks are waited for at most [`STALE_LOCK_PROBE_MS`];
-/// then nothing caps the wait for older transactions, which would
-/// throw the built copy away. A skip or a failure is a WARNING
-/// with the retry delay the parent then records. Call it outside a
-/// transaction.
-pub(crate) fn rebuild_stale_in_child(
-    index: pg_sys::Oid,
-    failures: u32,
-) {
+/// CONCURRENTLY` as its table's owner. Its locks are waited for at
+/// most [`STALE_LOCK_PROBE_MS`]; then nothing caps the wait for
+/// older transactions, which would throw the built copy away. A
+/// skip or a failure is a WARNING saying why; the worker then
+/// records it ([`pick_stale`]). Call it outside a transaction.
+pub(crate) fn rebuild_stale_in_child(index: pg_sys::Oid) {
     let due = BackgroundWorker::transaction(AssertUnwindSafe(|| {
         schedule::due(index)
     }));
-    // Dropped since the parent picked it.
+    // Dropped since the worker picked it.
     let Some(due) = due else {
         return;
     };
-    let delay = retry_delay(failures.saturating_add(1)).as_secs();
-    if let Err(message) = probe_locks(&due) {
+    if let Err(caught) = probe_locks(&due) {
+        let why = if caught.code
+            == PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE
+        {
+            "another command holds its table"
+        } else {
+            "taking its locks failed"
+        };
         warning!(
-            "pg_cubelet: the stale index {} was not rebuilt: \
-             another command holds its table ({message}); the next \
-             try is in {delay} s",
-            due.qualified()
+            "pg_cubelet: the stale index {} was not rebuilt: {why} \
+             ({})",
+            due.qualified(),
+            caught.message
         );
 
         return;
@@ -186,8 +223,7 @@ pub(crate) fn rebuild_stale_in_child(
     if let Err(failed) = rebuild(&due) {
         warning!(
             "pg_cubelet: rebuilding the stale index {} failed: {}; \
-             the next try is in {delay} s, or run {} as the table's \
-             owner, or SELECT * FROM \
+             run {} as the table's owner, or SELECT * FROM \
              cubelet.reindex_native_indexes()",
             due.qualified(),
             failed.message,
@@ -200,7 +236,7 @@ pub(crate) fn rebuild_stale_in_child(
 /// [`STALE_LOCK_PROBE_MS`], and gives them back. A waiter, not
 /// `NOWAIT`: autovacuum cancels itself for one. A cancel or a
 /// termination is raised again.
-fn probe_locks(due: &Due) -> Result<(), String> {
+fn probe_locks(due: &Due) -> Result<(), guard::Caught> {
     const LOCK: pg_sys::LOCKMODE =
         pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
 
@@ -217,7 +253,6 @@ fn probe_locks(due: &Due) -> Result<(), String> {
             guard::Caught::ends_the_call,
         )
     }))
-    .map_err(|caught| caught.message)
 }
 
 /// The longest a drop waits for a lock, in ms: it waits out every

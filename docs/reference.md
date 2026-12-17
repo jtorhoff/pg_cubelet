@@ -14,6 +14,7 @@ every GUC and function, the error-message table, and known limits.
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
 | `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index of an older format counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
 | `cubelet.auto_reindex` | `on` | Whether the background worker rebuilds every index of an older on-disk format (scheduled or not) with `REINDEX INDEX CONCURRENTLY`, one at a time per database, once `ALTER EXTENSION UPDATE` has run. `off`: run `cubelet.reindex_native_indexes()` or `REINDEX` by hand — see [Index format version](#index-format-version). |
+| `cubelet.max_rebuild_workers` | `1` | How many indexes of an older format are rebuilt at once across the cluster, each in a background worker of its own (`backend_type` `pg_cubelet rebuild`); the launcher starts no further database's worker once only that many `max_worker_processes` slots are left. Reload. |
 | `cubelet.maintain_concurrently` | `on` | Whether that worker `REINDEX` of a scheduled index is `CONCURRENTLY`, letting writes go on (the rebuilds of `cubelet.auto_reindex` always are). `off`: a plain `REINDEX`, faster and with half the extra disk, that blocks writes to the table for the rebuild. Superuser only (`ALTER SYSTEM` or `ALTER DATABASE .. SET`). |
 | `cubelet.build_parallelism` | `-1` (auto: half the cores) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data, maintenance_work_mem)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
 | `cubelet.rescore_multiplier` | `0` (no override) | Overrides every native-engine index's rescore pool (this times 100 rows) for scans in this session. The pool is the most rows a scan rescores: `iterative_scan = off` rescores all of it, the first batch of `auto` fewer when the estimator's bound shows the rest cannot matter ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). Without it a scan uses the index's `rescore_multiplier` reloption if one was set, else the pool its build calibrated, else 1,000 rows (a scan with a pushed key: 1,000 rows unless the reloption pins one). See [Calibrated defaults](#native-engine-calibrated-defaults). |
@@ -305,11 +306,11 @@ format change:
   raises: it answers `readable = false`. The layout is the second byte of the format word, so the layout
   changes of a format that has not shipped need no new format number.
 - **The worker rebuilds them** while `cubelet.auto_reindex` is on (the default): once `ALTER EXTENSION UPDATE`
-  has run, each round it rebuilds one index of an older format with `REINDEX INDEX CONCURRENTLY` as its
+  has run, it rebuilds the indexes of an older format, one at a time per database, with `REINDEX INDEX CONCURRENTLY` as its
   table's owner, scheduled or not, so reads that skip it and writes go on during the rebuild. A rebuild that
   fails is a WARNING in the server log naming the index and the statement to run by hand; the worker retries
   it after 1 minute, doubling the wait per failure, up to 1 hour. The rebuild runs in a background worker of its own
-  (one more `max_worker_processes` slot, one per database at a time), so the worker's other rounds go on and leave
+  (at most `cubelet.max_rebuild_workers` across the cluster, in slots the launcher keeps free), so the worker's other rounds go on and leave
   its table alone. It skips a table another command keeps locked for 5 s, into the same retry delay, and then waits
   for older transactions in the database as long as they last; after 5 minutes of waiting a WARNING names them.
   Needs the launcher running (`cubelet.doctor()`'s `worker` and `index_format` rows say so).

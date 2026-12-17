@@ -5,14 +5,18 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
-- **The worker rebuilds indexes of an older format by itself**, with `REINDEX INDEX CONCURRENTLY`, one index
-  per round and database, scheduled or not, once `ALTER EXTENSION UPDATE` has run: new setting
+- **The worker rebuilds indexes of an older format by itself**, with `REINDEX INDEX CONCURRENTLY`, one at a
+  time per database, scheduled or not, once `ALTER EXTENSION UPDATE` has run: new setting
   `cubelet.auto_reindex` (on by default). An `INSERT` into an index of an older format now skips the index
   instead of failing with 55000, so writes go on until the rebuild; the first skip sets bit 16 of the index's
   format word, which a build without the flag refuses as a newer format. Scans of such an index still fail.
   `cubelet.doctor()`'s `index_format` row is a `warn` (not a `fail`) while the worker rebuilds, and its `worker`
-  row warns when a stale index waits and the launcher is down. A stale rebuild runs in a background worker of its own, one per database at a time, so the worker's other rounds go on: it skips a table another command keeps locked for 5 s (retried after a growing delay), then waits for older transactions as long as they last, with a WARNING naming them after 5 minutes. It takes one more `max_worker_processes` slot while it runs. `cubelet.reindex_native_indexes()` still
-  rebuilds them by hand. No catalog change.
+  row warns when a stale index waits and the launcher is down. Each rebuild runs in a background worker of its
+  own, so the worker's other rounds go on; it waits for older transactions as long as they last, with a WARNING
+  naming them after 5 minutes, and skips a table another command keeps locked. New setting
+  `cubelet.max_rebuild_workers` (1): how many run at once across the cluster; the launcher keeps that many
+  `max_worker_processes` slots free for them. `cubelet.reindex_native_indexes()` still rebuilds them by hand.
+  No catalog change.
 - **PGXN recommends pgvector 1.0.0** (was 0.8.7), and `scripts/install-pgvector.sh` builds that tag. No
   catalog change.
 - **A clustered build of 500 rows or more, fewer than 500 of them live, says it did not calibrate**, in a
