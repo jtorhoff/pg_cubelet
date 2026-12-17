@@ -820,7 +820,11 @@ impl Indexes {
                                     OR NOT EXISTS (
                                         SELECT 1
                                         FROM building AS b
-                                        WHERE b.relid = x.indrelid
+                                        WHERE
+                                            b.relid = x.indrelid
+                                            -- A build the caller
+                                            -- may not see.
+                                            OR b.relid IS NULL
                                     )
                                 )
                             ORDER BY n.nspname, c.relname
