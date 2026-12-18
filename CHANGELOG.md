@@ -5,6 +5,11 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **`cubelet.doctor()` reports a failed index listing** in its `index_format` row (a `fail` naming the error)
+  and its `calibration` row (a `warn`), where it used to report no indexes and pass; a cancel or a
+  termination still ends the call.
+- **The launcher pins its `search_path`** to `pg_catalog, pg_temp`, as the per-database workers do, so the
+  owner of the `postgres` database cannot redirect its queries.
 - **PGXN recommends pgvector 1.0.0** (was 0.8.7), and `scripts/install-pgvector.sh` builds that tag. No
   catalog change.
 - **A clustered build of 500 rows or more, fewer than 500 of them live, says it did not calibrate**, in a

@@ -12,7 +12,7 @@ every GUC and function, the error-message table, and known limits.
 | `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. `SIGHUP`. |
 | `cubelet.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
-| `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index of an older format counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
+| `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached (an index of an older, unreleased format or page layout counts as drift 1.0) — see [the runbook's maintenance section](runbook.md#index-maintenance). |
 | `cubelet.maintain_concurrently` | `on` | Whether that worker `REINDEX` is `CONCURRENTLY`, letting writes go on. `off`: a plain `REINDEX`, faster and with half the extra disk, that blocks writes to the table for the rebuild. Superuser only (`ALTER SYSTEM` or `ALTER DATABASE .. SET`). |
 | `cubelet.build_parallelism` | `-1` (auto: half the cores) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data, maintenance_work_mem)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
 | `cubelet.rescore_multiplier` | `0` (no override) | Overrides every native-engine index's rescore pool (this times 100 rows) for scans in this session. The pool is the most rows a scan rescores: `iterative_scan = off` rescores all of it, the first batch of `auto` fewer when the estimator's bound shows the rest cannot matter ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). Without it a scan uses the index's `rescore_multiplier` reloption if one was set, else the pool its build calibrated, else 1,000 rows (a scan with a pushed key: 1,000 rows unless the reloption pins one). See [Calibrated defaults](#native-engine-calibrated-defaults). |
@@ -88,7 +88,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
   ```
 
   The table is read as the owner of the indexed table, whoever runs the statement (row-level security applies to that role): it needs `USAGE` on the schema and `SELECT` on the column, and a superuser's `REINDEX`, `cubelet.reindex_native_indexes()` and the maintenance worker check the owner's privileges first, so they never read a table the owner cannot. It is read at `CREATE INDEX` and at every rebuild of a clustered index (`REINDEX`, `VACUUM FULL`, `CLUSTER`), under a share lock taken without waiting (a lock its indexes or TOAST need is waited for 2 s at most) and given back when the read ends. The read sorts every row of the table, so a table or view of more than 100,000 rows is refused (the planner's estimate, or a count when there is none: a table never vacuumed or analyzed, a partitioned table, a view): name a view over a sample. It runs in a subtransaction, so the build drops out of `pg_stat_progress_create_index` once the queries are read. A table that cannot be used at `CREATE INDEX` is an ERROR that names the problem (the table, the column, a column that is not a `vector` of the indexed dimension, two candidate columns, fewer than 50 distinct queries, a query of another dimension, a missing privilege, a table another transaction holds exclusively; [errors](#errors); `ALTER TABLE .. ALTER COLUMN .. TYPE` on the indexed column re-creates the index like `CREATE INDEX`, so an unusable table fails it too). At a rebuild the same problems are a WARNING and the build calibrates on table rows, so a dropped, renamed, emptied or unreadable table never fails a `REINDEX` or the worker; `queries_source` reads `fallback` until a rebuild finds the table again. `pg_dump` writes the option into the `CREATE INDEX`, which a restore runs before it restores GRANTs and refreshes materialized views, so a restore fails that build when the owner of the indexed table reads the queries through a GRANT or the queries are a materialized view; a parallel `pg_restore -j` can also build the index before the queries table is loaded (it does not know the dependency), which fails on too few queries. Restore without `-j` when the queries are a table (or a view over tables) the indexed table's owner owns, in `public` or a schema that role owns; otherwise create the index after the restore.
-- **Nothing to calibrate.** A flat index (a table below `small_n_threshold`) scans every row and reports `NULL`s. A clustered index on a table of fewer than 500 rows is not calibrated (a sample of 50 would be a tenth of it): it keeps the fallback defaults, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows, `calib_samples` is `0` and `nprobe` and `pool` show them. An index of an older format is offline until `REINDEX` and reports `NULL`s too.
+- **Nothing to calibrate.** A flat index (a table below `small_n_threshold`) scans every row and reports `NULL`s. A clustered index on a table of fewer than 500 rows is not calibrated (a sample of 50 would be a tenth of it): it keeps the fallback defaults, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows, `calib_samples` is `0` and `nprobe` and `pool` show them. An index of an older, unreleased format or page layout is offline until `REINDEX` and reports `NULL`s too.
 - **A target out of reach.** If no pair reaches the target (offset or not), the build keeps the cheapest pair within 0.005 of the best recall it saw, `calib_reached` is `false` and the NOTICE says so. Data with no cluster structure at the index's list count, or a `rescore_multiplier` that pins the pool too low, can do this; the best pair can then be a near-exhaustive scan (300,000 uniform 768-d vectors: all 548 lists and a pool of 2,000, recall 0.928), so lower `target_recall` to trade recall for speed.
 - **Overrides.** A `rescore_multiplier` reloption (default `0`: calibrate) pins the pool in rows (`x 100`); the build then calibrates the probe count for that pool. `cubelet.scan_fraction` and `cubelet.rescore_multiplier` win over the index on every scan path, per session (the planner's cost estimate leaves them out).
 - **Not calibrated: the fallback.** A scan with a pushed key (mode H) rescores the fallback pool of 1,000 rows unless a pool is pinned, and an iterative scan (`relaxed_order`, `strict_order`, and `auto` once it goes on past its first batch) probes the fallback list count: see [below](#native-engine-probe-count-pool-and-storage-plain).
@@ -262,13 +262,13 @@ All live in schema `cubelet`.
 | `schedule_maintenance(idx, drift_threshold => 0.2)` | Lets the background worker `REINDEX` the index once `drift_fraction` reaches the threshold (with `cubelet.auto_maintain` on); owner only, see [Privileges](#privileges). Re-running it updates the threshold and clears a park |
 | `maintenance_status()` | One row per scheduled index: threshold, a fresh drift read, `queue_parked`, `last_error`, `last_maintained_at` |
 | `index_format(idx)` | `(format_version, readable)` of any `pg_cubelet` index, without raising on an old or unservable one; see [Index format version](#index-format-version) |
-| `reindex_native_indexes(dry_run => false)` | `REINDEX`es every index of an older format whose table the caller owns; see [Index format version](#index-format-version) |
+| `reindex_native_indexes(dry_run => false)` | `REINDEX`es every index of an older, unreleased format or page layout whose table the caller owns; see [Index format version](#index-format-version) |
 | `index_calibration(idx)` | The probe count and pool a scan uses, what the build measured and what its sample was made of, and whether too few live rows left it uncalibrated (`calib_fallback`); `NULL`s and zero counts for a flat or old index. Needs `SELECT` on the table; see [Calibrated defaults](#native-engine-calibrated-defaults) |
 | `last_scan_mode()` / `last_scan_stats()` | This session's last scan: its path (`flat`, `h`, `l`) and its batch and scan counters; see [Iterative scan](#iterative-scan) |
 | `doctor()` | One row per install check; see [below](#cubeletdoctor) |
 | `worker_version()` | `(compiled, installed, idle)` of the background worker's version guard; any role, see [Limits](#limits) |
 
-`index_drift`, `schedule_maintenance` and `maintenance_status()` answer for an index of an older format
+`index_drift`, `schedule_maintenance` and `maintenance_status()` answer for an index of an older, unreleased format or page layout
 with a WARNING.
 
 ### `create_index`
@@ -289,19 +289,25 @@ takes the reloptions too.
 
 An access-method index records its on-disk format in its metapage. pg_cubelet writes format 3 (RaBitQ codes)
 with page layout 3, and `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION
-pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format; the refusals below guard the next
-format change:
+pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 
-- **An index of an older format or page layout** is **offline until `REINDEX`**, from the restart on. The
+- **A released older format stays readable and writable**, as Postgres's btree and GIN keep theirs: a
+  release that changes the format reads and writes every format a release wrote, so an index works across
+  the restart and the update without a `REINDEX`. A `REINDEX` only gains what the new format adds, which its
+  changelog says.
+- **An index of an older, unreleased format or page layout** (written only by a development build before
+  0.1.0) is
+  **offline until `REINDEX`**, from the restart on. The
   planner walks away from it (one WARNING per backend and index); a scan, forced or chosen, and every
   `INSERT` into its table raise SQLSTATE 55000, `pg_cubelet index '...' has format version N (this build
   reads 3): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 3): REINDEX
   it` for an older layout); `VACUUM` skips it with a WARNING and completes; `index_drift`,
   `schedule_maintenance` and `maintenance_status()` still answer, with a WARNING. `index_format` never
   raises: it answers `readable = false`. The layout is the second byte of the format word, so the layout
-  changes of a format that has not shipped need no new format number.
+  changes of a format that has not shipped need no new format number; once a format ships, a layout change
+  takes a new format, which keeps the old one readable.
 - **`cubelet.reindex_native_indexes(dry_run => false)`** runs the `REINDEX INDEX` of each index of an
-  older format or page layout whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,
+  older, unreleased format or page layout whose table the caller owns (a superuser: all) and returns `(index_name, outcome)` for each: `rebuilt`,
   or `skipped` if the index was dropped or renamed since the listing (a rebuild takes minutes, so one can
   be; any other error aborts the call); `dry_run => true` only lists them, outcome `stale`. A second call
   returns no rows. A plain, blocking REINDEX per index: about
@@ -312,11 +318,9 @@ format change:
   rows, `index_drift`, `schedule_maintenance` and `maintenance_status()` with SQLSTATE 55000, `... (this
   build reads up to 3): REINDEX it`; `index_format` still answers (`readable = false`; `format_version` is
   `NULL` for a block 0 it does not know), and `REINDEX` repairs it.
-- **An index of an older metapage layout tag** (none yet: a later layout change lists the tag it replaces)
-  is treated like one of an older format, without reading any other field of it: `pg_cubelet index '...'
-  has older metapage layout N (this build reads 4): REINDEX it`; `index_drift` and `maintenance_status()`
-  report its counts as `NULL` and its `drift_fraction` as 1, so scheduled maintenance rebuilds it in its
-  next round, and so does `reindex_native_indexes()`.
+- **An older metapage layout tag**: none; pg_cubelet has written only tag 4, and a later tag keeps reading
+  it, as a later format keeps reading a released one. `OLDER_TAGS` lists, for a refusal until `REINDEX`,
+  only tags no release wrote.
 - **A block 0 of no known layout** (pg_pinecone's tags 2 and 3, or a corrupt one) fails every scan and
   insert with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
@@ -333,8 +337,8 @@ format change:
 | `shared_preload_libraries` | whether it names `pg_cubelet` | `warn`: it does not while scheduled maintenance needs the worker, or the role may not read the setting |
 | `pgvector` | `CREATE EXTENSION vector` in this database | `fail`: not installed |
 | `operator_classes` | the access method's operator classes for pgvector's `vector`, and for `halfvec` where pgvector has it | `fail`: a `vector` one is missing (the hint names `cubelet._install_opclasses()`, or `CREATE EXTENSION vector` first); `warn`: only `halfvec` ones are, as when the opclasses could not be added as pgvector gained `halfvec` (`ALTER EXTENSION vector UPDATE` adds them) |
-| `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of another format or page layout (or a block 0 this build does not know), offline until `REINDEX`; `warn`: an index locked by a running `REINDEX` or DDL, not checked |
-| `calibration` | whether too few live rows left a valid clustered index uncalibrated (`calib_fallback = too_few_live`) | `warn`: the last build of an index found too few live rows to calibrate; `VACUUM` its table and `REINDEX` it; or the role cannot `SELECT` from an index's table, not checked |
+| `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of a newer format or an older, unreleased format or page layout (or a block 0 this build does not know), offline until `REINDEX`; listing the indexes failed (the error is in the row); `warn`: an index locked by a running `REINDEX` or DDL, not checked |
+| `calibration` | whether too few live rows left a valid clustered index uncalibrated (`calib_fallback = too_few_live`) | `warn`: the last build of an index found too few live rows to calibrate; `VACUUM` its table and `REINDEX` it; or the role cannot `SELECT` from an index's table, not checked; listing the indexes failed, not checked |
 | `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down) while `cubelet.auto_maintain` is on and an index is scheduled |
 | `maintenance` | `cubelet.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table |
 | `cpu_paths` | the SIMD paths this backend runs: the scan kernel, the exact distances (list ranking, rescore, exact scans, inserts, calibration, k-means' norms), k-means' assignment tile, the `f16` conversion (`halfvec` rows); and on x86_64 the features the build assumes and those the paths check at runtime (NEON is the aarch64 baseline) | `warn`: a path disagreed with the scalar one on its first-use check in this process and is not used (the next narrower path serves, scalar at worst), or a path takes the slower scalar code because the CPU (or VM) lacks its features (named per path: AVX, AVX2, FMA, F16C on x86_64) or, with them present, for a bug; the answers are the same either way. A library assumes every feature its build target enables, and the compiler may use them anywhere: on a CPU without one it crashes Postgres (SIGILL) instead of falling back, and preloaded, the server may not start. The Docker image's x86-64-v3 build assumes SSE4.2, POPCNT, AVX, AVX2, FMA, F16C and more (BMI2, MOVBE, ...), and checks AVX-512F, AVX-512BW and AVX-512 VPOPCNTDQ at runtime; an x86-64-v4 build also assumes AVX-512F and AVX-512BW |
@@ -348,7 +352,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
 | 55000 | `pg_cubelet index '...' has format version N (this build reads up to M): REINDEX it` | An index a newer release built, after a downgrade. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
-| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout N (this build reads layout 3): REINDEX it`) | An index of an older format or page layout (none yet: pg_cubelet has written only format 3, layout 3): offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (an error on a scan or `INSERT`, a WARNING from the planner, `VACUUM` and the maintenance readers; for a format-3 index of an older page layout `... has format version 3 with page layout N (this build reads layout 3): REINDEX it`) | An index of an older, unreleased format or page layout (written only by a development build before 0.1.0; a released older format stays readable): offline until rebuilt. | `SELECT cubelet.reindex_native_indexes()`, or `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
 | 22000 | `pg_cubelet: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |
 | 22000 | `pg_cubelet: heap tuple (b,o) of ... has vector dimension N, the index M` | A scan's heap fetch met a row whose vector has another dimension than the index: a corrupt row, since the column's `vector(n)` forbids it. `REINDEX` cannot fix it. | `inspect the row (its ctid as of this statement; an update since moves it): SELECT * FROM ... WHERE ctid = '(b,o)'`; fix or delete it. A row updated since has another ctid: find it by its key, or run the failing query again for the current one. |
 | 22000 | `pg_cubelet: the vector ... is malformed: dimension N in M payload bytes` | A `vector` value whose dimension its length does not hold: corrupt data, or another type's value. Names the heap tuple, the query vector or the inserted vector. | Fix or delete the row the message names; pass the query as a `vector`. |

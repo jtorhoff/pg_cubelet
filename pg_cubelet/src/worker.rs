@@ -562,6 +562,8 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     );
     // SPI needs a database (module docs).
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
+    // The owner of `postgres` must not redirect its queries.
+    BackgroundWorker::transaction(pin_search_path);
 
     let mut launcher = Launcher::new();
     // Held while enabled: `cubelet.doctor()` reads it as "maintenance

@@ -234,3 +234,79 @@ fn doctor_flags_scheduled_maintenance_without_a_worker_and_a_parked_schedule()
     assert_eq!(status, "fail", "{detail}");
     assert!(detail.contains("doctor_maint_idx"), "{detail}");
 }
+
+#[pg_test]
+fn doctor_keeps_going_when_the_index_listing_raises() {
+    Spi::run("CREATE TEMP TABLE listing_probe (x INT)")
+        .expect("temp table");
+    let listed = crate::doctor::guarded(|| {
+        Spi::run("INSERT INTO listing_probe VALUES (1)")
+            .expect("insert");
+        crate::errors::error_with_code(
+            PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+            "listing boom",
+            None,
+            None,
+        )
+    });
+    let message = listed.unwrap_err();
+    assert!(
+        message.contains("listing boom") && message.contains("22000"),
+        "{message}"
+    );
+    // The listing's writes are rolled back; the transaction lives.
+    assert_eq!(
+        Spi::get_one::<i64>("SELECT count(*) FROM listing_probe")
+            .unwrap(),
+        Some(0)
+    );
+}
+
+#[pg_test]
+fn doctor_raises_a_cancel_or_termination_during_the_listing() {
+    for code in [
+        PgSqlErrorCode::ERRCODE_QUERY_CANCELED,
+        PgSqlErrorCode::ERRCODE_ADMIN_SHUTDOWN,
+        PgSqlErrorCode::ERRCODE_IDLE_SESSION_TIMEOUT,
+    ] {
+        let outcome = crate::guard::rolled_back_caught(|| {
+            crate::doctor::guarded(|| {
+                crate::errors::error_with_code(
+                    code,
+                    "ended",
+                    Some("the detail"),
+                    Some("the hint"),
+                )
+            })
+        });
+        // Raised again whole.
+        let raised = outcome.unwrap_err();
+        assert_eq!(raised.code, code, "{code:?}");
+        assert_eq!(raised.detail.as_deref(), Some("the detail"));
+        assert_eq!(raised.hint.as_deref(), Some("the hint"));
+    }
+    // "Try later" is not an end: it is the listing's failure.
+    let later = crate::doctor::guarded(|| {
+        crate::errors::error_with_code(
+            PgSqlErrorCode::ERRCODE_CANNOT_CONNECT_NOW,
+            "later",
+            None,
+            None,
+        )
+    });
+    let message = later.unwrap_err();
+    assert!(
+        message.contains("later") && message.contains("57P03"),
+        "{message}"
+    );
+    // A listing passes through as it came.
+    let row = (pg_sys::Oid::from(1u32), "public.i".to_string(), true);
+    assert_eq!(
+        crate::doctor::guarded(|| Ok(vec![row.clone()])),
+        Ok(vec![row])
+    );
+    assert_eq!(
+        crate::doctor::guarded(|| Err("undecoded".to_string())),
+        Err("undecoded".to_string())
+    );
+}

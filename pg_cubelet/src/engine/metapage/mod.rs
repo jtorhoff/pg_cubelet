@@ -4,8 +4,8 @@
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
 //! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 4) is
-//! decoded. An older tag ([`OLDER_TAGS`]; none yet) reads as needing
-//! a REINDEX with no other field decoded, like an older format.
+//! decoded. An older tag ([`OLDER_TAGS`]; none, as no release wrote
+//! one) reads as needing a REINDEX with no other field decoded.
 //! Anything else — pg_pinecone's tags 2 and 3, a corrupt page — is a
 //! clear `ERROR` naming REINDEX rather than a guess.
 //!
@@ -15,20 +15,23 @@
 //! that versions the whole index, list pages included: a later
 //! on-disk change bumps it. This build writes [`FORMAT_VERSION`] (3:
 //! RaBitQ codes, `pages`). [`read`] refuses a *newer* format with
-//! `55000` and "REINDEX it" before it interprets a field. An *older*
-//! one holds pages this build cannot read. [`read`] still returns it
-//! ([`MetaPage::needs_reindex`]) and each entry point decides: the
-//! planner walks away, scans and inserts raise `55000`, VACUUM and
-//! the maintenance readers warn ([`refuse_old_format`],
-//! [`warn_old_format`]), until REINDEX writes the current format.
+//! `55000` and "REINDEX it" before it interprets a field. A later
+//! format keeps reading and writing every *older* one a release
+//! wrote (docs/contributing.md), with a branch per entry point; no
+//! release wrote one yet. What [`read`] returns as needing a REINDEX
+//! ([`MetaPage::needs_reindex`]) is an older, unreleased format or
+//! page layout, a development build's:
+//! the planner walks away, scans and inserts raise `55000`, VACUUM
+//! and the maintenance readers warn ([`refuse_old_format`],
+//! [`warn_old_format`]), until REINDEX writes the current one.
 //! Only a build (`CREATE INDEX`, `REINDEX`) stamps the word: the
 //! in-place page update ([`bump_inserted_on_page`]) keeps what it
 //! read, so an upgrade rewrites no index.
 //!
 //! The word's second byte is the **list page layout**
 //! ([`LAYOUT_VERSION`]) within the format: an index of an older
-//! layout is refused like an older format (REINDEX), a newer one like
-//! a newer format.
+//! layout, which only a development build wrote, is refused
+//! (REINDEX); a newer one like a newer format.
 //!
 //! The payload also carries the codec (`code_bits`: `D`, the
 //! dimension padded to 64 and to at least 256; `rotation_rounds`;
@@ -243,8 +246,9 @@ impl MetaPage {
         self.has_filter().then_some(self.filter_kind)
     }
 
-    /// An index of an older format or page layout: its pages are
-    /// ones this build cannot read, so it is offline until REINDEX.
+    /// An index of an older, unreleased page layout (or format): its
+    /// pages are ones this build cannot read, so it is offline until
+    /// REINDEX. A released older format must never read as this.
     pub(crate) fn needs_reindex(&self) -> bool {
         self.stored().is_older()
     }
@@ -823,9 +827,10 @@ pub(crate) fn old_format_message(
     }
 }
 
-const OLD_FORMAT_HINT: &str = "indexes built by an older format \
-     or page layout are offline until REINDEX; \
-     cubelet.reindex_native_indexes() rebuilds them all";
+const OLD_FORMAT_HINT: &str = "indexes of an older, unreleased \
+     format or page layout (a development build's) are offline \
+     until REINDEX; cubelet.reindex_native_indexes() rebuilds them \
+     all";
 
 /// Raises `55000` for an index older than this build reads: its
 /// pages are in a layout this build cannot read (scans, inserts and
