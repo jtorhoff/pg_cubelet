@@ -809,9 +809,6 @@ mod x86 {
         }
     }
 
-    /// Eight sums, so that a chunk's FMA does not wait on the one
-    /// before: at 5 cycles an FMA (Zen 2, Haswell) four held a
-    /// chunk to 1.25 cycles, where its two loads take one.
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn sum_avx2<const L2: bool>(
         a: &[f32],
@@ -822,35 +819,27 @@ mod x86 {
         unsafe {
             let n = a.len().min(b.len());
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
-            let mut acc = [_mm256_setzero_ps(); 8];
+            let mut acc = [_mm256_setzero_ps(); 4];
             let mut i = 0;
-            while i + 64 <= n {
+            while i + 32 <= n {
                 for (j, s) in acc.iter_mut().enumerate() {
                     let x = _mm256_loadu_ps(pa.add(i + 8 * j));
                     let y = _mm256_loadu_ps(pb.add(i + 8 * j));
                     *s = step256::<L2>(x, y, *s);
                 }
-                i += 64;
+                i += 32;
             }
-            // Under 8 chunks are left: one a sum, so none waits.
-            for s in &mut acc {
-                if i + 8 > n {
-                    break;
-                }
+            while i + 8 <= n {
                 let x = _mm256_loadu_ps(pa.add(i));
                 let y = _mm256_loadu_ps(pb.add(i));
-                *s = step256::<L2>(x, y, *s);
+                acc[0] = step256::<L2>(x, y, acc[0]);
                 i += 8;
             }
-            let lo = _mm256_add_ps(
+            let pairs = _mm256_add_ps(
                 _mm256_add_ps(acc[0], acc[1]),
                 _mm256_add_ps(acc[2], acc[3]),
             );
-            let hi = _mm256_add_ps(
-                _mm256_add_ps(acc[4], acc[5]),
-                _mm256_add_ps(acc[6], acc[7]),
-            );
-            let mut total = hsum256(_mm256_add_ps(lo, hi));
+            let mut total = hsum256(pairs);
             while i < n {
                 total += term::<L2>(*pa.add(i), *pb.add(i));
                 i += 1;
