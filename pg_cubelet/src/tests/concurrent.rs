@@ -273,13 +273,14 @@ fn assert_finds_rows(
 /// every live row once, flat (below `small_n_threshold`) or
 /// clustered, and so does a concurrent rebuild. `validate_index`
 /// re-inserts only the rows written during the build: the drift
-/// counter stays far below the index's size. A `maintenance_work_mem`
-/// that holds less than the table streams it, in several scans.
+/// counter stays far below the index's size. A
+/// `cubelet.build_work_mem` that holds less than the table streams
+/// it, in several scans.
 #[pg_test]
 fn concurrent_builds_list_every_live_row() {
     let conninfo = concurrent_db("cubelet_concurrent");
     let clustered = "small_n_threshold = 100, seed = 3";
-    for (table, rows, with, mwm_kb) in [
+    for (table, rows, with, memory_kb) in [
         (
             "cic_flat",
             2_000,
@@ -295,7 +296,7 @@ fn concurrent_builds_list_every_live_row() {
             &conninfo,
             &format!(
                 "ALTER DATABASE cubelet_concurrent SET \
-                 maintenance_work_mem = {mwm_kb}"
+                 cubelet.build_work_mem = {memory_kb}"
             ),
         );
         assert_eq!(
@@ -305,17 +306,17 @@ fn concurrent_builds_list_every_live_row() {
                     SELECT setting::BIGINT
                     FROM pg_settings
                     WHERE
-                        name = 'maintenance_work_mem'
+                        name = 'cubelet.build_work_mem'
                 "#,
             ),
-            mwm_kb
+            memory_kb
         );
         let bytes = dblink_i64(
             &conninfo,
             &format!("SELECT pg_table_size('{table}')"),
         );
         assert_eq!(
-            bytes > mwm_kb * 1024 / 2,
+            bytes > memory_kb * 1024 / 2,
             table == "cic_stream",
             "{table}: {bytes} bytes"
         );
@@ -423,7 +424,7 @@ fn a_copys_calibration_hint_names_the_index() {
     dblink_exec(
         &conninfo,
         &format!(
-            "ALTER DATABASE {db} SET maintenance_work_mem = '1MB'"
+            "ALTER DATABASE {db} SET cubelet.build_work_mem = '1MB'"
         ),
     );
     // dblink logs the other end's NOTICEs, hints included.

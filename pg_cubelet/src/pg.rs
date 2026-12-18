@@ -132,14 +132,6 @@ pub(crate) unsafe fn table_bytes(rel: pg_sys::Relation) -> u64 {
     total * u64::from(pg_sys::BLCKSZ)
 }
 
-/// `maintenance_work_mem`, in bytes.
-pub(crate) fn maintenance_work_mem_bytes() -> u64 {
-    // SAFETY: reads a backend global (kB).
-    let kb = unsafe { pg_sys::maintenance_work_mem };
-
-    kb as u64 * 1024
-}
-
 /// Whether `role` owns relation `relid`, or is a member of its owner
 /// or superuser (`object_ownercheck`).
 pub(crate) fn owns_relation(

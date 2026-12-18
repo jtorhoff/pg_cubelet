@@ -70,6 +70,7 @@ systems:
 postgres:
   shared_buffers: 2GB
   maintenance_work_mem: 1GB
+  cubelet.build_work_mem: 1GB
   min_wal_size: 256MB
   max_wal_size: 1GB
 

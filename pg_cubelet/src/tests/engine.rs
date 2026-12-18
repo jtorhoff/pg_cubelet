@@ -1396,17 +1396,19 @@ fn a_count_from_random_blocks_builds_and_calibrates() {
     }
 }
 
-/// A `maintenance_work_mem` too small for the full k-means sample
+/// A `cubelet.build_work_mem` too small for the full k-means sample
 /// trains on fewer rows, says so with the setting that fits it, and
-/// still calibrates.
+/// still calibrates. `maintenance_work_mem` changes neither build.
 #[pg_test]
-fn a_small_maintenance_work_mem_trains_on_fewer_rows_and_says_so() {
+fn a_small_build_work_mem_trains_on_fewer_rows_and_says_so() {
     install_am_opclasses();
-    let table = "stream_small_mwm";
+    let table = "stream_small_mem";
     stream_table(table, 64, 40_000);
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
+    Spi::run("SET cubelet.build_work_mem = '1MB'")
+        .expect("set memory");
+    Spi::run("SET maintenance_work_mem = '1GB'").expect("set mwm");
     let create = format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (seed = 3)"
@@ -1423,7 +1425,7 @@ fn a_small_maintenance_work_mem_trains_on_fewer_rows_and_says_so() {
     assert_eq!(small.len(), 1, "{messages:?}");
     assert!(small[0].message.contains("not 40000"), "{messages:?}");
     assert!(
-        small[0].hint.contains("SET maintenance_work_mem"),
+        small[0].hint.contains("SET cubelet.build_work_mem"),
         "{}",
         small[0].hint
     );
@@ -1447,9 +1449,11 @@ fn a_small_maintenance_work_mem_trains_on_fewer_rows_and_says_so() {
         .to_string();
     Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     Spi::run(&set).expect("the hint's SET");
+    Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
     let (_, reports) = capture_reports(|| {
         Spi::run(&create).expect("create index");
     });
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     Spi::run("RESET maintenance_work_mem").expect("reset mwm");
     Spi::run("RESET log_min_messages").expect("reset level");
     assert!(
@@ -1530,7 +1534,8 @@ fn a_sample_e3m4_would_round_away_shrinks_on_its_own_values() {
         .expect("fill column");
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
+    Spi::run("SET cubelet.build_work_mem = '1MB'")
+        .expect("set memory");
     for (column, half) in [
         ("embedding vector_l2_ops", false),
         ("h halfvec_l2_ops", true),
@@ -1562,7 +1567,7 @@ fn a_sample_e3m4_would_round_away_shrinks_on_its_own_values() {
             "{column}: {messages:?}"
         );
     }
-    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     Spi::run("RESET log_min_messages").expect("reset level");
 }
 
@@ -2298,9 +2303,9 @@ fn a_filtered_build_in_little_memory_writes_the_same_pages() {
     let table = "stream_small_filter";
     stream_table(table, 16, 9_000);
     let mut digests = Vec::new();
-    for mwm in ["1MB", "64MB"] {
-        Spi::run(&format!("SET maintenance_work_mem = '{mwm}'"))
-            .expect("set mwm");
+    for memory in ["1MB", "64MB"] {
+        Spi::run(&format!("SET cubelet.build_work_mem = '{memory}'"))
+            .expect("set memory");
         let (_, notices) = capture_notices(|| {
             Spi::run(&format!(
                 "CREATE INDEX {table}_idx ON {table} USING cubelet \
@@ -2311,12 +2316,12 @@ fn a_filtered_build_in_little_memory_writes_the_same_pages() {
         });
         assert!(
             !notices.iter().any(|n| n.contains("k-means trained")),
-            "{mwm}: {notices:?}"
+            "{memory}: {notices:?}"
         );
         digests.push(index_digest(&format!("{table}_idx")));
         Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     }
-    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     assert_eq!(digests[0], digests[1]);
 }
 
@@ -2689,31 +2694,60 @@ fn a_streamed_build_of_hot_chains_writes_the_held_pages() {
     assert_eq!(digests[0], digests[1]);
 }
 
-/// `maintenance_work_mem` decides whether a build holds the table:
+/// `cubelet.build_work_mem` decides whether a build holds the table:
 /// one that fits half of it is held, a larger one streamed.
 #[pg_test]
-fn maintenance_work_mem_decides_whether_a_build_holds() {
+fn build_work_mem_decides_whether_a_build_holds() {
     install_am_opclasses();
-    let table = "stream_mwm";
+    let table = "stream_mem";
     stream_table(table, 32, 20_000);
     let with = "small_n_threshold = 100, seed = 6";
     let columns = "embedding vector_l2_ops";
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    for (mwm, said) in [
+    for (memory, said) in [
         ("64MB", "build holds the table's rows"),
         ("1MB", "build streams the table's rows"),
     ] {
-        Spi::run(&format!("SET maintenance_work_mem = '{mwm}'"))
-            .expect("set mwm");
+        Spi::run(&format!("SET cubelet.build_work_mem = '{memory}'"))
+            .expect("set memory");
         let (_, messages, _) = build_and_digest(table, columns, with);
         assert!(
             messages.iter().any(|m| m.contains(said)),
-            "{mwm}: {messages:?}"
+            "{memory}: {messages:?}"
         );
     }
-    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// `cubelet.build_work_mem` is 1 GB unless set, takes a unit, and
+/// refuses more than the 4 GB a build may hold. Its minimum, 1 GB,
+/// is lower in this build (`gucs::MIN_BUILD_WORK_MEM`).
+#[pg_test]
+fn build_work_mem_is_a_gigabyte_and_at_most_four() {
+    let show = || {
+        Spi::get_one::<String>("SHOW cubelet.build_work_mem")
+            .expect("show")
+            .expect("a value")
+    };
+    assert_eq!(show(), "1GB");
+    Spi::run("SET cubelet.build_work_mem = '4GB'").expect("set");
+    assert_eq!(show(), "4GB");
+    let outcome: Result<(), String> = PgTryBuilder::new(|| {
+        Spi::run("SET cubelet.build_work_mem = '4097MB'")
+            .expect("should raise ERROR");
+        Ok(())
+    })
+    .catch_others(|caught| Err(error_message(caught)))
+    .execute();
+    let message = outcome.expect_err("more than 4 GB is refused");
+    assert!(
+        message.contains("outside the valid range"),
+        "message = {message}"
+    );
+    assert_eq!(show(), "4GB");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset");
 }
 
 /// Whether a build holds the table counts its TOAST pages: one in
@@ -2743,16 +2777,16 @@ fn a_tables_toast_counts_toward_holding_it() {
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
     Spi::run(&format!(
-        "SET maintenance_work_mem = {}",
+        "SET cubelet.build_work_mem = {}",
         2 * half / 1024
     ))
-    .expect("set mwm");
+    .expect("set memory");
     let (_, messages, _) = build_and_digest(
         table,
         "embedding vector_l2_ops",
         "small_n_threshold = 100, seed = 6",
     );
-    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     Spi::run("RESET log_min_messages").expect("reset level");
     assert!(
         messages.iter().any(|m| m.contains("build streams")),
@@ -2788,8 +2822,8 @@ fn a_halfvec_build_holds_half_the_table_a_vector_one_does() {
         ))
         .expect("size")
         .expect("a size");
-        Spi::run(&format!("SET maintenance_work_mem = {kb}"))
-            .expect("set mwm");
+        Spi::run(&format!("SET cubelet.build_work_mem = {kb}"))
+            .expect("set memory");
         let (_, messages, _) = build_and_digest(
             table,
             &format!("embedding {ops}"),
@@ -2800,7 +2834,7 @@ fn a_halfvec_build_holds_half_the_table_a_vector_one_does() {
             "{table}, {kb} kB: {messages:?}"
         );
     }
-    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     Spi::run("RESET log_min_messages").expect("reset level");
 }
 

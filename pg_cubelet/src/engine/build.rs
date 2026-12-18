@@ -24,7 +24,7 @@
 //! row, centroid)`, so any `build_parallelism` writes the same bytes.
 //! Each page is its own GenericXLog record.
 //!
-//! The build holds at most `maintenance_work_mem`, capped at 4 GB
+//! The build holds at most `cubelet.build_work_mem`
 //! ([`build_memory`]), unless k-means' least sample takes more
 //! ([`kmeans::MIN_ROWS_PER_LIST`]), and streams the rest through an
 //! external sort ([`Records`]). It runs in phases, each logged at
@@ -263,12 +263,15 @@ fn derive_seed(index_relid: pg_sys::Oid) -> u64 {
             .wrapping_mul(0x9E3779B97F4A7C15)
 }
 
-/// Most a build holds: `maintenance_work_mem`, at most this.
-const MAX_BUILD_MEMORY: u64 = 4 << 30;
-
-fn build_memory(maintenance_work_mem: u64) -> u64 {
-    maintenance_work_mem.min(MAX_BUILD_MEMORY)
+/// Most a build holds, in bytes: a `cubelet.build_work_mem` of
+/// `kb`.
+const fn build_memory(kb: i32) -> u64 {
+    kb as u64 * 1024
 }
+
+/// The most the setting allows.
+const MAX_BUILD_MEMORY: u64 =
+    build_memory(crate::gucs::MAX_BUILD_WORK_MEM);
 
 /// Bytes of vectors a batch holds at most.
 const BATCH_BYTES: u64 = 64 << 20;
@@ -299,8 +302,8 @@ thread_local! {
     pub(crate) static TEST_COUNT_BLOCKS: Cell<Option<u32>> =
         const { Cell::new(None) };
     /// TEST-ONLY: the sorts' memory in bytes, in place of the share
-    /// of `maintenance_work_mem`: a small one forces a sort to write
-    /// its runs to disk.
+    /// of `cubelet.build_work_mem`: a small one forces a sort to
+    /// write its runs to disk.
     pub(crate) static TEST_SORT_MEMORY: Cell<Option<u64>> =
         const { Cell::new(None) };
     /// TEST-ONLY: the bytes held rows may take, in place of half the
@@ -781,8 +784,7 @@ pub(crate) unsafe fn build_index(
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
     let dim_n = dim as usize;
-    let memory =
-        build_memory(crate::pg::maintenance_work_mem_bytes());
+    let memory = build_memory(crate::gucs::BUILD_WORK_MEM.get());
     let ctx = BuildCtx {
         heap,
         index,
@@ -1697,7 +1699,7 @@ fn report_small_sample(
     report_fallback(
         format!(
             "pg_cubelet: k-means trained on {want} rows, not {full}, \
-             to fit maintenance_work_mem ({} MB)",
+             to fit cubelet.build_work_mem ({} MB)",
             memory / MB
         ),
         hint,
@@ -1716,7 +1718,7 @@ fn small_sample_hint(
 ) -> String {
     const MB: u64 = 1 << 20;
     let set = |value: String| {
-        let set = format!("SET maintenance_work_mem = '{value}'");
+        let set = format!("SET cubelet.build_work_mem = '{value}'");
         if client {
             format!("{set}; ")
         } else {
@@ -1735,12 +1737,12 @@ fn small_sample_hint(
         )
     } else if memory < MAX_BUILD_MEMORY {
         format!(
-            "to train on more, up to the 4 GB a build uses: {}\
+            "to train on more, at the setting's maximum: {}\
              {reindex}",
             set("4GB".to_string())
         )
     } else {
-        "a build uses at most 4 GB".to_string()
+        "cubelet.build_work_mem is at its maximum, 4GB".to_string()
     }
 }
 
@@ -2255,42 +2257,42 @@ mod tests {
         assert_eq!(next_draw(10, 1_000, few, 10_000), None);
     }
 
-    /// The hint for a shrunk sample: the MB that fits, else 4 GB,
-    /// else nothing to set.
+    /// The hint for a shrunk sample: the MB that fits, else the
+    /// setting's maximum, else nothing to set.
     #[test]
     fn a_small_sample_hint_names_what_fits() {
         let mb = 1u64 << 20;
         let r = "REINDEX INDEX i";
         assert_eq!(
             small_sample_hint(9, 300 * mb + 1, 64 * mb, true, r),
-            "to train on all 9: SET maintenance_work_mem = '301MB'; \
-             REINDEX INDEX i"
+            "to train on all 9: SET cubelet.build_work_mem = \
+             '301MB'; REINDEX INDEX i"
         );
         // The worker's.
         assert_eq!(
             small_sample_hint(9, 300 * mb + 1, 64 * mb, false, r),
             "to train on all 9: ALTER SYSTEM SET \
-             maintenance_work_mem = '301MB'; SELECT \
+             cubelet.build_work_mem = '301MB'; SELECT \
              pg_reload_conf(); then, in a new session: REINDEX \
              INDEX i"
         );
         let wide = 5u64 << 30;
         assert_eq!(
             small_sample_hint(9, wide, 64 * mb, true, r),
-            "to train on more, up to the 4 GB a build uses: SET \
-             maintenance_work_mem = '4GB'; REINDEX INDEX i"
+            "to train on more, at the setting's maximum: SET \
+             cubelet.build_work_mem = '4GB'; REINDEX INDEX i"
         );
         assert_eq!(
             small_sample_hint(9, wide, 4 << 30, true, r),
-            "a build uses at most 4 GB"
+            "cubelet.build_work_mem is at its maximum, 4GB"
         );
     }
 
-    /// A build holds `maintenance_work_mem`, at most 4 GB.
+    /// A build holds the setting's kB, at most 4 GB.
     #[test]
     fn a_build_holds_at_most_four_gigabytes() {
-        assert_eq!(build_memory(64 << 20), 64 << 20);
-        assert_eq!(build_memory(8 << 30), 4 << 30);
+        assert_eq!(build_memory(64 << 10), 64 << 20);
+        assert_eq!(MAX_BUILD_MEMORY, 4 << 30);
     }
 
     /// The sorts take what the rest of the build leaves of the

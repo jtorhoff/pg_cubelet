@@ -145,7 +145,7 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     }
 }
 
-/// A k-means sample that `maintenance_work_mem` shrinks is the same
+/// A k-means sample that `cubelet.build_work_mem` shrinks is the same
 /// rows at any `build_parallelism`, so the pages are too.
 #[pg_test]
 fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
@@ -155,7 +155,8 @@ fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
     stream_table(table, 32, 20_000);
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
+    Spi::run("SET cubelet.build_work_mem = '1MB'")
+        .expect("set memory");
     let mut digests = Vec::new();
     for parallelism in [0, 1, 2, 4] {
         Spi::run(&format!(
@@ -180,7 +181,7 @@ fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
         Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     }
     Spi::run("RESET cubelet.build_parallelism").expect("reset");
-    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     Spi::run("RESET log_min_messages").expect("reset level");
     assert!(digests.windows(2).all(|w| w[0] == w[1]), "{digests:?}");
 }

@@ -560,7 +560,7 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
             SELECT embedding, embedding::HALFVEC({dim}) AS h
             FROM halfvec_sample_src;
 
-            SET maintenance_work_mem = '1MB';
+            SET cubelet.build_work_mem = '1MB';
         "#
     ));
     for (column, half) in [
@@ -584,5 +584,5 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
             "{column}, {want}: {notices:?}"
         );
     }
-    run_sql("RESET maintenance_work_mem");
+    run_sql("RESET cubelet.build_work_mem");
 }

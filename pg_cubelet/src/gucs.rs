@@ -138,6 +138,26 @@ pub(crate) static FORCE_SCAN_MODE: GucSetting<ForceScanMode> =
 pub(crate) static BUILD_PARALLELISM: GucSetting<i32> =
     GucSetting::<i32>::new(-1);
 
+/// `SHOW cubelet.build_work_mem`'s default, in kB: the most a build
+/// holds (`engine::build`). 1 GB fits the full k-means sample of
+/// the widest column an index takes (780 MB at 2,038 dimensions)
+/// with its scratch up to some 15,000 lists.
+pub(crate) static BUILD_WORK_MEM: GucSetting<i32> =
+    GucSetting::<i32>::new(1 << 20);
+
+/// `cubelet.build_work_mem`'s minimum, in kB: the default, so that
+/// no setting shrinks the sample the default trains on. The tests
+/// build in as little as `maintenance_work_mem` allows.
+pub(crate) const MIN_BUILD_WORK_MEM: i32 =
+    if cfg!(feature = "pg_test") {
+        64
+    } else {
+        1 << 20
+    };
+
+/// `cubelet.build_work_mem`'s maximum, in kB: 4 GB.
+pub(crate) const MAX_BUILD_WORK_MEM: i32 = 4 << 20;
+
 /// Registers every setting, then reserves the `cubelet.` prefix so
 /// `SET cubelet.<typo> = ...` is an error, not a placeholder. Called
 /// once from `_PG_init`.
@@ -325,13 +345,27 @@ pub(crate) fn init() {
           half the cores; 0 = fully serial, for determinism \
           cross-checks; all values, including auto's resolved count, \
           produce byte-identical index pages for the same (seed, \
-          data, maintenance_work_mem)).",
+          data, cubelet.build_work_mem)).",
         c"",
         &BUILD_PARALLELISM,
         -1,
         1024,
         GucContext::Userset,
         GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"cubelet.build_work_mem",
+        c"Most memory a pg_cubelet index build holds (CREATE INDEX, \
+          REINDEX, the worker's REINDEX), in place of \
+          maintenance_work_mem, from 1GB to 4GB: past it the build \
+          sorts on temporary files and, if the k-means sample does \
+          not fit, trains on fewer rows.",
+        c"",
+        &BUILD_WORK_MEM,
+        MIN_BUILD_WORK_MEM,
+        MAX_BUILD_WORK_MEM,
+        GucContext::Userset,
+        GucFlags::UNIT_KB,
     );
 
     crate::pg::reserve_guc_prefix();
