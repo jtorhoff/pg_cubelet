@@ -7,8 +7,8 @@
 //! `index_build()` switches to that owner and restricts the search
 //! path to `pg_catalog` (hence the schema in the name). The owner's
 //! privileges are checked first, explicitly, so a rebuild a superuser
-//! drives (REINDEX, `reindex_native_indexes()`, the maintenance
-//! worker) never reads what the owner cannot. Everything runs in a
+//! drives (REINDEX, the maintenance worker) never reads what the
+//! owner cannot. Everything runs in a
 //! subtransaction that is rolled back: its locks end with the read
 //! and any ERROR comes out as an answer.
 //!

@@ -1502,14 +1502,11 @@ fn write_index(
     let opts = ctx.opts;
     let (filter_kind, filter_heap_attnum) = ctx.meta_filter();
     let meta = MetaPage {
-        tag: metapage::Stored::CURRENT.tag(),
         metric: ctx.metric,
         is_flat,
         heap_attnum: ctx.heap_attnum,
         dim: ctx.dim,
         n_lists: n_lists as u32,
-        format: metapage::FORMAT_VERSION,
-        layout: metapage::LAYOUT_VERSION,
         rotation_rounds,
         bq_bits,
         code_bits,

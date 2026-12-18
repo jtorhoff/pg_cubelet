@@ -418,8 +418,6 @@ snapshot after
 assert_same_snapshot after
 assert_same_catalog
 assert_native_current "after the update"
-[ "$(scalar "SELECT count(*) FROM cubelet.reindex_native_indexes(true)")" = 0 ] \
-    || fail "reindex_native_indexes(dry_run => true) lists an index although every native index is at this tree's format"
 assert_after_update
 
 pass "in-place upgrade $BASE_TAG -> $HEAD_VERSION ($ORDER) on $PG_VERSION, ${SECONDS}s"

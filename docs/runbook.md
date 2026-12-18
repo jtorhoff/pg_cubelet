@@ -123,7 +123,7 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 
 - **Which queries.** 200 to 1,000 real queries, embedded with the same model as the indexed column, and never the queries you evaluate recall with: the build tunes to them, so recall measured on the same set reads too well. Up to 200 distinct queries are drawn (by `seed`; repeats count once; a table below 200 is used whole); fewer than 50 distinct is an error. The build reads the table once (0.03 s for 1,000 768-d rows, 1.8 s for 100,000), so a few thousand rows are plenty (above 100,000 the build refuses the table: name a view over a sample); they must not be rows of the indexed table.
 - **When.** Question/passage workloads, and tenants whose queries concentrate in a few regions of the space. Not needed when the queries look like the rows. On wiki_dpr 1M x 768-d six builds (seeds 42, 1, 2, 3, 4 and 5) read fresh recall@10 0.913 to 0.958 on 500 held-out queries calibrated on rows (two of six below 0.95), and 0.965 to 0.981 calibrated on 200 held-out vectors (six of six), at 15 to 22 probed lists instead of 8 to 14: about 0.01 ms of p50 per extra list (13 to 15 lists 0.54 to 0.55 ms, 8 to 15 lists 0.46 to 0.55 ms with recall 0.913 to 0.965; interleaved builds on one laptop, M4 Max, release build).
-- **Privileges.** The table is read as the owner of the indexed table (`USAGE` on its schema, `SELECT` on the column), whoever runs the statement: a superuser's `REINDEX`, `reindex_native_indexes()` and the maintenance worker never read a table the owner cannot.
+- **Privileges.** The table is read as the owner of the indexed table (`USAGE` on its schema, `SELECT` on the column), whoever runs the statement: a superuser's `REINDEX` and the maintenance worker never read a table the owner cannot.
 - **Keep the table.** At `CREATE INDEX` a table that cannot be used (missing, wrong type or dimension, fewer than 50 distinct queries, no privilege, locked by another transaction) is an error that names the problem. At a rebuild it is a WARNING and the build calibrates on table rows, so a dropped, renamed, emptied or unreadable table never fails a `REINDEX` or the worker; `queries_source` then reads `fallback`. `ALTER INDEX items_idx RESET (calibration_queries)` drops the setting. `ALTER TABLE .. ALTER COLUMN .. TYPE` on the indexed column re-creates the index like `CREATE INDEX`, so an unusable table fails that statement.
 - **Dump and restore.** `pg_dump` writes the option into the `CREATE INDEX`, which a restore runs after loading the data but before it restores GRANTs and refreshes materialized views. The build then fails, and the restore goes on without the index (or stops, with `--exit-on-error` or `ON_ERROR_STOP`), when the owner of the indexed table reads the queries through a GRANT (a table or schema another role owns) or the queries are a materialized view. A parallel `pg_restore -j` can also build the index before the queries table is loaded (it does not know the dependency). Restore without `-j` when the queries are a table (or a view over tables) the indexed table's owner owns, in `public` or a schema that role owns; otherwise create the index after the restore.
 - **Refresh.** Replace the rows when the workload moves and `REINDEX`: inserts into the table of queries recalibrate nothing.
@@ -172,9 +172,9 @@ ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABA
 SELECT pg_reload_conf();
 ```
 
-A scheduled index that is offline (an older, unreleased format or page layout: a development build's) counts as
-drift 1.0: with `auto_maintain` on, the worker rebuilds
-it in its next round, whatever its threshold.
+A scheduled index of a format this build does not read (a development build's, or a newer release's after a
+downgrade) fails its attempt each round until it parks; the worker does not rebuild it, so `REINDEX INDEX` it
+([reference](reference.md#index-format-version)).
 
 **How the worker rebuilds.** By default (`cubelet.maintain_concurrently` on) the worker runs
 `REINDEX INDEX CONCURRENTLY` as the table's owner: writes and reads go on, at the cost of a slower
@@ -286,21 +286,7 @@ A changed function signature or default lives in the catalog, so it takes effect
 
 **A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
 
-**An index a development build wrote with an older, unreleased format or page layout is offline from the restart until `REINDEX`** (no release wrote one). Per entry point: the planner stops choosing it (one WARNING per backend, naming the index); a scan that is forced, and every `INSERT` into its table, fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 3): REINDEX it` (SQLSTATE 55000); `VACUUM` skips it with a WARNING and completes; `cubelet.index_format()` says `readable = false` and never raises. Rebuild them:
-
-```sql
-SELECT * FROM cubelet.reindex_native_indexes(dry_run => true);   -- (index_name, 'stale'): what it would rebuild
-SELECT * FROM cubelet.reindex_native_indexes();                  -- REINDEX INDEX for each, as the caller: 'rebuilt'
-SELECT * FROM cubelet.index_format('docs_idx');                  -- 3 | t
-```
-
-An index dropped or renamed while the call runs (a rebuild takes minutes) comes back `skipped` and the others are rebuilt; any other error aborts the call. The helper is one transaction: each rebuilt index keeps its `AccessExclusiveLock` (and the table a `ShareLock`) until the call returns, so writes to a table with a rebuilt index stay blocked for the rest of the run. To release them one index at a time, run the statements separately (in `psql`, `\gexec` runs each row as its own statement):
-
-```sql
-SELECT format('REINDEX INDEX %s', index_name) FROM cubelet.reindex_native_indexes(dry_run => true) \gexec
-```
-
-A REINDEX is blocking and rebuilds from the table: about 4 minutes per million 768-d rows (the pg_pinecone 0.9.0 box build took 235 s). The new index is calibrated for `target_recall` instead of probing 127 lists and rescoring 1,000 rows at 1M rows (a NOTICE says what it chose and `cubelet.index_calibration()` shows it: [reference](reference.md#native-engine-calibrated-defaults)); the calibration adds about 2 s per million 768-d rows to the rebuild with eight workers. Writes to a table with such an index fail from the restart until it is rebuilt, so rebuild right after the restart, one table at a time with `REINDEX INDEX` if the writers cannot all wait.
+**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and `VACUUM` (autovacuum too) fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 3): REINDEX it` (SQLSTATE 55000), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 

@@ -4,9 +4,7 @@
 
 use pgrx::{PgRelation, prelude::*};
 
-use super::{
-    compute_drift, open_native, require_native_index, warn_if_offline,
-};
+use super::{compute_drift, open_native, require_native_index};
 use crate::{engine::metapage, errors, pg};
 
 /// Requires `SELECT` on `idx`'s table: these readers compute from the
@@ -51,18 +49,20 @@ fn require_readable(
 }
 
 /// Implements `cubelet.index_drift` (needs `SELECT`, see
-/// [`require_readable`]): NULL counts and drift 1.0 for an older
-/// layout tag ([`super::Drift::OlderTag`]).
+/// [`require_readable`]).
 pub(crate) fn index_drift(
     idx: PgRelation
 ) -> (Option<i64>, Option<i64>, Option<f64>) {
     let (open, meta) =
         require_native_index(&idx, "cubelet.index_drift");
     require_readable(&idx, "cubelet.index_drift");
-    let (inserted, total, drift) =
-        compute_drift(open.index(), &meta).columns();
+    let drift = compute_drift(open.index(), &meta);
 
-    (inserted, total, Some(drift))
+    (
+        Some(drift.inserted),
+        Some(drift.total),
+        Some(drift.fraction),
+    )
 }
 
 /// Implements `cubelet.index_format`. Reads block 0 fresh without
@@ -94,12 +94,7 @@ pub(crate) fn index_calibration(
 ) {
     let open = open_native(&idx, "cubelet.index_calibration");
     require_readable(&idx, "cubelet.index_calibration");
-    let meta = metapage::read_or_older_tag(open.index());
-    warn_if_offline(open.index(), &meta, "cubelet.index_calibration");
-    let report = meta
-        .map_or(metapage::CalibrationReport::NONE, |meta| {
-            meta.calibration_report()
-        });
+    let report = metapage::read(open.index()).calibration_report();
 
     (
         report.nprobe,

@@ -4,34 +4,26 @@
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
 //! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 4) is
-//! decoded. An older tag ([`OLDER_TAGS`]; none, as no release wrote
-//! one) reads as needing a REINDEX with no other field decoded.
-//! Anything else — pg_pinecone's tags 2 and 3, a corrupt page — is a
-//! clear `ERROR` naming REINDEX rather than a guess.
+//! decoded. Any other tag — pg_pinecone's 2 and 3, a corrupt page —
+//! is a clear `ERROR` naming REINDEX rather than a guess.
 //!
 //! ## Format version
 //!
 //! The payload ends in a `format_version` word ([`FORMAT_OFFSET`])
 //! that versions the whole index, list pages included: a later
 //! on-disk change bumps it. This build writes [`FORMAT_VERSION`] (3:
-//! RaBitQ codes, `pages`). [`read`] refuses a *newer* format with
-//! `55000` and "REINDEX it" before it interprets a field. A later
-//! format keeps reading and writing every *older* one a release
-//! wrote (docs/contributing.md), with a branch per entry point; no
-//! release wrote one yet. What [`read`] returns as needing a REINDEX
-//! ([`MetaPage::needs_reindex`]) is an older, unreleased format or
-//! page layout, a development build's:
-//! the planner walks away, scans and inserts raise `55000`, VACUUM
-//! and the maintenance readers warn ([`refuse_old_format`],
-//! [`warn_old_format`]), until REINDEX writes the current one.
-//! Only a build (`CREATE INDEX`, `REINDEX`) stamps the word: the
-//! in-place page update ([`bump_inserted_on_page`]) keeps what it
-//! read, so an upgrade rewrites no index.
+//! RaBitQ codes, `pages`) and reads only that: [`read`] refuses any
+//! other format with `55000` and "REINDEX it" before it interprets a
+//! field. A newer one is a downgrade's; no release wrote an older
+//! one. A later format keeps reading and writing every older one a
+//! release wrote (docs/contributing.md), with a branch per entry
+//! point. Only a build (`CREATE INDEX`, `REINDEX`) stamps the word:
+//! the in-place page update ([`bump_inserted_on_page`]) keeps what
+//! it read, so an upgrade rewrites no index.
 //!
 //! The word's second byte is the **list page layout**
-//! ([`LAYOUT_VERSION`]) within the format: an index of an older
-//! layout, which only a development build wrote, is refused
-//! (REINDEX); a newer one like a newer format.
+//! ([`LAYOUT_VERSION`]) within the format, refused like the format
+//! when it is not this build's.
 //!
 //! The payload also carries the codec (`code_bits`: `D`, the
 //! dimension padded to 64 and to at least 256; `rotation_rounds`;
@@ -54,8 +46,7 @@ mod layout;
 
 pub(crate) use self::layout::{FORMAT_OFFSET, counter_offset};
 use self::layout::{
-    META_TAG, MetaPageRaw, PAYLOAD_LEN, OLDER_TAGS, Payload, tag_of,
-    word_at,
+    META_TAG, MetaPageRaw, PAYLOAD_LEN, Payload, tag_of, word_at,
 };
 
 /// The metric byte, raised as a corrupt index when no build wrote it.
@@ -93,22 +84,7 @@ pub(crate) struct Stored {
     layout: u32,
 }
 
-/// What block 0 of an index of an older layout tag stores: only
-/// [`read_or_older_tag`] makes one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OlderTag(Stored);
-
-impl OlderTag {
-    pub(crate) fn stored(self) -> Stored {
-        self.0
-    }
-}
-
 impl Stored {
-    pub(crate) fn tag(self) -> u32 {
-        self.tag
-    }
-
     pub(crate) const CURRENT: Stored = Stored {
         tag: META_TAG,
         format: FORMAT_VERSION,
@@ -137,30 +113,13 @@ impl Stored {
         }
     }
 
-    /// A metapage of an older layout tag ([`OLDER_TAGS`]).
-    pub(crate) fn has_older_tag(self) -> bool {
-        OLDER_TAGS.contains(&self.tag)
-    }
-
     pub(crate) fn word(self) -> u32 {
         self.format | self.layout << 8
     }
 
-    /// Older than this build reads: an older layout tag, an older
-    /// format, or the format's own older page layout.
-    pub(crate) fn is_older(self) -> bool {
-        self.has_older_tag()
-            || self.format < FORMAT_VERSION
-            || (self.format == FORMAT_VERSION
-                && self.layout < LAYOUT_VERSION)
-    }
-
-    /// Newer than this build reads.
-    pub(crate) fn is_newer(self) -> bool {
-        !self.has_older_tag()
-            && (self.format > FORMAT_VERSION
-                || (self.format == FORMAT_VERSION
-                    && self.layout > LAYOUT_VERSION))
+    /// This build's format and page layout, the only ones it reads.
+    pub(crate) fn is_current(self) -> bool {
+        self == Self::CURRENT
     }
 }
 
@@ -183,14 +142,6 @@ pub(crate) struct MetaPage {
     pub(crate) heap_attnum: i16,
     pub(crate) dim: u32,
     pub(crate) n_lists: u32,
-    /// Block 0's layout tag, format and page layout as read; a
-    /// writer's values are ignored: every build stamps
-    /// [`Stored::CURRENT`].
-    pub(crate) tag: u32,
-    pub(crate) format: u32,
-    /// The list page layout within the format (the format word's
-    /// second byte; module docs).
-    pub(crate) layout: u32,
     /// RaBitQ codec: `rotation_rounds` (4), `bq_bits` (4) and
     /// `code_bits` (`D`).
     pub(crate) rotation_rounds: u32,
@@ -244,21 +195,6 @@ impl MetaPage {
     /// never `Some(FilterKind::None)`.
     pub(crate) fn filter(&self) -> Option<FilterKind> {
         self.has_filter().then_some(self.filter_kind)
-    }
-
-    /// An index of an older, unreleased page layout (or format): its
-    /// pages are ones this build cannot read, so it is offline until
-    /// REINDEX. A released older format must never read as this.
-    pub(crate) fn needs_reindex(&self) -> bool {
-        self.stored().is_older()
-    }
-
-    pub(crate) fn stored(&self) -> Stored {
-        Stored {
-            tag: self.tag,
-            format: self.format,
-            layout: self.layout,
-        }
     }
 
     /// `D / 8`: bytes of one stored code.
@@ -474,26 +410,9 @@ pub(crate) struct CalibrationReport {
     pub(crate) fallback: Option<&'static str>,
 }
 
-impl CalibrationReport {
-    /// Nothing in force, nothing measured: an older layout tag.
-    pub(crate) const NONE: CalibrationReport = CalibrationReport {
-        nprobe: None,
-        pool: None,
-        calib_nprobe: None,
-        calib_pool: None,
-        calib_recall: None,
-        calib_samples: 0,
-        target_recall: None,
-        calib_reached: None,
-        queries_source: None,
-        queries_count: 0,
-        fallback: None,
-    };
-}
-
 impl MetaPage {
     pub(crate) fn calibration_report(&self) -> CalibrationReport {
-        let serves_defaults = !self.is_flat && !self.needs_reindex();
+        let serves_defaults = !self.is_flat;
         let measured = serves_defaults && self.calibrated();
 
         CalibrationReport {
@@ -540,37 +459,22 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
 }
 
 /// Reads and validates block 0 (module docs). Cached per relcache
-/// lifetime ([`super::cache`]): only a rebuild changes it. An older
-/// layout tag raises 55000 ([`refuse_old_format`]); a reader that
-/// answers for an offline index uses [`read_or_older_tag`].
+/// lifetime ([`super::cache`]): only a rebuild changes it. A format
+/// or page layout other than this build's raises 55000.
 pub(crate) fn read(index: Index) -> MetaPage {
-    read_or_older_tag(index).unwrap_or_else(|older| {
-        refuse_old_format(index, older.stored())
-    })
-}
-
-/// [`read`], or for an older layout tag `Err` with what block 0
-/// stores: no other field of it is decoded, so there is no
-/// [`MetaPage`] to misread. Not cached: such an index is rebuilt, not
-/// read.
-pub(crate) fn read_or_older_tag(
-    index: Index
-) -> Result<MetaPage, OlderTag> {
     if let Some(meta) = super::cache::meta(index) {
-        return Ok(meta);
+        return meta;
     }
 
     {
         let payload = read_payload(index);
         let version = tag_of(&payload);
-        let stored = stored_of(&payload, version)
-            .unwrap_or(Stored::from_word(version, 0));
-        if stored.has_older_tag() {
-            return Err(OlderTag(stored));
-        }
-        // A newer format or page layout is refused before any field
+        // Another format or page layout is refused before any field
         // is read: its codes may be ones this build does not know.
-        if stored.is_newer() {
+        // Any other tag is refused below.
+        if let Some(stored) = stored_of(&payload, version)
+            && !stored.is_current()
+        {
             refuse_format(index, stored);
         }
 
@@ -590,14 +494,11 @@ pub(crate) fn read_or_older_tag(
                     target_recall,
                 ) = unpack_calibration(calibration);
                 MetaPage {
-                    tag: META_TAG,
                     metric: metric_of(index, raw.metric),
                     is_flat: raw.is_flat != 0,
                     heap_attnum: raw.heap_attnum as i16,
                     dim: raw.dim,
                     n_lists: raw.n_lists,
-                    format: stored.format,
-                    layout: stored.layout,
                     rotation_rounds: raw.rotation_rounds,
                     bq_bits: raw.bq_bits,
                     code_bits: raw.code_bits,
@@ -644,7 +545,8 @@ pub(crate) fn read_or_older_tag(
         validate_untrusted_fields(index, &result);
 
         super::cache::put_meta(index, result);
-        Ok(result)
+
+        result
     }
 }
 
@@ -682,9 +584,8 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
     // A clustered index has lists, a flat one its one list (or none:
     // an unlogged index's reset image, `am::ambuildempty`). Inserts
     // and VACUUM pick their path by `n_lists`.
-    if meta.format == FORMAT_VERSION
-        && (meta.is_flat && meta.n_lists > 1
-            || !meta.is_flat && meta.n_lists == 0)
+    if meta.is_flat && meta.n_lists > 1
+        || !meta.is_flat && meta.n_lists == 0
     {
         return Some(format!(
             "n_lists {} for a {} index",
@@ -698,17 +599,14 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
     }
     // Any other codec would have the readers slice codes of the wrong
     // width.
-    if meta.format == FORMAT_VERSION {
-        let want = native_codec(meta.dim);
-        let have =
-            (meta.rotation_rounds, meta.bq_bits, meta.code_bits);
-        if meta.dim == 0 || have != want {
-            return Some(format!(
-                "codec fields (rotation_rounds, bq_bits, code_bits) \
-                 are {have:?} for dim {}, this build writes {want:?}",
-                meta.dim
-            ));
-        }
+    let want = native_codec(meta.dim);
+    let have = (meta.rotation_rounds, meta.bq_bits, meta.code_bits);
+    if meta.dim == 0 || have != want {
+        return Some(format!(
+            "codec fields (rotation_rounds, bq_bits, code_bits) are \
+             {have:?} for dim {}, this build writes {want:?}",
+            meta.dim
+        ));
     }
 
     calibration_problem(meta)
@@ -750,14 +648,13 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
 }
 
 /// What a metapage whose layout tag is `tag` and payload `payload`
-/// stores ([`Stored::from_word`]; the older layouts kept the
-/// format word at the same offset). `None` for a tag this build does
+/// stores ([`Stored::from_word`]). `None` for a tag this build does
 /// not know.
 fn stored_of(
     payload: &Payload,
     tag: u32,
 ) -> Option<Stored> {
-    (tag == META_TAG || OLDER_TAGS.contains(&tag)).then(|| {
+    (tag == META_TAG).then(|| {
         Stored::from_word(tag, word_at(payload, FORMAT_OFFSET))
     })
 }
@@ -771,107 +668,41 @@ fn format_of(
 }
 
 /// Raises the `55000` refusal of an index in a format or page layout
-/// newer than this build's.
+/// other than this build's.
 fn refuse_format(
     index: Index,
     stored: Stored,
 ) -> ! {
     let name = index.name();
-    let what = if stored.format > FORMAT_VERSION {
+
+    crate::errors::error_with_code(
+        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format_message(&name, stored),
+        None,
+        Some(&crate::errors::reindex_hint(index)),
+    )
+}
+
+/// The refusal text of an index in a format or page layout other
+/// than this build's.
+pub(crate) fn format_message(
+    name: &str,
+    stored: Stored,
+) -> String {
+    let what = if stored.format != FORMAT_VERSION {
         format!(
-            "format version {} (this build reads up to \
-             {FORMAT_VERSION})",
+            "format version {} (this build reads {FORMAT_VERSION})",
             stored.format
         )
     } else {
         format!(
             "format version {} with page layout {} (this build \
-             reads up to layout {LAYOUT_VERSION})",
+             reads layout {LAYOUT_VERSION})",
             stored.format, stored.layout
         )
     };
 
-    crate::errors::error_with_code(
-        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        format!("pg_cubelet index '{name}' has {what}: REINDEX it"),
-        None,
-        None,
-    )
-}
-
-/// The refusal text of an index older than this build reads
-/// (format or page layout), as an error and as a warning.
-pub(crate) fn old_format_message(
-    name: &str,
-    stored: Stored,
-) -> String {
-    if stored.has_older_tag() {
-        format!(
-            "pg_cubelet index '{name}' has older metapage layout \
-             {} (this build reads {META_TAG}): REINDEX it",
-            stored.tag
-        )
-    } else if stored.format < FORMAT_VERSION {
-        format!(
-            "pg_cubelet index '{name}' has format version {} (this \
-             build reads {FORMAT_VERSION}): REINDEX it",
-            stored.format
-        )
-    } else {
-        format!(
-            "pg_cubelet index '{name}' has format version {} with \
-             page layout {} (this build reads layout \
-             {LAYOUT_VERSION}): REINDEX it",
-            stored.format, stored.layout
-        )
-    }
-}
-
-const OLD_FORMAT_HINT: &str = "indexes of an older, unreleased \
-     format or page layout (a development build's) are offline \
-     until REINDEX; cubelet.reindex_native_indexes() rebuilds them \
-     all";
-
-/// Raises `55000` for an index older than this build reads: its
-/// pages are in a layout this build cannot read (scans, inserts and
-/// the engine switch refuse it). `stored` is [`MetaPage::stored`].
-pub(crate) fn refuse_old_format(
-    index: Index,
-    stored: Stored,
-) -> ! {
-    let name = index.name();
-
-    crate::errors::error_with_code(
-        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        old_format_message(&name, stored),
-        None,
-        Some(OLD_FORMAT_HINT),
-    )
-}
-
-/// The same as a `WARNING`, for the callers that skip the index
-/// instead of failing (VACUUM, the maintenance readers, the planner).
-pub(crate) fn warn_old_format(
-    index: Index,
-    stored: Stored,
-) {
-    let name = index.name();
-    pg_sys::panic::ErrorReport::new(
-        PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        old_format_message(&name, stored),
-        pgrx::function_name!(),
-    )
-    .set_hint(OLD_FORMAT_HINT)
-    .report(PgLogLevel::WARNING);
-}
-
-/// The stored format of `index` if it is older than this build reads,
-/// without raising (VACUUM's cleanup must not fail on an index it
-/// skips).
-pub(crate) fn stale_native_format(index: Index) -> Option<Stored> {
-    let stored = peek(index)?;
-
-    stored.is_older().then_some(stored)
+    format!("pg_cubelet index '{name}' has {what}: REINDEX it")
 }
 
 /// What block 0 of `index` says about its format, read fresh: no
@@ -908,14 +739,14 @@ fn too_few_live_in(payload: &Payload) -> bool {
 
 /// `(format_version, readable)` as `cubelet.index_format` reports a
 /// [`peek`] result: readable only for an index of this build's format
-/// and page layout, not for an older or newer one.
+/// and page layout.
 pub(crate) fn describe_format(
     peeked: Option<Stored>
 ) -> (Option<i32>, bool) {
     match peeked {
         Some(stored) => (
             Some(i32::try_from(stored.format).unwrap_or(i32::MAX)),
-            !stored.is_older() && !stored.is_newer(),
+            stored.is_current(),
         ),
         None => (None, false),
     }
@@ -1180,8 +1011,7 @@ pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
         META_TAG => {
             MetaPageRaw::decode(&payload).inserted_since_build
         }
-        // Callers check `needs_reindex` first: `read` raised for an
-        // unknown tag, and an older tag's counter is not decoded.
+        // Callers `read` first, which raised for any other tag.
         // internal
         other => error!(
             "pg_cubelet: no inserted count in metapage layout {other}"
@@ -1193,7 +1023,7 @@ pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
 /// 1,000 rows), for other modules' tests.
 #[cfg(test)]
 pub(crate) fn sample(dim: u32) -> MetaPage {
-    tests::meta(FORMAT_VERSION, dim)
+    tests::meta(dim)
 }
 
 #[cfg(test)]

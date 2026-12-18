@@ -53,13 +53,6 @@ extension_sql!(
         'cubelet.index_calibration(''items_embedding_cubelet_id'
         'x'')';
 
-        COMMENT ON FUNCTION cubelet.reindex_native_indexes (boolean)
-            IS
-            'Rebuilds every native index below the current on-disk '
-        'format, or only lists them with dry_run => true. '
-        'Example: SELECT * FROM '
-        'cubelet.reindex_native_indexes(true)';
-
         COMMENT ON FUNCTION cubelet.schedule_maintenance (regclass,
             double precision) IS
             'Registers a native index for automatic REINDEX by the '

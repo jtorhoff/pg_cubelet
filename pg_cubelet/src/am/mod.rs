@@ -168,10 +168,9 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
         // dimension, heap attnum, filter column) as an empty
         // flat index.
         let idx = Index::from_raw(index);
+        // Refuses a page of another format: `..meta` below must not
+        // stamp it current.
         let meta = metapage::read(idx);
-        // `..meta` below: a page this build only refuses must not be
-        // stamped current.
-        debug_assert!(!meta.needs_reindex());
         metapage::write_init_fork_direct(
             idx,
             &MetaPage {
@@ -221,7 +220,6 @@ unsafe extern "C-unwind" fn aminsert(
         }
         let idx = Index::from_raw(index);
         let meta = metapage::read(idx);
-        refuse_unservable(idx, &meta);
         let columns = (*(*index).rd_att).natts as usize;
         if meta.has_filter() && columns < 2 {
             crate::errors::corrupt!(
@@ -279,21 +277,9 @@ unsafe extern "C-unwind" fn aminsert(
     }
 }
 
-/// Raises `55000` for an index of an older format: inserts into its
-/// table fail until REINDEX.
-fn refuse_unservable(
-    index: Index,
-    meta: &MetaPage,
-) {
-    if meta.needs_reindex() {
-        metapage::refuse_old_format(index, meta.stored());
-    }
-}
-
 /// Dead-tuple purge (`engine::vacuum::bulk_delete`; see there for why
-/// it must run). An index of an older format is skipped with a
-/// WARNING (autovacuum must not fail on it); a corrupt metapage
-/// raises XX002.
+/// it must run). An index this build cannot read raises 55000, a
+/// corrupt metapage XX002.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambulkdelete(
     info: *mut pg_sys::IndexVacuumInfo,
@@ -306,15 +292,7 @@ unsafe extern "C-unwind" fn ambulkdelete(
     unsafe {
         let stats = ensure_stats(stats);
         let index = Index::from_raw((*info).index);
-        let meta = match metapage::read_or_older_tag(index) {
-            Ok(meta) if !meta.needs_reindex() => meta,
-            Ok(meta) => {
-                return skip_offline(index, meta.stored(), stats);
-            }
-            Err(older) => {
-                return skip_offline(index, older.stored(), stats);
-            }
-        };
+        let meta = metapage::read(index);
         // Postgres always passes a callback here (only cleanup omits
         // it); without one there is nothing to purge.
         let Some(callback_fn) = callback else {
@@ -330,24 +308,6 @@ unsafe extern "C-unwind" fn ambulkdelete(
         (*stats).tuples_removed = sweep.dead as f64;
         stats
     }
-}
-
-/// An offline index's VACUUM: a WARNING, and `stats` marked estimated
-/// so VACUUM keeps the index's `pg_class` statistics rather than
-/// writing the zeros of a sweep that did not run.
-///
-/// # Safety
-/// `stats` is a valid, writable `IndexBulkDeleteResult`.
-unsafe fn skip_offline(
-    index: Index,
-    stored: metapage::Stored,
-    stats: *mut pg_sys::IndexBulkDeleteResult,
-) -> *mut pg_sys::IndexBulkDeleteResult {
-    metapage::warn_old_format(index, stored);
-    // SAFETY: the caller's.
-    unsafe { (*stats).estimated_count = true };
-
-    stats
 }
 
 /// Postgres's bulk-delete `callback` as the sweep calls it: through
@@ -375,23 +335,12 @@ pub(crate) unsafe fn guarded_callback(
 
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(
-    info: *mut pg_sys::IndexVacuumInfo,
+    _info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
-    // SAFETY: Postgres hands `amvacuumcleanup` its vacuum info and
-    // its stats or NULL.
-    unsafe {
-        // Cleanup does nothing. NULL `stats`: no bulk-delete ran, so
-        // nothing warned yet for an offline index (`peek` never
-        // raises); returning NULL keeps the index's statistics.
-        let index = Index::from_raw((*info).index);
-        if stats.is_null()
-            && let Some(format) = metapage::stale_native_format(index)
-        {
-            metapage::warn_old_format(index, format);
-        }
-        stats
-    }
+    // Cleanup does nothing; NULL `stats` (no bulk-delete ran) keeps
+    // the index's statistics.
+    stats
 }
 
 unsafe fn ensure_stats(
@@ -452,10 +401,9 @@ unsafe extern "C-unwind" fn ambeginscan(
         }
         let scan =
             pg_sys::RelationGetIndexScan(index, nkeys, norderbys);
-        // Forced or chosen, a scan of an offline index is an error,
-        // not a wrong answer.
-        let idx = Index::from_raw(index);
-        refuse_unservable(idx, &metapage::read(idx));
+        // Forced or chosen, a scan of an index this build cannot
+        // read is an error, not a wrong answer.
+        metapage::read(Index::from_raw(index));
         // Tied to the current memory context so the state is dropped
         // on any exit, including an error that skips
         // `amendscan` (which therefore must not free it).

@@ -167,28 +167,30 @@ fn doctor_names_the_cpu_paths() {
 }
 
 /// The index check names what this build cannot serve: an index
-/// of an older format (`reindex_native_indexes` rebuilds it) and
-/// one with a layout tag no build wrote (`REINDEX INDEX` it).
+/// of an older or a newer format, of an older page layout, and one
+/// with a layout tag no build wrote, each to `REINDEX INDEX`.
 #[pg_test]
 fn doctor_names_unreadable_indexes() {
-    am_format_native("doctor_old", false);
+    let unreadable = [
+        ("doctor_old", 2),
+        ("doctor_new", 4),
+        ("doctor_layout", 3 | 2 << 8),
+    ];
+    for (table, word) in unreadable {
+        am_format_native(table, false);
+        am_format_set(&format!("{table}_idx"), word);
+    }
     am_format_native("doctor_tag", false);
-    am_format_set("doctor_old_idx", 2);
     am_format_write("doctor_tag_idx", 0, 99);
     let (status, detail, hint) =
         doctor_check(&doctor_rows(), "index_format");
     assert_eq!(status, "fail", "{detail}");
-    assert!(
-        detail.contains("public.doctor_old_idx")
-            && detail.contains("public.doctor_tag_idx"),
-        "{detail}"
-    );
+    for (table, _) in unreadable {
+        assert!(detail.contains(&format!("public.{table}_idx")));
+    }
+    assert!(detail.contains("public.doctor_tag_idx"), "{detail}");
     let hint = hint.unwrap_or_default();
-    assert!(
-        hint.contains("reindex_native_indexes")
-            && hint.contains("REINDEX INDEX"),
-        "{hint}"
-    );
+    assert!(hint.contains("REINDEX INDEX"), "{hint}");
 }
 
 /// With `cubelet.auto_maintain` on and an index scheduled, a
