@@ -84,6 +84,9 @@ pub(crate) struct Code {
 /// The 4-bit query and the constants of one probed list.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QueryPrep {
+    /// Bit `j` of every level, for [`estimate_bits`]. Empty unless
+    /// made [`with_planes`](Self::with_planes): a scan reads only
+    /// `lut`.
     pub(crate) planes: [Vec<u64>; 4],
     /// The same levels as 16-entry tables, `4 D` bytes (module
     /// docs); every entry is at most 60.
@@ -104,10 +107,10 @@ pub(crate) struct QueryPrep {
 
 impl QueryPrep {
     /// An empty prep for padded dimension `dp`, to be filled by
-    /// [`prepare_query_into`].
+    /// [`prepare_query_into`]: the tables, no planes.
     pub(crate) fn new(dp: usize) -> QueryPrep {
         QueryPrep {
-            planes: std::array::from_fn(|_| vec![0; dp / 64]),
+            planes: Default::default(),
             lut: vec![0; dp * 4],
             v_l: 0.0,
             delta: 0.0,
@@ -117,6 +120,15 @@ impl QueryPrep {
             centred: true,
             inv_sqrt_d: 0.0,
             err_scale: 0.0,
+        }
+    }
+
+    /// [`new`](Self::new) with the planes, which
+    /// [`prepare_query_into`] then fills too.
+    pub(crate) fn with_planes(dp: usize) -> QueryPrep {
+        QueryPrep {
+            planes: std::array::from_fn(|_| vec![0; dp / 64]),
+            ..QueryPrep::new(dp)
         }
     }
 }
@@ -187,16 +199,49 @@ fn dot_f64(
         + tail
 }
 
-/// Minimum and maximum of `a`; `f32::min` and `max` skip NaNs and are
-/// one NEON/SSE instruction.
+/// Lanes of [`min_max`]. Their number does not change its result
+/// (but for the sign of a zero); 32 vectorises on aarch64 and on
+/// x86_64 with and without AVX2 (8 does not without, 16 with it).
+const RANGE_LANES: usize = 32;
+
+/// `v` where it is less, so a NaN `v` is skipped: one instruction
+/// on x86, where `f32::min` takes three.
+#[inline(always)]
+fn lesser(
+    v: f32,
+    l: f32,
+) -> f32 {
+    if v < l {
+        v
+    } else {
+        l
+    }
+}
+
+/// [`lesser`] for the maximum.
+#[inline(always)]
+fn greater(
+    v: f32,
+    h: f32,
+) -> f32 {
+    if v > h {
+        v
+    } else {
+        h
+    }
+}
+
+/// Minimum and maximum of `a`, skipping NaNs.
 fn min_max(a: &[f32]) -> (f32, f32) {
-    let (chunks, tail) = a.as_chunks::<LANES>();
-    let (mut lo, mut hi) =
-        ([f32::INFINITY; LANES], [f32::NEG_INFINITY; LANES]);
+    let (chunks, tail) = a.as_chunks::<RANGE_LANES>();
+    let (mut lo, mut hi) = (
+        [f32::INFINITY; RANGE_LANES],
+        [f32::NEG_INFINITY; RANGE_LANES],
+    );
     for chunk in chunks {
         for ((l, h), v) in lo.iter_mut().zip(&mut hi).zip(chunk) {
-            *l = l.min(*v);
-            *h = h.max(*v);
+            *l = lesser(*v, *l);
+            *h = greater(*v, *h);
         }
     }
 
@@ -210,16 +255,18 @@ fn min_max_diff(
 ) -> (f32, f32) {
     debug_assert_eq!(a.len(), b.len());
     let ((ca, ra), (cb, rb)) =
-        (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
-    let (mut lo, mut hi) =
-        ([f32::INFINITY; LANES], [f32::NEG_INFINITY; LANES]);
+        (a.as_chunks::<RANGE_LANES>(), b.as_chunks::<RANGE_LANES>());
+    let (mut lo, mut hi) = (
+        [f32::INFINITY; RANGE_LANES],
+        [f32::NEG_INFINITY; RANGE_LANES],
+    );
     for (x, y) in ca.iter().zip(cb) {
         for (((l, h), p), q) in
             lo.iter_mut().zip(&mut hi).zip(x).zip(y)
         {
             let v = p - q;
-            *l = l.min(v);
-            *h = h.max(v);
+            *l = lesser(v, *l);
+            *h = greater(v, *h);
         }
     }
 
@@ -227,14 +274,18 @@ fn min_max_diff(
 }
 
 fn finish_min_max(
-    lo: [f32; LANES],
-    hi: [f32; LANES],
+    lo: [f32; RANGE_LANES],
+    hi: [f32; RANGE_LANES],
     tail: impl Iterator<Item = f32>,
 ) -> (f32, f32) {
-    let lo_all = lo.into_iter().fold(f32::INFINITY, f32::min);
-    let hi_all = hi.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let lo_all =
+        lo.into_iter().fold(f32::INFINITY, |l, v| lesser(v, l));
+    let hi_all =
+        hi.into_iter().fold(f32::NEG_INFINITY, |h, v| greater(v, h));
 
-    tail.fold((lo_all, hi_all), |(l, h), v| (l.min(v), h.max(v)))
+    tail.fold((lo_all, hi_all), |(l, h), v| {
+        (lesser(v, l), greater(v, h))
+    })
 }
 
 /// Reusable buffers of [`encode_into`]: the unit residual, its
@@ -306,6 +357,7 @@ pub(crate) fn encode_into(
 /// the centred form only when `|q - c| < |q|` (a tie is uncentred);
 /// L2 is always centred. `seed` is the index seed and `list` the list
 /// number: the rounding offsets `u_i` are a pure function of both.
+/// The prep has its planes.
 // tests; the scan refills a `QueryPrep` with `prepare_query_into`
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prepare_query(
@@ -317,14 +369,15 @@ pub(crate) fn prepare_query(
     seed: u64,
     list: u32,
 ) -> QueryPrep {
-    let mut prep = QueryPrep::new(ptq.len());
+    let mut prep = QueryPrep::with_planes(ptq.len());
     prepare_query_into(&mut prep, metric, q, ptq, c, ptc, seed, list);
 
     prep
 }
 
-/// [`prepare_query`] into `prep`, reusing its planes: no allocation
-/// once `prep` has the right size.
+/// [`prepare_query`] into `prep`, reusing its buffers: no allocation
+/// once `prep` has the right size. The planes are filled only for a
+/// prep that has them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_query_into(
     prep: &mut QueryPrep,
@@ -369,15 +422,19 @@ pub(crate) fn prepare_query_into(
     prep.inv_sqrt_d = 1.0 / (dp as f32).sqrt();
     prep.err_scale = EPSILON / ((dp - 1) as f32).sqrt();
     (prep.v_l, prep.delta, prep.s_q) = (0.0, 0.0, 0);
+    let plane_words = if prep.planes[0].is_empty() {
+        0
+    } else {
+        dp / 64
+    };
     for plane in &mut prep.planes {
         plane.clear();
-        plane.resize(dp / 64, 0);
+        plane.resize(plane_words, 0);
     }
-    prep.lut.clear();
+    // Quantising writes every table; without it they are all 0.
     prep.lut.resize(dp * 4, 0);
-
-    if prep.gnorm > 0.0 {
-        quantise(prep, ptq, ptc, seed, list);
+    if !(prep.gnorm > 0.0 && quantise(prep, ptq, ptc, seed, list)) {
+        prep.lut.fill(0);
     }
 }
 
@@ -405,31 +462,43 @@ fn gather_bit(
         >> 56
 }
 
-/// The 4-bit planes of `q' = (ptq - ptc) / gnorm` (`ptq / gnorm` when
-/// uncentred), with `v_l`, `delta` and `s_q`. Needs `gnorm > 0`; a
-/// constant `q'` has no step and stays at level 0.
+/// The tables (and the planes, for a prep that has them) of the
+/// 4-bit `q' = (ptq - ptc) / gnorm` (`ptq / gnorm` when uncentred),
+/// with `v_l`, `delta` and `s_q`. Needs `gnorm > 0`. `false` for a
+/// constant `q'`: it has no step and stays at level 0, the tables
+/// and planes untouched.
 fn quantise(
     prep: &mut QueryPrep,
     ptq: &[f32],
     ptc: &[f32],
     seed: u64,
     list: u32,
-) {
-    if prep.centred {
-        quantise_form::<true>(prep, ptq, ptc, seed, list);
-    } else {
-        quantise_form::<false>(prep, ptq, ptc, seed, list);
+) -> bool {
+    match (prep.centred, prep.planes[0].is_empty()) {
+        (true, true) => {
+            quantise_form::<true, false>(prep, ptq, ptc, seed, list)
+        }
+        (true, false) => {
+            quantise_form::<true, true>(prep, ptq, ptc, seed, list)
+        }
+        (false, true) => {
+            quantise_form::<false, false>(prep, ptq, ptc, seed, list)
+        }
+        (false, false) => {
+            quantise_form::<false, true>(prep, ptq, ptc, seed, list)
+        }
     }
 }
 
-/// One loop per form, so the choice is not re-tested per element.
-fn quantise_form<const CENTRED: bool>(
+/// One loop per form and with or without the planes, so neither
+/// choice is re-tested per element or word.
+fn quantise_form<const CENTRED: bool, const PLANES: bool>(
     prep: &mut QueryPrep,
     ptq: &[f32],
     ptc: &[f32],
     seed: u64,
     list: u32,
-) {
+) -> bool {
     let (lo, hi) = if CENTRED {
         min_max_diff(ptq, ptc)
     } else {
@@ -439,31 +508,30 @@ fn quantise_form<const CENTRED: bool>(
     let scale = QUERY_LEVELS as f32 / range;
     prep.v_l = lo / prep.gnorm;
     if !(range > 0.0 && scale.is_finite()) {
-        return;
+        return false;
     }
     prep.delta = range / (prep.gnorm * QUERY_LEVELS as f32);
     let mut rng = SplitMix64::new(rounding_seed(seed, list));
     let mut s_q = 0;
-    let [p0, p1, p2, p3] = &mut prep.planes;
     let words =
         ptq.as_chunks::<64>().0.iter().zip(ptc.as_chunks::<64>().0);
-    let planes = p0.iter_mut().zip(p1).zip(p2).zip(p3);
     let luts = prep.lut.as_chunks_mut::<256>().0.iter_mut();
-    for (((x, y), (((w0, w1), w2), w3)), lut) in
-        words.zip(planes).zip(luts)
-    {
+    for (w, ((x, y), lut)) in words.zip(luts).enumerate() {
         let offsets = rounding_bytes(&mut rng);
         let levels =
             word_levels::<CENTRED>(x, y, lo, scale, &offsets);
         build_lut_word(&levels, lut);
-        let [a0, a1, a2, a3] = pack_planes(&levels);
-        (*w0, *w1, *w2, *w3) = (a0, a1, a2, a3);
-        s_q += a0.count_ones()
-            + 2 * a1.count_ones()
-            + 4 * a2.count_ones()
-            + 8 * a3.count_ones();
+        s_q += levels.iter().map(|l| u32::from(*l)).sum::<u32>();
+        if PLANES {
+            let packed = pack_planes(&levels);
+            for (plane, bits) in prep.planes.iter_mut().zip(packed) {
+                plane[w] = bits;
+            }
+        }
     }
     prep.s_q = s_q;
+
+    true
 }
 
 /// The rounding bytes `u_i` of one 64-coordinate word: eight per
@@ -496,34 +564,61 @@ fn word_levels<const CENTRED: bool>(
             *a
         };
         let rounding = (f32::from(*offset) + 0.5) * (1.0 / 256.0);
-        *level = ((value - lo) * scale + rounding)
-            .min(QUERY_LEVELS as f32) as u8;
+        *level = level_of((value - lo) * scale + rounding);
     }
 
     levels
 }
 
+/// `x` rounded down and clamped to `0 ..= 15`; 15 for a NaN.
+#[inline(always)]
+fn level_of(x: f32) -> u8 {
+    let t = x.min(QUERY_LEVELS as f32);
+
+    // The cast saturates, which x86 does one float at a time.
+    if cfg!(target_arch = "x86_64") {
+        floor_by_rounding(t.max(0.0))
+    } else {
+        t as u8
+    }
+}
+
+/// `floor(t)` for `0 <= t < 256` without a cast: `t + 2^23` is
+/// exactly `2^23 + round(t)`, the integer in its low mantissa bits,
+/// and one more than the floor where that rounded up.
+#[inline(always)]
+fn floor_by_rounding(t: f32) -> u8 {
+    const BIG: f32 = 8_388_608.0;
+    let u = t + BIG;
+
+    u.to_bits().wrapping_sub(u32::from(u - BIG > t)) as u8
+}
+
 /// The 16 tables of one 64-coordinate word: group `g` (coordinates `4
 /// g ..= 4 g + 3`, the bits of its nibble in that order) is `out[16 g
-/// ..][..16]`, entry `v` the sum of the levels whose bit is set.
+/// ..][..16]`, entry `v` the sum of the levels whose bit is set. A
+/// table is four `u32`, one per value of the nibble's high two bits,
+/// its bytes the four sums with the low two: levels of at most 15
+/// carry nothing from byte to byte.
 fn build_lut_word(
     levels: &[u8; 64],
     out: &mut [u8; 256],
 ) {
+    const EVERY_BYTE: u32 = 0x0101_0101;
     for (group, table) in levels
         .as_chunks::<4>()
         .0
         .iter()
         .zip(out.as_chunks_mut::<16>().0)
     {
-        let [a, b, c, d] = *group;
-        let low = [0, a, b, a + b];
-        let high = [0, c, d, c + d];
-        for (h, quad) in high.iter().zip(table.as_chunks_mut::<4>().0)
+        let [a, b, c, d] = group.map(u32::from);
+        let low = a << 8 | b << 16 | (a + b) << 24;
+        let (c, d) = (c * EVERY_BYTE, d * EVERY_BYTE);
+        let quads = [low, low + c, low + d, low + c + d];
+        for (quad, slot) in
+            quads.iter().zip(table.as_chunks_mut::<4>().0)
         {
-            for (l, slot) in low.iter().zip(quad) {
-                *slot = l + h;
-            }
+            *slot = quad.to_le_bytes();
         }
     }
 }

@@ -130,6 +130,15 @@ impl Scorer {
         );
     }
 
+    /// With the planes [`key`](Self::key) reads; a scan scores by
+    /// the tables alone.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn with_planes(mut self) -> Scorer {
+        self.prep = QueryPrep::with_planes(self.ptq.len());
+
+        self
+    }
+
     /// How a page's blocks are scored against the list last
     /// [`prepare`](Self::prepare)d; `with_lo` computes the
     /// pruning bound too.
@@ -150,7 +159,8 @@ impl Scorer {
     /// stored record, against the list
     /// last [`prepare`](Self::prepare)d: `code` is its `D / 64`
     /// words, `dot`, `rnorm` and `rc` its stored scalars. What a
-    /// scan ranks its candidates by.
+    /// scan ranks its candidates by. Needs
+    /// [`with_planes`](Self::with_planes).
     #[cfg(feature = "pg_test")]
     #[inline]
     pub(crate) fn key(

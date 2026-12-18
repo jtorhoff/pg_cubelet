@@ -29,6 +29,10 @@ pg_pinecone's history.
   centroid's norm kept in the backend's cache (4 bytes a list) instead of recomputed per query. No reindex.
   On x86_64 a list at a NaN distance (a centroid or query so large its square overflows) is now probed last,
   not first, in scans and in calibration.
+- **Scans prepare each probed list faster.** The 4-bit query a list is scored with (its lookup tables) is
+  built in under half the time: 1.17 to 0.52 us a list at 768-d (L2, M1). The tables are assembled a group at a
+  time, on x86_64 the range and the levels now vectorise, and the bit planes no scan reads are no longer packed.
+  The same tables as before. No reindex.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).

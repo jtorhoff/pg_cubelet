@@ -28,7 +28,9 @@ fn levels(prep: &QueryPrep) -> Vec<u32> {
 #[test]
 fn prepare_query_into_on_a_dirty_prep_equals_a_fresh_one() {
     let mut rng = Rng::new(11);
-    let mut reused = QueryPrep::new(64);
+    let mut reused = QueryPrep::with_planes(64);
+    // as a scan holds it: the tables alone
+    let mut bare = QueryPrep::new(64);
 
     for (round, d) in
         [100usize, 768, 65, 100, 1024].into_iter().enumerate()
@@ -61,6 +63,9 @@ fn prepare_query_into_on_a_dirty_prep_equals_a_fresh_one() {
                     SEED,
                     list,
                 );
+                prepare_query_into(
+                    &mut bare, metric, q, &ptq, &c, &ptc, SEED, list,
+                );
                 let fresh = prepare_query(
                     metric, q, &ptq, &c, &ptc, SEED, list,
                 );
@@ -68,8 +73,145 @@ fn prepare_query_into_on_a_dirty_prep_equals_a_fresh_one() {
                     reused, fresh,
                     "d = {d}, query {n}, {metric:?}"
                 );
+                let fresh_bare = QueryPrep {
+                    planes: Default::default(),
+                    ..fresh
+                };
+                assert_eq!(
+                    bare, fresh_bare,
+                    "d = {d}, query {n}, {metric:?}: no planes"
+                );
             }
         }
+    }
+}
+
+#[test]
+fn a_table_entry_sums_the_levels_its_nibble_selects() {
+    let mut rng = Rng::new(13);
+
+    for round in 0..2000 {
+        let mut levels = [0u8; 64];
+        for level in &mut levels {
+            *level = match round {
+                0 => 15,
+                1 => 0,
+                _ => rng.below(16) as u8,
+            };
+        }
+        let mut lut = [0xAAu8; 256];
+        build_lut_word(&levels, &mut lut);
+        for (g, table) in lut.as_chunks::<16>().0.iter().enumerate() {
+            for (v, entry) in table.iter().enumerate() {
+                let want: u8 = (0..4)
+                    .filter(|i| v >> i & 1 == 1)
+                    .map(|i| levels[4 * g + i])
+                    .sum();
+                assert_eq!(
+                    *entry, want,
+                    "round {round}, group {g}, entry {v}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_level_is_the_clamped_floor_on_either_path() {
+    let mut rng = Rng::new(14);
+    let mut xs = vec![
+        f32::NAN,
+        -f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        1e-40,
+        -1e-40,
+        -0.0,
+        -0.5,
+        -1.0,
+        255.5,
+        256.0,
+        8_388_608.0,
+        1e30,
+        -1e30,
+    ];
+    for k in 0..=17 {
+        let k = k as f32;
+        xs.extend([k.next_down(), k, k.next_up(), k + 0.5]);
+    }
+    xs.extend(
+        (0..200_000).map(|_| (rng.uniform() * 18.0 - 1.0) as f32),
+    );
+    for x in xs {
+        // the definition: a saturating cast
+        let capped = x.min(15.0);
+        let want = capped as u8;
+        assert_eq!(level_of(x), want, "{x:e}");
+        assert_eq!(
+            floor_by_rounding(capped.max(0.0)),
+            want,
+            "{x:e}, by rounding"
+        );
+    }
+
+    for k in 0..256 {
+        let k = k as f32;
+        for t in [k, k.next_up(), k + 0.5, (k + 1.0).next_down()] {
+            assert_eq!(floor_by_rounding(t), t as u8, "{t:e}");
+        }
+    }
+}
+
+#[test]
+fn min_max_skips_nans_at_any_length() {
+    let mut rng = Rng::new(15);
+    let awkward = [
+        f32::NAN,
+        -f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        f32::MIN,
+        0.0,
+        -0.0,
+    ];
+    // `==` on the pairs: a zero of either sign, and never a NaN
+    let range = |values: &mut dyn Iterator<Item = f32>| {
+        values
+            .filter(|v| !v.is_nan())
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| {
+                (l.min(v), h.max(v))
+            })
+    };
+
+    for round in 0..4000 {
+        let n = [0, 1, 31, 32, 33, 63, 64, 65, 100, 256][round % 10];
+        let mut a: Vec<f32> =
+            (0..n).map(|_| rng.normal() as f32).collect();
+        let mut b: Vec<f32> =
+            (0..n).map(|_| rng.normal() as f32).collect();
+        if n > 0 {
+            for k in 0..round % 4 {
+                a[rng.below(n)] = awkward[(round + k) % 8];
+                b[rng.below(n)] = awkward[(round / 4 + k) % 8];
+            }
+            if round % 97 == 0 {
+                a.fill(f32::NAN);
+            }
+        }
+        assert_eq!(
+            min_max(&a),
+            range(&mut a.iter().copied()),
+            "round {round}, {n} values"
+        );
+        assert_eq!(
+            min_max_diff(&a, &b),
+            range(&mut a.iter().zip(&b).map(|(x, y)| x - y)),
+            "round {round}, {n} differences"
+        );
     }
 }
 
