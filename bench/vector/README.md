@@ -526,7 +526,8 @@ bench/vector/
   overram/                  docker-compose.yml + tuned conf + RUNBOOK.md (the Docker design)
   kernels/                  standalone microbench crate, no dependencies: `cargo run --release` times the Hamming and 1-bit-code
                             kernels (x86_64); `cargo run --release --bin distance` the engine's exact f32 distance kernels (any architecture);
-                            `cargo run --release --bin halfvec_read` a `halfvec` row's conversion to f32 (any architecture);
+                            `cargo run --release --bin halfvec_read` a `halfvec` row's conversion to f32 and its exact distance,
+                            copied first or read in place (any architecture);
                             `cargo run --release --bin kmeans` k-means training and nearest-centroid assignment (any architecture)
   cleanup.sh                stops leftover scratch Postgres instances
   REPORT-*.md               write-ups

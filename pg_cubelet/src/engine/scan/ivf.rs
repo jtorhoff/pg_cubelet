@@ -17,8 +17,7 @@ use crate::engine::{
     kernel::{self, Kernel},
     metapage::{self, INVALID_BLOCK, MetaPage},
     metric::{
-        Metric, exact_distance, exact_key, first_non_finite,
-        key_to_distance, normalise_into,
+        Metric, first_non_finite, key_to_distance, normalise_into,
     },
     pages::{Geometry, ListPage},
     rabitq::{self, QueryPrep},
@@ -348,18 +347,21 @@ pub(super) fn rescore_and_sort(
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
     let mut fetch = heap.fetch();
     // One scratch for the whole rescore: a fetch allocates nothing
-    // (`heap::Fetch::vector_into`).
+    // (`heap::Fetch::exact_key`).
     let mut scratch = vec![0f32; meta.dim as usize];
     let mut rescored = Vec::new();
     for tid in tids {
         // A batch is up to a pool of heap fetches, and an iterative
         // scan runs several per `amgettuple`: stay cancellable.
         check_for_interrupts();
-        if fetch.vector_into(tid, meta.heap_attnum, &mut scratch) {
-            rescored.push((
-                tid,
-                exact_distance(meta.metric, query, &scratch),
-            ));
+        if let Some(key) = fetch.exact_key(
+            tid,
+            meta.heap_attnum,
+            meta.metric,
+            query,
+            &mut scratch,
+        ) {
+            rescored.push((tid, key_to_distance(meta.metric, key)));
         }
     }
     drop(fetch);
@@ -385,7 +387,7 @@ fn rescore_candidates(
     prune: bool,
 ) -> (blockscan::Outcome, Vec<(pg_sys::ItemPointerData, f32)>) {
     let mut fetch = heap.fetch();
-    // One scratch for the whole rescore (`heap::Fetch::vector_into`).
+    // One scratch for the whole rescore (`heap::Fetch::exact_key`).
     let mut scratch = vec![0f32; meta.dim as usize];
     let outcome = blockscan::rescore_progressive(
         cands,
@@ -396,13 +398,13 @@ fn rescore_candidates(
             // iterative scan runs several per `amgettuple`: stay
             // cancellable.
             check_for_interrupts();
-            fetch
-                .vector_into(
-                    tid_of(c.tid),
-                    meta.heap_attnum,
-                    &mut scratch,
-                )
-                .then(|| exact_key(meta.metric, query, &scratch))
+            fetch.exact_key(
+                tid_of(c.tid),
+                meta.heap_attnum,
+                meta.metric,
+                query,
+                &mut scratch,
+            )
         },
     );
     drop(fetch);

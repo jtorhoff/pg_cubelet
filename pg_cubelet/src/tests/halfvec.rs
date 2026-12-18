@@ -209,6 +209,94 @@ fn a_halfvec_index_answers_as_a_vector_index_on_its_values() {
     }
 }
 
+/// The rescore reads a halfvec row's halves where they lie
+/// (`distance`'s `*_halves`): at a dimension that leaves every
+/// kernel a tail, a clustered halfvec index still answers a
+/// filtered query as a vector index on the same values, in mode H
+/// and in mode L (each has its rescore), for each metric.
+#[pg_test]
+fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
+    install_am_opclasses();
+    let table = "halfvec_tail";
+    halfvec_table(table, 37, 2_000);
+    let nearest = |column: &str, op: &str, of: i64| {
+        let query = Spi::get_one::<String>(&format!(
+            r#"
+                SELECT {column}::TEXT
+                FROM {table}
+                WHERE
+                    id = {of}
+            "#
+        ))
+        .expect("query row")
+        .expect("a row");
+
+        format!(
+            r#"
+                SELECT id
+                FROM {table}
+                WHERE
+                    tenant = 3
+                ORDER BY {column} {op} '{query}'
+                LIMIT 10
+            "#
+        )
+    };
+
+    for (metric, op) in
+        [("l2", "<->"), ("cosine", "<=>"), ("ip", "<#>")]
+    {
+        for mode in ["h", "l"] {
+            let answers = |column: &str, ty: &str| {
+                Spi::run(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING \
+                     cubelet ({column} {ty}_{metric}_ops, tenant) \
+                     WITH (small_n_threshold = 100, seed = 9, \
+                     rescore_multiplier = 10)"
+                ))
+                .expect("create index");
+                Spi::run(&format!(
+                    "SET cubelet.force_scan_mode = '{mode}'"
+                ))
+                .expect("force the mode");
+                let ids: Vec<Vec<i64>> = on_path(false, || {
+                    let plan =
+                        explain_lines(&nearest(column, op, 97))
+                            .join("\n");
+                    // In the index, the filter with it (so mode
+                    // H filters too).
+                    assert!(
+                        plan.contains(&format!("{table}_idx"))
+                            && plan.contains("Index Cond"),
+                        "{plan}"
+                    );
+
+                    (1..=20)
+                        .map(|q| rq_ids(&nearest(column, op, q * 97)))
+                        .collect()
+                });
+                // The scans ran in the index, on the mode's path.
+                assert_eq!(last_scan_mode(), mode);
+                assert!(
+                    ids.iter().all(|ids| ids.len() == 10),
+                    "{ids:?}"
+                );
+                Spi::run("RESET cubelet.force_scan_mode")
+                    .expect("reset the mode");
+                Spi::run(&format!("DROP INDEX {table}_idx"))
+                    .expect("drop index");
+
+                ids
+            };
+            assert_eq!(
+                answers("h", "halfvec"),
+                answers("embedding", "vector"),
+                "{metric}, mode {mode}"
+            );
+        }
+    }
+}
+
 /// A row inserted into a halfvec index is found, and
 /// `cubelet.create_index` picks the halfvec opclass.
 #[pg_test]

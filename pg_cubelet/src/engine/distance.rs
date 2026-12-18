@@ -2,7 +2,9 @@
 //! cosine distance, dispatched once per process to AVX-512F,
 //! AVX2+FMA, NEON or a portable path. Every path keeps at least 16
 //! independent accumulator lanes, so no add waits on the previous
-//! one.
+//! one. The vector paths also take a `halfvec` row as its halves
+//! (`*_halves`) and convert them in the same loop: the rescore's
+//! copy of every row is saved, the bits are the same.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -47,6 +49,48 @@ pub(crate) fn cosine(
 ) -> f32 {
     // SAFETY: `best` only returns a kernel this CPU supports.
     unsafe { Kernel::best().cosine_unchecked(a, b) }
+}
+
+/// [`l2_sq`] of `a` and a `halfvec` row read where it lies:
+/// `halves` holds the row's native-endian binary16s, two bytes a
+/// component, aligned anywhere. A half is read as the `f32` it
+/// equals and the sums are [`l2_sq`]'s own, so the bits are those
+/// of [`l2_sq`] on the converted row, without the copy. `None`
+/// where the best path reads no halves: the caller converts the row
+/// first.
+pub(crate) fn l2_sq_halves(
+    a: &[f32],
+    halves: &[u8],
+) -> Option<f32> {
+    let d = detected();
+
+    // SAFETY: `halves` is set only for a kernel that reads them.
+    d.halves
+        .then(|| unsafe { d.best.l2_sq_halves_unchecked(a, halves) })
+}
+
+/// [`dot`] as [`l2_sq_halves`].
+pub(crate) fn dot_halves(
+    a: &[f32],
+    halves: &[u8],
+) -> Option<f32> {
+    let d = detected();
+
+    // SAFETY: `halves` is set only for a kernel that reads them.
+    d.halves
+        .then(|| unsafe { d.best.dot_halves_unchecked(a, halves) })
+}
+
+/// [`cosine`] as [`l2_sq_halves`].
+pub(crate) fn cosine_halves(
+    a: &[f32],
+    halves: &[u8],
+) -> Option<f32> {
+    let d = detected();
+
+    // SAFETY: `halves` is set only for a kernel that reads them.
+    d.halves
+        .then(|| unsafe { d.best.cosine_halves_unchecked(a, halves) })
 }
 
 /// Cosine distance from a dot product and the two norms; 1.0 when
@@ -429,7 +473,8 @@ impl Kernel {
         let close =
             |x: f32, y: f32| (x - y).abs() <= 1e-4 * y.abs().max(1.0);
 
-        // SAFETY: callers pass a supported kernel; scalar is always
+        // SAFETY: callers pass a supported kernel, its halves path
+        // runs only behind `reads_halves`; scalar is always
         // supported.
         unsafe {
             close(
@@ -447,7 +492,26 @@ impl Kernel {
                     .into_iter()
                     .zip(Kernel::Scalar.dot_four_unchecked(&a, cs))
                     .all(|(x, y)| close(x, y))
-            }
+            } && (!self.reads_halves() || {
+                // `b`, every third negative (the conversion's
+                // signs), as a `halfvec` row.
+                let mut s = b.clone();
+                s.iter_mut().step_by(3).for_each(|x| *x = -*x);
+                let h: Vec<u8> = s
+                    .iter()
+                    .flat_map(|&x| exact_half(x).to_ne_bytes())
+                    .collect();
+                close(
+                    self.l2_sq_halves_unchecked(&a, &h),
+                    Kernel::Scalar.l2_sq_unchecked(&a, &s),
+                ) && close(
+                    self.dot_halves_unchecked(&a, &h),
+                    Kernel::Scalar.dot_unchecked(&a, &s),
+                ) && close(
+                    self.cosine_halves_unchecked(&a, &h),
+                    Kernel::Scalar.cosine_unchecked(&a, &s),
+                )
+            })
         }
     }
 
@@ -624,6 +688,118 @@ impl Kernel {
         cosine_from(ab, aa.sqrt(), bb.sqrt())
     }
 
+    /// Whether this path reads a `halfvec` row's halves itself
+    /// ([`Kernel::l2_sq_halves_unchecked`] and the like): the
+    /// vector paths, AVX2 where the CPU also has F16C (every AVX2
+    /// CPU does). The dispatch check covers the halves path too.
+    pub(crate) fn reads_halves(self) -> bool {
+        match self {
+            Kernel::Scalar => false,
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => {
+                self.supported() && is_x86_feature_detected!("f16c")
+            }
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => self.supported(),
+            // Loaded as bytes and reinterpreted: the halves only on
+            // little-endian.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => {
+                cfg!(target_endian = "little") && self.supported()
+            }
+        }
+    }
+
+    /// [`Kernel::l2_sq_unchecked`] of `a` and the `halfvec` row
+    /// whose halves `halves` holds ([`l2_sq_halves`]): the same
+    /// bits. The caller must have checked
+    /// [`Kernel::reads_halves`]. A shorter side truncates, never
+    /// over-reads.
+    pub(crate) unsafe fn l2_sq_halves_unchecked(
+        self,
+        a: &[f32],
+        halves: &[u8],
+    ) -> f32 {
+        debug_assert_eq!(2 * a.len(), halves.len());
+
+        match self {
+            Kernel::Scalar => no_halves(),
+            // SAFETY: the caller checked `Kernel::reads_halves`, as
+            // this function requires.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => unsafe {
+                x86::sum_avx2_halves::<true>(a, halves)
+            },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe {
+                x86::sum_avx512_halves::<true>(a, halves)
+            },
+            // SAFETY: as above.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => unsafe {
+                neon::sum_halves::<true>(a, halves)
+            },
+        }
+    }
+
+    /// See [`Kernel::l2_sq_halves_unchecked`].
+    pub(crate) unsafe fn dot_halves_unchecked(
+        self,
+        a: &[f32],
+        halves: &[u8],
+    ) -> f32 {
+        debug_assert_eq!(2 * a.len(), halves.len());
+
+        match self {
+            Kernel::Scalar => no_halves(),
+            // SAFETY: the caller checked `Kernel::reads_halves`, as
+            // this function requires.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => unsafe {
+                x86::sum_avx2_halves::<false>(a, halves)
+            },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe {
+                x86::sum_avx512_halves::<false>(a, halves)
+            },
+            // SAFETY: as above.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => unsafe {
+                neon::sum_halves::<false>(a, halves)
+            },
+        }
+    }
+
+    /// See [`Kernel::l2_sq_halves_unchecked`].
+    pub(crate) unsafe fn cosine_halves_unchecked(
+        self,
+        a: &[f32],
+        halves: &[u8],
+    ) -> f32 {
+        debug_assert_eq!(2 * a.len(), halves.len());
+        let (ab, aa, bb) = match self {
+            Kernel::Scalar => no_halves(),
+            // SAFETY: the caller checked `Kernel::reads_halves`, as
+            // this function requires.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => unsafe {
+                x86::dot3_avx2_halves(a, halves)
+            },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe {
+                x86::dot3_avx512_halves(a, halves)
+            },
+            // SAFETY: as above.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => unsafe { neon::dot3_halves(a, halves) },
+        };
+
+        cosine_from(ab, aa.sqrt(), bb.sqrt())
+    }
+
     /// [`dot_four`] on this path. The caller must have checked
     /// [`Kernel::supported`].
     pub(crate) unsafe fn dot_four_unchecked(
@@ -655,6 +831,8 @@ impl Kernel {
 struct Detected {
     best: Kernel,
     rejected: Vec<Kernel>,
+    /// [`Kernel::reads_halves`] of `best`.
+    halves: bool,
 }
 
 /// The best kernel, and the ones skipped, resolved once per process.
@@ -673,6 +851,7 @@ fn detected() -> &'static Detected {
                 return Detected {
                     best: kernel,
                     rejected,
+                    halves: kernel.reads_halves(),
                 };
             }
             rejected.push(kernel);
@@ -680,8 +859,25 @@ fn detected() -> &'static Detected {
         Detected {
             best: Kernel::Scalar,
             rejected,
+            halves: false,
         }
     })
+}
+
+/// The scalar path reads no halves ([`Kernel::reads_halves`]).
+fn no_halves() -> ! {
+    unreachable!("pg_cubelet: the scalar path reads no halves")
+}
+
+/// The binary16 bits of `x`, a normal half with no bit to round:
+/// its sign, its exponent rebiased from 127 to 15 and the top 10
+/// fraction bits.
+fn exact_half(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exponent = ((bits >> 23) & 0xff) - 112;
+
+    (sign | (exponent << 10) | ((bits >> 13) & 0x3ff)) as u16
 }
 
 #[inline(always)]
@@ -1115,6 +1311,280 @@ mod x86 {
             )
         }
     }
+
+    /// The `f32`s the eight halves at `p` equal.
+    ///
+    /// # Safety
+    /// `p` reads 16 bytes, aligned anywhere.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn halves256(p: *const u8) -> __m256 {
+        // SAFETY: the caller's; `loadu` takes any alignment.
+        unsafe { _mm256_cvtph_ps(_mm_loadu_si128(p.cast())) }
+    }
+
+    /// The `f32`s the `left < 8` halves at `p` equal, zeros after
+    /// them.
+    ///
+    /// # Safety
+    /// `p` reads `2 * left` bytes.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn tail256(
+        p: *const u8,
+        left: usize,
+    ) -> [f32; 8] {
+        let mut h = [0u8; 16];
+        let mut out = [0f32; 8];
+        // SAFETY: the caller's; `h` holds 16 bytes, `2 * left` of
+        // them copied, and `out` 8 floats.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                p,
+                h.as_mut_ptr(),
+                2 * left,
+            );
+            _mm256_storeu_ps(out.as_mut_ptr(), halves256(h.as_ptr()));
+        }
+
+        out
+    }
+
+    /// [`sum_avx2`] with `b` read from its halves `h`: the same
+    /// sums in the same order.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn sum_avx2_halves<const L2: bool>(
+        a: &[f32],
+        h: &[u8],
+    ) -> f32 {
+        // SAFETY: the caller checked `Kernel::reads_halves`; every
+        // load stays below `n` components, the shorter side's.
+        unsafe {
+            let n = a.len().min(h.len() / 2);
+            let (pa, ph) = (a.as_ptr(), h.as_ptr());
+            let mut acc = [_mm256_setzero_ps(); 4];
+            let mut i = 0;
+            while i + 32 <= n {
+                for (j, s) in acc.iter_mut().enumerate() {
+                    let at = i + 8 * j;
+                    let x = _mm256_loadu_ps(pa.add(at));
+                    let y = halves256(ph.add(2 * at));
+                    *s = step256::<L2>(x, y, *s);
+                }
+                i += 32;
+            }
+            while i + 8 <= n {
+                let x = _mm256_loadu_ps(pa.add(i));
+                let y = halves256(ph.add(2 * i));
+                acc[0] = step256::<L2>(x, y, acc[0]);
+                i += 8;
+            }
+            let pairs = _mm256_add_ps(
+                _mm256_add_ps(acc[0], acc[1]),
+                _mm256_add_ps(acc[2], acc[3]),
+            );
+            let mut total = hsum256(pairs);
+            if i < n {
+                let tail = tail256(ph.add(2 * i), n - i);
+                for (k, &q) in tail[..n - i].iter().enumerate() {
+                    total += term::<L2>(*pa.add(i + k), q);
+                }
+            }
+            total
+        }
+    }
+
+    /// [`dot3_avx2`] with `b` read from its halves `h`: the same
+    /// sums in the same order.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) unsafe fn dot3_avx2_halves(
+        a: &[f32],
+        h: &[u8],
+    ) -> (f32, f32, f32) {
+        // SAFETY: the caller checked `Kernel::reads_halves`; every
+        // load stays below `n` components, the shorter side's.
+        unsafe {
+            let n = a.len().min(h.len() / 2);
+            let (pa, ph) = (a.as_ptr(), h.as_ptr());
+            let zero = _mm256_setzero_ps();
+            let mut acc = [Acc256 {
+                ab: zero,
+                aa: zero,
+                bb: zero,
+            }; 4];
+            let mut i = 0;
+            while i + 32 <= n {
+                for (j, s) in acc.iter_mut().enumerate() {
+                    let at = i + 8 * j;
+                    let x = _mm256_loadu_ps(pa.add(at));
+                    let y = halves256(ph.add(2 * at));
+                    *s = step256x3(x, y, *s);
+                }
+                i += 32;
+            }
+            // Under 4 chunks are left: one a sum, so none waits.
+            for s in &mut acc {
+                if i + 8 > n {
+                    break;
+                }
+                let x = _mm256_loadu_ps(pa.add(i));
+                let y = halves256(ph.add(2 * i));
+                *s = step256x3(x, y, *s);
+                i += 8;
+            }
+            let fold = |pick: fn(&Acc256) -> __m256| {
+                let lo = _mm256_add_ps(pick(&acc[0]), pick(&acc[1]));
+                let hi = _mm256_add_ps(pick(&acc[2]), pick(&acc[3]));
+                hsum256(_mm256_add_ps(lo, hi))
+            };
+            let (mut ab, mut aa, mut bb) =
+                (fold(|s| s.ab), fold(|s| s.aa), fold(|s| s.bb));
+            if i < n {
+                let tail = tail256(ph.add(2 * i), n - i);
+                for (k, &q) in tail[..n - i].iter().enumerate() {
+                    let p = *pa.add(i + k);
+                    ab += p * q;
+                    aa += p * p;
+                    bb += q * q;
+                }
+            }
+            (ab, aa, bb)
+        }
+    }
+
+    /// The `f32`s the 16 halves at `p` equal.
+    ///
+    /// # Safety
+    /// `p` reads 32 bytes, aligned anywhere.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn halves512(p: *const u8) -> __m512 {
+        // SAFETY: the caller's; `loadu` takes any alignment.
+        unsafe { _mm512_cvtph_ps(_mm256_loadu_si256(p.cast())) }
+    }
+
+    /// The `f32`s the `left < 16` halves at `p` equal, zeros after
+    /// them, as a masked load leaves.
+    ///
+    /// # Safety
+    /// `p` reads `2 * left` bytes.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn tail512(
+        p: *const u8,
+        left: usize,
+    ) -> __m512 {
+        let mut h = [0u8; 32];
+
+        // SAFETY: the caller's; `h` holds 32 bytes, `2 * left` of
+        // them copied.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                p,
+                h.as_mut_ptr(),
+                2 * left,
+            );
+            halves512(h.as_ptr())
+        }
+    }
+
+    /// [`sum_avx512`] with `b` read from its halves `h`: the same
+    /// sums in the same order.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn sum_avx512_halves<const L2: bool>(
+        a: &[f32],
+        h: &[u8],
+    ) -> f32 {
+        // SAFETY: the caller checked `Kernel::reads_halves`; every
+        // load stays below `n` components, the shorter side's (the
+        // last one of `a` masked).
+        unsafe {
+            let n = a.len().min(h.len() / 2);
+            let (pa, ph) = (a.as_ptr(), h.as_ptr());
+            let mut acc = [_mm512_setzero_ps(); 4];
+            let mut i = 0;
+            while i + 64 <= n {
+                for (j, s) in acc.iter_mut().enumerate() {
+                    let at = i + 16 * j;
+                    let x = _mm512_loadu_ps(pa.add(at));
+                    let y = halves512(ph.add(2 * at));
+                    *s = step512::<L2>(x, y, *s);
+                }
+                i += 64;
+            }
+            while i + 16 <= n {
+                let x = _mm512_loadu_ps(pa.add(i));
+                let y = halves512(ph.add(2 * i));
+                acc[0] = step512::<L2>(x, y, acc[0]);
+                i += 16;
+            }
+            if i < n {
+                let mask = ((1u32 << (n - i)) - 1) as u16;
+                let x = _mm512_maskz_loadu_ps(mask, pa.add(i));
+                let y = tail512(ph.add(2 * i), n - i);
+                acc[0] = step512::<L2>(x, y, acc[0]);
+            }
+            _mm512_reduce_add_ps(_mm512_add_ps(
+                _mm512_add_ps(acc[0], acc[1]),
+                _mm512_add_ps(acc[2], acc[3]),
+            ))
+        }
+    }
+
+    /// [`dot3_avx512`] with `b` read from its halves `h`: the same
+    /// sums in the same order.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn dot3_avx512_halves(
+        a: &[f32],
+        h: &[u8],
+    ) -> (f32, f32, f32) {
+        // SAFETY: the caller checked `Kernel::reads_halves`; every
+        // load stays below `n` components, the shorter side's (the
+        // last one of `a` masked).
+        unsafe {
+            let n = a.len().min(h.len() / 2);
+            let (pa, ph) = (a.as_ptr(), h.as_ptr());
+            let zero = _mm512_setzero_ps();
+            let mut acc = [Acc512 {
+                ab: zero,
+                aa: zero,
+                bb: zero,
+            }; 2];
+            let mut i = 0;
+            while i + 32 <= n {
+                for (j, s) in acc.iter_mut().enumerate() {
+                    let at = i + 16 * j;
+                    let x = _mm512_loadu_ps(pa.add(at));
+                    let y = halves512(ph.add(2 * at));
+                    *s = step512x3(x, y, *s);
+                }
+                i += 32;
+            }
+            while i + 16 <= n {
+                let x = _mm512_loadu_ps(pa.add(i));
+                let y = halves512(ph.add(2 * i));
+                acc[0] = step512x3(x, y, acc[0]);
+                i += 16;
+            }
+            if i < n {
+                let mask = ((1u32 << (n - i)) - 1) as u16;
+                let x = _mm512_maskz_loadu_ps(mask, pa.add(i));
+                let y = tail512(ph.add(2 * i), n - i);
+                acc[0] = step512x3(x, y, acc[0]);
+            }
+            (
+                _mm512_reduce_add_ps(_mm512_add_ps(
+                    acc[0].ab, acc[1].ab,
+                )),
+                _mm512_reduce_add_ps(_mm512_add_ps(
+                    acc[0].aa, acc[1].aa,
+                )),
+                _mm512_reduce_add_ps(_mm512_add_ps(
+                    acc[0].bb, acc[1].bb,
+                )),
+            )
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1288,6 +1758,175 @@ mod neon {
                 }
                 total
             })
+        }
+    }
+
+    /// The `f32`s the four halves at `p` equal.
+    ///
+    /// # Safety
+    /// `p` reads 8 bytes, aligned anywhere.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn halves4(p: *const u8) -> float32x4_t {
+        // SAFETY: the caller's; `vld1_u8` reads bytes, aligned
+        // anywhere.
+        unsafe {
+            let h = vreinterpret_u16_u8(vld1_u8(p));
+            vcvt_f32_f16(vreinterpret_f16_u16(h))
+        }
+    }
+
+    /// The `f32`s the eight halves at `p` equal: the first four,
+    /// then the next four.
+    ///
+    /// # Safety
+    /// `p` reads 16 bytes, aligned anywhere.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn halves8(p: *const u8) -> [float32x4_t; 2] {
+        // SAFETY: the caller's; `vld1q_u8` reads bytes, aligned
+        // anywhere.
+        unsafe {
+            let h = vreinterpretq_u16_u8(vld1q_u8(p));
+            [
+                vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))),
+                vcvt_high_f32_f16(vreinterpretq_f16_u16(h)),
+            ]
+        }
+    }
+
+    /// The `f32`s the `left < 4` halves at `p` equal, zeros after
+    /// them.
+    ///
+    /// # Safety
+    /// `p` reads `2 * left` bytes.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn tail4(
+        p: *const u8,
+        left: usize,
+    ) -> [f32; 4] {
+        let mut h = [0u8; 8];
+        let mut out = [0f32; 4];
+        // SAFETY: the caller's; `h` holds 8 bytes, `2 * left` of
+        // them copied, and `out` 4 floats.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                p,
+                h.as_mut_ptr(),
+                2 * left,
+            );
+            vst1q_f32(out.as_mut_ptr(), halves4(h.as_ptr()));
+        }
+
+        out
+    }
+
+    /// [`sum`] with `b` read from its halves `h`, eight a load: the
+    /// same sums in the same order.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn sum_halves<const L2: bool>(
+        a: &[f32],
+        h: &[u8],
+    ) -> f32 {
+        // SAFETY: the caller checked `Kernel::reads_halves`; every
+        // load stays below `n` components, the shorter side's.
+        unsafe {
+            let n = a.len().min(h.len() / 2);
+            let (pa, ph) = (a.as_ptr(), h.as_ptr());
+            let mut acc = [vdupq_n_f32(0.0); 8];
+            let mut i = 0;
+            while i + 32 <= n {
+                let (pairs, _) = acc.as_chunks_mut::<2>();
+                for (j, s) in pairs.iter_mut().enumerate() {
+                    let at = i + 8 * j;
+                    let [lo, hi] = halves8(ph.add(2 * at));
+                    let x = vld1q_f32(pa.add(at));
+                    s[0] = step::<L2>(x, lo, s[0]);
+                    let x = vld1q_f32(pa.add(at + 4));
+                    s[1] = step::<L2>(x, hi, s[1]);
+                }
+                i += 32;
+            }
+            while i + 4 <= n {
+                let x = vld1q_f32(pa.add(i));
+                let y = halves4(ph.add(2 * i));
+                acc[0] = step::<L2>(x, y, acc[0]);
+                i += 4;
+            }
+            let lo = vaddq_f32(
+                vaddq_f32(acc[0], acc[1]),
+                vaddq_f32(acc[2], acc[3]),
+            );
+            let hi = vaddq_f32(
+                vaddq_f32(acc[4], acc[5]),
+                vaddq_f32(acc[6], acc[7]),
+            );
+            let mut total = vaddvq_f32(vaddq_f32(lo, hi));
+            if i < n {
+                let tail = tail4(ph.add(2 * i), n - i);
+                for (k, &q) in tail[..n - i].iter().enumerate() {
+                    total += term::<L2>(*pa.add(i + k), q);
+                }
+            }
+            total
+        }
+    }
+
+    /// [`dot3`] with `b` read from its halves `h`, eight a load:
+    /// the same sums in the same order.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn dot3_halves(
+        a: &[f32],
+        h: &[u8],
+    ) -> (f32, f32, f32) {
+        // SAFETY: the caller checked `Kernel::reads_halves`; every
+        // load stays below `n` components, the shorter side's.
+        unsafe {
+            let n = a.len().min(h.len() / 2);
+            let (pa, ph) = (a.as_ptr(), h.as_ptr());
+            let zero = vdupq_n_f32(0.0);
+            let mut acc = [Acc {
+                ab: zero,
+                aa: zero,
+                bb: zero,
+            }; 4];
+            let mut i = 0;
+            while i + 16 <= n {
+                let (pairs, _) = acc.as_chunks_mut::<2>();
+                for (j, s) in pairs.iter_mut().enumerate() {
+                    let at = i + 8 * j;
+                    let [lo, hi] = halves8(ph.add(2 * at));
+                    let x = vld1q_f32(pa.add(at));
+                    s[0] = step3(x, lo, s[0]);
+                    let x = vld1q_f32(pa.add(at + 4));
+                    s[1] = step3(x, hi, s[1]);
+                }
+                i += 16;
+            }
+            while i + 4 <= n {
+                let x = vld1q_f32(pa.add(i));
+                let y = halves4(ph.add(2 * i));
+                acc[0] = step3(x, y, acc[0]);
+                i += 4;
+            }
+            let fold = |pick: fn(&Acc) -> float32x4_t| {
+                let lo = vaddq_f32(pick(&acc[0]), pick(&acc[1]));
+                let hi = vaddq_f32(pick(&acc[2]), pick(&acc[3]));
+                vaddvq_f32(vaddq_f32(lo, hi))
+            };
+            let (mut ab, mut aa, mut bb) =
+                (fold(|s| s.ab), fold(|s| s.aa), fold(|s| s.bb));
+            if i < n {
+                let tail = tail4(ph.add(2 * i), n - i);
+                for (k, &q) in tail[..n - i].iter().enumerate() {
+                    let p = *pa.add(i + k);
+                    ab += p * q;
+                    aa += p * p;
+                    bb += q * q;
+                }
+            }
+            (ab, aa, bb)
         }
     }
 }
@@ -1719,6 +2358,216 @@ mod tests {
             cosine(&a, &b).to_bits(),
             best.cosine(&a, &b).to_bits()
         );
+    }
+
+    /// The half `h` (not infinity or NaN) as the `f32` it equals,
+    /// from the definition of binary16: `frac x 2^-24` for a
+    /// subnormal, else `(1024 + frac) x 2^(exp - 25)`.
+    fn half_value(h: u16) -> f32 {
+        let exp = i32::from((h >> 10) & 0x1f);
+        let frac = f32::from(h & 0x3ff);
+        let x = if exp == 0 {
+            frac * 2f32.powi(-24)
+        } else {
+            (1024.0 + frac) * 2f32.powi(exp - 25)
+        };
+
+        if h & 0x8000 == 0 {
+            x
+        } else {
+            -x
+        }
+    }
+
+    /// A row of `n` random finite halves, of any magnitude a half
+    /// has for `wide`, else of an embedding's (below 1): its bytes
+    /// from `offset` on, and the `f32`s they equal.
+    fn halves_row(
+        rng: &mut Rng,
+        n: usize,
+        wide: bool,
+        offset: usize,
+    ) -> (Vec<u8>, Vec<f32>) {
+        let mut bytes = vec![0xA5; offset];
+        let mut values = Vec::with_capacity(n);
+        for _ in 0..n {
+            let bits = rng.next_u64() as u16;
+            let exp = (bits >> 10) & 0x1f;
+            // Exponent 31 is infinity or NaN, 15 on is 1 or more.
+            let exp = if wide {
+                exp.min(30)
+            } else {
+                exp % 15
+            };
+            let h = (bits & 0x83ff) | (exp << 10);
+            bytes.extend(h.to_ne_bytes());
+            values.push(half_value(h));
+        }
+
+        (bytes, values)
+    }
+
+    fn halves_kernels() -> impl Iterator<Item = Kernel> {
+        supported_kernels().filter(|k| k.reads_halves())
+    }
+
+    /// The dispatch check's row holds the halves of its `b`, of
+    /// either sign.
+    #[test]
+    fn exact_half_is_the_half_of_the_dispatch_checks_values() {
+        for x in [1.5f32, 1.25, 1.0, 0.75, 0.5] {
+            assert_eq!(half_value(exact_half(x)), x);
+            assert_eq!(half_value(exact_half(-x)), -x);
+        }
+    }
+
+    /// Each halves path against its own `f32` path on the values
+    /// the halves equal: the same bits at every length (so every
+    /// loop stage and tail), from any byte offset, for halves of
+    /// any magnitude and for an embedding's.
+    #[test]
+    fn a_halves_path_gives_its_f32_paths_bits_at_every_length() {
+        let mut rng = Rng(0x5EED_0006);
+        let dims = (0..=300).chain(DIMS).chain(TAIL_DIMS);
+
+        for dim in dims {
+            for wide in [false, true] {
+                let offset = (rng.next_u64() % 8) as usize;
+                let q = vector(&mut rng, dim, Shape::MixedSigns, 0);
+                let (bytes, row) =
+                    halves_row(&mut rng, dim, wide, offset);
+                let h = &bytes[offset..];
+                for kernel in halves_kernels() {
+                    // SAFETY: a supported kernel that reads halves.
+                    let got = unsafe {
+                        [
+                            kernel.l2_sq_halves_unchecked(&q, h),
+                            kernel.dot_halves_unchecked(&q, h),
+                            kernel.cosine_halves_unchecked(&q, h),
+                        ]
+                    };
+                    let want = [
+                        kernel.l2_sq(&q, &row),
+                        kernel.dot(&q, &row),
+                        kernel.cosine(&q, &row),
+                    ];
+                    assert_eq!(
+                        got.map(f32::to_bits),
+                        want.map(f32::to_bits),
+                        "{} dim {dim} wide {wide} offset {offset}: \
+                         {got:?}, the f32 path {want:?}",
+                        kernel.name()
+                    );
+                }
+            }
+        }
+    }
+
+    /// An infinite or NaN half reaches the result from the body and
+    /// from the tail, as an `f32` one does.
+    #[test]
+    fn non_finite_halves_propagate_from_body_and_tail() {
+        for kernel in halves_kernels() {
+            let name = kernel.name();
+            for dim in [3usize, 16, 70, 768, 2000] {
+                for at in [0, dim / 2, dim - 1] {
+                    let a = vec![1.0f32; dim];
+                    // Halves of 0.5, but `bad` at `at`.
+                    let row = |bad: u16| -> Vec<u8> {
+                        (0..dim)
+                            .flat_map(|i| {
+                                let h = if i == at {
+                                    bad
+                                } else {
+                                    0x3800
+                                };
+                                h.to_ne_bytes()
+                            })
+                            .collect()
+                    };
+                    let (nan, inf) = (row(0x7e00), row(0x7c00));
+                    // SAFETY: a supported kernel that reads halves.
+                    unsafe {
+                        assert!(
+                            kernel
+                                .l2_sq_halves_unchecked(&a, &nan)
+                                .is_nan(),
+                            "{name} l2 nan dim {dim} at {at}"
+                        );
+                        assert!(
+                            kernel
+                                .dot_halves_unchecked(&a, &nan)
+                                .is_nan(),
+                            "{name} dot nan dim {dim} at {at}"
+                        );
+                        assert!(
+                            kernel
+                                .cosine_halves_unchecked(&a, &nan)
+                                .is_nan(),
+                            "{name} cos nan dim {dim} at {at}"
+                        );
+                        assert_eq!(
+                            kernel.l2_sq_halves_unchecked(&a, &inf),
+                            f32::INFINITY,
+                            "{name} l2 inf dim {dim} at {at}"
+                        );
+                        assert_eq!(
+                            kernel.dot_halves_unchecked(&a, &inf),
+                            f32::INFINITY,
+                            "{name} dot inf dim {dim} at {at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The entry points are the best kernel's halves path, `None`
+    /// where it has none. On CI it has one, so the tests above
+    /// compare it.
+    #[test]
+    fn halves_entry_points_are_the_best_kernel() {
+        let mut rng = Rng(0x5EED_0007);
+        let q = vector(&mut rng, 768, Shape::MixedSigns, 0);
+        let (h, _) = halves_row(&mut rng, 768, false, 0);
+        let best = Kernel::best();
+        let got = [
+            l2_sq_halves(&q, &h),
+            dot_halves(&q, &h),
+            cosine_halves(&q, &h),
+        ];
+        if cfg!(all(
+            target_arch = "aarch64",
+            target_endian = "little"
+        )) || std::env::var_os("CI").is_some()
+        {
+            assert!(best.reads_halves(), "{}", best.name());
+        }
+        // SAFETY: only where the kernel reads halves.
+        let want = best.reads_halves().then(|| unsafe {
+            [
+                best.l2_sq_halves_unchecked(&q, &h),
+                best.dot_halves_unchecked(&q, &h),
+                best.cosine_halves_unchecked(&q, &h),
+            ]
+        });
+        match want {
+            Some(want) => assert_eq!(
+                got.map(|x| x.map(f32::to_bits)),
+                want.map(|x| Some(x.to_bits()))
+            ),
+            None => assert_eq!(got, [None; 3]),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the scalar path reads no halves")]
+    fn the_scalar_path_reads_no_halves() {
+        assert!(!Kernel::Scalar.reads_halves());
+        // SAFETY: the scalar path needs no CPU feature.
+        unsafe {
+            Kernel::Scalar.dot_halves_unchecked(&[0.0; 2], &[0; 4])
+        };
     }
 
     /// Every pair of a tile against an f64 oracle, at lengths with

@@ -47,6 +47,10 @@ pg_pinecone's history.
   flight, was two, so that the CPU's two FMA units stay busy. These are the distances of cosine rescoring,
   exact scans and inserts. A distance may differ from before in its last bits, as it does between CPUs. No
   reindex.
+- **A `halfvec` index rescores faster.** A rescored row's exact distance is computed from its halves where
+  they lie in the heap tuple, no longer from a copy converted to `f32` first: at 768-d on an M1, 96 to 52 ns
+  a row (L2), 96 to 44 (inner product) and 116 to 73 (cosine). The NEON, AVX-512 and AVX2 (with F16C)
+  distance paths convert in the loop that sums; the distances are the same to the bit. No reindex.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
