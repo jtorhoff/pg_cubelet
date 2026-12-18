@@ -31,6 +31,7 @@ fn prepare_query_into_on_a_dirty_prep_equals_a_fresh_one() {
     let mut reused = QueryPrep::with_planes(64);
     // as a scan holds it: the tables alone
     let mut bare = QueryPrep::new(64);
+    let mut forms = [false; 2];
 
     for (round, d) in
         [100usize, 768, 65, 100, 1024].into_iter().enumerate()
@@ -81,9 +82,89 @@ fn prepare_query_into_on_a_dirty_prep_equals_a_fresh_one() {
                     bare, fresh_bare,
                     "d = {d}, query {n}, {metric:?}: no planes"
                 );
+                forms[usize::from(bare.centred)] = true;
             }
         }
     }
+    assert_eq!(forms, [true; 2], "both forms were swept");
+}
+
+#[test]
+fn a_prep_with_no_step_zeroes_the_tables_it_held() {
+    let d = 200;
+    let dp = padded_dim(d);
+    let mut rng = Rng::new(16);
+    let rot = Rotation::new(SEED, d);
+    let c = vector(&mut rng, d, 6.0);
+    let q = vector(&mut rng, d, 3.0);
+    let (ptc, ptq) = (rot.apply(&c), rot.apply(&q));
+    let zero = vec![0.0f32; dp];
+    let constant = vec![0.25f32; dp];
+    // a range below 15 / f32::MAX: no finite scale
+    let mut tiny = zero.clone();
+    tiny[5] = 1e-39;
+    let no_step = [
+        ("gnorm = 0", &c, &ptc, &ptc),
+        ("a constant q'", &q, &constant, &zero),
+        ("no finite scale", &q, &tiny, &zero),
+    ];
+
+    for (what, q_flat, ptq_flat, ptc_flat) in no_step {
+        for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
+            for planes in [false, true] {
+                let mut prep = if planes {
+                    QueryPrep::with_planes(dp)
+                } else {
+                    QueryPrep::new(dp)
+                };
+                prepare_query_into(
+                    &mut prep, metric, &q, &ptq, &c, &ptc, SEED, 1,
+                );
+                assert!(prep.s_q > 0 && prep.lut.contains(&15));
+                prepare_query_into(
+                    &mut prep, metric, q_flat, ptq_flat, &c,
+                    ptc_flat, SEED, 2,
+                );
+                let label = format!("{what}, {metric:?}, {planes}");
+                assert!(prep.lut.iter().all(|e| *e == 0), "{label}");
+                assert_eq!(
+                    (prep.s_q, prep.delta),
+                    (0, 0.0),
+                    "{label}"
+                );
+                let words = if planes {
+                    dp / 64
+                } else {
+                    0
+                };
+                for plane in &prep.planes {
+                    assert_eq!(plane, &vec![0u64; words], "{label}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "plane")]
+fn estimate_bits_refuses_a_prep_without_planes() {
+    let d = 64;
+    let mut rng = Rng::new(17);
+    let rot = Rotation::new(SEED, d);
+    let (c, q) = (vector(&mut rng, d, 6.0), vector(&mut rng, d, 3.0));
+    let mut prep = QueryPrep::new(padded_dim(d));
+    prepare_query_into(
+        &mut prep,
+        Metric::L2,
+        &q,
+        &rot.apply(&q),
+        &c,
+        &rot.apply(&c),
+        SEED,
+        0,
+    );
+    let code = encode(&rot, &q, &c);
+    estimate_bits(Kernel::detect(), &prep, &code.bits, code.dot);
 }
 
 #[test]

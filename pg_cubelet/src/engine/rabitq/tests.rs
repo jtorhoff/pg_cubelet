@@ -1158,6 +1158,9 @@ struct GoldenCode {
 /// delta)` of the IP query `golden_vector(d, query_salt)`
 /// (uncentred: it is shorter than its distance to the centre)
 /// and of `c + 0.2 * golden_vector(d, query_salt + 3)` (centred).
+/// `tables` is `(s_q, fnv1a(lut))` of those three preps for list 0,
+/// as a build wrote them (0ad6e55, arm64 and x86_64), not from the
+/// oracle: it pins every level, rounding offsets included.
 struct GoldenCase {
     seed: u64,
     d: usize,
@@ -1167,6 +1170,14 @@ struct GoldenCase {
     l2: [f32; 3],
     ip_uncentred: [f32; 4],
     ip_centred: [f32; 4],
+    tables: [(u32, u64); 3],
+}
+
+/// FNV-1a: a table pinned without listing it.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Derived from the f64 oracle in `testkit` (`oracle_encode`,
@@ -1219,6 +1230,11 @@ const GOLDEN: [GoldenCase; 3] = [
             -0.174_304_47,
             0.022_796_38,
         ],
+        tables: [
+            (1952, 0x1122_20b8_8760_da55),
+            (1762, 0xa8fb_c5ef_f1ce_aff9),
+            (1908, 0x0cdf_c1ca_8300_3859),
+        ],
     },
     GoldenCase {
         seed: 20_260_715,
@@ -1263,6 +1279,11 @@ const GOLDEN: [GoldenCase; 3] = [
             33.799_5,
             -0.200_987_79,
             0.025_486_95,
+        ],
+        tables: [
+            (2055, 0xd630_243b_9edf_c87d),
+            (2041, 0xf545_4616_3e74_d615),
+            (2115, 0x2287_194f_3258_29d1),
         ],
     },
     GoldenCase {
@@ -1324,6 +1345,11 @@ const GOLDEN: [GoldenCase; 3] = [
             260.650_12,
             -0.116_588_44,
             0.014_312_566,
+        ],
+        tables: [
+            (5827, 0xff2f_fec2_3362_895d),
+            (5702, 0x7155_afc0_9e43_4941),
+            (6248, 0x00b8_999d_7b31_765d),
         ],
     },
 ];
@@ -1408,10 +1434,15 @@ fn golden_codes_are_pinned() {
             case.l2[2],
             1e-5,
         );
+        assert_eq!(
+            (l2.s_q, fnv1a(&l2.lut)),
+            case.tables[0],
+            "{label}: L2 tables"
+        );
         for metric in [Metric::Ip, Metric::Cosine] {
-            for (q, centred, pinned) in [
-                (&q, false, case.ip_uncentred),
-                (&q_near, true, case.ip_centred),
+            for (q, centred, pinned, tables) in [
+                (&q, false, case.ip_uncentred, case.tables[1]),
+                (&q_near, true, case.ip_centred, case.tables[2]),
             ] {
                 let prep = prep_for(metric, &rot, q, &c, &ptc, 0);
                 let label = format!(
@@ -1441,6 +1472,11 @@ fn golden_codes_are_pinned() {
                     prep.delta,
                     pinned[3],
                     1e-5,
+                );
+                assert_eq!(
+                    (prep.s_q, fnv1a(&prep.lut)),
+                    tables,
+                    "{label}: tables"
                 );
             }
         }

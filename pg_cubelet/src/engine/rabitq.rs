@@ -35,6 +35,8 @@
 //! blocks of codes stored byte-interleaved, with `pb` stored per
 //! record. [`score_block`] evaluates `est`, the key and the pruning
 //! bound for a whole block with the arithmetic of [`estimate_bits`].
+//! A scan prepares only the tables; the planes are kept for a prep
+//! made [`QueryPrep::with_planes`].
 //! Guards: `gnorm = 0` gives est 0 (keys stay finite); `delta = 0` (a
 //! constant q') keeps the `v_l` term, which is exact for a constant
 //! q'; `dot < 1e-3` gives est 0 and err = +inf (never pruned).
@@ -200,12 +202,14 @@ fn dot_f64(
 }
 
 /// Lanes of [`min_max`]. Their number does not change its result
-/// (but for the sign of a zero); 32 vectorises on aarch64 and on
-/// x86_64 with and without AVX2 (8 does not without, 16 with it).
+/// (but for the sign of a zero). Measured with rustc 1.100: 32
+/// vectorised on aarch64 and on x86_64 with and without AVX2,
+/// neither 8 nor 16 on all three.
 const RANGE_LANES: usize = 32;
 
-/// `v` where it is less, so a NaN `v` is skipped: one instruction
-/// on x86, where `f32::min` takes three.
+/// `v` where it is less, so a NaN `v` is skipped; `l` is never one.
+/// `f32::min` also guards against a NaN `l`, which x86's `minps`
+/// does not do by itself.
 #[inline(always)]
 fn lesser(
     v: f32,
@@ -431,7 +435,8 @@ pub(crate) fn prepare_query_into(
         plane.clear();
         plane.resize(plane_words, 0);
     }
-    // Quantising writes every table; without it they are all 0.
+    // Quantising rewrites every table; when it does not run or
+    // finds no step, they are zeroed.
     prep.lut.resize(dp * 4, 0);
     if !(prep.gnorm > 0.0 && quantise(prep, ptq, ptc, seed, list)) {
         prep.lut.fill(0);
@@ -575,7 +580,8 @@ fn word_levels<const CENTRED: bool>(
 fn level_of(x: f32) -> u8 {
     let t = x.min(QUERY_LEVELS as f32);
 
-    // The cast saturates, which x86 does one float at a time.
+    // x86 has no vector form of the saturating cast; the floor
+    // needs `t >= 0`.
     if cfg!(target_arch = "x86_64") {
         floor_by_rounding(t.max(0.0))
     } else {
@@ -656,7 +662,11 @@ pub(crate) fn estimate_bits(
     bits: &[u64],
     dot: f32,
 ) -> (f32, f32) {
-    debug_assert_eq!(bits.len(), prep.planes[0].len());
+    debug_assert_eq!(
+        bits.len(),
+        prep.planes[0].len(),
+        "estimate_bits: the prep needs its planes (`with_planes`)"
+    );
     if dot.is_nan() || dot < MIN_DOT {
         return (0.0, f32::INFINITY);
     }
