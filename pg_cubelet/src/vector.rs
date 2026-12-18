@@ -10,8 +10,10 @@ use pgrx::prelude::*;
 
 use crate::errors;
 
+mod e3m4;
 mod halves;
 
+pub(crate) use e3m4::{E3M4, e3m4_scale, e3m4s_to_f32, f32_to_e3m4s};
 pub(crate) use halves::{
     FP16, HALVES_CPU_BUILT, HALVES_CPU_NEEDS, f32_to_halves,
     halves_cpu_checked, halves_cpu_path, halves_cpu_rejected,

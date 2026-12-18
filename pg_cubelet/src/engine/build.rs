@@ -57,7 +57,7 @@ use super::{
     rabitq::{self, Code, EncodeScratch},
     rebuild::Rebuild,
     rotation::Rotation,
-    rows::Held,
+    rows::{Fit, Held},
     scan::ASSUMED_TOP_K,
     sorter::{Records, Values},
     source::{
@@ -290,6 +290,10 @@ fn batch_rows(
 thread_local! {
     /// TEST-ONLY: never hold the table's rows (a streamed build).
     pub(crate) static TEST_NEVER_HOLD: Cell<bool> =
+        const { Cell::new(false) };
+    /// TEST-ONLY: hold the k-means sample as the column's own
+    /// values, whatever its rows' spread.
+    pub(crate) static TEST_OWN_SAMPLE: Cell<bool> =
         const { Cell::new(false) };
     /// TEST-ONLY: the count reads this many random blocks, no more.
     pub(crate) static TEST_COUNT_BLOCKS: Cell<Option<u32>> =
@@ -1105,16 +1109,29 @@ fn sample_and_train(
     } else {
         ctx.opts.n_lists
     };
-    let held_as = Held::native(ctx.half);
     let seen = counted.count.live_seen as usize;
-    let want = kmeans::sample_size(
-        seen,
-        n_lists,
-        dim_n,
-        held_as.component_bytes(),
-        ctx.memory,
-    );
+    let fit = Fit::of(ctx.half, seen, n_lists, dim_n, ctx.memory);
     let full = seen.min(MAX_SAMPLE_SIZE);
+    let (places, rng) =
+        kmeans::draw_sample(seen, fit.most(), ctx.seed);
+    let query_rows = if plan.calibrating && plan.drawn.is_none() {
+        let n = calibrate::sample_size(live).min(seen);
+        calibrate::sample_rows(seen, n, ctx.seed)
+    } else {
+        Vec::new()
+    };
+    let mut sampler = Sampler::new(places, query_rows, fit, dim_n);
+    #[cfg(feature = "pg_test")]
+    if TEST_OWN_SAMPLE.with(Cell::get) {
+        sampler = sampler.unprobed();
+    }
+    fill_sampler(ctx, counted, held, &mut sampler, phases);
+    let (sample, found) = sampler.finish();
+    let held_as = sample.held();
+    if held_as == Held::FP8E3M4 {
+        debug1!("pg_cubelet: the k-means sample is held as E3M4");
+    }
+    let want = fit.rows(held_as);
     if want < full {
         report_small_sample(
             want,
@@ -1122,21 +1139,10 @@ fn sample_and_train(
             ctx.memory,
             n_lists,
             dim_n,
-            held_as.component_bytes(),
+            held_as.row_bytes(dim_n),
             ctx.idx,
         );
     }
-    let (places, rng) = kmeans::draw_sample(seen, want, ctx.seed);
-    let query_rows = if plan.calibrating && plan.drawn.is_none() {
-        let n = calibrate::sample_size(live).min(seen);
-        calibrate::sample_rows(seen, n, ctx.seed)
-    } else {
-        Vec::new()
-    };
-    let mut sampler =
-        Sampler::new(places, query_rows, held_as, dim_n);
-    fill_sampler(ctx, counted, held, &mut sampler, phases);
-    let (sample, found) = sampler.finish();
     phases.end("sample");
     if sample.rows() == 0 {
         // A concurrent build's table lost every row.
@@ -1655,13 +1661,13 @@ fn report_small_sample(
     memory: u64,
     n_lists: u32,
     dim: usize,
-    component_bytes: usize,
+    vector_bytes: usize,
     index: Index,
 ) {
     const MB: u64 = 1 << 20;
     let lists = (n_lists as usize).clamp(1, full.max(1));
     let need = kmeans::scratch_bytes(lists, dim)
-        + full as u64 * kmeans::bytes_per_row(dim, component_bytes);
+        + full as u64 * kmeans::bytes_per_row(vector_bytes);
     let hint = small_sample_hint(
         full,
         need,

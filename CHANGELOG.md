@@ -5,6 +5,15 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **A build holds its k-means sample at a byte a component where that rounds its rows little.** It rounds
+  the first 64 sample rows to an 8-bit float (E3M4: 3 exponent and 4 mantissa bits, with a power-of-two
+  scale a row) and, if that moves them by at most 1% of their squared spread about their mean, holds the
+  sample so: about 80 MB for the full 100,000 rows at 768 dimensions, against about 310 MB of `f32`s. A
+  `maintenance_work_mem` too small for the full sample then trains on up to 3.9 times the rows (twice, for
+  a `halfvec` column). Rows it would round away (about a large common offset, or with one dominant
+  component) keep their own values, on fewer rows where those do not fit, as before. Only the sample is
+  rounded: the codes, calibration and the rescore read the table's exact vectors, so only where the
+  centroids land moves. NEON and AVX2 convert the rows. No reindex.
 - **One way to refuse an index of another format, and no `reindex_native_indexes()`.** A later format
   keeps reading and writing every format a release wrote, as btree and GIN do, so an upgrade refuses no
   index. An index of a format or page layout this build does not read (a newer release's after a

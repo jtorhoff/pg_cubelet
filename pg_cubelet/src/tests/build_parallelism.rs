@@ -151,7 +151,8 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
 fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
     install_am_opclasses();
     let table = "am_parbuild_small_mem";
-    stream_table(table, 32, 12_000);
+    // More rows than 1 MB holds even as E3M4.
+    stream_table(table, 32, 20_000);
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = notice").expect("set level");
     Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
