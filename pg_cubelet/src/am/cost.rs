@@ -22,6 +22,9 @@ pub(super) struct PlannedPath<'a> {
     /// The path pushes a key on the filter column.
     pushed_key: bool,
     planner_rows: f64,
+    /// The share of the table's rows the planner expects to pass the
+    /// path's quals, a join clause it pushes included.
+    qualifying_fraction: f64,
     heap_pages: pg_sys::BlockNumber,
     index_pages: f64,
 }
@@ -47,6 +50,12 @@ impl<'a> PlannedPath<'a> {
                 index_oid: (*indexinfo).indexoid,
                 pushed_key,
                 planner_rows: (*rel).tuples,
+                // `cost_index` sets the path's rows first.
+                qualifying_fraction:
+                    crate::engine::cost::qualifying_fraction(
+                        (*rel).tuples,
+                        (*path).path.rows,
+                    ),
                 heap_pages: (*rel).pages,
                 index_pages: (*indexinfo).pages as f64,
             }
@@ -107,8 +116,9 @@ fn indexed_component_bytes(index: pg_sys::Oid) -> u32 {
 }
 
 /// Cost from `engine::cost`'s model: probed pages, scoring and the
-/// rescore's heap fetches (Mackert–Lohman). A flat index is priced
-/// above a seqscan so tiny tables seqscan (`engine::cost`).
+/// rescore's heap fetches (Mackert–Lohman), scaled where a seqscan's
+/// detoasts go unpriced. A flat index is priced above a seqscan so
+/// tiny tables seqscan (`engine::cost`).
 ///
 /// Disabled for `cubelet.am_enabled = off`, a zero-block index and a
 /// path without an order-by operator; `ambeginscan` refuses such a
@@ -129,6 +139,11 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         return Priced::Disabled;
     }
     let meta = metapage::read(index);
+    let null_fraction = crate::pg::null_fraction(
+        index.table_oid(),
+        index.vector_attnum(),
+    )
+    .unwrap_or(0.0);
     let planned =
         (path.pushed_key && meta.has_filter() && !meta.is_flat)
             .then(|| path.key_value())
@@ -150,7 +165,11 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         &meta,
         &plan,
         indexed_component_bytes(path.index_oid),
-        path.heap_pages as f64,
+        &crate::engine::cost::Heap {
+            pages: path.heap_pages as f64,
+            qualifying_fraction: path.qualifying_fraction,
+            null_fraction,
+        },
         path.pages_fetched(plan.rescored_rows()),
     );
     let (startup, total, pages) = crate::engine::cost::estimate(
