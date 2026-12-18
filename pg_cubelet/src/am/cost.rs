@@ -22,6 +22,8 @@ pub(super) struct PlannedPath<'a> {
     /// The path pushes a key on the filter column.
     pushed_key: bool,
     planner_rows: f64,
+    /// Rows the planner expects to pass the query's quals.
+    qualifying_rows: f64,
     heap_pages: pg_sys::BlockNumber,
     index_pages: f64,
 }
@@ -47,6 +49,7 @@ impl<'a> PlannedPath<'a> {
                 index_oid: (*indexinfo).indexoid,
                 pushed_key,
                 planner_rows: (*rel).tuples,
+                qualifying_rows: (*rel).rows,
                 heap_pages: (*rel).pages,
                 index_pages: (*indexinfo).pages as f64,
             }
@@ -62,6 +65,16 @@ impl<'a> PlannedPath<'a> {
         self.pushed_key
             .then(|| unsafe { planned_key_value(self.path) })
             .flatten()
+    }
+
+    /// The share of the table's rows the planner expects to pass the
+    /// query's quals: 1 when it has no row estimate.
+    fn qualifying_fraction(&self) -> f64 {
+        if self.planner_rows > 0.0 {
+            (self.qualifying_rows / self.planner_rows).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
     }
 
     /// Page reads `fetches` random heap fetches cost with caching, as
@@ -107,8 +120,9 @@ fn indexed_component_bytes(index: pg_sys::Oid) -> u32 {
 }
 
 /// Cost from `engine::cost`'s model: probed pages, scoring and the
-/// rescore's heap fetches (Mackert–Lohman). A flat index is priced
-/// above a seqscan so tiny tables seqscan (`engine::cost`).
+/// rescore's heap fetches (Mackert–Lohman), scaled where a seqscan's
+/// detoasts go unpriced. A flat index is priced above a seqscan so
+/// tiny tables seqscan (`engine::cost`).
 ///
 /// Disabled for `cubelet.am_enabled = off`, a zero-block index and a
 /// path without an order-by operator; `ambeginscan` refuses such a
@@ -151,6 +165,7 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         &plan,
         indexed_component_bytes(path.index_oid),
         path.heap_pages as f64,
+        path.qualifying_fraction(),
         path.pages_fetched(plan.rescored_rows()),
     );
     let (startup, total, pages) = crate::engine::cost::estimate(

@@ -114,6 +114,87 @@ fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
     );
 }
 
+/// A seqscan of vectors stored out of line is priced without its
+/// TOAST fetches, one per row: the planner must still pick the lists,
+/// at default settings (#78: it ran the seqscan, 9 times slower at
+/// 1,000 rows). A qual that leaves few rows for the seqscan to
+/// detoast raises the index's estimate. No primary key: the vector
+/// index is then the only index path.
+#[pg_test]
+fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
+    install_am_opclasses();
+    let table = "am_cost_out_of_line";
+    let (n, dim) = (1_000, 768);
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT,
+                embedding VECTOR({dim})
+            )
+        "#
+    ))
+    .expect("create table");
+    let vectors = gaussian_mixture(78, n, dim, 16, SEPARATION_768D);
+    insert_in_chunks(table, "id, embedding", &vectors, |_| {
+        String::new()
+    });
+    Spi::run(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops)"
+    ))
+    .expect("create clustered index");
+    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+    assert!(!index_meta(&format!("{table}_idx")).is_flat);
+    let sizes = format!(
+        r#"
+            SELECT
+                pg_relation_size(oid) / 8192,
+                pg_relation_size(reltoastrelid) / 8192
+            FROM pg_class
+            WHERE
+                oid = '{table}'::REGCLASS
+        "#
+    );
+    let (heap_pages, toast_pages) =
+        Spi::get_two::<i64, i64>(&sizes).expect("relation sizes");
+    let (heap_pages, toast_pages) =
+        (heap_pages.expect("a heap"), toast_pages.expect("TOAST"));
+    assert!(
+        toast_pages > 10 * heap_pages,
+        "premise: the vectors are in TOAST: heap {heap_pages}, \
+         TOAST {toast_pages} pages"
+    );
+
+    // Deliberately NO `SET enable_seqscan = off`.
+    let q = vector_literal(&vectors[7]);
+    let explain = |quals: &str| {
+        explain_lines(&format!(
+            r#"
+                SELECT id
+                FROM {table}
+                {quals}
+                ORDER BY embedding <-> '{q}'::VECTOR
+                LIMIT 10
+            "#
+        ))
+    };
+    let plan = explain("");
+    let text = plan.join("\n");
+    assert!(
+        text.contains(&format!("{table}_idx"))
+            && !text.contains("Seq Scan"),
+        "the planner must pick the lists: {text}"
+    );
+
+    Spi::run("SET enable_seqscan = off").expect("index plans only");
+    let few = explain("WHERE id % 50 = 0");
+    assert!(
+        index_scan_cost(&few).0 > 2.0 * index_scan_cost(&plan).0,
+        "a seqscan that detoasts few rows has less unpriced: \
+         {few:?}"
+    );
+}
+
 /// `(startup, total)` cost of the plan's index scan node
 /// (`EXPLAIN`'s `cost=a..b`).
 fn index_scan_cost(plan: &[String]) -> (f64, f64) {

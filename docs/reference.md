@@ -371,6 +371,13 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   ramped lists; the index selectivity is the estimate. So a mode-L key that matches many rows of wide
   (TOASTed) vectors goes to the sequential scan. A key the planner cannot see, a `$1` in a generic
   plan, keeps the mode-H price. `SET cubelet.am_enabled = off` still steers a query away.
+- **On out-of-line vectors `EXPLAIN` shows a scaled index cost.** The planner prices a seq scan on the
+  heap's own pages: when the vectors are in TOAST (a `vector` past about 500 dimensions, a `halfvec` past
+  1,000, unless `STORAGE PLAIN`), the fetch its sort makes for every row that passes the quals costs
+  nothing. An index cannot raise that estimate, so `amcostestimate` scales a clustered index's own by the
+  share of the seq scan's work the planner prices (its estimate over that plus the unpriced TOAST pages,
+  about 0.05 on an unfiltered 768-d `vector`): the two compare as they would with the fetches priced, but
+  the index's cost is no longer in the units of a table with inline vectors.
 - **A preloaded `.so` changes only with a restart, for every `cubelet.*` call — not just the
   worker, so an upgrade restarts first and runs `ALTER EXTENSION` after.** `shared_preload_libraries =
   'pg_cubelet'` loads the library once per postmaster lifetime, shared by every backend until a real

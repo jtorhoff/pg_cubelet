@@ -16,11 +16,19 @@
 //! - Per-candidate CPU: `pool × (cpu_operator_cost +
 //!   cpu_tuple_cost)`.
 //!
+//! ## Out-of-line vectors
+//! The planner prices a seqscan on the heap's own pages: the detoast
+//! of every row its sort reads is free. An AM cannot raise that
+//! estimate, so the clustered one is scaled by the share of the
+//! seqscan's work the planner prices ([`seqscan_priced_share`]),
+//! which keeps the comparison between the two.
+//!
 //! ## Flat
 //! A flat scan does a seqscan's work plus AM overhead, with no
 //! early-exit advantage, so it costs [`FLAT_OVERHEAD_MULT`] × that
 //! and **seqscan wins on flat tables by design**; tests force the
-//! flat path with `enable_seqscan = off`.
+//! flat path with `enable_seqscan = off`. Both detoast every row, so
+//! the scaling above leaves it as it is.
 //!
 //! Insert cost is not part of `amcostestimate`; see `engine::insert`.
 
@@ -68,6 +76,9 @@ pub(crate) struct CostInputs {
     /// Planner's row estimate for the heap (falls back to the
     /// metapage's `total_vectors` when the planner has none).
     pub(crate) rows: f64,
+    /// Rows that pass the query's quals (the planner's
+    /// `RelOptInfo.rows`): what a seqscan detoasts for its sort.
+    pub(crate) qualifying_rows: f64,
     /// Heap relation size in pages (planner's `RelOptInfo.pages`).
     pub(crate) heap_pages: f64,
     pub(crate) is_flat: bool,
@@ -112,6 +123,50 @@ fn records_per_page(inputs: &CostInputs) -> f64 {
         .max(1) as f64
 }
 
+/// The indexed column's datum: a varlena header and `dim` components.
+fn datum_bytes(inputs: &CostInputs) -> usize {
+    8 + (inputs.component_bytes * inputs.dim) as usize
+}
+
+/// What the planner charges a seqscan of the heap: its pages, and a
+/// tuple and a distance a row.
+fn seqscan_cost(
+    inputs: &CostInputs,
+    costs: &PlannerCosts,
+) -> f64 {
+    inputs.heap_pages * costs.seq_page
+        + inputs.rows * (costs.cpu_operator + costs.cpu_tuple)
+}
+
+/// The share of a seqscan's work that the planner prices: 1 unless
+/// the vectors are stored out of line. The pages of vectors the heap
+/// is too small to hold are TOAST pages: the seqscan reads them for
+/// every qualifying row and the planner counts none, `seq_page_cost`
+/// each here. `index × share < seqscan as priced` exactly when
+/// `index < seqscan with its detoasts`; the sort above the seqscan
+/// is in neither.
+fn seqscan_priced_share(
+    inputs: &CostInputs,
+    costs: &PlannerCosts,
+) -> f64 {
+    let datum_bytes = datum_bytes(inputs);
+    if datum_bytes <= TOASTED_DATUM_BYTES {
+        return 1.0;
+    }
+    let datum_pages =
+        inputs.rows * datum_bytes as f64 / inputs.usable_page_bytes;
+    let toast_pages = (datum_pages - inputs.heap_pages).max(0.0);
+    let qualifying = inputs.qualifying_rows.min(inputs.rows).max(0.0);
+    let unpriced = toast_pages * qualifying / inputs.rows.max(1.0)
+        * costs.seq_page;
+    if unpriced <= 0.0 {
+        return 1.0;
+    }
+    let priced = seqscan_cost(inputs, costs);
+
+    priced / (priced + unpriced)
+}
+
 /// `(startup_cost, total_cost, index_pages)` for a scan (module
 /// docs).
 pub(crate) fn estimate(
@@ -121,15 +176,25 @@ pub(crate) fn estimate(
     if inputs.is_flat {
         // Seqscan-equivalent work × overhead: loses to the seqscan by
         // design.
-        let seq_equivalent = inputs.heap_pages * costs.seq_page
-            + inputs.rows * (costs.cpu_operator + costs.cpu_tuple);
-        let total = FLAT_OVERHEAD_MULT * seq_equivalent;
+        let total = FLAT_OVERHEAD_MULT * seqscan_cost(inputs, costs);
 
         // The whole candidate set is computed before the first tuple
         // returns (top-k over the full heap), so startup ≈ total.
         return (total, total, 0.0);
     }
 
+    let (startup, total, pages) = clustered(inputs, costs);
+    let share = seqscan_priced_share(inputs, costs);
+
+    (startup * share, total * share, pages)
+}
+
+/// [`estimate`] for a clustered index, before the seqscan's unpriced
+/// detoasts scale it.
+fn clustered(
+    inputs: &CostInputs,
+    costs: &PlannerCosts,
+) -> (f64, f64, f64) {
     let n_lists = inputs.n_lists.max(1) as f64;
     let probe_frac = (inputs.nprobe as f64 / n_lists).clamp(0.0, 1.0);
     let probed_tuples = inputs.rows * probe_frac;
@@ -144,9 +209,7 @@ pub(crate) fn estimate(
         (probed_tuples / records_per_page(inputs)).ceil();
 
     let pool = rescore_pool(inputs.pool, inputs.rows);
-    let datum_bytes =
-        8 + (inputs.component_bytes * inputs.dim) as usize;
-    let toast_mult = if datum_bytes > TOASTED_DATUM_BYTES {
+    let toast_mult = if datum_bytes(inputs) > TOASTED_DATUM_BYTES {
         TOAST_FETCH_PAGES
     } else {
         1.0
@@ -232,6 +295,7 @@ pub(crate) fn inputs(
     plan: &Plan,
     component_bytes: u32,
     heap_pages: f64,
+    qualifying_fraction: f64,
     rescore_pages_fetched: f64,
 ) -> CostInputs {
     let Plan {
@@ -240,6 +304,7 @@ pub(crate) fn inputs(
 
     CostInputs {
         rows,
+        qualifying_rows: rows * qualifying_fraction,
         heap_pages,
         is_flat: meta.is_flat,
         dim: meta.dim,
@@ -310,6 +375,7 @@ mod tests {
         let costs = default_costs();
         let inputs = CostInputs {
             rows: 50_000.0,
+            qualifying_rows: 50_000.0,
             heap_pages: 620.0,
             is_flat: false,
             dim: 16,
@@ -341,6 +407,7 @@ mod tests {
         let costs = default_costs();
         let inputs = CostInputs {
             rows: 500.0,
+            qualifying_rows: 500.0,
             heap_pages: 7.0,
             is_flat: true,
             dim: 16,
@@ -371,6 +438,7 @@ mod tests {
         let costs = default_costs();
         let mk = |dim: u32, component_bytes: u32| CostInputs {
             rows: 100_000.0,
+            qualifying_rows: 100_000.0,
             heap_pages: 5_000.0,
             is_flat: false,
             dim,
@@ -383,7 +451,9 @@ mod tests {
             rescore_pages_fetched: 900.0,
             usable_page_bytes: 8168.0,
         };
-        let cost = |dim, bytes| estimate(&mk(dim, bytes), &costs).1;
+        // Before the seqscan's share scales it: one heap size for
+        // every width here.
+        let cost = |dim, bytes| clustered(&mk(dim, bytes), &costs).1;
         let (narrow, wide) = (cost(128, 4), cost(768, 4));
         assert!(
             wide > narrow,
@@ -405,6 +475,7 @@ mod tests {
 
         CostInputs {
             rows: 1_000_000.0,
+            qualifying_rows: 1_000_000.0,
             heap_pages: 7_600.0,
             is_flat: false,
             dim: 768,
@@ -455,6 +526,7 @@ mod tests {
         };
         let keyed = CostInputs {
             has_filter: true,
+            qualifying_rows: 10_000.0,
             rescore_pages_fetched: fetched(10_000.0),
             ..million_by_768(1000, 10_000)
         };
@@ -479,6 +551,127 @@ mod tests {
         };
         assert!(at(26, 300) < at(52, 300));
         assert!(at(26, 300) < at(26, 600));
+    }
+
+    /// A 768-d `vector` table as the planner sees it (measured for
+    /// #78): the vectors in TOAST, 135 rows a heap page, pool 100.
+    fn out_of_line_768(
+        rows: f64,
+        heap_pages: f64,
+        n_lists: u32,
+        nprobe: u32,
+    ) -> CostInputs {
+        // Mackert–Lohman for 100 fetches while the heap fits the
+        // cache.
+        let fetched = (2.0 * heap_pages * 100.0
+            / (2.0 * heap_pages + 100.0))
+            .min(heap_pages);
+
+        CostInputs {
+            rows,
+            qualifying_rows: rows,
+            heap_pages,
+            is_flat: false,
+            dim: 768,
+            component_bytes: 4,
+            code_bits: 1024,
+            has_filter: false,
+            n_lists,
+            nprobe,
+            pool: 100,
+            rescore_pages_fetched: fetched,
+            usable_page_bytes: 8168.0,
+        }
+    }
+
+    /// The planner priced these seqscans, which detoast every row,
+    /// under the lists that answer 9 to 100 times faster (#78).
+    #[test]
+    fn a_clustered_index_beats_the_seqscan_of_out_of_line_vectors() {
+        let costs = default_costs();
+        for (rows, heap_pages, n_lists, nprobe) in [
+            (1_000.0, 8.0, 32, 16),
+            (10_000.0, 74.0, 100, 8),
+            (20_000.0, 148.0, 142, 8),
+        ] {
+            let inputs =
+                out_of_line_768(rows, heap_pages, n_lists, nprobe);
+            let seq = seqscan_equivalent(rows, heap_pages, &costs);
+            let unscaled = clustered(&inputs, &costs).1;
+            assert!(
+                unscaled > seq,
+                "premise at {rows} rows: the seqscan is priced \
+                 under the index's own work: \
+                 index={unscaled:.0} seq={seq:.0}"
+            );
+            let total = estimate(&inputs, &costs).1;
+            assert!(
+                total < seq,
+                "{rows} rows: index={total:.0} seq={seq:.0}"
+            );
+        }
+    }
+
+    /// Only TOAST pages are unpriced: the same vectors inline
+    /// (`STORAGE PLAIN`, two to a heap page) and a `halfvec` of the
+    /// same dimension keep the model's own price.
+    #[test]
+    fn inline_vectors_keep_their_price() {
+        let costs = default_costs();
+        let plain = out_of_line_768(10_000.0, 5_000.0, 100, 8);
+        assert_eq!(
+            estimate(&plain, &costs),
+            clustered(&plain, &costs)
+        );
+        let halves = CostInputs {
+            component_bytes: 2,
+            ..out_of_line_768(10_000.0, 74.0, 100, 8)
+        };
+        assert_eq!(
+            estimate(&halves, &costs),
+            clustered(&halves, &costs)
+        );
+    }
+
+    /// A seqscan detoasts only the rows that pass the quals: the
+    /// fewer they are, the less of its work is unpriced, down to
+    /// none.
+    #[test]
+    fn a_filter_leaves_fewer_detoasts_unpriced() {
+        let costs = default_costs();
+        let qualifying = |qualifying_rows| {
+            let inputs = CostInputs {
+                qualifying_rows,
+                ..out_of_line_768(20_000.0, 148.0, 142, 8)
+            };
+
+            estimate(&inputs, &costs).1
+        };
+        let unscaled = clustered(
+            &out_of_line_768(20_000.0, 148.0, 142, 8),
+            &costs,
+        )
+        .1;
+        assert!(qualifying(20_000.0) < qualifying(200.0));
+        assert!(qualifying(200.0) < unscaled);
+        assert_eq!(qualifying(0.0), unscaled);
+        // More rows than the table has count as all of them.
+        assert_eq!(qualifying(1e9), qualifying(20_000.0));
+    }
+
+    /// A flat scan detoasts what the seqscan does: its price stays
+    /// twice the seqscan's as priced.
+    #[test]
+    fn a_flat_index_of_out_of_line_vectors_keeps_its_price() {
+        let costs = default_costs();
+        let flat = CostInputs {
+            is_flat: true,
+            ..out_of_line_768(500.0, 4.0, 0, 0)
+        };
+        assert_eq!(
+            estimate(&flat, &costs).1,
+            2.0 * (4.0 + 500.0 * 0.0125)
+        );
     }
 
     #[test]
