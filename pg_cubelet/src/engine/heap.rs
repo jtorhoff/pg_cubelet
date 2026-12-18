@@ -14,6 +14,8 @@
 //! without rebuilding it.
 
 use std::marker::PhantomData;
+#[cfg(feature = "pg_test")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgrx::pg_sys;
 
@@ -123,6 +125,12 @@ pub(crate) struct Fetch<'scan> {
     _local: PhantomData<*const ()>,
 }
 
+/// Test-only: the rows whose key [`Fetch::exact_key`] read from
+/// their halves in place, in this backend. The copy gives the same
+/// bits, so no answer tells the two apart.
+#[cfg(feature = "pg_test")]
+pub(crate) static TEST_HALVES_READ: AtomicU64 = AtomicU64::new(0);
+
 impl Fetch<'_> {
     /// The exact key ([`exact_key`]) of `query` and the vector
     /// column (`attnum`) of the row at `tid`, its version visible to
@@ -183,15 +191,19 @@ impl Fetch<'_> {
                         )
                     });
                     }
-                    components
-                        .halves()
-                        .and_then(|halves| {
+                    let in_place =
+                        components.halves().and_then(|halves| {
                             exact_key_halves(metric, query, halves)
-                        })
-                        .unwrap_or_else(|| {
-                            components.copy_to(scratch);
-                            exact_key(metric, query, scratch)
-                        })
+                        });
+                    #[cfg(feature = "pg_test")]
+                    TEST_HALVES_READ.fetch_add(
+                        u64::from(in_place.is_some()),
+                        Ordering::Relaxed,
+                    );
+                    in_place.unwrap_or_else(|| {
+                        components.copy_to(scratch);
+                        exact_key(metric, query, scratch)
+                    })
                 },
             )
             .unwrap_or_else(|malformed| {

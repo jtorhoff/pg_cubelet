@@ -213,12 +213,22 @@ fn a_halfvec_index_answers_as_a_vector_index_on_its_values() {
 /// (`distance`'s `*_halves`): at a dimension that leaves every
 /// kernel a tail, a clustered halfvec index still answers a
 /// filtered query as a vector index on the same values, in mode H
-/// and in mode L (each has its rescore), for each metric.
+/// and in mode L (each has its rescore), for each metric. The
+/// copy gives the same answers, so the rows read in place are
+/// counted.
 #[pg_test]
 fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
     install_am_opclasses();
     let table = "halfvec_tail";
     halfvec_table(table, 37, 2_000);
+    let halves_read = || {
+        crate::engine::heap::TEST_HALVES_READ
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    // Whether a halfvec row is read in place here: on CI it is
+    // (`vector`'s and `distance`'s tests).
+    let in_place = crate::vector::halves_cpu_path().is_some()
+        && crate::engine::distance::Kernel::best().reads_halves();
     let nearest = |column: &str, op: &str, of: i64| {
         let query = Spi::get_one::<String>(&format!(
             r#"
@@ -259,6 +269,7 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                     "SET cubelet.force_scan_mode = '{mode}'"
                 ))
                 .expect("force the mode");
+                let before = halves_read();
                 let ids: Vec<Vec<i64>> = on_path(false, || {
                     let plan =
                         explain_lines(&nearest(column, op, 97))
@@ -281,6 +292,14 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                     ids.iter().all(|ids| ids.len() == 10),
                     "{ids:?}"
                 );
+                // Every row returned was rescored: a halfvec's
+                // from its halves in place, a vector's never.
+                let read = halves_read() - before;
+                if ty == "halfvec" && in_place {
+                    assert!(read >= 200, "{read} read in place");
+                } else {
+                    assert_eq!(read, 0);
+                }
                 Spi::run("RESET cubelet.force_scan_mode")
                     .expect("reset the mode");
                 Spi::run(&format!("DROP INDEX {table}_idx"))
