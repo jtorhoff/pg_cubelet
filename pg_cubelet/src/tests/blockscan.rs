@@ -1609,7 +1609,8 @@ fn native_block_scan_matches_the_record_major_reference() {
                 Kernel::detect(),
                 &rotation,
                 q,
-            );
+            )
+            .with_planes();
             let mut cands: Vec<(f32, (u32, u16))> = Vec::new();
             for &(list, _) in ranked.iter().take(nprobe) {
                 scorer.prepare(

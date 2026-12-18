@@ -520,8 +520,8 @@ fn prep_rows(
         padded_dim(d)
     );
     println!(
-        "| form | `prepare_query_into` (planes reused) | \
-         `prepare_query` (allocates the planes) |"
+        "| form | `prepare_query_into` (a scan's: tables only) | \
+         `prepare_query` (allocates, planes too) |"
     );
     println!("|---|---|---|");
     let forms: [(&str, Metric, &[f32]); 3] = [
