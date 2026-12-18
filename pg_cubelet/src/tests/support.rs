@@ -873,8 +873,8 @@ fn scan_stats() -> ScanStats {
     })
 }
 
-/// Builds a flat pg_cubelet index on `table` with `n_build` rows
-/// (below the default `small_n_threshold`), then `INSERT`s `n_extra`
+/// Builds a pg_cubelet index on `table` with `n_build` rows (flat
+/// below the default `small_n_threshold`), then `INSERT`s `n_extra`
 /// more (exercising `insert_row`'s counter bump). Returns every
 /// vector in id order.
 fn build_index_with_drift(

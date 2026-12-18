@@ -61,6 +61,16 @@ pg_pinecone's history.
   reindex. A heap row whose vector has another dimension than the index (the column's declared dimension
   keeps one out) is now SQLSTATE 22000 naming its ctid, as in a rescore: the flat scan scored it on the
   components it has.
+- **`small_n_threshold` defaults to 1,000 rows**, down from 10,000. A table of 1,000 rows or more now builds
+  lists (at its next `CREATE INDEX` or `REINDEX`) where it built a flat index, which scores every row: its
+  answers are calibrated to `target_recall`, no longer exact. `WITH (small_n_threshold = 10000)` keeps the
+  flat index. On an inline 768-d `halfvec` the planner picks the lists from 3,000 rows, where it ran a seq
+  scan (a flat index is priced to lose to one): ms a query on an M1 (Postgres in Docker, one client, default
+  planner settings) 1.12 to 0.15 at 3,000 rows and 3.65 to 0.16 at 9,999, recall@10 1.000 on a synthetic
+  mixture. A table whose vectors are stored out of line (a `vector` past about 500 dimensions) is slower by
+  default: the planner picked its flat index and passes over the lists for a seq scan, 1.5 to 2.6 ms at 1,000
+  rows and 16 to 27 at 9,999, though the lists answer in 0.3 to 0.4 ms (a seq scan is priced without its TOAST
+  fetches). A flat index that grows warns to `REINDEX` from 2,000 rows.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
