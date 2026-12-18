@@ -112,6 +112,20 @@ fn halfvec_table(
     .expect("create table");
 }
 
+/// The rows read from their halves in place so far, in this
+/// backend (`heap::TEST_HALVES_READ`).
+fn halves_read() -> u64 {
+    crate::engine::heap::TEST_HALVES_READ
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a halfvec row is read in place here: on CI it is
+/// (`vector`'s and `distance`'s tests).
+fn reads_in_place() -> bool {
+    crate::vector::halves_cpu_path().is_some()
+        && crate::engine::distance::Kernel::best().reads_halves()
+}
+
 /// A halfvec component reads as pgvector's own cast to `vector`
 /// reads it: the cast is the oracle, subnormals and the largest
 /// half included.
@@ -221,14 +235,6 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
     install_am_opclasses();
     let table = "halfvec_tail";
     halfvec_table(table, 37, 2_000);
-    let halves_read = || {
-        crate::engine::heap::TEST_HALVES_READ
-            .load(std::sync::atomic::Ordering::Relaxed)
-    };
-    // Whether a halfvec row is read in place here: on CI it is
-    // (`vector`'s and `distance`'s tests).
-    let in_place = crate::vector::halves_cpu_path().is_some()
-        && crate::engine::distance::Kernel::best().reads_halves();
     let nearest = |column: &str, op: &str, of: i64| {
         let query = Spi::get_one::<String>(&format!(
             r#"
@@ -295,7 +301,7 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                 // Every row returned was rescored: a halfvec's
                 // from its halves in place, a vector's never.
                 let read = halves_read() - before;
-                if ty == "halfvec" && in_place {
+                if ty == "halfvec" && reads_in_place() {
                     assert!(read >= 200, "{read} read in place");
                 } else {
                     assert_eq!(read, 0);
@@ -313,6 +319,68 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                 "{metric}, mode {mode}"
             );
         }
+    }
+}
+
+/// A flat index's exact scan reads a halfvec row's halves where
+/// they lie, as the rescore does: at a dimension that leaves every
+/// kernel a tail, a flat halfvec index answers as a flat vector
+/// index on the same values, for each metric, and as pgvector's
+/// seqscan but for a tie at the cut. The copy gives the same
+/// answers, so the rows read in place are counted: every row, for
+/// every query.
+#[pg_test]
+fn a_flat_halfvec_scan_reads_a_dimension_with_a_tail() {
+    install_am_opclasses();
+    let table = "halfvec_flat_tail";
+    let (rows, queries) = (500, 20);
+    halfvec_table(table, 37, rows);
+
+    for (metric, op) in
+        [("l2", "<->"), ("cosine", "<=>"), ("ip", "<#>")]
+    {
+        let answers = |column: &str, ty: &str| {
+            // Below the default threshold: flat.
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 ({column} {ty}_{metric}_ops)"
+            ))
+            .expect("create index");
+            let before = halves_read();
+            let ids: Vec<Vec<i64>> = (1..=queries as i64)
+                .map(|q| {
+                    nearest_by(table, column, op, q * 23, 10, false)
+                })
+                .collect();
+            assert_eq!(last_scan_mode(), "flat");
+            // A flat scan scores every row: a halfvec's from its
+            // halves in place, a vector's never.
+            let read = halves_read() - before;
+            if ty == "halfvec" && reads_in_place() {
+                assert_eq!(read, (rows * queries) as u64);
+            } else {
+                assert_eq!(read, 0);
+            }
+            Spi::run(&format!("DROP INDEX {table}_idx"))
+                .expect("drop index");
+
+            ids
+        };
+        let half = answers("h", "halfvec");
+        assert_eq!(half, answers("embedding", "vector"), "{metric}");
+        let hits: usize = (1..=queries as i64)
+            .zip(&half)
+            .map(|(q, got)| {
+                let exact =
+                    nearest_by(table, "h", op, q * 23, 10, true);
+                got.iter().filter(|id| exact.contains(id)).count()
+            })
+            .sum();
+        assert!(
+            hits >= 10 * queries - 2,
+            "{metric}: recall@10 {hits} of {}",
+            10 * queries
+        );
     }
 }
 

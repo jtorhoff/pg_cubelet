@@ -320,7 +320,8 @@ pub(crate) fn amgettuple(
             None => Vec::new(),
             Some(query) => {
                 // Every scan path uses the distance kernel (flat and
-                // mode L through `exact_distance`), not only IVF's.
+                // mode L through `heap`'s `exact_key`s), not only
+                // IVF's.
                 report_rejected_paths();
                 let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
