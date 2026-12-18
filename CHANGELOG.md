@@ -43,10 +43,11 @@ pg_pinecone's history.
   vector code on x86_64 as they did on arm64, and the bit planes no scan reads are no longer packed. The same
   tables as before. No reindex.
 - **Exact distances keep more sums in flight on the AVX2 path** (x86_64 without AVX-512, or with it but
-  without VPOPCNTDQ): eight for L2 and inner product, was four, and four of each of cosine's three, was two.
-  An FMA takes 5 cycles on Zen 2 and Haswell, where four sums left each 8-float chunk waiting on the one
-  before. These are the distances of rescoring, exact scans, inserts and the L2 and inner-product ranking of
-  lists. A distance may differ from before in its last bits, as it does between CPUs. No reindex.
+  without VPOPCNTDQ): four of each of cosine's three, was two, and eight for L2 and inner product, was four.
+  A cosine distance at 768-d takes 72 ns on an EPYC 7763 (Zen 3), was 83. L2 and inner product measure the
+  same as before there (50 and 49 ns): their eight sums are for a 5-cycle FMA (Zen 2, Haswell), not measured.
+  These are the distances of rescoring, exact scans, inserts and the L2 and inner-product ranking of lists. A
+  distance may differ from before in its last bits, as it does between CPUs. No reindex.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
