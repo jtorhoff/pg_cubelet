@@ -913,8 +913,9 @@ fn a_flat_index_lists_and_sweeps_its_rows() {
     }
 }
 
-/// Past twice `small_n_threshold` an insert into a flat index warns
-/// to REINDEX, once a multiple, on the list's path too.
+/// At twice `small_n_threshold` an insert into a flat index warns
+/// to REINDEX, and at each doubling (20 and 40 rows here, not 30),
+/// on the list's path too.
 #[pg_test]
 fn a_growing_flat_index_warns_to_reindex() {
     install_am_opclasses();
@@ -927,7 +928,7 @@ fn a_growing_flat_index_warns_to_reindex() {
     let (_, warnings) = capture_level(pg_sys::WARNING, || {
         Spi::run(
             "INSERT INTO flat_grow SELECT g, array_fill(g::REAL, \
-             ARRAY[8])::VECTOR(8) FROM generate_series(1, 25) g",
+             ARRAY[8])::VECTOR(8) FROM generate_series(1, 45) g",
         )
         .expect("insert");
     });
@@ -935,7 +936,7 @@ fn a_growing_flat_index_warns_to_reindex() {
         .iter()
         .filter(|m| m.contains("bootstrapped as a flat"))
         .count();
-    assert_eq!(flat, 1, "{warnings:?}");
+    assert_eq!(flat, 2, "{warnings:?}");
 }
 
 /// The reset image of an unlogged index has no list: an insert is

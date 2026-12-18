@@ -50,11 +50,11 @@
 //! row's TID (`build`'s module docs), so an insert appends as a
 //! clustered one does. The reset image of an unlogged index
 //! (`am::ambuildempty`) has no list: there an insert is only the
-//! counter bump. Past 2x `small_n_threshold` either kind
-//! WARNs to REINDEX ([`should_warn_flat_growth`]) instead of building
-//! inside the user's `INSERT` (seconds of k-means, unasked-for
-//! locks). A flat scan stays exact at any size; ignoring the warning
-//! costs latency, never recall.
+//! counter bump. At 2x `small_n_threshold` and each further doubling
+//! either kind WARNs to REINDEX ([`should_warn_flat_growth`]) instead
+//! of building inside the user's `INSERT` (seconds of k-means,
+//! unasked-for locks). A flat scan stays exact at any size; ignoring
+//! the warning costs latency, never recall.
 
 #![forbid(unsafe_code)]
 
@@ -264,8 +264,9 @@ fn warn_flat_growth(
 }
 
 /// Whether the flat warning fires: at 2x `small_n_threshold` rows and
-/// each further multiple. The counter is serialized under the
-/// metapage lock, so each multiple warns once.
+/// each further doubling, so a bulk load warns a handful of times.
+/// The counter is serialized under the metapage lock, so each warns
+/// once.
 fn should_warn_flat_growth(
     effective_total: u64,
     small_n_threshold: u32,
@@ -275,6 +276,7 @@ fn should_warn_flat_growth(
     threshold > 0
         && effective_total >= 2 * threshold
         && effective_total.is_multiple_of(threshold)
+        && (effective_total / threshold).is_power_of_two()
 }
 
 /// Walks `head`'s chain to its tail and appends one record: in place
@@ -489,18 +491,19 @@ mod tests {
     }
 
     #[test]
-    fn flat_growth_warning_fires_at_2x_then_every_threshold_multiple()
-    {
+    fn flat_growth_warning_fires_at_2x_then_each_doubling() {
         let t = 100;
         // Below 2x: never.
         assert!(!should_warn_flat_growth(100, t));
         assert!(!should_warn_flat_growth(199, t));
-        // At 2x and each later multiple: exactly at the multiple.
+        // At 2x and each doubling: exactly there.
         assert!(should_warn_flat_growth(200, t));
         assert!(!should_warn_flat_growth(201, t));
-        assert!(!should_warn_flat_growth(299, t));
-        assert!(should_warn_flat_growth(300, t));
-        assert!(should_warn_flat_growth(1000, t));
+        assert!(!should_warn_flat_growth(300, t));
+        assert!(should_warn_flat_growth(400, t));
+        assert!(!should_warn_flat_growth(450, t));
+        assert!(!should_warn_flat_growth(1000, t));
+        assert!(should_warn_flat_growth(1600, t));
         // A zero threshold (reloption min) never warns.
         assert!(!should_warn_flat_growth(1000, 0));
     }

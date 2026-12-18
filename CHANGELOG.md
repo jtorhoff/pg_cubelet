@@ -69,9 +69,12 @@ pg_pinecone's history.
   rows and 3.65 to 0.16 at 9,999, recall@10 1.000 on a synthetic mixture. A table whose vectors are stored out
   of line (a `vector` past about 500 dimensions) is slower by default: the planner picked its flat index, and
   now passes over the lists for a seq scan, 1.5 to 2.6 ms at 1,000 rows and 16 to 27 at 9,999, though the
-  lists answer in 0.3 to 0.4 ms (a seq scan is priced without its TOAST fetches). A flat index built under the
-  new default warns to `REINDEX` from 2,000 rows, and at each further 1,000; one built before keeps its
-  threshold until rebuilt.
+  lists answer in 0.3 to 0.4 ms (a seq scan is priced without its TOAST fetches).
+- **A growing flat index warns at each doubling.** A flat index that inserts grow past its `small_n_threshold`
+  warns to `REINDEX` at twice the threshold, and now at each doubling after (2,000, 4,000, 8,000 rows under the
+  new default), no longer at every multiple: an index made on an empty table warned 99 times through a load of
+  a million rows, and would 999 times under the new default, where it now warns 9. An index built before the
+  new default keeps its threshold until rebuilt.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
