@@ -194,13 +194,15 @@ pub(crate) fn kernel_for_scan() -> Kernel {
 /// Logs once per backend any SIMD path that failed its check
 /// against the scalar one (none on healthy hardware). Index scans,
 /// IVF builds (calibration) and inserts call it, and builds and
-/// inserts again once done. The f16 conversion checks itself when
-/// first used and is not checked here: most backends never convert,
-/// and one that did is reported by the next call.
+/// inserts again once done. The f16 and E3M4 conversions check
+/// themselves when first used and are not checked here: most
+/// backends never convert, and one that did is reported by the next
+/// call.
 /// Main thread only (`pgrx::log!`).
 pub(crate) fn report_rejected_paths() {
     static KERNELS: AtomicBool = AtomicBool::new(false);
     static F16: AtomicBool = AtomicBool::new(false);
+    static E3M4: AtomicBool = AtomicBool::new(false);
     let mut rejected = Vec::new();
     // Plain loads on the insert path once all are reported.
     if !KERNELS.load(Ordering::Relaxed) {
@@ -220,6 +222,11 @@ pub(crate) fn report_rejected_paths() {
         conversion_to_report(&F16, crate::vector::halves_cpu_checked)
     {
         rejected.push(("f16 conversion", name));
+    }
+    if let Some(name) =
+        conversion_to_report(&E3M4, crate::vector::e3m4_cpu_checked)
+    {
+        rejected.push(("E3M4 conversion", name));
     }
 
     for line in rejection_lines(&rejected) {

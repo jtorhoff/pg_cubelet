@@ -280,7 +280,8 @@ preemptively — REINDEX past the threshold is the only rebuild path.
 
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `maintenance_work_mem`,
 capped at 4 GB ([reference](reference.md)), except that k-means keeps at least 10 sample rows a list
-(about 350 MB for 100M rows at 768 dimensions, however small the setting): it encodes the rows into
+(about 140 MB for 100M rows at 768 dimensions, 350 MB if its rows keep their own values, however small
+the setting): it encodes the rows into
 Postgres's external sort, which writes runs to temporary files past that. Give `temp_tablespaces`
 room for about 126 bytes a row at 768 dimensions (21 more with a filter column), and
 `temp_file_limit` too if set. Below about 80 MB at 768 dimensions (the full k-means sample, 100,000

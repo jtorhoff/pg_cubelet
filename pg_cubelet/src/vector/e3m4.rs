@@ -1,12 +1,13 @@
 //! An 8-bit float, E3M4: 1 sign bit, 3 exponent bits biased by 3
-//! and 4 mantissa bits, laid out as the E4M3 of Micikevicius et
-//! al., "FP8 Formats for Deep Learning" (arXiv:2209.05433), with a
-//! bit moved from the exponent to the mantissa. Exponent 0 is zero
-//! or subnormal; there is no infinity, and `S.111.1111` is NaN, so
-//! magnitudes run from 2^-6 to 30. To and from `f32`, times a factor
-//! on the way: one at a time, and a row at a time by NEON or AVX2
-//! ([`cpu`]), bit for bit the same. No pgrx, so
-//! `bench/vector/kernels` can include this file.
+//! and 4 mantissa bits. This crate's own format, laid out as the
+//! E4M3 of Micikevicius et al., "FP8 Formats for Deep Learning"
+//! (arXiv:2209.05433), with a bit moved from the exponent to the
+//! mantissa. Exponent 0 is zero or subnormal; there is no infinity,
+//! and `S.111.1111` is NaN, so magnitudes run from 2^-6 to 30. To
+//! and from `f32`, times a factor on the way: one at a time, and a
+//! row at a time by NEON or AVX2 ([`cpu`]), bit for bit the same.
+//! Clean-room from the paper: no code from any implementation. No
+//! pgrx, so `bench/vector/kernels` can include this file.
 
 use std::sync::OnceLock;
 
@@ -51,8 +52,11 @@ const NAN: u8 = 0x7f;
 /// times it ([`f32_to_e3m4s`]) and read times its inverse
 /// ([`e3m4s_to_f32`]), so a row of any scale keeps 4 mantissa bits
 /// down to 2^-5 of its largest component, and steps of at most 2^-9
-/// of it below. At most 2^126, so the inverse is a normal `f32`; 1
-/// for a row of zeros, or one with an infinity or a NaN.
+/// of it below. At most 2^126, so the inverse is a normal `f32`, and
+/// at least 2^-123: the largest `f32`s are scaled into [16, 32),
+/// where codes stop at 30, as in [8, 16) one that rounds up to 16
+/// would read back as infinity (2^128). 1 for a row of zeros, or one
+/// with an infinity or a NaN.
 pub(crate) fn e3m4_scale(xs: &[f32]) -> f32 {
     // Magnitudes order as their bits do.
     let top = xs
@@ -66,7 +70,7 @@ pub(crate) fn e3m4_scale(xs: &[f32]) -> f32 {
     }
 
     // 2^(3 - (exp - 127)), its exponent biased by 127.
-    f32::from_bits((257 - exp).min(253) << 23)
+    f32::from_bits((257 - exp).clamp(4, 253) << 23)
 }
 
 /// `held`'s values times `by` into `out`, which holds as many: eight
@@ -118,6 +122,33 @@ pub(crate) fn f32_to_e3m4s(
         *b = f32_to_e3m4(x * by);
     }
 }
+
+/// The CPU's conversion of E3M4 this build uses, if any.
+pub(crate) fn e3m4_cpu_path() -> Option<&'static str> {
+    cpu::path().filter(|_| cpu_serves())
+}
+
+/// The CPU's conversion if it failed its check against the scalar
+/// code and is not used (never on healthy hardware).
+pub(crate) fn e3m4_cpu_rejected() -> Option<&'static str> {
+    cpu::path().filter(|_| !cpu_serves())
+}
+
+/// `None` until the check has run in this process (a conversion,
+/// [`e3m4_cpu_path`] or [`e3m4_cpu_rejected`] runs it); then the
+/// latter's answer. It never runs the check itself.
+pub(crate) fn e3m4_cpu_checked() -> Option<Option<&'static str>> {
+    SERVES.get().map(|&serves| cpu::path().filter(|_| !serves))
+}
+
+/// Whether this build has a CPU conversion for this CPU family (the
+/// CPU may still lack its features).
+pub(crate) const E3M4_CPU_BUILT: bool = cpu::BUILT;
+
+/// The x86_64 features the CPU's conversion needs, for
+/// `cubelet.doctor()` to name; its tests hold them in step with
+/// [`cpu`]'s check.
+pub(crate) const E3M4_CPU_NEEDS: &[&str] = &["avx2"];
 
 /// [`cpu_serves`], once resolved.
 static SERVES: OnceLock<bool> = OnceLock::new();
@@ -209,6 +240,8 @@ mod cpu {
     use std::arch::aarch64::*;
 
     use super::{MAX, NAN};
+
+    pub(super) const BUILT: bool = true;
 
     pub(super) fn path() -> Option<&'static str> {
         Some("NEON")
@@ -347,6 +380,8 @@ mod cpu {
     use std::arch::x86_64::*;
 
     use super::{MAX, NAN};
+
+    pub(super) const BUILT: bool = true;
 
     fn avx2() -> bool {
         is_x86_feature_detected!("avx2")
@@ -520,6 +555,8 @@ mod cpu {
     target_arch = "x86_64"
 )))]
 mod cpu {
+    pub(super) const BUILT: bool = false;
+
     pub(super) fn path() -> Option<&'static str> {
         None
     }
@@ -745,9 +782,14 @@ mod tests {
             assert!((8.0..16.0).contains(&scaled), "{top}");
             assert!(by.recip().is_normal(), "{top}");
         }
-        // The largest `f32` and a subnormal one: the inverse stays
-        // normal.
-        assert_eq!(e3m4_scale(&[f32::MAX]), 2f32.powi(-124));
+        // The largest `f32`s, a binade up, and a subnormal one: the
+        // inverse stays normal.
+        assert_eq!(e3m4_scale(&[f32::MAX]), 2f32.powi(-123));
+        assert_eq!(e3m4_scale(&[2f32.powi(127)]), 2f32.powi(-123));
+        assert_eq!(
+            e3m4_scale(&[1.9 * 2f32.powi(126)]),
+            2f32.powi(-123)
+        );
         assert_eq!(
             e3m4_scale(&[f32::MIN_POSITIVE / 2.0]),
             2f32.powi(126)
@@ -787,12 +829,42 @@ mod tests {
         }
     }
 
+    /// The largest `f32`s come back finite: a code rounded up to
+    /// the next power of two would read back as infinity.
+    #[test]
+    fn the_largest_f32s_come_back_finite() {
+        let tie = 1.96875 * 2f32.powi(127);
+        for top in [
+            f32::MAX,
+            tie,
+            f32::from_bits(tie.to_bits() - 1),
+            2f32.powi(127),
+            f32::from_bits(2f32.powi(127).to_bits() - 1),
+        ] {
+            let xs =
+                [top, -top, top / 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5];
+            let by = e3m4_scale(&xs);
+            let mut held = [E3M4::default(); 9];
+            f32_to_e3m4s(&xs, by, &mut held);
+            let mut back = [0f32; 9];
+            e3m4s_to_f32(&held, by.recip(), &mut back);
+            assert!(back.iter().all(|x| x.is_finite()), "{top:e}");
+            // Within E3M4's half step, or the 30 a code stops at.
+            let off = (f64::from(back[0]) - f64::from(top)).abs();
+            assert!(off <= f64::from(top) / 15.0, "{top:e}");
+            assert_eq!(back[1], -back[0], "{top:e}");
+        }
+    }
+
     /// Where the CPU has the path, it passes its first-use check
-    /// and serves.
+    /// and serves; the doctor's accessors say so.
     #[test]
     fn the_cpu_path_passes_its_check() {
         assert!(cpu_agrees_with_scalar() || cpu::path().is_none());
         assert_eq!(cpu_serves(), cpu::path().is_some());
+        assert_eq!(e3m4_cpu_path(), cpu::path());
+        assert_eq!(e3m4_cpu_rejected(), None);
+        assert_eq!(e3m4_cpu_checked(), Some(None));
     }
 
     /// On CI the CPU path must run, so the tests compare it, not

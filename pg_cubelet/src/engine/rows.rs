@@ -1,7 +1,7 @@
 //! The k-means sample, held as the column's own values: a
 //! `vector`'s `f32`s or a `halfvec`'s halves ([`FP16`]). A sample
-//! E3M4 rounds little against its spread
-//! ([`rounds_within_spread`]) is held as E3M4 bytes instead,
+//! E3M4 rounds little against its spread ([`Rounding`], this
+//! module's own rule, from no paper) is held as E3M4 bytes instead,
 //! whatever the memory: a quarter of an `f32` row, so more rows
 //! train where the full sample does not fit ([`Fit`]).
 
@@ -115,7 +115,8 @@ pub(crate) struct Fit {
     /// Rows that fit so.
     pub(crate) own: usize,
     /// Rows that fit as E3M4, as many or more; `None` where an E3M4
-    /// row is no smaller (under 4 dimensions): never held so.
+    /// row is no smaller (a `vector` of 1 dimension, a `halfvec` of
+    /// 4 or fewer): never held so.
     pub(crate) e3m4: Option<usize>,
 }
 
@@ -167,45 +168,80 @@ impl Fit {
 
 /// The most of rows' squared distances from their mean that the
 /// squares of E3M4's rounding may sum to, for a sample of such rows
-/// to be held as E3M4 with memory to spare: 1%.
+/// to be held as E3M4: 1%, chosen by this module, not measured to be
+/// the best.
 const MAX_ROUNDING: f64 = 0.01;
 
-/// Whether E3M4 moves `rows`, of `dim` components each, little
-/// against their spread: by at most [`MAX_ROUNDING`] of it. A row's
-/// rounding is relative to its largest component, so rows apart by
-/// less (about a large common offset, or along one dominant
-/// component) are not. No rows are not; rows E3M4 holds exactly
-/// are.
-pub(crate) fn rounds_within_spread(
-    rows: &[&[f32]],
-    dim: usize,
-) -> bool {
-    if rows.is_empty() {
-        return false;
-    }
-    let mut mean = vec![0f64; dim];
-    for row in rows {
-        for (m, &x) in mean.iter_mut().zip(*row) {
-            *m += f64::from(x);
-        }
-    }
-    let n = rows.len() as f64;
-    mean.iter_mut().for_each(|m| *m /= n);
-    let mut codes = vec![E3M4::default(); dim];
-    let mut back = vec![0f32; dim];
-    let (mut spread, mut moved) = (0f64, 0f64);
-    for row in rows {
-        let by = e3m4_scale(row);
-        f32_to_e3m4s(row, by, &mut codes);
-        e3m4s_to_f32(&codes, by.recip(), &mut back);
-        for ((&x, &y), m) in row.iter().zip(&back).zip(&mean) {
-            let (x, y) = (f64::from(x), f64::from(y));
-            spread += (x - m) * (x - m);
-            moved += (x - y) * (x - y);
+/// What E3M4 moves rows by, weighed against their spread, a row at
+/// a time. A row's rounding is relative to its largest component,
+/// so rows apart by less (about a large common offset, or along one
+/// dominant component) are rounded away.
+pub(crate) struct Rounding {
+    /// The first row: the sums are of the rows less it, which
+    /// spreads them as much and cancels less about an offset.
+    origin: Vec<f32>,
+    /// Each component's sum over the rows.
+    sums: Vec<f64>,
+    /// The squares of the rows' components less the first row's,
+    /// summed.
+    squares: f64,
+    /// The squares of what rounding moved the components by.
+    moved: f64,
+    rows: usize,
+    codes: Vec<E3M4>,
+    back: Vec<f32>,
+}
+
+impl Rounding {
+    /// Of no rows yet, of `dim` components each.
+    pub(crate) fn new(dim: usize) -> Rounding {
+        Rounding {
+            origin: Vec::new(),
+            sums: vec![0.0; dim],
+            squares: 0.0,
+            moved: 0.0,
+            rows: 0,
+            codes: vec![E3M4::default(); dim],
+            back: vec![0.0; dim],
         }
     }
 
-    moved <= MAX_ROUNDING * spread
+    pub(crate) fn add(
+        &mut self,
+        row: &[f32],
+    ) {
+        if self.rows == 0 {
+            self.origin = row.to_vec();
+        }
+        self.rows += 1;
+        let by = e3m4_scale(row);
+        f32_to_e3m4s(row, by, &mut self.codes);
+        e3m4s_to_f32(&self.codes, by.recip(), &mut self.back);
+        let from = self.origin.iter().zip(&mut self.sums);
+        for ((&x, &y), (&o, sum)) in
+            row.iter().zip(&self.back).zip(from)
+        {
+            let x = f64::from(x);
+            let (off, moved) = (x - f64::from(o), x - f64::from(y));
+            *sum += off;
+            self.squares += off * off;
+            self.moved += moved * moved;
+        }
+    }
+
+    /// Whether E3M4 moves the rows little against their spread: by
+    /// at most [`MAX_ROUNDING`] of their squared distances from
+    /// their mean. No rows are not; rows E3M4 holds exactly are.
+    pub(crate) fn within_spread(&self) -> bool {
+        if self.rows == 0 {
+            return false;
+        }
+        let n = self.rows as f64;
+        let mean: f64 = self.sums.iter().map(|s| s * s / n).sum();
+        let spread = (self.squares - mean).max(0.0);
+
+        self.moved <= MAX_ROUNDING * spread
+    }
 }
 
 /// The k-means sample, held as [`Held`] says: `dim` components a
@@ -464,6 +500,13 @@ mod tests {
         }
     }
 
+    fn within_spread(rows: &[Vec<f32>]) -> bool {
+        let mut rounding = Rounding::new(rows[0].len());
+        rows.iter().for_each(|row| rounding.add(row));
+
+        rounding.within_spread()
+    }
+
     /// Rows spread wide against E3M4's rounding pass, unit vectors
     /// or not; rows about a large offset, or in a narrow cone, do
     /// not, unit vectors or not.
@@ -492,12 +535,7 @@ mod tests {
 
             rows
         };
-        let passes = |rows: &[Vec<f32>]| {
-            let rows: Vec<&[f32]> =
-                rows.iter().map(Vec::as_slice).collect();
-
-            rounds_within_spread(&rows, dim)
-        };
+        let passes = |rows: &[Vec<f32>]| within_spread(rows);
         let wide = rows_of(&|u, _| 30.0 * u);
         assert!(passes(&wide));
         assert!(passes(&unit(wide)));
@@ -515,16 +553,38 @@ mod tests {
         });
         assert!(!passes(&cone));
         assert!(!passes(&unit(cone)));
-        assert!(!rounds_within_spread(&[], dim));
+        assert!(!Rounding::new(dim).within_spread());
         // One row has no spread; one E3M4 holds exactly has no
-        // rounding either.
-        assert!(!rounds_within_spread(&[&[0.3, 0.7]], 2));
-        assert!(rounds_within_spread(&[&[0.5, -1.0]], 2));
+        // rounding either, nor do copies of it.
+        assert!(!within_spread(&[vec![0.3, 0.7]]));
+        assert!(within_spread(&[vec![0.5, -1.0]]));
+        assert!(within_spread(&vec![vec![0.5, -1.0]; 9]));
+        assert!(!within_spread(&vec![vec![0.3, 0.7]; 9]));
+    }
+
+    /// The gate is at 1% of the squared spread. Rows of 12 and one
+    /// of two values a quarter apart, each `off` from one E3M4
+    /// holds: each row is moved by `off` and lies an eighth from
+    /// the mean, so rounding is `64 x off^2` of the spread.
+    #[test]
+    fn rounding_passes_up_to_a_hundredth_of_the_spread() {
+        let rows = |off: f32| -> Vec<Vec<f32>> {
+            (0..40)
+                .map(|i| {
+                    vec![12.0, 5.0 + 0.25 * (i % 2) as f32 + off]
+                })
+                .collect()
+        };
+        // 0.64% and 1.44%.
+        assert!(within_spread(&rows(0.01)));
+        assert!(!within_spread(&rows(0.015)));
+        assert!(within_spread(&rows(0.0)));
     }
 
     /// E3M4 holds 3.9 rows for an `f32` one and 2 for a half one,
-    /// so the full sample where the column's own values do not;
-    /// under 4 dimensions its rows are no smaller.
+    /// so the full sample where the column's own values do not. A
+    /// `vector` of 1 dimension and a `halfvec` of 4 or fewer are no
+    /// larger than their E3M4 rows.
     #[test]
     fn e3m4_fits_more_rows_in_as_much_memory() {
         let (mb, dim) = (1u64 << 20, 768);
@@ -553,6 +613,8 @@ mod tests {
         // A row of 3 halves takes 6 bytes, as E3M4 7.
         let narrow = Fit::of(true, 5_000, 71, 3, 64 * mb);
         assert_eq!((narrow.e3m4, narrow.most()), (None, 5_000));
+        assert_eq!(Fit::of(true, 5_000, 71, 4, mb).e3m4, None);
+        assert!(Fit::of(true, 5_000, 71, 5, mb).e3m4.is_some());
         assert_eq!(Fit::of(false, 5_000, 71, 1, mb).e3m4, None);
         assert!(Fit::of(false, 5_000, 71, 2, mb).e3m4.is_some());
     }

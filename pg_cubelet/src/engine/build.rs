@@ -1125,22 +1125,29 @@ fn sample_and_train(
     if TEST_OWN_SAMPLE.with(Cell::get) {
         sampler = sampler.unprobed();
     }
-    fill_sampler(ctx, counted, held, &mut sampler, phases);
-    let (sample, found) = sampler.finish();
+    let (sample, found) = loop {
+        fill_sampler(ctx, counted, held, &mut sampler, phases);
+        match sampler.finish() {
+            Ok(filled) => break filled,
+            // The table's first rows settled it, and are unlike
+            // the rest. Once: own values are not rounded.
+            Err(own) => {
+                debug1!(
+                    "pg_cubelet: E3M4 rounds the k-means sample \
+                     away: it is read again"
+                );
+                sampler = *own;
+            }
+        }
+    };
     let held_as = sample.held();
-    if held_as == Held::FP8E3M4 {
-        debug1!("pg_cubelet: the k-means sample is held as E3M4");
-    }
-    let want = fit.rows(held_as);
-    if want < full {
-        report_small_sample(
-            want,
-            full,
-            ctx.memory,
-            n_lists,
-            dim_n,
-            held_as.row_bytes(dim_n),
-            ctx.idx,
+    if fit.e3m4.is_some() {
+        debug1!(
+            "pg_cubelet: the k-means sample is held as {}",
+            match held_as {
+                Held::FP8E3M4 => "E3M4",
+                Held::FP32 | Held::FP16 => "the column's own values",
+            }
         );
     }
     phases.end("sample");
@@ -1164,6 +1171,18 @@ fn sample_and_train(
         );
 
         return (None, found);
+    }
+    let want = fit.rows(held_as);
+    if want < full {
+        report_small_sample(
+            want,
+            full,
+            ctx.memory,
+            n_lists,
+            dim_n,
+            held_as.row_bytes(dim_n),
+            ctx.idx,
+        );
     }
     let km = KMeans::train_sample(
         &sample,

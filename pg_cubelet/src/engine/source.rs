@@ -7,7 +7,7 @@
 
 use super::calibrate::Tid;
 use super::rng::{SplitMix64, domain};
-use super::rows::{Fit, Held, Sample, rounds_within_spread};
+use super::rows::{Fit, Held, Rounding, Sample};
 
 /// Blocks a count first reads at random (1.6 GB of pages): one that
 /// comes up short reads more (`build::next_draw`).
@@ -208,22 +208,32 @@ enum Filling {
     Settled(Sample),
 }
 
+/// A sample of the column's own values, for as many of `places`
+/// as fit.
+fn own_sample(
+    fit: Fit,
+    dim: usize,
+    places: usize,
+) -> Sample {
+    Sample::zeroed(fit.native, dim, fit.own.min(places))
+}
+
 /// The sample that `rows` settle, with them set: every one of
-/// `places` rows as FP8E3M4 if that rounds `rows` little against
-/// their spread ([`rounds_within_spread`]), whatever the memory;
+/// `places` rows as FP8E3M4 if that rounds `rows`, added to
+/// `rounding`, little against their spread, whatever the memory;
 /// else the first `fit.own` of them as the column's own values.
 fn settle(
     fit: Fit,
     rows: &[(usize, Vec<f32>)],
+    rounding: &mut Rounding,
     dim: usize,
     places: usize,
 ) -> Sample {
-    let vectors: Vec<&[f32]> =
-        rows.iter().map(|r| r.1.as_slice()).collect();
-    let mut sample = if rounds_within_spread(&vectors, dim) {
+    rows.iter().for_each(|row| rounding.add(&row.1));
+    let mut sample = if rounding.within_spread() {
         Sample::zeroed(Held::FP8E3M4, dim, places)
     } else {
-        Sample::zeroed(fit.native, dim, fit.own.min(places))
+        own_sample(fit, dim, places)
     };
     for (place, vector) in rows {
         if *place < sample.rows() {
@@ -233,6 +243,9 @@ fn settle(
 
     sample
 }
+
+/// What a [`Sampler`] took: the k-means sample and the query rows.
+pub(crate) type Filled = (Sample, Vec<(Tid, Vec<f32>)>);
 
 /// Takes the k-means rows and calibration's query rows out of a pass
 /// over the live rows, by ordinal.
@@ -251,15 +264,22 @@ pub(crate) struct Sampler {
     dim: usize,
     fit: Fit,
     sample: Filling,
+    /// Of every row of a sample held as FP8E3M4, and of the rows
+    /// that settled it.
+    rounding: Rounding,
     found: Vec<(Tid, Vec<f32>)>,
 }
 
 impl Sampler {
-    /// `places` as `draw_sample` returns them, [`Fit::most`] of
-    /// them: the sample's row `p` is the live row at ordinal
-    /// `places[p]`. The first rows settle whether the sample is
-    /// every place as FP8E3M4 or the first `fit.own` as the column's
-    /// own values (any of the draw's first places are as random).
+    /// `places` as `draw_sample` returns them, at most
+    /// [`Fit::most`] of them: the sample's row `p` is the live row
+    /// at ordinal `places[p]`. The first rows offered settle whether
+    /// the sample is every place as FP8E3M4 or the first `fit.own`
+    /// as the column's own values (any of the draw's first places
+    /// are as random). They are the table's first, not any rows: the
+    /// whole sample is weighed once filled ([`finish`]).
+    ///
+    /// [`finish`]: Self::finish
     pub(crate) fn new(
         places: Vec<usize>,
         queries: Vec<u32>,
@@ -278,12 +298,17 @@ impl Sampler {
                 && queries.windows(2).all(|w| w[0] < w[1]),
             "pg_cubelet: sample ordinals not distinct"
         );
+        assert!(
+            places.len() <= fit.most(),
+            "pg_cubelet: more places than fit"
+        );
         let sampler = Sampler {
             train,
             next_train: 0,
             dim,
             fit,
             sample: Filling::Probing(Vec::new()),
+            rounding: Rounding::new(dim),
             places,
             queries,
             next_query: 0,
@@ -304,10 +329,10 @@ impl Sampler {
         if let Filling::Probing(rows) = &self.sample {
             // Before any row is offered.
             assert!(rows.is_empty(), "pg_cubelet: rows probed");
-            self.sample = Filling::Settled(Sample::zeroed(
-                self.fit.native,
+            self.sample = Filling::Settled(own_sample(
+                self.fit,
                 self.dim,
-                self.fit.own.min(self.places.len()),
+                self.places.len(),
             ));
         }
 
@@ -365,36 +390,65 @@ impl Sampler {
         vector: &[f32],
     ) {
         match &mut self.sample {
-            Filling::Settled(sample) => sample.set(place, vector),
+            Filling::Settled(sample) => {
+                sample.set(place, vector);
+                if sample.held() == Held::FP8E3M4 {
+                    self.rounding.add(vector);
+                }
+            }
             Filling::Probing(rows) => {
                 rows.push((place, vector.to_vec()));
                 if rows.len() == PROBE_ROWS {
-                    let sample = settle(
-                        self.fit,
-                        rows,
-                        self.dim,
-                        self.places.len(),
-                    );
-                    self.sample = Filling::Settled(sample);
+                    self.settle();
                 }
             }
         }
     }
 
-    /// The sample, less places past the rows seen (a concurrent
-    /// build's table lost rows since the count), and the query rows.
-    pub(crate) fn finish(self) -> (Sample, Vec<(Tid, Vec<f32>)>) {
-        let places = &self.places;
-        let mut sample = match self.sample {
-            Filling::Settled(sample) => sample,
-            Filling::Probing(rows) => {
-                settle(self.fit, &rows, self.dim, places.len())
-            }
+    /// Settles a sample still probing, on the rows it has.
+    fn settle(&mut self) {
+        if let Filling::Probing(rows) = &self.sample {
+            let sample = settle(
+                self.fit,
+                rows,
+                &mut self.rounding,
+                self.dim,
+                self.places.len(),
+            );
+            self.sample = Filling::Settled(sample);
+        }
+    }
+
+    /// Once every row is offered: the sample, less places past the
+    /// rows seen (a concurrent build's table lost rows since the
+    /// count), and the query rows. `Err` where the sample is held as
+    /// FP8E3M4 on its first rows' word and E3M4 rounds the whole of
+    /// it away: a sampler of the same rows as the column's own
+    /// values, to offer every row again. That one's is `Ok`.
+    pub(crate) fn finish(mut self) -> Result<Filled, Box<Sampler>> {
+        self.settle();
+        let Filling::Settled(mut sample) = self.sample else {
+            unreachable!("pg_cubelet: sample unsettled")
         };
+        if sample.held() == Held::FP8E3M4
+            && !self.rounding.within_spread()
+        {
+            // Freed first: the two samples need not fit together.
+            drop((sample, self.found, self.train));
+            let own = Sampler::new(
+                self.places,
+                self.queries,
+                self.fit,
+                self.dim,
+            );
+
+            return Err(Box::new(own.unprobed()));
+        }
+        let places = &self.places;
         let seen = self.seen;
         sample.retain(|place| places[place] < seen);
 
-        (sample, self.found)
+        Ok((sample, self.found))
     }
 }
 
@@ -434,6 +488,11 @@ mod tests {
         assert_eq!(c.table(120, 100), (30, 20));
     }
 
+    /// What a sampler E3M4 does not round away took.
+    fn done(s: Sampler) -> Filled {
+        s.finish().unwrap_or_else(|_| panic!("rounded away"))
+    }
+
     /// `rows` rows as `held`, E3M4 no smaller: never probed.
     fn own(
         held: Held,
@@ -463,7 +522,7 @@ mod tests {
             });
         }
         assert_eq!(reads, [1, 4, 6]);
-        let (sample, found) = s.finish();
+        let (sample, found) = done(s);
         // Ordinal 9 was never seen: its place is dropped.
         assert_eq!(sample.len(), 2);
         let mut buf = [0f32];
@@ -495,11 +554,13 @@ mod tests {
     }
 
     /// The sample of a sampler of `rows` places, `own` of which fit
-    /// as `held`, the first `first` rows made by `a`, the rest by
-    /// `b`; and the rows it read.
-    fn sampled(
+    /// as `held`, offered the first `offered` rows as a build does
+    /// (again if E3M4 rounds them away): the first `first` made by
+    /// `a`, the rest by `b`. And the rows it read.
+    fn sampled_of(
         held: Held,
         (rows, own): (usize, usize),
+        offered: usize,
         first: usize,
         a: fn(usize) -> Vec<f32>,
         b: fn(usize) -> Vec<f32>,
@@ -513,26 +574,49 @@ mod tests {
         let places = (0..rows).rev().collect();
         let mut s = Sampler::new(places, Vec::new(), fit, 2);
         let mut reads = 0;
-        for ordinal in 0..rows {
-            s.offer((ordinal as u32, 1), || {
-                reads += 1;
-                if ordinal < first {
-                    a(ordinal)
-                } else {
-                    b(ordinal)
-                }
-            });
-        }
+        let mut offer = |s: &mut Sampler| {
+            for ordinal in 0..offered {
+                s.offer((ordinal as u32, 1), || {
+                    reads += 1;
+                    if ordinal < first {
+                        a(ordinal)
+                    } else {
+                        b(ordinal)
+                    }
+                });
+            }
+        };
+        offer(&mut s);
+        let sample = match s.finish() {
+            Ok((sample, _)) => sample,
+            Err(mut own) => {
+                offer(&mut own);
+                done(*own).0
+            }
+        };
 
-        (s.finish().0, reads)
+        (sample, reads)
+    }
+
+    /// [`sampled_of`], every row offered.
+    fn sampled(
+        held: Held,
+        (rows, own): (usize, usize),
+        first: usize,
+        a: fn(usize) -> Vec<f32>,
+        b: fn(usize) -> Vec<f32>,
+    ) -> (Sample, usize) {
+        sampled_of(held, (rows, own), rows, first, a, b)
     }
 
     /// Rows E3M4 rounds little against their spread are held as
     /// FP8E3M4 with memory to spare; rows about an offset as the
-    /// column's own values. The first [`PROBE_ROWS`] decide.
+    /// column's own values. The first 64 decide, and the rows are
+    /// read once.
     #[test]
     fn the_first_rows_settle_how_the_sample_is_held() {
-        let many = 3 * PROBE_ROWS;
+        assert_eq!(PROBE_ROWS, 64);
+        let many = 192;
         let held_after = |held, rows, first, a, b| {
             let (sample, reads) =
                 sampled(held, (rows, rows), first, a, b);
@@ -552,13 +636,75 @@ mod tests {
                 );
             }
             assert_eq!(
-                held_after(held, many, PROBE_ROWS, wide, offset),
-                Held::FP8E3M4
-            );
-            assert_eq!(
-                held_after(held, many, PROBE_ROWS, offset, wide),
+                held_after(held, many, 64, offset, wide),
                 held
             );
+            // A few rows about an offset among many spread wide do
+            // not round the whole away.
+            assert_eq!(
+                held_after(held, many, many - 2, wide, offset),
+                Held::FP8E3M4
+            );
+        }
+    }
+
+    /// The table's first rows are not any rows: a sample they
+    /// settled as FP8E3M4 that E3M4 rounds away as a whole is read
+    /// again, as the column's own values. Here they are copies of
+    /// a row E3M4 holds exactly, near the rest.
+    #[test]
+    fn a_sample_its_first_rows_misjudged_is_read_again() {
+        let (many, fits) = (192, 80);
+        let copy = |_| vec![96.0, 104.0];
+        for held in [Held::FP32, Held::FP16] {
+            for first in [64, 65, 100] {
+                let (sample, reads) =
+                    sampled(held, (many, fits), first, copy, offset);
+                assert_eq!(sample.held(), held, "{first}");
+                assert_eq!(sample.len(), fits, "{first}");
+                // Every place, then those held: the last `fits`
+                // ordinals.
+                assert_eq!(reads, many + fits, "{first}");
+                let mut buf = [0f32; 2];
+                let got = sample.row(0, &mut buf);
+                assert!(
+                    (got[0] - offset(many - 1)[0]).abs() <= 0.05,
+                    "{got:?}"
+                );
+            }
+        }
+    }
+
+    /// A table that lost rows since the count, the sampler still
+    /// probing at its end or settled before it: the places past the
+    /// rows seen are dropped, the rest hold their rows.
+    #[test]
+    fn a_sample_keeps_the_rows_seen_however_far_it_got() {
+        let many = 200;
+        for offered in [20, 150] {
+            let (sample, reads) = sampled_of(
+                Held::FP32,
+                (many, many),
+                offered,
+                offered,
+                wide,
+                wide,
+            );
+            assert_eq!(sample.held(), Held::FP8E3M4, "{offered}");
+            assert_eq!((sample.len(), reads), (offered, offered));
+            // Place `p` was ordinal `many - 1 - p`: the last places
+            // were seen, in place order.
+            let mut buf = [0f32; 2];
+            for (row, ordinal) in [(0, offered - 1), (offered - 1, 0)]
+            {
+                let want = wide(ordinal);
+                let got = sample.row(row, &mut buf);
+                assert!(
+                    (got[0] - want[0]).abs() <= 0.04
+                        && (got[1] - want[1]).abs() <= 0.04,
+                    "{offered}, {row}: {got:?} against {want:?}"
+                );
+            }
         }
     }
 
@@ -568,7 +714,7 @@ mod tests {
     /// and the rest are no longer read.
     #[test]
     fn a_sample_e3m4_would_round_away_shrinks_instead() {
-        let (many, fits) = (4 * PROBE_ROWS, PROBE_ROWS + 9);
+        let (many, fits) = (256, 73);
         for held in [Held::FP32, Held::FP16] {
             let (sample, reads) =
                 sampled(held, (many, fits), many, wide, wide);
@@ -581,7 +727,7 @@ mod tests {
             assert_eq!(sample.len(), fits);
             // The probe's rows, then only those of the places held:
             // the last `fits` ordinals.
-            assert_eq!(reads, PROBE_ROWS + fits);
+            assert_eq!(reads, 64 + fits);
             let mut buf = [0f32; 2];
             for place in [0, fits - 1] {
                 let ordinal = many - 1 - place;
@@ -607,7 +753,7 @@ mod tests {
         for ordinal in 0..3u32 {
             s.offer((ordinal, 1), || unreachable!("not drawn"));
         }
-        let (sample, found) = s.finish();
+        let (sample, found) = done(s);
         assert_eq!(sample.len(), 0);
         assert!(found.is_empty());
     }

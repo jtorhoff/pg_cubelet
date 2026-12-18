@@ -371,8 +371,8 @@ fn am_iterative_scan_keeps_the_fallback_probe_count_when_filling_limit_100()
     insert_in_chunks(table, "id, embedding, grp", rows, |row| {
         format!(", {}", (row / components) % 10)
     });
-    // Seed-dependent: both margins below hold for about one seed
-    // in five; this one leaves them room.
+    // Seed-dependent: most seeds miss one of the margins below;
+    // this one leaves both room.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops) WITH (seed = 10)"

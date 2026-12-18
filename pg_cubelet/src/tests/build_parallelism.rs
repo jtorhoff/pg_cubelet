@@ -154,7 +154,7 @@ fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
     // More rows than 1 MB holds even as E3M4.
     stream_table(table, 32, 20_000);
     // `emit_log_hook` sees only what passes `log_min_messages`.
-    Spi::run("SET log_min_messages = notice").expect("set level");
+    Spi::run("SET log_min_messages = debug1").expect("set level");
     Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
     let mut digests = Vec::new();
     for parallelism in [0, 1, 2, 4] {
@@ -162,7 +162,7 @@ fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
             "SET cubelet.build_parallelism = {parallelism}"
         ))
         .expect("set build_parallelism");
-        let (_, notices) = capture_notices(|| {
+        let (_, reports) = capture_reports(|| {
             Spi::run(&format!(
                 "CREATE INDEX {table}_idx ON {table} USING cubelet \
                  (embedding vector_l2_ops) WITH \
@@ -170,10 +170,12 @@ fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
             ))
             .expect("create index");
         });
-        assert!(
-            notices.iter().any(|m| m.contains("k-means trained on")),
-            "premise, a shrunken sample: {notices:?}"
-        );
+        for said in ["k-means trained on", "held as E3M4"] {
+            assert!(
+                reports.iter().any(|r| r.message.contains(said)),
+                "premise, a shrunken sample as E3M4: {said}"
+            );
+        }
         digests.push(index_digest(&format!("{table}_idx")));
         Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     }

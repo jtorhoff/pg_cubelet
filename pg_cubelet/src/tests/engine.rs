@@ -1507,7 +1507,8 @@ fn rows_e3m4_rounds_little_train_as_e3m4_whatever_the_memory() {
 }
 
 /// In little memory too, rows E3M4 would round away train on
-/// their own values: fewer of them, as the build says.
+/// their own values, a `vector`'s or a `halfvec`'s: fewer of them,
+/// as the build says.
 #[pg_test]
 fn a_sample_e3m4_would_round_away_shrinks_on_its_own_values() {
     use crate::engine::rows::Fit;
@@ -1521,35 +1522,90 @@ fn a_sample_e3m4_would_round_away_shrinks_on_its_own_values() {
          embedding FROM generate_series(1, {rows}) g"
     ))
     .expect("create table");
+    Spi::run(&format!(
+        "ALTER TABLE e3m4_refused ADD COLUMN h HALFVEC({dim})"
+    ))
+    .expect("add column");
+    Spi::run("UPDATE e3m4_refused SET h = embedding")
+        .expect("fill column");
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
     Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
+    for (column, half) in [
+        ("embedding vector_l2_ops", false),
+        ("h halfvec_l2_ops", true),
+    ] {
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX e3m4_refused_idx ON e3m4_refused \
+                 USING cubelet ({column}) WITH (small_n_threshold \
+                 = 100, seed = 5, n_lists = {lists})"
+            ))
+            .expect("create index");
+        });
+        Spi::run("DROP INDEX e3m4_refused_idx").expect("drop");
+        let messages: Vec<&str> =
+            reports.iter().map(|r| r.message.as_str()).collect();
+        let fit = Fit::of(half, rows, lists, dim, 1 << 20);
+        assert!(
+            fit.e3m4.is_some_and(|n| n > fit.own),
+            "premise, E3M4 would fit more rows: {fit:?}"
+        );
+        let said =
+            format!("k-means trained on {} rows, not", fit.own);
+        assert!(
+            messages.iter().any(|m| m.contains(&said)),
+            "{column}, {said}: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("held as the column")),
+            "{column}: {messages:?}"
+        );
+    }
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// The table's first rows settle how the sample is held, and are
+/// not any rows: where they are copies of a row E3M4 holds exactly
+/// and it rounds the rest away, the build reads the sample again,
+/// as its own values.
+#[pg_test]
+fn a_sample_the_first_rows_misjudged_is_read_again() {
+    install_am_opclasses();
+    // 100 copies, then components of 100, give or take 1.
+    Spi::run(
+        "CREATE TABLE e3m4_misjudged AS SELECT g::BIGINT AS id, \
+         (SELECT array_agg((CASE WHEN g <= 100 THEN 96 + 8 * (i % \
+         2) ELSE 100 + sin(g * 0.37 + i * 1.3) END)::REAL) FROM \
+         generate_series(1, 32) i)::VECTOR(32) AS embedding FROM \
+         generate_series(1, 3000) g",
+    )
+    .expect("create table");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
     let (_, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX e3m4_refused_idx ON e3m4_refused USING \
-             cubelet (embedding vector_l2_ops) WITH \
-             (small_n_threshold = 100, seed = 5, n_lists = {lists})"
-        ))
+        Spi::run(
+            "CREATE INDEX e3m4_misjudged_idx ON e3m4_misjudged \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100, seed = 3)",
+        )
         .expect("create index");
     });
-    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
     Spi::run("RESET log_min_messages").expect("reset level");
     let messages: Vec<&str> =
         reports.iter().map(|r| r.message.as_str()).collect();
-    let fit = Fit::of(false, rows, lists, dim, 1 << 20);
-    assert!(
-        fit.e3m4.is_some_and(|n| n > fit.own),
-        "premise, E3M4 would fit more rows: {fit:?}"
-    );
-    let said = format!("k-means trained on {} rows, not", fit.own);
-    assert!(
-        messages.iter().any(|m| m.contains(&said)),
-        "{said}: {messages:?}"
-    );
+    for said in ["it is read again", "held as the column's own"] {
+        assert!(
+            messages.iter().any(|m| m.contains(said)),
+            "{said}: {messages:?}"
+        );
+    }
     assert!(
         !messages.iter().any(|m| m.contains("held as E3M4")),
         "{messages:?}"
     );
+    assert!(!index_meta("e3m4_misjudged_idx").is_flat);
 }
 
 /// A sample held as E3M4 trains centroids that recall as those of
@@ -1632,6 +1688,11 @@ fn an_e3m4_sample_recalls_as_its_own_values_do() {
         (own - e3m4).abs() <= 0.01,
         "recall@100 {own:.4} trained on own values, {e3m4:.4} on \
          E3M4"
+    );
+    // Neither a scan of every row nor of the wrong lists.
+    assert!(
+        (0.4..0.95).contains(&own) && (0.4..0.95).contains(&e3m4),
+        "premise, a selective scan: {own:.4}, {e3m4:.4}"
     );
 }
 

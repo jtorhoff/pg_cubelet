@@ -543,9 +543,10 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
     }
 }
 
-/// A k-means sample that does not fit as the column's own values
-/// (a `vector`'s `f32`s, a `halfvec`'s halves) is held as E3M4
-/// bytes: more rows train in as much memory, as many of either.
+/// Rows E3M4 rounds little are held as E3M4 bytes where the
+/// column's own values (a `vector`'s `f32`s, a `halfvec`'s halves)
+/// do not all fit: more rows train in as much memory, the same
+/// number for either column.
 #[pg_test]
 fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
     use crate::engine::rows::Fit;
