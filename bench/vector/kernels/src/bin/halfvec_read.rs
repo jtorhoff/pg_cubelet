@@ -1,16 +1,16 @@
 //! Reading a `halfvec` datum's components into `f32`s, as
 //! `Components::copy_to` does per row in a build's heap scan, and
-//! in a rescore whose kernel reads no halves: ns per row for
-//! pg_cubelet's `halves_to_f32` (`pg_cubelet/src/vector/halves.rs`,
-//! included verbatim: the CPU's conversion, `fcvtl` on aarch64 or
-//! F16C on x86_64), its one-by-one `f16_to_f32` loop, and a
-//! branch-free scalar loop LLVM can vectorize, against a `vector`
-//! row's plain copy. Then the rescore's step, a row's exact distance
-//! to the query: that copy and the `f32` kernel against the kernel
-//! reading the halves where they lie
-//! (`pg_cubelet/src/engine/distance.rs`, included verbatim). `cargo
-//! run --release --bin halfvec_read -- [--dim 768] [--cpu N]
-//! [--quick]` prints Markdown.
+//! in a rescore or a flat scan whose kernel reads no halves: ns per
+//! row for pg_cubelet's `halves_to_f32`
+//! (`pg_cubelet/src/vector/halves.rs`, included verbatim: the CPU's
+//! conversion, `fcvtl` on aarch64 or F16C on x86_64), its one-by-one
+//! `f16_to_f32` loop, and a branch-free scalar loop LLVM can
+//! vectorize, against a `vector` row's plain copy. Then the step a
+//! rescore and a flat scan share, a row's exact distance to the
+//! query: that copy and the `f32` kernel against the kernel reading
+//! the halves where they lie (`pg_cubelet/src/engine/distance.rs`,
+//! included verbatim). `cargo run --release --bin halfvec_read --
+//! [--dim 768] [--cpu N] [--quick]` prints Markdown.
 //!
 //! Every path is checked against the definition of binary16 on all
 //! 65,536 patterns before it is timed. Rows start 5 bytes into their

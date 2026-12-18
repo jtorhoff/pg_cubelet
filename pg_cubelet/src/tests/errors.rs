@@ -172,9 +172,9 @@ fn a_malformed_vector_datum_is_refused() {
     }
 }
 
-/// A malformed vector reaching the build, an insert or a scan's
-/// query is 22000 with a hint naming the SQL, not a read past the
-/// value.
+/// A malformed vector reaching the build, an insert, a flat scan
+/// or a scan's query is 22000 with a hint naming the SQL, not a
+/// read past the value.
 #[pg_test]
 fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     install_am_opclasses();
@@ -230,13 +230,20 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
             "of public.err_mv_build is malformed",
         ],
     );
-    let hint = error.hint.clone().unwrap_or_default();
-    let (_, row) = hint.split_once(": ").expect("the hint names SQL");
-    assert_eq!(
-        Spi::get_one::<i64>(&format!("SELECT id FROM ({row}) AS r")),
-        Ok(Some(999)),
-        "{hint}"
-    );
+    // The hint's SQL selects the row.
+    let hint_selects = |error: &SqlError, id: i64| {
+        let hint = error.hint.clone().unwrap_or_default();
+        let (_, row) =
+            hint.split_once(": ").expect("the hint names SQL");
+        assert_eq!(
+            Spi::get_one::<i64>(&format!(
+                "SELECT id FROM ({row}) AS r"
+            )),
+            Ok(Some(id)),
+            "{hint}"
+        );
+    };
+    hint_selects(&error, 999);
 
     run_sql(&create("err_mv"));
     let error = error_of(|| {
@@ -250,7 +257,37 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     );
     assert_sql_hint(&error, "INSERT INTO public.err_mv");
 
+    // A flat index's scan reads the heap itself: there the row,
+    // stored past `aminsert` (the index not ready), is named too.
+    run_sql(
+        "CREATE TABLE err_mv_flat (id BIGINT PRIMARY KEY, embedding \
+         VECTOR(4))",
+    );
+    bulk_insert_vectors("err_mv_flat", &vectors);
+    run_sql(
+        "CREATE INDEX err_mv_flat_idx ON err_mv_flat USING cubelet \
+         (embedding vector_l2_ops)",
+    );
+    set_index_ready("err_mv_flat_idx", false);
+    with_datum("INSERT INTO err_mv_flat VALUES (997, $1)")
+        .expect("store the malformed vector");
+    set_index_ready("err_mv_flat_idx", true);
     run_sql("SET enable_seqscan = off");
+    let error = sql_error(
+        "SELECT id FROM err_mv_flat ORDER BY embedding <-> \
+         '[1,2,3,4]' LIMIT 1",
+    );
+    assert_eq!(last_scan_mode(), "flat");
+    assert_sql_error(
+        &error,
+        "22000",
+        &[
+            "the vector at heap tuple",
+            "of public.err_mv_flat is malformed",
+        ],
+    );
+    hint_selects(&error, 997);
+
     let error = error_of(|| {
         with_datum(
             "SELECT id FROM err_mv ORDER BY embedding <-> $1 LIMIT 1",

@@ -8,7 +8,7 @@ use crate::engine::{
     buffer::{Index, Lock},
     heap::Heap,
     metapage::{self, INVALID_BLOCK, MetaPage},
-    metric::exact_distance,
+    metric::key_to_distance,
     pages::ListPage,
 };
 
@@ -36,6 +36,9 @@ pub(super) fn exact_scan_all(
         matches!(filter, FilterState::Match(_))
             .then_some((meta.filter_heap_attnum, meta.filter_kind)),
     );
+    // One scratch for the whole scan: a row allocates nothing
+    // (`heap::IndexRow::exact_key`).
+    let mut scratch = vec![0f32; meta.dim as usize];
     let mut out = Vec::new();
     while let Some(row) = scan.next() {
         if let FilterState::Match(pred) = filter
@@ -43,11 +46,10 @@ pub(super) fn exact_scan_all(
         {
             continue;
         }
-        if let Some(vector) = row.vector() {
-            out.push((
-                row.tid(),
-                exact_distance(meta.metric, query, &vector),
-            ));
+        if let Some(key) =
+            row.exact_key(meta.metric, query, &mut scratch)
+        {
+            out.push((row.tid(), key_to_distance(meta.metric, key)));
         }
     }
 

@@ -3,8 +3,8 @@
 //! AVX2+FMA, NEON or a portable path. Every path keeps at least 16
 //! independent accumulator lanes, so no add waits on the previous
 //! one. The vector paths also take a `halfvec` row as its halves
-//! (`*_halves`) and convert them in the same loop: the rescore's
-//! copy of every row is saved, the bits are the same.
+//! (`*_halves`) and convert them in the same loop: a rescore and a
+//! flat scan save their copy of every row, the bits are the same.
 
 #![cfg_attr(not(test), allow(dead_code))]
 

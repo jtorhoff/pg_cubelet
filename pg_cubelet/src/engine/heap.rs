@@ -21,6 +21,7 @@ use pgrx::pg_sys;
 
 use super::filter::FilterKind;
 use super::metric::{Metric, exact_key, exact_key_halves};
+use crate::vector::Components;
 
 /// The indexed table, the index's OID and the scan's snapshot, for
 /// `'scan`.
@@ -115,6 +116,66 @@ impl<'scan> Heap<'scan> {
     }
 }
 
+/// Test-only: the rows whose key [`key_of`] read from their halves
+/// in place, in this backend. The copy gives the same bits, so no
+/// answer tells the two apart.
+#[cfg(feature = "pg_test")]
+pub(crate) static TEST_HALVES_READ: AtomicU64 = AtomicU64::new(0);
+
+/// The exact key ([`exact_key`]) of `query` and a row's vector,
+/// `components`. A `halfvec`'s halves are read where they lie if the
+/// distance kernel can ([`exact_key_halves`]); otherwise (a `vector`,
+/// or no such kernel) the row is copied into `scratch`, of `query`'s
+/// length, first: the same bits either way. `Err` is the row's
+/// dimension where it is not `query`'s: the kernels' length asserts
+/// are debug-only.
+fn key_of(
+    components: &Components<'_>,
+    metric: Metric,
+    query: &[f32],
+    scratch: &mut [f32],
+) -> Result<f32, usize> {
+    debug_assert_eq!(query.len(), scratch.len());
+    if components.dim() != query.len() {
+        return Err(components.dim());
+    }
+    let in_place = components
+        .halves()
+        .and_then(|halves| exact_key_halves(metric, query, halves));
+    #[cfg(feature = "pg_test")]
+    TEST_HALVES_READ
+        .fetch_add(u64::from(in_place.is_some()), Ordering::Relaxed);
+
+    Ok(in_place.unwrap_or_else(|| {
+        components.copy_to(scratch);
+        exact_key(metric, query, scratch)
+    }))
+}
+
+/// The message for a malformed vector in `row`.
+fn malformed_vector(
+    row: &str,
+    malformed: &crate::vector::Malformed,
+) -> String {
+    format!(
+        "pg_cubelet: {}",
+        malformed.message(&format!("the vector at {row}"))
+    )
+}
+
+/// The message for a vector of `dim` components in `row`, under an
+/// index of `index_dim`.
+fn another_dimension(
+    row: &str,
+    dim: usize,
+    index_dim: usize,
+) -> String {
+    format!(
+        "pg_cubelet: {row} has vector dimension {dim}, the index \
+         {index_dim}"
+    )
+}
+
 /// Rows of a [`Heap`] by TID: an index fetch and its slot.
 pub(crate) struct Fetch<'scan> {
     heap: Heap<'scan>,
@@ -125,24 +186,14 @@ pub(crate) struct Fetch<'scan> {
     _local: PhantomData<*const ()>,
 }
 
-/// Test-only: the rows whose key [`Fetch::exact_key`] read from
-/// their halves in place, in this backend. The copy gives the same
-/// bits, so no answer tells the two apart.
-#[cfg(feature = "pg_test")]
-pub(crate) static TEST_HALVES_READ: AtomicU64 = AtomicU64::new(0);
-
 impl Fetch<'_> {
-    /// The exact key ([`exact_key`]) of `query` and the vector
-    /// column (`attnum`) of the row at `tid`, its version visible to
-    /// the snapshot: `None` if no version is visible or the vector
-    /// is NULL. A `halfvec`'s halves are read where they lie if the
-    /// distance kernel can ([`exact_key_halves`]); otherwise (a
-    /// `vector`, or no such kernel) the row is copied into
-    /// `scratch`, of `query`'s length, first: the same bits either
-    /// way. Allocates nothing that outlives the call: a detoasted
-    /// copy is freed at once (the rescore fetches a pool of rows per
-    /// batch). A vector of another dimension than `scratch` is 22000
-    /// naming the row.
+    /// The exact key ([`key_of`]) of `query` and the vector column
+    /// (`attnum`) of the row at `tid`, its version visible to the
+    /// snapshot: `None` if no version is visible or the vector is
+    /// NULL. Allocates nothing that outlives the call: `scratch` is
+    /// the caller's, and a detoasted copy is freed at once (the
+    /// rescore fetches a pool of rows per batch). A vector of
+    /// another dimension than `query` is 22000 naming the row.
     pub(crate) fn exact_key(
         &mut self,
         tid: pg_sys::ItemPointerData,
@@ -151,7 +202,6 @@ impl Fetch<'_> {
         query: &[f32],
         scratch: &mut [f32],
     ) -> Option<f32> {
-        debug_assert_eq!(query.len(), scratch.len());
         let mut found_tid = tid;
         // SAFETY: a live fetch and slot (`Heap::fetch`), the scan's
         // snapshot; the datum is a `vector` (module docs), detoasted
@@ -181,38 +231,21 @@ impl Fetch<'_> {
                 datum,
                 self.half,
                 |components| {
-                    if components.dim() != scratch.len() {
-                        self.bad_row(found_tid, |row| {
-                        format!(
-                            "pg_cubelet: {row} has vector dimension \
-                             {}, the index {}",
-                            components.dim(),
-                            scratch.len()
-                        )
-                    });
-                    }
-                    let in_place =
-                        components.halves().and_then(|halves| {
-                            exact_key_halves(metric, query, halves)
-                        });
-                    #[cfg(feature = "pg_test")]
-                    TEST_HALVES_READ.fetch_add(
-                        u64::from(in_place.is_some()),
-                        Ordering::Relaxed,
-                    );
-                    in_place.unwrap_or_else(|| {
-                        components.copy_to(scratch);
-                        exact_key(metric, query, scratch)
-                    })
+                    key_of(&components, metric, query, scratch)
+                        .unwrap_or_else(|dim| {
+                            self.bad_row(found_tid, |row| {
+                                another_dimension(
+                                    row,
+                                    dim,
+                                    query.len(),
+                                )
+                            })
+                        })
                 },
             )
             .unwrap_or_else(|malformed| {
                 self.bad_row(found_tid, |row| {
-                    format!(
-                        "pg_cubelet: {}",
-                        malformed
-                            .message(&format!("the vector at {row}"))
-                    )
+                    malformed_vector(row, &malformed)
                 })
             })
         };
@@ -424,6 +457,45 @@ impl IndexRow<'_> {
         })
     }
 
+    /// The exact key ([`key_of`]) of `query` and the vector, `None`
+    /// if NULL. A malformed vector, or one of another dimension
+    /// than `query`, is 22000 naming the row.
+    pub(crate) fn exact_key(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        scratch: &mut [f32],
+    ) -> Option<f32> {
+        (!self.isnull[0]).then(|| {
+            // SAFETY: a Datum of the type `half` says (`from_raw`).
+            unsafe {
+                crate::vector::with_components(
+                    self.values[0],
+                    self.half,
+                    |components| {
+                        key_of(&components, metric, query, scratch)
+                            .unwrap_or_else(|dim| {
+                                bad_vector_at(
+                                    self.table,
+                                    self.tid,
+                                    |row| {
+                                        another_dimension(
+                                            row,
+                                            dim,
+                                            query.len(),
+                                        )
+                                    },
+                                )
+                            })
+                    },
+                )
+            }
+            .unwrap_or_else(|malformed| {
+                malformed_at(self.table, self.tid, malformed)
+            })
+        })
+    }
+
     /// The filter column as the index stores it, `None` if NULL or
     /// the index has none.
     pub(crate) fn filter_value(&self) -> Option<i64> {
@@ -436,11 +508,12 @@ impl IndexRow<'_> {
     }
 }
 
-/// 22000 for a malformed vector in the row at `tid` of `table`.
-pub(crate) fn malformed_at(
+/// 22000 for the vector in the row at `tid` of `table`; `message`
+/// gets the row's name.
+fn bad_vector_at(
     table: pg_sys::Oid,
     tid: pg_sys::ItemPointerData,
-    malformed: crate::vector::Malformed,
+    message: impl FnOnce(&str) -> String,
 ) -> ! {
     let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
     let table = crate::pg::relation_name(table).map_or_else(
@@ -450,15 +523,23 @@ pub(crate) fn malformed_at(
         },
     );
 
-    malformed.raise(
-        &format!(
-            "the vector at heap tuple ({block},{offset}) of {table}"
-        ),
-        format!(
-            "inspect the row, then fix or delete it: SELECT * FROM \
-             {table} WHERE ctid = '({block},{offset})'"
-        ),
-    )
+    crate::errors::bad_data(message(&format!(
+        "heap tuple ({block},{offset}) of {table}"
+    )))
+    .hint(format!(
+        "inspect the row, then fix or delete it: SELECT * FROM \
+         {table} WHERE ctid = '({block},{offset})'"
+    ))
+    .raise()
+}
+
+/// 22000 for a malformed vector in the row at `tid` of `table`.
+pub(crate) fn malformed_at(
+    table: pg_sys::Oid,
+    tid: pg_sys::ItemPointerData,
+    malformed: crate::vector::Malformed,
+) -> ! {
+    bad_vector_at(table, tid, |row| malformed_vector(row, &malformed))
 }
 
 type EachRow<'a> = &'a mut dyn FnMut(IndexRow<'_>, bool);
