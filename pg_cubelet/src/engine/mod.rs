@@ -13,7 +13,8 @@
 //! - [`rng`]: the deterministic generator behind the rotation, the
 //!   query rounding and k-means.
 //! - [`kmeans`]: sample-based IVF training.
-//! - [`rows`]: the k-means sample, held as the column's type.
+//! - [`rows`]: the k-means sample, held as the column's type or
+//!   as E3M4 bytes.
 //! - [`source`]: the build's passes over the table: the blocks and
 //!   rows counted, the rows held, the samples drawn.
 //! - [`sorter`]: the build's external sorts (`tuplesort`), of its

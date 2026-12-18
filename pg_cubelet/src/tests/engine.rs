@@ -1460,6 +1460,242 @@ fn a_small_maintenance_work_mem_trains_on_fewer_rows_and_says_so() {
     );
 }
 
+/// A table E3M4 rounds little against its rows' spread trains
+/// k-means on E3M4 bytes with memory to spare, unit vectors or not;
+/// one of rows about a large offset trains on its own values.
+#[pg_test]
+fn rows_e3m4_rounds_little_train_as_e3m4_whatever_the_memory() {
+    install_am_opclasses();
+    unit_table("e3m4_unit", 32, 3_000);
+    stream_table("e3m4_wide", 32, 3_000);
+    // Components of 100, give or take 1: a step of E3M4 is 4.
+    Spi::run(
+        "CREATE TABLE e3m4_offset AS SELECT g::BIGINT AS id, \
+         (SELECT array_agg((100 + sin(g * 0.37 + i * 1.3))::REAL) \
+         FROM generate_series(1, 32) i)::VECTOR(32) AS embedding \
+         FROM generate_series(1, 3000) g",
+    )
+    .expect("create table");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    for (table, e3m4) in [
+        ("e3m4_unit", true),
+        ("e3m4_wide", true),
+        ("e3m4_offset", false),
+    ] {
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold \
+                 = 100, seed = 3)"
+            ))
+            .expect("create index");
+        });
+        let messages: Vec<&str> =
+            reports.iter().map(|r| r.message.as_str()).collect();
+        assert!(
+            !messages.iter().any(|m| m.contains("k-means trained")),
+            "premise, the full sample fits: {messages:?}"
+        );
+        assert_eq!(
+            messages.iter().any(|m| m.contains("held as E3M4")),
+            e3m4,
+            "{table}: {messages:?}"
+        );
+    }
+    Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// In little memory too, rows E3M4 would round away train on
+/// their own values, a `vector`'s or a `halfvec`'s: fewer of them,
+/// as the build says.
+#[pg_test]
+fn a_sample_e3m4_would_round_away_shrinks_on_its_own_values() {
+    use crate::engine::rows::Fit;
+    install_am_opclasses();
+    let (rows, dim, lists) = (12_000, 64, 20);
+    // Components of 100, give or take 1: a step of E3M4 is 4.
+    Spi::run(&format!(
+        "CREATE TABLE e3m4_refused AS SELECT g::BIGINT AS id, \
+         (SELECT array_agg((100 + sin(g * 0.37 + i * 1.3))::REAL) \
+         FROM generate_series(1, {dim}) i)::VECTOR({dim}) AS \
+         embedding FROM generate_series(1, {rows}) g"
+    ))
+    .expect("create table");
+    Spi::run(&format!(
+        "ALTER TABLE e3m4_refused ADD COLUMN h HALFVEC({dim})"
+    ))
+    .expect("add column");
+    Spi::run("UPDATE e3m4_refused SET h = embedding")
+        .expect("fill column");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
+    for (column, half) in [
+        ("embedding vector_l2_ops", false),
+        ("h halfvec_l2_ops", true),
+    ] {
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX e3m4_refused_idx ON e3m4_refused \
+                 USING cubelet ({column}) WITH (small_n_threshold \
+                 = 100, seed = 5, n_lists = {lists})"
+            ))
+            .expect("create index");
+        });
+        Spi::run("DROP INDEX e3m4_refused_idx").expect("drop");
+        let messages: Vec<&str> =
+            reports.iter().map(|r| r.message.as_str()).collect();
+        let fit = Fit::of(half, rows, lists, dim, 1 << 20);
+        assert!(
+            fit.e3m4.is_some_and(|n| n > fit.own),
+            "premise, E3M4 would fit more rows: {fit:?}"
+        );
+        let said =
+            format!("k-means trained on {} rows, not", fit.own);
+        assert!(
+            messages.iter().any(|m| m.contains(&said)),
+            "{column}, {said}: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("held as the column")),
+            "{column}: {messages:?}"
+        );
+    }
+    Spi::run("RESET maintenance_work_mem").expect("reset mwm");
+    Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// The table's first rows settle how the sample is held, and are
+/// not any rows: where they are copies of a row E3M4 holds exactly
+/// and it rounds the rest away, the build reads the sample again,
+/// as its own values.
+#[pg_test]
+fn a_sample_the_first_rows_misjudged_is_read_again() {
+    install_am_opclasses();
+    // 100 copies, then components of 100, give or take 1.
+    Spi::run(
+        "CREATE TABLE e3m4_misjudged AS SELECT g::BIGINT AS id, \
+         (SELECT array_agg((CASE WHEN g <= 100 THEN 96 + 8 * (i % \
+         2) ELSE 100 + sin(g * 0.37 + i * 1.3) END)::REAL) FROM \
+         generate_series(1, 32) i)::VECTOR(32) AS embedding FROM \
+         generate_series(1, 3000) g",
+    )
+    .expect("create table");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    let (_, reports) = capture_reports(|| {
+        Spi::run(
+            "CREATE INDEX e3m4_misjudged_idx ON e3m4_misjudged \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100, seed = 3)",
+        )
+        .expect("create index");
+    });
+    Spi::run("RESET log_min_messages").expect("reset level");
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    for said in ["it is read again", "held as the column's own"] {
+        assert!(
+            messages.iter().any(|m| m.contains(said)),
+            "{said}: {messages:?}"
+        );
+    }
+    assert!(
+        !messages.iter().any(|m| m.contains("held as E3M4")),
+        "{messages:?}"
+    );
+    assert!(!index_meta("e3m4_misjudged_idx").is_flat);
+}
+
+/// A sample held as E3M4 trains centroids that recall as those of
+/// its own values do: recall@100 behind a 10% filter at pinned scan
+/// settings, the mean over four seeds, within 0.01.
+#[pg_test]
+fn an_e3m4_sample_recalls_as_its_own_values_do() {
+    use crate::engine::build::TEST_OWN_SAMPLE;
+    install_am_opclasses();
+    let (n, n_queries, components, dim) = (20_000, 30, 100, 128);
+    let all = gaussian_mixture(
+        13,
+        n + n_queries,
+        dim,
+        components,
+        SEPARATION_128D,
+    );
+    let (rows, queries) = all.split_at(n);
+    let table = "e3m4_recall";
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim}),
+                grp BIGINT
+            )
+        "#
+    ))
+    .expect("create table");
+    insert_in_chunks(table, "id, embedding, grp", rows, |row| {
+        format!(", {}", (row / components) % 10)
+    });
+    let wheres: Vec<String> = (0..n_queries)
+        .map(|qi| format!("grp = {}", qi % 10))
+        .collect();
+    let truth: Vec<Vec<i64>> = wheres
+        .iter()
+        .zip(queries)
+        .map(|(w, q)| filtered_nearest_ids(table, w, q, 100, true))
+        .collect();
+    set_iterative_scan("relaxed_order");
+    Spi::run("SET cubelet.rescore_multiplier = 10").expect("pool");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    let mut means = [0f64; 2];
+    for (mean, own) in means.iter_mut().zip([true, false]) {
+        TEST_OWN_SAMPLE.with(|c| c.set(own));
+        for seed in 1..=4 {
+            let (_, reports) = capture_reports(|| {
+                Spi::run(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING \
+                     cubelet (embedding vector_l2_ops) WITH (seed \
+                     = {seed})"
+                ))
+                .expect("create index");
+            });
+            assert_eq!(
+                reports
+                    .iter()
+                    .any(|r| r.message.contains("held as E3M4")),
+                !own,
+                "premise, seed {seed}"
+            );
+            let meta = index_meta(&format!("{table}_idx"));
+            Spi::run(&format!(
+                "SET cubelet.scan_fraction = {}",
+                4.0 / (meta.n_lists as f64).sqrt()
+            ))
+            .expect("scan_fraction");
+            *mean +=
+                recall_over(table, &wheres, queries, &truth, 100)
+                    / 4.0;
+            Spi::run(&format!("DROP INDEX {table}_idx"))
+                .expect("drop");
+        }
+    }
+    TEST_OWN_SAMPLE.with(|c| c.set(false));
+    let [own, e3m4] = means;
+    assert!(
+        (own - e3m4).abs() <= 0.01,
+        "recall@100 {own:.4} trained on own values, {e3m4:.4} on \
+         E3M4"
+    );
+    // Neither a scan of every row nor of the wrong lists.
+    assert!(
+        (0.4..0.95).contains(&own) && (0.4..0.95).contains(&e3m4),
+        "premise, a selective scan: {own:.4}, {e3m4:.4}"
+    );
+}
+
 /// This backend's temporary files.
 fn temp_files() -> i64 {
     Spi::get_one::<i64>(

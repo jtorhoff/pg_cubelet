@@ -1,9 +1,14 @@
 //! The k-means sample, held as the column's own values: a
-//! `vector`'s `f32`s or a `halfvec`'s halves ([`FP16`]).
+//! `vector`'s `f32`s or a `halfvec`'s halves ([`FP16`]). A sample
+//! E3M4 rounds little against its spread ([`Rounding`], this
+//! module's own rule, from no paper) is held as E3M4 bytes instead,
+//! whatever the memory: a quarter of an `f32` row, so more rows
+//! train where the full sample does not fit ([`Fit`]).
 
 #![forbid(unsafe_code)]
 
 use super::kmeans;
+use crate::vector::{E3M4, e3m4_scale, e3m4s_to_f32, f32_to_e3m4s};
 
 /// A component held as itself: an IEEE 754 binary32, named beside
 /// [`FP16`].
@@ -68,6 +73,10 @@ pub(crate) enum Held {
     FP32,
     /// Halves: a `halfvec` column.
     FP16,
+    /// An E3M4 byte a component, read times the row's own power of
+    /// two (an `f32` a row), so a row of any scale keeps 4 mantissa
+    /// bits: either column, rounded.
+    FP8E3M4,
 }
 
 impl Held {
@@ -81,11 +90,157 @@ impl Held {
         }
     }
 
-    pub(crate) const fn component_bytes(self) -> usize {
+    /// Bytes a held row of `dim` components takes.
+    pub(crate) const fn row_bytes(
+        self,
+        dim: usize,
+    ) -> usize {
         match self {
-            Held::FP32 => size_of::<FP32>(),
-            Held::FP16 => size_of::<FP16>(),
+            Held::FP32 => dim * size_of::<FP32>(),
+            Held::FP16 => dim * size_of::<FP16>(),
+            Held::FP8E3M4 => {
+                dim * size_of::<E3M4>() + size_of::<f32>()
+            }
         }
+    }
+}
+
+/// The rows of a build's k-means sample that fit its memory
+/// ([`kmeans::sample_size`]), as the column's own values and as
+/// E3M4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fit {
+    /// How the column's own values are held.
+    pub(crate) native: Held,
+    /// Rows that fit so.
+    pub(crate) own: usize,
+    /// Rows that fit as E3M4, as many or more; `None` where an E3M4
+    /// row is no smaller (a `vector` of 1 dimension, a `halfvec` of
+    /// 4 or fewer): never held so.
+    pub(crate) e3m4: Option<usize>,
+}
+
+impl Fit {
+    /// Of `live` rows of a `half` column, in `memory` bytes.
+    pub(crate) fn of(
+        half: bool,
+        live: usize,
+        n_lists: u32,
+        dim: usize,
+        memory: u64,
+    ) -> Fit {
+        let rows = |held: Held| {
+            kmeans::sample_size(
+                live,
+                n_lists,
+                dim,
+                held.row_bytes(dim),
+                memory,
+            )
+        };
+        let native = Held::native(half);
+        let smaller =
+            Held::FP8E3M4.row_bytes(dim) < native.row_bytes(dim);
+
+        Fit {
+            native,
+            own: rows(native),
+            e3m4: smaller.then(|| rows(Held::FP8E3M4)),
+        }
+    }
+
+    /// Rows to draw: the most the sample holds either way.
+    pub(crate) fn most(self) -> usize {
+        self.e3m4.unwrap_or(self.own)
+    }
+
+    /// Rows a sample held as `held` trains on.
+    pub(crate) fn rows(
+        self,
+        held: Held,
+    ) -> usize {
+        match held {
+            Held::FP8E3M4 => self.most(),
+            Held::FP32 | Held::FP16 => self.own,
+        }
+    }
+}
+
+/// The most of rows' squared distances from their mean that the
+/// squares of E3M4's rounding may sum to, for a sample of such rows
+/// to be held as E3M4: 1%, chosen by this module, not measured to be
+/// the best.
+const MAX_ROUNDING: f64 = 0.01;
+
+/// What E3M4 moves rows by, weighed against their spread, a row at
+/// a time. A row's rounding is relative to its largest component,
+/// so rows apart by less (about a large common offset, or along one
+/// dominant component) are rounded away.
+pub(crate) struct Rounding {
+    /// The first row: the sums are of the rows less it, which
+    /// spreads them as much and cancels less about an offset.
+    origin: Vec<f32>,
+    /// Each component's sum over the rows.
+    sums: Vec<f64>,
+    /// The squares of the rows' components less the first row's,
+    /// summed.
+    squares: f64,
+    /// The squares of what rounding moved the components by.
+    moved: f64,
+    rows: usize,
+    codes: Vec<E3M4>,
+    back: Vec<f32>,
+}
+
+impl Rounding {
+    /// Of no rows yet, of `dim` components each.
+    pub(crate) fn new(dim: usize) -> Rounding {
+        Rounding {
+            origin: Vec::new(),
+            sums: vec![0.0; dim],
+            squares: 0.0,
+            moved: 0.0,
+            rows: 0,
+            codes: vec![E3M4::default(); dim],
+            back: vec![0.0; dim],
+        }
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        row: &[f32],
+    ) {
+        if self.rows == 0 {
+            self.origin = row.to_vec();
+        }
+        self.rows += 1;
+        let by = e3m4_scale(row);
+        f32_to_e3m4s(row, by, &mut self.codes);
+        e3m4s_to_f32(&self.codes, by.recip(), &mut self.back);
+        let from = self.origin.iter().zip(&mut self.sums);
+        for ((&x, &y), (&o, sum)) in
+            row.iter().zip(&self.back).zip(from)
+        {
+            let x = f64::from(x);
+            let (off, moved) = (x - f64::from(o), x - f64::from(y));
+            *sum += off;
+            self.squares += off * off;
+            self.moved += moved * moved;
+        }
+    }
+
+    /// Whether E3M4 moves the rows little against their spread: by
+    /// at most [`MAX_ROUNDING`] of their squared distances from
+    /// their mean. No rows are not; rows E3M4 holds exactly are.
+    pub(crate) fn within_spread(&self) -> bool {
+        if self.rows == 0 {
+            return false;
+        }
+        let n = self.rows as f64;
+        let mean: f64 = self.sums.iter().map(|s| s * s / n).sum();
+        let spread = (self.squares - mean).max(0.0);
+
+        self.moved <= MAX_ROUNDING * spread
     }
 }
 
@@ -99,6 +254,12 @@ pub(crate) struct Sample {
 enum Values {
     FP32(Vec<FP32>),
     FP16(Vec<FP16>),
+    /// `scales[row]` is what the row's codes are read times: the
+    /// inverse of what they were encoded times ([`e3m4_scale`]).
+    FP8E3M4 {
+        codes: Vec<E3M4>,
+        scales: Vec<f32>,
+    },
 }
 
 impl Sample {
@@ -112,9 +273,21 @@ impl Sample {
         let values = match held {
             Held::FP32 => Values::FP32(vec![0.0; n]),
             Held::FP16 => Values::FP16(vec![FP16::default(); n]),
+            Held::FP8E3M4 => Values::FP8E3M4 {
+                codes: vec![E3M4::default(); n],
+                scales: vec![1.0; rows],
+            },
         };
 
         Sample { dim, values }
+    }
+
+    pub(crate) fn held(&self) -> Held {
+        match &self.values {
+            Values::FP32(_) => Held::FP32,
+            Values::FP16(_) => Held::FP16,
+            Values::FP8E3M4 { .. } => Held::FP8E3M4,
+        }
     }
 
     /// Row `place` from `vector`.
@@ -128,6 +301,12 @@ impl Sample {
         match &mut self.values {
             Values::FP32(v) => FP32::from_f32s(vector, &mut v[at]),
             Values::FP16(v) => FP16::from_f32s(vector, &mut v[at]),
+            Values::FP8E3M4 { codes, scales } => {
+                let by = e3m4_scale(vector);
+                f32_to_e3m4s(vector, by, &mut codes[at]);
+                // Exact: a power of two, at most 2^126.
+                scales[place] = by.recip();
+            }
         }
     }
 
@@ -141,7 +320,8 @@ impl Sample {
             dim: usize,
             keep: impl Fn(usize) -> bool,
         ) {
-            let rows = values.len() / dim.max(1);
+            let dim = dim.max(1);
+            let rows = values.len() / dim;
             let mut to = 0;
             for row in 0..rows {
                 if keep(row) {
@@ -159,6 +339,10 @@ impl Sample {
         match &mut self.values {
             Values::FP32(v) => retain_rows(v, dim, keep),
             Values::FP16(v) => retain_rows(v, dim, keep),
+            Values::FP8E3M4 { codes, scales } => {
+                retain_rows(codes, dim, &keep);
+                retain_rows(scales, 1, &keep);
+            }
         }
     }
 
@@ -166,6 +350,7 @@ impl Sample {
         let n = match &self.values {
             Values::FP32(v) => v.len(),
             Values::FP16(v) => v.len(),
+            Values::FP8E3M4 { codes, .. } => codes.len(),
         };
 
         n / self.dim.max(1)
@@ -188,6 +373,10 @@ impl kmeans::Sample for Sample {
             Values::FP32(v) => &v[at],
             Values::FP16(v) => {
                 FP16::to_f32s(&v[at], buf);
+                buf
+            }
+            Values::FP8E3M4 { codes, scales } => {
+                e3m4s_to_f32(&codes[at], scales[i], buf);
                 buf
             }
         }
@@ -264,11 +453,177 @@ mod tests {
         trains_as_its_f32s(Held::FP16, &values, dim);
     }
 
+    /// Rows of E3M4 values at a scale of their own, the largest in
+    /// the binade the scale aims at: held exactly.
+    #[test]
+    fn a_sample_of_e3m4_values_trains_as_its_f32s() {
+        let (dim, n) = (24, 3_000);
+        let mut rng = SplitMix64::new(9);
+        let mut values = vec![0f32; n * dim];
+        for row in values.chunks_exact_mut(dim) {
+            // Codes up to 0x6f (under 16), either sign; one in
+            // [8, 16), from 0x60.
+            let mut codes: Vec<E3M4> = (0..dim)
+                .map(|_| {
+                    let sign = (rng.next_bounded(2) as u8) << 7;
+                    E3M4(rng.next_bounded(0x70) as u8 | sign)
+                })
+                .collect();
+            codes[rng.next_bounded(dim as u32) as usize] =
+                E3M4(0x60 | rng.next_bounded(16) as u8);
+            let scale = 2f32.powi(rng.next_bounded(60) as i32 - 30);
+            e3m4s_to_f32(&codes, scale, row);
+        }
+        trains_as_its_f32s(Held::FP8E3M4, &values, dim);
+    }
+
+    /// A unit row held as E3M4 comes back within a thirty-second
+    /// of each component, or of 2^-5 of the largest for a smaller
+    /// one.
+    #[test]
+    fn a_unit_row_comes_back_within_a_thirty_second() {
+        let dim = 768;
+        let mut rng = SplitMix64::new(3);
+        let mut row: Vec<f32> = (0..dim)
+            .map(|_| rng.next_bounded(2_001) as f32 - 1_000.0)
+            .collect();
+        let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+        row.iter_mut().for_each(|x| *x /= norm);
+        let top = row.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let mut sample = Sample::zeroed(Held::FP8E3M4, dim, 2);
+        sample.set(1, &row);
+        let mut buf = vec![0f32; dim];
+
+        for (&x, &y) in row.iter().zip(sample.row(1, &mut buf)) {
+            let room = x.abs().max(top / 32.0) / 32.0;
+            assert!((x - y).abs() <= room, "{x} as {y}");
+        }
+    }
+
+    fn within_spread(rows: &[Vec<f32>]) -> bool {
+        let mut rounding = Rounding::new(rows[0].len());
+        rows.iter().for_each(|row| rounding.add(row));
+
+        rounding.within_spread()
+    }
+
+    /// Rows spread wide against E3M4's rounding pass, unit vectors
+    /// or not; rows about a large offset, or in a narrow cone, do
+    /// not, unit vectors or not.
+    #[test]
+    fn rounding_is_weighed_against_the_spread() {
+        let dim = 64;
+        let mut rng = SplitMix64::new(5);
+        let mut rows_of = |make: &dyn Fn(f32, usize) -> f32| {
+            (0..40)
+                .map(|_| {
+                    (0..dim)
+                        .map(|i| {
+                            let u = rng.next_bounded(2_001) as f32;
+                            make(u / 1_000.0 - 1.0, i)
+                        })
+                        .collect()
+                })
+                .collect::<Vec<Vec<f32>>>()
+        };
+        let unit = |mut rows: Vec<Vec<f32>>| {
+            for row in &mut rows {
+                let norm =
+                    row.iter().map(|x| x * x).sum::<f32>().sqrt();
+                row.iter_mut().for_each(|x| *x /= norm);
+            }
+
+            rows
+        };
+        let passes = |rows: &[Vec<f32>]| within_spread(rows);
+        let wide = rows_of(&|u, _| 30.0 * u);
+        assert!(passes(&wide));
+        assert!(passes(&unit(wide)));
+        // Components of 100, give or take 1: a step is 4 there.
+        let offset = rows_of(&|u, _| 100.0 + u);
+        assert!(!passes(&offset));
+        assert!(!passes(&unit(offset)));
+        // One component a thousand times the rest.
+        let cone = rows_of(&|u, i| {
+            if i == 0 {
+                1_000.0
+            } else {
+                u
+            }
+        });
+        assert!(!passes(&cone));
+        assert!(!passes(&unit(cone)));
+        assert!(!Rounding::new(dim).within_spread());
+        // One row has no spread; one E3M4 holds exactly has no
+        // rounding either, nor do copies of it.
+        assert!(!within_spread(&[vec![0.3, 0.7]]));
+        assert!(within_spread(&[vec![0.5, -1.0]]));
+        assert!(within_spread(&vec![vec![0.5, -1.0]; 9]));
+        assert!(!within_spread(&vec![vec![0.3, 0.7]; 9]));
+    }
+
+    /// The gate is at 1% of the squared spread. Rows of 12 and one
+    /// of two values a quarter apart, each `off` from one E3M4
+    /// holds: each row is moved by `off` and lies an eighth from
+    /// the mean, so rounding is `64 x off^2` of the spread.
+    #[test]
+    fn rounding_passes_up_to_a_hundredth_of_the_spread() {
+        let rows = |off: f32| -> Vec<Vec<f32>> {
+            (0..40)
+                .map(|i| {
+                    vec![12.0, 5.0 + 0.25 * (i % 2) as f32 + off]
+                })
+                .collect()
+        };
+        // 0.64% and 1.44%.
+        assert!(within_spread(&rows(0.01)));
+        assert!(!within_spread(&rows(0.015)));
+        assert!(within_spread(&rows(0.0)));
+    }
+
+    /// E3M4 holds 3.9 rows for an `f32` one and 2 for a half one,
+    /// so the full sample where the column's own values do not. A
+    /// `vector` of 1 dimension and a `halfvec` of 4 or fewer are no
+    /// larger than their E3M4 rows.
+    #[test]
+    fn e3m4_fits_more_rows_in_as_much_memory() {
+        let (mb, dim) = (1u64 << 20, 768);
+        let fit = |half, memory| {
+            Fit::of(half, 1_000_000, 1_000, dim, memory)
+        };
+        let full = Some(100_000);
+        let roomy = fit(false, 512 * mb);
+        assert_eq!((roomy.own, roomy.e3m4), (100_000, full));
+        assert_eq!(roomy.native, Held::FP32);
+        assert_eq!(fit(true, 256 * mb).native, Held::FP16);
+        assert_eq!(fit(true, 256 * mb).own, 100_000);
+        assert_eq!(fit(false, 128 * mb).e3m4, full);
+        assert_eq!(fit(true, 128 * mb).e3m4, full);
+        assert!(fit(false, 128 * mb).own < 100_000);
+        assert!(fit(true, 128 * mb).own < 100_000);
+        let tight = fit(false, 64 * mb);
+        assert_eq!(Held::FP8E3M4.row_bytes(dim), 772);
+        assert_eq!((tight.own, tight.e3m4), (19_666, Some(76_206)));
+        assert_eq!(tight.most(), 76_206);
+        assert_eq!(tight.rows(Held::FP8E3M4), 76_206);
+        assert_eq!(tight.rows(Held::FP32), 19_666);
+        // A table smaller than the sample is held whole.
+        let small = Fit::of(false, 5_000, 71, dim, 64 * mb);
+        assert_eq!((small.own, small.e3m4), (5_000, Some(5_000)));
+        // A row of 3 halves takes 6 bytes, as E3M4 7.
+        let narrow = Fit::of(true, 5_000, 71, 3, 64 * mb);
+        assert_eq!((narrow.e3m4, narrow.most()), (None, 5_000));
+        assert_eq!(Fit::of(true, 5_000, 71, 4, mb).e3m4, None);
+        assert!(Fit::of(true, 5_000, 71, 5, mb).e3m4.is_some());
+        assert_eq!(Fit::of(false, 5_000, 71, 1, mb).e3m4, None);
+        assert!(Fit::of(false, 5_000, 71, 2, mb).e3m4.is_some());
+    }
+
     #[test]
     fn retain_keeps_the_rows_in_order() {
         let row = |i: usize| [1.0 - i as f32 / 4.0, 0.5];
 
-        for held in [Held::FP32, Held::FP16] {
+        for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
             let mut s = Sample::zeroed(held, 2, 5);
             for i in 0..5 {
                 s.set(i, &row(i));

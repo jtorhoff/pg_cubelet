@@ -103,6 +103,10 @@ fn doctor_names_the_cpu_paths() {
             "f16 conversion: {}",
             scalar(crate::vector::halves_cpu_path())
         ),
+        format!(
+            "E3M4 conversion: {}",
+            scalar(crate::vector::e3m4_cpu_path())
+        ),
     ];
     assert!(parts.len() > want.len(), "{detail}");
     assert_eq!(parts[..want.len()], want, "{detail}");

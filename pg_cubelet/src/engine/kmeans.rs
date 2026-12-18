@@ -31,8 +31,9 @@ const UPDATE_CHUNK_SIZE: usize = 2048;
 
 /// The rows k-means trains on, in the order drawn, read one at a
 /// time from any worker: a sample held in another form (a
-/// `halfvec`'s halves, at half the bytes) converts each row into the
-/// reading worker's buffer, once a pass, not once a centroid.
+/// `halfvec`'s halves, or E3M4 bytes times a row's scale) converts
+/// each row into the reading worker's buffer, once a pass, not once
+/// a centroid.
 pub(crate) trait Sample: Sync {
     fn len(&self) -> usize;
 
@@ -335,33 +336,27 @@ pub(crate) fn scratch_bytes(
     (n_lists * 2 * dim * size_of::<f32>()) as u64
 }
 
-/// Bytes k-means holds per sample row: the row, `component_bytes` a
-/// component, and three indices and a member slot.
-pub(crate) fn bytes_per_row(
-    dim: usize,
-    component_bytes: usize,
-) -> u64 {
-    (dim * component_bytes
-        + 3 * size_of::<usize>()
-        + size_of::<u32>()) as u64
+/// Bytes k-means holds per sample row: the row's `vector_bytes`,
+/// and three indices and a member slot.
+pub(crate) fn bytes_per_row(vector_bytes: usize) -> u64 {
+    (vector_bytes + 3 * size_of::<usize>() + size_of::<u32>()) as u64
 }
 
-/// Rows k-means trains on out of `live` within `memory` bytes: all
-/// up to [`MAX_SAMPLE_SIZE`], fewer to fit, never fewer than
-/// [`MIN_ROWS_PER_LIST`] a list.
+/// Rows k-means trains on out of `live` within `memory` bytes, a
+/// row held in `vector_bytes`: all up to [`MAX_SAMPLE_SIZE`], fewer
+/// to fit, never fewer than [`MIN_ROWS_PER_LIST`] a list.
 pub(crate) fn sample_size(
     live: usize,
     n_lists: u32,
     dim: usize,
-    component_bytes: usize,
+    vector_bytes: usize,
     memory: u64,
 ) -> usize {
     let full = live.min(MAX_SAMPLE_SIZE);
     let lists = (n_lists as usize).clamp(1, full.max(1));
     let free = memory.saturating_sub(scratch_bytes(lists, dim));
-    let fits =
-        usize::try_from(free / bytes_per_row(dim, component_bytes))
-            .unwrap_or(usize::MAX);
+    let fits = usize::try_from(free / bytes_per_row(vector_bytes))
+        .unwrap_or(usize::MAX);
 
     fits.max(MIN_ROWS_PER_LIST * lists).min(full)
 }
@@ -993,23 +988,23 @@ mod tests {
     #[test]
     fn the_sample_shrinks_to_fit_down_to_its_floor() {
         let gb = 1u64 << 30;
-        assert_eq!(sample_size(5_000, 71, 768, 4, gb), 5_000);
+        assert_eq!(sample_size(5_000, 71, 768, 3_072, gb), 5_000);
         assert_eq!(
-            sample_size(10_000_000, 3_163, 768, 4, 4 * gb),
+            sample_size(10_000_000, 3_163, 768, 3_072, 4 * gb),
             MAX_SAMPLE_SIZE
         );
         let mb64 = 64u64 << 20;
         let free = mb64 - scratch_bytes(1_000, 768);
-        assert_eq!(bytes_per_row(768, 4), 3_100);
+        assert_eq!(bytes_per_row(3_072), 3_100);
         assert_eq!(
-            sample_size(1_000_000, 1_000, 768, 4, mb64),
+            sample_size(1_000_000, 1_000, 768, 3_072, mb64),
             (free / 3_100) as usize
         );
         assert_eq!(
-            sample_size(10_000_000, 3_163, 768, 4, mb64),
+            sample_size(10_000_000, 3_163, 768, 3_072, mb64),
             31_630
         );
-        assert_eq!(sample_size(20, 71, 768, 4, 0), 20);
+        assert_eq!(sample_size(20, 71, 768, 3_072, 0), 20);
     }
 
     fn random_rows(

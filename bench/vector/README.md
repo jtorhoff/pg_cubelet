@@ -528,6 +528,8 @@ bench/vector/
                             kernels (x86_64); `cargo run --release --bin distance` the engine's exact f32 distance kernels (any architecture);
                             `cargo run --release --bin halfvec_read` a `halfvec` row's conversion to f32 and its exact distance,
                             copied first or read in place (any architecture);
+                            `cargo run --release --bin e3m4` a k-means sample row's conversion to and from E3M4 bytes
+                            (any architecture);
                             `cargo run --release --bin kmeans` k-means training and nearest-centroid assignment (any architecture)
   cleanup.sh                stops leftover scratch Postgres instances
   REPORT-*.md               write-ups

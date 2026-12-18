@@ -543,10 +543,14 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
     }
 }
 
-/// The k-means sample holds a `vector`'s `f32`s and a `halfvec`'s
-/// halves: the smaller its rows, the more train in as much memory.
+/// Rows E3M4 rounds little are held as E3M4 bytes where the
+/// column's own values (a `vector`'s `f32`s, a `halfvec`'s halves)
+/// do not all fit: more rows train in as much memory, the same
+/// number for either column.
 #[pg_test]
-fn a_halfvec_build_trains_k_means_on_more_rows() {
+fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
+    use crate::engine::rows::Fit;
+
     install_am_opclasses();
     let (rows, dim, lists) = (12_000, 64, 20);
     unit_table("halfvec_sample_src", dim, rows);
@@ -559,9 +563,10 @@ fn a_halfvec_build_trains_k_means_on_more_rows() {
             SET maintenance_work_mem = '1MB';
         "#
     ));
-    for (column, bytes) in
-        [("embedding vector_l2_ops", 4), ("h halfvec_l2_ops", 2)]
-    {
+    for (column, half) in [
+        ("embedding vector_l2_ops", false),
+        ("h halfvec_l2_ops", true),
+    ] {
         let (_, notices) = capture_notices(|| {
             run_sql(&format!(
                 "CREATE INDEX halfvec_sample_idx ON halfvec_sample \
@@ -570,14 +575,9 @@ fn a_halfvec_build_trains_k_means_on_more_rows() {
             ))
         });
         run_sql("DROP INDEX halfvec_sample_idx");
-        let want = crate::engine::kmeans::sample_size(
-            rows,
-            lists,
-            dim,
-            bytes,
-            1 << 20,
-        );
-        assert!(want < rows, "{want}");
+        let fit = Fit::of(half, rows, lists, dim, 1 << 20);
+        let want = fit.most();
+        assert!(fit.own < want && want < rows, "{fit:?}");
         let said = format!("k-means trained on {want} rows, not");
         assert!(
             notices.iter().any(|n| n.contains(&said)),

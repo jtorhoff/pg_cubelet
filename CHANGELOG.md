@@ -5,6 +5,17 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **A build holds its k-means sample at a byte a component where that rounds its rows little.** It rounds
+  the first 64 sample rows in table order to an 8-bit float (E3M4: 3 exponent and 4 mantissa bits, with a
+  power-of-two scale a row) and, if that moves them by at most 1% of their squared spread about their
+  mean, holds the sample so: about 80 MB for the full 100,000 rows at 768 dimensions, against about 310 MB
+  of `f32`s. A `maintenance_work_mem` too small for the full sample then trains on up to 3.9 times the
+  rows (twice, for a `halfvec` column). Rows it would round away (about a large common offset, or with one
+  dominant component) keep their own values, on fewer rows where those do not fit, as before; if the whole
+  sample turns out to round away though its first rows did not, the build reads it a second time. Only
+  the sample is rounded: the codes, calibration and the rescore read the table's exact vectors, so only
+  where the centroids land moves. NEON and AVX2 convert the rows, and `cubelet.doctor()`'s `cpu_paths`
+  names the path. No reindex.
 - **One way to refuse an index of another format, and no `reindex_native_indexes()`.** A later format
   keeps reading and writing every format a release wrote, as btree and GIN do, so an upgrade refuses no
   index. An index of a format or page layout this build does not read (a newer release's after a
@@ -28,11 +39,12 @@ pg_pinecone's history.
   deleted, not yet vacuumed) stay indexed; calibration ranks them as candidates, as a scan does, but never as
   queries or true neighbours.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
-  k-means' assignment and the `f16` conversion (`halfvec` rows), and on x86_64 the CPU features the build
+  k-means' assignment, the `f16` conversion (`halfvec` rows) and the E3M4 conversion (a build's k-means
+  sample), and on x86_64 the CPU features the build
   assumes and those the paths check at runtime. It warns when a path fails its first-use check against the
   scalar one (naming the path), when the CPU or VM lacks a path's features (named for each path), or when a
   path takes the scalar code with its features present. A backend logs each rejected path once, at an index
-  scan, IVF build or insert (the conversion's once it has run).
+  scan, IVF build or insert (a conversion's once it has run).
 - **Cosine scans rank their lists faster.** The query is scored against four centroids at a time, with each
   centroid's norm kept in the backend's cache (4 bytes a list) instead of recomputed per query. No reindex.
   On x86_64 a list at a NaN distance (a centroid or query so large its square overflows) is now probed last,
@@ -231,7 +243,8 @@ pg_pinecone's history.
   count, scan, write) and, on Linux, the backend's `RssAnon` at its end and its peak. A second line says
   whether the build's sort fit in memory or how many kB it wrote to disk. Nothing new at the default level.
 - **A build stays within `maintenance_work_mem`, at most 4 GB**, except that k-means keeps at least 10 sample
-  rows a list: about 350 MB at 100M rows of 768-d, whatever the setting. It used to hold every row until its
+  rows a list: about 140 MB at 100M rows of 768-d (350 MB if its sample keeps the column's own values),
+  whatever the setting. It used to hold every row until its
   pages were written (3.2 GB a million rows at 768-d). Now it counts the table, trains k-means on a sample,
   then encodes the rows in batches into Postgres's external sort, which runs to temporary files past its
   memory (`temp_tablespaces`; about 126 bytes a row at 768 dimensions, 21 more with a filter column), and

@@ -410,14 +410,15 @@ fn a_concurrent_reindex_outlives_its_calibration_table() {
 fn a_copys_calibration_hint_names_the_index() {
     let db = "cubelet_concurrent_calib";
     let conninfo = concurrent_db(db);
-    // 1,000 rows of 300 dimensions overflow the k-means sample's
-    // room in 1 MB: every build says so, with the REINDEX.
+    // 4,000 rows of 300 dimensions overflow the k-means sample's
+    // room in 1 MB, even as E3M4: every build says so, with the
+    // REINDEX.
     dblink_exec(
         &conninfo,
         "CREATE TABLE cic_calib AS SELECT g::BIGINT AS id, (SELECT \
          array_agg(sin(g * 0.37 + i * 1.3)::REAL) FROM \
          generate_series(1, 300) i)::VECTOR(300) AS embedding FROM \
-         generate_series(1, 1000) g",
+         generate_series(1, 4000) g",
     );
     dblink_exec(
         &conninfo,

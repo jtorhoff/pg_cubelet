@@ -968,7 +968,7 @@ fn native_calib_reports_a_target_the_pinned_pool_cannot_reach() {
         Spi::run(
             "CREATE INDEX calib_hard_idx ON calib_hard USING \
              cubelet (embedding vector_l2_ops) WITH \
-             (small_n_threshold = 100, seed = 7, rescore_multiplier \
+             (small_n_threshold = 100, seed = 3, rescore_multiplier \
              = 1, target_recall = 0.999)",
         )
         .expect("create index");
