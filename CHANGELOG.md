@@ -58,8 +58,9 @@ pg_pinecone's history.
   query on an M1 (Postgres in Docker, one client): 3.1 to 2.2, 3.2 to 2.1 and 3.4 to 2.4 for L2, inner product
   and cosine on a 768-d `halfvec`; 2.5 to 2.2 for L2 on a 384-d `vector`. A 768-d `vector`, stored out of
   line, stays at about 17: its TOAST fetches are most of the scan. The distances are the same to the bit. No
-  reindex. A heap row whose vector has another dimension than the index (only a corrupt catalog lets one in)
-  is now SQLSTATE 22000 naming its ctid, as in a rescore: the flat scan scored it on the components it has.
+  reindex. A heap row whose vector has another dimension than the index (the column's declared dimension
+  keeps one out) is now SQLSTATE 22000 naming its ctid, as in a rescore: the flat scan scored it on the
+  components it has.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).

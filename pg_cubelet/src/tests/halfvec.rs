@@ -75,6 +75,37 @@ fn nearest_by(
     })
 }
 
+/// The query for tenant 3's 10 nearest rows to row `of`'s `column`
+/// by `op`, the row as a literal.
+fn tenant_nearest_sql(
+    table: &str,
+    column: &str,
+    op: &str,
+    of: i64,
+) -> String {
+    let query = Spi::get_one::<String>(&format!(
+        r#"
+            SELECT {column}::TEXT
+            FROM {table}
+            WHERE
+                id = {of}
+        "#
+    ))
+    .expect("query row")
+    .expect("a row");
+
+    format!(
+        r#"
+            SELECT id
+            FROM {table}
+            WHERE
+                tenant = 3
+            ORDER BY {column} {op} '{query}'
+            LIMIT 10
+        "#
+    )
+}
+
 /// `id`, `embedding vector(dim)` and `h halfvec(dim)` holding the
 /// same values, rounded to halves, plus a `tenant`. One `INSERT`: an
 /// `UPDATE` would leave old versions a `CREATE INDEX` in the same
@@ -235,30 +266,6 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
     install_am_opclasses();
     let table = "halfvec_tail";
     halfvec_table(table, 37, 2_000);
-    let nearest = |column: &str, op: &str, of: i64| {
-        let query = Spi::get_one::<String>(&format!(
-            r#"
-                SELECT {column}::TEXT
-                FROM {table}
-                WHERE
-                    id = {of}
-            "#
-        ))
-        .expect("query row")
-        .expect("a row");
-
-        format!(
-            r#"
-                SELECT id
-                FROM {table}
-                WHERE
-                    tenant = 3
-                ORDER BY {column} {op} '{query}'
-                LIMIT 10
-            "#
-        )
-    };
-
     for (metric, op) in
         [("l2", "<->"), ("cosine", "<=>"), ("ip", "<#>")]
     {
@@ -277,9 +284,10 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                 .expect("force the mode");
                 let before = halves_read();
                 let ids: Vec<Vec<i64>> = on_path(false, || {
-                    let plan =
-                        explain_lines(&nearest(column, op, 97))
-                            .join("\n");
+                    let plan = explain_lines(&tenant_nearest_sql(
+                        table, column, op, 97,
+                    ))
+                    .join("\n");
                     // In the index, the filter with it (so mode
                     // H filters too).
                     assert!(
@@ -289,7 +297,14 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                     );
 
                     (1..=20)
-                        .map(|q| rq_ids(&nearest(column, op, q * 97)))
+                        .map(|q| {
+                            rq_ids(&tenant_nearest_sql(
+                                table,
+                                column,
+                                op,
+                                q * 97,
+                            ))
+                        })
                         .collect()
                 });
                 // The scans ran in the index, on the mode's path.
@@ -325,62 +340,84 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
 /// A flat index's exact scan reads a halfvec row's halves where
 /// they lie, as the rescore does: at a dimension that leaves every
 /// kernel a tail, a flat halfvec index answers as a flat vector
-/// index on the same values, for each metric, and as pgvector's
-/// seqscan but for a tie at the cut. The copy gives the same
-/// answers, so the rows read in place are counted: every row, for
-/// every query.
+/// index on the same values, filtered or not, for each metric,
+/// and as pgvector's seqscan. The copy gives the same answers, so
+/// the rows read in place are counted: every row a query's filter
+/// passes.
 #[pg_test]
 fn a_flat_halfvec_scan_reads_a_dimension_with_a_tail() {
     install_am_opclasses();
     let table = "halfvec_flat_tail";
     let (rows, queries) = (500, 20);
     halfvec_table(table, 37, rows);
+    // A query scores every row, tenant 3's every fifth.
+    let scored = ((rows + rows / 5) * queries) as u64;
 
     for (metric, op) in
         [("l2", "<->"), ("cosine", "<=>"), ("ip", "<#>")]
     {
+        // Each query row's answers, then its tenant's.
         let answers = |column: &str, ty: &str| {
             // Below the default threshold: flat.
             Spi::run(&format!(
                 "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 ({column} {ty}_{metric}_ops)"
+                 ({column} {ty}_{metric}_ops, tenant)"
             ))
             .expect("create index");
             let before = halves_read();
-            let ids: Vec<Vec<i64>> = (1..=queries as i64)
+            let of = |q: i64| q * 23;
+            let all: Vec<Vec<i64>> = (1..=queries as i64)
                 .map(|q| {
-                    nearest_by(table, column, op, q * 23, 10, false)
+                    nearest_by(table, column, op, of(q), 10, false)
                 })
                 .collect();
+            let tenant: Vec<Vec<i64>> = on_path(false, || {
+                (1..=queries as i64)
+                    .map(|q| {
+                        rq_ids(&tenant_nearest_sql(
+                            table,
+                            column,
+                            op,
+                            of(q),
+                        ))
+                    })
+                    .collect()
+            });
             assert_eq!(last_scan_mode(), "flat");
-            // A flat scan scores every row: a halfvec's from its
-            // halves in place, a vector's never.
+            assert!(
+                tenant.iter().all(|ids| {
+                    ids.len() == 10
+                        && ids.iter().all(|id| id % 5 == 3)
+                }),
+                "{tenant:?}"
+            );
+            // A halfvec row is scored from its halves in place, a
+            // vector row never; a row the filter drops is not
+            // scored.
             let read = halves_read() - before;
             if ty == "halfvec" && reads_in_place() {
-                assert_eq!(read, (rows * queries) as u64);
+                assert_eq!(read, scored);
             } else {
                 assert_eq!(read, 0);
             }
             Spi::run(&format!("DROP INDEX {table}_idx"))
                 .expect("drop index");
 
-            ids
+            (all, tenant)
         };
         let half = answers("h", "halfvec");
         assert_eq!(half, answers("embedding", "vector"), "{metric}");
-        let hits: usize = (1..=queries as i64)
-            .zip(&half)
-            .map(|(q, got)| {
-                let exact =
-                    nearest_by(table, "h", op, q * 23, 10, true);
-                got.iter().filter(|id| exact.contains(id)).count()
-            })
-            .sum();
-        assert!(
-            hits >= 10 * queries - 2,
-            "{metric}: recall@10 {hits} of {}",
-            10 * queries
-        );
+        // pgvector's seqscan is the oracle, but for a tie at the
+        // cut: its 9 nearest are in, and no row past its 11.
+        for (q, got) in (1..=queries as i64).zip(&half.0) {
+            let exact = nearest_by(table, "h", op, q * 23, 11, true);
+            assert!(
+                exact[..9].iter().all(|id| got.contains(id))
+                    && got.iter().all(|id| exact.contains(id)),
+                "{metric}, row {}: {got:?}, exact {exact:?}",
+                q * 23
+            );
+        }
     }
 }
 

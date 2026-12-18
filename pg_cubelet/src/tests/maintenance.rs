@@ -92,6 +92,28 @@ fn an_insert_refuses_a_filter_column_the_index_lacks() {
     assert_sql_hint(&error, "REINDEX INDEX");
 }
 
+/// Whether `index` takes inserts (`pg_index.indisready`): while it
+/// does not, a row goes into its table past `aminsert`.
+fn set_index_ready(
+    index: &str,
+    ready: bool,
+) {
+    let ready = if ready {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
+    run_sql(&format!(
+        r#"
+            UPDATE pg_index
+            SET
+                indisready = {ready}
+            WHERE
+                indexrelid = '{index}'::REGCLASS
+        "#
+    ));
+}
+
 /// Row 100000, a 3-element vector, in `table`'s 4-d `embedding`,
 /// past the index `{table}_idx`. Only a corrupt catalog lets a
 /// 3-element vector into the column, and only an index that is not
@@ -108,15 +130,8 @@ fn insert_a_row_of_another_dimension(table: &str) {
                 AND attname = 'embedding'
         "#
     ));
-    run_sql(&format!(
-        r#"
-            UPDATE pg_index
-            SET
-                indisready = FALSE
-            WHERE
-                indexrelid = '{table}_idx'::REGCLASS
-        "#
-    ));
+    let index = format!("{table}_idx");
+    set_index_ready(&index, false);
     run_sql(&format!(
         r#"
             INSERT INTO {table} (id, embedding)
@@ -124,15 +139,7 @@ fn insert_a_row_of_another_dimension(table: &str) {
                 (100000, '[1,2,3]')
         "#
     ));
-    run_sql(&format!(
-        r#"
-            UPDATE pg_index
-            SET
-                indisready = TRUE
-            WHERE
-                indexrelid = '{table}_idx'::REGCLASS
-        "#
-    ));
+    set_index_ready(&index, true);
 }
 
 /// A heap row whose vector has another dimension than the index
@@ -244,61 +251,66 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
 
 /// A flat index's scan reads every heap row itself: one whose
 /// vector has another dimension than the index is 22000 naming
-/// its ctid there too, not scored on the components it has.
+/// its ctid there too, not scored on the components it has. A
+/// `halfvec`'s halves are not read in place either.
 #[pg_test]
 fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
     install_am_opclasses();
-    let table = "flat_dim_mismatch";
-    run_sql(&format!(
-        r#"
-            CREATE TABLE {table} (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(4)
-            )
-        "#
-    ));
-    run_sql(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (1, '[1,2,3,4]'),
-                (2, '[4,3,2,1]')
-        "#
-    ));
-    // Below the default threshold: flat.
-    run_sql(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
-    ));
-    insert_a_row_of_another_dimension(table);
-
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
-    let error = sql_error(&format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '[1,2,3,4]'
-            LIMIT 1
-        "#
-    ));
-    assert_eq!(last_scan_mode(), "flat");
-    assert_sql_error(
-        &error,
-        "22000",
-        &["has vector dimension 3, the index 4"],
-    );
-    let ctid = Spi::get_one::<String>(&format!(
-        r#"
-            SELECT ctid::TEXT
-            FROM {table}
-            WHERE
-                id = 100000
-        "#
-    ))
-    .expect("ctid query")
-    .expect("row exists");
-    assert_sql_hint(&error, &format!("WHERE ctid = '{ctid}'"));
+
+    for ty in ["vector", "halfvec"] {
+        let table = format!("flat_dim_{ty}");
+        let column = ty.to_uppercase();
+        run_sql(&format!(
+            r#"
+                CREATE TABLE {table} (
+                    id BIGINT PRIMARY KEY,
+                    embedding {column}(4)
+                )
+            "#
+        ));
+        run_sql(&format!(
+            r#"
+                INSERT INTO {table} (id, embedding)
+                VALUES
+                    (1, '[1,2,3,4]'),
+                    (2, '[4,3,2,1]')
+            "#
+        ));
+        // Below the default threshold: flat.
+        run_sql(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding {ty}_l2_ops)"
+        ));
+        insert_a_row_of_another_dimension(&table);
+
+        let error = sql_error(&format!(
+            r#"
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '[1,2,3,4]'
+                LIMIT 1
+            "#
+        ));
+        assert_eq!(last_scan_mode(), "flat", "{ty}");
+        assert_sql_error(
+            &error,
+            "22000",
+            &["has vector dimension 3, the index 4"],
+        );
+        let ctid = Spi::get_one::<String>(&format!(
+            r#"
+                SELECT ctid::TEXT
+                FROM {table}
+                WHERE
+                    id = 100000
+            "#
+        ))
+        .expect("ctid query")
+        .expect("row exists");
+        assert_sql_hint(&error, &format!("WHERE ctid = '{ctid}'"));
+    }
 }
 
 /// A column whose type is not `vector` itself (a domain over it
