@@ -1,8 +1,11 @@
 """SIMD against scalar, as plain text, from the benches' Markdown.
 
 `python3 summary.py results.md`: how many times faster the path the
-CPU runs is than the scalar one, in cache and over a longer pass.
-Takes whole outputs only; exits 1 if a bench's rows are missing.
+CPU runs is than the scalar one, in cache and over a longer pass;
+then a `halfvec` row's exact distance read in place against copied
+to `f32` first. Takes whole outputs only; exits 1 if a bench's rows
+are missing, or if the distance kernel reads no halves (every CI
+runner's does).
 """
 
 import re
@@ -22,7 +25,8 @@ def tables(text):
 
 
 def speedups(text):
-    """(kernel, path, in cache, longer pass) per kernel."""
+    """(path, in cache, longer pass) per kernel; `None` for a
+    `halfvec` distance whose kernel reads no halves."""
     found = {}
 
     def add(kernel, path, scalar, simd, cols):
@@ -30,6 +34,7 @@ def speedups(text):
         found.setdefault(kernel, (path, near, far))
 
     best = re.search(r"; best: (.+)", text)
+    reads = re.search(r"distance kernel: (.+?)\. `copied`", text)
     for head, rows in tables(text):
         if head[:3] == ["path", "op", "L1 pair"]:
             by = {(r[0].split(" (")[0], r[1]): r for r in rows}
@@ -46,33 +51,53 @@ def speedups(text):
             one = next(r for r in rows if r[0].startswith("one by one"))
             fn, path = rows[-1][0].split(": ")
             add(fn.strip("`"), path.split(",")[0], one, rows[-1], (1, 2))
+        elif head == ["op", "path", "L1", "stream", "vs copied"]:
+            by = {(r[0], r[1]): r for r in rows}
+            for op in ("l2_sq", "dot", "cosine"):
+                if by[op, "in place"][2] == "-":
+                    found.setdefault(f"halfvec {op}", None)
+                else:
+                    add(f"halfvec {op}", reads[1], by[op, "copied"],
+                        by[op, "in place"], (2, 3))
     return found
 
 
-KERNELS = [
-    "distance l2_sq",
-    "distance dot",
-    "distance cosine",
-    "popcount, one code at a time",
-    "block scan",
-    "halves_to_f32",
-    "f32_to_halves",
+SECTIONS = [
+    ("SIMD speedup over scalar, 768-d (1.00x: no gain)", [
+        "distance l2_sq",
+        "distance dot",
+        "distance cosine",
+        "popcount, one code at a time",
+        "block scan",
+        "halves_to_f32",
+        "f32_to_halves",
+    ]),
+    ("A halfvec row's distance read in place, over copied to f32 first,"
+     " 768-d", [
+        "halfvec l2_sq",
+        "halfvec dot",
+        "halfvec cosine",
+    ]),
 ]
 
 
 def main():
     with open(sys.argv[1]) as f:
         found = speedups(f.read())
-    print("SIMD speedup over scalar, 768-d (1.00x: no gain)\n")
-    print(f"{'kernel':<30}{'path':<20}{'in cache':>9}{'long pass':>11}")
-    for kernel in KERNELS:
-        if kernel in found:
-            path, near, far = found[kernel]
-            path = path.replace("`", "")
-            print(f"{kernel:<30}{path:<20}{near:>8.2f}x{far:>10.2f}x")
-        else:
-            print(f"{kernel:<30}missing from the output")
-    return any(k not in found for k in KERNELS)
+    for title, kernels in SECTIONS:
+        print(f"{title}\n")
+        print(f"{'kernel':<30}{'path':<20}{'in cache':>9}{'long pass':>11}")
+        for kernel in kernels:
+            if found.get(kernel):
+                path, near, far = found[kernel]
+                path = path.replace("`", "")
+                print(f"{kernel:<30}{path:<20}{near:>8.2f}x{far:>10.2f}x")
+            elif kernel in found:
+                print(f"{kernel:<30}the distance kernel reads no halves")
+            else:
+                print(f"{kernel:<30}missing from the output")
+        print()
+    return any(not found.get(k) for _, ks in SECTIONS for k in ks)
 
 
 if __name__ == "__main__":

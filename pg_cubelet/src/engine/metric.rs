@@ -102,6 +102,24 @@ pub(crate) fn exact_key(
     }
 }
 
+/// [`exact_key`] of `a` and a `halfvec` row read where it lies:
+/// `halves` holds its native-endian binary16s, two bytes a
+/// component, aligned anywhere. The same bits as [`exact_key`] on
+/// the `f32`s the halves equal, without the copy. `None` where the
+/// distance kernel reads no halves: the caller converts the row and
+/// calls [`exact_key`].
+pub(crate) fn exact_key_halves(
+    metric: Metric,
+    a: &[f32],
+    halves: &[u8],
+) -> Option<f32> {
+    match metric {
+        Metric::L2 => distance::l2_sq_halves(a, halves),
+        Metric::Cosine => distance::cosine_halves(a, halves),
+        Metric::Ip => distance::dot_halves(a, halves).map(|d| -d),
+    }
+}
+
 /// [`exact_key`] back to the distance pgvector's operator returns.
 pub(crate) fn key_to_distance(
     metric: Metric,
@@ -274,6 +292,45 @@ mod tests {
                     (got - want).abs() <= 1e-5 * scale,
                     "{metric:?} dim {dim}: got {got}, want {want}"
                 );
+            }
+        }
+    }
+
+    /// A `halfvec` row's key is the key of the `f32`s its halves
+    /// equal, for every metric (inner product's sign too), at a
+    /// length that leaves every kernel a tail.
+    #[test]
+    fn exact_key_halves_is_exact_key_of_the_halves_values() {
+        // Values a half holds, and their binary16 bits.
+        const HALVES: [(f32, u16); 7] = [
+            (0.5, 0x3800),
+            (-1.5, 0xbe00),
+            (2.0, 0x4000),
+            (1.0, 0x3c00),
+            (-0.25, 0xb400),
+            (0.0, 0x0000),
+            (0.75, 0x3a00),
+        ];
+        let dim = 45;
+        let a = lcg_vector(21, dim);
+        let row = (0..dim).map(|i| HALVES[i % HALVES.len()]);
+        let b: Vec<f32> = row.clone().map(|(x, _)| x).collect();
+        let halves: Vec<u8> =
+            row.flat_map(|(_, h)| h.to_ne_bytes()).collect();
+
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            let want = exact_key(metric, &a, &b);
+            match exact_key_halves(metric, &a, &halves) {
+                Some(got) => assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{metric:?}: {got}, want {want}"
+                ),
+                // A CPU whose kernel reads no halves: none on CI.
+                None => assert!(
+                    std::env::var_os("CI").is_none(),
+                    "{metric:?}: no halves path on CI"
+                ),
             }
         }
     }

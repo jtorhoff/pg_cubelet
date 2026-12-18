@@ -61,6 +61,16 @@ impl Components<'_> {
 
         out
     }
+
+    /// A `halfvec`'s halves where they lie, two bytes each, for a
+    /// kernel that converts them itself (`engine::distance`'s
+    /// `*_halves`). `None` for a `vector`, and where the CPU's
+    /// conversion does not serve ([`halves_cpu_path`]): such a
+    /// kernel converts with the CPU too.
+    pub(crate) fn halves(&self) -> Option<&[u8]> {
+        (self.half && halves_cpu_path().is_some())
+            .then_some(self.bytes)
+    }
 }
 
 /// A `vector` value no pgvector wrote (another type's datum, or
@@ -241,5 +251,27 @@ mod tests {
             components.to_vec(),
             [1.0, -2.0, 65504.0, 2f32.powi(-24)]
         );
+    }
+
+    /// Only a `halfvec` hands out its halves, and only where the
+    /// CPU converts them: on every CI runner.
+    #[test]
+    fn only_a_halfvec_hands_out_its_halves() {
+        let mut bytes = 2i16.to_ne_bytes().to_vec();
+        bytes.extend([0, 0]);
+        for h in [0x3c00u16, 0xc000] {
+            bytes.extend(h.to_ne_bytes());
+        }
+        let half = components_of(&bytes, true).unwrap();
+        if std::env::var_os("CI").is_some() {
+            assert!(halves_cpu_path().is_some());
+        }
+        assert_eq!(
+            half.halves(),
+            halves_cpu_path().map(|_| &bytes[COMPONENTS_AT..])
+        );
+        let vector = payload(1, &[1.0]);
+        let vector = components_of(&vector, false).unwrap();
+        assert_eq!(vector.halves(), None);
     }
 }

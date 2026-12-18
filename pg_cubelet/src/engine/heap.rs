@@ -14,10 +14,13 @@
 //! without rebuilding it.
 
 use std::marker::PhantomData;
+#[cfg(feature = "pg_test")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgrx::pg_sys;
 
 use super::filter::FilterKind;
+use super::metric::{Metric, exact_key, exact_key_halves};
 
 /// The indexed table, the index's OID and the scan's snapshot, for
 /// `'scan`.
@@ -122,24 +125,38 @@ pub(crate) struct Fetch<'scan> {
     _local: PhantomData<*const ()>,
 }
 
+/// Test-only: the rows whose key [`Fetch::exact_key`] read from
+/// their halves in place, in this backend. The copy gives the same
+/// bits, so no answer tells the two apart.
+#[cfg(feature = "pg_test")]
+pub(crate) static TEST_HALVES_READ: AtomicU64 = AtomicU64::new(0);
+
 impl Fetch<'_> {
-    /// Copies the vector column (`attnum`) of the row at `tid`, its
-    /// version visible to the snapshot, into `out`: `false` if no
-    /// version is visible or the vector is NULL. Allocates nothing
-    /// that outlives the call: a detoasted copy is freed at once (the
-    /// rescore fetches a pool of rows per batch). A vector of another
-    /// dimension than `out` is 22000 naming the row.
-    pub(crate) fn vector_into(
+    /// The exact key ([`exact_key`]) of `query` and the vector
+    /// column (`attnum`) of the row at `tid`, its version visible to
+    /// the snapshot: `None` if no version is visible or the vector
+    /// is NULL. A `halfvec`'s halves are read where they lie if the
+    /// distance kernel can ([`exact_key_halves`]); otherwise (a
+    /// `vector`, or no such kernel) the row is copied into
+    /// `scratch`, of `query`'s length, first: the same bits either
+    /// way. Allocates nothing that outlives the call: a detoasted
+    /// copy is freed at once (the rescore fetches a pool of rows per
+    /// batch). A vector of another dimension than `scratch` is 22000
+    /// naming the row.
+    pub(crate) fn exact_key(
         &mut self,
         tid: pg_sys::ItemPointerData,
         attnum: i16,
-        out: &mut [f32],
-    ) -> bool {
+        metric: Metric,
+        query: &[f32],
+        scratch: &mut [f32],
+    ) -> Option<f32> {
+        debug_assert_eq!(query.len(), scratch.len());
         let mut found_tid = tid;
         // SAFETY: a live fetch and slot (`Heap::fetch`), the scan's
         // snapshot; the datum is a `vector` (module docs), detoasted
         // before its header is read.
-        unsafe {
+        let key = unsafe {
             let (mut call_again, mut all_dead) = (false, false);
             if !pg_sys::table_index_fetch_tuple(
                 self.fetch,
@@ -149,7 +166,7 @@ impl Fetch<'_> {
                 &mut call_again,
                 &mut all_dead,
             ) {
-                return false;
+                return None;
             }
             let mut isnull = false;
             let datum = pg_sys::slot_getattr(
@@ -158,23 +175,35 @@ impl Fetch<'_> {
                 &mut isnull,
             );
             if isnull {
-                return false;
+                return None;
             }
             crate::vector::with_components(
                 datum,
                 self.half,
                 |components| {
-                    if components.dim() != out.len() {
+                    if components.dim() != scratch.len() {
                         self.bad_row(found_tid, |row| {
                         format!(
                             "pg_cubelet: {row} has vector dimension \
                              {}, the index {}",
                             components.dim(),
-                            out.len()
+                            scratch.len()
                         )
                     });
                     }
-                    components.copy_to(out);
+                    let in_place =
+                        components.halves().and_then(|halves| {
+                            exact_key_halves(metric, query, halves)
+                        });
+                    #[cfg(feature = "pg_test")]
+                    TEST_HALVES_READ.fetch_add(
+                        u64::from(in_place.is_some()),
+                        Ordering::Relaxed,
+                    );
+                    in_place.unwrap_or_else(|| {
+                        components.copy_to(scratch);
+                        exact_key(metric, query, scratch)
+                    })
                 },
             )
             .unwrap_or_else(|malformed| {
@@ -185,10 +214,10 @@ impl Fetch<'_> {
                             .message(&format!("the vector at {row}"))
                     )
                 })
-            });
-        }
+            })
+        };
 
-        true
+        Some(key)
     }
 
     /// 22000 for a heap vector no index could hold: a dimension

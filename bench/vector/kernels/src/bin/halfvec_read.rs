@@ -1,17 +1,23 @@
 //! Reading a `halfvec` datum's components into `f32`s, as
-//! `Components::copy_to` does per row in a build's heap scan and a
-//! query's rescore: ns per row for pg_cubelet's
-//! `halves_to_f32` (`pg_cubelet/src/vector/halves.rs`, included
-//! verbatim: the CPU's conversion, `fcvtl` on aarch64 or F16C on
-//! x86_64), its one-by-one `f16_to_f32` loop, and a branch-free
-//! scalar loop LLVM can vectorize, against a `vector` row's plain
-//! copy. `cargo run --release --bin halfvec_read -- [--dim 768]
-//! [--cpu N] [--quick]` prints Markdown.
+//! `Components::copy_to` does per row in a build's heap scan, and
+//! in a rescore whose kernel reads no halves: ns per row for
+//! pg_cubelet's `halves_to_f32` (`pg_cubelet/src/vector/halves.rs`,
+//! included verbatim: the CPU's conversion, `fcvtl` on aarch64 or
+//! F16C on x86_64), its one-by-one `f16_to_f32` loop, and a
+//! branch-free scalar loop LLVM can vectorize, against a `vector`
+//! row's plain copy. Then the rescore's step, a row's exact distance
+//! to the query: that copy and the `f32` kernel against the kernel
+//! reading the halves where they lie
+//! (`pg_cubelet/src/engine/distance.rs`, included verbatim). `cargo
+//! run --release --bin halfvec_read -- [--dim 768] [--cpu N]
+//! [--quick]` prints Markdown.
 //!
 //! Every path is checked against the definition of binary16 on all
 //! 65,536 patterns before it is timed. Rows start 5 bytes into their
 //! buffer, as a short-header datum's components do: unaligned.
 
+#[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
+mod distance;
 #[path = "../../../../../pg_cubelet/src/vector/halves.rs"]
 #[allow(dead_code)]
 mod halves;
@@ -473,4 +479,81 @@ fn main() {
         })
         .collect();
     table(&measured, 0);
+
+    let query: Vec<f32> = (0..dim).map(|_| rng.unit()).collect();
+    rescore_step(trials, &halves, &query);
+}
+
+type Plain = fn(&[f32], &[f32]) -> f32;
+type InPlace = fn(&[f32], &[u8]) -> Option<f32>;
+
+/// The rescore's step for a `halfvec` row, its exact distance to
+/// `query`: the copy into a scratch and the `f32` kernel, against
+/// the kernel reading the halves where they lie. Prints a table.
+fn rescore_step(
+    trials: usize,
+    rows: &Rows,
+    query: &[f32],
+) {
+    let ops: [(&str, Plain, InPlace); 3] = [
+        ("l2_sq", distance::l2_sq, distance::l2_sq_halves),
+        ("dot", distance::dot, distance::dot_halves),
+        ("cosine", distance::cosine, distance::cosine_halves),
+    ];
+    let dim = query.len();
+    let mut scratch = vec![0f32; dim];
+    println!(
+        "\n## A `halfvec` row's exact distance, {dim}-d: ns per row \
+         (median of {trials} trials)\n"
+    );
+    println!(
+        "As the rescore scores a row against the query; distance \
+         kernel: {}. `copied`: `halves_to_f32` into a scratch, then \
+         the `f32` kernel. `in place`: the kernel reads the halves \
+         where they lie, to the same bits (checked on every row).\n",
+        distance::Kernel::best().name()
+    );
+    println!("| op | path | L1 | stream | vs copied |");
+    println!("|---|---|---|---|---|");
+
+    for (name, plain, in_place) in ops {
+        let mut copied = |r: usize| {
+            halves::halves_to_f32(rows.row(r), &mut scratch);
+            plain(query, &scratch)
+        };
+        let in_place = |r: usize| in_place(query, rows.row(r));
+        for r in 0..ROWS {
+            if let Some(got) = in_place(r) {
+                assert_eq!(
+                    got.to_bits(),
+                    copied(r).to_bits(),
+                    "{name} row {r}"
+                );
+            }
+        }
+        let mut step = |r: usize| {
+            black_box(copied(r));
+        };
+        let l1 = time(true, trials, &mut step);
+        let stream = time(false, trials, &mut step);
+        println!(
+            "| {name} | copied | {l1:.1} | {stream:.1} | 1.0x |"
+        );
+        if in_place(0).is_none() {
+            println!(
+                "| {name} | in place | - | - | this CPU's kernel \
+                 reads no halves |"
+            );
+            continue;
+        }
+        let mut step = |r: usize| {
+            black_box(in_place(r));
+        };
+        let l1 = time(true, trials, &mut step);
+        let fused = time(false, trials, &mut step);
+        println!(
+            "| {name} | in place | {l1:.1} | {fused:.1} | {:.1}x |",
+            stream / fused
+        );
+    }
 }
