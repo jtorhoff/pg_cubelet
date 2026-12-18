@@ -848,6 +848,9 @@ mod x86 {
         }
     }
 
+    /// Four of each sum: twelve FMAs in flight fill two FMA units
+    /// at 4 or 5 cycles an FMA, where six left them 25% or 40%
+    /// idle.
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn dot3_avx2(
         a: &[f32],
@@ -863,25 +866,33 @@ mod x86 {
                 ab: zero,
                 aa: zero,
                 bb: zero,
-            }; 2];
+            }; 4];
             let mut i = 0;
-            while i + 16 <= n {
+            while i + 32 <= n {
                 for (j, s) in acc.iter_mut().enumerate() {
                     let x = _mm256_loadu_ps(pa.add(i + 8 * j));
                     let y = _mm256_loadu_ps(pb.add(i + 8 * j));
                     *s = step256x3(x, y, *s);
                 }
-                i += 16;
+                i += 32;
             }
-            while i + 8 <= n {
+            // Under 4 chunks are left: one a sum, so none waits.
+            for s in &mut acc {
+                if i + 8 > n {
+                    break;
+                }
                 let x = _mm256_loadu_ps(pa.add(i));
                 let y = _mm256_loadu_ps(pb.add(i));
-                acc[0] = step256x3(x, y, acc[0]);
+                *s = step256x3(x, y, *s);
                 i += 8;
             }
-            let mut ab = hsum256(_mm256_add_ps(acc[0].ab, acc[1].ab));
-            let mut aa = hsum256(_mm256_add_ps(acc[0].aa, acc[1].aa));
-            let mut bb = hsum256(_mm256_add_ps(acc[0].bb, acc[1].bb));
+            let fold = |pick: fn(&Acc256) -> __m256| {
+                let lo = _mm256_add_ps(pick(&acc[0]), pick(&acc[1]));
+                let hi = _mm256_add_ps(pick(&acc[2]), pick(&acc[3]));
+                hsum256(_mm256_add_ps(lo, hi))
+            };
+            let (mut ab, mut aa, mut bb) =
+                (fold(|s| s.ab), fold(|s| s.aa), fold(|s| s.bb));
             while i < n {
                 let (p, q) = (*pa.add(i), *pb.add(i));
                 ab += p * q;

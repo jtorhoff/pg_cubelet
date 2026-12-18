@@ -42,6 +42,11 @@ pg_pinecone's history.
   (the x86-64-v3 build). A table is assembled four entries at a time, the range and the levels compile to
   vector code on x86_64 as they did on arm64, and the bit planes no scan reads are no longer packed. The same
   tables as before. No reindex.
+- **Exact cosine distances are faster on the AVX2 path** (x86_64 without AVX-512, or with it but without
+  VPOPCNTDQ): 72 ns at 768-d on an EPYC 7763 (Zen 3), was 83. Four of each of its three sums are kept in
+  flight, was two, so that the CPU's two FMA units stay busy. These are the distances of cosine rescoring,
+  exact scans and inserts. A distance may differ from before in its last bits, as it does between CPUs. No
+  reindex.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
