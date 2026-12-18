@@ -44,10 +44,10 @@ pg_pinecone's history.
   with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
   cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not
   reach.
-- **Faster builds.** k-means and the build's assign pass rank centroids four rows against two at a time (NEON,
-  AVX2+FMA) and let the exact distance decide wherever the fast key's rounding leaves doubt, and k-means stops at
-  a fixed point: the same index as before, faster. 100,000 x 768-d, 1,000 lists, 4 threads (M1): k-means
-  training 21.9 s to 11.7 s (L2) and 32.6 s to 6.6 s (cosine).
+- **Faster builds.** k-means and the build's assign pass rank centroids four rows against two (NEON) or three
+  (AVX2+FMA) at a time and let the exact distance decide wherever the fast key's rounding leaves doubt, and
+  k-means stops at a fixed point: the same index as before, faster. 100,000 x 768-d, 1,000 lists, 4 threads
+  (M1): k-means training 21.9 s to 11.7 s (L2) and 32.6 s to 6.6 s (cosine).
 - **`CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`** build a pg_cubelet index without blocking
   writes; both were refused before. A flat index (below `small_n_threshold`) now stores a record per row, as a
   clustered one does, so the build's catch-up step finds the rows it already holds; its scan still reads the
