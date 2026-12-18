@@ -19,6 +19,26 @@ pub(crate) fn current_database() -> pg_sys::Oid {
     unsafe { pg_sys::MyDatabaseId }
 }
 
+/// This process's pid (`MyProcPid`).
+pub(crate) fn my_pid() -> i32 {
+    // SAFETY: reads a backend global.
+    unsafe { pg_sys::MyProcPid }
+}
+
+/// Ends the latch wait of backend `pid`, if there is one. A pid
+/// that another backend took over wakes that one for nothing.
+pub(crate) fn set_latch(pid: i32) {
+    // SAFETY: null (also for pid 0) or a `PGPROC`, which shared
+    // memory keeps for the server's life; any process may set its
+    // latch.
+    unsafe {
+        let proc = pg_sys::BackendPidGetProc(pid);
+        if !proc.is_null() {
+            pg_sys::SetLatch(&raw mut (*proc).procLatch);
+        }
+    }
+}
+
 /// Whether a `CREATE EXTENSION` or `ALTER EXTENSION UPDATE` script is
 /// running.
 pub(crate) fn creating_extension() -> bool {

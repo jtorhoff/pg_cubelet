@@ -8,9 +8,11 @@
 //! launcher's tick takes the marks ([`take`]) and wakes or spawns
 //! those databases' workers.
 //!
-//! A request can be lost (a full table, a worker on its way out, a
-//! launcher restarting): the worker's own rounds find the same
-//! work, later.
+//! A request can be lost (a full table, a worker on its way out or
+//! one the launcher does not track, a launcher restarting) or wait
+//! (`cubelet.worker_enabled` off, the launcher's gap between two
+//! asked rounds): the worker's own rounds find the same work,
+//! later.
 
 use std::{
     collections::HashSet,
@@ -22,8 +24,17 @@ use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init, pg_sys};
 /// Databases that can wait for one tick of the launcher.
 const SLOTS: usize = 32;
 
+/// What the launcher's tick finds asked for ([`take`]).
+#[derive(Default)]
+pub(crate) struct Asked {
+    /// The databases to serve now, their marks cleared.
+    pub now: HashSet<pg_sys::Oid>,
+    /// Whether a database stays marked, to serve later.
+    pub later: bool,
+}
+
 /// The requests; every field an atomic, so no lock.
-pub(crate) struct Requests {
+struct Requests {
     /// The launcher's pid; 0 before its first start.
     launcher: AtomicI32,
     /// The oids of the databases that want a round; 0: free.
@@ -45,8 +56,9 @@ impl Requests {
     /// free: nothing new to tell the launcher.
     fn want(
         &self,
-        database: u32,
+        database: pg_sys::Oid,
     ) -> bool {
+        let database = database.to_u32();
         let marked = |slot: &AtomicU32| {
             slot.load(Ordering::Acquire) == database
         };
@@ -54,24 +66,52 @@ impl Requests {
             return false;
         }
 
-        self.wanted.iter().any(|slot| {
-            slot.compare_exchange(
+        for slot in &self.wanted {
+            match slot.compare_exchange(
                 0,
                 database,
                 Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        })
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                // Another backend marked it meanwhile.
+                Err(held) if held == database => return false,
+                Err(_) => {}
+            }
+        }
+
+        false
     }
 
-    /// The marked databases, their marks cleared.
-    fn take(&self) -> HashSet<u32> {
-        self.wanted
-            .iter()
-            .map(|slot| slot.swap(0, Ordering::AcqRel))
-            .filter(|&database| database != 0)
-            .collect()
+    /// The marked databases. Those to `keep` stay marked, so that
+    /// asking for them again tells the launcher nothing.
+    fn take(
+        &self,
+        keep: impl Fn(pg_sys::Oid) -> bool,
+    ) -> Asked {
+        let mut asked = Asked::default();
+        for slot in &self.wanted {
+            let marked = slot.load(Ordering::Acquire);
+            if marked == 0 {
+                continue;
+            }
+            let database = pg_sys::Oid::from(marked);
+            if keep(database) {
+                asked.later = true;
+            } else if slot
+                .compare_exchange(
+                    marked,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                asked.now.insert(database);
+            }
+        }
+
+        asked
     }
 }
 
@@ -105,40 +145,27 @@ pub(crate) fn request_round() {
     let Some(requests) = requests() else {
         return;
     };
-    let database = crate::pg::current_database().to_u32();
-    if requests.want(database) {
-        wake(requests.launcher.load(Ordering::Acquire));
-    }
-}
-
-/// Ends the latch wait of backend `pid`, if there is one. A pid
-/// that another backend took over wakes that one for nothing.
-pub(crate) fn wake(pid: i32) {
-    // SAFETY: null (also for pid 0) or a `PGPROC`, which shared
-    // memory keeps for the server's life; any process may set its
-    // latch.
-    unsafe {
-        let proc = pg_sys::BackendPidGetProc(pid);
-        if !proc.is_null() {
-            pg_sys::SetLatch(&raw mut (*proc).procLatch);
-        }
+    if requests.want(crate::pg::current_database()) {
+        crate::pg::set_latch(
+            requests.launcher.load(Ordering::Acquire),
+        );
     }
 }
 
 /// The launcher has started: [`request_round`] wakes this process.
 pub(crate) fn launcher_started() {
     if let Some(requests) = requests() {
-        // SAFETY: reads a backend global.
-        let pid = unsafe { pg_sys::MyProcPid };
-        requests.launcher.store(pid, Ordering::Release);
+        requests
+            .launcher
+            .store(crate::pg::my_pid(), Ordering::Release);
     }
 }
 
-/// The databases asked for since the last call.
-pub(crate) fn take() -> HashSet<pg_sys::Oid> {
-    requests().map_or_else(HashSet::new, |requests| {
-        requests.take().into_iter().map(pg_sys::Oid::from).collect()
-    })
+/// The databases asked for since the last call but those to `keep`,
+/// which stay asked for.
+pub(crate) fn take(keep: impl Fn(pg_sys::Oid) -> bool) -> Asked {
+    requests()
+        .map_or_else(Asked::default, |requests| requests.take(keep))
 }
 
 /// TEST-ONLY: whether `database` waits for the launcher, which
@@ -156,27 +183,60 @@ pub(crate) fn wanted(database: pg_sys::Oid) -> bool {
 mod tests {
     use std::collections::HashSet;
 
+    use pgrx::pg_sys::Oid;
+
     use super::{Requests, SLOTS};
+
+    fn db(oid: u32) -> Oid {
+        Oid::from(oid)
+    }
 
     #[test]
     fn a_database_is_marked_once_and_taken_once() {
         let requests = Requests::new();
-        assert!(requests.want(5));
-        assert!(!requests.want(5), "already marked");
-        assert!(requests.want(16_384));
-        assert_eq!(requests.take(), HashSet::from([5, 16_384]));
-        assert!(requests.take().is_empty());
-        assert!(requests.want(5), "free again");
+        assert!(requests.want(db(5)));
+        assert!(!requests.want(db(5)), "already marked");
+        assert!(requests.want(db(16_384)));
+        let asked = requests.take(|_| false);
+        assert_eq!(asked.now, HashSet::from([db(5), db(16_384)]));
+        assert!(!asked.later);
+        assert!(requests.take(|_| false).now.is_empty());
+        assert!(requests.want(db(5)), "free again");
+    }
+
+    /// What bounds the launcher's ticks: a database it keeps is
+    /// marked, so asking again tells it nothing.
+    #[test]
+    fn a_kept_database_stays_marked() {
+        let requests = Requests::new();
+        assert!(requests.want(db(5)));
+        assert!(requests.want(db(6)));
+        let asked = requests.take(|database| database == db(5));
+        assert_eq!(asked.now, HashSet::from([db(6)]));
+        assert!(asked.later);
+        assert!(!requests.want(db(5)), "kept");
+        assert!(requests.want(db(6)), "taken");
+        let asked = requests.take(|_| false);
+        assert_eq!(asked.now, HashSet::from([db(5), db(6)]));
+        assert!(!asked.later);
     }
 
     #[test]
     fn a_full_table_drops_the_request() {
         let requests = Requests::new();
         for database in 1..=SLOTS as u32 {
-            assert!(requests.want(database));
+            assert!(requests.want(db(database)));
         }
-        assert!(!requests.want(SLOTS as u32 + 1));
-        assert_eq!(requests.take().len(), SLOTS);
-        assert!(requests.want(SLOTS as u32 + 1));
+        assert!(!requests.want(db(SLOTS as u32 + 1)));
+        assert_eq!(requests.take(|_| false).now.len(), SLOTS);
+        assert!(requests.want(db(SLOTS as u32 + 1)));
+    }
+
+    /// Not preloaded: no shared memory, and nothing reaches for it.
+    #[test]
+    fn nothing_is_asked_without_the_preload() {
+        assert!(super::requests().is_none());
+        let asked = super::take(|_| false);
+        assert!(asked.now.is_empty() && !asked.later);
     }
 }

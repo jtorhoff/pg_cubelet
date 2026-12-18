@@ -231,6 +231,7 @@ fn bump_inserted_count(index: Index) -> u32 {
             )
         }
     };
+
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
         metapage::bump_inserted_on_page(image.contents_mut(), at)
     })

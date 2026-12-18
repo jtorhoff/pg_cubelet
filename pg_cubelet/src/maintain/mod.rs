@@ -174,12 +174,11 @@ fn growth_of(
     }
 }
 
-/// Asks for a round now (`wake`) if it would schedule `index`, a
-/// flat index that has `rows`, and so rebuild it: the insert that
-/// warns calls this, so what its warning promises does not wait
-/// for the worker's nap or respawn. Not for a temporary index,
-/// which the worker cannot read, nor with `cubelet.auto_maintain`
-/// off.
+/// Asks for a round now (`wake`) if one could schedule `index`, a
+/// flat index that has `rows`: the insert that warns calls this,
+/// so the rebuild its warning promises does not wait for the
+/// worker's nap or respawn. An index with a schedule of its own
+/// is not told apart: its round may rebuild nothing.
 pub(crate) fn wake_for_outgrown(
     index: Index,
     rows: FlatRows,

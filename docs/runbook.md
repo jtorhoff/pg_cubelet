@@ -49,8 +49,8 @@ Checklist, in order:
 
 Don't check the *per-database worker's* own lock as a liveness signal — it idle-exits after 30
 quiet rounds by design and is respawned by the launcher on demand (up to
-`cubelet.worker_naptime_ms × 10` later if it just exited). The launcher lock above is the
-authoritative check; `cubelet.doctor()` uses it.
+`cubelet.worker_naptime_ms × 10` later if it just exited; at once for an insert that outgrew a flat
+index). The launcher lock above is the authoritative check; `cubelet.doctor()` uses it.
 
 ## After `ALTER EXTENSION pg_cubelet UPDATE`
 
@@ -187,9 +187,10 @@ autovacuum and `ANALYZE` keep (a column that keeps no statistics, `SET STATISTIC
 vectors). The statistics tell a table that grew from one whose inserts were deleted or rolled back since:
 the index counts those as well, and a rebuild would leave it flat. Where the statistics hold already, the
 insert that warns also wakes the worker (the launcher spawns one if none runs), so the rebuild starts at
-once; otherwise the worker finds the index in the round after the statistics catch up. From then on it is
-a scheduled index like any other: it shows in `cubelet.maintenance_status()` and is rebuilt again at each
-20% of drift, until its row is deleted from `cubelet.index_maintenance` (by default a superuser's to do).
+once, or within 2 s where the database's inserts asked for a round just before; otherwise the worker finds
+the index in the round after the statistics catch up. From then on it is a scheduled index like any other:
+it shows in `cubelet.maintenance_status()` and is rebuilt again at each 20% of drift, until its row is
+deleted from `cubelet.index_maintenance` (by default a superuser's to do).
 `cubelet.auto_maintain = off` stops the scheduling too: then, and where no worker runs (`cubelet.doctor()`
 warns on `worker`), `REINDEX` the index yourself. Where nothing refreshes the statistics, `ANALYZE` the
 table and the worker goes on. The warning repeats at each doubling. To keep an index flat, raise its

@@ -943,6 +943,56 @@ fn a_growing_flat_index_warns_to_reindex() {
     }
 }
 
+/// The warning goes by the rows built plus those inserted: 3 and
+/// 5 make twice a threshold of 4, and on the listless path 3 and
+/// 13 make four times.
+#[pg_test]
+fn a_flat_index_built_from_rows_warns_by_their_sum() {
+    install_am_opclasses();
+    Spi::run(
+        "CREATE TABLE flat_sum (id BIGINT, embedding VECTOR(8)); \
+         INSERT INTO flat_sum SELECT g, array_fill(g::REAL, \
+         ARRAY[8])::VECTOR(8) FROM generate_series(1, 3) g; CREATE \
+         INDEX flat_sum_idx ON flat_sum USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 4)",
+    )
+    .expect("a flat index of 3 rows");
+    let warnings_of = |from: i32, to: i32| {
+        let (_, warnings) = capture_level(pg_sys::WARNING, || {
+            Spi::run(&format!(
+                "INSERT INTO flat_sum SELECT g, array_fill(g::REAL, \
+                 ARRAY[8])::VECTOR(8) FROM generate_series({from}, \
+                 {to}) g"
+            ))
+            .expect("insert");
+        });
+
+        warnings
+            .iter()
+            .filter(|m| m.contains("bootstrapped as a flat"))
+            .count()
+    };
+    assert_eq!(warnings_of(4, 7), 0, "7 rows");
+    assert_eq!(warnings_of(8, 8), 1, "8 rows");
+
+    let set_n_lists = |n_lists: u32| {
+        let open = open_index_oid(am_format_oid("flat_sum_idx"));
+        let was = crate::engine::metapage::read(open.index()).n_lists;
+        crate::engine::metapage::test_corrupt_n_lists(
+            open.index(),
+            n_lists,
+        );
+
+        was
+    };
+    let n_lists = set_n_lists(0);
+    assert_eq!(warnings_of(9, 15), 0, "15 rows");
+    assert_eq!(warnings_of(16, 16), 1, "16 rows");
+    // The listless path: rows 9 to 16 reached no list.
+    set_n_lists(n_lists);
+    assert_eq!(listed_tids("flat_sum_idx").len(), 8);
+}
+
 /// The reset image of an unlogged index has no list: an insert is
 /// the counter bump alone and a sweep has nothing to drop. A
 /// clustered metapage without lists is refused as corrupt.
@@ -1395,9 +1445,9 @@ fn the_worker_rebuilds_no_flat_index_it_found_locked() {
     );
 }
 
-/// The insert that warns asks the launcher for a round in its
-/// database, where a round would schedule the index: not without
-/// statistics, for a temporary index or with
+/// The insert that warns, and no other, asks the launcher for a
+/// round in its database, where a round would schedule the index:
+/// not without statistics, for a temporary index or with
 /// `cubelet.auto_maintain` off.
 #[pg_test]
 fn an_insert_that_warns_asks_for_a_round() {
@@ -1458,8 +1508,14 @@ fn an_insert_that_warns_asks_for_a_round() {
     );
     assert!(!asked(), "cubelet.auto_maintain is off");
 
-    dblink_exec(&conninfo, &rows("woken", 401, 800));
+    dblink_exec(&conninfo, &rows("woken", 401, 799));
+    assert!(!asked(), "799 rows: no warning");
+    dblink_exec(&conninfo, &rows("woken", 800, 800));
     assert!(asked(), "its 800th row, 200 of them analyzed");
+
+    crate::wake::take(|_| false);
+    dblink_exec(&conninfo, &rows("woken", 801, 801));
+    assert!(!asked(), "801 rows: no warning");
     dblink_exec(
         &dblink_conninfo(),
         &format!("DROP DATABASE {db} WITH (FORCE)"),
