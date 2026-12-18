@@ -30,9 +30,10 @@ pg_pinecone's history.
   On x86_64 a list at a NaN distance (a centroid or query so large its square overflows) is now probed last,
   not first, in scans and in calibration.
 - **Scans prepare each probed list faster.** The 4-bit query a list is scored with (its lookup tables) is
-  built in under half the time: 1.17 to 0.52 us a list at 768-d (L2, M1; not yet timed on x86_64 hardware). A
-  table is assembled four entries at a time, the range and the levels compile to vector code on x86_64 as they
-  did on arm64, and the bit planes no scan reads are no longer packed. The same tables as before. No reindex.
+  built in under half the time: 1.17 to 0.52 us a list at 768-d (L2) on an M1, 1.08 to 0.47 us on an EPYC 9V45
+  (the x86-64-v3 build). A table is assembled four entries at a time, the range and the levels compile to
+  vector code on x86_64 as they did on arm64, and the bit planes no scan reads are no longer packed. The same
+  tables as before. No reindex.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
