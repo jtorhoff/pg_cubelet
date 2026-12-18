@@ -120,16 +120,6 @@ pub(crate) fn maintenance_work_mem_bytes() -> u64 {
     kb as u64 * 1024
 }
 
-/// [`index_table`], `None` for an OID that is not an index.
-pub(crate) fn try_index_table(
-    index: pg_sys::Oid
-) -> Option<pg_sys::Oid> {
-    // SAFETY: a syscache lookup by OID.
-    let table = unsafe { pg_sys::IndexGetRelation(index, true) };
-
-    (table != pg_sys::InvalidOid).then_some(table)
-}
-
 /// Whether `role` owns relation `relid`, or is a member of its owner
 /// or superuser (`object_ownercheck`).
 pub(crate) fn owns_relation(

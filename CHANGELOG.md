@@ -5,6 +5,14 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **One way to refuse an index of another format, and no `reindex_native_indexes()`.** A later format
+  keeps reading and writing every format a release wrote, as btree and GIN do, so an upgrade refuses no
+  index. An index of a format or page layout this build does not read (a newer release's after a
+  downgrade, or a development build's) now fails every entry point with SQLSTATE 55000 `REINDEX it`, the
+  planner and autovacuum included, with a HINT naming its `REINDEX INDEX`: the planner no longer walks away
+  from it with a WARNING, `VACUUM` no longer skips it, `index_drift` and `index_calibration` no longer
+  answer for it, and a scheduled one is no longer rebuilt as fully drifted (`maintenance_status()` lists it
+  with NULL drift). `pinecone.reindex_native_indexes()` is not carried over: `REINDEX INDEX` such an index.
 - **`cubelet.doctor()` reports a failed index listing** in its `index_format` row (a `fail` naming the error)
   and its `calibration` row (a `warn`), where it used to report no indexes and pass; a cancel or a
   termination still ends the call.
@@ -121,9 +129,8 @@ pg_pinecone's history.
   The default index name is cut at 63 bytes, not characters.
 - **`cubelet.force_scan_mode` is checked at `SET`.** It is an enum setting now: an unknown value is 22023
   when set (was an error at the next filtered scan), and `''` is no longer accepted; use `auto`.
-- **`VACUUM` keeps an offline index's statistics.** On an index this build cannot read, `VACUUM` warns
-  and leaves `pg_class.reltuples` and `relpages` as they were (was zeros). An index whose page layout
-  is newer than this build is refused before any of its fields are read.
+- **An index of a format or page layout this build does not read is refused before any of its fields are
+  read.**
 - **PostgreSQL 19.** Supported next to 17 and 18; the Dockerfile builds 19 by default. pgrx moves to 0.20.1
   (Rust 1.99.1+), so source builds need `cargo-pgrx` 0.20.1. PGXN recommends pgvector 0.8.7. No catalog
   change.

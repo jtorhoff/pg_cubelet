@@ -3,11 +3,7 @@
 
 use pgrx::prelude::*;
 
-use crate::engine::{
-    buffer::{Index, OpenIndex},
-    filter::FilterKind,
-    metapage,
-};
+use crate::engine::{buffer::OpenIndex, filter::FilterKind, metapage};
 use crate::gucs;
 
 /// What `amcostestimate` needs of the planner's index path, read
@@ -92,10 +88,6 @@ impl<'a> PlannedPath<'a> {
 pub(super) enum Priced {
     /// Never pick this path (`disable_cost` and a disabled node).
     Disabled,
-    /// An offline index: priced out by cost alone, so with
-    /// `enable_seqscan = off` a scan still reaches `ambeginscan`'s
-    /// `55000`.
-    Offline,
     Cost {
         startup: f64,
         total: f64,
@@ -136,11 +128,7 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         // No metapage yet (mid-DDL): never guess.
         return Priced::Disabled;
     }
-    let meta = match metapage::read_or_older_tag(index) {
-        Ok(meta) if !meta.needs_reindex() => meta,
-        Ok(meta) => return offline(index, meta.stored()),
-        Err(older) => return offline(index, older.stored()),
-    };
+    let meta = metapage::read(index);
     let planned =
         (path.pushed_key && meta.has_filter() && !meta.is_flat)
             .then(|| path.key_value())
@@ -202,14 +190,12 @@ pub(super) unsafe extern "C-unwind" fn amcostestimate(
         *index_correlation = 0.0;
         *index_pages = 0.0;
         match priced {
-            Priced::Disabled | Priced::Offline => {
+            Priced::Disabled => {
                 *index_startup_cost = pg_sys::disable_cost;
                 *index_total_cost = pg_sys::disable_cost;
                 // The planner counts disabled nodes ahead of cost:
                 // only this keeps the path behind a disabled seqscan.
-                if priced == Priced::Disabled {
-                    (*path).path.disabled_nodes += 1;
-                }
+                (*path).path.disabled_nodes += 1;
             }
             Priced::Cost {
                 startup,
@@ -294,26 +280,4 @@ unsafe fn planned_key_value(
         }
         value
     }
-}
-
-/// The planner's WARNING for an offline index: once per backend and
-/// index (the planner asks many times per statement).
-/// [`Priced::Offline`], warning once per backend and index.
-fn offline(
-    index: Index,
-    stored: metapage::Stored,
-) -> Priced {
-    use std::{cell::RefCell, collections::HashSet};
-    thread_local! {
-        static WARNED: RefCell<HashSet<u32>> =
-            RefCell::new(HashSet::new());
-    }
-    let first = WARNED.with_borrow_mut(|warned| {
-        warned.insert(index.oid().to_u32())
-    });
-    if first {
-        metapage::warn_old_format(index, stored)
-    }
-
-    Priced::Offline
 }

@@ -41,13 +41,6 @@ COMMENT ON FUNCTION cubelet.index_calibration(
     'build time, and the defaults its scans use. Example: SELECT * '
     'FROM cubelet.index_calibration(''items_embedding_cubelet_idx'')';
 
-COMMENT ON FUNCTION cubelet.reindex_native_indexes(
-    boolean
-) IS
-    'Rebuilds every native index below the current on-disk format, '
-    'or only lists them with dry_run => true. Example: SELECT * FROM '
-    'cubelet.reindex_native_indexes(true)';
-
 COMMENT ON FUNCTION cubelet.schedule_maintenance(
     regclass, double precision
 ) IS
@@ -221,18 +214,6 @@ RETURNS TABLE (
 RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$maintenance_status_wrapper$$;
-
--- pg_cubelet::cubelet::reindex_native_indexes
-CREATE FUNCTION cubelet.reindex_native_indexes(
-    dry_run bool = false /* bool */
-)
-RETURNS TABLE (
-    index_name text,     /* String */
-    outcome text         /* String */
-)
-RETURNS NULL ON NULL INPUT
-LANGUAGE c /* Rust */
-AS $$MODULE_PATHNAME$$, $$reindex_native_indexes_wrapper$$;
 
 -- pg_cubelet::cubelet::schedule_maintenance
 CREATE FUNCTION cubelet.schedule_maintenance(

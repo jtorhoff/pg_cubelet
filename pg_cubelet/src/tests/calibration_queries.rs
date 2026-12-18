@@ -1160,27 +1160,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
     );
     calq_is("calq_own.t_idx", "fallback", 0);
 
-    // 4. The same through the helper that rebuilds stale indexes.
-    Spi::run(&format!(
-        "GRANT SELECT ON public.calq_acl_q TO {owner}"
-    ))
-    .expect("grant");
-    Spi::run("REINDEX INDEX calq_own.t_idx").expect("reindex");
-    calq_is("calq_own.t_idx", "table", 100);
-    Spi::run(&format!(
-        "REVOKE SELECT ON public.calq_acl_q FROM {owner}"
-    ))
-    .expect("revoke");
-    am_format_set("calq_own.t_idx", 2);
-    let rebuilt = reindex_rows(false);
-    assert_eq!(
-        rebuilt,
-        [("calq_own.t_idx".to_string(), "rebuilt".to_string())],
-        "{rebuilt:?}"
-    );
-    calq_is("calq_own.t_idx", "fallback", 0);
-
-    // 5. And through the maintenance worker's round, which switches
+    // 4. And through the maintenance worker's round, which switches
     //    to the owner itself.
     Spi::run(&format!(
         "GRANT SELECT ON public.calq_acl_q TO {owner}"
@@ -1207,7 +1187,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
     );
     calq_is("calq_own.t_idx", "fallback", 0);
 
-    // 6. With the privilege back, the same rebuild reads the table
+    // 5. With the privilege back, the same rebuild reads the table
     //    again.
     Spi::run(&format!(
         "GRANT SELECT ON public.calq_acl_q TO {owner}"

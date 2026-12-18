@@ -1,5 +1,4 @@
-//! Index maintenance: reading an index's state ([`inspect`]),
-//! rebuilding indexes of an older format ([`reindex`]) and the
+//! Index maintenance: reading an index's state ([`inspect`]) and the
 //! worker-driven schedule ([`schedule`]): a threshold-gated
 //! `REINDEX INDEX`, of scheduled indexes only.
 //!
@@ -39,14 +38,12 @@
 mod carry;
 mod concurrent;
 mod inspect;
-pub(crate) mod reindex;
 mod schedule;
 
 pub(crate) use self::{
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{drop_dead_copies, rebuild_all},
     inspect::{index_calibration, index_drift, index_format},
-    reindex::reindex_native_indexes,
     schedule::{
         due_round, maintenance_status, run_round,
         schedule_maintenance,
@@ -94,51 +91,19 @@ pub(super) fn open_native(
         })
 }
 
-/// What these readers get from block 0: the metapage, or for an
-/// older layout tag only what it stores
-/// (`metapage::read_or_older_tag`).
-pub(super) type Meta = Result<metapage::MetaPage, metapage::OlderTag>;
-
-/// [`open_native`] and the metapage, warning if the index is offline.
+/// [`open_native`] and the metapage; 55000 for an index this build
+/// cannot read.
 pub(super) fn require_native_index(
     idx: &PgRelation,
     func: &'static str,
-) -> (OpenIndex, Meta) {
+) -> (OpenIndex, metapage::MetaPage) {
     let open = open_native(idx, func);
-    let meta = metapage::read_or_older_tag(open.index());
-    warn_if_offline(open.index(), &meta, func);
+    let meta = metapage::read(open.index());
 
     (open, meta)
 }
 
-/// An offline index (older format) still gets answers, with a
-/// WARNING; once per backend, index and `site`, since the worker asks
-/// every round.
-pub(super) fn warn_if_offline(
-    index: Index,
-    meta: &Meta,
-    site: &'static str,
-) {
-    use std::{cell::RefCell, collections::HashSet};
-    thread_local! {
-        static WARNED: RefCell<HashSet<(u32, &'static str)>> =
-            RefCell::new(HashSet::new());
-    }
-    let stored = match meta {
-        Ok(meta) => meta.stored(),
-        Err(older) => older.stored(),
-    };
-
-    if stored.is_older()
-        && WARNED.with_borrow_mut(|w| {
-            w.insert((index.oid().to_u32(), site))
-        })
-    {
-        metapage::warn_old_format(index, stored);
-    }
-}
-
-/// [`Drift::Counted`] with `total = total_vectors + inserted` and
+/// [`Drift`] with `total = total_vectors + inserted` and
 /// `fraction = inserted / total`. Pure, for plain `#[test]`s.
 fn drift_from_counts(
     total_vectors: u32,
@@ -152,48 +117,26 @@ fn drift_from_counts(
         inserted as f64 / total as f64
     };
 
-    Drift::Counted {
+    Drift {
         inserted,
         total,
         fraction,
     }
 }
 
-/// How far inserts have moved an index from its build.
+/// How far inserts have moved an index from its build: the rows
+/// inserted since, all rows, and their ratio.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Drift {
-    /// An older layout tag: no count is decoded, and drift 1.0 so
-    /// that scheduled maintenance rebuilds it whatever its threshold.
-    OlderTag,
-    Counted {
-        inserted: i64,
-        total: i64,
-        fraction: f64,
-    },
-}
-
-impl Drift {
-    /// `(inserted_since_build, total, drift_fraction)` as SQL
-    /// reports them.
-    pub(super) fn columns(self) -> (Option<i64>, Option<i64>, f64) {
-        match self {
-            Self::OlderTag => (None, None, 1.0),
-            Self::Counted {
-                inserted,
-                total,
-                fraction,
-            } => (Some(inserted), Some(total), fraction),
-        }
-    }
+pub(super) struct Drift {
+    pub(super) inserted: i64,
+    pub(super) total: i64,
+    pub(super) fraction: f64,
 }
 
 pub(super) fn compute_drift(
     index: Index,
-    meta: &Meta,
+    meta: &metapage::MetaPage,
 ) -> Drift {
-    let Ok(meta) = meta else {
-        return Drift::OlderTag;
-    };
     let inserted = metapage::read_inserted_count_fresh(index);
 
     drift_from_counts(meta.total_vectors, inserted)
@@ -208,7 +151,7 @@ mod tests {
         total: i64,
         fraction: f64,
     ) -> Drift {
-        Drift::Counted {
+        Drift {
             inserted,
             total,
             fraction,
@@ -217,18 +160,15 @@ mod tests {
 
     #[test]
     fn drift_from_counts_build_1000_insert_300() {
-        let (Some(inserted), Some(total), drift_fraction) =
-            drift_from_counts(1000, 300).columns()
-        else {
-            panic!("counted drift has counts");
-        };
-        assert_eq!(inserted, 300);
-        assert_eq!(total, 1300);
+        let drift = drift_from_counts(1000, 300);
+        assert_eq!(drift.inserted, 300);
+        assert_eq!(drift.total, 1300);
         assert!(
-            (drift_fraction - 300.0 / 1300.0).abs() < 1e-9,
-            "drift_fraction = {drift_fraction}"
+            (drift.fraction - 300.0 / 1300.0).abs() < 1e-9,
+            "drift_fraction = {}",
+            drift.fraction
         );
-        assert!((drift_fraction - 0.230769).abs() < 1e-5);
+        assert!((drift.fraction - 0.230769).abs() < 1e-5);
     }
 
     #[test]
@@ -247,15 +187,5 @@ mod tests {
         // An index built empty and filled by inserts keeps
         // `total_vectors` 0: drift is 1.0.
         assert_eq!(drift_from_counts(0, 500), counted(500, 500, 1.0));
-    }
-
-    #[test]
-    fn drift_columns_are_null_counts_and_full_drift_for_an_older_tag()
-    {
-        assert_eq!(Drift::OlderTag.columns(), (None, None, 1.0));
-        assert_eq!(
-            counted(3, 10, 0.3).columns(),
-            (Some(3), Some(10), 0.3)
-        );
     }
 }

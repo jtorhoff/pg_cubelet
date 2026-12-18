@@ -107,7 +107,8 @@ fn am_format_fresh_indexes_report_3() {
     );
 }
 
-/// An index of an older format is refused, and REINDEX stamps the
+/// An index of an older format (no release wrote one) is refused
+/// like a newer one, by the planner too, and REINDEX stamps the
 /// current one; an insert before that keeps the word.
 #[pg_test]
 fn am_format_older_index_is_refused_until_reindex() {
@@ -149,9 +150,7 @@ fn am_format_older_index_is_refused_until_reindex() {
         let named = format!(
             "pg_cubelet index '{index}' has format version 2"
         );
-        Spi::run("SET enable_seqscan = OFF")
-            .expect("force the index");
-        let error = sql_error(&format!(
+        let sql = format!(
             r#"
                 SELECT id
                 FROM {table}
@@ -159,14 +158,18 @@ fn am_format_older_index_is_refused_until_reindex() {
                 LIMIT 3
             "#,
             vector_literal(query)
-        ));
+        );
+        for seqscan in ["on", "off"] {
+            Spi::run(&format!("SET enable_seqscan = {seqscan}"))
+                .expect("set enable_seqscan");
+            assert_sql_error(
+                &sql_error(&sql),
+                "55000",
+                &[&named, "this build reads 3", "REINDEX it"],
+            );
+        }
         Spi::run("SET enable_seqscan = on")
             .expect("restore enable_seqscan");
-        assert_sql_error(
-            &error,
-            "55000",
-            &[&named, "this build reads", "REINDEX it"],
-        );
 
         Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
         assert_eq!(am_format_of(&index), (Some(3), true), "{table}");
@@ -183,85 +186,132 @@ fn am_format_older_index_is_refused_until_reindex() {
     }
 }
 
-/// A newer format (4) is refused on scan, insert, vacuum and the
-/// drift readers with 55000 and the REINDEX hint (a row with a NULL
-/// vector, which has no index record, still inserts), `index_format`
-/// still reports it, and REINDEX repairs the index.
+/// Any format or page layout but this build's, newer (4, layout 4
+/// below) or older (2, layout 2), is refused at every entry point
+/// with 55000 and a HINT naming the REINDEX: scan, insert (a NULL
+/// vector, which has no index record, still inserts), VACUUM, the
+/// drift and calibration readers, scheduling and the page lister.
+/// `maintenance_status` still lists it, with NULL drift, beside a
+/// readable index's drift (an unknown layout tag too);
+/// `index_format` reports it, and REINDEX repairs the index.
 #[pg_test]
-fn am_format_newer_native_index_is_refused_until_reindex() {
-    let table = "am_fmt_newer";
-    let vectors = am_format_native(table, false);
-    let index = format!("{table}_idx");
-    let query = vector_literal(&vectors[7]);
-    let before = nearest_ids(table, &vectors[7], 10, false);
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{index}')"
-    ))
-    .expect("schedule maintenance");
-
-    am_format_set(&index, 4);
-    assert_eq!(am_format_of(&index), (Some(4), false));
-
-    let named =
-        format!("pg_cubelet index '{index}' has format version 4");
-    let refused = |error: SqlError| {
-        assert_sql_error(
-            &error,
-            "55000",
-            &[&named, "reads up to 3", "REINDEX it"],
-        );
+fn am_format_another_format_is_refused_until_reindex() {
+    let status_of = |index: &str| {
+        Spi::get_two::<i64, f64>(&format!(
+            r#"
+                SELECT inserted_since_build, drift_fraction
+                FROM cubelet.maintenance_status()
+                WHERE
+                    index_name LIKE '%{index}'
+            "#
+        ))
+        .expect("maintenance_status lists it")
     };
-    Spi::run("SET enable_seqscan = OFF").expect("force the index");
-    refused(sql_error(&format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{query}'::VECTOR
-            LIMIT 3
-        "#
-    )));
-    Spi::run("SET enable_seqscan = on")
-        .expect("restore enable_seqscan");
-    refused(sql_error(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (9000, '{query}'::VECTOR)
-        "#
-    )));
-    Spi::run(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (9001, NULL)
-        "#
-    ))
-    .expect("a NULL vector reads no metapage");
-    refused(error_of(|| vacuum_pass(&index, table, false)));
-    refused(sql_error(&format!(
-        r#"
-            SELECT *
-            FROM cubelet.index_drift('{index}')
-        "#
-    )));
-    refused(sql_error(
-        r#"
-            SELECT *
-            FROM cubelet.maintenance_status()
-        "#,
-    ));
+    am_format_native("am_fmt_other_ok", false);
+    run_sql(
+        "SELECT cubelet.schedule_maintenance('am_fmt_other_ok_idx')",
+    );
+    for (word, what) in [
+        (4, "has format version 4 (this build reads 3)"),
+        (2, "has format version 2 (this build reads 3)"),
+        (
+            3 | 2 << 8,
+            "has format version 3 with page layout 2 (this build \
+             reads layout 3)",
+        ),
+    ] {
+        let table = format!("am_fmt_other_{word}");
+        let vectors = am_format_native(&table, false);
+        let index = format!("{table}_idx");
+        let query = vector_literal(&vectors[7]);
+        let before = nearest_ids(&table, &vectors[7], 10, false);
+        run_sql(&format!(
+            "SELECT cubelet.schedule_maintenance('{index}')"
+        ));
 
-    Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    assert_eq!(nearest_ids(table, &vectors[7], 10, false), before);
-    Spi::run(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (9000, '{query}'::VECTOR)
-        "#
-    ))
-    .expect("insert after REINDEX");
+        am_format_set(&index, word);
+        assert_eq!(
+            am_format_of(&index),
+            (Some((word & 0xFF) as i32), false),
+            "{what}"
+        );
+
+        let named = format!("pg_cubelet index '{index}' {what}");
+        let hint = format!("REINDEX INDEX public.{index}");
+        let refused = |error: SqlError| {
+            assert_sql_error(
+                &error,
+                "55000",
+                &[&named, "REINDEX it"],
+            );
+            assert_sql_hint(&error, &hint);
+        };
+        Spi::run("SET enable_seqscan = OFF")
+            .expect("force the index");
+        refused(sql_error(&format!(
+            r#"
+                SELECT id
+                FROM {table}
+                ORDER BY embedding <-> '{query}'::VECTOR
+                LIMIT 3
+            "#
+        )));
+        Spi::run("SET enable_seqscan = on")
+            .expect("restore enable_seqscan");
+        refused(sql_error(&format!(
+            r#"
+                INSERT INTO {table} (id, embedding)
+                VALUES
+                    (9000, '{query}'::VECTOR)
+            "#
+        )));
+        run_sql(&format!(
+            r#"
+                INSERT INTO {table} (id, embedding)
+                VALUES
+                    (9001, NULL)
+            "#
+        ));
+        refused(error_of(|| vacuum_pass(&index, &table, false)));
+        for reader in [
+            "index_drift",
+            "index_calibration",
+            "schedule_maintenance",
+            "_debug_list_pages",
+        ] {
+            refused(sql_error(&format!(
+                "SELECT * FROM cubelet.{reader}('{index}')"
+            )));
+        }
+        assert_eq!(status_of(&index), (None, None), "{what}");
+        assert_eq!(
+            status_of("am_fmt_other_ok_idx"),
+            (Some(0), Some(0.0)),
+            "the readable one beside it"
+        );
+
+        run_sql(&format!("REINDEX INDEX {index}"));
+        assert_eq!(am_format_of(&index), (Some(3), true));
+        assert_eq!(
+            nearest_ids(&table, &vectors[7], 10, false),
+            before
+        );
+        run_sql(&format!(
+            r#"
+                INSERT INTO {table} (id, embedding)
+                VALUES
+                    (9000, '{query}'::VECTOR)
+            "#
+        ));
+    }
+
+    // A layout tag no build wrote: listed with NULL drift too.
+    am_format_native("am_fmt_other_tag", false);
+    run_sql(
+        "SELECT cubelet.schedule_maintenance('am_fmt_other_tag_idx')",
+    );
+    am_format_write("am_fmt_other_tag_idx", 0, 99);
+    assert_eq!(status_of("am_fmt_other_tag_idx"), (None, None));
 }
 
 /// A newer page layout is refused before any field is read: a
@@ -341,9 +391,8 @@ fn vacuum_stats(
 }
 
 /// VACUUM keeps an index's `pg_class` statistics true: a sweep
-/// reports the index's pages, a cleanup with no sweep reports
-/// nothing, and an offline index's sweep is marked estimated (and
-/// warns once, not again at cleanup).
+/// reports the index's pages and a cleanup with no sweep reports
+/// nothing. An index of another format fails the sweep.
 #[pg_test]
 fn am_format_vacuum_keeps_the_index_statistics() {
     let table = "am_fmt_vacstats";
@@ -361,14 +410,10 @@ fn am_format_vacuum_keeps_the_index_statistics() {
     );
 
     am_format_set(&index, 2);
-    let (_, estimated, cleaned) = vacuum_stats(&index, table);
-    assert!(estimated && cleaned);
-    let (_, warnings) =
-        capture_warnings(|| vacuum_pass(&index, table, true));
-    assert_eq!(
-        warnings.iter().filter(|w| w.contains(&index)).count(),
-        1,
-        "{warnings:?}"
+    assert_sql_error(
+        &error_of(|| vacuum_pass(&index, table, true)),
+        "55000",
+        &["has format version 2", "REINDEX it"],
     );
 }
 
@@ -397,109 +442,8 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
     assert_eq!(am_format_of("am_fmt_misc_idx"), (None, false));
 }
 
-/// An older layout tag (tag 1 in test builds) reads as needing a
-/// REINDEX, with no field decoded: scans and inserts refuse the
-/// index, the planner, VACUUM and the drift readers warn and go on
-/// (counts NULL, drift 1), `doctor` lists it for
-/// `reindex_native_indexes`, which rebuilds it.
-#[pg_test]
-fn am_format_an_older_layout_tag_needs_a_reindex() {
-    let table = "am_fmt_tag1";
-    let vectors = am_format_native(table, false);
-    let index = format!("{table}_idx");
-    let query = vector_literal(&vectors[7]);
-    let before = nearest_ids(table, &vectors[7], 10, false);
-    run_sql(&format!(
-        "SELECT cubelet.schedule_maintenance('{index}')"
-    ));
-    am_format_write(&index, 0, 1);
-    assert_eq!(am_format_of(&index), (Some(3), false));
-
-    let refused = |error: SqlError| {
-        assert_sql_error(
-            &error,
-            "55000",
-            &[&format!(
-                "pg_cubelet index '{index}' has older metapage \
-                 layout 1"
-            )],
-        );
-    };
-    let sql = format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{query}'::VECTOR
-            LIMIT 3
-        "#
-    );
-    let (_, warnings) = capture_warnings(|| explain_lines(&sql));
-    nf_warns_to_reindex(&warnings, &index, "the planner");
-    Spi::run("SET enable_seqscan = OFF").expect("force the index");
-    refused(sql_error(&sql));
-    Spi::run("SET enable_seqscan = on")
-        .expect("restore enable_seqscan");
-    refused(sql_error(&format!(
-        "INSERT INTO {table} (id, embedding) VALUES (9000, \
-         '{query}'::VECTOR)"
-    )));
-    run_sql(&format!(
-        "INSERT INTO {table} (id, embedding) VALUES (9001, NULL)"
-    ));
-    let (_, warnings) =
-        capture_warnings(|| vacuum_pass(&index, table, true));
-    nf_warns_to_reindex(&warnings, &index, "VACUUM");
-    let (_, estimated, cleaned) = vacuum_stats(&index, table);
-    assert!(estimated && cleaned, "VACUUM keeps its statistics");
-
-    let (calibration, warnings) = capture_warnings(|| {
-        Spi::get_one::<bool>(&format!(
-            "SELECT nprobe IS NULL AND pool IS NULL AND \
-             calib_samples = 0 AND queries_count = 0 FROM \
-             cubelet.index_calibration('{index}')"
-        ))
-    });
-    assert_eq!(calibration.expect("index_calibration"), Some(true));
-    nf_warns_to_reindex(&warnings, &index, "index_calibration");
-
-    let no_drift = "inserted_since_build IS NULL AND total IS NULL \
-                    AND drift_fraction = 1";
-    let (drift, warnings) = capture_warnings(|| {
-        Spi::get_one::<bool>(&format!(
-            "SELECT {no_drift} FROM cubelet.index_drift('{index}')"
-        ))
-    });
-    assert_eq!(drift.expect("index_drift"), Some(true));
-    nf_warns_to_reindex(&warnings, &index, "index_drift");
-    assert_eq!(
-        Spi::get_one::<bool>(&format!(
-            "SELECT bool_and({no_drift}) AND count(*) = 1 FROM \
-             cubelet.maintenance_status()"
-        ))
-        .expect("maintenance_status"),
-        Some(true)
-    );
-    let (status, detail, hint) =
-        doctor_check(&doctor_rows(), "index_format");
-    let hint = hint.unwrap_or_default();
-    assert!(
-        status == "fail"
-            && detail.contains(&format!("public.{index}"))
-            && hint.contains("reindex_native_indexes")
-            && !hint.contains("REINDEX INDEX"),
-        "{status}: {detail} / {hint}"
-    );
-
-    assert_eq!(
-        reindex_rows(false),
-        [(format!("public.{index}"), "rebuilt".to_string())]
-    );
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    assert_eq!(nearest_ids(table, &vectors[7], 10, false), before);
-}
-
-/// pg_pinecone's layout tags (2, 3) are unknown: refused like a
-/// corrupt block 0, and not `reindex_native_indexes`' to rebuild.
+/// A layout tag other than 4 (pg_pinecone's 2 and 3, an older one
+/// no release wrote) is unknown: refused like a corrupt block 0.
 #[pg_test]
 fn am_format_pg_pinecone_layout_tags_are_unknown() {
     let table = "am_fmt_pinecone";
@@ -515,7 +459,7 @@ fn am_format_pg_pinecone_layout_tags_are_unknown() {
         vector_literal(&vectors[7])
     );
 
-    for tag in [2, 3] {
+    for tag in [1, 2, 3] {
         am_format_write(&index, 0, tag);
         assert_eq!(am_format_of(&index), (None, false), "tag {tag}");
         Spi::run("SET enable_seqscan = OFF")
@@ -528,7 +472,6 @@ fn am_format_pg_pinecone_layout_tags_are_unknown() {
             "55000",
             &[&format!("index metapage has unknown version {tag}")],
         );
-        assert!(reindex_rows(true).is_empty(), "tag {tag}");
     }
 }
 
@@ -986,459 +929,4 @@ fn exact_scans_return_a_row_at_a_nan_distance_last() {
                 .expect("drop index");
         }
     }
-}
-
-// ---- format 3, and what a build that reads 3 does with older
-// native indexes ----
-
-fn nf_warns_to_reindex(
-    warnings: &[String],
-    index: &str,
-    what: &str,
-) {
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains(index) && w.contains("REINDEX")),
-        "{what}: a WARNING naming '{index}' and REINDEX is \
-         expected, got {warnings:?}"
-    );
-}
-
-fn nf_refused(
-    error: SqlError,
-    index: &str,
-    format: u32,
-) {
-    let named = format!(
-        "pg_cubelet index '{index}' has format version {format}"
-    );
-    assert_sql_error(
-        &error,
-        "55000",
-        &[&named, "this build reads", "REINDEX it"],
-    );
-}
-
-/// A native clustered index below format 3 (forced through the
-/// metapage word) is
-/// refused per entry point, mode-aware: the planner walks away
-/// with one WARNING, scans and inserts raise 55000 with the
-/// REINDEX text, VACUUM warns and completes, `index_format`
-/// reports it without raising, and REINDEX repairs it.
-#[pg_test]
-fn native_format_old_clustered_index_is_refused_per_entry_point_until_reindex()
- {
-    let table = "nf_old";
-    let vectors = am_format_native(table, false);
-    let index = format!("{table}_idx");
-    let query = vector_literal(&vectors[7]);
-    let before = nearest_ids(table, &vectors[7], 10, false);
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{index}')"
-    ))
-    .expect("schedule maintenance");
-
-    am_format_set(&index, 2);
-    assert_eq!(
-        am_format_of(&index),
-        (Some(2), false),
-        "index_format reports it and does not raise"
-    );
-
-    let sql = format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{query}'::VECTOR
-            LIMIT 3
-        "#
-    );
-    Spi::run("SET enable_seqscan = on").expect("default planner");
-    let (_, warnings) = capture_warnings(|| explain_lines(&sql));
-    nf_warns_to_reindex(&warnings, &index, "the planner");
-
-    Spi::run("SET enable_seqscan = OFF").expect("force the index");
-    nf_refused(sql_error(&sql), &index, 2);
-    Spi::run("SET enable_seqscan = on")
-        .expect("restore enable_seqscan");
-    nf_refused(
-        sql_error(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    (9000, '{query}'::VECTOR)
-            "#
-        )),
-        &index,
-        2,
-    );
-
-    let (_, warnings) =
-        capture_warnings(|| vacuum_pass(&index, table, true));
-    nf_warns_to_reindex(&warnings, &index, "VACUUM");
-
-    Spi::run(
-        r#"
-            SELECT *
-            FROM cubelet.maintenance_status()
-        "#,
-    )
-    .expect("maintenance_status skips an unreadable index");
-    let (drift, warnings) = capture_warnings(|| {
-        Spi::run(&format!(
-            r#"
-                SELECT *
-                FROM cubelet.index_drift('{index}')
-            "#
-        ))
-    });
-    drift.expect("index_drift skips an unreadable index");
-    nf_warns_to_reindex(&warnings, &index, "index_drift");
-
-    Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    assert_eq!(nearest_ids(table, &vectors[7], 10, false), before);
-    Spi::run(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (9000, '{query}'::VECTOR)
-        "#
-    ))
-    .expect("insert after REINDEX");
-}
-
-#[pg_test]
-fn native_format_old_flat_index_is_refused_too() {
-    install_am_opclasses();
-    let table = "nf_flat";
-    Spi::run(&format!(
-        r#"
-            CREATE TABLE {table} (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(4)
-            )
-        "#
-    ))
-    .expect("create table");
-    let vectors = deterministic_clustered_vectors(77, 100, 4, 5);
-    bulk_insert_vectors(table, &vectors);
-    let index = format!("{table}_idx");
-    Spi::run(&format!(
-        "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         vector_l2_ops) WITH (seed = 77)"
-    ))
-    .expect("create flat native index");
-    let is_flat = {
-        let rel_open = open_index_oid(am_format_oid(&index));
-        let rel = rel_open.index();
-        let flat = crate::engine::metapage::read(rel).is_flat;
-        drop(rel_open);
-        flat
-    };
-    assert!(
-        is_flat,
-        "fixture: 100 rows stay below small_n_threshold"
-    );
-    assert_eq!(
-        am_format_of(&index),
-        (Some(3), true),
-        "a flat index is format 3 too"
-    );
-
-    am_format_set(&index, 2);
-    assert_eq!(am_format_of(&index), (Some(2), false));
-    let query = vector_literal(&vectors[3]);
-    let sql = format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{query}'::VECTOR
-            LIMIT 3
-        "#
-    );
-    let (_, warnings) = capture_warnings(|| explain_lines(&sql));
-    nf_warns_to_reindex(&warnings, &index, "the planner");
-    Spi::run("SET enable_seqscan = OFF").expect("force the index");
-    nf_refused(sql_error(&sql), &index, 2);
-    Spi::run("SET enable_seqscan = on")
-        .expect("restore enable_seqscan");
-    nf_refused(
-        sql_error(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    (9000, '{query}'::VECTOR)
-            "#
-        )),
-        &index,
-        2,
-    );
-
-    Spi::run(&format!("REINDEX INDEX {index}"))
-        .expect("REINDEX is instant for a flat index");
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    assert_eq!(nearest_ids(table, &vectors[3], 1, false), vec![4]);
-}
-
-/// Where the planner picks the index (50k x 16-d, as in
-/// `am_costestimate_planner_picks_...`), an old native index
-/// gets the disabled cost: the plan flips to a seqscan, with one
-/// WARNING per backend.
-#[pg_test]
-fn native_format_planner_walks_away_from_an_old_index_where_it_would_win()
- {
-    install_am_opclasses();
-    let table = "nf_planner";
-    Spi::run(&format!(
-        r#"
-            CREATE TABLE {table} (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(16)
-            )
-        "#
-    ))
-    .expect("create table");
-    insert_random_vectors(table, 50_000, 16);
-    let index = format!("{table}_idx");
-    Spi::run(&format!(
-        "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 1000, \
-         rescore_multiplier = 2)"
-    ))
-    .expect("create clustered native index");
-    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
-    assert_eq!(am_format_of(&index), (Some(3), true));
-    let sql = format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '[{}]'::VECTOR
-            LIMIT 10
-        "#,
-        vec!["0.5"; 16].join(",")
-    );
-    let plan = explain_lines(&sql).join("\n");
-    assert!(
-        plan.contains(&index),
-        "premise: a current index wins here: {plan}"
-    );
-
-    am_format_set(&index, 2);
-    let (plan, warnings) = capture_warnings(|| explain_lines(&sql));
-    let plan = plan.join("\n");
-    assert!(
-        plan.contains("Seq Scan") && !plan.contains(&index),
-        "the planner must walk away from the old index: {plan}"
-    );
-    nf_warns_to_reindex(&warnings, &index, "the planner");
-    let (_, again) = capture_warnings(|| explain_lines(&sql));
-    assert!(
-        !again.iter().any(|w| w.contains("REINDEX")),
-        "one WARNING per backend: {again:?}"
-    );
-}
-
-/// `cubelet.reindex_native_indexes()` (shipped in the upgrade
-/// script) rebuilds every native-mode pg_cubelet index that
-/// is below format 3 and leaves the rest alone.
-#[pg_test]
-fn native_format_reindex_native_indexes_repairs_the_old_ones_and_skips_the_rest()
- {
-    let plain = am_format_native("nf_fix_plain", false);
-    let filtered = am_format_native("nf_fix_filtered", true);
-    let before_plain =
-        nearest_ids("nf_fix_plain", &plain[5], 10, false);
-    let before_filtered =
-        nearest_ids("nf_fix_filtered", &filtered[5], 10, false);
-
-    for index in ["nf_fix_plain_idx", "nf_fix_filtered_idx"] {
-        am_format_set(index, 2);
-    }
-    assert_eq!(am_format_of("nf_fix_plain_idx"), (Some(2), false));
-    assert_eq!(am_format_of("nf_fix_filtered_idx"), (Some(2), false));
-
-    assert_eq!(
-        reindex_rows(true),
-        [
-            (
-                "public.nf_fix_filtered_idx".to_string(),
-                "stale".to_string()
-            ),
-            (
-                "public.nf_fix_plain_idx".to_string(),
-                "stale".to_string()
-            ),
-        ],
-        "a dry run lists the two old indexes"
-    );
-    assert_eq!(
-        reindex_rows(false),
-        [
-            (
-                "public.nf_fix_filtered_idx".to_string(),
-                "rebuilt".to_string()
-            ),
-            (
-                "public.nf_fix_plain_idx".to_string(),
-                "rebuilt".to_string()
-            ),
-        ]
-    );
-    assert_eq!(am_format_of("nf_fix_plain_idx"), (Some(3), true));
-    assert_eq!(am_format_of("nf_fix_filtered_idx"), (Some(3), true));
-    assert_eq!(
-        nearest_ids("nf_fix_plain", &plain[5], 10, false),
-        before_plain
-    );
-    assert_eq!(
-        nearest_ids("nf_fix_filtered", &filtered[5], 10, false),
-        before_filtered
-    );
-
-    assert!(
-        reindex_rows(false).is_empty(),
-        "a second call finds nothing to do"
-    );
-    assert_eq!(am_format_of("nf_fix_plain_idx"), (Some(3), true));
-}
-
-/// The rebuilds follow the listing by minutes, so an index can be
-/// gone by then: of three stale indexes the one dropped in
-/// between is `skipped` and the other two are rebuilt, locks and
-/// all, in the same call.
-#[pg_test]
-fn native_format_reindex_native_indexes_skips_an_index_dropped_after_the_listing()
- {
-    use crate::maintain::reindex::Reindexed::{Rebuilt, Skipped};
-    for table in ["nf_gone_a", "nf_gone_b", "nf_gone_c"] {
-        am_format_native(table, false);
-        am_format_set(&format!("{table}_idx"), 2);
-    }
-    let listed = crate::maintain::reindex::stale_native_indexes();
-    let names: Vec<&str> =
-        listed.iter().map(|name| name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "public.nf_gone_a_idx",
-            "public.nf_gone_b_idx",
-            "public.nf_gone_c_idx"
-        ]
-    );
-    Spi::run("DROP INDEX nf_gone_b_idx")
-        .expect("dropped after the listing");
-
-    let done = crate::maintain::reindex::rebuild_native_indexes(
-        listed, false,
-    );
-
-    let done: Vec<(&str, _)> =
-        done.iter().map(|(name, o)| (name.as_str(), *o)).collect();
-    assert_eq!(
-        done,
-        [
-            ("public.nf_gone_a_idx", Rebuilt),
-            ("public.nf_gone_b_idx", Skipped),
-            ("public.nf_gone_c_idx", Rebuilt),
-        ]
-    );
-    assert_eq!(am_format_of("nf_gone_a_idx"), (Some(3), true));
-    assert_eq!(am_format_of("nf_gone_c_idx"), (Some(3), true));
-}
-
-/// Only an index that is gone is skipped: any other failure
-/// aborts the call, naming the index (here a name that is a
-/// table, so REINDEX INDEX refuses it).
-#[pg_test]
-fn native_format_reindex_native_indexes_raises_what_is_not_a_vanished_index()
- {
-    Spi::run(
-        r#"
-            CREATE TABLE nf_not_an_index (
-                id INTEGER
-            )
-        "#,
-    )
-    .expect("create table");
-
-    let name = crate::maintain::reindex::QuotedName::assume_quoted(
-        "public.nf_not_an_index",
-    );
-    let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        crate::maintain::reindex::rebuild_native_indexes(
-            vec![name.clone()],
-            false,
-        );
-        Ok(())
-    })
-    .catch_others(|caught| Err(error_message(caught)))
-    .execute();
-
-    let message = outcome
-        .expect_err("not skipped: the name is not a vanished index");
-    assert!(
-        message
-            .contains("REINDEX INDEX public.nf_not_an_index failed")
-            && message.contains("is not an index"),
-        "message = {message}"
-    );
-}
-
-/// The helper rebuilds only what the caller could `REINDEX`: a
-/// role that does not own the table lists and rebuilds
-/// nothing, the owner rebuilds it.
-#[pg_test]
-fn native_format_reindex_native_indexes_is_owner_gated() {
-    let table = "nf_owner";
-    am_format_native(table, false);
-    let index = format!("{table}_idx");
-    am_format_set(&index, 2);
-    Spi::run("CREATE ROLE nf_stranger").expect("create role");
-    Spi::run("GRANT USAGE ON SCHEMA cubelet TO nf_stranger")
-        .expect("grant schema usage");
-
-    Spi::run("SET ROLE nf_stranger")
-        .expect("become a stranger to the table");
-    let listed = Spi::get_one::<i64>(
-        r#"
-            SELECT COUNT(*)
-            FROM cubelet.reindex_native_indexes(TRUE)
-        "#,
-    )
-    .expect("the stranger's dry run");
-    let rebuilt = Spi::get_one::<i64>(
-        r#"
-            SELECT COUNT(*)
-            FROM cubelet.reindex_native_indexes()
-        "#,
-    )
-    .expect("the stranger's call");
-    Spi::run("RESET ROLE").expect("back to the owner");
-    assert_eq!(
-        (listed, rebuilt),
-        (Some(0), Some(0)),
-        "a stranger sees and rebuilds nothing"
-    );
-    assert_eq!(
-        am_format_of(&index),
-        (Some(2), false),
-        "still offline"
-    );
-
-    assert_eq!(
-        reindex_rows(true),
-        [(format!("public.{index}"), "stale".to_string())],
-        "the owner's dry run"
-    );
-    assert_eq!(
-        am_format_of(&index),
-        (Some(2), false),
-        "a dry run rebuilds nothing"
-    );
-    Spi::run("SELECT cubelet.reindex_native_indexes()")
-        .expect("the owner rebuilds");
-    assert_eq!(am_format_of(&index), (Some(3), true));
 }

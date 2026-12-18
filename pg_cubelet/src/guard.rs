@@ -1,7 +1,8 @@
 //! Subtransactions around SQL whose ERROR must not take the
-//! surrounding transaction down: `cubelet.reindex_native_indexes`'s
-//! (one index per subtransaction) and the build's read of a
-//! `calibration_queries` table (`crate::calibration_queries`).
+//! surrounding transaction down: the maintenance steps
+//! (`crate::maintain`), the build's read of a `calibration_queries`
+//! table (`crate::calibration_queries`) and `cubelet.doctor`'s index
+//! listing.
 //! [`isolated`] confines an ERROR to its step; [`rolled_back_caught`]
 //! runs one read, gives its locks back and hands an ERROR back as an
 //! answer ([`rolled_back_caught_unless`]: or raises it again).
@@ -82,16 +83,6 @@ impl Caught {
     /// later"): an error that ends the call, not a step's failure.
     pub(crate) fn ends_the_call(&self) -> bool {
         ends_the_call(&sqlstate(self.code))
-    }
-
-    /// Whether the error says a relation, or the schema it was named
-    /// in, does not exist.
-    pub(crate) fn names_a_missing_relation(&self) -> bool {
-        matches!(
-            self.code,
-            PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE
-                | PgSqlErrorCode::ERRCODE_INVALID_SCHEMA_NAME
-        )
     }
 }
 
@@ -229,40 +220,6 @@ mod tests {
             "57P01",
         ] {
             assert!(!is_transient(permanent), "{permanent}");
-        }
-    }
-
-    #[test]
-    fn only_a_missing_relation_or_schema_names_a_missing_relation() {
-        let caught = |code| Caught {
-            message: String::new(),
-            transient: false,
-            code,
-            #[cfg(feature = "pg_test")]
-            hint: None,
-            #[cfg(feature = "pg_test")]
-            detail: None,
-        };
-        for missing in [
-            PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE,
-            PgSqlErrorCode::ERRCODE_INVALID_SCHEMA_NAME,
-        ] {
-            assert!(
-                caught(missing).names_a_missing_relation(),
-                "{missing:?}"
-            );
-        }
-
-        for other in [
-            PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
-            PgSqlErrorCode::ERRCODE_QUERY_CANCELED,
-            PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
-            PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
-        ] {
-            assert!(
-                !caught(other).names_a_missing_relation(),
-                "{other:?}"
-            );
         }
     }
 

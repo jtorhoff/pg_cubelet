@@ -5,10 +5,7 @@
 
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
-use super::{
-    ACCESS_SHARE, Drift, compute_drift, require_native_index,
-    warn_if_offline,
-};
+use super::{ACCESS_SHARE, Drift, compute_drift, require_native_index};
 use crate::{
     engine::{buffer::OpenIndex, metapage},
     errors, pg,
@@ -164,7 +161,7 @@ pub(crate) fn schedule_maintenance(
     idx: PgRelation,
     drift_threshold: f64,
 ) {
-    // Any pg_cubelet index, offline included (it warns).
+    // 55000 for an index this build cannot read.
     let _ =
         require_native_index(&idx, "cubelet.schedule_maintenance");
     require_table_owner(&idx, "cubelet.schedule_maintenance");
@@ -256,28 +253,6 @@ enum Attempt {
     Failed(String),
     /// Checked; `drift` is what `index_drift` reported.
     Checked { reindexed: bool, drift: f64 },
-}
-
-/// Whether the index is offline (older than this build reads). A
-/// gone index is not: the attempt reports it.
-fn is_offline(index_relid: pg_sys::Oid) -> bool {
-    OpenIndex::open(index_relid, ACCESS_SHARE).is_some_and(|open| {
-        metapage::stale_native_format(open.index()).is_some()
-    })
-}
-
-/// The threshold the round applies to `index_relid`: 0 for an
-/// offline index, which any drift rebuilds (a REINDEX is the only
-/// way back online).
-fn effective_threshold(
-    index_relid: pg_sys::Oid,
-    drift_threshold: f64,
-) -> f64 {
-    if is_offline(index_relid) {
-        0.0
-    } else {
-        drift_threshold
-    }
 }
 
 /// One `_maintenance_attempt`: REINDEXes once the drift reaches
@@ -586,9 +561,7 @@ pub(crate) fn run_round() -> u32 {
     }
     let mut reindexed = 0u32;
     for c in candidates() {
-        let threshold =
-            effective_threshold(c.index_relid, c.drift_threshold);
-        match attempt(c.index_relid, Some(threshold)) {
+        match attempt(c.index_relid, Some(c.drift_threshold)) {
             Attempt::Gone => purge_gone(c.index_relid),
             Attempt::Failed(message) => {
                 record_failure(c.index_relid, &message)
@@ -709,14 +682,14 @@ pub(crate) fn due_round() -> Vec<Due> {
     }
     let mut due_now = Vec::new();
     for c in candidates() {
-        let threshold =
-            effective_threshold(c.index_relid, c.drift_threshold);
         match attempt(c.index_relid, None) {
             Attempt::Gone => purge_gone(c.index_relid),
             Attempt::Failed(message) => {
                 record_failure(c.index_relid, &message)
             }
-            Attempt::Checked { drift, .. } if drift < threshold => {
+            Attempt::Checked { drift, .. }
+                if drift < c.drift_threshold =>
+            {
                 record_success(c.index_relid, false, drift)
             }
             Attempt::Checked { .. } => match due(c.index_relid) {
@@ -1126,10 +1099,11 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
         .map(|r| {
             let (index_name, drift) = live_drift(r.index_relid);
             let (inserted, total, fraction) = match drift {
-                Some(drift) => {
-                    let (inserted, total, fraction) = drift.columns();
-                    (inserted, total, Some(fraction))
-                }
+                Some(drift) => (
+                    Some(drift.inserted),
+                    Some(drift.total),
+                    Some(drift.fraction),
+                ),
                 None => (None, None, None),
             };
             MaintenanceStatusRow {
@@ -1147,7 +1121,9 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
 }
 
 /// `(index_name, drift)` for `index_relid` — `drift = None` (and a
-/// `'<dropped:OID>'` name) if it no longer resolves.
+/// `'<dropped:OID>'` name) if it no longer resolves, and `None` for
+/// an index this build cannot read, so one such index leaves the
+/// other rows and its own `last_error` readable.
 fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
     let exists = Spi::get_one_with_args::<bool>(
         r#"
@@ -1170,8 +1146,10 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
         return (format!("<dropped:{index_relid}>"), None);
     };
     let index = open.index();
-    let meta = metapage::read_or_older_tag(index);
-    warn_if_offline(index, &meta, "maintenance_status");
+    if !metapage::describe_format(metapage::peek(index)).1 {
+        return (index.name(), None);
+    }
+    let meta = metapage::read(index);
 
     (index.name(), Some(compute_drift(index, &meta)))
 }
