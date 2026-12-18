@@ -326,6 +326,57 @@ pub(crate) fn type_name(oid: pg_sys::Oid) -> Option<String> {
     }
 }
 
+/// `relid`'s row estimate (`pg_class.reltuples`): `None` before a
+/// VACUUM, an ANALYZE or an index build first counts its rows, or
+/// if it is gone.
+pub(crate) fn row_estimate(relid: pg_sys::Oid) -> Option<f64> {
+    // SAFETY: a syscache lookup by OID; the estimate is copied before
+    // the tuple is released.
+    unsafe {
+        let tuple = pg_sys::SearchSysCache1(
+            pg_sys::SysCacheIdentifier::RELOID as _,
+            pg_sys::Datum::from(relid),
+        );
+        if tuple.is_null() {
+            return None;
+        }
+        let form = &*pg_sys::GETSTRUCT!(tuple)
+            .get()
+            .cast::<pg_sys::FormData_pg_class>();
+        let rows = form.reltuples;
+        pg_sys::ReleaseSysCache(tuple);
+        (rows >= 0.0).then_some(f64::from(rows))
+    }
+}
+
+/// The fraction of `relid`'s column `attnum` that is NULL
+/// (`pg_statistic.stanullfrac`): `None` before an ANALYZE, or for a
+/// column it keeps no statistics of.
+pub(crate) fn null_fraction(
+    relid: pg_sys::Oid,
+    attnum: i16,
+) -> Option<f64> {
+    // SAFETY: a syscache lookup by (relid, attnum, not inherited);
+    // the fraction is copied before the tuple is released.
+    unsafe {
+        let tuple = pg_sys::SearchSysCache3(
+            pg_sys::SysCacheIdentifier::STATRELATTINH as _,
+            pg_sys::Datum::from(relid),
+            pg_sys::Datum::from(attnum),
+            pg_sys::Datum::from(false),
+        );
+        if tuple.is_null() {
+            return None;
+        }
+        let form = &*pg_sys::GETSTRUCT!(tuple)
+            .get()
+            .cast::<pg_sys::FormData_pg_statistic>();
+        let fraction = form.stanullfrac;
+        pg_sys::ReleaseSysCache(tuple);
+        Some(f64::from(fraction))
+    }
+}
+
 /// The name of the operator class of index `index`'s first column,
 /// `None` if `index` is not an index.
 pub(crate) fn first_index_opclass_name(

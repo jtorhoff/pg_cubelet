@@ -932,11 +932,15 @@ fn a_growing_flat_index_warns_to_reindex() {
         )
         .expect("insert");
     });
-    let flat = warnings
+    let flat: Vec<_> = warnings
         .iter()
         .filter(|m| m.contains("bootstrapped as a flat"))
-        .count();
-    assert_eq!(flat, 2, "{warnings:?}");
+        .collect();
+    assert_eq!(flat.len(), 2, "{warnings:?}");
+    // What stops the worker's rebuild, and what to do without it.
+    for said in ["cubelet.auto_maintain", "REINDEX it"] {
+        assert!(flat[0].contains(said), "{warnings:?}");
+    }
 }
 
 /// The reset image of an unlogged index has no list: an insert is
@@ -1206,6 +1210,8 @@ fn the_worker_rebuilds_an_outgrown_flat_index_concurrently() {
     for batch in 0..3 {
         dblink_exec(&conninfo, &insert_batch_sql("grown", 50, batch));
     }
+    // The statistics the worker goes by.
+    dblink_exec(&conninfo, "ANALYZE grown");
     dblink_exec(
         &conninfo,
         &format!(
@@ -1238,6 +1244,150 @@ fn the_worker_rebuilds_an_outgrown_flat_index_concurrently() {
         ),
         1,
         "scheduled, and the schedule moved to the copy"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// A round does not wait for an index it cannot lock: it rebuilds
+/// the other outgrown flat index, and the locked one once that is
+/// free.
+#[pg_test]
+fn the_worker_passes_over_a_locked_outgrown_flat_index() {
+    let db = "cubelet_worker_flat_locked";
+    let conninfo = concurrent_db(db);
+    for table in ["held", "free"] {
+        concurrent_table(&conninfo, table, 50);
+        dblink_exec(
+            &conninfo,
+            &format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold \
+                 = 100)"
+            ),
+        );
+        for batch in 0..3 {
+            dblink_exec(
+                &conninfo,
+                &insert_batch_sql(table, 50, batch),
+            );
+        }
+        // The statistics the worker goes by.
+        dblink_exec(&conninfo, &format!("ANALYZE {table}"));
+    }
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = on"
+        ),
+    );
+    let oid = |index: &str| {
+        dblink_i64(
+            &conninfo,
+            &format!("SELECT '{index}'::REGCLASS::OID"),
+        )
+    };
+    let scheduled = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance",
+        )
+    };
+    // Counts a row once backend `{pid}` is gone: a round that
+    // waited for the lock would never end.
+    let gone = "SELECT count(*) FROM (SELECT 1 WHERE NOT EXISTS \
+                (SELECT FROM pg_stat_activity WHERE pid = {pid})) \
+                AS gone";
+    let (held, free) = (oid("held_idx"), oid("free_idx"));
+    // Its AccessExclusiveLock on the index, to be given back.
+    hold(&conninfo, &["BEGIN", "DROP INDEX held_idx"]);
+
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, gone, pid);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_ne!(oid("free_idx"), free, "rebuilt");
+    assert_eq!(oid("held_idx"), held, "passed over");
+    assert_eq!(scheduled(), 1, "only the free one");
+
+    Spi::run(
+        "SELECT dblink_exec('ric_hold', 'ROLLBACK'), \
+         dblink_disconnect('ric_hold')",
+    )
+    .expect("release the holder");
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, gone, pid);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_ne!(oid("held_idx"), held, "rebuilt once free");
+    assert_eq!(scheduled(), 2);
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// A plain REINDEX's round does not rebuild a flat index it finds
+/// locked: the statement that holds it may be the `ALTER INDEX`
+/// that keeps it flat, which a rebuild after the wait would miss.
+#[pg_test]
+fn the_worker_rebuilds_no_flat_index_it_found_locked() {
+    let db = "cubelet_worker_flat_altered";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "kept", 50);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX kept_idx ON kept USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..3 {
+        dblink_exec(&conninfo, &insert_batch_sql("kept", 50, batch));
+    }
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ANALYZE kept; DO $d$ BEGIN PERFORM \
+             cubelet.schedule_maintenance('kept_idx'); END $d$; \
+             ALTER DATABASE {db} SET cubelet.auto_maintain = on; \
+             ALTER DATABASE {db} SET cubelet.maintain_concurrently \
+             = off"
+        ),
+    );
+    let file = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT pg_relation_filenode('kept_idx')::BIGINT",
+        )
+    };
+    let before = file();
+    hold(
+        &conninfo,
+        &[
+            "BEGIN",
+            "ALTER INDEX kept_idx SET (small_n_threshold = 1000)",
+        ],
+    );
+
+    let (worker, pid) = start_round(db);
+    // Its drift read, which waits for the lock.
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT \
+         granted",
+        pid,
+    );
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(file(), before, "not rebuilt");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             attempts = 0 AND last_checked_at IS NOT NULL AND \
+             last_maintained_at IS NULL"
+        ),
+        1,
+        "checked"
     );
     dblink_exec(
         &dblink_conninfo(),

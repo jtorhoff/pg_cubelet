@@ -28,7 +28,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     // Background workers register only while shared_preload_libraries
     // is processed: without the preload indexes work but nothing runs
-    // scheduled maintenance (`cubelet.doctor()` says so).
+    // maintenance (`cubelet.doctor()` says so).
     if worker::should_register_launcher(pg::preloading()) {
         worker::register_launcher();
     }

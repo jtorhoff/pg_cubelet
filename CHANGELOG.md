@@ -71,15 +71,24 @@ pg_pinecone's history.
   now passes over the lists for a seq scan, 1.5 to 2.6 ms at 1,000 rows and 16 to 27 at 9,999, though the
   lists answer in 0.3 to 0.4 ms (a seq scan is priced without its TOAST fetches).
 - **The worker rebuilds a flat index that outgrew its threshold.** Once inserts have grown a flat index to
-  twice its `small_n_threshold` (2,000 rows under the new default), the background worker schedules it, as
-  `cubelet.schedule_maintenance(idx)` would in the name of the table's owner, and its `REINDEX CONCURRENTLY`
-  makes it lists; the index then stays scheduled at the default 0.2 drift. Before, it stayed flat until
-  someone ran `REINDEX`. `cubelet.auto_maintain = off` stops it, and to keep an index flat raise its
-  `small_n_threshold`. The insert that reaches twice the threshold still warns, and where no worker runs
-  (`cubelet.doctor()` now warns on `worker` for such an index too) the warning repeats at each doubling
-  after (4,000, 8,000 rows), no longer at every multiple: an index made on an empty table warned 99 times
-  through a load of a million rows, and would 999 times under the new default. An index built before the new
-  default keeps its threshold until rebuilt.
+  twice its `small_n_threshold` (2,000 rows under the new default) and its table's statistics show the
+  threshold's worth of vectors (`pg_class.reltuples` less the vector column's share of NULLs, which
+  autovacuum and `ANALYZE` keep), the background worker schedules it as `cubelet.schedule_maintenance(idx)`
+  would, with its own role as `scheduled_by`, and its `REINDEX CONCURRENTLY` makes it lists; the index then
+  stays scheduled at the default 0.2 drift. Before, it stayed flat until someone ran `REINDEX`. The
+  statistics keep out a small table whose inserts were deleted or rolled back since: the index counts those
+  too, and a rebuild would leave it flat. `cubelet.auto_maintain = off` stops it; to keep an index flat,
+  raise its `small_n_threshold` (`ALTER INDEX .. SET`). The insert that reaches twice the threshold still
+  warns, and while the index stays flat (no worker runs, which `cubelet.doctor()` now warns of on `worker`
+  for such an index too, or `auto_maintain` is off) the warning repeats at each doubling after (4,000,
+  8,000 rows), no longer at every multiple: an index made on an empty table warned 99 times through a load
+  of a million rows, and would 999 times under the new default. An index built before the new default keeps
+  its threshold until rebuilt.
+- **The worker rebuilds a scheduled flat index only into lists.** A flat index's drift says nothing about
+  its answers, and a rebuild that leaves it flat changes nothing; on a small table the next few inserts
+  made it due again. Past its `drift_threshold`, a round now rebuilds a flat index only once inserts have
+  grown it to twice its `small_n_threshold`, and not while the table's statistics say the rebuild would
+  stay flat. Until then `cubelet.maintenance_status()` shows its drift past the threshold.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).

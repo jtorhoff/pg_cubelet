@@ -46,7 +46,8 @@ COMMENT ON FUNCTION cubelet.schedule_maintenance(
 ) IS
     'Registers a native index for automatic REINDEX by the worker '
     'once its drift reaches drift_threshold (needs '
-    'cubelet.auto_maintain = on). Example: SELECT '
+    'cubelet.auto_maintain = on; a flat index only once it has grown '
+    'to twice its small_n_threshold). Example: SELECT '
     'cubelet.schedule_maintenance(''items_embedding_cubelet_idx'')';
 
 COMMENT ON FUNCTION cubelet.maintenance_status() IS
@@ -248,12 +249,14 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 --   cubelet
 -- The role `cubelet.schedule_maintenance` verified as
 -- owning (or being superuser over) the index's table at
--- scheduling time — an audit trail for who authorized
--- this policy, independent of `_maintenance_attempt`'s
--- own choice of which identity actually runs the REINDEX
--- (see that function's rustdoc: it re-resolves the
--- CURRENT table owner fresh, every round, rather than
--- trusting this column not to have gone stale).
+-- scheduling time, or the worker's own for a flat index
+-- it scheduled itself — an audit trail for who
+-- authorized this policy, independent of
+-- `_maintenance_attempt`'s own choice of which identity
+-- actually runs the REINDEX (see that function's
+-- rustdoc: it re-resolves the CURRENT table owner fresh,
+-- every round, rather than trusting this column not to
+-- have gone stale).
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
     drift_threshold double precision NOT NULL DEFAULT 0.2

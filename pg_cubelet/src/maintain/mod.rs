@@ -1,13 +1,22 @@
 //! Index maintenance: reading an index's state ([`inspect`]) and the
 //! worker-driven schedule ([`schedule`]): a threshold-gated
-//! `REINDEX INDEX`, of scheduled indexes only.
+//! `REINDEX INDEX`, of scheduled indexes only (a round schedules
+//! an outgrown flat index itself).
 //!
-//! ## Outgrown flat indexes
+//! ## Flat indexes
 //! A flat index scores every row, and an insert cannot rebuild it
 //! (`engine::insert`). Once inserts have grown one to twice its
 //! `small_n_threshold`, a round schedules it at the default drift
 //! threshold, which its drift is past by then: the same round
 //! rebuilds it into lists, and it stays scheduled.
+//!
+//! Only where the table's statistics say that the rebuild makes
+//! lists ([`FlatGrowth`]): the insert counter also counts rows
+//! deleted or rolled back since, so a small table can reach it,
+//! and a rebuild that leaves the index flat changes nothing. For
+//! the same reason a round rebuilds a scheduled flat index, whose
+//! drift says nothing, only from twice its threshold and not
+//! against the statistics.
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round
@@ -56,15 +65,19 @@ pub(crate) use self::{
         schedule_maintenance,
     },
 };
+#[cfg(feature = "pg_test")]
+pub(crate) use self::schedule::schedule_by_worker;
 
 use pgrx::{PgRelation, prelude::*};
 
 use crate::{
     engine::{
         buffer::{Index, OpenIndex},
-        metapage,
+        insert::flat_outgrown,
+        metapage::{self, FlatRows},
+        options,
     },
-    errors,
+    errors, pg,
 };
 
 /// 42809: `idx` is not a pg_cubelet access-method index.
@@ -110,6 +123,84 @@ pub(super) fn require_native_index(
     (open, meta)
 }
 
+/// A flat index's rows against the threshold a rebuild builds
+/// under, by two counts that err differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlatGrowth {
+    /// By the rows the index counts, also those deleted or rolled
+    /// back since ([`outgrew`]).
+    outgrown: bool,
+    /// By the table's statistics, which can be stale: whether it
+    /// holds the threshold's worth of vectors ([`holds_lists`]).
+    counted: Option<bool>,
+}
+
+impl FlatGrowth {
+    /// Whether a round schedules the index, which nobody asked it
+    /// to: only on both counts.
+    pub(crate) fn schedules(self) -> bool {
+        self.outgrown && self.counted == Some(true)
+    }
+
+    /// Whether a round rebuilds the index once it is scheduled and
+    /// due: not before the first count, which keeps rebuilds that
+    /// stay flat a threshold's worth of inserts apart whatever the
+    /// statistics say, nor against the second.
+    pub(crate) fn rebuilds(self) -> bool {
+        self.outgrown && self.counted != Some(false)
+    }
+}
+
+/// `None` unless `index` is a flat index this build reads.
+pub(crate) fn flat_growth(index: Index) -> Option<FlatGrowth> {
+    let rows = metapage::peek_flat_rows(index)?;
+    let rebuilds_under = options::effective(index).small_n_threshold;
+    let table = index.table_oid();
+
+    Some(FlatGrowth {
+        outgrown: outgrew(rows, rebuilds_under),
+        counted: holds_lists(
+            pg::row_estimate(table),
+            pg::null_fraction(table, index.vector_attnum()),
+            rebuilds_under,
+        ),
+    })
+}
+
+/// Whether inserts grew a flat index to twice the threshold it was
+/// built under, where an insert first warns, and to the one a
+/// rebuild builds under. At least that first threshold's worth of
+/// them: an index built flat from dead rows alone is past both
+/// from its build. A zero threshold, under which only a table
+/// without a live row builds flat, counts as one.
+fn outgrew(
+    rows: FlatRows,
+    rebuilds_under: u32,
+) -> bool {
+    let built_under = rows.small_n_threshold.max(1);
+    let now = u64::from(rows.built) + u64::from(rows.inserted);
+
+    rows.inserted >= built_under
+        && flat_outgrown(now, built_under)
+        && now >= u64::from(rebuilds_under)
+}
+
+/// Whether a table of about `rows` rows, the fraction `nulls` of
+/// them without a vector, which a build passes over, holds enough
+/// for a build under `small_n_threshold` to make lists
+/// (`build::plan_calibration`). `None` without a row count. A
+/// column without statistics (`SET STATISTICS 0` keeps none) counts
+/// as all vectors: the index's own count still spaces the rebuilds.
+fn holds_lists(
+    rows: Option<f64>,
+    nulls: Option<f64>,
+    small_n_threshold: u32,
+) -> Option<bool> {
+    let vectors = rows? * (1.0 - nulls.unwrap_or(0.0));
+
+    Some(vectors >= 1.0 && vectors >= f64::from(small_n_threshold))
+}
+
 /// [`Drift`] with `total = total_vectors + inserted` and
 /// `fraction = inserted / total`. Pure, for plain `#[test]`s.
 fn drift_from_counts(
@@ -151,7 +242,64 @@ pub(super) fn compute_drift(
 
 #[cfg(test)]
 mod tests {
-    use super::{Drift, drift_from_counts};
+    use super::{
+        Drift, FlatGrowth, FlatRows, drift_from_counts, holds_lists,
+        outgrew,
+    };
+
+    #[test]
+    fn a_table_holds_lists_by_its_rows_with_a_vector() {
+        let holds = |rows, nulls| holds_lists(rows, nulls, 1_000);
+        assert_eq!(holds(Some(1_000.0), Some(0.0)), Some(true));
+        assert_eq!(holds(Some(999.0), Some(0.0)), Some(false));
+        assert_eq!(holds(Some(4_000.0), Some(0.75)), Some(true));
+        assert_eq!(holds(Some(5_000.0), Some(0.9)), Some(false));
+        // Never counted; a column that keeps no statistics.
+        assert_eq!(holds(None, None), None);
+        assert_eq!(holds(None, Some(0.0)), None);
+        assert_eq!(holds(Some(1_000.0), None), Some(true));
+        assert_eq!(holds(Some(999.0), None), Some(false));
+        // No rows build flat under any threshold.
+        assert_eq!(holds_lists(Some(1.0), Some(0.0), 0), Some(true));
+        assert_eq!(holds_lists(Some(0.0), Some(0.0), 0), Some(false));
+    }
+
+    #[test]
+    fn a_flat_index_outgrows_by_its_inserts() {
+        let rows = |built, inserted, small_n_threshold| FlatRows {
+            built,
+            inserted,
+            small_n_threshold,
+        };
+        // Twice the threshold it was built under.
+        assert!(!outgrew(rows(40, 159, 100), 100));
+        assert!(outgrew(rows(40, 160, 100), 100));
+        // And the one a rebuild builds under.
+        assert!(!outgrew(rows(40, 160, 100), 201));
+        assert!(outgrew(rows(40, 160, 100), 200));
+        // Built from dead rows alone: twice it before any insert.
+        assert!(!outgrew(rows(2_000, 999, 1_000), 1_000));
+        assert!(outgrew(rows(2_000, 1_000, 1_000), 1_000));
+        // A zero threshold counts as one.
+        assert!(!outgrew(rows(0, 1, 0), 0));
+        assert!(outgrew(rows(0, 2, 0), 0));
+        assert!(!outgrew(rows(5, 0, 0), 0));
+    }
+
+    #[test]
+    fn a_round_schedules_on_both_counts_and_rebuilds_on_the_first() {
+        let growth =
+            |outgrown, counted| FlatGrowth { outgrown, counted };
+        assert!(growth(true, Some(true)).schedules());
+        assert!(!growth(true, None).schedules());
+        assert!(!growth(true, Some(false)).schedules());
+        assert!(!growth(false, Some(true)).schedules());
+
+        assert!(growth(true, Some(true)).rebuilds());
+        assert!(growth(true, None).rebuilds());
+        assert!(!growth(true, Some(false)).rebuilds());
+        assert!(!growth(false, Some(true)).rebuilds());
+    }
 
     fn counted(
         inserted: i64,

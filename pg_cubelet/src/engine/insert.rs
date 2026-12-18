@@ -54,10 +54,11 @@
 //! either kind WARNs ([`should_warn_flat_growth`]) instead of
 //! building inside the user's `INSERT` (seconds of k-means,
 //! unasked-for locks): from 2x ([`flat_outgrown`]) the maintenance
-//! worker schedules the index and rebuilds it into lists
-//! (`maintain::schedule`), and where none runs the warning says to
-//! REINDEX. A flat scan stays exact at any size; until the rebuild
-//! it costs latency, never recall.
+//! worker schedules the index and rebuilds it, if the table's
+//! statistics say that makes lists (`maintain::FlatGrowth`), and
+//! the warning says to REINDEX one that stays flat. A flat scan
+//! stays exact at any size; until the rebuild it costs latency,
+//! never recall.
 
 #![forbid(unsafe_code)]
 
@@ -258,9 +259,11 @@ fn warn_flat_growth(
              (exact) index below small_n_threshold = {} rows and has \
              now grown to ~{} rows via inserts — scans remain exact \
              but pay a full heap scan per query; the maintenance \
-             worker schedules it and rebuilds it into lists while \
-             cubelet.auto_maintain is on (cubelet.doctor() says \
-             whether it runs), else REINDEX it",
+             worker (cubelet.auto_maintain) rebuilds it into lists \
+             once the table's statistics show small_n_threshold \
+             vectors: if it stays flat, ANALYZE the table, see \
+             cubelet.doctor() and cubelet.maintenance_status(), or \
+             REINDEX it",
             idx.name(),
             meta.small_n_threshold,
             effective_total,
@@ -270,8 +273,8 @@ fn warn_flat_growth(
 
 /// Whether inserts grew a flat index to twice `small_n_threshold`
 /// rows: where it first warns, and from where the maintenance worker
-/// schedules its rebuild (`maintain::schedule`). A zero threshold
-/// (the reloption's minimum) never does.
+/// may schedule its rebuild (`maintain::FlatGrowth`). A zero
+/// threshold (the reloption's minimum) never does.
 pub(crate) fn flat_outgrown(
     effective_total: u64,
     small_n_threshold: u32,

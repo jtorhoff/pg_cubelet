@@ -309,6 +309,27 @@ impl<'rel> Index<'rel> {
         .into_owned()
     }
 
+    /// The table column that holds the vectors: the first key
+    /// column (`am::ambuild`).
+    pub(crate) fn vector_attnum(self) -> i16 {
+        // SAFETY: an open index's `rd_index`, of at least one key
+        // column.
+        unsafe {
+            (*(*self.rel).rd_index).indkey.values.as_ptr().read()
+        }
+    }
+
+    /// Whether it is a temporary table's: only its backend reads
+    /// it.
+    pub(crate) fn is_temporary(self) -> bool {
+        // SAFETY: an open relation's `rd_rel`.
+        let persistence =
+            unsafe { (*(*self.rel).rd_rel).relpersistence };
+
+        crate::pg::char_byte(persistence)
+            == pg_sys::RELPERSISTENCE_TEMP
+    }
+
     /// The relation's block count (main fork).
     pub(crate) fn n_blocks(self) -> pg_sys::BlockNumber {
         // SAFETY: an open relation (`from_raw`).

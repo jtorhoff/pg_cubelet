@@ -8,7 +8,8 @@ use pgrx::{pg_sys, spi::Spi};
 
 use crate::{
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
-    engine::{insert::flat_outgrown, metapage},
+    engine::metapage,
+    maintain::{FlatGrowth, flat_growth},
     worker,
 };
 
@@ -754,8 +755,10 @@ struct Indexes {
     /// table.
     calibration_unseen: Vec<String>,
     busy: Vec<String>,
-    /// Flat, valid and grown to twice its `small_n_threshold`: the
-    /// worker schedules it, scheduled or not.
+    /// Flat, valid, not temporary, grown to twice its
+    /// `small_n_threshold` and of a table that holds lists by its
+    /// statistics: the worker schedules it, or rebuilds it if
+    /// scheduled.
     outgrown: Vec<String>,
 }
 
@@ -876,11 +879,11 @@ impl Indexes {
             ) == Some(true);
             let uncalibrated =
                 may_read && metapage::peek_too_few_live(open.index());
+            // What the worker schedules.
             let outgrown = valid
-                && metapage::peek_flat_rows(open.index())
-                    .is_some_and(|(rows, threshold)| {
-                        flat_outgrown(rows, threshold)
-                    });
+                && !open.index().is_temporary()
+                && flat_growth(open.index())
+                    .is_some_and(FlatGrowth::schedules);
             drop(open);
             indexes.total += 1;
             if outgrown {
@@ -1031,23 +1034,18 @@ fn worker_check(
     };
 
     if wants_worker {
-        let flat = if outgrown.is_empty() {
-            String::new()
+        // With one outgrown, perhaps nothing is scheduled.
+        let stalled = if outgrown.is_empty() {
+            "scheduled maintenance does not run".to_owned()
         } else {
             format!(
-                ", and nothing rebuilds a flat index past twice its \
-                 small_n_threshold ({})",
+                "maintenance does not run, and a flat index that \
+                 outgrew its small_n_threshold stays flat ({})",
                 outgrown.join(", ")
             )
         };
 
-        warn(
-            "worker",
-            format!(
-                "{detail}; scheduled maintenance does not run{flat}"
-            ),
-            hint,
-        )
+        warn("worker", format!("{detail}; {stalled}"), hint)
     } else {
         ok(
             "worker",
@@ -1724,6 +1722,33 @@ mod tests {
         assert!(
             not_preloaded.2.contains("not preloaded"),
             "{not_preloaded:?}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_launcher_names_the_outgrown_flat_indexes() {
+        let grown = ["public.grown_idx".to_owned()];
+        let warned =
+            worker_check(false, false, Some(true), true, &grown);
+        assert_eq!(status_of(&warned), "warn");
+        for said in ["public.grown_idx", "small_n_threshold"] {
+            assert!(warned.2.contains(said), "{warned:?}");
+        }
+        // Perhaps nothing is scheduled.
+        assert!(
+            !warned.2.contains("scheduled maintenance"),
+            "{warned:?}"
+        );
+        // `cubelet.auto_maintain` off: the worker would leave it.
+        assert_eq!(
+            status_of(&worker_check(
+                false,
+                false,
+                Some(true),
+                false,
+                &grown
+            )),
+            "ok"
         );
     }
 

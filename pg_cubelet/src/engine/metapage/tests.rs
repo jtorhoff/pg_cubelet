@@ -616,7 +616,14 @@ fn only_a_readable_flat_index_reads_its_rows() {
         inserted_since_build: 160,
         ..meta(128)
     };
-    assert_eq!(flat_rows_in(&payload_of(&flat)), Some((200, 100)));
+    assert_eq!(
+        flat_rows_in(&payload_of(&flat)),
+        Some(FlatRows {
+            built: 40,
+            inserted: 160,
+            small_n_threshold: 100,
+        })
+    );
     let clustered = MetaPage {
         is_flat: false,
         ..flat

@@ -193,9 +193,10 @@ fn doctor_names_unreadable_indexes() {
     assert!(hint.contains("REINDEX INDEX"), "{hint}");
 }
 
-/// A flat index grown to twice its `small_n_threshold` needs the
-/// worker as a scheduled one does: a stopped launcher is a `warn`
-/// that names it.
+/// A flat index grown to twice its `small_n_threshold`, of a table
+/// whose statistics say a rebuild makes lists, needs the worker
+/// as a scheduled one does: a stopped launcher is a `warn` that
+/// names it.
 #[pg_test]
 fn doctor_flags_an_outgrown_flat_index_without_a_worker() {
     install_am_opclasses();
@@ -204,12 +205,27 @@ fn doctor_flags_an_outgrown_flat_index_without_a_worker() {
          CREATE INDEX doctor_grown_idx ON doctor_grown USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10); \
          INSERT INTO doctor_grown SELECT g, array_fill(g::REAL, \
-         ARRAY[8])::VECTOR(8) FROM generate_series(1, 19) g",
+         ARRAY[8])::VECTOR(8) FROM generate_series(1, 19) g; \
+         ANALYZE doctor_grown",
     )
     .expect("a flat index");
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
     let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
     assert_eq!(status, "ok", "19 rows: {detail}");
+
+    // Outgrown as well, but its table was never counted: the
+    // worker leaves it.
+    Spi::run(
+        "CREATE TABLE doctor_uncounted (id BIGINT, embedding \
+         VECTOR(8)); CREATE INDEX doctor_uncounted_idx ON \
+         doctor_uncounted USING cubelet (embedding vector_l2_ops) \
+         WITH (small_n_threshold = 10); INSERT INTO \
+         doctor_uncounted SELECT g, array_fill(g::REAL, \
+         ARRAY[8])::VECTOR(8) FROM generate_series(1, 20) g",
+    )
+    .expect("a flat index without a row estimate");
+    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert_eq!(status, "ok", "no row estimate: {detail}");
 
     Spi::run(
         "INSERT INTO doctor_grown VALUES (20, array_fill(20::REAL, \
@@ -219,6 +235,25 @@ fn doctor_flags_an_outgrown_flat_index_without_a_worker() {
     let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
     assert_eq!(status, "warn", "{detail}");
     assert!(detail.contains("doctor_grown_idx"), "{detail}");
+    assert!(!detail.contains("doctor_uncounted"), "{detail}");
+
+    // The worker would leave it: its rebuild would stay flat.
+    Spi::run(
+        "ALTER INDEX doctor_grown_idx SET (small_n_threshold = 100)",
+    )
+    .expect("a threshold");
+    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert_eq!(status, "ok", "kept flat: {detail}");
+    Spi::run(
+        "ALTER INDEX doctor_grown_idx RESET (small_n_threshold)",
+    )
+    .expect("the default threshold");
+    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert_eq!(status, "ok", "1,000 rows by default: {detail}");
+    Spi::run(
+        "ALTER INDEX doctor_grown_idx SET (small_n_threshold = 10)",
+    )
+    .expect("its threshold");
 
     Spi::run("SET cubelet.auto_maintain = off").expect("off");
     let (status, detail, _) = doctor_check(&doctor_rows(), "worker");

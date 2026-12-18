@@ -737,11 +737,20 @@ fn too_few_live_in(payload: &Payload) -> bool {
             == Fallback::TooFewLive
 }
 
-/// A flat index's rows, built and inserted since, and its
-/// `small_n_threshold`; `None` for a clustered index. Read as
-/// [`peek`] does, so a corrupt page raises nothing: the maintenance
-/// worker asks every index (`maintain::schedule`).
-pub(crate) fn peek_flat_rows(index: Index) -> Option<(u64, u32)> {
+/// A flat index's rows and the `small_n_threshold` it was built
+/// under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlatRows {
+    pub built: u32,
+    /// Since the build; rolled-back inserts count too.
+    pub inserted: u32,
+    pub small_n_threshold: u32,
+}
+
+/// A flat index's [`FlatRows`]; `None` for a clustered index. Read
+/// as [`peek`] does, so a corrupt page raises nothing: the
+/// maintenance worker asks every index (`maintain::schedule`).
+pub(crate) fn peek_flat_rows(index: Index) -> Option<FlatRows> {
     if index.n_blocks() == 0 {
         return None;
     }
@@ -750,18 +759,16 @@ pub(crate) fn peek_flat_rows(index: Index) -> Option<(u64, u32)> {
 }
 
 /// `None` too for a page [`describe_format`] calls unreadable.
-fn flat_rows_in(payload: &Payload) -> Option<(u64, u32)> {
+fn flat_rows_in(payload: &Payload) -> Option<FlatRows> {
     if !describe_format(stored_of(payload, tag_of(payload))).1 {
         return None;
     }
     let raw = MetaPageRaw::decode(payload);
 
-    (raw.is_flat != 0).then(|| {
-        (
-            u64::from(raw.total_vectors)
-                + u64::from(raw.inserted_since_build),
-            raw.small_n_threshold,
-        )
+    (raw.is_flat != 0).then_some(FlatRows {
+        built: raw.total_vectors,
+        inserted: raw.inserted_since_build,
+        small_n_threshold: raw.small_n_threshold,
     })
 }
 
