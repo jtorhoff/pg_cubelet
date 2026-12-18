@@ -672,7 +672,7 @@ drill_unlogged() {
     # Repopulating: the reset image is a flat EMPTY index, so plain
     # INSERTs land through aminsert (flat mode: counter bump only; the
     # flat scan path reads the heap, exact by construction). The n=20000
-    # bulk insert crosses 2x the default small_n_threshold (10000), so the
+    # bulk insert passes 2x the default small_n_threshold (1000), so the
     # documented flat-growth WARNING fires mid-statement -- expected, not an
     # error. A REINDEX afterwards builds the real clustered engine. (This leg
     # used to DROP + re-CREATE the index because aminsert was a hard
@@ -680,8 +680,8 @@ drill_unlogged() {
     local warn_out; warn_out="$(mktemp)"
     insert_clustered_rows "$table" "$n" "$nclust" 2>"$warn_out"
     # The documented flat->IVF transition WARNING must fire end-to-end: the
-    # 20k-row repopulation crosses exactly 2x the default small_n_threshold
-    # (10000), so psql's stderr must carry the advisory.
+    # 20k-row repopulation passes 2x the default small_n_threshold (1000),
+    # so psql's stderr must carry the advisory.
     if ! grep -q "bootstrapped as a flat" "$warn_out"; then
         rm -f "$warn_out"
         record D4_UNLOGGED FAIL "flat-growth WARNING did not fire during the 20k INSERT repopulation"

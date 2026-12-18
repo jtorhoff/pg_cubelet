@@ -357,34 +357,41 @@ fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
 fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
  {
     install_am_opclasses();
-    let table = "maint_round_reindex";
-    build_index_with_drift(table, 2, 1000, 300);
-
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
-    ))
-    .expect("schedule_maintenance");
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
+    // Lists, then a flat index: each drifts by ~0.23.
+    for (table, n_build, n_extra, flat) in [
+        ("maint_round_reindex", 1000, 300, false),
+        ("maint_round_flat", 500, 150, true),
+    ] {
+        build_index_with_drift(table, 2, n_build, n_extra);
+        let index = format!("{table}_idx");
+        assert_eq!(index_meta(&index).is_flat, flat, "{table}");
+        Spi::run(&format!(
+            "SELECT cubelet.schedule_maintenance('{index}', 0.2)"
+        ))
+        .expect("schedule_maintenance");
 
-    let reindexed = crate::maintain::run_round();
-    assert_eq!(
-        reindexed, 1,
-        "one scheduled index over threshold must be reindexed this \
-         round"
-    );
+        let reindexed = crate::maintain::run_round();
+        assert_eq!(
+            reindexed, 1,
+            "{table}: one scheduled index over threshold must be \
+             reindexed this round"
+        );
 
-    let (inserted, total, drift_fraction) =
-        drift_of(&format!("{table}_idx"));
-    assert_eq!(
-        inserted, 0,
-        "REINDEX must reset inserted_since_build"
-    );
-    assert_eq!(
-        total, 1300,
-        "REINDEX must recount the full current table"
-    );
-    assert_eq!(drift_fraction, 0.0);
+        let (inserted, total, drift_fraction) = drift_of(&index);
+        assert_eq!(
+            inserted, 0,
+            "{table}: REINDEX must reset inserted_since_build"
+        );
+        assert_eq!(
+            total,
+            (n_build + n_extra) as i64,
+            "{table}: REINDEX must recount the full current table"
+        );
+        assert_eq!(drift_fraction, 0.0, "{table}");
+        assert_eq!(index_meta(&index).is_flat, flat, "{table}");
+    }
 }
 
 #[pg_test]
