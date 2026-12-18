@@ -41,16 +41,13 @@ jobs:
       fail-fast: false
       matrix:
         pg: [19]
-        arch: [amd64]
-        include:
-          - pg: 19
-            arch: arm64
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v7
       - name: Runner CPU
         run: |
           lscpu | grep -E '^(Architecture|Model name|Flags)'
-          grep -o -m1 avx512vpopcntdq /proc/cpuinfo || echo 'no avx512vpopcntdq'
+          grep -o -m1 avx512_vpopcntdq /proc/cpuinfo || echo 'no avx512_vpopcntdq'
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
