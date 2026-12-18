@@ -12,7 +12,7 @@ every GUC and function, the error-message table, and known limits.
 | `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. `SIGHUP`. |
 | `cubelet.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
-| `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached — see [the runbook's maintenance section](runbook.md#index-maintenance). |
+| `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached, and schedules a flat index that inserts grew to twice its `small_n_threshold` — see [the runbook's maintenance section](runbook.md#index-maintenance). |
 | `cubelet.maintain_concurrently` | `on` | Whether that worker `REINDEX` is `CONCURRENTLY`, letting writes go on. `off`: a plain `REINDEX`, faster and with half the extra disk, that blocks writes to the table for the rebuild. Superuser only (`ALTER SYSTEM` or `ALTER DATABASE .. SET`). |
 | `cubelet.build_parallelism` | `-1` (auto: half the cores) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data, maintenance_work_mem)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
 | `cubelet.rescore_multiplier` | `0` (no override) | Overrides every native-engine index's rescore pool (this times 100 rows) for scans in this session. The pool is the most rows a scan rescores: `iterative_scan = off` rescores all of it, the first batch of `auto` fewer when the estimator's bound shows the rest cannot matter ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)). Without it a scan uses the index's `rescore_multiplier` reloption if one was set, else the pool its build calibrated, else 1,000 rows (a scan with a pushed key: 1,000 rows unless the reloption pins one). See [Calibrated defaults](#native-engine-calibrated-defaults). |
@@ -251,6 +251,10 @@ also the unpark path), because the extension's tables carry `REVOKE ALL FROM PUB
 A scheduled maintenance `REINDEX` runs `SET ROLE` to the table's *current* owner, who needs `USAGE` on
 the index's schema (and on the schema and table of its `calibration_queries`, if set).
 
+The worker itself schedules a flat index that inserts grew to twice its `small_n_threshold`, in the
+table owner's name: a role that may `INSERT` into a table can so cause one rebuild of its flat index,
+which runs as the owner like any other ([runbook](runbook.md#index-maintenance)).
+
 ## Functions
 
 All live in schema `cubelet`.
@@ -260,7 +264,7 @@ All live in schema `cubelet`.
 | `create_index(tbl, col, metric, index_name, filter_column)` | `CREATE INDEX ... USING cubelet` in one call; see [below](#create_index) |
 | `index_drift(idx)` | `(inserted_since_build, total, drift_fraction)`: how far inserts have moved the index from its build |
 | `schedule_maintenance(idx, drift_threshold => 0.2)` | Lets the background worker `REINDEX` the index once `drift_fraction` reaches the threshold (with `cubelet.auto_maintain` on); owner only, see [Privileges](#privileges). Re-running it updates the threshold and clears a park |
-| `maintenance_status()` | One row per scheduled index: threshold, a fresh drift read, `queue_parked`, `last_error`, `last_maintained_at` |
+| `maintenance_status()` | One row per scheduled index (scheduled with `schedule_maintenance`, or by the worker for a flat index that outgrew its threshold): threshold, a fresh drift read, `queue_parked`, `last_error`, `last_maintained_at` |
 | `index_format(idx)` | `(format_version, readable)` of any `pg_cubelet` index, without raising on one this build does not read; see [Index format version](#index-format-version) |
 | `index_calibration(idx)` | The probe count and pool a scan uses, what the build measured and what its sample was made of, and whether too few live rows left it uncalibrated (`calib_fallback`); `NULL`s and zero counts for a flat or old index. Needs `SELECT` on the table; see [Calibrated defaults](#native-engine-calibrated-defaults) |
 | `last_scan_mode()` / `last_scan_stats()` | This session's last scan: its path (`flat`, `h`, `l`) and its batch and scan counters; see [Iterative scan](#iterative-scan) |
@@ -324,7 +328,7 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 | `operator_classes` | the access method's operator classes for pgvector's `vector`, and for `halfvec` where pgvector has it | `fail`: a `vector` one is missing (the hint names `cubelet._install_opclasses()`, or `CREATE EXTENSION vector` first); `warn`: only `halfvec` ones are, as when the opclasses could not be added as pgvector gained `halfvec` (`ALTER EXTENSION vector UPDATE` adds them) |
 | `index_format` | every `pg_cubelet` index's block 0 | `fail`: an index of a format or page layout this build does not read (or a block 0 it does not know), refused until `REINDEX`; listing the indexes failed (the error is in the row); `warn`: an index locked by a running `REINDEX` or DDL, not checked |
 | `calibration` | whether too few live rows left a valid clustered index uncalibrated (`calib_fallback = too_few_live`) | `warn`: the last build of an index found too few live rows to calibrate; `VACUUM` its table and `REINDEX` it; or the role cannot `SELECT` from an index's table, not checked; listing the indexes failed, not checked |
-| `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down) while `cubelet.auto_maintain` is on and an index is scheduled |
+| `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down) while `cubelet.auto_maintain` is on and an index is scheduled or a flat index has grown to twice its `small_n_threshold` |
 | `maintenance` | `cubelet.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table |
 | `cpu_paths` | the SIMD paths this backend runs: the scan kernel, the exact distances (list ranking, rescore, exact scans, inserts, calibration, k-means' norms), k-means' assignment tile, the `f16` conversion (`halfvec` rows); and on x86_64 the features the build assumes and those the paths check at runtime (NEON is the aarch64 baseline) | `warn`: a path disagreed with the scalar one on its first-use check in this process and is not used (the next narrower path serves, scalar at worst), or a path takes the slower scalar code because the CPU (or VM) lacks its features (named per path: AVX, AVX2, FMA, F16C on x86_64) or, with them present, for a bug; the answers are the same either way. A library assumes every feature its build target enables, and the compiler may use them anywhere: on a CPU without one it crashes Postgres (SIGILL) instead of falling back, and preloaded, the server may not start. The Docker image's x86-64-v3 build assumes SSE4.2, POPCNT, AVX, AVX2, FMA, F16C and more (BMI2, MOVBE, ...), and checks AVX-512F, AVX-512BW and AVX-512 VPOPCNTDQ at runtime; an x86-64-v4 build also assumes AVX-512F and AVX-512BW |
 

@@ -193,6 +193,38 @@ fn doctor_names_unreadable_indexes() {
     assert!(hint.contains("REINDEX INDEX"), "{hint}");
 }
 
+/// A flat index grown to twice its `small_n_threshold` needs the
+/// worker as a scheduled one does: a stopped launcher is a `warn`
+/// that names it.
+#[pg_test]
+fn doctor_flags_an_outgrown_flat_index_without_a_worker() {
+    install_am_opclasses();
+    Spi::run(
+        "CREATE TABLE doctor_grown (id BIGINT, embedding VECTOR(8)); \
+         CREATE INDEX doctor_grown_idx ON doctor_grown USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10); \
+         INSERT INTO doctor_grown SELECT g, array_fill(g::REAL, \
+         ARRAY[8])::VECTOR(8) FROM generate_series(1, 19) g",
+    )
+    .expect("a flat index");
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert_eq!(status, "ok", "19 rows: {detail}");
+
+    Spi::run(
+        "INSERT INTO doctor_grown VALUES (20, array_fill(20::REAL, \
+         ARRAY[8])::VECTOR(8))",
+    )
+    .expect("the 20th row");
+    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(detail.contains("doctor_grown_idx"), "{detail}");
+
+    Spi::run("SET cubelet.auto_maintain = off").expect("off");
+    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert_eq!(status, "ok", "off: {detail}");
+}
+
 /// With `cubelet.auto_maintain` on and an index scheduled, a
 /// stopped launcher is a `warn` that says why; a parked
 /// schedule is a `fail`.

@@ -387,6 +387,9 @@ port = $PORT
 unix_socket_directories = '$SOCKDIR'
 listen_addresses = 'localhost'
 shared_preload_libraries = 'pg_cubelet'
+# The legs rebuild by hand: the worker would schedule D4's outgrown
+# flat index and rebuild it under the leg.
+cubelet.auto_maintain = off
 checkpoint_timeout = 1h
 max_wal_size = 4GB
 autovacuum = off

@@ -51,10 +51,13 @@
 //! clustered one does. The reset image of an unlogged index
 //! (`am::ambuildempty`) has no list: there an insert is only the
 //! counter bump. At 2x `small_n_threshold` and each further doubling
-//! either kind WARNs to REINDEX ([`should_warn_flat_growth`]) instead
-//! of building inside the user's `INSERT` (seconds of k-means,
-//! unasked-for locks). A flat scan stays exact at any size; ignoring
-//! the warning costs latency, never recall.
+//! either kind WARNs ([`should_warn_flat_growth`]) instead of
+//! building inside the user's `INSERT` (seconds of k-means,
+//! unasked-for locks): from 2x ([`flat_outgrown`]) the maintenance
+//! worker schedules the index and rebuilds it into lists
+//! (`maintain::schedule`), and where none runs the warning says to
+//! REINDEX. A flat scan stays exact at any size; until the rebuild
+//! it costs latency, never recall.
 
 #![forbid(unsafe_code)]
 
@@ -254,13 +257,28 @@ fn warn_flat_growth(
             "pg_cubelet: index \"{}\" bootstrapped as a flat \
              (exact) index below small_n_threshold = {} rows and has \
              now grown to ~{} rows via inserts — scans remain exact \
-             but pay a full heap scan per query; REINDEX it to build \
-             the IVF structure",
+             but pay a full heap scan per query; the maintenance \
+             worker schedules it and rebuilds it into lists while \
+             cubelet.auto_maintain is on (cubelet.doctor() says \
+             whether it runs), else REINDEX it",
             idx.name(),
             meta.small_n_threshold,
             effective_total,
         );
     }
+}
+
+/// Whether inserts grew a flat index to twice `small_n_threshold`
+/// rows: where it first warns, and from where the maintenance worker
+/// schedules its rebuild (`maintain::schedule`). A zero threshold
+/// (the reloption's minimum) never does.
+pub(crate) fn flat_outgrown(
+    effective_total: u64,
+    small_n_threshold: u32,
+) -> bool {
+    let threshold = u64::from(small_n_threshold);
+
+    threshold > 0 && effective_total >= 2 * threshold
 }
 
 /// Whether the flat warning fires: at 2x `small_n_threshold` rows and
@@ -271,10 +289,9 @@ fn should_warn_flat_growth(
     effective_total: u64,
     small_n_threshold: u32,
 ) -> bool {
-    let threshold = small_n_threshold as u64;
+    let threshold = u64::from(small_n_threshold);
 
-    threshold > 0
-        && effective_total >= 2 * threshold
+    flat_outgrown(effective_total, small_n_threshold)
         && effective_total.is_multiple_of(threshold)
         && (effective_total / threshold).is_power_of_two()
 }
@@ -458,7 +475,7 @@ pub(crate) fn test_set_pd_lower(
 
 #[cfg(test)]
 mod tests {
-    use super::{nearest_list, should_warn_flat_growth};
+    use super::{flat_outgrown, nearest_list, should_warn_flat_growth};
     use crate::engine::{
         cache::Directory, metapage::INVALID_BLOCK, metric::Metric,
     };
@@ -506,5 +523,14 @@ mod tests {
         assert!(should_warn_flat_growth(1600, t));
         // A zero threshold (reloption min) never warns.
         assert!(!should_warn_flat_growth(1000, 0));
+    }
+
+    #[test]
+    fn a_flat_index_is_outgrown_from_2x_its_threshold() {
+        assert!(!flat_outgrown(199, 100));
+        assert!(flat_outgrown(200, 100));
+        // Between the warnings too.
+        assert!(flat_outgrown(301, 100));
+        assert!(!flat_outgrown(1000, 0));
     }
 }

@@ -394,6 +394,55 @@ fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
     }
 }
 
+/// A round schedules a flat index that inserts grew to twice its
+/// `small_n_threshold`, in its table owner's name, and the rebuild
+/// makes it lists. Not a row short of that, nor with
+/// `cubelet.auto_maintain` off.
+#[pg_test]
+fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
+    install_am_opclasses();
+    let table = "maint_outgrown";
+    let index = format!("{table}_idx");
+    // 500 rows build flat under the default threshold of 1,000.
+    build_index_with_drift(table, 31, 500, 1_499);
+    Spi::run(&format!(
+        "CREATE ROLE {table}_owner; ALTER TABLE {table} OWNER TO \
+         {table}_owner"
+    ))
+    .expect("an owner");
+    let schedules = || {
+        Spi::get_one::<i64>(&format!(
+            "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = '{index}'::REGCLASS AND drift_threshold \
+             = 0.2 AND scheduled_by = '{table}_owner'::REGROLE"
+        ))
+        .expect("count")
+        .unwrap()
+    };
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    assert_eq!(crate::maintain::run_round(), 0, "1,999 rows");
+    assert_eq!(schedules(), 0, "1,999 rows");
+
+    Spi::run(&format!(
+        "INSERT INTO {table} VALUES (2000, '[1, 2, 3, 4]')"
+    ))
+    .expect("the 2,000th row");
+    Spi::run("SET cubelet.auto_maintain = off").expect("off");
+    assert_eq!(crate::maintain::run_round(), 0, "off");
+    assert_eq!(schedules(), 0, "off");
+    assert!(index_meta(&index).is_flat);
+
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert_eq!(schedules(), 1);
+    assert!(!index_meta(&index).is_flat);
+    let (inserted, total, _) = drift_of(&index);
+    assert_eq!((inserted, total), (0, 2_000));
+    // Scheduled now, as any other.
+    assert_eq!(crate::maintain::run_round(), 0);
+    assert_eq!(schedules(), 1);
+}
+
 #[pg_test]
 fn maintenance_threshold_not_reached_skips_reindex() {
     install_am_opclasses();

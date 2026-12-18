@@ -17,8 +17,10 @@ The [reference](reference.md#cubeletdoctor) lists what each check looks at.
 
 ## Scheduled maintenance does not run
 
-The background worker runs scheduled maintenance and nothing else, so it matters only while an
-index is scheduled and `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
+The background worker runs scheduled maintenance, and schedules a flat index that has outgrown its
+threshold; it does nothing else. So it matters only while an index is scheduled or a flat index has
+outgrown its threshold, and `cubelet.auto_maintain` is on (the default)
+([Index maintenance](#index-maintenance)).
 **Symptom**: `cubelet.maintenance_status()` shows an index past its `drift_threshold` that is never
 rebuilt, or `cubelet.doctor()` warns on `worker`. Checklist, in order:
 
@@ -132,7 +134,7 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 once at `CREATE INDEX` and recomputed **only** by a full build/REINDEX — there is no incremental or
 scheduled centroid refresh, and `aminsert` never moves them (it assigns each new row to the nearest
 existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none for an
-unscheduled index** (its centroids never change after the initial build until you `REINDEX` by hand),
+unscheduled clustered index** (its centroids never change after the initial build until you `REINDEX` by hand),
 or — once `cubelet.schedule_maintenance` schedules it and `cubelet.auto_maintain` is on (the
 default) — once it reaches
 `drift_threshold` inserts (default `0.2`, i.e. roughly every 20% of net row growth; see below).
@@ -171,6 +173,16 @@ off to keep scheduled indexes reporting drift without rebuilding them:
 ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET
 SELECT pg_reload_conf();
 ```
+
+**A flat index that outgrows its threshold is scheduled for you.** A flat index (a table below
+`small_n_threshold` at its build) scores every row for a query, which stops paying as the table grows.
+Once inserts have grown it to twice the threshold, the insert that gets there warns, and the worker's
+next round schedules the index as `cubelet.schedule_maintenance(idx)` would (`drift_threshold` 0.2,
+`scheduled_by` the table's owner; the server log says so) and rebuilds it into lists. From then on it is
+a scheduled index like any other: it shows in `cubelet.maintenance_status()` and is rebuilt again at
+each 20% of drift. `cubelet.auto_maintain = off` stops this too. Where no worker runs
+(`cubelet.doctor()` warns on `worker`), `REINDEX` the index yourself: the warning repeats at each
+doubling. To keep an index flat, raise its `small_n_threshold`.
 
 A scheduled index of a format this build does not read (a development build's, or a newer release's after a
 downgrade) fails its attempt each round until it parks; the worker does not rebuild it, so `REINDEX INDEX` it
@@ -214,7 +226,8 @@ drift reaches that band; there's no evidence in that benchmark that it does.
 
 **Who may schedule, and who the REINDEX runs as.** `cubelet.schedule_maintenance` requires the
 caller to own the index's table (same rule as `REINDEX` itself; superuser bypasses), and records
-who scheduled it (`cubelet.index_maintenance.scheduled_by`). The worker's REINDEX then runs under
+who scheduled it (`cubelet.index_maintenance.scheduled_by`; the table's owner where the worker
+scheduled an outgrown flat index). The worker's REINDEX then runs under
 `SET ROLE` to the table's *current* owner — never as the worker's own (typically superuser)
 identity — so a non-superuser-owned table's owner needs everything a manual `REINDEX` needs:
 `USAGE` on the index's schema.

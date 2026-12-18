@@ -2,6 +2,13 @@
 //! worker-driven schedule ([`schedule`]): a threshold-gated
 //! `REINDEX INDEX`, of scheduled indexes only.
 //!
+//! ## Outgrown flat indexes
+//! A flat index scores every row, and an insert cannot rebuild it
+//! (`engine::insert`). Once inserts have grown one to twice its
+//! `small_n_threshold`, a round schedules it at the default drift
+//! threshold, which its drift is past by then: the same round
+//! rebuilds it into lists, and it stays scheduled.
+//!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round
 //! the worker calls [`due_round`] and rebuilds what it returns

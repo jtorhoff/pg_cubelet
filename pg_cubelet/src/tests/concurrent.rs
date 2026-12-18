@@ -1191,6 +1191,60 @@ fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
     drop_scratch(db);
 }
 
+/// The worker schedules a flat index that inserts grew to twice its
+/// `small_n_threshold` and rebuilds it concurrently into lists.
+#[pg_test]
+fn the_worker_rebuilds_an_outgrown_flat_index_concurrently() {
+    let db = "cubelet_worker_flat";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "grown", 50);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX grown_idx ON grown USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..3 {
+        dblink_exec(&conninfo, &insert_batch_sql("grown", 50, batch));
+    }
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = on"
+        ),
+    );
+    let oid =
+        || dblink_i64(&conninfo, "SELECT 'grown_idx'::REGCLASS::OID");
+    // A flat index reports no probe count.
+    let lists = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT COUNT(nprobe) FROM \
+             cubelet.index_calibration('grown_idx')",
+        )
+    };
+    let before = oid();
+    assert_eq!(lists(), 0, "200 rows under a threshold of 100");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_ne!(oid(), before, "rebuilt as a copy: concurrently");
+    assert_eq!(lists(), 1);
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = 'grown_idx'::REGCLASS AND attempts = 0 \
+             AND last_maintained_at IS NOT NULL",
+        ),
+        1,
+        "scheduled, and the schedule moved to the copy"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
 /// Opens a transaction on `ric_hold`, a connection to `conninfo`,
 /// that runs `sql`: what holds the worker's rebuild.
 fn hold(

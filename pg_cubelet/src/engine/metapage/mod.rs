@@ -737,6 +737,34 @@ fn too_few_live_in(payload: &Payload) -> bool {
             == Fallback::TooFewLive
 }
 
+/// A flat index's rows, built and inserted since, and its
+/// `small_n_threshold`; `None` for a clustered index. Read as
+/// [`peek`] does, so a corrupt page raises nothing: the maintenance
+/// worker asks every index (`maintain::schedule`).
+pub(crate) fn peek_flat_rows(index: Index) -> Option<(u64, u32)> {
+    if index.n_blocks() == 0 {
+        return None;
+    }
+
+    flat_rows_in(&read_payload(index))
+}
+
+/// `None` too for a page [`describe_format`] calls unreadable.
+fn flat_rows_in(payload: &Payload) -> Option<(u64, u32)> {
+    if !describe_format(stored_of(payload, tag_of(payload))).1 {
+        return None;
+    }
+    let raw = MetaPageRaw::decode(payload);
+
+    (raw.is_flat != 0).then(|| {
+        (
+            u64::from(raw.total_vectors)
+                + u64::from(raw.inserted_since_build),
+            raw.small_n_threshold,
+        )
+    })
+}
+
 /// `(format_version, readable)` as `cubelet.index_format` reports a
 /// [`peek`] result: readable only for an index of this build's format
 /// and page layout.

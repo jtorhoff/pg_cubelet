@@ -8,7 +8,7 @@ use pgrx::{pg_sys, spi::Spi};
 
 use crate::{
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
-    engine::metapage,
+    engine::{insert::flat_outgrown, metapage},
     worker,
 };
 
@@ -59,9 +59,13 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     )];
 
     let schedules = Schedules::read();
+    let indexes = Indexes::read();
+    let outgrown: &[String] =
+        indexes.as_ref().map_or(&[], |i| i.outgrown.as_slice());
     let auto_maintain = AUTO_MAINTAIN.get();
-    let wants_worker =
-        auto_maintain && schedules.count.is_none_or(|n| n > 0);
+    let wants_worker = auto_maintain
+        && (schedules.count.is_none_or(|n| n > 0)
+            || !outgrown.is_empty());
 
     // `pg_settings` shows NULL where `current_setting` would raise
     // for a role without the grant.
@@ -87,12 +91,13 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
         missing_opclasses(&expected),
     ));
 
-    rows.extend(listing_rows(&Indexes::read()));
+    rows.extend(listing_rows(&indexes));
     rows.push(worker_check(
         worker::launcher_lock_held(),
         WORKER_ENABLED.get(),
         preloaded,
         wants_worker,
+        outgrown,
     ));
     rows.push(maintenance_check(&schedules, auto_maintain));
     rows.push(cpu_paths_check(&CpuPaths::read()));
@@ -598,7 +603,7 @@ fn is_preloaded(setting: &str) -> bool {
 }
 
 /// Indexes work without the preload; only the background worker
-/// (scheduled maintenance) needs it.
+/// (maintenance) needs it.
 fn preload_check(
     preloaded: Option<bool>,
     wants_worker: bool,
@@ -610,13 +615,13 @@ fn preload_check(
         Some(false) if wants_worker => warn(
             "shared_preload_libraries",
             "pg_cubelet is not preloaded: no background worker, so \
-             scheduled maintenance never runs",
+             maintenance never runs",
             "add pg_cubelet to shared_preload_libraries in \
              postgresql.conf and restart",
         ),
         Some(false) => ok(
             "shared_preload_libraries",
-            "pg_cubelet is not preloaded: indexes work, scheduled \
+            "pg_cubelet is not preloaded: indexes work, \
              maintenance would need the worker",
         ),
         None => warn(
@@ -749,6 +754,9 @@ struct Indexes {
     /// table.
     calibration_unseen: Vec<String>,
     busy: Vec<String>,
+    /// Flat, valid and grown to twice its `small_n_threshold`: the
+    /// worker schedules it, scheduled or not.
+    outgrown: Vec<String>,
 }
 
 /// An index [`Indexes::read`] lists: its oid, quoted
@@ -868,8 +876,16 @@ impl Indexes {
             ) == Some(true);
             let uncalibrated =
                 may_read && metapage::peek_too_few_live(open.index());
+            let outgrown = valid
+                && metapage::peek_flat_rows(open.index())
+                    .is_some_and(|(rows, threshold)| {
+                        flat_outgrown(rows, threshold)
+                    });
             drop(open);
             indexes.total += 1;
+            if outgrown {
+                indexes.outgrown.push(name.clone());
+            }
             if !readable {
                 indexes.unreadable.push(name)
             } else if !valid {
@@ -981,14 +997,16 @@ fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
     warn("calibration", detail.join("; "), &hint.join("; "))
 }
 
-/// The worker runs scheduled maintenance only, so a stopped launcher
-/// matters only while an index is scheduled and
-/// `cubelet.auto_maintain` is on (the default).
+/// The worker runs scheduled maintenance and schedules the flat
+/// indexes that are `outgrown`, so a stopped launcher matters only
+/// while there is either and `cubelet.auto_maintain` is on (the
+/// default).
 fn worker_check(
     running: bool,
     enabled: bool,
     preloaded: Option<bool>,
     wants_worker: bool,
+    outgrown: &[String],
 ) -> DoctorRow {
     if running {
         return ok("worker", "launcher running");
@@ -1013,9 +1031,21 @@ fn worker_check(
     };
 
     if wants_worker {
+        let flat = if outgrown.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", and nothing rebuilds a flat index past twice its \
+                 small_n_threshold ({})",
+                outgrown.join(", ")
+            )
+        };
+
         warn(
             "worker",
-            format!("{detail}; scheduled maintenance does not run"),
+            format!(
+                "{detail}; scheduled maintenance does not run{flat}"
+            ),
             hint,
         )
     } else {
@@ -1667,18 +1697,30 @@ mod tests {
     #[test]
     fn a_stopped_launcher_warns_only_when_maintenance_needs_it() {
         assert_eq!(
-            status_of(&worker_check(true, true, Some(true), true)),
+            status_of(&worker_check(
+                true,
+                true,
+                Some(true),
+                true,
+                &[]
+            )),
             "ok"
         );
         assert_eq!(
-            status_of(&worker_check(false, true, Some(true), false)),
+            status_of(&worker_check(
+                false,
+                true,
+                Some(true),
+                false,
+                &[]
+            )),
             "ok"
         );
-        let off = worker_check(false, false, Some(true), true);
+        let off = worker_check(false, false, Some(true), true, &[]);
         assert_eq!(status_of(&off), "warn");
         assert!(off.3.unwrap().contains("worker_enabled"));
         let not_preloaded =
-            worker_check(false, true, Some(false), true);
+            worker_check(false, true, Some(false), true, &[]);
         assert!(
             not_preloaded.2.contains("not preloaded"),
             "{not_preloaded:?}"

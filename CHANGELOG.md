@@ -70,11 +70,16 @@ pg_pinecone's history.
   of line (a `vector` past about 500 dimensions) is slower by default: the planner picked its flat index, and
   now passes over the lists for a seq scan, 1.5 to 2.6 ms at 1,000 rows and 16 to 27 at 9,999, though the
   lists answer in 0.3 to 0.4 ms (a seq scan is priced without its TOAST fetches).
-- **A growing flat index warns at each doubling.** A flat index that inserts grow past its `small_n_threshold`
-  warns to `REINDEX` at twice the threshold, and now at each doubling after (2,000, 4,000, 8,000 rows under the
-  new default), no longer at every multiple: an index made on an empty table warned 99 times through a load of
-  a million rows, and would 999 times under the new default, where it now warns 9. An index built before the
-  new default keeps its threshold until rebuilt.
+- **The worker rebuilds a flat index that outgrew its threshold.** Once inserts have grown a flat index to
+  twice its `small_n_threshold` (2,000 rows under the new default), the background worker schedules it, as
+  `cubelet.schedule_maintenance(idx)` would in the name of the table's owner, and its `REINDEX CONCURRENTLY`
+  makes it lists; the index then stays scheduled at the default 0.2 drift. Before, it stayed flat until
+  someone ran `REINDEX`. `cubelet.auto_maintain = off` stops it, and to keep an index flat raise its
+  `small_n_threshold`. The insert that reaches twice the threshold still warns, and where no worker runs
+  (`cubelet.doctor()` now warns on `worker` for such an index too) the warning repeats at each doubling
+  after (4,000, 8,000 rows), no longer at every multiple: an index made on an empty table warned 99 times
+  through a load of a million rows, and would 999 times under the new default. An index built before the new
+  default keeps its threshold until rebuilt.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
