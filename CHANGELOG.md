@@ -79,14 +79,14 @@ pg_pinecone's history.
   statistics keep out a small table whose inserts were deleted or rolled back since: the index counts those
   too, and a rebuild would leave it flat. Where they hold already, the insert that warns wakes the worker,
   so the rebuild starts at once and not after the worker's nap or respawn (up to about 20 s at the default
-  naptime), with one such round per database every 2 s at most; for this a preloaded pg_cubelet now keeps
-  a few bytes of shared memory. `cubelet.auto_maintain = off` stops it; to keep an index flat, raise its
-  `small_n_threshold` (`ALTER INDEX .. SET`). The insert that reaches twice the threshold still warns, and
-  while the index stays flat (no worker runs, which `cubelet.doctor()` now warns of on `worker` for such an
-  index too, or `auto_maintain` is off) the warning repeats at each doubling after (4,000, 8,000 rows), no
-  longer at every multiple: an index made on an empty table warned 99 times through a load of a million
-  rows, and would 999 times under the new default. An index built before the new default keeps its
-  threshold until rebuilt.
+  naptime), with one such round per database per `cubelet.worker_naptime_ms`; for this a preloaded
+  pg_cubelet now keeps a few bytes of shared memory. `cubelet.auto_maintain = off` stops it; to keep an
+  index flat, raise its `small_n_threshold` (`ALTER INDEX .. SET`). The insert that reaches twice the
+  threshold still warns, and while the index stays flat (no worker runs, which `cubelet.doctor()` now
+  warns of on `worker` for such an index too, or `auto_maintain` is off) the warning repeats at each
+  doubling after (4,000, 8,000 rows), no longer at every multiple: an index made on an empty table warned
+  99 times through a load of a million rows, and would 999 times under the new default. An index built
+  before the new default keeps its threshold until rebuilt.
 - **The worker rebuilds a scheduled flat index only into lists.** A flat index's drift says nothing about
   its answers, and a rebuild that leaves it flat changes nothing; on a small table the next few inserts
   made it due again. Past its `drift_threshold`, a round now rebuilds a flat index only once inserts have

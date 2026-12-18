@@ -10,9 +10,8 @@
 //!
 //! A request can be lost (a full table, a worker on its way out or
 //! one the launcher does not track, a launcher restarting) or wait
-//! (`cubelet.worker_enabled` off, the launcher's gap between two
-//! asked rounds): the worker's own rounds find the same work,
-//! later.
+//! (`cubelet.worker_enabled` off, a second ask within one nap):
+//! the worker's own rounds find the same work, later.
 
 use std::{
     collections::HashSet,
@@ -23,15 +22,6 @@ use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init, pg_sys};
 
 /// Databases that can wait for one tick of the launcher.
 const SLOTS: usize = 32;
-
-/// What the launcher's tick finds asked for ([`take`]).
-#[derive(Default)]
-pub(crate) struct Asked {
-    /// The databases to serve now, their marks cleared.
-    pub now: HashSet<pg_sys::Oid>,
-    /// Whether a database stays marked, to serve later.
-    pub later: bool,
-}
 
 /// The requests; every field an atomic, so no lock.
 struct Requests {
@@ -83,31 +73,31 @@ impl Requests {
         false
     }
 
-    /// The marked databases. Those to `keep` stay marked, so that
-    /// asking for them again tells the launcher nothing.
+    /// The marked databases, their marks cleared. Those to `keep`
+    /// are left out and stay marked, so that asking for them again
+    /// tells the launcher nothing.
     fn take(
         &self,
         keep: impl Fn(pg_sys::Oid) -> bool,
-    ) -> Asked {
-        let mut asked = Asked::default();
+    ) -> HashSet<pg_sys::Oid> {
+        let mut asked = HashSet::new();
         for slot in &self.wanted {
             let marked = slot.load(Ordering::Acquire);
             if marked == 0 {
                 continue;
             }
             let database = pg_sys::Oid::from(marked);
-            if keep(database) {
-                asked.later = true;
-            } else if slot
-                .compare_exchange(
-                    marked,
-                    0,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
+            if !keep(database)
+                && slot
+                    .compare_exchange(
+                        marked,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
             {
-                asked.now.insert(database);
+                asked.insert(database);
             }
         }
 
@@ -163,9 +153,11 @@ pub(crate) fn launcher_started() {
 
 /// The databases asked for since the last call but those to `keep`,
 /// which stay asked for.
-pub(crate) fn take(keep: impl Fn(pg_sys::Oid) -> bool) -> Asked {
+pub(crate) fn take(
+    keep: impl Fn(pg_sys::Oid) -> bool
+) -> HashSet<pg_sys::Oid> {
     requests()
-        .map_or_else(Asked::default, |requests| requests.take(keep))
+        .map_or_else(HashSet::new, |requests| requests.take(keep))
 }
 
 /// TEST-ONLY: whether `database` waits for the launcher, which
@@ -197,10 +189,11 @@ mod tests {
         assert!(requests.want(db(5)));
         assert!(!requests.want(db(5)), "already marked");
         assert!(requests.want(db(16_384)));
-        let asked = requests.take(|_| false);
-        assert_eq!(asked.now, HashSet::from([db(5), db(16_384)]));
-        assert!(!asked.later);
-        assert!(requests.take(|_| false).now.is_empty());
+        assert_eq!(
+            requests.take(|_| false),
+            HashSet::from([db(5), db(16_384)])
+        );
+        assert!(requests.take(|_| false).is_empty());
         assert!(requests.want(db(5)), "free again");
     }
 
@@ -211,14 +204,16 @@ mod tests {
         let requests = Requests::new();
         assert!(requests.want(db(5)));
         assert!(requests.want(db(6)));
-        let asked = requests.take(|database| database == db(5));
-        assert_eq!(asked.now, HashSet::from([db(6)]));
-        assert!(asked.later);
+        assert_eq!(
+            requests.take(|database| database == db(5)),
+            HashSet::from([db(6)])
+        );
         assert!(!requests.want(db(5)), "kept");
         assert!(requests.want(db(6)), "taken");
-        let asked = requests.take(|_| false);
-        assert_eq!(asked.now, HashSet::from([db(5), db(6)]));
-        assert!(!asked.later);
+        assert_eq!(
+            requests.take(|_| false),
+            HashSet::from([db(5), db(6)])
+        );
     }
 
     #[test]
@@ -228,7 +223,7 @@ mod tests {
             assert!(requests.want(db(database)));
         }
         assert!(!requests.want(db(SLOTS as u32 + 1)));
-        assert_eq!(requests.take(|_| false).now.len(), SLOTS);
+        assert_eq!(requests.take(|_| false).len(), SLOTS);
         assert!(requests.want(db(SLOTS as u32 + 1)));
     }
 
@@ -236,7 +231,6 @@ mod tests {
     #[test]
     fn nothing_is_asked_without_the_preload() {
         assert!(super::requests().is_none());
-        let asked = super::take(|_| false);
-        assert!(asked.now.is_empty() && !asked.later);
+        assert!(super::take(|_| false).is_empty());
     }
 }

@@ -9,7 +9,7 @@ every GUC and function, the error-message table, and known limits.
 |---|---|---|
 | `cubelet.maintenance_max_attempts` | `10` | Consecutive failed attempts a scheduled maintenance `REINDEX` tolerates before its schedule parks (`cubelet.maintenance_status()` shows `queue_parked`; `cubelet.schedule_maintenance(idx)` clears it). |
 | `cubelet.worker_enabled` | `on` | Whether the launcher spawns per-database background workers, which run maintenance. `SIGHUP` — `ALTER SYSTEM SET` + reload, not a plain `SET`. |
-| `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. The insert that warns of a flat index grown out of its `small_n_threshold` does not wait for it ([runbook](runbook.md#index-maintenance)). `SIGHUP`. |
+| `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. The insert that warns of a flat index grown out of its `small_n_threshold` does not wait for it, once per nap in a database ([runbook](runbook.md#index-maintenance)). `SIGHUP`. |
 | `cubelet.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
 | `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached, and schedules a flat index that inserts grew to twice its `small_n_threshold`, once its table's statistics show `small_n_threshold` vectors — see [the runbook's maintenance section](runbook.md#index-maintenance). |
