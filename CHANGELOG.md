@@ -68,14 +68,15 @@ pg_pinecone's history.
   scan: ms a query on an M1 (Postgres in Docker, one client, default planner settings) 1.12 to 0.15 at 3,000
   rows and 3.65 to 0.16 at 9,999, recall@10 1.000 on a synthetic mixture.
 - **The planner picks the lists on a table whose vectors are stored out of line** (a `vector` past about 500
-  dimensions, a `halfvec` past 1,000), where it ran a seq scan and its sort. The planner prices a seq scan on
-  the heap's own pages, without the TOAST fetch its sort makes for every row, so `amcostestimate` now scales
-  a clustered index's estimate by the share of the seq scan's work the planner prices: the two compare as
-  they would with the fetches priced. On a 768-d `vector`, ms a query on an M1 (Postgres in Docker, one
-  client, default planner settings, a synthetic mixture): 1.6 to 0.39 at 1,000 rows, 5.1 to 0.43 at 3,000, 18
-  to 0.49 at 9,999, 35 to 0.57 at 20,000 and 68 to 0.93 at 40,000. `EXPLAIN` shows the scaled cost (about a
-  twentieth of the old one here). A query whose quals leave the seq scan few rows to fetch is scaled less;
-  inline vectors and flat indexes are priced as before. No reindex.
+  dimensions, a `halfvec` past 1,000), where it ran a seq scan and its sort. The planner prices a seq scan
+  on the heap's own pages, without the TOAST fetch its sort makes for every row that passes the quals, so
+  `amcostestimate` now scales a clustered index's estimate by the share of the seq scan's work the planner
+  prices: the two compare as they would with the fetches priced. On a 768-d `vector`, ms a query on an M1
+  (Postgres in Docker, one client, default planner settings, a synthetic mixture): 1.6 to 0.39 at 1,000
+  rows, 5.1 to 0.43 at 3,000, 18 to 0.49 at 9,999, 35 to 0.57 at 20,000 and 68 to 0.93 at 40,000. `EXPLAIN`
+  shows the scaled cost (about a twentieth of the old one here). A query whose quals leave the seq scan few
+  rows to fetch is scaled less, and not at all when the index rescores as many (a mode-L key); inline
+  vectors and flat indexes are priced as before. No reindex.
 - **The worker rebuilds a flat index that outgrew its threshold.** Once inserts have grown a flat index to
   twice its `small_n_threshold` (2,000 rows under the new default) and its table's statistics show the
   threshold's worth of vectors (`pg_class.reltuples` less the vector column's share of NULLs, which

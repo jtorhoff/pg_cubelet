@@ -116,10 +116,11 @@ fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
 
 /// A seqscan of vectors stored out of line is priced without its
 /// TOAST fetches, one per row: the planner must still pick the lists,
-/// at default settings (#78: it ran the seqscan, 9 times slower at
-/// 1,000 rows). A qual that leaves few rows for the seqscan to
-/// detoast raises the index's estimate. No primary key: the vector
-/// index is then the only index path.
+/// at default settings (#78: it ran the seqscan, 4 times slower at
+/// 1,000 rows). The fewer rows the quals leave the seqscan to
+/// detoast, the higher the index's estimate, and so with the
+/// vectors NULL. No primary key: the vector index is then the only
+/// index path.
 #[pg_test]
 fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
     install_am_opclasses();
@@ -187,11 +188,29 @@ fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
     );
 
     Spi::run("SET enable_seqscan = off").expect("index plans only");
-    let few = explain("WHERE id % 50 = 0");
+    let startup = |quals: &str| index_scan_cost(&explain(quals)).0;
+    // Half the rows by the histogram, 0.5 % by the default.
+    let (all, half, few) = (
+        startup(""),
+        startup("WHERE id <= 500"),
+        startup("WHERE id % 50 = 0"),
+    );
     assert!(
-        index_scan_cost(&few).0 > 2.0 * index_scan_cost(&plan).0,
-        "a seqscan that detoasts few rows has less unpriced: \
-         {few:?}"
+        all < half && half < few,
+        "a seqscan that detoasts fewer rows has less unpriced: all \
+         {all}, half {half}, few {few}"
+    );
+
+    Spi::run(&format!(
+        "UPDATE {table} SET embedding = NULL WHERE id > 100"
+    ))
+    .expect("NULL nine vectors in ten");
+    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+    let nulls = startup("");
+    assert!(
+        nulls > half,
+        "the seqscan detoasts no more vectors than the rescore: \
+         {nulls}, with the vectors {all}"
     );
 }
 

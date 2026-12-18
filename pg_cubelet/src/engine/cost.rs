@@ -21,7 +21,8 @@
 //! of every row its sort reads is free. An AM cannot raise that
 //! estimate, so the clustered one is scaled by the share of the
 //! seqscan's work the planner prices ([`seqscan_priced_share`]),
-//! which keeps the comparison between the two.
+//! which keeps the comparison between the two. A scan that rescores
+//! every row the seqscan would detoast (mode L) is not scaled.
 //!
 //! ## Flat
 //! A flat scan does a seqscan's work plus AM overhead, with no
@@ -76,9 +77,14 @@ pub(crate) struct CostInputs {
     /// Planner's row estimate for the heap (falls back to the
     /// metapage's `total_vectors` when the planner has none).
     pub(crate) rows: f64,
-    /// Rows that pass the query's quals (the planner's
-    /// `RelOptInfo.rows`): what a seqscan detoasts for its sort.
-    pub(crate) qualifying_rows: f64,
+    /// The share of the rows, 0 to 1, that pass the path's quals
+    /// ([`qualifying_fraction`]): what a seqscan detoasts for its
+    /// sort. Not [`Plan::selectivity`], the pushed key's alone.
+    pub(crate) qualifying_fraction: f64,
+    /// The share of the rows whose vector is NULL
+    /// (`pg_statistic.stanullfrac`, 0 before an ANALYZE): they have
+    /// nothing in TOAST.
+    pub(crate) null_fraction: f64,
     /// Heap relation size in pages (planner's `RelOptInfo.pages`).
     pub(crate) heap_pages: f64,
     pub(crate) is_flat: bool,
@@ -139,12 +145,17 @@ fn seqscan_cost(
 }
 
 /// The share of a seqscan's work that the planner prices: 1 unless
-/// the vectors are stored out of line. The pages of vectors the heap
-/// is too small to hold are TOAST pages: the seqscan reads them for
-/// every qualifying row and the planner counts none, `seq_page_cost`
-/// each here. `index × share < seqscan as priced` exactly when
-/// `index < seqscan with its detoasts`; the sort above the seqscan
-/// is in neither.
+/// the vectors are stored out of line. The vectors' pages beyond the
+/// heap's own are TOAST pages (none when `STORAGE PLAIN` keeps them
+/// in the heap): the seqscan reads them for every qualifying row and
+/// the planner counts none, `seq_page_cost` each here. The rescore
+/// detoasts its pool too, priced in [`clustered`], so only the
+/// seqscan's fetches beyond the pool count: a scan that rescores
+/// every match keeps its price.
+///
+/// `index × share < seqscan_cost` exactly when `index < seqscan_cost
+/// + unpriced`. The planner's sort above the seqscan is in neither,
+/// which leans to the index by `unpriced × sort / seqscan_cost`.
 fn seqscan_priced_share(
     inputs: &CostInputs,
     costs: &PlannerCosts,
@@ -153,12 +164,16 @@ fn seqscan_priced_share(
     if datum_bytes <= TOASTED_DATUM_BYTES {
         return 1.0;
     }
+    let vectors =
+        inputs.rows * (1.0 - inputs.null_fraction).clamp(0.0, 1.0);
     let datum_pages =
-        inputs.rows * datum_bytes as f64 / inputs.usable_page_bytes;
+        vectors * datum_bytes as f64 / inputs.usable_page_bytes;
     let toast_pages = (datum_pages - inputs.heap_pages).max(0.0);
-    let qualifying = inputs.qualifying_rows.min(inputs.rows).max(0.0);
-    let unpriced = toast_pages * qualifying / inputs.rows.max(1.0)
-        * costs.seq_page;
+    let beyond_pool = (vectors * inputs.qualifying_fraction
+        - rescore_pool(inputs.pool, inputs.rows))
+    .max(0.0);
+    let unpriced =
+        toast_pages * beyond_pool / vectors.max(1.0) * costs.seq_page;
     if unpriced <= 0.0 {
         return 1.0;
     }
@@ -288,14 +303,38 @@ fn rows(
     }
 }
 
+/// The heap as the planner sees it, for [`inputs`].
+pub(crate) struct Heap {
+    /// Its size in pages (`RelOptInfo.pages`).
+    pub(crate) pages: f64,
+    /// [`qualifying_fraction`] of the path.
+    pub(crate) qualifying_fraction: f64,
+    /// The share of its rows whose vector is NULL
+    /// (`pg_statistic.stanullfrac`), 0 before an ANALYZE.
+    pub(crate) null_fraction: f64,
+}
+
+/// The share of a table's `tuples` that pass a path's quals, of
+/// which the planner expects `path_rows`: 1 when it has no tuple
+/// count.
+pub(crate) fn qualifying_fraction(
+    tuples: f64,
+    path_rows: f64,
+) -> f64 {
+    if tuples > 0.0 {
+        (path_rows / tuples).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 /// Resolves [`CostInputs`] for `plan`; kept beside the math so the
 /// field lists can't drift.
 pub(crate) fn inputs(
     meta: &MetaPage,
     plan: &Plan,
     component_bytes: u32,
-    heap_pages: f64,
-    qualifying_fraction: f64,
+    heap: &Heap,
     rescore_pages_fetched: f64,
 ) -> CostInputs {
     let Plan {
@@ -304,8 +343,9 @@ pub(crate) fn inputs(
 
     CostInputs {
         rows,
-        qualifying_rows: rows * qualifying_fraction,
-        heap_pages,
+        qualifying_fraction: heap.qualifying_fraction,
+        null_fraction: heap.null_fraction,
+        heap_pages: heap.pages,
         is_flat: meta.is_flat,
         dim: meta.dim,
         component_bytes,
@@ -375,7 +415,8 @@ mod tests {
         let costs = default_costs();
         let inputs = CostInputs {
             rows: 50_000.0,
-            qualifying_rows: 50_000.0,
+            qualifying_fraction: 1.0,
+            null_fraction: 0.0,
             heap_pages: 620.0,
             is_flat: false,
             dim: 16,
@@ -407,7 +448,8 @@ mod tests {
         let costs = default_costs();
         let inputs = CostInputs {
             rows: 500.0,
-            qualifying_rows: 500.0,
+            qualifying_fraction: 1.0,
+            null_fraction: 0.0,
             heap_pages: 7.0,
             is_flat: true,
             dim: 16,
@@ -438,7 +480,8 @@ mod tests {
         let costs = default_costs();
         let mk = |dim: u32, component_bytes: u32| CostInputs {
             rows: 100_000.0,
-            qualifying_rows: 100_000.0,
+            qualifying_fraction: 1.0,
+            null_fraction: 0.0,
             heap_pages: 5_000.0,
             is_flat: false,
             dim,
@@ -475,7 +518,8 @@ mod tests {
 
         CostInputs {
             rows: 1_000_000.0,
-            qualifying_rows: 1_000_000.0,
+            qualifying_fraction: 1.0,
+            null_fraction: 0.0,
             heap_pages: 7_600.0,
             is_flat: false,
             dim: 768,
@@ -526,7 +570,7 @@ mod tests {
         };
         let keyed = CostInputs {
             has_filter: true,
-            qualifying_rows: 10_000.0,
+            qualifying_fraction: 0.01,
             rescore_pages_fetched: fetched(10_000.0),
             ..million_by_768(1000, 10_000)
         };
@@ -569,7 +613,8 @@ mod tests {
 
         CostInputs {
             rows,
-            qualifying_rows: rows,
+            qualifying_fraction: 1.0,
+            null_fraction: 0.0,
             heap_pages,
             is_flat: false,
             dim: 768,
@@ -585,7 +630,10 @@ mod tests {
     }
 
     /// The planner priced these seqscans, which detoast every row,
-    /// under the lists that answer 9 to 100 times faster (#78).
+    /// under the lists that answer many times faster (#78). Startup
+    /// and total scale alike, by the seqscan's price over that plus
+    /// the TOAST pages of the rows beyond the pool; the index's
+    /// pages do not.
     #[test]
     fn a_clustered_index_beats_the_seqscan_of_out_of_line_vectors() {
         let costs = default_costs();
@@ -597,66 +645,164 @@ mod tests {
             let inputs =
                 out_of_line_768(rows, heap_pages, n_lists, nprobe);
             let seq = seqscan_equivalent(rows, heap_pages, &costs);
-            let unscaled = clustered(&inputs, &costs).1;
+            let unscaled = clustered(&inputs, &costs);
             assert!(
-                unscaled > seq,
+                unscaled.1 > seq,
                 "premise at {rows} rows: the seqscan is priced \
-                 under the index's own work: \
-                 index={unscaled:.0} seq={seq:.0}"
+                 under the index's own work: index={:.0} \
+                 seq={seq:.0}",
+                unscaled.1
             );
-            let total = estimate(&inputs, &costs).1;
+            let (startup, total, pages) = estimate(&inputs, &costs);
             assert!(
                 total < seq,
                 "{rows} rows: index={total:.0} seq={seq:.0}"
             );
+
+            let priced = heap_pages + rows * (0.01 + 0.0025);
+            let unpriced = (rows * 3080.0 / 8168.0 - heap_pages)
+                * (rows - 100.0)
+                / rows;
+            let share = priced / (priced + unpriced);
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-9 * b;
+            assert!(near(startup, unscaled.0 * share), "{rows}");
+            assert!(near(total, unscaled.1 * share), "{rows}");
+            assert_eq!(pages, unscaled.2);
         }
     }
 
     /// Only TOAST pages are unpriced: the same vectors inline
-    /// (`STORAGE PLAIN`, two to a heap page) and a `halfvec` of the
-    /// same dimension keep the model's own price.
+    /// (`STORAGE PLAIN`, two to a heap page), a `halfvec` of the
+    /// same dimension and a `vector(500)`, the widest datum that
+    /// stays inline, keep the model's own price.
     #[test]
     fn inline_vectors_keep_their_price() {
         let costs = default_costs();
-        let plain = out_of_line_768(10_000.0, 5_000.0, 100, 8);
-        assert_eq!(
-            estimate(&plain, &costs),
-            clustered(&plain, &costs)
-        );
-        let halves = CostInputs {
-            component_bytes: 2,
-            ..out_of_line_768(10_000.0, 74.0, 100, 8)
+        let unscaled = |inputs: &CostInputs| {
+            estimate(inputs, &costs) == clustered(inputs, &costs)
         };
-        assert_eq!(
-            estimate(&halves, &costs),
-            clustered(&halves, &costs)
-        );
+        assert!(unscaled(&out_of_line_768(
+            10_000.0, 5_000.0, 100, 8
+        )));
+        let few_pages = || out_of_line_768(10_000.0, 74.0, 100, 8);
+        assert!(unscaled(&CostInputs {
+            component_bytes: 2,
+            ..few_pages()
+        }));
+        let dim = |dim| CostInputs { dim, ..few_pages() };
+        assert!(unscaled(&dim(500)));
+        assert!(!unscaled(&dim(501)));
     }
 
     /// A seqscan detoasts only the rows that pass the quals: the
     /// fewer they are, the less of its work is unpriced, down to
-    /// none.
+    /// none when the rescore's pool (100 rows) fetches as many.
     #[test]
     fn a_filter_leaves_fewer_detoasts_unpriced() {
         let costs = default_costs();
-        let qualifying = |qualifying_rows| {
+        let table = || out_of_line_768(20_000.0, 148.0, 142, 8);
+        let qualifying = |qualifying_fraction| {
             let inputs = CostInputs {
-                qualifying_rows,
-                ..out_of_line_768(20_000.0, 148.0, 142, 8)
+                qualifying_fraction,
+                ..table()
             };
 
             estimate(&inputs, &costs).1
         };
-        let unscaled = clustered(
-            &out_of_line_768(20_000.0, 148.0, 142, 8),
-            &costs,
-        )
-        .1;
-        assert!(qualifying(20_000.0) < qualifying(200.0));
-        assert!(qualifying(200.0) < unscaled);
+        let unscaled = clustered(&table(), &costs).1;
+        assert!(qualifying(1.0) < qualifying(0.01));
+        // 200 rows: the TOAST pages of the 100 beyond the pool.
+        let priced = 148.0 + 20_000.0 * (0.01 + 0.0025);
+        let unpriced =
+            (20_000.0 * 3080.0 / 8168.0 - 148.0) * 100.0 / 20_000.0;
+        let share = priced / (priced + unpriced);
+        assert!(
+            (qualifying(0.01) - unscaled * share).abs()
+                < 1e-9 * unscaled
+        );
+        assert_eq!(qualifying(0.004), unscaled);
         assert_eq!(qualifying(0.0), unscaled);
-        // More rows than the table has count as all of them.
-        assert_eq!(qualifying(1e9), qualifying(20_000.0));
+    }
+
+    /// A scan that rescores every match (mode L) detoasts what the
+    /// filtered seqscan does, at random: it keeps its price, and a
+    /// 30 % key at 1M x 768-d still loses to the seqscan.
+    #[test]
+    fn a_scan_that_rescores_every_match_keeps_its_price() {
+        let costs = default_costs();
+        let heap_pages = 7_600.0;
+        let keyed = CostInputs {
+            has_filter: true,
+            qualifying_fraction: 0.3,
+            // Mackert–Lohman's cap: every heap page.
+            rescore_pages_fetched: heap_pages,
+            ..million_by_768(1000, 300_000)
+        };
+        let mode_l = estimate(&keyed, &costs);
+        assert_eq!(mode_l, clustered(&keyed, &costs));
+        let seqscan = filtered_seqscan_equivalent(
+            1_000_000.0,
+            heap_pages,
+            300_000.0,
+            &costs,
+        );
+        assert!(
+            mode_l.1 > seqscan,
+            "mode L {:.0}, seqscan {seqscan:.0}",
+            mode_l.1
+        );
+    }
+
+    /// A row whose vector is NULL has nothing in TOAST for the
+    /// seqscan to fetch: of 20,000 rows, nine NULLs in ten leave the
+    /// TOAST pages of 2,000 vectors, less the pool's.
+    #[test]
+    fn null_vectors_leave_no_detoasts_unpriced() {
+        let costs = default_costs();
+        let table = || out_of_line_768(20_000.0, 148.0, 142, 8);
+        let nulls = |null_fraction| {
+            let inputs = CostInputs {
+                null_fraction,
+                ..table()
+            };
+
+            estimate(&inputs, &costs).1
+        };
+        let unscaled = clustered(&table(), &costs).1;
+        let priced = 148.0 + 20_000.0 * (0.01 + 0.0025);
+        let unpriced = (2_000.0 * 3080.0 / 8168.0 - 148.0)
+            * (2_000.0 - 100.0)
+            / 2_000.0;
+        let share = priced / (priced + unpriced);
+        assert!(
+            (nulls(0.9) - unscaled * share).abs() < 1e-9 * unscaled
+        );
+        assert!(nulls(0.0) < nulls(0.9));
+        assert_eq!(nulls(1.0), unscaled);
+    }
+
+    /// No rows, no vectors: nothing divides by them.
+    #[test]
+    fn an_empty_table_of_wide_vectors_prices_finite() {
+        let costs = default_costs();
+        let empty = out_of_line_768(0.0, 0.0, 1, 1);
+        let (startup, total, _) = estimate(&empty, &costs);
+        assert!(startup.is_finite() && total.is_finite());
+        assert_eq!(
+            estimate(&empty, &costs),
+            clustered(&empty, &costs)
+        );
+    }
+
+    /// The path's rows over the table's, within 0 to 1; all of them
+    /// when the planner has no tuple count.
+    #[test]
+    fn the_qualifying_fraction_is_of_the_planners_tuples() {
+        assert_eq!(qualifying_fraction(1_000.0, 5.0), 0.005);
+        assert_eq!(qualifying_fraction(100.0, 200.0), 1.0);
+        assert_eq!(qualifying_fraction(100.0, -3.0), 0.0);
+        assert_eq!(qualifying_fraction(0.0, 5.0), 1.0);
+        assert_eq!(qualifying_fraction(-1.0, 5.0), 1.0);
     }
 
     /// A flat scan detoasts what the seqscan does: its price stays
@@ -722,6 +868,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The heap's facts reach the math as they are, beside the
+    /// plan's.
+    #[test]
+    fn the_inputs_carry_the_heap_and_the_plan() {
+        let meta = crate::engine::metapage::sample(128);
+        let plan = plan(&meta, 50_000.0, false, None);
+        let heap = Heap {
+            pages: 620.0,
+            qualifying_fraction: 0.25,
+            null_fraction: 0.5,
+        };
+        let inputs = inputs(&meta, &plan, 4, &heap, 180.0);
+        assert_eq!(inputs.rows, 50_000.0);
+        assert_eq!(inputs.heap_pages, 620.0);
+        assert_eq!(inputs.qualifying_fraction, 0.25);
+        assert_eq!(inputs.null_fraction, 0.5);
+        assert_eq!(inputs.rescore_pages_fetched, 180.0);
+        assert_eq!((inputs.pool, inputs.nprobe), (200, 5));
     }
 
     /// The plan follows the path: the calibrated pair unfiltered, the

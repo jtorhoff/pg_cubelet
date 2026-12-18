@@ -22,8 +22,9 @@ pub(super) struct PlannedPath<'a> {
     /// The path pushes a key on the filter column.
     pushed_key: bool,
     planner_rows: f64,
-    /// Rows the planner expects to pass the query's quals.
-    qualifying_rows: f64,
+    /// The share of the table's rows the planner expects to pass the
+    /// path's quals, a join clause it pushes included.
+    qualifying_fraction: f64,
     heap_pages: pg_sys::BlockNumber,
     index_pages: f64,
 }
@@ -49,7 +50,12 @@ impl<'a> PlannedPath<'a> {
                 index_oid: (*indexinfo).indexoid,
                 pushed_key,
                 planner_rows: (*rel).tuples,
-                qualifying_rows: (*rel).rows,
+                // `cost_index` sets the path's rows first.
+                qualifying_fraction:
+                    crate::engine::cost::qualifying_fraction(
+                        (*rel).tuples,
+                        (*path).path.rows,
+                    ),
                 heap_pages: (*rel).pages,
                 index_pages: (*indexinfo).pages as f64,
             }
@@ -65,16 +71,6 @@ impl<'a> PlannedPath<'a> {
         self.pushed_key
             .then(|| unsafe { planned_key_value(self.path) })
             .flatten()
-    }
-
-    /// The share of the table's rows the planner expects to pass the
-    /// query's quals: 1 when it has no row estimate.
-    fn qualifying_fraction(&self) -> f64 {
-        if self.planner_rows > 0.0 {
-            (self.qualifying_rows / self.planner_rows).clamp(0.0, 1.0)
-        } else {
-            1.0
-        }
     }
 
     /// Page reads `fetches` random heap fetches cost with caching, as
@@ -143,6 +139,11 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         return Priced::Disabled;
     }
     let meta = metapage::read(index);
+    let null_fraction = crate::pg::null_fraction(
+        index.table_oid(),
+        index.vector_attnum(),
+    )
+    .unwrap_or(0.0);
     let planned =
         (path.pushed_key && meta.has_filter() && !meta.is_flat)
             .then(|| path.key_value())
@@ -164,8 +165,11 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         &meta,
         &plan,
         indexed_component_bytes(path.index_oid),
-        path.heap_pages as f64,
-        path.qualifying_fraction(),
+        &crate::engine::cost::Heap {
+            pages: path.heap_pages as f64,
+            qualifying_fraction: path.qualifying_fraction,
+            null_fraction,
+        },
         path.pages_fetched(plan.rescored_rows()),
     );
     let (startup, total, pages) = crate::engine::cost::estimate(

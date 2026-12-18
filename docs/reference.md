@@ -377,7 +377,9 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   nothing. An index cannot raise that estimate, so `amcostestimate` scales a clustered index's own by the
   share of the seq scan's work the planner prices (its estimate over that plus the unpriced TOAST pages,
   about 0.05 on an unfiltered 768-d `vector`): the two compare as they would with the fetches priced, but
-  the index's cost is no longer in the units of a table with inline vectors.
+  the index's cost is no longer in the units of a table with inline vectors. Only the fetches beyond the
+  rows the index rescores itself count, so a mode-L key, which rescores every match, is not scaled and
+  still goes to the seq scan when it matches many rows (the bullet above).
 - **A preloaded `.so` changes only with a restart, for every `cubelet.*` call — not just the
   worker, so an upgrade restarts first and runs `ALTER EXTENSION` after.** `shared_preload_libraries =
   'pg_cubelet'` loads the library once per postmaster lifetime, shared by every backend until a real
