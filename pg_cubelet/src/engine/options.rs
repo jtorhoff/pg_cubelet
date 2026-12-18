@@ -61,7 +61,9 @@ pub(crate) const FALLBACK_POOL: u32 = 1_000;
 pub(crate) const DEFAULT_TARGET_RECALL: f64 = 0.95;
 pub(crate) const MIN_TARGET_RECALL: f64 = 0.5;
 pub(crate) const MAX_TARGET_RECALL: f64 = 0.999;
-const DEFAULT_SMALL_N_THRESHOLD: i32 = 10_000;
+/// From about here the lists answer faster than a scan of every
+/// row (768-d: the scan ahead at 300 rows, the lists at 1,000).
+const DEFAULT_SMALL_N_THRESHOLD: i32 = 1_000;
 const DEFAULT_SEED: i32 = 0; // auto-derive
 
 /// `n_lists`'s reloption ceiling, shared with

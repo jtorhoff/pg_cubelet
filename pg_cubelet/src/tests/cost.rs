@@ -84,7 +84,7 @@ fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
     ))
     .expect("create table");
     insert_random_vectors(table, 500, 16);
-    // Default small_n_threshold (10_000) -> 500 rows build FLAT.
+    // Default small_n_threshold (1_000) -> 500 rows build FLAT.
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
          (embedding vector_l2_ops)"

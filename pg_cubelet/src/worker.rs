@@ -9,6 +9,9 @@
 //! outside its [`RespawnCooldown`] and whose advisory lock
 //! ([`worker_lock_held_for`]) is free. The lock is the authoritative
 //! single-worker guard; the handle map only saves spawn attempts.
+//! A database whose backend asked for a round (`wake`) does not
+//! wait: the tick, which the request starts, ends its worker's nap
+//! or spawns one inside the cooldown, once per nap ([`ServedAsks`]).
 //!
 //! Per-database worker: takes the database's singleton advisory lock
 //! (exits if held), checks `pg_cubelet` is installed, then loops
@@ -25,7 +28,7 @@
 //! not run against a catalog it does not know.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::ControlFlow,
     time::{Duration, Instant},
 };
@@ -208,7 +211,8 @@ impl DiscoveryCache {
 /// Per-database respawn cooldown after a worker exits. Without it an
 /// idle-exited worker is respawned on the next tick, which defeats
 /// the idle exit. Drift is then re-checked about once per window,
-/// enough for a threshold of 20-30 %.
+/// enough for a threshold of 20-30 %. A database asked for (`wake`)
+/// does not wait for it.
 struct RespawnCooldown {
     exited_at: HashMap<pg_sys::Oid, Instant>,
 }
@@ -245,6 +249,72 @@ impl RespawnCooldown {
         self.exited_at.get(&dboid).is_some_and(|since| {
             since.elapsed() < naptime * NEGATIVE_SCAN_TTL_ROUNDS
         })
+    }
+}
+
+/// When each database's last ask (`wake`) was served: the next one
+/// waits a nap, `gap` below, so asking at most doubles the rounds
+/// the naptime sets. Without it SQL would set how often the worker
+/// runs rounds and respawns.
+struct ServedAsks {
+    at: HashMap<pg_sys::Oid, Instant>,
+}
+
+impl ServedAsks {
+    fn new() -> Self {
+        Self { at: HashMap::new() }
+    }
+
+    /// Whether an ask for `dboid` waits at `now`.
+    fn waits(
+        &self,
+        dboid: pg_sys::Oid,
+        now: Instant,
+        gap: Duration,
+    ) -> bool {
+        self.at
+            .get(&dboid)
+            .is_some_and(|served| now.duration_since(*served) < gap)
+    }
+
+    /// The asks for `dboids` are served at `now`; those whose gap
+    /// is over are forgotten.
+    fn record(
+        &mut self,
+        dboids: &HashSet<pg_sys::Oid>,
+        now: Instant,
+        gap: Duration,
+    ) {
+        self.at
+            .retain(|_, served| now.duration_since(*served) < gap);
+        self.at.extend(dboids.iter().map(|&dboid| (dboid, now)));
+    }
+}
+
+/// What a tick does about a discovered database.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// Nothing: its worker runs, or its respawn cooldown does.
+    Leave,
+    /// Ends the nap of its worker.
+    Wake,
+    /// Starts its worker, unless another holds the lock.
+    Spawn,
+}
+
+/// `tracked`: the launcher has the database's worker. `asked`: an
+/// insert asks for a round there. `cooling`: its respawn cooldown
+/// runs, which an ask ends.
+const fn step(
+    tracked: bool,
+    asked: bool,
+    cooling: bool,
+) -> Step {
+    match (tracked, asked) {
+        (true, true) => Step::Wake,
+        (true, false) => Step::Leave,
+        (false, false) if cooling => Step::Leave,
+        (false, _) => Step::Spawn,
     }
 }
 
@@ -493,12 +563,13 @@ fn spawn_worker(
     }
 }
 
-/// Which databases have a tracked worker, plus the discovery cache
-/// and the respawn cooldowns.
+/// Which databases have a tracked worker, plus the discovery cache,
+/// the respawn cooldowns and the asks served.
 struct Launcher {
     workers: HashMap<pg_sys::Oid, DynamicBackgroundWorker>,
     discovery: DiscoveryCache,
     respawn_cooldown: RespawnCooldown,
+    served: ServedAsks,
 }
 
 impl Launcher {
@@ -507,29 +578,47 @@ impl Launcher {
             workers: HashMap::new(),
             discovery: DiscoveryCache::new(),
             respawn_cooldown: RespawnCooldown::new(),
+            served: ServedAsks::new(),
         }
     }
 
     /// Reaps exited workers, then spawns one for each discovered
     /// database without a tracked worker, cooldown or held lock.
+    /// For a database asked for (`wake`) it ends the worker's nap,
+    /// or spawns one whatever the cooldown ([`step`]), once per
+    /// nap: a later ask stays for the tick after it.
     fn tick(&mut self) {
         self.reap_dead();
         let naptime = naptime();
+        let now = Instant::now();
+        let asked = crate::wake::take(|dboid| {
+            self.served.waits(dboid, now, naptime)
+        });
+        self.served.record(&asked, now, naptime);
 
         for dboid in discover_databases(&mut self.discovery, naptime)
         {
-            if self.workers.contains_key(&dboid) {
-                continue;
-            }
-            if self.respawn_cooldown.should_skip(dboid, naptime) {
-                continue;
-            }
-            if worker_lock_held_for(dboid) {
-                continue;
-            }
-            if let Ok(handle) = spawn_worker(dboid) {
-                self.respawn_cooldown.record_spawn(dboid);
-                self.workers.insert(dboid, handle);
+            let worker = self.workers.get(&dboid);
+            match step(
+                worker.is_some(),
+                asked.contains(&dboid),
+                self.respawn_cooldown.should_skip(dboid, naptime),
+            ) {
+                Step::Leave => {}
+                Step::Wake => {
+                    // One not started yet begins with a round.
+                    if let Some(Ok(pid)) = worker.map(|w| w.pid()) {
+                        crate::pg::set_latch(pid);
+                    }
+                }
+                Step::Spawn => {
+                    if !worker_lock_held_for(dboid)
+                        && let Ok(handle) = spawn_worker(dboid)
+                    {
+                        self.respawn_cooldown.record_spawn(dboid);
+                        self.workers.insert(dboid, handle);
+                    }
+                }
             }
         }
     }
@@ -564,6 +653,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
     // The owner of `postgres` must not redirect its queries.
     BackgroundWorker::transaction(pin_search_path);
+    crate::wake::launcher_started();
 
     let mut launcher = Launcher::new();
     // Held while enabled: `cubelet.doctor()` reads it as "maintenance
@@ -973,5 +1063,45 @@ mod tests {
         assert!(
             !cooldown.should_skip(other, Duration::from_secs(3600))
         );
+    }
+
+    /// Only an ask wakes a worker or ends a respawn cooldown:
+    /// without one the idle exit holds.
+    #[test]
+    fn only_an_ask_wakes_a_worker_or_ends_a_cooldown() {
+        // (tracked, asked, cooling)
+        assert_eq!(step(true, true, false), Step::Wake);
+        assert_eq!(step(true, true, true), Step::Wake);
+        assert_eq!(step(true, false, false), Step::Leave);
+        assert_eq!(step(true, false, true), Step::Leave);
+        assert_eq!(step(false, true, false), Step::Spawn);
+        assert_eq!(step(false, true, true), Step::Spawn);
+        assert_eq!(step(false, false, false), Step::Spawn);
+        assert_eq!(step(false, false, true), Step::Leave);
+    }
+
+    /// What keeps SQL from setting the worker's pace: a database's
+    /// asks are served a nap apart.
+    #[test]
+    fn a_database_is_served_one_ask_per_nap() {
+        let dboid = pg_sys::Oid::from(16_384u32);
+        let other = pg_sys::Oid::from(16_385u32);
+        let nap = Duration::from_secs(2);
+        let start = Instant::now();
+        let mut served = ServedAsks::new();
+        assert!(!served.waits(dboid, start, nap));
+
+        served.record(&HashSet::from([dboid]), start, nap);
+        let inside = start + nap / 2;
+        assert!(served.waits(dboid, inside, nap));
+        assert!(!served.waits(other, inside, nap));
+        // A shorter nap since ends the wait sooner.
+        assert!(!served.waits(dboid, inside, nap / 2));
+
+        // Serving another database neither restarts nor ends it.
+        served.record(&HashSet::from([other]), inside, nap);
+        assert!(served.waits(dboid, inside, nap));
+        assert!(!served.waits(dboid, start + nap, nap));
+        assert!(served.waits(other, start + nap, nap));
     }
 }

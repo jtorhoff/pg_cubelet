@@ -913,8 +913,9 @@ fn a_flat_index_lists_and_sweeps_its_rows() {
     }
 }
 
-/// Past twice `small_n_threshold` an insert into a flat index warns
-/// to REINDEX, once a multiple, on the list's path too.
+/// At twice `small_n_threshold` an insert into a flat index warns
+/// to REINDEX, and at each doubling (20 and 40 rows here, not 30),
+/// on the list's path too.
 #[pg_test]
 fn a_growing_flat_index_warns_to_reindex() {
     install_am_opclasses();
@@ -927,15 +928,69 @@ fn a_growing_flat_index_warns_to_reindex() {
     let (_, warnings) = capture_level(pg_sys::WARNING, || {
         Spi::run(
             "INSERT INTO flat_grow SELECT g, array_fill(g::REAL, \
-             ARRAY[8])::VECTOR(8) FROM generate_series(1, 25) g",
+             ARRAY[8])::VECTOR(8) FROM generate_series(1, 45) g",
         )
         .expect("insert");
     });
-    let flat = warnings
+    let flat: Vec<_> = warnings
         .iter()
         .filter(|m| m.contains("bootstrapped as a flat"))
-        .count();
-    assert_eq!(flat, 1, "{warnings:?}");
+        .collect();
+    assert_eq!(flat.len(), 2, "{warnings:?}");
+    // What stops the worker's rebuild, and what to do without it.
+    for said in ["cubelet.auto_maintain", "REINDEX it"] {
+        assert!(flat[0].contains(said), "{warnings:?}");
+    }
+}
+
+/// The warning goes by the rows built plus those inserted: 3 and
+/// 5 make twice a threshold of 4, and on the listless path 3 and
+/// 13 make four times.
+#[pg_test]
+fn a_flat_index_built_from_rows_warns_by_their_sum() {
+    install_am_opclasses();
+    Spi::run(
+        "CREATE TABLE flat_sum (id BIGINT, embedding VECTOR(8)); \
+         INSERT INTO flat_sum SELECT g, array_fill(g::REAL, \
+         ARRAY[8])::VECTOR(8) FROM generate_series(1, 3) g; CREATE \
+         INDEX flat_sum_idx ON flat_sum USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 4)",
+    )
+    .expect("a flat index of 3 rows");
+    let warnings_of = |from: i32, to: i32| {
+        let (_, warnings) = capture_level(pg_sys::WARNING, || {
+            Spi::run(&format!(
+                "INSERT INTO flat_sum SELECT g, array_fill(g::REAL, \
+                 ARRAY[8])::VECTOR(8) FROM generate_series({from}, \
+                 {to}) g"
+            ))
+            .expect("insert");
+        });
+
+        warnings
+            .iter()
+            .filter(|m| m.contains("bootstrapped as a flat"))
+            .count()
+    };
+    assert_eq!(warnings_of(4, 7), 0, "7 rows");
+    assert_eq!(warnings_of(8, 8), 1, "8 rows");
+
+    let set_n_lists = |n_lists: u32| {
+        let open = open_index_oid(am_format_oid("flat_sum_idx"));
+        let was = crate::engine::metapage::read(open.index()).n_lists;
+        crate::engine::metapage::test_corrupt_n_lists(
+            open.index(),
+            n_lists,
+        );
+
+        was
+    };
+    let n_lists = set_n_lists(0);
+    assert_eq!(warnings_of(9, 15), 0, "15 rows");
+    assert_eq!(warnings_of(16, 16), 1, "16 rows");
+    // The listless path: rows 9 to 16 reached no list.
+    set_n_lists(n_lists);
+    assert_eq!(listed_tids("flat_sum_idx").len(), 8);
 }
 
 /// The reset image of an unlogged index has no list: an insert is
@@ -1188,6 +1243,283 @@ fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
         "the worker moved the schedule to the copy"
     );
     drop_scratch(db);
+}
+
+/// The worker schedules a flat index that inserts grew to twice its
+/// `small_n_threshold` and rebuilds it concurrently into lists.
+#[pg_test]
+fn the_worker_rebuilds_an_outgrown_flat_index_concurrently() {
+    let db = "cubelet_worker_flat";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "grown", 50);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX grown_idx ON grown USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..3 {
+        dblink_exec(&conninfo, &insert_batch_sql("grown", 50, batch));
+    }
+    // The statistics the worker goes by.
+    dblink_exec(&conninfo, "ANALYZE grown");
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = on"
+        ),
+    );
+    let oid =
+        || dblink_i64(&conninfo, "SELECT 'grown_idx'::REGCLASS::OID");
+    // A flat index reports no probe count.
+    let lists = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT COUNT(nprobe) FROM \
+             cubelet.index_calibration('grown_idx')",
+        )
+    };
+    let before = oid();
+    assert_eq!(lists(), 0, "200 rows under a threshold of 100");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_ne!(oid(), before, "rebuilt as a copy: concurrently");
+    assert_eq!(lists(), 1);
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = 'grown_idx'::REGCLASS AND attempts = 0 \
+             AND last_maintained_at IS NOT NULL",
+        ),
+        1,
+        "scheduled, and the schedule moved to the copy"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// A round does not wait for an index it cannot lock: it rebuilds
+/// the other outgrown flat index, and the locked one once that is
+/// free.
+#[pg_test]
+fn the_worker_passes_over_a_locked_outgrown_flat_index() {
+    let db = "cubelet_worker_flat_locked";
+    let conninfo = concurrent_db(db);
+    for table in ["held", "free"] {
+        concurrent_table(&conninfo, table, 50);
+        dblink_exec(
+            &conninfo,
+            &format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold \
+                 = 100)"
+            ),
+        );
+        for batch in 0..3 {
+            dblink_exec(
+                &conninfo,
+                &insert_batch_sql(table, 50, batch),
+            );
+        }
+        // The statistics the worker goes by.
+        dblink_exec(&conninfo, &format!("ANALYZE {table}"));
+    }
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = on"
+        ),
+    );
+    let oid = |index: &str| {
+        dblink_i64(
+            &conninfo,
+            &format!("SELECT '{index}'::REGCLASS::OID"),
+        )
+    };
+    let scheduled = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance",
+        )
+    };
+    // Counts a row once backend `{pid}` is gone: a round that
+    // waited for the lock would never end.
+    let gone = "SELECT count(*) FROM (SELECT 1 WHERE NOT EXISTS \
+                (SELECT FROM pg_stat_activity WHERE pid = {pid})) \
+                AS gone";
+    let (held, free) = (oid("held_idx"), oid("free_idx"));
+    // Its AccessExclusiveLock on the index, to be given back.
+    hold(&conninfo, &["BEGIN", "DROP INDEX held_idx"]);
+
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, gone, pid);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_ne!(oid("free_idx"), free, "rebuilt");
+    assert_eq!(oid("held_idx"), held, "passed over");
+    assert_eq!(scheduled(), 1, "only the free one");
+
+    Spi::run(
+        "SELECT dblink_exec('ric_hold', 'ROLLBACK'), \
+         dblink_disconnect('ric_hold')",
+    )
+    .expect("release the holder");
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, gone, pid);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_ne!(oid("held_idx"), held, "rebuilt once free");
+    assert_eq!(scheduled(), 2);
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// A plain REINDEX's round does not rebuild a flat index it finds
+/// locked: the statement that holds it may be the `ALTER INDEX`
+/// that keeps it flat, which a rebuild after the wait would miss.
+#[pg_test]
+fn the_worker_rebuilds_no_flat_index_it_found_locked() {
+    let db = "cubelet_worker_flat_altered";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "kept", 50);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX kept_idx ON kept USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..3 {
+        dblink_exec(&conninfo, &insert_batch_sql("kept", 50, batch));
+    }
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ANALYZE kept; DO $d$ BEGIN PERFORM \
+             cubelet.schedule_maintenance('kept_idx'); END $d$; \
+             ALTER DATABASE {db} SET cubelet.auto_maintain = on; \
+             ALTER DATABASE {db} SET cubelet.maintain_concurrently \
+             = off"
+        ),
+    );
+    let file = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT pg_relation_filenode('kept_idx')::BIGINT",
+        )
+    };
+    let before = file();
+    hold(
+        &conninfo,
+        &[
+            "BEGIN",
+            "ALTER INDEX kept_idx SET (small_n_threshold = 1000)",
+        ],
+    );
+
+    let (worker, pid) = start_round(db);
+    // Its drift read, which waits for the lock.
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks WHERE pid = {pid} AND NOT \
+         granted",
+        pid,
+    );
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(file(), before, "not rebuilt");
+    assert_eq!(
+        dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             attempts = 0 AND last_checked_at IS NOT NULL AND \
+             last_maintained_at IS NULL"
+        ),
+        1,
+        "checked"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// The insert that warns, and no other, asks the launcher for a
+/// round in its database, where a round would schedule the index:
+/// not without statistics, for a temporary index or with
+/// `cubelet.auto_maintain` off.
+#[pg_test]
+fn an_insert_that_warns_asks_for_a_round() {
+    let db = "cubelet_worker_woken";
+    let conninfo = concurrent_db(db);
+    let dboid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT oid FROM pg_database WHERE datname = $1",
+        &[db.into()],
+    )
+    .expect("the database oid")
+    .unwrap();
+    let asked = || crate::wake::wanted(dboid);
+    let index = |table: &str| {
+        format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100)"
+        )
+    };
+    let rows = |table: &str, from: i64, to: i64| {
+        format!(
+            "INSERT INTO {table} SELECT g, (SELECT array_agg(cos(g * \
+             0.11 + i)::REAL) FROM generate_series(1, 16) \
+             i)::VECTOR(16) FROM generate_series({from}, {to}) g"
+        )
+    };
+
+    // Without autovacuum the statistics are this test's to make.
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "CREATE TABLE woken (id BIGINT, embedding VECTOR(16)) \
+             WITH (autovacuum_enabled = off); {}; {}",
+            index("woken"),
+            rows("woken", 1, 200)
+        ),
+    );
+    assert!(!asked(), "200 rows of a table never analyzed");
+
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "CREATE TEMP TABLE woken_temp (id BIGINT, embedding \
+             VECTOR(16)); {}; {}; ANALYZE woken_temp; {}",
+            index("woken_temp"),
+            rows("woken_temp", 1, 150),
+            rows("woken_temp", 151, 200)
+        ),
+    );
+    assert!(!asked(), "a temporary index");
+
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ANALYZE woken; SET cubelet.auto_maintain = off; {}",
+            rows("woken", 201, 400)
+        ),
+    );
+    assert!(!asked(), "cubelet.auto_maintain is off");
+
+    dblink_exec(&conninfo, &rows("woken", 401, 799));
+    assert!(!asked(), "799 rows: no warning");
+    dblink_exec(&conninfo, &rows("woken", 800, 800));
+    assert!(asked(), "its 800th row, 200 of them analyzed");
+
+    crate::wake::take(|_| false);
+    dblink_exec(&conninfo, &rows("woken", 801, 801));
+    assert!(!asked(), "801 rows: no warning");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
 }
 
 /// Opens a transaction on `ric_hold`, a connection to `conninfo`,

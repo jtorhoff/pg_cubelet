@@ -117,6 +117,79 @@ am_id="$(PGOPTIONS='-c enable_seqscan=off' scalar "$am_query")"
 [ "$am_id" = "49" ] || fail "after DELETE and VACUUM the native index returned '$am_id', expected '49'"
 echo "PASS: VACUUM of the native index, and the scan after it skips the deleted row" >&2
 
+# The insert that warns of an outgrown flat index asks the worker for a round, which a database gets once
+# per nap. Under a ten-minute nap only the ask explains a rebuild within seconds by the napping worker;
+# then, under a ten-second nap and its 100 s respawn cooldown, a rebuild by a worker spawned for it.
+workers="SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cubelet worker%'"
+worker_pid="SELECT coalesce(max(pid), 0) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cubelet worker%'"
+# <milliseconds>: the launcher's and the workers' nap from their next one on.
+set_naptime() {
+    psql_pg -c "ALTER SYSTEM SET cubelet.worker_naptime_ms = $1"
+    psql_pg -c "SELECT pg_reload_conf()" >/dev/null
+}
+end_workers() {
+    psql_pg -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cubelet worker%'" >/dev/null
+    for _ in $(seq 1 30); do
+        [ "$(scalar "$workers")" = 0 ] && return 0
+        sleep 1
+    done
+    fail "a pg_cubelet worker still runs after its termination"
+}
+# <table>: a flat index under a threshold of 100, statistics of 150 rows, then its 200th row.
+outgrow() {
+    psql_pg -c "CREATE TABLE $1 (id bigint PRIMARY KEY, embedding vector(3))" \
+        && psql_pg -c "CREATE INDEX $1_idx ON $1 USING cubelet (embedding vector_l2_ops) WITH (small_n_threshold = 100)" \
+        && psql_pg -c "INSERT INTO $1 SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 150) g" \
+        && psql_pg -c "ANALYZE $1" \
+        && PGOPTIONS='-c client_min_messages=error' \
+            psql_pg -c "INSERT INTO $1 SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(151, 200) g"
+}
+# <table>: waits for the worker's rebuild of its index.
+await_rebuild() {
+    local rebuilt="SELECT count(*) FROM cubelet.index_maintenance WHERE index_relid = '$1_idx'::regclass AND last_maintained_at IS NOT NULL"
+    for _ in $(seq 1 30); do
+        [ "$(scalar "$rebuilt")" = 1 ] && return 0
+        sleep 1
+    done
+    return 1
+}
+# Says what the worker saw of a rebuild that did not come, then fails.
+fail_unrebuilt() {
+    psql_pg -c "SELECT * FROM cubelet.maintenance_status()" >&2 || true
+    psql_pg -c "SELECT pid, backend_type, wait_event FROM pg_stat_activity WHERE backend_type LIKE 'pg_cubelet%'" >&2 \
+        || true
+    fail "$@"
+}
+# A worker the launcher tracks, with a full life ahead: the one it respawns after a ten-second cooldown.
+set_naptime 1000
+end_workers
+for _ in $(seq 1 40); do
+    [ "$(scalar "$workers")" != 0 ] && break
+    sleep 1
+done
+set_naptime 600000
+# The one-second naps end; the next ones last ten minutes.
+sleep 3
+napping="$(scalar "$worker_pid")"
+[ "$napping" != 0 ] || fail "the launcher respawned no worker after the cooldown"
+outgrow smoke_woken || fail "could not outgrow smoke_woken_idx"
+await_rebuild smoke_woken || fail_unrebuilt "the napping worker was not woken for the insert that outgrew smoke_woken_idx"
+woken="$(scalar "$worker_pid")"
+[ "$woken" != 0 ] || fail "the worker that rebuilt smoke_woken_idx is gone"
+[ "$woken" = "$napping" ] || fail "smoke_woken_idx was rebuilt by worker $woken, not by the napping $napping"
+end_workers
+# The launcher finds the worker gone and respawns none for 100 s, but for an ask, which the database is
+# due again ten seconds after its last.
+set_naptime 10000
+sleep 11
+outgrow smoke_spawned || fail "could not outgrow smoke_spawned_idx"
+await_rebuild smoke_spawned || fail_unrebuilt "no worker was spawned for the insert that outgrew smoke_spawned_idx"
+[ "$(scalar "$worker_pid")" != 0 ] || fail "the worker that rebuilt smoke_spawned_idx is gone"
+echo "PASS: the insert that outgrows a flat index gets a napping worker woken, and one spawned, to rebuild it" >&2
+psql_pg -c "DROP TABLE smoke_spawned, smoke_woken"
+psql_pg -c "ALTER SYSTEM RESET cubelet.worker_naptime_ms"
+psql_pg -c "SELECT pg_reload_conf()" >/dev/null
+
 psql_pg -c "DROP TABLE smoke_am"
 psql_pg -c "DROP EXTENSION pg_cubelet"
 [ "$(scalar "SELECT count(*) FROM pg_extension WHERE extname = 'pg_cubelet'")" = "0" ] \

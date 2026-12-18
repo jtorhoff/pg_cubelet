@@ -15,7 +15,8 @@ them in Postgres, with no account or network access.
   `vector_cosine_ops`, `vector_l2_ops` and `vector_ip_ops` operator classes (`halfvec_..._ops` for
   `halfvec`) and its distance operators.
 - **Maintenance built in**: `cubelet.index_drift()` measures how far inserts have moved the index
-  from its build, and an optional background worker rebuilds scheduled indexes past a threshold.
+  from its build, and an optional background worker rebuilds scheduled indexes past a threshold, and a
+  flat index that outgrew its own.
 
 ## Quickstart
 

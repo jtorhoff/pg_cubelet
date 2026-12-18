@@ -57,15 +57,17 @@ extension_sql!(
             double precision) IS
             'Registers a native index for automatic REINDEX by the '
         'worker once its drift reaches drift_threshold (needs '
-        'cubelet.auto_maintain = on). Example: SELECT '
-        'cubelet.schedule_maintenance(''items_embedding_cubelet_'
-        'idx'')';
+        'cubelet.auto_maintain = on; a flat index only once it '
+        'has grown to twice its small_n_threshold). Example: '
+        'SELECT cubelet.schedule_maintenance(''items_embedding_'
+        'cubelet_idx'')';
 
         COMMENT ON FUNCTION cubelet.maintenance_status () IS
-            'One row per index registered with '
-        'cubelet.schedule_maintenance, with its current drift '
-        'and last error. Example: SELECT * FROM '
-        'cubelet.maintenance_status()';
+            'One row per index scheduled for maintenance (with '
+        'cubelet.schedule_maintenance, or by the worker for a '
+        'flat index that outgrew its small_n_threshold), with '
+        'its current drift and last error. Example: SELECT * '
+        'FROM cubelet.maintenance_status()';
 
         COMMENT ON FUNCTION cubelet.last_scan_mode () IS
             'Which scan path the last pg_cubelet index scan of this '
@@ -80,9 +82,10 @@ extension_sql!(
         -- tables
 
         COMMENT ON TABLE cubelet.index_maintenance IS
-            'The native indexes registered with '
-        'cubelet.schedule_maintenance and their drift '
-        'threshold. Read it through '
+            'The native indexes scheduled for maintenance (with '
+        'cubelet.schedule_maintenance, or by the worker for a '
+        'flat index that outgrew its small_n_threshold) and '
+        'their drift threshold. Read it through '
         'cubelet.maintenance_status().';
     "#,
     name = "pg_cubelet_comments",

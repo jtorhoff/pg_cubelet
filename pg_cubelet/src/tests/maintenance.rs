@@ -357,15 +357,17 @@ fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
 fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
  {
     install_am_opclasses();
-    let table = "maint_round_reindex";
-    build_index_with_drift(table, 2, 1000, 300);
-
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
-    ))
-    .expect("schedule_maintenance");
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
+    let table = "maint_round_reindex";
+    // Lists, with a drift of ~0.23.
+    build_index_with_drift(table, 2, 1000, 300);
+    let index = format!("{table}_idx");
+    assert!(!index_meta(&index).is_flat);
+    Spi::run(&format!(
+        "SELECT cubelet.schedule_maintenance('{index}', 0.2)"
+    ))
+    .expect("schedule_maintenance");
 
     let reindexed = crate::maintain::run_round();
     assert_eq!(
@@ -374,8 +376,7 @@ fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
          round"
     );
 
-    let (inserted, total, drift_fraction) =
-        drift_of(&format!("{table}_idx"));
+    let (inserted, total, drift_fraction) = drift_of(&index);
     assert_eq!(
         inserted, 0,
         "REINDEX must reset inserted_since_build"
@@ -385,6 +386,462 @@ fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
         "REINDEX must recount the full current table"
     );
     assert_eq!(drift_fraction, 0.0);
+}
+
+/// `table`'s `from..=to`th rows, as [`build_index_with_drift`]
+/// names its columns.
+fn insert_rows(
+    table: &str,
+    from: i64,
+    to: i64,
+) {
+    Spi::run(&format!(
+        "INSERT INTO {table} (id, embedding) SELECT g, (SELECT \
+         array_agg(cos(g * 0.11 + i)::REAL) FROM generate_series(1, \
+         4) i)::VECTOR(4) FROM generate_series({from}, {to}) g"
+    ))
+    .expect("insert rows");
+}
+
+/// A flat index `{table}_idx` on no rows, under a
+/// `small_n_threshold` of 10.
+fn empty_flat_index(
+    table: &str,
+    temporary: bool,
+) {
+    let temp = if temporary {
+        "TEMP "
+    } else {
+        ""
+    };
+    Spi::run(&format!(
+        "CREATE {temp}TABLE {table} (id BIGINT, embedding \
+         VECTOR(4)); CREATE INDEX {table}_idx ON {table} USING \
+         cubelet (embedding vector_l2_ops) WITH (small_n_threshold \
+         = 10)"
+    ))
+    .expect("an empty flat index");
+}
+
+/// [`empty_flat_index`], grown by inserts to twice its threshold.
+/// The table's statistics are the caller's to make (`ANALYZE`).
+fn outgrown_flat_index(
+    table: &str,
+    temporary: bool,
+) {
+    empty_flat_index(table, temporary);
+    insert_rows(table, 1, 20);
+}
+
+/// `cubelet.index_maintenance`'s rows that `filter` keeps.
+fn schedules_where(filter: &str) -> i64 {
+    Spi::get_one::<i64>(&format!(
+        "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE \
+         {filter}"
+    ))
+    .expect("count the schedules")
+    .unwrap()
+}
+
+/// The statements of [`crate::maintain::due_round`]'s rebuilds.
+fn due_statements() -> Vec<String> {
+    crate::maintain::due_round()
+        .iter()
+        .map(|d| d.statement())
+        .collect()
+}
+
+/// A round schedules a flat index that inserts grew to twice its
+/// `small_n_threshold`, in its own role's name, and the rebuild
+/// makes it lists. Not a row short of that, nor with
+/// `cubelet.auto_maintain` off.
+#[pg_test]
+fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
+    install_am_opclasses();
+    let table = "maint_outgrown";
+    let index = format!("{table}_idx");
+    // 500 rows build flat under the default threshold of 1,000.
+    build_index_with_drift(table, 31, 500, 1_499);
+    Spi::run(&format!(
+        "CREATE ROLE {table}_owner; ALTER TABLE {table} OWNER TO \
+         {table}_owner; ANALYZE {table}"
+    ))
+    .expect("an owner and a row estimate");
+    let schedules = || {
+        schedules_where(&format!(
+            "index_relid = '{index}'::REGCLASS AND drift_threshold \
+             = 0.2 AND scheduled_by = CURRENT_USER::REGROLE"
+        ))
+    };
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    assert!(due_statements().is_empty(), "1,999 rows");
+    assert_eq!(crate::maintain::run_round(), 0, "1,999 rows");
+    assert_eq!(schedules(), 0, "1,999 rows");
+
+    Spi::run(&format!(
+        "INSERT INTO {table} VALUES (2000, '[1, 2, 3, 4]')"
+    ))
+    .expect("the 2,000th row");
+    Spi::run("SET cubelet.auto_maintain = off").expect("off");
+    assert!(due_statements().is_empty(), "off");
+    assert_eq!(crate::maintain::run_round(), 0, "off");
+    assert_eq!(schedules(), 0, "off");
+    assert!(index_meta(&index).is_flat);
+
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert_eq!(schedules(), 1);
+    assert!(!index_meta(&index).is_flat);
+    let (inserted, total, _) = drift_of(&index);
+    assert_eq!((inserted, total), (0, 2_000));
+    // Scheduled now, as any other.
+    assert_eq!(crate::maintain::run_round(), 0);
+    assert_eq!(schedules(), 1);
+}
+
+/// The insert counter also counts rows deleted since, and a rebuild
+/// of a small table leaves its index flat. A round schedules a flat
+/// index only once its table holds, by its statistics, the
+/// threshold a rebuild builds under, which `ALTER INDEX` raises.
+#[pg_test]
+fn a_round_schedules_no_flat_index_that_would_stay_flat() {
+    install_am_opclasses();
+    for table in [
+        "stay_uncounted",
+        "stay_drained",
+        "stay_raised",
+        "stay_grown",
+    ] {
+        outgrown_flat_index(table, false);
+    }
+    Spi::run(
+        "DELETE FROM stay_drained WHERE id > 5; ANALYZE \
+         stay_drained; ANALYZE stay_raised; ANALYZE stay_grown; \
+         ALTER INDEX stay_raised_idx SET (small_n_threshold = 100)",
+    )
+    .expect("row estimates of 5, 20 and 20, and a threshold");
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+
+    let due = due_statements();
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert!(due[0].ends_with(".stay_grown_idx"), "{due:?}");
+    assert_eq!(schedules_where("TRUE"), 1, "only the grown one");
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert_eq!(schedules_where("TRUE"), 1, "only the grown one");
+    for flat in ["stay_uncounted", "stay_drained", "stay_raised"] {
+        assert!(index_meta(&format!("{flat}_idx")).is_flat, "{flat}");
+    }
+    assert!(!index_meta("stay_grown_idx").is_flat);
+
+    // Counted now.
+    Spi::run("ANALYZE stay_uncounted").expect("a row estimate");
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert!(!index_meta("stay_uncounted_idx").is_flat);
+}
+
+/// Rolled-back inserts count for the index, and rows without a
+/// vector for the table, but a rebuild finds neither. A round
+/// schedules the index of a table that holds the threshold's worth
+/// of vectors, where a rebuild makes lists, and not one a row short,
+/// where it stays flat.
+#[pg_test]
+fn a_round_goes_by_the_rows_a_rebuild_finds() {
+    install_am_opclasses();
+    for (table, kept) in [("edge_at", 10), ("edge_below", 9)] {
+        empty_flat_index(table, false);
+        insert_rows(table, 1, kept);
+        Spi::run(&format!(
+            "DO $$ BEGIN INSERT INTO {table} SELECT g, \
+             array_fill(g::REAL, ARRAY[4])::VECTOR(4) FROM \
+             generate_series({}, 20) g; RAISE EXCEPTION 'undone'; \
+             EXCEPTION WHEN raise_exception THEN NULL; END $$; \
+             INSERT INTO {table} SELECT g, NULL FROM \
+             generate_series(101, 130) g; ANALYZE {table}",
+            kept + 1
+        ))
+        .expect("inserts rolled back, rows without a vector");
+        let (inserted, ..) = drift_of(&format!("{table}_idx"));
+        assert_eq!(inserted, 20, "{table}: 20 vectors inserted");
+    }
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert_eq!(schedules_where("TRUE"), 1, "only the one at 10");
+    assert!(!index_meta("edge_at_idx").is_flat);
+    assert!(index_meta("edge_below_idx").is_flat);
+    // As a rebuild by hand leaves it.
+    Spi::run("REINDEX INDEX edge_below_idx").expect("reindex");
+    assert!(index_meta("edge_below_idx").is_flat);
+}
+
+/// The worker's schedule is none for an index made invalid since
+/// the round listed it (a `DROP INDEX CONCURRENTLY` under way), and
+/// leaves one made meanwhile as it is.
+#[pg_test]
+fn the_workers_schedule_spares_an_invalid_or_scheduled_index() {
+    install_am_opclasses();
+    for table in ["late_invalid", "late_scheduled", "late_plain"] {
+        outgrown_flat_index(table, false);
+    }
+    Spi::run(
+        "UPDATE pg_catalog.pg_index SET indisvalid = FALSE WHERE \
+         indexrelid = 'late_invalid_idx'::REGCLASS; SELECT \
+         cubelet.schedule_maintenance('late_scheduled_idx', 0.9)",
+    )
+    .expect("an invalid index and a schedule");
+    let schedule = |index: &str| {
+        crate::maintain::schedule_by_worker(am_format_oid(index))
+    };
+
+    assert_eq!(schedule("late_invalid_idx"), None);
+    assert_eq!(schedule("late_scheduled_idx"), None);
+    assert_eq!(schedules_where("drift_threshold = 0.9"), 1);
+    assert_eq!(schedules_where("TRUE"), 1);
+    let name = schedule("late_plain_idx").expect("scheduled");
+    assert!(name.ends_with("late_plain_idx"), "{name}");
+    assert_eq!(
+        schedules_where(
+            "index_relid = 'late_plain_idx'::REGCLASS AND \
+             drift_threshold = 0.2"
+        ),
+        1
+    );
+}
+
+/// A rebuild that leaves a flat index flat changes nothing, and
+/// its drift says nothing. A round rebuilds a scheduled one only
+/// once inserts have grown it to twice its threshold, and not while
+/// the table's statistics say the rebuild would stay flat; without
+/// statistics it goes by the index's own count.
+#[pg_test]
+fn a_round_rebuilds_a_scheduled_flat_index_only_into_lists() {
+    install_am_opclasses();
+    empty_flat_index("wait_small", false);
+    insert_rows("wait_small", 1, 19);
+    let tables = [
+        "wait_small",
+        "wait_drained",
+        "wait_uncounted",
+        "wait_grown",
+    ];
+    for table in &tables[1..] {
+        outgrown_flat_index(table, false);
+    }
+    Spi::run(
+        "DELETE FROM wait_drained WHERE id > 5; ANALYZE wait_small; \
+         ANALYZE wait_drained; ANALYZE wait_grown",
+    )
+    .expect("statistics of 19, 5 and 20 rows");
+    for table in tables {
+        Spi::run(&format!(
+            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
+        ))
+        .expect("schedule_maintenance");
+    }
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+
+    let mut due = due_statements();
+    due.sort();
+    assert_eq!(due.len(), 2, "{due:?}");
+    assert!(due[0].ends_with(".wait_grown_idx"), "{due:?}");
+    assert!(due[1].ends_with(".wait_uncounted_idx"), "{due:?}");
+    // Checked, as one below its drift threshold is.
+    assert_eq!(
+        schedules_where(
+            "last_checked_at IS NOT NULL AND attempts = 0 AND \
+             last_drift_fraction > 0.2 AND last_maintained_at IS NULL"
+        ),
+        2
+    );
+    assert_eq!(crate::maintain::run_round(), 2);
+    for (table, flat) in tables.iter().zip([true, true, false, false])
+    {
+        let index = format!("{table}_idx");
+        assert_eq!(index_meta(&index).is_flat, flat, "{table}");
+    }
+    assert_eq!(drift_of("wait_small_idx").0, 19, "not rebuilt");
+
+    insert_rows("wait_small", 20, 20);
+    assert_eq!(crate::maintain::run_round(), 1, "its 20th row");
+    assert!(!index_meta("wait_small_idx").is_flat);
+}
+
+/// Under a `small_n_threshold` of zero only a table without a live
+/// row builds flat, and no insert warns. A round rebuilds that
+/// index too, scheduled or found, once the table has rows.
+#[pg_test]
+fn a_round_rebuilds_a_flat_index_built_under_zero() {
+    install_am_opclasses();
+    for table in ["zero_scheduled", "zero_found"] {
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id BIGINT, embedding VECTOR(4)); \
+             CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = 0)"
+        ))
+        .expect("an empty index");
+        assert!(index_meta(&format!("{table}_idx")).is_flat);
+        insert_rows(table, 1, 20);
+    }
+    Spi::run(
+        "SELECT cubelet.schedule_maintenance('zero_scheduled_idx'); \
+         ANALYZE zero_found",
+    )
+    .expect("a schedule, and statistics for the other");
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+
+    assert_eq!(crate::maintain::run_round(), 2);
+    assert!(!index_meta("zero_scheduled_idx").is_flat);
+    assert!(!index_meta("zero_found_idx").is_flat);
+    assert_eq!(schedules_where("TRUE"), 2);
+}
+
+/// A table whose rows are all dead builds flat however many they
+/// are: past twice its threshold from its build. A round rebuilds
+/// that index, which stays flat, only after the threshold's worth
+/// of inserts, whatever its drift.
+#[pg_test]
+fn a_round_spaces_the_rebuilds_of_an_index_of_dead_rows() {
+    install_am_opclasses();
+    outgrown_flat_index("dead", false);
+    Spi::run(
+        "DELETE FROM dead; REINDEX INDEX dead_idx; SELECT \
+         cubelet.schedule_maintenance('dead_idx', 0.2)",
+    )
+    .expect("an index of 20 dead rows, scheduled");
+    assert!(index_meta("dead_idx").is_flat);
+    assert_eq!(drift_of("dead_idx"), (0, 20, 0.0));
+    let undone = |from: i64, to: i64| {
+        Spi::run(&format!(
+            "DO $$ BEGIN INSERT INTO dead SELECT g, \
+             array_fill(g::REAL, ARRAY[4])::VECTOR(4) FROM \
+             generate_series({from}, {to}) g; RAISE EXCEPTION \
+             'undone'; EXCEPTION WHEN raise_exception THEN NULL; END \
+             $$"
+        ))
+        .expect("inserts rolled back");
+    };
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+
+    undone(21, 29);
+    assert!(drift_of("dead_idx").2 > 0.2, "9 inserts on 20 rows");
+    assert_eq!(crate::maintain::run_round(), 0, "9 inserts");
+    undone(30, 30);
+    assert_eq!(crate::maintain::run_round(), 1, "the 10th");
+    assert!(index_meta("dead_idx").is_flat, "no live row");
+    assert_eq!(drift_of("dead_idx").0, 0, "rebuilt");
+}
+
+/// A round remembers that an unscheduled index holds lists, until
+/// a rebuild gives it another file: that can make it flat.
+#[pg_test]
+fn a_round_asks_a_rebuilt_index_again() {
+    install_am_opclasses();
+    Spi::run(
+        "CREATE TABLE asked (id BIGINT, embedding VECTOR(4)); \
+         CREATE INDEX asked_idx ON asked USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10)",
+    )
+    .expect("an empty index");
+    insert_rows("asked", 1, 20);
+    Spi::run("REINDEX INDEX asked_idx").expect("lists");
+    assert!(!index_meta("asked_idx").is_flat);
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    assert_eq!(crate::maintain::run_round(), 0, "lists");
+
+    Spi::run(
+        "ALTER INDEX asked_idx SET (small_n_threshold = 30); \
+         REINDEX INDEX asked_idx",
+    )
+    .expect("flat, in another file");
+    assert!(index_meta("asked_idx").is_flat);
+    insert_rows("asked", 21, 60);
+    Spi::run("ANALYZE asked").expect("a row estimate");
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert!(!index_meta("asked_idx").is_flat);
+}
+
+/// A round schedules no index it could not rebuild or read: not an
+/// invalid one (a rebuild's copy), a temporary table's (the worker
+/// reads none) or one of a format this build cannot read. Nor does
+/// `cubelet.doctor()` name one.
+#[pg_test]
+fn a_round_passes_over_an_index_it_cannot_schedule() {
+    install_am_opclasses();
+    for table in ["pass_invalid", "pass_unreadable", "pass_plain"] {
+        outgrown_flat_index(table, false);
+    }
+    outgrown_flat_index("pass_temp", true);
+    Spi::run(
+        "ANALYZE pass_invalid; ANALYZE pass_unreadable; ANALYZE \
+         pass_plain; ANALYZE pass_temp; UPDATE pg_catalog.pg_index \
+         SET indisvalid = FALSE WHERE indexrelid = \
+         'pass_invalid_idx'::REGCLASS",
+    )
+    .expect("row estimates and an invalid index");
+    am_format_set("pass_unreadable_idx", 1);
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+
+    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(detail.contains("pass_plain_idx"), "{detail}");
+    for passed in ["pass_invalid", "pass_unreadable", "pass_temp"] {
+        assert!(!detail.contains(passed), "{detail}");
+    }
+
+    let due = due_statements();
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert!(due[0].ends_with(".pass_plain_idx"), "{due:?}");
+    let plain = "index_relid = 'pass_plain_idx'::REGCLASS";
+    assert_eq!(schedules_where(plain), 1);
+    assert_eq!(schedules_where("TRUE"), 1, "only the plain one");
+
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert!(!index_meta("pass_plain_idx").is_flat);
+    assert_eq!(schedules_where("TRUE"), 1, "only the plain one");
+}
+
+/// Scheduling an outgrown flat index changes no schedule there
+/// is: one its owner scheduled keeps its threshold, and a parked
+/// one stays parked. An index of lists gets none.
+#[pg_test]
+fn a_round_schedules_only_an_unscheduled_flat_index() {
+    install_am_opclasses();
+    // Flat with a drift of 0.75, and lists with one of ~0.23.
+    build_index_with_drift("keep_high", 33, 500, 1_500);
+    build_index_with_drift("keep_lists", 34, 1_000, 300);
+    outgrown_flat_index("keep_parked", false);
+    Spi::run(
+        "ANALYZE keep_high; ANALYZE keep_lists; ANALYZE \
+         keep_parked; SELECT \
+         cubelet.schedule_maintenance('keep_high_idx', 0.9), \
+         cubelet.schedule_maintenance('keep_parked_idx'); UPDATE \
+         cubelet.index_maintenance SET queue_parked = TRUE WHERE \
+         index_relid = 'keep_parked_idx'::REGCLASS",
+    )
+    .expect("row estimates and two schedules, one parked");
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+
+    assert!(due_statements().is_empty());
+    assert_eq!(crate::maintain::run_round(), 0);
+    assert_eq!(
+        schedules_where(
+            "index_relid = 'keep_high_idx'::REGCLASS AND \
+             drift_threshold = 0.9 AND NOT queue_parked"
+        ),
+        1
+    );
+    assert_eq!(
+        schedules_where(
+            "index_relid = 'keep_parked_idx'::REGCLASS AND \
+             queue_parked"
+        ),
+        1
+    );
+    assert_eq!(schedules_where("TRUE"), 2, "none for the lists");
+    for flat in ["keep_high_idx", "keep_parked_idx"] {
+        assert!(index_meta(flat).is_flat, "{flat}");
+    }
+    assert!(!index_meta("keep_lists_idx").is_flat);
 }
 
 #[pg_test]

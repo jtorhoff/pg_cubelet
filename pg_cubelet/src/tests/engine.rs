@@ -61,7 +61,7 @@ fn am_build_and_scan_recall_smoke() {
     bulk_insert_vectors(table, &vectors);
 
     // `seed` pinned so the recall bar doesn't re-roll per run (auto
-    // seeds from the clock). n = 10_000 is the default
+    // seeds from the clock). n = 10_000 is past the default
     // small_n_threshold, so this takes the IVF path.
     // rescore_multiplier = 10: in 20 tight clusters of 500 rows the
     // estimate can't rank inside a cluster, so the pool must hold
@@ -166,7 +166,7 @@ fn am_small_n_bootstrap_is_exact() {
     install_am_opclasses();
     let table = "am_small_n_exact";
     let dim = 16;
-    let n = 500; // below the default small_n_threshold (10_000)
+    let n = 500; // below the default small_n_threshold (1_000)
 
     Spi::run(&format!(
         r#"
@@ -194,6 +194,73 @@ fn am_small_n_bootstrap_is_exact() {
             "query {qi}: small-N bootstrap must be exact"
         );
     }
+}
+
+/// The default `small_n_threshold`: 999 rows build flat, 1,000 the
+/// lists, calibrated.
+#[pg_test]
+fn a_thousand_rows_build_lists_by_default() {
+    install_am_opclasses();
+    for (n, flat) in [(999, true), (1_000, false)] {
+        let table = format!("am_default_threshold_{n}");
+        Spi::run(&format!(
+            r#"
+                CREATE TABLE {table} (
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8)
+                )
+            "#
+        ))
+        .expect("create table");
+        insert_random_vectors(&table, n, 8);
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops)"
+        ))
+        .expect("create pg_cubelet index");
+        let meta = index_meta(&format!("{table}_idx"));
+        assert_eq!(meta.is_flat, flat, "{n} rows");
+        assert_eq!(meta.calibrated(), !flat, "{n} rows");
+        assert_eq!(meta.small_n_threshold, 1_000);
+    }
+}
+
+/// A flat index whose reloptions name no threshold (as one built
+/// under the old default; here after a `RESET`) takes the default
+/// at its next `REINDEX`.
+#[pg_test]
+fn a_reindex_takes_the_default_small_n_threshold() {
+    install_am_opclasses();
+    let table = "am_reset_threshold";
+    let index = format!("{table}_idx");
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(8)
+            )
+        "#
+    ))
+    .expect("create table");
+    insert_random_vectors(table, 1_000, 8);
+    Spi::run(&format!(
+        "CREATE INDEX {index} ON {table} USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10000)"
+    ))
+    .expect("create pg_cubelet index");
+    let meta = index_meta(&index);
+    assert!(meta.is_flat);
+    assert_eq!(meta.small_n_threshold, 10_000);
+
+    for sql in [
+        format!("ALTER INDEX {index} RESET (small_n_threshold)"),
+        format!("REINDEX INDEX {index}"),
+    ] {
+        Spi::run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let meta = index_meta(&index);
+    assert!(!meta.is_flat);
+    assert_eq!(meta.small_n_threshold, 1_000);
 }
 
 #[pg_test]
@@ -293,7 +360,7 @@ fn am_reindex_rebuilds_and_still_scans_correctly() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format!(
         "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10000)"
     ))
     .expect("create pg_cubelet index");
 
@@ -305,7 +372,7 @@ fn am_reindex_rebuilds_and_still_scans_correctly() {
         nearest_ids(table, query, 10, true).into_iter().collect();
     let approx: std::collections::HashSet<i64> =
         nearest_ids(table, query, 10, false).into_iter().collect();
-    // n=2000 is below the default small_n_threshold, so this
+    // n=2000 is below the index's small_n_threshold, so this
     // rebuilds as the exact bootstrap — recall must be
     // exactly 1.0 post-REINDEX.
     assert_eq!(exact, approx);

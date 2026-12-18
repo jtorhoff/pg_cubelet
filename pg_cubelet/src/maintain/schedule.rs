@@ -3,12 +3,24 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    panic::UnwindSafe,
+};
+
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
-use super::{ACCESS_SHARE, Drift, compute_drift, require_native_index};
+use super::{
+    ACCESS_SHARE, Drift, compute_drift, flat_growth,
+    require_native_index,
+};
 use crate::{
-    engine::{buffer::OpenIndex, metapage},
-    errors, pg,
+    engine::{
+        buffer::{Index, OpenIndex},
+        metapage,
+    },
+    errors, guard, pg,
 };
 
 extension_sql!(
@@ -19,12 +31,14 @@ extension_sql!(
                 CHECK (drift_threshold > 0 AND drift_threshold <= 1),
             -- The role `cubelet.schedule_maintenance` verified as
             -- owning (or being superuser over) the index's table at
-            -- scheduling time — an audit trail for who authorized
-            -- this policy, independent of `_maintenance_attempt`'s
-            -- own choice of which identity actually runs the REINDEX
-            -- (see that function's rustdoc: it re-resolves the
-            -- CURRENT table owner fresh, every round, rather than
-            -- trusting this column not to have gone stale).
+            -- scheduling time, or the worker's own for a flat index
+            -- it scheduled itself — an audit trail for who
+            -- authorized this policy, independent of
+            -- `_maintenance_attempt`'s own choice of which identity
+            -- actually runs the REINDEX (see that function's
+            -- rustdoc: it re-resolves the CURRENT table owner fresh,
+            -- every round, rather than trusting this column not to
+            -- have gone stale).
             scheduled_by regrole NOT NULL,
             queue_parked boolean NOT NULL DEFAULT FALSE,
             parked_reason text,
@@ -549,6 +563,249 @@ fn record_success(
     .expect("pg_cubelet: maintenance success record update failed");
 }
 
+/// The valid pg_cubelet indexes without a schedule, each with its
+/// file (`relfilenode`): those [`schedule_outgrown`] asks.
+fn unscheduled() -> Vec<(pg_sys::Oid, pg_sys::Oid)> {
+    Spi::connect(|client| {
+        client
+            .select(
+                r#"
+                    SELECT
+                        c.oid AS index_relid,
+                        c.relfilenode
+                    FROM
+                        pg_catalog.pg_class AS c
+                    JOIN
+                        pg_catalog.pg_am AS a
+                        ON a.oid = c.relam
+                    JOIN
+                        pg_catalog.pg_index AS x
+                        ON x.indexrelid = c.oid
+                    WHERE
+                        a.amname = 'cubelet'
+                        AND c.relkind = 'i'
+                        -- Another session's temporary table is
+                        -- not readable.
+                        AND c.relpersistence <> 't'
+                        -- No copy of a rebuild, unfinished or
+                        -- dead.
+                        AND x.indisvalid
+                        AND NOT EXISTS (
+                                SELECT 1
+                                FROM cubelet.index_maintenance AS m
+                                WHERE
+                                    m.index_relid::OID = c.oid
+                            )
+                "#,
+                None,
+                &[],
+            )
+            .expect("pg_cubelet: unscheduled index listing failed")
+            .map(|row| {
+                let oid = |column: &str| {
+                    row.get_by_name::<pg_sys::Oid, _>(column)
+                        .expect(
+                            "pg_cubelet: unscheduled index query \
+                             failed",
+                        )
+                        .expect(
+                            "pg_cubelet: unscheduled index column \
+                             unexpectedly NULL",
+                        )
+                };
+
+                (oid("index_relid"), oid("relfilenode"))
+            })
+            .collect()
+    })
+}
+
+/// What `ask` reads of the pg_cubelet index `index_relid`. `None`
+/// while a lock on it would make the read wait (a `REINDEX` holds
+/// its to the end), or if it is gone: the next round asks again.
+/// The rollback gives the lock back, so a round holds one at a
+/// time, and an ERROR stays this index's.
+fn asked<T>(
+    index_relid: pg_sys::Oid,
+    ask: impl FnOnce(Index) -> T + UnwindSafe,
+) -> Result<Option<T>, guard::Caught> {
+    const NO_LOCK: pg_sys::LOCKMODE =
+        pg_sys::NoLock as pg_sys::LOCKMODE;
+
+    guard::rolled_back_caught_unless(
+        move || {
+            if !pg::try_lock_relation(index_relid, ACCESS_SHARE) {
+                return None;
+            }
+
+            OpenIndex::open(index_relid, NO_LOCK)
+                .map(|open| ask(open.index()))
+        },
+        guard::Caught::ends_the_call,
+    )
+}
+
+/// What [`schedule_outgrown`] found of an index last time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// Nothing to ask while it keeps this file: it holds lists,
+    /// which only a rebuild makes flat, or cannot be read.
+    Settled(pg_sys::Oid),
+    /// Its read failed for a reason that can pass: asked again,
+    /// reported once.
+    Failing,
+}
+
+thread_local! {
+    /// The unscheduled indexes [`schedule_outgrown`] has an answer
+    /// for: a round passes over those settled in their current file.
+    static ASKED: RefCell<HashMap<pg_sys::Oid, Asked>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Whether to schedule `index_relid`, an unscheduled index in
+/// `file`: flat, grown by inserts to twice its `small_n_threshold`,
+/// and of a table that holds lists by its statistics
+/// ([`FlatGrowth::schedules`]).
+fn outgrown(
+    index_relid: pg_sys::Oid,
+    file: pg_sys::Oid,
+) -> bool {
+    let before =
+        ASKED.with_borrow(|asked| asked.get(&index_relid).copied());
+    if before == Some(Asked::Settled(file)) {
+        return false;
+    }
+    let answer = |answer: Option<Asked>| {
+        ASKED.with_borrow_mut(|asked| match answer {
+            Some(answer) => asked.insert(index_relid, answer),
+            None => asked.remove(&index_relid),
+        });
+    };
+
+    match asked(index_relid, flat_growth) {
+        // Busy or gone.
+        Ok(None) => false,
+        Ok(Some(None)) => {
+            answer(Some(Asked::Settled(file)));
+
+            false
+        }
+        Ok(Some(Some(growth))) => {
+            answer(None);
+
+            growth.schedules()
+        }
+        Err(caught) => {
+            // Once for a streak of failures that can pass.
+            if before != Some(Asked::Failing) || !caught.transient {
+                let name = pg::relation_name(index_relid)
+                    .map_or_else(
+                        || format!("oid {index_relid}"),
+                        |(schema, name)| format!("{schema}.{name}"),
+                    );
+                warning!(
+                    "pg_cubelet: reading index {name} failed \
+                     (SQLSTATE {}: {}), so the worker cannot tell \
+                     whether it is a flat index to schedule; \
+                     REINDEX it if the error stays",
+                    guard::sqlstate(caught.code),
+                    caught.message
+                );
+            }
+            answer(Some(if caught.transient {
+                Asked::Failing
+            } else {
+                Asked::Settled(file)
+            }));
+
+            false
+        }
+    }
+}
+
+/// Schedules each unscheduled flat index that inserts grew to twice
+/// its `small_n_threshold`, where an insert first warns, if its
+/// table holds lists by its statistics: at the default drift
+/// threshold, in the name of the round's role. Built below its
+/// threshold, its drift is past half by then: this round finds it
+/// due. (One built of dead rows alone can be larger: it waits for
+/// its drift.)
+fn schedule_outgrown() {
+    let unscheduled = unscheduled();
+    ASKED.with_borrow_mut(|asked| {
+        let listed: HashSet<_> =
+            unscheduled.iter().map(|(index, _)| *index).collect();
+        asked.retain(|index, _| listed.contains(index));
+    });
+    for (index_relid, file) in unscheduled {
+        if !outgrown(index_relid, file) {
+            continue;
+        }
+        if let Some(name) = schedule_by_worker(index_relid) {
+            log!(
+                "pg_cubelet: flat index {name} has grown to twice \
+                 its small_n_threshold: scheduled for maintenance \
+                 at the default drift threshold, as \
+                 cubelet.schedule_maintenance would, which \
+                 rebuilds it into lists once it is due"
+            );
+        }
+    }
+}
+
+/// Schedules `index_relid` at the default drift threshold in the
+/// current role's name, and returns its name. `None`, and no row,
+/// for an index dropped or made invalid (a `DROP INDEX
+/// CONCURRENTLY` under way) since the round listed it, or
+/// scheduled meanwhile.
+pub(crate) fn schedule_by_worker(
+    index_relid: pg_sys::Oid
+) -> Option<String> {
+    Spi::get_one_with_args::<String>(
+        r#"
+            WITH scheduled AS (
+                INSERT INTO cubelet.index_maintenance (
+                    index_relid, scheduled_by)
+                SELECT
+                    x.indexrelid::REGCLASS,
+                    $2::OID::REGROLE
+                FROM
+                    pg_catalog.pg_index AS x
+                WHERE
+                    x.indexrelid = $1
+                    AND x.indisvalid
+                ON CONFLICT (index_relid) DO NOTHING
+                RETURNING index_relid
+            )
+
+            SELECT (
+                SELECT index_relid::TEXT
+                FROM scheduled
+            )
+        "#,
+        // By oid: a name that needs quotes does not cast.
+        &[index_relid.into(), pg::current_user().into()],
+    )
+    .expect("pg_cubelet: scheduling an outgrown index failed")
+}
+
+/// Whether a round leaves `index_relid` as it is, whatever its
+/// drift: a flat index it does not rebuild yet
+/// ([`FlatGrowth::rebuilds`]), since a rebuild that leaves it flat
+/// changes nothing; or one it cannot ask now, whose lock may be an
+/// `ALTER INDEX` that keeps it flat: the next round asks again. Not
+/// one whose read raises: its attempt says why.
+fn rebuild_waits(index_relid: pg_sys::Oid) -> bool {
+    match asked(index_relid, flat_growth) {
+        Ok(Some(growth)) => {
+            growth.is_some_and(|growth| !growth.rebuilds())
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// One worker round; only [`rekey_swapped_out`] while
 /// `cubelet.auto_maintain` is off.
 /// Returns how many indexes were REINDEXed.
@@ -559,9 +816,12 @@ pub(crate) fn run_round() -> u32 {
     if !auto_maintain_enabled() {
         return 0;
     }
+    schedule_outgrown();
     let mut reindexed = 0u32;
     for c in candidates() {
-        match attempt(c.index_relid, Some(c.drift_threshold)) {
+        let reindex_at = (!rebuild_waits(c.index_relid))
+            .then_some(c.drift_threshold);
+        match attempt(c.index_relid, reindex_at) {
             Attempt::Gone => purge_gone(c.index_relid),
             Attempt::Failed(message) => {
                 record_failure(c.index_relid, &message)
@@ -680,6 +940,7 @@ pub(crate) fn due_round() -> Vec<Due> {
     if !auto_maintain_enabled() {
         return Vec::new();
     }
+    schedule_outgrown();
     let mut due_now = Vec::new();
     for c in candidates() {
         match attempt(c.index_relid, None) {
@@ -688,7 +949,8 @@ pub(crate) fn due_round() -> Vec<Due> {
                 record_failure(c.index_relid, &message)
             }
             Attempt::Checked { drift, .. }
-                if drift < c.drift_threshold =>
+                if drift < c.drift_threshold
+                    || rebuild_waits(c.index_relid) =>
             {
                 record_success(c.index_relid, false, drift)
             }

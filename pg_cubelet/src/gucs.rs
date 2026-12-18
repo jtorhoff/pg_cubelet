@@ -190,8 +190,10 @@ pub(crate) fn init() {
         c"cubelet.auto_maintain",
         c"Whether the pg_cubelet background worker automatically \
           REINDEXes a pg_cubelet index once \
-          cubelet.schedule_maintenance's drift threshold is reached. \
-          Only scheduled indexes are rebuilt; off, \
+          cubelet.schedule_maintenance's drift threshold is reached, \
+          and schedules (and so rebuilds) a flat index that inserts \
+          grew to twice its small_n_threshold, once its table's \
+          statistics show small_n_threshold vectors. Off, \
           schedule_maintenance/index_drift/maintenance_status still \
           report drift.",
         c"",

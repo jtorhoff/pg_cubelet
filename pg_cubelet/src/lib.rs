@@ -16,6 +16,7 @@ mod opclass;
 mod pg;
 mod top_level;
 mod vector;
+mod wake;
 mod worker;
 
 ::pgrx::pg_module_magic!(name, version);
@@ -26,11 +27,13 @@ pub extern "C-unwind" fn _PG_init() {
     engine::options::init();
     gucs::init();
 
-    // Background workers register only while shared_preload_libraries
-    // is processed: without the preload indexes work but nothing runs
-    // scheduled maintenance (`cubelet.doctor()` says so).
+    // Background workers and shared memory are given out only while
+    // shared_preload_libraries is processed: without the preload
+    // indexes work but nothing runs maintenance (`cubelet.doctor()`
+    // says so).
     if worker::should_register_launcher(pg::preloading()) {
         worker::register_launcher();
+        wake::init();
     }
 }
 

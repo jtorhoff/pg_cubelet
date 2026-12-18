@@ -265,9 +265,9 @@ fn rabitq_inserted_rows_reach_recall_parity_with_built_rows() {
     let queries: Vec<String> =
         data.queries.iter().map(|q| rq_literal(q)).collect();
 
-    // `small_n_threshold` below the 9,000 built rows: the default
-    // (10,000) would leave the insert index flat, one zero centroid
-    // where this test needs real ones.
+    // `small_n_threshold` below the 9,000 built rows: a flat insert
+    // index would have one zero centroid where this test needs real
+    // ones.
     rq_table("rq_all", 200, "");
     rq_load("rq_all", 1, &data.vectors, None);
     let all_index = rq_index(

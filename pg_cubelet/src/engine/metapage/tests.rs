@@ -604,3 +604,35 @@ fn only_a_readable_clustered_index_reads_as_uncalibrated() {
     unknown[..4].copy_from_slice(&99u32.to_ne_bytes());
     assert!(!too_few_live_in(&unknown));
 }
+
+/// The worker's peek: a flat index of this format, its rows the
+/// built ones and those inserted since.
+#[test]
+fn only_a_readable_flat_index_reads_its_rows() {
+    let flat = MetaPage {
+        is_flat: true,
+        small_n_threshold: 100,
+        total_vectors: 40,
+        inserted_since_build: 160,
+        ..meta(128)
+    };
+    assert_eq!(
+        flat_rows_in(&payload_of(&flat)),
+        Some(FlatRows {
+            built: 40,
+            inserted: 160,
+            small_n_threshold: 100,
+        })
+    );
+    let clustered = MetaPage {
+        is_flat: false,
+        ..flat
+    };
+    assert_eq!(flat_rows_in(&payload_of(&clustered)), None);
+    let mut older = payload_of(&flat);
+    older[FORMAT_OFFSET..].copy_from_slice(&2u32.to_ne_bytes());
+    assert_eq!(flat_rows_in(&older), None);
+    let mut unknown = payload_of(&flat);
+    unknown[..4].copy_from_slice(&99u32.to_ne_bytes());
+    assert_eq!(flat_rows_in(&unknown), None);
+}
