@@ -117,6 +117,51 @@ am_id="$(PGOPTIONS='-c enable_seqscan=off' scalar "$am_query")"
 [ "$am_id" = "49" ] || fail "after DELETE and VACUUM the native index returned '$am_id', expected '49'"
 echo "PASS: VACUUM of the native index, and the scan after it skips the deleted row" >&2
 
+# The insert that warns of an outgrown flat index asks the worker for a round. With a ten-minute nap
+# only that explains a rebuild within seconds: first by a worker spawned for it, then by that worker,
+# woken from its nap.
+workers="SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cubelet worker%'"
+worker_pid="SELECT coalesce(max(pid), 0) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cubelet worker%'"
+# <table>: a flat index under a threshold of 100, statistics of 150 rows, then its 200th row.
+outgrow() {
+    psql_pg -c "CREATE TABLE $1 (id bigint PRIMARY KEY, embedding vector(3))"
+    psql_pg -c "CREATE INDEX $1_idx ON $1 USING cubelet (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    psql_pg -c "INSERT INTO $1 SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 150) g"
+    psql_pg -c "ANALYZE $1"
+    PGOPTIONS='-c client_min_messages=error' \
+        psql_pg -c "INSERT INTO $1 SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(151, 200) g"
+}
+# <table>: waits for the worker's rebuild of its index.
+await_rebuild() {
+    local rebuilt="SELECT count(*) FROM cubelet.index_maintenance WHERE index_relid = '$1_idx'::regclass AND last_maintained_at IS NOT NULL"
+    for _ in $(seq 1 30); do
+        [ "$(scalar "$rebuilt")" = 1 ] && return 0
+        sleep 1
+    done
+    return 1
+}
+psql_pg -c "ALTER SYSTEM SET cubelet.worker_naptime_ms = 600000"
+psql_pg -c "SELECT pg_reload_conf()" >/dev/null
+# The launcher's and the worker's two-second naps end; their next ones last ten minutes.
+sleep 3
+psql_pg -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cubelet worker%'" >/dev/null
+for _ in $(seq 1 30); do
+    [ "$(scalar "$workers")" = 0 ] && break
+    sleep 1
+done
+[ "$(scalar "$workers")" = 0 ] || fail "a pg_cubelet worker still runs after its termination"
+outgrow smoke_spawned
+await_rebuild smoke_spawned || fail "no worker was spawned for the insert that outgrew smoke_spawned_idx"
+spawned="$(scalar "$worker_pid")"
+[ "$spawned" != 0 ] || fail "the worker that rebuilt smoke_spawned_idx is gone"
+outgrow smoke_woken
+await_rebuild smoke_woken || fail "the napping worker was not woken for the insert that outgrew smoke_woken_idx"
+[ "$(scalar "$worker_pid")" = "$spawned" ] || fail "smoke_woken_idx was rebuilt by another worker than the napping one"
+echo "PASS: the insert that outgrows a flat index gets a worker spawned, and a napping one woken, to rebuild it" >&2
+psql_pg -c "DROP TABLE smoke_spawned, smoke_woken"
+psql_pg -c "ALTER SYSTEM RESET cubelet.worker_naptime_ms"
+psql_pg -c "SELECT pg_reload_conf()" >/dev/null
+
 psql_pg -c "DROP TABLE smoke_am"
 psql_pg -c "DROP EXTENSION pg_cubelet"
 [ "$(scalar "SELECT count(*) FROM pg_extension WHERE extname = 'pg_cubelet'")" = "0" ] \

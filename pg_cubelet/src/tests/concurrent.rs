@@ -1395,6 +1395,77 @@ fn the_worker_rebuilds_no_flat_index_it_found_locked() {
     );
 }
 
+/// The insert that warns asks the launcher for a round in its
+/// database, where a round would schedule the index: not without
+/// statistics, for a temporary index or with
+/// `cubelet.auto_maintain` off.
+#[pg_test]
+fn an_insert_that_warns_asks_for_a_round() {
+    let db = "cubelet_worker_woken";
+    let conninfo = concurrent_db(db);
+    let dboid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT oid FROM pg_database WHERE datname = $1",
+        &[db.into()],
+    )
+    .expect("the database oid")
+    .unwrap();
+    let asked = || crate::wake::wanted(dboid);
+    let index = |table: &str| {
+        format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100)"
+        )
+    };
+    let rows = |table: &str, from: i64, to: i64| {
+        format!(
+            "INSERT INTO {table} SELECT g, (SELECT array_agg(cos(g * \
+             0.11 + i)::REAL) FROM generate_series(1, 16) \
+             i)::VECTOR(16) FROM generate_series({from}, {to}) g"
+        )
+    };
+
+    // Without autovacuum the statistics are this test's to make.
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "CREATE TABLE woken (id BIGINT, embedding VECTOR(16)) \
+             WITH (autovacuum_enabled = off); {}; {}",
+            index("woken"),
+            rows("woken", 1, 200)
+        ),
+    );
+    assert!(!asked(), "200 rows of a table never analyzed");
+
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "CREATE TEMP TABLE woken_temp (id BIGINT, embedding \
+             VECTOR(16)); {}; {}; ANALYZE woken_temp; {}",
+            index("woken_temp"),
+            rows("woken_temp", 1, 150),
+            rows("woken_temp", 151, 200)
+        ),
+    );
+    assert!(!asked(), "a temporary index");
+
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ANALYZE woken; SET cubelet.auto_maintain = off; {}",
+            rows("woken", 201, 400)
+        ),
+    );
+    assert!(!asked(), "cubelet.auto_maintain is off");
+
+    dblink_exec(&conninfo, &rows("woken", 401, 800));
+    assert!(asked(), "its 800th row, 200 of them analyzed");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
 /// Opens a transaction on `ric_hold`, a connection to `conninfo`,
 /// that runs `sql`: what holds the worker's rebuild.
 fn hold(

@@ -16,6 +16,7 @@ mod opclass;
 mod pg;
 mod top_level;
 mod vector;
+mod wake;
 mod worker;
 
 ::pgrx::pg_module_magic!(name, version);
@@ -31,6 +32,7 @@ pub extern "C-unwind" fn _PG_init() {
     // maintenance (`cubelet.doctor()` says so).
     if worker::should_register_launcher(pg::preloading()) {
         worker::register_launcher();
+        wake::init();
     }
 }
 

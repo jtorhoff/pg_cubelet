@@ -56,9 +56,11 @@
 //! unasked-for locks): from 2x ([`flat_outgrown`]) the maintenance
 //! worker schedules the index and rebuilds it, if the table's
 //! statistics say that makes lists (`maintain::FlatGrowth`), and
-//! the warning says to REINDEX one that stays flat. A flat scan
-//! stays exact at any size; until the rebuild it costs latency,
-//! never recall.
+//! the warning says to REINDEX one that stays flat. The insert
+//! that warns also asks the worker for that round, so it does not
+//! wait for the worker's nap (`maintain::wake_for_outgrown`). A
+//! flat scan stays exact at any size; until the rebuild it costs
+//! latency, never recall.
 
 #![forbid(unsafe_code)]
 
@@ -70,7 +72,7 @@ use super::{
     blockscan::nan_last,
     buffer::{self, Image, Index, Lock},
     cache::Directory,
-    metapage::{self, INVALID_BLOCK, MetaPage},
+    metapage::{self, FlatRows, INVALID_BLOCK, MetaPage},
     metric::{
         Metric, exact_distance, first_non_finite, normalise_into,
     },
@@ -120,7 +122,7 @@ pub(crate) fn insert_row(
     scan::report_rejected_paths();
     if meta.is_flat && meta.n_lists == 0 {
         // A listless flat insert is the counter bump alone.
-        warn_flat_growth(idx, meta, bump_inserted_count(idx, meta));
+        warn_flat_growth(idx, meta, bump_inserted_count(idx));
 
         // The heap scan sees the row without an index write.
         return;
@@ -184,9 +186,9 @@ pub(crate) fn insert_row(
     };
 
     // After validation, before the append (module docs).
-    let effective_total = bump_inserted_count(idx, meta);
+    let inserted = bump_inserted_count(idx);
     if meta.is_flat {
-        warn_flat_growth(idx, meta, effective_total);
+        warn_flat_growth(idx, meta, inserted);
     }
 
     append_to_chain(
@@ -216,11 +218,8 @@ fn reject_non_finite(vector: &[f32]) {
 }
 
 /// Bumps `inserted_since_build` in its own one-page record and
-/// returns `total_vectors` + the new count for the flat warning.
-fn bump_inserted_count(
-    index: Index,
-    meta: &MetaPage,
-) -> u64 {
+/// returns the new count, for the flat warning.
+fn bump_inserted_count(index: Index) -> u32 {
     let mut page = index.read(0, Lock::Exclusive);
     let at = match metapage::counter_offset(page.used_contents()) {
         Ok(at) => at,
@@ -232,24 +231,22 @@ fn bump_inserted_count(
             )
         }
     };
-    let new_count = buffer::write(
-        index,
-        [(&mut page, Image::Delta)],
-        |[image]| {
-            metapage::bump_inserted_on_page(image.contents_mut(), at)
-        },
-    );
-
-    meta.total_vectors as u64 + new_count as u64
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        metapage::bump_inserted_on_page(image.contents_mut(), at)
+    })
 }
 
 /// Warns that a flat index has outgrown `small_n_threshold`
-/// ([`should_warn_flat_growth`]).
+/// ([`should_warn_flat_growth`]), `inserted` rows since its build.
+/// The same insert asks the worker for the round that rebuilds it,
+/// where a round would (`maintain::wake_for_outgrown`).
 fn warn_flat_growth(
     idx: Index,
     meta: &MetaPage,
-    effective_total: u64,
+    inserted: u32,
 ) {
+    let effective_total =
+        u64::from(meta.total_vectors) + u64::from(inserted);
     if should_warn_flat_growth(
         effective_total,
         meta.small_n_threshold,
@@ -267,6 +264,14 @@ fn warn_flat_growth(
             idx.name(),
             meta.small_n_threshold,
             effective_total,
+        );
+        crate::maintain::wake_for_outgrown(
+            idx,
+            FlatRows {
+                built: meta.total_vectors,
+                inserted,
+                small_n_threshold: meta.small_n_threshold,
+            },
         );
     }
 }

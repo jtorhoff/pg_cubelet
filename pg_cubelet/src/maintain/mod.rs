@@ -153,18 +153,43 @@ impl FlatGrowth {
 
 /// `None` unless `index` is a flat index this build reads.
 pub(crate) fn flat_growth(index: Index) -> Option<FlatGrowth> {
-    let rows = metapage::peek_flat_rows(index)?;
+    metapage::peek_flat_rows(index).map(|rows| growth_of(index, rows))
+}
+
+/// [`flat_growth`] of a flat index that has `rows`.
+fn growth_of(
+    index: Index,
+    rows: FlatRows,
+) -> FlatGrowth {
     let rebuilds_under = options::effective(index).small_n_threshold;
     let table = index.table_oid();
 
-    Some(FlatGrowth {
+    FlatGrowth {
         outgrown: outgrew(rows, rebuilds_under),
         counted: holds_lists(
             pg::row_estimate(table),
             pg::null_fraction(table, index.vector_attnum()),
             rebuilds_under,
         ),
-    })
+    }
+}
+
+/// Asks for a round now (`wake`) if it would schedule `index`, a
+/// flat index that has `rows`, and so rebuild it: the insert that
+/// warns calls this, so what its warning promises does not wait
+/// for the worker's nap or respawn. Not for a temporary index,
+/// which the worker cannot read, nor with `cubelet.auto_maintain`
+/// off.
+pub(crate) fn wake_for_outgrown(
+    index: Index,
+    rows: FlatRows,
+) {
+    if crate::gucs::AUTO_MAINTAIN.get()
+        && !index.is_temporary()
+        && growth_of(index, rows).schedules()
+    {
+        crate::wake::request_round();
+    }
 }
 
 /// Whether inserts grew a flat index to twice the threshold it was

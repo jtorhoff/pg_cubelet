@@ -185,9 +185,11 @@ role; the server log says so) and rebuilds it into lists, as soon as the table's
 threshold's worth of vectors too: `pg_class.reltuples` less the vector column's share of NULLs, which
 autovacuum and `ANALYZE` keep (a column that keeps no statistics, `SET STATISTICS 0`, counts as all
 vectors). The statistics tell a table that grew from one whose inserts were deleted or rolled back since:
-the index counts those as well, and a rebuild would leave it flat. From then on it is a
-scheduled index like any other: it shows in `cubelet.maintenance_status()` and is rebuilt again at each 20%
-of drift, until its row is deleted from `cubelet.index_maintenance` (by default a superuser's to do).
+the index counts those as well, and a rebuild would leave it flat. Where the statistics hold already, the
+insert that warns also wakes the worker (the launcher spawns one if none runs), so the rebuild starts at
+once; otherwise the worker finds the index in the round after the statistics catch up. From then on it is
+a scheduled index like any other: it shows in `cubelet.maintenance_status()` and is rebuilt again at each
+20% of drift, until its row is deleted from `cubelet.index_maintenance` (by default a superuser's to do).
 `cubelet.auto_maintain = off` stops the scheduling too: then, and where no worker runs (`cubelet.doctor()`
 warns on `worker`), `REINDEX` the index yourself. Where nothing refreshes the statistics, `ANALYZE` the
 table and the worker goes on. The warning repeats at each doubling. To keep an index flat, raise its

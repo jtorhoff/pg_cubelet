@@ -9,6 +9,9 @@
 //! outside its [`RespawnCooldown`] and whose advisory lock
 //! ([`worker_lock_held_for`]) is free. The lock is the authoritative
 //! single-worker guard; the handle map only saves spawn attempts.
+//! A database whose backend asked for a round (`wake`) does not
+//! wait: the tick, which the request starts, ends its worker's nap
+//! or spawns one inside the cooldown.
 //!
 //! Per-database worker: takes the database's singleton advisory lock
 //! (exits if held), checks `pg_cubelet` is installed, then loops
@@ -208,7 +211,8 @@ impl DiscoveryCache {
 /// Per-database respawn cooldown after a worker exits. Without it an
 /// idle-exited worker is respawned on the next tick, which defeats
 /// the idle exit. Drift is then re-checked about once per window,
-/// enough for a threshold of 20-30 %.
+/// enough for a threshold of 20-30 %. A database asked for (`wake`)
+/// does not wait for it.
 struct RespawnCooldown {
     exited_at: HashMap<pg_sys::Oid, Instant>,
 }
@@ -512,16 +516,26 @@ impl Launcher {
 
     /// Reaps exited workers, then spawns one for each discovered
     /// database without a tracked worker, cooldown or held lock.
+    /// For a database asked for (`wake`) it ends the worker's nap,
+    /// or spawns one whatever the cooldown.
     fn tick(&mut self) {
         self.reap_dead();
         let naptime = naptime();
+        let asked = crate::wake::take();
 
         for dboid in discover_databases(&mut self.discovery, naptime)
         {
-            if self.workers.contains_key(&dboid) {
+            let asked = asked.contains(&dboid);
+            if let Some(worker) = self.workers.get(&dboid) {
+                // One not started yet begins with a round.
+                if asked && let Ok(pid) = worker.pid() {
+                    crate::wake::wake(pid);
+                }
                 continue;
             }
-            if self.respawn_cooldown.should_skip(dboid, naptime) {
+            if !asked
+                && self.respawn_cooldown.should_skip(dboid, naptime)
+            {
                 continue;
             }
             if worker_lock_held_for(dboid) {
@@ -564,6 +578,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
     // The owner of `postgres` must not redirect its queries.
     BackgroundWorker::transaction(pin_search_path);
+    crate::wake::launcher_started();
 
     let mut launcher = Launcher::new();
     // Held while enabled: `cubelet.doctor()` reads it as "maintenance
