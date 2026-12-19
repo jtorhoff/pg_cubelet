@@ -116,7 +116,7 @@ impl FP16 {
         }
     }
 
-    /// The CPU's conversion of FP16 this build uses, if any.
+    /// The CPU's FP16 conversion this build uses, if any.
     pub(crate) fn cpu_path() -> Option<&'static str> {
         cpu::path().filter(|_| Self::cpu_serves())
     }

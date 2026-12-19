@@ -38,7 +38,7 @@ const PAYLOAD_AT: usize = 5;
 /// exactly. Infinity and NaN (exponent 31) are selected after.
 /// Wrong under denormals-are-zero, which neither Postgres nor Rust
 /// sets.
-fn branchless_f16_to_f32(h: u16) -> f32 {
+fn branchless_fp16_to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
     let mag = u32::from(h & 0x7fff) << 13;
     let scaled = f32::from_bits(mag) * f32::from_bits(0x7780_0000);
@@ -99,7 +99,7 @@ fn branchless(
     let (fp16s, _) = bytes.as_chunks::<2>();
 
     for (x, &h) in out.iter_mut().zip(fp16s) {
-        *x = branchless_f16_to_f32(u16::from_ne_bytes(h));
+        *x = branchless_fp16_to_f32(u16::from_ne_bytes(h));
     }
 }
 

@@ -89,13 +89,13 @@ pg_pinecone's history.
   flight, was two, so that the CPU's two FMA units stay busy. These are the distances of cosine rescoring,
   exact scans and inserts. A distance may differ from before in its last bits, as it does between CPUs. No
   reindex.
-- **A `halfvec` index rescores faster.** A rescored row's exact distance is computed from its halves where
+- **A `halfvec` index rescores faster.** A rescored row's exact distance is computed from its FP16s where
   they lie in the heap tuple, no longer from a copy converted to `f32` first. At 768-d, ns a row for L2, inner
   product and cosine: 45 to 20, 44 to 20 and 56 to 29 on an EPYC 9V45 (the AVX-512 path); 96 to 52, 96 to 44
   and 116 to 73 on an M1. The NEON, AVX-512 and AVX2 (with F16C) distance paths convert in the loop that
   sums; the distances are the same to the bit. No reindex.
 - **A flat `halfvec` index scans faster.** A flat index (a table below `small_n_threshold`) scores every row
-  for a query. It now computes a `halfvec` row's distance from its halves where they lie in the heap tuple, as
+  for a query. It now computes a `halfvec` row's distance from its FP16s where they lie in the heap tuple, as
   the rescore does, and no longer allocates a copy of each row, a `vector` row's included. At 9,999 rows, ms a
   query on an M1 (Postgres in Docker, one client): 3.1 to 2.2, 3.2 to 2.1 and 3.4 to 2.4 for L2, inner product
   and cosine on a 768-d `halfvec`; 2.5 to 2.2 for L2 on a 384-d `vector`. A 768-d `vector`, stored out of

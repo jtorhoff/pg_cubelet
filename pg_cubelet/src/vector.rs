@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn a_halfvec_payload_yields_its_fp16s_as_f32() {
-        // 1.0, -2.0, 65504 (the largest half), 2^-24 (the smallest).
+        // 1.0, -2.0, 65504 (the largest FP16), 2^-24 (the smallest).
         let mut bytes = 4i16.to_ne_bytes().to_vec();
         bytes.extend([0, 0]);
         for h in [0x3c00u16, 0xc000, 0x7bff, 0x0001] {
