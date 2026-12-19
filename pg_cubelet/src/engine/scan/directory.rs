@@ -14,8 +14,8 @@ use crate::engine::{
 /// The index's rotation, built on its first use per relcache
 /// lifetime and cached ([`crate::engine::cache`]) for scans and
 /// inserts: its tables take about 11 us to draw at 768 dimensions,
-/// a tenth of an insert into 1,000 lists. A rebuild with another seed is a new relfilenode,
-/// which drops the cache.
+/// a tenth of an insert into 1,000 lists. A rebuild with another
+/// seed is a new relfilenode, which drops the cache.
 pub(crate) fn cached_rotation(
     index: Index,
     meta: &MetaPage,

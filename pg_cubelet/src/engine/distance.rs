@@ -153,16 +153,13 @@ pub(crate) fn dot_four(
     unsafe { Kernel::best().dot_four_unchecked(q, cs) }
 }
 
-/// Rows and vectors one [`dot_tile`] takes. The tile holds as many
-/// sums as keep the FMA units busy: 12 on x86_64 (two units, 5
-/// cycles an FMA on Zen 2, and all 16 registers with the loads), 16
-/// half-width ones on aarch64 (four units, 4 cycles on an M1).
+/// Rows and vectors one [`dot_tile`] takes: 12 sums on every
+/// architecture. On x86_64 they keep the FMA units busy (two
+/// units, 5 cycles an FMA on Zen 2) and take all 16 registers with
+/// the loads; on aarch64 they are 24 half-width sums, all 32
+/// registers with the loads.
 pub(crate) const TILE_ROWS: usize = 4;
-pub(crate) const TILE_COLS: usize = if cfg!(target_arch = "x86_64") {
-    3
-} else {
-    2
-};
+pub(crate) const TILE_COLS: usize = 3;
 
 /// Lanes a [`dot_tile`] pair sums in.
 const TILE_LANES: usize = 8;

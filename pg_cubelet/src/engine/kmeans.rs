@@ -136,8 +136,12 @@ impl KMeans {
             rng,
             parallelism,
             MAX_ITERATIONS,
-            |batch| {
-                batches.next().map(|next| *batch = next).is_some()
+            |batch| match batches.next() {
+                Some(next) => {
+                    *batch = next;
+                    true
+                }
+                None => false,
             },
         )
     }
@@ -607,8 +611,9 @@ fn centroid_terms(
 }
 
 /// Rows [`nearest_rows`] takes past each centroid group together:
-/// four [`TILE_ROWS`] tiles share each [`TILE_COLS`] centroids read.
-const BLOCK_ROWS: usize = 4 * TILE_ROWS;
+/// [`TILE_COLS`] tiles of [`TILE_ROWS`] share each [`TILE_COLS`]
+/// centroids read.
+const BLOCK_ROWS: usize = TILE_COLS * TILE_ROWS;
 
 /// The nearest centroid of each row by exact distance, as
 /// [`nearest_centroid`] has it, found fast. Keys come [`TILE_ROWS`]
@@ -1273,6 +1278,22 @@ mod tests {
                 &rows,
                 random_rows(16, k, 20),
                 &format!("{k} centroids"),
+            );
+        }
+    }
+
+    /// Every size of the last block and of its last tile, past
+    /// whole blocks, with a short last centroid group.
+    #[test]
+    fn blocked_assignment_is_exact_for_any_row_count() {
+        let rows = random_rows(17, 2 * BLOCK_ROWS + TILE_ROWS, 20);
+        let centroids = random_rows(18, TILE_COLS + 1, 20);
+
+        for n in 1..=rows.len() {
+            assert_blocked_is_exact(
+                &rows[..n],
+                centroids.clone(),
+                &format!("{n} rows"),
             );
         }
     }

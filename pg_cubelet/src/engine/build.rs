@@ -1408,16 +1408,18 @@ fn report_short_memory(
     let reindex = Rebuild::of(ctx.idx).reindex();
     let client = crate::pg::is_client_backend();
     let setting = ctx.memory / MB;
+    let short_draw = full < planned;
+    let short_batch = batch > available;
     // One setting for both: the draw of all `planned` rows, and
     // a batch beside it.
     let mut need = 0;
-    if full < planned {
+    if short_draw {
         need = 4 * planned as u64 * DRAW_BYTES;
     }
-    if batch > available {
+    if short_batch {
         need = need.max(memory_for(batch, planned, in_batches));
     }
-    if full < planned {
+    if short_draw {
         report_fallback(
             format!(
                 "pg_cubelet: k-means trains on {full} sample rows, \
@@ -1427,7 +1429,7 @@ fn report_short_memory(
             memory_hint(need, client, &reindex),
         );
     }
-    if batch > available {
+    if short_batch {
         report_fallback(
             format!(
                 "pg_cubelet: the least batch of the k-means sample \
