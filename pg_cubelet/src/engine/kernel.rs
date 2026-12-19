@@ -628,10 +628,10 @@ mod x86 {
         unsafe {
             let pairs_01 = _mm256_hadd_epi32(lanes[0], lanes[1]);
             let pairs_23 = _mm256_hadd_epi32(lanes[2], lanes[3]);
-            let halves = _mm256_hadd_epi32(pairs_01, pairs_23);
+            let fp16s = _mm256_hadd_epi32(pairs_01, pairs_23);
             let sums = _mm_add_epi32(
-                _mm256_castsi256_si128(halves),
-                _mm256_extracti128_si256::<1>(halves),
+                _mm256_castsi256_si128(fp16s),
+                _mm256_extracti128_si256::<1>(fp16s),
             );
             let mut out = [0u32; 4];
             _mm_storeu_si128(out.as_mut_ptr().cast(), sums);

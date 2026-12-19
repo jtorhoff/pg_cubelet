@@ -116,7 +116,7 @@ fn a_malformed_vector_datum_is_refused() {
             crate::vector::parse(datum(3), false).unwrap(),
             [0.0; 3]
         );
-        // 6: the length of six halves, not three `f32`s.
+        // 6: the length of six FP16s, not three `f32`s.
         for dim in [4, 6, 2, 0, -1, i16::MAX] {
             let malformed = crate::vector::parse(datum(dim), false)
                 .expect_err("a malformed vector parses");

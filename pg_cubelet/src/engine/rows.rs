@@ -1,5 +1,5 @@
 //! A batch of the k-means sample, held as the column's own values:
-//! a `vector`'s `f32`s or a `halfvec`'s halves ([`FP16`]). A sample
+//! a `vector`'s `f32`s or a `halfvec`'s FP16s ([`FP16`]). A sample
 //! E3M4 rounds little against its spread ([`Rounding`], this
 //! module's own rule, from no paper) is held as E3M4 bytes instead,
 //! whatever the memory: a quarter of an `f32` row, so a batch is
@@ -22,7 +22,7 @@ pub(crate) use crate::vector::FP16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Held {
     FP32,
-    /// Halves: a `halfvec` column.
+    /// FP16s: a `halfvec` column.
     FP16,
     /// An E3M4 byte a component, read times the row's own power of
     /// two (an `f32` a row), so a row of any scale keeps 4 mantissa
@@ -31,7 +31,7 @@ pub(crate) enum Held {
 }
 
 impl Held {
-    /// The column's own values: a `halfvec`'s halves (`half`), a
+    /// The column's own values: a `halfvec`'s FP16s (`half`), a
     /// `vector`'s `f32`s.
     pub(crate) const fn native(half: bool) -> Held {
         if half {
@@ -684,7 +684,7 @@ mod tests {
         assert!(within_spread(&rows(0.0)));
     }
 
-    /// E3M4 holds 3.9 rows for an `f32` one and 2 for a half one,
+    /// E3M4 holds 3.9 rows for an `f32` one and 2 for an FP16 one,
     /// so a full batch where the column's own values do not. A
     /// `vector` of 1 dimension and a `halfvec` of 4 or fewer are no
     /// larger than their E3M4 rows.
@@ -713,7 +713,7 @@ mod tests {
         // A table smaller than the sample is held whole.
         let small = Fit::of(false, 5_000, 71, dim, 64 * mb);
         assert_eq!((small.own, small.e3m4), (5_000, Some(5_000)));
-        // A row of 3 halves takes 6 bytes, as E3M4 7.
+        // A row of 3 FP16s takes 6 bytes, as E3M4 7.
         let narrow = Fit::of(true, 5_000, 71, 3, 64 * mb);
         assert_eq!((narrow.e3m4, narrow.most()), (None, 5_000));
         assert_eq!(Fit::of(true, 5_000, 71, 4, mb).e3m4, None);

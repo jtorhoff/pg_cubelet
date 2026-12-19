@@ -103,20 +103,20 @@ pub(crate) fn exact_key(
 }
 
 /// [`exact_key`] of `a` and a `halfvec` row read where it lies:
-/// `halves` holds its native-endian binary16s, two bytes a
+/// `fp16s` holds its native-endian binary16s, two bytes a
 /// component, aligned anywhere. The same bits as [`exact_key`] on
-/// the `f32`s the halves equal, without the copy. `None` where the
-/// distance kernel reads no halves: the caller converts the row and
+/// the `f32`s the FP16s equal, without the copy. `None` where the
+/// distance kernel reads no FP16s: the caller converts the row and
 /// calls [`exact_key`].
-pub(crate) fn exact_key_halves(
+pub(crate) fn exact_key_fp16s(
     metric: Metric,
     a: &[f32],
-    halves: &[u8],
+    fp16s: &[u8],
 ) -> Option<f32> {
     match metric {
-        Metric::L2 => distance::l2_sq_halves(a, halves),
-        Metric::Cosine => distance::cosine_halves(a, halves),
-        Metric::Ip => distance::dot_halves(a, halves).map(|d| -d),
+        Metric::L2 => distance::l2_sq_fp16s(a, fp16s),
+        Metric::Cosine => distance::cosine_fp16s(a, fp16s),
+        Metric::Ip => distance::dot_fp16s(a, fp16s).map(|d| -d),
     }
 }
 
@@ -296,13 +296,13 @@ mod tests {
         }
     }
 
-    /// A `halfvec` row's key is the key of the `f32`s its halves
+    /// A `halfvec` row's key is the key of the `f32`s its FP16s
     /// equal, for every metric (inner product's sign too), at a
     /// length that leaves every kernel a tail.
     #[test]
-    fn exact_key_halves_is_exact_key_of_the_halves_values() {
-        // Values a half holds, and their binary16 bits.
-        const HALVES: [(f32, u16); 7] = [
+    fn exact_key_fp16s_is_exact_key_of_the_fp16s_values() {
+        // Values an FP16 holds, and their binary16 bits.
+        const FP16S: [(f32, u16); 7] = [
             (0.5, 0x3800),
             (-1.5, 0xbe00),
             (2.0, 0x4000),
@@ -313,23 +313,23 @@ mod tests {
         ];
         let dim = 45;
         let a = lcg_vector(21, dim);
-        let row = (0..dim).map(|i| HALVES[i % HALVES.len()]);
+        let row = (0..dim).map(|i| FP16S[i % FP16S.len()]);
         let b: Vec<f32> = row.clone().map(|(x, _)| x).collect();
-        let halves: Vec<u8> =
+        let fp16s: Vec<u8> =
             row.flat_map(|(_, h)| h.to_ne_bytes()).collect();
 
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             let want = exact_key(metric, &a, &b);
-            match exact_key_halves(metric, &a, &halves) {
+            match exact_key_fp16s(metric, &a, &fp16s) {
                 Some(got) => assert_eq!(
                     got.to_bits(),
                     want.to_bits(),
                     "{metric:?}: {got}, want {want}"
                 ),
-                // A CPU whose kernel reads no halves: none on CI.
+                // A CPU whose kernel reads no FP16s: none on CI.
                 None => assert!(
                     std::env::var_os("CI").is_none(),
-                    "{metric:?}: no halves path on CI"
+                    "{metric:?}: no FP16s path on CI"
                 ),
             }
         }

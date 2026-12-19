@@ -147,7 +147,7 @@ struct CpuPath {
 struct CpuPaths {
     /// The scan kernel, the exact distances (list ranking, rescore,
     /// exact scans, inserts, calibration, k-means' norms), k-means'
-    /// assignment tile, the halves conversion (`halfvec` rows) and
+    /// assignment tile, the FP16 conversion (`halfvec` rows) and
     /// the E3M4 conversion (a build's k-means sample).
     paths: Vec<CpuPath>,
     chosen: Chosen,
@@ -275,7 +275,7 @@ struct Needs {
     scan: &'static [&'static str],
     distance: &'static [&'static str],
     tile: &'static [&'static str],
-    halves: &'static [&'static str],
+    fp16: &'static [&'static str],
     e3m4: &'static [&'static str],
 }
 
@@ -293,7 +293,7 @@ impl Needs {
             scan: kernel::needs(kernel::Isa::Avx2),
             distance,
             tile: distance::TILE_NEEDS,
-            halves: crate::vector::FP16_CPU_NEEDS,
+            fp16: crate::vector::FP16_CPU_NEEDS,
             e3m4: crate::vector::FP8_CPU_NEEDS,
         }
     }
@@ -306,7 +306,7 @@ impl Needs {
             .map(|k| k.needs())
             .chain([kernel::needs(kernel::Isa::Avx512)]);
 
-        [self.scan, self.distance, self.tile, self.halves, self.e3m4]
+        [self.scan, self.distance, self.tile, self.fp16, self.e3m4]
             .into_iter()
             .chain(wider)
             .flatten()
@@ -367,7 +367,7 @@ impl CpuPaths {
                 rejected: vector::FP16::cpu_rejected()
                     .into_iter()
                     .collect(),
-                lacks: lacks(needs.halves),
+                lacks: lacks(needs.fp16),
             },
             CpuPath {
                 what: "E3M4 conversion",

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use pgrx::pg_sys;
 
 use super::filter::FilterKind;
-use super::metric::{Metric, exact_key, exact_key_halves};
+use super::metric::{Metric, exact_key, exact_key_fp16s};
 use crate::vector::Components;
 
 /// The indexed table, the index's OID and the scan's snapshot, for
@@ -116,15 +116,15 @@ impl<'scan> Heap<'scan> {
     }
 }
 
-/// Test-only: the rows whose key [`key_of`] read from their halves
+/// Test-only: the rows whose key [`key_of`] read from their FP16s
 /// in place, in this backend. The copy gives the same bits, so no
 /// answer tells the two apart.
 #[cfg(feature = "pg_test")]
-pub(crate) static TEST_HALVES_READ: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEST_FP16S_READ: AtomicU64 = AtomicU64::new(0);
 
 /// The exact key ([`exact_key`]) of `query` and a row's vector,
-/// `components`. A `halfvec`'s halves are read where they lie if the
-/// distance kernel can ([`exact_key_halves`]); otherwise (a `vector`,
+/// `components`. A `halfvec`'s FP16s are read where they lie if the
+/// distance kernel can ([`exact_key_fp16s`]); otherwise (a `vector`,
 /// or no such kernel) the row is copied into `scratch`, of `query`'s
 /// length, first: the same bits either way. `Err` is the row's
 /// dimension where it is not `query`'s: the kernels' length asserts
@@ -140,10 +140,10 @@ fn key_of(
         return Err(components.dim());
     }
     let in_place = components
-        .halves()
-        .and_then(|halves| exact_key_halves(metric, query, halves));
+        .fp16s()
+        .and_then(|fp16s| exact_key_fp16s(metric, query, fp16s));
     #[cfg(feature = "pg_test")]
-    TEST_HALVES_READ
+    TEST_FP16S_READ
         .fetch_add(u64::from(in_place.is_some()), Ordering::Relaxed);
 
     Ok(in_place.unwrap_or_else(|| {
