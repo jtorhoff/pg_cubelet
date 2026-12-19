@@ -8,8 +8,8 @@ allowed-tools: ["Bash", "Glob", "Grep", "Read", "Agent"]
 
 # Review
 
-Aspects requested: "$ARGUMENTS" (empty = every applicable one but
-`simplify`). `code`, the old name, means `bugs` and `rules`.
+Aspects requested: "$ARGUMENTS" (empty = every applicable one).
+`code`, the old name, means `bugs` and `rules`.
 
 1. **Scope, once.** Run `git fetch -q origin main`, then
    `git diff --stat $(git merge-base origin/main HEAD)` for committed
@@ -27,22 +27,33 @@ Aspects requested: "$ARGUMENTS" (empty = every applicable one but
    | tests    | pr-test-analyzer      | behavior or tests change                   |
    | comments | comment-analyzer      | comments or docs change, or behavior does  |
    | types    | type-design-analyzer  | a `struct`/`enum`/`trait` is added or reshaped |
-   | simplify | code-simplifier       | only when asked; it edits code             |
+   | simplify | code-simplifier       | always, last (step 4); it edits code       |
 
    Skip an aspect whose trigger is absent and say so in one line.
 
 3. **Launch the picked reviewers in parallel**, in one message. Give
    each the merge-base sha, the file list from step 1 and one line on
    what the change does. Tell it to read `git diff <sha>` and only the
-   code it needs around it, and to read untracked files whole. Run
-   code-simplifier, if asked, only after the reviewers finish: it edits
-   the files they read.
+   code it needs around it, and to read untracked files whole. Hold
+   code-simplifier back: it edits the files they read.
 
-4. **Merge the findings.** Drop duplicates and anything you can refute
+4. **Simplify, then check the edits.** Once the reviewers finish, run
+   `git stash create` and keep the sha it prints (nothing printed = a
+   clean tree: use `HEAD`). Run code-simplifier with the same brief;
+   its edits stay uncommitted. If `git diff <sha>` is then empty, the
+   step is done. Otherwise launch a second bug-hunter on
+   `git diff <sha>` alone, and tell it the edits claim to change no
+   behavior, so any difference is a finding. That diff leaves out
+   untracked files: for an edit in one, give it the simplifier's
+   `file:line` line instead.
+
+5. **Merge the findings.** Drop duplicates and anything you can refute
    from the code. Settle each **check** finding in the code yourself:
    file it under must or should if it holds, drop it if not, and list
    it under "Unsettled" if you can't tell. If a `Checked:` line shows
-   a reviewer skipped what its prompt asks for, send it back. Report:
+   a reviewer skipped what its prompt asks for, send it back. The
+   reviewers' line numbers predate the simplifier's edits: report the
+   current ones. Report:
 
    ```markdown
    ## Must fix
@@ -51,6 +62,8 @@ Aspects requested: "$ARGUMENTS" (empty = every applicable one but
    - ...
    ## Unsettled
    - file:line: issue (agent). Would settle it: ...
+   ## Simplified
+   - file:line: what and why
    ## Skipped aspects
    - types: no new types
    ```
@@ -58,7 +71,7 @@ Aspects requested: "$ARGUMENTS" (empty = every applicable one but
    No strengths section, no restating the diff. "No findings" is a valid
    report.
 
-5. **Review the fixes.** If you are asked to fix the findings and a fix
+6. **Review the fixes.** If you are asked to fix the findings and a fix
    changes behavior, rerun the reviewers it concerns on the fix diff
    alone, once. If the reviewed tree was clean, that is `git diff` from
    the reviewed HEAD; if not, give them the files and lines you changed.
