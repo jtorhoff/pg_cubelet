@@ -1,5 +1,5 @@
-//! The centroid directory, read once per relcache lifetime into the
-//! backend's cache.
+//! The centroid directory and the rotation, read or built once per
+//! relcache lifetime into the backend's cache.
 
 use std::rc::Rc;
 
@@ -10,6 +10,25 @@ use crate::engine::{
     pages,
     rotation::{self, Rotation},
 };
+
+/// The index's rotation, built on its first use per relcache
+/// lifetime and cached ([`crate::engine::cache`]) for scans and
+/// inserts: its tables take about 11 us to draw at 768 dimensions,
+/// a tenth of an insert into 1,000 lists. A rebuild with another seed is a new relfilenode,
+/// which drops the cache.
+pub(crate) fn cached_rotation(
+    index: Index,
+    meta: &MetaPage,
+) -> Rc<Rotation> {
+    if let Some(rotation) = cache::rotation(index) {
+        return rotation;
+    }
+    let rotation =
+        Rc::new(Rotation::new(meta.seed, meta.dim as usize));
+    cache::put_rotation(index, rotation.clone());
+
+    rotation
+}
 
 /// The centroid directory, read from its page chain on the first
 /// clustered scan per relcache lifetime and cached
@@ -56,9 +75,8 @@ pub(crate) fn cached_directory(
         ))
         .raise()
     };
-    // `P^T c` for every entry, once per relcache lifetime: a rebuild
-    // with another seed is a new relfilenode, which drops the cache.
-    let rotation = Rotation::new(meta.seed, dim);
+    // `P^T c` for every entry, once per relcache lifetime.
+    let rotation = cached_rotation(index, meta);
 
     let max_hops = metapage::max_chain_hops(index);
     let mut hops = 0u64;

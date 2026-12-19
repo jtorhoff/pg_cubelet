@@ -610,16 +610,6 @@ fn centroid_terms(
 /// four [`TILE_ROWS`] tiles share each [`TILE_COLS`] centroids read.
 const BLOCK_ROWS: usize = 4 * TILE_ROWS;
 
-/// How far a key may be from its exact value, per unit of its scale
-/// (`(|x| + |c|)^2` for L2, `|x|` for cosine): a dot product of `n`
-/// terms in `f32` is off by at most `n u |x||c|` (Higham's
-/// `gamma_n`, `u` the unit roundoff), here `n` the dimension and the
-/// lane tree; doubled for the norms and the key's own arithmetic,
-/// and again for slack.
-fn key_error_per_scale(dim: usize) -> f32 {
-    4.0 * (dim as f32 + 16.0) * (f32::EPSILON / 2.0)
-}
-
 /// The nearest centroid of each row by exact distance, as
 /// [`nearest_centroid`] has it, found fast. Keys come [`TILE_ROWS`]
 /// rows against [`TILE_COLS`] centroids at a time
@@ -644,7 +634,7 @@ fn nearest_rows(
     assert!(!centroids.is_empty(), "pg_cubelet: no centroids");
     let k = centroids.len();
     let last = k - 1;
-    let per_scale = key_error_per_scale(centroids[0].len());
+    let per_scale = distance::key_error_per_scale(centroids[0].len());
     let mut keys = vec![0f32; BLOCK_ROWS * k];
     let mut candidates = Vec::new();
 

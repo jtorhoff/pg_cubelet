@@ -3,9 +3,10 @@
 //!
 //! ## Clustered insert
 //! Pick the nearest centroid from the cached directory
-//! (`scan::cached_directory`), encode the vector relative to it (the
-//! unit vector for cosine) as the build would, and append it to that
-//! list's last page, or extend the chain when that page is full. One
+//! (`scan::cached_directory`, [`Directory::nearest`]), encode the
+//! vector relative to it (the unit vector for cosine) as the build
+//! would, and append it to that list's last page, or extend the
+//! chain when that page is full. One
 //! GenericXLog record touches the tail (delta: the arrays sit at
 //! fixed offsets, `pages`) and, when extending, the fresh page:
 //! within `MAX_GENERIC_XLOG_PAGES`.
@@ -69,17 +70,12 @@ use std::borrow::Cow;
 use pgrx::prelude::*;
 
 use super::{
-    blockscan::nan_last,
     buffer::{self, Image, Index, Lock},
     cache::Directory,
     metapage::{self, FlatRows, INVALID_BLOCK, MetaPage},
-    metric::{
-        Metric, exact_distance, first_non_finite, normalise_into,
-    },
+    metric::{Metric, first_non_finite, normalise_into},
     pages::{self, ListBody, ListPage, ListRecord},
-    rabitq,
-    rotation::Rotation,
-    scan,
+    rabitq, scan,
 };
 
 /// The non-empty list whose centroid is nearest to `vector` (module
@@ -90,23 +86,9 @@ fn nearest_list(
     metric: Metric,
     vector: &[f32],
 ) -> Option<(usize, pg_sys::BlockNumber)> {
-    let mut best: Option<(usize, pg_sys::BlockNumber, f32)> = None;
-    for i in 0..directory.n_entries() {
-        let head = directory.list_head(i);
-        if head == INVALID_BLOCK {
-            continue;
-        }
-        let dist = exact_distance(
-            metric.partition(),
-            vector,
-            directory.centroid(i),
-        );
-        if best.is_none_or(|(_, _, d)| nan_last(dist, d).is_lt()) {
-            best = Some((i, head, dist));
-        }
-    }
-
-    best.map(|(i, head, _)| (i, head))
+    directory
+        .nearest(metric.partition(), vector)
+        .map(|i| (i, directory.list_head(i)))
 }
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
@@ -163,7 +145,7 @@ pub(crate) fn insert_row(
 
     // Encoded relative to its list's centroid; the unit vector for
     // cosine, as the build.
-    let rotation = Rotation::new(meta.seed, meta.dim as usize);
+    let rotation = scan::cached_rotation(idx, meta);
     let mut unit = Vec::new();
     let x: &[f32] = if meta.metric == Metric::Cosine {
         normalise_into(&vector, &mut unit);

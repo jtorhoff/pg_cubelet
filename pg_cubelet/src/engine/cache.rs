@@ -1,5 +1,6 @@
-//! The backend's cache of each index's metapage and centroid
-//! directory: read once per relcache lifetime, not once per call.
+//! The backend's cache of each index's metapage, centroid directory
+//! and rotation: read or built once per relcache lifetime, not once
+//! per call.
 //!
 //! Owned by Rust and refcounted, so nothing a scan holds can dangle:
 //! an invalidation processed mid-scan (the first lock a backend takes
@@ -12,7 +13,8 @@
 //! Staleness: the metapage and the directory change only through a
 //! rebuild (VACUUM rewrites list records in place, `aminsert`
 //! appends to list chains and never touches the directory), and a
-//! rebuild swaps the relfilenode. The one metapage field inserts do
+//! rebuild swaps the relfilenode. The rotation is a function of the
+//! metapage's seed and dimension. The one metapage field inserts do
 //! change, `inserted_since_build`, is advisory through this cache
 //! ([`MetaPage::inserted_since_build`]).
 
@@ -30,6 +32,7 @@ use super::{
     distance,
     metapage::{INVALID_BLOCK, MetaPage},
     metric::{Metric, exact_distance, l2_norm},
+    rotation::Rotation,
 };
 
 /// An index's centroid directory: per entry the centroid, its norm,
@@ -162,12 +165,102 @@ impl Directory {
 
         ranked
     }
+
+    /// The entry with a non-empty list nearest to `vector` by
+    /// [`exact_distance`] (ties to the lower entry; one at a NaN
+    /// distance only if every one is), found fast; `None` if every
+    /// list is empty. `metric` is a partition metric. Keys come
+    /// four centroids at a time ([`distance::dot_four`]): `|c|^2 -
+    /// 2 x.c` for L2 and `-x.c / |c|` for cosine, the distance's
+    /// order for one vector. A key's rounding grows with `|c|^2`,
+    /// not with the distance, so a key is only a filter, as in
+    /// k-means' assignment: every entry whose key, less twice its
+    /// error bound, is within the best key plus twice its own, and
+    /// any non-finite one, is ranked by the exact distance. Usually
+    /// that is one entry. The bounds assume no underflow: a cosine
+    /// key of a norm below [`TINY_NORM`] filters nothing, and an L2
+    /// bound has a floor above any sum of subnormal terms.
+    pub(crate) fn nearest(
+        &self,
+        metric: Metric,
+        vector: &[f32],
+    ) -> Option<usize> {
+        debug_assert!(metric == metric.partition());
+        let live: Vec<usize> = (0..self.n_entries())
+            .filter(|&i| self.list_head(i) != INVALID_BLOCK)
+            .collect();
+        let per_scale = distance::key_error_per_scale(self.dim);
+        let xn = l2_norm(vector);
+        let cosine_err = if xn >= TINY_NORM {
+            per_scale * xn
+        } else {
+            f32::INFINITY
+        };
+        // Each live entry's key and error bound.
+        let mut keys: Vec<(f32, f32)> =
+            Vec::with_capacity(live.len());
+        for four in live.chunks(4) {
+            // A short last chunk repeats its last entry.
+            let cs = std::array::from_fn(|j| {
+                self.centroid(four[j.min(four.len() - 1)])
+            });
+            let dots = distance::dot_four(vector, cs);
+            for (&i, dot) in four.iter().zip(dots) {
+                let n = self.norms[i];
+                keys.push(match metric {
+                    Metric::Cosine if n >= TINY_NORM => {
+                        (-dot / n, cosine_err)
+                    }
+                    // Always a candidate.
+                    Metric::Cosine => (f32::NAN, 0.0),
+                    _ => (
+                        n * n - 2.0 * dot,
+                        per_scale * (xn + n).powi(2)
+                            + f32::MIN_POSITIVE,
+                    ),
+                });
+            }
+        }
+        let upper = keys
+            .iter()
+            .map(|(key, err)| key + 2.0 * err)
+            .filter(|u| u.is_finite())
+            .fold(f32::INFINITY, f32::min);
+        // A NaN bound is a candidate too.
+        let mut candidates = live
+            .iter()
+            .zip(&keys)
+            .filter(|(_, (key, err))| {
+                let lo = key - 2.0 * err;
+                lo.is_nan() || lo <= upper
+            })
+            .map(|(&i, _)| i);
+        let first = candidates.next()?;
+        let Some(second) = candidates.next() else {
+            return Some(first);
+        };
+
+        let mut best: Option<(usize, f32)> = None;
+        for i in [first, second].into_iter().chain(candidates) {
+            let d = exact_distance(metric, vector, self.centroid(i));
+            if best.is_none_or(|(_, b)| nan_last(d, b).is_lt()) {
+                best = Some((i, d));
+            }
+        }
+
+        best.map(|(i, _)| i)
+    }
 }
+
+/// A norm below this has a square near the subnormals, where a
+/// dot product's rounding is no longer a share of its scale.
+const TINY_NORM: f32 = 1e-15;
 
 struct Entry {
     relfilenode: pg_sys::RelFileNumber,
     meta: MetaPage,
     directory: Option<Rc<Directory>>,
+    rotation: Option<Rc<Rotation>>,
 }
 
 thread_local! {
@@ -222,6 +315,7 @@ pub(crate) fn put_meta(
                 relfilenode,
                 meta,
                 directory: None,
+                rotation: None,
             },
         )
     });
@@ -247,6 +341,28 @@ pub(crate) fn put_directory(
     with_cache(|cache| {
         if let Some(entry) = live(cache, oid, relfilenode) {
             entry.directory = Some(directory);
+        }
+    });
+}
+
+pub(crate) fn rotation(index: Index) -> Option<Rc<Rotation>> {
+    let (oid, relfilenode) = (index.oid(), index.relfilenode());
+
+    with_cache(|cache| {
+        live(cache, oid, relfilenode)
+            .and_then(|entry| entry.rotation.clone())
+    })
+}
+
+/// Caches `rotation` as [`put_directory`] does a directory.
+pub(crate) fn put_rotation(
+    index: Index,
+    rotation: Rc<Rotation>,
+) {
+    let (oid, relfilenode) = (index.oid(), index.relfilenode());
+    with_cache(|cache| {
+        if let Some(entry) = live(cache, oid, relfilenode) {
+            entry.rotation = Some(rotation);
         }
     });
 }
@@ -405,6 +521,146 @@ mod tests {
                 .take(3)
                 .all(|r| r.1 == 1.0)
         );
+    }
+
+    /// What `nearest` must find: the first live entry at the least
+    /// exact distance, a NaN last.
+    fn nearest_one_by_one(
+        centroids: &[Vec<f32>],
+        empty: &[usize],
+        metric: Metric,
+        vector: &[f32],
+    ) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, c) in centroids.iter().enumerate() {
+            let d = exact_distance(metric, vector, c);
+            let nearer = best.is_none_or(|(_, b)| {
+                match (d.is_nan(), b.is_nan()) {
+                    (false, true) => true,
+                    (true, false) => false,
+                    _ => d.total_cmp(&b).is_lt(),
+                }
+            });
+            if !empty.contains(&i) && nearer {
+                best = Some((i, d));
+            }
+        }
+
+        best.map(|(i, _)| i)
+    }
+
+    /// Pseudo-random centroids of `dim` dimensions about `offset`,
+    /// every seventh a copy of the one before it (a tie).
+    fn scattered(
+        n: usize,
+        dim: usize,
+        offset: f32,
+    ) -> Vec<Vec<f32>> {
+        let mut state = 0x9E37_79B9u32;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1 << 23) as f32 - 1.0
+        };
+        let mut out: Vec<Vec<f32>> = Vec::new();
+        for i in 0..n {
+            let c = match out.last() {
+                Some(last) if i % 7 == 6 => last.clone(),
+                _ => (0..dim).map(|_| offset + next()).collect(),
+            };
+            out.push(c);
+        }
+
+        out
+    }
+
+    /// Every count of live lists mod 4, ties, empty lists, and
+    /// data far from the origin, where the keys round by more than
+    /// the distances differ.
+    #[test]
+    fn nearest_is_the_one_by_one_nearest() {
+        for metric in [Metric::L2, Metric::Cosine] {
+            for dim in [3, 40, 157] {
+                for offset in [0.0, 30.0, 1000.0] {
+                    for n in [1, 2, 3, 4, 5, 8, 13, 66] {
+                        let centroids = scattered(n, dim, offset);
+                        let empty: &[usize] = if n > 7 {
+                            &[0, 2, 5, 6]
+                        } else {
+                            &[]
+                        };
+                        let directory = directory(&centroids, empty);
+                        // Near each centroid, and a centroid itself.
+                        for at in 0..n {
+                            let mut v = centroids[at].clone();
+                            for bump in [0.0, 0.3, -0.7] {
+                                v[at % dim] += bump;
+                                assert_eq!(
+                                    directory.nearest(metric, &v),
+                                    nearest_one_by_one(
+                                        &centroids, empty, metric, &v
+                                    ),
+                                    "{metric:?}, {dim}-d about \
+                                     {offset}, {n} lists, at {at} \
+                                     + {bump}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zero and overflowing centroids and vectors, and NaN
+    /// distances: whatever the keys make of them, the exact
+    /// distance decides.
+    #[test]
+    fn nearest_of_zero_and_overflowing_vectors() {
+        let centroids = vec![
+            vec![f32::MAX; 4],
+            vec![0.0; 4],
+            vec![3e19; 4],
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![-1.0; 4],
+            vec![f32::NAN; 4],
+            vec![0.0; 4],
+            vec![1e-21, 2e-21, -1e-21, 3e-21],
+            vec![1e-30, 0.0, 0.0, 1e-30],
+        ];
+        let vectors = [
+            [0.0; 4],
+            [1.0; 4],
+            [-2.0, 1.0, 0.0, 0.5],
+            [3e19; 4],
+            [2.9e19, 3e19, 3e19, 3.1e19],
+            [f32::MAX; 4],
+            // Squared norms that underflow, to zero and not quite.
+            [1e-30; 4],
+            [1e-21, 0.0, -2e-21, 1e-22],
+        ];
+        for metric in [Metric::L2, Metric::Cosine] {
+            for empty in [&[][..], &[1], &[3, 4], &[0, 1, 2, 3, 4]] {
+                let directory = directory(&centroids, empty);
+                for v in &vectors {
+                    assert_eq!(
+                        directory.nearest(metric, v),
+                        nearest_one_by_one(
+                            &centroids, empty, metric, v
+                        ),
+                        "{metric:?}, empty {empty:?}, {v:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_of_no_live_list_is_none() {
+        let centroids = scattered(5, 8, 0.0);
+        let directory = directory(&centroids, &[0, 1, 2, 3, 4]);
+        assert_eq!(directory.nearest(Metric::L2, &[0.5; 8]), None);
     }
 
     /// x86 arithmetic makes NaNs with the sign bit set, which

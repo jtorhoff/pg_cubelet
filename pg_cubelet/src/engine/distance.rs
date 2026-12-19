@@ -132,6 +132,16 @@ pub(crate) fn cosine_from(
     }
 }
 
+/// How far a key made of a dot product may be from its exact value,
+/// per unit of its scale (`(|x| + |c|)^2` for `|c|^2 - 2 x.c`,
+/// `|x|` for `-x.c / |c|`): a dot product of `n` terms in `f32` is
+/// off by at most `n u |x||c|` (Higham's `gamma_n`, `u` the unit
+/// roundoff), here `n` the dimension and the lane tree; doubled
+/// for the norms and the key's own arithmetic, and again for slack.
+pub(crate) fn key_error_per_scale(dim: usize) -> f32 {
+    4.0 * (dim as f32 + 16.0) * (f32::EPSILON / 2.0)
+}
+
 /// `<q, c>` for each of `cs`, all of `q`'s length: `q`'s lanes are
 /// loaded once for the four. A pair's bits do not depend on its slot
 /// or on the other vectors, but may differ from [`dot`]'s.

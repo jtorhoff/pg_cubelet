@@ -98,7 +98,7 @@ mod mode;
 mod params;
 
 pub(crate) use self::{
-    directory::cached_directory,
+    directory::{cached_directory, cached_rotation},
     ivf::{Scorer, kernel_for_scan, report_rejected_paths, tid_of},
     last_scan::{last_scan_mode_name, last_scan_stats},
     mode::{PlannedFilter, ScanMode, planned_filtered_mode},

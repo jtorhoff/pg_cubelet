@@ -5,6 +5,12 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **An insert finds its list faster.** It ranks the centroids by a dot product each, four at a time, and
+  takes the exact distance only of those too close to tell (usually one), and it keeps the index's
+  rotation for the backend instead of drawing it for every row. The list a row goes to is the same.
+  Measured on 100,000 rows of 768 dimensions, cosine, one client (Apple M1, Docker, `synchronous_commit =
+  off`): an `INSERT` of one row took 0.184 ms against 0.248 ms at 1,000 lists and 1.377 ms against
+  1.550 ms at 10,000, where reading the 30 MB of centroids is most of it. No reindex.
 - **K-means trains on 250 sample rows a list, in batches.** The sample was at most 100,000 rows, which
   leaves the 10,000 lists of a 100M-row table 10 rows each. It is now 250 rows a list where that is more
   (from 400 lists on: a table of 160,000 rows at the automatic list count), still held 100,000 rows at a
