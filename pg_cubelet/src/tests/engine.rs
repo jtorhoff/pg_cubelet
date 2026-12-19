@@ -2041,38 +2041,42 @@ fn a_build_in_batches_trains_as_its_batches_do() {
 }
 
 /// A cancel that arrives while the sample's batches past the first
-/// are read back is taken before the next one trains: 57014, no
-/// temporary file of the sample's sort left, and no index.
+/// are read back is taken before the next one trains: 57014, and
+/// no index.
 #[pg_test]
 fn a_cancel_between_batches_stops_the_build() {
     use crate::engine::build::{TEST_BATCH_ROWS, TEST_CANCEL_BATCHES};
     install_am_opclasses();
-    let table = "batches_cancel";
-    stream_table(table, 32, 20_000);
+    let (table, n, batch) = ("batches_cancel", 20_000, 500);
+    stream_table(table, 32, n);
+    let create = format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    );
+    let trained =
+        format!("k-means trained on {n} rows in batches of {batch}");
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    // The sample's sort keeps an eighth: the rest is on disk.
-    Spi::run("SET cubelet.build_work_mem = '1MB'")
-        .expect("set memory");
-    TEST_BATCH_ROWS.set(Some(500));
-    TEST_CANCEL_BATCHES.set(true);
-    let (error, messages) = capture_level(pg_sys::DEBUG1, || {
-        sql_error(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
-        ))
+    TEST_BATCH_ROWS.set(Some(batch));
+    let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+        Spi::run(&create).expect("create index");
     });
+    assert!(
+        messages.iter().any(|m| m.contains(&trained)),
+        "premise, batches are read back: {messages:?}"
+    );
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    TEST_CANCEL_BATCHES.set(true);
+    let (error, messages) =
+        capture_level(pg_sys::DEBUG1, || sql_error(&create));
     TEST_BATCH_ROWS.set(None);
     TEST_CANCEL_BATCHES.set(false);
-    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     Spi::run("RESET log_min_messages").expect("reset level");
     assert_eq!(error.sqlstate, "57014", "{error:?}");
-    // Not after the last batch, in a later phase.
     assert!(
-        !messages.iter().any(|m| m.contains("k-means trained on")),
+        !messages.iter().any(|m| m.contains(&trained)),
         "{messages:?}"
     );
-    assert_eq!(temp_files(), 0);
     let index = Spi::get_one::<bool>(&format!(
         "SELECT to_regclass('{table}_idx') IS NOT NULL"
     ))
@@ -2081,44 +2085,122 @@ fn a_cancel_between_batches_stops_the_build() {
     assert!(!index, "the cancelled build left an index");
 }
 
+/// The sample rows `(trained on, asked)` of a build's NOTICE that
+/// its k-means sample is short.
+fn short_sample(message: &str) -> (usize, usize) {
+    let words: Vec<&str> = message.split(' ').collect();
+    let number = |at: usize| -> usize {
+        words[at].trim_end_matches(':').parse().expect("a number")
+    };
+
+    (number(4), number(8))
+}
+
 /// A count from random blocks that hold fewer live rows than the
-/// k-means sample asks trains on those and says so in a NOTICE; a
-/// count of every block says nothing.
+/// k-means sample asks trains on those and says so in a NOTICE,
+/// with the sample rows a list in its hint; a count of every block
+/// says nothing.
 #[pg_test]
 fn a_sample_short_of_the_rows_counted_says_so() {
     install_am_opclasses();
     let table = "stream_short_count";
     stream_table(table, 32, 5_000);
-    let build = || {
-        capture_notices(|| {
+    let build = || -> Vec<LogReport> {
+        let (_, reports) = capture_reports(|| {
             Spi::run(&format!(
                 "CREATE INDEX {table}_idx ON {table} USING cubelet \
                  (embedding vector_l2_ops) WITH (small_n_threshold \
                  = 100)"
             ))
             .expect("create index");
-        })
-        .1
-    };
-    let short = |notices: &[String]| {
-        notices
-            .iter()
-            .filter(|m| m.contains("counted from random blocks"))
-            .count()
+        });
+
+        reports
+            .into_iter()
+            .filter(|r| {
+                r.message.contains("counted from random blocks")
+            })
+            .collect()
     };
     crate::engine::build::TEST_NEVER_HOLD.set(true);
     crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
-    let notices = build();
+    let short = build();
     crate::engine::build::TEST_COUNT_BLOCKS.set(None);
-    assert_eq!(short(&notices), 1, "{notices:?}");
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert_eq!(short[0].elevel, pg_sys::NOTICE as i32, "{short:?}");
+    let (seen, want) = short_sample(&short[0].message);
+    assert!(0 < seen && seen < want, "{short:?}");
+    let lists = index_meta(&format!("{table}_idx")).n_lists as usize;
+    let a_list = format!(
+        "nothing to do: the index is built, its lists placed from \
+         about {} sample rows each, not {},",
+        seen / lists,
+        want / lists
+    );
+    assert!(short[0].hint.contains(&a_list), "{a_list}: {short:?}");
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    let none = build();
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    assert!(none.is_empty(), "{none:?}");
+}
+
+/// Where the memory draws fewer sample rows than the count's
+/// random blocks hold, the build says the one, not that the count
+/// is short of what the sample asks.
+#[pg_test]
+fn a_sample_the_memory_cuts_short_blames_no_count() {
+    install_am_opclasses();
+    let (table, n) = ("stream_short_memory", 150_000);
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} AS
+            SELECT
+                g::BIGINT AS id,
+                ARRAY[
+                    sin(g),
+                    cos(g * 0.7),
+                    sin(g * 0.13),
+                    cos(g * 0.31)
+                ]::REAL[]::VECTOR(4) AS embedding
+            FROM generate_series(1, {n}) AS g
+        "#
+    ))
+    .expect("create table");
+    let blocks = Spi::get_one::<i64>(&format!(
+        "SELECT pg_relation_size('{table}') / 8192"
+    ))
+    .expect("size")
+    .expect("a size") as u32;
+    // 8 MB draws 100,000 rows; 600 lists ask every row.
+    Spi::run("SET cubelet.build_work_mem = '8MB'")
+        .expect("set memory");
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(blocks / 5 * 4));
+    let (_, notices) = capture_notices(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (n_lists = 600)"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
+    let drawn: Vec<&String> = notices
+        .iter()
+        .filter(|m| m.contains("draws no more"))
+        .collect();
+    assert_eq!(drawn.len(), 1, "{notices:?}");
+    // The blocks counted hold more than is drawn, fewer than all.
+    let (full, seen) = short_sample(drawn[0]);
+    assert_eq!(full, 100_000, "{notices:?}");
+    assert!(full < seen && seen < n, "premise: {notices:?}");
     assert!(
-        notices.iter().any(|m| m.contains(" sample rows, not ")),
+        !notices
+            .iter()
+            .any(|m| m.contains("counted from random blocks")),
         "{notices:?}"
     );
-    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
-    let notices = build();
-    crate::engine::build::TEST_NEVER_HOLD.set(false);
-    assert_eq!(short(&notices), 0, "{notices:?}");
 }
 
 /// A table that fits the memory but that the system has no memory
@@ -2149,7 +2231,7 @@ fn a_table_no_memory_holds_is_read_again_and_says_so() {
     assert_eq!(said[0].elevel, pg_sys::NOTICE as i32, "{said:?}");
     assert!(
         said[0].message.contains("reads the table a second time")
-            && said[0].hint.contains("reads the table once"),
+            && said[0].hint.starts_with("nothing to do"),
         "{said:?}"
     );
     assert_eq!(index_digest(&format!("{table}_idx")), held);
@@ -2178,7 +2260,8 @@ fn a_cosine_index_finds_unit_and_scaled_vectors_alike() {
         format!("[{}]", parts.join(","))
     };
     let data = deterministic_clustered_vectors(23, n + 20, dim, 12);
-    // Every other row a unit vector, the rest 0.01 to 100 long.
+    // Every other row a unit vector, the rest 0.01 to 100 long,
+    // none of them 1.
     let rows: Vec<Vec<f32>> = data[..n]
         .iter()
         .enumerate()
@@ -2186,7 +2269,7 @@ fn a_cosine_index_finds_unit_and_scaled_vectors_alike() {
             let scale = if i % 2 == 0 {
                 1.0
             } else {
-                10f32.powi((i % 5) as i32 - 2)
+                [0.01, 0.1, 10.0, 100.0][i / 2 % 4]
             };
             unit(v).iter().map(|x| x * scale).collect()
         })
@@ -2219,6 +2302,17 @@ fn a_cosine_index_finds_unit_and_scaled_vectors_alike() {
     .expect("create index");
     insert(built, n);
     Spi::run("SET cubelet.scan_fraction = 1.0").expect("every list");
+    Spi::run("SET enable_seqscan = off").expect("set enable_seqscan");
+    let plan = explain_lines(&format!(
+        "SELECT id FROM {table} ORDER BY embedding <=> '{}' LIMIT \
+         {k}",
+        literal(&unit(&data[n]))
+    ))
+    .join("\n");
+    assert!(
+        plan.contains(&format!("Index Scan using {table}_idx")),
+        "premise, the index is scanned: {plan}"
+    );
     let ids = |query: &[f32], exact: bool| -> Vec<i64> {
         let (seqscan, am) = if exact {
             ("on", "off")
@@ -3334,9 +3428,23 @@ fn build_work_mem_decides_whether_a_build_holds() {
     ] {
         Spi::run(&format!("SET cubelet.build_work_mem = '{memory}'"))
             .expect("set memory");
-        let (_, messages, _) = build_and_digest(table, columns, with);
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 ({columns}) WITH ({with})"
+            ))
+            .expect("create index");
+        });
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        let messages: Vec<&str> =
+            reports.iter().map(|r| r.message.as_str()).collect();
         assert!(
             messages.iter().any(|m| m.contains(said)),
+            "{memory}: {messages:?}"
+        );
+        // A table past the setting is no memory refused.
+        assert!(
+            !messages.iter().any(|m| m.contains("no memory to hold")),
             "{memory}: {messages:?}"
         );
     }

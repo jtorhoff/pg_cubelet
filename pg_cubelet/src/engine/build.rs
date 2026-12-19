@@ -250,27 +250,34 @@ fn report_fallback(
 }
 
 /// Says that the system refused the memory a held table takes
-/// (within the setting): the build reads the table again, slower
-/// and no other.
+/// (within the setting): the build reads the table again. The
+/// index is the same, the build slower.
 fn report_no_hold_memory() {
     report_fallback(
         "pg_cubelet: the system has no memory to hold the table's \
          rows: the build reads the table a second time"
             .to_string(),
-        "the index is as it would be; a build with the memory free \
-         reads the table once"
+        "nothing to do: the index is the same, only its build \
+         slower. cubelet.build_work_mem holds the table; the \
+         system had no memory free for it"
             .to_string(),
     );
 }
 
 /// Says that the count's random blocks held fewer live rows
-/// (`seen`) than the k-means sample asks (`want`, for `n_lists`
-/// lists): it is of those rows. No setting reads more blocks.
+/// (`seen`) than the k-means sample of the table's `live` rows
+/// asks (`want`, for `n_lists` lists): it is of those rows. No
+/// setting reads more blocks.
 fn report_short_count(
     seen: usize,
     want: usize,
+    live: usize,
     n_lists: u32,
 ) {
+    // A row a list at least: the lists a batch trains.
+    let a_list = |rows: usize, of: usize| {
+        rows / kmeans::batch_lists(of, n_lists)
+    };
     report_fallback(
         format!(
             "pg_cubelet: k-means trains on {seen} sample rows, not \
@@ -278,11 +285,11 @@ fn report_short_count(
              blocks, which hold no more live rows"
         ),
         format!(
-            "the index is built: its lists are placed from about \
-             {} sample rows each, not {}, which can cost a scan \
-             some speed at a given recall",
-            seen / (n_lists as usize).max(1),
-            kmeans::ROWS_PER_LIST
+            "nothing to do: the index is built, its lists placed \
+             from about {} sample rows each, not {}, which can \
+             cost a scan some speed at a given recall",
+            a_list(seen, seen),
+            a_list(want, live)
         ),
     );
 }
@@ -1316,11 +1323,11 @@ fn sample_and_train(
 
         return (None, found);
     }
-    // What the memory draws no more of, it says itself.
+    // A draw the memory cuts short has its own NOTICE.
     let want = kmeans::full_sample(live, n_lists)
         .min(most_sample(ctx.memory));
     if seen < want {
-        report_short_count(seen, want, n_lists);
+        report_short_count(seen, want, live, n_lists);
     }
     let available = if in_batches {
         batch_memory(ctx.memory, full, false)

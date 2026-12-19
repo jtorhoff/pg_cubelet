@@ -288,7 +288,9 @@ Postgres's external sort, which writes runs to temporary files past that. The ex
 of the k-means sample, at least 10 rows a list: about 140 MB for 100M rows at 768 dimensions, 350 MB
 if its rows keep their own values, however small the setting, beside the sample's draw and sort (up
 to three eighths of the setting). A NOTICE, or the worker's WARNING in the server log, names the
-setting that holds it. Give `temp_tablespaces`
+setting that holds it; one also says when the count's random blocks hold fewer live rows than the
+sample asks, or the system refuses the memory to hold a small table (neither needs anything done).
+Give `temp_tablespaces`
 room for about 126 bytes a row at 768 dimensions (21 more with a filter column), and
 `temp_file_limit` too if set. A table past 160,000 rows trains k-means on 250 sample rows a list
 in batches of 100,000, and the rows past the first batch wait in a second sort: at 768 dimensions

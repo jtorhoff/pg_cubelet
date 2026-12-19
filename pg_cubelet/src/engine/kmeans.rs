@@ -550,7 +550,7 @@ pub(crate) fn batch_bytes(
 }
 
 /// The lists a batch of the sample of `live` rows trains.
-fn batch_lists(
+pub(crate) fn batch_lists(
     live: usize,
     n_lists: u32,
 ) -> usize {

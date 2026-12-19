@@ -578,10 +578,11 @@ mod tests {
 
     /// Every count of live lists mod 4, ties, empty lists, and
     /// data far from the origin, where the keys round by more than
-    /// the distances differ.
+    /// the distances differ. By the metric's partition: an inner
+    /// product's lists are L2's.
     #[test]
     fn nearest_is_the_one_by_one_nearest() {
-        for metric in [Metric::L2, Metric::Cosine] {
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for dim in [3, 40, 157] {
                 for offset in [0.0, 30.0, 1000.0] {
                     for n in [1, 2, 3, 4, 5, 8, 13, 66] {
@@ -600,7 +601,10 @@ mod tests {
                                 assert_eq!(
                                     directory.nearest(metric, &v),
                                     nearest_one_by_one(
-                                        &centroids, empty, metric, &v
+                                        &centroids,
+                                        empty,
+                                        metric.partition(),
+                                        &v
                                     ),
                                     "{metric:?}, {dim}-d about \
                                      {offset}, {n} lists, at {at} \
@@ -641,14 +645,17 @@ mod tests {
             [1e-30; 4],
             [1e-21, 0.0, -2e-21, 1e-22],
         ];
-        for metric in [Metric::L2, Metric::Cosine] {
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for empty in [&[][..], &[1], &[3, 4], &[0, 1, 2, 3, 4]] {
                 let directory = directory(&centroids, empty);
                 for v in &vectors {
                     assert_eq!(
                         directory.nearest(metric, v),
                         nearest_one_by_one(
-                            &centroids, empty, metric, v
+                            &centroids,
+                            empty,
+                            metric.partition(),
+                            v
                         ),
                         "{metric:?}, empty {empty:?}, {v:?}"
                     );
