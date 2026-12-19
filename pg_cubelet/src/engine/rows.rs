@@ -319,7 +319,7 @@ enum Values {
     FP32(Vec<FP32>),
     FP16(Vec<FP16>),
     /// `scales[row]` is what the row's codes are read times: the
-    /// inverse of what they were encoded times ([`e3m4_scale`]).
+    /// inverse of what they were encoded times ([`E3M4::scale`]).
     FP8E3M4 {
         codes: Vec<E3M4>,
         scales: Vec<f32>,
@@ -448,7 +448,7 @@ impl Sample {
                 );
             }
             Values::FP8E3M4 { codes, scales } => {
-                out.extend(codes[at].iter().map(|c| c.0));
+                out.extend(codes[at].iter().map(|c| c.to_bits()));
                 out.extend(scales[i].to_le_bytes());
             }
         }

@@ -15,12 +15,12 @@
 use std::sync::OnceLock;
 
 /// A component's bits as an 8-bit float of `E` exponent and `M`
-/// mantissa bits (they do not compile unless 7 together, `E` at
-/// least 2 and `M` 1). A newtype: its `u8` is bits, not a number.
-/// `Default` is +0.
+/// mantissa bits: 7 together, `E` at least 2 and `M` 1, or nothing
+/// that makes, converts or checks one compiles ([`FP8::VALID`]). A
+/// newtype: its `u8` is bits, not a number. `Default` is +0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
-pub(crate) struct FP8<const E: i32, const M: i32>(pub(crate) u8);
+pub(crate) struct FP8<const E: i32, const M: i32>(u8);
 
 /// 3 exponent bits biased by 3 and 4 mantissa bits.
 pub(crate) type E3M4 = FP8<3, 4>;
@@ -42,12 +42,23 @@ pub(crate) const FP8_CPU_BUILT: bool = cpu::BUILT;
 pub(crate) const FP8_CPU_NEEDS: &[&str] = &["avx2"];
 
 impl<const E: i32, const M: i32> FP8<E, M> {
-    /// The exponent's bias: 3 for E3M4. Every other constant
-    /// derives from it, so none compiles for a format that is none.
+    /// That `E` and `M` are a format: what reads this does not
+    /// compile for a pair that is none.
+    const VALID: () = assert!(E >= 2 && M >= 1 && E + M == 7);
+
+    /// The exponent's bias: 3 for E3M4. It reads [`Self::VALID`],
+    /// as every conversion reads it, or what derives from it.
     const BIAS: u32 = {
-        assert!(E >= 2 && M >= 1 && E + M == 7);
+        let () = Self::VALID;
 
         (1u32 << (E - 1)) - 1
+    };
+
+    /// The format's place in [`SERVES`].
+    const SLOT: usize = {
+        let () = Self::VALID;
+
+        E as usize
     };
 
     /// The exponent's bits, shifted down, and the mantissa's.
@@ -77,7 +88,13 @@ impl<const E: i32, const M: i32> FP8<E, M> {
     );
 
     pub(crate) const fn from_bits(bits: u8) -> Self {
-        FP8(bits)
+        let () = Self::VALID;
+
+        Self(bits)
+    }
+
+    pub(crate) const fn to_bits(self) -> u8 {
+        self.0
     }
 
     /// `held`'s bits, for as long as `held`.
@@ -153,7 +170,7 @@ impl<const E: i32, const M: i32> FP8<E, M> {
         };
 
         for (x, &b) in out[done..].iter_mut().zip(&bytes[done..]) {
-            *x = FP8::<E, M>(b).to_f32() * by;
+            *x = Self(b).to_f32() * by;
         }
     }
 
@@ -198,7 +215,7 @@ impl<const E: i32, const M: i32> FP8<E, M> {
     /// runs it); then the latter's answer. It never runs the check
     /// itself.
     pub(crate) fn cpu_checked() -> Option<Option<&'static str>> {
-        SERVES[E as usize]
+        SERVES[Self::SLOT]
             .get()
             .map(|&serves| cpu::path().filter(|_| !serves))
     }
@@ -207,7 +224,7 @@ impl<const E: i32, const M: i32> FP8<E, M> {
     /// process: the CPU has it and it gave the scalar code's values
     /// on every code, and back.
     fn cpu_serves() -> bool {
-        *SERVES[E as usize].get_or_init(|| {
+        *SERVES[Self::SLOT].get_or_init(|| {
             cpu::path().is_some() && Self::cpu_agrees_with_scalar()
         })
     }
@@ -218,7 +235,7 @@ impl<const E: i32, const M: i32> FP8<E, M> {
     /// overflow, an infinity and a NaN.
     fn check_values() -> Vec<f32> {
         // The least code's value: 2^-6 for E3M4.
-        let least = FP8::<E, M>(1).to_f32();
+        let least = Self(1).to_f32();
         let mut xs = vec![
             0.0,
             least / 4.0,
@@ -231,8 +248,8 @@ impl<const E: i32, const M: i32> FP8<E, M> {
             f32::NAN,
         ];
         for b in 0..NAN - 1 {
-            let x = FP8::<E, M>(b).to_f32();
-            let next = FP8::<E, M>(b + 1).to_f32();
+            let x = Self(b).to_f32();
+            let next = Self(b + 1).to_f32();
             let tie = (x + next) / 2.0;
             let bits = tie.to_bits();
             xs.extend([
@@ -274,7 +291,7 @@ impl<const E: i32, const M: i32> FP8<E, M> {
             8 * from == codes.len()
                 && 8 * to == xs.len()
                 && codes.iter().zip(&read).all(|(&b, x)| {
-                    let want = FP8::<E, M>(b).to_f32() * by;
+                    let want = Self(b).to_f32() * by;
                     x.to_bits() == want.to_bits()
                         || (x.is_nan() && want.is_nan())
                 })
@@ -317,7 +334,7 @@ impl<const E: i32, const M: i32> FP8<E, M> {
     /// unsigned.
     pub(crate) fn from_f32(x: f32) -> Self {
         if x.is_nan() {
-            return FP8(NAN);
+            return Self(NAN);
         }
         let sign = ((x.to_bits() >> 24) & 0x80) as u8;
         let a = x.abs().min(Self::MAX);
@@ -330,7 +347,7 @@ impl<const E: i32, const M: i32> FP8<E, M> {
         let unit = f32::from_bits((Self::UNIT - exp) << 23);
         let steps = (a * unit).round_ties_even() as u32;
 
-        FP8(sign | (((exp - Self::FLOOR) << M) + steps) as u8)
+        Self(sign | (((exp - Self::FLOOR) << M) + steps) as u8)
     }
 }
 
@@ -810,7 +827,7 @@ mod tests {
             // the largest: 2^-10 to 2^7 for E3M4.
             let bias = bias::<E>() as u32;
             let (low, span) = (124 - bias - M as u32, 2 * bias + 12);
-            for _ in 0..1 << 14 {
+            for _ in 0..1 << 16 {
                 let bits = next();
                 let exp = low + (bits >> 23) % span;
                 xs.push(f32::from_bits(

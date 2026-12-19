@@ -93,7 +93,7 @@ fn check_decode(
     for by in [1.0f32, 0.25] {
         decode(&codes, by, &mut out);
         for (c, &got) in codes.iter().zip(&out) {
-            let b = c.0;
+            let b = c.to_bits();
             let same = match oracle(b) {
                 None => got.is_nan(),
                 Some(want) => {
@@ -129,7 +129,7 @@ fn check_encode(
     encode(&xs, 1.0, &mut out);
 
     for (&x, got) in xs.iter().zip(&out) {
-        let (got, want) = (got.0, nearest(x));
+        let (got, want) = (got.to_bits(), nearest(x));
         assert_eq!(got, want, "{name}: {x:e} gave {got:#04x}");
     }
 }
