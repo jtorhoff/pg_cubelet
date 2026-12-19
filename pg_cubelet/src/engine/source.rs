@@ -255,7 +255,7 @@ fn first_batch(
 /// The batch that `rows` settle, empty: the first `fit.most()` of
 /// `places` rows as FP8E3M4 if that rounds `rows`, added to
 /// `rounding`, little against their spread; else the first
-/// `fit.own` of them as the column's own values.
+/// `fit.own()` of them as the column's own values.
 fn settle(
     fit: Fit,
     rows: &[(usize, Vec<f32>)],
@@ -268,7 +268,7 @@ fn settle(
     let held = if rounding.within_spread() {
         Held::FP8E3M4
     } else {
-        fit.native
+        fit.native()
     };
 
     first_batch(fit, held, dim, places)
@@ -308,7 +308,7 @@ impl Sampler {
     /// `p` is the live row at ordinal `places[p]`. The first rows
     /// offered settle whether the sample is held as FP8E3M4, a
     /// batch of `fit.most()` rows, or as the column's own values,
-    /// one of `fit.own` (any of the draw's first places are as
+    /// one of `fit.own()` (any of the draw's first places are as
     /// random). They are the table's first, not any rows: the whole
     /// sample is weighed once filled ([`finish`]). The first batch
     /// is kept, the places past it spilled ([`offer`]).
@@ -348,7 +348,7 @@ impl Sampler {
             found: Vec::new(),
         };
 
-        if fit.e3m4.is_some() {
+        if fit.rounds() {
             sampler
         } else {
             sampler.unprobed()
@@ -363,7 +363,7 @@ impl Sampler {
             assert!(rows.is_empty(), "pg_cubelet: rows probed");
             self.sample = Filling::Settled(first_batch(
                 self.fit,
-                self.fit.native,
+                self.fit.native(),
                 self.dim,
                 self.places.len(),
             ));
@@ -569,11 +569,7 @@ mod tests {
         held: Held,
         rows: usize,
     ) -> Fit {
-        Fit {
-            native: held,
-            own: rows,
-            e3m4: None,
-        }
+        Fit::new(held, rows, None)
     }
 
     #[test]
@@ -642,11 +638,7 @@ mod tests {
         a: fn(usize) -> Vec<f32>,
         b: fn(usize) -> Vec<f32>,
     ) -> (Sample, usize, Vec<(usize, Vec<f32>)>) {
-        let fit = Fit {
-            native: held,
-            own,
-            e3m4: Some(e3m4),
-        };
+        let fit = Fit::new(held, own, Some(e3m4));
         // Place `p` is ordinal `rows - 1 - p`.
         let places = (0..rows).rev().collect();
         let mut s = Sampler::new(places, Vec::new(), fit, 2);

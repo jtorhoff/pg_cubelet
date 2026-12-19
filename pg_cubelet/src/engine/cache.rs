@@ -167,16 +167,17 @@ impl Directory {
     }
 
     /// The entry with a non-empty list nearest to `vector` by
-    /// [`exact_distance`] (ties to the lower entry; one at a NaN
-    /// distance only if every one is), found fast; `None` if every
-    /// list is empty. `metric` is a partition metric. Keys come
-    /// four centroids at a time ([`distance::dot_four`]): `|c|^2 -
-    /// 2 x.c` for L2 and `-x.c / |c|` for cosine, the distance's
-    /// order for one vector. A key's rounding grows with `|c|^2`,
-    /// not with the distance, so a key is only a filter, as in
-    /// k-means' assignment: every entry whose key, less twice its
-    /// error bound, is within the best key plus twice its own, and
-    /// any non-finite one, is ranked by the exact distance. Usually
+    /// [`exact_distance`] under `metric`'s [`Metric::partition`]
+    /// (ties to the lower entry; one at a NaN distance only if
+    /// every one is), found fast; `None` if every list is empty.
+    /// Keys come four centroids at a time
+    /// ([`distance::dot_four`]): `|c|^2 - 2 x.c` for L2 and
+    /// `-x.c / |c|` for cosine, the distance's order for one
+    /// vector. A key's rounding grows with `|c|^2`, not with the
+    /// distance, so a key is only a filter, as in k-means'
+    /// assignment: every entry whose key, less twice its error
+    /// bound, is within the best key plus twice its own, and any
+    /// non-finite one, is ranked by the exact distance. Usually
     /// that is one entry. The bounds assume no underflow: a cosine
     /// key of a norm below [`TINY_NORM`] filters nothing, and an L2
     /// bound has a floor above any sum of subnormal terms.
@@ -185,7 +186,7 @@ impl Directory {
         metric: Metric,
         vector: &[f32],
     ) -> Option<usize> {
-        debug_assert!(metric == metric.partition());
+        let metric = metric.partition();
         let live: Vec<usize> = (0..self.n_entries())
             .filter(|&i| self.list_head(i) != INVALID_BLOCK)
             .collect();

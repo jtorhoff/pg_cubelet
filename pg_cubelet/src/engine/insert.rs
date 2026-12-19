@@ -87,7 +87,7 @@ fn nearest_list(
     vector: &[f32],
 ) -> Option<(usize, pg_sys::BlockNumber)> {
     directory
-        .nearest(metric.partition(), vector)
+        .nearest(metric, vector)
         .map(|i| (i, directory.list_head(i)))
 }
 

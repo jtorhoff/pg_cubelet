@@ -1929,6 +1929,356 @@ fn a_sample_in_batches_recalls_as_one_batch_does() {
     );
 }
 
+/// A build whose sample is in several batches leaves the centroids
+/// that `KMeans::train_batches` gives the table's rows in the
+/// sample's order, a batch at a time: each batch is read back from
+/// the sort as it was drawn, and reaches the centroids. A `vector`
+/// by L2 and by cosine, and a `halfvec`'s own values.
+#[pg_test]
+fn a_build_in_batches_trains_as_its_batches_do() {
+    use crate::engine::{
+        build::{TEST_BATCH_ROWS, TEST_OWN_SAMPLE},
+        kmeans::{
+            KMeans, MAX_ITERATIONS, default_n_lists, draw_sample,
+        },
+        metric::Metric,
+    };
+    install_am_opclasses();
+    let (table, n, dim, batch, seed) =
+        ("batches_oracle", 6_000, 32, 500, 5);
+    stream_table("batches_source", dim, n);
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} AS
+            SELECT
+                id,
+                embedding,
+                embedding::HALFVEC({dim}) AS h
+            FROM batches_source
+            ORDER BY
+                id
+        "#
+    ))
+    .expect("create table");
+    let rows_of = |column: &str| -> Vec<Vec<f32>> {
+        Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT {column}::REAL[] AS v FROM {table} \
+                         ORDER BY ctid"
+                    ),
+                    None,
+                    &[],
+                )
+                .expect("rows")
+                .map(|row| {
+                    row.get_by_name::<Vec<f32>, _>("v")
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect()
+        })
+    };
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    for (column, ops, metric) in [
+        ("embedding", "vector_l2_ops", Metric::L2),
+        ("embedding", "vector_cosine_ops", Metric::Cosine),
+        ("h", "halfvec_l2_ops", Metric::L2),
+    ] {
+        let rows = rows_of(column);
+        assert_eq!(rows.len(), n, "{column}");
+        TEST_BATCH_ROWS.set(Some(batch));
+        TEST_OWN_SAMPLE.set(true);
+        let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 ({column} {ops}) WITH (seed = {seed})"
+            ))
+            .expect("create index");
+        });
+        TEST_BATCH_ROWS.set(None);
+        TEST_OWN_SAMPLE.set(false);
+        let said =
+            format!("trained on {n} rows in batches of {batch}");
+        assert!(
+            messages.iter().any(|m| m.contains(&said)),
+            "premise, {column} {ops}: {messages:?}"
+        );
+        let built = rq_decode(&format!("{table}_idx"), false);
+        let (places, rng) = draw_sample(n, n, seed);
+        let mut batches = places.chunks(batch).map(|places| {
+            places
+                .iter()
+                .map(|&place| rows[place].as_slice())
+                .collect::<Vec<&[f32]>>()
+        });
+        let mut first = batches.next().expect("a batch");
+        let trained = KMeans::train_batches(
+            &mut first,
+            dim,
+            default_n_lists(n),
+            metric,
+            rng,
+            1,
+            MAX_ITERATIONS,
+            |batch| match batches.next() {
+                Some(next) => {
+                    *batch = next;
+                    true
+                }
+                None => false,
+            },
+        );
+        assert_eq!(
+            built.centroids, trained.centroids,
+            "{column} {ops}"
+        );
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+    Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// A cancel that arrives while the sample's batches past the first
+/// are read back is taken before the next one trains: 57014, no
+/// temporary file of the sample's sort left, and no index.
+#[pg_test]
+fn a_cancel_between_batches_stops_the_build() {
+    use crate::engine::build::{TEST_BATCH_ROWS, TEST_CANCEL_BATCHES};
+    install_am_opclasses();
+    let table = "batches_cancel";
+    stream_table(table, 32, 20_000);
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    // The sample's sort keeps an eighth: the rest is on disk.
+    Spi::run("SET cubelet.build_work_mem = '1MB'")
+        .expect("set memory");
+    TEST_BATCH_ROWS.set(Some(500));
+    TEST_CANCEL_BATCHES.set(true);
+    let (error, messages) = capture_level(pg_sys::DEBUG1, || {
+        sql_error(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+        ))
+    });
+    TEST_BATCH_ROWS.set(None);
+    TEST_CANCEL_BATCHES.set(false);
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
+    Spi::run("RESET log_min_messages").expect("reset level");
+    assert_eq!(error.sqlstate, "57014", "{error:?}");
+    // Not after the last batch, in a later phase.
+    assert!(
+        !messages.iter().any(|m| m.contains("k-means trained on")),
+        "{messages:?}"
+    );
+    assert_eq!(temp_files(), 0);
+    let index = Spi::get_one::<bool>(&format!(
+        "SELECT to_regclass('{table}_idx') IS NOT NULL"
+    ))
+    .expect("to_regclass")
+    .expect("a bool");
+    assert!(!index, "the cancelled build left an index");
+}
+
+/// A count from random blocks that hold fewer live rows than the
+/// k-means sample asks trains on those and says so in a NOTICE; a
+/// count of every block says nothing.
+#[pg_test]
+fn a_sample_short_of_the_rows_counted_says_so() {
+    install_am_opclasses();
+    let table = "stream_short_count";
+    stream_table(table, 32, 5_000);
+    let build = || {
+        capture_notices(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold \
+                 = 100)"
+            ))
+            .expect("create index");
+        })
+        .1
+    };
+    let short = |notices: &[String]| {
+        notices
+            .iter()
+            .filter(|m| m.contains("counted from random blocks"))
+            .count()
+    };
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
+    let notices = build();
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    assert_eq!(short(&notices), 1, "{notices:?}");
+    assert!(
+        notices.iter().any(|m| m.contains(" sample rows, not ")),
+        "{notices:?}"
+    );
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    let notices = build();
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    assert_eq!(short(&notices), 0, "{notices:?}");
+}
+
+/// A table that fits the memory but that the system has no memory
+/// to hold is read a second time, with a NOTICE, and builds the
+/// pages a held one does.
+#[pg_test]
+fn a_table_no_memory_holds_is_read_again_and_says_so() {
+    install_am_opclasses();
+    let table = "stream_no_memory";
+    stream_table(table, 32, 3_000);
+    let with = "small_n_threshold = 100, seed = 4";
+    let columns = "embedding vector_l2_ops";
+    let (held, _, _) = build_and_digest(table, columns, with);
+    crate::engine::build::TEST_NO_HOLD_MEMORY.set(true);
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             ({columns}) WITH ({with})"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_NO_HOLD_MEMORY.set(false);
+    let said: Vec<&LogReport> = reports
+        .iter()
+        .filter(|r| r.message.contains("no memory to hold"))
+        .collect();
+    assert_eq!(said.len(), 1, "{reports:?}");
+    assert_eq!(said[0].elevel, pg_sys::NOTICE as i32, "{said:?}");
+    assert!(
+        said[0].message.contains("reads the table a second time")
+            && said[0].hint.contains("reads the table once"),
+        "{said:?}"
+    );
+    assert_eq!(index_digest(&format!("{table}_idx")), held);
+}
+
+/// A cosine index finds unit rows and rows of other lengths alike,
+/// built or inserted, for a unit query and for the same query at
+/// another length: the rows the exact scan gives.
+#[pg_test]
+fn a_cosine_index_finds_unit_and_scaled_vectors_alike() {
+    install_am_opclasses();
+    let (table, n, built, dim, k) =
+        ("cosine_units", 3_000, 2_500, 32, 10);
+    let unit = |v: &[f32]| -> Vec<f32> {
+        let norm = v
+            .iter()
+            .map(|x| f64::from(*x).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        v.iter().map(|x| (f64::from(*x) / norm) as f32).collect()
+    };
+    // Every digit: `vector_literal`'s six would leave no unit vector.
+    let literal = |v: &[f32]| {
+        let parts: Vec<String> =
+            v.iter().map(|x| x.to_string()).collect();
+        format!("[{}]", parts.join(","))
+    };
+    let data = deterministic_clustered_vectors(23, n + 20, dim, 12);
+    // Every other row a unit vector, the rest 0.01 to 100 long.
+    let rows: Vec<Vec<f32>> = data[..n]
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let scale = if i % 2 == 0 {
+                1.0
+            } else {
+                10f32.powi((i % 5) as i32 - 2)
+            };
+            unit(v).iter().map(|x| x * scale).collect()
+        })
+        .collect();
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim})
+            )
+        "#
+    ))
+    .expect("create table");
+    let insert = |from: usize, to: usize| {
+        let values: Vec<String> = (from..to)
+            .map(|i| format!("({}, '{}')", i + 1, literal(&rows[i])))
+            .collect();
+        Spi::run(&format!(
+            "INSERT INTO {table} (id, embedding) VALUES {}",
+            values.join(",")
+        ))
+        .expect("insert");
+    };
+    insert(0, built);
+    Spi::run(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_cosine_ops) WITH (small_n_threshold = \
+         100, seed = 9)"
+    ))
+    .expect("create index");
+    insert(built, n);
+    Spi::run("SET cubelet.scan_fraction = 1.0").expect("every list");
+    let ids = |query: &[f32], exact: bool| -> Vec<i64> {
+        let (seqscan, am) = if exact {
+            ("on", "off")
+        } else {
+            ("off", "on")
+        };
+        Spi::run(&format!("SET enable_seqscan = {seqscan}"))
+            .expect("set enable_seqscan");
+        Spi::run(&format!("SET cubelet.am_enabled = {am}"))
+            .expect("set am_enabled");
+        let mut ids: Vec<i64> = Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT id FROM {table} ORDER BY embedding \
+                         <=> '{}' LIMIT {k}",
+                        literal(query)
+                    ),
+                    None,
+                    &[],
+                )
+                .expect("nearest")
+                .map(|row| {
+                    row.get_by_name::<i64, _>("id").unwrap().unwrap()
+                })
+                .collect()
+        });
+        ids.sort_unstable();
+
+        ids
+    };
+    let (mut hits, mut scaled_rows, mut inserted) = (0, 0, 0);
+    for query in &data[n..] {
+        let query = unit(query);
+        let longer: Vec<f32> =
+            query.iter().map(|x| x * 37.5).collect();
+        let truth = ids(&query, true);
+        let found = ids(&query, false);
+        assert_eq!(found, ids(&longer, false), "a query's length");
+        hits += found.iter().filter(|id| truth.contains(id)).count();
+        scaled_rows +=
+            found.iter().filter(|&&id| id % 2 == 0).count();
+        inserted +=
+            found.iter().filter(|&&id| id > built as i64).count();
+    }
+    Spi::run("RESET cubelet.scan_fraction").expect("reset");
+    Spi::run("RESET enable_seqscan").expect("reset");
+    Spi::run("RESET cubelet.am_enabled").expect("reset");
+    assert!(
+        hits >= 19 * k,
+        "{hits} of {} exact neighbours found",
+        20 * k
+    );
+    assert!(
+        scaled_rows > 0 && inserted > 0,
+        "premise: {scaled_rows} scaled and {inserted} inserted \
+         rows among the neighbours"
+    );
+}
+
 /// A concurrent build's table that lost the rows of the sample's
 /// first batch since the count trains on the next batch: the index
 /// is clustered on the rows left.
@@ -2995,9 +3345,9 @@ fn build_work_mem_decides_whether_a_build_holds() {
 }
 
 /// `cubelet.build_work_mem` is 256 MB unless set, takes a unit and
-/// any size an integer setting does (past the 4 GB it once stopped
-/// at), and refuses less than its minimum: 64 MB, and 64 kB in
-/// this build (`gucs::MIN_BUILD_WORK_MEM`).
+/// any size an integer setting does, and refuses less than its
+/// minimum: 64 MB, and 64 kB in this build
+/// (`gucs::MIN_BUILD_WORK_MEM`).
 #[pg_test]
 fn build_work_mem_is_256_mb_and_has_only_a_minimum() {
     let show = || {
@@ -3314,24 +3664,17 @@ fn sample_rows_are_read_back_by_place() {
     };
     for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
         let mut one = Sample::zeroed(held, dim as usize, 1);
-        let bytes = |one: &mut Sample, place: u32| {
-            let mut out = Vec::new();
-            one.set(0, &row(place));
-            one.write_row(0, &mut out);
-
-            out
-        };
+        let mut back = Sample::zeroed(held, dim as usize, 1);
+        let mut read = vec![0.0; dim as usize];
+        let mut put = read.clone();
         for memory in [64u64 << 10, 64 << 20] {
             let mut rows =
                 SampleRows::new(held, dim as usize, memory);
-            assert_eq!(rows.held(), held);
             // No stretch of places in order.
             for i in 0..n {
                 let place = i * 2_003 % n;
-                rows.put(place, |out| {
-                    one.set(0, &row(place));
-                    one.write_row(0, out);
-                });
+                one.set(0, &row(place));
+                rows.put(place, &one);
             }
             rows.finish();
             assert_eq!(
@@ -3340,29 +3683,24 @@ fn sample_rows_are_read_back_by_place() {
                 "{held:?}"
             );
             for place in 0..n {
-                let want = bytes(&mut one, place);
+                one.set(0, &row(place));
+                assert!(
+                    rows.next_into(&mut back, 0),
+                    "{held:?}, place {place}"
+                );
                 assert_eq!(
-                    rows.next(),
-                    Some(want.as_slice()),
+                    back.row(0, &mut read),
+                    one.row(0, &mut put),
                     "{held:?}, place {place}"
                 );
             }
-            assert_eq!(rows.next(), None);
-            let mut back = Sample::zeroed(held, dim as usize, 1);
-            back.read_row(0, &bytes(&mut one, 7));
-            let mut read = vec![0.0; dim as usize];
-            let mut put = read.clone();
-            assert_eq!(
-                back.row(0, &mut read),
-                one.row(0, &mut put),
-                "{held:?}"
-            );
+            assert!(!rows.next_into(&mut back, 0));
             drop(rows);
             assert_eq!(temp_files(), 0);
         }
         let mut none = SampleRows::new(held, dim as usize, 64 << 10);
         none.finish();
-        assert_eq!(none.next(), None);
+        assert!(!none.next_into(&mut back, 0));
     }
 }
 
@@ -3370,12 +3708,16 @@ fn sample_rows_are_read_back_by_place() {
 /// records' does.
 #[pg_test]
 fn the_sample_rows_sort_stops_at_temp_file_limit() {
-    use crate::engine::{rows::Held, sorter::SampleRows};
+    use crate::engine::{
+        rows::{Held, Sample},
+        sorter::SampleRows,
+    };
     Spi::run("SET temp_file_limit = '100kB'").expect("set limit");
     let error = error_of(|| {
+        let one = Sample::zeroed(Held::FP32, 32, 1);
         let mut rows = SampleRows::new(Held::FP32, 32, 64 << 10);
         for place in 0..20_000u32 {
-            rows.put(place, |out| out.extend([0u8; 128]));
+            rows.put(place, &one);
         }
         rows.finish();
     });

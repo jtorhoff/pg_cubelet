@@ -507,12 +507,12 @@ pub(crate) const ROWS_PER_LIST: usize = 250;
 /// The full sample of `live` rows in `n_lists` lists: a batch
 /// ([`MAX_BATCH_ROWS`]) or [`ROWS_PER_LIST`] a list, whichever is
 /// more, or every row. The lists are those the first batch trains
-/// ([`clamp_n_lists`]): at most a row of it each.
+/// ([`batch_lists`]): at most a row of it each.
 pub(crate) fn full_sample(
     live: usize,
     n_lists: u32,
 ) -> usize {
-    let lists = (n_lists as usize).clamp(1, MAX_BATCH_ROWS);
+    let lists = batch_lists(live, n_lists);
 
     live.min(MAX_BATCH_ROWS.max(ROWS_PER_LIST.saturating_mul(lists)))
 }
@@ -554,7 +554,7 @@ fn batch_lists(
     live: usize,
     n_lists: u32,
 ) -> usize {
-    (n_lists as usize).clamp(1, live.clamp(1, MAX_BATCH_ROWS))
+    clamp_n_lists(n_lists, live.clamp(1, MAX_BATCH_ROWS))
 }
 
 /// Rows of a batch of the sample of `live` rows within `memory`

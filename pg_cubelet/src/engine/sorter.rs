@@ -13,7 +13,7 @@ use pgrx::{
 };
 
 use super::pages::ListRecord;
-use super::rows::Held;
+use super::rows::{Held, Sample};
 
 /// A `tuplesort` datum sort, ended on drop: datums are put, then
 /// sorted once, then read.
@@ -330,6 +330,8 @@ pub(crate) struct SampleRows {
     buf: Vec<u32>,
     /// The datum's bytes, header included.
     len: usize,
+    /// The place last read.
+    last: Option<u32>,
 }
 
 /// A row's place, the sort's key.
@@ -353,13 +355,8 @@ impl SampleRows {
             ),
             buf: vec![0; len.div_ceil(4)],
             len,
+            last: None,
         }
-    }
-
-    /// How the rows are held: a reader's batch must hold its
-    /// rows so too, which their length alone does not tell.
-    pub(crate) fn held(&self) -> Held {
-        self.held
     }
 
     /// Bytes of a row.
@@ -367,15 +364,21 @@ impl SampleRows {
         self.len - HEADER - PLACE_BYTES
     }
 
-    /// Puts the row at `place` in: `write` appends its bytes.
+    /// Puts the row at `place` in: the one row of `row`, held as
+    /// the rows are, which their length alone does not tell.
     pub(crate) fn put(
         &mut self,
         place: u32,
-        write: impl FnOnce(&mut Vec<u8>),
+        row: &Sample,
     ) {
+        assert_eq!(
+            row.held(),
+            self.held,
+            "pg_cubelet: a spilled row's form"
+        );
         // Big-endian: bytea's `<` is byte order.
         let mut datum = place.to_be_bytes().to_vec();
-        write(&mut datum);
+        row.write_row(0, &mut datum);
         assert_eq!(
             datum.len(),
             self.len - HEADER,
@@ -406,21 +409,42 @@ impl SampleRows {
         self.sort.finish();
     }
 
-    /// The next row's bytes, in place order, borrowing the sort's
-    /// memory until the next call.
-    pub(crate) fn next(&mut self) -> Option<&[u8]> {
-        let datum = self.sort.next()?;
+    /// Reads the next row, in place order, into `batch`'s row
+    /// `at`; `false` after the last. `batch` holds its rows as
+    /// these are held.
+    pub(crate) fn next_into(
+        &mut self,
+        batch: &mut Sample,
+        at: usize,
+    ) -> bool {
+        assert_eq!(
+            batch.held(),
+            self.held,
+            "pg_cubelet: a spilled row's form"
+        );
+        let Some(datum) = self.sort.next() else {
+            return false;
+        };
         // SAFETY: a datum `put` made: a 4-byte header, the place,
         // then the row's bytes, alive until the next call, which
         // `&mut self` orders after this borrow.
         let bytes = unsafe {
             std::slice::from_raw_parts(
-                datum.cast_mut_ptr::<u8>().add(HEADER + PLACE_BYTES),
-                self.row_bytes(),
+                datum.cast_mut_ptr::<u8>().add(HEADER),
+                PLACE_BYTES + self.row_bytes(),
             )
         };
+        let (place, row) = bytes.split_at(PLACE_BYTES);
+        let place = u32::from_be_bytes(place.try_into().unwrap());
+        // internal: a place is put once, and the sort orders them.
+        assert!(
+            self.last.is_none_or(|last| last < place),
+            "pg_cubelet: sample row {place} read out of place"
+        );
+        self.last = Some(place);
+        batch.read_row(at, row);
 
-        Some(bytes)
+        true
     }
 }
 

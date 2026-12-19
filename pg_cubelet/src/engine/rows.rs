@@ -111,13 +111,13 @@ impl Held {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fit {
     /// How the column's own values are held.
-    pub(crate) native: Held,
+    native: Held,
     /// Rows that fit so.
-    pub(crate) own: usize,
+    own: usize,
     /// Rows that fit as E3M4, as many or more; `None` where an E3M4
     /// row is no smaller (a `vector` of 1 dimension, a `halfvec` of
     /// 4 or fewer): never held so.
-    pub(crate) e3m4: Option<usize>,
+    e3m4: Option<usize>,
 }
 
 impl Fit {
@@ -146,6 +146,70 @@ impl Fit {
             native,
             own: rows(native),
             e3m4: smaller.then(|| rows(Held::FP8E3M4)),
+        }
+    }
+
+    /// TEST-ONLY: of `own` rows as `native` and `e3m4` as E3M4.
+    #[cfg(test)]
+    pub(crate) fn new(
+        native: Held,
+        own: usize,
+        e3m4: Option<usize>,
+    ) -> Fit {
+        assert!(e3m4.is_none_or(|rows| rows >= own));
+
+        Fit { native, own, e3m4 }
+    }
+
+    /// How the column's own values are held.
+    pub(crate) fn native(self) -> Held {
+        self.native
+    }
+
+    /// Rows of a batch held as the column's own values.
+    pub(crate) fn own(self) -> usize {
+        self.own
+    }
+
+    /// Whether a batch may be held as E3M4.
+    pub(crate) fn rounds(self) -> bool {
+        self.e3m4.is_some()
+    }
+
+    /// Whether a batch held as E3M4 holds `rows` rows.
+    pub(crate) fn holds_as_e3m4(
+        self,
+        rows: usize,
+    ) -> bool {
+        self.e3m4.is_some_and(|fits| rows <= fits)
+    }
+
+    /// With the E3M4 rows of `more`, a fit of the same rows in no
+    /// less memory: as many or more.
+    pub(crate) fn with_e3m4_of(
+        self,
+        more: Fit,
+    ) -> Fit {
+        assert!(
+            more.e3m4 >= self.e3m4,
+            "pg_cubelet: a fit of less memory"
+        );
+
+        Fit {
+            e3m4: more.e3m4,
+            ..self
+        }
+    }
+
+    /// With at most `rows` rows a batch, either way.
+    pub(crate) fn capped(
+        self,
+        rows: usize,
+    ) -> Fit {
+        Fit {
+            own: self.own.min(rows),
+            e3m4: self.e3m4.map(|fits| fits.min(rows)),
+            ..self
         }
     }
 
