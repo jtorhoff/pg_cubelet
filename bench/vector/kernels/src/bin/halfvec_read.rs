@@ -413,13 +413,13 @@ fn main() {
     let mut out = vec![0f32; dim];
 
     println!(
-        "## `halfvec` components to `f32`, {dim}-d: ns per row \
+        "## A `halfvec` row's FP16s to `f32`s, {dim}-d: ns per row \
          (median of {trials} trials)\n"
     );
     println!(
         "CPU: {}. Every path matched the binary16 definition on all \
          65,536 patterns. `L1`: one row again and again; `stream`: \
-         {ROWS} rows ({:.1} MB of fp16s) per pass. `per 1M rows`: \
+         {ROWS} rows ({:.1} MB of FP16s) per pass. `per 1M rows`: \
          the stream figure for a million-row build scan.\n",
         cpu_model(),
         (ROWS * dim * 2) as f64 / 1e6
@@ -462,12 +462,12 @@ fn main() {
         .collect();
     let mut held = vec![FP16::default(); dim];
     println!(
-        "\n## Half values to `halfvec` halves, {dim}-d: ns per row \
+        "\n## `f32`s to a `halfvec` row's FP16s, {dim}-d: ns per row \
          (median of {trials} trials)\n"
     );
     println!(
         "As the build holds a `halfvec` row. Every path gave back \
-         each of the 65,536 halves from its value.\n"
+         each of the 65,536 FP16s from its value.\n"
     );
     let measured: Vec<(&str, f64, f64)> = encodes
         .iter()
@@ -513,7 +513,7 @@ fn rescore_step(
         "As the rescore scores a row against the query; distance \
          kernel: {}. `copied`: `FP16::ne_bytes_to_f32s` into a \
          scratch, then the `f32` kernel. `in place`: the kernel \
-         reads the fp16s where they lie, to the same bits (checked \
+         reads the FP16s where they lie, to the same bits (checked \
          on every row).\n",
         distance::Kernel::best().name()
     );
@@ -546,7 +546,7 @@ fn rescore_step(
         if in_place(0).is_none() {
             println!(
                 "| {name} | in place | - | - | this CPU's kernel \
-                 reads no halves |"
+                 reads no FP16s |"
             );
             continue;
         }
