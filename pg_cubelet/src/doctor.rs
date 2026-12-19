@@ -769,6 +769,9 @@ struct Indexes {
     /// table.
     calibration_unseen: Vec<String>,
     busy: Vec<String>,
+    /// Reading it raised: `index: message (SQLSTATE)`, and
+    /// nothing more is known of it.
+    failed: Vec<String>,
     /// Flat, valid, not temporary, grown to twice its
     /// `small_n_threshold` and of a table that holds lists by its
     /// statistics: the worker schedules it, or rebuilds it if
@@ -793,12 +796,17 @@ pub(crate) fn guarded(
         crate::guard::Caught::ends_the_call,
     ) {
         Ok(listed) => listed,
-        Err(caught) => Err(format!(
-            "{} (SQLSTATE {})",
-            caught.message,
-            crate::guard::sqlstate(caught.code)
-        )),
+        Err(caught) => Err(described(&caught)),
     }
+}
+
+/// `caught`'s message and SQLSTATE, for a row's detail.
+fn described(caught: &crate::guard::Caught) -> String {
+    format!(
+        "{} (SQLSTATE {})",
+        caught.message,
+        crate::guard::sqlstate(caught.code)
+    )
 }
 
 impl Indexes {
@@ -878,17 +886,14 @@ impl Indexes {
         let mut indexes = Indexes::default();
         for (oid, name, valid) in listed {
             // A block 0 that cannot be read at all (a checksum, the
-            // disk) raises: that index is unreadable, and the rest
-            // are still checked.
+            // disk) raises, as low memory may: that index's row
+            // names the error, and the rest are still checked.
             let seen = crate::guard::rolled_back_caught_unless(
                 move || Seen::of(oid, valid),
                 crate::guard::Caught::ends_the_call,
             )
-            .unwrap_or(Seen::Read {
-                readable: false,
-                may_read: false,
-                uncalibrated: false,
-                outgrown: false,
+            .unwrap_or_else(|caught| {
+                Seen::Failed(described(&caught))
             });
             let (readable, may_read, uncalibrated, outgrown) =
                 match seen {
@@ -897,6 +902,12 @@ impl Indexes {
                         continue;
                     }
                     Seen::Gone => continue,
+                    Seen::Failed(error) => {
+                        indexes
+                            .failed
+                            .push(format!("{name}: {error}"));
+                        continue;
+                    }
                     Seen::Read {
                         readable,
                         may_read,
@@ -931,6 +942,8 @@ enum Seen {
     /// Dropped since the listing: not an index of this database
     /// any more.
     Gone,
+    /// Reading it raised this.
+    Failed(String),
     Read {
         readable: bool,
         /// The check `index_calibration` makes.
@@ -943,7 +956,7 @@ enum Seen {
 
 impl Seen {
     /// Reads block 0 of the index `oid`, under a lock the caller's
-    /// rollback gives back.
+    /// rollback gives back. Never [`Seen::Failed`]: it raises.
     fn of(
         oid: pg_sys::Oid,
         valid: bool,
@@ -1000,15 +1013,32 @@ fn index_format_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
             );
         }
     };
+    let mut detail = Vec::new();
+    let mut hint = Vec::new();
     if !indexes.unreadable.is_empty() {
+        detail.push(format!(
+            "refused until REINDEX (a format, page layout or block 0 \
+             this build cannot read): {}",
+            indexes.unreadable.join(", ")
+        ));
+        hint.push("REINDEX INDEX each refused one");
+    }
+    if !indexes.failed.is_empty() {
+        detail.push(format!(
+            "not checked, the read failed: {}",
+            indexes.failed.join("; ")
+        ));
+        hint.push(
+            "a lock timeout or low memory passes: run SELECT * FROM \
+             cubelet.doctor() again; REINDEX INDEX an index whose \
+             error stays",
+        );
+    }
+    if !detail.is_empty() {
         return fail(
             "index_format",
-            format!(
-                "refused until REINDEX (a format, page layout or \
-                 block 0 this build cannot read): {}",
-                indexes.unreadable.join(", ")
-            ),
-            "REINDEX INDEX each one",
+            detail.join("; "),
+            &hint.join("; "),
         );
     }
     if !indexes.busy.is_empty() {
@@ -1957,6 +1987,23 @@ mod tests {
             ..Indexes::default()
         };
         assert_eq!(status_of(&index_format_check(Ok(&busy))), "warn");
+
+        // A read that raised names its error, next to the
+        // unreadable ones.
+        let failed = Indexes {
+            unreadable: vec!["public.c".into()],
+            failed: vec!["public.d: boom (SQLSTATE 53200)".into()],
+            ..Indexes::default()
+        };
+        let row = index_format_check(Ok(&failed));
+        assert_eq!(status_of(&row), "fail");
+        assert!(
+            row.2.contains("public.c; not checked")
+                && row.2.ends_with("public.d: boom (SQLSTATE 53200)"),
+            "{row:?}"
+        );
+        let hint = row.3.unwrap();
+        assert!(hint.contains("cubelet.doctor() again"), "{hint}");
     }
 
     #[test]

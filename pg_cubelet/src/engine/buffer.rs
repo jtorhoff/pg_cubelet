@@ -7,8 +7,9 @@
 //! [`OpenIndex`] (the SQL functions, the tests); everything below
 //! reads and writes pages through it without `unsafe`. A [`PageBuf`]
 //! is a pinned, locked page that unlocks and unpins on drop; an error
-//! leaves it to the transaction abort, as for C code. [`write`] and
-//! [`try_write`] change pages through one GenericXLog record: the
+//! leaves it to the transaction abort, as for C code ([`try_write`]
+//! unlocks its pages before its own corrupt-page error). [`write`]
+//! and [`try_write`] change pages through one GenericXLog record: the
 //! closure edits the pages' working copies, which are applied and
 //! logged together when it returns (`Ok`), and discarded on `Err` or
 //! a panic.
@@ -508,6 +509,8 @@ impl Lock {
 pub(crate) struct PageBuf {
     buffer: pg_sys::Buffer,
     lock: Lock,
+    /// False once [`try_write`] gave the lock back to raise.
+    locked: bool,
     /// Buffers belong to this backend: not `Send`.
     _local: PhantomData<*const ()>,
 }
@@ -520,6 +523,7 @@ impl PageBuf {
         PageBuf {
             buffer,
             lock,
+            locked: true,
             _local: PhantomData,
         }
     }
@@ -549,10 +553,12 @@ impl PageBuf {
     }
 
     /// Gives the lock back, the pin kept, for an error raised next:
-    /// its HINT reads the catalogs. Only then: unwinding skips the
-    /// drop that would unlock the page again.
+    /// its HINT reads the catalogs.
     fn unlock_to_raise(&mut self) {
-        // SAFETY: pinned and locked since `new`.
+        if !std::mem::take(&mut self.locked) {
+            return;
+        }
+        // SAFETY: pinned, and locked until here.
         unsafe {
             pg_sys::LockBuffer(
                 self.buffer,
@@ -567,6 +573,8 @@ impl PageBuf {
     }
 
     fn page(&self) -> pg_sys::Page {
+        debug_assert!(self.locked, "read after its unlock to raise");
+
         // SAFETY: a pinned buffer.
         unsafe { pg_sys::BufferGetPage(self.buffer) }
     }
@@ -629,8 +637,15 @@ impl Drop for PageBuf {
             return;
         }
 
-        // SAFETY: pinned and locked since `new`.
-        unsafe { pg_sys::UnlockReleaseBuffer(self.buffer) }
+        // SAFETY: pinned since `new`, and locked unless
+        // `unlock_to_raise` says not.
+        unsafe {
+            if self.locked {
+                pg_sys::UnlockReleaseBuffer(self.buffer)
+            } else {
+                pg_sys::ReleaseBuffer(self.buffer)
+            }
+        }
     }
 }
 

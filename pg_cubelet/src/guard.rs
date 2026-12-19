@@ -3,9 +3,10 @@
 //! (`crate::maintain`), the build's read of a `calibration_queries`
 //! table (`crate::calibration_queries`) and `cubelet.doctor`'s index
 //! listing.
-//! [`isolated`] confines an ERROR to its step; [`rolled_back_caught`]
-//! runs one read, gives its locks back and hands an ERROR back as an
-//! answer ([`rolled_back_caught_unless`]: or raises it again).
+//! [`isolated`] confines an ERROR to its step ([`isolated_unless`]:
+//! or raises it again); [`rolled_back_caught`] runs one read, gives
+//! its locks back and hands an ERROR back as an answer
+//! ([`rolled_back_caught_unless`]: or raises it again).
 //! [`caught`] only catches: the caller aborts the transaction.
 
 use std::panic::UnwindSafe;
@@ -175,11 +176,32 @@ pub(crate) fn rolled_back_caught_unless<T>(
     body: impl FnOnce() -> T + UnwindSafe,
     raise: impl Fn(&Caught) -> bool,
 ) -> Result<T, Caught> {
+    caught_unless(body, raise, false)
+}
+
+/// [`isolated`], except that an ERROR `raise` picks is raised again
+/// after the rollback, unchanged. For a build: a rollback ends its
+/// progress report (`AbortSubTransaction`), a commit does not.
+pub(crate) fn isolated_unless<T>(
+    body: impl FnOnce() -> T + UnwindSafe,
+    raise: impl Fn(&Caught) -> bool,
+) -> Result<T, Caught> {
+    caught_unless(body, raise, true)
+}
+
+/// Runs `body` in a subtransaction that commits only if `commit`
+/// and `body` raised nothing; an ERROR `raise` picks is raised
+/// again after the rollback.
+fn caught_unless<T>(
+    body: impl FnOnce() -> T + UnwindSafe,
+    raise: impl Fn(&Caught) -> bool,
+    commit: bool,
+) -> Result<T, Caught> {
     let frame = begin();
     let result = PgTryBuilder::new(|| Ok(body()))
         .catch_others(|error| Err(Box::new(error)))
         .execute();
-    end(frame, false);
+    end(frame, commit && result.is_ok());
 
     result.map_err(|error| {
         let caught = Caught::new(&error);

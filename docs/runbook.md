@@ -221,9 +221,10 @@ three failures. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, e
 has two pg_cubelet indexes of the same definition (access method, columns, operator classes,
 collations, ordering, options): which one the copy replaced is ambiguous, so the REINDEX says so in a
 NOTICE, the worker drops the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.
-The worker drops no schedule as gone while a `REINDEX CONCURRENTLY` runs in the database (it reads
-`pg_stat_activity`, so `track_activities` must be on): that statement drops the index it replaced
-before it moves the schedule.
+A new index scheduled before the REINDEX ends keeps that schedule, and the old one is dropped as gone.
+The worker drops no schedule as gone while a `REINDEX CONCURRENTLY` runs in the database, or a
+session there has `track_activities` off (it reads `pg_stat_activity`): that statement drops the
+index it replaced before it moves the schedule.
 A manual `REINDEX CONCURRENTLY` that fails after its swap (cancelled, or timed out waiting to drop the original) leaves
 the new index under the original name and the schedule on the invalid `<index>_ccold`; the worker's
 next round moves the schedule to the new index and drops `<index>_ccold`. With `auto_maintain` off,
