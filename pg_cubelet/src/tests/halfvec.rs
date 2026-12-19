@@ -560,14 +560,14 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
             SELECT embedding, embedding::HALFVEC({dim}) AS h
             FROM halfvec_sample_src;
 
-            SET maintenance_work_mem = '1MB';
+            SET cubelet.build_work_mem = '1MB';
         "#
     ));
     for (column, half) in [
         ("embedding vector_l2_ops", false),
         ("h halfvec_l2_ops", true),
     ] {
-        let (_, notices) = capture_notices(|| {
+        let (_, warnings) = capture_warnings(|| {
             run_sql(&format!(
                 "CREATE INDEX halfvec_sample_idx ON halfvec_sample \
                  USING cubelet ({column}) WITH (small_n_threshold = \
@@ -580,9 +580,9 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
         assert!(fit.own < want && want < rows, "{fit:?}");
         let said = format!("k-means trained on {want} rows, not");
         assert!(
-            notices.iter().any(|n| n.contains(&said)),
-            "{column}, {want}: {notices:?}"
+            warnings.iter().any(|n| n.contains(&said)),
+            "{column}, {want}: {warnings:?}"
         );
     }
-    run_sql("RESET maintenance_work_mem");
+    run_sql("RESET cubelet.build_work_mem");
 }

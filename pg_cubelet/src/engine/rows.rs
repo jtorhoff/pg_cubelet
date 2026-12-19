@@ -619,6 +619,36 @@ mod tests {
         assert!(Fit::of(false, 5_000, 71, 2, mb).e3m4.is_some());
     }
 
+    /// docs/reference.md's table: the least `cubelet.build_work_mem`
+    /// in MB that holds the full sample at 1,000 lists, as the
+    /// column's own values and as E3M4. 1 GB holds the widest
+    /// column's (2,038 dimensions) with 15,000 lists.
+    #[test]
+    fn the_docs_table_is_the_least_memory_for_the_full_sample() {
+        let (mb, full) = (1u64 << 20, MAX_SAMPLE_SIZE);
+        let fit = |half: bool, dim: usize, megabytes: u64| {
+            Fit::of(half, full, 1_000, dim, megabytes * mb)
+        };
+        for (dim, vector, halfvec, e3m4) in [
+            (384, 153, 79, 43),
+            (768, 302, 156, 83),
+            (1_024, 402, 206, 109),
+            (1_536, 601, 308, 162),
+            (2_000, 781, 400, 210),
+        ] {
+            for (half, own) in [(false, vector), (true, halfvec)] {
+                assert_eq!(fit(half, dim, own).own, full, "{dim}");
+                assert!(fit(half, dim, own - 1).own < full, "{dim}");
+                let held = fit(half, dim, e3m4).e3m4;
+                assert_eq!(held, Some(full), "{dim}");
+                let short = fit(half, dim, e3m4 - 1).e3m4;
+                assert!(short < Some(full), "{dim}");
+            }
+        }
+        let widest = Fit::of(false, full, 15_000, 2_038, 1 << 30);
+        assert_eq!(widest.own, full);
+    }
+
     #[test]
     fn retain_keeps_the_rows_in_order() {
         let row = |i: usize| [1.0 - i as f32 / 4.0, 0.5];

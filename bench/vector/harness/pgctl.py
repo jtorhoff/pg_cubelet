@@ -119,9 +119,9 @@ class PgInstance:
             # run`); just confirm reachability and apply this run's
             # postgresql.conf overrides via ALTER SYSTEM (initdb-time conf
             # file appending isn't available for an instance we didn't
-            # initdb). All three overrides every external-Postgres config uses
-            # (maintenance_work_mem, min_wal_size, max_wal_size) are
-            # reloadable -- no restart needed.
+            # initdb). The overrides every external-Postgres config uses
+            # (maintenance_work_mem, cubelet.build_work_mem, min_wal_size,
+            # max_wal_size) are reloadable -- no restart needed.
             for _ in range(60):
                 try:
                     with self.connect(dbname=self.admin_dbname) as conn:

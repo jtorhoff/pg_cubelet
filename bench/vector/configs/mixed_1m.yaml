@@ -22,6 +22,7 @@ postgres:
   wal_level: replica
   autovacuum: "on"
   maintenance_work_mem: 8GB
+  cubelet.build_work_mem: 4GB  # a cubelet build's own, at most 4GB
   min_wal_size: 1GB
   max_wal_size: 4GB
 
