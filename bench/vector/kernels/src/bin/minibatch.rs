@@ -72,16 +72,18 @@ fn read_rows(
     let mut file = std::fs::File::open(path)
         .unwrap_or_else(|e| panic!("{path}: {e}"));
     let bytes = file.metadata().expect("metadata").len() as usize;
-    assert!(bytes % (4 * dim) == 0, "{path}: not {dim}-d rows");
+    assert!(
+        bytes.is_multiple_of(4 * dim),
+        "{path}: not {dim}-d rows"
+    );
     let rows = (bytes / (4 * dim)).min(limit);
     let mut out = Vec::with_capacity(rows * dim);
     let mut buf = vec![0u8; 4 * dim * 4096];
     while out.len() < rows * dim {
         let want = (4 * (rows * dim - out.len())).min(buf.len());
         file.read_exact(&mut buf[..want]).expect("read");
-        out.extend(buf[..want].chunks_exact(4).map(|b| {
-            f32::from_le_bytes(b.try_into().expect("four bytes"))
-        }));
+        let (fours, _) = buf[..want].as_chunks::<4>();
+        out.extend(fours.iter().map(|b| f32::from_le_bytes(*b)));
     }
 
     out
@@ -287,12 +289,12 @@ impl Way {
         self,
         sample: &[&[f32]],
         batch: usize,
-        dim: usize,
         n_lists: u32,
         metric: Metric,
         rng: rng::SplitMix64,
         threads: usize,
     ) -> KMeans {
+        let dim = sample[0].len();
         let (rows, iterations) = match self {
             Way::First => {
                 (&sample[..batch.min(sample.len())], MAX_ITERATIONS)
@@ -453,7 +455,6 @@ fn main() {
                 let km = way.train(
                     &sample,
                     batch * n_lists as usize,
-                    dim,
                     n_lists,
                     metric,
                     rng,
