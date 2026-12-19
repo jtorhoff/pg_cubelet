@@ -130,14 +130,6 @@ pub(crate) fn scan_prune() -> bool {
     crate::gucs::SCAN_PRUNE.get()
 }
 
-impl ScanState {
-    /// Whether the executor must recheck returned rows: a text-hash
-    /// match is a candidate, not a proof.
-    pub(crate) fn recheck(&self) -> bool {
-        self.recheck
-    }
-}
-
 pub(crate) struct ScanState {
     /// `(heap TID, exact distance)` ascending: the whole answer, or
     /// an iterative scan's latest batch. Computed by each rescan's
@@ -177,11 +169,13 @@ impl ScanState {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.results = None;
-        self.cursor = 0;
-        self.recheck = false;
-        self.cont = None;
-        self.restart = None;
+        *self = ScanState::new();
+    }
+
+    /// Whether the executor must recheck returned rows: a text-hash
+    /// match is a candidate, not a proof.
+    pub(crate) fn recheck(&self) -> bool {
+        self.recheck
     }
 }
 

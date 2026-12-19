@@ -149,7 +149,6 @@ impl KMeans {
             sample.len() > 0,
             "pg_cubelet: k-means needs at least one vector"
         );
-        let vectors = sample;
         let sample_size = sample.len();
         let mut buf = vec![0f32; dim];
         let identity: Vec<usize> = (0..sample_size).collect();
@@ -160,7 +159,7 @@ impl KMeans {
         // Random-subset initialization.
         let mut centroids: Vec<Vec<f32>> = sample_idx[..n_lists]
             .iter()
-            .map(|&i| vectors.row(i, &mut buf).to_vec())
+            .map(|&i| sample.row(i, &mut buf).to_vec())
             .collect();
         if metric == Metric::Cosine {
             for c in &mut centroids {
@@ -180,7 +179,7 @@ impl KMeans {
             assign_step(
                 &mut assignment,
                 sample_idx,
-                vectors,
+                sample,
                 &centroids,
                 metric.partition(),
                 dim,
@@ -197,7 +196,7 @@ impl KMeans {
             let (sums, counts) = update_step(
                 &assignment,
                 sample_idx,
-                vectors,
+                sample,
                 n_lists,
                 dim,
                 parallelism,
@@ -214,7 +213,7 @@ impl KMeans {
                     let idx = sample_idx[rng
                         .next_bounded(sample_size as u32)
                         as usize];
-                    c.copy_from_slice(vectors.row(idx, &mut buf));
+                    c.copy_from_slice(sample.row(idx, &mut buf));
                 } else {
                     for (ci, &s) in c.iter_mut().zip(sum) {
                         *ci = s / count as f32;

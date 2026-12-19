@@ -680,11 +680,8 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
             );
             holds_liveness_lock = false;
         }
-        if !BackgroundWorker::wait_latch(Some(naptime())) {
+        if !pause(naptime()) {
             break;
-        }
-        if BackgroundWorker::sighup_received() {
-            crate::pg::reload_config();
         }
     }
 }

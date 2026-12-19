@@ -109,21 +109,13 @@ pub(crate) fn check(
                     && component_bytes(&c.type_name).is_some()
             })
         };
-        if second_is_vector {
-            SqlError::new(
-                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                format!(
-                    "pg_cubelet: column \"{}\" of {display} has \
-                     type {}, not vector or halfvec",
-                    column.name, column.type_name
-                ),
-            )
-            .hint(
-                "a pg_cubelet index's FIRST column must be the \
-                 vector column; the filter column comes second",
-            )
-            .raise();
-        }
+        let hint = if second_is_vector {
+            "a pg_cubelet index's FIRST column must be the \
+             vector column; the filter column comes second"
+        } else {
+            "index a vector(n) or halfvec(n) column, or ALTER \
+             TABLE ... ALTER COLUMN ... TYPE vector(n) first"
+        };
         SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(
@@ -132,10 +124,7 @@ pub(crate) fn check(
                 column.name, column.type_name
             ),
         )
-        .hint(
-            "index a vector(n) or halfvec(n) column, or ALTER \
-             TABLE ... ALTER COLUMN ... TYPE vector(n) first",
-        )
+        .hint(hint)
         .raise();
     }
     let dimension =

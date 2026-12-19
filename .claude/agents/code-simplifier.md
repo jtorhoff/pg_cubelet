@@ -1,6 +1,6 @@
 ---
 name: code-simplifier
-description: Simplifies recently changed code without changing behavior. Edits files; use only when asked.
+description: Simplifies recently changed code without changing behavior. Edits files; the review skill runs it last, otherwise use only when asked.
 model: sonnet
 license: "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0). Copyright Anthropic, PBC; modified for pg_cubelet."
 ---
