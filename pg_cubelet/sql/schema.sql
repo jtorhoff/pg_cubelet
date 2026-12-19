@@ -375,6 +375,8 @@ AS $$
                 v_ambiguous
             FROM cubelet._take_concurrent_copies();
             -- Only a REINDEX CONCURRENTLY drops the copied index.
+            -- A copy scheduled since its swap keeps its own
+            -- schedule: the copied index's stays, to be purged.
             UPDATE cubelet.index_maintenance AS m
             SET
                 index_relid = c.new_relid
@@ -392,6 +394,12 @@ AS $$
                     FROM pg_catalog.pg_class
                     WHERE
                         oid = c.old_relid
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM cubelet.index_maintenance AS s
+                    WHERE
+                        s.index_relid::OID = c.new_relid
                 );
             -- A scheduled index one of several copies replaced: its
             -- schedule stays behind, to be purged.

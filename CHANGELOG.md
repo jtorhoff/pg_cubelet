@@ -26,7 +26,9 @@ pg_pinecone's history.
   with NULL drift). `pinecone.reindex_native_indexes()` is not carried over: `REINDEX INDEX` such an index.
 - **`cubelet.doctor()` reports a failed index listing** in its `index_format` row (a `fail` naming the error)
   and its `calibration` row (a `warn`), where it used to report no indexes and pass; a cancel or a
-  termination still ends the call.
+  termination still ends the call. An index whose block 0 cannot be read at all (a failed checksum, an I/O
+  error) is listed there as one this build does not read, and another session's temporary index is passed
+  over; either used to fail the call.
 - **The launcher pins its `search_path`** to `pg_catalog, pg_temp`, as the per-database workers do, so the
   owner of the `postgres` database cannot redirect its queries.
 - **PGXN recommends pgvector 1.0.0** (was 0.8.7), and `scripts/install-pgvector.sh` builds that tag. No
@@ -126,9 +128,11 @@ pg_pinecone's history.
   writes; both were refused before. A flat index (below `small_n_threshold`) now stores a record per row, as a
   clustered one does, so the build's catch-up step finds the rows it already holds; its scan still reads the
   heap. A maintenance schedule moves to the index `REINDEX CONCURRENTLY` swaps in, unless the table has
-  another index of the same definition; one that fails after its swap leaves the schedule on `<index>_ccold`,
-  and the worker's next round moves it to the new index (and, with `auto_maintain` on, drops
-  `<index>_ccold`). Page layout 3: indexes of layout 2 need a `REINDEX`.
+  another index of the same definition or the new index was scheduled meanwhile; one that fails after its
+  swap leaves the schedule on `<index>_ccold`, and the worker's next round moves it to the new index (and,
+  with `auto_maintain` on, drops `<index>_ccold`). While a `REINDEX CONCURRENTLY` runs in its database
+  (by `pg_stat_activity`, so with `track_activities` on), the worker purges no schedule of a dropped index:
+  the one it is about to move stays. Page layout 3: indexes of layout 2 need a `REINDEX`.
 - **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
   `cubelet.schedule_maintenance` once its drift reaches the threshold, without a separate opt-in; an
   unscheduled index is never rebuilt. To keep scheduled indexes reporting drift only, `ALTER SYSTEM SET

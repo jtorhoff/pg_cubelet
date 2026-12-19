@@ -58,19 +58,26 @@ const COPIED_SQL: &str = r#"
 /// copy of its table's valid index of the same definition, or as
 /// an ambiguous copy of each of several.
 pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
-    // Best effort: the REINDEX goes on without it.
-    let found = crate::guard::isolated(move || {
-        Spi::connect(|client| {
-            client
-                .select(COPIED_SQL, None, &[copy.into()])
-                .expect("pg_cubelet: the copied index lookup failed")
-                .filter_map(|row| {
-                    row.get::<pg_sys::Oid>(1)
-                        .expect("pg_cubelet: the copied index's oid")
-                })
-                .collect::<Vec<pg_sys::Oid>>()
-        })
-    });
+    // Best effort: the REINDEX goes on without it, but for a
+    // cancel or a termination, which are the REINDEX's to obey.
+    let found = crate::guard::rolled_back_caught_unless(
+        move || {
+            Spi::connect(|client| {
+                client
+                    .select(COPIED_SQL, None, &[copy.into()])
+                    .expect(
+                        "pg_cubelet: the copied index lookup failed",
+                    )
+                    .filter_map(|row| {
+                        row.get::<pg_sys::Oid>(1).expect(
+                            "pg_cubelet: the copied index's oid",
+                        )
+                    })
+                    .collect::<Vec<pg_sys::Oid>>()
+            })
+        },
+        crate::guard::Caught::ends_the_call,
+    );
     let twins = match found {
         Ok(twins) => twins,
         Err(caught) => {
@@ -141,6 +148,8 @@ extension_sql!(
                 v_ambiguous
             FROM cubelet._take_concurrent_copies();
             -- Only a REINDEX CONCURRENTLY drops the copied index.
+            -- A copy scheduled since its swap keeps its own
+            -- schedule: the copied index's stays, to be purged.
             UPDATE cubelet.index_maintenance AS m
             SET
                 index_relid = c.new_relid
@@ -158,6 +167,12 @@ extension_sql!(
                     FROM pg_catalog.pg_class
                     WHERE
                         oid = c.old_relid
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM cubelet.index_maintenance AS s
+                    WHERE
+                        s.index_relid::OID = c.new_relid
                 );
             -- A scheduled index one of several copies replaced: its
             -- schedule stays behind, to be purged.

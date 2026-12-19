@@ -508,16 +508,6 @@ pub(crate) fn try_lock_relation(
     unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
 }
 
-/// Releases a lock [`try_lock_relation`] took.
-pub(crate) fn unlock_relation(
-    relid: pg_sys::Oid,
-    lock: pg_sys::LOCKMODE,
-) {
-    // SAFETY: a lock-manager call by OID; Postgres warns about a lock
-    // not held.
-    unsafe { pg_sys::UnlockRelationOid(relid, lock) }
-}
-
 /// Rereads the configuration files, as on SIGHUP.
 pub(crate) fn reload_config() {
     // SAFETY: takes no pointers; a process's main loop runs it.

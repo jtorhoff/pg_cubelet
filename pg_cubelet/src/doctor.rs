@@ -832,6 +832,13 @@ impl Indexes {
                                 -- A concurrent build's index has
                                 -- no metapage until it is ready.
                                 AND x.indisready
+                                -- Another session's temporary
+                                -- index is not readable.
+                                AND (
+                                    c.relpersistence <> 't'
+                                    OR c.relnamespace
+                                    = pg_catalog.pg_my_temp_schema()
+                                )
                             ORDER BY n.nspname, c.relname
                         "#,
                         None,
@@ -869,36 +876,34 @@ impl Indexes {
             })
         })?;
         let mut indexes = Indexes::default();
-        const LOCK: pg_sys::LOCKMODE =
-            pg_sys::AccessShareLock as pg_sys::LOCKMODE;
         for (oid, name, valid) in listed {
-            if !crate::pg::try_lock_relation(oid, LOCK) {
-                indexes.busy.push(name);
-                continue;
-            }
-            // Dropped since the listing: not an index of this
-            // database any more.
-            let Some(open) = crate::engine::buffer::OpenIndex::open(
-                oid,
-                pg_sys::NoLock as pg_sys::LOCKMODE,
-            ) else {
-                crate::pg::unlock_relation(oid, LOCK);
-                continue;
-            };
-            let peeked = metapage::peek(open.index());
-            let readable = metapage::describe_format(peeked).1;
-            // The check `index_calibration` makes.
-            let may_read = crate::catalog::has_select_privilege(
-                open.index().table_oid(),
-            ) == Some(true);
-            let uncalibrated =
-                may_read && metapage::peek_too_few_live(open.index());
-            // What the worker schedules.
-            let outgrown = valid
-                && !open.index().is_temporary()
-                && flat_growth(open.index())
-                    .is_some_and(FlatGrowth::schedules);
-            drop(open);
+            // A block 0 that cannot be read at all (a checksum, the
+            // disk) raises: that index is unreadable, and the rest
+            // are still checked.
+            let seen = crate::guard::rolled_back_caught_unless(
+                move || Seen::of(oid, valid),
+                crate::guard::Caught::ends_the_call,
+            )
+            .unwrap_or(Seen::Read {
+                readable: false,
+                may_read: false,
+                uncalibrated: false,
+                outgrown: false,
+            });
+            let (readable, may_read, uncalibrated, outgrown) =
+                match seen {
+                    Seen::Busy => {
+                        indexes.busy.push(name);
+                        continue;
+                    }
+                    Seen::Gone => continue,
+                    Seen::Read {
+                        readable,
+                        may_read,
+                        uncalibrated,
+                        outgrown,
+                    } => (readable, may_read, uncalibrated, outgrown),
+                };
             indexes.total += 1;
             if outgrown {
                 indexes.outgrown.push(name.clone());
@@ -916,6 +921,62 @@ impl Indexes {
         }
 
         Ok(indexes)
+    }
+}
+
+/// What [`Indexes::read`] finds of one listed index.
+enum Seen {
+    /// Locked against a read: not checked.
+    Busy,
+    /// Dropped since the listing: not an index of this database
+    /// any more.
+    Gone,
+    Read {
+        readable: bool,
+        /// The check `index_calibration` makes.
+        may_read: bool,
+        uncalibrated: bool,
+        /// What the worker schedules.
+        outgrown: bool,
+    },
+}
+
+impl Seen {
+    /// Reads block 0 of the index `oid`, under a lock the caller's
+    /// rollback gives back.
+    fn of(
+        oid: pg_sys::Oid,
+        valid: bool,
+    ) -> Self {
+        const LOCK: pg_sys::LOCKMODE =
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        if !crate::pg::try_lock_relation(oid, LOCK) {
+            return Seen::Busy;
+        }
+        let Some(open) = crate::engine::buffer::OpenIndex::open(
+            oid,
+            pg_sys::NoLock as pg_sys::LOCKMODE,
+        ) else {
+            return Seen::Gone;
+        };
+        let peeked = metapage::peek(open.index());
+        let readable = metapage::describe_format(peeked).1;
+        let may_read = crate::catalog::has_select_privilege(
+            open.index().table_oid(),
+        ) == Some(true);
+        let uncalibrated =
+            may_read && metapage::peek_too_few_live(open.index());
+        let outgrown = valid
+            && !open.index().is_temporary()
+            && flat_growth(open.index())
+                .is_some_and(FlatGrowth::schedules);
+
+        Seen::Read {
+            readable,
+            may_read,
+            uncalibrated,
+            outgrown,
+        }
     }
 }
 

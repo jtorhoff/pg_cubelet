@@ -541,6 +541,26 @@ impl PageBuf {
         }
     }
 
+    /// Whether this backend holds the page's lock.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn locked_by_me(&self) -> bool {
+        // SAFETY: a pinned buffer.
+        unsafe { pg_sys::BufferIsLockedByMe(self.buffer) }
+    }
+
+    /// Gives the lock back, the pin kept, for an error raised next:
+    /// its HINT reads the catalogs. Only then: unwinding skips the
+    /// drop that would unlock the page again.
+    fn unlock_to_raise(&mut self) {
+        // SAFETY: pinned and locked since `new`.
+        unsafe {
+            pg_sys::LockBuffer(
+                self.buffer,
+                pg_sys::BUFFER_LOCK_UNLOCK as _,
+            );
+        }
+    }
+
     pub(crate) fn block(&self) -> pg_sys::BlockNumber {
         // SAFETY: a pinned buffer.
         unsafe { pg_sys::BufferGetBlockNumber(self.buffer) }
@@ -712,7 +732,7 @@ pub(crate) fn write<const N: usize, T>(
 /// As [`write`], but an `Err` from `edit` discards the changes.
 pub(crate) fn try_write<const N: usize, T, E>(
     index: Index,
-    pages: [(&mut PageBuf, Image); N],
+    mut pages: [(&mut PageBuf, Image); N],
     edit: impl FnOnce(&mut [PageImage; N]) -> Result<T, E>,
 ) -> Result<T, E> {
     struct Record(*mut pg_sys::GenericXLogState);
@@ -726,14 +746,17 @@ pub(crate) fn try_write<const N: usize, T, E>(
     }
 
     // Past the page, the copy back writes over shared memory.
-    for (buf, _) in &pages {
-        if let Some(problem) = buf.bounds_problem() {
-            crate::errors::corrupt!(
-                index,
-                "pg_cubelet: corrupt page at block {} — {problem}",
-                buf.block()
-            );
+    let bad = pages.iter().find_map(|(buf, _)| {
+        buf.bounds_problem().map(|problem| (buf.block(), problem))
+    });
+    if let Some((block, problem)) = bad {
+        for (buf, _) in &mut pages {
+            buf.unlock_to_raise();
         }
+        crate::errors::corrupt!(
+            index,
+            "pg_cubelet: corrupt page at block {block} — {problem}"
+        );
     }
 
     // SAFETY: an open relation (`Index::from_raw`).

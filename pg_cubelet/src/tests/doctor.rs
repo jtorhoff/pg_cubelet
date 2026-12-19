@@ -383,3 +383,49 @@ fn doctor_raises_a_cancel_or_termination_during_the_listing() {
         Err("undecoded".to_string())
     );
 }
+
+/// An index whose block 0 Postgres itself refuses to read (a torn
+/// header here; a checksum or the disk likewise) is a failed
+/// `index_format` row that names it, not an ERROR from
+/// `cubelet.doctor()`.
+#[pg_test]
+fn doctor_reports_an_index_whose_block_0_cannot_be_read() {
+    use std::os::unix::fs::FileExt;
+
+    am_format_native("doc_torn", false);
+    Spi::run("CREATE EXTENSION IF NOT EXISTS pg_buffercache")
+        .expect("create pg_buffercache");
+    // Written out and out of the buffer pool: the next read is
+    // from the file.
+    Spi::run(
+        "SELECT pg_buffercache_evict_relation(\
+         'doc_torn_idx'::REGCLASS)",
+    )
+    .expect("evict the index");
+    let path = Spi::get_one::<String>(
+        "SELECT pg_relation_filepath('doc_torn_idx')",
+    )
+    .expect("the index's file")
+    .expect("a path");
+    // `pd_lower`, `pd_upper` and `pd_special` of block 0: past the
+    // page, whatever its checksum. A backend runs in the data
+    // directory, which the path is relative to.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.write_all_at(&[0xFF; 6], 12))
+        .expect("tear the header");
+
+    let (status, detail) = Spi::get_two::<String, String>(
+        "SELECT status, detail FROM cubelet.doctor() WHERE \
+         check_name = 'index_format'",
+    )
+    .expect("doctor must not raise");
+    assert_eq!(status.as_deref(), Some("fail"), "{detail:?}");
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|d| d.contains("doc_torn_idx")),
+        "{detail:?}"
+    );
+}

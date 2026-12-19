@@ -329,9 +329,39 @@ fn attempt(
     })
 }
 
+/// Whether another backend of this database runs a `REINDEX
+/// CONCURRENTLY`, by its statement (`track_activities`). Read
+/// fresh: a round's transaction may be long.
+fn concurrent_reindex_runs() -> bool {
+    Spi::run("SELECT pg_catalog.pg_stat_clear_snapshot()")
+        .expect("pg_cubelet: clearing the activity snapshot failed");
+
+    Spi::get_one::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_stat_activity
+                WHERE
+                    datname = CURRENT_DATABASE()
+                    AND pid <> pg_catalog.pg_backend_pid()
+                    AND state = 'active'
+                    AND query ~* '\mREINDEX\M.*\mCONCURRENTLY\M'
+            )
+        "#,
+    )
+    .expect("pg_cubelet: the running REINDEX lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
+}
+
 /// Deletes a schedule whose index no longer exists (dropped between
-/// `schedule_maintenance` and this round).
+/// `schedule_maintenance` and this round). Not while a `REINDEX
+/// CONCURRENTLY` runs: it drops the index it copied before its
+/// trigger moves the schedule (`super::carry`), in another
+/// transaction, and a later round asks again.
 fn purge_gone(index_relid: pg_sys::Oid) {
+    if concurrent_reindex_runs() {
+        return;
+    }
     let deleted = Spi::get_one_with_args::<i64>(
         r#"
             WITH d AS (

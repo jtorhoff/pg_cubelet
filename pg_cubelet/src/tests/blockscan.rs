@@ -1506,6 +1506,44 @@ fn an_insert_past_a_metapage_lower_beyond_the_page_is_corrupt() {
     );
 }
 
+/// A write to a page whose header bounds are out of order raises
+/// with the page unlocked: the error's HINT reads the catalogs,
+/// which may wait on a lock.
+#[pg_test]
+fn a_write_to_a_page_of_bad_bounds_raises_it_unlocked() {
+    use crate::engine::buffer::{self, Image, Lock};
+
+    am_format_native("bad_bounds", false);
+    let open = open_index_oid(am_format_oid("bad_bounds_idx"));
+    let locked = crate::guard::rolled_back_caught(
+        std::panic::AssertUnwindSafe(|| {
+            let mut page = open.index().read(0, Lock::Exclusive);
+            page.damage_lower(9000);
+            let raised = PgTryBuilder::new(
+                std::panic::AssertUnwindSafe(|| {
+                    buffer::write(
+                        open.index(),
+                        [(&mut page, Image::Delta)],
+                        |_| (),
+                    );
+                    false
+                }),
+            )
+            .catch_others(|_| true)
+            .execute();
+            assert!(raised, "the write must refuse the page");
+            let locked = page.locked_by_me();
+            // The rollback releases the page: its drop would
+            // resume the interrupts the ERROR reset.
+            std::mem::forget(page);
+
+            locked
+        }),
+    )
+    .expect("the ERROR is caught inside");
+    assert!(!locked, "the page is unlocked when the error is raised");
+}
+
 /// A table's OID (a dropped index's, reused) opens as no
 /// cubelet index rather than raising.
 #[pg_test]
