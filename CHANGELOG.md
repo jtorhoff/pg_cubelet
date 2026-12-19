@@ -21,6 +21,10 @@ pg_pinecone's history.
   the whole sample, or that holds a least batch of 10 rows a list where that is over it. A table of up to
   160,000 rows whose sample fit the memory builds the index it did. A cancel is taken between batches. No
   reindex: a rebuilt index of a larger table gets the new centroids.
+- **A cosine index normalizes rows, queries and centroids on the SIMD paths**, and leaves a vector that is
+  a unit vector already (its squared norm within 1e-6 of 1) as it is: pre-normalized embeddings are encoded
+  and scored bit for bit as stored. Others are scaled by `1 / |v|`, a last-place bit off the quotient at
+  most. No reindex: codes written before estimate as well, and the rescore reads the table's vectors.
 - **A build holds its k-means sample at a byte a component where that rounds its rows little.** It rounds
   the first 64 sample rows in table order to an 8-bit float (E3M4: 3 exponent and 4 mantissa bits, with a
   power-of-two scale a row) and, if that moves them by at most 1% of their squared spread about their
