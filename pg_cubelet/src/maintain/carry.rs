@@ -12,7 +12,8 @@
 //! one definition on a table are ambiguous: neither schedule is
 //! moved, and the trigger raises a NOTICE to a client whose REINDEX
 //! replaced a scheduled one (the worker settles its own rebuild,
-//! `schedule::settle`).
+//! `schedule::settle`). A copy scheduled since its swap keeps its
+//! own schedule.
 
 #![forbid(unsafe_code)]
 
@@ -54,23 +55,32 @@ const COPIED_SQL: &str = r#"
         AND oc.reloptions IS NOT DISTINCT FROM nc.reloptions
 "#;
 
+/// The candidates for the index `copy` copies, by `COPIED_SQL`.
+fn copied_indexes(copy: pg_sys::Oid) -> Vec<pg_sys::Oid> {
+    Spi::connect(|client| {
+        client
+            .select(COPIED_SQL, None, &[copy.into()])
+            .expect("pg_cubelet: the copied index lookup failed")
+            .filter_map(|row| {
+                row.get::<pg_sys::Oid>(1)
+                    .expect("pg_cubelet: the copied index's oid")
+            })
+            .collect()
+    })
+}
+
 /// Notes the index `copy`, built by `REINDEX CONCURRENTLY`, as the
 /// copy of its table's valid index of the same definition, or as
 /// an ambiguous copy of each of several.
 pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
-    // Best effort: the REINDEX goes on without it.
-    let found = crate::guard::isolated(move || {
-        Spi::connect(|client| {
-            client
-                .select(COPIED_SQL, None, &[copy.into()])
-                .expect("pg_cubelet: the copied index lookup failed")
-                .filter_map(|row| {
-                    row.get::<pg_sys::Oid>(1)
-                        .expect("pg_cubelet: the copied index's oid")
-                })
-                .collect::<Vec<pg_sys::Oid>>()
-        })
-    });
+    // Best effort: the REINDEX goes on without it, but for a
+    // cancel or a termination, which are the REINDEX's to obey.
+    // Committed, not rolled back, which would end the build's
+    // progress report: `dead_copies` reads it.
+    let found = crate::guard::isolated_unless(
+        move || copied_indexes(copy),
+        crate::guard::Caught::ends_the_call,
+    );
     let twins = match found {
         Ok(twins) => twins,
         Err(caught) => {
@@ -141,24 +151,42 @@ extension_sql!(
                 v_ambiguous
             FROM cubelet._take_concurrent_copies();
             -- Only a REINDEX CONCURRENTLY drops the copied index.
-            UPDATE cubelet.index_maintenance AS m
-            SET
-                index_relid = c.new_relid
-            FROM
-                UNNEST(v_old, v_new, v_ambiguous)
-                    AS c(old_relid, new_relid, ambiguous)
-            JOIN
-                pg_event_trigger_ddl_commands() AS d
-                ON d.objid = c.new_relid
-            WHERE
-                m.index_relid::OID = c.old_relid
-                AND NOT c.ambiguous
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM pg_catalog.pg_class
+            FOR v_i IN 1..COALESCE(CARDINALITY(v_old), 0)
+            LOOP
+                BEGIN
+                    UPDATE cubelet.index_maintenance AS m
+                    SET
+                        index_relid = v_new[v_i]
                     WHERE
-                        oid = c.old_relid
-                );
+                        m.index_relid::OID = v_old[v_i]
+                        AND NOT v_ambiguous[v_i]
+                        AND EXISTS (
+                            SELECT 1
+                            FROM pg_event_trigger_ddl_commands() AS d
+                            WHERE
+                                d.objid = v_new[v_i]
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_class
+                            WHERE
+                                oid = v_old[v_i]
+                        );
+                EXCEPTION
+                    -- A copy scheduled since its swap, even in a
+                    -- transaction that commits only now, keeps its
+                    -- own schedule: the copied index's stays, to
+                    -- be purged.
+                    WHEN unique_violation THEN
+                        RAISE NOTICE USING
+                            MESSAGE = 'pg_cubelet: '
+                                || v_new[v_i]::REGCLASS::TEXT
+                                || ' keeps the maintenance '
+                                || 'schedule it was given during '
+                                || 'its REINDEX CONCURRENTLY, not '
+                                || 'the replaced index''s';
+                END;
+            END LOOP;
             -- A scheduled index one of several copies replaced: its
             -- schedule stays behind, to be purged.
             FOR v_rebuilt, v_threshold IN

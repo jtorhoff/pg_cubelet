@@ -383,3 +383,63 @@ fn doctor_raises_a_cancel_or_termination_during_the_listing() {
         Err("undecoded".to_string())
     );
 }
+
+/// An index whose block 0 Postgres itself refuses to read (a torn
+/// header here; a checksum or the disk likewise) is a failed
+/// `index_format` row that names it and the error, not an ERROR
+/// from `cubelet.doctor()`; the indexes after it are still read,
+/// and no lock on them stays.
+#[pg_test]
+fn doctor_reports_an_index_whose_block_0_cannot_be_read() {
+    use std::os::unix::fs::FileExt;
+
+    Spi::run("CREATE EXTENSION IF NOT EXISTS pg_buffercache")
+        .expect("create pg_buffercache");
+    for table in ["doc_torn", "doc_torn_b"] {
+        am_format_native(table, false);
+        // Written out and out of the buffer pool: the next read is
+        // from the file.
+        Spi::run(&format!(
+            "SELECT pg_buffercache_evict_relation(\
+             '{table}_idx'::REGCLASS)"
+        ))
+        .expect("evict the index");
+        let path = Spi::get_one::<String>(&format!(
+            "SELECT pg_relation_filepath('{table}_idx')"
+        ))
+        .expect("the index's file")
+        .expect("a path");
+        // `pd_lower`, `pd_upper` and `pd_special` of block 0: past
+        // the page, whatever its checksum. A backend runs in the
+        // data directory, which the path is relative to.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.write_all_at(&[0xFF; 6], 12))
+            .expect("tear the header");
+    }
+    let read_locks = || {
+        Spi::get_one::<i64>(
+            "SELECT count(*) FROM pg_locks WHERE pid = \
+             pg_backend_pid() AND mode = 'AccessShareLock' AND \
+             relation IN ('doc_torn_idx'::REGCLASS, \
+             'doc_torn_b_idx'::REGCLASS)",
+        )
+        .expect("count the locks")
+        .unwrap()
+    };
+    let before = read_locks();
+
+    let (status, detail) = Spi::get_two::<String, String>(
+        "SELECT status, detail FROM cubelet.doctor() WHERE \
+         check_name = 'index_format'",
+    )
+    .expect("doctor must not raise");
+    assert_eq!(status.as_deref(), Some("fail"), "{detail:?}");
+    let detail = detail.expect("a detail");
+    for names in ["doc_torn_idx: invalid page", "doc_torn_b_idx: "] {
+        assert!(detail.contains(names), "{detail}");
+    }
+    assert!(detail.contains("SQLSTATE XX001"), "{detail}");
+    assert_eq!(read_locks(), before, "the rollback gave them back");
+}

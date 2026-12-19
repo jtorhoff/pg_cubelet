@@ -769,6 +769,9 @@ struct Indexes {
     /// table.
     calibration_unseen: Vec<String>,
     busy: Vec<String>,
+    /// Reading it raised: `index: message (SQLSTATE)`, and
+    /// nothing more is known of it.
+    failed: Vec<String>,
     /// Flat, valid, not temporary, grown to twice its
     /// `small_n_threshold` and of a table that holds lists by its
     /// statistics: the worker schedules it, or rebuilds it if
@@ -793,12 +796,17 @@ pub(crate) fn guarded(
         crate::guard::Caught::ends_the_call,
     ) {
         Ok(listed) => listed,
-        Err(caught) => Err(format!(
-            "{} (SQLSTATE {})",
-            caught.message,
-            crate::guard::sqlstate(caught.code)
-        )),
+        Err(caught) => Err(described(&caught)),
     }
+}
+
+/// `caught`'s message and SQLSTATE, for a row's detail.
+fn described(caught: &crate::guard::Caught) -> String {
+    format!(
+        "{} (SQLSTATE {})",
+        caught.message,
+        crate::guard::sqlstate(caught.code)
+    )
 }
 
 impl Indexes {
@@ -832,6 +840,13 @@ impl Indexes {
                                 -- A concurrent build's index has
                                 -- no metapage until it is ready.
                                 AND x.indisready
+                                -- Another session's temporary
+                                -- index is not readable.
+                                AND (
+                                    c.relpersistence <> 't'
+                                    OR c.relnamespace
+                                    = pg_catalog.pg_my_temp_schema()
+                                )
                             ORDER BY n.nspname, c.relname
                         "#,
                         None,
@@ -869,36 +884,37 @@ impl Indexes {
             })
         })?;
         let mut indexes = Indexes::default();
-        const LOCK: pg_sys::LOCKMODE =
-            pg_sys::AccessShareLock as pg_sys::LOCKMODE;
         for (oid, name, valid) in listed {
-            if !crate::pg::try_lock_relation(oid, LOCK) {
-                indexes.busy.push(name);
-                continue;
-            }
-            // Dropped since the listing: not an index of this
-            // database any more.
-            let Some(open) = crate::engine::buffer::OpenIndex::open(
-                oid,
-                pg_sys::NoLock as pg_sys::LOCKMODE,
-            ) else {
-                crate::pg::unlock_relation(oid, LOCK);
-                continue;
-            };
-            let peeked = metapage::peek(open.index());
-            let readable = metapage::describe_format(peeked).1;
-            // The check `index_calibration` makes.
-            let may_read = crate::catalog::has_select_privilege(
-                open.index().table_oid(),
-            ) == Some(true);
-            let uncalibrated =
-                may_read && metapage::peek_too_few_live(open.index());
-            // What the worker schedules.
-            let outgrown = valid
-                && !open.index().is_temporary()
-                && flat_growth(open.index())
-                    .is_some_and(FlatGrowth::schedules);
-            drop(open);
+            // A block 0 that cannot be read at all (a checksum, the
+            // disk) raises, as low memory may: that index's row
+            // names the error, and the rest are still checked.
+            let seen = crate::guard::rolled_back_caught_unless(
+                move || Seen::of(oid, valid),
+                crate::guard::Caught::ends_the_call,
+            )
+            .unwrap_or_else(|caught| {
+                Seen::Failed(described(&caught))
+            });
+            let (readable, may_read, uncalibrated, outgrown) =
+                match seen {
+                    Seen::Busy => {
+                        indexes.busy.push(name);
+                        continue;
+                    }
+                    Seen::Gone => continue,
+                    Seen::Failed(error) => {
+                        indexes
+                            .failed
+                            .push(format!("{name}: {error}"));
+                        continue;
+                    }
+                    Seen::Read {
+                        readable,
+                        may_read,
+                        uncalibrated,
+                        outgrown,
+                    } => (readable, may_read, uncalibrated, outgrown),
+                };
             indexes.total += 1;
             if outgrown {
                 indexes.outgrown.push(name.clone());
@@ -916,6 +932,64 @@ impl Indexes {
         }
 
         Ok(indexes)
+    }
+}
+
+/// What [`Indexes::read`] finds of one listed index.
+enum Seen {
+    /// Locked against a read: not checked.
+    Busy,
+    /// Dropped since the listing: not an index of this database
+    /// any more.
+    Gone,
+    /// Reading it raised this.
+    Failed(String),
+    Read {
+        readable: bool,
+        /// The check `index_calibration` makes.
+        may_read: bool,
+        uncalibrated: bool,
+        /// What the worker schedules.
+        outgrown: bool,
+    },
+}
+
+impl Seen {
+    /// Reads block 0 of the index `oid`, under a lock the caller's
+    /// rollback gives back. Never [`Seen::Failed`]: it raises.
+    fn of(
+        oid: pg_sys::Oid,
+        valid: bool,
+    ) -> Self {
+        const LOCK: pg_sys::LOCKMODE =
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        if !crate::pg::try_lock_relation(oid, LOCK) {
+            return Seen::Busy;
+        }
+        let Some(open) = crate::engine::buffer::OpenIndex::open(
+            oid,
+            pg_sys::NoLock as pg_sys::LOCKMODE,
+        ) else {
+            return Seen::Gone;
+        };
+        let peeked = metapage::peek(open.index());
+        let readable = metapage::describe_format(peeked).1;
+        let may_read = crate::catalog::has_select_privilege(
+            open.index().table_oid(),
+        ) == Some(true);
+        let uncalibrated =
+            may_read && metapage::peek_too_few_live(open.index());
+        let outgrown = valid
+            && !open.index().is_temporary()
+            && flat_growth(open.index())
+                .is_some_and(FlatGrowth::schedules);
+
+        Seen::Read {
+            readable,
+            may_read,
+            uncalibrated,
+            outgrown,
+        }
     }
 }
 
@@ -939,15 +1013,32 @@ fn index_format_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
             );
         }
     };
+    let mut detail = Vec::new();
+    let mut hint = Vec::new();
     if !indexes.unreadable.is_empty() {
+        detail.push(format!(
+            "refused until REINDEX (a format, page layout or block 0 \
+             this build cannot read): {}",
+            indexes.unreadable.join(", ")
+        ));
+        hint.push("REINDEX INDEX each refused one");
+    }
+    if !indexes.failed.is_empty() {
+        detail.push(format!(
+            "not checked, the read failed: {}",
+            indexes.failed.join("; ")
+        ));
+        hint.push(
+            "a lock timeout or low memory passes: run SELECT * FROM \
+             cubelet.doctor() again; REINDEX INDEX an index whose \
+             error stays",
+        );
+    }
+    if !detail.is_empty() {
         return fail(
             "index_format",
-            format!(
-                "refused until REINDEX (a format, page layout or \
-                 block 0 this build cannot read): {}",
-                indexes.unreadable.join(", ")
-            ),
-            "REINDEX INDEX each one",
+            detail.join("; "),
+            &hint.join("; "),
         );
     }
     if !indexes.busy.is_empty() {
@@ -1896,6 +1987,23 @@ mod tests {
             ..Indexes::default()
         };
         assert_eq!(status_of(&index_format_check(Ok(&busy))), "warn");
+
+        // A read that raised names its error, next to the
+        // unreadable ones.
+        let failed = Indexes {
+            unreadable: vec!["public.c".into()],
+            failed: vec!["public.d: boom (SQLSTATE 53200)".into()],
+            ..Indexes::default()
+        };
+        let row = index_format_check(Ok(&failed));
+        assert_eq!(status_of(&row), "fail");
+        assert!(
+            row.2.contains("public.c; not checked")
+                && row.2.ends_with("public.d: boom (SQLSTATE 53200)"),
+            "{row:?}"
+        );
+        let hint = row.3.unwrap();
+        assert!(hint.contains("cubelet.doctor() again"), "{hint}");
     }
 
     #[test]

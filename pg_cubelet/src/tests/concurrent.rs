@@ -2422,3 +2422,362 @@ fn a_failed_rebuild_leaves_the_rest_of_the_round() {
     drop_scratch(db);
     dblink_exec(&here, &format!("DROP ROLE {blocked}"));
 }
+
+/// A scratch database `db` whose `gate_idx` is scheduled at 0.3,
+/// and a `REINDEX INDEX CONCURRENTLY` of it on connection `cic`
+/// that has dropped the index it copied and not yet moved the
+/// schedule: an event trigger that fires before pg_cubelet's waits
+/// there for [`release`].
+fn a_reindex_held_before_its_carry(db: &str) -> String {
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "gate", 1_000);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX gate_idx ON gate USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100); DO $d$ \
+         BEGIN PERFORM cubelet.schedule_maintenance('gate_idx', \
+         0.3); END $d$",
+    );
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = on"
+        ),
+    );
+    // Event triggers fire in name order.
+    dblink_exec(
+        &conninfo,
+        "CREATE FUNCTION a_gate() RETURNS event_trigger LANGUAGE \
+         plpgsql AS $f$ BEGIN PERFORM pg_advisory_lock(4242); \
+         PERFORM pg_advisory_unlock(4242); END $f$; CREATE EVENT \
+         TRIGGER a_gate ON ddl_command_end WHEN TAG IN ('REINDEX') \
+         EXECUTE FUNCTION a_gate()",
+    );
+    hold(
+        &conninfo,
+        &["DO $d$ BEGIN PERFORM pg_advisory_lock(4242); END $d$"],
+    );
+    Spi::run(&format!(
+        "SELECT dblink_connect('cic', '{conninfo}'), \
+         dblink_send_query('cic', 'REINDEX INDEX CONCURRENTLY \
+         gate_idx')"
+    ))
+    .expect("start the REINDEX");
+    // In this database: another test's gate waits on the same key.
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks AS l JOIN pg_database AS d \
+         ON d.oid = l.database WHERE l.locktype = 'advisory' AND \
+         l.objid = 4242 AND NOT l.granted AND d.datname = \
+         current_database()",
+        0,
+    );
+
+    conninfo
+}
+
+/// Lets [`a_reindex_held_before_its_carry`]'s REINDEX end; an ERROR
+/// of it is raised here.
+fn end_the_held_reindex() {
+    release();
+    the_reindex_ends();
+}
+
+/// Waits for the REINDEX on `cic`, released: an ERROR of it is
+/// raised here.
+fn the_reindex_ends() {
+    Spi::run(
+        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT); \
+         SELECT dblink_disconnect('cic')",
+    )
+    .expect("the REINDEX ended");
+}
+
+/// Every schedule of `conninfo`'s database, its index gone or not.
+fn all_schedules(conninfo: &str) -> i64 {
+    dblink_i64(
+        conninfo,
+        "SELECT count(*) FROM cubelet.index_maintenance",
+    )
+}
+
+/// One worker round of `db`, to its end.
+fn a_round(db: &str) {
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+}
+
+/// `gate_idx`'s schedules at `threshold`.
+fn gate_schedules(
+    conninfo: &str,
+    threshold: f64,
+) -> i64 {
+    dblink_i64(
+        conninfo,
+        &format!(
+            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
+             index_relid = 'gate_idx'::REGCLASS AND \
+             drift_threshold = {threshold}"
+        ),
+    )
+}
+
+/// A `REINDEX CONCURRENTLY` drops the index it copied before its
+/// trigger moves the schedule, in another transaction: a worker
+/// round in between leaves the schedule to it, and that of an
+/// index dropped for good to the round after the REINDEX.
+#[pg_test]
+fn a_round_leaves_a_gone_schedule_to_a_running_reindex() {
+    let db = "cubelet_carry_round";
+    let conninfo = a_reindex_held_before_its_carry(db);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX gone_idx ON gate USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 200); DO $d$ \
+         BEGIN PERFORM cubelet.schedule_maintenance('gone_idx', \
+         0.3); END $d$; DROP INDEX gone_idx",
+    );
+    a_round(db);
+    assert_eq!(all_schedules(&conninfo), 2, "none purged yet");
+    end_the_held_reindex();
+    assert_eq!(
+        gate_schedules(&conninfo, 0.3),
+        1,
+        "the schedule followed the REINDEX"
+    );
+    a_round(db);
+    assert_eq!(
+        (gate_schedules(&conninfo, 0.3), all_schedules(&conninfo)),
+        (1, 1),
+        "the dropped index's is purged once no REINDEX runs"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// A copy scheduled before the REINDEX's trigger runs keeps its
+/// own schedule, and the REINDEX succeeds.
+#[pg_test]
+fn a_reindex_carries_no_schedule_onto_a_scheduled_copy() {
+    let db = "cubelet_carry_twice";
+    let conninfo = a_reindex_held_before_its_carry(db);
+    dblink_exec(
+        &conninfo,
+        "DO $d$ BEGIN PERFORM \
+         cubelet.schedule_maintenance('gate_idx', 0.4); END $d$",
+    );
+    end_the_held_reindex();
+    assert_eq!(
+        (gate_schedules(&conninfo, 0.4), all_schedules(&conninfo)),
+        (1, 2),
+        "the copy's own schedule stands, the other is left"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// As above, the copy's schedule committed only while the trigger
+/// waits for it.
+#[pg_test]
+fn a_reindex_carries_no_schedule_onto_a_copy_scheduled_meanwhile() {
+    let db = "cubelet_carry_open";
+    let conninfo = a_reindex_held_before_its_carry(db);
+    Spi::run(&format!(
+        "SELECT dblink_connect('sch', '{conninfo}'), \
+         dblink_exec('sch', 'BEGIN'), dblink_exec('sch', $q$DO $d$ \
+         BEGIN PERFORM cubelet.schedule_maintenance('gate_idx', \
+         0.4); END $d$$q$)"
+    ))
+    .expect("schedule the copy, uncommitted");
+    release();
+    // The trigger's UPDATE waits for the open transaction.
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks AS l JOIN pg_stat_activity \
+         AS a USING (pid) WHERE l.locktype = 'transactionid' AND \
+         NOT l.granted AND a.datname = current_database()",
+        0,
+    );
+    Spi::run(
+        "SELECT dblink_exec('sch', 'COMMIT'), \
+         dblink_disconnect('sch')",
+    )
+    .expect("commit the copy's schedule");
+    the_reindex_ends();
+    assert_eq!(
+        (gate_schedules(&conninfo, 0.4), all_schedules(&conninfo)),
+        (1, 2),
+        "the copy's own schedule stands, the other is left"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// A session that shows no statement (`track_activities` off) may
+/// be running a `REINDEX CONCURRENTLY`: a round purges nothing
+/// beside it, and the round after it has gone does.
+#[pg_test]
+fn a_round_purges_nothing_beside_a_session_without_statements() {
+    let db = "cubelet_purge_blind";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "blind", 1_000);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX blind_idx ON blind USING cubelet (embedding \
+         vector_l2_ops); DO $d$ BEGIN PERFORM \
+         cubelet.schedule_maintenance('blind_idx', 0.3); END $d$; \
+         DROP INDEX blind_idx",
+    );
+    dblink_exec(
+        &conninfo,
+        &format!(
+            "ALTER DATABASE {db} SET cubelet.auto_maintain = on"
+        ),
+    );
+    hold(&conninfo, &["SET track_activities = off"]);
+    a_round(db);
+    assert_eq!(all_schedules(&conninfo), 1, "left beside it");
+    release();
+    // Its backend is gone, not only its connection.
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM (SELECT 1 WHERE NOT EXISTS (SELECT 1 \
+         FROM pg_stat_activity WHERE datname = current_database() \
+         AND state = 'disabled')) AS gone",
+        0,
+    );
+    a_round(db);
+    assert_eq!(all_schedules(&conninfo), 0, "purged after it");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// The lookup of the index a copy copies leaves the build's
+/// progress report, which a subtransaction's rollback would end:
+/// a round reads it to spare a running build's copy.
+#[pg_test]
+fn the_copied_index_lookup_keeps_the_builds_progress() {
+    use pg_sys::ProgressCommandType::{
+        PROGRESS_COMMAND_CREATE_INDEX as CREATE,
+    };
+
+    let reports = || {
+        // SAFETY: this backend's own status entry, which only it
+        // writes.
+        unsafe { (*pg_sys::MyBEEntry).st_progress_command == CREATE }
+    };
+    // SAFETY: this backend's own report, ended below.
+    unsafe {
+        pg_sys::pgstat_progress_start_command(
+            CREATE,
+            pg_sys::InvalidOid,
+        );
+    }
+    assert!(reports(), "track_activities is on");
+    crate::maintain::note_concurrent_copy(pg_sys::InvalidOid);
+    let kept = reports();
+    // SAFETY: as above.
+    unsafe { pg_sys::pgstat_progress_end_command() };
+    assert!(kept, "the lookup ended the build's progress report");
+}
+
+/// A cancel that lands in a copy's lookup of the index it copies
+/// ends the `REINDEX CONCURRENTLY`: it is no failed lookup to warn
+/// about and go on from.
+#[pg_test]
+fn a_cancel_in_the_copied_index_lookup_is_raised() {
+    let caught = crate::guard::rolled_back_caught(|| {
+        // SAFETY: this backend's own flags, as a cancel's signal
+        // handler sets them: the lookup's first interrupt check
+        // raises it.
+        unsafe {
+            pg_sys::QueryCancelPending = 1;
+            pg_sys::InterruptPending = 1;
+        }
+        crate::maintain::note_concurrent_copy(pg_sys::InvalidOid);
+    })
+    .expect_err("the cancel is raised");
+    assert_eq!(
+        caught.code,
+        PgSqlErrorCode::ERRCODE_QUERY_CANCELED,
+        "message = {}",
+        caught.message
+    );
+}
+
+/// Another session's temporary index is none of
+/// `cubelet.doctor()`'s: its pages are in that backend's own
+/// buffers, and reading them raises.
+#[pg_test]
+fn doctor_passes_over_another_sessions_temporary_index() {
+    let db = "cubelet_doctor_temp";
+    let conninfo = concurrent_db(db);
+    hold(
+        &conninfo,
+        &[
+            "CREATE TEMP TABLE doc_temp (id BIGINT, embedding \
+             VECTOR(3))",
+            "INSERT INTO doc_temp VALUES (1, '[1,2,3]')",
+            "CREATE INDEX doc_temp_idx ON doc_temp USING cubelet \
+             (embedding vector_l2_ops)",
+        ],
+    );
+    // How many `index_format` rows read `indexes` indexes, all
+    // readable.
+    let reads = |indexes: u32| {
+        format!(
+            "SELECT count(*) FROM cubelet.doctor() WHERE \
+             check_name = 'index_format' AND status = 'ok' AND \
+             detail LIKE '{indexes} pg_cubelet index(es)%'"
+        )
+    };
+    let others = dblink_i64(&conninfo, &reads(0));
+    let its_own = Spi::get_one::<i64>(&format!(
+        "SELECT v FROM dblink('ric_hold', $q${}$q$) AS t(v BIGINT)",
+        reads(1)
+    ))
+    .expect("doctor in the index's session");
+    release();
+    assert_eq!(others, 1, "the other session's index is not listed");
+    assert_eq!(its_own, Some(1), "its own session's is");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}
+
+/// An index locked against a read (a `REINDEX` in an open
+/// transaction here) is a warning that names it: `cubelet.doctor()`
+/// neither waits for it nor passes it as read.
+#[pg_test]
+fn doctor_warns_of_an_index_locked_against_it() {
+    let db = "cubelet_doctor_busy";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "doc_busy", 100);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX doc_busy_idx ON doc_busy USING cubelet \
+         (embedding vector_l2_ops)",
+    );
+    hold(&conninfo, &["BEGIN", "REINDEX INDEX doc_busy_idx"]);
+    let warned = dblink_i64(
+        &conninfo,
+        "SELECT count(*) FROM cubelet.doctor() WHERE check_name = \
+         'index_format' AND status = 'warn' AND detail = 'locked, \
+         not checked: public.doc_busy_idx'",
+    );
+    release();
+    assert_eq!(warned, 1, "the locked index is named, unread");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format!("DROP DATABASE {db} WITH (FORCE)"),
+    );
+}

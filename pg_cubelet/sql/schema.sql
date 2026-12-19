@@ -375,24 +375,42 @@ AS $$
                 v_ambiguous
             FROM cubelet._take_concurrent_copies();
             -- Only a REINDEX CONCURRENTLY drops the copied index.
-            UPDATE cubelet.index_maintenance AS m
-            SET
-                index_relid = c.new_relid
-            FROM
-                UNNEST(v_old, v_new, v_ambiguous)
-                    AS c(old_relid, new_relid, ambiguous)
-            JOIN
-                pg_event_trigger_ddl_commands() AS d
-                ON d.objid = c.new_relid
-            WHERE
-                m.index_relid::OID = c.old_relid
-                AND NOT c.ambiguous
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM pg_catalog.pg_class
+            FOR v_i IN 1..COALESCE(CARDINALITY(v_old), 0)
+            LOOP
+                BEGIN
+                    UPDATE cubelet.index_maintenance AS m
+                    SET
+                        index_relid = v_new[v_i]
                     WHERE
-                        oid = c.old_relid
-                );
+                        m.index_relid::OID = v_old[v_i]
+                        AND NOT v_ambiguous[v_i]
+                        AND EXISTS (
+                            SELECT 1
+                            FROM pg_event_trigger_ddl_commands() AS d
+                            WHERE
+                                d.objid = v_new[v_i]
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_class
+                            WHERE
+                                oid = v_old[v_i]
+                        );
+                EXCEPTION
+                    -- A copy scheduled since its swap, even in a
+                    -- transaction that commits only now, keeps its
+                    -- own schedule: the copied index's stays, to
+                    -- be purged.
+                    WHEN unique_violation THEN
+                        RAISE NOTICE USING
+                            MESSAGE = 'pg_cubelet: '
+                                || v_new[v_i]::REGCLASS::TEXT
+                                || ' keeps the maintenance '
+                                || 'schedule it was given during '
+                                || 'its REINDEX CONCURRENTLY, not '
+                                || 'the replaced index''s';
+                END;
+            END LOOP;
             -- A scheduled index one of several copies replaced: its
             -- schedule stays behind, to be purged.
             FOR v_rebuilt, v_threshold IN

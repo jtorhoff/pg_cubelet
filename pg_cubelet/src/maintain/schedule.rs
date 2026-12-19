@@ -329,9 +329,59 @@ fn attempt(
     })
 }
 
+/// Whether another backend of this database may run a `REINDEX
+/// CONCURRENTLY`: its statement says so, or it shows none
+/// (`track_activities` off). Read fresh: a round's transaction may
+/// be long. Any statement of those two words counts, which only
+/// delays a purge.
+fn concurrent_reindex_may_run() -> bool {
+    Spi::run("SELECT pg_catalog.pg_stat_clear_snapshot()")
+        .expect("pg_cubelet: clearing the activity snapshot failed");
+
+    Spi::get_one::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_stat_activity
+                WHERE
+                    datname = pg_catalog.current_database()
+                    AND pid <> pg_catalog.pg_backend_pid()
+                    AND (
+                        (
+                            state = 'disabled'
+                            -- These run no REINDEX.
+                            AND backend_type NOT IN (
+                                'autovacuum worker', 'walsender'
+                            )
+                        )
+                        OR (
+                            state = 'active'
+                            AND query
+                            ~* '\mREINDEX\M.*\mCONCURRENTLY\M'
+                        )
+                    )
+            )
+        "#,
+    )
+    .expect("pg_cubelet: the running REINDEX lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
+}
+
 /// Deletes a schedule whose index no longer exists (dropped between
-/// `schedule_maintenance` and this round).
+/// `schedule_maintenance` and this round). Not while a `REINDEX
+/// CONCURRENTLY` may run: it drops the index it copied before its
+/// trigger moves the schedule (`super::carry`), in another
+/// transaction, and a later round asks again.
 fn purge_gone(index_relid: pg_sys::Oid) {
+    if concurrent_reindex_may_run() {
+        debug1!(
+            "pg_cubelet: the schedule of index oid {index_relid}, \
+             which no longer exists, stays while a REINDEX \
+             CONCURRENTLY may be running"
+        );
+
+        return;
+    }
     let deleted = Spi::get_one_with_args::<i64>(
         r#"
             WITH d AS (
@@ -354,10 +404,10 @@ fn purge_gone(index_relid: pg_sys::Oid) {
     if deleted > 0 {
         warning!(
             "pg_cubelet: maintenance schedule for index oid \
-             {index_relid} purged — the index no longer exists \
-             (a REINDEX CONCURRENTLY next to an index of the same \
-             definition replaces it unscheduled: schedule the new \
-             one)"
+             {index_relid} purged — the index no longer exists (if \
+             a REINDEX CONCURRENTLY replaced it next to an index of \
+             the same definition, the new one is unscheduled: \
+             schedule it)"
         );
     }
 }
