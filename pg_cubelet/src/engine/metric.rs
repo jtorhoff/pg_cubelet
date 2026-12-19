@@ -132,20 +132,16 @@ pub(crate) fn key_to_distance(
 }
 
 /// `v / |v|` into `out` — the form a cosine index encodes and scores
-/// (a zero vector, and one whose norm overflows, is copied as it is:
-/// the exact rescore decides those rows).
+/// ([`distance::normalize`]: a unit vector is copied as it is, and
+/// so is a zero vector and one whose norm overflows: the exact
+/// rescore decides those rows).
 pub(crate) fn normalise_into(
     v: &[f32],
     out: &mut Vec<f32>,
 ) {
-    let norm = l2_norm(v);
     out.clear();
-
-    if norm > 0.0 && norm.is_finite() {
-        out.extend(v.iter().map(|x| x / norm));
-    } else {
-        out.extend_from_slice(v);
-    }
+    out.extend_from_slice(v);
+    distance::normalize(out);
 }
 
 /// The position of the first NaN or infinite component of `v`: the
@@ -218,6 +214,10 @@ mod tests {
         let v = lcg_vector(8, 768);
         normalise_into(&v, &mut out);
         assert!((l2_norm(&out) - 1.0).abs() < 1e-5);
+        // A unit vector keeps its bits.
+        let unit = out.clone();
+        normalise_into(&unit, &mut out);
+        assert_eq!(out, unit);
     }
 
     #[test]

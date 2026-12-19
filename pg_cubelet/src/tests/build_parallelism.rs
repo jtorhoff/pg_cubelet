@@ -145,10 +145,11 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     }
 }
 
-/// A k-means sample that `cubelet.build_work_mem` shrinks is the same
-/// rows at any `build_parallelism`, so the pages are too.
+/// A k-means sample that `cubelet.build_work_mem` holds a batch of
+/// at a time trains the same centroids at any `build_parallelism`,
+/// so the pages are the same too.
 #[pg_test]
-fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
+fn a_sample_in_batches_does_not_depend_on_the_parallelism() {
     install_am_opclasses();
     let table = "am_parbuild_small_mem";
     // More rows than 1 MB holds even as E3M4.
@@ -171,10 +172,10 @@ fn a_shrunken_sample_does_not_depend_on_the_parallelism() {
             ))
             .expect("create index");
         });
-        for said in ["k-means trained on", "held as E3M4"] {
+        for said in ["in batches of", "held as E3M4"] {
             assert!(
                 reports.iter().any(|r| r.message.contains(said)),
-                "premise, a shrunken sample as E3M4: {said}"
+                "premise, a sample in batches as E3M4: {said}"
             );
         }
         digests.push(index_digest(&format!("{table}_idx")));

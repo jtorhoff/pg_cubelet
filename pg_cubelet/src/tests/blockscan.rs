@@ -1016,6 +1016,42 @@ fn native_block_insert_into_the_tail_block() {
     }
 }
 
+/// The rotation is built once per relcache lifetime, for inserts
+/// and the directory alike, and again after an invalidation.
+#[pg_test]
+fn the_rotation_is_cached_until_an_invalidation() {
+    use crate::engine::scan::{cached_directory, cached_rotation};
+    am_format_native("rot_cached", false);
+    let open = open_index_oid(am_format_oid("rot_cached_idx"));
+    let index = open.index();
+    let meta = crate::engine::metapage::read(index);
+    let first = cached_rotation(index, &meta);
+    assert!(
+        std::rc::Rc::ptr_eq(&first, &cached_rotation(index, &meta)),
+        "built once"
+    );
+    let directory = cached_directory(index, &meta);
+    assert!(
+        std::rc::Rc::ptr_eq(&first, &cached_rotation(index, &meta)),
+        "the directory's read kept it"
+    );
+    assert_eq!(
+        directory.rotated(0),
+        first.apply(directory.centroid(0)),
+        "the rotation of this index"
+    );
+
+    index.invalidate_relcache();
+    crate::pg::command_counter_increment();
+    let meta = crate::engine::metapage::read(index);
+    let fresh = cached_rotation(index, &meta);
+    assert!(!std::rc::Rc::ptr_eq(&first, &fresh), "built again");
+    assert_eq!(
+        first.apply(directory.centroid(0)),
+        fresh.apply(directory.centroid(0))
+    );
+}
+
 /// A directory a scan holds stays readable across an
 /// invalidation processed meanwhile: the invalidation evicts the
 /// cache entry, the scan's reference keeps its directory, and the

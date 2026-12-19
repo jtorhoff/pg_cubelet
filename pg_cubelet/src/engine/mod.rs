@@ -18,11 +18,12 @@
 //! - [`source`]: the build's passes over the table: the blocks and
 //!   rows counted, the rows held, the samples drawn.
 //! - [`sorter`]: the build's external sorts (`tuplesort`), of its
-//!   records and filter values.
+//!   records and filter values, and of the k-means sample past
+//!   its first batch.
 //! - [`buffer`]: safe page access — pinned, locked pages released on
 //!   drop, and GenericXLog records.
 //! - [`cache`]: the backend's refcounted cache of each index's
-//!   metapage and centroid directory.
+//!   metapage, centroid directory and rotation.
 //! - [`heap`]: safe access to the indexed table's rows — fetches by
 //!   TID for the rescore, a flat index's sequential scan and the
 //!   build's scan.

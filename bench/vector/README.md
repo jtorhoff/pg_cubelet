@@ -408,7 +408,7 @@ notice.
 `pg/tuned.conf` is appended to `postgresql.conf` after `initdb`, pinned for
 the Mac the harness was developed on (Apple Silicon, 14 cores, 36GB RAM): 8GB `shared_buffers`,
 2GB `maintenance_work_mem` and, for pg_cubelet's builds, which do not read it,
-2GB `cubelet.build_work_mem` (at most 4GB), `fsync`/`synchronous_commit` off (data is 100%
+2GB `cubelet.build_work_mem`, `fsync`/`synchronous_commit` off (data is 100%
 reproducible -- never worth durability), 7 parallel maintenance workers,
 autovacuum off (the harness controls VACUUM explicitly).
 `effective_io_concurrency` left at 0: nonzero fails startup on macOS. A config
@@ -531,7 +531,9 @@ bench/vector/
                             copied first or read in place (any architecture);
                             `cargo run --release --bin e3m4` a k-means sample row's conversion to and from E3M4 bytes
                             (any architecture);
-                            `cargo run --release --bin kmeans` k-means training and nearest-centroid assignment (any architecture)
+                            `cargo run --release --bin kmeans` k-means training and nearest-centroid assignment (any architecture);
+                            `cargo run --release --bin minibatch` k-means on a sample in batches against one batch and against
+                            Lloyd's on every row: the rows a scan reads for a recall (any architecture)
   cleanup.sh                stops leftover scratch Postgres instances
   REPORT-*.md               write-ups
   results/                  timestamped JSON + markdown (gitignored)

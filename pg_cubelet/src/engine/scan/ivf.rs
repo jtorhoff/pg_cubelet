@@ -24,7 +24,7 @@ use crate::engine::{
     rotation::Rotation,
 };
 
-use super::directory::cached_directory;
+use super::directory::{cached_directory, cached_rotation};
 use super::filter::Predicate;
 use super::last_scan::{
     record_lists_probed, record_scan_batch, record_scan_counters,
@@ -54,6 +54,7 @@ pub(crate) struct Scorer {
 
 impl Scorer {
     pub(super) fn new(
+        index: Index,
         meta: &MetaPage,
         query: &[f32],
     ) -> Scorer {
@@ -66,7 +67,7 @@ impl Scorer {
             .hint("pass a query vector with finite components")
             .raise();
         }
-        let rotation = Rotation::new(meta.seed, meta.dim as usize);
+        let rotation = cached_rotation(index, meta);
 
         Scorer::build(
             meta.metric,
@@ -517,8 +518,9 @@ impl IvfCont {
         );
         // The query's rotation (`P^T q`), the kernel and the prep
         // buffers: once per scan — never recomputed
-        // per candidate or per list.
-        let scorer = Scorer::new(meta, &query);
+        // per candidate or per list. The rotation's own tables are
+        // the backend's cached ones.
+        let scorer = Scorer::new(index, meta, &query);
 
         let directory = cached_directory(index, meta);
 

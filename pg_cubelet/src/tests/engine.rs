@@ -1396,12 +1396,15 @@ fn a_count_from_random_blocks_builds_and_calibrates() {
     }
 }
 
-/// A `cubelet.build_work_mem` too small for the full k-means sample
-/// trains on fewer rows, warns of it with the setting that fits it,
-/// and still calibrates. `maintenance_work_mem` changes neither
-/// build. (1 MB: the test build's minimum is 64 kB, not 128 MB.)
+/// A `cubelet.build_work_mem` too small for the k-means sample
+/// trains on every row of it all the same, a batch that fits at a
+/// time, without a warning, and still calibrates. A batch at its
+/// least, 10 rows a list, is over so small a setting: a NOTICE
+/// says so, and what to set.
+/// `maintenance_work_mem` changes neither build. (1 MB: the test
+/// build's minimum is 64 kB, not 64 MB.)
 #[pg_test]
-fn a_small_build_work_mem_trains_on_fewer_rows_and_says_so() {
+fn a_small_build_work_mem_trains_in_batches() {
     install_am_opclasses();
     let table = "stream_small_mem";
     stream_table(table, 64, 40_000);
@@ -1419,17 +1422,41 @@ fn a_small_build_work_mem_trains_on_fewer_rows_and_says_so() {
     });
     let messages: Vec<&str> =
         reports.iter().map(|r| r.message.as_str()).collect();
-    let small: Vec<&LogReport> = reports
+    let batches: Vec<&LogReport> = reports
         .iter()
         .filter(|r| r.message.contains("k-means trained on"))
         .collect();
-    assert_eq!(small.len(), 1, "{messages:?}");
-    assert_eq!(small[0].elevel, pg_sys::WARNING as i32);
-    assert!(small[0].message.contains("not 40000"), "{messages:?}");
+    assert_eq!(batches.len(), 1, "{messages:?}");
+    assert!(batches[0].elevel < pg_sys::NOTICE as i32);
     assert!(
-        small[0].hint.contains("SET cubelet.build_work_mem"),
-        "{}",
-        small[0].hint
+        batches[0]
+            .message
+            .contains("trained on 40000 rows in batches of"),
+        "{messages:?}"
+    );
+    let over: Vec<&LogReport> = reports
+        .iter()
+        .filter(|r| r.message.contains("the least batch"))
+        .collect();
+    assert_eq!(over.len(), 1, "{messages:?}");
+    assert_eq!(over[0].elevel, pg_sys::NOTICE as i32);
+    assert!(
+        over[0]
+            .message
+            .ends_with("cubelet.build_work_mem (1 MB) leaves it"),
+        "{messages:?}"
+    );
+    let hint = over[0].hint.as_str();
+    assert!(
+        hint.starts_with("SET cubelet.build_work_mem = '")
+            && hint.ends_with(&format!(
+                "REINDEX INDEX public.{table}_idx"
+            )),
+        "{hint}"
+    );
+    assert!(
+        !reports.iter().any(|r| r.elevel >= pg_sys::WARNING as i32),
+        "{messages:?}"
     );
     // The sort gets what is left of 1 MB: it writes runs to disk.
     assert!(
@@ -1441,16 +1468,10 @@ fn a_small_build_work_mem_trains_on_fewer_rows_and_says_so() {
     );
     let (samples, _) = calibration_state(&format!("{table}_idx"));
     assert!(samples > 0, "calibrated");
-    // The setting the hint names trains on every row.
-    let set = small[0]
-        .hint
-        .split(';')
-        .next()
-        .and_then(|s| s.split(": ").nth(1))
-        .expect("a SET in the hint")
-        .to_string();
+    // In memory enough the sample is one batch.
     Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
-    Spi::run(&set).expect("the hint's SET");
+    Spi::run("SET cubelet.build_work_mem = '64MB'")
+        .expect("set memory");
     Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
     let (_, reports) = capture_reports(|| {
         Spi::run(&create).expect("create index");
@@ -1459,10 +1480,11 @@ fn a_small_build_work_mem_trains_on_fewer_rows_and_says_so() {
     Spi::run("RESET maintenance_work_mem").expect("reset mwm");
     Spi::run("RESET log_min_messages").expect("reset level");
     assert!(
-        !reports
-            .iter()
-            .any(|r| r.message.contains("k-means trained")),
-        "{set}"
+        !reports.iter().any(|r| {
+            r.message.contains("k-means trained on")
+                || r.message.contains("the least batch")
+        }),
+        "one batch"
     );
 }
 
@@ -1500,8 +1522,8 @@ fn rows_e3m4_rounds_little_train_as_e3m4_whatever_the_memory() {
         let messages: Vec<&str> =
             reports.iter().map(|r| r.message.as_str()).collect();
         assert!(
-            !messages.iter().any(|m| m.contains("k-means trained")),
-            "premise, the full sample fits: {messages:?}"
+            !messages.iter().any(|m| m.contains("in batches of")),
+            "premise, the sample is one batch: {messages:?}"
         );
         assert_eq!(
             messages.iter().any(|m| m.contains("held as E3M4")),
@@ -1513,11 +1535,10 @@ fn rows_e3m4_rounds_little_train_as_e3m4_whatever_the_memory() {
 }
 
 /// In little memory too, rows E3M4 would round away train on
-/// their own values, a `vector`'s or a `halfvec`'s: fewer of them,
-/// as the build says.
+/// their own values, a `vector`'s or a `halfvec`'s: fewer of them
+/// a batch, as the build says.
 #[pg_test]
-fn a_sample_e3m4_would_round_away_shrinks_on_its_own_values() {
-    use crate::engine::rows::Fit;
+fn a_sample_e3m4_would_round_away_trains_on_its_own_values() {
     install_am_opclasses();
     let (rows, dim, lists) = (12_000, 64, 20);
     // Components of 100, give or take 1: a step of E3M4 is 4.
@@ -1538,9 +1559,12 @@ fn a_sample_e3m4_would_round_away_shrinks_on_its_own_values() {
     Spi::run("SET log_min_messages = debug1").expect("set level");
     Spi::run("SET cubelet.build_work_mem = '1MB'")
         .expect("set memory");
-    for (column, half) in [
-        ("embedding vector_l2_ops", false),
-        ("h halfvec_l2_ops", true),
+    // 1 MB less the sort's eighth, 24 bytes a row of the draw
+    // and the 20 centroids and their sums leaves 619,264 bytes: a
+    // row is its 256 or 128 bytes and 28 more, as E3M4 96.
+    for (column, own) in [
+        ("embedding vector_l2_ops", 2_180),
+        ("h halfvec_l2_ops", 3_969),
     ] {
         let (_, reports) = capture_reports(|| {
             Spi::run(&format!(
@@ -1553,13 +1577,9 @@ fn a_sample_e3m4_would_round_away_shrinks_on_its_own_values() {
         Spi::run("DROP INDEX e3m4_refused_idx").expect("drop");
         let messages: Vec<&str> =
             reports.iter().map(|r| r.message.as_str()).collect();
-        let fit = Fit::of(half, rows, lists, dim, 1 << 20);
-        assert!(
-            fit.e3m4.is_some_and(|n| n > fit.own),
-            "premise, E3M4 would fit more rows: {fit:?}"
+        let said = format!(
+            "k-means trained on {rows} rows in batches of {own}"
         );
-        let said =
-            format!("k-means trained on {} rows, not", fit.own);
         assert!(
             messages.iter().any(|m| m.contains(&said)),
             "{column}, {said}: {messages:?}"
@@ -1613,6 +1633,94 @@ fn a_sample_the_first_rows_misjudged_is_read_again() {
         "{messages:?}"
     );
     assert!(!index_meta("e3m4_misjudged_idx").is_flat);
+}
+
+/// A sample read again has its rows past the first batch spilled
+/// again, as its own values: what the first pass spilled as E3M4
+/// is thrown away.
+#[pg_test]
+fn a_sample_read_again_spills_its_own_values() {
+    use crate::engine::build::TEST_BATCH_ROWS;
+    install_am_opclasses();
+    // 100 copies, then components of 100, give or take 1.
+    Spi::run(
+        "CREATE TABLE e3m4_respilled AS SELECT g::BIGINT AS id, \
+         (SELECT array_agg((CASE WHEN g <= 100 THEN 96 + 8 * (i % \
+         2) ELSE 100 + sin(g * 0.37 + i * 1.3) END)::REAL) FROM \
+         generate_series(1, 32) i)::VECTOR(32) AS embedding FROM \
+         generate_series(1, 3000) g",
+    )
+    .expect("create table");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    TEST_BATCH_ROWS.set(Some(500));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(
+            "CREATE INDEX e3m4_respilled_idx ON e3m4_respilled \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100, seed = 3)",
+        )
+        .expect("create index");
+    });
+    TEST_BATCH_ROWS.set(None);
+    Spi::run("RESET log_min_messages").expect("reset level");
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    for said in [
+        "it is read again",
+        "held as the column's own",
+        "trained on 3000 rows in batches of 500",
+    ] {
+        assert!(
+            messages.iter().any(|m| m.contains(said)),
+            "{said}: {messages:?}"
+        );
+    }
+    assert!(!index_meta("e3m4_respilled_idx").is_flat);
+    assert_eq!(temp_files(), 0);
+}
+
+/// A sample is one batch up to the rows the whole memory holds,
+/// as E3M4 or as its own values, and in batches from one row
+/// more. 1 MB less 20 centroids and their sums is 1,038,336
+/// bytes: 10,816 rows of 96 bytes as E3M4, 3,656 of 284 as
+/// `f32`s.
+#[pg_test]
+fn a_sample_is_one_batch_up_to_what_the_memory_holds() {
+    use crate::engine::build::TEST_OWN_SAMPLE;
+    install_am_opclasses();
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    Spi::run("SET cubelet.build_work_mem = '1MB'")
+        .expect("set memory");
+    for (own, fits) in [(false, 10_816), (true, 3_656)] {
+        TEST_OWN_SAMPLE.set(own);
+        for (rows, batches) in [(fits, false), (fits + 1, true)] {
+            let table = format!("one_batch_{rows}");
+            unit_table(&table, 64, rows);
+            let (_, reports) = capture_reports(|| {
+                Spi::run(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING \
+                     cubelet (embedding vector_l2_ops) WITH \
+                     (small_n_threshold = 100, seed = 5, n_lists \
+                     = 20)"
+                ))
+                .expect("create index");
+            });
+            let said = |what: &str| {
+                reports.iter().any(|r| r.message.contains(what))
+            };
+            assert_eq!(said("held as E3M4"), !own, "{rows}");
+            assert_eq!(
+                said(&format!("trained on {rows} rows in batches")),
+                batches,
+                "{rows} rows, own values {own}"
+            );
+        }
+    }
+    TEST_OWN_SAMPLE.set(false);
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
+    Spi::run("RESET log_min_messages").expect("reset level");
 }
 
 /// A sample held as E3M4 trains centroids that recall as those of
@@ -1715,6 +1823,627 @@ fn temp_files() -> i64 {
     )
     .expect("pg_ls_tmpdir")
     .expect("a count")
+}
+
+/// A sample of several batches (Lloyd's iterations on the first,
+/// a mini-batch step each later one, read back from the sort) trains
+/// centroids that recall about as those of one batch of the same
+/// rows do, held as E3M4 or as its own values: recall@100 behind a
+/// 10% filter at pinned scan settings, the mean over two seeds,
+/// within 0.02 below.
+#[pg_test]
+fn a_sample_in_batches_recalls_as_one_batch_does() {
+    use crate::engine::build::{TEST_BATCH_ROWS, TEST_OWN_SAMPLE};
+    install_am_opclasses();
+    let (n, n_queries, components, dim) = (20_000, 30, 100, 128);
+    let all = gaussian_mixture(
+        13,
+        n + n_queries,
+        dim,
+        components,
+        SEPARATION_128D,
+    );
+    let (rows, queries) = all.split_at(n);
+    let table = "batches_recall";
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim}),
+                grp BIGINT
+            )
+        "#
+    ))
+    .expect("create table");
+    insert_in_chunks(table, "id, embedding, grp", rows, |row| {
+        format!(", {}", (row / components) % 10)
+    });
+    let wheres: Vec<String> = (0..n_queries)
+        .map(|qi| format!("grp = {}", qi % 10))
+        .collect();
+    let truth: Vec<Vec<i64>> = wheres
+        .iter()
+        .zip(queries)
+        .map(|(w, q)| filtered_nearest_ids(table, w, q, 100, true))
+        .collect();
+    set_iterative_scan("relaxed_order");
+    Spi::run("SET cubelet.rescore_multiplier = 10").expect("pool");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    // Ten batches of 14 rows a list.
+    let batch = 2_000;
+    let mut means = [0f64; 3];
+    for (mean, (batches, own)) in means.iter_mut().zip([
+        (None, false),
+        (Some(batch), false),
+        (Some(batch), true),
+    ]) {
+        TEST_BATCH_ROWS.set(batches);
+        TEST_OWN_SAMPLE.set(own);
+        for seed in 1..=2 {
+            let (_, reports) = capture_reports(|| {
+                Spi::run(&format!(
+                    "CREATE INDEX {table}_idx ON {table} USING \
+                     cubelet (embedding vector_l2_ops) WITH (seed \
+                     = {seed})"
+                ))
+                .expect("create index");
+            });
+            let said = |what: &str| {
+                reports.iter().any(|r| r.message.contains(what))
+            };
+            assert_eq!(
+                said(&format!(
+                    "trained on {n} rows in batches of {batch}"
+                )),
+                batches.is_some(),
+                "premise, seed {seed}"
+            );
+            assert_eq!(said("held as E3M4"), !own, "seed {seed}");
+            let meta = index_meta(&format!("{table}_idx"));
+            Spi::run(&format!(
+                "SET cubelet.scan_fraction = {}",
+                4.0 / (meta.n_lists as f64).sqrt()
+            ))
+            .expect("scan_fraction");
+            *mean +=
+                recall_over(table, &wheres, queries, &truth, 100)
+                    / 2.0;
+            Spi::run(&format!("DROP INDEX {table}_idx"))
+                .expect("drop");
+        }
+    }
+    TEST_BATCH_ROWS.set(None);
+    TEST_OWN_SAMPLE.set(false);
+    Spi::run("RESET log_min_messages").expect("reset level");
+    let [one, e3m4, own] = means;
+    assert!(
+        e3m4 >= one - 0.02 && own >= one - 0.02,
+        "recall@100 {one:.4} trained on one batch, in batches \
+         {e3m4:.4} as E3M4 and {own:.4} as own values"
+    );
+    // Neither a scan of every row nor of the wrong lists.
+    assert!(
+        means.iter().all(|m| (0.4..0.95).contains(m)),
+        "premise, a selective scan: {means:?}"
+    );
+}
+
+/// A build whose sample is in several batches leaves the centroids
+/// that `KMeans::train_batches` gives the table's rows in the
+/// sample's order, a batch at a time: each batch is read back from
+/// the sort as it was drawn, and reaches the centroids. A `vector`
+/// by L2 and by cosine, and a `halfvec`'s own values.
+#[pg_test]
+fn a_build_in_batches_trains_as_its_batches_do() {
+    use crate::engine::{
+        build::{TEST_BATCH_ROWS, TEST_OWN_SAMPLE},
+        kmeans::{
+            KMeans, MAX_ITERATIONS, default_n_lists, draw_sample,
+        },
+        metric::Metric,
+    };
+    install_am_opclasses();
+    let (table, n, dim, batch, seed) =
+        ("batches_oracle", 6_000, 32, 500, 5);
+    stream_table("batches_source", dim, n);
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} AS
+            SELECT
+                id,
+                embedding,
+                embedding::HALFVEC({dim}) AS h
+            FROM batches_source
+            ORDER BY
+                id
+        "#
+    ))
+    .expect("create table");
+    let rows_of = |column: &str| -> Vec<Vec<f32>> {
+        Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT {column}::REAL[] AS v FROM {table} \
+                         ORDER BY ctid"
+                    ),
+                    None,
+                    &[],
+                )
+                .expect("rows")
+                .map(|row| {
+                    row.get_by_name::<Vec<f32>, _>("v")
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect()
+        })
+    };
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    for (column, ops, metric) in [
+        ("embedding", "vector_l2_ops", Metric::L2),
+        ("embedding", "vector_cosine_ops", Metric::Cosine),
+        ("h", "halfvec_l2_ops", Metric::L2),
+    ] {
+        let rows = rows_of(column);
+        assert_eq!(rows.len(), n, "{column}");
+        TEST_BATCH_ROWS.set(Some(batch));
+        TEST_OWN_SAMPLE.set(true);
+        let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 ({column} {ops}) WITH (seed = {seed})"
+            ))
+            .expect("create index");
+        });
+        TEST_BATCH_ROWS.set(None);
+        TEST_OWN_SAMPLE.set(false);
+        let said =
+            format!("trained on {n} rows in batches of {batch}");
+        assert!(
+            messages.iter().any(|m| m.contains(&said)),
+            "premise, {column} {ops}: {messages:?}"
+        );
+        let built = rq_decode(&format!("{table}_idx"), false);
+        let (places, rng) = draw_sample(n, n, seed);
+        let mut batches = places.chunks(batch).map(|places| {
+            places
+                .iter()
+                .map(|&place| rows[place].as_slice())
+                .collect::<Vec<&[f32]>>()
+        });
+        let mut first = batches.next().expect("a batch");
+        let trained = KMeans::train_batches(
+            &mut first,
+            dim,
+            default_n_lists(n),
+            metric,
+            rng,
+            1,
+            MAX_ITERATIONS,
+            |batch| match batches.next() {
+                Some(next) => {
+                    *batch = next;
+                    true
+                }
+                None => false,
+            },
+        );
+        assert_eq!(
+            built.centroids, trained.centroids,
+            "{column} {ops}"
+        );
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    }
+    Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// A cancel that arrives while the sample's batches past the first
+/// are read back is taken before the next one trains: 57014, no
+/// temporary file of the sample's sort left, and no index.
+#[pg_test]
+fn a_cancel_between_batches_stops_the_build() {
+    use crate::engine::build::{TEST_BATCH_ROWS, TEST_CANCEL_BATCHES};
+    install_am_opclasses();
+    let (table, n, batch) = ("batches_cancel", 20_000, 500);
+    stream_table(table, 32, n);
+    let create = format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    );
+    let trained =
+        format!("k-means trained on {n} rows in batches of {batch}");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    // The sample's sort keeps an eighth: the rest is on disk.
+    Spi::run("SET cubelet.build_work_mem = '1MB'")
+        .expect("set memory");
+    // Postgres logs each temporary file it removes.
+    Spi::run("SET log_temp_files = 0").expect("log files");
+    TEST_BATCH_ROWS.set(Some(batch));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&create).expect("create index");
+    });
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    let at =
+        |said: &str| messages.iter().position(|m| m.contains(said));
+    assert!(
+        at(&trained).is_some(),
+        "premise, batches are read back: {messages:?}"
+    );
+    // The first file removed, before the records' sort is.
+    assert!(
+        at("temporary file")
+            .is_some_and(|file| Some(file) < at("build sort:")),
+        "premise, the sample's sort is on disk: {messages:?}"
+    );
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    TEST_CANCEL_BATCHES.set(true);
+    let (error, reports) = capture_reports(|| sql_error(&create));
+    TEST_BATCH_ROWS.set(None);
+    TEST_CANCEL_BATCHES.set(false);
+    Spi::run("RESET log_temp_files").expect("reset files");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
+    Spi::run("RESET log_min_messages").expect("reset level");
+    assert_eq!(error.sqlstate, "57014", "{error:?}");
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    assert!(
+        !messages.iter().any(|m| m.contains(&trained)),
+        "{messages:?}"
+    );
+    assert_eq!(temp_files(), 0);
+    let index = Spi::get_one::<bool>(&format!(
+        "SELECT to_regclass('{table}_idx') IS NOT NULL"
+    ))
+    .expect("to_regclass")
+    .expect("a bool");
+    assert!(!index, "the cancelled build left an index");
+}
+
+/// The sample rows `(trained on, asked)` of a build's NOTICE that
+/// its k-means sample is short.
+fn short_sample(message: &str) -> (usize, usize) {
+    let words: Vec<&str> = message.split(' ').collect();
+    let number = |at: usize| -> usize {
+        words[at].trim_end_matches(':').parse().expect("a number")
+    };
+
+    (number(4), number(8))
+}
+
+/// A count from random blocks that hold fewer live rows than the
+/// k-means sample asks trains on those and says so in a NOTICE,
+/// with the sample rows a list in its hint; a count of every block
+/// says nothing.
+#[pg_test]
+fn a_sample_short_of_the_rows_counted_says_so() {
+    install_am_opclasses();
+    let table = "stream_short_count";
+    stream_table(table, 32, 5_000);
+    let build = || -> Vec<LogReport> {
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 (embedding vector_l2_ops) WITH (small_n_threshold \
+                 = 100)"
+            ))
+            .expect("create index");
+        });
+
+        reports
+            .into_iter()
+            .filter(|r| {
+                r.message.contains("counted from random blocks")
+            })
+            .collect()
+    };
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
+    let short = build();
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert_eq!(short[0].elevel, pg_sys::NOTICE as i32, "{short:?}");
+    let (seen, want) = short_sample(&short[0].message);
+    assert!(0 < seen && seen < want, "{short:?}");
+    let lists = index_meta(&format!("{table}_idx")).n_lists as usize;
+    assert!(lists < seen, "premise, no list clipped: {short:?}");
+    let a_list = format!(
+        "nothing to do: the index is built, its lists placed from \
+         about {} sample rows each, not {},",
+        seen / lists,
+        want.div_ceil(lists)
+    );
+    assert!(short[0].hint.contains(&a_list), "{a_list}: {short:?}");
+    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    let none = build();
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    assert!(none.is_empty(), "{none:?}");
+}
+
+/// Where the memory draws fewer sample rows than the count's
+/// random blocks hold, the build says the one, not that the count
+/// is short of what the sample asks.
+#[pg_test]
+fn a_sample_the_memory_cuts_short_blames_no_count() {
+    install_am_opclasses();
+    let (table, n) = ("stream_short_memory", 150_000);
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} AS
+            SELECT
+                g::BIGINT AS id,
+                ARRAY[
+                    sin(g),
+                    cos(g * 0.7),
+                    sin(g * 0.13),
+                    cos(g * 0.31)
+                ]::REAL[]::VECTOR(4) AS embedding
+            FROM generate_series(1, {n}) AS g
+        "#
+    ))
+    .expect("create table");
+    let blocks = Spi::get_one::<i64>(&format!(
+        "SELECT pg_relation_size('{table}') / 8192"
+    ))
+    .expect("size")
+    .expect("a size") as u32;
+    // 8 MB draws 100,000 rows; 600 lists ask every row.
+    Spi::run("SET cubelet.build_work_mem = '8MB'")
+        .expect("set memory");
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(blocks / 5 * 4));
+    let (_, notices) = capture_notices(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (n_lists = 600)"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
+    let drawn: Vec<&String> = notices
+        .iter()
+        .filter(|m| m.contains("draws no more"))
+        .collect();
+    assert_eq!(drawn.len(), 1, "{notices:?}");
+    // More rows were planned than the memory draws, and fewer
+    // than the table's: the count stopped on its random blocks.
+    let (full, planned) = short_sample(drawn[0]);
+    assert_eq!(full, 100_000, "{notices:?}");
+    assert!(full < planned && planned < n, "premise: {notices:?}");
+    assert!(
+        !notices
+            .iter()
+            .any(|m| m.contains("counted from random blocks")),
+        "{notices:?}"
+    );
+}
+
+/// A table that fits the memory but that the system has no memory
+/// to hold is read a second time, with a NOTICE, and builds the
+/// pages a held one does.
+#[pg_test]
+fn a_table_no_memory_holds_is_read_again_and_says_so() {
+    install_am_opclasses();
+    let table = "stream_no_memory";
+    stream_table(table, 32, 3_000);
+    let with = "small_n_threshold = 100, seed = 4";
+    let columns = "embedding vector_l2_ops";
+    let (held, _, _) = build_and_digest(table, columns, with);
+    crate::engine::build::TEST_NO_HOLD_MEMORY.set(true);
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             ({columns}) WITH ({with})"
+        ))
+        .expect("create index");
+    });
+    crate::engine::build::TEST_NO_HOLD_MEMORY.set(false);
+    let said: Vec<&LogReport> = reports
+        .iter()
+        .filter(|r| r.message.contains("no memory to hold"))
+        .collect();
+    assert_eq!(said.len(), 1, "{reports:?}");
+    assert_eq!(said[0].elevel, pg_sys::NOTICE as i32, "{said:?}");
+    assert!(
+        said[0].message.contains("reads the table a second time")
+            && said[0].hint.starts_with("nothing to do")
+            && said[0]
+                .hint
+                .contains("cubelet.build_work_mem is large enough"),
+        "{said:?}"
+    );
+    assert_eq!(index_digest(&format!("{table}_idx")), held);
+}
+
+/// A cosine index finds unit rows and rows of other lengths alike,
+/// built or inserted, for a unit query and for the same query at
+/// another length: the rows the exact scan gives.
+#[pg_test]
+fn a_cosine_index_finds_unit_and_scaled_vectors_alike() {
+    install_am_opclasses();
+    let (table, n, built, dim, k) =
+        ("cosine_units", 3_000, 2_500, 32, 10);
+    let unit = |v: &[f32]| -> Vec<f32> {
+        let norm = v
+            .iter()
+            .map(|x| f64::from(*x).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        v.iter().map(|x| (f64::from(*x) / norm) as f32).collect()
+    };
+    // Every digit: `vector_literal`'s six would leave no unit vector.
+    let literal = |v: &[f32]| {
+        let parts: Vec<String> =
+            v.iter().map(|x| x.to_string()).collect();
+        format!("[{}]", parts.join(","))
+    };
+    let data = deterministic_clustered_vectors(23, n + 20, dim, 12);
+    // Every other row a unit vector, the rest 0.01 to 100 long,
+    // none of them 1.
+    let rows: Vec<Vec<f32>> = data[..n]
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let scale = if i % 2 == 0 {
+                1.0
+            } else {
+                [0.01, 0.1, 10.0, 100.0][i / 2 % 4]
+            };
+            unit(v).iter().map(|x| x * scale).collect()
+        })
+        .collect();
+    Spi::run(&format!(
+        r#"
+            CREATE TABLE {table} (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR({dim})
+            )
+        "#
+    ))
+    .expect("create table");
+    let insert = |from: usize, to: usize| {
+        let values: Vec<String> = (from..to)
+            .map(|i| format!("({}, '{}')", i + 1, literal(&rows[i])))
+            .collect();
+        Spi::run(&format!(
+            "INSERT INTO {table} (id, embedding) VALUES {}",
+            values.join(",")
+        ))
+        .expect("insert");
+    };
+    insert(0, built);
+    Spi::run(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_cosine_ops) WITH (small_n_threshold = \
+         100, seed = 9)"
+    ))
+    .expect("create index");
+    insert(built, n);
+    Spi::run("SET cubelet.scan_fraction = 1.0").expect("every list");
+    Spi::run("SET enable_seqscan = off").expect("set enable_seqscan");
+    let plan = explain_lines(&format!(
+        "SELECT id FROM {table} ORDER BY embedding <=> '{}' LIMIT \
+         {k}",
+        literal(&unit(&data[n]))
+    ))
+    .join("\n");
+    assert!(
+        plan.contains(&format!("Index Scan using {table}_idx")),
+        "premise, the index is scanned: {plan}"
+    );
+    let ids = |query: &[f32], exact: bool| -> Vec<i64> {
+        let (seqscan, am) = if exact {
+            ("on", "off")
+        } else {
+            ("off", "on")
+        };
+        Spi::run(&format!("SET enable_seqscan = {seqscan}"))
+            .expect("set enable_seqscan");
+        Spi::run(&format!("SET cubelet.am_enabled = {am}"))
+            .expect("set am_enabled");
+        let mut ids: Vec<i64> = Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT id FROM {table} ORDER BY embedding \
+                         <=> '{}' LIMIT {k}",
+                        literal(query)
+                    ),
+                    None,
+                    &[],
+                )
+                .expect("nearest")
+                .map(|row| {
+                    row.get_by_name::<i64, _>("id").unwrap().unwrap()
+                })
+                .collect()
+        });
+        ids.sort_unstable();
+
+        ids
+    };
+    let (mut hits, mut scaled_rows, mut inserted) = (0, 0, 0);
+    for query in &data[n..] {
+        let query = unit(query);
+        let longer: Vec<f32> =
+            query.iter().map(|x| x * 37.5).collect();
+        let truth = ids(&query, true);
+        let found = ids(&query, false);
+        assert_eq!(found, ids(&longer, false), "a query's length");
+        hits += found.iter().filter(|id| truth.contains(id)).count();
+        scaled_rows +=
+            found.iter().filter(|&&id| id % 2 == 0).count();
+        inserted +=
+            found.iter().filter(|&&id| id > built as i64).count();
+    }
+    Spi::run("RESET cubelet.scan_fraction").expect("reset");
+    Spi::run("RESET enable_seqscan").expect("reset");
+    Spi::run("RESET cubelet.am_enabled").expect("reset");
+    assert!(
+        hits >= 19 * k,
+        "{hits} of {} exact neighbours found",
+        20 * k
+    );
+    assert!(
+        scaled_rows > 0 && inserted > 0,
+        "premise: {scaled_rows} scaled and {inserted} inserted \
+         rows among the neighbours"
+    );
+}
+
+/// A concurrent build's table that lost the rows of the sample's
+/// first batch since the count trains on the next batch: the index
+/// is clustered on the rows left.
+#[pg_test]
+fn a_first_batch_that_lost_its_rows_trains_on_the_next() {
+    use crate::engine::build::{TEST_BATCH_ROWS, TEST_KEEP_ROWS};
+    use crate::engine::kmeans::draw_sample;
+    install_am_opclasses();
+    let (table, n, batch, keep) = ("batches_lost", 6_000, 500, 40);
+    stream_table(table, 32, n);
+    // The sample is every row; a seed whose first batch holds none
+    // of the first `keep`.
+    let seed = (1..10_000u64)
+        .find(|&seed| {
+            draw_sample(n, n, seed).0[..batch]
+                .iter()
+                .all(|&ordinal| ordinal >= keep)
+        })
+        .expect("a seed");
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    TEST_BATCH_ROWS.set(Some(batch));
+    TEST_KEEP_ROWS.set(Some(keep));
+    let (_, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = {seed})"
+        ))
+        .expect("create index");
+    });
+    TEST_BATCH_ROWS.set(None);
+    TEST_KEEP_ROWS.set(None);
+    Spi::run("RESET log_min_messages").expect("reset level");
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    // The rows left, read back from the sort.
+    let said =
+        format!("trained on {keep} rows in batches of {batch}");
+    assert!(
+        messages.iter().any(|m| m.contains(&said)),
+        "{messages:?}"
+    );
+    let meta = index_meta(&format!("{table}_idx"));
+    assert!(!meta.is_flat, "{messages:?}");
+    // A centroid a row left: no more.
+    assert_eq!(meta.n_lists as usize, keep);
 }
 
 /// A sort that passes `temp_file_limit` is 53400 naming it, and
@@ -1993,12 +2722,27 @@ fn a_held_build_past_its_limit_writes_the_held_pages() {
     // 500 rows' worth.
     let row = crate::engine::source::Batch::row_bytes(32);
     crate::engine::build::TEST_HOLD_LIMIT.set(Some(500 * row));
-    let (overflowed, messages, _) =
-        build_and_digest(table, columns, with);
+    let (overflowed, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             ({columns}) WITH ({with})"
+        ))
+        .expect("create index");
+
+        index_digest(&format!("{table}_idx"))
+    });
     crate::engine::build::TEST_HOLD_LIMIT.set(None);
     Spi::run("RESET log_min_messages").expect("reset level");
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
     assert!(
         messages.iter().any(|l| l.contains("build streams")),
+        "{messages:?}"
+    );
+    // A held build past its limit streams: the system refused
+    // no memory, so no NOTICE.
+    assert!(
+        !messages.iter().any(|m| m.contains("no memory to hold")),
         "{messages:?}"
     );
     assert_eq!(overflowed, held);
@@ -2379,6 +3123,15 @@ fn a_page_corrupted_before_calibration_is_a_corrupt_index() {
     }
 }
 
+/// TEST-ONLY: a backend's [`TEST_KEEP_ROWS`], for tests that build
+/// through `dblink`.
+///
+/// [`TEST_KEEP_ROWS`]: crate::engine::build::TEST_KEEP_ROWS
+#[pg_extern]
+fn keep_sample_rows(rows: i32) {
+    crate::engine::build::TEST_KEEP_ROWS.set(Some(rows as usize));
+}
+
 /// TEST-ONLY: a backend's [`TEST_PAGE_ENTRIES`], for tests that build
 /// through `dblink`.
 ///
@@ -2698,7 +3451,7 @@ fn a_streamed_build_of_hot_chains_writes_the_held_pages() {
 
 /// `cubelet.build_work_mem` decides whether a build holds the table:
 /// one that fits half of it is held, a larger one streamed. (1 MB:
-/// the test build's minimum is 64 kB, not 128 MB.)
+/// the test build's minimum is 64 kB, not 64 MB.)
 #[pg_test]
 fn build_work_mem_decides_whether_a_build_holds() {
     install_am_opclasses();
@@ -2714,7 +3467,16 @@ fn build_work_mem_decides_whether_a_build_holds() {
     ] {
         Spi::run(&format!("SET cubelet.build_work_mem = '{memory}'"))
             .expect("set memory");
-        let (_, messages, _) = build_and_digest(table, columns, with);
+        let (_, reports) = capture_reports(|| {
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+                 ({columns}) WITH ({with})"
+            ))
+            .expect("create index");
+        });
+        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        let messages: Vec<&str> =
+            reports.iter().map(|r| r.message.as_str()).collect();
         assert!(
             messages.iter().any(|m| m.contains(said)),
             "{memory}: {messages:?}"
@@ -2724,12 +3486,12 @@ fn build_work_mem_decides_whether_a_build_holds() {
     Spi::run("RESET log_min_messages").expect("reset level");
 }
 
-/// `cubelet.build_work_mem` is 1 GB unless set, takes a unit, and
-/// refuses more than the 4 GB a build may hold and less than its
-/// minimum: 128 MB, and 64 kB in this build
+/// `cubelet.build_work_mem` is 256 MB unless set, takes a unit and
+/// any size an integer setting does, and refuses less than its
+/// minimum: 64 MB, and 64 kB in this build
 /// (`gucs::MIN_BUILD_WORK_MEM`).
 #[pg_test]
-fn build_work_mem_is_a_gigabyte_within_its_bounds() {
+fn build_work_mem_is_256_mb_and_has_only_a_minimum() {
     let show = || {
         Spi::get_one::<String>("SHOW cubelet.build_work_mem")
             .expect("show")
@@ -2746,17 +3508,40 @@ fn build_work_mem_is_a_gigabyte_within_its_bounds() {
             &["outside the valid range"],
         );
     };
-    assert_eq!(show(), "1GB");
-    Spi::run("SET cubelet.build_work_mem = '4GB'").expect("set");
-    assert_eq!(show(), "4GB");
-    refused("4097MB".to_string());
-    assert_eq!(show(), "4GB");
+    assert_eq!(show(), "256MB");
+    Spi::run("SET cubelet.build_work_mem = '64GB'").expect("set");
+    assert_eq!(show(), "64GB");
+    Spi::run("SET cubelet.build_work_mem = '2147483647kB'")
+        .expect("set");
+    assert_eq!(show(), "2147483647kB");
     let least = crate::gucs::MIN_BUILD_WORK_MEM;
     Spi::run(&format!("SET cubelet.build_work_mem = {least}"))
         .expect("set");
     refused(format!("{}kB", least - 1));
     assert_eq!(show(), format!("{least}kB"));
     Spi::run("RESET cubelet.build_work_mem").expect("reset");
+}
+
+/// A build under the most the setting takes sizes its batches and
+/// sorts without overflow, and calibrates.
+#[pg_test]
+fn a_build_takes_the_largest_build_work_mem() {
+    install_am_opclasses();
+    let table = "stream_most_mem";
+    stream_table(table, 16, 3_000);
+    Spi::run("SET cubelet.build_work_mem = '2147483647kB'")
+        .expect("set memory");
+    let (_, warnings) = capture_warnings(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             (embedding vector_l2_ops) WITH (seed = 3)"
+        ))
+        .expect("create index");
+    });
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (samples, _) = calibration_state(&format!("{table}_idx"));
+    assert!(samples > 0, "calibrated");
 }
 
 /// Whether a build holds the table counts its TOAST pages: one in
@@ -3003,6 +3788,92 @@ fn the_stats_page_counts_negative_and_extreme_values() {
         drop(open);
         Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     }
+}
+
+/// Sample rows put in any order are read back by place, each its
+/// own bytes, from memory or from temporary files, which go with
+/// the sort.
+#[pg_test]
+fn sample_rows_are_read_back_by_place() {
+    use crate::engine::{
+        kmeans::Sample as _,
+        rows::{Held, Sample},
+        sorter::SampleRows,
+    };
+    let (dim, n) = (8, 5_000u32);
+    let row = |place: u32| -> Vec<f32> {
+        (0..dim).map(|d| (place * 8 + d) as f32 / 64.0).collect()
+    };
+    for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
+        let mut one = Sample::zeroed(held, dim as usize, 1);
+        let mut back = Sample::zeroed(held, dim as usize, 1);
+        let mut read = vec![0.0; dim as usize];
+        let mut put = read.clone();
+        for memory in [64u64 << 10, 64 << 20] {
+            let mut rows =
+                SampleRows::new(held, dim as usize, memory);
+            // No stretch of places in order.
+            for i in 0..n {
+                let place = i * 2_003 % n;
+                one.set(0, &row(place));
+                rows.put(place, &one);
+            }
+            rows.finish();
+            assert_eq!(
+                temp_files() > 0,
+                memory < 1 << 20,
+                "{held:?}"
+            );
+            for place in 0..n {
+                one.set(0, &row(place));
+                assert!(
+                    rows.next_into(&mut back, 0),
+                    "{held:?}, place {place}"
+                );
+                assert_eq!(
+                    back.row(0, &mut read),
+                    one.row(0, &mut put),
+                    "{held:?}, place {place}"
+                );
+            }
+            assert!(!rows.next_into(&mut back, 0));
+            drop(rows);
+            assert_eq!(temp_files(), 0);
+        }
+        let mut none = SampleRows::new(held, dim as usize, 64 << 10);
+        none.finish();
+        assert!(!none.next_into(&mut back, 0));
+    }
+}
+
+/// The sample rows' sort stops at `temp_file_limit` as the
+/// records' does.
+#[pg_test]
+fn the_sample_rows_sort_stops_at_temp_file_limit() {
+    use crate::engine::{
+        rows::{Held, Sample},
+        sorter::SampleRows,
+    };
+    Spi::run("SET temp_file_limit = '100kB'").expect("set limit");
+    let error = error_of(|| {
+        let one = Sample::zeroed(Held::FP32, 32, 1);
+        let mut rows = SampleRows::new(Held::FP32, 32, 64 << 10);
+        for place in 0..20_000u32 {
+            rows.put(place, &one);
+        }
+        rows.finish();
+    });
+    Spi::run("RESET temp_file_limit").expect("reset limit");
+    assert_eq!(temp_files(), 0);
+    assert_sql_error(
+        &error,
+        "53400",
+        &["sort stopped", "temp_file_limit"],
+    );
+    assert_sql_hint(
+        &error,
+        "the k-means sample past its first batch",
+    );
 }
 
 /// The filter values' sort stops at `temp_file_limit` as the

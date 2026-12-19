@@ -5,17 +5,45 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **An insert finds its list faster.** It ranks the centroids by a dot product each, four at a time, and
+  takes the exact distance only of those too close to tell (usually one), and it keeps the index's
+  rotation for the backend instead of drawing it for every row. The list a row goes to is the same.
+  Measured on 100,000 rows of 768 dimensions, cosine, one client (Apple M1, Docker, `synchronous_commit =
+  off`): an `INSERT` of one row took 0.184 ms against 0.248 ms at 1,000 lists and 1.377 ms against
+  1.550 ms at 10,000, where reading the 30 MB of centroids is most of it. No reindex.
+- **K-means trains on 250 sample rows a list, in batches.** The sample was at most 100,000 rows, which
+  leaves the 10,000 lists of a 100M-row table 10 rows each. It is now 250 rows a list where that is more
+  (from 400 lists on: a table of 160,000 rows at the automatic list count), still held 100,000 rows at a
+  time: the 10 Lloyd iterations run on the first batch as before, and each further batch is one step of
+  mini-batch k-means (Sculley 2010), read back from a Postgres external sort the sample pass fills (on
+  temporary files past its memory: 7.4 GB for 100M rows at 768 dimensions, a quarter of that where the
+  rows round little). Measured on 1M rows in 1,000 lists at recall@10 0.95, over Lloyd's on 1,000 rows a
+  list at once: after one batch of 10 rows a list a scan read 44% more rows (SIFT1M) and 39% more
+  (wiki_dpr 768-d), after the further batches 12% and 8% more; with batches of 100 rows a list, a table
+  of 1M rows, the further rows changed little (reference: K-means in batches). A
+  `cubelet.build_work_mem` too small for a full batch makes the batches smaller, not the sample. The
+  draw takes at most a quarter of the setting, 24 bytes a sample row (700,000 rows at 64 MB, 2.8M at 256
+  MB), and a NOTICE names the setting that draws the whole sample, or that holds a least batch of 10
+  rows a list where that is over it. A table of up to 160,000 rows whose sample fit the memory builds
+  the index it did. A cancel is taken between batches. A table counted from random blocks that hold
+  fewer live rows than the sample asks (wide rows a block holds few of, as a `STORAGE PLAIN` column's)
+  trains on the rows counted, and a NOTICE says how many. No reindex: a rebuilt index of a larger table
+  gets the new centroids.
+- **A cosine index normalizes rows, queries and centroids on the SIMD paths**, and leaves a vector that is
+  a unit vector already (its squared norm within 1e-6 of 1) as it is: pre-normalized embeddings are encoded
+  and scored bit for bit as stored. Others are scaled by `1 / |v|`, a last-place bit off the quotient at
+  most. No reindex: codes written before estimate as well, and the rescore reads the table's vectors.
 - **A build holds its k-means sample at a byte a component where that rounds its rows little.** It rounds
   the first 64 sample rows in table order to an 8-bit float (E3M4: 3 exponent and 4 mantissa bits, with a
   power-of-two scale a row) and, if that moves them by at most 1% of their squared spread about their
-  mean, holds the sample so: about 80 MB for the full 100,000 rows at 768 dimensions, against about 310 MB
-  of `f32`s. A `cubelet.build_work_mem` too small for the full sample then trains on up to 3.9 times the
-  rows (twice, for a `halfvec` column). Rows it would round away (about a large common offset, or with one
-  dominant component) keep their own values, on fewer rows where those do not fit, as before; if the whole
-  sample turns out to round away though its first rows did not, the build reads it a second time. Only
-  the sample is rounded: the codes, calibration and the rescore read the table's exact vectors, so only
-  where the centroids land moves. NEON and AVX2 convert the rows, and `cubelet.doctor()`'s `cpu_paths`
-  names the path. No reindex.
+  mean, holds the sample so: about 80 MB for a full batch of 100,000 rows at 768 dimensions, against about
+  310 MB of `f32`s. A `cubelet.build_work_mem` too small for a full batch of `f32`s then takes batches of
+  up to 3.9 times the rows (twice, for a `halfvec` column). Rows it would round away (about a large common
+  offset, or with one dominant component) keep their own values, in smaller batches where those do not
+  fit; if the whole sample turns out to round away though its first rows did not, the build reads it a
+  second time. Only the sample is rounded: the codes, calibration and the rescore read the table's exact
+  vectors, so only where the centroids land moves. NEON and AVX2 convert the rows, and
+  `cubelet.doctor()`'s `cpu_paths` names the path. No reindex.
 - **One way to refuse an index of another format, and no `reindex_native_indexes()`.** A later format
   keeps reading and writing every format a release wrote, as btree and GIN do, so an upgrade refuses no
   index. An index of a format or page layout this build does not read (a newer release's after a
@@ -120,10 +148,10 @@ pg_pinecone's history.
   with more threads. To use fewer, `SET` it for a session's builds, or `ALTER SYSTEM` / `ALTER DATABASE .. SET
   cubelet.build_parallelism` for the `auto_maintain` worker's REINDEXes, which a session's `SET` does not
   reach.
-- **Faster builds.** k-means and the build's assign pass rank centroids four rows against two (NEON) or three
-  (AVX2+FMA) at a time and let the exact distance decide wherever the fast key's rounding leaves doubt, and
+- **Faster builds.** k-means and the build's assign pass rank centroids four rows against three at a
+  time (NEON or AVX2+FMA) and let the exact distance decide wherever the fast key's rounding leaves doubt, and
   k-means stops at a fixed point: the same index as before, faster. 100,000 x 768-d, 1,000 lists, 4 threads
-  (M1): k-means training 21.9 s to 11.7 s (L2) and 32.6 s to 6.6 s (cosine).
+  (M1): k-means training 21.9 s to 7.7 s (L2) and 32.6 s to 5.1 s (cosine).
 - **`CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`** build a pg_cubelet index without blocking
   writes; both were refused before. A flat index (below `small_n_threshold`) now stores a record per row, as a
   clustered one does, so the build's catch-up step finds the rows it already holds; its scan still reads the
@@ -147,7 +175,7 @@ pg_pinecone's history.
   `<index>_ccnew` or `<index>_ccold` an interrupted or failed `REINDEX CONCURRENTLY` of a scheduled index
   left, whoever ran it, unless an index build is running on the table. A drop waits at most 5 s for a
   lock, then is retried the next round.
-- **The k-means sample is drawn in memory proportional to its size** (at most 100,000 rows), not 8 bytes a
+- **The k-means sample is drawn in memory proportional to its size** (24 bytes a sample row), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
   `halfvec` (0.7.0 on), and `cubelet.create_index` picks them for a `halfvec` column. The index is the one a
@@ -248,20 +276,24 @@ pg_pinecone's history.
   print one line with each phase's wall time (count, sample, k-means, scan, write, calibrate; a flat index:
   count, scan, write) and, on Linux, the backend's `RssAnon` at its end and its peak. A second line says
   whether the build's sort fit in memory or how many kB it wrote to disk. Nothing new at the default level.
-- **A build stays within `cubelet.build_work_mem`**, a new setting: 1 GB unless set, from 128 MB to 4 GB.
+- **A build stays within `cubelet.build_work_mem`**, a new setting: 256 MB unless set, at least 64 MB, with
+  no maximum of its own (k-means takes a batch of its sample at a time, which 256 MB holds at 1,000 lists
+  where the rows round little: more goes to the sort and to holding a small table, which the build reads a
+  second time instead, with a NOTICE, if the system refuses the memory).
   `maintenance_work_mem`, which also sizes `VACUUM` and every other index's build, does not change a build.
   No session's `SET` reaches the worker's `REINDEX`: `ALTER SYSTEM` or `ALTER DATABASE .. SET` it there.
   K-means keeps at least 10 sample rows a list: about 140 MB at 100M rows of 768-d (350 MB if its sample
-  keeps the column's own values), whatever the setting. A build used to hold every row until its
-  pages were written (3.2 GB a million rows at 768-d). Now it counts the table, trains k-means on a sample,
-  then encodes the rows in batches into Postgres's external sort, which runs to temporary files past its
-  memory (`temp_tablespaces`; about 126 bytes a row at 768 dimensions, 21 more with a filter column), and
-  writes the lists from the sort. Calibration reads the lists it wrote. A table that fits half the memory is
-  read once and held. If the full k-means sample (100,000 rows) does not fit, k-means trains on fewer, and a
-  WARNING names the `cubelet.build_work_mem` that fits it; the reference lists the least to set by
-  dimension. A sort `temp_file_limit` or a full disk stops is `53400` or `53100` with a hint. The same
-  seed, table and `cubelet.build_work_mem` give the same index at any `build_parallelism`. A concurrent
-  build whose table lost every row between its passes builds a flat index and says so in a NOTICE.
+  keeps the column's own values), whatever the setting, beside the sample's draw and sort (up to three
+  eighths of the setting). A build used to hold every row until its pages were written (3.2 GB a million
+  rows at 768-d). Now it counts the table, trains k-means on a sample, then encodes the rows in batches
+  into Postgres's external sort, which runs to temporary files past its memory (`temp_tablespaces`; about
+  126 bytes a row at 768 dimensions, 21 more with a filter column), and writes the lists from the sort.
+  Calibration reads the lists it wrote. A table that fits half the memory is read once and held. If a full
+  batch of the k-means sample (100,000 rows) does not fit, the batches are smaller; the reference lists
+  the least to set for a full batch by dimension. A sort `temp_file_limit` or a full disk stops is `53400`
+  or `53100` with a hint. The same seed, table and `cubelet.build_work_mem` give the same index at any
+  `build_parallelism`. A concurrent build whose table lost every row between its passes builds a flat
+  index and says so in a NOTICE.
 
 ## 0.13.0 — 2026-11-16
 
