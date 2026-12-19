@@ -76,8 +76,8 @@ SECTIONS = [
         "block scan",
         "halves_to_f32",
         "f32_to_halves",
-        "e3m4s_to_f32",
-        "f32_to_e3m4s",
+        "E3M4::to_f32s",
+        "E3M4::from_f32s",
     ]),
     ("A halfvec row's distance read in place, over copied to f32 first,"
      " 768-d", [

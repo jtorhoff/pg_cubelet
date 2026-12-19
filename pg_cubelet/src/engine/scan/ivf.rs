@@ -225,7 +225,7 @@ pub(crate) fn report_rejected_paths() {
         rejected.push(("f16 conversion", name));
     }
     if let Some(name) =
-        conversion_to_report(&E3M4, crate::vector::e3m4_cpu_checked)
+        conversion_to_report(&E3M4, crate::vector::E3M4::cpu_checked)
     {
         rejected.push(("E3M4 conversion", name));
     }

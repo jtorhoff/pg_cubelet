@@ -294,7 +294,7 @@ impl Needs {
             distance,
             tile: distance::TILE_NEEDS,
             halves: crate::vector::HALVES_CPU_NEEDS,
-            e3m4: crate::vector::E3M4_CPU_NEEDS,
+            e3m4: crate::vector::FP8_CPU_NEEDS,
         }
     }
 
@@ -372,10 +372,10 @@ impl CpuPaths {
             CpuPath {
                 what: "E3M4 conversion",
                 runs: Runs::of(
-                    vector::E3M4_CPU_BUILT,
-                    vector::e3m4_cpu_path(),
+                    vector::FP8_CPU_BUILT,
+                    vector::E3M4::cpu_path(),
                 ),
-                rejected: vector::e3m4_cpu_rejected()
+                rejected: vector::E3M4::cpu_rejected()
                     .into_iter()
                     .collect(),
                 lacks: lacks(needs.e3m4),
@@ -1574,10 +1574,10 @@ mod tests {
         );
         assert_eq!(
             built(
-                crate::vector::e3m4_cpu_path(),
-                crate::vector::e3m4_cpu_rejected()
+                crate::vector::E3M4::cpu_path(),
+                crate::vector::E3M4::cpu_rejected()
             ),
-            has(crate::vector::E3M4_CPU_NEEDS)
+            has(crate::vector::FP8_CPU_NEEDS)
         );
         // `Feature::of` panics on a name it lacks: every name the
         // modules export has a doctor name.

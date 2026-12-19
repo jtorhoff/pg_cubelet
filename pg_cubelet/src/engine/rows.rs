@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use super::kmeans;
-use crate::vector::{E3M4, e3m4_scale, e3m4s_to_f32, f32_to_e3m4s};
+use crate::vector::E3M4;
 
 /// A component held as itself: an IEEE 754 binary32, named beside
 /// [`FP16`].
@@ -278,9 +278,9 @@ impl Rounding {
             self.origin = row.to_vec();
         }
         self.rows += 1;
-        let by = e3m4_scale(row);
-        f32_to_e3m4s(row, by, &mut self.codes);
-        e3m4s_to_f32(&self.codes, by.recip(), &mut self.back);
+        let by = E3M4::scale(row);
+        E3M4::from_f32s(row, by, &mut self.codes);
+        E3M4::to_f32s(&self.codes, by.recip(), &mut self.back);
         let from = self.origin.iter().zip(&mut self.sums);
         for ((&x, &y), (&o, sum)) in
             row.iter().zip(&self.back).zip(from)
@@ -319,7 +319,7 @@ enum Values {
     FP32(Vec<FP32>),
     FP16(Vec<FP16>),
     /// `scales[row]` is what the row's codes are read times: the
-    /// inverse of what they were encoded times ([`e3m4_scale`]).
+    /// inverse of what they were encoded times ([`E3M4::scale`]).
     FP8E3M4 {
         codes: Vec<E3M4>,
         scales: Vec<f32>,
@@ -366,8 +366,8 @@ impl Sample {
             Values::FP32(v) => FP32::from_f32s(vector, &mut v[at]),
             Values::FP16(v) => FP16::from_f32s(vector, &mut v[at]),
             Values::FP8E3M4 { codes, scales } => {
-                let by = e3m4_scale(vector);
-                f32_to_e3m4s(vector, by, &mut codes[at]);
+                let by = E3M4::scale(vector);
+                E3M4::from_f32s(vector, by, &mut codes[at]);
                 // Exact: a power of two, at most 2^126.
                 scales[place] = by.recip();
             }
@@ -448,7 +448,7 @@ impl Sample {
                 );
             }
             Values::FP8E3M4 { codes, scales } => {
-                out.extend(codes[at].iter().map(|c| c.0));
+                out.extend(codes[at].iter().map(|c| c.to_bits()));
                 out.extend(scales[i].to_le_bytes());
             }
         }
@@ -482,7 +482,7 @@ impl Sample {
             Values::FP8E3M4 { codes, scales } => {
                 let (held, scale) = bytes.split_at(self.dim);
                 for (c, &b) in codes[at].iter_mut().zip(held) {
-                    *c = E3M4(b);
+                    *c = E3M4::from_bits(b);
                 }
                 scales[place] =
                     f32::from_le_bytes(scale.try_into().unwrap());
@@ -520,7 +520,7 @@ impl kmeans::Sample for Sample {
                 buf
             }
             Values::FP8E3M4 { codes, scales } => {
-                e3m4s_to_f32(&codes[at], scales[i], buf);
+                E3M4::to_f32s(&codes[at], scales[i], buf);
                 buf
             }
         }
@@ -610,13 +610,15 @@ mod tests {
             let mut codes: Vec<E3M4> = (0..dim)
                 .map(|_| {
                     let sign = (rng.next_bounded(2) as u8) << 7;
-                    E3M4(rng.next_bounded(0x70) as u8 | sign)
+                    E3M4::from_bits(
+                        rng.next_bounded(0x70) as u8 | sign,
+                    )
                 })
                 .collect();
             codes[rng.next_bounded(dim as u32) as usize] =
-                E3M4(0x60 | rng.next_bounded(16) as u8);
+                E3M4::from_bits(0x60 | rng.next_bounded(16) as u8);
             let scale = 2f32.powi(rng.next_bounded(60) as i32 - 30);
-            e3m4s_to_f32(&codes, scale, row);
+            E3M4::to_f32s(&codes, scale, row);
         }
         trains_as_its_f32s(Held::FP8E3M4, &values, dim);
     }

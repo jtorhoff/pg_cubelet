@@ -1,8 +1,8 @@
 //! A k-means sample row to and from E3M4 bytes, as a build holds
-//! and reads it: ns per row for pg_cubelet's `f32_to_e3m4s` and
-//! `e3m4s_to_f32` (`pg_cubelet/src/vector/e3m4.rs`, included
+//! and reads it: ns per row for pg_cubelet's `E3M4::from_f32s`
+//! and `E3M4::to_f32s` (`pg_cubelet/src/vector/fp8.rs`, included
 //! verbatim: NEON on aarch64, AVX2 on x86_64) against its
-//! one-by-one `f32_to_e3m4` and `e3m4_to_f32` loops. The compiler
+//! one-by-one `E3M4::from_f32` and `E3M4::to_f32` loops. The compiler
 //! may vectorize those loops itself (it does on aarch64): the gain
 //! is then over its code, not over scalar code. `cargo run
 //! --release --bin e3m4 -- [--dim 768] [--cpu N] [--quick]` prints
@@ -13,11 +13,11 @@
 //! value, to the ties between neighbours and to the `f32`s either
 //! side of each.
 
-#[path = "../../../../../pg_cubelet/src/vector/e3m4.rs"]
+#[path = "../../../../../pg_cubelet/src/vector/fp8.rs"]
 #[allow(dead_code)]
-mod e3m4;
+mod fp8;
 
-use e3m4::E3M4;
+use fp8::E3M4;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -65,8 +65,8 @@ fn decode_one_by_one(
     by: f32,
     out: &mut [f32],
 ) {
-    for (x, &E3M4(b)) in out.iter_mut().zip(held) {
-        *x = e3m4::e3m4_to_f32(b) * by;
+    for (x, c) in out.iter_mut().zip(held) {
+        *x = c.to_f32() * by;
     }
 }
 
@@ -76,7 +76,7 @@ fn encode_one_by_one(
     out: &mut [E3M4],
 ) {
     for (b, &x) in out.iter_mut().zip(xs) {
-        *b = E3M4(e3m4::f32_to_e3m4(x * by));
+        *b = E3M4::from_f32(x * by);
     }
 }
 
@@ -86,12 +86,14 @@ fn check_decode(
     name: &str,
     decode: Decode,
 ) {
-    let codes: Vec<E3M4> = (0..=u8::MAX).map(E3M4).collect();
+    let codes: Vec<E3M4> =
+        (0..=u8::MAX).map(E3M4::from_bits).collect();
     let mut out = vec![0f32; codes.len()];
 
     for by in [1.0f32, 0.25] {
         decode(&codes, by, &mut out);
-        for (&E3M4(b), &got) in codes.iter().zip(&out) {
+        for (c, &got) in codes.iter().zip(&out) {
+            let b = c.to_bits();
             let same = match oracle(b) {
                 None => got.is_nan(),
                 Some(want) => {
@@ -113,8 +115,8 @@ fn check_encode(
 ) {
     let mut xs = Vec::new();
     for b in 0..0x7e {
-        let (x, next) =
-            (e3m4::e3m4_to_f32(b), e3m4::e3m4_to_f32(b + 1));
+        let x = E3M4::from_bits(b).to_f32();
+        let next = E3M4::from_bits(b + 1).to_f32();
         let tie = (x + next) / 2.0;
         let bits = tie.to_bits();
         let near =
@@ -126,8 +128,8 @@ fn check_encode(
     let mut out = vec![E3M4::default(); xs.len()];
     encode(&xs, 1.0, &mut out);
 
-    for (&x, &E3M4(got)) in xs.iter().zip(&out) {
-        let want = nearest(x);
+    for (&x, got) in xs.iter().zip(&out) {
+        let (got, want) = (got.to_bits(), nearest(x));
         assert_eq!(got, want, "{name}: {x:e} gave {got:#04x}");
     }
 }
@@ -271,14 +273,14 @@ fn main() {
         pin(cpu.parse().expect("--cpu takes a core number"));
     }
     // What the row conversions run here, as the doctor names it.
-    let path = e3m4::e3m4_cpu_path().unwrap_or("one by one");
+    let path = E3M4::cpu_path().unwrap_or("one by one");
     let decodes: [(String, Decode); 2] = [
-        ("one by one (`e3m4_to_f32`)".into(), decode_one_by_one),
-        (format!("`e3m4s_to_f32`: {path}"), e3m4::e3m4s_to_f32),
+        ("one by one (`E3M4::to_f32`)".into(), decode_one_by_one),
+        (format!("`E3M4::to_f32s`: {path}"), E3M4::to_f32s),
     ];
     let encodes: [(String, Encode); 2] = [
-        ("one by one (`f32_to_e3m4`)".into(), encode_one_by_one),
-        (format!("`f32_to_e3m4s`: {path}"), e3m4::f32_to_e3m4s),
+        ("one by one (`E3M4::from_f32`)".into(), encode_one_by_one),
+        (format!("`E3M4::from_f32s`: {path}"), E3M4::from_f32s),
     ];
     for (name, decode) in &decodes {
         check_decode(name, *decode);
@@ -292,14 +294,14 @@ fn main() {
     let values: Vec<f32> =
         (0..ROWS * dim).map(|_| rng.unit()).collect();
     let scales: Vec<f32> =
-        values.chunks_exact(dim).map(e3m4::e3m4_scale).collect();
+        values.chunks_exact(dim).map(E3M4::scale).collect();
     let mut codes = vec![E3M4::default(); ROWS * dim];
     for ((row, &by), held) in values
         .chunks_exact(dim)
         .zip(&scales)
         .zip(codes.chunks_exact_mut(dim))
     {
-        e3m4::f32_to_e3m4s(row, by, held);
+        E3M4::from_f32s(row, by, held);
     }
 
     println!(
