@@ -293,7 +293,7 @@ impl Needs {
             scan: kernel::needs(kernel::Isa::Avx2),
             distance,
             tile: distance::TILE_NEEDS,
-            halves: crate::vector::HALVES_CPU_NEEDS,
+            halves: crate::vector::FP16_CPU_NEEDS,
             e3m4: crate::vector::FP8_CPU_NEEDS,
         }
     }
@@ -361,10 +361,10 @@ impl CpuPaths {
             CpuPath {
                 what: "f16 conversion",
                 runs: Runs::of(
-                    vector::HALVES_CPU_BUILT,
-                    vector::halves_cpu_path(),
+                    vector::FP16_CPU_BUILT,
+                    vector::FP16::cpu_path(),
                 ),
-                rejected: vector::halves_cpu_rejected()
+                rejected: vector::FP16::cpu_rejected()
                     .into_iter()
                     .collect(),
                 lacks: lacks(needs.halves),
@@ -1567,10 +1567,10 @@ mod tests {
         };
         assert_eq!(
             built(
-                crate::vector::halves_cpu_path(),
-                crate::vector::halves_cpu_rejected()
+                crate::vector::FP16::cpu_path(),
+                crate::vector::FP16::cpu_rejected()
             ),
-            has(crate::vector::HALVES_CPU_NEEDS)
+            has(crate::vector::FP16_CPU_NEEDS)
         );
         assert_eq!(
             built(

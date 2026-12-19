@@ -1,10 +1,10 @@
 //! Reading a `halfvec` datum's components into `f32`s, as
 //! `Components::copy_to` does per row in a build's heap scan, and
 //! in a rescore or a flat scan whose kernel reads no halves: ns per
-//! row for pg_cubelet's `halves_to_f32`
-//! (`pg_cubelet/src/vector/halves.rs`, included verbatim: the CPU's
+//! row for pg_cubelet's `FP16::ne_bytes_to_f32s`
+//! (`pg_cubelet/src/vector/fp16.rs`, included verbatim: the CPU's
 //! conversion, `fcvtl` on aarch64 or F16C on x86_64), its one-by-one
-//! `f16_to_f32` loop, and a branch-free scalar loop LLVM can
+//! `FP16::to_f32` loop, and a branch-free scalar loop LLVM can
 //! vectorize, against a `vector` row's plain copy. Then the step a
 //! rescore and a flat scan share, a row's exact distance to the
 //! query: that copy and the `f32` kernel against the kernel reading
@@ -18,10 +18,11 @@
 
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
-#[path = "../../../../../pg_cubelet/src/vector/halves.rs"]
+#[path = "../../../../../pg_cubelet/src/vector/fp16.rs"]
 #[allow(dead_code)]
-mod halves;
+mod fp16;
 
+use fp16::FP16;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -87,7 +88,7 @@ fn one_by_one(
     let (halves, _) = bytes.as_chunks::<2>();
 
     for (x, &h) in out.iter_mut().zip(halves) {
-        *x = halves::f16_to_f32(u16::from_ne_bytes(h));
+        *x = FP16::from_bits(u16::from_ne_bytes(h)).to_f32();
     }
 }
 
@@ -106,25 +107,25 @@ fn dispatched(
     bytes: &[u8],
     out: &mut [f32],
 ) {
-    halves::halves_to_f32(bytes, out);
+    FP16::ne_bytes_to_f32s(bytes, out);
 }
 
-/// What `halves_to_f32` runs here.
+/// What `FP16::ne_bytes_to_f32s` runs here.
 const CPU_PATH: &str = if cfg!(target_arch = "aarch64") {
-    "`halves_to_f32`: NEON `fcvtl`"
+    "`FP16::ne_bytes_to_f32s`: NEON `fcvtl`"
 } else if cfg!(target_arch = "x86_64") {
-    "`halves_to_f32`: F16C, if the CPU has it"
+    "`FP16::ne_bytes_to_f32s`: F16C, if the CPU has it"
 } else {
-    "`halves_to_f32`: one by one"
+    "`FP16::ne_bytes_to_f32s`: one by one"
 };
 
-/// What `f32_to_halves` runs here.
+/// What `FP16::from_f32s` runs here.
 const ENCODE_PATH: &str = if cfg!(target_arch = "aarch64") {
-    "`f32_to_halves`: NEON `fcvtn`"
+    "`FP16::from_f32s`: NEON `fcvtn`"
 } else if cfg!(target_arch = "x86_64") {
-    "`f32_to_halves`: F16C, if the CPU has it"
+    "`FP16::from_f32s`: F16C, if the CPU has it"
 } else {
-    "`f32_to_halves`: one by one"
+    "`FP16::from_f32s`: one by one"
 };
 
 type Convert = fn(&[u8], &mut [f32]);
@@ -290,22 +291,22 @@ fn table(
     }
 }
 
-type Encode = fn(&[f32], &mut [halves::FP16]);
+type Encode = fn(&[f32], &mut [FP16]);
 
 fn encode_one_by_one(
     xs: &[f32],
-    out: &mut [halves::FP16],
+    out: &mut [FP16],
 ) {
     for (h, &x) in out.iter_mut().zip(xs) {
-        *h = halves::FP16(halves::f32_to_f16(x));
+        *h = FP16::from_f32(x);
     }
 }
 
 fn encode_dispatched(
     xs: &[f32],
-    out: &mut [halves::FP16],
+    out: &mut [FP16],
 ) {
-    halves::f32_to_halves(xs, out);
+    FP16::from_f32s(xs, out);
 }
 
 /// Every half's value through `encode` gives back its half (a NaN,
@@ -314,18 +315,18 @@ fn check_encode(
     name: &str,
     encode: Encode,
 ) {
-    let xs: Vec<f32> =
-        (0..=u16::MAX).map(halves::f16_to_f32).collect();
-    let mut out = vec![halves::FP16::default(); xs.len()];
+    let xs: Vec<f32> = (0..=u16::MAX)
+        .map(|b| FP16::from_bits(b).to_f32())
+        .collect();
+    let mut out = vec![FP16::default(); xs.len()];
     encode(&xs, &mut out);
 
-    for (h, (&halves::FP16(got), &x)) in
-        out.iter().zip(&xs).enumerate()
-    {
+    for (h, (&got, &x)) in out.iter().zip(&xs).enumerate() {
         assert!(
-            got == h as u16
-                || (x.is_nan() && halves::f16_to_f32(got).is_nan()),
-            "{name}: {h:#06x} came back {got:#06x}"
+            got.to_bits() == h as u16
+                || (x.is_nan() && got.to_f32().is_nan()),
+            "{name}: {h:#06x} came back {:#06x}",
+            got.to_bits()
         );
     }
 }
@@ -398,7 +399,7 @@ fn main() {
     }
 
     let paths: [(&str, Convert); 3] = [
-        ("one by one (`f16_to_f32`)", one_by_one),
+        ("one by one (`FP16::to_f32`)", one_by_one),
         ("branch-free scalar", branchless),
         (CPU_PATH, dispatched),
     ];
@@ -442,7 +443,7 @@ fn main() {
 
     // The build's other direction: each row it holds as halves.
     let encodes: [(&str, Encode); 2] = [
-        ("one by one (`f32_to_f16`)", encode_one_by_one),
+        ("one by one (`FP16::from_f32`)", encode_one_by_one),
         (ENCODE_PATH, encode_dispatched),
     ];
     for &(name, encode) in &encodes {
@@ -453,11 +454,13 @@ fn main() {
             let row = halves.row(r);
             let (h, _) = row.as_chunks::<2>();
             h.iter()
-                .map(|&h| halves::f16_to_f32(u16::from_ne_bytes(h)))
+                .map(|&h| {
+                    FP16::from_bits(u16::from_ne_bytes(h)).to_f32()
+                })
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut held = vec![halves::FP16::default(); dim];
+    let mut held = vec![FP16::default(); dim];
     println!(
         "\n## Half values to `halfvec` halves, {dim}-d: ns per row \
          (median of {trials} trials)\n"
@@ -508,9 +511,10 @@ fn rescore_step(
     );
     println!(
         "As the rescore scores a row against the query; distance \
-         kernel: {}. `copied`: `halves_to_f32` into a scratch, then \
-         the `f32` kernel. `in place`: the kernel reads the halves \
-         where they lie, to the same bits (checked on every row).\n",
+         kernel: {}. `copied`: `FP16::ne_bytes_to_f32s` into a \
+         scratch, then the `f32` kernel. `in place`: the kernel \
+         reads the halves where they lie, to the same bits (checked \
+         on every row).\n",
         distance::Kernel::best().name()
     );
     println!("| op | path | L1 | stream | vs copied |");
@@ -518,7 +522,7 @@ fn rescore_step(
 
     for (name, plain, in_place) in ops {
         let mut copied = |r: usize| {
-            halves::halves_to_f32(rows.row(r), &mut scratch);
+            FP16::ne_bytes_to_f32s(rows.row(r), &mut scratch);
             plain(query, &scratch)
         };
         let in_place = |r: usize| in_place(query, rows.row(r));

@@ -153,7 +153,7 @@ fn halves_read() -> u64 {
 /// Whether a halfvec row is read in place here: on CI it is
 /// (`vector`'s and `distance`'s tests).
 fn reads_in_place() -> bool {
-    crate::vector::halves_cpu_path().is_some()
+    crate::vector::FP16::cpu_path().is_some()
         && crate::engine::distance::Kernel::best().reads_halves()
 }
 
