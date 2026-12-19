@@ -1996,8 +1996,8 @@ fn assign_rows_parallel(
         return assign_chunk(vectors, km, rotation, metric);
     }
 
-    let workers = parallelism.min(vectors.len()).max(1);
-    let chunk_len = vectors.len().div_ceil(workers).max(1);
+    let workers = parallelism.min(vectors.len());
+    let chunk_len = vectors.len().div_ceil(workers);
 
     thread::scope(|scope| {
         let handles: Vec<_> = vectors

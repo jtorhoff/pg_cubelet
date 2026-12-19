@@ -46,9 +46,8 @@ pub(crate) struct Directory {
 }
 
 impl Directory {
-    /// An empty directory of room for `n` entries.
-    /// Room for `n` entries; `Err` rather than an abort when the
-    /// allocator refuses.
+    /// An empty directory with room for `n` entries; `Err` rather
+    /// than an abort when the allocator refuses.
     pub(crate) fn try_with_capacity(
         dim: usize,
         padded: usize,

@@ -65,12 +65,12 @@ impl Caught {
             | CaughtError::RustPanic { ereport: e, .. } => e,
         };
 
+        let code = report.sql_error_code();
+
         Self {
             message: report.message().to_string(),
-            transient: is_transient(&sqlstate(
-                report.sql_error_code(),
-            )),
-            code: report.sql_error_code(),
+            transient: is_transient(&sqlstate(code)),
+            code,
             #[cfg(feature = "pg_test")]
             hint: report.hint().map(str::to_string),
             #[cfg(feature = "pg_test")]

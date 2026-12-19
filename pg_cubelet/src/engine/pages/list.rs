@@ -111,24 +111,22 @@ impl ListBody {
         let mut body = vec![0; l.end];
         body[..4].copy_from_slice(&next_block.to_le_bytes());
         body[4..8].copy_from_slice(&self.n.to_le_bytes());
-        if self.n > 0 {
-            for (off, array) in [
-                (l.codes_off, &self.codes),
-                (l.rnorm_off, &self.rnorm),
-                (l.dot_off, &self.dot),
-                (l.rc_off, &self.rc),
-                (l.pb_off, &self.pb),
-                (l.tids_off, &self.tids),
-                (l.fvals_off, &self.fvals),
-                (l.fnulls_off, &self.fnulls),
-            ] {
-                // An unfiltered page's filter arrays are empty, their
-                // offsets past its end.
-                if array.is_empty() {
-                    continue;
-                }
-                body[off..off + array.len()].copy_from_slice(array);
+        for (off, array) in [
+            (l.codes_off, &self.codes),
+            (l.rnorm_off, &self.rnorm),
+            (l.dot_off, &self.dot),
+            (l.rc_off, &self.rc),
+            (l.pb_off, &self.pb),
+            (l.tids_off, &self.tids),
+            (l.fvals_off, &self.fvals),
+            (l.fnulls_off, &self.fnulls),
+        ] {
+            // Empty: an unfiltered page's filter arrays (their
+            // offsets lie past its end), or any array of no records.
+            if array.is_empty() {
+                continue;
             }
+            body[off..off + array.len()].copy_from_slice(array);
         }
 
         body

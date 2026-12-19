@@ -72,12 +72,11 @@ pub(super) fn mode_l_scan(
     query: &[f32],
     pred: &Predicate,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    let idx = index;
-    let heads = crate::engine::vacuum::read_list_heads(idx, meta);
+    let heads = crate::engine::vacuum::read_list_heads(index, meta);
     record_lists_probed(
         heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
     );
-    let matches = matching_tids(idx, meta, pred, &heads);
+    let matches = matching_tids(index, meta, pred, &heads);
 
     rescore_and_sort(heap, meta, query, matches.into_iter())
 }

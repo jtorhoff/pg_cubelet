@@ -206,12 +206,6 @@ pub(crate) fn schedule_maintenance(
     .expect("pg_cubelet: schedule_maintenance upsert failed");
 }
 
-/// `cubelet.auto_maintain`, on by default: off, scheduling only
-/// reports drift.
-fn auto_maintain_enabled() -> bool {
-    crate::gucs::AUTO_MAINTAIN.get()
-}
-
 struct Candidate {
     index_relid: pg_sys::Oid,
     drift_threshold: f64,
@@ -813,7 +807,7 @@ pub(crate) fn run_round() -> u32 {
     // Even with maintenance off: a schedule left on `_ccold` is
     // purged once that is dropped.
     rekey_swapped_out();
-    if !auto_maintain_enabled() {
+    if !crate::gucs::AUTO_MAINTAIN.get() {
         return 0;
     }
     schedule_outgrown();
@@ -937,7 +931,7 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
 /// [`settle`] records after their rebuild.
 pub(crate) fn due_round() -> Vec<Due> {
     rekey_swapped_out();
-    if !auto_maintain_enabled() {
+    if !crate::gucs::AUTO_MAINTAIN.get() {
         return Vec::new();
     }
     schedule_outgrown();
@@ -1077,7 +1071,7 @@ impl DeadCopy {
 /// build running, which may be the copy's own. Empty while
 /// `cubelet.auto_maintain` is off.
 pub(crate) fn dead_copies() -> Vec<DeadCopy> {
-    if !auto_maintain_enabled() {
+    if !crate::gucs::AUTO_MAINTAIN.get() {
         return Vec::new();
     }
 
@@ -1360,20 +1354,12 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
     rows.into_iter()
         .map(|r| {
             let (index_name, drift) = live_drift(r.index_relid);
-            let (inserted, total, fraction) = match drift {
-                Some(drift) => (
-                    Some(drift.inserted),
-                    Some(drift.total),
-                    Some(drift.fraction),
-                ),
-                None => (None, None, None),
-            };
             MaintenanceStatusRow {
                 index_name,
                 drift_threshold: r.drift_threshold,
-                inserted_since_build: inserted,
-                total,
-                drift_fraction: fraction,
+                inserted_since_build: drift.map(|d| d.inserted),
+                total: drift.map(|d| d.total),
+                drift_fraction: drift.map(|d| d.fraction),
                 queue_parked: r.queue_parked,
                 last_error: r.last_error,
                 last_maintained_at: r.last_maintained_at,

@@ -82,18 +82,15 @@ fn install_opclasses() {
             continue;
         }
         let vector_type = quote_qualified_identifier(ns.as_str(), ty);
-        Spi::run(&format!(
-            "CREATE OPERATOR CLASS {opclass} FOR TYPE {vector_type} \
-             USING cubelet AS OPERATOR 1 {ns_ident}.{op} \
-             ({vector_type}, {vector_type}) FOR ORDER BY float_ops"
-        ))
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to create operator class \
-                 {opclass}: {e}"
-            )
-        });
+        run_ddl(
+            &format!(
+                "CREATE OPERATOR CLASS {opclass} FOR TYPE \
+                 {vector_type} USING cubelet AS OPERATOR 1 \
+                 {ns_ident}.{op} ({vector_type}, {vector_type}) \
+                 FOR ORDER BY float_ops"
+            ),
+            &format!("create operator class {opclass}"),
+        );
         made.push(opclass);
     }
 
@@ -103,14 +100,10 @@ fn install_opclasses() {
     // index quals.
     let new_family = !opfamily_exists("integer_ops");
     if new_family {
-        Spi::run("CREATE OPERATOR FAMILY integer_ops USING cubelet")
-            .unwrap_or_else(|e| {
-                // internal
-                error!(
-                    "pg_cubelet: failed to create operator family \
-                     integer_ops: {e}"
-                )
-            });
+        run_ddl(
+            "CREATE OPERATOR FAMILY integer_ops USING cubelet",
+            "create operator family integer_ops",
+        );
         made.push("integer_ops");
     }
     for (opclass, ty) in [
@@ -121,50 +114,45 @@ fn install_opclasses() {
         if opclass_exists(opclass) {
             continue;
         }
-        Spi::run(&format!(
-            "CREATE OPERATOR CLASS {opclass} DEFAULT FOR TYPE {ty} \
-             USING cubelet FAMILY integer_ops AS OPERATOR 1 = \
-             ({ty}, {ty})"
-        ))
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to create operator class \
-                 {opclass}: {e}"
-            )
-        });
+        run_ddl(
+            &format!(
+                "CREATE OPERATOR CLASS {opclass} DEFAULT FOR TYPE \
+                 {ty} USING cubelet FAMILY integer_ops AS \
+                 OPERATOR 1 = ({ty}, {ty})"
+            ),
+            &format!("create operator class {opclass}"),
+        );
         made.push(opclass);
     }
     if new_family {
-        Spi::run(
+        run_ddl(
             "ALTER OPERATOR FAMILY integer_ops USING cubelet ADD \
              OPERATOR 1 = (int2, int4), OPERATOR 1 = (int2, int8), \
              OPERATOR 1 = (int4, int2), OPERATOR 1 = (int4, int8), \
              OPERATOR 1 = (int8, int2), OPERATOR 1 = (int8, int4)",
-        )
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to add cross-type integer \
-                 operators: {e}"
-            )
-        });
+            "add cross-type integer operators",
+        );
     }
     if !opclass_exists("text_ops") {
-        Spi::run(
+        run_ddl(
             "CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text \
              USING cubelet AS OPERATOR 1 = (text, text)",
-        )
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to create operator class \
-                 text_ops: {e}"
-            )
-        });
+            "create operator class text_ops",
+        );
         made.push("text_ops");
     }
     join_extension(&made);
+}
+
+/// Runs `sql`; a failure is an internal error, "failed to `what`".
+fn run_ddl(
+    sql: &str,
+    what: &str,
+) {
+    Spi::run(sql).unwrap_or_else(|e| {
+        // internal
+        error!("pg_cubelet: failed to {what}: {e}")
+    });
 }
 
 /// The opclass for `metric` (`cosine`, `l2` or `ip`) on `ty`
@@ -336,17 +324,13 @@ fn join_extension(names: &[&str]) {
 
     for (kind, schema, name) in loose {
         let object = quote_qualified_identifier(&schema, &name);
-        Spi::run(&format!(
-            "ALTER EXTENSION pg_cubelet ADD {kind} {object} USING \
-             cubelet"
-        ))
-        .unwrap_or_else(|e| {
-            // internal
-            error!(
-                "pg_cubelet: failed to add {kind} {object} to the \
-                 extension: {e}"
-            )
-        });
+        run_ddl(
+            &format!(
+                "ALTER EXTENSION pg_cubelet ADD {kind} {object} \
+                 USING cubelet"
+            ),
+            &format!("add {kind} {object} to the extension"),
+        );
     }
 }
 

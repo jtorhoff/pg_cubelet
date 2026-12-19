@@ -466,88 +466,86 @@ pub(crate) fn read(index: Index) -> MetaPage {
         return meta;
     }
 
+    let payload = read_payload(index);
+    let version = tag_of(&payload);
+    // Another format or page layout is refused before any field
+    // is read: its codes may be ones this build does not know.
+    // Any other tag is refused below.
+    if let Some(stored) = stored_of(&payload, version)
+        && !stored.is_current()
     {
-        let payload = read_payload(index);
-        let version = tag_of(&payload);
-        // Another format or page layout is refused before any field
-        // is read: its codes may be ones this build does not know.
-        // Any other tag is refused below.
-        if let Some(stored) = stored_of(&payload, version)
-            && !stored.is_current()
-        {
-            refuse_format(index, stored);
-        }
-
-        let result = match version {
-            META_TAG => {
-                let raw = MetaPageRaw::decode(&payload);
-                let calibration = [
-                    raw.calib_pool_samples,
-                    raw.calib_recall_bits,
-                    raw.target_recall_bits,
-                ];
-                let (
-                    calib_pool,
-                    calib_samples,
-                    calib_reached,
-                    calib_recall,
-                    target_recall,
-                ) = unpack_calibration(calibration);
-                MetaPage {
-                    metric: metric_of(index, raw.metric),
-                    is_flat: raw.is_flat != 0,
-                    heap_attnum: raw.heap_attnum as i16,
-                    dim: raw.dim,
-                    n_lists: raw.n_lists,
-                    rotation_rounds: raw.rotation_rounds,
-                    bq_bits: raw.bq_bits,
-                    code_bits: raw.code_bits,
-                    rescore_multiplier: raw.rescore_multiplier,
-                    small_n_threshold: raw.small_n_threshold,
-                    calib_nprobe: raw.calib_nprobe,
-                    calib_pool,
-                    calib_samples,
-                    calib_reached,
-                    calib_recall,
-                    calib_queries: queries_source_in(calibration),
-                    calib_fallback: fallback_in(calibration),
-                    target_recall,
-                    total_vectors: raw.total_vectors,
-                    seed: raw.seed,
-                    centroid_dir_start: raw.centroid_dir_start,
-                    filter_kind: FilterKind::from_u8(
-                        index,
-                        raw.filter_kind,
-                    ),
-                    filter_heap_attnum: raw.filter_heap_attnum as i16,
-                    stats_start: raw.stats_start,
-                    inserted_since_build: raw.inserted_since_build,
-                }
-            }
-            other => {
-                crate::errors::wrong_state(format!(
-                    "pg_cubelet: index metapage has unknown version \
-                     {other}"
-                ))
-                .hint(format!(
-                    "this index was built by an incompatible \
-                     pg_cubelet version; {}",
-                    crate::errors::reindex_hint(index)
-                ))
-                .raise();
-            }
-        };
-
-        // Every reader trusts `dim`, `n_lists` and the codec for
-        // sizes and offsets; a corrupt page (`n_lists = u32::MAX`)
-        // must fail here, the one place they all pass, not as an
-        // out-of-bounds access later.
-        validate_untrusted_fields(index, &result);
-
-        super::cache::put_meta(index, result);
-
-        result
+        refuse_format(index, stored);
     }
+
+    let result = match version {
+        META_TAG => {
+            let raw = MetaPageRaw::decode(&payload);
+            let calibration = [
+                raw.calib_pool_samples,
+                raw.calib_recall_bits,
+                raw.target_recall_bits,
+            ];
+            let (
+                calib_pool,
+                calib_samples,
+                calib_reached,
+                calib_recall,
+                target_recall,
+            ) = unpack_calibration(calibration);
+            MetaPage {
+                metric: metric_of(index, raw.metric),
+                is_flat: raw.is_flat != 0,
+                heap_attnum: raw.heap_attnum as i16,
+                dim: raw.dim,
+                n_lists: raw.n_lists,
+                rotation_rounds: raw.rotation_rounds,
+                bq_bits: raw.bq_bits,
+                code_bits: raw.code_bits,
+                rescore_multiplier: raw.rescore_multiplier,
+                small_n_threshold: raw.small_n_threshold,
+                calib_nprobe: raw.calib_nprobe,
+                calib_pool,
+                calib_samples,
+                calib_reached,
+                calib_recall,
+                calib_queries: queries_source_in(calibration),
+                calib_fallback: fallback_in(calibration),
+                target_recall,
+                total_vectors: raw.total_vectors,
+                seed: raw.seed,
+                centroid_dir_start: raw.centroid_dir_start,
+                filter_kind: FilterKind::from_u8(
+                    index,
+                    raw.filter_kind,
+                ),
+                filter_heap_attnum: raw.filter_heap_attnum as i16,
+                stats_start: raw.stats_start,
+                inserted_since_build: raw.inserted_since_build,
+            }
+        }
+        other => {
+            crate::errors::wrong_state(format!(
+                "pg_cubelet: index metapage has unknown version \
+                 {other}"
+            ))
+            .hint(format!(
+                "this index was built by an incompatible \
+                 pg_cubelet version; {}",
+                crate::errors::reindex_hint(index)
+            ))
+            .raise();
+        }
+    };
+
+    // Every reader trusts `dim`, `n_lists` and the codec for
+    // sizes and offsets; a corrupt page (`n_lists = u32::MAX`)
+    // must fail here, the one place they all pass, not as an
+    // out-of-bounds access later.
+    validate_untrusted_fields(index, &result);
+
+    super::cache::put_meta(index, result);
+
+    result
 }
 
 /// Raises a corrupt index for a field outside what a build writes

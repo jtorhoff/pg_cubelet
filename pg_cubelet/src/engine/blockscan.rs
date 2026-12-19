@@ -117,15 +117,19 @@ impl CandBuf {
         self.cands.push(c);
     }
 
+    /// Cuts the buffer to its `cap` best, unsorted.
+    fn keep_best(&mut self) {
+        self.cands.select_nth_unstable_by(self.cap - 1, |a, b| {
+            nan_last(a.est, b.est)
+        });
+        self.cands.truncate(self.cap);
+    }
+
     /// Cuts a buffer of twice its cap back to the cap and tightens
     /// `theta`.
     pub(crate) fn trim_if_full(&mut self) {
         if self.cap > 0 && self.cands.len() >= 2 * self.cap {
-            self.cands
-                .select_nth_unstable_by(self.cap - 1, |a, b| {
-                    nan_last(a.est, b.est)
-                });
-            self.cands.truncate(self.cap);
+            self.keep_best();
             // A NaN at the cap-th place (fewer real keys than the
             // cap) bounds nothing.
             let worst = self.cands[self.cap - 1].est;
@@ -146,11 +150,7 @@ impl CandBuf {
     /// everything for an unbounded one.
     pub(crate) fn into_candidates(mut self) -> Vec<Candidate> {
         if self.cap > 0 && self.cands.len() > self.cap {
-            self.cands
-                .select_nth_unstable_by(self.cap - 1, |a, b| {
-                    nan_last(a.est, b.est)
-                });
-            self.cands.truncate(self.cap);
+            self.keep_best();
         }
 
         self.cands
