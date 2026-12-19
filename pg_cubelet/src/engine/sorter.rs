@@ -13,6 +13,7 @@ use pgrx::{
 };
 
 use super::pages::ListRecord;
+use super::rows::Held;
 
 /// A `tuplesort` datum sort, ended on drop: datums are put, then
 /// sorted once, then read.
@@ -323,6 +324,8 @@ impl Records {
 /// (`kmeans::draw_sample`), not a stretch of it.
 pub(crate) struct SampleRows {
     sort: Sort,
+    /// How each row is held.
+    held: Held,
     /// One datum; `u32`s for the varlena header's alignment.
     buf: Vec<u32>,
     /// The datum's bytes, header included.
@@ -333,14 +336,16 @@ pub(crate) struct SampleRows {
 const PLACE_BYTES: usize = 4;
 
 impl SampleRows {
-    /// Of rows of `row_bytes` each.
+    /// Of rows of `dim` dimensions, each held as `held`.
     pub(crate) fn new(
-        row_bytes: usize,
+        held: Held,
+        dim: usize,
         memory: u64,
     ) -> SampleRows {
-        let len = HEADER + PLACE_BYTES + row_bytes;
+        let len = HEADER + PLACE_BYTES + held.row_bytes(dim);
 
         SampleRows {
+            held,
             sort: Sort::new(
                 pg_sys::BYTEAOID,
                 pg_sys::ByteaLessOperator,
@@ -351,8 +356,14 @@ impl SampleRows {
         }
     }
 
+    /// How the rows are held: a reader's batch must hold its
+    /// rows so too, which their length alone does not tell.
+    pub(crate) fn held(&self) -> Held {
+        self.held
+    }
+
     /// Bytes of a row.
-    pub(crate) fn row_bytes(&self) -> usize {
+    fn row_bytes(&self) -> usize {
         self.len - HEADER - PLACE_BYTES
     }
 
@@ -470,10 +481,11 @@ fn stopped_hint(
     } else if message.contains("temp_file_limit") {
         "SET temp_file_limit = -1 (superuser; ALTER SYSTEM or ALTER \
          DATABASE for the auto_maintain worker), or to more than the \
-         sorts need (about 30 bytes a row plus dimensions / 8: 126 \
-         at 768 dimensions, 21 more with a filter column; and up \
-         to 4 bytes a dimension for each of the 250 k-means sample \
-         rows a list past the first 100,000); then run the failed \
+         larger of the build's two sorts takes: its records, about \
+         30 bytes a row plus dimensions / 8 (126 at 768 dimensions, \
+         21 more with a filter column); before them the k-means \
+         sample past its first batch (250 rows a list in all), at \
+         most 4 bytes a dimension a row; then run the failed \
          statement again"
     } else {
         "the message says which limit stopped the sort: raise it, \

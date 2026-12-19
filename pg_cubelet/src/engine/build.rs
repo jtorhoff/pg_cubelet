@@ -26,7 +26,8 @@
 //!
 //! The build holds at most `cubelet.build_work_mem`
 //! ([`build_memory`]), unless k-means' least batch takes more
-//! ([`kmeans::MIN_ROWS_PER_LIST`]), and streams the rest through
+//! ([`kmeans::MIN_ROWS_PER_LIST`]; beside it the sample's draw
+//! and sort, [`batch_memory`]), and streams the rest through
 //! external sorts: the k-means sample past its first batch
 //! ([`SampleRows`]), then the records ([`Records`]). It runs in
 //! phases, each logged at `DEBUG1` with its wall time ([`Phases`]):
@@ -971,6 +972,12 @@ fn count_rows(
                     .read(&row, alive)
                     .expect("a row with a vector");
                 if !rows.push(entry, &vector) {
+                    if rows.bytes() <= rows.limit() {
+                        debug1!(
+                            "pg_cubelet: no memory to hold the \
+                             table: it is read again"
+                        );
+                    }
                     held = None;
                 }
             }
@@ -1135,7 +1142,8 @@ fn sample_and_train(
         ctx.opts.n_lists
     };
     let seen = counted.count.live_seen as usize;
-    let full = kmeans::full_sample(seen, n_lists);
+    let planned = kmeans::full_sample(seen, n_lists);
+    let full = planned.min(most_sample(ctx.memory));
     let fit = batch_fit(ctx, seen, n_lists, full);
     let (places, rng) = kmeans::draw_sample(seen, full, ctx.seed);
     let query_rows = if plan.calibrating && plan.drawn.is_none() {
@@ -1154,12 +1162,20 @@ fn sample_and_train(
         let mut spill = |place: usize, one: &Sample| {
             let rows = spilled.get_or_insert_with(|| {
                 SampleRows::new(
-                    one.held().row_bytes(dim_n),
+                    one.held(),
+                    dim_n,
                     spill_memory(ctx.memory),
                 )
             });
+            assert_eq!(
+                rows.held(),
+                one.held(),
+                "pg_cubelet: a spilled row's form"
+            );
+            // Below `ROWS_PER_LIST` rows for each of
+            // `MAX_BATCH_ROWS` lists.
             let place =
-                u32::try_from(place).expect("a table's row number");
+                u32::try_from(place).expect("a sample row's place");
             rows.put(place, |out| one.write_row(0, out));
         };
         fill_sampler(
@@ -1206,6 +1222,11 @@ fn sample_and_train(
             return false;
         };
         check_for_interrupts();
+        assert_eq!(
+            rows.held(),
+            batch.held(),
+            "pg_cubelet: a spilled row's form"
+        );
         batch.resize(batch_rows);
         let mut n = 0;
         while n < batch_rows
@@ -1240,12 +1261,32 @@ fn sample_and_train(
 
         return (None, found);
     }
-    if in_batches {
+    let want = kmeans::full_sample(live, n_lists);
+    if seen < want {
         debug1!(
-            "pg_cubelet: k-means trains on {full} rows in batches \
-             of {batch_rows}"
+            "pg_cubelet: the k-means sample is of the {seen} live \
+             rows counted, not {want}"
         );
     }
+    let available = if in_batches {
+        batch_memory(ctx.memory, full, false)
+    } else {
+        ctx.memory
+    };
+    let batch_bytes = kmeans::batch_bytes(
+        seen,
+        n_lists,
+        dim_n,
+        held_as.row_bytes(dim_n),
+        batch_rows.min(full),
+    );
+    report_short_memory(
+        ctx,
+        (full, planned),
+        (batch_bytes, available),
+        in_batches,
+    );
+    let mut trained = sample.rows();
     let km = KMeans::train_batches(
         &mut sample,
         dim_n,
@@ -1256,10 +1297,20 @@ fn sample_and_train(
         kmeans::MAX_ITERATIONS,
         |batch| {
             phases.sample();
+            let more = next(batch);
+            if more {
+                trained += batch.rows();
+            }
 
-            next(batch)
+            more
         },
     );
+    if in_batches {
+        debug1!(
+            "pg_cubelet: k-means trained on {trained} rows in \
+             batches of {batch_rows}"
+        );
+    }
     drop(sample);
     // Its temporary files go before the records' sort starts.
     drop(spilled);
@@ -1272,6 +1323,14 @@ fn sample_and_train(
 /// place and its row number, both ways (`Sampler`).
 const DRAW_BYTES: u64 = 3 * size_of::<usize>() as u64;
 
+/// The most rows of the k-means sample that `memory` draws: those
+/// whose draw takes a quarter of it, at least a batch.
+fn most_sample(memory: u64) -> usize {
+    usize::try_from(memory / 4 / DRAW_BYTES)
+        .unwrap_or(usize::MAX)
+        .max(MAX_BATCH_ROWS)
+}
+
 /// The memory of the sort that holds the k-means sample past its
 /// first batch: an eighth of `memory`, at most [`BATCH_BYTES`].
 fn spill_memory(memory: u64) -> u64 {
@@ -1281,7 +1340,7 @@ fn spill_memory(memory: u64) -> u64 {
 /// What a sample of `full` rows leaves of `memory` for a batch:
 /// all of it where one batch of the column's own values holds the
 /// sample, else less the draw and the later batches' sort.
-pub(crate) fn batch_memory(
+fn batch_memory(
     memory: u64,
     full: usize,
     one_batch: bool,
@@ -1295,6 +1354,93 @@ pub(crate) fn batch_memory(
         .saturating_sub(full as u64 * DRAW_BYTES)
 }
 
+/// The least memory whose batch ([`batch_memory`]) is `batch`
+/// bytes, beside the draw of `full` rows where the sample is
+/// `in_batches`.
+fn memory_for(
+    batch: u64,
+    full: usize,
+    in_batches: bool,
+) -> u64 {
+    if !in_batches {
+        return batch;
+    }
+    let rest = batch + full as u64 * DRAW_BYTES;
+
+    (rest + BATCH_BYTES).min((rest * 8).div_ceil(7))
+}
+
+/// The SQL that builds again with `need` bytes of memory. No
+/// session's SET reaches a build that is no `client`'s (the
+/// `auto_maintain` worker's).
+fn memory_hint(
+    need: u64,
+    client: bool,
+    reindex: &str,
+) -> String {
+    let set = format!(
+        "SET cubelet.build_work_mem = '{}MB'",
+        need.div_ceil(1 << 20)
+    );
+
+    if client {
+        format!("{set}; {reindex}")
+    } else {
+        // A session open since before may not have it yet.
+        format!(
+            "ALTER SYSTEM {set}; SELECT pg_reload_conf(); then, in \
+             a new session: {reindex}"
+        )
+    }
+}
+
+/// Says where the memory is too little for the k-means sample:
+/// it draws `full` rows of the `planned` ([`most_sample`]), or a
+/// least batch ([`kmeans::MIN_ROWS_PER_LIST`]) of `batch` bytes
+/// is over the `available`.
+fn report_short_memory(
+    ctx: &BuildCtx,
+    (full, planned): (usize, usize),
+    (batch, available): (u64, u64),
+    in_batches: bool,
+) {
+    const MB: u64 = 1 << 20;
+    let reindex = Rebuild::of(ctx.idx).reindex();
+    let client = crate::pg::is_client_backend();
+    let setting = ctx.memory / MB;
+    // One setting for both: the draw of all `planned` rows, and
+    // a batch beside it.
+    let mut need = 0;
+    if full < planned {
+        need = 4 * planned as u64 * DRAW_BYTES;
+    }
+    if batch > available {
+        need = need.max(memory_for(batch, planned, in_batches));
+    }
+    if full < planned {
+        report_fallback(
+            format!(
+                "pg_cubelet: k-means trains on {full} sample rows, \
+                 not {planned}: cubelet.build_work_mem ({setting} \
+                 MB) draws no more"
+            ),
+            memory_hint(need, client, &reindex),
+        );
+    }
+    if batch > available {
+        report_fallback(
+            format!(
+                "pg_cubelet: the least batch of the k-means sample \
+                 takes {} MB, {} MB more than \
+                 cubelet.build_work_mem ({setting} MB) leaves it",
+                batch.div_ceil(MB),
+                (batch - available).div_ceil(MB)
+            ),
+            memory_hint(need, client, &reindex),
+        );
+    }
+}
+
 /// The rows of a batch of the k-means sample of `full` rows that
 /// the build's memory holds ([`batch_memory`]).
 fn batch_fit(
@@ -1305,8 +1451,13 @@ fn batch_fit(
 ) -> Fit {
     let of =
         |memory| Fit::of(ctx.half, seen, n_lists, ctx.dim_n, memory);
-    let fit = of(ctx.memory);
-    let mut fit = of(batch_memory(ctx.memory, full, full <= fit.own));
+    let whole = of(ctx.memory);
+    let mut fit =
+        of(batch_memory(ctx.memory, full, full <= whole.own));
+    // One batch as E3M4 too, where that holds the sample.
+    if whole.e3m4.is_some_and(|rows| full <= rows) {
+        fit.e3m4 = whole.e3m4;
+    }
     if let Some(rows) = test_batch_rows() {
         fit.own = fit.own.min(rows);
         fit.e3m4 = fit.e3m4.map(|e| e.min(rows));
@@ -2318,6 +2469,44 @@ mod tests {
             112 * mb - 6_000_000
         );
         assert_eq!(batch_memory(mb, 1_000_000, false), 0);
+    }
+
+    /// The draw takes at most a quarter of the memory, so a batch
+    /// keeps five eighths; a batch's rows are always drawn.
+    #[test]
+    fn the_draw_takes_a_quarter_of_the_memory() {
+        let mb = 1u64 << 20;
+        assert_eq!(most_sample(64 * mb), 699_050);
+        assert_eq!(most_sample(256 * mb), 2_796_202);
+        assert_eq!(most_sample(mb), MAX_BATCH_ROWS);
+        for memory in [64 * mb, 256 * mb, 1 << 41] {
+            let left =
+                batch_memory(memory, most_sample(memory), false);
+            assert!(left >= memory / 8 * 5);
+        }
+    }
+
+    /// The memory a hint names leaves its batch the bytes asked.
+    #[test]
+    fn the_memory_hinted_holds_the_batch() {
+        let mb = 1u64 << 20;
+        assert_eq!(memory_for(100 * mb, 250_000, false), 100 * mb);
+        for (batch, full) in
+            [(10 * mb, 150_000), (800 * mb, 2_500_000)]
+        {
+            let need = memory_for(batch, full, true);
+            assert!(batch_memory(need, full, false) >= batch);
+            assert!(batch_memory(need - mb, full, false) < batch);
+        }
+        assert_eq!(
+            memory_hint(100 * mb + 1, true, "REINDEX INDEX i"),
+            "SET cubelet.build_work_mem = '101MB'; REINDEX INDEX i"
+        );
+        assert!(
+            memory_hint(mb, false, "REINDEX INDEX i").starts_with(
+                "ALTER SYSTEM SET cubelet.build_work_mem"
+            )
+        );
     }
 
     /// A build holds the setting's kB, up to the 2 TB an integer

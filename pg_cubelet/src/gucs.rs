@@ -140,11 +140,14 @@ pub(crate) static BUILD_PARALLELISM: GucSetting<i32> =
 
 /// `SHOW cubelet.build_work_mem`'s default, in kB: the most a build
 /// holds (`engine::build`). 256 MB fits a full batch of the
-/// k-means sample held as E3M4 for any column an index takes (210
-/// MB at 2,000 dimensions and 1,000 lists); a batch of a column's
-/// own values is smaller where they take more.
+/// k-means sample held as E3M4 at 1,000 lists for any column an
+/// index takes (250 MB at 2,000 dimensions, with the sample's draw
+/// and sort); more lists, or a column's own values where they take
+/// more, make a batch smaller.
 pub(crate) static BUILD_WORK_MEM: GucSetting<i32> =
-    GucSetting::<i32>::new(256 << 10);
+    GucSetting::<i32>::new(DEFAULT_BUILD_WORK_MEM);
+
+const DEFAULT_BUILD_WORK_MEM: i32 = 256 << 10;
 
 /// `cubelet.build_work_mem`'s minimum, in kB: 64 MB. Under
 /// `pg_test` it is 64 kB, so that a test can shrink the sample or
@@ -372,4 +375,20 @@ pub(crate) fn init() {
     );
 
     crate::pg::reserve_guc_prefix();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What ships: 256 MB, at least 64 MB, at most what an integer
+    /// setting takes. A `pg_test` build's minimum is not it.
+    #[test]
+    fn build_work_mem_ships_at_256_mb_from_64_mb_up() {
+        assert_eq!(DEFAULT_BUILD_WORK_MEM, 262_144);
+        assert_eq!(MAX_BUILD_WORK_MEM, 2_147_483_647);
+        if !cfg!(feature = "pg_test") {
+            assert_eq!(MIN_BUILD_WORK_MEM, 65_536);
+        }
+    }
 }

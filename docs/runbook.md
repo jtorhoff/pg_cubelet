@@ -285,7 +285,8 @@ preemptively — REINDEX past the threshold is the only rebuild path.
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `cubelet.build_work_mem`
 (256 MB unless set, at least 64 MB; [reference](reference.md)), except that a batch of the
 k-means sample is at least 10 rows a list (about 140 MB for 100M rows at 768 dimensions, 350 MB if
-its rows keep their own values, however small the setting): it encodes the rows into
+its rows keep their own values, however small the setting, beside the sample's draw and sort, up
+to three eighths of the setting; a NOTICE, or the worker's WARNING in the server log, names the setting that holds it): it encodes the rows into
 Postgres's external sort, which writes runs to temporary files past that. Give `temp_tablespaces`
 room for about 126 bytes a row at 768 dimensions (21 more with a filter column), and
 `temp_file_limit` too if set. A table past 160,000 rows trains k-means on 250 sample rows a list
@@ -294,7 +295,8 @@ in batches of 100,000, and the rows past the first batch wait in a second sort: 
 little. Below a full batch (100,000 rows: about 300 MB at 768
 dimensions, 80 MB where its rows round little; by dimension in the
 [reference](reference.md#native-engine-probe-count-pool-and-storage-plain)), the batches are smaller, and the sample's
-rows the same. `maintenance_work_mem`, which sizes `VACUUM` and every other index's
+rows the same, up to those whose draw (24 bytes a row) takes a quarter of the setting: 700,000 at
+64 MB, 2.8M at 256 MB, with a NOTICE past them. `maintenance_work_mem`, which sizes `VACUUM` and every other index's
 build, does not change a build. No session's `SET` reaches the worker's REINDEX: `ALTER SYSTEM` or
 `ALTER DATABASE .. SET` `cubelet.build_work_mem` for the worker.
 

@@ -502,12 +502,13 @@ pub(crate) const ROWS_PER_LIST: usize = 250;
 
 /// The full sample of `live` rows in `n_lists` lists: a batch
 /// ([`MAX_BATCH_ROWS`]) or [`ROWS_PER_LIST`] a list, whichever is
-/// more, or every row.
+/// more, or every row. The lists are those the first batch trains
+/// ([`clamp_n_lists`]): at most a row of it each.
 pub(crate) fn full_sample(
     live: usize,
     n_lists: u32,
 ) -> usize {
-    let lists = (n_lists as usize).max(1);
+    let lists = (n_lists as usize).clamp(1, MAX_BATCH_ROWS);
 
     live.min(MAX_BATCH_ROWS.max(ROWS_PER_LIST.saturating_mul(lists)))
 }
@@ -529,6 +530,29 @@ pub(crate) fn bytes_per_row(vector_bytes: usize) -> u64 {
     (vector_bytes + 3 * size_of::<usize>() + size_of::<u32>()) as u64
 }
 
+/// Bytes k-means holds for a batch of `rows` rows of the sample
+/// of `live` rows, a row held in `vector_bytes`.
+pub(crate) fn batch_bytes(
+    live: usize,
+    n_lists: u32,
+    dim: usize,
+    vector_bytes: usize,
+    rows: usize,
+) -> u64 {
+    let lists = batch_lists(live, n_lists);
+
+    scratch_bytes(lists, dim)
+        + rows as u64 * bytes_per_row(vector_bytes)
+}
+
+/// The lists a batch of the sample of `live` rows trains.
+fn batch_lists(
+    live: usize,
+    n_lists: u32,
+) -> usize {
+    (n_lists as usize).clamp(1, live.clamp(1, MAX_BATCH_ROWS))
+}
+
 /// Rows of a batch of the sample of `live` rows within `memory`
 /// bytes, a row held in `vector_bytes`: all up to
 /// [`MAX_BATCH_ROWS`], fewer to fit, never fewer than
@@ -541,7 +565,7 @@ pub(crate) fn batch_size(
     memory: u64,
 ) -> usize {
     let full = live.min(MAX_BATCH_ROWS);
-    let lists = (n_lists as usize).clamp(1, full.max(1));
+    let lists = batch_lists(live, n_lists);
     let free = memory.saturating_sub(scratch_bytes(lists, dim));
     let fits = usize::try_from(free / bytes_per_row(vector_bytes))
         .unwrap_or(usize::MAX);
@@ -1381,6 +1405,11 @@ mod tests {
         assert_eq!(full_sample(300_000, 0), MAX_BATCH_ROWS);
         // More lists than rows: every row.
         assert_eq!(full_sample(300_000, u32::MAX), 300_000);
+        // No more lists than a batch trains.
+        assert_eq!(
+            full_sample(usize::MAX, 1_000_000),
+            ROWS_PER_LIST * MAX_BATCH_ROWS
+        );
     }
 
     /// `data` in [`draw_sample`]'s order, in batches of `rows`,

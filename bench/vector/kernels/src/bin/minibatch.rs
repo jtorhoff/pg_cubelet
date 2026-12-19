@@ -297,8 +297,7 @@ impl Way {
             Way::First => {
                 (&sample[..batch.min(sample.len())], MAX_ITERATIONS)
             }
-            Way::Whole => (sample, MAX_ITERATIONS),
-            Way::Batches => (sample, MAX_ITERATIONS),
+            Way::Whole | Way::Batches => (sample, MAX_ITERATIONS),
             Way::Steps => (sample, 1),
         };
         let batch = match self {

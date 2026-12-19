@@ -549,8 +549,6 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
 /// same number for either column.
 #[pg_test]
 fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
-    use crate::engine::{build::batch_memory, rows::Fit};
-
     install_am_opclasses();
     let (rows, dim, lists) = (12_000, 64, 20);
     unit_table("halfvec_sample_src", dim, rows);
@@ -565,10 +563,12 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
             SET log_min_messages = debug1;
         "#
     ));
-    for (column, half) in [
-        ("embedding vector_l2_ops", false),
-        ("h halfvec_l2_ops", true),
-    ] {
+    // 1 MB less the sort's eighth, 24 bytes a row of the draw
+    // and the 20 centroids and their sums leaves 619,264 bytes: a
+    // row is 96 as E3M4, where a `vector`'s own is 284 and a
+    // `halfvec`'s 156.
+    let want = 6_450;
+    for column in ["embedding vector_l2_ops", "h halfvec_l2_ops"] {
         let (_, reports) = capture_reports(|| {
             run_sql(&format!(
                 "CREATE INDEX halfvec_sample_idx ON halfvec_sample \
@@ -577,12 +577,8 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
             ))
         });
         run_sql("DROP INDEX halfvec_sample_idx");
-        let memory = batch_memory(1 << 20, rows, false);
-        let fit = Fit::of(half, rows, lists, dim, memory);
-        let want = fit.most();
-        assert!(fit.own < want && want < rows, "{fit:?}");
         let said = format!(
-            "k-means trains on {rows} rows in batches of {want}"
+            "k-means trained on {rows} rows in batches of {want}"
         );
         assert!(
             reports.iter().any(|r| r.message.contains(&said)),

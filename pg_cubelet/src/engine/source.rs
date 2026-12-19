@@ -97,6 +97,25 @@ impl Batch {
         }
     }
 
+    /// [`with_capacity`](Self::with_capacity), `None` where the
+    /// memory is not to be had: a failed allocation aborts the
+    /// backend, and the server restarts.
+    pub(crate) fn try_with_capacity(
+        dim: usize,
+        rows: usize,
+    ) -> Option<Batch> {
+        let mut vectors = Vec::new();
+        vectors.try_reserve_exact(rows.checked_mul(dim)?).ok()?;
+        let mut held = Vec::new();
+        held.try_reserve_exact(rows).ok()?;
+
+        Some(Batch {
+            dim,
+            vectors,
+            rows: held,
+        })
+    }
+
     /// What a row holds: its vector and its `BatchRow` (24 bytes).
     pub(crate) fn row_bytes(dim: usize) -> u64 {
         (dim * size_of::<f32>() + size_of::<BatchRow>()) as u64
@@ -160,7 +179,8 @@ impl HeldRows {
         }
     }
 
-    /// `false` once the rows pass the limit: drop them then.
+    /// `false` once the rows pass the limit, or the memory for
+    /// them is not to be had: drop them then.
     pub(crate) fn push(
         &mut self,
         row: BatchRow,
@@ -175,8 +195,12 @@ impl HeldRows {
                 b.push(row, vector)
             }
             _ => {
-                let mut b =
-                    Batch::with_capacity(self.dim, self.batch_rows);
+                let Some(mut b) = Batch::try_with_capacity(
+                    self.dim,
+                    self.batch_rows,
+                ) else {
+                    return false;
+                };
                 b.push(row, vector);
                 self.batches.push(b);
             }
@@ -188,6 +212,11 @@ impl HeldRows {
     /// Bytes held.
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// The bytes [`push`](Self::push) stops past.
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
     }
 
     pub(crate) fn batches(&self) -> &[Batch] {
@@ -212,14 +241,15 @@ enum Filling {
     Settled(Sample),
 }
 
-/// A batch of the column's own values, for as many of `places`
-/// as fit.
-fn own_sample(
+/// The first batch held as `held`, for as many of `places` as
+/// fit: the later batches are as large ([`Fit::rows`]).
+fn first_batch(
     fit: Fit,
+    held: Held,
     dim: usize,
     places: usize,
 ) -> Sample {
-    Sample::zeroed(fit.native, dim, fit.own.min(places))
+    Sample::zeroed(held, dim, fit.rows(held).min(places))
 }
 
 /// The batch that `rows` settle, empty: the first `fit.most()` of
@@ -235,11 +265,13 @@ fn settle(
 ) -> Sample {
     rows.iter().for_each(|row| rounding.add(&row.1));
 
-    if rounding.within_spread() {
-        Sample::zeroed(Held::FP8E3M4, dim, fit.most().min(places))
+    let held = if rounding.within_spread() {
+        Held::FP8E3M4
     } else {
-        own_sample(fit, dim, places)
-    }
+        fit.native
+    };
+
+    first_batch(fit, held, dim, places)
 }
 
 /// What a [`Sampler`] took: the k-means sample's first batch and
@@ -329,8 +361,9 @@ impl Sampler {
         if let Filling::Probing(rows) = &self.sample {
             // Before any row is offered.
             assert!(rows.is_empty(), "pg_cubelet: rows probed");
-            self.sample = Filling::Settled(own_sample(
+            self.sample = Filling::Settled(first_batch(
                 self.fit,
+                self.fit.native,
                 self.dim,
                 self.places.len(),
             ));

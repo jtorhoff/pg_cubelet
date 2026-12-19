@@ -700,11 +700,10 @@ mod tests {
     }
 
     /// docs/reference.md's table: the least `cubelet.build_work_mem`
-    /// in MB that holds the full sample at 1,000 lists, as the
-    /// column's own values and as E3M4. 1 GB holds the widest
-    /// column's (2,038 dimensions) with 15,000 lists.
+    /// in MB that holds a full batch ([`MAX_BATCH_ROWS`]) at 1,000
+    /// lists, as the column's own values and as E3M4.
     #[test]
-    fn the_docs_table_is_the_least_memory_for_the_full_sample() {
+    fn the_docs_table_is_the_least_memory_for_a_full_batch() {
         let (mb, full) = (1u64 << 20, MAX_BATCH_ROWS);
         let fit = |half: bool, dim: usize, megabytes: u64| {
             Fit::of(half, full, 1_000, dim, megabytes * mb)
@@ -725,8 +724,6 @@ mod tests {
                 assert!(short < Some(full), "{dim}");
             }
         }
-        let widest = Fit::of(false, full, 15_000, 2_038, 1 << 30);
-        assert_eq!(widest.own, full);
     }
 
     /// A row written and read back is the row, bit for bit, in a
