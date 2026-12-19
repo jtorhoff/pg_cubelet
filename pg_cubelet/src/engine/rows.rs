@@ -1,5 +1,5 @@
 //! A batch of the k-means sample, held as the column's own values:
-//! a `vector`'s `f32`s or a `halfvec`'s halves ([`FP16`]). A sample
+//! a `vector`'s `f32`s or a `halfvec`'s FP16s ([`FP16`]). A sample
 //! E3M4 rounds little against its spread ([`Rounding`], this
 //! module's own rule, from no paper) is held as E3M4 bytes instead,
 //! whatever the memory: a quarter of an `f32` row, so a batch is
@@ -14,64 +14,15 @@ use crate::vector::E3M4;
 /// [`FP16`].
 pub(crate) type FP32 = f32;
 
-/// How the k-means sample holds one component: a row at a time,
-/// into and out of `f32`s.
-pub(crate) trait Component: Copy + Default {
-    /// `xs` into `out`, which holds as many.
-    fn from_f32s(
-        xs: &[FP32],
-        out: &mut [Self],
-    );
-
-    /// `held` into `out`, which holds as many.
-    fn to_f32s(
-        held: &[Self],
-        out: &mut [FP32],
-    );
-}
-
-impl Component for FP32 {
-    fn from_f32s(
-        xs: &[FP32],
-        out: &mut [Self],
-    ) {
-        out.copy_from_slice(xs);
-    }
-
-    fn to_f32s(
-        held: &[Self],
-        out: &mut [FP32],
-    ) {
-        out.copy_from_slice(held);
-    }
-}
-
 /// A `halfvec` component's binary16 bits, half an `f32`'s bytes. See
 /// [`crate::vector::FP16`].
 pub(crate) use crate::vector::FP16;
-
-impl Component for FP16 {
-    /// Exact: `xs` are a `halfvec`'s own values.
-    fn from_f32s(
-        xs: &[FP32],
-        out: &mut [Self],
-    ) {
-        crate::vector::f32_to_halves(xs, out);
-    }
-
-    fn to_f32s(
-        held: &[Self],
-        out: &mut [FP32],
-    ) {
-        crate::vector::fp16s_to_f32(held, out);
-    }
-}
 
 /// How the k-means sample holds a row's components.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Held {
     FP32,
-    /// Halves: a `halfvec` column.
+    /// FP16s: a `halfvec` column.
     FP16,
     /// An E3M4 byte a component, read times the row's own power of
     /// two (an `f32` a row), so a row of any scale keeps 4 mantissa
@@ -80,7 +31,7 @@ pub(crate) enum Held {
 }
 
 impl Held {
-    /// The column's own values: a `halfvec`'s halves (`half`), a
+    /// The column's own values: a `halfvec`'s FP16s (`half`), a
     /// `vector`'s `f32`s.
     pub(crate) const fn native(half: bool) -> Held {
         if half {
@@ -363,7 +314,7 @@ impl Sample {
         let at = place * self.dim..(place + 1) * self.dim;
 
         match &mut self.values {
-            Values::FP32(v) => FP32::from_f32s(vector, &mut v[at]),
+            Values::FP32(v) => v[at].copy_from_slice(vector),
             Values::FP16(v) => FP16::from_f32s(vector, &mut v[at]),
             Values::FP8E3M4 { codes, scales } => {
                 let by = E3M4::scale(vector);
@@ -444,7 +395,9 @@ impl Sample {
             }
             Values::FP16(v) => {
                 out.extend(
-                    v[at].iter().flat_map(|x| x.0.to_le_bytes()),
+                    v[at]
+                        .iter()
+                        .flat_map(|x| x.to_bits().to_le_bytes()),
                 );
             }
             Values::FP8E3M4 { codes, scales } => {
@@ -476,7 +429,9 @@ impl Sample {
             }
             Values::FP16(v) => {
                 for (x, b) in v[at].iter_mut().zip(bytes.chunks(2)) {
-                    *x = FP16(u16::from_le_bytes([b[0], b[1]]));
+                    *x = FP16::from_bits(u16::from_le_bytes([
+                        b[0], b[1],
+                    ]));
                 }
             }
             Values::FP8E3M4 { codes, scales } => {
@@ -577,23 +532,25 @@ mod tests {
     }
 
     #[test]
-    fn a_sample_of_halves_trains_as_its_f32s() {
+    fn a_sample_of_fp16s_trains_as_its_f32s() {
         let (dim, n) = (24, 3_000);
         let mut rng = SplitMix64::new(7);
-        // Halves below 2 in magnitude, either sign: finite, some
+        // FP16s below 2 in magnitude, either sign: finite, some
         // subnormal.
-        let halves: Vec<FP16> = (0..n * dim)
+        let codes: Vec<FP16> = (0..n * dim)
             .map(|_| {
                 let sign = if rng.next_bounded(2) == 1 {
                     0x8000
                 } else {
                     0
                 };
-                FP16(rng.next_bounded(0x4000) as u16 | sign)
+                FP16::from_bits(
+                    rng.next_bounded(0x4000) as u16 | sign,
+                )
             })
             .collect();
-        let mut values = vec![0f32; halves.len()];
-        FP16::to_f32s(&halves, &mut values);
+        let mut values = vec![0f32; codes.len()];
+        FP16::to_f32s(&codes, &mut values);
         trains_as_its_f32s(Held::FP16, &values, dim);
     }
 
@@ -727,7 +684,7 @@ mod tests {
         assert!(within_spread(&rows(0.0)));
     }
 
-    /// E3M4 holds 3.9 rows for an `f32` one and 2 for a half one,
+    /// E3M4 holds 3.9 rows for an `f32` one and 2 for an FP16 one,
     /// so a full batch where the column's own values do not. A
     /// `vector` of 1 dimension and a `halfvec` of 4 or fewer are no
     /// larger than their E3M4 rows.
@@ -756,7 +713,7 @@ mod tests {
         // A table smaller than the sample is held whole.
         let small = Fit::of(false, 5_000, 71, dim, 64 * mb);
         assert_eq!((small.own, small.e3m4), (5_000, Some(5_000)));
-        // A row of 3 halves takes 6 bytes, as E3M4 7.
+        // A row of 3 FP16s takes 6 bytes, as E3M4 7.
         let narrow = Fit::of(true, 5_000, 71, 3, 64 * mb);
         assert_eq!((narrow.e3m4, narrow.most()), (None, 5_000));
         assert_eq!(Fit::of(true, 5_000, 71, 4, mb).e3m4, None);

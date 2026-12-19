@@ -148,7 +148,7 @@ jobs:
   # SIMD against scalar speed per runner CPU, and a `halfvec` row's distance read in place against
   # copied first: plain-text tables in the log and the job summary, with the benches' own tables below
   # them. Not a required check: no timing fails it, only a bench that finds a path's answers wrong (or
-  # crashes), a distance kernel that reads no halves, or output summary.py cannot read.
+  # crashes), a distance kernel that reads no FP16s, or output summary.py cannot read.
   simd-bench:
     name: simd-bench-${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}

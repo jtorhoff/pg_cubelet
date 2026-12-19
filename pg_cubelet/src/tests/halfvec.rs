@@ -107,7 +107,7 @@ fn tenant_nearest_sql(
 }
 
 /// `id`, `embedding vector(dim)` and `h halfvec(dim)` holding the
-/// same values, rounded to halves, plus a `tenant`. One `INSERT`: an
+/// same values, rounded to FP16s, plus a `tenant`. One `INSERT`: an
 /// `UPDATE` would leave old versions a `CREATE INDEX` in the same
 /// transaction still indexes.
 fn halfvec_table(
@@ -143,18 +143,18 @@ fn halfvec_table(
     .expect("create table");
 }
 
-/// The rows read from their halves in place so far, in this
-/// backend (`heap::TEST_HALVES_READ`).
-fn halves_read() -> u64 {
-    crate::engine::heap::TEST_HALVES_READ
+/// The rows read from their FP16s in place so far, in this
+/// backend (`heap::TEST_FP16S_READ`).
+fn fp16s_read() -> u64 {
+    crate::engine::heap::TEST_FP16S_READ
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a halfvec row is read in place here: on CI it is
 /// (`vector`'s and `distance`'s tests).
 fn reads_in_place() -> bool {
-    crate::vector::halves_cpu_path().is_some()
-        && crate::engine::distance::Kernel::best().reads_halves()
+    crate::vector::FP16::cpu_path().is_some()
+        && crate::engine::distance::Kernel::best().reads_fp16s()
 }
 
 /// A halfvec component reads as pgvector's own cast to `vector`
@@ -254,8 +254,8 @@ fn a_halfvec_index_answers_as_a_vector_index_on_its_values() {
     }
 }
 
-/// The rescore reads a halfvec row's halves where they lie
-/// (`distance`'s `*_halves`): at a dimension that leaves every
+/// The rescore reads a halfvec row's FP16s where they lie
+/// (`distance`'s `*_fp16s`): at a dimension that leaves every
 /// kernel a tail, a clustered halfvec index still answers a
 /// filtered query as a vector index on the same values, in mode H
 /// and in mode L (each has its rescore), for each metric. The
@@ -282,7 +282,7 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                     "SET cubelet.force_scan_mode = '{mode}'"
                 ))
                 .expect("force the mode");
-                let before = halves_read();
+                let before = fp16s_read();
                 let ids: Vec<Vec<i64>> = on_path(false, || {
                     let plan = explain_lines(&tenant_nearest_sql(
                         table, column, op, 97,
@@ -314,8 +314,8 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                     "{ids:?}"
                 );
                 // Every row returned was rescored: a halfvec's
-                // from its halves in place, a vector's never.
-                let read = halves_read() - before;
+                // from its FP16s in place, a vector's never.
+                let read = fp16s_read() - before;
                 if ty == "halfvec" && reads_in_place() {
                     assert!(read >= 200, "{read} read in place");
                 } else {
@@ -337,7 +337,7 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
     }
 }
 
-/// A flat index's exact scan reads a halfvec row's halves where
+/// A flat index's exact scan reads a halfvec row's FP16s where
 /// they lie, as the rescore does: at a dimension that leaves every
 /// kernel a tail, a flat halfvec index answers as a flat vector
 /// index on the same values, filtered or not, for each metric,
@@ -364,7 +364,7 @@ fn a_flat_halfvec_scan_reads_a_dimension_with_a_tail() {
                  ({column} {ty}_{metric}_ops, tenant)"
             ))
             .expect("create index");
-            let before = halves_read();
+            let before = fp16s_read();
             let of = |q: i64| q * 23;
             let all: Vec<Vec<i64>> = (1..=queries as i64)
                 .map(|q| {
@@ -391,10 +391,10 @@ fn a_flat_halfvec_scan_reads_a_dimension_with_a_tail() {
                 }),
                 "{tenant:?}"
             );
-            // A halfvec row is scored from its halves in place, a
+            // A halfvec row is scored from its FP16s in place, a
             // vector row never; a row the filter drops is not
             // scored.
-            let read = halves_read() - before;
+            let read = fp16s_read() - before;
             if ty == "halfvec" && reads_in_place() {
                 assert_eq!(read, scored);
             } else {
@@ -495,7 +495,7 @@ fn create_index_names_the_install_when_a_halfvec_opclass_is_missing()
 /// past block 0 (which names the heap column) its pages are a vector
 /// index's on the same values.
 #[pg_test]
-fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
+fn a_halfvec_build_holds_fp16s_and_writes_a_vector_builds_pages() {
     install_am_opclasses();
     let table = "halfvec_pages";
     let dim = 24;
@@ -544,7 +544,7 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
 }
 
 /// Rows E3M4 rounds little are held as E3M4 bytes where the
-/// column's own values (a `vector`'s `f32`s, a `halfvec`'s halves)
+/// column's own values (a `vector`'s `f32`s, a `halfvec`'s FP16s)
 /// do not all fit: more rows a batch train in as much memory, the
 /// same number for either column.
 #[pg_test]

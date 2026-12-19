@@ -101,7 +101,7 @@ fn doctor_names_the_cpu_paths() {
         ),
         format!(
             "f16 conversion: {}",
-            scalar(crate::vector::halves_cpu_path())
+            scalar(crate::vector::FP16::cpu_path())
         ),
         format!(
             "E3M4 conversion: {}",

@@ -1,9 +1,9 @@
 //! pgvector's `vector` and `halfvec` datums: a varlena whose
 //! payload is an `int16` dimension, an unused `int16`, then that many
-//! `f32`s (`vector`) or IEEE 754-2008 binary16 halves (`halfvec`).
+//! `f32`s (`vector`) or IEEE 754-2008 binary16s (`halfvec`).
 //! The caller says which its column is ([`indexes_halfvec`]), and
-//! the payload's length must agree; a half is read as the
-//! `f32` it equals ([`halves::f16_to_f32`]), as pgvector's own
+//! the payload's length must agree; an FP16 is read as the
+//! `f32` it equals ([`FP16::to_f32`]), as pgvector's own
 //! `halfvec` distances do.
 
 use pgrx::prelude::*;
@@ -11,14 +11,10 @@ use pgrx::prelude::*;
 use crate::errors;
 
 mod fp8;
-mod halves;
+mod fp16;
 
 pub(crate) use fp8::{E3M4, FP8_CPU_BUILT, FP8_CPU_NEEDS};
-pub(crate) use halves::{
-    FP16, HALVES_CPU_BUILT, HALVES_CPU_NEEDS, f32_to_halves,
-    halves_cpu_checked, halves_cpu_path, halves_cpu_rejected,
-    fp16s_to_f32,
-};
+pub(crate) use fp16::{FP16, FP16_CPU_BUILT, FP16_CPU_NEEDS};
 
 /// Payload bytes before the components.
 const COMPONENTS_AT: usize = 4;
@@ -48,7 +44,7 @@ impl Components<'_> {
         assert_eq!(out.len(), self.dim()); // internal
 
         if self.half {
-            halves::halves_to_f32(self.bytes, out);
+            FP16::ne_bytes_to_f32s(self.bytes, out);
         } else {
             let (words, _) = self.bytes.as_chunks::<4>();
             for (x, &bytes) in out.iter_mut().zip(words) {
@@ -64,13 +60,13 @@ impl Components<'_> {
         out
     }
 
-    /// A `halfvec`'s halves where they lie, two bytes each, for a
+    /// A `halfvec`'s FP16s where they lie, two bytes each, for a
     /// kernel that converts them itself (`engine::distance`'s
-    /// `*_halves`). `None` for a `vector`, and where the CPU's
-    /// conversion does not serve ([`halves_cpu_path`]): such a
+    /// `*_fp16s`). `None` for a `vector`, and where the CPU's
+    /// conversion does not serve ([`FP16::cpu_path`]): such a
     /// kernel converts with the CPU too.
-    pub(crate) fn halves(&self) -> Option<&[u8]> {
-        (self.half && halves_cpu_path().is_some())
+    pub(crate) fn fp16s(&self) -> Option<&[u8]> {
+        (self.half && FP16::cpu_path().is_some())
             .then_some(self.bytes)
     }
 }
@@ -230,7 +226,7 @@ mod tests {
                 );
             }
         }
-        // 12 bytes: three `f32`s or six halves, not the other.
+        // 12 bytes: three `f32`s or six FP16s, not the other.
         let three = payload(3, &[1.0, 2.0, 3.0]);
         let mut six = payload(6, &[]);
         six.extend([0; 12]);
@@ -240,8 +236,8 @@ mod tests {
     }
 
     #[test]
-    fn a_halfvec_payload_yields_its_halves_as_f32() {
-        // 1.0, -2.0, 65504 (the largest half), 2^-24 (the smallest).
+    fn a_halfvec_payload_yields_its_fp16s_as_f32() {
+        // 1.0, -2.0, 65504 (the largest FP16), 2^-24 (the smallest).
         let mut bytes = 4i16.to_ne_bytes().to_vec();
         bytes.extend([0, 0]);
         for h in [0x3c00u16, 0xc000, 0x7bff, 0x0001] {
@@ -255,10 +251,10 @@ mod tests {
         );
     }
 
-    /// Only a `halfvec` hands out its halves, and only where the
+    /// Only a `halfvec` hands out its FP16s, and only where the
     /// CPU converts them: on every CI runner.
     #[test]
-    fn only_a_halfvec_hands_out_its_halves() {
+    fn only_a_halfvec_hands_out_its_fp16s() {
         let mut bytes = 2i16.to_ne_bytes().to_vec();
         bytes.extend([0, 0]);
         for h in [0x3c00u16, 0xc000] {
@@ -266,14 +262,14 @@ mod tests {
         }
         let half = components_of(&bytes, true).unwrap();
         if std::env::var_os("CI").is_some() {
-            assert!(halves_cpu_path().is_some());
+            assert!(FP16::cpu_path().is_some());
         }
         assert_eq!(
-            half.halves(),
-            halves_cpu_path().map(|_| &bytes[COMPONENTS_AT..])
+            half.fp16s(),
+            FP16::cpu_path().map(|_| &bytes[COMPONENTS_AT..])
         );
         let vector = payload(1, &[1.0]);
         let vector = components_of(&vector, false).unwrap();
-        assert_eq!(vector.halves(), None);
+        assert_eq!(vector.fp16s(), None);
     }
 }

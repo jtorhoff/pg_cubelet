@@ -1,14 +1,14 @@
 //! Reading a `halfvec` datum's components into `f32`s, as
 //! `Components::copy_to` does per row in a build's heap scan, and
-//! in a rescore or a flat scan whose kernel reads no halves: ns per
-//! row for pg_cubelet's `halves_to_f32`
-//! (`pg_cubelet/src/vector/halves.rs`, included verbatim: the CPU's
+//! in a rescore or a flat scan whose kernel reads no FP16s: ns per
+//! row for pg_cubelet's `FP16::ne_bytes_to_f32s`
+//! (`pg_cubelet/src/vector/fp16.rs`, included verbatim: the CPU's
 //! conversion, `fcvtl` on aarch64 or F16C on x86_64), its one-by-one
-//! `f16_to_f32` loop, and a branch-free scalar loop LLVM can
+//! `FP16::to_f32` loop, and a branch-free scalar loop LLVM can
 //! vectorize, against a `vector` row's plain copy. Then the step a
 //! rescore and a flat scan share, a row's exact distance to the
 //! query: that copy and the `f32` kernel against the kernel reading
-//! the halves where they lie (`pg_cubelet/src/engine/distance.rs`,
+//! the FP16s where they lie (`pg_cubelet/src/engine/distance.rs`,
 //! included verbatim). `cargo run --release --bin halfvec_read --
 //! [--dim 768] [--cpu N] [--quick]` prints Markdown.
 //!
@@ -18,26 +18,27 @@
 
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
-#[path = "../../../../../pg_cubelet/src/vector/halves.rs"]
+#[path = "../../../../../pg_cubelet/src/vector/fp16.rs"]
 #[allow(dead_code)]
-mod halves;
+mod fp16;
 
+use fp16::FP16;
 use std::hint::black_box;
 use std::time::Instant;
 
-/// Rows per streamed pass: 4,096 x 768-d halves is 6.3 MB, past L2.
+/// Rows per streamed pass: 4,096 x 768-d FP16s is 6.3 MB, past L2.
 const ROWS: usize = 4_096;
 /// A short varlena header (1 byte) and pgvector's dim and unused
 /// `int16`s.
 const PAYLOAD_AT: usize = 5;
 
-/// Branch-free: the half's exponent and fraction moved to an `f32`'s
-/// places read as `2^-112` times the half (a subnormal half as an
+/// Branch-free: the FP16's exponent and fraction moved to an `f32`'s
+/// places read as `2^-112` times the FP16 (a subnormal FP16 as an
 /// `f32` subnormal), so one multiply by `2^112` rebiases both,
 /// exactly. Infinity and NaN (exponent 31) are selected after.
 /// Wrong under denormals-are-zero, which neither Postgres nor Rust
 /// sets.
-fn branchless_f16_to_f32(h: u16) -> f32 {
+fn branchless_fp16_to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
     let mag = u32::from(h & 0x7fff) << 13;
     let scaled = f32::from_bits(mag) * f32::from_bits(0x7780_0000);
@@ -84,10 +85,10 @@ fn one_by_one(
     bytes: &[u8],
     out: &mut [f32],
 ) {
-    let (halves, _) = bytes.as_chunks::<2>();
+    let (fp16s, _) = bytes.as_chunks::<2>();
 
-    for (x, &h) in out.iter_mut().zip(halves) {
-        *x = halves::f16_to_f32(u16::from_ne_bytes(h));
+    for (x, &h) in out.iter_mut().zip(fp16s) {
+        *x = FP16::from_bits(u16::from_ne_bytes(h)).to_f32();
     }
 }
 
@@ -95,10 +96,10 @@ fn branchless(
     bytes: &[u8],
     out: &mut [f32],
 ) {
-    let (halves, _) = bytes.as_chunks::<2>();
+    let (fp16s, _) = bytes.as_chunks::<2>();
 
-    for (x, &h) in out.iter_mut().zip(halves) {
-        *x = branchless_f16_to_f32(u16::from_ne_bytes(h));
+    for (x, &h) in out.iter_mut().zip(fp16s) {
+        *x = branchless_fp16_to_f32(u16::from_ne_bytes(h));
     }
 }
 
@@ -106,30 +107,30 @@ fn dispatched(
     bytes: &[u8],
     out: &mut [f32],
 ) {
-    halves::halves_to_f32(bytes, out);
+    FP16::ne_bytes_to_f32s(bytes, out);
 }
 
-/// What `halves_to_f32` runs here.
+/// What `FP16::ne_bytes_to_f32s` runs here.
 const CPU_PATH: &str = if cfg!(target_arch = "aarch64") {
-    "`halves_to_f32`: NEON `fcvtl`"
+    "`FP16::ne_bytes_to_f32s`: NEON `fcvtl`"
 } else if cfg!(target_arch = "x86_64") {
-    "`halves_to_f32`: F16C, if the CPU has it"
+    "`FP16::ne_bytes_to_f32s`: F16C, if the CPU has it"
 } else {
-    "`halves_to_f32`: one by one"
+    "`FP16::ne_bytes_to_f32s`: one by one"
 };
 
-/// What `f32_to_halves` runs here.
+/// What `FP16::from_f32s` runs here.
 const ENCODE_PATH: &str = if cfg!(target_arch = "aarch64") {
-    "`f32_to_halves`: NEON `fcvtn`"
+    "`FP16::from_f32s`: NEON `fcvtn`"
 } else if cfg!(target_arch = "x86_64") {
-    "`f32_to_halves`: F16C, if the CPU has it"
+    "`FP16::from_f32s`: F16C, if the CPU has it"
 } else {
-    "`f32_to_halves`: one by one"
+    "`FP16::from_f32s`: one by one"
 };
 
 type Convert = fn(&[u8], &mut [f32]);
 
-/// Every half pattern through `convert`, against [`oracle`]: equal,
+/// Every FP16 pattern through `convert`, against [`oracle`]: equal,
 /// or both NaN.
 fn check(
     name: &str,
@@ -167,9 +168,9 @@ impl Rng {
     }
 }
 
-/// The half nearest `x` below it in magnitude (truncation: any half
+/// The FP16 nearest `x` below it in magnitude (truncation: any FP16
 /// will do for timing).
-fn to_half(x: f32) -> u16 {
+fn to_fp16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32;
@@ -213,7 +214,7 @@ impl Rows {
                 let x = rng.unit();
                 if half {
                     row[2 * c..][..2]
-                        .copy_from_slice(&to_half(x).to_ne_bytes());
+                        .copy_from_slice(&to_fp16(x).to_ne_bytes());
                 } else {
                     row[4 * c..][..4]
                         .copy_from_slice(&x.to_ne_bytes());
@@ -290,42 +291,42 @@ fn table(
     }
 }
 
-type Encode = fn(&[f32], &mut [halves::FP16]);
+type Encode = fn(&[f32], &mut [FP16]);
 
 fn encode_one_by_one(
     xs: &[f32],
-    out: &mut [halves::FP16],
+    out: &mut [FP16],
 ) {
     for (h, &x) in out.iter_mut().zip(xs) {
-        *h = halves::FP16(halves::f32_to_f16(x));
+        *h = FP16::from_f32(x);
     }
 }
 
 fn encode_dispatched(
     xs: &[f32],
-    out: &mut [halves::FP16],
+    out: &mut [FP16],
 ) {
-    halves::f32_to_halves(xs, out);
+    FP16::from_f32s(xs, out);
 }
 
-/// Every half's value through `encode` gives back its half (a NaN,
+/// Every FP16's value through `encode` gives back its FP16 (a NaN,
 /// some NaN).
 fn check_encode(
     name: &str,
     encode: Encode,
 ) {
-    let xs: Vec<f32> =
-        (0..=u16::MAX).map(halves::f16_to_f32).collect();
-    let mut out = vec![halves::FP16::default(); xs.len()];
+    let xs: Vec<f32> = (0..=u16::MAX)
+        .map(|b| FP16::from_bits(b).to_f32())
+        .collect();
+    let mut out = vec![FP16::default(); xs.len()];
     encode(&xs, &mut out);
 
-    for (h, (&halves::FP16(got), &x)) in
-        out.iter().zip(&xs).enumerate()
-    {
+    for (h, (&got, &x)) in out.iter().zip(&xs).enumerate() {
         assert!(
-            got == h as u16
-                || (x.is_nan() && halves::f16_to_f32(got).is_nan()),
-            "{name}: {h:#06x} came back {got:#06x}"
+            got.to_bits() == h as u16
+                || (x.is_nan() && got.to_f32().is_nan()),
+            "{name}: {h:#06x} came back {:#06x}",
+            got.to_bits()
         );
     }
 }
@@ -398,7 +399,7 @@ fn main() {
     }
 
     let paths: [(&str, Convert); 3] = [
-        ("one by one (`f16_to_f32`)", one_by_one),
+        ("one by one (`FP16::to_f32`)", one_by_one),
         ("branch-free scalar", branchless),
         (CPU_PATH, dispatched),
     ];
@@ -407,18 +408,18 @@ fn main() {
     }
 
     let mut rng = Rng(0xD157_A9CE);
-    let halves = Rows::new(dim, true, &mut rng);
+    let fp16s = Rows::new(dim, true, &mut rng);
     let floats = Rows::new(dim, false, &mut rng);
     let mut out = vec![0f32; dim];
 
     println!(
-        "## `halfvec` components to `f32`, {dim}-d: ns per row \
+        "## A `halfvec` row's FP16s to `f32`s, {dim}-d: ns per row \
          (median of {trials} trials)\n"
     );
     println!(
         "CPU: {}. Every path matched the binary16 definition on all \
          65,536 patterns. `L1`: one row again and again; `stream`: \
-         {ROWS} rows ({:.1} MB of halves) per pass. `per 1M rows`: \
+         {ROWS} rows ({:.1} MB of FP16s) per pass. `per 1M rows`: \
          the stream figure for a million-row build scan.\n",
         cpu_model(),
         (ROWS * dim * 2) as f64 / 1e6
@@ -435,14 +436,14 @@ fn main() {
     };
     measure("`vector` copy (for scale)", &floats, vector_copy);
     for &(name, convert) in &paths {
-        measure(name, &halves, convert);
+        measure(name, &fp16s, convert);
     }
     // `paths[0]`, the one-by-one loop.
     table(&measured, 1);
 
-    // The build's other direction: each row it holds as halves.
+    // The build's other direction: each row it holds as FP16s.
     let encodes: [(&str, Encode); 2] = [
-        ("one by one (`f32_to_f16`)", encode_one_by_one),
+        ("one by one (`FP16::from_f32`)", encode_one_by_one),
         (ENCODE_PATH, encode_dispatched),
     ];
     for &(name, encode) in &encodes {
@@ -450,21 +451,23 @@ fn main() {
     }
     let values: Vec<f32> = (0..ROWS)
         .flat_map(|r| {
-            let row = halves.row(r);
+            let row = fp16s.row(r);
             let (h, _) = row.as_chunks::<2>();
             h.iter()
-                .map(|&h| halves::f16_to_f32(u16::from_ne_bytes(h)))
+                .map(|&h| {
+                    FP16::from_bits(u16::from_ne_bytes(h)).to_f32()
+                })
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut held = vec![halves::FP16::default(); dim];
+    let mut held = vec![FP16::default(); dim];
     println!(
-        "\n## Half values to `halfvec` halves, {dim}-d: ns per row \
+        "\n## `f32`s to a `halfvec` row's FP16s, {dim}-d: ns per row \
          (median of {trials} trials)\n"
     );
     println!(
         "As the build holds a `halfvec` row. Every path gave back \
-         each of the 65,536 halves from its value.\n"
+         each of the 65,536 FP16s from its value.\n"
     );
     let measured: Vec<(&str, f64, f64)> = encodes
         .iter()
@@ -481,7 +484,7 @@ fn main() {
     table(&measured, 0);
 
     let query: Vec<f32> = (0..dim).map(|_| rng.unit()).collect();
-    rescore_step(trials, &halves, &query);
+    rescore_step(trials, &fp16s, &query);
 }
 
 type Plain = fn(&[f32], &[f32]) -> f32;
@@ -489,16 +492,16 @@ type InPlace = fn(&[f32], &[u8]) -> Option<f32>;
 
 /// The rescore's step for a `halfvec` row, its exact distance to
 /// `query`: the copy into a scratch and the `f32` kernel, against
-/// the kernel reading the halves where they lie. Prints a table.
+/// the kernel reading the FP16s where they lie. Prints a table.
 fn rescore_step(
     trials: usize,
     rows: &Rows,
     query: &[f32],
 ) {
     let ops: [(&str, Plain, InPlace); 3] = [
-        ("l2_sq", distance::l2_sq, distance::l2_sq_halves),
-        ("dot", distance::dot, distance::dot_halves),
-        ("cosine", distance::cosine, distance::cosine_halves),
+        ("l2_sq", distance::l2_sq, distance::l2_sq_fp16s),
+        ("dot", distance::dot, distance::dot_fp16s),
+        ("cosine", distance::cosine, distance::cosine_fp16s),
     ];
     let dim = query.len();
     let mut scratch = vec![0f32; dim];
@@ -508,9 +511,10 @@ fn rescore_step(
     );
     println!(
         "As the rescore scores a row against the query; distance \
-         kernel: {}. `copied`: `halves_to_f32` into a scratch, then \
-         the `f32` kernel. `in place`: the kernel reads the halves \
-         where they lie, to the same bits (checked on every row).\n",
+         kernel: {}. `copied`: `FP16::ne_bytes_to_f32s` into a \
+         scratch, then the `f32` kernel. `in place`: the kernel \
+         reads the FP16s where they lie, to the same bits (checked \
+         on every row).\n",
         distance::Kernel::best().name()
     );
     println!("| op | path | L1 | stream | vs copied |");
@@ -518,7 +522,7 @@ fn rescore_step(
 
     for (name, plain, in_place) in ops {
         let mut copied = |r: usize| {
-            halves::halves_to_f32(rows.row(r), &mut scratch);
+            FP16::ne_bytes_to_f32s(rows.row(r), &mut scratch);
             plain(query, &scratch)
         };
         let in_place = |r: usize| in_place(query, rows.row(r));
@@ -542,7 +546,7 @@ fn rescore_step(
         if in_place(0).is_none() {
             println!(
                 "| {name} | in place | - | - | this CPU's kernel \
-                 reads no halves |"
+                 reads no FP16s |"
             );
             continue;
         }

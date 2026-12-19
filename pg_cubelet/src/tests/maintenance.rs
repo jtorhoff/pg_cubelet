@@ -252,7 +252,7 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
 /// A flat index's scan reads every heap row itself: one whose
 /// vector has another dimension than the index is 22000 naming
 /// its ctid there too, not scored on the components it has. A
-/// `halfvec`'s halves are not read in place either.
+/// `halfvec`'s FP16s are not read in place either.
 #[pg_test]
 fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
     install_am_opclasses();

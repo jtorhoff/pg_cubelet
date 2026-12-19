@@ -220,7 +220,7 @@ pub(crate) fn report_rejected_paths() {
         }
     }
     if let Some(name) =
-        conversion_to_report(&F16, crate::vector::halves_cpu_checked)
+        conversion_to_report(&F16, crate::vector::FP16::cpu_checked)
     {
         rejected.push(("f16 conversion", name));
     }

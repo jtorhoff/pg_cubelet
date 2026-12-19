@@ -4,7 +4,7 @@
 CPU runs is than the scalar one, in cache and over a longer pass;
 then a `halfvec` row's exact distance read in place against copied
 to `f32` first. Takes whole outputs only; exits 1 if a bench's rows
-are missing, or if the distance kernel reads no halves (every CI
+are missing, or if the distance kernel reads no FP16s (every CI
 runner's does).
 """
 
@@ -26,7 +26,7 @@ def tables(text):
 
 def speedups(text):
     """(path, in cache, longer pass) per kernel; `None` for a
-    `halfvec` distance whose kernel reads no halves."""
+    `halfvec` distance whose kernel reads no FP16s."""
     found = {}
 
     def add(kernel, path, scalar, simd, cols):
@@ -74,8 +74,8 @@ SECTIONS = [
         "normalize",
         "popcount, one code at a time",
         "block scan",
-        "halves_to_f32",
-        "f32_to_halves",
+        "FP16::ne_bytes_to_f32s",
+        "FP16::from_f32s",
         "E3M4::to_f32s",
         "E3M4::from_f32s",
     ]),
@@ -100,7 +100,7 @@ def main():
                 path = path.replace("`", "")
                 print(f"{kernel:<30}{path:<20}{near:>8.2f}x{far:>10.2f}x")
             elif kernel in found:
-                print(f"{kernel:<30}the distance kernel reads no halves")
+                print(f"{kernel:<30}the distance kernel reads no FP16s")
             else:
                 print(f"{kernel:<30}missing from the output")
         print()
