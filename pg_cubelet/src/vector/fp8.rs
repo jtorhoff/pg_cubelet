@@ -15,12 +15,20 @@
 use std::sync::OnceLock;
 
 /// A component's bits as an 8-bit float of `E` exponent and `M`
-/// mantissa bits: 7 together, `E` at least 2 and `M` 1, or nothing
-/// that makes, converts or checks one compiles ([`FP8::VALID`]). A
-/// newtype: its `u8` is bits, not a number. `Default` is +0.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// mantissa bits: 7 together, `E` at least 2 and `M` at least 1,
+/// or nothing that makes, converts or checks one compiles
+/// ([`FP8::VALID`]). A newtype: its `u8` is bits, not a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct FP8<const E: i32, const M: i32>(u8);
+
+/// +0, through [`FP8::from_bits`]: a derive would not read
+/// [`FP8::VALID`].
+impl<const E: i32, const M: i32> Default for FP8<E, M> {
+    fn default() -> Self {
+        Self::from_bits(0)
+    }
+}
 
 /// 3 exponent bits biased by 3 and 4 mantissa bits.
 pub(crate) type E3M4 = FP8<3, 4>;
@@ -43,11 +51,12 @@ pub(crate) const FP8_CPU_NEEDS: &[&str] = &["avx2"];
 
 impl<const E: i32, const M: i32> FP8<E, M> {
     /// That `E` and `M` are a format: what reads this does not
-    /// compile for a pair that is none.
+    /// compile for a pair that is none. `BIAS`, `SLOT` and
+    /// `from_bits` read it; the conversions reach it through
+    /// `BIAS` and what derives from it.
     const VALID: () = assert!(E >= 2 && M >= 1 && E + M == 7);
 
-    /// The exponent's bias: 3 for E3M4. It reads [`Self::VALID`],
-    /// as every conversion reads it, or what derives from it.
+    /// The exponent's bias: 3 for E3M4.
     const BIAS: u32 = {
         let () = Self::VALID;
 
@@ -1026,6 +1035,21 @@ mod tests {
             }
         }
         every_format!(finite);
+    }
+
+    /// Each format's check has a slot of its own: on a healthy
+    /// CPU all resolve alike, so a shared one would not show.
+    #[test]
+    fn every_format_has_its_own_slot() {
+        let slots = [
+            FP8::<2, 5>::SLOT,
+            FP8::<3, 4>::SLOT,
+            FP8::<4, 3>::SLOT,
+            FP8::<5, 2>::SLOT,
+            FP8::<6, 1>::SLOT,
+        ];
+        assert!(slots.is_sorted_by(|a, b| a < b), "{slots:?}");
+        assert!(slots.iter().all(|&s| s < SERVES.len()));
     }
 
     /// Where the CPU has the path, it passes its first-use check
