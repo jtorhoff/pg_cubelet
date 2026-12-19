@@ -5,6 +5,7 @@
 //! one. The vector paths also take a `halfvec` row as its halves
 //! (`*_halves`) and convert them in the same loop: a rescore and a
 //! flat scan save their copy of every row, the bits are the same.
+//! [`normalize`] scales a vector to unit length on the same paths.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -91,6 +92,28 @@ pub(crate) fn cosine_halves(
     // SAFETY: `halves` is set only for a kernel that reads them.
     d.halves
         .then(|| unsafe { d.best.cosine_halves_unchecked(a, halves) })
+}
+
+/// A squared norm this close to 1 is a unit vector's: `f32`
+/// rounding leaves a normalized vector's well within it.
+pub(crate) const UNIT_EPS: f32 = 1e-6;
+
+/// `v / |v|` in place, as one multiplication a component by
+/// `1 / |v|` (a last-place bit off the quotient at most). `v` is
+/// left as it is where it is a unit vector already (its squared
+/// norm within [`UNIT_EPS`] of 1), and where it has no direction:
+/// a zero vector, or a norm that overflows or is NaN.
+pub(crate) fn normalize(v: &mut [f32]) {
+    // SAFETY: `best` only returns a kernel this CPU supports.
+    unsafe { Kernel::best().normalize_unchecked(v) }
+}
+
+/// What [`normalize`] multiplies a vector of squared norm `nn` by;
+/// `None` where it leaves the vector alone.
+fn unit_scale(nn: f32) -> Option<f32> {
+    let unit = (nn - 1.0).abs() <= UNIT_EPS;
+
+    (!unit && nn > 0.0 && nn.is_finite()).then(|| 1.0 / nn.sqrt())
 }
 
 /// Cosine distance from a dot product and the two norms; 1.0 when
@@ -492,6 +515,11 @@ impl Kernel {
                     .into_iter()
                     .zip(Kernel::Scalar.dot_four_unchecked(&a, cs))
                     .all(|(x, y)| close(x, y))
+            } && {
+                let (mut x, mut y) = (a.clone(), a.clone());
+                self.normalize_unchecked(&mut x);
+                Kernel::Scalar.normalize_unchecked(&mut y);
+                x.iter().zip(&y).all(|(&x, &y)| close(x, y))
             } && (!self.reads_halves() || {
                 // `b`, every third negative (the conversion's
                 // signs), as a `halfvec` row.
@@ -613,6 +641,16 @@ impl Kernel {
         unsafe { self.cosine_unchecked(a, b) }
     }
 
+    pub(crate) fn normalize(
+        self,
+        v: &mut [f32],
+    ) {
+        self.require_supported();
+
+        // SAFETY: just checked.
+        unsafe { self.normalize_unchecked(v) }
+    }
+
     /// The caller must have checked [`Kernel::supported`]. A shorter
     /// `b` truncates, never over-reads.
     pub(crate) unsafe fn l2_sq_unchecked(
@@ -686,6 +724,56 @@ impl Kernel {
         };
 
         cosine_from(ab, aa.sqrt(), bb.sqrt())
+    }
+
+    /// `<v, v>`, the bits of [`Kernel::dot_unchecked`] on `v` and
+    /// itself, from one load a step: two keep half the FMA units
+    /// waiting on the load ports. The caller must have checked
+    /// [`Kernel::supported`].
+    pub(crate) unsafe fn norm_sq_unchecked(
+        self,
+        v: &[f32],
+    ) -> f32 {
+        match self {
+            Kernel::Scalar => scalar::sum::<false>(v, v),
+            // SAFETY: the caller checked `Kernel::supported`, as this
+            // function requires.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => unsafe { x86::norm_sq_avx2(v) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe { x86::norm_sq_avx512(v) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => unsafe { neon::norm_sq(v) },
+        }
+    }
+
+    /// [`normalize`] on this path. The caller must have checked
+    /// [`Kernel::supported`].
+    pub(crate) unsafe fn normalize_unchecked(
+        self,
+        v: &mut [f32],
+    ) {
+        // SAFETY: the caller checked `Kernel::supported`, as this
+        // function requires.
+        let nn = unsafe { self.norm_sq_unchecked(v) };
+        let Some(k) = unit_scale(nn) else {
+            return;
+        };
+
+        match self {
+            Kernel::Scalar => scalar::scale(v, k),
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => unsafe { x86::scale_avx2(v, k) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx512 => unsafe { x86::scale_avx512(v, k) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => unsafe { neon::scale(v, k) },
+        }
     }
 
     /// Whether this path reads a `halfvec` row's halves itself
@@ -924,6 +1012,15 @@ mod scalar {
         total
     }
 
+    pub(super) fn scale(
+        v: &mut [f32],
+        k: f32,
+    ) {
+        for x in v {
+            *x *= k;
+        }
+    }
+
     pub(super) fn dot3(
         a: &[f32],
         b: &[f32],
@@ -1041,6 +1138,74 @@ mod x86 {
                 i += 1;
             }
             total
+        }
+    }
+
+    /// `sum_avx2::<false>(v, v)`, its bits, from one load a step.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn norm_sq_avx2(v: &[f32]) -> f32 {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`.
+        unsafe {
+            let n = v.len();
+            let p = v.as_ptr();
+            let mut acc = [_mm256_setzero_ps(); 4];
+            let mut i = 0;
+            while i + 32 <= n {
+                for (j, s) in acc.iter_mut().enumerate() {
+                    let x = _mm256_loadu_ps(p.add(i + 8 * j));
+                    *s = _mm256_fmadd_ps(x, x, *s);
+                }
+                i += 32;
+            }
+            while i + 8 <= n {
+                let x = _mm256_loadu_ps(p.add(i));
+                acc[0] = _mm256_fmadd_ps(x, x, acc[0]);
+                i += 8;
+            }
+            let pairs = _mm256_add_ps(
+                _mm256_add_ps(acc[0], acc[1]),
+                _mm256_add_ps(acc[2], acc[3]),
+            );
+            let mut total = hsum256(pairs);
+            while i < n {
+                total += *p.add(i) * *p.add(i);
+                i += 1;
+            }
+            total
+        }
+    }
+
+    /// `v * k` in place.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn scale_avx2(
+        v: &mut [f32],
+        k: f32,
+    ) {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // and store stays below `n`.
+        unsafe {
+            let n = v.len();
+            let p = v.as_mut_ptr();
+            let ks = _mm256_set1_ps(k);
+            let mut i = 0;
+            while i + 32 <= n {
+                for j in 0..4 {
+                    let q = p.add(i + 8 * j);
+                    let x = _mm256_loadu_ps(q);
+                    _mm256_storeu_ps(q, _mm256_mul_ps(x, ks));
+                }
+                i += 32;
+            }
+            while i + 8 <= n {
+                let x = _mm256_loadu_ps(p.add(i));
+                _mm256_storeu_ps(p.add(i), _mm256_mul_ps(x, ks));
+                i += 8;
+            }
+            while i < n {
+                *p.add(i) *= k;
+                i += 1;
+            }
         }
     }
 
@@ -1258,6 +1423,79 @@ mod x86 {
                 _mm512_add_ps(acc[0], acc[1]),
                 _mm512_add_ps(acc[2], acc[3]),
             ))
+        }
+    }
+
+    /// `sum_avx512::<false>(v, v)`, its bits, from one load a
+    /// step.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn norm_sq_avx512(v: &[f32]) -> f32 {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`, the last one by its mask.
+        unsafe {
+            let n = v.len();
+            let p = v.as_ptr();
+            let mut acc = [_mm512_setzero_ps(); 4];
+            let mut i = 0;
+            while i + 64 <= n {
+                for (j, s) in acc.iter_mut().enumerate() {
+                    let x = _mm512_loadu_ps(p.add(i + 16 * j));
+                    *s = _mm512_fmadd_ps(x, x, *s);
+                }
+                i += 64;
+            }
+            while i + 16 <= n {
+                let x = _mm512_loadu_ps(p.add(i));
+                acc[0] = _mm512_fmadd_ps(x, x, acc[0]);
+                i += 16;
+            }
+            if i < n {
+                let mask = ((1u32 << (n - i)) - 1) as u16;
+                let x = _mm512_maskz_loadu_ps(mask, p.add(i));
+                acc[0] = _mm512_fmadd_ps(x, x, acc[0]);
+            }
+            _mm512_reduce_add_ps(_mm512_add_ps(
+                _mm512_add_ps(acc[0], acc[1]),
+                _mm512_add_ps(acc[2], acc[3]),
+            ))
+        }
+    }
+
+    /// `v * k` in place.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn scale_avx512(
+        v: &mut [f32],
+        k: f32,
+    ) {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // and store stays below `n`, the last ones by their mask.
+        unsafe {
+            let n = v.len();
+            let p = v.as_mut_ptr();
+            let ks = _mm512_set1_ps(k);
+            let mut i = 0;
+            while i + 64 <= n {
+                for j in 0..4 {
+                    let q = p.add(i + 16 * j);
+                    let x = _mm512_loadu_ps(q);
+                    _mm512_storeu_ps(q, _mm512_mul_ps(x, ks));
+                }
+                i += 64;
+            }
+            while i + 16 <= n {
+                let x = _mm512_loadu_ps(p.add(i));
+                _mm512_storeu_ps(p.add(i), _mm512_mul_ps(x, ks));
+                i += 16;
+            }
+            if i < n {
+                let mask = ((1u32 << (n - i)) - 1) as u16;
+                let x = _mm512_maskz_loadu_ps(mask, p.add(i));
+                _mm512_mask_storeu_ps(
+                    p.add(i),
+                    mask,
+                    _mm512_mul_ps(x, ks),
+                );
+            }
         }
     }
 
@@ -1668,6 +1906,77 @@ mod neon {
                 i += 1;
             }
             total
+        }
+    }
+
+    /// `sum::<false>(v, v)`, its bits, from one load a step.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn norm_sq(v: &[f32]) -> f32 {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // stays below `n`.
+        unsafe {
+            let n = v.len();
+            let p = v.as_ptr();
+            let mut acc = [vdupq_n_f32(0.0); 8];
+            let mut i = 0;
+            while i + 32 <= n {
+                for (j, s) in acc.iter_mut().enumerate() {
+                    let x = vld1q_f32(p.add(i + 4 * j));
+                    *s = vfmaq_f32(*s, x, x);
+                }
+                i += 32;
+            }
+            while i + 4 <= n {
+                let x = vld1q_f32(p.add(i));
+                acc[0] = vfmaq_f32(acc[0], x, x);
+                i += 4;
+            }
+            let lo = vaddq_f32(
+                vaddq_f32(acc[0], acc[1]),
+                vaddq_f32(acc[2], acc[3]),
+            );
+            let hi = vaddq_f32(
+                vaddq_f32(acc[4], acc[5]),
+                vaddq_f32(acc[6], acc[7]),
+            );
+            let mut total = vaddvq_f32(vaddq_f32(lo, hi));
+            while i < n {
+                total += *p.add(i) * *p.add(i);
+                i += 1;
+            }
+            total
+        }
+    }
+
+    /// `v * k` in place.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn scale(
+        v: &mut [f32],
+        k: f32,
+    ) {
+        // SAFETY: the caller checked `Kernel::supported`; every load
+        // and store stays below `n`.
+        unsafe {
+            let n = v.len();
+            let p = v.as_mut_ptr();
+            let ks = vdupq_n_f32(k);
+            let mut i = 0;
+            while i + 16 <= n {
+                for j in 0..4 {
+                    let q = p.add(i + 4 * j);
+                    vst1q_f32(q, vmulq_f32(vld1q_f32(q), ks));
+                }
+                i += 16;
+            }
+            while i + 4 <= n {
+                let q = p.add(i);
+                vst1q_f32(q, vmulq_f32(vld1q_f32(q), ks));
+                i += 4;
+            }
+            while i < n {
+                *p.add(i) *= k;
+                i += 1;
+            }
         }
     }
 
@@ -2358,6 +2667,123 @@ mod tests {
             cosine(&a, &b).to_bits(),
             best.cosine(&a, &b).to_bits()
         );
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn normalize_matches_the_f64_oracle_at_every_length() {
+        let mut rng = Rng(0x5EED_0005);
+        let shapes = [Shape::MixedSigns, Shape::AllPositive];
+        let dims = TAIL_DIMS.iter().chain(&DIMS).chain(&[16_000]);
+        for &n in dims {
+            for (side, shape) in shapes.into_iter().enumerate() {
+                // `side` 1 of the third shape: components of 1e-4.
+                let far = Shape::MagnitudesFarApart;
+                for v in [
+                    vector(&mut rng, n, shape, side),
+                    vector(&mut rng, n, far, side),
+                ] {
+                    let norm = dot64(&v, &v).sqrt();
+                    for kernel in supported_kernels() {
+                        let name = kernel.name();
+                        // SAFETY: the kernel is supported.
+                        let nn =
+                            unsafe { kernel.norm_sq_unchecked(&v) };
+                        assert_eq!(
+                            nn.to_bits(),
+                            kernel.dot(&v, &v).to_bits(),
+                            "{name} norm_sq, {n}-d {shape:?}"
+                        );
+                        let mut got = v.clone();
+                        kernel.normalize(&mut got);
+                        for (&g, &x) in got.iter().zip(&v) {
+                            let want = x as f64 / norm;
+                            assert!(
+                                (g as f64 - want).abs()
+                                    <= 1e-6 * want.abs(),
+                                "{name}, {n}-d {shape:?}: got {g}, \
+                                 want {want}"
+                            );
+                        }
+                        // What it made is a unit vector to it.
+                        let unit = bits(&got);
+                        kernel.normalize(&mut got);
+                        assert_eq!(
+                            bits(&got),
+                            unit,
+                            "{name}, {n}-d {shape:?}: scaled twice"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_scales_only_past_unit_eps() {
+        for kernel in supported_kernels() {
+            let name = kernel.name();
+            for n in [1, 5, 40, 157] {
+                // Squared norms of 1 + 4.8e-7 and 1 + 4e-6.
+                for (x, scaled) in [
+                    (1.0 + 2.0 * f32::EPSILON, false),
+                    (1.000002, true),
+                ] {
+                    let mut v = vec![0f32; n];
+                    v[n - 1] = x;
+                    kernel.normalize(&mut v);
+                    assert_eq!(
+                        v[n - 1] == 1.0,
+                        scaled,
+                        "{name}, {n}-d, {x}: {}",
+                        v[n - 1]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_leaves_a_vector_with_no_direction() {
+        for kernel in supported_kernels() {
+            for n in [0, 3, 40, 157] {
+                // Zero, a norm that overflows, NaN and infinity in
+                // the body and in the tail.
+                let mut cases = vec![vec![0f32; n], vec![3e20; n]];
+                for at in [0, n.saturating_sub(1)] {
+                    for x in [f32::NAN, f32::INFINITY] {
+                        let mut v = vec![0.5f32; n];
+                        if let Some(slot) = v.get_mut(at) {
+                            *slot = x;
+                        }
+                        cases.push(v);
+                    }
+                }
+                for v in cases {
+                    let mut got = v.clone();
+                    kernel.normalize(&mut got);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&v),
+                        "{}, {v:?}",
+                        kernel.name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_is_the_best_kernel() {
+        let mut rng = Rng(0x5EED_0006);
+        let v: Vec<f32> = (0..768).map(|_| rng.unit()).collect();
+        let (mut got, mut want) = (v.clone(), v);
+        normalize(&mut got);
+        Kernel::best().normalize(&mut want);
+        assert_eq!(bits(&got), bits(&want));
     }
 
     /// The half `h` (not infinity or NaN) as the `f32` it equals,

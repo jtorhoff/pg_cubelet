@@ -41,6 +41,10 @@ def speedups(text):
             for op in ("l2_sq", "dot", "cosine"):
                 add(f"distance {op}", best[1], by["scalar", op],
                     by["dispatched", op], (2, 3))
+        elif head[:2] == ["path", "normalize, 8 vectors"]:
+            by = {r[0].split(" (")[0]: r for r in rows}
+            add("normalize", best[1], by["scalar"], by["dispatched"],
+                (1, 2))
         elif head[:2] == ["path", "1024 codes (96 KB)"]:
             add("popcount, one code at a time", rows[-1][0], rows[0],
                 rows[-1], (1, 3))
@@ -67,6 +71,7 @@ SECTIONS = [
         "distance l2_sq",
         "distance dot",
         "distance cosine",
+        "normalize",
         "popcount, one code at a time",
         "block scan",
         "halves_to_f32",

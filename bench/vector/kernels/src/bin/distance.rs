@@ -1,7 +1,8 @@
 //! Exact f32 distance kernels of pg_cubelet
 //! (`pg_cubelet/src/engine/distance.rs`, included verbatim):
 //! ns per distance for every path this CPU has, against the 0.9.0
-//! sequential loops. `cargo run --release --bin distance -- [--dim
+//! sequential loops, and ns per `normalize` against one division a
+//! component. `cargo run --release --bin distance -- [--dim
 //! 768] [--cpu N] [--quick]` prints Markdown.
 
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
@@ -12,6 +13,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 const CENTROIDS: usize = 1_000;
+/// Vectors normalized in cache: 24 KB at 768-d.
+const POOL: usize = 8;
 
 struct Rng(u64);
 
@@ -169,6 +172,76 @@ fn ns_per_distance(
     black_box(sink);
 
     median(samples)
+}
+
+/// What `distance::normalize` replaced in k-means.
+fn divided(v: &mut [f32]) {
+    let norm = distance::dot(v, v).sqrt();
+
+    if norm > 0.0 {
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+    }
+}
+
+/// ns per vector to normalize `pool`'s `dim`-d vectors. A normalized
+/// vector is left as it is, so each pass starts from `source`'s,
+/// copied outside the clock.
+fn ns_per_normalize(
+    quick: bool,
+    source: &[f32],
+    pool: &mut [f32],
+    dim: usize,
+    f: impl Fn(&mut [f32]),
+) -> f64 {
+    let (min_ms, trials) = if quick {
+        (5, 3)
+    } else {
+        (30, 7)
+    };
+    let per_pass = pool.len() / dim;
+    let mut passes = |reps: usize| -> f64 {
+        (0..reps)
+            .map(|_| {
+                pool.copy_from_slice(source);
+                let t = Instant::now();
+                for v in pool.chunks_exact_mut(dim) {
+                    f(black_box(v));
+                }
+                t.elapsed().as_nanos() as f64
+            })
+            .sum()
+    };
+    let mut reps = 1usize;
+    while passes(reps) < min_ms as f64 * 1e6 {
+        reps *= 2;
+    }
+    let samples = (0..trials)
+        .map(|_| passes(reps) / (reps * per_pass) as f64)
+        .collect();
+    black_box(pool);
+
+    median(samples)
+}
+
+/// `f` leaves `v / |v|`, by an f64 oracle.
+fn check_normalize(
+    f: impl Fn(&mut [f32]),
+    v: &[f32],
+    what: &str,
+) {
+    let norm = v.iter().map(|&x| x as f64 * x as f64).sum::<f64>();
+    let norm = norm.sqrt();
+    let mut got = v.to_vec();
+    f(&mut got);
+    for (&g, &x) in got.iter().zip(v) {
+        let want = x as f64 / norm;
+        assert!(
+            (g as f64 - want).abs() <= 1e-6 * want.abs(),
+            "{what} normalize: got {g}, want {want}"
+        );
+    }
 }
 
 struct Inputs {
@@ -389,4 +462,59 @@ fn main() {
             base / l1
         );
     }
+
+    let near = &inputs.centroids[..POOL * dim];
+    let far = &inputs.centroids[..];
+    let (mut near_pool, mut far_pool) = (near.to_vec(), far.to_vec());
+    let mut time = |f: &dyn Fn(&mut [f32])| {
+        (
+            ns_per_normalize(quick, near, &mut near_pool, dim, f),
+            ns_per_normalize(quick, far, &mut far_pool, dim, f),
+        )
+    };
+    println!(
+        "\n## Normalize in place, {dim}-d: ns per vector (median of \
+         {} trials)\n",
+        if quick {
+            3
+        } else {
+            7
+        }
+    );
+    println!(
+        "Every variant is checked against an f64 oracle before it \
+         is timed. Each pass starts from the vectors as they were, \
+         copied back outside the clock. `{POOL} vectors`: {:.0} KB, \
+         in cache; `{CENTROIDS} vectors`: {:.1} MB, the centroids \
+         of one k-means iteration.\n",
+        (POOL * dim * 4) as f64 / 1e3,
+        (CENTROIDS * dim * 4) as f64 / 1e6
+    );
+    println!(
+        "| path | normalize, {POOL} vectors | {CENTROIDS} vectors | \
+         speedup ({POOL} vectors) |"
+    );
+    println!("|---|---|---|---|");
+    check_normalize(divided, &inputs.a, "divided");
+    let (base, stream) = time(&divided);
+    println!(
+        "| one division a component | {base:.1} | {stream:.1} | 1.0x \
+         |"
+    );
+    for &kernel in &supported {
+        let f = |v: &mut [f32]| kernel.normalize(v);
+        check_normalize(f, &inputs.a, kernel.name());
+        let (l1, stream) = time(&f);
+        println!(
+            "| {} | {l1:.1} | {stream:.1} | {:.1}x |",
+            kernel.name(),
+            base / l1
+        );
+    }
+    let (l1, stream) = time(&distance::normalize);
+    println!(
+        "| dispatched (`distance::normalize`) | {l1:.1} | \
+         {stream:.1} | {:.1}x |",
+        base / l1
+    );
 }

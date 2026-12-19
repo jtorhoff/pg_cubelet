@@ -299,7 +299,7 @@ impl Training {
             .collect();
         if metric == Metric::Cosine {
             for c in &mut centroids {
-                normalize_in_place(c);
+                distance::normalize(c);
             }
         }
 
@@ -426,7 +426,7 @@ impl Training {
                 }
             }
             if self.metric == Metric::Cosine {
-                normalize_in_place(c);
+                distance::normalize(c);
             }
         }
 
@@ -457,16 +457,6 @@ fn nan_last(d: f32) -> f32 {
         f32::INFINITY
     } else {
         d
-    }
-}
-
-fn normalize_in_place(v: &mut [f32]) {
-    let norm = super::metric::l2_norm(v);
-
-    if norm > 0.0 {
-        for x in v.iter_mut() {
-            *x /= norm;
-        }
     }
 }
 
@@ -1534,7 +1524,7 @@ mod tests {
                                 .map(|x| (x / n as f64) as f32)
                                 .collect();
                             if metric == Metric::Cosine {
-                                normalize_in_place(&mut mean);
+                                distance::normalize(&mut mean);
                             }
 
                             mean
