@@ -279,18 +279,17 @@ benchmark found zero recall drift over several cycles, so nothing here tries to 
 preemptively — REINDEX past the threshold is the only rebuild path.
 
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `cubelet.build_work_mem`
-(1 GB unless set, and from 1 GB to 4 GB; [reference](reference.md)), except that k-means keeps at least 10
-sample rows a list (more than 1 GB only past about 15,000 lists of a column near 2,000 dimensions): it
-encodes the rows into
+(1 GB unless set, from 128 MB to 4 GB; [reference](reference.md)), except that k-means keeps at
+least 10 sample rows a list (about 140 MB for 100M rows at 768 dimensions, 350 MB if its rows keep
+their own values, however small the setting): it encodes the rows into
 Postgres's external sort, which writes runs to temporary files past that. Give `temp_tablespaces`
 room for about 126 bytes a row at 768 dimensions (21 more with a filter column), and
-`temp_file_limit` too if set. 1 GB fits the full k-means sample (100,000 rows: about 80 MB at 768
-dimensions at a byte a component, about 310 MB for a table whose rows that would round away,
-[reference](reference.md)) short of those 15,000 lists; where it does not fit, k-means trains on fewer
-rows and a NOTICE names the setting that fits it.
-`maintenance_work_mem`, which sizes `VACUUM` and every other index's build, does not change it.
-No session's `SET` reaches the worker's REINDEX: `ALTER SYSTEM` or `ALTER DATABASE .. SET`
-`cubelet.build_work_mem` for the worker.
+`temp_file_limit` too if set. Below the full k-means sample (100,000 rows: about 300 MB at 768
+dimensions, 80 MB where its rows round little; by dimension in the
+[reference](reference.md#native-engine-probe-count-pool-and-storage-plain)), k-means trains on fewer rows and a WARNING
+names the setting that fits it. `maintenance_work_mem`, which sizes `VACUUM` and every other index's
+build, does not change a build. No session's `SET` reaches the worker's REINDEX: `ALTER SYSTEM` or
+`ALTER DATABASE .. SET` `cubelet.build_work_mem` for the worker.
 
 **The filtered probe-fraction ramp, and its limits.** A filtered scan in mode H
 automatically probes more IVF lists than an unfiltered one — `min(0.5, 4x the unfiltered

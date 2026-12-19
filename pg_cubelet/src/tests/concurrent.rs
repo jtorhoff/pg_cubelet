@@ -427,7 +427,7 @@ fn a_copys_calibration_hint_names_the_index() {
             "ALTER DATABASE {db} SET cubelet.build_work_mem = '1MB'"
         ),
     );
-    // dblink logs the other end's NOTICEs, hints included.
+    // dblink logs the other end's WARNINGs, hints included.
     let hint_of = |sql: &str| {
         let (_, reports) =
             capture_reports(|| dblink_exec(&conninfo, sql));

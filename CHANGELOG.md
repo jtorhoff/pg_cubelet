@@ -242,21 +242,20 @@ pg_pinecone's history.
   print one line with each phase's wall time (count, sample, k-means, scan, write, calibrate; a flat index:
   count, scan, write) and, on Linux, the backend's `RssAnon` at its end and its peak. A second line says
   whether the build's sort fit in memory or how many kB it wrote to disk. Nothing new at the default level.
-- **A build stays within `cubelet.build_work_mem`**, a new setting: 1 GB unless set, and from 1 GB to 4 GB.
+- **A build stays within `cubelet.build_work_mem`**, a new setting: 1 GB unless set, from 128 MB to 4 GB.
   `maintenance_work_mem`, which also sizes `VACUUM` and every other index's build, does not change a build.
   No session's `SET` reaches the worker's `REINDEX`: `ALTER SYSTEM` or `ALTER DATABASE .. SET` it there.
-  K-means keeps at least 10 sample rows a list, whatever the setting: about 140 MB at 100M rows of 768-d (350
-  MB if its sample keeps the column's own values), and more than 1 GB only past about 15,000 lists of a column
-  near 2,000 dimensions. A build used to hold every row until its
+  K-means keeps at least 10 sample rows a list: about 140 MB at 100M rows of 768-d (350 MB if its sample
+  keeps the column's own values), whatever the setting. A build used to hold every row until its
   pages were written (3.2 GB a million rows at 768-d). Now it counts the table, trains k-means on a sample,
   then encodes the rows in batches into Postgres's external sort, which runs to temporary files past its
   memory (`temp_tablespaces`; about 126 bytes a row at 768 dimensions, 21 more with a filter column), and
   writes the lists from the sort. Calibration reads the lists it wrote. A table that fits half the memory is
-  read once and held. If the full k-means sample (100,000 rows) does not fit (in 1 GB it does, short of those
-  lists), k-means trains on fewer, and a NOTICE names the `cubelet.build_work_mem` that fits it. A sort `temp_file_limit` or a full disk stops is
-  `53400` or `53100` with a hint. The same seed, table and `cubelet.build_work_mem` give the same index at
-  any `build_parallelism`. A concurrent build whose table lost every row between its passes builds a flat index
-  and says so in a NOTICE.
+  read once and held. If the full k-means sample (100,000 rows) does not fit, k-means trains on fewer, and a
+  WARNING names the `cubelet.build_work_mem` that fits it; the reference lists the least to set by
+  dimension. A sort `temp_file_limit` or a full disk stops is `53400` or `53100` with a hint. The same
+  seed, table and `cubelet.build_work_mem` give the same index at any `build_parallelism`. A concurrent
+  build whose table lost every row between its passes builds a flat index and says so in a NOTICE.
 
 ## 0.13.0 — 2026-11-16
 

@@ -1397,8 +1397,9 @@ fn a_count_from_random_blocks_builds_and_calibrates() {
 }
 
 /// A `cubelet.build_work_mem` too small for the full k-means sample
-/// trains on fewer rows, says so with the setting that fits it, and
-/// still calibrates. `maintenance_work_mem` changes neither build.
+/// trains on fewer rows, warns of it with the setting that fits it,
+/// and still calibrates. `maintenance_work_mem` changes neither
+/// build. (1 MB: the test build's minimum is 64 kB, not 128 MB.)
 #[pg_test]
 fn a_small_build_work_mem_trains_on_fewer_rows_and_says_so() {
     install_am_opclasses();
@@ -1423,6 +1424,7 @@ fn a_small_build_work_mem_trains_on_fewer_rows_and_says_so() {
         .filter(|r| r.message.contains("k-means trained on"))
         .collect();
     assert_eq!(small.len(), 1, "{messages:?}");
+    assert_eq!(small[0].elevel, pg_sys::WARNING as i32);
     assert!(small[0].message.contains("not 40000"), "{messages:?}");
     assert!(
         small[0].hint.contains("SET cubelet.build_work_mem"),
@@ -2306,7 +2308,7 @@ fn a_filtered_build_in_little_memory_writes_the_same_pages() {
     for memory in ["1MB", "64MB"] {
         Spi::run(&format!("SET cubelet.build_work_mem = '{memory}'"))
             .expect("set memory");
-        let (_, notices) = capture_notices(|| {
+        let (_, warnings) = capture_warnings(|| {
             Spi::run(&format!(
                 "CREATE INDEX {table}_idx ON {table} USING cubelet \
                  (embedding vector_l2_ops, tenant) WITH \
@@ -2315,8 +2317,8 @@ fn a_filtered_build_in_little_memory_writes_the_same_pages() {
             .expect("create index");
         });
         assert!(
-            !notices.iter().any(|n| n.contains("k-means trained")),
-            "{memory}: {notices:?}"
+            !warnings.iter().any(|n| n.contains("k-means trained")),
+            "{memory}: {warnings:?}"
         );
         digests.push(index_digest(&format!("{table}_idx")));
         Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
@@ -2695,7 +2697,8 @@ fn a_streamed_build_of_hot_chains_writes_the_held_pages() {
 }
 
 /// `cubelet.build_work_mem` decides whether a build holds the table:
-/// one that fits half of it is held, a larger one streamed.
+/// one that fits half of it is held, a larger one streamed. (1 MB:
+/// the test build's minimum is 64 kB, not 128 MB.)
 #[pg_test]
 fn build_work_mem_decides_whether_a_build_holds() {
     install_am_opclasses();
@@ -2722,31 +2725,42 @@ fn build_work_mem_decides_whether_a_build_holds() {
 }
 
 /// `cubelet.build_work_mem` is 1 GB unless set, takes a unit, and
-/// refuses more than the 4 GB a build may hold. Its minimum, 1 GB,
-/// is lower in this build (`gucs::MIN_BUILD_WORK_MEM`).
+/// refuses more than the 4 GB a build may hold and less than its
+/// minimum: 128 MB, and 64 kB in this build
+/// (`gucs::MIN_BUILD_WORK_MEM`).
 #[pg_test]
-fn build_work_mem_is_a_gigabyte_and_at_most_four() {
+fn build_work_mem_is_a_gigabyte_within_its_bounds() {
     let show = || {
         Spi::get_one::<String>("SHOW cubelet.build_work_mem")
             .expect("show")
             .expect("a value")
     };
+    let refused = |value: String| {
+        let outcome: Result<(), String> = PgTryBuilder::new(|| {
+            Spi::run(&format!(
+                "SET cubelet.build_work_mem = '{value}'"
+            ))
+            .expect("should raise ERROR");
+            Ok(())
+        })
+        .catch_others(|caught| Err(error_message(caught)))
+        .execute();
+        let message = outcome.expect_err("refused");
+        assert!(
+            message.contains("outside the valid range"),
+            "{value}: {message}"
+        );
+    };
     assert_eq!(show(), "1GB");
     Spi::run("SET cubelet.build_work_mem = '4GB'").expect("set");
     assert_eq!(show(), "4GB");
-    let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run("SET cubelet.build_work_mem = '4097MB'")
-            .expect("should raise ERROR");
-        Ok(())
-    })
-    .catch_others(|caught| Err(error_message(caught)))
-    .execute();
-    let message = outcome.expect_err("more than 4 GB is refused");
-    assert!(
-        message.contains("outside the valid range"),
-        "message = {message}"
-    );
+    refused("4097MB".to_string());
     assert_eq!(show(), "4GB");
+    let least = crate::gucs::MIN_BUILD_WORK_MEM;
+    Spi::run(&format!("SET cubelet.build_work_mem = {least}"))
+        .expect("set");
+    refused(format!("{}kB", least - 1));
+    assert_eq!(show(), format!("{least}kB"));
     Spi::run("RESET cubelet.build_work_mem").expect("reset");
 }
 

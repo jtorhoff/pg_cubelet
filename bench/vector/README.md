@@ -408,7 +408,7 @@ notice.
 `pg/tuned.conf` is appended to `postgresql.conf` after `initdb`, pinned for
 the Mac the harness was developed on (Apple Silicon, 14 cores, 36GB RAM): 8GB `shared_buffers`,
 2GB `maintenance_work_mem` and, for pg_cubelet's builds, which do not read it,
-2GB `cubelet.build_work_mem` (1GB to 4GB), `fsync`/`synchronous_commit` off (data is 100%
+2GB `cubelet.build_work_mem` (at most 4GB), `fsync`/`synchronous_commit` off (data is 100%
 reproducible -- never worth durability), 7 parallel maintenance workers,
 autovacuum off (the harness controls VACUUM explicitly).
 `effective_io_concurrency` left at 0: nonzero fails startup on macOS. A config

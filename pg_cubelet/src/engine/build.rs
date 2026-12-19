@@ -232,13 +232,24 @@ fn report_fallback(
     message: String,
     hint: String,
 ) {
-    let (code, level) = if crate::pg::is_client_backend() {
-        (
-            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-            PgLogLevel::NOTICE,
-        )
+    let level = if crate::pg::is_client_backend() {
+        PgLogLevel::NOTICE
     } else {
-        (PgSqlErrorCode::ERRCODE_WARNING, PgLogLevel::WARNING)
+        PgLogLevel::WARNING
+    };
+    report_hinted(level, message, hint);
+}
+
+/// Reports `message` with its `hint` at `level`, a NOTICE or a
+/// WARNING.
+fn report_hinted(
+    level: PgLogLevel,
+    message: String,
+    hint: String,
+) {
+    let code = match level {
+        PgLogLevel::WARNING => PgSqlErrorCode::ERRCODE_WARNING,
+        _ => PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
     };
     pg_sys::panic::ErrorReport::new(
         code,
@@ -1672,8 +1683,9 @@ fn calibrate_written(
     phases.end("calibrate");
 }
 
-/// Says that k-means trained on fewer rows than the full sample, to
-/// fit `memory`, and what setting trains on them all.
+/// Warns that k-means trained on fewer rows than the full sample,
+/// to fit `memory`, and what setting trains on them all. A WARNING
+/// to a client too: the index is the worse for it.
 // one arg per sizing input
 #[allow(clippy::too_many_arguments)]
 fn report_small_sample(
@@ -1696,7 +1708,8 @@ fn report_small_sample(
         crate::pg::is_client_backend(),
         &Rebuild::of(index).reindex(),
     );
-    report_fallback(
+    report_hinted(
+        PgLogLevel::WARNING,
         format!(
             "pg_cubelet: k-means trained on {want} rows, not {full}, \
              to fit cubelet.build_work_mem ({} MB)",
@@ -2290,7 +2303,7 @@ mod tests {
 
     /// A build holds the setting's kB, at most 4 GB.
     #[test]
-    fn a_build_holds_at_most_four_gigabytes() {
+    fn a_build_holds_the_settings_kilobytes() {
         assert_eq!(build_memory(64 << 10), 64 << 20);
         assert_eq!(MAX_BUILD_MEMORY, 4 << 30);
     }

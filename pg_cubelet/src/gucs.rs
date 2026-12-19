@@ -145,14 +145,14 @@ pub(crate) static BUILD_PARALLELISM: GucSetting<i32> =
 pub(crate) static BUILD_WORK_MEM: GucSetting<i32> =
     GucSetting::<i32>::new(1 << 20);
 
-/// `cubelet.build_work_mem`'s minimum, in kB: the default, so that
-/// no setting shrinks the sample the default trains on. The tests
-/// build in as little as `maintenance_work_mem` allows.
+/// `cubelet.build_work_mem`'s minimum, in kB: 128 MB. Under
+/// `pg_test` it is 64 kB, so that a test can shrink the sample or
+/// send the sort to disk with a small table.
 pub(crate) const MIN_BUILD_WORK_MEM: i32 =
     if cfg!(feature = "pg_test") {
         64
     } else {
-        1 << 20
+        128 << 10
     };
 
 /// `cubelet.build_work_mem`'s maximum, in kB: 4 GB.
@@ -357,9 +357,9 @@ pub(crate) fn init() {
         c"cubelet.build_work_mem",
         c"Most memory a pg_cubelet index build holds (CREATE INDEX, \
           REINDEX, the worker's REINDEX), in place of \
-          maintenance_work_mem, from 1GB to 4GB: past it the build \
-          sorts on temporary files and, if the k-means sample does \
-          not fit, trains on fewer rows.",
+          maintenance_work_mem, from 128MB to 4GB: past it the \
+          build sorts on temporary files and, if the full k-means \
+          sample does not fit, trains on fewer rows with a WARNING.",
         c"",
         &BUILD_WORK_MEM,
         MIN_BUILD_WORK_MEM,
