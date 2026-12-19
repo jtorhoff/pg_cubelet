@@ -105,7 +105,7 @@ fn doctor_names_the_cpu_paths() {
         ),
         format!(
             "E3M4 conversion: {}",
-            scalar(crate::vector::e3m4_cpu_path())
+            scalar(crate::vector::E3M4::cpu_path())
         ),
     ];
     assert!(parts.len() > want.len(), "{detail}");
