@@ -3167,7 +3167,7 @@ fn a_failed_builds_hint_names_what_to_run_again() {
 
             CREATE INDEX torn_text_idx ON torn_text USING cubelet
                 (embedding vector_l2_ops, tag)
-                WITH (small_n_threshold = 100);
+                WITH (small_n_threshold = 100, seed = 6);
 
             CREATE INDEX torn_text_id ON torn_text (id);
 
@@ -3194,13 +3194,15 @@ fn a_failed_builds_hint_names_what_to_run_again() {
     );
     let again = "run the failed statement again";
     // The first list's head: past the metapage, any stats page and
-    // the directory's one.
+    // the directory's one. Seeded: calibration reads only the lists
+    // its queries probe, and an unseeded build can leave this one
+    // out.
     for (block, sql, index) in [
         (
             2,
             "CREATE INDEX torn_rows_idx ON torn_rows USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100)",
+             100, seed = 6)",
             Some("torn_rows_idx"),
         ),
         (
@@ -3208,7 +3210,7 @@ fn a_failed_builds_hint_names_what_to_run_again() {
             "TRUNCATE torn_new; INSERT INTO torn_new SELECT id, \
              embedding FROM torn_rows; CREATE INDEX torn_new_idx ON \
              torn_new USING cubelet (embedding vector_l2_ops) WITH \
-             (small_n_threshold = 100)",
+             (small_n_threshold = 100, seed = 6)",
             Some("torn_new_idx"),
         ),
         (
@@ -3227,7 +3229,7 @@ fn a_failed_builds_hint_names_what_to_run_again() {
             2,
             "CREATE INDEX torn_part_idx ON torn_part USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100)",
+             100, seed = 6)",
             None,
         ),
     ] {
