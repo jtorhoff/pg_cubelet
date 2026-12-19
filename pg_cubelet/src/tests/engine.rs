@@ -2041,8 +2041,8 @@ fn a_build_in_batches_trains_as_its_batches_do() {
 }
 
 /// A cancel that arrives while the sample's batches past the first
-/// are read back is taken before the next one trains: 57014, and
-/// no index.
+/// are read back is taken before the next one trains: 57014, no
+/// temporary file of the sample's sort left, and no index.
 #[pg_test]
 fn a_cancel_between_batches_stops_the_build() {
     use crate::engine::build::{TEST_BATCH_ROWS, TEST_CANCEL_BATCHES};
@@ -2057,26 +2057,45 @@ fn a_cancel_between_batches_stops_the_build() {
         format!("k-means trained on {n} rows in batches of {batch}");
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
+    // The sample's sort keeps an eighth: the rest is on disk.
+    Spi::run("SET cubelet.build_work_mem = '1MB'")
+        .expect("set memory");
+    // Postgres logs each temporary file it removes.
+    Spi::run("SET log_temp_files = 0").expect("log files");
     TEST_BATCH_ROWS.set(Some(batch));
-    let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+    let (_, reports) = capture_reports(|| {
         Spi::run(&create).expect("create index");
     });
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
+    let at =
+        |said: &str| messages.iter().position(|m| m.contains(said));
     assert!(
-        messages.iter().any(|m| m.contains(&trained)),
+        at(&trained).is_some(),
         "premise, batches are read back: {messages:?}"
+    );
+    // The first file removed, before the records' sort is.
+    assert!(
+        at("temporary file")
+            .is_some_and(|file| Some(file) < at("build sort:")),
+        "premise, the sample's sort is on disk: {messages:?}"
     );
     Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
     TEST_CANCEL_BATCHES.set(true);
-    let (error, messages) =
-        capture_level(pg_sys::DEBUG1, || sql_error(&create));
+    let (error, reports) = capture_reports(|| sql_error(&create));
     TEST_BATCH_ROWS.set(None);
     TEST_CANCEL_BATCHES.set(false);
+    Spi::run("RESET log_temp_files").expect("reset files");
+    Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     Spi::run("RESET log_min_messages").expect("reset level");
     assert_eq!(error.sqlstate, "57014", "{error:?}");
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
     assert!(
         !messages.iter().any(|m| m.contains(&trained)),
         "{messages:?}"
     );
+    assert_eq!(temp_files(), 0);
     let index = Spi::get_one::<bool>(&format!(
         "SELECT to_regclass('{table}_idx') IS NOT NULL"
     ))
@@ -2131,11 +2150,12 @@ fn a_sample_short_of_the_rows_counted_says_so() {
     let (seen, want) = short_sample(&short[0].message);
     assert!(0 < seen && seen < want, "{short:?}");
     let lists = index_meta(&format!("{table}_idx")).n_lists as usize;
+    assert!(lists < seen, "premise, no list clipped: {short:?}");
     let a_list = format!(
         "nothing to do: the index is built, its lists placed from \
          about {} sample rows each, not {},",
         seen / lists,
-        want / lists
+        want.div_ceil(lists)
     );
     assert!(short[0].hint.contains(&a_list), "{a_list}: {short:?}");
     Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
@@ -2191,10 +2211,11 @@ fn a_sample_the_memory_cuts_short_blames_no_count() {
         .filter(|m| m.contains("draws no more"))
         .collect();
     assert_eq!(drawn.len(), 1, "{notices:?}");
-    // The blocks counted hold more than is drawn, fewer than all.
-    let (full, seen) = short_sample(drawn[0]);
+    // More rows were planned than the memory draws, and fewer
+    // than the table's: the count stopped on its random blocks.
+    let (full, planned) = short_sample(drawn[0]);
     assert_eq!(full, 100_000, "{notices:?}");
-    assert!(full < seen && seen < n, "premise: {notices:?}");
+    assert!(full < planned && planned < n, "premise: {notices:?}");
     assert!(
         !notices
             .iter()
@@ -2231,7 +2252,10 @@ fn a_table_no_memory_holds_is_read_again_and_says_so() {
     assert_eq!(said[0].elevel, pg_sys::NOTICE as i32, "{said:?}");
     assert!(
         said[0].message.contains("reads the table a second time")
-            && said[0].hint.starts_with("nothing to do"),
+            && said[0].hint.starts_with("nothing to do")
+            && said[0]
+                .hint
+                .contains("cubelet.build_work_mem is large enough"),
         "{said:?}"
     );
     assert_eq!(index_digest(&format!("{table}_idx")), held);
@@ -2698,12 +2722,27 @@ fn a_held_build_past_its_limit_writes_the_held_pages() {
     // 500 rows' worth.
     let row = crate::engine::source::Batch::row_bytes(32);
     crate::engine::build::TEST_HOLD_LIMIT.set(Some(500 * row));
-    let (overflowed, messages, _) =
-        build_and_digest(table, columns, with);
+    let (overflowed, reports) = capture_reports(|| {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+             ({columns}) WITH ({with})"
+        ))
+        .expect("create index");
+
+        index_digest(&format!("{table}_idx"))
+    });
     crate::engine::build::TEST_HOLD_LIMIT.set(None);
     Spi::run("RESET log_min_messages").expect("reset level");
+    let messages: Vec<&str> =
+        reports.iter().map(|r| r.message.as_str()).collect();
     assert!(
         messages.iter().any(|l| l.contains("build streams")),
+        "{messages:?}"
+    );
+    // A held build past its limit streams: the system refused
+    // no memory, so no NOTICE.
+    assert!(
+        !messages.iter().any(|m| m.contains("no memory to hold")),
         "{messages:?}"
     );
     assert_eq!(overflowed, held);
@@ -3440,11 +3479,6 @@ fn build_work_mem_decides_whether_a_build_holds() {
             reports.iter().map(|r| r.message.as_str()).collect();
         assert!(
             messages.iter().any(|m| m.contains(said)),
-            "{memory}: {messages:?}"
-        );
-        // A table past the setting is no memory refused.
-        assert!(
-            !messages.iter().any(|m| m.contains("no memory to hold")),
             "{memory}: {messages:?}"
         );
     }
