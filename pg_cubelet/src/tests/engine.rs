@@ -2735,20 +2735,15 @@ fn build_work_mem_is_a_gigabyte_within_its_bounds() {
             .expect("show")
             .expect("a value")
     };
+    // In a subtransaction: the test goes on after it.
     let refused = |value: String| {
-        let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run(&format!(
-                "SET cubelet.build_work_mem = '{value}'"
-            ))
-            .expect("should raise ERROR");
-            Ok(())
-        })
-        .catch_others(|caught| Err(error_message(caught)))
-        .execute();
-        let message = outcome.expect_err("refused");
-        assert!(
-            message.contains("outside the valid range"),
-            "{value}: {message}"
+        let error = sql_error(&format!(
+            "SET cubelet.build_work_mem = '{value}'"
+        ));
+        assert_sql_error(
+            &error,
+            "22023",
+            &["outside the valid range"],
         );
     };
     assert_eq!(show(), "1GB");

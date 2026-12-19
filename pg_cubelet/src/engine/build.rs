@@ -232,32 +232,31 @@ fn report_fallback(
     message: String,
     hint: String,
 ) {
-    let level = if crate::pg::is_client_backend() {
-        PgLogLevel::NOTICE
+    if crate::pg::is_client_backend() {
+        pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            message,
+            pgrx::function_name!(),
+        )
+        .set_hint(hint)
+        .report(PgLogLevel::NOTICE);
     } else {
-        PgLogLevel::WARNING
-    };
-    report_hinted(level, message, hint);
+        report_warning(message, hint);
+    }
 }
 
-/// Reports `message` with its `hint` at `level`, a NOTICE or a
-/// WARNING.
-fn report_hinted(
-    level: PgLogLevel,
+/// A WARNING with a hint.
+fn report_warning(
     message: String,
     hint: String,
 ) {
-    let code = match level {
-        PgLogLevel::WARNING => PgSqlErrorCode::ERRCODE_WARNING,
-        _ => PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-    };
     pg_sys::panic::ErrorReport::new(
-        code,
+        PgSqlErrorCode::ERRCODE_WARNING,
         message,
         pgrx::function_name!(),
     )
     .set_hint(hint)
-    .report(level);
+    .report(PgLogLevel::WARNING);
 }
 
 /// A per-index seed for `seed = 0` (auto): the clock and the index
@@ -1708,8 +1707,7 @@ fn report_small_sample(
         crate::pg::is_client_backend(),
         &Rebuild::of(index).reindex(),
     );
-    report_hinted(
-        PgLogLevel::WARNING,
+    report_warning(
         format!(
             "pg_cubelet: k-means trained on {want} rows, not {full}, \
              to fit cubelet.build_work_mem ({} MB)",
