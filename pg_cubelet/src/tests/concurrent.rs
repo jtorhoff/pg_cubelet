@@ -542,12 +542,14 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
     ] {
         let rebuild =
             format!("REINDEX INDEX CONCURRENTLY public.{index}");
-        // The first list's head.
+        // The first list's head. Eight lists: calibration reads
+        // only the lists its queries probe, and its one level of
+        // eight probes them all. The seed keeps the runs alike.
         tear(2);
         let hint = refused(&format!(
             "CREATE INDEX CONCURRENTLY {index} ON cic_torn USING \
              cubelet (embedding vector_l2_ops) WITH \
-             (small_n_threshold = 100)"
+             (small_n_threshold = 100, n_lists = 8, seed = 6)"
         ));
         assert_eq!(hint, rebuild);
         assert_eq!(indexes(), (0, 1), "the index, invalid");
@@ -580,7 +582,7 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         let hint = refused(&format!(
             "CREATE INDEX CONCURRENTLY {copy} ON cic_torn USING \
              cubelet (embedding vector_l2_ops) WITH \
-             (small_n_threshold = 100)"
+             (small_n_threshold = 100, n_lists = 8, seed = 6)"
         ));
         assert_eq!(
             hint,
@@ -643,11 +645,13 @@ fn a_repack_copys_hints_name_the_index() {
     let reindex = |index: &str| {
         format!("REINDEX INDEX CONCURRENTLY \"Re Pack\".{index}")
     };
+    // Eight lists: calibration's one level of eight probes them
+    // all, the torn one too. The seed keeps the runs alike.
     let copy_index = |index: &str, table: &str| {
         format!(
             "CREATE INDEX {index} ON {table} USING cubelet \
              (embedding vector_cosine_ops) WITH (small_n_threshold = \
-             100)"
+             100, n_lists = 8, seed = 6)"
         )
     };
     // The hint of the report containing `part`.
