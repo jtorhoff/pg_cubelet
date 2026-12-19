@@ -545,11 +545,11 @@ fn a_halfvec_build_holds_halves_and_writes_a_vector_builds_pages() {
 
 /// Rows E3M4 rounds little are held as E3M4 bytes where the
 /// column's own values (a `vector`'s `f32`s, a `halfvec`'s halves)
-/// do not all fit: more rows train in as much memory, the same
-/// number for either column.
+/// do not all fit: more rows a batch train in as much memory, the
+/// same number for either column.
 #[pg_test]
 fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
-    use crate::engine::rows::Fit;
+    use crate::engine::{build::batch_memory, rows::Fit};
 
     install_am_opclasses();
     let (rows, dim, lists) = (12_000, 64, 20);
@@ -561,13 +561,15 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
             FROM halfvec_sample_src;
 
             SET cubelet.build_work_mem = '1MB';
+            -- `emit_log_hook` sees only what passes it.
+            SET log_min_messages = debug1;
         "#
     ));
     for (column, half) in [
         ("embedding vector_l2_ops", false),
         ("h halfvec_l2_ops", true),
     ] {
-        let (_, warnings) = capture_warnings(|| {
+        let (_, reports) = capture_reports(|| {
             run_sql(&format!(
                 "CREATE INDEX halfvec_sample_idx ON halfvec_sample \
                  USING cubelet ({column}) WITH (small_n_threshold = \
@@ -575,14 +577,17 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
             ))
         });
         run_sql("DROP INDEX halfvec_sample_idx");
-        let fit = Fit::of(half, rows, lists, dim, 1 << 20);
+        let memory = batch_memory(1 << 20, rows, false);
+        let fit = Fit::of(half, rows, lists, dim, memory);
         let want = fit.most();
         assert!(fit.own < want && want < rows, "{fit:?}");
-        let said = format!("k-means trained on {want} rows, not");
+        let said = format!(
+            "k-means trains on {rows} rows in batches of {want}"
+        );
         assert!(
-            warnings.iter().any(|n| n.contains(&said)),
-            "{column}, {want}: {warnings:?}"
+            reports.iter().any(|r| r.message.contains(&said)),
+            "{column}, {want}: {reports:?}"
         );
     }
-    run_sql("RESET cubelet.build_work_mem");
+    run_sql("RESET cubelet.build_work_mem; RESET log_min_messages");
 }

@@ -1,9 +1,9 @@
-//! The k-means sample, held as the column's own values: a
-//! `vector`'s `f32`s or a `halfvec`'s halves ([`FP16`]). A sample
+//! A batch of the k-means sample, held as the column's own values:
+//! a `vector`'s `f32`s or a `halfvec`'s halves ([`FP16`]). A sample
 //! E3M4 rounds little against its spread ([`Rounding`], this
 //! module's own rule, from no paper) is held as E3M4 bytes instead,
-//! whatever the memory: a quarter of an `f32` row, so more rows
-//! train where the full sample does not fit ([`Fit`]).
+//! whatever the memory: a quarter of an `f32` row, so a batch is
+//! more rows where a full one does not fit ([`Fit`]).
 
 #![forbid(unsafe_code)]
 
@@ -105,9 +105,9 @@ impl Held {
     }
 }
 
-/// The rows of a build's k-means sample that fit its memory
-/// ([`kmeans::sample_size`]), as the column's own values and as
-/// E3M4.
+/// The rows of a batch of a build's k-means sample that fit its
+/// memory ([`kmeans::batch_size`]), as the column's own values and
+/// as E3M4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fit {
     /// How the column's own values are held.
@@ -130,7 +130,7 @@ impl Fit {
         memory: u64,
     ) -> Fit {
         let rows = |held: Held| {
-            kmeans::sample_size(
+            kmeans::batch_size(
                 live,
                 n_lists,
                 dim,
@@ -149,12 +149,12 @@ impl Fit {
         }
     }
 
-    /// Rows to draw: the most the sample holds either way.
+    /// The most rows a batch holds either way.
     pub(crate) fn most(self) -> usize {
         self.e3m4.unwrap_or(self.own)
     }
 
-    /// Rows a sample held as `held` trains on.
+    /// Rows of a batch held as `held`.
     pub(crate) fn rows(
         self,
         held: Held,
@@ -244,8 +244,8 @@ impl Rounding {
     }
 }
 
-/// The k-means sample, held as [`Held`] says: `dim` components a
-/// row, filled by place ([`set`](Self::set)).
+/// A batch of the k-means sample, held as [`Held`] says: `dim`
+/// components a row, filled by place ([`set`](Self::set)).
 pub(crate) struct Sample {
     dim: usize,
     values: Values,
@@ -346,6 +346,86 @@ impl Sample {
         }
     }
 
+    /// `rows` rows: the first as they are, any more of zeros.
+    pub(crate) fn resize(
+        &mut self,
+        rows: usize,
+    ) {
+        let n = self.dim * rows;
+
+        match &mut self.values {
+            Values::FP32(v) => v.resize(n, 0.0),
+            Values::FP16(v) => v.resize(n, FP16::default()),
+            Values::FP8E3M4 { codes, scales } => {
+                codes.resize(n, E3M4::default());
+                scales.resize(rows, 1.0);
+            }
+        }
+    }
+
+    /// Row `i` as it is held, onto `out`: [`Held::row_bytes`]
+    /// bytes, little-endian, an E3M4 row's scale last.
+    pub(crate) fn write_row(
+        &self,
+        i: usize,
+        out: &mut Vec<u8>,
+    ) {
+        let at = i * self.dim..(i + 1) * self.dim;
+
+        match &self.values {
+            Values::FP32(v) => {
+                out.extend(
+                    v[at].iter().flat_map(|x| x.to_le_bytes()),
+                );
+            }
+            Values::FP16(v) => {
+                out.extend(
+                    v[at].iter().flat_map(|x| x.0.to_le_bytes()),
+                );
+            }
+            Values::FP8E3M4 { codes, scales } => {
+                out.extend(codes[at].iter().map(|c| c.0));
+                out.extend(scales[i].to_le_bytes());
+            }
+        }
+    }
+
+    /// Row `place` from `bytes`, as [`write_row`](Self::write_row)
+    /// of a sample held alike wrote them.
+    pub(crate) fn read_row(
+        &mut self,
+        place: usize,
+        bytes: &[u8],
+    ) {
+        let at = place * self.dim..(place + 1) * self.dim;
+        assert_eq!(
+            bytes.len(),
+            self.held().row_bytes(self.dim),
+            "pg_cubelet: a sample row's bytes"
+        );
+
+        match &mut self.values {
+            Values::FP32(v) => {
+                for (x, b) in v[at].iter_mut().zip(bytes.chunks(4)) {
+                    *x = f32::from_le_bytes(b.try_into().unwrap());
+                }
+            }
+            Values::FP16(v) => {
+                for (x, b) in v[at].iter_mut().zip(bytes.chunks(2)) {
+                    *x = FP16(u16::from_le_bytes([b[0], b[1]]));
+                }
+            }
+            Values::FP8E3M4 { codes, scales } => {
+                let (held, scale) = bytes.split_at(self.dim);
+                for (c, &b) in codes[at].iter_mut().zip(held) {
+                    *c = E3M4(b);
+                }
+                scales[place] =
+                    f32::from_le_bytes(scale.try_into().unwrap());
+            }
+        }
+    }
+
     pub(crate) fn rows(&self) -> usize {
         let n = match &self.values {
             Values::FP32(v) => v.len(),
@@ -386,7 +466,7 @@ impl kmeans::Sample for Sample {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        kmeans::{KMeans, MAX_SAMPLE_SIZE, Sample as _, draw_sample},
+        kmeans::{KMeans, MAX_BATCH_ROWS, Sample as _, draw_sample},
         metric::Metric,
         rng::SplitMix64,
     };
@@ -407,7 +487,7 @@ mod tests {
 
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for parallelism in [0, 4] {
-                let rng = || draw_sample(n, MAX_SAMPLE_SIZE, 11).1;
+                let rng = || draw_sample(n, MAX_BATCH_ROWS, 11).1;
                 let held = KMeans::train_sample(
                     &sample,
                     dim,
@@ -625,7 +705,7 @@ mod tests {
     /// column's (2,038 dimensions) with 15,000 lists.
     #[test]
     fn the_docs_table_is_the_least_memory_for_the_full_sample() {
-        let (mb, full) = (1u64 << 20, MAX_SAMPLE_SIZE);
+        let (mb, full) = (1u64 << 20, MAX_BATCH_ROWS);
         let fit = |half: bool, dim: usize, megabytes: u64| {
             Fit::of(half, full, 1_000, dim, megabytes * mb)
         };
@@ -647,6 +727,48 @@ mod tests {
         }
         let widest = Fit::of(false, full, 15_000, 2_038, 1 << 30);
         assert_eq!(widest.own, full);
+    }
+
+    /// A row written and read back is the row, bit for bit, in a
+    /// sample resized to hold it.
+    #[test]
+    fn a_row_reads_back_as_written() {
+        let (dim, n) = (7, 5);
+        let mut rng = SplitMix64::new(21);
+        let rows: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let scale = 10f32.powi(i - 2);
+                (0..dim).map(|_| rng.next_f32() * scale).collect()
+            })
+            .collect();
+
+        for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
+            let mut from = Sample::zeroed(held, dim, rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                from.set(i, row);
+            }
+            let mut to = Sample::zeroed(held, dim, 1);
+            to.resize(rows.len());
+            assert_eq!(to.rows(), rows.len());
+            let mut bytes = Vec::new();
+            // Backwards: a row lands at the place named.
+            for i in (0..rows.len()).rev() {
+                bytes.clear();
+                from.write_row(i, &mut bytes);
+                assert_eq!(bytes.len(), held.row_bytes(dim));
+                to.read_row(i, &bytes);
+            }
+            let (mut a, mut b) = (vec![0f32; dim], vec![0f32; dim]);
+            for i in 0..rows.len() {
+                let (a, b) = (from.row(i, &mut a), to.row(i, &mut b));
+                let bits = |r: &[f32]| -> Vec<u32> {
+                    r.iter().map(|x| x.to_bits()).collect()
+                };
+                assert_eq!(bits(a), bits(b), "{held:?} row {i}");
+            }
+            to.resize(2);
+            assert_eq!(to.rows(), 2);
+        }
     }
 
     #[test]

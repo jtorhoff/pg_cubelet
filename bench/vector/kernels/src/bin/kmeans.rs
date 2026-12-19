@@ -7,9 +7,10 @@
 //! [--rows 100000] [--dim 768] [--lists 317,1000] [--threads 1,4]
 //! [--quick]` prints Markdown.
 //!
-//! `train`: `KMeans::train_sample` over every row (the build's
-//! sample is at most 100,000). `assign`: each row's nearest centroid,
-//! as the build's assign pass finds it, on `threads` threads.
+//! `train`: `KMeans::train_sample` over every row (a batch of the
+//! build's sample is at most 100,000). `assign`: each row's nearest
+//! centroid, as the build's assign pass finds it, on `threads`
+//! threads.
 
 // At the root, as `super::` in them expects their siblings.
 // `distance.rs` allows its own dead code outside tests.
@@ -205,7 +206,7 @@ fn main() {
                 let (train_s, km) = time(trials, || {
                     let (_, rng) = draw_sample(
                         rows_n,
-                        kmeans::MAX_SAMPLE_SIZE,
+                        kmeans::MAX_BATCH_ROWS,
                         42,
                     );
                     KMeans::train_sample(

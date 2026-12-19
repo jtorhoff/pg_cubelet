@@ -283,15 +283,18 @@ benchmark found zero recall drift over several cycles, so nothing here tries to 
 preemptively — REINDEX past the threshold is the only rebuild path.
 
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `cubelet.build_work_mem`
-(1 GB unless set, from 128 MB to 4 GB; [reference](reference.md)), except that k-means keeps at
-least 10 sample rows a list (about 140 MB for 100M rows at 768 dimensions, 350 MB if its rows keep
-their own values, however small the setting): it encodes the rows into
+(256 MB unless set, at least 64 MB; [reference](reference.md)), except that a batch of the
+k-means sample is at least 10 rows a list (about 140 MB for 100M rows at 768 dimensions, 350 MB if
+its rows keep their own values, however small the setting): it encodes the rows into
 Postgres's external sort, which writes runs to temporary files past that. Give `temp_tablespaces`
 room for about 126 bytes a row at 768 dimensions (21 more with a filter column), and
-`temp_file_limit` too if set. Below the full k-means sample (100,000 rows: about 300 MB at 768
+`temp_file_limit` too if set. A table past 160,000 rows trains k-means on 250 sample rows a list
+in batches of 100,000, and the rows past the first batch wait in a second sort: at 768 dimensions
+2.1 GB of temporary files for 10M rows and 7.4 GB for 100M, a quarter of that where the rows round
+little. Below a full batch (100,000 rows: about 300 MB at 768
 dimensions, 80 MB where its rows round little; by dimension in the
-[reference](reference.md#native-engine-probe-count-pool-and-storage-plain)), k-means trains on fewer rows and a WARNING
-names the setting that fits it. `maintenance_work_mem`, which sizes `VACUUM` and every other index's
+[reference](reference.md#native-engine-probe-count-pool-and-storage-plain)), the batches are smaller, and the sample's
+rows the same. `maintenance_work_mem`, which sizes `VACUUM` and every other index's
 build, does not change a build. No session's `SET` reaches the worker's REINDEX: `ALTER SYSTEM` or
 `ALTER DATABASE .. SET` `cubelet.build_work_mem` for the worker.
 

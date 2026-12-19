@@ -5,6 +5,20 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **K-means trains on 250 sample rows a list, in batches.** The sample was at most 100,000 rows, which
+  leaves the 10,000 lists of a 100M-row table 10 rows each. It is now 250 rows a list where that is more
+  (from 400 lists on: a table of 160,000 rows at the automatic list count), still held 100,000 rows at a
+  time: the 10 Lloyd iterations run on the first batch as before, and each further batch is one step of
+  mini-batch k-means (Sculley 2010), read back from a Postgres external sort the sample pass fills (on
+  temporary files past its memory: 7.4 GB for 100M rows at 768 dimensions, a quarter of that where the
+  rows round little). Measured on 1M rows in 1,000 lists at recall@10 0.95, over Lloyd's on 1,000 rows a
+  list at once: after one batch of 10 rows a list a scan read 44% more rows (SIFT1M) and 39% more
+  (wiki_dpr 768-d), after the further batches 12% and 8% more; with batches of 100 rows a list, a table
+  of 1M rows, the further rows changed little (reference: K-means in batches). A
+  `cubelet.build_work_mem` too small for a full batch now makes the batches smaller, not the sample: the
+  WARNING `k-means trained on N rows, not M` is gone. A table of up to 160,000 rows whose sample fit the
+  memory builds the index it did. A cancel is taken between batches. No reindex: a rebuilt index of a larger table gets the new
+  centroids.
 - **A build holds its k-means sample at a byte a component where that rounds its rows little.** It rounds
   the first 64 sample rows in table order to an 8-bit float (E3M4: 3 exponent and 4 mantissa bits, with a
   power-of-two scale a row) and, if that moves them by at most 1% of their squared spread about their
@@ -248,7 +262,9 @@ pg_pinecone's history.
   print one line with each phase's wall time (count, sample, k-means, scan, write, calibrate; a flat index:
   count, scan, write) and, on Linux, the backend's `RssAnon` at its end and its peak. A second line says
   whether the build's sort fit in memory or how many kB it wrote to disk. Nothing new at the default level.
-- **A build stays within `cubelet.build_work_mem`**, a new setting: 1 GB unless set, from 128 MB to 4 GB.
+- **A build stays within `cubelet.build_work_mem`**, a new setting: 256 MB unless set, at least 64 MB, with
+  no maximum of its own (k-means takes a batch of its sample at a time, which 256 MB holds where the rows
+  round little: more goes to the sort and to holding a small table).
   `maintenance_work_mem`, which also sizes `VACUUM` and every other index's build, does not change a build.
   No session's `SET` reaches the worker's `REINDEX`: `ALTER SYSTEM` or `ALTER DATABASE .. SET` it there.
   K-means keeps at least 10 sample rows a list: about 140 MB at 100M rows of 768-d (350 MB if its sample

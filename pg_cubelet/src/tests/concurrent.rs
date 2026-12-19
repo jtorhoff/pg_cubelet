@@ -411,30 +411,23 @@ fn a_concurrent_reindex_outlives_its_calibration_table() {
 fn a_copys_calibration_hint_names_the_index() {
     let db = "cubelet_concurrent_calib";
     let conninfo = concurrent_db(db);
-    // 4,000 rows of 300 dimensions overflow the k-means sample's
-    // room in 1 MB, even as E3M4: every build says so, with the
-    // REINDEX.
+    concurrent_table(&conninfo, "cic_calib", 1_000);
+    // One session: its builds find the rows they counted gone, and
+    // say so, with the REINDEX.
+    Spi::run(&format!("SELECT dblink_connect('gone', '{conninfo}')"))
+        .expect("connect");
     dblink_exec(
-        &conninfo,
-        "CREATE TABLE cic_calib AS SELECT g::BIGINT AS id, (SELECT \
-         array_agg(sin(g * 0.37 + i * 1.3)::REAL) FROM \
-         generate_series(1, 300) i)::VECTOR(300) AS embedding FROM \
-         generate_series(1, 4000) g",
+        "gone",
+        "DO $$ BEGIN PERFORM tests.keep_sample_rows(0); END $$",
     );
-    dblink_exec(
-        &conninfo,
-        &format!(
-            "ALTER DATABASE {db} SET cubelet.build_work_mem = '1MB'"
-        ),
-    );
-    // dblink logs the other end's WARNINGs, hints included.
+    // dblink logs the other end's NOTICEs, hints included.
     let hint_of = |sql: &str| {
         let (_, reports) =
-            capture_reports(|| dblink_exec(&conninfo, sql));
+            capture_reports(|| dblink_exec("gone", sql));
         reports
             .iter()
             .map(|r| r.message.clone())
-            .find(|m| m.contains("k-means trained on"))
+            .find(|m| m.contains("the index is flat"))
             .unwrap_or_else(|| panic!("{sql}: {reports:?}"))
     };
     let rebuild = "REINDEX INDEX CONCURRENTLY public.cic_calib_idx";
@@ -447,6 +440,7 @@ fn a_copys_calibration_hint_names_the_index() {
     let copy = hint_of("REINDEX INDEX CONCURRENTLY cic_calib_idx");
     assert!(copy.contains(rebuild), "{copy}");
     assert!(!copy.contains("_ccnew"), "{copy}");
+    Spi::run("SELECT dblink_disconnect('gone')").expect("disconnect");
     dblink_exec(
         &dblink_conninfo(),
         &format!("DROP DATABASE {db} WITH (FORCE)"),

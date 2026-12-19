@@ -2,7 +2,9 @@
 //! memory up to the memory given, in runs on temporary files past it
 //! (`temp_tablespaces`, `temp_file_limit` apply), deleted at the end
 //! or the abort. [`Records`] sorts index records by (list, TID) for
-//! the page writer; [`Values`] sorts a filtered index's values.
+//! the page writer; [`Values`] sorts a filtered index's values;
+//! [`SampleRows`] sorts the k-means sample past its first batch by
+//! place, for the batches after.
 
 use std::{borrow::Cow, panic::AssertUnwindSafe, thread};
 
@@ -316,6 +318,101 @@ impl Records {
     }
 }
 
+/// The k-means sample's rows past its first batch, by place: read
+/// back in the order drawn, so each batch is any rows of the table
+/// (`kmeans::draw_sample`), not a stretch of it.
+pub(crate) struct SampleRows {
+    sort: Sort,
+    /// One datum; `u32`s for the varlena header's alignment.
+    buf: Vec<u32>,
+    /// The datum's bytes, header included.
+    len: usize,
+}
+
+/// A row's place, the sort's key.
+const PLACE_BYTES: usize = 4;
+
+impl SampleRows {
+    /// Of rows of `row_bytes` each.
+    pub(crate) fn new(
+        row_bytes: usize,
+        memory: u64,
+    ) -> SampleRows {
+        let len = HEADER + PLACE_BYTES + row_bytes;
+
+        SampleRows {
+            sort: Sort::new(
+                pg_sys::BYTEAOID,
+                pg_sys::ByteaLessOperator,
+                memory,
+            ),
+            buf: vec![0; len.div_ceil(4)],
+            len,
+        }
+    }
+
+    /// Bytes of a row.
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.len - HEADER - PLACE_BYTES
+    }
+
+    /// Puts the row at `place` in: `write` appends its bytes.
+    pub(crate) fn put(
+        &mut self,
+        place: u32,
+        write: impl FnOnce(&mut Vec<u8>),
+    ) {
+        // Big-endian: bytea's `<` is byte order.
+        let mut datum = place.to_be_bytes().to_vec();
+        write(&mut datum);
+        assert_eq!(
+            datum.len(),
+            self.len - HEADER,
+            "pg_cubelet: a sample row's length"
+        );
+        guarded(|| {
+            let n = self.buf.len() * size_of::<u32>();
+            // SAFETY: `u32`s seen as their own bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.buf.as_mut_ptr().cast::<u8>(),
+                    n,
+                )
+            };
+            bytes[HEADER..self.len].copy_from_slice(&datum);
+            let ptr = self.buf.as_mut_ptr().cast::<pg_sys::varlena>();
+            // SAFETY: `buf` holds `len` bytes, 4-aligned: a
+            // varlena of a 4-byte header and its data.
+            unsafe {
+                pg_sys::SET_VARSIZE!(ptr, self.len as i32);
+            }
+            self.sort.put(pg_sys::Datum::from(ptr));
+        });
+    }
+
+    /// Sorts what was put.
+    pub(crate) fn finish(&mut self) {
+        self.sort.finish();
+    }
+
+    /// The next row's bytes, in place order, borrowing the sort's
+    /// memory until the next call.
+    pub(crate) fn next(&mut self) -> Option<&[u8]> {
+        let datum = self.sort.next()?;
+        // SAFETY: a datum `put` made: a 4-byte header, the place,
+        // then the row's bytes, alive until the next call, which
+        // `&mut self` orders after this borrow.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                datum.cast_mut_ptr::<u8>().add(HEADER + PLACE_BYTES),
+                self.row_bytes(),
+            )
+        };
+
+        Some(bytes)
+    }
+}
+
 /// A filtered index's filter values, ascending.
 pub(crate) struct Values(Sort);
 
@@ -373,9 +470,11 @@ fn stopped_hint(
     } else if message.contains("temp_file_limit") {
         "SET temp_file_limit = -1 (superuser; ALTER SYSTEM or ALTER \
          DATABASE for the auto_maintain worker), or to more than the \
-         sort needs (about 30 bytes a row plus dimensions / 8: 126 \
-         at 768 dimensions, 21 more with a filter column); then run \
-         the failed statement again"
+         sorts need (about 30 bytes a row plus dimensions / 8: 126 \
+         at 768 dimensions, 21 more with a filter column; and up \
+         to 4 bytes a dimension for each of the 250 k-means sample \
+         rows a list past the first 100,000); then run the failed \
+         statement again"
     } else {
         "the message says which limit stopped the sort: raise it, \
          then run the failed statement again"

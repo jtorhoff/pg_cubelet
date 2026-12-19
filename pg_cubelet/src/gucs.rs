@@ -139,24 +139,27 @@ pub(crate) static BUILD_PARALLELISM: GucSetting<i32> =
     GucSetting::<i32>::new(-1);
 
 /// `SHOW cubelet.build_work_mem`'s default, in kB: the most a build
-/// holds (`engine::build`). 1 GB fits the full k-means sample of
-/// the widest column an index takes (780 MB at 2,038 dimensions)
-/// with its scratch up to some 15,000 lists.
+/// holds (`engine::build`). 256 MB fits a full batch of the
+/// k-means sample held as E3M4 for any column an index takes (210
+/// MB at 2,000 dimensions and 1,000 lists); a batch of a column's
+/// own values is smaller where they take more.
 pub(crate) static BUILD_WORK_MEM: GucSetting<i32> =
-    GucSetting::<i32>::new(1 << 20);
+    GucSetting::<i32>::new(256 << 10);
 
-/// `cubelet.build_work_mem`'s minimum, in kB: 128 MB. Under
+/// `cubelet.build_work_mem`'s minimum, in kB: 64 MB. Under
 /// `pg_test` it is 64 kB, so that a test can shrink the sample or
 /// send the sort to disk with a small table.
 pub(crate) const MIN_BUILD_WORK_MEM: i32 =
     if cfg!(feature = "pg_test") {
         64
     } else {
-        128 << 10
+        64 << 10
     };
 
-/// `cubelet.build_work_mem`'s maximum, in kB: 4 GB.
-pub(crate) const MAX_BUILD_WORK_MEM: i32 = 4 << 20;
+/// `cubelet.build_work_mem`'s maximum, in kB: none of its own,
+/// the most an integer setting takes (2 TB), as
+/// `maintenance_work_mem`'s is.
+pub(crate) const MAX_BUILD_WORK_MEM: i32 = i32::MAX;
 
 /// Registers every setting, then reserves the `cubelet.` prefix so
 /// `SET cubelet.<typo> = ...` is an error, not a placeholder. Called
@@ -357,9 +360,9 @@ pub(crate) fn init() {
         c"cubelet.build_work_mem",
         c"Most memory a pg_cubelet index build holds (CREATE INDEX, \
           REINDEX, the worker's REINDEX), in place of \
-          maintenance_work_mem, from 128MB to 4GB: past it the \
-          build sorts on temporary files and, if the full k-means \
-          sample does not fit, trains on fewer rows with a WARNING.",
+          maintenance_work_mem, at least 64MB: past it the \
+          build sorts on temporary files, and trains k-means on \
+          its sample in smaller batches.",
         c"",
         &BUILD_WORK_MEM,
         MIN_BUILD_WORK_MEM,
