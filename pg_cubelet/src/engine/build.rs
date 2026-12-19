@@ -65,8 +65,8 @@ use super::{
     scan::ASSUMED_TOP_K,
     sorter::{Records, SampleRows, Values},
     source::{
-        Batch, BatchRow, COUNT_BLOCKS, Count, HeldRows, Sampler,
-        Spill, draw_blocks, runs,
+        Batch, BatchRow, COUNT_BLOCKS, Count, HeldRows, Push,
+        Sampler, Spill, draw_blocks, runs,
     },
     stats::FilterStats,
 };
@@ -1059,13 +1059,18 @@ fn count_rows(
                 let (entry, vector) = ctx
                     .read(&row, alive)
                     .expect("a row with a vector");
-                let pushed = !test_no_hold_memory()
-                    && rows.push(entry, &vector);
-                if !pushed {
-                    if rows.bytes() <= rows.limit() {
+                let pushed = if test_no_hold_memory() {
+                    Push::NoMemory
+                } else {
+                    rows.push(entry, &vector)
+                };
+                match pushed {
+                    Push::Held => {}
+                    Push::OverLimit => held = None,
+                    Push::NoMemory => {
                         report_no_hold_memory();
+                        held = None;
                     }
-                    held = None;
                 }
             }
         };

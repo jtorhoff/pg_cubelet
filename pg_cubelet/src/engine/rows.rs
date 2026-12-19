@@ -726,7 +726,7 @@ mod tests {
     }
 
     /// E3M4 holds 3.9 rows for an `f32` one and 2 for a half one,
-    /// so the full sample where the column's own values do not. A
+    /// so a full batch where the column's own values do not. A
     /// `vector` of 1 dimension and a `halfvec` of 4 or fewer are no
     /// larger than their E3M4 rows.
     #[test]

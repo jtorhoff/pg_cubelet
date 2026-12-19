@@ -76,6 +76,16 @@ pub(crate) struct BatchRow {
     pub(crate) alive: bool,
 }
 
+/// What [`HeldRows::push`] did with a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Push {
+    Held,
+    /// The row is past the limit.
+    OverLimit,
+    /// The system refused the memory of a batch.
+    NoMemory,
+}
+
 /// Rows and their vectors, `dim` components a row.
 pub(crate) struct Batch {
     dim: usize,
@@ -179,16 +189,16 @@ impl HeldRows {
         }
     }
 
-    /// `false` once the rows pass the limit, or the memory for
-    /// them is not to be had: drop them then.
+    /// Holds the row, unless it passes the limit or the memory
+    /// for it is not to be had: drop the rows then.
     pub(crate) fn push(
         &mut self,
         row: BatchRow,
         vector: &[f32],
-    ) -> bool {
-        self.bytes += Batch::row_bytes(self.dim);
-        if self.bytes > self.limit {
-            return false;
+    ) -> Push {
+        let bytes = self.bytes + Batch::row_bytes(self.dim);
+        if bytes > self.limit {
+            return Push::OverLimit;
         }
         match self.batches.last_mut() {
             Some(b) if b.len() < self.batch_rows => {
@@ -199,24 +209,20 @@ impl HeldRows {
                     self.dim,
                     self.batch_rows,
                 ) else {
-                    return false;
+                    return Push::NoMemory;
                 };
                 b.push(row, vector);
                 self.batches.push(b);
             }
         }
+        self.bytes = bytes;
 
-        true
+        Push::Held
     }
 
     /// Bytes held.
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
-    }
-
-    /// The bytes [`push`](Self::push) stops past.
-    pub(crate) fn limit(&self) -> u64 {
-        self.limit
     }
 
     pub(crate) fn batches(&self) -> &[Batch] {
@@ -937,7 +943,7 @@ mod tests {
         };
         let mut held = HeldRows::new(3, 100, u64::MAX);
         for _ in 0..100 {
-            assert!(held.push(row, &[1.0; 3]));
+            assert_eq!(held.push(row, &[1.0; 3]), Push::Held);
         }
         let batch = &held.batches()[0];
         assert_eq!(batch.vectors.capacity(), 300);
@@ -955,9 +961,35 @@ mod tests {
         let per = Batch::row_bytes(2);
         let mut held = HeldRows::new(2, 2, 3 * per);
         for _ in 0..3 {
-            assert!(held.push(row, &[1.0, 2.0]));
+            assert_eq!(held.push(row, &[1.0, 2.0]), Push::Held);
         }
         assert_eq!(held.batches().len(), 2);
-        assert!(!held.push(row, &[1.0, 2.0]));
+        assert_eq!(held.push(row, &[1.0, 2.0]), Push::OverLimit);
+        assert_eq!(held.bytes(), 3 * per);
+    }
+
+    /// A size that overflows, and one no system has.
+    #[test]
+    fn a_batch_no_memory_holds_is_none() {
+        assert!(Batch::try_with_capacity(2, usize::MAX).is_none());
+        assert!(
+            Batch::try_with_capacity(4, usize::MAX / 64).is_none()
+        );
+        assert!(Batch::try_with_capacity(4, 10).is_some());
+    }
+
+    /// Within its limit: the memory is what stops it.
+    #[test]
+    fn held_rows_say_when_the_memory_is_refused() {
+        let row = BatchRow {
+            tid: (0, 1),
+            fval: 0,
+            fnull: false,
+            alive: true,
+        };
+        let mut held = HeldRows::new(4, usize::MAX / 64, u64::MAX);
+        assert_eq!(held.push(row, &[1.0; 4]), Push::NoMemory);
+        assert_eq!(held.bytes(), 0);
+        assert!(held.batches().is_empty());
     }
 }

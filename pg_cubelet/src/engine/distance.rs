@@ -1179,6 +1179,7 @@ mod x86 {
                 total += *p.add(i) * *p.add(i);
                 i += 1;
             }
+
             total
         }
     }
@@ -1951,6 +1952,7 @@ mod neon {
                 total += *p.add(i) * *p.add(i);
                 i += 1;
             }
+
             total
         }
     }

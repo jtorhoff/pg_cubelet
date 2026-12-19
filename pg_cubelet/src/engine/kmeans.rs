@@ -466,7 +466,7 @@ fn nan_last(d: f32) -> f32 {
 
 /// The rows k-means trains on (`count` of `rows`, distinct, drawn
 /// by [`SplitMix64::distinct`] in memory proportional to the
-/// sample), and the generator [`KMeans::train_sample`] goes on
+/// sample), and the generator [`KMeans::train_batches`] goes on
 /// with. Shuffled: initialization takes the first `n_lists`, which
 /// must be a uniform subset, not the lowest row numbers, and every
 /// batch is any rows of the table, not a stretch of it.

@@ -21,14 +21,14 @@ pg_pinecone's history.
   list at once: after one batch of 10 rows a list a scan read 44% more rows (SIFT1M) and 39% more
   (wiki_dpr 768-d), after the further batches 12% and 8% more; with batches of 100 rows a list, a table
   of 1M rows, the further rows changed little (reference: K-means in batches). A
-  `cubelet.build_work_mem` too small for a full batch now makes the batches smaller, not the sample: the
-  WARNING `k-means trained on N rows, not M` is gone. The draw takes at most a quarter of the setting, 24
-  bytes a sample row (700,000 rows at 64 MB, 2.8M at 256 MB), and a NOTICE names the setting that draws
-  the whole sample, or that holds a least batch of 10 rows a list where that is over it. A table of up to
-  160,000 rows whose sample fit the memory builds the index it did. A cancel is taken between batches. A
-  table counted from random blocks that hold fewer live rows than the sample asks (wide rows a block holds
-  few of, as a `STORAGE PLAIN` column's) trains on the rows counted, and a NOTICE says how many. No
-  reindex: a rebuilt index of a larger table gets the new centroids.
+  `cubelet.build_work_mem` too small for a full batch makes the batches smaller, not the sample. The
+  draw takes at most a quarter of the setting, 24 bytes a sample row (700,000 rows at 64 MB, 2.8M at 256
+  MB), and a NOTICE names the setting that draws the whole sample, or that holds a least batch of 10
+  rows a list where that is over it. A table of up to 160,000 rows whose sample fit the memory builds
+  the index it did. A cancel is taken between batches. A table counted from random blocks that hold
+  fewer live rows than the sample asks (wide rows a block holds few of, as a `STORAGE PLAIN` column's)
+  trains on the rows counted, and a NOTICE says how many. No reindex: a rebuilt index of a larger table
+  gets the new centroids.
 - **A cosine index normalizes rows, queries and centroids on the SIMD paths**, and leaves a vector that is
   a unit vector already (its squared norm within 1e-6 of 1) as it is: pre-normalized embeddings are encoded
   and scored bit for bit as stored. Others are scaled by `1 / |v|`, a last-place bit off the quotient at
