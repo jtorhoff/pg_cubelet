@@ -9,7 +9,9 @@ allowed-tools: ["Bash", "Glob", "Grep", "Read", "Agent"]
 # Review
 
 Aspects requested: "$ARGUMENTS" (empty = every applicable one).
-`code`, the old name, means `bugs` and `rules`.
+`code`, the old name, means `bugs` and `rules`. Named aspects without
+`simplify` skip step 4; `simplify` alone is step 4 with no reviewers
+to wait for.
 
 1. **Scope, once.** Run `git fetch -q origin main`, then
    `git diff --stat $(git merge-base origin/main HEAD)` for committed
@@ -40,12 +42,12 @@ Aspects requested: "$ARGUMENTS" (empty = every applicable one).
 4. **Simplify, then check the edits.** Once the reviewers finish, run
    `git stash create` and keep the sha it prints (nothing printed = a
    clean tree: use `HEAD`). Run code-simplifier with the same brief;
-   its edits stay uncommitted. If `git diff <sha>` is then empty, the
-   step is done. Otherwise launch a second bug-hunter on
-   `git diff <sha>` alone, and tell it the edits claim to change no
-   behavior, so any difference is a finding. That diff leaves out
-   untracked files: for an edit in one, give it the simplifier's
-   `file:line` line instead.
+   its edits stay uncommitted. If it lists no change and
+   `git diff <sha>` is empty, the step is done. Otherwise launch a
+   second bug-hunter on `git diff <sha>` alone, and tell it the edits
+   claim to change no behavior, so any difference is a finding. That
+   diff leaves out untracked files: for an edit in one, give it the
+   simplifier's `file:line` line instead.
 
 5. **Merge the findings.** Drop duplicates and anything you can refute
    from the code. Settle each **check** finding in the code yourself:
@@ -73,6 +75,7 @@ Aspects requested: "$ARGUMENTS" (empty = every applicable one).
 
 6. **Review the fixes.** If you are asked to fix the findings and a fix
    changes behavior, rerun the reviewers it concerns on the fix diff
-   alone, once. If the reviewed tree was clean, that is `git diff` from
-   the reviewed HEAD; if not, give them the files and lines you changed.
-   Report anything they find.
+   alone, once. Take `git stash create` again before the first fix
+   (nothing printed: `HEAD`), so the simplifier's edits stay out of
+   it: the fix diff is `git diff <that sha>`, plus the files and lines
+   you changed in untracked files. Report anything they find.
