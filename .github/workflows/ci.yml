@@ -54,9 +54,14 @@ jobs:
         with:
           components: clippy
       # One cache per Postgres major: pgrx-pg-sys builds differently on each.
+      # rust-cache does not hash the root Cargo.toml, where the profiles are:
+      # on an exact key match it never saves, so a profile change would leave
+      # a cache whose every crate is stale. Saved from main only (PR caches
+      # would crowd it out of the repo's 10 GB).
       - uses: Swatinem/rust-cache@v2
         with:
-          key: pg${{ matrix.pg }}
+          key: pg${{ matrix.pg }}-${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install PostgreSQL ${{ matrix.pg }} (PGDG)
         run: |
@@ -84,8 +89,12 @@ jobs:
         if: steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-pgrx --version 0.20.1 --locked --force
 
+      # pgrx-pg-sys's build script reruns (bindgen, ~2 min) when config.toml
+      # is newer than its last run, and init rewrites it: backdate it.
       - name: cargo pgrx init
-        run: cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+        run: |
+          cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+          touch -d @0 "${PGRX_HOME:-$HOME/.pgrx}/config.toml"
 
       # Workspace clippy lives here because the extension crate needs $PGRX_HOME.
       # The pg_test run also covers the test module.
@@ -106,9 +115,17 @@ jobs:
 
       # pg_cubelet/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
       # libpg_query 18.1.0 (built from its release tarball, checked against its sha256), which
-      # scripts/sql-format.py loads.
+      # scripts/sql-format.py loads. No SQL object depends on the CPU, so one leg checks it: arm64,
+      # the shorter one.
+      - name: Cache libpg_query
+        id: libpg-query-cache
+        if: matrix.pg == 19 && matrix.arch == 'arm64'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/libpg_query
+          key: libpg_query-18.1.0-${{ runner.os }}-${{ runner.arch }}
       - name: Install libpg_query
-        if: matrix.pg == 19
+        if: matrix.pg == 19 && matrix.arch == 'arm64' && steps.libpg-query-cache.outputs.cache-hit != 'true'
         run: |
           curl -fsSL -o "$RUNNER_TEMP/libpg_query.tar.gz" https://github.com/pganalyze/libpg_query/archive/refs/tags/18.1.0.tar.gz
           echo "2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d  $RUNNER_TEMP/libpg_query.tar.gz" | sha256sum -c -
@@ -116,11 +133,11 @@ jobs:
           cd "$RUNNER_TEMP/libpg_query-18.1.0"
           make -j"$(nproc)"
           make install prefix="$RUNNER_TEMP/libpg_query"
-          echo "LIBPG_QUERY=$RUNNER_TEMP/libpg_query" >> "$GITHUB_ENV"
       - name: Schema snapshot is current
-        if: matrix.pg == 19
+        if: matrix.pg == 19 && matrix.arch == 'arm64'
         env:
           CARGO_PGRX_SCHEMA_FLAGS: --profile ci-test
+          LIBPG_QUERY: ${{ runner.temp }}/libpg_query
         run: ./scripts/schema-snapshot.sh --check pg19
 
       - name: cargo pgrx test
