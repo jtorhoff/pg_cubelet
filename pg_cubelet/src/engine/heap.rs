@@ -569,7 +569,7 @@ pub(crate) enum ScanRange {
 /// `heap`, `index` and `info` are what Postgres handed `ambuild`,
 /// `filter` the kind of the index's filter column, if any, and
 /// `half` whether its vector column is a `halfvec`
-/// (`build_checks::check`).
+/// (`am::build_checks::check`).
 pub(crate) unsafe fn build_scan(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,

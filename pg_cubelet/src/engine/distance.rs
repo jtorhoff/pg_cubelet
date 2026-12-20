@@ -929,8 +929,8 @@ struct Detected {
 }
 
 /// The best kernel, and the ones skipped, resolved once per process.
-/// `scan::report_rejected_paths` logs the skipped ones (this file
-/// has no pgrx: the bench includes it).
+/// `cpu_paths::report_rejected_paths` logs the skipped ones (this
+/// file has no pgrx: the bench includes it).
 fn detected() -> &'static Detected {
     static DETECTED: OnceLock<Detected> = OnceLock::new();
 

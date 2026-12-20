@@ -1627,7 +1627,7 @@ fn the_reindex_hint_survives_a_missing_schema() {
 fn native_block_scan_matches_the_record_major_reference() {
     use crate::engine::{
         kernel::Kernel, metric::exact_distance, rotation::Rotation,
-        scan::Scorer,
+        scorer::Scorer,
     };
 
     for name in [

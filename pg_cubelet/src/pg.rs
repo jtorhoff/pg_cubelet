@@ -533,20 +533,6 @@ pub(crate) fn vacuum_delay() {
     }
 }
 
-/// The planner's cost GUCs.
-pub(crate) fn planner_costs() -> crate::engine::cost::PlannerCosts {
-    // SAFETY: reads backend globals.
-    unsafe {
-        crate::engine::cost::PlannerCosts {
-            seq_page: pg_sys::seq_page_cost,
-            random_page: pg_sys::random_page_cost,
-            cpu_tuple: pg_sys::cpu_tuple_cost,
-            cpu_index_tuple: pg_sys::cpu_index_tuple_cost,
-            cpu_operator: pg_sys::cpu_operator_cost,
-        }
-    }
-}
-
 /// Reserves the `cubelet.` GUC prefix: `SET cubelet.<typo>` raises
 /// instead of creating a placeholder.
 pub(crate) fn reserve_guc_prefix() {

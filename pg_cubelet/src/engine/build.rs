@@ -48,6 +48,7 @@ use pgrx::prelude::*;
 
 use super::{
     calibrate,
+    calibration_queries::{self, Drawn},
     kmeans::{self, KMeans, MAX_BATCH_ROWS},
     filter::FilterKind,
     heap::{IndexRow, ScanRange},
@@ -56,13 +57,12 @@ use super::{
     },
     buffer::{self, Image, Index},
     metric::{Metric, normalise_into},
-    options::Options,
+    options::{ASSUMED_TOP_K, Options},
     pages::{self, ListBody, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rebuild::Rebuild,
     rotation::Rotation,
     rows::{Fit, Held, Sample},
-    scan::ASSUMED_TOP_K,
     sorter::{Records, SampleRows, Values},
     source::{
         Batch, BatchRow, COUNT_BLOCKS, Count, HeldRows, Push,
@@ -70,7 +70,6 @@ use super::{
     },
     stats::FilterStats,
 };
-use crate::calibration_queries::{self, Drawn};
 
 /// Rows per assign-and-encode batch.
 const ASSIGN_BATCH_ROWS: usize = 65_536;
@@ -1978,7 +1977,7 @@ fn calibrate_written(
     let built = calibrate::Built {
         metric: ctx.metric,
         seed: ctx.seed,
-        kernel: super::scan::kernel_for_scan(),
+        kernel: super::cpu_paths::kernel_for_scan(),
         dim: ctx.dim_n,
         has_filter: ctx.has_filter(),
         centroids: &km.centroids,

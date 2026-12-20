@@ -48,7 +48,7 @@ pub(crate) fn cached_directory(
     // allocation: a clear corruption error instead.
     let n_lists = meta.n_lists as usize;
     if n_lists.checked_mul(dim + padded).is_none() {
-        crate::errors::corrupt!(
+        crate::engine::buffer::corrupt!(
             index,
             "pg_cubelet: corrupt metapage — directory allocation \
              size overflows (n_lists {}, dim {dim})",
@@ -71,7 +71,7 @@ pub(crate) fn cached_directory(
         .hint(format!(
             "free memory, or lower n_lists (ALTER INDEX ... SET \
              (n_lists = ...)) and run {}",
-            crate::errors::reindex_hint(index)
+            index.reindex_hint()
         ))
         .raise()
     };
@@ -85,7 +85,7 @@ pub(crate) fn cached_directory(
         pgrx::check_for_interrupts();
         hops += 1;
         if hops > max_hops {
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: centroid directory chain exceeds the \
                  relation's own block count — cyclic or corrupt \
@@ -98,7 +98,7 @@ pub(crate) fn cached_directory(
                 Ok(dir_page) => dir_page,
                 Err(problem) => {
                     drop(page);
-                    crate::errors::corrupt!(
+                    crate::engine::buffer::corrupt!(
                         index,
                         "pg_cubelet: corrupt directory page at \
                          block {block} — {problem}"
@@ -107,7 +107,7 @@ pub(crate) fn cached_directory(
             };
         if directory.n_entries() + dir_page.n_entries > n_lists {
             drop(page);
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: corrupt centroid directory — more \
                  entries across its pages than the metapage's \

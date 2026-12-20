@@ -101,7 +101,7 @@ pub(crate) fn insert_row(
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
 ) {
-    scan::report_rejected_paths();
+    super::cpu_paths::report_rejected_paths();
     if meta.is_flat && meta.n_lists == 0 {
         // A listless flat insert is the counter bump alone.
         warn_flat_growth(idx, meta, bump_inserted_count(idx));
@@ -136,7 +136,7 @@ pub(crate) fn insert_row(
     let Some((entry, head)) =
         nearest_list(&directory, meta.metric, &vector)
     else {
-        crate::errors::corrupt!(
+        crate::engine::buffer::corrupt!(
             idx,
             "pg_cubelet: corrupt index — no list has a head page to \
              insert into"
@@ -207,7 +207,7 @@ fn bump_inserted_count(index: Index) -> u32 {
         Ok(at) => at,
         Err(problem) => {
             drop(page);
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: corrupt metapage — {problem}"
             )
@@ -309,7 +309,7 @@ fn append_to_chain(
         check_for_interrupts();
         hops += 1;
         if hops > max_hops {
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: list page chain exceeds the relation's \
                  own block count — cyclic or corrupt chain"
@@ -324,7 +324,7 @@ fn append_to_chain(
             Ok(list_page) => list_page,
             Err(problem) => {
                 drop(tail);
-                crate::errors::corrupt!(
+                crate::engine::buffer::corrupt!(
                     index,
                     "pg_cubelet: corrupt list page at block {block} \
                      — {problem}"
@@ -350,7 +350,7 @@ fn append_to_chain(
                 pages::CONTENTS_OFFSET + geometry.layout(n + 1).end;
             if lower < needed {
                 drop(tail);
-                crate::errors::corrupt!(
+                crate::engine::buffer::corrupt!(
                     index,
                     "pg_cubelet: corrupt list page at block {block} \
                      — pd_lower {lower} ends before its arrays \
@@ -369,7 +369,7 @@ fn append_to_chain(
                 },
             ) {
                 drop(tail);
-                crate::errors::corrupt!(
+                crate::engine::buffer::corrupt!(
                     index,
                     "pg_cubelet: corrupt list page at block {block} \
                      — {problem}"
@@ -411,7 +411,7 @@ fn append_to_chain(
         let lower = tail.lower();
         if lower < pages::CONTENTS_OFFSET + 4 {
             drop(tail);
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: corrupt list page at block {block} — \
                  pd_lower {lower} ends inside its header"

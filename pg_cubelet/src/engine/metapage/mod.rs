@@ -55,7 +55,7 @@ fn metric_of(
     v: u8,
 ) -> Metric {
     Metric::try_from_u8(v).unwrap_or_else(|| {
-        crate::errors::corrupt!(
+        crate::engine::buffer::corrupt!(
             index,
             "pg_cubelet: corrupt metapage — unknown metric code {v}"
         )
@@ -377,7 +377,7 @@ impl MetaPage {
     pub(crate) fn default_pool(&self) -> u32 {
         if self.rescore_multiplier > 0 {
             self.rescore_multiplier
-                * super::scan::ASSUMED_TOP_K as u32
+                * super::options::ASSUMED_TOP_K as u32
         } else if self.calibrated() && self.calib_pool > 0 {
             self.calib_pool
         } else {
@@ -531,7 +531,7 @@ pub(crate) fn read(index: Index) -> MetaPage {
             .hint(format!(
                 "this index was built by an incompatible \
                  pg_cubelet version; {}",
-                crate::errors::reindex_hint(index)
+                index.reindex_hint()
             ))
             .raise();
         }
@@ -556,7 +556,7 @@ fn validate_untrusted_fields(
     meta: &MetaPage,
 ) {
     if let Some(problem) = untrusted_field_problem(meta) {
-        crate::errors::corrupt!(
+        crate::engine::buffer::corrupt!(
             index,
             "pg_cubelet: corrupt metapage — {problem}"
         );
@@ -677,7 +677,7 @@ fn refuse_format(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         format_message(&name, stored),
         None,
-        Some(&crate::errors::reindex_hint(index)),
+        Some(&index.reindex_hint()),
     )
 }
 

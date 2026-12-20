@@ -23,8 +23,9 @@
 //! scored by its estimate, the best `pool` rescored from the heap,
 //! sorted, streamed. Under `iterative_scan = off` a `LIMIT` above the
 //! pool gets fewer rows, never wrongly ordered ones, like `ivfflat`
-//! with too few `probes`. [`ASSUMED_TOP_K`] stands in for the unknown
-//! `LIMIT`.
+//! with too few `probes`.
+//! [`ASSUMED_TOP_K`](super::options::ASSUMED_TOP_K) stands in for
+//! the unknown `LIMIT`.
 //!
 //! ## Early stop (`cubelet.scan_prune`)
 //!
@@ -99,10 +100,10 @@ mod params;
 
 pub(crate) use self::{
     directory::{cached_directory, cached_rotation},
-    ivf::{Scorer, kernel_for_scan, report_rejected_paths, tid_of},
+    ivf::tid_of,
     last_scan::{last_scan_mode_name, last_scan_stats},
     mode::{PlannedFilter, ScanMode, planned_filtered_mode},
-    params::{ASSUMED_TOP_K, planned_pool_and_nprobe},
+    params::planned_pool_and_nprobe,
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::directory::test_corrupt_directory_n_entries;
@@ -112,6 +113,7 @@ use pgrx::prelude::*;
 use crate::engine::{
     blockscan::Candidate,
     buffer::Index,
+    cpu_paths,
     filter::{FilterKind, kind_for_subtype},
     heap::Heap,
     metapage::{self, MetaPage},
@@ -128,6 +130,15 @@ use self::mode::choose_filtered_mode;
 
 pub(crate) fn scan_prune() -> bool {
     crate::gucs::SCAN_PRUNE.get()
+}
+
+pub(crate) fn iterative_scan() -> crate::gucs::IterativeScan {
+    crate::gucs::ITERATIVE_SCAN.get()
+}
+
+/// `cubelet.max_scan_tuples`, always >= 1.
+pub(crate) fn max_scan_tuples() -> u64 {
+    crate::gucs::MAX_SCAN_TUPLES.get() as u64
 }
 
 pub(crate) struct ScanState {
@@ -316,7 +327,7 @@ pub(crate) fn amgettuple(
                 // Every scan path uses the distance kernel (flat and
                 // mode L through `heap`'s `exact_key`s), not only
                 // IVF's.
-                report_rejected_paths();
+                cpu_paths::report_rejected_paths();
                 let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
                 // The scan paths index per-record data by `meta.dim`

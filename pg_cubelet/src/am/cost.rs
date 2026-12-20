@@ -3,7 +3,10 @@
 
 use pgrx::prelude::*;
 
-use crate::engine::{buffer::OpenIndex, filter::FilterKind, metapage};
+use crate::engine::{
+    buffer::OpenIndex, cost::PlannerCosts, filter::FilterKind,
+    metapage,
+};
 use crate::gucs;
 
 /// What `amcostestimate` needs of the planner's index path, read
@@ -172,16 +175,28 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         },
         path.pages_fetched(plan.rescored_rows()),
     );
-    let (startup, total, pages) = crate::engine::cost::estimate(
-        &inputs,
-        &crate::pg::planner_costs(),
-    );
+    let (startup, total, pages) =
+        crate::engine::cost::estimate(&inputs, &planner_costs());
 
     Priced::Cost {
         startup,
         total,
         pages,
         selectivity: plan.selectivity,
+    }
+}
+
+/// The planner's cost GUCs.
+fn planner_costs() -> PlannerCosts {
+    // SAFETY: reads backend globals.
+    unsafe {
+        PlannerCosts {
+            seq_page: pg_sys::seq_page_cost,
+            random_page: pg_sys::random_page_cost,
+            cpu_tuple: pg_sys::cpu_tuple_cost,
+            cpu_index_tuple: pg_sys::cpu_index_tuple_cost,
+            cpu_operator: pg_sys::cpu_operator_cost,
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Subtransactions around SQL whose ERROR must not take the
 //! surrounding transaction down: the maintenance steps
 //! (`crate::maintain`), the build's read of a `calibration_queries`
-//! table (`crate::calibration_queries`) and `cubelet.doctor`'s index
+//! table (`engine::calibration_queries`) and `cubelet.doctor`'s index
 //! listing.
 //! [`isolated`] confines an ERROR to its step ([`isolated_unless`]:
 //! or raises it again); [`rolled_back_caught`] runs one read, gives

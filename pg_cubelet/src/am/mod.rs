@@ -5,6 +5,7 @@
 
 use std::ffi::c_void;
 
+pub(crate) mod build_checks;
 mod cost;
 
 use pgrx::{PgBox, PgMemoryContexts, prelude::*};
@@ -14,19 +15,7 @@ use crate::engine::{
     heap::IndexRow,
     metapage::{self, MetaPage},
 };
-use crate::{
-    build_checks, errors,
-    gucs::{self, IterativeScan},
-};
-
-pub(crate) fn iterative_scan() -> IterativeScan {
-    gucs::ITERATIVE_SCAN.get()
-}
-
-/// `cubelet.max_scan_tuples`, always >= 1.
-pub(crate) fn max_scan_tuples() -> u64 {
-    gucs::MAX_SCAN_TUPLES.get() as u64
-}
+use crate::errors;
 
 // The handler takes `internal`, which pgrx cannot derive SQL for, so
 // its `CREATE FUNCTION`/`CREATE ACCESS METHOD` text is given
@@ -143,7 +132,7 @@ unsafe extern "C-unwind" fn ambuild(
                 checked.filter,
             );
         // The build may have run the f16 conversion's first check.
-        crate::engine::scan::report_rejected_paths();
+        crate::engine::cpu_paths::report_rejected_paths();
         let res =
             pg_sys::palloc0(size_of::<pg_sys::IndexBuildResult>())
                 .cast::<pg_sys::IndexBuildResult>();
@@ -222,7 +211,7 @@ unsafe extern "C-unwind" fn aminsert(
         let meta = metapage::read(idx);
         let columns = (*(*index).rd_att).natts as usize;
         if meta.has_filter() && columns < 2 {
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 idx,
                 "pg_cubelet: corrupt metapage — a filter column \
                  on an index with no column for it"
@@ -272,7 +261,7 @@ unsafe extern "C-unwind" fn aminsert(
             &meta,
         );
         // The insert may have run the f16 conversion's first check.
-        crate::engine::scan::report_rejected_paths();
+        crate::engine::cpu_paths::report_rejected_paths();
         false
     }
 }

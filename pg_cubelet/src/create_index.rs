@@ -117,7 +117,9 @@ pub(crate) fn create_index(
             .hint(format!("\\d {table_ident} lists its columns"))
             .raise()
         });
-    if crate::build_checks::component_bytes(&column_type).is_none() {
+    if crate::am::build_checks::component_bytes(&column_type)
+        .is_none()
+    {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
             format!(

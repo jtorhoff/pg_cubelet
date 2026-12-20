@@ -24,7 +24,7 @@ use pgrx::{
     spi::{Spi, quote_identifier, quote_qualified_identifier},
 };
 
-use crate::engine::{
+use super::{
     calibrate::MIN_SAMPLES, metapage::QueriesSource,
     metric::first_non_finite,
 };

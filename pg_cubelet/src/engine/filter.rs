@@ -34,7 +34,7 @@ impl FilterKind {
             2 => FilterKind::Int4,
             3 => FilterKind::Int8,
             4 => FilterKind::Text,
-            other => crate::errors::corrupt!(
+            other => crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: corrupt metapage — unknown filter kind \
                  {other}"
