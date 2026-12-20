@@ -93,6 +93,89 @@ pub(crate) fn qualified(
     }
 }
 
+/// A NOTICE or WARNING, with an optional DETAIL and HINT: what a
+/// build or a DDL step tells the user without failing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Notice {
+    message: String,
+    detail: Option<String>,
+    hint: Option<String>,
+}
+
+impl Notice {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            detail: None,
+            hint: None,
+        }
+    }
+
+    pub(crate) fn detail(
+        mut self,
+        detail: impl Into<String>,
+    ) -> Self {
+        self.detail = Some(detail.into());
+
+        self
+    }
+
+    pub(crate) fn hint(
+        mut self,
+        hint: impl Into<String>,
+    ) -> Self {
+        self.hint = Some(hint.into());
+
+        self
+    }
+
+    /// A NOTICE (00000).
+    pub(crate) fn notice(self) {
+        self.report(
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            pgrx::PgLogLevel::NOTICE,
+        );
+    }
+
+    /// A WARNING (01000).
+    pub(crate) fn warning(self) {
+        self.report(
+            PgSqlErrorCode::ERRCODE_WARNING,
+            pgrx::PgLogLevel::WARNING,
+        );
+    }
+
+    /// A NOTICE to a client, a WARNING in any other backend (the
+    /// `auto_maintain` worker): no client sees a NOTICE there, and
+    /// the default `log_min_messages` drops it.
+    pub(crate) fn notice_or_warning(self) {
+        if crate::pg::is_client_backend() {
+            self.notice();
+        } else {
+            self.warning();
+        }
+    }
+
+    fn report(
+        self,
+        code: PgSqlErrorCode,
+        level: pgrx::PgLogLevel,
+    ) {
+        let mut report = pgrx::pg_sys::panic::ErrorReport::new(
+            code,
+            self.message,
+            pgrx::function_name!(),
+        );
+        if let Some(detail) = self.detail {
+            report = report.set_detail(detail);
+        }
+        if let Some(hint) = self.hint {
+            report = report.set_hint(hint);
+        }
+        report.report(level);
+    }
+}
+
 /// Raises a Postgres ERROR with an explicit SQLSTATE and optional
 /// DETAIL/HINT; see [`SqlError`]: `error!()` is always XX000, and
 /// `ereport!()` takes a DETAIL but no HINT.

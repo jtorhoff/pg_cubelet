@@ -84,21 +84,17 @@ impl Problem {
     /// At a rebuild: a WARNING, and the build calibrates on table
     /// rows.
     pub(crate) fn fallback(self) -> Draw {
-        pg_sys::panic::ErrorReport::new(
-            PgSqlErrorCode::ERRCODE_WARNING,
-            format!(
-                "pg_cubelet: calibration_queries: {}; calibrating on \
-                 table rows instead",
-                self.message
-            ),
-            pgrx::function_name!(),
-        )
-        .set_hint(
+        crate::errors::Notice::new(format!(
+            "pg_cubelet: calibration_queries: {}; calibrating on \
+             table rows instead",
+            self.message
+        ))
+        .hint(
             "ALTER INDEX ... RESET (calibration_queries) stops this; \
              fix or restore the table and REINDEX to calibrate on it \
              again.",
         )
-        .report(PgLogLevel::WARNING);
+        .warning();
 
         Draw::Fallback
     }

@@ -4,6 +4,8 @@
 
 use pgrx::prelude::*;
 
+use crate::errors::Notice;
+
 use crate::engine::{
     buffer::Index, calibrate, calibration_queries::Drawn, kmeans,
     options::Options, rebuild::Rebuild,
@@ -14,25 +16,13 @@ use super::{
     memory::{DRAW_BYTES, memory_for, memory_hint},
 };
 
-/// Says that a build fell back: a NOTICE to a
-/// client, a WARNING in any other backend (the `auto_maintain`
-/// worker): no client sees a NOTICE there, and the default
-/// `log_min_messages` drops it.
+/// Says that a build fell back
+/// ([`Notice::notice_or_warning`]).
 pub(super) fn report_fallback(
     message: String,
     hint: String,
 ) {
-    if crate::pg::is_client_backend() {
-        pg_sys::panic::ErrorReport::new(
-            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-            message,
-            pgrx::function_name!(),
-        )
-        .set_hint(hint)
-        .report(PgLogLevel::NOTICE);
-    } else {
-        report_warning(message, hint);
-    }
+    Notice::new(message).hint(hint).notice_or_warning();
 }
 
 /// Says that the system refused the memory a held table takes
@@ -91,20 +81,6 @@ fn rows_a_list(
         seen / kmeans::batch_lists(seen, n_lists),
         want.div_ceil(kmeans::batch_lists(live, n_lists)),
     )
-}
-
-/// A WARNING with a hint.
-fn report_warning(
-    message: String,
-    hint: String,
-) {
-    pg_sys::panic::ErrorReport::new(
-        PgSqlErrorCode::ERRCODE_WARNING,
-        message,
-        pgrx::function_name!(),
-    )
-    .set_hint(hint)
-    .report(PgLogLevel::WARNING);
 }
 
 /// What builds `index` after its build failed: the statement that
@@ -230,19 +206,14 @@ pub(super) fn report_calibration(
             "lower target_recall, or set cubelet.scan_fraction and \
              cubelet.rescore_multiplier by hand"
         };
-        pg_sys::panic::ErrorReport::new(
-            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-            format!(
-                "pg_cubelet: recall@10 {target} not reached on \
-                 {sample}: the best pair, probing {} of {n_lists} \
-                 lists and rescoring {} rows, reached {:.3} \
-                 ({seconds:.2} s)",
-                outcome.nprobe, outcome.pool, outcome.recall
-            ),
-            pgrx::function_name!(),
-        )
-        .set_hint(hint)
-        .report(PgLogLevel::NOTICE);
+        Notice::new(format!(
+            "pg_cubelet: recall@10 {target} not reached on \
+             {sample}: the best pair, probing {} of {n_lists} lists \
+             and rescoring {} rows, reached {:.3} ({seconds:.2} s)",
+            outcome.nprobe, outcome.pool, outcome.recall
+        ))
+        .hint(hint)
+        .notice();
     }
 }
 

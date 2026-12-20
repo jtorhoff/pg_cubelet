@@ -353,24 +353,19 @@ fn notice_if_plain_storage_would_help(
     };
     let table = spi::quote_qualified_identifier(schema, table);
     let column = spi::quote_identifier(column);
-    pg_sys::panic::ErrorReport::new(
-        PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-        format!(
-            "pg_cubelet: {table}.{column} is stored out of line \
-             (STORAGE {storage}), so every rescored row costs a \
-             TOAST fetch; keep the {}-byte vector inline with: \
-             ALTER TABLE {table} ALTER COLUMN {column} SET STORAGE \
-             PLAIN",
-            bytes
-        ),
-        pgrx::function_name!(),
-    )
-    .set_detail(
+    errors::Notice::new(format!(
+        "pg_cubelet: {table}.{column} is stored out of line (STORAGE \
+         {storage}), so every rescored row costs a TOAST fetch; keep \
+         the {}-byte vector inline with: ALTER TABLE {table} ALTER \
+         COLUMN {column} SET STORAGE PLAIN",
+        bytes
+    ))
+    .detail(
         "measured on an r6id.4xlarge at 1M x 768d: about 0.65 ms \
          less per 200-row rescore (2.96 to 2.29 ms per query at 20 \
          lists)",
     )
-    .set_hint(format!(
+    .hint(format!(
         "existing rows move inline when the table is rewritten: \
          VACUUM FULL {table}. A row must fit one 8 KB page: about \
          {} dimensions at most, fewer next to other wide columns.",
@@ -380,7 +375,7 @@ fn notice_if_plain_storage_would_help(
             "2,000"
         }
     ))
-    .report(PgLogLevel::NOTICE);
+    .notice();
 }
 
 #[cfg(test)]
