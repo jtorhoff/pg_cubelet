@@ -22,10 +22,17 @@ use crate::errors;
 // verbatim.
 #[pg_extern(
     sql = r#"
-CREATE FUNCTION cubelet._am_handler(internal) RETURNS index_am_handler
-PARALLEL SAFE IMMUTABLE STRICT LANGUAGE c AS 'MODULE_PATHNAME',
-    '@FUNCTION_NAME@';
-CREATE ACCESS METHOD cubelet TYPE INDEX HANDLER cubelet._am_handler;
+    CREATE FUNCTION cubelet._am_handler(internal) RETURNS
+        INDEX_AM_HANDLER
+        PARALLEL SAFE
+        IMMUTABLE
+        STRICT
+        LANGUAGE c
+        AS 'MODULE_PATHNAME',
+        '@FUNCTION_NAME@';
+
+    CREATE ACCESS METHOD cubelet TYPE INDEX HANDLER
+        cubelet._am_handler;
 "#,
     requires = [cubelet]
 )]

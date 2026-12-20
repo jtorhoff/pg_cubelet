@@ -26,8 +26,8 @@ fn auto_table(
         String::new()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops) WITH (%s)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (%s)",
         &[&format!("{table}_idx"), &table, &index_with],
     );
 }
@@ -984,9 +984,9 @@ fn am_iterative_scan_deepens_under_a_pushed_key() {
         (i % 4).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 207, rescore_multiplier = 1)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 207, rescore_multiplier = 1)",
         &[&format!("{table}_idx"), &table],
     );
     set_iterative_scan("relaxed_order");
@@ -1356,9 +1356,9 @@ fn am_iterative_scan_walks_past_probe_steps_the_pushed_key_empties() {
         u8::from(i % n_clusters == far_cluster).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 208)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 208)",
         &[&format!("{table}_idx"), &table],
     );
     Spi::run("SET cubelet.scan_fraction = 0.1")

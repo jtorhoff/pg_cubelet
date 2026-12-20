@@ -6,8 +6,14 @@
 fn catalog_lookups_skip_a_dropped_column() {
     install_am_opclasses();
     run_sql(
-        "CREATE TABLE cat_drop (id INT, gone TEXT, label TEXT, \
-         embedding VECTOR(3))",
+        r#"
+            CREATE TABLE cat_drop (
+                id INTEGER,
+                gone TEXT,
+                label TEXT,
+                embedding VECTOR(3)
+            )
+        "#,
     );
     run_sql("ALTER TABLE cat_drop DROP COLUMN gone");
     let relid = crate::pg::relation_oid(
@@ -39,8 +45,13 @@ fn catalog_lookups_skip_a_dropped_column() {
         3
     );
     let storage = Spi::get_one::<String>(
-        "SELECT attstorage::text FROM pg_attribute WHERE attrelid = \
-         'cat_drop'::regclass AND attname = 'embedding'",
+        r#"
+            SELECT attstorage::TEXT
+            FROM pg_attribute
+            WHERE
+                attrelid = 'cat_drop'::REGCLASS
+                AND attname = 'embedding'
+        "#,
     )
     .expect("attstorage")
     .and_then(|s| s.chars().next());
@@ -59,8 +70,14 @@ fn catalog_lookups_skip_a_dropped_column() {
     assert!(crate::catalog::pgvector_namespace().is_ok());
 
     run_sql(
-        "INSERT INTO cat_drop SELECT i, 'a', ARRAY[i, 1, \
-         2]::real[]::vector FROM generate_series(1, 20) i",
+        r#"
+            INSERT INTO cat_drop
+            SELECT
+                i,
+                'a',
+                ARRAY[i, 1, 2]::REAL[]::VECTOR
+            FROM GENERATE_SERIES(1, 20) AS i
+        "#,
     );
     run_sql(
         "CREATE INDEX cat_drop_idx ON cat_drop USING cubelet \

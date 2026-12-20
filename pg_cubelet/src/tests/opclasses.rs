@@ -70,8 +70,7 @@ fn install_opclasses_runs_twice() {
                 SELECT STRING_AGG(k, ',' ORDER BY k)
                 FROM (
                     SELECT FORMAT('c:%s:%s.%s', c.oid,
-                        c.opcnamespace::REGNAMESPACE, c.opcname)
-                        AS k
+                        c.opcnamespace::REGNAMESPACE, c.opcname) AS k
                     FROM
                         pg_opclass AS c
                     JOIN
@@ -151,8 +150,11 @@ fn opclasses_appear_when_vector_is_altered() {
     assert!(!has_opclass(), "dropped");
 
     run_sql(
-        "CREATE FUNCTION altered_vector () RETURNS INT LANGUAGE sql \
-         AS 'SELECT 1'",
+        r#"
+            CREATE FUNCTION altered_vector() RETURNS INTEGER
+                LANGUAGE sql
+                AS 'SELECT 1'
+        "#,
     );
     run_sql("ALTER EXTENSION vector ADD FUNCTION altered_vector ()");
     assert!(has_opclass(), "re-created");

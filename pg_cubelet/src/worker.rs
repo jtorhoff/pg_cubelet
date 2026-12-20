@@ -64,30 +64,26 @@ pub(crate) const LAUNCHER_LOCK_MAGIC: i32 = 0x4342_4C43; // b"CBLC"
 pub(crate) fn worker_lock_held() -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
-            SELECT
-                EXISTS (
-                    SELECT
-                        1
-                    FROM
-                        pg_catalog.pg_locks
-                        -- objsubid = 2 for the two-int4-key advisory
-                        -- lock form (`pg_advisory_lock(int, int)`):
-                        -- it encodes the lock-tag shape (2 keys vs. a
-                        -- single bigint, objsubid = 1), not its
-                        -- scope.
-                    WHERE
-                        locktype = 'advisory'
-                        AND granted
-                        AND objsubid = 2
-                        AND classid = $1
-                        AND objid = (
-                            SELECT
-                                oid::int4
-                            FROM
-                                pg_catalog.pg_database
-                            WHERE
-                                datname =
-                                    pg_catalog.current_database()))
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_locks
+                -- objsubid = 2 for the two-int4-key advisory lock
+                -- form (`pg_advisory_lock(int, int)`): it encodes the
+                -- lock-tag shape (2 keys vs. a single bigint,
+                -- objsubid = 1), not its scope.
+                WHERE
+                    locktype = 'advisory'
+                    AND granted
+                    AND objsubid = 2
+                    AND classid = $1
+                    AND objid = (
+                                SELECT oid::INTEGER
+                                FROM pg_catalog.pg_database
+                                WHERE
+                                    datname =
+                                        pg_catalog.current_database()
+                            )
+            )
         "#,
         &[WORKER_LOCK_MAGIC.into()],
     )

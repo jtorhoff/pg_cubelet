@@ -81,8 +81,11 @@ fn an_insert_refuses_a_filter_column_the_index_lacks() {
         );
     }
     let error = sql_error_with(
-        "INSERT INTO meta_no_filter (id, embedding) VALUES (9000, \
-         $1::VECTOR)",
+        r#"
+            INSERT INTO meta_no_filter (id, embedding)
+            VALUES
+                (9000, $1::VECTOR)
+        "#,
         &[vector_literal(&vectors[0]).into()],
     );
     assert_sql_error(
@@ -354,13 +357,13 @@ fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
     for (key, sql) in [
         (
             "",
-            "CREATE INDEX ON ambuild_domain USING cubelet \
-             (embedding vector_l2_ops)",
+            "CREATE INDEX ON ambuild_domain USING cubelet (embedding \
+             vector_l2_ops)",
         ),
         (
             ", tenant",
-            "CREATE INDEX ON ambuild_domain USING cubelet \
-             (embedding vector_l2_ops, tenant)",
+            "CREATE INDEX ON ambuild_domain USING cubelet (embedding \
+             vector_l2_ops, tenant)",
         ),
     ] {
         let error = sql_error(sql);
@@ -430,10 +433,16 @@ fn insert_rows(
 ) {
     Spi::run_with_args(
         &format_sql(
-            "INSERT INTO %I (id, embedding) SELECT g, (SELECT \
-             array_agg(cos(g * 0.11 + i)::REAL) FROM \
-             generate_series(1, 4) i)::VECTOR(4) FROM \
-             generate_series($1, $2) g",
+            r#"
+                INSERT INTO %I (id, embedding)
+                SELECT
+                    g,
+                    (
+                    SELECT ARRAY_AGG(cos(g * 0.11 + i)::REAL)
+                    FROM GENERATE_SERIES(1, 4) AS i
+                )::VECTOR(4)
+                FROM GENERATE_SERIES($1, $2) AS g
+            "#,
             &[&table],
         ),
         &[from.into(), to.into()],
@@ -474,7 +483,12 @@ fn outgrown_flat_index(
 /// a literal or [`format_sql`]'s.
 fn schedules_where(filter: &str) -> i64 {
     Spi::get_one::<i64>(&format_sql(
-        "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE %s",
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.index_maintenance
+            WHERE
+                %s
+        "#,
         &[&filter],
     ))
     .expect("count the schedules")
@@ -501,8 +515,13 @@ fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
     // 500 rows build flat under the default threshold of 1,000.
     build_index_with_drift(table, 31, 500, 1_499);
     Spi::run(&format_sql(
-        "CREATE ROLE %2$I; ALTER TABLE %1$I OWNER TO %2$I; ANALYZE \
-         %1$I",
+        r#"
+            CREATE ROLE %2$I;
+
+            ALTER TABLE %1$I OWNER TO %2$I;
+
+            ANALYZE %1$I
+        "#,
         &[&table, &format!("{table}_owner")],
     ))
     .expect("an owner and a row estimate");
@@ -519,7 +538,11 @@ fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
     assert_eq!(schedules(), 0, "1,999 rows");
 
     Spi::run(&format_sql(
-        "INSERT INTO %I VALUES (2000, '[1, 2, 3, 4]')",
+        r#"
+            INSERT INTO %I
+            VALUES
+                (2000, '[1, 2, 3, 4]')
+        "#,
         &[&table],
     ))
     .expect("the 2,000th row");
@@ -556,9 +579,19 @@ fn a_round_schedules_no_flat_index_that_would_stay_flat() {
         outgrown_flat_index(table, false);
     }
     Spi::run(
-        "DELETE FROM stay_drained WHERE id > 5; ANALYZE \
-         stay_drained; ANALYZE stay_raised; ANALYZE stay_grown; \
-         ALTER INDEX stay_raised_idx SET (small_n_threshold = 100)",
+        r#"
+            DELETE FROM stay_drained
+            WHERE
+                id > 5;
+
+            ANALYZE stay_drained;
+
+            ANALYZE stay_raised;
+
+            ANALYZE stay_grown;
+
+            ALTER INDEX stay_raised_idx SET (small_n_threshold = 100)
+        "#,
     )
     .expect("row estimates of 5, 20 and 20, and a threshold");
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
@@ -592,12 +625,21 @@ fn a_round_goes_by_the_rows_a_rebuild_finds() {
         empty_flat_index(table, false);
         insert_rows(table, 1, kept);
         Spi::run(&format_sql(
-            "DO $$ BEGIN INSERT INTO %1$I SELECT g, \
-             array_fill(g::REAL, ARRAY[4])::VECTOR(4) FROM \
-             generate_series(%2$L, 20) g; RAISE EXCEPTION 'undone'; \
-             EXCEPTION WHEN raise_exception THEN NULL; END $$; \
-             INSERT INTO %1$I SELECT g, NULL FROM \
-             generate_series(101, 130) g; ANALYZE %1$I",
+            r#"
+                DO $$ BEGIN INSERT INTO %1$I SELECT g,
+                    array_fill(g::REAL,
+                    ARRAY[4])::VECTOR(4) FROM generate_series(%2$L,
+                    20) g; RAISE EXCEPTION 'undone'; EXCEPTION
+                    WHEN raise_exception THEN NULL; END $$;
+
+                INSERT INTO %1$I
+                SELECT
+                    g,
+                    NULL
+                FROM GENERATE_SERIES(101, 130) AS g;
+
+                ANALYZE %1$I
+            "#,
             &[&table, &(kept + 1)],
         ))
         .expect("inserts rolled back, rows without a vector");
@@ -625,9 +667,16 @@ fn the_workers_schedule_spares_an_invalid_or_scheduled_index() {
         outgrown_flat_index(table, false);
     }
     Spi::run(
-        "UPDATE pg_catalog.pg_index SET indisvalid = FALSE WHERE \
-         indexrelid = 'late_invalid_idx'::REGCLASS; SELECT \
-         cubelet.schedule_maintenance('late_scheduled_idx', 0.9)",
+        r#"
+            UPDATE pg_catalog.pg_index
+            SET
+                indisvalid = FALSE
+            WHERE
+                indexrelid = 'late_invalid_idx'::REGCLASS;
+
+            SELECT cubelet.schedule_maintenance('late_scheduled_idx',
+                0.9)
+        "#,
     )
     .expect("an invalid index and a schedule");
     let schedule = |index: &str| {
@@ -669,8 +718,17 @@ fn a_round_rebuilds_a_scheduled_flat_index_only_into_lists() {
         outgrown_flat_index(table, false);
     }
     Spi::run(
-        "DELETE FROM wait_drained WHERE id > 5; ANALYZE wait_small; \
-         ANALYZE wait_drained; ANALYZE wait_grown",
+        r#"
+            DELETE FROM wait_drained
+            WHERE
+                id > 5;
+
+            ANALYZE wait_small;
+
+            ANALYZE wait_drained;
+
+            ANALYZE wait_grown
+        "#,
     )
     .expect("statistics of 19, 5 and 20 rows");
     for table in tables {
@@ -716,9 +774,16 @@ fn a_round_rebuilds_a_flat_index_built_under_zero() {
     install_am_opclasses();
     for table in ["zero_scheduled", "zero_found"] {
         Spi::run(&format_sql(
-            "CREATE TABLE %1$I (id BIGINT, embedding VECTOR(4)); \
-             CREATE INDEX %2$I ON %1$I USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = 0)",
+            r#"
+                CREATE TABLE %1$I (
+                    id BIGINT,
+                    embedding VECTOR(4)
+                );
+
+                CREATE INDEX %2$I ON %1$I
+                    USING cubelet (embedding vector_l2_ops) WITH
+                    (small_n_threshold = 0)
+            "#,
             &[&table, &format!("{table}_idx")],
         ))
         .expect("an empty index");
@@ -726,8 +791,11 @@ fn a_round_rebuilds_a_flat_index_built_under_zero() {
         insert_rows(table, 1, 20);
     }
     Spi::run(
-        "SELECT cubelet.schedule_maintenance('zero_scheduled_idx'); \
-         ANALYZE zero_found",
+        r#"
+            SELECT cubelet.schedule_maintenance('zero_scheduled_idx');
+
+            ANALYZE zero_found
+        "#,
     )
     .expect("a schedule, and statistics for the other");
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
@@ -747,8 +815,13 @@ fn a_round_spaces_the_rebuilds_of_an_index_of_dead_rows() {
     install_am_opclasses();
     outgrown_flat_index("dead", false);
     Spi::run(
-        "DELETE FROM dead; REINDEX INDEX dead_idx; SELECT \
-         cubelet.schedule_maintenance('dead_idx', 0.2)",
+        r#"
+            DELETE FROM dead;
+
+            REINDEX INDEX dead_idx;
+
+            SELECT cubelet.schedule_maintenance('dead_idx', 0.2)
+        "#,
     )
     .expect("an index of 20 dead rows, scheduled");
     assert!(index_meta("dead_idx").is_flat);
@@ -781,9 +854,16 @@ fn a_round_spaces_the_rebuilds_of_an_index_of_dead_rows() {
 fn a_round_asks_a_rebuilt_index_again() {
     install_am_opclasses();
     Spi::run(
-        "CREATE TABLE asked (id BIGINT, embedding VECTOR(4)); \
-         CREATE INDEX asked_idx ON asked USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 10)",
+        r#"
+            CREATE TABLE asked (
+                id BIGINT,
+                embedding VECTOR(4)
+            );
+
+            CREATE INDEX asked_idx ON asked
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 10)
+        "#,
     )
     .expect("an empty index");
     insert_rows("asked", 1, 20);
@@ -793,8 +873,11 @@ fn a_round_asks_a_rebuilt_index_again() {
     assert_eq!(crate::maintain::run_round(), 0, "lists");
 
     Spi::run(
-        "ALTER INDEX asked_idx SET (small_n_threshold = 30); \
-         REINDEX INDEX asked_idx",
+        r#"
+            ALTER INDEX asked_idx SET (small_n_threshold = 30);
+
+            REINDEX INDEX asked_idx
+        "#,
     )
     .expect("flat, in another file");
     assert!(index_meta("asked_idx").is_flat);
@@ -816,10 +899,21 @@ fn a_round_passes_over_an_index_it_cannot_schedule() {
     }
     outgrown_flat_index("pass_temp", true);
     Spi::run(
-        "ANALYZE pass_invalid; ANALYZE pass_unreadable; ANALYZE \
-         pass_plain; ANALYZE pass_temp; UPDATE pg_catalog.pg_index \
-         SET indisvalid = FALSE WHERE indexrelid = \
-         'pass_invalid_idx'::REGCLASS",
+        r#"
+            ANALYZE pass_invalid;
+
+            ANALYZE pass_unreadable;
+
+            ANALYZE pass_plain;
+
+            ANALYZE pass_temp;
+
+            UPDATE pg_catalog.pg_index
+            SET
+                indisvalid = FALSE
+            WHERE
+                indexrelid = 'pass_invalid_idx'::REGCLASS
+        "#,
     )
     .expect("row estimates and an invalid index");
     am_format_set("pass_unreadable_idx", 1);
@@ -855,12 +949,23 @@ fn a_round_schedules_only_an_unscheduled_flat_index() {
     build_index_with_drift("keep_lists", 34, 1_000, 300);
     outgrown_flat_index("keep_parked", false);
     Spi::run(
-        "ANALYZE keep_high; ANALYZE keep_lists; ANALYZE \
-         keep_parked; SELECT \
-         cubelet.schedule_maintenance('keep_high_idx', 0.9), \
-         cubelet.schedule_maintenance('keep_parked_idx'); UPDATE \
-         cubelet.index_maintenance SET queue_parked = TRUE WHERE \
-         index_relid = 'keep_parked_idx'::REGCLASS",
+        r#"
+            ANALYZE keep_high;
+
+            ANALYZE keep_lists;
+
+            ANALYZE keep_parked;
+
+            SELECT
+                cubelet.schedule_maintenance('keep_high_idx', 0.9),
+                cubelet.schedule_maintenance('keep_parked_idx');
+
+            UPDATE cubelet.index_maintenance
+            SET
+                queue_parked = TRUE
+            WHERE
+                index_relid = 'keep_parked_idx'::REGCLASS
+        "#,
     )
     .expect("row estimates and two schedules, one parked");
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
@@ -999,14 +1104,22 @@ fn due_round_skips_off_parked_and_gone_schedules() {
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
     Spi::run(
-        "UPDATE cubelet.index_maintenance SET queue_parked = TRUE \
-         WHERE index_relid = 'due_parked_idx'::REGCLASS",
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                queue_parked = TRUE
+            WHERE
+                index_relid = 'due_parked_idx'::REGCLASS
+        "#,
     )
     .expect("park");
     Spi::run("DROP INDEX due_gone_idx").expect("drop");
     assert!(crate::maintain::due_round().is_empty());
     let rows = Spi::get_one::<i64>(
-        "SELECT COUNT(*) FROM cubelet.index_maintenance",
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.index_maintenance
+        "#,
     )
     .expect("count the schedules")
     .unwrap();
@@ -1096,8 +1209,11 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
         .expect("enable auto_maintain");
 
     let max_attempts = Spi::get_one::<i32>(
-        "SELECT current_setting('cubelet.maintenance_max_attempts'\
-         )::INTEGER",
+        r#"
+            SELECT
+                current_setting('cubelet.maintenance_max_attempts')
+                ::INTEGER
+        "#,
     )
     .expect("read maintenance_max_attempts")
     .expect("maintenance_max_attempts is never NULL");
@@ -1284,8 +1400,13 @@ fn a_ccold_schedule_moves_only_to_its_own_replacement() {
                 &[&index, &old],
             ),
             format_sql(
-                "UPDATE pg_index SET indisvalid = FALSE WHERE \
-                 indexrelid = %L::REGCLASS",
+                r#"
+                    UPDATE pg_index
+                    SET
+                        indisvalid = FALSE
+                    WHERE
+                        indexrelid = %L::REGCLASS
+                "#,
                 &[&old],
             ),
             format_sql(
@@ -1309,8 +1430,12 @@ fn a_ccold_schedule_moves_only_to_its_own_replacement() {
     crate::maintain::due_round();
     let keyed = |index: &str| {
         Spi::get_one_with_args::<i64>(
-            "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE \
-             index_relid = $1::REGCLASS",
+            r#"
+                SELECT COUNT(*)
+                FROM cubelet.index_maintenance
+                WHERE
+                    index_relid = $1::REGCLASS
+            "#,
             &[index.into()],
         )
         .expect("count")

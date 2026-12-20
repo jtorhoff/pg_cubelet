@@ -14,8 +14,9 @@ fn am_format_stored(
     Spi::get_one_with_args::<i64>(
         r#"
             SELECT get_byte(p, $1)::BIGINT + (get_byte(p,
-                $1 + 1)::BIGINT << 8) + (get_byte(p, $1 + 2)::BIGINT
-                << 16) + (get_byte(p, $1 + 3)::BIGINT << 24)
+                $1 + 1)::BIGINT << 8) + (get_byte(p,
+                $1 + 2)::BIGINT << 16) + (get_byte(p,
+                $1 + 3)::BIGINT << 24)
             FROM get_raw_page($2, $3, 0) AS p
         "#,
         &[(at as i32).into(), index.into(), fork.into()],
@@ -215,7 +216,9 @@ fn am_format_another_format_is_refused_until_reindex() {
     let status_of = |index: &str| {
         Spi::get_two_with_args::<i64, f64>(
             r#"
-                SELECT inserted_since_build, drift_fraction
+                SELECT
+                    inserted_since_build,
+                    drift_fraction
                 FROM cubelet.maintenance_status()
                 WHERE
                     index_name LIKE '%' || $1
@@ -303,11 +306,22 @@ fn am_format_another_format_is_refused_until_reindex() {
         );
         refused(error_of(|| vacuum_pass(&index, &table, false)));
         for reader in [
-            "SELECT * FROM cubelet.index_drift($1::REGCLASS)",
-            "SELECT * FROM cubelet.index_calibration($1::REGCLASS)",
-            "SELECT * FROM \
-             cubelet.schedule_maintenance($1::REGCLASS)",
-            "SELECT * FROM cubelet._debug_list_pages($1::REGCLASS)",
+            r#"
+                SELECT *
+                FROM cubelet.index_drift($1::REGCLASS)
+            "#,
+            r#"
+                SELECT *
+                FROM cubelet.index_calibration($1::REGCLASS)
+            "#,
+            r#"
+                SELECT *
+                FROM cubelet.schedule_maintenance($1::REGCLASS)
+            "#,
+            r#"
+                SELECT *
+                FROM cubelet._debug_list_pages($1::REGCLASS)
+            "#,
         ] {
             refused(sql_error_with(reader, &[index.as_str().into()]));
         }
@@ -355,8 +369,12 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
     let literal = vector_literal(&vectors[7]);
     let error = sql_error_with(
         &format_sql(
-            "SELECT id FROM %I ORDER BY embedding <-> $1::VECTOR \
-             LIMIT 3",
+            r#"
+                SELECT id
+                FROM %I
+                ORDER BY embedding <-> $1::VECTOR
+                LIMIT 3
+            "#,
             &[&table],
         ),
         &[literal.as_str().into()],
@@ -373,8 +391,11 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
     refused(error);
     refused(sql_error_with(
         &format_sql(
-            "INSERT INTO %I (id, embedding) VALUES (9000, \
-             $1::VECTOR)",
+            r#"
+                INSERT INTO %I (id, embedding)
+                VALUES
+                    (9000, $1::VECTOR)
+            "#,
             &[&table],
         ),
         &[literal.as_str().into()],
@@ -433,7 +454,7 @@ fn am_format_vacuum_keeps_the_index_statistics() {
     let index = format!("{table}_idx");
     let pages = Spi::get_one_with_args::<i64>(
         "SELECT pg_relation_size($1::REGCLASS) / \
-         current_setting('block_size')::int",
+         current_setting('block_size')::INTEGER",
         &[index.as_str().into()],
     )
     .expect("size")
@@ -535,9 +556,8 @@ fn scan_cached_directory_rejects_oversized_n_entries() {
     let vectors = deterministic_clustered_vectors(81, n, dim, 5);
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 81)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10, seed = 81)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered pg_cubelet index");
@@ -616,9 +636,9 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
         (i % n_tenants).to_string()
     });
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 10, seed = 82)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 10, seed = \
+         82)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered clustered index");
@@ -704,9 +724,9 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
     let vectors = deterministic_clustered_vectors(84, n, dim, 5);
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 84, n_lists = 1)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10, seed = 84, \
+         n_lists = 1)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create single-list clustered pg_cubelet index");
@@ -776,8 +796,13 @@ fn one_list_filtered_index(
 ) -> pg_sys::Oid {
     install_am_opclasses();
     run_fmt(
-        "CREATE TABLE %I (id BIGINT PRIMARY KEY, tenant INT, \
-         embedding VECTOR(4))",
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                tenant INTEGER,
+                embedding VECTOR(4)
+            )
+        "#,
         &[&table],
     );
     let vectors = deterministic_clustered_vectors(85, 300, 4, 5);
@@ -785,9 +810,9 @@ fn one_list_filtered_index(
         (i % 3).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH \
-         (small_n_threshold = 10, seed = 85, n_lists = %L)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 10, seed = \
+         85, n_lists = %L)",
         &[&format!("{table}_idx"), &table, &n_lists],
     );
     run_sql("SET enable_seqscan = OFF");
@@ -821,23 +846,37 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
                   count — cyclic or corrupt chain";
 
     let scan = sql_error(&format_sql(
-        "SELECT id FROM %I ORDER BY embedding <-> \
-         '[0.1,0.2,0.3,0.4]' LIMIT 5",
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'
+            LIMIT 5
+        "#,
         &[&table],
     ));
     assert_sql_error(&scan, "XX002", &[cyclic]);
 
     run_sql("SET cubelet.force_scan_mode = 'l'");
     let mode_l = sql_error(&format_sql(
-        "SELECT id FROM %I WHERE tenant = 1 ORDER BY embedding <-> \
-         '[0.1,0.2,0.3,0.4]' LIMIT 5",
+        r#"
+            SELECT id
+            FROM %I
+            WHERE
+                tenant = 1
+            ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'
+            LIMIT 5
+        "#,
         &[&table],
     ));
     run_sql("SET cubelet.force_scan_mode = 'auto'");
     assert_sql_error(&mode_l, "XX002", &[cyclic]);
 
     let insert = sql_error(&format_sql(
-        "INSERT INTO %I VALUES (1000, 1, '[0.1,0.2,0.3,0.4]')",
+        r#"
+            INSERT INTO %I
+            VALUES
+                (1000, 1, '[0.1,0.2,0.3,0.4]')
+        "#,
         &[&table],
     ));
     assert_sql_error(&insert, "XX002", &[cyclic]);
@@ -851,8 +890,10 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
     assert_sql_error(&sweep, "XX002", &[cyclic]);
 
     let dump = sql_error_with(
-        "SELECT count(*) \
-         FROM cubelet._debug_list_pages($1::REGCLASS)",
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet._debug_list_pages($1::REGCLASS)
+        "#,
         &[format!("{table}_idx").into()],
     );
     assert_sql_error(&dump, "XX002", &["list 0 chain exceeds"]);
@@ -883,15 +924,21 @@ fn the_directory_walks_refuse_more_entries_than_n_lists() {
                 n_lists (2)";
 
     let scan = sql_error(&format_sql(
-        "SELECT id FROM %I ORDER BY embedding <-> \
-         '[0.1,0.2,0.3,0.4]' LIMIT 5",
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'
+            LIMIT 5
+        "#,
         &[&table],
     ));
     assert_sql_error(&scan, "XX002", &[over]);
 
     let dump = sql_error_with(
-        "SELECT count(*) \
-         FROM cubelet._debug_list_pages($1::REGCLASS)",
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet._debug_list_pages($1::REGCLASS)
+        "#,
         &[format!("{table}_idx").into()],
     );
     assert_sql_error(&dump, "XX002", &[over]);
@@ -934,9 +981,8 @@ fn am_build_and_insert_tolerate_inf_overflow_vectors() {
     // Clustered COSINE build: final assign runs nearest_centroid
     // over every row, the poison one included.
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_cosine_ops) WITH (small_n_threshold = \
-         10, seed = 23)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_cosine_ops) WITH (small_n_threshold = 10, seed = 23)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect(
@@ -1003,9 +1049,8 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
     let vectors = deterministic_clustered_vectors(85, n, dim, 5);
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 85)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10, seed = 85)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered pg_cubelet index");
@@ -1024,8 +1069,7 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
         r#"
             SELECT id
             FROM %I
-            ORDER BY embedding <->
-                '[1e20,0,0,0]'::VECTOR
+            ORDER BY embedding <-> '[1e20,0,0,0]'::VECTOR
             LIMIT 5
         "#,
         &[&table],
@@ -1108,9 +1152,8 @@ fn exact_scans_return_a_row_at_a_nan_distance_last() {
             (10, "tenant = 7", "l", 5),
         ] {
             Spi::run(&format_sql(
-                "CREATE INDEX %I ON %I USING cubelet \
-                 (embedding %I, tenant) WITH (small_n_threshold \
-                 = %L, seed = 91)",
+                "CREATE INDEX %I ON %I USING cubelet (embedding %I, \
+                 tenant) WITH (small_n_threshold = %L, seed = 91)",
                 &[&format!("{table}_idx"), &table, &ops, &small_n],
             ))
             .expect("create index");

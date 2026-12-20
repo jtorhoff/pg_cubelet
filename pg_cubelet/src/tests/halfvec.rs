@@ -7,14 +7,28 @@ fn on_path<T>(
     f: impl FnOnce() -> T,
 ) -> T {
     Spi::run(if exact {
-        "SET enable_seqscan = on; SET cubelet.am_enabled = off"
+        r#"
+            SET enable_seqscan = on;
+
+            SET cubelet.am_enabled = off
+        "#
     } else {
-        "SET enable_seqscan = off; SET cubelet.am_enabled = on"
+        r#"
+            SET enable_seqscan = off;
+
+            SET cubelet.am_enabled = on
+        "#
     })
     .expect("set the path");
     let out = f();
-    Spi::run("RESET enable_seqscan; RESET cubelet.am_enabled")
-        .expect("reset the path");
+    Spi::run(
+        r#"
+        RESET enable_seqscan;
+
+        RESET cubelet.am_enabled
+    "#,
+    )
+    .expect("reset the path");
 
     out
 }
@@ -170,7 +184,11 @@ fn a_halfvec_datum_reads_as_pgvector_casts_it() {
     Spi::connect(|client| {
         let row = client
             .select(
-                "SELECT $1::HALFVEC, $1::HALFVEC::VECTOR::REAL[]",
+                r#"
+                    SELECT
+                        $1::HALFVEC,
+                        $1::HALFVEC::VECTOR::REAL[]
+                "#,
                 None,
                 &[literal.into()],
             )
@@ -472,17 +490,27 @@ fn a_halfvec_index_takes_inserts_and_create_index_picks_its_opclass()
     )
     .expect("create_index");
     let def = Spi::get_one_with_args::<String>(
-        "SELECT indexdef FROM pg_indexes WHERE tablename = $1 AND \
-         indexdef LIKE '%cubelet%'",
+        r#"
+            SELECT indexdef
+            FROM pg_indexes
+            WHERE
+                tablename = $1
+                AND indexdef LIKE '%cubelet%'
+        "#,
         &[table.into()],
     )
     .expect("indexdef")
     .expect("an index");
     assert!(def.contains("halfvec_l2_ops"), "{def}");
     Spi::run(&format_sql(
-        "INSERT INTO %I (id, h, tenant) SELECT 100000, ('[' || \
-         array_to_string(array_fill(7, ARRAY[16]), ',') || \
-         ']')::HALFVEC, 1",
+        r#"
+            INSERT INTO %I (id, h, tenant)
+            SELECT
+                100000,
+                ('[' || array_to_string(array_fill(7, ARRAY[16]),
+                    ',') || ']')::HALFVEC,
+                1
+        "#,
         &[&table],
     ))
     .expect("insert");
@@ -573,11 +601,10 @@ fn a_halfvec_build_holds_fp16s_and_writes_a_vector_builds_pages() {
         // differ between builds.
         let digest = Spi::get_one_with_args::<String>(
             r#"
-                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
-                    $1, b::INTEGER), 25), '' ORDER BY b))
-                FROM GENERATE_SERIES(
-                    1, pg_relation_size($1::REGCLASS) / 8192 - 1
-                ) AS b
+                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page($1,
+                    b::INTEGER), 25), '' ORDER BY b))
+                FROM GENERATE_SERIES(1,
+                    pg_relation_size($1::REGCLASS) / 8192 - 1) AS b
             "#,
             &[index.as_str().into()],
         )
@@ -611,11 +638,11 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
     unit_table("halfvec_sample_src", dim, rows);
     run_fmt(
         r#"
-            CREATE TABLE halfvec_sample AS
-            SELECT embedding, embedding::HALFVEC(%L) AS h
-            FROM halfvec_sample_src;
+            CREATE TABLE halfvec_sample AS SELECT embedding,
+                embedding::HALFVEC(%L) AS h FROM halfvec_sample_src;
 
             SET cubelet.build_work_mem = '1MB';
+
             -- `emit_log_hook` sees only what passes it.
             SET log_min_messages = debug1;
         "#,
@@ -646,5 +673,11 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
             "{column} {opclass}, {want}: {reports:?}"
         );
     }
-    run_sql("RESET cubelet.build_work_mem; RESET log_min_messages");
+    run_sql(
+        r#"
+        RESET cubelet.build_work_mem;
+
+        RESET log_min_messages
+    "#,
+    );
 }

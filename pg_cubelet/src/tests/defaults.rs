@@ -635,8 +635,7 @@ fn create_index_shape(index: &str) -> (String, Option<String>) {
         r#"
                 SELECT
                     o.opcname::TEXT,
-                    pg_catalog.pg_get_indexdef(i.indexrelid, 2,
-                        TRUE)
+                    pg_catalog.pg_get_indexdef(i.indexrelid, 2, TRUE)
                 FROM
                     pg_catalog.pg_index AS i
                 JOIN
@@ -806,8 +805,12 @@ fn create_index_missing_column_hint_quotes_the_table() {
 fn am_mode_is_not_a_reloption() {
     install_am_opclasses();
     run_sql(
-        "CREATE TABLE am_no_mode (id BIGINT PRIMARY KEY, embedding \
-         VECTOR(4))",
+        r#"
+            CREATE TABLE am_no_mode (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(4)
+            )
+        "#,
     );
     let error = sql_error(
         "CREATE INDEX ON am_no_mode USING cubelet (embedding \

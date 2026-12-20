@@ -266,10 +266,10 @@ CREATE TABLE cubelet.index_maintenance (
     parked_reason text,
     attempts int NOT NULL DEFAULT 0,
     last_error text,
-    last_checked_at timestamptz,
-    last_maintained_at timestamptz,
+    last_checked_at timestamp with time zone,
+    last_maintained_at timestamp with time zone,
     last_drift_fraction double precision,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamp with time zone NOT NULL DEFAULT now()
 );
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;

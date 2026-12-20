@@ -11,8 +11,8 @@ fn public_objects_carry_a_comment() {
                         SELECT
                             'function' AS kind,
                             p.oid::REGPROCEDURE::TEXT AS name,
-                            obj_description(p.oid, 'pg_proc') AS
-                                comment
+                            obj_description(p.oid,
+                                'pg_proc') AS comment
                         FROM
                             pg_catalog.pg_proc AS p
                         JOIN

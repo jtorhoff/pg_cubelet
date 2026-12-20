@@ -73,9 +73,9 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
         format_sql("%L", &[&(i % n_tenants)])
     });
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 23)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 23)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
@@ -376,9 +376,9 @@ fn am_iterative_scan_rescan_starts_fresh() {
         }
     });
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 205)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 205)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
@@ -533,9 +533,9 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
     // first half of the lists whole and then the rest; at
     // the default pool of 300 the first half alone takes two.
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 206, rescore_multiplier = 10)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 206, rescore_multiplier = 10)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create text-filtered index");
@@ -669,9 +669,9 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
         format_sql("%L", &[&(i % n_tenants)])
     });
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 21)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 21)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
@@ -720,8 +720,8 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
         format_sql("%L", &[&(i % 10)])
     });
     Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create flat index");

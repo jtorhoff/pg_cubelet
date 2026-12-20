@@ -27,8 +27,8 @@ fn am_filtered_ddl_validation_errors() {
     // More than one filter column.
     expect_ddl_error(
         &format_sql(
-            "CREATE INDEX %I ON %I USING cubelet \
-             (embedding vector_l2_ops, tenant, region)",
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops, tenant, region)",
             &[&format!("{table}_i1"), &table],
         ),
         "at most one filter column",
@@ -36,8 +36,8 @@ fn am_filtered_ddl_validation_errors() {
     // Filter column first / vector column not first.
     expect_ddl_error(
         &format_sql(
-            "CREATE INDEX %I ON %I USING cubelet \
-             (tenant, embedding vector_l2_ops)",
+            "CREATE INDEX %I ON %I USING cubelet (tenant, embedding \
+             vector_l2_ops)",
             &[&format!("{table}_i2"), &table],
         ),
         "FIRST column must be the vector column",
@@ -45,8 +45,8 @@ fn am_filtered_ddl_validation_errors() {
     // Expression instead of a plain filter column.
     expect_ddl_error(
         &format_sql(
-            "CREATE INDEX %I ON %I USING cubelet \
-             (embedding vector_l2_ops, (tenant + 1))",
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops, (tenant + 1))",
             &[&format!("{table}_i3"), &table],
         ),
         "not an expression",
@@ -58,8 +58,8 @@ fn am_filtered_ddl_validation_errors() {
     // binary-coercible/custom-opclass cases).
     expect_ddl_error(
         &format_sql(
-            "CREATE INDEX %I ON %I USING cubelet \
-             (embedding vector_l2_ops, flag)",
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops, flag)",
             &[&format!("{table}_i4"), &table],
         ),
         "no default operator class",
@@ -115,7 +115,7 @@ fn the_filter_check_reads_the_column_collation() {
     )
     .expect("create table");
     let relid =
-        Spi::get_one::<pg_sys::Oid>("SELECT 'coll_t'::regclass::oid")
+        Spi::get_one::<pg_sys::Oid>("SELECT 'coll_t'::REGCLASS::OID")
             .expect("oid")
             .expect("an oid");
     let collation =
@@ -147,13 +147,13 @@ fn am_metapage_tag_is_4_filtered_or_not() {
     });
 
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
         &[&format!("{table}_plain"), &table],
     );
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant)",
         &[&format!("{table}_filt"), &table],
     );
 
@@ -163,8 +163,9 @@ fn am_metapage_tag_is_4_filtered_or_not() {
         Spi::get_one_with_args::<i64>(
             r#"
                 SELECT get_byte(p, 24)::BIGINT + (get_byte(p,
-                    25)::BIGINT << 8) + (get_byte(p, 26)::BIGINT
-                    << 16) + (get_byte(p, 27)::BIGINT << 24)
+                    25)::BIGINT << 8) + (get_byte(p,
+                    26)::BIGINT << 16) + (get_byte(p,
+                    27)::BIGINT << 24)
                 FROM get_raw_page($1, 'main', 0) AS p
             "#,
             &[index.into()],
@@ -207,9 +208,9 @@ fn am_filtered_mode_l_is_exact_at_low_selectivity() {
         (i % n_tenants).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 21)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 21)",
         &[&format!("{table}_idx"), &table],
     );
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -300,9 +301,9 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
         ((i % n_clusters) % n_tenants).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 33)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 33)",
         &[&format!("{table}_idx"), &table],
     );
 
@@ -383,9 +384,9 @@ fn am_filtered_scan_fraction_ramp_improves_recall() {
         (i % n_tenants).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 101, n_lists = %L)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 101, n_lists = %L)",
         &[&format!("{table}_idx"), &table, &n_lists],
     );
 
@@ -502,9 +503,9 @@ fn am_filtered_mode_boundary_and_force_override() {
         (i % n_tenants).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 44)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 44)",
         &[&format!("{table}_idx"), &table],
     );
 
@@ -593,9 +594,9 @@ fn am_filtered_text_filter_matches_exactly_with_recheck() {
         format!("'tenant-{}'", i % n_tenants)
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 55)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 55)",
         &[&format!("{table}_idx"), &table],
     );
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -693,9 +694,9 @@ fn am_filtered_null_filter_values() {
         }
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 66)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 66)",
         &[&format!("{table}_idx"), &table],
     );
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -765,8 +766,8 @@ fn am_filtered_flat_bootstrap_is_exact() {
         }
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant)",
         &[&format!("{table}_idx"), &table],
     );
 
@@ -821,9 +822,9 @@ fn am_filtered_vacuum_sweep_preserves_filter_values() {
         (i % n_tenants).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 88)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 88)",
         &[&format!("{table}_idx"), &table],
     );
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -951,9 +952,9 @@ fn am_filtered_keys_only_query_never_uses_the_pg_cubelet_index() {
         &[&table],
     );
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 99)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 99)",
         &[&format!("{table}_idx"), &table],
     );
 

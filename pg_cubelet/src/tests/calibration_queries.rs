@@ -3,7 +3,12 @@
 
 fn table_owner(relid: pg_sys::Oid) -> pg_sys::Oid {
     Spi::get_one_with_args::<pg_sys::Oid>(
-        "SELECT relowner FROM pg_catalog.pg_class WHERE oid = $1",
+        r#"
+            SELECT relowner
+            FROM pg_catalog.pg_class
+            WHERE
+                oid = $1
+        "#,
         &[relid.into()],
     )
     .expect("relowner")
@@ -283,9 +288,8 @@ fn native_calib_queries_name_forms_and_the_default_column() {
     }
     Spi::run(
         "CREATE INDEX calq_forms_bare ON calq_forms USING cubelet \
-         (embedding vector_l2_ops) WITH (seed = 7, \
-         small_n_threshold = 100, calibration_queries = \
-         public.calq_forms_q)",
+         (embedding vector_l2_ops) WITH (seed = 7, small_n_threshold \
+         = 100, calibration_queries = public.calq_forms_q)",
     )
     .expect("an unquoted name is accepted");
     assert_eq!(calib_of("calq_forms_bare"), want);
@@ -340,8 +344,11 @@ fn native_calib_queries_name_forms_and_the_default_column() {
     Spi::run_with_args(
         r#"
             INSERT INTO calq_two (a, b, c)
-            SELECT x::VECTOR, x::VECTOR, y::VECTOR
-            FROM UNNEST($1::TEXT[], $2::TEXT[]) AS u (x, y)
+            SELECT
+                x::VECTOR,
+                x::VECTOR,
+                y::VECTOR
+            FROM UNNEST($1::TEXT[], $2::TEXT[]) AS u(x, y)
         "#,
         &[full.into(), short.into()],
     )
@@ -586,8 +593,7 @@ fn native_calib_queries_are_refused_at_create_index_with_a_plain_message()
     Spi::run(
         r#"
             INSERT INTO calq_err_fresh
-            SELECT pg_catalog.array_fill(i::REAL,
-                ARRAY[16])::VECTOR
+            SELECT pg_catalog.array_fill(i::REAL, ARRAY[16])::VECTOR
             FROM GENERATE_SERIES(1, 100001) AS i
         "#,
     )
@@ -622,8 +628,7 @@ fn native_calib_queries_are_refused_at_create_index_with_a_plain_message()
     Spi::run(
         r#"
             INSERT INTO calq_err_stale
-            SELECT pg_catalog.array_fill(i::REAL,
-                ARRAY[16])::VECTOR
+            SELECT pg_catalog.array_fill(i::REAL, ARRAY[16])::VECTOR
             FROM GENERATE_SERIES(1, 10) AS i
         "#,
     )
@@ -632,8 +637,7 @@ fn native_calib_queries_are_refused_at_create_index_with_a_plain_message()
     Spi::run(
         r#"
             INSERT INTO calq_err_stale
-            SELECT pg_catalog.array_fill(i::REAL,
-                ARRAY[16])::VECTOR
+            SELECT pg_catalog.array_fill(i::REAL, ARRAY[16])::VECTOR
             FROM GENERATE_SERIES(11, 100001) AS i
         "#,
     )
@@ -820,8 +824,7 @@ fn native_calib_queries_a_rebuild_falls_back_to_rows_with_a_warning()
     Spi::run(
         r#"
             CREATE VIEW calq_fb_view AS
-            SELECT calq_fb_boom(embedding)::VECTOR(16) AS
-                embedding
+            SELECT calq_fb_boom(embedding)::VECTOR(16) AS embedding
             FROM calq_fb_q
         "#,
     )
@@ -1008,9 +1011,9 @@ fn native_calib_queries_source_columns_alter_index_and_flat_or_tiny_tables()
 
     let (_, notices) = capture_notices(|| {
         let sql = "CREATE INDEX calq_alt_flat ON calq_alt USING \
-                   cubelet (embedding vector_l2_ops) WITH (seed = \
-                   7, small_n_threshold = 2000, \
-                   calibration_queries = 'public.calq_alt_q')";
+                   cubelet (embedding vector_l2_ops) WITH (seed = 7, \
+                   small_n_threshold = 2000, calibration_queries = \
+                   'public.calq_alt_q')";
         Spi::run(sql).expect("a flat index");
     });
     assert!(
@@ -1397,13 +1400,23 @@ fn native_calib_queries_a_type_called_vector_is_not_the_vector_type()
 #[pg_test]
 fn native_calib_queries_a_malformed_query_is_found_by_its_hint() {
     calq_tables("calq_bad", 16, 1_000, 60, 0xC7);
-    Spi::run("CREATE TABLE calq_bad_v (embedding VECTOR)")
-        .expect("table");
+    Spi::run(
+        r#"
+        CREATE TABLE calq_bad_v (
+            embedding VECTOR
+        )
+    "#,
+    )
+    .expect("table");
     run_sql(
-        "INSERT INTO calq_bad_v SELECT embedding FROM calq_bad_q",
+        r#"
+            INSERT INTO calq_bad_v
+            SELECT embedding
+            FROM calq_bad_q
+        "#,
     );
     let vector = Spi::get_one::<pg_sys::Oid>(
-        "SELECT 'vector'::pg_catalog.regtype::pg_catalog.oid",
+        "SELECT 'vector'::PG_CATALOG.REGTYPE::PG_CATALOG.OID",
     )
     .expect("vector oid")
     .expect("pgvector");
@@ -1417,7 +1430,11 @@ fn native_calib_queries_a_malformed_query_is_found_by_its_hint() {
         pg_sys::Datum::from(v)
     };
     Spi::run_with_args(
-        "INSERT INTO calq_bad_v VALUES ($1)",
+        r#"
+            INSERT INTO calq_bad_v
+            VALUES
+                ($1)
+        "#,
         // SAFETY: a varlena datum of the type named.
         &[unsafe { pgrx::datum::DatumWithOid::new(datum, vector) }],
     )

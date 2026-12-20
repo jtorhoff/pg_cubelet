@@ -23,8 +23,8 @@ fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
     );
     insert_random_vectors(table, 50_000, 16);
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 1000, \
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 1000, \
          rescore_multiplier = 2)",
         &[&format!("{table}_idx"), &table],
     );
@@ -86,8 +86,8 @@ fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
     insert_random_vectors(table, 500, 16);
     // Default small_n_threshold (1_000) -> 500 rows build FLAT.
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
         &[&format!("{table}_idx"), &table],
     );
     run_fmt("ANALYZE %I", &[&table]);
@@ -140,8 +140,8 @@ fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
         String::new()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
         &[&format!("{table}_idx"), &table],
     );
     run_fmt("ANALYZE %I", &[&table]);
@@ -202,7 +202,13 @@ fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
     );
 
     run_fmt(
-        "UPDATE %I SET embedding = NULL WHERE id > 100",
+        r#"
+            UPDATE %I
+            SET
+                embedding = NULL
+            WHERE
+                id > 100
+        "#,
         &[&table],
     );
     run_fmt("ANALYZE %I", &[&table]);
@@ -261,9 +267,9 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
         (i % n_tenants).to_string()
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 311)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 311)",
         &[&format!("{table}_idx"), &table],
     );
     run_fmt("ANALYZE %I", &[&table]);
@@ -348,9 +354,9 @@ fn am_costestimate_prices_a_constant_key_by_its_selectivity() {
         }
     });
     run_fmt(
-        "CREATE INDEX %I ON %I USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 1000, rescore_multiplier = 2, seed = 57)",
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 1000, \
+         rescore_multiplier = 2, seed = 57)",
         &[&format!("{table}_idx"), &table],
     );
     run_fmt("ANALYZE %I", &[&table]);

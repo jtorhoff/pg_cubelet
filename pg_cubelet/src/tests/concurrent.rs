@@ -43,7 +43,10 @@ fn dblink_i64(
     sql: &str,
 ) -> i64 {
     Spi::get_one_with_args::<i64>(
-        "SELECT v FROM dblink($1, $2) AS t(v BIGINT)",
+        r#"
+            SELECT v
+            FROM dblink($1, $2) AS t(v BIGINT)
+        "#,
         &[conninfo.into(), sql.into()],
     )
     .unwrap_or_else(|e| panic!("dblink query {sql:?}: {e}"))
@@ -61,8 +64,8 @@ fn concurrent_table(
         &format_sql(
             "CREATE TABLE %I AS SELECT g::BIGINT AS id, (SELECT \
              array_agg(sin(g * 0.37 + i * 1.3)::REAL) FROM \
-             generate_series(1, 16) i)::VECTOR(16) AS embedding \
-             FROM generate_series(1, %L::INT) g",
+             generate_series(1, 16) i)::VECTOR(16) AS embedding FROM \
+             generate_series(1, %L::INT) g",
             &[&table, &rows],
         ),
     );
@@ -107,9 +110,16 @@ fn insert_batch_sql(
     let from = rows + 1 + batch * 50;
 
     format_sql(
-        "INSERT INTO %I SELECT g, (SELECT array_agg(cos(g * 0.11 + \
-         i)::REAL) FROM generate_series(1, 16) i)::VECTOR(16) FROM \
-         generate_series(%L::INT, %L::INT) g",
+        r#"
+            INSERT INTO %I
+            SELECT
+                g,
+                (
+                SELECT ARRAY_AGG(cos(g * 0.11 + i)::REAL)
+                FROM GENERATE_SERIES(1, 16) AS i
+            )::VECTOR(16)
+            FROM GENERATE_SERIES(%L::INTEGER, %L::INTEGER) AS g
+        "#,
         &[&table, &from, &(from + 49)],
     )
 }
@@ -127,8 +137,11 @@ fn build_under_writes(
     build: &str,
 ) {
     Spi::run_with_args(
-        "SELECT dblink_connect('cic', $1), \
-         dblink_connect('hold', $1)",
+        r#"
+            SELECT
+                dblink_connect('cic', $1),
+                dblink_connect('hold', $1)
+        "#,
         &[conninfo.into()],
     )
     .expect("connect the builder and the holder");
@@ -182,10 +195,17 @@ fn build_under_writes(
     Spi::run("SELECT dblink_exec('hold', 'COMMIT')")
         .expect("commit the held insert");
     let result = Spi::get_one::<String>(
-        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT)",
+        r#"
+            SELECT r
+            FROM dblink_get_result('cic') AS t(r TEXT)
+        "#,
     );
     Spi::run(
-        "SELECT dblink_disconnect('cic'), dblink_disconnect('hold')",
+        r#"
+            SELECT
+                dblink_disconnect('cic'),
+                dblink_disconnect('hold')
+        "#,
     )
     .expect("disconnect");
     result.unwrap_or_else(|e| panic!("{build}: {e}"));
@@ -212,7 +232,10 @@ fn assert_lists_every_row(
         "{index} is valid"
     );
     let listed = format_sql(
-        "SELECT unnest(tids) AS t FROM cubelet._debug_list_pages(%L)",
+        r#"
+            SELECT UNNEST(tids) AS t
+            FROM cubelet._debug_list_pages(%L)
+        "#,
         &[&index],
     );
     assert_eq!(
@@ -253,8 +276,10 @@ fn assert_drift_within_writes(
     let drift = dblink_i64(
         conninfo,
         &format_sql(
-            "SELECT inserted_since_build FROM \
-             cubelet.index_drift(%L)",
+            r#"
+                SELECT inserted_since_build
+                FROM cubelet.index_drift(%L)
+            "#,
             &[&index],
         ),
     );
@@ -277,9 +302,19 @@ fn assert_finds_rows(
         let found = dblink_i64(
             conninfo,
             &format_sql(
-                "SET enable_seqscan = off; SELECT id FROM %1$I ORDER \
-                 BY embedding <-> (SELECT embedding FROM %1$I WHERE \
-                 id = %2$L) LIMIT 1",
+                r#"
+                    SET enable_seqscan = off;
+
+                    SELECT id
+                    FROM %1$I
+                    ORDER BY embedding <-> (
+                                      SELECT embedding
+                                      FROM %1$I
+                                      WHERE
+                                          id = %2$L
+                                  )
+                    LIMIT 1
+                "#,
                 &[&table, id],
             ),
         );
@@ -487,7 +522,14 @@ fn the_vacuum_hint_names_the_commit_only_in_a_block() {
     .expect("connect");
     dblink_exec("old", "BEGIN ISOLATION LEVEL REPEATABLE READ");
     dblink_i64("old", "SELECT 1");
-    dblink_exec(&conninfo, "DELETE FROM cic_dead WHERE id > 400");
+    dblink_exec(
+        &conninfo,
+        r#"
+        DELETE FROM cic_dead
+        WHERE
+            id > 400
+    "#,
+    );
     let create = "CREATE INDEX cic_dead_idx ON cic_dead USING \
                   cubelet (embedding vector_l2_ops) WITH \
                   (small_n_threshold = 100)";
@@ -564,8 +606,13 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
             dblink_i64(
                 &conninfo,
                 &format_sql(
-                    "SELECT count(*) FROM pg_index WHERE indrelid = \
-                     'cic_torn'::regclass AND indisvalid = %L",
+                    r#"
+                        SELECT COUNT(*)
+                        FROM pg_index
+                        WHERE
+                            indrelid = 'cic_torn'::REGCLASS
+                            AND indisvalid = %L
+                    "#,
                     &[&valid],
                 ),
             )
@@ -661,17 +708,27 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
 fn a_repack_copys_hints_name_the_index() {
     install_am_opclasses();
     run_sql(
-        "CREATE SCHEMA \"Re Pack\"; SET search_path = \"Re Pack\", \
-         public",
+        r#"
+            CREATE SCHEMA "Re Pack";
+
+            SET search_path = "Re Pack", public
+        "#,
     );
     unit_table("repacked", 16, 1_000);
     // The first one's name begins the second's, as default names do.
     run_sql(
-        "INSERT INTO repacked SELECT 5000, array_fill(1e-9::REAL, \
-         ARRAY[16])::VECTOR(16); CREATE INDEX repacked_idx ON \
-         repacked USING cubelet (embedding vector_cosine_ops); \
-         CREATE INDEX repacked_idx1 ON repacked USING cubelet \
-         (embedding vector_cosine_ops)",
+        r#"
+            INSERT INTO repacked
+            SELECT
+                5000,
+                array_fill(1e-9::REAL, ARRAY[16])::VECTOR(16);
+
+            CREATE INDEX repacked_idx ON repacked
+                USING cubelet (embedding vector_cosine_ops);
+
+            CREATE INDEX repacked_idx1 ON repacked
+                USING cubelet (embedding vector_cosine_ops)
+        "#,
     );
     let oid = Spi::get_one::<pg_sys::Oid>(
         "SELECT 'repacked'::REGCLASS::OID",
@@ -682,8 +739,11 @@ fn a_repack_copys_hints_name_the_index() {
     let transient = format!("pg_temp_{oid}");
     let copy_table = |table: &str| {
         run_fmt(
-            "CREATE TABLE %1$I AS TABLE repacked; ALTER TABLE %1$I \
-             ADD PRIMARY KEY (id)",
+            r#"
+                CREATE TABLE %1$I AS TABLE repacked;
+
+                ALTER TABLE %1$I ADD PRIMARY KEY (id)
+            "#,
             &[&table],
         )
     };
@@ -816,10 +876,15 @@ fn a_concurrent_reindex_carries_the_schedule() {
         dblink_exec(
             &conninfo,
             &format_sql(
-                "CREATE INDEX %1$I ON cic_sched USING cubelet \
-                 (embedding %2$I) WITH (small_n_threshold = 100); DO \
-                 $d$ BEGIN PERFORM \
-                 cubelet.schedule_maintenance(%1$L, 0.3); END $d$",
+                r#"
+                    CREATE INDEX %1$I ON cic_sched
+                        USING cubelet (embedding %2$I) WITH
+                        (small_n_threshold = 100);
+
+                    DO $d$ BEGIN PERFORM
+                        cubelet.schedule_maintenance(%1$L,
+                        0.3); END $d$
+                "#,
                 &[&index, &opclass],
             ),
         );
@@ -828,9 +893,13 @@ fn a_concurrent_reindex_carries_the_schedule() {
         dblink_i64(
             &conninfo,
             &format_sql(
-                "SELECT count(*) FROM cubelet.index_maintenance \
-                 WHERE index_relid = %L::REGCLASS AND \
-                 drift_threshold = 0.3",
+                r#"
+                    SELECT COUNT(*)
+                    FROM cubelet.index_maintenance
+                    WHERE
+                        index_relid = %L::REGCLASS
+                        AND drift_threshold = 0.3
+                "#,
                 &[&index],
             ),
         )
@@ -838,7 +907,10 @@ fn a_concurrent_reindex_carries_the_schedule() {
     let rows = || {
         dblink_i64(
             &conninfo,
-            "SELECT count(*) FROM cubelet.index_maintenance",
+            r#"
+                SELECT COUNT(*)
+                FROM cubelet.index_maintenance
+            "#,
         )
     };
 
@@ -920,18 +992,31 @@ fn a_flat_index_lists_and_sweeps_its_rows() {
             format!("flat_{}", &opclass[7..opclass.len() - 4]);
         let index = format!("{table}_idx");
         Spi::run(&format_sql(
-            "CREATE TABLE %1$I (id BIGINT, embedding VECTOR(8)); \
-             CREATE INDEX %2$I ON %1$I USING cubelet (embedding \
-             %3$I)",
+            r#"
+                CREATE TABLE %1$I (
+                    id BIGINT,
+                    embedding VECTOR(8)
+                );
+
+                CREATE INDEX %2$I ON %1$I
+                    USING cubelet (embedding %3$I)
+            "#,
             &[&table, &index, &opclass],
         ))
         .expect("an empty flat index");
         let meta = index_meta(&index);
         assert!(meta.is_flat && meta.n_lists == 1, "{opclass}");
         Spi::run(&format_sql(
-            "INSERT INTO %I SELECT g, (SELECT array_agg(sin(g + \
-             i)::REAL) FROM generate_series(1, 8) i)::VECTOR(8) FROM \
-             generate_series(1, 5) g",
+            r#"
+                INSERT INTO %I
+                SELECT
+                    g,
+                    (
+                    SELECT ARRAY_AGG(sin(g + i)::REAL)
+                    FROM GENERATE_SERIES(1, 8) AS i
+                )::VECTOR(8)
+                FROM GENERATE_SERIES(1, 5) AS g
+            "#,
             &[&table],
         ))
         .expect("insert");
@@ -983,15 +1068,27 @@ fn a_flat_index_lists_and_sweeps_its_rows() {
 fn a_growing_flat_index_warns_to_reindex() {
     install_am_opclasses();
     Spi::run(
-        "CREATE TABLE flat_grow (id BIGINT, embedding VECTOR(8)); \
-         CREATE INDEX flat_grow_idx ON flat_grow USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10)",
+        r#"
+            CREATE TABLE flat_grow (
+                id BIGINT,
+                embedding VECTOR(8)
+            );
+
+            CREATE INDEX flat_grow_idx ON flat_grow
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 10)
+        "#,
     )
     .expect("an empty flat index");
     let (_, warnings) = capture_level(pg_sys::WARNING, || {
         Spi::run(
-            "INSERT INTO flat_grow SELECT g, array_fill(g::REAL, \
-             ARRAY[8])::VECTOR(8) FROM generate_series(1, 45) g",
+            r#"
+                INSERT INTO flat_grow
+                SELECT
+                    g,
+                    array_fill(g::REAL, ARRAY[8])::VECTOR(8)
+                FROM GENERATE_SERIES(1, 45) AS g
+            "#,
         )
         .expect("insert");
     });
@@ -1013,18 +1110,34 @@ fn a_growing_flat_index_warns_to_reindex() {
 fn a_flat_index_built_from_rows_warns_by_their_sum() {
     install_am_opclasses();
     Spi::run(
-        "CREATE TABLE flat_sum (id BIGINT, embedding VECTOR(8)); \
-         INSERT INTO flat_sum SELECT g, array_fill(g::REAL, \
-         ARRAY[8])::VECTOR(8) FROM generate_series(1, 3) g; CREATE \
-         INDEX flat_sum_idx ON flat_sum USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 4)",
+        r#"
+            CREATE TABLE flat_sum (
+                id BIGINT,
+                embedding VECTOR(8)
+            );
+
+            INSERT INTO flat_sum
+            SELECT
+                g,
+                array_fill(g::REAL, ARRAY[8])::VECTOR(8)
+            FROM GENERATE_SERIES(1, 3) AS g;
+
+            CREATE INDEX flat_sum_idx ON flat_sum
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 4)
+        "#,
     )
     .expect("a flat index of 3 rows");
     let warnings_of = |from: i32, to: i32| {
         let (_, warnings) = capture_level(pg_sys::WARNING, || {
             Spi::run_with_args(
-                "INSERT INTO flat_sum SELECT g, array_fill(g::REAL, \
-                 ARRAY[8])::VECTOR(8) FROM generate_series($1, $2) g",
+                r#"
+                    INSERT INTO flat_sum
+                    SELECT
+                        g,
+                        array_fill(g::REAL, ARRAY[8])::VECTOR(8)
+                    FROM GENERATE_SERIES($1, $2) AS g
+                "#,
                 &[from.into(), to.into()],
             )
             .expect("insert");
@@ -1063,11 +1176,21 @@ fn a_flat_index_built_from_rows_warns_by_their_sum() {
 fn a_listless_flat_index_counts_its_inserts() {
     install_am_opclasses();
     Spi::run(
-        "CREATE TABLE flat_reset (id BIGINT, embedding VECTOR(8)); \
-         INSERT INTO flat_reset SELECT g, array_fill(g::REAL, \
-         ARRAY[8])::VECTOR(8) FROM generate_series(1, 3) g; CREATE \
-         INDEX flat_reset_idx ON flat_reset USING cubelet (embedding \
-         vector_l2_ops)",
+        r#"
+            CREATE TABLE flat_reset (
+                id BIGINT,
+                embedding VECTOR(8)
+            );
+
+            INSERT INTO flat_reset
+            SELECT
+                g,
+                array_fill(g::REAL, ARRAY[8])::VECTOR(8)
+            FROM GENERATE_SERIES(1, 3) AS g;
+
+            CREATE INDEX flat_reset_idx ON flat_reset
+                USING cubelet (embedding vector_l2_ops)
+        "#,
     )
     .expect("a flat index");
     {
@@ -1078,8 +1201,11 @@ fn a_listless_flat_index_counts_its_inserts() {
         );
     }
     Spi::run(
-        "INSERT INTO flat_reset VALUES (4, array_fill(4::REAL, \
-         ARRAY[8])::VECTOR(8))",
+        r#"
+            INSERT INTO flat_reset
+            VALUES
+                (4, array_fill(4::REAL, ARRAY[8])::VECTOR(8))
+        "#,
     )
     .expect("insert into the listless image");
     assert_eq!(
@@ -1103,12 +1229,25 @@ fn a_listless_flat_index_counts_its_inserts() {
     assert_eq!(sweep.dead, 0);
 
     Spi::run(
-        "CREATE TABLE ivf_nolists (id BIGINT, embedding VECTOR(8)); \
-         INSERT INTO ivf_nolists SELECT g, (SELECT \
-         array_agg(sin(g + i)::REAL) FROM generate_series(1, 8) \
-         i)::VECTOR(8) FROM generate_series(1, 300) g; CREATE INDEX \
-         ivf_nolists_idx ON ivf_nolists USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100)",
+        r#"
+            CREATE TABLE ivf_nolists (
+                id BIGINT,
+                embedding VECTOR(8)
+            );
+
+            INSERT INTO ivf_nolists
+            SELECT
+                g,
+                (
+                SELECT ARRAY_AGG(sin(g + i)::REAL)
+                FROM GENERATE_SERIES(1, 8) AS i
+            )::VECTOR(8)
+            FROM GENERATE_SERIES(1, 300) AS g;
+
+            CREATE INDEX ivf_nolists_idx ON ivf_nolists
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100)
+        "#,
     )
     .expect("a clustered index");
     let n_lists = {
@@ -1121,8 +1260,11 @@ fn a_listless_flat_index_counts_its_inserts() {
         n
     };
     let error = sql_error(
-        "INSERT INTO ivf_nolists VALUES (301, array_fill(1::REAL, \
-         ARRAY[8])::VECTOR(8))",
+        r#"
+            INSERT INTO ivf_nolists
+            VALUES
+                (301, array_fill(1::REAL, ARRAY[8])::VECTOR(8))
+        "#,
     );
     assert!(
         error.message.contains("n_lists 0 for a clustered index"),
@@ -1146,8 +1288,11 @@ fn a_listless_flat_index_counts_its_inserts() {
         }
     }
     let error = sql_error(
-        "INSERT INTO ivf_nolists VALUES (302, array_fill(1::REAL, \
-         ARRAY[8])::VECTOR(8))",
+        r#"
+            INSERT INTO ivf_nolists
+            VALUES
+                (302, array_fill(1::REAL, ARRAY[8])::VECTOR(8))
+        "#,
     );
     assert!(
         error.message.contains("no list has a head page"),
@@ -1157,12 +1302,24 @@ fn a_listless_flat_index_counts_its_inserts() {
 
     // A flat index has one list.
     Spi::run(
-        "CREATE TABLE flat_lists (id BIGINT, embedding VECTOR(8)); \
-         INSERT INTO flat_lists SELECT g, (SELECT \
-         array_agg(cos(g + i)::REAL) FROM generate_series(1, 8) \
-         i)::VECTOR(8) FROM generate_series(1, 50) g; CREATE INDEX \
-         flat_lists_idx ON flat_lists USING cubelet (embedding \
-         vector_l2_ops)",
+        r#"
+            CREATE TABLE flat_lists (
+                id BIGINT,
+                embedding VECTOR(8)
+            );
+
+            INSERT INTO flat_lists
+            SELECT
+                g,
+                (
+                SELECT ARRAY_AGG(cos(g + i)::REAL)
+                FROM GENERATE_SERIES(1, 8) AS i
+            )::VECTOR(8)
+            FROM GENERATE_SERIES(1, 50) AS g;
+
+            CREATE INDEX flat_lists_idx ON flat_lists
+                USING cubelet (embedding vector_l2_ops)
+        "#,
     )
     .expect("a flat index");
     {
@@ -1173,8 +1330,11 @@ fn a_listless_flat_index_counts_its_inserts() {
         );
     }
     let error = sql_error(
-        "INSERT INTO flat_lists VALUES (51, array_fill(1::REAL, \
-         ARRAY[8])::VECTOR(8))",
+        r#"
+            INSERT INTO flat_lists
+            VALUES
+                (51, array_fill(1::REAL, ARRAY[8])::VECTOR(8))
+        "#,
     );
     assert!(
         error.message.contains("n_lists 2 for a flat index"),
@@ -1248,9 +1408,14 @@ fn drop_scratch(db: &str) {
 fn rebuilt_schedule(conninfo: &str) -> i64 {
     dblink_i64(
         conninfo,
-        "SELECT count(*) FROM cubelet.index_maintenance WHERE \
-         index_relid = 'ric_idx'::REGCLASS AND attempts = 0 AND \
-         last_maintained_at IS NOT NULL",
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.index_maintenance
+            WHERE
+                index_relid = 'ric_idx'::REGCLASS
+                AND attempts = 0
+                AND last_maintained_at IS NOT NULL
+        "#,
     )
 }
 
@@ -1259,7 +1424,12 @@ fn start_round(
     db: &str
 ) -> (pgrx::bgworkers::DynamicBackgroundWorker, i32) {
     let dboid = Spi::get_one_with_args::<pg_sys::Oid>(
-        "SELECT oid FROM pg_database WHERE datname = $1",
+        r#"
+            SELECT oid
+            FROM pg_database
+            WHERE
+                datname = $1
+        "#,
         &[db.into()],
     )
     .expect("the database oid")
@@ -1349,8 +1519,10 @@ fn the_worker_rebuilds_an_outgrown_flat_index_concurrently() {
     let lists = || {
         dblink_i64(
             &conninfo,
-            "SELECT COUNT(nprobe) FROM \
-             cubelet.index_calibration('grown_idx')",
+            r#"
+                SELECT COUNT(nprobe)
+                FROM cubelet.index_calibration('grown_idx')
+            "#,
         )
     };
     let before = oid();
@@ -1418,7 +1590,10 @@ fn the_worker_passes_over_a_locked_outgrown_flat_index() {
     let scheduled = || {
         dblink_i64(
             &conninfo,
-            "SELECT count(*) FROM cubelet.index_maintenance",
+            r#"
+                SELECT COUNT(*)
+                FROM cubelet.index_maintenance
+            "#,
         )
     };
     // Counts a row once the backend, its `%L`, is gone: a round
@@ -1438,8 +1613,11 @@ fn the_worker_passes_over_a_locked_outgrown_flat_index() {
     assert_eq!(scheduled(), 1, "only the free one");
 
     Spi::run(
-        "SELECT dblink_exec('ric_hold', 'ROLLBACK'), \
-         dblink_disconnect('ric_hold')",
+        r#"
+            SELECT
+                dblink_exec('ric_hold', 'ROLLBACK'),
+                dblink_disconnect('ric_hold')
+        "#,
     )
     .expect("release the holder");
     let (worker, pid) = start_round(db);
@@ -1472,11 +1650,17 @@ fn the_worker_rebuilds_no_flat_index_it_found_locked() {
     dblink_exec(
         &conninfo,
         &format_sql(
-            "ANALYZE kept; DO $d$ BEGIN PERFORM \
-             cubelet.schedule_maintenance('kept_idx'); END $d$; \
-             ALTER DATABASE %1$I SET cubelet.auto_maintain = on; \
-             ALTER DATABASE %1$I SET cubelet.maintain_concurrently \
-             = off",
+            r#"
+                ANALYZE kept;
+
+                DO $d$ BEGIN PERFORM
+                    cubelet.schedule_maintenance('kept_idx'); END $d$;
+
+                ALTER DATABASE %1$I SET cubelet.auto_maintain = on;
+
+                ALTER DATABASE %1$I SET cubelet.maintain_concurrently
+                    = off
+            "#,
             &[&db],
         ),
     );
@@ -1531,7 +1715,12 @@ fn an_insert_that_warns_asks_for_a_round() {
     let db = "cubelet_worker_woken";
     let conninfo = concurrent_db(db);
     let dboid = Spi::get_one_with_args::<pg_sys::Oid>(
-        "SELECT oid FROM pg_database WHERE datname = $1",
+        r#"
+            SELECT oid
+            FROM pg_database
+            WHERE
+                datname = $1
+        "#,
         &[db.into()],
     )
     .expect("the database oid")
@@ -1546,9 +1735,16 @@ fn an_insert_that_warns_asks_for_a_round() {
     };
     let rows = |table: &str, from: i64, to: i64| {
         format_sql(
-            "INSERT INTO %I SELECT g, (SELECT array_agg(cos(g * 0.11 \
-             + i)::REAL) FROM generate_series(1, 16) i)::VECTOR(16) \
-             FROM generate_series(%L::INT, %L::INT) g",
+            r#"
+                INSERT INTO %I
+                SELECT
+                    g,
+                    (
+                    SELECT ARRAY_AGG(cos(g * 0.11 + i)::REAL)
+                    FROM GENERATE_SERIES(1, 16) AS i
+                )::VECTOR(16)
+                FROM GENERATE_SERIES(%L::INTEGER, %L::INTEGER) AS g
+            "#,
             &[&table, &from, &to],
         )
     };
@@ -1625,8 +1821,11 @@ fn hold(
 /// Ends [`hold`]'s transaction and connection.
 fn release() {
     Spi::run(
-        "SELECT dblink_exec('ric_hold', 'COMMIT'), \
-         dblink_disconnect('ric_hold')",
+        r#"
+            SELECT
+                dblink_exec('ric_hold', 'COMMIT'),
+                dblink_disconnect('ric_hold')
+        "#,
     )
     .expect("release the holder");
 }
@@ -1709,8 +1908,13 @@ fn ends_within_30s(
 fn invalid_indexes(conninfo: &str) -> i64 {
     dblink_i64(
         conninfo,
-        "SELECT count(*) FROM pg_index WHERE indrelid = \
-         'ric'::REGCLASS AND NOT indisvalid",
+        r#"
+            SELECT COUNT(*)
+            FROM pg_index
+            WHERE
+                indrelid = 'ric'::REGCLASS
+                AND NOT indisvalid
+        "#,
     )
 }
 
@@ -1825,10 +2029,14 @@ fn existing(
 
     // The remote query, its names a literal: format()'s %L.
     Spi::get_one_with_args::<String>(
-        "SELECT v FROM dblink($1, format($f$SELECT \
-         coalesce(string_agg(relname, ',' ORDER BY relname COLLATE \
-         \"C\"), '') FROM pg_class WHERE relname = ANY \
-         (%L::NAME[])$f$, $2::TEXT[])) AS t(v TEXT)",
+        r#"
+            SELECT v
+            FROM dblink($1,
+                FORMAT($f$SELECT coalesce(string_agg(relname,
+                ',' ORDER BY relname COLLATE "C"),
+                '') FROM pg_class WHERE relname = ANY (%L::NAME[])$f$,
+                $2::TEXT[])) AS t(v TEXT)
+        "#,
         &[conninfo.into(), names.into()],
     )
     .expect("the index names")
@@ -1855,8 +2063,13 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     invalid_index(&conninfo, "ric_ccnew", RIC_IDX);
     dblink_exec(
         &conninfo,
-        "ALTER TABLE ric ADD COLUMN e2 VECTOR(16); UPDATE ric SET \
-         e2 = embedding",
+        r#"
+            ALTER TABLE ric ADD COLUMN e2 VECTOR(16);
+
+            UPDATE ric
+            SET
+                e2 = embedding
+        "#,
     );
     invalid_index(
         &conninfo,
@@ -1871,8 +2084,8 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     );
     dblink_exec(
         &conninfo,
-        "CREATE INDEX ric_idx_ccnew2 ON ric USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100)",
+        "CREATE INDEX ric_idx_ccnew2 ON ric USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
     );
     let all = [
         "ric_ccnew",
@@ -1902,9 +2115,12 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     dblink_exec(
         &conninfo,
         &format_sql(
-            "ALTER DATABASE %1$I SET cubelet.auto_maintain = on; \
-             ALTER DATABASE %1$I SET cubelet.maintain_concurrently \
-             = off",
+            r#"
+                ALTER DATABASE %1$I SET cubelet.auto_maintain = on;
+
+                ALTER DATABASE %1$I SET cubelet.maintain_concurrently
+                    = off
+            "#,
             &[&db],
         ),
     );
@@ -1929,21 +2145,40 @@ fn a_round_spares_a_copy_while_its_toast_table_builds() {
     let conninfo = idle_schedule(db);
     invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
     let toast_index = Spi::get_one_with_args::<String>(
-        "SELECT v FROM dblink($1, $2) AS t(v TEXT)",
+        r#"
+            SELECT v
+            FROM dblink($1, $2) AS t(v TEXT)
+        "#,
         &[
             conninfo.as_str().into(),
-            "SELECT relname::TEXT FROM pg_class WHERE oid = (SELECT \
-             indexrelid FROM pg_index WHERE indrelid = (SELECT \
-             reltoastrelid FROM pg_class WHERE relname = 'ric'))"
-                .into(),
+            r#"
+                SELECT relname::TEXT
+                FROM pg_class
+                WHERE
+                    oid = (
+                              SELECT indexrelid
+                              FROM pg_index
+                              WHERE
+                                  indrelid = (
+                                                 SELECT reltoastrelid
+                                                 FROM pg_class
+                                                 WHERE
+                                                     relname = 'ric'
+                                             )
+                          )
+            "#
+            .into(),
         ],
     )
     .expect("the TOAST index")
     .expect("ric has a TOAST table");
     hold(&conninfo, &OLD_SNAPSHOT);
     Spi::run_with_args(
-        "SELECT dblink_connect('cic', $1), dblink_send_query('cic', \
-         $2)",
+        r#"
+            SELECT
+                dblink_connect('cic', $1),
+                dblink_send_query('cic', $2)
+        "#,
         &[
             conninfo.as_str().into(),
             format_sql(
@@ -1961,8 +2196,12 @@ fn a_round_spares_a_copy_while_its_toast_table_builds() {
     release();
     wait_for_build(&conninfo, "false");
     Spi::run(
-        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT); \
-         SELECT dblink_disconnect('cic')",
+        r#"
+            SELECT r
+            FROM dblink_get_result('cic') AS t(r TEXT);
+
+            SELECT dblink_disconnect('cic')
+        "#,
     )
     .expect("the TOAST REINDEX ended");
     assert_eq!(kept, "ric_idx_ccnew", "kept during the build");
@@ -2076,8 +2315,11 @@ fn a_round_spares_a_copy_while_its_table_builds() {
     invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
     hold(&conninfo, &OLD_SNAPSHOT);
     Spi::run_with_args(
-        "SELECT dblink_connect('cic', $1), dblink_send_query('cic', \
-         $2)",
+        r#"
+            SELECT
+                dblink_connect('cic', $1),
+                dblink_send_query('cic', $2)
+        "#,
         &[
             conninfo.as_str().into(),
             format_sql(
@@ -2092,8 +2334,13 @@ fn a_round_spares_a_copy_while_its_table_builds() {
     wait_for_build(&conninfo, "phase = 'waiting for old snapshots'");
     let (worker, pid) = start_round(db);
     let waits = format_sql(
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
+        r#"
+            SELECT COUNT(*)
+            FROM pg_locks
+            WHERE
+                pid = %L
+                AND NOT granted
+        "#,
         &[&pid],
     );
     let mut waited = false;
@@ -2109,8 +2356,12 @@ fn a_round_spares_a_copy_while_its_table_builds() {
     worker.wait_for_shutdown().expect("the round ended");
     wait_for_build(&conninfo, "false");
     Spi::run(
-        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT); \
-         SELECT dblink_disconnect('cic')",
+        r#"
+            SELECT r
+            FROM dblink_get_result('cic') AS t(r TEXT);
+
+            SELECT dblink_disconnect('cic')
+        "#,
     )
     .expect("the build ended");
     assert!(!waited, "the round tried to drop the copy");
@@ -2134,10 +2385,17 @@ fn a_failed_worker_rebuild_drops_its_copy() {
     // leave: it stays.
     dblink_exec(
         &conninfo,
-        "CREATE INDEX ric_idx_lookalike ON ric USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100); \
-         UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid = \
-         'ric_idx_lookalike'::REGCLASS",
+        r#"
+            CREATE INDEX ric_idx_lookalike ON ric
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100);
+
+            UPDATE pg_index
+            SET
+                indisvalid = FALSE
+            WHERE
+                indexrelid = 'ric_idx_lookalike'::REGCLASS
+        "#,
     );
     fail_a_round(db, &conninfo);
 
@@ -2210,14 +2468,22 @@ fn a_failed_concurrent_reindex_moves_no_schedule_later() {
     concurrent_table(&conninfo, "stale", 1_000);
     dblink_exec(
         &conninfo,
-        "CREATE INDEX stale_idx ON stale USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100); DO $d$ BEGIN \
-         PERFORM cubelet.schedule_maintenance('stale_idx', 0.3); END \
-         $d$",
+        r#"
+            CREATE INDEX stale_idx ON stale
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100);
+
+            DO $d$ BEGIN PERFORM
+                cubelet.schedule_maintenance('stale_idx',
+                0.3); END $d$
+        "#,
     );
     Spi::run_with_args(
-        "SELECT dblink_connect('stale_hold', $1), \
-         dblink_connect('stale_ric', $1)",
+        r#"
+            SELECT
+                dblink_connect('stale_hold', $1),
+                dblink_connect('stale_ric', $1)
+        "#,
         &[conninfo.as_str().into()],
     )
     .expect("connect");
@@ -2270,8 +2536,11 @@ fn a_failed_concurrent_reindex_moves_no_schedule_later() {
         "the schedule stays on the index"
     );
     Spi::run(
-        "SELECT dblink_disconnect('stale_hold'), \
-         dblink_disconnect('stale_ric')",
+        r#"
+            SELECT
+                dblink_disconnect('stale_hold'),
+                dblink_disconnect('stale_ric')
+        "#,
     )
     .expect("disconnect");
     dblink_exec(
@@ -2291,8 +2560,11 @@ fn a_schedule_left_on_ccold_moves_to_the_new_index() {
     // only after the swap, before marking the original dead, and is
     // cancelled there.
     Spi::run_with_args(
-        "SELECT dblink_connect('ccold_hold', $1), \
-         dblink_connect('ccold_ric', $1)",
+        r#"
+            SELECT
+                dblink_connect('ccold_hold', $1),
+                dblink_connect('ccold_ric', $1)
+        "#,
         &[conninfo.as_str().into()],
     )
     .expect("connect");
@@ -2304,8 +2576,11 @@ fn a_schedule_left_on_ccold_moves_to_the_new_index() {
         .expect("the holder's lock");
     }
     let pid = Spi::get_one::<i32>(
-        "SELECT v FROM dblink('ccold_ric', 'SELECT \
-         pg_backend_pid()') AS t(v INT)",
+        r#"
+            SELECT v
+            FROM dblink('ccold_ric',
+                'SELECT pg_backend_pid()') AS t(v INTEGER)
+        "#,
     )
     .expect("the REINDEX backend")
     .unwrap();
@@ -2315,9 +2590,13 @@ fn a_schedule_left_on_ccold_moves_to_the_new_index() {
     )
     .expect("start the REINDEX");
     let waiting = format_sql(
-        "SELECT count(*) FROM pg_stat_progress_create_index WHERE \
-         pid = %L AND phase = 'waiting for readers before marking \
-         dead'",
+        r#"
+            SELECT COUNT(*)
+            FROM pg_stat_progress_create_index
+            WHERE
+                pid = %L
+                AND phase = 'waiting for readers before marking dead'
+        "#,
         &[&pid],
     );
     let mut reached = false;
@@ -2342,9 +2621,12 @@ fn a_schedule_left_on_ccold_moves_to_the_new_index() {
         Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
     }
     Spi::run(
-        "SELECT dblink_exec('ccold_hold', 'COMMIT'), \
-         dblink_disconnect('ccold_hold'), \
-         dblink_disconnect('ccold_ric')",
+        r#"
+            SELECT
+                dblink_exec('ccold_hold', 'COMMIT'),
+                dblink_disconnect('ccold_hold'),
+                dblink_disconnect('ccold_ric')
+        "#,
     )
     .expect("release the holder");
     assert_eq!(
@@ -2359,8 +2641,12 @@ fn a_schedule_left_on_ccold_moves_to_the_new_index() {
         dblink_i64(
             &conninfo,
             &format_sql(
-                "SELECT count(*) FROM cubelet.index_maintenance \
-                 WHERE index_relid = %L::REGCLASS",
+                r#"
+                    SELECT COUNT(*)
+                    FROM cubelet.index_maintenance
+                    WHERE
+                        index_relid = %L::REGCLASS
+                "#,
                 &[&index],
             ),
         )
@@ -2419,15 +2705,24 @@ fn doctor_passes_over_an_index_still_being_built() {
     concurrent_table(&conninfo, "cic_doc", 1_000);
     // An open write holds the build before it starts.
     Spi::run_with_args(
-        "SELECT dblink_connect('cic', $1), \
-         dblink_connect('hold', $1)",
+        r#"
+            SELECT
+                dblink_connect('cic', $1),
+                dblink_connect('hold', $1)
+        "#,
         &[conninfo.as_str().into()],
     )
     .expect("connect the builder and the holder");
     for sql in [
         "BEGIN",
-        "INSERT INTO cic_doc SELECT 0, embedding FROM cic_doc \
-         LIMIT 1",
+        r#"
+            INSERT INTO cic_doc
+            SELECT
+                0,
+                embedding
+            FROM cic_doc
+            LIMIT 1
+        "#,
     ] {
         Spi::run_with_args(
             "SELECT dblink_exec('hold', $1)",
@@ -2447,12 +2742,20 @@ fn doctor_passes_over_an_index_still_being_built() {
     );
     let status = dblink_i64(
         &conninfo,
-        "SELECT count(*) FROM cubelet.doctor() WHERE check_name = \
-         'index_format' AND status = 'ok'",
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.doctor()
+            WHERE
+                check_name = 'index_format'
+                AND status = 'ok'
+        "#,
     );
     Spi::run(
-        "SELECT dblink_exec('hold', 'COMMIT'), \
-         dblink_disconnect('hold')",
+        r#"
+            SELECT
+                dblink_exec('hold', 'COMMIT'),
+                dblink_disconnect('hold')
+        "#,
     )
     .expect("release the holder");
     wait_for_build(&conninfo, "false");
@@ -2492,9 +2795,13 @@ fn a_failed_rebuild_leaves_the_rest_of_the_round() {
     dblink_exec(
         &conninfo,
         &format_sql(
-            "DO $d$ BEGIN PERFORM \
-             cubelet.schedule_maintenance('ric_b_idx', 0.05); END \
-             $d$; ALTER TABLE ric_b OWNER TO %I",
+            r#"
+                DO $d$ BEGIN PERFORM
+                    cubelet.schedule_maintenance('ric_b_idx',
+                    0.05); END $d$;
+
+                ALTER TABLE ric_b OWNER TO %I
+            "#,
             &[&blocked],
         ),
     );
@@ -2523,8 +2830,11 @@ fn a_failed_rebuild_leaves_the_rest_of_the_round() {
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the round ended");
     Spi::run(
-        "SELECT dblink_exec('two_hold', 'COMMIT'), \
-         dblink_disconnect('two_hold')",
+        r#"
+            SELECT
+                dblink_exec('two_hold', 'COMMIT'),
+                dblink_disconnect('two_hold')
+        "#,
     )
     .expect("release the holder");
 
@@ -2562,10 +2872,14 @@ fn a_reindex_held_before_its_carry(db: &str) -> String {
     concurrent_table(&conninfo, "gate", 1_000);
     dblink_exec(
         &conninfo,
-        "CREATE INDEX gate_idx ON gate USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100); DO $d$ \
-         BEGIN PERFORM cubelet.schedule_maintenance('gate_idx', \
-         0.3); END $d$",
+        r#"
+            CREATE INDEX gate_idx ON gate
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100);
+
+            DO $d$ BEGIN PERFORM
+                cubelet.schedule_maintenance('gate_idx', 0.3); END $d$
+        "#,
     );
     dblink_exec(
         &conninfo,
@@ -2588,18 +2902,31 @@ fn a_reindex_held_before_its_carry(db: &str) -> String {
         &["DO $d$ BEGIN PERFORM pg_advisory_lock(4242); END $d$"],
     );
     Spi::run_with_args(
-        "SELECT dblink_connect('cic', $1), dblink_send_query('cic', \
-         'REINDEX INDEX CONCURRENTLY gate_idx')",
+        r#"
+            SELECT
+                dblink_connect('cic', $1),
+                dblink_send_query('cic',
+                    'REINDEX INDEX CONCURRENTLY gate_idx')
+        "#,
         &[conninfo.as_str().into()],
     )
     .expect("start the REINDEX");
     // In this database: another test's gate waits on the same key.
     wait_until(
         &conninfo,
-        "SELECT count(*) FROM pg_locks AS l JOIN pg_database AS d \
-         ON d.oid = l.database WHERE l.locktype = 'advisory' AND \
-         l.objid = 4242 AND NOT l.granted AND d.datname = \
-         current_database()",
+        r#"
+            SELECT COUNT(*)
+            FROM
+                pg_locks AS l
+            JOIN
+                pg_database AS d
+                ON d.oid = l.database
+            WHERE
+                l.locktype = 'advisory'
+                AND l.objid = 4242
+                AND NOT l.granted
+                AND d.datname = current_database()
+        "#,
         0,
     );
 
@@ -2617,8 +2944,12 @@ fn end_the_held_reindex() {
 /// raised here.
 fn the_reindex_ends() {
     Spi::run(
-        "SELECT r FROM dblink_get_result('cic') AS t(r TEXT); \
-         SELECT dblink_disconnect('cic')",
+        r#"
+            SELECT r
+            FROM dblink_get_result('cic') AS t(r TEXT);
+
+            SELECT dblink_disconnect('cic')
+        "#,
     )
     .expect("the REINDEX ended");
 }
@@ -2627,7 +2958,10 @@ fn the_reindex_ends() {
 fn all_schedules(conninfo: &str) -> i64 {
     dblink_i64(
         conninfo,
-        "SELECT count(*) FROM cubelet.index_maintenance",
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.index_maintenance
+        "#,
     )
 }
 
@@ -2645,9 +2979,13 @@ fn gate_schedules(
     dblink_i64(
         conninfo,
         &format_sql(
-            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
-             index_relid = 'gate_idx'::REGCLASS AND \
-             drift_threshold = %L",
+            r#"
+                SELECT COUNT(*)
+                FROM cubelet.index_maintenance
+                WHERE
+                    index_relid = 'gate_idx'::REGCLASS
+                    AND drift_threshold = %L
+            "#,
             &[&threshold],
         ),
     )
@@ -2663,10 +3001,17 @@ fn a_round_leaves_a_gone_schedule_to_a_running_reindex() {
     let conninfo = a_reindex_held_before_its_carry(db);
     dblink_exec(
         &conninfo,
-        "CREATE INDEX gone_idx ON gate USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 200); DO $d$ \
-         BEGIN PERFORM cubelet.schedule_maintenance('gone_idx', \
-         0.3); END $d$; DROP INDEX gone_idx",
+        r#"
+            CREATE INDEX gone_idx ON gate
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 200);
+
+            DO $d$ BEGIN PERFORM
+                cubelet.schedule_maintenance('gone_idx',
+                0.3); END $d$;
+
+            DROP INDEX gone_idx
+        "#,
     );
     a_round(db);
     assert_eq!(all_schedules(&conninfo), 2, "none purged yet");
@@ -2718,8 +3063,12 @@ fn a_reindex_carries_no_schedule_onto_a_copy_scheduled_meanwhile() {
     let db = "cubelet_carry_open";
     let conninfo = a_reindex_held_before_its_carry(db);
     Spi::run_with_args(
-        "SELECT dblink_connect('sch', $1), dblink_exec('sch', \
-         'BEGIN'), dblink_exec('sch', $2)",
+        r#"
+            SELECT
+                dblink_connect('sch', $1),
+                dblink_exec('sch', 'BEGIN'),
+                dblink_exec('sch', $2)
+        "#,
         &[
             conninfo.as_str().into(),
             "DO $d$ BEGIN PERFORM \
@@ -2732,14 +3081,26 @@ fn a_reindex_carries_no_schedule_onto_a_copy_scheduled_meanwhile() {
     // The trigger's UPDATE waits for the open transaction.
     wait_until(
         &conninfo,
-        "SELECT count(*) FROM pg_locks AS l JOIN pg_stat_activity \
-         AS a USING (pid) WHERE l.locktype = 'transactionid' AND \
-         NOT l.granted AND a.datname = current_database()",
+        r#"
+            SELECT COUNT(*)
+            FROM
+                pg_locks AS l
+            JOIN
+                pg_stat_activity AS a
+                USING (pid)
+            WHERE
+                l.locktype = 'transactionid'
+                AND NOT l.granted
+                AND a.datname = current_database()
+        "#,
         0,
     );
     Spi::run(
-        "SELECT dblink_exec('sch', 'COMMIT'), \
-         dblink_disconnect('sch')",
+        r#"
+            SELECT
+                dblink_exec('sch', 'COMMIT'),
+                dblink_disconnect('sch')
+        "#,
     )
     .expect("commit the copy's schedule");
     the_reindex_ends();
@@ -2764,10 +3125,16 @@ fn a_round_purges_nothing_beside_a_session_without_statements() {
     concurrent_table(&conninfo, "blind", 1_000);
     dblink_exec(
         &conninfo,
-        "CREATE INDEX blind_idx ON blind USING cubelet (embedding \
-         vector_l2_ops); DO $d$ BEGIN PERFORM \
-         cubelet.schedule_maintenance('blind_idx', 0.3); END $d$; \
-         DROP INDEX blind_idx",
+        r#"
+            CREATE INDEX blind_idx ON blind
+                USING cubelet (embedding vector_l2_ops);
+
+            DO $d$ BEGIN PERFORM
+                cubelet.schedule_maintenance('blind_idx',
+                0.3); END $d$;
+
+            DROP INDEX blind_idx
+        "#,
     );
     dblink_exec(
         &conninfo,
@@ -2783,9 +3150,20 @@ fn a_round_purges_nothing_beside_a_session_without_statements() {
     // Its backend is gone, not only its connection.
     wait_until(
         &conninfo,
-        "SELECT count(*) FROM (SELECT 1 WHERE NOT EXISTS (SELECT 1 \
-         FROM pg_stat_activity WHERE datname = current_database() \
-         AND state = 'disabled')) AS gone",
+        r#"
+            SELECT COUNT(*)
+            FROM (
+                SELECT 1
+                WHERE
+                    NOT EXISTS (
+                            SELECT 1
+                            FROM pg_stat_activity
+                            WHERE
+                                datname = current_database()
+                                AND state = 'disabled'
+                        )
+            ) AS gone
+        "#,
         0,
     );
     a_round(db);
@@ -2859,9 +3237,17 @@ fn doctor_passes_over_another_sessions_temporary_index() {
     hold(
         &conninfo,
         &[
-            "CREATE TEMP TABLE doc_temp (id BIGINT, embedding \
-             VECTOR(3))",
-            "INSERT INTO doc_temp VALUES (1, '[1,2,3]')",
+            r#"
+                CREATE TEMP TABLE doc_temp (
+                    id BIGINT,
+                    embedding VECTOR(3)
+                )
+            "#,
+            r#"
+                INSERT INTO doc_temp
+                VALUES
+                    (1, '[1,2,3]')
+            "#,
             "CREATE INDEX doc_temp_idx ON doc_temp USING cubelet \
              (embedding vector_l2_ops)",
         ],
@@ -2870,15 +3256,23 @@ fn doctor_passes_over_another_sessions_temporary_index() {
     // readable.
     let reads = |indexes: u32| {
         format_sql(
-            "SELECT count(*) FROM cubelet.doctor() WHERE \
-             check_name = 'index_format' AND status = 'ok' AND \
-             detail LIKE %L || ' pg_cubelet index(es)%%'",
+            r#"
+                SELECT COUNT(*)
+                FROM cubelet.doctor()
+                WHERE
+                    check_name = 'index_format'
+                    AND status = 'ok'
+                    AND detail LIKE %L || ' pg_cubelet index(es)%%'
+            "#,
             &[&indexes],
         )
     };
     let others = dblink_i64(&conninfo, &reads(0));
     let its_own = Spi::get_one_with_args::<i64>(
-        "SELECT v FROM dblink('ric_hold', $1) AS t(v BIGINT)",
+        r#"
+            SELECT v
+            FROM dblink('ric_hold', $1) AS t(v BIGINT)
+        "#,
         &[reads(1).into()],
     )
     .expect("doctor in the index's session");
@@ -2907,9 +3301,15 @@ fn doctor_warns_of_an_index_locked_against_it() {
     hold(&conninfo, &["BEGIN", "REINDEX INDEX doc_busy_idx"]);
     let warned = dblink_i64(
         &conninfo,
-        "SELECT count(*) FROM cubelet.doctor() WHERE check_name = \
-         'index_format' AND status = 'warn' AND detail = 'locked, \
-         not checked: public.doc_busy_idx'",
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.doctor()
+            WHERE
+                check_name = 'index_format'
+                AND status = 'warn'
+                AND detail
+                    = 'locked, not checked: public.doc_busy_idx'
+        "#,
     );
     release();
     assert_eq!(warned, 1, "the locked index is named, unread");

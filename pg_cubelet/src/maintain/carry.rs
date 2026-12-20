@@ -122,8 +122,8 @@ pub(crate) fn take_concurrent_copies()
 
 extension_sql!(
     r#"
-        CREATE FUNCTION cubelet._carry_schedules ()
-            RETURNS event_trigger
+        CREATE FUNCTION cubelet._carry_schedules()
+            RETURNS EVENT_TRIGGER
             LANGUAGE plpgsql
             SECURITY DEFINER
             SET search_path = pg_catalog, pg_temp
@@ -242,7 +242,7 @@ extension_sql!(
 
         CREATE EVENT TRIGGER pg_cubelet_on_reindex ON ddl_command_end
             WHEN TAG IN ('REINDEX')
-                EXECUTE FUNCTION cubelet._carry_schedules ();
+            EXECUTE FUNCTION cubelet._carry_schedules ();
     "#,
     name = "pg_cubelet_carry_schedules",
     requires = [

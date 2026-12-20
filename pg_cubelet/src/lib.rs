@@ -361,8 +361,8 @@ mod cubelet {
 // regardless of the caller's table privileges, so it drops the PUBLIC
 // EXECUTE grant; support roles get an explicit GRANT.
 extension_sql!(
-    "REVOKE EXECUTE ON FUNCTION cubelet._debug_list_pages \
-     (regclass) FROM PUBLIC;",
+    "REVOKE EXECUTE ON FUNCTION cubelet._debug_list_pages (regclass) \
+     FROM PUBLIC;",
     name = "pg_cubelet_debug_list_pages_revoke",
     requires = [cubelet, _debug_list_pages],
 );

@@ -706,9 +706,10 @@ fn fetch(
     // with it.
     Spi::run_with_args(
         r#"
-            SELECT pg_catalog.set_config('lock_timeout', (CASE WHEN
-                s.setting::INTEGER = 0 OR s.setting::INTEGER > $1
-                THEN $1 ELSE s.setting::INTEGER END)::TEXT, TRUE)
+            SELECT pg_catalog.set_config('lock_timeout',
+                (CASE WHEN s.setting::INTEGER = 0
+                OR s.setting::INTEGER > $1 THEN $1
+                ELSE s.setting::INTEGER END)::TEXT, TRUE)
             FROM pg_catalog.pg_settings AS s
             WHERE
                 s.name = 'lock_timeout'
@@ -782,8 +783,8 @@ fn columns_of(
                 r#"
                     SELECT
                         a.attname::TEXT AS name,
-                        pg_catalog.format_type(a.atttypid, NULL) AS
-                            type_name,
+                        pg_catalog.format_type(a.atttypid,
+                            NULL) AS type_name,
                         a.atttypmod AS typmod,
                         a.atttypid = $2::OID AS is_vector
                     FROM pg_catalog.pg_attribute AS a

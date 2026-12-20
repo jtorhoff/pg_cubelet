@@ -26,8 +26,8 @@ fn am_errors_carry_sqlstate_and_hint() {
 
     // `k_bits` is not a reloption since 0.1.0.
     let error = sql_error(
-        "CREATE INDEX err_am_bits ON err_am USING cubelet \
-         (embedding vector_l2_ops) WITH (k_bits = 512)",
+        "CREATE INDEX err_am_bits ON err_am USING cubelet (embedding \
+         vector_l2_ops) WITH (k_bits = 512)",
     );
     assert_sql_error(
         &error,
@@ -67,8 +67,8 @@ fn maintain_errors_carry_sqlstate_and_hint() {
                 embedding VECTOR(2)
             );
 
-            CREATE INDEX err_maint_idx ON err_maint USING cubelet
-                (embedding vector_l2_ops)
+            CREATE INDEX err_maint_idx ON err_maint
+                USING cubelet (embedding vector_l2_ops)
         "#,
     )
     .expect("create an index");
@@ -87,8 +87,9 @@ fn maintain_errors_carry_sqlstate_and_hint() {
     assert_sql_hint(&error, "USING cubelet");
 
     let error = sql_error(
-        "SELECT cubelet.schedule_maintenance('err_maint_idx'\
-         ::REGCLASS, drift_threshold => 2)",
+        "SELECT \
+         cubelet.schedule_maintenance('err_maint_idx'::REGCLASS, \
+         drift_threshold => 2)",
     );
     assert_sql_error(&error, "22023", &["drift_threshold"]);
     assert_sql_hint(&error, "between 0");
@@ -147,7 +148,13 @@ fn a_malformed_vector_datum_is_refused() {
         assert_sql_hint(&error, "fix it");
 
         // A row's malformed vector names the SQL to find it.
-        run_sql("CREATE TABLE err_malformed (id int)");
+        run_sql(
+            r#"
+            CREATE TABLE err_malformed (
+                id INTEGER
+            )
+        "#,
+        );
         let table = crate::pg::relation_oid(
             "err_malformed",
             crate::pg::schema_oid("public").expect("public"),
@@ -189,7 +196,7 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
         pg_sys::Datum::from(v)
     };
     let vector = Spi::get_one::<pg_sys::Oid>(
-        "SELECT 'vector'::pg_catalog.regtype::pg_catalog.oid",
+        "SELECT 'vector'::PG_CATALOG.REGTYPE::PG_CATALOG.OID",
     )
     .expect("vector oid")
     .expect("pgvector");
@@ -207,8 +214,12 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     let vectors = deterministic_clustered_vectors(25, 50, 4, 3);
     for table in ["err_mv_build", "err_mv"] {
         run_fmt(
-            "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
-             VECTOR(4))",
+            r#"
+                CREATE TABLE %I (
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4)
+                )
+            "#,
             &[&table],
         );
         bulk_insert_vectors(table, &vectors);
@@ -221,8 +232,14 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
         )
     };
 
-    with_datum("INSERT INTO err_mv_build VALUES (999, $1)")
-        .expect("store the malformed vector");
+    with_datum(
+        r#"
+        INSERT INTO err_mv_build
+        VALUES
+            (999, $1)
+    "#,
+    )
+    .expect("store the malformed vector");
     let error = sql_error(&create("err_mv_build"));
     assert_sql_error(
         &error,
@@ -244,8 +261,14 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
 
     run_sql(&create("err_mv"));
     let error = error_of(|| {
-        with_datum("INSERT INTO err_mv VALUES (998, $1)")
-            .expect("should raise");
+        with_datum(
+            r#"
+            INSERT INTO err_mv
+            VALUES
+                (998, $1)
+        "#,
+        )
+        .expect("should raise");
     });
     assert_sql_error(
         &error,
@@ -257,8 +280,12 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     // A flat index's scan reads the heap itself: there the row,
     // stored past `aminsert` (the index not ready), is named too.
     run_sql(
-        "CREATE TABLE err_mv_flat (id BIGINT PRIMARY KEY, embedding \
-         VECTOR(4))",
+        r#"
+            CREATE TABLE err_mv_flat (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(4)
+            )
+        "#,
     );
     bulk_insert_vectors("err_mv_flat", &vectors);
     run_sql(
@@ -266,13 +293,23 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
          (embedding vector_l2_ops)",
     );
     set_index_ready("err_mv_flat_idx", false);
-    with_datum("INSERT INTO err_mv_flat VALUES (997, $1)")
-        .expect("store the malformed vector");
+    with_datum(
+        r#"
+        INSERT INTO err_mv_flat
+        VALUES
+            (997, $1)
+    "#,
+    )
+    .expect("store the malformed vector");
     set_index_ready("err_mv_flat_idx", true);
     run_sql("SET enable_seqscan = off");
     let error = sql_error(
-        "SELECT id FROM err_mv_flat ORDER BY embedding <-> \
-         '[1,2,3,4]' LIMIT 1",
+        r#"
+            SELECT id
+            FROM err_mv_flat
+            ORDER BY embedding <-> '[1,2,3,4]'
+            LIMIT 1
+        "#,
     );
     assert_eq!(last_scan_mode(), "flat");
     assert_sql_error(
@@ -287,7 +324,12 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
 
     let error = error_of(|| {
         with_datum(
-            "SELECT id FROM err_mv ORDER BY embedding <-> $1 LIMIT 1",
+            r#"
+                SELECT id
+                FROM err_mv
+                ORDER BY embedding <-> $1
+                LIMIT 1
+            "#,
         )
         .expect("should raise");
     });

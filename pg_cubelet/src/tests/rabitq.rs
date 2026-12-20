@@ -766,8 +766,8 @@ fn rabitq_codes_are_identical_across_build_parallelism() {
         .expect("not null");
         let md5 = Spi::get_one_with_args::<String>(
             r#"
-                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
-                    $1, b::INTEGER), 25), '' ORDER BY b))
+                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page($1,
+                    b::INTEGER), 25), '' ORDER BY b))
                 FROM GENERATE_SERIES(0, $2 - 1) AS b
             "#,
             &[index.into(), blocks.into()],

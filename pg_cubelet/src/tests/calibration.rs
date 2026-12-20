@@ -305,9 +305,9 @@ fn native_calib_is_deterministic_and_identical_for_any_build_parallelism()
     calib_clustered_table("calib_det", 32, 6_000, 0xDE7);
     let build = |index: &str| {
         Spi::run(&format_sql(
-            "CREATE INDEX %I ON calib_det USING cubelet \
-             (embedding vector_l2_ops) WITH (seed = 42, \
-             small_n_threshold = 100)",
+            "CREATE INDEX %I ON calib_det USING cubelet (embedding \
+             vector_l2_ops) WITH (seed = 42, small_n_threshold = \
+             100)",
             &[&index],
         ))
         .expect("create index");
@@ -369,10 +369,9 @@ fn native_calib_samples_follow_the_rule_and_cost_less_than_the_build_at_300k_row
             INSERT INTO calib_300k
             SELECT
                 g,
-                ARRAY[c.x + random(), c.x - random(), c.y +
-                    random(), c.y - random(), c.z + random(), c.z
-                    - random(), c.w + random(), c.w -
-                    random()]::REAL[]::VECTOR
+                ARRAY[c.x + random(), c.x - random(), c.y + random(),
+                    c.y - random(), c.z + random(), c.z - random(),
+                    c.w + random(), c.w - random()]::REAL[]::VECTOR
             FROM
                 GENERATE_SERIES(1, 300000) AS g,
                 LATERAL (
@@ -391,9 +390,9 @@ fn native_calib_samples_follow_the_rule_and_cost_less_than_the_build_at_300k_row
     let started = std::time::Instant::now();
     let (_, notices) = capture_notices(|| {
         Spi::run(
-            "CREATE INDEX calib_300k_idx ON calib_300k USING \
-             cubelet (embedding vector_l2_ops) WITH (seed = 5, \
-             n_lists = 128, target_recall = 0.5)",
+            "CREATE INDEX calib_300k_idx ON calib_300k USING cubelet \
+             (embedding vector_l2_ops) WITH (seed = 5, n_lists = \
+             128, target_recall = 0.5)",
         )
         .expect("create index");
     });
@@ -507,8 +506,8 @@ fn native_calib_session_settings_and_the_reloption_win_over_the_calibration()
     Spi::run("DROP INDEX calib_ovr_idx").expect("drop");
     Spi::run(
         "CREATE INDEX calib_ovr_pinned ON calib_ovr USING cubelet \
-         (embedding vector_l2_ops) WITH (seed = 9, \
-         small_n_threshold = 100, rescore_multiplier = 4)",
+         (embedding vector_l2_ops) WITH (seed = 9, small_n_threshold \
+         = 100, rescore_multiplier = 4)",
     )
     .expect("create the pinned index");
     let pinned = calib_of("calib_ovr_pinned");
@@ -968,10 +967,10 @@ fn native_calib_reports_a_target_the_pinned_pool_cannot_reach() {
     // misses 0.999; under others it reaches it.
     let (_, reports) = capture_reports(|| {
         Spi::run(
-            "CREATE INDEX calib_hard_idx ON calib_hard USING \
-             cubelet (embedding vector_l2_ops) WITH \
-             (small_n_threshold = 100, seed = 3, rescore_multiplier \
-             = 1, target_recall = 0.999)",
+            "CREATE INDEX calib_hard_idx ON calib_hard USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = \
+             100, seed = 3, rescore_multiplier = 1, target_recall = \
+             0.999)",
         )
         .expect("create index");
     });

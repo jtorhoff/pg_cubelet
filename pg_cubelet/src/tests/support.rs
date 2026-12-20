@@ -228,7 +228,7 @@ fn insert_literal_rows(
                 SELECT
                     $1 + u.ord - 1,
                     u.v::VECTOR
-                FROM UNNEST($2::TEXT[]) WITH ORDINALITY AS u (v, ord)
+                FROM UNNEST($2::TEXT[]) WITH ORDINALITY AS u(v, ord)
             "#,
             &[&qualified(table)],
         ),
@@ -250,19 +250,11 @@ fn insert_sql_rows(
 ) -> spi::Result<()> {
     let sql = Spi::get_one_with_args::<String>(
         r#"
-            SELECT
-                FORMAT(
-                    'INSERT INTO %s (%s) VALUES %s',
-                    $1::TEXT,
-                    $2::TEXT,
-                    STRING_AGG(
-                        FORMAT($3::TEXT, $4 + u.ord - 1, u.v, u.tail),
-                        ','
-                        ORDER BY u.ord
-                    )
-                )
-            FROM UNNEST($5::TEXT[], $6::TEXT[]) WITH ORDINALITY
-                AS u (v, tail, ord)
+            SELECT FORMAT('INSERT INTO %s (%s) VALUES %s', $1::TEXT,
+                $2::TEXT, STRING_AGG(FORMAT($3::TEXT, $4 + u.ord - 1,
+                u.v, u.tail), ',' ORDER BY u.ord))
+            FROM UNNEST($5::TEXT[],
+                $6::TEXT[]) WITH ORDINALITY AS u(v, tail, ord)
         "#,
         &[
             qualified(table).into(),
@@ -479,8 +471,8 @@ fn expect_ddl_error(
     Spi::run(&format_sql(
         "DO $pg_cubelet_ddl$ DECLARE hint text; BEGIN %s; RAISE \
          EXCEPTION 'pg_cubelet-test: statement did not error'; \
-         EXCEPTION WHEN raise_exception THEN RAISE; WHEN others \
-         THEN GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT; IF \
+         EXCEPTION WHEN raise_exception THEN RAISE; WHEN others THEN \
+         GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT; IF \
          position(%L IN SQLERRM || ' ' || coalesce(hint, '')) = 0 \
          THEN RAISE; END IF; END $pg_cubelet_ddl$",
         &[&sql, &needle],
@@ -1009,7 +1001,10 @@ fn drift_of(index_name: &str) -> (i64, i64, f64) {
     Spi::connect(|client| {
         let mut rows = client
             .select(
-                "SELECT * FROM cubelet.index_drift($1::REGCLASS)",
+                r#"
+                    SELECT *
+                    FROM cubelet.index_drift($1::REGCLASS)
+                "#,
                 None,
                 &[index_name.into()],
             )
@@ -1253,8 +1248,8 @@ fn rq_load(
                 $1 + u.ord - 1,
                 u.v::VECTOR,
                 u.t
-            FROM UNNEST($2::TEXT[], $3::BIGINT[]) WITH ORDINALITY
-                AS u (v, t, ord)
+            FROM UNNEST($2::TEXT[],
+                $3::BIGINT[]) WITH ORDINALITY AS u(v, t, ord)
         "#,
         &[&qualified(table)],
     );
@@ -2080,8 +2075,12 @@ fn unit_table(
     n: usize,
 ) {
     run_fmt(
-        "CREATE TABLE %s (id BIGINT PRIMARY KEY, \
-         embedding VECTOR(%L))",
+        r#"
+            CREATE TABLE %s (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L)
+            )
+        "#,
         &[&qualified(table), &dim],
     );
     let rows: Vec<Vec<f32>> =

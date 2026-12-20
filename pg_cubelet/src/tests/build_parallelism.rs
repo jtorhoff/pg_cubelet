@@ -84,8 +84,8 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     let content_digest = |index: &str, nblocks: i64| -> String {
         Spi::get_one_with_args::<String>(
             r#"
-                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
-                    $1, b::INTEGER), 25), '' ORDER BY b))
+                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page($1,
+                    b::INTEGER), 25), '' ORDER BY b))
                 FROM GENERATE_SERIES(0, $2 - 1) AS b
             "#,
             &[index.into(), nblocks.into()],
@@ -174,8 +174,8 @@ fn a_sample_in_batches_does_not_depend_on_the_parallelism() {
         let (_, reports) = capture_reports(|| {
             Spi::run(&format_sql(
                 "CREATE INDEX %I ON %I USING cubelet (embedding \
-                 vector_l2_ops) WITH (small_n_threshold = 100, \
-                 seed = 909)",
+                 vector_l2_ops) WITH (small_n_threshold = 100, seed \
+                 = 909)",
                 &[&index, &table],
             ))
             .expect("create index");

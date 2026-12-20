@@ -721,8 +721,7 @@ fn native_block_layout_65_and_1000_records() {
             let counts: Vec<i32> = Spi::get_one_with_args(
                 r#"
                     SELECT ARRAY_AGG(n_records ORDER BY blkno)
-                    FROM cubelet._debug_list_pages(
-                        $1::REGCLASS)
+                    FROM cubelet._debug_list_pages($1::REGCLASS)
                 "#,
                 &[index.as_str().into()],
             )
@@ -784,8 +783,7 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
     let page_counts = || -> Vec<i32> {
         Spi::get_one_with_args(
             r#"
-                SELECT ARRAY_AGG(n_records ORDER BY list_idx,
-                    blkno)
+                SELECT ARRAY_AGG(n_records ORDER BY list_idx, blkno)
                 FROM cubelet._debug_list_pages($1::REGCLASS)
             "#,
             &[index.as_str().into()],
@@ -821,7 +819,11 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
             })
             .collect();
         Spi::run_with_args(
-            "DELETE FROM blk_vac WHERE id = ANY($1)",
+            r#"
+                DELETE FROM blk_vac
+                WHERE
+                    id = ANY ($1)
+            "#,
             &[ids.clone().into()],
         )
         .expect("delete");
@@ -845,8 +847,14 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
     };
     let before = page_counts();
 
-    let dropped =
-        drop_rows("SELECT id FROM blk_vac WHERE id % 3 = 0");
+    let dropped = drop_rows(
+        r#"
+            SELECT id
+            FROM blk_vac
+            WHERE
+                id % 3 = 0
+        "#,
+    );
     let pages = rq_assert_pages_hold_reference_codes(
         &index,
         "blk_vac",
@@ -866,7 +874,13 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
     );
 
     drop_rows(
-        "SELECT id FROM blk_vac WHERE id <= 800 AND id % 17 <> 0",
+        r#"
+            SELECT id
+            FROM blk_vac
+            WHERE
+                id <= 800
+                AND id % 17 <> 0
+        "#,
     );
     let pages = rq_assert_pages_hold_reference_codes(
         &index,
@@ -960,8 +974,7 @@ fn native_block_insert_into_the_tail_block() {
             let counts: Vec<i32> = Spi::get_one_with_args(
                 r#"
                     SELECT ARRAY_AGG(n_records ORDER BY blkno)
-                    FROM cubelet._debug_list_pages(
-                        $1::REGCLASS)
+                    FROM cubelet._debug_list_pages($1::REGCLASS)
                 "#,
                 &[index.as_str().into()],
             )
@@ -1202,13 +1215,14 @@ fn an_insert_into_a_tail_page_logs_its_record_not_the_page() {
         let (data_bytes, image_bytes): (i64, i64) = {
             let row = Spi::get_one_with_args::<String>(
                 r#"
-                    SELECT COALESCE(SUM(block_data_length), 0) ||
-                        ',' || COALESCE(SUM(block_fpi_length), 0)
+                    SELECT COALESCE(SUM(block_data_length),
+                        0) || ',' || COALESCE(SUM(block_fpi_length),
+                        0)
                     FROM pg_get_wal_block_info($1::PG_LSN,
                         pg_current_wal_flush_lsn(), FALSE)
                     WHERE
-                        relfilenode = pg_relation_filenode(
-                            $2::REGCLASS)
+                        relfilenode
+                            = pg_relation_filenode($2::REGCLASS)
                         AND relblocknumber <> 0
                 "#,
                 &[start.as_str().into(), index.as_str().into()],
@@ -1294,7 +1308,7 @@ fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_i
             r#"
                 INSERT INTO short_lower
                 VALUES
-                    (41, $1::vector)
+                    (41, $1::VECTOR)
             "#,
             &[rq_literal(&rows[0]).into()],
         )
@@ -1399,7 +1413,9 @@ fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
     rq_load("full_tail", held as i64 + 1, &more, None);
     let (block, n): (i64, i32) = Spi::get_two_with_args(
         r#"
-            SELECT blkno::BIGINT, n_records
+            SELECT
+                blkno::BIGINT,
+                n_records
             FROM cubelet._debug_list_pages($1::REGCLASS)
         "#,
         &[index.as_str().into()],
@@ -1413,7 +1429,11 @@ fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
 
     let caught = crate::guard::rolled_back_caught(|| {
         Spi::run_with_args(
-            "INSERT INTO full_tail VALUES ($1, $2::vector)",
+            r#"
+                INSERT INTO full_tail
+                VALUES
+                    ($1, $2::VECTOR)
+            "#,
             &[
                 (capacity as i64 + 1).into(),
                 vector_literal(&row(capacity)).into(),
@@ -1503,7 +1523,11 @@ fn an_insert_past_a_short_metapage_is_a_corrupt_index_error() {
     drop(open);
     let caught = crate::guard::rolled_back_caught(|| {
         Spi::run(
-            "INSERT INTO short_meta VALUES (100000, '[1,2,3,4]')",
+            r#"
+                INSERT INTO short_meta
+                VALUES
+                    (100000, '[1,2,3,4]')
+            "#,
         )
     })
     .expect_err("the insert must refuse the metapage");
@@ -1532,7 +1556,13 @@ fn an_insert_past_a_metapage_lower_beyond_the_page_is_corrupt() {
         .damage_lower(9000);
     drop(open);
     let caught = crate::guard::rolled_back_caught(|| {
-        Spi::run("INSERT INTO long_meta VALUES (100000, '[1,2,3,4]')")
+        Spi::run(
+            r#"
+            INSERT INTO long_meta
+            VALUES
+                (100000, '[1,2,3,4]')
+        "#,
+        )
     })
     .expect_err("the insert must refuse the metapage");
     assert_eq!(
@@ -1595,10 +1625,16 @@ fn a_write_to_a_page_of_bad_bounds_raises_it_unlocked() {
 /// cubelet index rather than raising.
 #[pg_test]
 fn a_table_opens_as_no_index() {
-    Spi::run("CREATE TABLE open_not_index (id int)")
-        .expect("create table");
+    Spi::run(
+        r#"
+        CREATE TABLE open_not_index (
+            id INTEGER
+        )
+    "#,
+    )
+    .expect("create table");
     let oid = Spi::get_one::<pg_sys::Oid>(
-        "SELECT 'open_not_index'::regclass::oid",
+        "SELECT 'open_not_index'::REGCLASS::OID",
     )
     .expect("oid")
     .expect("an oid");

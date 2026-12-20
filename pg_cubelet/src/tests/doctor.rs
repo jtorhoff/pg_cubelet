@@ -205,12 +205,24 @@ fn doctor_names_unreadable_indexes() {
 fn doctor_flags_an_outgrown_flat_index_without_a_worker() {
     install_am_opclasses();
     Spi::run(
-        "CREATE TABLE doctor_grown (id BIGINT, embedding VECTOR(8)); \
-         CREATE INDEX doctor_grown_idx ON doctor_grown USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10); \
-         INSERT INTO doctor_grown SELECT g, array_fill(g::REAL, \
-         ARRAY[8])::VECTOR(8) FROM generate_series(1, 19) g; \
-         ANALYZE doctor_grown",
+        r#"
+            CREATE TABLE doctor_grown (
+                id BIGINT,
+                embedding VECTOR(8)
+            );
+
+            CREATE INDEX doctor_grown_idx ON doctor_grown
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 10);
+
+            INSERT INTO doctor_grown
+            SELECT
+                g,
+                array_fill(g::REAL, ARRAY[8])::VECTOR(8)
+            FROM GENERATE_SERIES(1, 19) AS g;
+
+            ANALYZE doctor_grown
+        "#,
     )
     .expect("a flat index");
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
@@ -220,20 +232,33 @@ fn doctor_flags_an_outgrown_flat_index_without_a_worker() {
     // Outgrown as well, but its table was never counted: the
     // worker leaves it.
     Spi::run(
-        "CREATE TABLE doctor_uncounted (id BIGINT, embedding \
-         VECTOR(8)); CREATE INDEX doctor_uncounted_idx ON \
-         doctor_uncounted USING cubelet (embedding vector_l2_ops) \
-         WITH (small_n_threshold = 10); INSERT INTO \
-         doctor_uncounted SELECT g, array_fill(g::REAL, \
-         ARRAY[8])::VECTOR(8) FROM generate_series(1, 20) g",
+        r#"
+            CREATE TABLE doctor_uncounted (
+                id BIGINT,
+                embedding VECTOR(8)
+            );
+
+            CREATE INDEX doctor_uncounted_idx ON doctor_uncounted
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 10);
+
+            INSERT INTO doctor_uncounted
+            SELECT
+                g,
+                array_fill(g::REAL, ARRAY[8])::VECTOR(8)
+            FROM GENERATE_SERIES(1, 20) AS g
+        "#,
     )
     .expect("a flat index without a row estimate");
     let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
     assert_eq!(status, "ok", "no row estimate: {detail}");
 
     Spi::run(
-        "INSERT INTO doctor_grown VALUES (20, array_fill(20::REAL, \
-         ARRAY[8])::VECTOR(8))",
+        r#"
+            INSERT INTO doctor_grown
+            VALUES
+                (20, array_fill(20::REAL, ARRAY[8])::VECTOR(8))
+        "#,
     )
     .expect("the 20th row");
     let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
@@ -310,11 +335,23 @@ fn doctor_flags_scheduled_maintenance_without_a_worker_and_a_parked_schedule()
 
 #[pg_test]
 fn doctor_keeps_going_when_the_index_listing_raises() {
-    Spi::run("CREATE TEMP TABLE listing_probe (x INT)")
-        .expect("temp table");
+    Spi::run(
+        r#"
+        CREATE TEMP TABLE listing_probe (
+            x INTEGER
+        )
+    "#,
+    )
+    .expect("temp table");
     let listed = crate::doctor::guarded(|| {
-        Spi::run("INSERT INTO listing_probe VALUES (1)")
-            .expect("insert");
+        Spi::run(
+            r#"
+            INSERT INTO listing_probe
+            VALUES
+                (1)
+        "#,
+        )
+        .expect("insert");
         crate::errors::error_with_code(
             PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
             "listing boom",
@@ -422,10 +459,15 @@ fn doctor_reports_an_index_whose_block_0_cannot_be_read() {
     }
     let read_locks = || {
         Spi::get_one::<i64>(
-            "SELECT count(*) FROM pg_locks WHERE pid = \
-             pg_backend_pid() AND mode = 'AccessShareLock' AND \
-             relation IN ('doc_torn_idx'::REGCLASS, \
-             'doc_torn_b_idx'::REGCLASS)",
+            r#"
+                SELECT COUNT(*)
+                FROM pg_locks
+                WHERE
+                    pid = pg_backend_pid()
+                    AND mode = 'AccessShareLock'
+                    AND relation IN ('doc_torn_idx'::REGCLASS,
+                        'doc_torn_b_idx'::REGCLASS)
+            "#,
         )
         .expect("count the locks")
         .unwrap()
@@ -433,8 +475,14 @@ fn doctor_reports_an_index_whose_block_0_cannot_be_read() {
     let before = read_locks();
 
     let (status, detail) = Spi::get_two::<String, String>(
-        "SELECT status, detail FROM cubelet.doctor() WHERE \
-         check_name = 'index_format'",
+        r#"
+            SELECT
+                status,
+                detail
+            FROM cubelet.doctor()
+            WHERE
+                check_name = 'index_format'
+        "#,
     )
     .expect("doctor must not raise");
     assert_eq!(status.as_deref(), Some("fail"), "{detail:?}");

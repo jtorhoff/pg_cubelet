@@ -505,8 +505,12 @@ fn version_check(
                 "library {library}; the installed catalog version \
                  could not be read"
             ),
-            "SELECT extversion FROM pg_extension WHERE extname = \
-             'pg_cubelet'",
+            r#"
+                SELECT extversion
+                FROM pg_extension
+                WHERE
+                    extname = 'pg_cubelet'
+            "#,
         ),
     }
 }

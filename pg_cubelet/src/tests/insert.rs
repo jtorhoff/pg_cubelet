@@ -13,8 +13,9 @@ fn meta_inserted_since_build(index: &str) -> i64 {
     Spi::get_one_with_args::<i64>(
         r#"
             SELECT get_byte(p, $2)::BIGINT + (get_byte(p,
-                $2 + 1)::BIGINT << 8) + (get_byte(p, $2 + 2)::BIGINT
-                << 16) + (get_byte(p, $2 + 3)::BIGINT << 24)
+                $2 + 1)::BIGINT << 8) + (get_byte(p,
+                $2 + 2)::BIGINT << 16) + (get_byte(p,
+                $2 + 3)::BIGINT << 24)
             FROM get_raw_page($1, 'main', 0) AS p
         "#,
         &[index.into(), off.into()],
@@ -58,8 +59,7 @@ fn am_insert_then_scan_finds_inserted_rows() {
     bulk_insert_vectors(table, &vectors[..n]);
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100, seed = \
-         61)",
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 61)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered index");
@@ -144,8 +144,7 @@ fn am_insert_null_vector_skipped() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100, seed = \
-         62)",
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 62)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered index");
@@ -194,8 +193,7 @@ fn am_insert_flat_mode_and_reindex_transition() {
     bulk_insert_vectors(table, &vectors[..100]);
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = %L, seed = \
-         63)",
+         vector_l2_ops) WITH (small_n_threshold = %L, seed = 63)",
         &[&format!("{table}_idx"), &table, &threshold],
     ))
     .expect("create flat index");
@@ -294,8 +292,8 @@ fn am_insert_chain_extension_stays_exact() {
     bulk_insert_vectors(table, &vectors[..n_build]);
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 10, seed = \
-         64, n_lists = 1)",
+         vector_l2_ops) WITH (small_n_threshold = 10, seed = 64, \
+         n_lists = 1)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create 1-list index");
@@ -377,8 +375,8 @@ fn am_insert_filtered_v3_pages() {
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops, tenant) WITH (small_n_threshold = 100, \
-         seed = 65)",
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 65)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
@@ -507,8 +505,7 @@ fn am_insert_then_vacuum_sweep_interop() {
     bulk_insert_vectors(table, &vectors[..n]);
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100, seed = \
-         66)",
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 66)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered index");
@@ -640,8 +637,8 @@ fn am_insert_staleness_biases_mode_selection_toward_l() {
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops, tenant) WITH (small_n_threshold = 100, \
-         seed = 67)",
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 67)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
@@ -671,8 +668,8 @@ fn am_insert_staleness_biases_mode_selection_toward_l() {
                     $1 + u.ord - 1,
                     u.v::VECTOR,
                     u.t
-                FROM UNNEST($2::TEXT[], $3::BIGINT[]) WITH ORDINALITY
-                    AS u (v, t, ord)
+                FROM UNNEST($2::TEXT[],
+                    $3::BIGINT[]) WITH ORDINALITY AS u(v, t, ord)
             "#,
             &[&table],
         ),
@@ -718,8 +715,8 @@ fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
     bulk_insert_vectors(table, &vectors);
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100, seed = \
-         68, n_lists = 2)",
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 68, \
+         n_lists = 2)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create 2-list index");

@@ -143,7 +143,10 @@ fn maintenance_index_drift_requires_select_privilege() {
     Spi::run(&format_sql("SET ROLE %I", &[&role])).expect("SET ROLE");
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
         Spi::run_with_args(
-            "SELECT * FROM cubelet.index_drift($1::REGCLASS)",
+            r#"
+                SELECT *
+                FROM cubelet.index_drift($1::REGCLASS)
+            "#,
             &[format!("{table}_idx").into()],
         )
         .expect("should raise ERROR");
@@ -208,7 +211,10 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     let (inserted, total, drift_fraction) = Spi::connect(|client| {
         let mut rows = client
             .select(
-                "SELECT * FROM cubelet.index_drift($1::REGCLASS)",
+                r#"
+                    SELECT *
+                    FROM cubelet.index_drift($1::REGCLASS)
+                "#,
                 None,
                 &[format!("{table}_idx").into()],
             )
@@ -239,8 +245,12 @@ fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
     install_am_opclasses();
     let table = "maint_gone_table";
     run_fmt(
-        "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
-         VECTOR(4))",
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(4)
+            )
+        "#,
         &[&table],
     );
     bulk_insert_vectors(
@@ -254,8 +264,13 @@ fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
         &[&index, &table],
     );
     Spi::run_with_args(
-        "UPDATE pg_index SET indrelid = 4294967290 WHERE indexrelid \
-         = $1::regclass",
+        r#"
+            UPDATE pg_index
+            SET
+                indrelid = 4294967290
+            WHERE
+                indexrelid = $1::REGCLASS
+        "#,
         &[index.as_str().into()],
     )
     .unwrap_or_else(|e| panic!("point pg_index at no table: {e:?}"));
@@ -263,11 +278,17 @@ fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
     for (func, sql) in [
         (
             "index_drift",
-            "SELECT * FROM cubelet.index_drift($1::regclass)",
+            r#"
+                SELECT *
+                FROM cubelet.index_drift($1::REGCLASS)
+            "#,
         ),
         (
             "index_calibration",
-            "SELECT * FROM cubelet.index_calibration($1::regclass)",
+            r#"
+                SELECT *
+                FROM cubelet.index_calibration($1::REGCLASS)
+            "#,
         ),
     ] {
         let error = error_of(|| {
@@ -319,7 +340,10 @@ fn debug_list_pages_rejects_non_pg_cubelet_relation() {
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
         Spi::run_with_args(
-            "SELECT * FROM cubelet._debug_list_pages($1::REGCLASS)",
+            r#"
+                SELECT *
+                FROM cubelet._debug_list_pages($1::REGCLASS)
+            "#,
             &[table.into()],
         )
         .expect("should raise ERROR");
@@ -384,7 +408,10 @@ fn metapage_read_rejects_corrupt_n_lists() {
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
         Spi::run_with_args(
-            "SELECT * FROM cubelet.index_drift($1::REGCLASS)",
+            r#"
+                SELECT *
+                FROM cubelet.index_drift($1::REGCLASS)
+            "#,
             &[format!("{table}_idx").into()],
         )
         .expect("should raise ERROR");

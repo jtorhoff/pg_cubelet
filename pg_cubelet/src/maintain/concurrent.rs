@@ -51,20 +51,10 @@ pub(crate) fn drop_dead_copies() {
     BackgroundWorker::transaction(|| {
         Spi::run_with_args(
             r#"
-                SELECT
-                    pg_catalog.set_config(
-                        'lock_timeout',
-                        (
-                            CASE
-                                WHEN
-                                    s.setting::INTEGER = 0
-                                    OR s.setting::INTEGER > $1
-                                    THEN $1
-                                ELSE s.setting::INTEGER
-                            END
-                        )::TEXT,
-                        FALSE
-                    )
+                SELECT pg_catalog.set_config('lock_timeout',
+                    (CASE WHEN s.setting::INTEGER = 0
+                    OR s.setting::INTEGER > $1 THEN $1
+                    ELSE s.setting::INTEGER END)::TEXT, FALSE)
                 FROM pg_catalog.pg_settings AS s
                 WHERE
                     s.name = 'lock_timeout'
