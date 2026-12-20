@@ -372,6 +372,65 @@ fn am_costestimate_prices_the_batch_an_unset_session_scans() {
     }
 }
 
+/// A key the planner cannot see (a generic plan's `Param`) is priced
+/// in the mode `cubelet.force_scan_mode` runs it in: mode L rescores
+/// every row it might match, above mode H's pool.
+#[pg_test]
+fn am_costestimate_prices_an_unseen_key_in_the_forced_mode() {
+    install_am_opclasses();
+    let table = "am_cost_forced";
+    let (n, dim) = (4_000, 8);
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L),
+                tenant BIGINT
+            )
+        "#,
+        &[&table, &dim],
+    );
+    let vectors = deterministic_clustered_vectors(61, n, dim, 10);
+    bulk_insert_vectors_with_tenant(table, &vectors, |i| {
+        Some((i % 20).to_string())
+    });
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 61)",
+        &[&format!("{table}_idx"), &table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
+    Spi::run("SET enable_seqscan = OFF").expect("index plans only");
+    Spi::run("SET plan_cache_mode = force_generic_plan")
+        .expect("keep the parameter");
+    let q = vector_literal(&vectors[3]);
+    // Prepared after each `SET`: a cached plan is not replanned.
+    let startup = |mode: &str| {
+        run_fmt("SET cubelet.force_scan_mode = %L", &[&mode]);
+        run_fmt(
+            "PREPARE am_cost_forced_q (int8) AS SELECT id FROM %I \
+             WHERE tenant = $1 ORDER BY embedding <-> %L::vector \
+             LIMIT 10",
+            &[&table, &q],
+        );
+        let lines = explain_lines("EXECUTE am_cost_forced_q (1)");
+        Spi::run("DEALLOCATE am_cost_forced_q").expect("deallocate");
+        assert!(
+            lines.join("\n").contains("Index Cond"),
+            "the key is pushed: {lines:?}"
+        );
+
+        index_scan_cost(&lines).0
+    };
+    let (mode_l, mode_h) = (startup("l"), startup("h"));
+    assert!(
+        mode_l > mode_h,
+        "a forced mode-L scan of an unseen key rescores every row: \
+         L {mode_l}, H {mode_h}"
+    );
+}
+
 /// A constant key is priced by the mode its sketch estimate
 /// routes it to: a mode-L key matching 2.5 % of the rows
 /// rescores all of them and loses to the sequential scan, a

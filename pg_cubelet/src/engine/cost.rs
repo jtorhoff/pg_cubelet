@@ -257,7 +257,7 @@ pub(crate) struct Plan {
     pub(crate) selectivity: f64,
 }
 
-/// The [`Plan`] for a path on `meta`. `planned` is what a visible key
+/// The [`Plan`] for a path on `meta`. `planned` is what a pushed key
 /// gets ([`plan::filtered_mode`]): mode L reads every list and
 /// rescores every match; otherwise the scan's own pool and probe
 /// count ([`plan::batch`]).
