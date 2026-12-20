@@ -37,19 +37,21 @@ fn an_unknown_tag_has_no_format() {
 fn decode_reads_fields_only_of_this_format_and_layout() {
     let meta = meta(128);
     let written = payload_of(&meta);
-    let Decoded::Current(raw) = decode(&written) else {
-        panic!("this build's page is not current");
+    // A bumped `FORMAT_VERSION` fails here until `decode` has its
+    // arm.
+    let Decoded::Format3(raw) = decode(&written) else {
+        panic!("this build's page does not decode as format 3");
     };
     assert_eq!(raw, MetaPageRaw::decode(&written));
-    assert_eq!(decode(&written).stored(), Some(Stored::CURRENT));
-    for stored in [at(2, 0), at(3, 0), at(3, 2), at(4, 0)] {
+    assert_eq!(decode(&written).stored(), Some(at(3, 3)));
+    for stored in [at(2, 0), at(3, 0), at(3, 2), at(3, 4), at(4, 0)] {
         let mut page = written;
         page[FORMAT_OFFSET..]
             .copy_from_slice(&stored.word().to_ne_bytes());
         assert!(
             matches!(
                 decode(&page),
-                Decoded::OtherFormat(s) if s == stored
+                Decoded::Unreadable(s) if s == stored
             ),
             "{stored:?}"
         );
@@ -93,6 +95,10 @@ fn only_a_whole_page_of_this_format_has_a_counter() {
 #[test]
 fn this_build_writes_format_3() {
     assert_eq!(FORMAT_VERSION, 3);
+    assert_eq!(
+        Format::CURRENT.word(),
+        FORMAT_VERSION | LAYOUT_VERSION << 8
+    );
 }
 
 fn at(
@@ -107,17 +113,11 @@ fn at(
 }
 
 #[test]
-fn only_this_format_and_page_layout_are_current() {
-    assert!(Stored::CURRENT.is_current());
-    for other in [at(2, 0), at(3, 0), at(3, 2), at(3, 4), at(4, 0)] {
-        assert!(!other.is_current(), "{other:?}");
-    }
-}
-
-#[test]
 fn the_layout_rides_in_the_second_byte_of_the_format_word() {
-    assert_eq!(Stored::CURRENT, at(3, LAYOUT_VERSION));
-    assert_eq!(Stored::CURRENT.word(), 3 | 3 << 8);
+    assert_eq!(
+        Stored::from_word(META_TAG, Format::V3.word()),
+        at(3, 3)
+    );
     for (word, format, layout) in [
         (0, 0, 0),
         (1, 1, 0),
@@ -136,9 +136,7 @@ fn the_layout_rides_in_the_second_byte_of_the_format_word() {
         );
     }
 
-    for stored in
-        [Stored::CURRENT, at(3, 0), at(3, 2), at(2, 0), at(3, 4)]
-    {
+    for stored in [at(3, 3), at(3, 0), at(3, 2), at(2, 0), at(3, 4)] {
         assert_eq!(
             Stored::from_word(META_TAG, stored.word()),
             stored
@@ -153,7 +151,7 @@ fn peek_reads_only_an_index_of_this_format_and_layout() {
     let written = payload_of(&meta(128));
     for (word, described) in [
         (at(2, 0).word(), (Some(2), false)),
-        (Stored::CURRENT.word(), (Some(3), true)),
+        (Format::V3.word(), (Some(3), true)),
         (at(4, 0).word(), (Some(4), false)),
         (u32::MAX, (Some(i32::MAX), false)),
         (at(3, 1).word(), (Some(3), false)),
@@ -340,6 +338,7 @@ pub(super) fn meta(dim: u32) -> MetaPage {
     let (rotation_rounds, bq_bits, code_bits) = native_codec(dim);
 
     MetaPage {
+        format: Format::CURRENT,
         metric: Metric::L2,
         is_flat: false,
         heap_attnum: 1,

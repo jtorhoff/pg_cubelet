@@ -94,6 +94,7 @@ pub(super) fn write_index(
     let opts = ctx.opts;
     let (filter_kind, filter_heap_attnum) = ctx.meta_filter();
     let meta = MetaPage {
+        format: metapage::Format::CURRENT,
         metric: ctx.metric,
         is_flat,
         heap_attnum: ctx.heap_attnum,

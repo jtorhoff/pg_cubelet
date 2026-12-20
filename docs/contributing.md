@@ -62,7 +62,8 @@ has to follow the restart immediately. Within a cycle:
   `format_version` (`FORMAT_VERSION` in `engine/metapage/mod.rs`; pg_cubelet 0.1.0 writes 3). A change to the
   layout of any index page bumps it, and the new build keeps reading and writing every older format a release
   wrote (none yet: 0.1.0 is the first), as Postgres's btree and GIN do. `metapage::decode` is the one place
-  block 0's tag and format word are read: an older format still read gets its own `Decoded` variant, and every
+  block 0's tag and format word are read: an older format still read gets its own `Decoded` and `metapage::Format`
+  variant (`MetaPage::format`, where the list page code branches), and every
   reader (the planner, the scan, the insert, VACUUM, the maintenance readers) matches on it, so none compiles
   until it handles that format, and an index works across the update without a REINDEX. A REINDEX only gains
   what the new format adds, which the changelog says. An update rewrites no index, so an index keeps its
