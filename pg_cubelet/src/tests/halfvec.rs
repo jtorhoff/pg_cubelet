@@ -55,11 +55,11 @@ fn nearest_sql(
 ) -> String {
     let template = halfvec_by_op!(
         op,
-        "SELECT id FROM %1$I ORDER BY %2$I ",
-        " (SELECT %2$I FROM %1$I WHERE id = $1) LIMIT $2",
+        "SELECT id FROM %I ORDER BY %I ",
+        " (SELECT %I FROM %I WHERE id = $1) LIMIT $2",
     );
 
-    format_sql(template, &[&table, &column])
+    format_sql(template, &[&table, &column, &column, &table])
 }
 
 /// The ids of `table`'s `k` nearest rows to row `of`'s `column` by
@@ -145,16 +145,16 @@ fn halfvec_table(
     );
     Spi::run(&format_sql(
         r#"
-            CREATE TABLE %1$I AS
+            CREATE TABLE %I AS
             SELECT
                 id,
-                embedding::HALFVEC::VECTOR(%3$L) AS embedding,
-                embedding::HALFVEC(%3$L) AS h,
+                embedding::HALFVEC::VECTOR(%L) AS embedding,
+                embedding::HALFVEC(%L) AS h,
                 id %% 5 AS tenant
-            FROM %2$I
+            FROM %I
             ORDER BY id
         "#,
-        &[&table, &src, &dim],
+        &[&table, &dim, &dim, &src],
     ))
     .expect("create table");
 }

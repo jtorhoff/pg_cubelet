@@ -834,19 +834,19 @@ fn read(
                     s.h
                 FROM (
                     SELECT
-                        %3$I AS q,
+                        %I AS q,
                         pg_catalog.hashtextextended(
-                            %3$I::PG_CATALOG.TEXT, $1) AS h
-                    FROM %1$I.%2$I
+                            %I::PG_CATALOG.TEXT, $1) AS h
+                    FROM %I.%I
                     WHERE
-                        %3$I IS NOT NULL
+                        %I IS NOT NULL
                 ) AS s
                 ORDER BY s.h
             ) AS d
             ORDER BY d.h
             LIMIT $2
         "#,
-        &[&spec.schema, &spec.table, &column],
+        &[&column, &column, &spec.schema, &spec.table, &column],
     );
     let mut vectors = Vec::new();
     let mut rejected = None;

@@ -407,7 +407,7 @@ fn format_sql_quotes_each_name_and_value() {
          \"select\", \"émbed\""
     );
     assert_eq!(
-        format_sql("%1$I %1$L %%", &[&"x y"]),
+        format_sql("%I %L %%", &[&"x y", &"x y"]),
         "\"x y\" 'x y' %"
     );
 }

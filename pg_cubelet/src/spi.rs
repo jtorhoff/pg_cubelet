@@ -43,66 +43,29 @@ pub(crate) fn format_sql(
     }
 }
 
-/// How many args `template` takes, counted as Postgres's
-/// `format()` takes them: a `%n$` names arg n, any other conversion
-/// the one after the last taken, and a `*` width takes one too.
+/// How many args `template` takes: one per `%I`, `%L` or `%s`,
+/// each the next. `%%` is a literal `%`; no other conversion (a
+/// `%n$` position, a flag, a width) is let in.
+#[track_caller]
 fn placeholders(template: &str) -> usize {
-    let bytes = template.as_bytes();
-    // A `%n$` position at `at`: n and where it ends.
-    let position = |at: usize| {
-        let digits = bytes[at..]
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        (digits > 0 && bytes.get(at + digits) == Some(&b'$')).then(
-            || {
-                let n: usize =
-                    template[at..at + digits].parse().unwrap_or(0);
-
-                (n, at + digits + 1)
-            },
-        )
-    };
-    let (mut last, mut highest, mut at) = (0, 0, 0);
-    while at < bytes.len() {
-        if bytes[at] != b'%' {
-            at += 1;
+    let mut bytes = template.bytes();
+    let mut count = 0;
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
             continue;
         }
-        at += 1;
-        if bytes.get(at) == Some(&b'%') {
-            at += 1;
-            continue;
+        match bytes.next() {
+            Some(b'%') => {}
+            Some(b'I' | b'L' | b's') => count += 1,
+            // internal: a template's conversions are plain.
+            _ => panic!(
+                "pg_cubelet: format({template}) takes only %I, %L, \
+                 %s and %%"
+            ),
         }
-        let value = position(at).map(|(n, after)| {
-            at = after;
-            n
-        });
-        while bytes.get(at) == Some(&b'-') {
-            at += 1;
-        }
-        if bytes.get(at) == Some(&b'*') {
-            at += 1;
-            let width = match position(at) {
-                Some((n, after)) => {
-                    at = after;
-                    n
-                }
-                None => last + 1,
-            };
-            highest = highest.max(width);
-            last = width;
-        }
-        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
-            at += 1;
-        }
-        let arg = value.unwrap_or(last + 1);
-        highest = highest.max(arg);
-        last = arg;
-        at += 1;
     }
 
-    highest
+    count
 }
 
 /// Column `name` of `row`; NULL is `None`. A panic names the
@@ -137,14 +100,27 @@ mod tests {
     use super::placeholders;
 
     #[test]
-    fn placeholders_count_each_or_the_highest_position() {
+    fn placeholders_count_each_conversion() {
         assert_eq!(placeholders("SELECT 1"), 0);
         assert_eq!(placeholders("%I.%I WHERE x = %L; %s"), 4);
         assert_eq!(placeholders("LIKE '%%x' AND id %% 3 = %L"), 1);
-        assert_eq!(placeholders("%1$I %2$L %1$I %3$s"), 3);
-        assert_eq!(placeholders("%1$I.%I"), 2);
-        assert_eq!(placeholders("%2$I, %I"), 3);
-        assert_eq!(placeholders("%*s %-10L"), 3);
-        assert_eq!(placeholders("%*2$s"), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "takes only %I, %L, %s and %%")]
+    fn placeholders_refuse_a_position() {
+        placeholders("%1$I");
+    }
+
+    #[test]
+    #[should_panic(expected = "takes only %I, %L, %s and %%")]
+    fn placeholders_refuse_a_width() {
+        placeholders("%-10L");
+    }
+
+    #[test]
+    #[should_panic(expected = "takes only %I, %L, %s and %%")]
+    fn placeholders_refuse_a_trailing_percent() {
+        placeholders("100%");
     }
 }

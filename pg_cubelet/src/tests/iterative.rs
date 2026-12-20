@@ -469,18 +469,18 @@ fn am_iterative_scan_rescan_starts_fresh() {
                 q.id AS k,
                 ARRAY (
                 SELECT t.id
-                FROM %1$I AS t
+                FROM %I AS t
                 WHERE
                     t.grp = 3
                 ORDER BY t.embedding <-> q.embedding
                 LIMIT 10
             ) AS ids
-            FROM %1$I AS q
+            FROM %I AS q
             WHERE
                 q.id IN (43, 2001, 4003)
             ORDER BY q.id
         "#,
-        &[&table],
+        &[&table, &table],
     ));
     assert_eq!(rows.len(), 3);
 
