@@ -100,7 +100,6 @@ mod params;
 
 pub(crate) use self::{
     directory::{cached_directory, cached_rotation},
-    ivf::tid_of,
     last_scan::{last_scan_mode_name, last_scan_stats},
     mode::{PlannedFilter, ScanMode, planned_filtered_mode},
     params::planned_pool_and_nprobe,

@@ -32,9 +32,14 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::{self, Image, Index, Lock},
-    metapage::{self, INVALID_BLOCK, MetaPage},
-    pages::{self, ListBody, ListPage},
+    chain::{Chain, Walker},
+    heap::tid_of,
+    metapage::{INVALID_BLOCK, MetaPage},
+    pages::{Geometry, ListBody, ListPage},
 };
+// `pg_test`-only, as `HashSet` above.
+#[cfg(feature = "pg_test")]
+use super::pages;
 
 /// [`bulk_delete`]'s result, folded into `IndexBulkDeleteResult` by
 /// `am::ambulkdelete`.
@@ -60,35 +65,23 @@ pub(crate) fn bulk_delete(
         };
     }
 
-    let code_bytes = meta.code_bytes();
-    let has_filter = meta.has_filter();
-    let list_heads = read_list_heads(index, meta);
+    let walker = Walker::new(index);
+    let geometry = walker.geometry(meta);
 
     let mut live = 0u64;
     let mut dead = 0u64;
-    let max_hops = metapage::max_chain_hops(index);
-    for head in list_heads {
+    for head in walker.list_heads(meta) {
+        let mut hops = walker.hops(Chain::List);
         let mut block = head;
-        let mut hops = 0u64;
         while block != INVALID_BLOCK {
-            check_for_interrupts();
+            hops.step();
             // Between pages, with no buffer held: honour
             // vacuum_cost_delay like core's index AMs.
             crate::pg::vacuum_delay();
-            hops += 1;
-            if hops > max_hops {
-                crate::engine::buffer::corrupt!(
-                    index,
-                    "pg_cubelet: list page chain exceeds the \
-                     relation's own block count — cyclic or corrupt \
-                     chain"
-                );
-            }
             block = sweep_page(
                 index,
                 block,
-                code_bytes,
-                has_filter,
+                &geometry,
                 &mut is_dead,
                 &mut live,
                 &mut dead,
@@ -99,62 +92,6 @@ pub(crate) fn bulk_delete(
     SweepStats { live, dead }
 }
 
-/// Reads only each directory entry's `list_head`, skipping the
-/// `n_lists * dim` centroid floats [`bulk_delete`] and mode L never
-/// use.
-pub(crate) fn read_list_heads(
-    index: Index,
-    meta: &MetaPage,
-) -> Vec<pg_sys::BlockNumber> {
-    let dim = meta.dim as usize;
-    let mut out = Vec::with_capacity(meta.n_lists as usize);
-    let max_hops = metapage::max_chain_hops(index);
-    let mut hops = 0u64;
-    let mut block = meta.centroid_dir_start;
-    while block != INVALID_BLOCK {
-        check_for_interrupts();
-        hops += 1;
-        if hops > max_hops {
-            crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: centroid directory chain exceeds the \
-                 relation's own block count — cyclic or corrupt \
-                 chain"
-            );
-        }
-        let page = index.read(block, Lock::Share);
-        let dir_page =
-            match pages::DirPage::parse(page.contents(), dim) {
-                Ok(dir_page) => dir_page,
-                Err(problem) => {
-                    drop(page);
-                    crate::engine::buffer::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt directory page at \
-                         block {block} — {problem}"
-                    )
-                }
-            };
-        // Same total-count bound as `scan::cached_directory`.
-        if out.len() + dir_page.n_entries > meta.n_lists as usize {
-            drop(page);
-            crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: corrupt centroid directory — more \
-                 entries across its pages than the metapage's \
-                 n_lists ({})",
-                meta.n_lists
-            );
-        }
-        out.extend(
-            (0..dir_page.n_entries).map(|i| dir_page.list_head(i)),
-        );
-        block = dir_page.next_block;
-    }
-
-    out
-}
-
 /// Sweeps one list page: rewrites it in place (same `next_block`,
 /// fewer records) only if a record died, and returns `next_block`.
 /// Filter values/null flags are compacted with the codes, or filtered
@@ -162,8 +99,7 @@ pub(crate) fn read_list_heads(
 fn sweep_page(
     index: Index,
     block: pg_sys::BlockNumber,
-    code_bytes: usize,
-    has_filter: bool,
+    geometry: &Geometry,
     is_dead: &mut impl FnMut(pg_sys::ItemPointerData) -> bool,
     live: &mut u64,
     dead: &mut u64,
@@ -173,10 +109,9 @@ fn sweep_page(
     // inserts); chains are append-only, so a record appended behind
     // the sweep is live and left for the next VACUUM.
     let mut page = index.read(block, Lock::Exclusive);
-    let list_page = match ListPage::parse(
+    let list_page = match ListPage::parse_with(
         page.contents(),
-        code_bytes,
-        has_filter,
+        geometry,
     ) {
         Ok(list_page) => list_page,
         Err(problem) => {
@@ -192,9 +127,7 @@ fn sweep_page(
     let n_in_page = list_page.n;
 
     let keep: Vec<usize> = (0..n_in_page)
-        .filter(|&i| {
-            !is_dead(crate::engine::scan::tid_of(list_page.tid(i)))
-        })
+        .filter(|&i| !is_dead(tid_of(list_page.tid(i))))
         .collect();
     let dropped = n_in_page - keep.len();
     if dropped == 0 {
@@ -203,8 +136,11 @@ fn sweep_page(
         return next_block;
     }
 
-    let mut compacted =
-        ListBody::with_capacity(has_filter, code_bytes, keep.len());
+    let mut compacted = ListBody::with_capacity(
+        geometry.has_filter,
+        geometry.code_bytes,
+        keep.len(),
+    );
     for &i in &keep {
         compacted.push(&list_page.record(i));
     }
@@ -246,63 +182,37 @@ pub(crate) fn debug_list_pages(
     if meta.n_lists == 0 {
         return out;
     }
-    let code_bytes = meta.code_bytes();
-    let max_hops = metapage::max_chain_hops(index);
+    let walker = Walker::new(index);
+    let geometry = walker.geometry(meta);
     for (list_idx, head) in
-        read_list_heads(index, meta).into_iter().enumerate()
+        walker.list_heads(meta).into_iter().enumerate()
     {
-        let mut block = head;
-        let mut hops: u64 = 0;
-        while block != INVALID_BLOCK {
-            // A corrupt chain must ERROR here, not loop: bounded by
-            // the relation's block count.
-            check_for_interrupts();
-            hops += 1;
-            if hops > max_hops {
-                crate::engine::buffer::corrupt!(
-                    index,
-                    "pg_cubelet: list {list_idx} chain exceeds the \
-                     relation's own block count — cyclic or corrupt \
-                     chain"
-                );
-            }
-            let page = index.read(block, Lock::Share);
-            let list_page = match ListPage::parse(
-                page.contents(),
-                code_bytes,
-                meta.has_filter(),
-            ) {
-                Ok(list_page) => list_page,
-                Err(problem) => {
-                    drop(page);
-                    crate::engine::buffer::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt list page at block \
-                         {block} — {problem}"
-                    )
-                }
-            };
-            let (next_block, n_in_page) =
-                (list_page.next_block, list_page.n);
-            let tids: Vec<String> = (0..n_in_page)
-                .map(|i| {
-                    let (tid_block, tid_offset) = list_page.tid(i);
-                    format!("({tid_block},{tid_offset})")
-                })
-                .collect();
-            out.push((
-                list_idx as i32,
-                block as i64,
-                if next_block == INVALID_BLOCK {
-                    -1
-                } else {
-                    next_block as i64
-                },
-                n_in_page as i32,
-                tids,
-            ));
-            block = next_block;
-        }
+        walker.list_pages(
+            head,
+            &geometry,
+            Chain::NumberedList(list_idx),
+            |block, list_page| {
+                let next_block = list_page.next_block;
+                let tids: Vec<String> = (0..list_page.n)
+                    .map(|i| {
+                        let (tid_block, tid_offset) =
+                            list_page.tid(i);
+                        format!("({tid_block},{tid_offset})")
+                    })
+                    .collect();
+                out.push((
+                    list_idx as i32,
+                    block as i64,
+                    if next_block == INVALID_BLOCK {
+                        -1
+                    } else {
+                        next_block as i64
+                    },
+                    list_page.n as i32,
+                    tids,
+                ));
+            },
+        );
     }
 
     out
@@ -377,7 +287,7 @@ fn test_edit_record(
     let (want_block, want_offset) =
         pgrx::itemptr::item_pointer_get_both(tid);
     let code_bytes = meta.code_bytes();
-    for head in read_list_heads(index, meta) {
+    for head in Walker::new(index).list_heads(meta) {
         let mut block = head;
         while block != INVALID_BLOCK {
             let mut page = index.read(block, Lock::Exclusive);

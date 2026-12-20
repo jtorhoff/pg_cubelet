@@ -1,6 +1,6 @@
 // =========================================================================
 // Security: schedule_maintenance
-// ownership, cached_directory/read_list_heads corruption bounds,
+// ownership, cached_directory/list_heads corruption bounds,
 // chain cycle guards, index_drift/_debug_list_pages
 // infoleak, NaN poisoning.
 // =========================================================================

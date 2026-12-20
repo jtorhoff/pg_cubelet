@@ -27,6 +27,8 @@
 //! - [`heap`]: safe access to the indexed table's rows — fetches by
 //!   TID for the rescore, a flat index's sequential scan and the
 //!   build's scan.
+//! - [`chain`]: the walks along a list's page chain and the
+//!   centroid directory's, with their cancel and cycle guards.
 //! - [`pages`]: shared on-disk layout math for the centroid-directory
 //!   and list pages (used by `build`, `scan`, and `vacuum`).
 //! - [`stats`]: the per-index filter-value sketch feeding the
@@ -61,6 +63,7 @@ pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod calibrate;
 pub(crate) mod calibration_queries;
+pub(crate) mod chain;
 pub(crate) mod cost;
 pub(crate) mod cpu_paths;
 pub(crate) mod distance;

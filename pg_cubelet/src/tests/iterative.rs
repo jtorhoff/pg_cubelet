@@ -568,7 +568,7 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
             (b.parse::<u32>().unwrap(), o.parse::<u16>().unwrap())
         })
         .expect("block:offset");
-    let tid = crate::engine::scan::tid_of((block, offset));
+    let tid = crate::engine::heap::tid_of((block, offset));
     let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
         "SELECT '{table}_idx'::REGCLASS::OID"
     ))

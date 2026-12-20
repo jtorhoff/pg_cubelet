@@ -659,3 +659,17 @@ pub(crate) unsafe fn build_scan(
         }
     }
 }
+
+/// A stored `(block, offset)` as the executor's TID.
+pub(crate) fn tid_of(
+    (block, offset): (u32, u16)
+) -> pg_sys::ItemPointerData {
+    // `ItemPointerSet`'s stores.
+    pg_sys::ItemPointerData {
+        ip_blkid: pg_sys::BlockIdData {
+            bi_hi: (block >> 16) as u16,
+            bi_lo: block as u16,
+        },
+        ip_posid: offset,
+    }
+}

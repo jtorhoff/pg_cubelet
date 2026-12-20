@@ -675,8 +675,8 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
         assert!(!meta.is_flat, "fixture sanity: clustered build");
-        let heads =
-            crate::engine::vacuum::read_list_heads(index, &meta);
+        let heads = crate::engine::chain::Walker::new(index)
+            .list_heads(&meta);
         let head = heads[0];
         assert_ne!(
             head,
@@ -719,6 +719,122 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
             || message.to_lowercase().contains("corrupt"),
         "message = {message}"
     );
+}
+
+/// A filtered index of one list over `table`, built: its OID.
+fn one_list_filtered_index(
+    table: &str,
+    n_lists: u32,
+) -> pg_sys::Oid {
+    install_am_opclasses();
+    run_sql(&format!(
+        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, tenant INT, \
+         embedding VECTOR(4))"
+    ));
+    let vectors = deterministic_clustered_vectors(85, 300, 4, 5);
+    bulk_insert_vectors_with_tenant(table, &vectors, |i| {
+        (i % 3).to_string()
+    });
+    run_sql(&format!(
+        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+         (embedding vector_l2_ops, tenant) WITH \
+         (small_n_threshold = 10, seed = 85, n_lists = {n_lists})"
+    ));
+    run_sql("SET enable_seqscan = OFF");
+    run_sql("SET cubelet.am_enabled = on");
+
+    Spi::get_one::<pg_sys::Oid>(&format!(
+        "SELECT '{table}_idx'::REGCLASS::OID"
+    ))
+    .expect("index oid query")
+    .expect("index oid not null")
+}
+
+/// Every walk of a list chain stops at a cycle with its own XX002,
+/// naming the chain: the scan, mode L, an insert, VACUUM's sweep and
+/// `_debug_list_pages` (by the list's number).
+#[pg_test]
+fn every_list_walk_raises_on_a_cyclic_chain() {
+    let table = "every_walk_cycle";
+    let index_oid = one_list_filtered_index(table, 1);
+    {
+        let index_open = open_index_oid(index_oid);
+        let index = index_open.index();
+        let meta = crate::engine::metapage::read(index);
+        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        let head = crate::engine::chain::Walker::new(index)
+            .list_heads(&meta)[0];
+        crate::engine::vacuum::test_set_next_block(index, head, head);
+    }
+    let cyclic = "list page chain exceeds the relation's own block \
+                  count — cyclic or corrupt chain";
+    let query = "ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]' LIMIT 5";
+
+    let scan = sql_error(&format!("SELECT id FROM {table} {query}"));
+    assert_sql_error(&scan, "XX002", &[cyclic]);
+
+    run_sql("SET cubelet.force_scan_mode = 'l'");
+    let mode_l = sql_error(&format!(
+        "SELECT id FROM {table} WHERE tenant = 1 {query}"
+    ));
+    run_sql("SET cubelet.force_scan_mode = 'auto'");
+    assert_sql_error(&mode_l, "XX002", &[cyclic]);
+
+    let insert = sql_error(&format!(
+        "INSERT INTO {table} VALUES (1000, 1, '[0.1,0.2,0.3,0.4]')"
+    ));
+    assert_sql_error(&insert, "XX002", &[cyclic]);
+
+    let sweep = error_of(move || {
+        let index_open = open_index_oid(index_oid);
+        let index = index_open.index();
+        let meta = crate::engine::metapage::read(index);
+        crate::engine::vacuum::bulk_delete(index, &meta, |_| false);
+    });
+    assert_sql_error(&sweep, "XX002", &[cyclic]);
+
+    let dump = sql_error(&format!(
+        "SELECT count(*) \
+         FROM cubelet._debug_list_pages('{table}_idx')"
+    ));
+    assert_sql_error(&dump, "XX002", &["list 0 chain exceeds"]);
+}
+
+/// A directory whose pages claim more entries than the metapage's
+/// `n_lists` is refused by both directory walks: the scan's cached
+/// directory and the list heads `_debug_list_pages` reads.
+#[pg_test]
+fn the_directory_walks_refuse_more_entries_than_n_lists() {
+    let table = "dir_over_n_lists";
+    let index_oid = one_list_filtered_index(table, 2);
+    {
+        let index_open = open_index_oid(index_oid);
+        let index = index_open.index();
+        let meta = crate::engine::metapage::read(index);
+        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        assert_eq!(meta.n_lists, 2, "fixture sanity: two lists");
+        // One more than `n_lists`, well under a page's capacity, so
+        // the page itself parses and the bound across pages fires.
+        crate::engine::scan::test_corrupt_directory_n_entries(
+            index,
+            meta.centroid_dir_start,
+            3,
+        );
+    }
+    let over = "more entries across its pages than the metapage's \
+                n_lists (2)";
+
+    let scan = sql_error(&format!(
+        "SELECT id FROM {table} ORDER BY embedding <-> \
+         '[0.1,0.2,0.3,0.4]' LIMIT 5"
+    ));
+    assert_sql_error(&scan, "XX002", &[over]);
+
+    let dump = sql_error(&format!(
+        "SELECT count(*) \
+         FROM cubelet._debug_list_pages('{table}_idx')"
+    ));
+    assert_sql_error(&dump, "XX002", &[over]);
 }
 
 /// A stored vector whose finite 1e20 components overflow to Inf in

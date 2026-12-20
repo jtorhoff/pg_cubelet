@@ -969,7 +969,8 @@ fn rabitq_list_pages_hand_out_their_codes_in_place() {
         let rel = rel_open.index();
         let meta = crate::engine::metapage::read(rel);
         let idx = rel;
-        for head in crate::engine::vacuum::read_list_heads(idx, &meta)
+        for head in
+            crate::engine::chain::Walker::new(idx).list_heads(&meta)
         {
             if head == crate::engine::metapage::INVALID_BLOCK {
                 continue;

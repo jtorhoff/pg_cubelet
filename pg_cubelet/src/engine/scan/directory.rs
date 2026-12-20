@@ -4,10 +4,10 @@
 use std::rc::Rc;
 
 use crate::engine::{
-    buffer::{Index, Lock},
+    buffer::Index,
     cache::{self, Directory},
-    metapage::{self, INVALID_BLOCK, MetaPage},
-    pages,
+    chain::Walker,
+    metapage::MetaPage,
     rotation::{self, Rotation},
 };
 
@@ -78,43 +78,7 @@ pub(crate) fn cached_directory(
     // `P^T c` for every entry, once per relcache lifetime.
     let rotation = cached_rotation(index, meta);
 
-    let max_hops = metapage::max_chain_hops(index);
-    let mut hops = 0u64;
-    let mut block = meta.centroid_dir_start;
-    while block != INVALID_BLOCK {
-        pgrx::check_for_interrupts();
-        hops += 1;
-        if hops > max_hops {
-            crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: centroid directory chain exceeds the \
-                 relation's own block count — cyclic or corrupt \
-                 chain"
-            );
-        }
-        let page = index.read(block, Lock::Share);
-        let dir_page =
-            match pages::DirPage::parse(page.contents(), dim) {
-                Ok(dir_page) => dir_page,
-                Err(problem) => {
-                    drop(page);
-                    crate::engine::buffer::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt directory page at \
-                         block {block} — {problem}"
-                    )
-                }
-            };
-        if directory.n_entries() + dir_page.n_entries > n_lists {
-            drop(page);
-            crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: corrupt centroid directory — more \
-                 entries across its pages than the metapage's \
-                 n_lists ({})",
-                meta.n_lists
-            );
-        }
+    Walker::new(index).dir_pages(meta, |dir_page| {
         for i in 0..dir_page.n_entries {
             let entry = dir_page.entry(i);
             directory.push(
@@ -127,8 +91,7 @@ pub(crate) fn cached_directory(
                 |centroid, out| rotation.apply_into(centroid, out),
             );
         }
-        block = dir_page.next_block;
-    }
+    });
 
     let directory = Rc::new(directory);
     cache::put_directory(index, directory.clone());
@@ -144,7 +107,8 @@ pub(crate) fn test_corrupt_directory_n_entries(
     block: pgrx::pg_sys::BlockNumber,
     n_entries: u32,
 ) {
-    let mut page = index.read(block, Lock::Exclusive);
+    let mut page =
+        index.read(block, crate::engine::buffer::Lock::Exclusive);
     crate::engine::buffer::write(
         index,
         [(&mut page, crate::engine::buffer::Image::Delta)],
