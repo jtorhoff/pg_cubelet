@@ -198,7 +198,7 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
             .trim_matches(|c| c == '(' || c == ')')
             .split_once(',')
             .expect("(block,offset)");
-        crate::engine::scan::tid_of((
+        crate::engine::heap::tid_of((
             block.parse().unwrap(),
             offset.parse().unwrap(),
         ))

@@ -72,6 +72,7 @@ use pgrx::prelude::*;
 use super::{
     buffer::{self, Image, Index, Lock},
     cache::Directory,
+    chain::{Chain, Walker},
     metapage::{self, FlatRows, INVALID_BLOCK, MetaPage},
     metric::{Metric, first_non_finite, normalise_into},
     pages::{self, ListBody, ListPage, ListRecord},
@@ -299,22 +300,13 @@ fn append_to_chain(
 ) {
     let geometry = pages::Geometry::new(code_bytes, has_filter);
     let capacity = geometry.capacity;
-    let max_hops = metapage::max_chain_hops(index);
-    let mut hops = 0u64;
+    let mut hops = Walker::new(index).hops(Chain::List);
     let mut block = head;
 
     loop {
         // A corrupt, cyclic chain must raise, not spin holding page
         // locks.
-        check_for_interrupts();
-        hops += 1;
-        if hops > max_hops {
-            crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: list page chain exceeds the relation's \
-                 own block count — cyclic or corrupt chain"
-            );
-        }
+        hops.step();
         let mut tail = index.read(block, Lock::Exclusive);
         let list_page = match ListPage::parse(
             tail.contents(),

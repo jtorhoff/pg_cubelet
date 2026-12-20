@@ -675,8 +675,8 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
         assert!(!meta.is_flat, "fixture sanity: clustered build");
-        let heads =
-            crate::engine::vacuum::read_list_heads(index, &meta);
+        let heads = crate::engine::chain::Walker::new(index)
+            .list_heads(&meta);
         let head = heads[0];
         assert_ne!(
             head,

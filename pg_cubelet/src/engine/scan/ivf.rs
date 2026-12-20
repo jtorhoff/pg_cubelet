@@ -9,13 +9,13 @@ use crate::engine::{
         self, CandBuf, Candidate, Plan, ScanCounters, Scoring,
         nan_last,
     },
-    buffer::{Index, Lock},
+    buffer::Index,
+    chain::{self, Chain, Walker},
     cpu_paths::kernel_for_scan,
-    heap::Heap,
+    heap::{Heap, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage},
     metric::{first_non_finite, key_to_distance},
     options::ASSUMED_TOP_K,
-    pages::{Geometry, ListPage},
     scorer::Scorer,
 };
 
@@ -74,65 +74,18 @@ fn scan_list(
     counters: &mut ScanCounters,
 ) {
     // Worked out once per list: every page of an index has the same
-    // geometry. A width the metapage validation let through cannot
-    // fail it.
-    let geometry =
-        match Geometry::checked(meta.code_bytes(), meta.has_filter())
-        {
-            Ok(geometry) => geometry,
-            Err(problem) => crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: corrupt metapage — {problem}"
-            ),
-        };
-    let max_hops = metapage::max_chain_hops(index);
-    let mut hops = 0u64;
-    let mut block = head_block;
-
-    while block != INVALID_BLOCK {
-        // Cancellable during a long walk; the hop count stops a
-        // cyclic chain.
-        check_for_interrupts();
-        hops += 1;
-        if hops > max_hops {
-            crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: list page chain exceeds the relation's \
-                 own block count — cyclic or corrupt chain"
+    // geometry.
+    let geometry = chain::geometry(index, meta);
+    Walker::new(index).list_pages(
+        head_block,
+        &geometry,
+        Chain::List,
+        |_, list_page| {
+            blockscan::scan_page(
+                list_page, scoring, filter, buf, counters,
             );
-        }
-        let page = index.read(block, Lock::Share);
-        let list_page =
-            match ListPage::parse_with(page.contents(), &geometry) {
-                Ok(list_page) => list_page,
-                Err(problem) => {
-                    drop(page);
-                    crate::engine::buffer::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt list page at block \
-                         {block} — {problem}"
-                    )
-                }
-            };
-        blockscan::scan_page(
-            &list_page, scoring, filter, buf, counters,
-        );
-        block = list_page.next_block;
-    }
-}
-
-/// A stored `(block, offset)` as the executor's TID.
-pub(crate) fn tid_of(
-    (block, offset): (u32, u16)
-) -> pg_sys::ItemPointerData {
-    // `ItemPointerSet`'s stores.
-    pg_sys::ItemPointerData {
-        ip_blkid: pg_sys::BlockIdData {
-            bi_hi: (block >> 16) as u16,
-            bi_lo: block as u16,
         },
-        ip_posid: offset,
-    }
+    );
 }
 
 /// Rescores `tids` exactly from the heap (an invisible tuple drops

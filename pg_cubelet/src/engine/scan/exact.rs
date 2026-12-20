@@ -5,15 +5,16 @@ use pgrx::prelude::*;
 
 use crate::engine::{
     blockscan::nan_last,
-    buffer::{Index, Lock},
-    heap::Heap,
-    metapage::{self, INVALID_BLOCK, MetaPage},
+    buffer::Index,
+    chain::{self, Chain, Walker},
+    heap::{Heap, tid_of},
+    metapage::{INVALID_BLOCK, MetaPage},
     metric::key_to_distance,
-    pages::ListPage,
+    pages::Geometry,
 };
 
 use super::filter::{FilterState, Predicate};
-use super::ivf::{rescore_and_sort, tid_of};
+use super::ivf::rescore_and_sort;
 use super::last_scan::record_lists_probed;
 
 /// Small-N exact bootstrap: a table scan scoring every live, non-NULL
@@ -72,11 +73,13 @@ pub(super) fn mode_l_scan(
     query: &[f32],
     pred: &Predicate,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
-    let heads = crate::engine::vacuum::read_list_heads(index, meta);
+    let walker = Walker::new(index);
+    let heads = walker.list_heads(meta);
     record_lists_probed(
         heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
     );
-    let matches = matching_tids(index, meta, pred, &heads);
+    let geometry = chain::geometry(index, meta);
+    let matches = matching_tids(&walker, &geometry, pred, &heads);
 
     rescore_and_sort(heap, meta, query, matches.into_iter())
 }
@@ -84,53 +87,27 @@ pub(super) fn mode_l_scan(
 /// The TIDs of `heads`' lists whose stored filter value `pred`
 /// matches, in chain order: mode L's candidate set.
 fn matching_tids(
-    index: Index,
-    meta: &MetaPage,
+    walker: &Walker,
+    geometry: &Geometry,
     pred: &Predicate,
     heads: &[pg_sys::BlockNumber],
 ) -> Vec<pg_sys::ItemPointerData> {
-    let max_hops = metapage::max_chain_hops(index);
     let mut matches = Vec::new();
     for &head in heads {
-        let mut block = head;
-        let mut hops = 0u64;
-        while block != INVALID_BLOCK {
-            // See `scan_list`'s identical guard for the rationale.
-            check_for_interrupts();
-            hops += 1;
-            if hops > max_hops {
-                crate::engine::buffer::corrupt!(
-                    index,
-                    "pg_cubelet: list page chain exceeds the \
-                     relation's own block count — cyclic or corrupt \
-                     chain"
-                );
-            }
-            let page = index.read(block, Lock::Share);
-            let list_page = match ListPage::parse(
-                page.contents(),
-                meta.code_bytes(),
-                meta.has_filter(),
-            ) {
-                Ok(list_page) => list_page,
-                Err(problem) => {
-                    drop(page);
-                    crate::engine::buffer::corrupt!(
-                        index,
-                        "pg_cubelet: corrupt list page at block \
-                         {block} — {problem}"
-                    )
+        walker.list_pages(
+            head,
+            geometry,
+            Chain::List,
+            |_, list_page| {
+                for i in 0..list_page.n {
+                    if !list_page.fnull(i)
+                        && pred.matches(list_page.fval(i))
+                    {
+                        matches.push(tid_of(list_page.tid(i)));
+                    }
                 }
-            };
-            for i in 0..list_page.n {
-                if !list_page.fnull(i)
-                    && pred.matches(list_page.fval(i))
-                {
-                    matches.push(tid_of(list_page.tid(i)));
-                }
-            }
-            block = list_page.next_block;
-        }
+            },
+        );
     }
 
     matches
