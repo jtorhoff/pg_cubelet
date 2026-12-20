@@ -59,7 +59,7 @@ impl FilterKind {
     }
 
     /// Converts one non-NULL datum OF THIS KIND'S OWN TYPE to the
-    /// stored `i64` filter value — used at build time (`build.rs`'s
+    /// stored `i64` filter value — used at build time (`build/`'s
     /// collect callback) and by the flat scan path's live-heap filter
     /// check; the scankey side (whose right-hand type can differ
     /// cross-type — e.g. `int8col = 5::int4`) goes through

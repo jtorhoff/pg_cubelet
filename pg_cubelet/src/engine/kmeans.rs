@@ -208,7 +208,7 @@ impl KMeans {
     /// `parallelism` (0: serial; N: up to N scoped threads) never
     /// changes the result for a fixed input ([`UPDATE_CHUNK_SIZE`]).
     /// Worker closures never call into Postgres: only the caller's
-    /// thread may (`build.rs`), which `next` runs on.
+    /// thread may (`build/`), which `next` runs on.
     // one arg per training input
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn train_batches<S: Sample + ?Sized>(
@@ -1355,7 +1355,7 @@ mod tests {
         }
     }
 
-    /// `u32::MAX` rows, the most a native index holds (`build.rs`):
+    /// `u32::MAX` rows, the most a native index holds (`build/`):
     /// a permutation of their row numbers would take 34 GB.
     #[test]
     fn sample_of_the_largest_table_takes_memory_in_its_size() {

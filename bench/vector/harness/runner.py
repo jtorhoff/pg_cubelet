@@ -670,7 +670,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             k_list = system.k_values or cfg.get("k_values") or [k]
             # pg_cubelet_native only: whether THIS build resolved to the small-N
             # exact bootstrap (the metapage's `is_flat`, set by
-            # `engine/build.rs`; see `System.pg_cubelet_native_expected_mode`).
+            # `engine/build/`; see `System.pg_cubelet_native_expected_mode`).
             pg_cubelet_is_flat = (system.kind == "pg_cubelet_native"
                               and system.pg_cubelet_native_is_flat(n_rows))
 
