@@ -16,8 +16,9 @@
 //! other format with `55000` and "REINDEX it" before it interprets a
 //! field. A newer one is a downgrade's; no release wrote an older
 //! one. A later format keeps reading and writing every older one a
-//! release wrote (docs/contributing.md), with a branch per entry
-//! point. Only a build (`CREATE INDEX`, `REINDEX`) stamps the word:
+//! release wrote (docs/contributing.md): [`decode`] is the one place
+//! a page's tag and format word are read. Only a build
+//! (`CREATE INDEX`, `REINDEX`) stamps the word:
 //! the in-place page update ([`bump_inserted_on_page`]) keeps what
 //! it read, so an upgrade rewrites no index.
 //!
@@ -44,7 +45,7 @@ use super::{
 
 mod layout;
 
-pub(crate) use self::layout::{FORMAT_OFFSET, counter_offset};
+pub(crate) use self::layout::FORMAT_OFFSET;
 use self::layout::{
     META_TAG, MetaPageRaw, PAYLOAD_LEN, Payload, tag_of, word_at,
 };
@@ -131,6 +132,48 @@ fn read_payload(index: Index) -> Payload {
     page.contents()[..PAYLOAD_LEN]
         .try_into()
         .expect("a page holds a metapage payload") // internal
+}
+
+/// What block 0's payload holds, decided once by [`decode`]. Every
+/// reader `match`es it whole: adding a variant (a later format that
+/// still reads this one) is a compile error at each reader until it
+/// is handled.
+enum Decoded {
+    /// A layout tag this build does not know: pg_pinecone's 2 and 3,
+    /// a corrupt page.
+    UnknownTag(u32),
+    /// This tag in another format or page layout: no field is read,
+    /// its codes may be ones this build does not know.
+    OtherFormat(Stored),
+    /// This build's format and page layout.
+    Current(MetaPageRaw),
+}
+
+/// The tag, then the format word, then the fields (module docs).
+fn decode(payload: &Payload) -> Decoded {
+    let tag = tag_of(payload);
+    if tag != META_TAG {
+        return Decoded::UnknownTag(tag);
+    }
+    let stored =
+        Stored::from_word(tag, word_at(payload, FORMAT_OFFSET));
+    if !stored.is_current() {
+        return Decoded::OtherFormat(stored);
+    }
+
+    Decoded::Current(MetaPageRaw::decode(payload))
+}
+
+impl Decoded {
+    /// What the page says about its format ([`peek`]); `None` for an
+    /// unknown tag.
+    fn stored(&self) -> Option<Stored> {
+        match self {
+            Decoded::UnknownTag(_) => None,
+            Decoded::OtherFormat(stored) => Some(*stored),
+            Decoded::Current(_) => Some(Stored::CURRENT),
+        }
+    }
 }
 
 /// The parsed metapage, what [`read`] returns and [`write`] takes.
@@ -466,67 +509,12 @@ pub(crate) fn read(index: Index) -> MetaPage {
         return meta;
     }
 
-    let payload = read_payload(index);
-    let version = tag_of(&payload);
-    // Another format or page layout is refused before any field
-    // is read: its codes may be ones this build does not know.
-    // Any other tag is refused below.
-    if let Some(stored) = stored_of(&payload, version)
-        && !stored.is_current()
-    {
-        refuse_format(index, stored);
-    }
-
-    let result = match version {
-        META_TAG => {
-            let raw = MetaPageRaw::decode(&payload);
-            let calibration = [
-                raw.calib_pool_samples,
-                raw.calib_recall_bits,
-                raw.target_recall_bits,
-            ];
-            let (
-                calib_pool,
-                calib_samples,
-                calib_reached,
-                calib_recall,
-                target_recall,
-            ) = unpack_calibration(calibration);
-            MetaPage {
-                metric: metric_of(index, raw.metric),
-                is_flat: raw.is_flat != 0,
-                heap_attnum: raw.heap_attnum as i16,
-                dim: raw.dim,
-                n_lists: raw.n_lists,
-                rotation_rounds: raw.rotation_rounds,
-                bq_bits: raw.bq_bits,
-                code_bits: raw.code_bits,
-                rescore_multiplier: raw.rescore_multiplier,
-                small_n_threshold: raw.small_n_threshold,
-                calib_nprobe: raw.calib_nprobe,
-                calib_pool,
-                calib_samples,
-                calib_reached,
-                calib_recall,
-                calib_queries: queries_source_in(calibration),
-                calib_fallback: fallback_in(calibration),
-                target_recall,
-                total_vectors: raw.total_vectors,
-                seed: raw.seed,
-                centroid_dir_start: raw.centroid_dir_start,
-                filter_kind: FilterKind::from_u8(
-                    index,
-                    raw.filter_kind,
-                ),
-                filter_heap_attnum: raw.filter_heap_attnum as i16,
-                stats_start: raw.stats_start,
-                inserted_since_build: raw.inserted_since_build,
-            }
-        }
-        other => {
+    let raw = match decode(&read_payload(index)) {
+        Decoded::Current(raw) => raw,
+        Decoded::OtherFormat(stored) => refuse_format(index, stored),
+        Decoded::UnknownTag(tag) => {
             crate::errors::wrong_state(format!(
-                "pg_cubelet: index metapage has unknown version \
-                 {other}"
+                "pg_cubelet: index metapage has unknown version {tag}"
             ))
             .hint(format!(
                 "this index was built by an incompatible \
@@ -536,6 +524,7 @@ pub(crate) fn read(index: Index) -> MetaPage {
             .raise();
         }
     };
+    let result = from_raw(index, raw);
 
     // Every reader trusts `dim`, `n_lists` and the codec for
     // sizes and offsets; a corrupt page (`n_lists = u32::MAX`)
@@ -546,6 +535,54 @@ pub(crate) fn read(index: Index) -> MetaPage {
     super::cache::put_meta(index, result);
 
     result
+}
+
+/// The fields of a page of this build's format, before
+/// [`validate_untrusted_fields`].
+fn from_raw(
+    index: Index,
+    raw: MetaPageRaw,
+) -> MetaPage {
+    let calibration = [
+        raw.calib_pool_samples,
+        raw.calib_recall_bits,
+        raw.target_recall_bits,
+    ];
+    let (
+        calib_pool,
+        calib_samples,
+        calib_reached,
+        calib_recall,
+        target_recall,
+    ) = unpack_calibration(calibration);
+
+    MetaPage {
+        metric: metric_of(index, raw.metric),
+        is_flat: raw.is_flat != 0,
+        heap_attnum: raw.heap_attnum as i16,
+        dim: raw.dim,
+        n_lists: raw.n_lists,
+        rotation_rounds: raw.rotation_rounds,
+        bq_bits: raw.bq_bits,
+        code_bits: raw.code_bits,
+        rescore_multiplier: raw.rescore_multiplier,
+        small_n_threshold: raw.small_n_threshold,
+        calib_nprobe: raw.calib_nprobe,
+        calib_pool,
+        calib_samples,
+        calib_reached,
+        calib_recall,
+        calib_queries: queries_source_in(calibration),
+        calib_fallback: fallback_in(calibration),
+        target_recall,
+        total_vectors: raw.total_vectors,
+        seed: raw.seed,
+        centroid_dir_start: raw.centroid_dir_start,
+        filter_kind: FilterKind::from_u8(index, raw.filter_kind),
+        filter_heap_attnum: raw.filter_heap_attnum as i16,
+        stats_start: raw.stats_start,
+        inserted_since_build: raw.inserted_since_build,
+    }
 }
 
 /// Raises a corrupt index for a field outside what a build writes
@@ -645,24 +682,9 @@ fn calibration_problem(meta: &MetaPage) -> Option<String> {
     None
 }
 
-/// What a metapage whose layout tag is `tag` and payload `payload`
-/// stores ([`Stored::from_word`]). `None` for a tag this build does
-/// not know.
-fn stored_of(
-    payload: &Payload,
-    tag: u32,
-) -> Option<Stored> {
-    (tag == META_TAG).then(|| {
-        Stored::from_word(tag, word_at(payload, FORMAT_OFFSET))
-    })
-}
-
 #[cfg(test)]
-fn format_of(
-    payload: &Payload,
-    tag: u32,
-) -> Option<u32> {
-    stored_of(payload, tag).map(|stored| stored.format)
+fn format_of(payload: &Payload) -> Option<u32> {
+    decode(payload).stored().map(|stored| stored.format)
 }
 
 /// Raises the `55000` refusal of an index in a format or page layout
@@ -703,16 +725,29 @@ pub(crate) fn format_message(
     format!("pg_cubelet index '{name}' has {what}: REINDEX it")
 }
 
-/// What block 0 of `index` says about its format, read fresh: no
-/// cache, no refusal (what `cubelet.index_format` reports). `None`:
-/// no block 0, or a layout tag this build does not know.
-pub(crate) fn peek(index: Index) -> Option<Stored> {
+/// `(format_version, readable)` of block 0 of `index`, read fresh:
+/// no cache, no refusal (what `cubelet.index_format` reports).
+/// Readable only in this build's format and page layout; no format
+/// without a block 0 or for a layout tag this build does not know.
+pub(crate) fn peek(index: Index) -> (Option<i32>, bool) {
     if index.n_blocks() == 0 {
-        return None;
+        return (None, false);
     }
-    let payload = read_payload(index);
 
-    stored_of(&payload, tag_of(&payload))
+    describe(&decode(&read_payload(index)))
+}
+
+/// [`peek`]'s answer for a decoded page.
+fn describe(decoded: &Decoded) -> (Option<i32>, bool) {
+    let readable = match decoded {
+        Decoded::Current(_) => true,
+        Decoded::OtherFormat(_) | Decoded::UnknownTag(_) => false,
+    };
+    let format = decoded.stored().map(|stored| {
+        i32::try_from(stored.format).unwrap_or(i32::MAX)
+    });
+
+    (format, readable)
 }
 
 /// Whether the last build of `index` found too few live rows to
@@ -722,13 +757,14 @@ pub(crate) fn peek_too_few_live(index: Index) -> bool {
     index.n_blocks() > 0 && too_few_live_in(&read_payload(index))
 }
 
-/// False for a flat index, and for a page [`describe_format`] calls
-/// unreadable.
+/// False for a flat index, and for a page of another format or tag.
 fn too_few_live_in(payload: &Payload) -> bool {
-    if !describe_format(stored_of(payload, tag_of(payload))).1 {
-        return false;
-    }
-    let raw = MetaPageRaw::decode(payload);
+    let raw = match decode(payload) {
+        Decoded::Current(raw) => raw,
+        Decoded::OtherFormat(_) | Decoded::UnknownTag(_) => {
+            return false;
+        }
+    };
 
     raw.is_flat == 0
         && fallback_in([raw.calib_pool_samples, 0, 0])
@@ -756,33 +792,20 @@ pub(crate) fn peek_flat_rows(index: Index) -> Option<FlatRows> {
     flat_rows_in(&read_payload(index))
 }
 
-/// `None` too for a page [`describe_format`] calls unreadable.
+/// `None` too for a page of another format or tag.
 fn flat_rows_in(payload: &Payload) -> Option<FlatRows> {
-    if !describe_format(stored_of(payload, tag_of(payload))).1 {
-        return None;
-    }
-    let raw = MetaPageRaw::decode(payload);
+    let raw = match decode(payload) {
+        Decoded::Current(raw) => raw,
+        Decoded::OtherFormat(_) | Decoded::UnknownTag(_) => {
+            return None;
+        }
+    };
 
     (raw.is_flat != 0).then_some(FlatRows {
         built: raw.total_vectors,
         inserted: raw.inserted_since_build,
         small_n_threshold: raw.small_n_threshold,
     })
-}
-
-/// `(format_version, readable)` as `cubelet.index_format` reports a
-/// [`peek`] result: readable only for an index of this build's format
-/// and page layout.
-pub(crate) fn describe_format(
-    peeked: Option<Stored>
-) -> (Option<i32>, bool) {
-    match peeked {
-        Some(stored) => (
-            Some(i32::try_from(stored.format).unwrap_or(i32::MAX)),
-            stored.is_current(),
-        ),
-        None => (None, false),
-    }
 }
 
 /// A ceiling on the links of any page chain in `index`: its block
@@ -1015,6 +1038,39 @@ fn test_write_bytes(
     index.invalidate_relcache();
 }
 
+/// Where `inserted_since_build` sits in a metapage body cut at
+/// `pd_lower` (`PageBuf::used_contents`), or what is wrong with the
+/// page: [`decode`] reads it as [`read`] does, so the counter is
+/// bumped only in a page of this build's format.
+pub(crate) fn counter_offset(
+    contents: &[u8]
+) -> Result<usize, String> {
+    let Some(payload) = contents
+        .get(..PAYLOAD_LEN)
+        .and_then(|bytes| <&Payload>::try_from(bytes).ok())
+    else {
+        return Err(format!(
+            "the metapage ends at byte {}, short of its \
+             {PAYLOAD_LEN}-byte payload",
+            contents.len()
+        ));
+    };
+
+    match decode(payload) {
+        Decoded::Current(_) => Ok(std::mem::offset_of!(
+            MetaPageRaw,
+            inserted_since_build
+        )),
+        Decoded::OtherFormat(stored) => Err(format!(
+            "format word {:#x}, which this build does not read",
+            stored.word()
+        )),
+        Decoded::UnknownTag(tag) => {
+            Err(format!("unknown metapage version {tag}"))
+        }
+    }
+}
+
 /// Increments `inserted_since_build` at `at` ([`counter_offset`]) in
 /// `contents`, a registered GenericXLog image of the metapage held
 /// exclusively (the lock serializes concurrent inserters). Never
@@ -1038,16 +1094,18 @@ pub(crate) fn bump_inserted_on_page(
 /// for the filtered scan's mode selection, which reads the stats
 /// page uncached anyway, and the drift readers.
 pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
-    let payload = read_payload(index);
-
-    match tag_of(&payload) {
-        META_TAG => {
-            MetaPageRaw::decode(&payload).inserted_since_build
-        }
-        // Callers `read` first, which raised for any other tag.
+    match decode(&read_payload(index)) {
+        Decoded::Current(raw) => raw.inserted_since_build,
+        // Callers `read` first, which raised for any other page.
         // internal
-        other => error!(
-            "pg_cubelet: no inserted count in metapage layout {other}"
+        Decoded::OtherFormat(stored) => error!(
+            "pg_cubelet: no inserted count in a metapage of format \
+             word {:#x}",
+            stored.word()
+        ),
+        // internal
+        Decoded::UnknownTag(tag) => error!(
+            "pg_cubelet: no inserted count in metapage layout {tag}"
         ),
     }
 }

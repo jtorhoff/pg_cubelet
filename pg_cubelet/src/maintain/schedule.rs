@@ -1351,7 +1351,7 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
         return (format!("<dropped:{index_relid}>"), None);
     };
     let index = open.index();
-    if !metapage::describe_format(metapage::peek(index)).1 {
+    if !metapage::peek(index).1 {
         return (index.name(), None);
     }
     let meta = metapage::read(index);

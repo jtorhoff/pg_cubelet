@@ -868,8 +868,7 @@ impl Seen {
         ) else {
             return Seen::Gone;
         };
-        let peeked = metapage::peek(open.index());
-        let readable = metapage::describe_format(peeked).1;
+        let readable = metapage::peek(open.index()).1;
         let may_read = crate::catalog::has_select_privilege(
             open.index().table_oid(),
         ) == Some(true);

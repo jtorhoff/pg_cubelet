@@ -180,34 +180,6 @@ pub(super) fn word_at(
     )
 }
 
-/// Where `inserted_since_build` sits in a metapage body cut at
-/// `pd_lower` (`PageBuf::used_contents`), or what is wrong
-/// with the page.
-pub(crate) fn counter_offset(
-    contents: &[u8]
-) -> Result<usize, String> {
-    let tag = contents.get(..4).map(|w| {
-        u32::from_ne_bytes(w.try_into().expect("four bytes"))
-    });
-    let at = match tag {
-        Some(META_TAG) => {
-            std::mem::offset_of!(MetaPageRaw, inserted_since_build)
-        }
-        Some(other) => {
-            return Err(format!("unknown metapage version {other}"));
-        }
-        None => return Err("the metapage is empty".into()),
-    };
-    if contents.len() < at + 4 {
-        return Err(format!(
-            "the metapage ends at byte {} before its insert counter",
-            contents.len()
-        ));
-    }
-
-    Ok(at)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,20 +230,5 @@ mod tests {
             assert_eq!(word(at), want, "offset {at}");
         }
         assert_eq!(MetaPageRaw::decode(&bytes), raw);
-        assert_eq!(
-            counter_offset(&bytes),
-            Ok(60),
-            "the insert counter"
-        );
-    }
-
-    #[test]
-    fn a_page_of_another_tag_has_no_counter() {
-        for tag in [2u32, 3, 99] {
-            let mut bytes = [0u8; PAYLOAD_LEN];
-            bytes[..4].copy_from_slice(&tag.to_ne_bytes());
-            assert!(counter_offset(&bytes).is_err(), "tag {tag}");
-        }
-        assert!(counter_offset(&[]).is_err());
     }
 }
