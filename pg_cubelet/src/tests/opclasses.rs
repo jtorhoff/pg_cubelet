@@ -23,10 +23,11 @@ fn opclasses_appear_when_vector_is_created_after_pg_cubelet() {
     for opclass in
         ["vector_cosine_ops", "vector_l2_ops", "vector_ip_ops"]
     {
-        run_sql(&format!(
+        run_fmt(
             "CREATE INDEX ON part_c7_restore USING cubelet \
-             (embedding {opclass}, tenant_id)"
-        ));
+             (embedding %I, tenant_id)",
+            &[&opclass],
+        );
     }
     let loose = Spi::get_one::<i64>(
         r#"

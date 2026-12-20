@@ -24,32 +24,42 @@ fn calq_spec(dim: usize) -> tk::MixtureSpec {
     }
 }
 
+/// `(schema, table)` of `name`, `public` when unqualified: each
+/// goes into `%I`.
+fn calq_split(name: &str) -> (&str, &str) {
+    name.split_once('.').unwrap_or(("public", name))
+}
+
 /// `name(id serial, embedding vector(dim))` holding `vectors`.
 fn calq_queries_table(
     name: &str,
     dim: usize,
     vectors: &[Vec<f32>],
 ) {
-    Spi::run(&format!(
+    let (schema, table) = calq_split(name);
+    run_fmt(
         r#"
-            CREATE TABLE {name} (
+            CREATE TABLE %I.%I (
                 id SERIAL PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create the queries table");
+        "#,
+        &[&schema, &table, &dim],
+    );
+    let insert = format_sql(
+        r#"
+            INSERT INTO %I.%I (embedding)
+            SELECT v::VECTOR
+            FROM UNNEST($1::TEXT[]) AS v
+        "#,
+        &[&schema, &table],
+    );
 
     for chunk in vectors.chunks(250) {
-        let values: Vec<String> = chunk
-            .iter()
-            .map(|v| format!("('{}')", rq_literal(v)))
-            .collect();
-        Spi::run(&format!(
-            "INSERT INTO {name} (embedding) VALUES {}",
-            values.join(",")
-        ))
-        .expect("load the queries");
+        let values: Vec<String> =
+            chunk.iter().map(|v| rq_literal(v)).collect();
+        Spi::run_with_args(&insert, &[values.into()])
+            .expect("load the queries");
     }
 }
 
@@ -77,15 +87,21 @@ fn calq_create_sql(
     table: &str,
     queries: Option<&str>,
 ) -> String {
-    let option = queries
-        .map(|q| format!(", calibration_queries = '{q}'"))
-        .unwrap_or_default();
+    let (schema, table) = calq_split(table);
 
-    format!(
-        "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         vector_l2_ops) WITH (seed = 7, small_n_threshold = \
-         100{option})"
-    )
+    match queries {
+        Some(q) => format_sql(
+            "CREATE INDEX %I ON %I.%I USING cubelet (embedding \
+             vector_l2_ops) WITH (seed = 7, small_n_threshold = 100, \
+             calibration_queries = %L)",
+            &[&index, &schema, &table, &q],
+        ),
+        None => format_sql(
+            "CREATE INDEX %I ON %I.%I USING cubelet (embedding \
+             vector_l2_ops) WITH (seed = 7, small_n_threshold = 100)",
+            &[&index, &schema, &table],
+        ),
+    }
 }
 
 fn calq_create(
@@ -103,16 +119,14 @@ fn calq_source_of(index: &str) -> (Option<String>, i32) {
     Spi::connect(|client| {
         let row = client
             .select(
-                &format!(
-                    r#"
-                        SELECT
-                            queries_source,
-                            queries_count
-                        FROM cubelet.index_calibration('{index}')
-                    "#
-                ),
+                r#"
+                    SELECT
+                        queries_source,
+                        queries_count
+                    FROM cubelet.index_calibration($1::REGCLASS)
+                "#,
                 None,
-                &[],
+                &[index.into()],
             )
             .expect("index_calibration")
             .next()
@@ -285,15 +299,16 @@ fn native_calib_queries_name_forms_and_the_default_column() {
         "#,
     )
     .expect("create a mixed-case table");
-    let values: Vec<String> = data
-        .queries
-        .iter()
-        .map(|v| format!("('{}')", rq_literal(v)))
-        .collect();
-    Spi::run(&format!(
-        "INSERT INTO \"Calq Mixed\" (\"Emb\") VALUES {}",
-        values.join(",")
-    ))
+    let values: Vec<String> =
+        data.queries.iter().map(|v| rq_literal(v)).collect();
+    Spi::run_with_args(
+        r#"
+            INSERT INTO "Calq Mixed" ("Emb")
+            SELECT v::VECTOR
+            FROM UNNEST($1::TEXT[]) AS v
+        "#,
+        &[values.into()],
+    )
     .expect("load");
     calq_create(
         "calq_forms_quoted",
@@ -317,21 +332,19 @@ fn native_calib_queries_name_forms_and_the_default_column() {
         "#,
     )
     .expect("create a table with two matching columns");
-    let rows: Vec<String> = data
+    let (full, short): (Vec<String>, Vec<String>) = data
         .queries
         .iter()
-        .map(|v| {
-            format!(
-                "('{0}', '{0}', '{1}')",
-                rq_literal(v),
-                rq_literal(&v[..8])
-            )
-        })
-        .collect();
-    Spi::run(&format!(
-        "INSERT INTO calq_two (a, b, c) VALUES {}",
-        rows.join(",")
-    ))
+        .map(|v| (rq_literal(v), rq_literal(&v[..8])))
+        .unzip();
+    Spi::run_with_args(
+        r#"
+            INSERT INTO calq_two (a, b, c)
+            SELECT x::VECTOR, x::VECTOR, y::VECTOR
+            FROM UNNEST($1::TEXT[], $2::TEXT[]) AS u (x, y)
+        "#,
+        &[full.into(), short.into()],
+    )
     .expect("load");
     let error = sql_error(&calq_create_sql(
         "calq_forms_ambiguous",
@@ -494,23 +507,25 @@ fn native_calib_queries_are_refused_at_create_index_with_a_plain_message()
         "#,
     )
     .expect("table");
-    let rows: Vec<String> = data.queries[..60]
-        .iter()
-        .map(|v| format!("('{}')", rq_literal(v)))
-        .collect();
-    Spi::run(&format!(
-        "INSERT INTO calq_err_mixed VALUES {}",
-        rows.join(",")
-    ))
+    let rows: Vec<String> =
+        data.queries[..60].iter().map(|v| rq_literal(v)).collect();
+    Spi::run_with_args(
+        r#"
+            INSERT INTO calq_err_mixed
+            SELECT v::VECTOR
+            FROM UNNEST($1::TEXT[]) AS v
+        "#,
+        &[rows.into()],
+    )
     .expect("load");
-    Spi::run(&format!(
+    Spi::run_with_args(
         r#"
             INSERT INTO calq_err_mixed
             VALUES
-                ('{}')
+                ($1::VECTOR)
         "#,
-        rq_literal(&data.queries[0][..8])
-    ))
+        &[rq_literal(&data.queries[0][..8]).into()],
+    )
     .expect("one query of another dimension");
     refused(
         "public.calq_err_mixed(embedding)",
@@ -896,25 +911,25 @@ fn native_calib_queries_a_rebuild_falls_back_to_rows_with_a_warning()
 
     // A view that raises `code` while it is read.
     let raising_view = |view: &str, code: &str| {
-        Spi::run(&format!(
+        run_fmt(
             r#"
-                CREATE FUNCTION {view}_f(v vector) RETURNS VECTOR
+                CREATE FUNCTION %I(v vector) RETURNS VECTOR
                     LANGUAGE plpgsql
                     AS $$
-                BEGIN RAISE EXCEPTION 'calq {code}' USING ERRCODE =
-                    '{code}'; END
+                BEGIN RAISE EXCEPTION %L USING ERRCODE =
+                    %L; END
                 $$
-            "#
-        ))
-        .expect("function");
-        Spi::run(&format!(
+            "#,
+            &[&format!("{view}_f"), &format!("calq {code}"), &code],
+        );
+        run_fmt(
             r#"
-                CREATE VIEW {view} AS
-                SELECT {view}_f(embedding)::VECTOR(16) AS embedding
+                CREATE VIEW %I AS
+                SELECT %I(embedding)::VECTOR(16) AS embedding
                 FROM calq_fb_q
-            "#
-        ))
-        .expect("view");
+            "#,
+            &[&view, &format!("{view}_f")],
+        );
     };
 
     // A cancelled statement is an interruption too.
@@ -1104,16 +1119,12 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
  {
     install_am_opclasses();
     let owner = "calq_owner";
-    Spi::run(&format!("CREATE ROLE {owner}")).expect("create role");
-    Spi::run(&format!(
-        "CREATE SCHEMA calq_own AUTHORIZATION {owner}"
-    ))
-    .expect("schema");
+    run_fmt("CREATE ROLE %I", &[&owner]);
+    run_fmt("CREATE SCHEMA calq_own AUTHORIZATION %I", &[&owner]);
     let data = tk::mixture(&calq_spec(8), 700, 100, 0xC8);
     rq_table("calq_own.t", 8, "");
     rq_load("calq_own.t", 1, &data.vectors, None);
-    Spi::run(&format!("ALTER TABLE calq_own.t OWNER TO {owner}"))
-        .expect("owner");
+    run_fmt("ALTER TABLE calq_own.t OWNER TO %I", &[&owner]);
     calq_queries_table("public.calq_acl_q", 8, &data.queries);
     let create = || {
         calq_create_sql(
@@ -1125,7 +1136,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
 
     // 1. The owner has no SELECT on the queries table: CREATE INDEX
     //    is a permission error.
-    Spi::run(&format!("SET ROLE {owner}")).expect("become the owner");
+    run_fmt("SET ROLE %I", &[&owner]);
     let error = sql_error(&create());
     Spi::run("RESET ROLE").expect("back");
     assert_sql_error(
@@ -1142,21 +1153,21 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
     );
 
     // 2. SELECT on the one column is enough.
-    Spi::run(&format!(
-        "GRANT SELECT (embedding) ON public.calq_acl_q TO {owner}"
-    ))
-    .expect("column grant");
-    Spi::run(&format!("SET ROLE {owner}")).expect("become the owner");
+    run_fmt(
+        "GRANT SELECT (embedding) ON public.calq_acl_q TO %I",
+        &[&owner],
+    );
+    run_fmt("SET ROLE %I", &[&owner]);
     Spi::run(&create()).expect("the owner reads the column");
     Spi::run("RESET ROLE").expect("back");
     calq_is("calq_own.t_idx", "table", 100);
 
     // 3. A superuser's REINDEX runs as the owner, who has lost the
     //    privilege: a WARNING and rows.
-    Spi::run(&format!(
-        "REVOKE SELECT (embedding) ON public.calq_acl_q FROM {owner}"
-    ))
-    .expect("revoke");
+    run_fmt(
+        "REVOKE SELECT (embedding) ON public.calq_acl_q FROM %I",
+        &[&owner],
+    );
     let (_, warnings) = capture_warnings(|| {
         Spi::run("REINDEX INDEX calq_own.t_idx")
             .expect("the REINDEX does not fail");
@@ -1172,16 +1183,10 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
 
     // 4. And through the maintenance worker's round, which switches
     //    to the owner itself.
-    Spi::run(&format!(
-        "GRANT SELECT ON public.calq_acl_q TO {owner}"
-    ))
-    .expect("grant");
+    run_fmt("GRANT SELECT ON public.calq_acl_q TO %I", &[&owner]);
     Spi::run("REINDEX INDEX calq_own.t_idx").expect("reindex");
     calq_is("calq_own.t_idx", "table", 100);
-    Spi::run(&format!(
-        "REVOKE SELECT ON public.calq_acl_q FROM {owner}"
-    ))
-    .expect("revoke");
+    run_fmt("REVOKE SELECT ON public.calq_acl_q FROM %I", &[&owner]);
     let more = tk::mixture(&calq_spec(8), 400, 0, 0xC9).vectors;
     rq_load("calq_own.t", 701, &more, None);
     Spi::run(
@@ -1199,10 +1204,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
 
     // 5. With the privilege back, the same rebuild reads the table
     //    again.
-    Spi::run(&format!(
-        "GRANT SELECT ON public.calq_acl_q TO {owner}"
-    ))
-    .expect("grant");
+    run_fmt("GRANT SELECT ON public.calq_acl_q TO %I", &[&owner]);
     Spi::run("REINDEX INDEX calq_own.t_idx").expect("reindex");
     calq_is("calq_own.t_idx", "table", 100);
 
@@ -1235,8 +1237,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
         "#,
     )
     .expect("table");
-    Spi::run(&format!("GRANT SELECT ON calq_hidden.q TO {owner}"))
-        .expect("grant");
+    run_fmt("GRANT SELECT ON calq_hidden.q TO %I", &[&owner]);
     let error = sql_error(&calq_create_sql(
         "t_hidden",
         "calq_own.t",
@@ -1433,11 +1434,10 @@ fn native_calib_queries_a_malformed_query_is_found_by_its_hint() {
         .split_once(": ")
         .map(|(_, sql)| sql)
         .expect("the hint names SQL");
-    let found = Spi::get_one::<i64>(&format!(
-        "SELECT count(*) FROM ({query}) AS q"
-    ))
-    .expect("run the hint")
-    .expect("a count");
+    // The hint's own SQL, run as it is: its rows are the count.
+    let found = Spi::connect(|client| {
+        client.select(query, None, &[]).expect("run the hint").len()
+    });
     assert_eq!(found, 1, "{hint}");
 }
 
@@ -1485,23 +1485,25 @@ fn native_calib_queries_vectors_arrive_intact_and_the_lock_ends_with_the_read()
     rq_table("calq_wide", dim, "");
     // No serial column: its sequence leaves a share lock on the
     // table in the creating transaction.
-    Spi::run(&format!(
+    run_fmt(
         r#"
             CREATE TABLE calq_wide_q (
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("table");
+        "#,
+        &[&dim],
+    );
     for chunk in data.queries.chunks(60) {
-        let values: Vec<String> = chunk
-            .iter()
-            .map(|v| format!("('{}')", rq_literal(v)))
-            .collect();
-        Spi::run(&format!(
-            "INSERT INTO calq_wide_q VALUES {}",
-            values.join(",")
-        ))
+        let values: Vec<String> =
+            chunk.iter().map(|v| rq_literal(v)).collect();
+        Spi::run_with_args(
+            r#"
+                INSERT INTO calq_wide_q
+                SELECT v::VECTOR
+                FROM UNNEST($1::TEXT[]) AS v
+            "#,
+            &[values.into()],
+        )
         .expect("rows");
     }
     let share_locks = || {

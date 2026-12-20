@@ -10,26 +10,26 @@
 fn auto_table(
     table: &str,
     vectors: &[Vec<f32>],
-    index_with: &str,
+    index_with: &'static str,
 ) {
     let dim = vectors[0].len();
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     insert_in_chunks(table, "id, embedding", vectors, |_| {
         String::new()
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH ({index_with})"
-    ))
-    .expect("create index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops) WITH (%s)",
+        &[&format!("{table}_idx"), &table, &index_with],
+    );
 }
 
 /// At the defaults a `LIMIT` above the rescore pool is filled
@@ -382,15 +382,17 @@ fn am_iterative_scan_auto_does_not_fetch_a_dead_candidate_of_the_first_batch_aga
         "premise: the first batch holds the pool"
     );
     let dead = &first[..60];
-    let list: Vec<String> = dead.iter().map(i64::to_string).collect();
-    Spi::run(&format!(
-        r#"
-            DELETE FROM {table}
-            WHERE
-                id = ANY (ARRAY[{}])
-        "#,
-        list.join(",")
-    ))
+    Spi::run_with_args(
+        &format_sql(
+            r#"
+                DELETE FROM %I
+                WHERE
+                    id = ANY ($1)
+            "#,
+            &[&table],
+        ),
+        &[dead.to_vec().into()],
+    )
     .expect("delete 60 rows of the first batch");
     let live = ids_of(&ranked_rows(table, "true", query, 100, false));
     assert_eq!(
@@ -512,7 +514,7 @@ fn am_iterative_scan_auto_fills_a_selective_residual_where() {
         [11usize, 1_009, 2_003, 3_001, 4_999, 5_501, 6_607, 7_919];
     for &row in &queries {
         let where_sql =
-            format!("tenant = {}", (row + 100) % n_tenants);
+            format_sql("tenant = %L", &[&((row + 100) % n_tenants)]);
         let query = &vectors[row];
         let exact =
             filtered_nearest_ids(table, &where_sql, query, 10, true);
@@ -589,7 +591,7 @@ fn am_iterative_scan_auto_behind_a_residual_where_ends_quietly_at_a_cap_below_th
         &[11usize, 1_009, 2_003, 3_001, 4_999, 5_501, 6_607, 7_919]
     {
         let tenant = (row + 100) % n_tenants;
-        let where_sql = format!("tenant = {tenant}");
+        let where_sql = format_sql("tenant = %L", &[&tenant]);
         let query = &vectors[row];
         let passes =
             |id: &i64| (*id as usize - 1) % n_tenants == tenant;
@@ -651,21 +653,22 @@ fn am_iterative_scan_auto_rescans_start_fresh() {
     for limit in [10usize, 150] {
         Spi::run("SET enable_seqscan = OFF")
             .expect("set enable_seqscan off");
-        let sql = format!(
+        let sql = format_sql(
             r#"
                 SELECT
                     q.id AS k,
                     ARRAY (
                     SELECT t.id
-                    FROM {table} AS t
+                    FROM %1$I AS t
                     ORDER BY t.embedding <-> q.embedding
-                    LIMIT {limit}
+                    LIMIT %2$L
                 ) AS ids
-                FROM {table} AS q
+                FROM %1$I AS q
                 WHERE
                     q.id IN (4, 1001, 2002, 3003)
                 ORDER BY q.id
-            "#
+            "#,
+            &[&table, &limit],
         );
         let plan = explain_lines(&sql).join("\n");
         assert!(
@@ -723,7 +726,7 @@ fn relaxed_residual_rows_and_recall(
     let (mut rows, mut recall) = (0.0, 0.0);
     for &row in &queries {
         let where_sql =
-            format!("tenant = {}", (row + 100) % n_tenants);
+            format_sql("tenant = %L", &[&((row + 100) % n_tenants)]);
         let exact = filtered_nearest_ids(
             table,
             &where_sql,
@@ -910,9 +913,9 @@ fn am_iterative_scan_finds_a_deep_residual_match_without_probing_more_lists()
     let query = &vectors[3];
     let first = first_probed_set(table, query);
     let floor = first[first.len() - 31].1;
-    let where_sql = format!(
-        "embedding <-> '{}'::vector > {floor}",
-        vector_literal(query)
+    let where_sql = format_sql(
+        "embedding <-> %L::vector > %L",
+        &[&vector_literal(query), &floor],
     );
     assert_residual_plan_uses_index(table, &where_sql, query, 5);
 
@@ -967,25 +970,25 @@ fn am_iterative_scan_deepens_under_a_pushed_key() {
     install_am_opclasses();
     let table = "am_iter_deep_key";
     let vectors = uniform_random_vectors(207, 4_000, 16);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(16),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         (i % 4).to_string()
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 207, rescore_multiplier = 1)"
-    ))
-    .expect("create filtered index");
+         = 100, seed = 207, rescore_multiplier = 1)",
+        &[&format!("{table}_idx"), &table],
+    );
     set_iterative_scan("relaxed_order");
 
     let ids = filtered_nearest_ids(
@@ -1058,21 +1061,22 @@ fn am_iterative_scan_rescan_discards_the_unserved_candidates() {
 
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
-    let sql = format!(
+    let sql = format_sql(
         r#"
             SELECT
                 q.id AS k,
                 ARRAY (
                 SELECT t.id
-                FROM {table} AS t
+                FROM %1$I AS t
                 ORDER BY t.embedding <-> q.embedding
                 LIMIT 150
             ) AS ids
-            FROM {table} AS q
+            FROM %1$I AS q
             WHERE
                 q.id IN (4, 1001, 3001)
             ORDER BY q.id
-        "#
+        "#,
+        &[&table],
     );
     let plan = explain_lines(&sql).join("\n");
     assert!(plan.contains(&format!("{table}_idx")), "plan: {plan}");
@@ -1118,8 +1122,7 @@ fn am_iterative_scan_cap_cuts_a_widened_batch_to_the_rows_left() {
     let c = first_probed_set(table, query).len() as i64;
     Spi::run("SET cubelet.rescore_multiplier = 1000")
         .expect("set rescore_multiplier");
-    Spi::run(&format!("SET cubelet.max_scan_tuples = {}", c + 50))
-        .expect("set cap");
+    run_fmt("SET cubelet.max_scan_tuples = %L", &[&(c + 50)]);
     set_iterative_scan("relaxed_order");
 
     let rows = ranked_rows(table, "true", query, 4_000, false);
@@ -1157,8 +1160,10 @@ fn am_iterative_scan_cap_below_the_first_set_never_widens() {
     assert!(c > 250, "premise: the first set holds {c} rows");
     let in_first: Vec<String> =
         first.iter().map(|(id, _)| id.to_string()).collect();
-    let where_sql =
-        format!("id <> ALL ('{{{}}}'::bigint[])", in_first.join(","));
+    let where_sql = format_sql(
+        "id <> ALL (%L::bigint[])",
+        &[&format!("{{{}}}", in_first.join(","))],
+    );
     assert_residual_plan_uses_index(table, &where_sql, query, 10);
     set_iterative_scan("relaxed_order");
 
@@ -1176,8 +1181,7 @@ fn am_iterative_scan_cap_below_the_first_set_never_widens() {
         "the cap ended it inside the first set: {stats:?}"
     );
 
-    Spi::run(&format!("SET cubelet.max_scan_tuples = {}", c + 100))
-        .expect("raise the cap");
+    run_fmt("SET cubelet.max_scan_tuples = %L", &[&(c + 100)]);
     let rows = ranked_rows(table, &where_sql, query, 10, false);
     assert_eq!(
         rows.len(),
@@ -1218,15 +1222,16 @@ fn am_iterative_scan_order_consuming_nodes_see_the_batch_wise_order()
     Spi::run("SET cubelet.scan_fraction = 0.1")
         .expect("set scan_fraction");
     let q = vector_literal(&vectors[3]);
-    let sql = format!(
+    let sql = format_sql(
         r#"
             SELECT
                 id,
-                embedding <-> '{q}'::VECTOR AS d
-            FROM {table}
-            ORDER BY embedding <-> '{q}'::VECTOR, id
+                embedding <-> %1$L::VECTOR AS d
+            FROM %2$I
+            ORDER BY embedding <-> %1$L::VECTOR, id
             LIMIT 250
-        "#
+        "#,
+        &[&q, &table],
     );
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
@@ -1281,7 +1286,8 @@ fn am_iterative_scan_strict_order_pays_for_the_whole_table_on_uniform_data()
     let queries: Vec<usize> = (0..20).map(|q| q * 397 + 11).collect();
     let (mut off_rows, mut relaxed_rows, mut strict_rows) = (0, 0, 0);
     for &row in &queries {
-        let where_sql = format!("tenant = {}", (row + 100) % 333);
+        let where_sql =
+            format_sql("tenant = %L", &[&((row + 100) % 333)]);
         let query = &vectors[row];
         set_iterative_scan("off");
         off_rows +=
@@ -1336,25 +1342,25 @@ fn am_iterative_scan_walks_past_probe_steps_the_pushed_key_empties() {
         .max_by(|&a, &b| sq(&vectors[a]).total_cmp(&sq(&vectors[b])))
         .unwrap()
         % n_clusters;
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         u8::from(i % n_clusters == far_cluster).to_string()
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 208)"
-    ))
-    .expect("create filtered index");
+         = 100, seed = 208)",
+        &[&format!("{table}_idx"), &table],
+    );
     Spi::run("SET cubelet.scan_fraction = 0.1")
         .expect("set scan_fraction");
     Spi::run("SET cubelet.force_scan_mode = 'h'")
@@ -1422,7 +1428,7 @@ fn am_iterative_scan_stats_follow_the_scan_that_started_last() {
     // Nested loop: the outer scan serves 3 rows from its first
     // batch and each of them rescans the inner one, which
     // resets the counters.
-    let nested = format!(
+    let nested = format_sql(
         r#"
             SELECT
                 o.id AS k,
@@ -1432,18 +1438,19 @@ fn am_iterative_scan_stats_follow_the_scan_that_started_last() {
                 SELECT
                     id,
                     embedding
-                FROM {outer}
-                ORDER BY embedding <-> '{lit_outer}'::VECTOR
+                FROM %I
+                ORDER BY embedding <-> %L::VECTOR
                 LIMIT 3
             ) AS o
             CROSS JOIN
                 LATERAL (
                 SELECT i.id
-                FROM {inner} AS i
+                FROM %I AS i
                 ORDER BY i.embedding <-> o.embedding
                 LIMIT 150
             ) AS x
-        "#
+        "#,
+        &[&outer, &lit_outer, &inner],
     );
     assert_eq!(run(&nested), 3 * 150);
     let nested_stats = scan_stats();
@@ -1465,7 +1472,7 @@ fn am_iterative_scan_stats_follow_the_scan_that_started_last() {
     // An uncorrelated subquery runs once, on the first outer row,
     // between the outer scan's first and second batch:
     // the second adds to what the inner scan left.
-    let interleaved = format!(
+    let interleaved = format_sql(
         r#"
             SELECT
                 o.id AS id,
@@ -1473,18 +1480,19 @@ fn am_iterative_scan_stats_follow_the_scan_that_started_last() {
                 SELECT COUNT(*)
                 FROM (
                     SELECT i.id
-                    FROM {inner} AS i
-                    ORDER BY i.embedding <-> '{lit_inner}'::VECTOR
+                    FROM %I AS i
+                    ORDER BY i.embedding <-> %L::VECTOR
                     LIMIT 150
                 ) AS s
             ) AS n
             FROM (
                 SELECT id
-                FROM {outer}
-                ORDER BY embedding <-> '{lit_outer}'::VECTOR
+                FROM %I
+                ORDER BY embedding <-> %L::VECTOR
                 LIMIT 150
             ) AS o
-        "#
+        "#,
+        &[&inner, &lit_inner, &outer, &lit_outer],
     );
     assert_eq!(run(&interleaved), 150);
     assert_eq!(
@@ -1502,14 +1510,17 @@ fn am_iterative_scan_stats_follow_the_scan_that_started_last() {
         .expect("restore enable_seqscan");
 }
 
-/// `FETCH {how} FROM {cursor}`: the ids it returns.
+/// `FETCH {how} FROM {cursor}`: the ids it returns (`how` is SQL,
+/// so a literal).
 fn fetch_ids(
     cursor: &str,
-    how: &str,
+    how: &'static str,
 ) -> Vec<i64> {
+    let sql = format_sql("FETCH %s FROM %I", &[&how, &cursor]);
+
     Spi::connect_mut(|client| {
         client
-            .update(&format!("FETCH {how} FROM {cursor}"), None, &[])
+            .update(&sql, None, &[])
             .expect("fetch")
             .map(|row| {
                 row.get_by_name::<i64, _>("id").unwrap().unwrap()
@@ -1537,18 +1548,17 @@ fn am_iterative_scan_survives_an_index_sweep_between_fetches() {
 
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
-    let sql = format!(
+    let sql = format_sql(
         r#"
             SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{}'::VECTOR
+            FROM %I
+            ORDER BY embedding <-> %L::VECTOR
         "#,
-        vector_literal(query)
+        &[&table, &vector_literal(query)],
     );
     let plan = explain_lines(&sql).join("\n");
     assert!(plan.contains(&format!("{table}_idx")), "plan: {plan}");
-    Spi::run(&format!("DECLARE c CURSOR FOR {sql}"))
-        .expect("declare cursor");
+    run_fmt("DECLARE c CURSOR FOR %s", &[&sql]);
     let served = fetch_ids("c", "100");
     assert_eq!(served.len(), 100, "batch 1 is served");
 
@@ -1567,17 +1577,18 @@ fn am_iterative_scan_survives_an_index_sweep_between_fetches() {
             (block.parse().unwrap(), offset.parse().unwrap())
         })
         .collect();
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            DELETE FROM {table}
+            DELETE FROM %I
             WHERE
-                id % 5 = 0
-        "#
-    ))
-    .expect("delete");
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+                id %% 5 = 0
+        "#,
+        &[&table],
+    );
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     let swept = {
@@ -1661,16 +1672,17 @@ fn recovers_from_an_error_mid_continuation(
     .expect("create function");
     assert_residual_plan_uses_index(
         table,
-        &format!("am_iter_boom(id, {boom_id})"),
+        &format_sql("am_iter_boom(id, %L)", &[&boom_id]),
         query,
         300,
     );
-    let raising = format!(
-        "DO $do$ BEGIN PERFORM id FROM {table} WHERE \
-         am_iter_boom(id, {boom_id}) ORDER BY embedding <-> \
-         '{q}'::vector LIMIT 300; RAISE EXCEPTION 'the qual did not \
-         raise'; EXCEPTION WHEN raise_exception THEN IF SQLERRM <> \
-         'am_iter_boom' THEN RAISE; END IF; END $do$"
+    let raising = format_sql(
+        "DO $do$ BEGIN PERFORM id FROM %I WHERE am_iter_boom(id, %L) \
+         ORDER BY embedding <-> %L::vector LIMIT 300; RAISE \
+         EXCEPTION 'the qual did not raise'; EXCEPTION WHEN \
+         raise_exception THEN IF SQLERRM <> 'am_iter_boom' THEN \
+         RAISE; END IF; END $do$",
+        &[&table, &boom_id, &q],
     );
     for _ in 0..3 {
         // `ranked_rows` turns the seqscan back on.
@@ -1687,22 +1699,25 @@ fn recovers_from_an_error_mid_continuation(
     // (2) The AM raises: a row of the second set lives on a page
     // whose chain loops back to itself, so the widen step fails.
     let row_in_second_set = baseline[c + 10].0;
-    let (blkno, next) = Spi::get_two::<i64, i64>(&format!(
-        r#"
-            SELECT
-                p.blkno,
-                p.next_blkno
-            FROM cubelet._debug_list_pages(
-                '{table}_idx'::REGCLASS) AS p
-            WHERE
-                (
-                    SELECT ctid::TEXT
-                    FROM {table}
-                    WHERE
-                        id = {row_in_second_set}
-                ) = ANY (p.tids)
-        "#
-    ))
+    let (blkno, next) = Spi::get_two_with_args::<i64, i64>(
+        &format_sql(
+            r#"
+                SELECT
+                    p.blkno,
+                    p.next_blkno
+                FROM cubelet._debug_list_pages($1::REGCLASS) AS p
+                WHERE
+                    (
+                        SELECT ctid::TEXT
+                        FROM %I
+                        WHERE
+                            id = $2
+                    ) = ANY (p.tids)
+            "#,
+            &[&table],
+        ),
+        &[format!("{table}_idx").into(), row_in_second_set.into()],
+    )
     .expect("page query");
     let (blkno, next) =
         (blkno.expect("page") as u32, next.expect("next"));
@@ -1711,9 +1726,10 @@ fn recovers_from_an_error_mid_continuation(
     } else {
         next as u32
     };
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     let poke = |to: u32| {
@@ -1723,11 +1739,12 @@ fn recovers_from_an_error_mid_continuation(
         drop(index_open);
     };
     poke(blkno);
-    let corrupt = format!(
-        "DO $do$ BEGIN PERFORM id FROM {table} ORDER BY embedding \
-         <-> '{q}'::vector LIMIT 4000; RAISE EXCEPTION 'the scan \
-         did not raise'; EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT \
-         LIKE '%cyclic%' THEN RAISE; END IF; END $do$"
+    let corrupt = format_sql(
+        "DO $do$ BEGIN PERFORM id FROM %I ORDER BY embedding <-> \
+         %L::vector LIMIT 4000; RAISE EXCEPTION 'the scan did not \
+         raise'; EXCEPTION WHEN OTHERS THEN IF SQLERRM NOT LIKE \
+         '%%cyclic%%' THEN RAISE; END IF; END $do$",
+        &[&table, &q],
     );
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
@@ -1831,16 +1848,17 @@ fn am_iterative_scan_serves_cursor_fetch_move_and_scroll() {
 
         Spi::run("SET enable_seqscan = OFF")
             .expect("set enable_seqscan off");
-        let sql = format!(
+        let sql = format_sql(
             r#"
                 SELECT id
-                FROM {table}
-                ORDER BY embedding <-> '{}'::VECTOR
+                FROM %I
+                ORDER BY embedding <-> %L::VECTOR
             "#,
-            vector_literal(query)
+            &[&table, &vector_literal(query)],
         );
-        let scroll_plan = explain_lines(&format!(
-            "DECLARE c SCROLL CURSOR FOR {sql}"
+        let scroll_plan = explain_lines(&format_sql(
+            "DECLARE c SCROLL CURSOR FOR %s",
+            &[&sql],
         ))
         .join("\n");
         assert!(
@@ -1851,9 +1869,11 @@ fn am_iterative_scan_serves_cursor_fetch_move_and_scroll() {
             scroll_plan.contains(&format!("{table}_idx")),
             "plan: {scroll_plan}"
         );
-        let forward_plan =
-            explain_lines(&format!("DECLARE c CURSOR FOR {sql}"))
-                .join("\n");
+        let forward_plan = explain_lines(&format_sql(
+            "DECLARE c CURSOR FOR %s",
+            &[&sql],
+        ))
+        .join("\n");
         assert!(
             !forward_plan.contains("Materialize"),
             "plan: {forward_plan}"
@@ -1865,8 +1885,7 @@ fn am_iterative_scan_serves_cursor_fetch_move_and_scroll() {
 
         // Forward only: FETCH across the batch boundary (100),
         // MOVE, FETCH ALL.
-        Spi::run(&format!("DECLARE f CURSOR FOR {sql}"))
-            .expect("declare cursor");
+        run_fmt("DECLARE f CURSOR FOR %s", &[&sql]);
         assert_eq!(fetch_ids("f", "150"), plain[..150]);
         Spi::run("MOVE FORWARD 20 IN f").expect("move");
         assert_eq!(fetch_ids("f", "10"), plain[170..180]);
@@ -1874,8 +1893,7 @@ fn am_iterative_scan_serves_cursor_fetch_move_and_scroll() {
 
         // Scrollable: backward and absolute fetches replay the
         // same stream.
-        Spi::run(&format!("DECLARE s SCROLL CURSOR FOR {sql}"))
-            .expect("declare scroll cursor");
+        run_fmt("DECLARE s SCROLL CURSOR FOR %s", &[&sql]);
         assert_eq!(fetch_ids("s", "150"), plain[..150]);
         let back: Vec<i64> =
             plain[99..149].iter().rev().copied().collect();

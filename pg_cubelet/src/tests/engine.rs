@@ -32,9 +32,10 @@ fn dblink_exec(
     conninfo: &str,
     sql: &str,
 ) {
-    Spi::run(&format!(
-        "SELECT dblink_exec('{conninfo}', $ddl${sql}$ddl$)"
-    ))
+    Spi::run_with_args(
+        "SELECT dblink_exec($1, $2)",
+        &[conninfo.into(), sql.into()],
+    )
     .unwrap_or_else(|e| {
         panic!("dblink_exec failed for {sql:?}: {e}")
     });
@@ -47,13 +48,14 @@ fn am_build_and_scan_recall_smoke() {
     let dim = 64;
     let n = 10_000;
 
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
 
@@ -66,10 +68,11 @@ fn am_build_and_scan_recall_smoke() {
     // rescore_multiplier = 10: in 20 tight clusters of 500 rows the
     // estimate can't rank inside a cluster, so the pool must hold
     // most of it (at 3, recall@10 is 0.805).
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (seed = 42, \
-         rescore_multiplier = 10)"
+         rescore_multiplier = 10)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
@@ -97,36 +100,38 @@ fn am_scan_results_are_sorted_by_true_distance() {
     let dim = 32;
     let n = 5_000;
 
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(7, n, dim, 15);
     bulk_insert_vectors(table, &vectors);
     // `small_n_threshold = 100` forces the IVF path at n = 5000: the
     // default would take the trivially sorted exact bootstrap.
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 7)"
+         seed = 7)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
     let query = &vectors[123];
-    let sql = format!(
+    // A literal, not `$1`: `explain_lines` takes no arguments.
+    let sql = format_sql(
         r#"
-            SELECT (embedding <-> '{}'::VECTOR) AS d
-            FROM {table}
-            ORDER BY embedding <-> '{}'::VECTOR
+            SELECT (embedding <-> %1$L::VECTOR) AS d
+            FROM %2$I
+            ORDER BY embedding <-> %1$L::VECTOR
             LIMIT 50
         "#,
-        vector_literal(query),
-        vector_literal(query)
+        &[&vector_literal(query), &table],
     );
 
     // Without it the planner seqscans this tiny table, which is
@@ -168,20 +173,22 @@ fn am_small_n_bootstrap_is_exact() {
     let dim = 16;
     let n = 500; // below the default small_n_threshold (1_000)
 
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(99, n, dim, 8);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
@@ -203,19 +210,21 @@ fn a_thousand_rows_build_lists_by_default() {
     install_am_opclasses();
     for (n, flat) in [(999, true), (1_000, false)] {
         let table = format!("am_default_threshold_{n}");
-        Spi::run(&format!(
+        Spi::run(&format_sql(
             r#"
-                CREATE TABLE {table} (
+                CREATE TABLE %I (
                     id BIGINT PRIMARY KEY,
                     embedding VECTOR(8)
                 )
-            "#
+            "#,
+            &[&table],
         ))
         .expect("create table");
         insert_random_vectors(&table, n, 8);
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops)"
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (embedding vector_l2_ops)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create pg_cubelet index");
         let meta = index_meta(&format!("{table}_idx"));
@@ -233,19 +242,21 @@ fn a_reindex_takes_the_default_small_n_threshold() {
     install_am_opclasses();
     let table = "am_reset_threshold";
     let index = format!("{table}_idx");
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(8)
             )
-        "#
+        "#,
+        &[&table],
     ))
     .expect("create table");
     insert_random_vectors(table, 1_000, 8);
-    Spi::run(&format!(
-        "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 10000)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10000)",
+        &[&index, &table],
     ))
     .expect("create pg_cubelet index");
     let meta = index_meta(&index);
@@ -253,8 +264,11 @@ fn a_reindex_takes_the_default_small_n_threshold() {
     assert_eq!(meta.small_n_threshold, 10_000);
 
     for sql in [
-        format!("ALTER INDEX {index} RESET (small_n_threshold)"),
-        format!("REINDEX INDEX {index}"),
+        format_sql(
+            "ALTER INDEX %I RESET (small_n_threshold)",
+            &[&index],
+        ),
+        format_sql("REINDEX INDEX %I", &[&index]),
     ] {
         Spi::run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
@@ -267,31 +281,34 @@ fn a_reindex_takes_the_default_small_n_threshold() {
 fn am_empty_table_scan_returns_nothing() {
     install_am_opclasses();
     let table = "am_empty";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(8)
             )
-        "#
+        "#,
+        &[&table],
     ))
     .expect("create table");
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index on an empty table");
 
-    let count = Spi::get_one::<i64>(&format!(
+    let count = Spi::get_one::<i64>(&format_sql(
         r#"
             SELECT COUNT(*)
             FROM (
                 SELECT id
-                FROM {table}
+                FROM %I
                 ORDER BY embedding <-> '[0,0,0,0,0,0,0,0]'::VECTOR
                 LIMIT 10
             ) AS s
-        "#
+        "#,
+        &[&table],
     ))
     .expect("empty-table scan query")
     .expect("count(*) is never NULL");
@@ -303,13 +320,14 @@ fn am_null_vectors_are_skipped() {
     install_am_opclasses();
     let table = "am_null_vectors";
     let dim = 8;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
 
@@ -317,20 +335,22 @@ fn am_null_vectors_are_skipped() {
     bulk_insert_vectors(table, &vectors);
     // A handful of NULL-embedding rows interspersed — must not
     // crash the build, and must never appear in a scan's results.
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            INSERT INTO {table} (id, embedding)
+            INSERT INTO %I (id, embedding)
             VALUES
                 (1001, NULL),
                 (1002, NULL),
                 (1003, NULL)
-        "#
+        "#,
+        &[&table],
     ))
     .expect("insert null-vector rows");
 
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
@@ -347,25 +367,30 @@ fn am_reindex_rebuilds_and_still_scans_correctly() {
     let table = "am_reindex";
     let dim = 16;
     let n = 2_000;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(11, n, dim, 10);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10000)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10000)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
-    Spi::run(&format!("REINDEX INDEX {table}_idx"))
-        .expect("REINDEX a pg_cubelet index");
+    Spi::run(&format_sql(
+        "REINDEX INDEX %I",
+        &[&format!("{table}_idx")],
+    ))
+    .expect("REINDEX a pg_cubelet index");
 
     let query = &vectors[7];
     let exact: std::collections::HashSet<i64> =
@@ -389,20 +414,22 @@ fn am_query_dimension_mismatch_errors() {
     let table = "am_query_dim_mismatch";
     let dim = 8;
     let n = 200;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(31, n, dim, 5);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 10)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
@@ -411,13 +438,14 @@ fn am_query_dimension_mismatch_errors() {
         .expect("enable pg_cubelet am");
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
+        Spi::run(&format_sql(
             r#"
                 SELECT id
-                FROM {table}
+                FROM %I
                 ORDER BY embedding <-> '[0.1, 0.2, 0.3]'::VECTOR
                 LIMIT 5
-            "#
+            "#,
+            &[&table],
         ))
         .expect(
             "statement should raise a Postgres ERROR, not an \
@@ -452,21 +480,23 @@ fn am_dir_cache_reindex_staleness_canary() {
     let table = "am_dir_cache_canary";
     let dim = 16;
     let n = 4_000;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(7, n, dim, 12);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 7, rescore_multiplier = 100)"
+         seed = 7, rescore_multiplier = 100)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered index");
 
@@ -486,15 +516,20 @@ fn am_dir_cache_reindex_staleness_canary() {
     // Change the data, then rebuild — the new index has different
     // centroids/list layout, so serving the old cached directory
     // would be observable below.
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            DELETE FROM {table}
+            DELETE FROM %I
             WHERE
-                id % 3 = 0
-        "#
+                id %% 3 = 0
+        "#,
+        &[&table],
     ))
     .expect("delete a third");
-    Spi::run(&format!("REINDEX INDEX {table}_idx")).expect("REINDEX");
+    Spi::run(&format_sql(
+        "REINDEX INDEX %I",
+        &[&format!("{table}_idx")],
+    ))
+    .expect("REINDEX");
 
     let exact_after = nearest_ids(table, q, 10, true);
     let r3 = nearest_ids(table, q, 10, false);
@@ -518,24 +553,27 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     install_am_opclasses();
     let table = "am_unlogged_init_fork";
     let dim = 8;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE UNLOGGED TABLE {table} (
+            CREATE UNLOGGED TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create unlogged table");
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index on an unlogged table");
 
-    let init_size = Spi::get_one::<i64>(&format!(
-        "SELECT pg_relation_size('{table}_idx'::REGCLASS, 'init')"
-    ))
+    let init_size = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS, 'init')",
+        &[format!("{table}_idx").into()],
+    )
     .expect("init fork size query")
     .expect(
         "pg_relation_size is never NULL for an existing relation",
@@ -551,14 +589,15 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     // The metapage tag is the first `u32` after `PageHeaderData` (24
     // bytes): decoded by hand to check the bytes on disk, not a
     // parse.
-    let version_tag = Spi::get_one::<i64>(&format!(
+    let version_tag = Spi::get_one_with_args::<i64>(
         r#"
             SELECT get_byte(p, 24)::BIGINT + (get_byte(p,
                 25)::BIGINT << 8) + (get_byte(p, 26)::BIGINT <<
                 16) + (get_byte(p, 27)::BIGINT << 24)
-            FROM get_raw_page('{table}_idx', 'init', 0) AS p
-        "#
-    ))
+            FROM get_raw_page($1, 'init', 0) AS p
+        "#,
+        &[format!("{table}_idx").into()],
+    )
     .expect("version tag query")
     .expect("not null");
     assert_eq!(
@@ -664,13 +703,14 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
     let dim = 24;
     let n = 3_000;
 
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(31, n, dim, 12);
@@ -679,10 +719,11 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
     // clustered IVF path (list pages exist at all) — the
     // flat bootstrap has none to sweep (see
     // `engine::vacuum`'s own module docstring).
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 17)"
+         seed = 17)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
@@ -724,9 +765,10 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
         .collect();
     let expected_dead = dead_set.len() as u64;
 
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     let sweep = {
@@ -830,40 +872,46 @@ fn am_vacuum_after_tail_delete_keeps_scans_working() {
     // Cleans up a previous run on a reused cluster (cleanup can't
     // happen at the end, see below); runs before this session touches
     // `table`.
-    dblink_exec(&conninfo, &format!("DROP TABLE IF EXISTS {table}"));
     dblink_exec(
         &conninfo,
-        &format!(
+        &format_sql("DROP TABLE IF EXISTS %I", &[&table]),
+    );
+    dblink_exec(
+        &conninfo,
+        &format_sql(
             r#"
-                CREATE TABLE {table} (
+                CREATE TABLE %I (
                     id BIGINT PRIMARY KEY,
-                    embedding VECTOR({dim})
+                    embedding VECTOR(%L)
                 )
-            "#
+            "#,
+            &[&table, &dim],
         ),
     );
 
     let vectors = deterministic_clustered_vectors(53, n, dim, 8);
-    let mut insert_sql =
-        format!("INSERT INTO {table} (id, embedding) VALUES ");
-    for (i, v) in vectors.iter().enumerate() {
-        if i > 0 {
-            insert_sql.push(',');
-        }
-        insert_sql.push_str(&format!(
-            "({}, '{}'::vector)",
-            i + 1,
-            vector_literal(v)
-        ));
-    }
-    dblink_exec(&conninfo, &insert_sql);
+    // The other backend takes no `$n`: the rows go in as one
+    // `vector[]` literal, ids by their order.
+    let elements: Vec<String> = vectors
+        .iter()
+        .map(|v| format!("\"{}\"", vector_literal(v)))
+        .collect();
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "INSERT INTO %I (id, embedding) SELECT u.id, u.v \
+             FROM unnest(%L::VECTOR[]) WITH ORDINALITY AS u (v, id)",
+            &[&table, &format!("{{{}}}", elements.join(","))],
+        ),
+    );
 
     dblink_exec(
         &conninfo,
-        &format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+        &format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, seed = 5)"
+             100, seed = 5)",
+            &[&format!("{table}_idx"), &table],
         ),
     );
 
@@ -874,12 +922,13 @@ fn am_vacuum_after_tail_delete_keeps_scans_working() {
     let tail_start = (n - n / 4) as i64;
     dblink_exec(
         &conninfo,
-        &format!(
+        &format_sql(
             r#"
-                DELETE FROM {table}
+                DELETE FROM %I
                 WHERE
-                    id >= {tail_start}
-            "#
+                    id >= %L
+            "#,
+            &[&table, &tail_start],
         ),
     );
 
@@ -891,7 +940,7 @@ fn am_vacuum_after_tail_delete_keeps_scans_working() {
         .expect("refresh this session's own MVCC snapshot");
     dblink_exec(
         &conninfo,
-        &format!("VACUUM ( TRUNCATE TRUE) {table}"),
+        &format_sql("VACUUM ( TRUNCATE TRUE) %I", &[&table]),
     );
 
     // Scans keep working after VACUUM and exclude the deleted rows.
@@ -926,36 +975,39 @@ fn am_code_bits_follow_the_dimension() {
         .expect("create pageinspect");
 
     let meta_code_bits = |index: &str| -> i64 {
-        Spi::get_one::<i64>(&format!(
+        Spi::get_one_with_args::<i64>(
             r#"
                 SELECT get_byte(p, 44)::BIGINT + (get_byte(p,
                     45)::BIGINT << 8) + (get_byte(p, 46)::BIGINT
                     << 16) + (get_byte(p, 47)::BIGINT << 24)
-                FROM get_raw_page('{index}', 'main', 0) AS p
-            "#
-        ))
+                FROM get_raw_page($1, 'main', 0) AS p
+            "#,
+            &[index.into()],
+        )
         .expect("code_bits query")
         .expect("not null")
     };
 
     let table_low = "am_code_bits_low";
     let dim_low = 128;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table_low} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim_low})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table_low, &dim_low],
     ))
     .expect("create low-dim table");
     let vectors_low =
         deterministic_clustered_vectors(71, 200, dim_low, 5);
     bulk_insert_vectors(table_low, &vectors_low);
-    Spi::run(&format!(
-        "CREATE INDEX {table_low}_idx ON {table_low} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 71)"
+         seed = 71)",
+        &[&format!("{table_low}_idx"), &table_low],
     ))
     .expect("create low-dim index");
     assert_eq!(
@@ -966,22 +1018,24 @@ fn am_code_bits_follow_the_dimension() {
 
     let table_high = "am_code_bits_high";
     let dim_high = 768;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table_high} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim_high})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table_high, &dim_high],
     ))
     .expect("create high-dim table");
     let vectors_high =
         deterministic_clustered_vectors(72, 200, dim_high, 5);
     bulk_insert_vectors(table_high, &vectors_high);
-    Spi::run(&format!(
-        "CREATE INDEX {table_high}_idx ON {table_high} USING \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING \
          cubelet (embedding vector_l2_ops) WITH (small_n_threshold \
-         = 10, seed = 72)"
+         = 10, seed = 72)",
+        &[&format!("{table_high}_idx"), &table_high],
     ))
     .expect("create high-dim index");
     assert_eq!(
@@ -1001,22 +1055,24 @@ fn am_dim_cap_rejected_even_for_a_flat_size_table() {
     let cap = crate::engine::pages::max_centroid_dimension();
     let dim = cap + 1;
     let table = "am_dim_cap_flat";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(91, 5, dim, 1);
     bulk_insert_vectors(table, &vectors);
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops)"
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (embedding vector_l2_ops)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("should raise ERROR");
         Ok(())
@@ -1046,13 +1102,14 @@ fn am_dim_cap_exact_boundary() {
     assert_eq!(cap, 2038, "documented cap on 8KB pages");
 
     let table = "am_dim_cap_exact";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({cap})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &cap],
     ))
     .expect("create cap-dim table");
     let vectors = deterministic_clustered_vectors(92, 20, cap, 2);
@@ -1061,10 +1118,11 @@ fn am_dim_cap_exact_boundary() {
     // the real IVF path (a one-entry-per-page centroid
     // directory), not the flat bootstrap's one zero
     // centroid.
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 92)"
+         seed = 92)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("a cap-dim column must build a clustered index");
     let top1 = nearest_ids(table, &vectors[3], 1, false);
@@ -1073,20 +1131,21 @@ fn am_dim_cap_exact_boundary() {
 
     // One past the cap: rejected, naming the exact cap.
     let table2 = "am_dim_cap_exact_plus1";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table2} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({})
+                embedding VECTOR(%L)
             )
         "#,
-        cap + 1
+        &[&table2, &(cap + 1)],
     ))
     .expect("create cap+1 table");
     expect_ddl_error(
-        &format!(
-            "CREATE INDEX {table2}_idx ON {table2} USING cubelet \
-             (embedding vector_l2_ops)"
+        &format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (embedding vector_l2_ops)",
+            &[&format!("{table2}_idx"), &table2],
         ),
         &format!("supports at most {cap} dimensions"),
     );
@@ -1098,13 +1157,14 @@ fn build_logs_phases_at_debug1() {
     install_am_opclasses();
     let table = "build_phases";
     let dim = 16;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     bulk_insert_vectors(
@@ -1115,15 +1175,19 @@ fn build_logs_phases_at_debug1() {
     let prefix = "pg_cubelet: build phases: ";
     let phase_lines = |elevel: u32, threshold: u32| {
         let (_, messages) = capture_level(elevel, || {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet \
                  (embedding vector_l2_ops) WITH (small_n_threshold \
-                 = {threshold}, seed = 3)"
+                 = %L, seed = 3)",
+                &[&format!("{table}_idx"), &table, &threshold],
             ))
             .expect("create index");
         });
-        Spi::run(&format!("DROP INDEX {table}_idx"))
-            .expect("drop index");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop index");
         messages
             .into_iter()
             .filter(|m| m.starts_with(prefix))
@@ -1174,14 +1238,15 @@ fn stream_table(
     dim: usize,
     n: usize,
 ) {
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
-                tenant BIGINT GENERATED ALWAYS AS (id % 7) STORED
+                embedding VECTOR(%L),
+                tenant BIGINT GENERATED ALWAYS AS (id %% 7) STORED
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     bulk_insert_vectors(
@@ -1196,15 +1261,16 @@ fn index_digest(index: &str) -> String {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
 
-    Spi::get_one::<String>(&format!(
+    Spi::get_one_with_args::<String>(
         r#"
             SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
-                '{index}', b::INTEGER), 25), '' ORDER BY b))
+                $1, b::INTEGER), 25), '' ORDER BY b))
             FROM GENERATE_SERIES(
-                0, pg_relation_size('{index}') / 8192 - 1
+                0, pg_relation_size($1::REGCLASS) / 8192 - 1
             ) AS b
-        "#
-    ))
+        "#,
+        &[index.into()],
+    )
     .expect("digest query")
     .expect("digest not NULL")
 }
@@ -1214,16 +1280,14 @@ fn calibration_state(index: &str) -> (i32, Option<String>) {
     Spi::connect(|client| {
         let row = client
             .select(
-                &format!(
-                    r#"
-                        SELECT
-                            calib_samples,
-                            calib_fallback
-                        FROM cubelet.index_calibration('{index}')
-                    "#
-                ),
+                r#"
+                    SELECT
+                        calib_samples,
+                        calib_fallback
+                    FROM cubelet.index_calibration($1::REGCLASS)
+                "#,
                 None,
-                &[],
+                &[index.into()],
             )
             .expect("index_calibration")
             .next()
@@ -1238,23 +1302,25 @@ fn calibration_state(index: &str) -> (i32, Option<String>) {
 }
 
 /// Builds `index` on `table` with `with`, returning its digest and
-/// what it logged at DEBUG1 and above; drops it.
+/// what it logged at DEBUG1 and above; drops it. `columns` and
+/// `with` are SQL, so literals.
 fn build_and_digest(
     table: &str,
-    columns: &str,
-    with: &str,
+    columns: &'static str,
+    with: &'static str,
 ) -> (String, Vec<String>, (i32, Option<String>)) {
     let index = format!("{table}_idx");
+    let create = format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (%s) WITH (%s)",
+        &[&index, &table, &columns, &with],
+    );
     let (_, messages) = capture_level(pg_sys::DEBUG1, || {
-        Spi::run(&format!(
-            "CREATE INDEX {index} ON {table} USING cubelet \
-             ({columns}) WITH ({with})"
-        ))
-        .expect("create index");
+        Spi::run(&create).expect("create index");
     });
     let digest = index_digest(&index);
     let state = calibration_state(&index);
-    Spi::run(&format!("DROP INDEX {index}")).expect("drop index");
+    Spi::run(&format_sql("DROP INDEX %I", &[&index]))
+        .expect("drop index");
 
     (digest, messages, state)
 }
@@ -1267,19 +1333,21 @@ fn a_streamed_build_writes_the_pages_a_held_one_does() {
     install_am_opclasses();
     let table = "stream_held";
     stream_table(table, 32, 3_000);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            DELETE FROM {table}
+            DELETE FROM %I
             WHERE
-                id % 10 = 3
-        "#
+                id %% 10 = 3
+        "#,
+        &[&table],
     ))
     .expect("delete");
     let mut digests = Vec::new();
     for never_hold in [false, true] {
         for parallelism in [1, 4] {
-            Spi::run(&format!(
-                "SET cubelet.build_parallelism = {parallelism}"
+            Spi::run(&format_sql(
+                "SET cubelet.build_parallelism = %L",
+                &[&parallelism],
             ))
             .expect("set parallelism");
             crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
@@ -1347,10 +1415,11 @@ fn a_count_from_random_blocks_builds_and_calibrates() {
     stream_table(table, 32, 5_000);
     crate::engine::build::TEST_NEVER_HOLD.set(true);
     crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 9)"
+         seed = 9)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create index");
     crate::engine::build::TEST_COUNT_BLOCKS.set(None);
@@ -1365,15 +1434,20 @@ fn a_count_from_random_blocks_builds_and_calibrates() {
     assert_eq!(meta.total_vectors, 5_000);
     // A table small enough to hold streams all the same once some
     // of its blocks are counted: they are no table to build from.
-    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    Spi::run(&format_sql(
+        "DROP INDEX %I",
+        &[&format!("{table}_idx")],
+    ))
+    .expect("drop");
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
     crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
     let (_, messages) = capture_level(pg_sys::DEBUG1, || {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, seed = 9)"
+             100, seed = 9)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create index");
     });
@@ -1413,9 +1487,10 @@ fn a_small_build_work_mem_trains_in_batches() {
     Spi::run("SET cubelet.build_work_mem = '1MB'")
         .expect("set memory");
     Spi::run("SET maintenance_work_mem = '1GB'").expect("set mwm");
-    let create = format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (seed = 3)"
+    let create = format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops) WITH (seed = 3)",
+        &[&format!("{table}_idx"), &table],
     );
     let (_, reports) = capture_reports(|| {
         Spi::run(&create).expect("create index");
@@ -1469,7 +1544,11 @@ fn a_small_build_work_mem_trains_in_batches() {
     let (samples, _) = calibration_state(&format!("{table}_idx"));
     assert!(samples > 0, "calibrated");
     // In memory enough the sample is one batch.
-    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    Spi::run(&format_sql(
+        "DROP INDEX %I",
+        &[&format!("{table}_idx")],
+    ))
+    .expect("drop");
     Spi::run("SET cubelet.build_work_mem = '64MB'")
         .expect("set memory");
     Spi::run("SET maintenance_work_mem = '1MB'").expect("set mwm");
@@ -1512,10 +1591,11 @@ fn rows_e3m4_rounds_little_train_as_e3m4_whatever_the_memory() {
         ("e3m4_offset", false),
     ] {
         let (_, reports) = capture_reports(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet \
                  (embedding vector_l2_ops) WITH (small_n_threshold \
-                 = 100, seed = 3)"
+                 = 100, seed = 3)",
+                &[&format!("{table}_idx"), &table],
             ))
             .expect("create index");
         });
@@ -1542,15 +1622,17 @@ fn a_sample_e3m4_would_round_away_trains_on_its_own_values() {
     install_am_opclasses();
     let (rows, dim, lists) = (12_000, 64, 20);
     // Components of 100, give or take 1: a step of E3M4 is 4.
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         "CREATE TABLE e3m4_refused AS SELECT g::BIGINT AS id, \
          (SELECT array_agg((100 + sin(g * 0.37 + i * 1.3))::REAL) \
-         FROM generate_series(1, {dim}) i)::VECTOR({dim}) AS \
-         embedding FROM generate_series(1, {rows}) g"
+         FROM generate_series(1, %1$L) i)::VECTOR(%1$L) AS \
+         embedding FROM generate_series(1, %2$L) g",
+        &[&dim, &rows],
     ))
     .expect("create table");
-    Spi::run(&format!(
-        "ALTER TABLE e3m4_refused ADD COLUMN h HALFVEC({dim})"
+    Spi::run(&format_sql(
+        "ALTER TABLE e3m4_refused ADD COLUMN h HALFVEC(%L)",
+        &[&dim],
     ))
     .expect("add column");
     Spi::run("UPDATE e3m4_refused SET h = embedding")
@@ -1562,17 +1644,19 @@ fn a_sample_e3m4_would_round_away_trains_on_its_own_values() {
     // 1 MB less the sort's eighth, 24 bytes a row of the draw
     // and the 20 centroids and their sums leaves 619,264 bytes: a
     // row is its 256 or 128 bytes and 28 more, as E3M4 96.
-    for (column, own) in [
-        ("embedding vector_l2_ops", 2_180),
-        ("h halfvec_l2_ops", 3_969),
+    for (name, ops, own) in [
+        ("embedding", "vector_l2_ops", 2_180),
+        ("h", "halfvec_l2_ops", 3_969),
     ] {
+        let column = format!("{name} {ops}");
+        let create = format_sql(
+            "CREATE INDEX e3m4_refused_idx ON e3m4_refused \
+             USING cubelet (%I %I) WITH (small_n_threshold \
+             = 100, seed = 5, n_lists = %L)",
+            &[&name, &ops, &lists],
+        );
         let (_, reports) = capture_reports(|| {
-            Spi::run(&format!(
-                "CREATE INDEX e3m4_refused_idx ON e3m4_refused \
-                 USING cubelet ({column}) WITH (small_n_threshold \
-                 = 100, seed = 5, n_lists = {lists})"
-            ))
-            .expect("create index");
+            Spi::run(&create).expect("create index");
         });
         Spi::run("DROP INDEX e3m4_refused_idx").expect("drop");
         let messages: Vec<&str> =
@@ -1699,11 +1783,12 @@ fn a_sample_is_one_batch_up_to_what_the_memory_holds() {
             let table = format!("one_batch_{rows}");
             unit_table(&table, 64, rows);
             let (_, reports) = capture_reports(|| {
-                Spi::run(&format!(
-                    "CREATE INDEX {table}_idx ON {table} USING \
+                Spi::run(&format_sql(
+                    "CREATE INDEX %I ON %I USING \
                      cubelet (embedding vector_l2_ops) WITH \
                      (small_n_threshold = 100, seed = 5, n_lists \
-                     = 20)"
+                     = 20)",
+                    &[&format!("{table}_idx"), &table],
                 ))
                 .expect("create index");
             });
@@ -1740,21 +1825,25 @@ fn an_e3m4_sample_recalls_as_its_own_values_do() {
     );
     let (rows, queries) = all.split_at(n);
     let table = "e3m4_recall";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 grp BIGINT
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
+    // `extra` and `wheres` are SQL: ten of each, from `format_sql`.
+    let grps: Vec<String> =
+        (0..10).map(|g| format_sql(", %L", &[&g])).collect();
     insert_in_chunks(table, "id, embedding, grp", rows, |row| {
-        format!(", {}", (row / components) % 10)
+        grps[(row / components) % 10].clone()
     });
     let wheres: Vec<String> = (0..n_queries)
-        .map(|qi| format!("grp = {}", qi % 10))
+        .map(|qi| format_sql("grp = %L", &[&(qi % 10)]))
         .collect();
     let truth: Vec<Vec<i64>> = wheres
         .iter()
@@ -1770,10 +1859,11 @@ fn an_e3m4_sample_recalls_as_its_own_values_do() {
         TEST_OWN_SAMPLE.with(|c| c.set(own));
         for seed in 1..=4 {
             let (_, reports) = capture_reports(|| {
-                Spi::run(&format!(
-                    "CREATE INDEX {table}_idx ON {table} USING \
+                Spi::run(&format_sql(
+                    "CREATE INDEX %I ON %I USING \
                      cubelet (embedding vector_l2_ops) WITH (seed \
-                     = {seed})"
+                     = %L)",
+                    &[&format!("{table}_idx"), &table, &seed],
                 ))
                 .expect("create index");
             });
@@ -1785,16 +1875,19 @@ fn an_e3m4_sample_recalls_as_its_own_values_do() {
                 "premise, seed {seed}"
             );
             let meta = index_meta(&format!("{table}_idx"));
-            Spi::run(&format!(
-                "SET cubelet.scan_fraction = {}",
-                4.0 / (meta.n_lists as f64).sqrt()
+            Spi::run(&format_sql(
+                "SET cubelet.scan_fraction = %L",
+                &[&(4.0 / (meta.n_lists as f64).sqrt())],
             ))
             .expect("scan_fraction");
             *mean +=
                 recall_over(table, &wheres, queries, &truth, 100)
                     / 4.0;
-            Spi::run(&format!("DROP INDEX {table}_idx"))
-                .expect("drop");
+            Spi::run(&format_sql(
+                "DROP INDEX %I",
+                &[&format!("{table}_idx")],
+            ))
+            .expect("drop");
         }
     }
     TEST_OWN_SAMPLE.with(|c| c.set(false));
@@ -1845,21 +1938,25 @@ fn a_sample_in_batches_recalls_as_one_batch_does() {
     );
     let (rows, queries) = all.split_at(n);
     let table = "batches_recall";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 grp BIGINT
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
+    // `extra` and `wheres` are SQL: ten of each, from `format_sql`.
+    let grps: Vec<String> =
+        (0..10).map(|g| format_sql(", %L", &[&g])).collect();
     insert_in_chunks(table, "id, embedding, grp", rows, |row| {
-        format!(", {}", (row / components) % 10)
+        grps[(row / components) % 10].clone()
     });
     let wheres: Vec<String> = (0..n_queries)
-        .map(|qi| format!("grp = {}", qi % 10))
+        .map(|qi| format_sql("grp = %L", &[&(qi % 10)]))
         .collect();
     let truth: Vec<Vec<i64>> = wheres
         .iter()
@@ -1882,10 +1979,11 @@ fn a_sample_in_batches_recalls_as_one_batch_does() {
         TEST_OWN_SAMPLE.set(own);
         for seed in 1..=2 {
             let (_, reports) = capture_reports(|| {
-                Spi::run(&format!(
-                    "CREATE INDEX {table}_idx ON {table} USING \
+                Spi::run(&format_sql(
+                    "CREATE INDEX %I ON %I USING \
                      cubelet (embedding vector_l2_ops) WITH (seed \
-                     = {seed})"
+                     = %L)",
+                    &[&format!("{table}_idx"), &table, &seed],
                 ))
                 .expect("create index");
             });
@@ -1901,16 +1999,19 @@ fn a_sample_in_batches_recalls_as_one_batch_does() {
             );
             assert_eq!(said("held as E3M4"), !own, "seed {seed}");
             let meta = index_meta(&format!("{table}_idx"));
-            Spi::run(&format!(
-                "SET cubelet.scan_fraction = {}",
-                4.0 / (meta.n_lists as f64).sqrt()
+            Spi::run(&format_sql(
+                "SET cubelet.scan_fraction = %L",
+                &[&(4.0 / (meta.n_lists as f64).sqrt())],
             ))
             .expect("scan_fraction");
             *mean +=
                 recall_over(table, &wheres, queries, &truth, 100)
                     / 2.0;
-            Spi::run(&format!("DROP INDEX {table}_idx"))
-                .expect("drop");
+            Spi::run(&format_sql(
+                "DROP INDEX %I",
+                &[&format!("{table}_idx")],
+            ))
+            .expect("drop");
         }
     }
     TEST_BATCH_ROWS.set(None);
@@ -1947,30 +2048,28 @@ fn a_build_in_batches_trains_as_its_batches_do() {
     let (table, n, dim, batch, seed) =
         ("batches_oracle", 6_000, 32, 500, 5);
     stream_table("batches_source", dim, n);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} AS
+            CREATE TABLE %I AS
             SELECT
                 id,
                 embedding,
-                embedding::HALFVEC({dim}) AS h
+                embedding::HALFVEC(%L) AS h
             FROM batches_source
             ORDER BY
                 id
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let rows_of = |column: &str| -> Vec<Vec<f32>> {
+        let sql = format_sql(
+            "SELECT %I::REAL[] AS v FROM %I ORDER BY ctid",
+            &[&column, &table],
+        );
         Spi::connect(|client| {
             client
-                .select(
-                    &format!(
-                        "SELECT {column}::REAL[] AS v FROM {table} \
-                         ORDER BY ctid"
-                    ),
-                    None,
-                    &[],
-                )
+                .select(&sql, None, &[])
                 .expect("rows")
                 .map(|row| {
                     row.get_by_name::<Vec<f32>, _>("v")
@@ -1991,12 +2090,13 @@ fn a_build_in_batches_trains_as_its_batches_do() {
         assert_eq!(rows.len(), n, "{column}");
         TEST_BATCH_ROWS.set(Some(batch));
         TEST_OWN_SAMPLE.set(true);
+        let create = format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (%I %I) WITH (seed = %L)",
+            &[&format!("{table}_idx"), &table, &column, &ops, &seed],
+        );
         let (_, messages) = capture_level(pg_sys::DEBUG1, || {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 ({column} {ops}) WITH (seed = {seed})"
-            ))
-            .expect("create index");
+            Spi::run(&create).expect("create index");
         });
         TEST_BATCH_ROWS.set(None);
         TEST_OWN_SAMPLE.set(false);
@@ -2035,7 +2135,11 @@ fn a_build_in_batches_trains_as_its_batches_do() {
             built.centroids, trained.centroids,
             "{column} {ops}"
         );
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
     }
     Spi::run("RESET log_min_messages").expect("reset level");
 }
@@ -2049,9 +2153,10 @@ fn a_cancel_between_batches_stops_the_build() {
     install_am_opclasses();
     let (table, n, batch) = ("batches_cancel", 20_000, 500);
     stream_table(table, 32, n);
-    let create = format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    let create = format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&format!("{table}_idx"), &table],
     );
     let trained =
         format!("k-means trained on {n} rows in batches of {batch}");
@@ -2080,7 +2185,11 @@ fn a_cancel_between_batches_stops_the_build() {
             .is_some_and(|file| Some(file) < at("build sort:")),
         "premise, the sample's sort is on disk: {messages:?}"
     );
-    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    Spi::run(&format_sql(
+        "DROP INDEX %I",
+        &[&format!("{table}_idx")],
+    ))
+    .expect("drop");
     TEST_CANCEL_BATCHES.set(true);
     let (error, reports) = capture_reports(|| sql_error(&create));
     TEST_BATCH_ROWS.set(None);
@@ -2096,9 +2205,10 @@ fn a_cancel_between_batches_stops_the_build() {
         "{messages:?}"
     );
     assert_eq!(temp_files(), 0);
-    let index = Spi::get_one::<bool>(&format!(
-        "SELECT to_regclass('{table}_idx') IS NOT NULL"
-    ))
+    let index = Spi::get_one_with_args::<bool>(
+        "SELECT to_regclass($1) IS NOT NULL",
+        &[format!("{table}_idx").into()],
+    )
     .expect("to_regclass")
     .expect("a bool");
     assert!(!index, "the cancelled build left an index");
@@ -2126,10 +2236,11 @@ fn a_sample_short_of_the_rows_counted_says_so() {
     stream_table(table, 32, 5_000);
     let build = || -> Vec<LogReport> {
         let (_, reports) = capture_reports(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet \
                  (embedding vector_l2_ops) WITH (small_n_threshold \
-                 = 100)"
+                 = 100)",
+                &[&format!("{table}_idx"), &table],
             ))
             .expect("create index");
         });
@@ -2158,7 +2269,11 @@ fn a_sample_short_of_the_rows_counted_says_so() {
         want.div_ceil(lists)
     );
     assert!(short[0].hint.contains(&a_list), "{a_list}: {short:?}");
-    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    Spi::run(&format_sql(
+        "DROP INDEX %I",
+        &[&format!("{table}_idx")],
+    ))
+    .expect("drop");
     let none = build();
     crate::engine::build::TEST_NEVER_HOLD.set(false);
     assert!(none.is_empty(), "{none:?}");
@@ -2171,9 +2286,9 @@ fn a_sample_short_of_the_rows_counted_says_so() {
 fn a_sample_the_memory_cuts_short_blames_no_count() {
     install_am_opclasses();
     let (table, n) = ("stream_short_memory", 150_000);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} AS
+            CREATE TABLE %I AS
             SELECT
                 g::BIGINT AS id,
                 ARRAY[
@@ -2182,13 +2297,15 @@ fn a_sample_the_memory_cuts_short_blames_no_count() {
                     sin(g * 0.13),
                     cos(g * 0.31)
                 ]::REAL[]::VECTOR(4) AS embedding
-            FROM generate_series(1, {n}) AS g
-        "#
+            FROM generate_series(1, %L) AS g
+        "#,
+        &[&table, &n],
     ))
     .expect("create table");
-    let blocks = Spi::get_one::<i64>(&format!(
-        "SELECT pg_relation_size('{table}') / 8192"
-    ))
+    let blocks = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS) / 8192",
+        &[table.into()],
+    )
     .expect("size")
     .expect("a size") as u32;
     // 8 MB draws 100,000 rows; 600 lists ask every row.
@@ -2197,9 +2314,10 @@ fn a_sample_the_memory_cuts_short_blames_no_count() {
     crate::engine::build::TEST_NEVER_HOLD.set(true);
     crate::engine::build::TEST_COUNT_BLOCKS.set(Some(blocks / 5 * 4));
     let (_, notices) = capture_notices(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (n_lists = 600)"
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (embedding vector_l2_ops) WITH (n_lists = 600)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create index");
     });
@@ -2237,9 +2355,10 @@ fn a_table_no_memory_holds_is_read_again_and_says_so() {
     let (held, _, _) = build_and_digest(table, columns, with);
     crate::engine::build::TEST_NO_HOLD_MEMORY.set(true);
     let (_, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             ({columns}) WITH ({with})"
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (%s) WITH (%s)",
+            &[&format!("{table}_idx"), &table, &columns, &with],
         ))
         .expect("create index");
     });
@@ -2298,44 +2417,53 @@ fn a_cosine_index_finds_unit_and_scaled_vectors_alike() {
             unit(v).iter().map(|x| x * scale).collect()
         })
         .collect();
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
+    let insert_sql = format_sql(
+        "INSERT INTO %I (id, embedding) SELECT id, v::VECTOR \
+         FROM unnest($1::BIGINT[], $2::TEXT[]) AS u (id, v)",
+        &[&table],
+    );
     let insert = |from: usize, to: usize| {
-        let values: Vec<String> = (from..to)
-            .map(|i| format!("({}, '{}')", i + 1, literal(&rows[i])))
-            .collect();
-        Spi::run(&format!(
-            "INSERT INTO {table} (id, embedding) VALUES {}",
-            values.join(",")
-        ))
-        .expect("insert");
+        let ids: Vec<i64> =
+            (from..to).map(|i| i as i64 + 1).collect();
+        let values: Vec<String> =
+            (from..to).map(|i| literal(&rows[i])).collect();
+        Spi::run_with_args(&insert_sql, &[ids.into(), values.into()])
+            .expect("insert");
     };
     insert(0, built);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_cosine_ops) WITH (small_n_threshold = \
-         100, seed = 9)"
+         100, seed = 9)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create index");
     insert(built, n);
     Spi::run("SET cubelet.scan_fraction = 1.0").expect("every list");
     Spi::run("SET enable_seqscan = off").expect("set enable_seqscan");
-    let plan = explain_lines(&format!(
-        "SELECT id FROM {table} ORDER BY embedding <=> '{}' LIMIT \
-         {k}",
-        literal(&unit(&data[n]))
+    let plan = explain_lines(&format_sql(
+        "SELECT id FROM %I ORDER BY embedding <=> %L LIMIT %L",
+        &[&table, &literal(&unit(&data[n])), &k],
     ))
     .join("\n");
     assert!(
         plan.contains(&format!("Index Scan using {table}_idx")),
         "premise, the index is scanned: {plan}"
+    );
+    let nearest = format_sql(
+        "SELECT id FROM %I ORDER BY embedding <=> $1::VECTOR \
+         LIMIT $2",
+        &[&table],
     );
     let ids = |query: &[f32], exact: bool| -> Vec<i64> {
         let (seqscan, am) = if exact {
@@ -2343,20 +2471,16 @@ fn a_cosine_index_finds_unit_and_scaled_vectors_alike() {
         } else {
             ("off", "on")
         };
-        Spi::run(&format!("SET enable_seqscan = {seqscan}"))
+        Spi::run(&format_sql("SET enable_seqscan = %L", &[&seqscan]))
             .expect("set enable_seqscan");
-        Spi::run(&format!("SET cubelet.am_enabled = {am}"))
+        Spi::run(&format_sql("SET cubelet.am_enabled = %L", &[&am]))
             .expect("set am_enabled");
         let mut ids: Vec<i64> = Spi::connect(|client| {
             client
                 .select(
-                    &format!(
-                        "SELECT id FROM {table} ORDER BY embedding \
-                         <=> '{}' LIMIT {k}",
-                        literal(query)
-                    ),
+                    &nearest,
                     None,
-                    &[],
+                    &[literal(query).into(), (k as i64).into()],
                 )
                 .expect("nearest")
                 .map(|row| {
@@ -2421,10 +2545,11 @@ fn a_first_batch_that_lost_its_rows_trains_on_the_next() {
     TEST_BATCH_ROWS.set(Some(batch));
     TEST_KEEP_ROWS.set(Some(keep));
     let (_, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, seed = {seed})"
+             100, seed = %L)",
+            &[&format!("{table}_idx"), &table, &seed],
         ))
         .expect("create index");
     });
@@ -2455,17 +2580,19 @@ fn the_sort_stops_at_temp_file_limit_with_a_hint() {
     stream_table(table, 32, 20_000);
     Spi::run("SET temp_file_limit = '100kB'").expect("set limit");
     crate::engine::build::TEST_SORT_MEMORY.set(Some(64 << 10));
-    let error = sql_error(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    let error = sql_error(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&format!("{table}_idx"), &table],
     ));
     crate::engine::build::TEST_SORT_MEMORY.set(None);
     Spi::run("RESET temp_file_limit").expect("reset limit");
     assert_eq!(temp_files(), 0);
     // A build goes on.
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("a build after the stopped one");
     assert_sql_error(
@@ -2483,20 +2610,22 @@ fn too_few_live_rows_leave_the_index_uncalibrated() {
     install_am_opclasses();
     let table = "stream_few_live";
     stream_table(table, 16, 2_000);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            DELETE FROM {table}
+            DELETE FROM %I
             WHERE
                 id > 400
-        "#
+        "#,
+        &[&table],
     ))
     .expect("delete");
+    let create = format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&format!("{table}_idx"), &table],
+    );
     let (_, notices) = capture_notices(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
-        ))
-        .expect("create index");
+        Spi::run(&create).expect("create index");
     });
     assert!(
         notices.iter().any(|n| n.contains(
@@ -2515,11 +2644,13 @@ fn too_few_live_rows_leave_the_index_uncalibrated() {
 fn the_too_few_live_hint_quotes_names() {
     install_am_opclasses();
     run_sql("CREATE SCHEMA \"Dead Rows\"");
-    let dead = "\"Dead Rows\".\"Mostly\"";
-    unit_table(dead, 8, 400);
+    // Raw names: `unit_table` quotes each part.
+    unit_table("Dead Rows.Mostly", 8, 400);
     // 400 live of 1,200 versions: each update's old one is indexed.
     for _ in 0..2 {
-        run_sql(&format!("UPDATE {dead} SET id = id + 1000000"));
+        run_sql(
+            r#"UPDATE "Dead Rows"."Mostly" SET id = id + 1000000"#,
+        );
     }
     let (_, reports) = capture_reports(|| {
         run_sql(
@@ -2578,10 +2709,11 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
         pg_sys::MyBackendType = pg_sys::BackendType::B_BG_WORKER;
     }
     let (_, warnings) = capture_warnings(|| {
-        run_sql(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+        run_sql(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
              (embedding vector_cosine_ops) WITH (small_n_threshold \
-             = 100, seed = 5)"
+             = 100, seed = 5)",
+            &[&format!("{table}_idx"), &table],
         ))
     });
     drop(restore);
@@ -2619,15 +2751,17 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
     );
     // No scan uses an invalid index, such as a leftover copy.
     let set_valid = |valid: bool| {
-        run_sql(&format!(
+        Spi::run_with_args(
             r#"
                 UPDATE pg_index
                 SET
-                    indisvalid = {valid}
+                    indisvalid = $1
                 WHERE
-                    indexrelid = 'worker_dead_idx'::REGCLASS;
-            "#
-        ))
+                    indexrelid = 'worker_dead_idx'::REGCLASS
+            "#,
+            &[valid.into()],
+        )
+        .expect("set indisvalid")
     };
     set_valid(false);
     let (status, detail, _) =
@@ -2655,12 +2789,13 @@ fn calibration_fallbacks_are_warnings_in_a_worker() {
 
 /// `calib_fallback` of `cubelet.index_calibration(index)`.
 fn fallback_of(index: &str) -> Option<String> {
-    Spi::get_one(&format!(
+    Spi::get_one_with_args(
         r#"
             SELECT calib_fallback
-            FROM cubelet.index_calibration('{index}');
-        "#
-    ))
+            FROM cubelet.index_calibration($1::REGCLASS);
+        "#,
+        &[index.into()],
+    )
     .expect("index_calibration")
 }
 
@@ -2671,20 +2806,22 @@ fn an_index_with_dead_rows_is_calibrated_without_a_notice() {
     install_am_opclasses();
     let table = "stream_dead";
     stream_table(table, 16, 3_000);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            DELETE FROM {table}
+            DELETE FROM %I
             WHERE
-                id % 3 = 0
-        "#
+                id %% 3 = 0
+        "#,
+        &[&table],
     ))
     .expect("delete");
+    let create = format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&format!("{table}_idx"), &table],
+    );
     let (_, notices) = capture_notices(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = 100)"
-        ))
-        .expect("create index");
+        Spi::run(&create).expect("create index");
     });
     assert!(
         !notices.iter().any(|n| n.contains("dead")),
@@ -2723,9 +2860,10 @@ fn a_held_build_past_its_limit_writes_the_held_pages() {
     let row = crate::engine::source::Batch::row_bytes(32);
     crate::engine::build::TEST_HOLD_LIMIT.set(Some(500 * row));
     let (overflowed, reports) = capture_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             ({columns}) WITH ({with})"
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (%s) WITH (%s)",
+            &[&format!("{table}_idx"), &table, &columns, &with],
         ))
         .expect("create index");
 
@@ -2754,37 +2892,39 @@ fn a_held_build_past_its_limit_writes_the_held_pages() {
 fn nulls_build_the_same_pages_held_streamed_and_spilled() {
     install_am_opclasses();
     let table = "stream_nulls";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(32),
                 tenant BIGINT
             )
-        "#
+        "#,
+        &[&table],
     ))
     .expect("create table");
     bulk_insert_vectors(
         table,
         &deterministic_clustered_vectors(23, 3_000, 32, 6),
     );
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            UPDATE {table}
+            UPDATE %1$I
             SET
-                tenant = id % 7
+                tenant = id %% 7
             WHERE
-                id % 5 <> 0;
+                id %% 5 <> 0;
 
-            INSERT INTO {table}
+            INSERT INTO %1$I
             SELECT
                 id + 100000,
                 NULL,
-                id % 3
-            FROM {table}
+                id %% 3
+            FROM %1$I
             WHERE
                 id <= 200;
-        "#
+        "#,
+        &[&table],
     ))
     .expect("nulls");
     let with = "small_n_threshold = 100, seed = 8";
@@ -2823,32 +2963,39 @@ fn five_hundred_live_rows_calibrate_and_499_do_not() {
     let table = "stream_boundary";
     stream_table(table, 16, 1_000);
     let build = || {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100)"
+             100)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create index");
         let state = calibration_state(&format!("{table}_idx"));
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
         state
     };
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            DELETE FROM {table}
+            DELETE FROM %I
             WHERE
                 id > 500
-        "#
+        "#,
+        &[&table],
     ))
     .expect("delete");
     let (samples, fallback) = build();
     assert!(samples > 0 && fallback.is_none(), "{fallback:?}");
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            DELETE FROM {table}
+            DELETE FROM %I
             WHERE
                 id = 500
-        "#
+        "#,
+        &[&table],
     ))
     .expect("delete");
     assert_eq!(build(), (0, Some("too_few_live".to_string())));
@@ -2863,15 +3010,16 @@ fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
     install_am_opclasses();
     let table = "stream_gone";
     stream_table(table, 32, 2_000);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table}_q AS
+            CREATE TABLE %I AS
             SELECT
                 embedding
-            FROM {table}
+            FROM %I
             WHERE
                 id <= 100
-        "#
+        "#,
+        &[&format!("{table}_q"), &table],
     ))
     .expect("query table");
 
@@ -2887,10 +3035,11 @@ fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
         crate::engine::build::TEST_KEEP_ROWS.set(Some(0));
         let (_, reports) = capture_reports(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet \
                  (embedding vector_l2_ops) WITH \
-                 (small_n_threshold = 100{with})"
+                 (small_n_threshold = 100%s)",
+                &[&format!("{table}_idx"), &table, &with],
             ))
             .expect("create index");
         });
@@ -2917,7 +3066,11 @@ fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
         assert!(meta.is_flat);
         assert_eq!(meta.n_lists, 1);
         assert_eq!(meta.total_vectors, 2_000);
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
     }
 }
 
@@ -2941,10 +3094,11 @@ fn a_build_with_too_few_sample_rows_left_is_not_calibrated() {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
         crate::engine::build::TEST_KEEP_ROWS.set(Some(1_000));
         let (_, reports) = capture_reports(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet \
                  (embedding vector_l2_ops) WITH \
-                 (small_n_threshold = 100, seed = 15)"
+                 (small_n_threshold = 100, seed = 15)",
+                &[&format!("{table}_idx"), &table],
             ))
             .expect("create index");
         });
@@ -2973,7 +3127,11 @@ fn a_build_with_too_few_sample_rows_left_is_not_calibrated() {
         drop(open);
         assert!(!meta.is_flat && meta.n_lists > 1);
         assert_eq!(meta.total_vectors, 3_000);
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
     }
 }
 
@@ -2996,10 +3154,11 @@ fn a_build_with_fifty_sample_rows_left_is_calibrated() {
         let keep = rows[left - 1] as usize + 1;
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
         crate::engine::build::TEST_KEEP_ROWS.set(Some(keep));
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, seed = 15)"
+             100, seed = 15)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create index");
         crate::engine::build::TEST_KEEP_ROWS.set(None);
@@ -3008,7 +3167,11 @@ fn a_build_with_fifty_sample_rows_left_is_calibrated() {
             calibration_state(&format!("{table}_idx")),
             (left as i32, None)
         );
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
     }
 }
 
@@ -3020,19 +3183,21 @@ fn a_pass_over_random_blocks_counts_as_one_scan() {
     let table = "stream_scans";
     stream_table(table, 32, 5_000);
     let scans = || {
-        Spi::get_one::<i64>(&format!(
-            "SELECT pg_stat_get_xact_numscans('{table}'::REGCLASS)"
-        ))
+        Spi::get_one_with_args::<i64>(
+            "SELECT pg_stat_get_xact_numscans($1::REGCLASS)",
+            &[table.into()],
+        )
         .expect("numscans")
         .expect("a count")
     };
     let before = scans();
     crate::engine::build::TEST_NEVER_HOLD.set(true);
     crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 9)"
+         seed = 9)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create index");
     crate::engine::build::TEST_COUNT_BLOCKS.set(None);
@@ -3050,13 +3215,17 @@ fn a_filtered_build_in_little_memory_writes_the_same_pages() {
     stream_table(table, 16, 9_000);
     let mut digests = Vec::new();
     for memory in ["1MB", "64MB"] {
-        Spi::run(&format!("SET cubelet.build_work_mem = '{memory}'"))
-            .expect("set memory");
+        Spi::run(&format_sql(
+            "SET cubelet.build_work_mem = %L",
+            &[&memory],
+        ))
+        .expect("set memory");
         let (_, warnings) = capture_warnings(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet \
                  (embedding vector_l2_ops, tenant) WITH \
-                 (small_n_threshold = 100, seed = 6)"
+                 (small_n_threshold = 100, seed = 6)",
+                &[&format!("{table}_idx"), &table],
             ))
             .expect("create index");
         });
@@ -3065,7 +3234,11 @@ fn a_filtered_build_in_little_memory_writes_the_same_pages() {
             "{memory}: {warnings:?}"
         );
         digests.push(index_digest(&format!("{table}_idx")));
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
     }
     Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
     assert_eq!(digests[0], digests[1]);
@@ -3081,15 +3254,17 @@ fn a_page_corrupted_before_calibration_is_a_corrupt_index() {
     let table = "stream_torn";
     stream_table(table, 32, 2_000);
     // Four lists of several pages: the last block is no list's head.
-    let create = format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    let create = format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 2, n_lists = 4)"
+         seed = 2, n_lists = 4)",
+        &[&format!("{table}_idx"), &table],
     );
     Spi::run(&create).expect("create index");
-    let last = Spi::get_one::<i64>(&format!(
-        "SELECT pg_relation_size('{table}_idx') / 8192 - 1"
-    ))
+    let last = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS) / 8192 - 1",
+        &[format!("{table}_idx").into()],
+    )
     .expect("size")
     .expect("a size") as u32;
     let refused = |sql: &str, entries: u32| {
@@ -3101,14 +3276,19 @@ fn a_page_corrupted_before_calibration_is_a_corrupt_index() {
         assert_sql_error(&error, "XX002", &[&block]);
         error
     };
-    let reindex = format!("REINDEX INDEX {table}_idx");
+    let reindex =
+        format_sql("REINDEX INDEX %I", &[&format!("{table}_idx")]);
     let error = refused(&reindex, 0);
     assert!(error.message.contains("0 rows, not"), "{error:?}");
     assert_sql_hint(
         &error,
         &format!("REINDEX INDEX public.{table}_idx"),
     );
-    Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+    Spi::run(&format_sql(
+        "DROP INDEX %I",
+        &[&format!("{table}_idx")],
+    ))
+    .expect("drop");
 
     for entries in [0, u32::MAX] {
         let error = refused(&create, entries);
@@ -3242,10 +3422,10 @@ fn a_failed_builds_hint_names_what_to_run_again() {
             Some(index) => {
                 // Every name qualified, as the hint's are.
                 run_sql("SET search_path = pg_catalog");
-                let definition = Spi::get_one::<String>(&format!(
-                    "SELECT pg_get_indexdef('public.{index}'\
-                     ::REGCLASS)"
-                ))
+                let definition = Spi::get_one_with_args::<String>(
+                    "SELECT pg_get_indexdef($1::REGCLASS)",
+                    &[format!("public.{index}").into()],
+                )
                 .expect("pg_get_indexdef")
                 .expect("a definition");
                 run_sql("RESET search_path");
@@ -3284,14 +3464,14 @@ fn a_held_build_reports_its_heap_scan() {
     install_am_opclasses();
     let table = "stream_progress";
     stream_table(table, 32, 2_000);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
             CREATE FUNCTION public.note_progress() RETURNS BOOLEAN
                 LANGUAGE plpgsql
                 AS $$
             BEGIN
                 PERFORM pg_stat_clear_snapshot();
-                RAISE NOTICE 'scanned %', (
+                RAISE NOTICE 'scanned %%', (
                     SELECT blocks_done || ' of ' || blocks_total
                     FROM pg_stat_progress_create_index
                     WHERE pid = pg_backend_pid()
@@ -3300,18 +3480,20 @@ fn a_held_build_reports_its_heap_scan() {
             END
             $$;
 
-            CREATE VIEW public.{table}_q AS
+            CREATE VIEW public.%I AS
             SELECT embedding
-            FROM public.{table}
+            FROM public.%I
             WHERE
                 id <= 100
                 AND (SELECT public.note_progress());
-        "#
+        "#,
+        &[&format!("{table}_q"), &table],
     ))
     .expect("a view that reports");
-    let blocks = Spi::get_one::<i64>(&format!(
-        "SELECT pg_relation_size('{table}') / 8192"
-    ))
+    let blocks = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS) / 8192",
+        &[table.into()],
+    )
     .expect("size")
     .expect("a size");
     // `emit_log_hook` sees only what passes `log_min_messages`.
@@ -3321,21 +3503,29 @@ fn a_held_build_reports_its_heap_scan() {
         (true, "scanned 0 of 0".to_string()),
     ] {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        let create = format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100, calibration_queries = %L)",
+            &[
+                &format!("{table}_idx"),
+                &table,
+                &format!("public.{table}_q"),
+            ],
+        );
         let (_, reports) = capture_reports(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 (embedding vector_l2_ops) WITH \
-                 (small_n_threshold = 100, calibration_queries = \
-                 'public.{table}_q')"
-            ))
-            .expect("create index");
+            Spi::run(&create).expect("create index");
         });
         crate::engine::build::TEST_NEVER_HOLD.set(false);
         assert!(
             reports.iter().any(|r| r.message == want),
             "{want}: {reports:?}"
         );
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
     }
     Spi::run("RESET log_min_messages").expect("reset level");
 }
@@ -3348,9 +3538,10 @@ fn a_short_count_widens_to_every_block() {
     install_am_opclasses();
     let table = "stream_widen";
     stream_table(table, 32, 5_000);
-    let blocks = Spi::get_one::<i64>(&format!(
-        "SELECT pg_relation_size('{table}') / 8192"
-    ))
+    let blocks = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS) / 8192",
+        &[table.into()],
+    )
     .expect("size")
     .expect("a size");
     let with = "small_n_threshold = 100, seed = 4";
@@ -3396,35 +3587,37 @@ fn a_short_count_widens_to_every_block() {
 fn a_streamed_build_of_hot_chains_writes_the_held_pages() {
     install_am_opclasses();
     let table = "stream_hot";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(32),
-                tenant BIGINT GENERATED ALWAYS AS (id % 7) STORED
+                tenant BIGINT GENERATED ALWAYS AS (id %% 7) STORED
             )
             WITH (fillfactor = 50)
-        "#
+        "#,
+        &[&table],
     ))
     .expect("create table");
     bulk_insert_vectors(
         table,
         &deterministic_clustered_vectors(29, 3_000, 32, 6),
     );
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            UPDATE {table}
+            UPDATE %I
             SET
                 embedding = embedding + embedding
             WHERE
-                id % 4 = 0
-        "#
+                id %% 4 = 0
+        "#,
+        &[&table],
     ))
     .expect("update");
-    let hot = Spi::get_one::<i64>(&format!(
-        "SELECT pg_stat_get_xact_tuples_hot_updated(\
-         '{table}'::regclass)"
-    ))
+    let hot = Spi::get_one_with_args::<i64>(
+        "SELECT pg_stat_get_xact_tuples_hot_updated($1::REGCLASS)",
+        &[table.into()],
+    )
     .expect("hot")
     .expect("a count");
     assert!(hot > 0, "no HOT update");
@@ -3467,16 +3660,24 @@ fn build_work_mem_decides_whether_a_build_holds() {
         ("64MB", "build holds the table's rows"),
         ("1MB", "build streams the table's rows"),
     ] {
-        Spi::run(&format!("SET cubelet.build_work_mem = '{memory}'"))
-            .expect("set memory");
+        Spi::run(&format_sql(
+            "SET cubelet.build_work_mem = %L",
+            &[&memory],
+        ))
+        .expect("set memory");
         let (_, reports) = capture_reports(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 ({columns}) WITH ({with})"
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet \
+                 (%s) WITH (%s)",
+                &[&format!("{table}_idx"), &table, &columns, &with],
             ))
             .expect("create index");
         });
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
         let messages: Vec<&str> =
             reports.iter().map(|r| r.message.as_str()).collect();
         assert!(
@@ -3501,8 +3702,9 @@ fn build_work_mem_is_256_mb_and_has_only_a_minimum() {
     };
     // In a subtransaction: the test goes on after it.
     let refused = |value: String| {
-        let error = sql_error(&format!(
-            "SET cubelet.build_work_mem = '{value}'"
+        let error = sql_error(&format_sql(
+            "SET cubelet.build_work_mem = %L",
+            &[&value],
         ));
         assert_sql_error(
             &error,
@@ -3517,8 +3719,11 @@ fn build_work_mem_is_256_mb_and_has_only_a_minimum() {
         .expect("set");
     assert_eq!(show(), "2147483647kB");
     let least = crate::gucs::MIN_BUILD_WORK_MEM;
-    Spi::run(&format!("SET cubelet.build_work_mem = {least}"))
-        .expect("set");
+    Spi::run(&format_sql(
+        "SET cubelet.build_work_mem = %L",
+        &[&least],
+    ))
+    .expect("set");
     refused(format!("{}kB", least - 1));
     assert_eq!(show(), format!("{least}kB"));
     Spi::run("RESET cubelet.build_work_mem").expect("reset");
@@ -3534,9 +3739,10 @@ fn a_build_takes_the_largest_build_work_mem() {
     Spi::run("SET cubelet.build_work_mem = '2147483647kB'")
         .expect("set memory");
     let (_, warnings) = capture_warnings(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (seed = 3)"
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
+             (embedding vector_l2_ops) WITH (seed = 3)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create index");
     });
@@ -3554,13 +3760,15 @@ fn a_tables_toast_counts_toward_holding_it() {
     let (table, dim, n) = ("stream_toast", 800, 1_000);
     stream_table(table, dim, n);
     let size = |sql: &str| {
-        Spi::get_one::<i64>(sql).expect("size").expect("a size")
+        Spi::get_one_with_args::<i64>(sql, &[table.into()])
+            .expect("size")
+            .expect("a size")
     };
-    let heap = size(&format!("SELECT pg_relation_size('{table}')"));
-    let toast = size(&format!(
+    let heap = size("SELECT pg_relation_size($1::REGCLASS)");
+    let toast = size(
         "SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE \
-         oid = '{table}'::REGCLASS"
-    ));
+         oid = $1::REGCLASS",
+    );
     let rows = n as i64
         * crate::engine::source::Batch::row_bytes(dim) as i64;
     // Between the rows and the pages, so that a build that took the
@@ -3572,9 +3780,9 @@ fn a_tables_toast_counts_toward_holding_it() {
     );
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    Spi::run(&format!(
-        "SET cubelet.build_work_mem = {}",
-        2 * half / 1024
+    Spi::run(&format_sql(
+        "SET cubelet.build_work_mem = %L",
+        &[&(2 * half / 1024)],
     ))
     .expect("set memory");
     let (_, messages, _) = build_and_digest(
@@ -3609,20 +3817,24 @@ fn a_halfvec_build_holds_half_the_table_a_vector_one_does() {
     .expect("halfvec table");
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    for (table, ops, said) in [
-        ("stream_full", "vector_l2_ops", "build holds"),
-        ("stream_half", "halfvec_l2_ops", "build streams"),
+    for (table, columns, said) in [
+        ("stream_full", "embedding vector_l2_ops", "build holds"),
+        ("stream_half", "embedding halfvec_l2_ops", "build streams"),
     ] {
-        let kb = Spi::get_one::<i64>(&format!(
-            "SELECT pg_table_size('{table}') * 3 / 1024"
-        ))
+        let kb = Spi::get_one_with_args::<i64>(
+            "SELECT pg_table_size($1::REGCLASS) * 3 / 1024",
+            &[table.into()],
+        )
         .expect("size")
         .expect("a size");
-        Spi::run(&format!("SET cubelet.build_work_mem = {kb}"))
-            .expect("set memory");
+        Spi::run(&format_sql(
+            "SET cubelet.build_work_mem = %L",
+            &[&kb],
+        ))
+        .expect("set memory");
         let (_, messages, _) = build_and_digest(
             table,
-            &format!("embedding {ops}"),
+            columns,
             "small_n_threshold = 100, seed = 6",
         );
         assert!(
@@ -3644,16 +3856,16 @@ fn dead_rows_are_no_sample_and_no_neighbours() {
     install_am_opclasses();
     let table = "stream_crowd";
     stream_table("stream_crowd_seed", 16, 600);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} AS
+            CREATE TABLE %1$I AS
             SELECT
                 100000 + g AS id,
-                ARRAY_FILL(1000 + g % 7, ARRAY[16])::VECTOR(16)
+                ARRAY_FILL(1000 + g %% 7, ARRAY[16])::VECTOR(16)
                     AS embedding
             FROM GENERATE_SERIES(1, 2000) AS g;
 
-            INSERT INTO {table}
+            INSERT INTO %1$I
             SELECT
                 l.id + 1000 * g,
                 l.embedding
@@ -3661,19 +3873,21 @@ fn dead_rows_are_no_sample_and_no_neighbours() {
                 stream_crowd_seed AS l,
                 GENERATE_SERIES(0, 30) AS g;
 
-            DELETE FROM {table}
+            DELETE FROM %1$I
             WHERE
                 id NOT BETWEEN 30001 AND 30600;
-        "#
+        "#,
+        &[&table],
     ))
     .expect("dead rows");
 
     for never_hold in [false, true] {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, rescore_multiplier = 1, seed = 2)"
+             100, rescore_multiplier = 1, seed = 2)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create index");
         crate::engine::build::TEST_NEVER_HOLD.set(false);
@@ -3700,7 +3914,11 @@ fn dead_rows_are_no_sample_and_no_neighbours() {
             );
         }
         drop(open);
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
     }
 }
 
@@ -3711,44 +3929,47 @@ fn dead_rows_are_no_sample_and_no_neighbours() {
 fn the_stats_page_counts_negative_and_extreme_values() {
     install_am_opclasses();
     let table = "stream_i64";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(8),
                 tenant BIGINT
             )
-        "#
+        "#,
+        &[&table],
     ))
     .expect("create table");
+    // The tenants are SQL: each value once through `format_sql`.
+    let literal = |v: i64| format_sql("%L", &[&v]);
+    let literals: Vec<String> =
+        (0..40).map(|k| literal(k - 20)).collect();
     bulk_insert_vectors_with_tenant(
         table,
         &deterministic_clustered_vectors(31, 20_000, 8, 6),
         |i| match i % 11 {
-            0 => "'-9223372036854775808'".to_string(),
-            1 | 2 => "9223372036854775807".to_string(),
+            0 => literal(i64::MIN),
+            1 | 2 => literal(i64::MAX),
             3 => "NULL".to_string(),
-            4 => "-1".to_string(),
-            _ => (i as i64 % 40 - 20).to_string(),
+            4 => literal(-1),
+            _ => literals[i % 40].clone(),
         },
+    );
+    let group_by = format_sql(
+        r#"
+            SELECT
+                tenant,
+                COUNT(*) AS n
+            FROM %I
+            WHERE
+                tenant IS NOT NULL
+            GROUP BY tenant
+        "#,
+        &[&table],
     );
     let mut want: Vec<(i64, u32)> = Spi::connect(|client| {
         client
-            .select(
-                &format!(
-                    r#"
-                        SELECT
-                            tenant,
-                            COUNT(*) AS n
-                        FROM {table}
-                        WHERE
-                            tenant IS NOT NULL
-                        GROUP BY tenant
-                    "#
-                ),
-                None,
-                &[],
-            )
+            .select(&group_by, None, &[])
             .expect("group by")
             .map(|row| {
                 let tenant: i64 =
@@ -3767,10 +3988,11 @@ fn the_stats_page_counts_negative_and_extreme_values() {
     for memory in [None, Some(64u64 << 10)] {
         crate::engine::build::TEST_NEVER_HOLD.set(true);
         crate::engine::build::TEST_SORT_MEMORY.set(memory);
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet \
              (embedding vector_l2_ops, tenant) WITH \
-             (small_n_threshold = 100)"
+             (small_n_threshold = 100)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create index");
         crate::engine::build::TEST_SORT_MEMORY.set(None);
@@ -3788,7 +4010,11 @@ fn the_stats_page_counts_negative_and_extreme_values() {
         assert_eq!(stats.total, 20_000);
         assert_eq!(stats.residual_count, 0);
         drop(open);
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        Spi::run(&format_sql(
+            "DROP INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("drop");
     }
 }
 

@@ -74,7 +74,7 @@ fn calib_rq_case(name: &str) {
         &table,
         case.metric,
         "",
-        &format!("seed = {}", case.index_seed),
+        &format_sql("seed = %L", &[&case.index_seed]),
     );
     calib_assert_reaches_target(
         name,
@@ -178,10 +178,10 @@ fn calib_raw_u32(
 ) -> u32 {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
-    let bytes: Vec<u8> = Spi::get_one::<Vec<u8>>(&format!(
-        "SELECT SUBSTR(get_raw_page('{index}', 'main', 0), {}, 4)",
-        offset + 1
-    ))
+    let bytes: Vec<u8> = Spi::get_one_with_args::<Vec<u8>>(
+        "SELECT SUBSTR(get_raw_page($1, 'main', 0), $2, 4)",
+        &[index.into(), (offset as i32 + 1).into()],
+    )
     .expect("raw page bytes")
     .expect("not NULL");
 
@@ -235,39 +235,37 @@ fn native_calib_min_code_width_stored_codes_are_256_bits_up_to_256_dimensions()
         (257, 320, 128),
     ] {
         let table = format!("calib_width_{dim}");
-        Spi::run(&format!(
+        run_fmt(
             r#"
-                CREATE TABLE {table} (
+                CREATE TABLE %I (
                     id BIGINT PRIMARY KEY,
-                    embedding VECTOR({dim})
+                    embedding VECTOR(%L)
                 )
-            "#
-        ))
-        .expect("create table");
+            "#,
+            &[&table, &dim],
+        );
         bulk_insert_vectors(
             &table,
             &deterministic_clustered_vectors(5, 400, dim, 4),
         );
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, seed = 5, n_lists = 1)"
+        let index = format!("{table}_idx");
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops) WITH (small_n_threshold = 100, seed = 5, \
+             n_lists = 1)",
+            &[&index, &table],
         ))
         .expect("create index");
-        assert_eq!(
-            calib_code_bits(&format!("{table}_idx")),
-            bits,
-            "d = {dim}"
-        );
-        let first_page = Spi::get_one::<i32>(&format!(
+        assert_eq!(calib_code_bits(&index), bits, "d = {dim}");
+        let first_page = Spi::get_one_with_args::<i32>(
             r#"
                 SELECT n_records
-                FROM cubelet._debug_list_pages(
-                    '{table}_idx')
+                FROM cubelet._debug_list_pages($1::REGCLASS)
                 ORDER BY blkno
                 LIMIT 1
-            "#
-        ))
+            "#,
+            &[index.as_str().into()],
+        )
         .expect("list page query")
         .expect("one list page");
         assert_eq!(
@@ -306,10 +304,11 @@ fn native_calib_is_deterministic_and_identical_for_any_build_parallelism()
  {
     calib_clustered_table("calib_det", 32, 6_000, 0xDE7);
     let build = |index: &str| {
-        Spi::run(&format!(
-            "CREATE INDEX {index} ON calib_det USING cubelet \
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON calib_det USING cubelet \
              (embedding vector_l2_ops) WITH (seed = 42, \
-             small_n_threshold = 100)"
+             small_n_threshold = 100)",
+            &[&index],
         ))
         .expect("create index");
         calib_of(index)
@@ -322,8 +321,9 @@ fn native_calib_is_deterministic_and_identical_for_any_build_parallelism()
         "two builds, one seed, one calibration"
     );
     for workers in [0, 1, 5] {
-        Spi::run(&format!(
-            "SET cubelet.build_parallelism = {workers}"
+        Spi::run(&format_sql(
+            "SET cubelet.build_parallelism = %L",
+            &[&workers],
         ))
         .expect("set workers");
         Spi::run("REINDEX INDEX calib_det_a").expect("reindex");
@@ -336,11 +336,10 @@ fn native_calib_is_deterministic_and_identical_for_any_build_parallelism()
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
     let payload = |index: &str| {
-        Spi::get_one::<Vec<u8>>(&format!(
-            "SELECT SUBSTR(get_raw_page('{index}', 'main', 0), {}, \
-             88)",
-            PAGE_HEADER + 1
-        ))
+        Spi::get_one_with_args::<Vec<u8>>(
+            "SELECT SUBSTR(get_raw_page($1, 'main', 0), $2, 88)",
+            &[index.into(), (PAGE_HEADER as i32 + 1).into()],
+        )
         .expect("page")
         .expect("not NULL")
     };
@@ -591,7 +590,8 @@ fn native_calib_metapage_round_trip_sql_columns_and_what_recalibrates()
         built,
         "inserts after the build do not recalibrate"
     );
-    Spi::run(&format!("REINDEX INDEX {index}")).expect("reindex");
+    Spi::run(&format_sql("REINDEX INDEX %I", &[&index]))
+        .expect("reindex");
     let rebuilt = calib_assert_matches_sql(&index);
     assert_eq!(
         rebuilt.calib_samples as usize,
@@ -689,14 +689,15 @@ fn native_calib_flat_and_tiny_indexes_skip_and_report_the_fallback_defaults()
 fn native_calib_target_recall_is_validated_and_reported() {
     calib_clustered_table("calib_tv", 16, 1_500, 0x7A);
     let create = |value: &str| {
-        format!(
+        format_sql(
             "CREATE INDEX calib_tv_idx ON calib_tv USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, seed = 2, target_recall = {value})"
+             100, seed = 2, target_recall = %L)",
+            &[&value],
         )
     };
     for bad in
-        ["0.49", "0", "1", "1.0", "0.9991", "-0.5", "100", "'high'"]
+        ["0.49", "0", "1", "1.0", "0.9991", "-0.5", "100", "high"]
     {
         let error = sql_error(&create(bad));
         assert_sql_error(&error, "22023", &["target_recall"]);
@@ -735,10 +736,11 @@ fn native_calib_a_higher_target_costs_more_probes_and_rows() {
     rq_load("calib_tm", 1, &calib_uniform(0x7B, n, 24), None);
     let mut found = Vec::new();
     for target in ["0.80", "0.95", "0.99"] {
-        Spi::run(&format!(
+        Spi::run(&format_sql(
             "CREATE INDEX calib_tm_idx ON calib_tm USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, seed = 11, target_recall = {target})"
+             100, seed = 11, target_recall = %L)",
+            &[&target],
         ))
         .expect("create index");
         let row = calib_of("calib_tm_idx");
@@ -901,14 +903,14 @@ fn native_calib_sample_recall_is_the_recall_of_a_real_scan_of_the_same_rows()
     );
     Spi::run("SET cubelet.iterative_scan = 'off'")
         .expect("no iterative scan");
-    Spi::run(&format!(
-        "SET cubelet.scan_fraction = {}",
-        (f64::from(nprobe) - 0.5) / f64::from(n_lists)
+    Spi::run(&format_sql(
+        "SET cubelet.scan_fraction = %L",
+        &[&((f64::from(nprobe) - 0.5) / f64::from(n_lists))],
     ))
     .expect("the calibrated probe count");
-    Spi::run(&format!(
-        "SET cubelet.rescore_multiplier = {}",
-        pool / 100
+    Spi::run(&format_sql(
+        "SET cubelet.rescore_multiplier = %L",
+        &[&(pool / 100)],
     ))
     .expect("the pool");
 
@@ -1031,12 +1033,19 @@ fn native_calib_index_calibration_wants_a_pg_cubelet_index_and_select_on_its_tab
         .expect("grant schema usage");
     Spi::run("SET ROLE calib_stranger")
         .expect("become a stranger to the table");
-    let error = sql_error(&format!(
-        r#"
-            SELECT *
-            FROM cubelet.index_calibration('{index}')
-        "#
-    ));
+    let error = error_of(|| {
+        Spi::run_with_args(
+            r#"
+                SELECT *
+                FROM cubelet.index_calibration($1::REGCLASS)
+            "#,
+            &[index.as_str().into()],
+        )
+        .expect(
+            "statement should raise a Postgres ERROR, not an \
+             SpiError",
+        );
+    });
     Spi::run("RESET ROLE").expect("back to the owner");
     assert!(
         error.message.contains("insufficient privilege"),
@@ -1077,7 +1086,7 @@ fn calib_seed_runs(
                 &table,
                 case.metric,
                 "",
-                &format!("seed = {seed}"),
+                &format_sql("seed = %L", &[&seed]),
             );
             rq_assert_uses_index(
                 &table,
@@ -1088,7 +1097,7 @@ fn calib_seed_runs(
             let row = calib_of(&index);
             let found =
                 rq_via_index(&table, case.metric, "", &queries, 10);
-            Spi::run(&format!("DROP INDEX {index}"))
+            Spi::run(&format_sql("DROP INDEX %I", &[&index]))
                 .expect("drop the index");
             CalibSeedRun {
                 seed,

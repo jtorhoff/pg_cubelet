@@ -40,15 +40,15 @@ fn am_errors_carry_sqlstate_and_hint() {
 fn native_index_errors_carry_sqlstate_and_hint() {
     install_am_opclasses();
     let dim = crate::engine::pages::max_centroid_dimension() + 1;
-    Spi::run(&format!(
+    run_fmt(
         r#"
             CREATE TABLE err_native_wide (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&dim],
+    );
     let error = sql_error(
         "CREATE INDEX err_native_wide_idx ON err_native_wide USING \
          cubelet (embedding vector_l2_ops)",
@@ -206,16 +206,18 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     // table keeps the malformed row, the other is indexed clean.
     let vectors = deterministic_clustered_vectors(25, 50, 4, 3);
     for table in ["err_mv_build", "err_mv"] {
-        run_sql(&format!(
-            "CREATE TABLE {table} (id BIGINT PRIMARY KEY, embedding \
-             VECTOR(4))"
-        ));
+        run_fmt(
+            "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
+             VECTOR(4))",
+            &[&table],
+        );
         bulk_insert_vectors(table, &vectors);
     }
     let create = |table: &str| {
-        format!(
-            "CREATE INDEX ON {table} USING cubelet (embedding \
-             vector_l2_ops) WITH (small_n_threshold = 10)"
+        format_sql(
+            "CREATE INDEX ON %I USING cubelet (embedding \
+             vector_l2_ops) WITH (small_n_threshold = 10)",
+            &[&table],
         )
     };
 
@@ -235,13 +237,8 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
         let hint = error.hint.clone().unwrap_or_default();
         let (_, row) =
             hint.split_once(": ").expect("the hint names SQL");
-        assert_eq!(
-            Spi::get_one::<i64>(&format!(
-                "SELECT id FROM ({row}) AS r"
-            )),
-            Ok(Some(id)),
-            "{hint}"
-        );
+        // The hint's own `SELECT *`, run as is: `id` comes first.
+        assert_eq!(Spi::get_one::<i64>(row), Ok(Some(id)), "{hint}");
     };
     hint_selects(&error, 999);
 

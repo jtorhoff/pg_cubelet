@@ -11,19 +11,31 @@ fn am_format_stored(
         .expect("create pageinspect");
     let at = 24 + crate::engine::metapage::FORMAT_OFFSET;
 
-    Spi::get_one::<i64>(&format!(
+    Spi::get_one_with_args::<i64>(
         r#"
-            SELECT get_byte(p, {at})::BIGINT + (get_byte(p,
-                {})::BIGINT << 8) + (get_byte(p, {})::BIGINT <<
-                16) + (get_byte(p, {})::BIGINT << 24)
-            FROM get_raw_page('{index}', '{fork}', 0) AS p
+            SELECT get_byte(p, $1)::BIGINT + (get_byte(p,
+                $1 + 1)::BIGINT << 8) + (get_byte(p, $1 + 2)::BIGINT
+                << 16) + (get_byte(p, $1 + 3)::BIGINT << 24)
+            FROM get_raw_page($2, $3, 0) AS p
         "#,
-        at + 1,
-        at + 2,
-        at + 3
-    ))
+        &[(at as i32).into(), index.into(), fork.into()],
+    )
     .expect("format word query")
     .expect("format word is not NULL")
+}
+
+/// The ERROR `sql` raises with `args` as its `$n` (rolled back
+/// afterwards), as [`sql_error`].
+fn sql_error_with(
+    sql: &str,
+    args: &[pgrx::datum::DatumWithOid],
+) -> SqlError {
+    error_of(std::panic::AssertUnwindSafe(|| {
+        Spi::run_with_args(sql, args).expect(
+            "statement should raise a Postgres ERROR, not an \
+             SpiError",
+        );
+    }))
 }
 
 /// One `ambulkdelete` pass over `index` through Postgres's own
@@ -122,22 +134,21 @@ fn am_format_older_index_is_refused_until_reindex() {
         // An insert bumps the counter in place, without touching
         // the word.
         let extra = vector_literal(&vectors[0]);
-        let tenant = if filtered {
-            ", 1"
-        } else {
-            ""
-        };
-        let columns = if filtered {
-            ", tenant"
-        } else {
-            ""
-        };
-        Spi::run(&format!(
+        let insert = if filtered {
             r#"
-                INSERT INTO {table} (id, embedding{columns})
-                    VALUES (9000, '{extra}'::vector{tenant})
+                INSERT INTO %I (id, embedding, tenant)
+                    VALUES (9000, $1::vector, 1)
             "#
-        ))
+        } else {
+            r#"
+                INSERT INTO %I (id, embedding)
+                    VALUES (9000, $1::vector)
+            "#
+        };
+        Spi::run_with_args(
+            &format_sql(insert, &[&table]),
+            &[extra.as_str().into()],
+        )
         .expect("insert into a format-3 index");
         vacuum_pass(&index, table, false);
         let before = nearest_ids(table, query, 10, false);
@@ -150,20 +161,24 @@ fn am_format_older_index_is_refused_until_reindex() {
         let named = format!(
             "pg_cubelet index '{index}' has format version 2"
         );
-        let sql = format!(
+        let sql = format_sql(
             r#"
                 SELECT id
-                FROM {table}
-                ORDER BY embedding <-> '{}'::VECTOR
+                FROM %I
+                ORDER BY embedding <-> $1::VECTOR
                 LIMIT 3
             "#,
-            vector_literal(query)
+            &[&table],
         );
+        let literal = vector_literal(query);
         for seqscan in ["on", "off"] {
-            Spi::run(&format!("SET enable_seqscan = {seqscan}"))
-                .expect("set enable_seqscan");
+            Spi::run(&format_sql(
+                "SET enable_seqscan = %L",
+                &[&seqscan],
+            ))
+            .expect("set enable_seqscan");
             assert_sql_error(
-                &sql_error(&sql),
+                &sql_error_with(&sql, &[literal.as_str().into()]),
                 "55000",
                 &[&named, "this build reads 3", "REINDEX it"],
             );
@@ -171,7 +186,8 @@ fn am_format_older_index_is_refused_until_reindex() {
         Spi::run("SET enable_seqscan = on")
             .expect("restore enable_seqscan");
 
-        Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
+        Spi::run(&format_sql("REINDEX INDEX %I", &[&index]))
+            .expect("REINDEX");
         assert_eq!(am_format_of(&index), (Some(3), true), "{table}");
         assert_eq!(
             am_format_stored(&index, "main"),
@@ -197,14 +213,15 @@ fn am_format_older_index_is_refused_until_reindex() {
 #[pg_test]
 fn am_format_another_format_is_refused_until_reindex() {
     let status_of = |index: &str| {
-        Spi::get_two::<i64, f64>(&format!(
+        Spi::get_two_with_args::<i64, f64>(
             r#"
                 SELECT inserted_since_build, drift_fraction
                 FROM cubelet.maintenance_status()
                 WHERE
-                    index_name LIKE '%{index}'
-            "#
-        ))
+                    index_name LIKE '%' || $1
+            "#,
+            &[index.into()],
+        )
         .expect("maintenance_status lists it")
     };
     am_format_native("am_fmt_other_ok", false);
@@ -225,9 +242,11 @@ fn am_format_another_format_is_refused_until_reindex() {
         let index = format!("{table}_idx");
         let query = vector_literal(&vectors[7]);
         let before = nearest_ids(&table, &vectors[7], 10, false);
-        run_sql(&format!(
-            "SELECT cubelet.schedule_maintenance('{index}')"
-        ));
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+            &[index.as_str().into()],
+        )
+        .expect("schedule_maintenance");
 
         am_format_set(&index, word);
         assert_eq!(
@@ -248,40 +267,49 @@ fn am_format_another_format_is_refused_until_reindex() {
         };
         Spi::run("SET enable_seqscan = OFF")
             .expect("force the index");
-        refused(sql_error(&format!(
+        let insert = format_sql(
             r#"
-                SELECT id
-                FROM {table}
-                ORDER BY embedding <-> '{query}'::VECTOR
-                LIMIT 3
-            "#
-        )));
+                INSERT INTO %I (id, embedding)
+                VALUES
+                    ($1, $2::VECTOR)
+            "#,
+            &[&table],
+        );
+        refused(sql_error_with(
+            &format_sql(
+                r#"
+                    SELECT id
+                    FROM %I
+                    ORDER BY embedding <-> $1::VECTOR
+                    LIMIT 3
+                "#,
+                &[&table],
+            ),
+            &[query.as_str().into()],
+        ));
         Spi::run("SET enable_seqscan = on")
             .expect("restore enable_seqscan");
-        refused(sql_error(&format!(
+        refused(sql_error_with(
+            &insert,
+            &[9000_i64.into(), query.as_str().into()],
+        ));
+        run_fmt(
             r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    (9000, '{query}'::VECTOR)
-            "#
-        )));
-        run_sql(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
+                INSERT INTO %I (id, embedding)
                 VALUES
                     (9001, NULL)
-            "#
-        ));
+            "#,
+            &[&table],
+        );
         refused(error_of(|| vacuum_pass(&index, &table, false)));
         for reader in [
-            "index_drift",
-            "index_calibration",
-            "schedule_maintenance",
-            "_debug_list_pages",
+            "SELECT * FROM cubelet.index_drift($1::REGCLASS)",
+            "SELECT * FROM cubelet.index_calibration($1::REGCLASS)",
+            "SELECT * FROM \
+             cubelet.schedule_maintenance($1::REGCLASS)",
+            "SELECT * FROM cubelet._debug_list_pages($1::REGCLASS)",
         ] {
-            refused(sql_error(&format!(
-                "SELECT * FROM cubelet.{reader}('{index}')"
-            )));
+            refused(sql_error_with(reader, &[index.as_str().into()]));
         }
         assert_eq!(status_of(&index), (None, None), "{what}");
         assert_eq!(
@@ -290,19 +318,17 @@ fn am_format_another_format_is_refused_until_reindex() {
             "the readable one beside it"
         );
 
-        run_sql(&format!("REINDEX INDEX {index}"));
+        run_fmt("REINDEX INDEX %I", &[&index]);
         assert_eq!(am_format_of(&index), (Some(3), true));
         assert_eq!(
             nearest_ids(&table, &vectors[7], 10, false),
             before
         );
-        run_sql(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    (9000, '{query}'::VECTOR)
-            "#
-        ));
+        Spi::run_with_args(
+            &insert,
+            &[9000_i64.into(), query.as_str().into()],
+        )
+        .unwrap_or_else(|e| panic!("{insert}: {e:?}"));
     }
 
     // A layout tag no build wrote: listed with NULL drift too.
@@ -326,11 +352,15 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
     // The metric, flat, filter-kind and pad bytes.
     am_format_write(&index, 4, 0xFF);
     Spi::run("SET enable_seqscan = OFF").expect("force the index");
-    let error = sql_error(&format!(
-        "SELECT id FROM {table} ORDER BY embedding <-> '{}'::VECTOR \
-         LIMIT 3",
-        vector_literal(&vectors[7])
-    ));
+    let literal = vector_literal(&vectors[7]);
+    let error = sql_error_with(
+        &format_sql(
+            "SELECT id FROM %I ORDER BY embedding <-> $1::VECTOR \
+             LIMIT 3",
+            &[&table],
+        ),
+        &[literal.as_str().into()],
+    );
     Spi::run("SET enable_seqscan = on")
         .expect("restore enable_seqscan");
     let refused = |error: SqlError| {
@@ -341,11 +371,14 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
         );
     };
     refused(error);
-    refused(sql_error(&format!(
-        "INSERT INTO {table} (id, embedding) VALUES (9000, \
-         '{}'::VECTOR)",
-        vector_literal(&vectors[7])
-    )));
+    refused(sql_error_with(
+        &format_sql(
+            "INSERT INTO %I (id, embedding) VALUES (9000, \
+             $1::VECTOR)",
+            &[&table],
+        ),
+        &[literal.as_str().into()],
+    ));
 }
 
 /// `(num_pages, estimated_count)` of one `ambulkdelete` pass over
@@ -398,10 +431,11 @@ fn am_format_vacuum_keeps_the_index_statistics() {
     let table = "am_fmt_vacstats";
     am_format_native(table, false);
     let index = format!("{table}_idx");
-    let pages = Spi::get_one::<i64>(&format!(
-        "SELECT pg_relation_size('{index}') / \
-         current_setting('block_size')::int"
-    ))
+    let pages = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS) / \
+         current_setting('block_size')::int",
+        &[index.as_str().into()],
+    )
     .expect("size")
     .expect("a size");
     assert_eq!(
@@ -424,12 +458,13 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
 {
     am_format_native("am_fmt_misc", false);
     for relation in ["am_fmt_misc", "am_fmt_misc_pkey"] {
-        let error = sql_error(&format!(
+        let error = sql_error_with(
             r#"
                 SELECT *
-                FROM cubelet.index_format('{relation}')
-            "#
-        ));
+                FROM cubelet.index_format($1::REGCLASS)
+            "#,
+            &[relation.into()],
+        );
         assert!(
             error.message.contains(relation)
                 && error.message.contains(
@@ -449,22 +484,23 @@ fn am_format_pg_pinecone_layout_tags_are_unknown() {
     let table = "am_fmt_pinecone";
     let vectors = am_format_native(table, false);
     let index = format!("{table}_idx");
-    let sql = format!(
+    let sql = format_sql(
         r#"
             SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{}'::VECTOR
+            FROM %I
+            ORDER BY embedding <-> $1::VECTOR
             LIMIT 3
         "#,
-        vector_literal(&vectors[7])
+        &[&table],
     );
+    let literal = vector_literal(&vectors[7]);
 
     for tag in [1, 2, 3] {
         am_format_write(&index, 0, tag);
         assert_eq!(am_format_of(&index), (None, false), "tag {tag}");
         Spi::run("SET enable_seqscan = OFF")
             .expect("force the index");
-        let error = sql_error(&sql);
+        let error = sql_error_with(&sql, &[literal.as_str().into()]);
         Spi::run("SET enable_seqscan = on")
             .expect("restore enable_seqscan");
         assert_sql_error(
@@ -486,27 +522,30 @@ fn scan_cached_directory_rejects_oversized_n_entries() {
     let table = "scan_dir_corrupt_n_entries";
     let dim = 4;
     let n = 300;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(81, n, dim, 5);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 81)"
+         seed = 81)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered pg_cubelet index");
 
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     {
@@ -527,13 +566,14 @@ fn scan_cached_directory_rejects_oversized_n_entries() {
         .expect("enable pg_cubelet am");
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
+        Spi::run(&format_sql(
             r#"
                 SELECT id
-                FROM {table}
+                FROM %I
                 ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'::VECTOR
                 LIMIT 5
-            "#
+            "#,
+            &[&table],
         ))
         .expect(
             "statement should raise a Postgres ERROR, not an \
@@ -559,14 +599,15 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
     install_am_opclasses();
     let table = "scan_stats_corrupt_n_entries";
     let (dim, n, n_tenants) = (4, 600, 5);
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors =
@@ -574,16 +615,18 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         (i % n_tenants).to_string()
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 10, seed = 82)"
+         = 10, seed = 82)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered clustered index");
 
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     {
@@ -609,15 +652,16 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
         .expect("enable pg_cubelet am");
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
+        Spi::run(&format_sql(
             r#"
                 SELECT id
-                FROM {table}
+                FROM %I
                 WHERE
                     tenant = 3
                 ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'::VECTOR
                 LIMIT 5
-            "#
+            "#,
+            &[&table],
         ))
         .expect(
             "statement should raise a Postgres ERROR, not an \
@@ -647,27 +691,30 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
     let table = "scan_list_cycle_guard";
     let dim = 4;
     let n = 300;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(84, n, dim, 5);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 84, n_lists = 1)"
+         seed = 84, n_lists = 1)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create single-list clustered pg_cubelet index");
 
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     {
@@ -694,13 +741,14 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
         .expect("enable pg_cubelet am");
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
+        Spi::run(&format_sql(
             r#"
                 SELECT id
-                FROM {table}
+                FROM %I
                 ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'::VECTOR
                 LIMIT 5
-            "#
+            "#,
+            &[&table],
         ))
         .expect(
             "statement should raise a Postgres ERROR, not an \
@@ -727,25 +775,28 @@ fn one_list_filtered_index(
     n_lists: u32,
 ) -> pg_sys::Oid {
     install_am_opclasses();
-    run_sql(&format!(
-        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, tenant INT, \
-         embedding VECTOR(4))"
-    ));
+    run_fmt(
+        "CREATE TABLE %I (id BIGINT PRIMARY KEY, tenant INT, \
+         embedding VECTOR(4))",
+        &[&table],
+    );
     let vectors = deterministic_clustered_vectors(85, 300, 4, 5);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         (i % 3).to_string()
     });
-    run_sql(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops, tenant) WITH \
-         (small_n_threshold = 10, seed = 85, n_lists = {n_lists})"
-    ));
+         (small_n_threshold = 10, seed = 85, n_lists = %L)",
+        &[&format!("{table}_idx"), &table, &n_lists],
+    );
     run_sql("SET enable_seqscan = OFF");
     run_sql("SET cubelet.am_enabled = on");
 
-    Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null")
 }
@@ -768,20 +819,26 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
     }
     let cyclic = "list page chain exceeds the relation's own block \
                   count — cyclic or corrupt chain";
-    let query = "ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]' LIMIT 5";
 
-    let scan = sql_error(&format!("SELECT id FROM {table} {query}"));
+    let scan = sql_error(&format_sql(
+        "SELECT id FROM %I ORDER BY embedding <-> \
+         '[0.1,0.2,0.3,0.4]' LIMIT 5",
+        &[&table],
+    ));
     assert_sql_error(&scan, "XX002", &[cyclic]);
 
     run_sql("SET cubelet.force_scan_mode = 'l'");
-    let mode_l = sql_error(&format!(
-        "SELECT id FROM {table} WHERE tenant = 1 {query}"
+    let mode_l = sql_error(&format_sql(
+        "SELECT id FROM %I WHERE tenant = 1 ORDER BY embedding <-> \
+         '[0.1,0.2,0.3,0.4]' LIMIT 5",
+        &[&table],
     ));
     run_sql("SET cubelet.force_scan_mode = 'auto'");
     assert_sql_error(&mode_l, "XX002", &[cyclic]);
 
-    let insert = sql_error(&format!(
-        "INSERT INTO {table} VALUES (1000, 1, '[0.1,0.2,0.3,0.4]')"
+    let insert = sql_error(&format_sql(
+        "INSERT INTO %I VALUES (1000, 1, '[0.1,0.2,0.3,0.4]')",
+        &[&table],
     ));
     assert_sql_error(&insert, "XX002", &[cyclic]);
 
@@ -793,10 +850,11 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
     });
     assert_sql_error(&sweep, "XX002", &[cyclic]);
 
-    let dump = sql_error(&format!(
+    let dump = sql_error_with(
         "SELECT count(*) \
-         FROM cubelet._debug_list_pages('{table}_idx')"
-    ));
+         FROM cubelet._debug_list_pages($1::REGCLASS)",
+        &[format!("{table}_idx").into()],
+    );
     assert_sql_error(&dump, "XX002", &["list 0 chain exceeds"]);
 }
 
@@ -824,16 +882,18 @@ fn the_directory_walks_refuse_more_entries_than_n_lists() {
     let over = "more entries across its pages than the metapage's \
                 n_lists (2)";
 
-    let scan = sql_error(&format!(
-        "SELECT id FROM {table} ORDER BY embedding <-> \
-         '[0.1,0.2,0.3,0.4]' LIMIT 5"
+    let scan = sql_error(&format_sql(
+        "SELECT id FROM %I ORDER BY embedding <-> \
+         '[0.1,0.2,0.3,0.4]' LIMIT 5",
+        &[&table],
     ));
     assert_sql_error(&scan, "XX002", &[over]);
 
-    let dump = sql_error(&format!(
+    let dump = sql_error_with(
         "SELECT count(*) \
-         FROM cubelet._debug_list_pages('{table}_idx')"
-    ));
+         FROM cubelet._debug_list_pages($1::REGCLASS)",
+        &[format!("{table}_idx").into()],
+    );
     assert_sql_error(&dump, "XX002", &[over]);
 }
 
@@ -846,13 +906,14 @@ fn am_build_and_insert_tolerate_inf_overflow_vectors() {
     install_am_opclasses();
     let table = "am_nan_build";
     let dim = 4;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(23, 200, dim, 4);
@@ -860,21 +921,23 @@ fn am_build_and_insert_tolerate_inf_overflow_vectors() {
     // The poison row: finite f32 components whose squared
     // magnitude overflows f32 (1e20^2 = 1e40 > f32::MAX)
     // — same vector class as the query-side test.
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            INSERT INTO {table} (id, embedding)
+            INSERT INTO %I (id, embedding)
             VALUES
                 (9001, '[1e20,1e20,1e20,1e20]')
-        "#
+        "#,
+        &[&table],
     ))
     .expect("insert overflow row");
 
     // Clustered COSINE build: final assign runs nearest_centroid
     // over every row, the poison one included.
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_cosine_ops) WITH (small_n_threshold = \
-         10, seed = 23)"
+         10, seed = 23)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect(
         "clustered build over an Inf-overflow row must not panic",
@@ -882,29 +945,33 @@ fn am_build_and_insert_tolerate_inf_overflow_vectors() {
 
     // Insert path: aminsert's own nearest-centroid append on
     // another poison row — panic-free too.
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            INSERT INTO {table} (id, embedding)
+            INSERT INTO %I (id, embedding)
             VALUES
                 (9002, '[-1e20,1e20,-1e20,1e20]')
-        "#
+        "#,
+        &[&table],
     ))
     .expect("aminsert of an Inf-overflow row must not panic");
 
     // The index still answers a normal query.
     Spi::run("SET enable_seqscan = OFF").expect("seqscan off");
-    let n: i64 = Spi::get_one(&format!(
-        r#"
-            SELECT COUNT(*)
-            FROM (
-                SELECT id
-                FROM {table}
-                ORDER BY embedding <=> '{}'::VECTOR
-                LIMIT 10
-            ) AS s
-        "#,
-        vector_literal(&vectors[0])
-    ))
+    let n: i64 = Spi::get_one_with_args(
+        &format_sql(
+            r#"
+                SELECT COUNT(*)
+                FROM (
+                    SELECT id
+                    FROM %I
+                    ORDER BY embedding <=> $1::VECTOR
+                    LIMIT 10
+                ) AS s
+            "#,
+            &[&table],
+        ),
+        &[vector_literal(&vectors[0]).into()],
+    )
     .expect("post-build scan")
     .expect("count NOT NULL");
     Spi::run("SET enable_seqscan = on").expect("seqscan on");
@@ -923,21 +990,23 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
     let table = "scan_nan_guard";
     let dim = 4;
     let n = 300;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(85, n, dim, 5);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 85)"
+         seed = 85)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered pg_cubelet index");
 
@@ -951,21 +1020,19 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
     // s `Infinity - Infinity` L2 formula, to NaN) happens
     // entirely inside pg_cubelet's own arithmetic, on ordinary
     // SQL input, no page corruption needed.
+    let sql = format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY embedding <->
+                '[1e20,0,0,0]'::VECTOR
+            LIMIT 5
+        "#,
+        &[&table],
+    );
     let ids: Vec<i64> = Spi::connect(|client| {
         client
-            .select(
-                &format!(
-                    r#"
-                        SELECT id
-                        FROM {table}
-                        ORDER BY embedding <->
-                            '[1e20,0,0,0]'::VECTOR
-                        LIMIT 5
-                    "#
-                ),
-                None,
-                &[],
-            )
+            .select(&sql, None, &[])
             .expect("a NaN-inducing query must not error the scan")
             .map(|row| {
                 row.get_by_name::<i64, _>("id").unwrap().unwrap()
@@ -984,65 +1051,83 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
 fn exact_scans_return_a_row_at_a_nan_distance_last() {
     install_am_opclasses();
     let table = "exact_nan";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(4),
                 tenant BIGINT
             )
-        "#
+        "#,
+        &[&table],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(91, 400, 4, 4);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         (i % 100).to_string()
     });
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            INSERT INTO {table} (id, embedding, tenant)
+            INSERT INTO %I (id, embedding, tenant)
             VALUES
                 (9001, '[1e20,-1e20,0,0]', 7)
-        "#
+        "#,
+        &[&table],
     ))
     .expect("insert the overflowing row");
     Spi::run("SET enable_seqscan = OFF").expect("seqscan off");
     Spi::run("SET cubelet.force_scan_mode = 'l'").expect("mode l");
 
-    for (ops, op) in
-        [("vector_cosine_ops", "<=>"), ("vector_ip_ops", "<#>")]
-    {
-        for (small_n, filter, mode, rows) in [
-            (10_000, "TRUE", "flat", 401),
-            (10, "tenant = 7", "l", 5),
-        ] {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 (embedding {ops}, tenant) WITH (small_n_threshold \
-                 = {small_n}, seed = 91)"
-            ))
-            .expect("create index");
-            let ids = Spi::get_one::<Vec<i64>>(&format!(
+    // The scan by the operator, which no `%I`/`%L` takes.
+    macro_rules! nan_scan {
+        ($op:literal) => {
+            concat!(
                 r#"
                     SELECT ARRAY_AGG(id)
                     FROM (
                         SELECT id
-                        FROM {table}
+                        FROM %I
                         WHERE
-                            {filter}
-                        ORDER BY embedding {op}
+                            %s
+                        ORDER BY embedding "#,
+                $op,
+                r#"
                             '[1e20,1e20,0,0]'::VECTOR
                         LIMIT 500
                     ) AS s
                 "#
+            )
+        };
+    }
+    for (ops, scan) in [
+        ("vector_cosine_ops", nan_scan!("<=>")),
+        ("vector_ip_ops", nan_scan!("<#>")),
+    ] {
+        for (small_n, filter, mode, rows) in [
+            (10_000, "TRUE", "flat", 401),
+            (10, "tenant = 7", "l", 5),
+        ] {
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet \
+                 (embedding %I, tenant) WITH (small_n_threshold \
+                 = %L, seed = 91)",
+                &[&format!("{table}_idx"), &table, &ops, &small_n],
+            ))
+            .expect("create index");
+            let ids = Spi::get_one::<Vec<i64>>(&format_sql(
+                scan,
+                &[&table, &filter],
             ))
             .expect("scan")
             .expect("rows");
             assert_eq!(last_scan_mode(), mode, "{ops}");
             assert_eq!(ids.len(), rows, "{ops}, mode {mode}");
             assert_eq!(ids.last(), Some(&9001), "{ops}, mode {mode}");
-            Spi::run(&format!("DROP INDEX {table}_idx"))
-                .expect("drop index");
+            Spi::run(&format_sql(
+                "DROP INDEX %I",
+                &[&format!("{table}_idx")],
+            ))
+            .expect("drop index");
         }
     }
 }

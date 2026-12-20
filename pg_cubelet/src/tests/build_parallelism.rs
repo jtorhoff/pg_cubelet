@@ -29,8 +29,9 @@ fn auto_build_parallelism_is_half_the_cores() {
 fn build_parallelism_guc_rejects_out_of_range_values() {
     for bad in ["-2", "1025"] {
         let outcome: Result<(), String> = PgTryBuilder::new(|| {
-            Spi::run(&format!(
-                "SET cubelet.build_parallelism = {bad}"
+            Spi::run(&format_sql(
+                "SET cubelet.build_parallelism = %L",
+                &[&bad],
             ))
             .expect("should raise ERROR");
             Ok(())
@@ -58,35 +59,37 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     let table = "am_parbuild_determinism";
     let dim = 48;
     let n = 12_000;
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors = deterministic_clustered_vectors(4242, n, dim, 37);
     bulk_insert_vectors(table, &vectors);
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
 
     let blocks = |index: &str| -> i64 {
-        Spi::get_one::<i64>(&format!(
-            "SELECT pg_relation_size('{index}') / 8192"
-        ))
+        Spi::get_one_with_args::<i64>(
+            "SELECT pg_relation_size($1::REGCLASS) / 8192",
+            &[index.into()],
+        )
         .expect("size query")
         .expect("not null")
     };
     let content_digest = |index: &str, nblocks: i64| -> String {
-        Spi::get_one::<String>(&format!(
+        Spi::get_one_with_args::<String>(
             r#"
                 SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
-                    '{index}', b::INTEGER), 25), '' ORDER BY b))
-                FROM GENERATE_SERIES(0, {nblocks} - 1) AS b
-            "#
-        ))
+                    $1, b::INTEGER), 25), '' ORDER BY b))
+                FROM GENERATE_SERIES(0, $2 - 1) AS b
+            "#,
+            &[index.into(), nblocks.into()],
+        )
         .expect("digest query")
         .expect("digest NOT NULL")
     };
@@ -97,10 +100,11 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     // parallelism — n_lists's own default is a pure function of
     // row count anyway, but pinning it keeps this test's intent
     // (parallelism is the ONLY variable across builds) explicit.
-    let create_index_sql = format!(
-        "CREATE INDEX {index} ON {table} USING cubelet (embedding \
+    let create_index_sql = format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
          vector_l2_ops) WITH (small_n_threshold = 100, seed = 909, \
-         n_lists = 41)"
+         n_lists = 41)",
+        &[&index, &table],
     );
 
     let mut digests = Vec::new();
@@ -109,12 +113,13 @@ fn am_build_parallelism_is_byte_identical_to_serial() {
     // from `0`'s serial fallback that never spawns at all) and
     // must land byte-identical too.
     for (i, parallelism) in [0, 1, 2, 4].into_iter().enumerate() {
-        Spi::run(&format!(
-            "SET cubelet.build_parallelism = {parallelism}"
+        Spi::run(&format_sql(
+            "SET cubelet.build_parallelism = %L",
+            &[&parallelism],
         ))
         .expect("set build_parallelism");
         if i > 0 {
-            Spi::run(&format!("DROP INDEX {index}"))
+            Spi::run(&format_sql("DROP INDEX %I", &[&index]))
                 .expect("drop index for rebuild");
         }
         Spi::run(&create_index_sql).expect("build index");
@@ -160,15 +165,18 @@ fn a_sample_in_batches_does_not_depend_on_the_parallelism() {
         .expect("set memory");
     let mut digests = Vec::new();
     for parallelism in [0, 1, 2, 4] {
-        Spi::run(&format!(
-            "SET cubelet.build_parallelism = {parallelism}"
+        Spi::run(&format_sql(
+            "SET cubelet.build_parallelism = %L",
+            &[&parallelism],
         ))
         .expect("set build_parallelism");
+        let index = format!("{table}_idx");
         let (_, reports) = capture_reports(|| {
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 (embedding vector_l2_ops) WITH \
-                 (small_n_threshold = 100, seed = 909)"
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet (embedding \
+                 vector_l2_ops) WITH (small_n_threshold = 100, \
+                 seed = 909)",
+                &[&index, &table],
             ))
             .expect("create index");
         });
@@ -178,8 +186,9 @@ fn a_sample_in_batches_does_not_depend_on_the_parallelism() {
                 "premise, a sample in batches as E3M4: {said}"
             );
         }
-        digests.push(index_digest(&format!("{table}_idx")));
-        Spi::run(&format!("DROP INDEX {table}_idx")).expect("drop");
+        digests.push(index_digest(&index));
+        Spi::run(&format_sql("DROP INDEX %I", &[&index]))
+            .expect("drop");
     }
     Spi::run("RESET cubelet.build_parallelism").expect("reset");
     Spi::run("RESET cubelet.build_work_mem").expect("reset memory");
@@ -198,15 +207,15 @@ fn am_parallel_build_recall_smoke() {
     let dim = 64;
     let n = 10_000;
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors = deterministic_clustered_vectors(4343, n, dim, 20);
     bulk_insert_vectors(table, &vectors);
 
@@ -214,10 +223,10 @@ fn am_parallel_build_recall_smoke() {
         .expect("force parallel build");
     // See `am_build_and_scan_recall_smoke`: tight clusters
     // need a large pool.
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (seed = 43, \
-         rescore_multiplier = 10)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (seed = 43, rescore_multiplier = 10)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
     Spi::run("RESET cubelet.build_parallelism")

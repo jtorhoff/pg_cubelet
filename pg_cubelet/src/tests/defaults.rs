@@ -26,16 +26,27 @@ fn nearest_ids_by(
         "SET cubelet.am_enabled = on"
     })
     .expect("set cubelet.am_enabled");
+    let template = match op {
+        "<->" => {
+            "SELECT id FROM %I ORDER BY embedding <-> $1::vector \
+             LIMIT $2"
+        }
+        "<=>" => {
+            "SELECT id FROM %I ORDER BY embedding <=> $1::vector \
+             LIMIT $2"
+        }
+        "<#>" => {
+            "SELECT id FROM %I ORDER BY embedding <#> $1::vector \
+             LIMIT $2"
+        }
+        other => panic!("no ORDER BY operator {other}"),
+    };
     let ids = Spi::connect(|client| {
         client
             .select(
-                &format!(
-                    "SELECT id FROM {table} ORDER BY embedding {op} \
-                     '{}'::vector LIMIT {k}",
-                    vector_literal(query)
-                ),
+                &format_sql(template, &[&table]),
                 None,
-                &[],
+                &[vector_literal(query).into(), (k as i64).into()],
             )
             .expect("nearest_ids_by query")
             .map(|row| {
@@ -103,19 +114,20 @@ fn calibrated_against_fallback_defaults(
         separation,
     );
     let (rows, queries) = all.split_at(n);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     insert_in_chunks(table, "id, embedding", rows, |_| String::new());
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding {opclass}) WITH (seed = 42)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding %I) WITH \
+         (seed = 42)",
+        &[&format!("{table}_idx"), &table, &opclass],
     ))
     .expect("create index");
 
@@ -131,9 +143,9 @@ fn calibrated_against_fallback_defaults(
         .collect();
 
     let calibrated = probe_run(table, op, queries, &truth);
-    Spi::run(&format!(
-        "SET cubelet.scan_fraction = {}",
-        4.0 / (meta.n_lists as f64).sqrt()
+    Spi::run(&format_sql(
+        "SET cubelet.scan_fraction = %L",
+        &[&(4.0 / (meta.n_lists as f64).sqrt())],
     ))
     .expect("fallback scan_fraction");
     Spi::run("SET cubelet.rescore_multiplier = 10")
@@ -262,25 +274,28 @@ fn am_filtered_mode_h_keeps_the_fallback_pool_and_its_recall() {
     for (table, tenants) in
         [("am_filtered_1pct", 100usize), ("am_filtered_10pct", 10)]
     {
-        Spi::run(&format!(
+        run_fmt(
             r#"
-                CREATE TABLE {table} (
+                CREATE TABLE %I (
                     id BIGINT PRIMARY KEY,
-                    embedding VECTOR({dim}),
+                    embedding VECTOR(%L),
                     tenant BIGINT
                 )
-            "#
-        ))
-        .expect("create table");
+            "#,
+            &[&table, &dim],
+        );
         insert_in_chunks(
             table,
             "id, embedding, tenant",
             rows,
-            |row| format!(", {}", (row % components) % tenants),
+            |row| {
+                format_sql(", %L", &[&((row % components) % tenants)])
+            },
         );
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops, tenant) WITH (seed = 11)"
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops, tenant) WITH (seed = 11)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create filtered index");
         let meta = index_meta(&format!("{table}_idx"));
@@ -295,7 +310,7 @@ fn am_filtered_mode_h_keeps_the_fallback_pool_and_its_recall() {
                 } else {
                     (own + 1 + qi % (tenants - 1)) % tenants
                 };
-                format!("tenant = {tenant}")
+                format_sql("tenant = %L", &[&tenant])
             })
             .collect();
         let truth: Vec<Vec<i64>> = wheres
@@ -358,29 +373,30 @@ fn am_iterative_scan_keeps_the_fallback_probe_count_when_filling_limit_100()
     );
     let (rows, queries) = all.split_at(n);
     let table = "am_iterative_limit_100";
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 grp BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     insert_in_chunks(table, "id, embedding, grp", rows, |row| {
-        format!(", {}", (row / components) % 10)
+        format_sql(", %L", &[&((row / components) % 10)])
     });
     // Seed-dependent: most seeds miss one of the margins below;
     // this one leaves both room.
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (seed = 10)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (seed = 10)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create index");
     let meta = index_meta(&format!("{table}_idx"));
     let wheres: Vec<String> = (0..n_queries)
-        .map(|qi| format!("grp = {}", qi % 10))
+        .map(|qi| format_sql("grp = %L", &[&(qi % 10)]))
         .collect();
     let truth: Vec<Vec<i64>> = wheres
         .iter()
@@ -397,19 +413,19 @@ fn am_iterative_scan_keeps_the_fallback_probe_count_when_filling_limit_100()
         "the first batch probes the fallback count of lists"
     );
 
-    Spi::run(&format!(
-        "SET cubelet.scan_fraction = {}",
-        4.0 / (meta.n_lists as f64).sqrt()
+    Spi::run(&format_sql(
+        "SET cubelet.scan_fraction = %L",
+        &[&(4.0 / (meta.n_lists as f64).sqrt())],
     ))
     .expect("fallback scan_fraction");
     Spi::run("SET cubelet.rescore_multiplier = 10")
         .expect("fallback pool");
     let pinned = recall_over(table, &wheres, queries, &truth, 100);
 
-    Spi::run(&format!(
-        "SET cubelet.scan_fraction = {}",
-        (f64::from(meta.default_nprobe()) - 0.5)
-            / f64::from(meta.n_lists)
+    Spi::run(&format_sql(
+        "SET cubelet.scan_fraction = %L",
+        &[&((f64::from(meta.default_nprobe()) - 0.5)
+            / f64::from(meta.n_lists))],
     ))
     .expect("calibrated scan_fraction");
     Spi::run("RESET cubelet.rescore_multiplier").expect("reset pool");
@@ -461,26 +477,42 @@ fn create_index_notices(
     storage: Option<&str>,
 ) -> Vec<NoticeReport> {
     install_am_opclasses();
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     if let Some(storage) = storage {
-        Spi::run(&format!(
-            "ALTER TABLE {table} ALTER COLUMN embedding SET STORAGE \
-             {storage}"
-        ))
-        .expect("set storage");
+        let alter = match storage {
+            "PLAIN" => {
+                "ALTER TABLE %I ALTER COLUMN embedding SET STORAGE \
+                 PLAIN"
+            }
+            "MAIN" => {
+                "ALTER TABLE %I ALTER COLUMN embedding SET STORAGE \
+                 MAIN"
+            }
+            "EXTENDED" => {
+                "ALTER TABLE %I ALTER COLUMN embedding SET STORAGE \
+                 EXTENDED"
+            }
+            "EXTERNAL" => {
+                "ALTER TABLE %I ALTER COLUMN embedding SET STORAGE \
+                 EXTERNAL"
+            }
+            other => panic!("no storage {other}"),
+        };
+        Spi::run(&format_sql(alter, &[&table])).expect("set storage");
     }
     let (_, reports) = capture_notice_reports(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_cosine_ops)"
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_cosine_ops)",
+            &[&format!("{table}_idx"), &table],
         ))
         .expect("create index");
     });
@@ -577,19 +609,20 @@ fn am_build_notice_is_silent_when_the_row_is_inline_anyway_or_cannot_be()
 fn create_index_native_emits_the_plain_storage_notice_once() {
     install_am_opclasses();
     let table = "am_plain_notice_ci";
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(1024)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
     let (_, reports) = capture_notice_reports(|| {
-        Spi::run(&format!(
-            "SELECT cubelet.create_index('{table}', 'embedding')"
-        ))
+        Spi::run_with_args(
+            "SELECT cubelet.create_index($1::REGCLASS, 'embedding')",
+            &[table.into()],
+        )
         .expect("create_index");
     });
     assert_eq!(plain_storage_notices(&reports).len(), 1);
@@ -598,7 +631,7 @@ fn create_index_native_emits_the_plain_storage_notice_once() {
 /// The opclass of `index`'s first column, and the definition of
 /// its second (NULL without one).
 fn create_index_shape(index: &str) -> (String, Option<String>) {
-    let (opclass, filter) = Spi::get_two::<String, String>(&format!(
+    let (opclass, filter) = Spi::get_two_with_args::<String, String>(
         r#"
                 SELECT
                     o.opcname::TEXT,
@@ -610,9 +643,10 @@ fn create_index_shape(index: &str) -> (String, Option<String>) {
                     pg_catalog.pg_opclass AS o
                     ON o.oid = i.indclass[0]
                 WHERE
-                    i.indexrelid = '{index}'::REGCLASS
-            "#
-    ))
+                    i.indexrelid = $1::REGCLASS
+            "#,
+        &[index.into()],
+    )
     .expect("index shape query");
 
     (
@@ -791,14 +825,18 @@ fn reindex_after_the_advised_statement_is_silent() {
     let table = "am_plain_notice_reindex";
     let reports = create_index_notices(table, 768, None);
     assert_eq!(plain_storage_notices(&reports).len(), 1);
-    Spi::run(&format!(
-        "ALTER TABLE public.{table} ALTER COLUMN embedding SET \
-         STORAGE PLAIN"
+    Spi::run(&format_sql(
+        "ALTER TABLE public.%I ALTER COLUMN embedding SET STORAGE \
+         PLAIN",
+        &[&table],
     ))
     .expect("advised statement");
     let (_, reports) = capture_notice_reports(|| {
-        Spi::run(&format!("REINDEX INDEX {table}_idx"))
-            .expect("reindex");
+        Spi::run(&format_sql(
+            "REINDEX INDEX %I",
+            &[&format!("{table}_idx")],
+        ))
+        .expect("reindex");
     });
     assert!(plain_storage_notices(&reports).is_empty(), "now PLAIN");
 }

@@ -399,14 +399,16 @@ fn doctor_reports_an_index_whose_block_0_cannot_be_read() {
         am_format_native(table, false);
         // Written out and out of the buffer pool: the next read is
         // from the file.
-        Spi::run(&format!(
-            "SELECT pg_buffercache_evict_relation(\
-             '{table}_idx'::REGCLASS)"
-        ))
+        let index = format!("{table}_idx");
+        Spi::run_with_args(
+            "SELECT pg_buffercache_evict_relation($1::REGCLASS)",
+            &[index.as_str().into()],
+        )
         .expect("evict the index");
-        let path = Spi::get_one::<String>(&format!(
-            "SELECT pg_relation_filepath('{table}_idx')"
-        ))
+        let path = Spi::get_one_with_args::<String>(
+            "SELECT pg_relation_filepath($1::REGCLASS)",
+            &[index.as_str().into()],
+        )
         .expect("the index's file")
         .expect("a path");
         // `pd_lower`, `pd_upper` and `pd_special` of block 0: past

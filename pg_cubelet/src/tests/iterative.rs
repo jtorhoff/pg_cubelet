@@ -59,35 +59,36 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
     let (n, dim, n_tenants) = (3_000, 16, 100);
     let vectors =
         deterministic_clustered_vectors(23, n, dim, n_tenants);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        format_sql("%L", &[&(i % n_tenants)])
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 23)"
+         = 100, seed = 23)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
-    let lists = Spi::get_one::<i64>(&format!(
+    let lists = Spi::get_one_with_args::<i64>(
         r#"
             SELECT COUNT(DISTINCT list_idx)
-            FROM cubelet._debug_list_pages(
-                '{table}_idx'::REGCLASS)
-        "#
-    ))
+            FROM cubelet._debug_list_pages($1::REGCLASS)
+        "#,
+        &[format!("{table}_idx").into()],
+    )
     .expect("list count query")
     .expect("count is never NULL");
 
@@ -150,7 +151,7 @@ fn am_iterative_scan_relaxed_fills_limit_under_a_selective_residual()
         [11usize, 1_009, 2_003, 3_001, 4_999, 5_501, 6_607, 7_919];
     for &row in &queries {
         let where_sql =
-            format!("tenant = {}", (row + 100) % n_tenants);
+            format_sql("tenant = %L", &[&((row + 100) % n_tenants)]);
         let query = &vectors[row];
         let exact =
             filtered_nearest_ids(table, &where_sql, query, 10, true);
@@ -354,30 +355,31 @@ fn am_iterative_scan_rescan_starts_fresh() {
     install_am_opclasses();
     let table = "am_iter_rescan";
     let vectors = deterministic_clustered_vectors(205, 6_000, 24, 20);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(24),
                 tenant BIGINT,
-                grp BIGINT GENERATED ALWAYS AS (id % 50) STORED
+                grp BIGINT GENERATED ALWAYS AS (id %% 50) STORED
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
     // tenant 0 = 20% of rows (mode H), tenants 1..=79 ~1% each
     // (mode L).
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         if i.is_multiple_of(5) {
             "0".to_string()
         } else {
-            (1 + i % 79).to_string()
+            format_sql("%L", &[&(1 + i % 79)])
         }
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 205)"
+         = 100, seed = 205)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -430,16 +432,16 @@ fn am_iterative_scan_rescan_starts_fresh() {
     };
 
     // Parameterised scan key: H, L, H, L on one scan descriptor.
-    let rows = ids_per_row(&format!(
+    let rows = ids_per_row(&format_sql(
         r#"
             SELECT
                 p.tenant AS k,
                 ARRAY (
                 SELECT t.id
-                FROM {table} AS t
+                FROM %I AS t
                 WHERE
                     t.tenant = p.tenant
-                ORDER BY t.embedding <-> '{q}'::VECTOR
+                ORDER BY t.embedding <-> %L::VECTOR
                 LIMIT 200
             ) AS ids
             FROM (
@@ -449,7 +451,8 @@ fn am_iterative_scan_rescan_starts_fresh() {
                     (0::BIGINT),
                     (7::BIGINT)
             ) AS p(tenant)
-        "#
+        "#,
+        &[&table, &q],
     ));
     let got: Vec<&Vec<i64>> =
         rows.iter().map(|(_, ids)| ids).collect();
@@ -460,23 +463,24 @@ fn am_iterative_scan_rescan_starts_fresh() {
     );
 
     // Parameterised query vector with a residual qual.
-    let rows = ids_per_row(&format!(
+    let rows = ids_per_row(&format_sql(
         r#"
             SELECT
                 q.id AS k,
                 ARRAY (
                 SELECT t.id
-                FROM {table} AS t
+                FROM %1$I AS t
                 WHERE
                     t.grp = 3
                 ORDER BY t.embedding <-> q.embedding
                 LIMIT 10
             ) AS ids
-            FROM {table} AS q
+            FROM %1$I AS q
             WHERE
                 q.id IN (43, 2001, 4003)
             ORDER BY q.id
-        "#
+        "#,
+        &[&table],
     ));
     assert_eq!(rows.len(), 3);
 
@@ -509,28 +513,30 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
     // `grp` is generated: an UPDATE before CREATE INDEX (same
     // transaction) would leave the dead row versions
     // indexed and eat rescore-pool slots.
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant TEXT,
-                grp BIGINT GENERATED ALWAYS AS (((id - 1) / 5) %
+                grp BIGINT GENERATED ALWAYS AS (((id - 1) / 5) %%
                     25) STORED
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        label(i).map_or("NULL".to_string(), |l| format!("'{l}'"))
+        label(i)
+            .map_or("NULL".to_string(), |l| format_sql("%L", &[&l]))
     });
     // rescore_multiplier = 10: the premise is two batches, the
     // first half of the lists whole and then the rest; at
     // the default pool of 300 the first half alone takes two.
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 206, rescore_multiplier = 10)"
+         = 100, seed = 206, rescore_multiplier = 10)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create text-filtered index");
     Spi::run("SET cubelet.force_scan_mode = 'h'").expect("force h");
@@ -569,9 +575,10 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
         })
         .expect("block:offset");
     let tid = crate::engine::heap::tid_of((block, offset));
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     {
@@ -585,11 +592,12 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
         drop(index_open);
     }
 
-    let analyze = format!(
+    // `where_sql`, inline.
+    let analyze = format_sql(
         "(ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT id \
-         FROM {table} WHERE {where_sql} ORDER BY embedding <-> \
-         '{}'::vector LIMIT 100",
-        vector_literal(query)
+         FROM %I WHERE tenant = 'lbl-1' AND grp = 7 ORDER BY \
+         embedding <-> %L::vector LIMIT 100",
+        &[&table, &vector_literal(query)],
     );
     let analyzed = || {
         Spi::run("SET enable_seqscan = OFF")
@@ -647,29 +655,30 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
     let (n, dim, n_tenants) = (6_000, 24, 100);
     let vectors =
         deterministic_clustered_vectors(21, n, dim, n_tenants);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant INTEGER
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        format_sql("%L", &[&(i % n_tenants)])
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
          (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 21)"
+         = 100, seed = 21)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
     for tenant in [0usize, 42, 99] {
-        let where_sql = format!("tenant = {tenant}");
+        let where_sql = format_sql("tenant = %L", &[&tenant]);
         let query = &vectors[tenant + n_tenants];
         let mut runs = Vec::new();
         for mode in ["off", "auto", "relaxed_order", "strict_order"] {
@@ -697,22 +706,23 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
     // scored.
     let table = "am_iter_flat";
     let vectors = deterministic_clustered_vectors(22, 300, 16, 6);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(16),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % 10).to_string()
+        format_sql("%L", &[&(i % 10)])
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet \
+         (embedding vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create flat index");
     let exact =
@@ -755,14 +765,14 @@ fn am_iterative_scan_first_batch_is_identical_to_off() {
     let query = &vectors[123];
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
-    let plan = explain_lines(&format!(
+    let plan = explain_lines(&format_sql(
         r#"
             SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{}'::VECTOR
+            FROM %I
+            ORDER BY embedding <-> %L::VECTOR
             LIMIT 50
         "#,
-        vector_literal(query)
+        &[&table, &vector_literal(query)],
     ))
     .join("\n");
     Spi::run("SET enable_seqscan = on")
@@ -775,8 +785,11 @@ fn am_iterative_scan_first_batch_is_identical_to_off() {
     for (prune, limit) in
         [("off", 50), ("off", 1_000), ("on", 50), ("on", 1_000)]
     {
-        Spi::run(&format!("SET cubelet.scan_prune = {prune}"))
-            .expect("scan_prune");
+        Spi::run(&format_sql(
+            "SET cubelet.scan_prune = %L",
+            &[&prune],
+        ))
+        .expect("scan_prune");
         set_iterative_scan("off");
         let off = ranked_rows(table, "true", query, limit, false);
         assert_eq!(off.len(), limit);

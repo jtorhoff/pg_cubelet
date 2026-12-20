@@ -52,12 +52,13 @@ fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
             write(rel, byte);
             drop(rel_open);
         }
-        let error = sql_error(&format!(
+        let error = sql_error_with(
             r#"
                 SELECT *
-                FROM cubelet.index_drift('{index}')
-            "#
-        ));
+                FROM cubelet.index_drift($1::REGCLASS)
+            "#,
+            &[index.as_str().into()],
+        );
         assert_sql_error(&error, "XX002", &[message]);
         assert_sql_hint(&error, "REINDEX INDEX");
         assert_sql_hint(&error, &index);
@@ -79,11 +80,11 @@ fn an_insert_refuses_a_filter_column_the_index_lacks() {
             2,
         );
     }
-    let error = sql_error(&format!(
+    let error = sql_error_with(
         "INSERT INTO meta_no_filter (id, embedding) VALUES (9000, \
-         '{}'::VECTOR)",
-        vector_literal(&vectors[0])
-    ));
+         $1::VECTOR)",
+        &[vector_literal(&vectors[0]).into()],
+    );
     assert_sql_error(
         &error,
         "XX002",
@@ -98,20 +99,17 @@ fn set_index_ready(
     index: &str,
     ready: bool,
 ) {
-    let ready = if ready {
-        "TRUE"
-    } else {
-        "FALSE"
-    };
-    run_sql(&format!(
+    Spi::run_with_args(
         r#"
             UPDATE pg_index
             SET
-                indisready = {ready}
+                indisready = $1
             WHERE
-                indexrelid = '{index}'::REGCLASS
-        "#
-    ));
+                indexrelid = $2::REGCLASS
+        "#,
+        &[ready.into(), index.into()],
+    )
+    .unwrap_or_else(|e| panic!("set indisready of {index}: {e:?}"));
 }
 
 /// Row 100000, a 3-element vector, in `table`'s 4-d `embedding`,
@@ -120,25 +118,28 @@ fn set_index_ready(
 /// ready for inserts lets the row past `aminsert`'s own dimension
 /// check.
 fn insert_a_row_of_another_dimension(table: &str) {
-    run_sql(&format!(
+    Spi::run_with_args(
         r#"
             UPDATE pg_attribute
             SET
                 atttypmod = - 1
             WHERE
-                attrelid = '{table}'::REGCLASS
+                attrelid = $1::REGCLASS
                 AND attname = 'embedding'
-        "#
-    ));
+        "#,
+        &[table.into()],
+    )
+    .unwrap_or_else(|e| panic!("atttypmod of {table}: {e:?}"));
     let index = format!("{table}_idx");
     set_index_ready(&index, false);
-    run_sql(&format!(
+    run_fmt(
         r#"
-            INSERT INTO {table} (id, embedding)
+            INSERT INTO %I (id, embedding)
             VALUES
                 (100000, '[1,2,3]')
-        "#
-    ));
+        "#,
+        &[&table],
+    );
     set_index_ready(&index, true);
 }
 
@@ -151,36 +152,41 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
     let table = "heap_dim_mismatch";
     let vectors = am_format_native(table, false);
     let ctid = |id: i64| -> String {
-        Spi::get_one::<String>(&format!(
-            r#"
-                SELECT ctid::TEXT
-                FROM {table}
-                WHERE
-                    id = {id}
-            "#
-        ))
+        Spi::get_one_with_args::<String>(
+            &format_sql(
+                r#"
+                    SELECT ctid::TEXT
+                    FROM %I
+                    WHERE
+                        id = $1
+                "#,
+                &[&table],
+            ),
+            &[id.into()],
+        )
         .expect("ctid query")
         .expect("row exists")
     };
     let index = format!("{table}_idx");
-    run_sql(&format!("ALTER TABLE {table} ADD COLUMN note text"));
+    run_fmt("ALTER TABLE %I ADD COLUMN note text", &[&table]);
     // Inserts leave half of each page free, so the HOT update
     // below fits beside the row.
-    run_sql(&format!("ALTER TABLE {table} SET (fillfactor = 50)"));
+    run_fmt("ALTER TABLE %I SET (fillfactor = 50)", &[&table]);
     insert_a_row_of_another_dimension(table);
     let root = ctid(100000);
     // HOT: `note` is not indexed (a non-HOT update would reach
     // `aminsert` and fail there).
     PgTryBuilder::new(|| {
-        run_sql(&format!(
+        run_fmt(
             r#"
-                UPDATE {table}
+                UPDATE %I
                 SET
                     note = 'moved'
                 WHERE
                     id = 100000
-            "#
-        ))
+            "#,
+            &[&table],
+        )
     })
     .catch_others(|caught| {
         panic!(
@@ -218,15 +224,18 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
 
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
-    let error = sql_error(&format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{}'
-            LIMIT 1
-        "#,
-        vector_literal(&vectors[0])
-    ));
+    let error = sql_error_with(
+        &format_sql(
+            r#"
+                SELECT id
+                FROM %I
+                ORDER BY embedding <-> $1::VECTOR
+                LIMIT 1
+            "#,
+            &[&table],
+        ),
+        &[vector_literal(&vectors[0]).into()],
+    );
     assert_sql_error(
         &error,
         "22000",
@@ -234,14 +243,18 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
     );
     let live_tid = live.trim_matches(|c| c == '(' || c == ')');
     assert_sql_hint(&error, &format!("ctid = '({live_tid})'"));
-    let found = Spi::get_one::<i64>(&format!(
-        r#"
-            SELECT id
-            FROM {table}
-            WHERE
-                ctid = '{live}'
-        "#
-    ));
+    let found = Spi::get_one_with_args::<i64>(
+        &format_sql(
+            r#"
+                SELECT id
+                FROM %I
+                WHERE
+                    ctid = $1::TID
+            "#,
+            &[&table],
+        ),
+        &[live.as_str().into()],
+    );
     assert_eq!(
         found,
         Ok(Some(100000)),
@@ -261,37 +274,43 @@ fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
 
     for ty in ["vector", "halfvec"] {
         let table = format!("flat_dim_{ty}");
-        let column = ty.to_uppercase();
-        run_sql(&format!(
+        run_fmt(
             r#"
-                CREATE TABLE {table} (
+                CREATE TABLE %I (
                     id BIGINT PRIMARY KEY,
-                    embedding {column}(4)
+                    embedding %I(4)
                 )
-            "#
-        ));
-        run_sql(&format!(
+            "#,
+            &[&table, &ty],
+        );
+        run_fmt(
             r#"
-                INSERT INTO {table} (id, embedding)
+                INSERT INTO %I (id, embedding)
                 VALUES
                     (1, '[1,2,3,4]'),
                     (2, '[4,3,2,1]')
-            "#
-        ));
+            "#,
+            &[&table],
+        );
         // Below the default threshold: flat.
-        run_sql(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding {ty}_l2_ops)"
-        ));
+        run_fmt(
+            "CREATE INDEX %I ON %I USING cubelet (embedding %I)",
+            &[
+                &format!("{table}_idx"),
+                &table,
+                &format!("{ty}_l2_ops"),
+            ],
+        );
         insert_a_row_of_another_dimension(&table);
 
-        let error = sql_error(&format!(
+        let error = sql_error(&format_sql(
             r#"
                 SELECT id
-                FROM {table}
+                FROM %I
                 ORDER BY embedding <-> '[1,2,3,4]'
                 LIMIT 1
-            "#
+            "#,
+            &[&table],
         ));
         assert_eq!(last_scan_mode(), "flat", "{ty}");
         assert_sql_error(
@@ -299,13 +318,14 @@ fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
             "22000",
             &["has vector dimension 3, the index 4"],
         );
-        let ctid = Spi::get_one::<String>(&format!(
+        let ctid = Spi::get_one::<String>(&format_sql(
             r#"
                 SELECT ctid::TEXT
-                FROM {table}
+                FROM %I
                 WHERE
                     id = 100000
-            "#
+            "#,
+            &[&table],
         ))
         .expect("ctid query")
         .expect("row exists");
@@ -331,11 +351,19 @@ fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
 
     // With a filter column too: the domain is already first, so
     // the hint is not the column-order one.
-    for key in ["", ", tenant"] {
-        let error = sql_error(&format!(
+    for (key, sql) in [
+        (
+            "",
             "CREATE INDEX ON ambuild_domain USING cubelet \
-             (embedding vector_l2_ops{key})"
-        ));
+             (embedding vector_l2_ops)",
+        ),
+        (
+            ", tenant",
+            "CREATE INDEX ON ambuild_domain USING cubelet \
+             (embedding vector_l2_ops, tenant)",
+        ),
+    ] {
+        let error = sql_error(sql);
         assert_sql_error(
             &error,
             "42804",
@@ -368,9 +396,10 @@ fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
     build_index_with_drift(table, 2, 1000, 300);
     let index = format!("{table}_idx");
     assert!(!index_meta(&index).is_flat);
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{index}', 0.2)"
-    ))
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.2)",
+        &[index.as_str().into()],
+    )
     .expect("schedule_maintenance");
 
     let reindexed = crate::maintain::run_round();
@@ -399,11 +428,16 @@ fn insert_rows(
     from: i64,
     to: i64,
 ) {
-    Spi::run(&format!(
-        "INSERT INTO {table} (id, embedding) SELECT g, (SELECT \
-         array_agg(cos(g * 0.11 + i)::REAL) FROM generate_series(1, \
-         4) i)::VECTOR(4) FROM generate_series({from}, {to}) g"
-    ))
+    Spi::run_with_args(
+        &format_sql(
+            "INSERT INTO %I (id, embedding) SELECT g, (SELECT \
+             array_agg(cos(g * 0.11 + i)::REAL) FROM \
+             generate_series(1, 4) i)::VECTOR(4) FROM \
+             generate_series($1, $2) g",
+            &[&table],
+        ),
+        &[from.into(), to.into()],
+    )
     .expect("insert rows");
 }
 
@@ -413,18 +447,17 @@ fn empty_flat_index(
     table: &str,
     temporary: bool,
 ) {
-    let temp = if temporary {
-        "TEMP "
+    let sql = if temporary {
+        "CREATE TEMP TABLE %1$I (id BIGINT, embedding VECTOR(4)); \
+         CREATE INDEX %2$I ON %1$I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10)"
     } else {
-        ""
+        "CREATE TABLE %1$I (id BIGINT, embedding VECTOR(4)); CREATE \
+         INDEX %2$I ON %1$I USING cubelet (embedding vector_l2_ops) \
+         WITH (small_n_threshold = 10)"
     };
-    Spi::run(&format!(
-        "CREATE {temp}TABLE {table} (id BIGINT, embedding \
-         VECTOR(4)); CREATE INDEX {table}_idx ON {table} USING \
-         cubelet (embedding vector_l2_ops) WITH (small_n_threshold \
-         = 10)"
-    ))
-    .expect("an empty flat index");
+    Spi::run(&format_sql(sql, &[&table, &format!("{table}_idx")]))
+        .expect("an empty flat index");
 }
 
 /// [`empty_flat_index`], grown by inserts to twice its threshold.
@@ -437,11 +470,12 @@ fn outgrown_flat_index(
     insert_rows(table, 1, 20);
 }
 
-/// `cubelet.index_maintenance`'s rows that `filter` keeps.
+/// `cubelet.index_maintenance`'s rows that `filter` keeps: SQL,
+/// a literal or [`format_sql`]'s.
 fn schedules_where(filter: &str) -> i64 {
-    Spi::get_one::<i64>(&format!(
-        "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE \
-         {filter}"
+    Spi::get_one::<i64>(&format_sql(
+        "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE %s",
+        &[&filter],
     ))
     .expect("count the schedules")
     .unwrap()
@@ -466,15 +500,17 @@ fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
     let index = format!("{table}_idx");
     // 500 rows build flat under the default threshold of 1,000.
     build_index_with_drift(table, 31, 500, 1_499);
-    Spi::run(&format!(
-        "CREATE ROLE {table}_owner; ALTER TABLE {table} OWNER TO \
-         {table}_owner; ANALYZE {table}"
+    Spi::run(&format_sql(
+        "CREATE ROLE %2$I; ALTER TABLE %1$I OWNER TO %2$I; ANALYZE \
+         %1$I",
+        &[&table, &format!("{table}_owner")],
     ))
     .expect("an owner and a row estimate");
     let schedules = || {
-        schedules_where(&format!(
-            "index_relid = '{index}'::REGCLASS AND drift_threshold \
-             = 0.2 AND scheduled_by = CURRENT_USER::REGROLE"
+        schedules_where(&format_sql(
+            "index_relid = %L::REGCLASS AND drift_threshold = 0.2 \
+             AND scheduled_by = CURRENT_USER::REGROLE",
+            &[&index],
         ))
     };
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
@@ -482,8 +518,9 @@ fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
     assert_eq!(crate::maintain::run_round(), 0, "1,999 rows");
     assert_eq!(schedules(), 0, "1,999 rows");
 
-    Spi::run(&format!(
-        "INSERT INTO {table} VALUES (2000, '[1, 2, 3, 4]')"
+    Spi::run(&format_sql(
+        "INSERT INTO %I VALUES (2000, '[1, 2, 3, 4]')",
+        &[&table],
     ))
     .expect("the 2,000th row");
     Spi::run("SET cubelet.auto_maintain = off").expect("off");
@@ -554,14 +591,14 @@ fn a_round_goes_by_the_rows_a_rebuild_finds() {
     for (table, kept) in [("edge_at", 10), ("edge_below", 9)] {
         empty_flat_index(table, false);
         insert_rows(table, 1, kept);
-        Spi::run(&format!(
-            "DO $$ BEGIN INSERT INTO {table} SELECT g, \
+        Spi::run(&format_sql(
+            "DO $$ BEGIN INSERT INTO %1$I SELECT g, \
              array_fill(g::REAL, ARRAY[4])::VECTOR(4) FROM \
-             generate_series({}, 20) g; RAISE EXCEPTION 'undone'; \
+             generate_series(%2$L, 20) g; RAISE EXCEPTION 'undone'; \
              EXCEPTION WHEN raise_exception THEN NULL; END $$; \
-             INSERT INTO {table} SELECT g, NULL FROM \
-             generate_series(101, 130) g; ANALYZE {table}",
-            kept + 1
+             INSERT INTO %1$I SELECT g, NULL FROM \
+             generate_series(101, 130) g; ANALYZE %1$I",
+            &[&table, &(kept + 1)],
         ))
         .expect("inserts rolled back, rows without a vector");
         let (inserted, ..) = drift_of(&format!("{table}_idx"));
@@ -637,9 +674,10 @@ fn a_round_rebuilds_a_scheduled_flat_index_only_into_lists() {
     )
     .expect("statistics of 19, 5 and 20 rows");
     for table in tables {
-        Spi::run(&format!(
-            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
-        ))
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.2)",
+            &[format!("{table}_idx").into()],
+        )
         .expect("schedule_maintenance");
     }
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
@@ -677,10 +715,11 @@ fn a_round_rebuilds_a_scheduled_flat_index_only_into_lists() {
 fn a_round_rebuilds_a_flat_index_built_under_zero() {
     install_am_opclasses();
     for table in ["zero_scheduled", "zero_found"] {
-        Spi::run(&format!(
-            "CREATE TABLE {table} (id BIGINT, embedding VECTOR(4)); \
-             CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = 0)"
+        Spi::run(&format_sql(
+            "CREATE TABLE %1$I (id BIGINT, embedding VECTOR(4)); \
+             CREATE INDEX %2$I ON %1$I USING cubelet \
+             (embedding vector_l2_ops) WITH (small_n_threshold = 0)",
+            &[&table, &format!("{table}_idx")],
         ))
         .expect("an empty index");
         assert!(index_meta(&format!("{table}_idx")).is_flat);
@@ -715,12 +754,13 @@ fn a_round_spaces_the_rebuilds_of_an_index_of_dead_rows() {
     assert!(index_meta("dead_idx").is_flat);
     assert_eq!(drift_of("dead_idx"), (0, 20, 0.0));
     let undone = |from: i64, to: i64| {
-        Spi::run(&format!(
+        Spi::run(&format_sql(
             "DO $$ BEGIN INSERT INTO dead SELECT g, \
              array_fill(g::REAL, ARRAY[4])::VECTOR(4) FROM \
-             generate_series({from}, {to}) g; RAISE EXCEPTION \
+             generate_series(%L::INT, %L::INT) g; RAISE EXCEPTION \
              'undone'; EXCEPTION WHEN raise_exception THEN NULL; END \
-             $$"
+             $$",
+            &[&from, &to],
         ))
         .expect("inserts rolled back");
     };
@@ -856,9 +896,10 @@ fn maintenance_threshold_not_reached_skips_reindex() {
     build_index_with_drift(table, 4, 1000, 300);
 
     // Threshold ABOVE the actual drift — must not fire.
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.5)"
-    ))
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.5)",
+        &[format!("{table}_idx").into()],
+    )
     .expect("schedule_maintenance");
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
@@ -889,10 +930,10 @@ fn due_round_returns_what_is_due_and_records_the_rest() {
         ("due_unreadable", 13, 0.5),
     ] {
         build_index_with_drift(table, seed, 1000, 300);
-        Spi::run(&format!(
-            "SELECT cubelet.schedule_maintenance('{table}_idx', \
-             {threshold})"
-        ))
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS, $2)",
+            &[format!("{table}_idx").into(), threshold.into()],
+        )
         .expect("schedule_maintenance");
     }
     am_format_set("due_unreadable_idx", 1);
@@ -943,9 +984,10 @@ fn due_round_skips_off_parked_and_gone_schedules() {
     install_am_opclasses();
     for (table, seed) in [("due_parked", 14), ("due_gone", 15)] {
         build_index_with_drift(table, seed, 1000, 300);
-        Spi::run(&format!(
-            "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
-        ))
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.1)",
+            &[format!("{table}_idx").into()],
+        )
         .expect("schedule_maintenance");
     }
     Spi::run("SET cubelet.auto_maintain = off")
@@ -980,9 +1022,10 @@ fn maintenance_auto_maintain_off_never_fires() {
 
     // Threshold well below the actual drift — would fire if
     // enabled.
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.1)"
-    ))
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.1)",
+        &[format!("{table}_idx").into()],
+    )
     .expect("schedule_maintenance");
     Spi::run("SET cubelet.auto_maintain = off")
         .expect("disable auto_maintain");
@@ -1007,41 +1050,47 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
     // The REINDEX runs as the table's owner, so to fail it for real
     // the owner must lack something: `USAGE` on the index's schema,
     // which a fresh schema doesn't grant (unlike `public`).
-    Spi::run(&format!("CREATE SCHEMA {schema}"))
+    Spi::run(&format_sql("CREATE SCHEMA %I", &[&schema]))
         .expect("create schema");
-    Spi::run(&format!("CREATE ROLE {owner_role}"))
+    Spi::run(&format_sql("CREATE ROLE %I", &[&owner_role]))
         .expect("create role");
 
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I.maint_park_case (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(4)
             )
-        "#
+        "#,
+        &[&schema],
     ))
     .expect("create table");
     // drift ~0.2308
     let vectors = deterministic_clustered_vectors(6, 1300, 4, 5);
     bulk_insert_vectors(&table, &vectors[..1000]);
-    Spi::run(&format!(
-        "CREATE INDEX maint_park_case_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX maint_park_case_idx ON %I.maint_park_case \
+         USING cubelet (embedding vector_l2_ops)",
+        &[&schema],
     ))
     .expect("create pg_cubelet index");
     insert_more_vectors(&table, &vectors, 1000, 1300);
     let index = format!("{schema}.maint_park_case_idx");
-    Spi::run(&format!("ALTER TABLE {table} OWNER TO {owner_role}"))
-        .expect("transfer table ownership");
+    Spi::run(&format_sql(
+        "ALTER TABLE %I.maint_park_case OWNER TO %I",
+        &[&schema, &owner_role],
+    ))
+    .expect("transfer table ownership");
 
     // Scheduling itself is done by this (superuser) test
     // connection — ownership transfer doesn't change
     // who's ALLOWED to schedule (the ownership check
     // bypasses for superuser, same as REINDEX's
     // own rule), only who the REINDEX actually runs as.
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
-    ))
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.1)",
+        &[index.as_str().into()],
+    )
     .expect("schedule_maintenance");
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
@@ -1066,19 +1115,17 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
         Spi::connect(|client| {
             let mut rows = client
                 .select(
-                    &format!(
-                        r#"
-                            SELECT
-                                attempts,
-                                queue_parked,
-                                last_error
-                            FROM cubelet.index_maintenance
-                            WHERE
-                                index_relid = '{index}'::REGCLASS
-                        "#
-                    ),
+                    r#"
+                        SELECT
+                            attempts,
+                            queue_parked,
+                            last_error
+                        FROM cubelet.index_maintenance
+                        WHERE
+                            index_relid = $1::REGCLASS
+                    "#,
                     None,
-                    &[],
+                    &[index.as_str().into()],
                 )
                 .expect("read maintenance row");
             let row = rows.next().expect("maintenance row exists");
@@ -1116,13 +1163,15 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
     // the owner schema USAGE), then re-schedules — the
     // one retry hatch this module has — which clears the
     // park, and the next round succeeds.
-    Spi::run(&format!(
-        "GRANT USAGE ON SCHEMA {schema} TO {owner_role}"
+    Spi::run(&format_sql(
+        "GRANT USAGE ON SCHEMA %I TO %I",
+        &[&schema, &owner_role],
     ))
     .expect("grant schema usage — fixes the real underlying problem");
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
-    ))
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.1)",
+        &[index.as_str().into()],
+    )
     .expect("re-schedule clears the park");
     let reindexed = crate::maintain::run_round();
     assert_eq!(
@@ -1131,9 +1180,10 @@ fn maintenance_repeated_failures_park_then_reschedule_clears_it() {
          reindex"
     );
 
-    Spi::run(&format!("DROP SCHEMA {schema} CASCADE"))
+    Spi::run(&format_sql("DROP SCHEMA %I CASCADE", &[&schema]))
         .expect("drop schema (and its table)");
-    Spi::run(&format!("DROP ROLE {owner_role}")).expect("drop role");
+    Spi::run(&format_sql("DROP ROLE %I", &[&owner_role]))
+        .expect("drop role");
 }
 
 #[pg_test]
@@ -1141,9 +1191,10 @@ fn maintenance_status_reports_scheduled_indexes() {
     install_am_opclasses();
     let table = "maint_status_case";
     build_index_with_drift(table, 7, 1000, 300);
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{table}_idx', 0.2)"
-    ))
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.2)",
+        &[format!("{table}_idx").into()],
+    )
     .expect("schedule_maintenance");
 
     let (
@@ -1220,24 +1271,35 @@ fn a_ccold_schedule_moves_only_to_its_own_replacement() {
         // Postgres clips the name so `_ccold` fits in 63 bytes.
         let old = format!("{}_ccold", &index[..index.len().min(57)]);
         for sql in [
-            format!("ALTER INDEX {table}_idx RENAME TO {index}"),
-            format!("SELECT cubelet.schedule_maintenance('{index}')"),
-            format!("ALTER INDEX {index} RENAME TO {old}"),
-            format!(
-                "UPDATE pg_index SET indisvalid = FALSE WHERE \
-                 indexrelid = '{old}'::REGCLASS"
+            format_sql(
+                "ALTER INDEX %I RENAME TO %I",
+                &[&format!("{table}_idx"), &index],
             ),
-            format!(
-                "CREATE INDEX {index} ON {table} USING cubelet \
-                 (embedding {opclass})"
+            format_sql(
+                "SELECT cubelet.schedule_maintenance(%L)",
+                &[&index],
+            ),
+            format_sql(
+                "ALTER INDEX %I RENAME TO %I",
+                &[&index, &old],
+            ),
+            format_sql(
+                "UPDATE pg_index SET indisvalid = FALSE WHERE \
+                 indexrelid = %L::REGCLASS",
+                &[&old],
+            ),
+            format_sql(
+                "CREATE INDEX %I ON %I USING cubelet (embedding %I)",
+                &[&index, &table, &opclass],
             ),
         ] {
             Spi::run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
         if taken {
-            Spi::run(&format!(
-                "SELECT cubelet.schedule_maintenance('{index}')"
-            ))
+            Spi::run_with_args(
+                "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+                &[index.into()],
+            )
             .expect("schedule the replacement");
         }
         olds.push(old);
@@ -1246,10 +1308,11 @@ fn a_ccold_schedule_moves_only_to_its_own_replacement() {
     Spi::run("SET cubelet.auto_maintain = off").expect("off");
     crate::maintain::due_round();
     let keyed = |index: &str| {
-        Spi::get_one::<i64>(&format!(
+        Spi::get_one_with_args::<i64>(
             "SELECT COUNT(*) FROM cubelet.index_maintenance WHERE \
-             index_relid = '{index}'::REGCLASS"
-        ))
+             index_relid = $1::REGCLASS",
+            &[index.into()],
+        )
         .expect("count")
         .unwrap()
     };
