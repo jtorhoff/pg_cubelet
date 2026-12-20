@@ -659,16 +659,16 @@ fn am_iterative_scan_auto_rescans_start_fresh() {
                     q.id AS k,
                     ARRAY (
                     SELECT t.id
-                    FROM %1$I AS t
+                    FROM %I AS t
                     ORDER BY t.embedding <-> q.embedding
-                    LIMIT %2$L
+                    LIMIT %L
                 ) AS ids
-                FROM %1$I AS q
+                FROM %I AS q
                 WHERE
                     q.id IN (4, 1001, 2002, 3003)
                 ORDER BY q.id
             "#,
-            &[&table, &limit],
+            &[&table, &limit, &table],
         );
         let plan = explain_lines(&sql).join("\n");
         assert!(
@@ -1067,16 +1067,16 @@ fn am_iterative_scan_rescan_discards_the_unserved_candidates() {
                 q.id AS k,
                 ARRAY (
                 SELECT t.id
-                FROM %1$I AS t
+                FROM %I AS t
                 ORDER BY t.embedding <-> q.embedding
                 LIMIT 150
             ) AS ids
-            FROM %1$I AS q
+            FROM %I AS q
             WHERE
                 q.id IN (4, 1001, 3001)
             ORDER BY q.id
         "#,
-        &[&table],
+        &[&table, &table],
     );
     let plan = explain_lines(&sql).join("\n");
     assert!(plan.contains(&format!("{table}_idx")), "plan: {plan}");
@@ -1226,12 +1226,12 @@ fn am_iterative_scan_order_consuming_nodes_see_the_batch_wise_order()
         r#"
             SELECT
                 id,
-                embedding <-> %1$L::VECTOR AS d
-            FROM %2$I
-            ORDER BY embedding <-> %1$L::VECTOR, id
+                embedding <-> %L::VECTOR AS d
+            FROM %I
+            ORDER BY embedding <-> %L::VECTOR, id
             LIMIT 250
         "#,
-        &[&q, &table],
+        &[&q, &table, &q],
     );
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");

@@ -306,16 +306,16 @@ fn assert_finds_rows(
                     SET enable_seqscan = off;
 
                     SELECT id
-                    FROM %1$I
+                    FROM %I
                     ORDER BY embedding <-> (
                                       SELECT embedding
-                                      FROM %1$I
+                                      FROM %I
                                       WHERE
-                                          id = %2$L
+                                          id = %L
                                   )
                     LIMIT 1
                 "#,
-                &[&table, id],
+                &[&table, &table, id],
             ),
         );
         assert_eq!(found, *id, "{table}: row {id} finds itself");
@@ -738,11 +738,11 @@ fn a_repack_copys_hints_name_the_index() {
     let copy_table = |table: &str| {
         run_fmt(
             r#"
-                CREATE TABLE %1$I AS TABLE repacked;
+                CREATE TABLE %I AS TABLE repacked;
 
-                ALTER TABLE %1$I ADD PRIMARY KEY (id)
+                ALTER TABLE %I ADD PRIMARY KEY (id)
             "#,
-            &[&table],
+            &[&table, &table],
         )
     };
     // 400 of its 1,001 rows live: not calibrated, and its hint ends
@@ -878,15 +878,15 @@ fn a_concurrent_reindex_carries_the_schedule() {
             &conninfo,
             &format_sql(
                 r#"
-                    CREATE INDEX %1$I ON cic_sched
-                        USING cubelet (embedding %2$I) WITH
+                    CREATE INDEX %I ON cic_sched
+                        USING cubelet (embedding %I) WITH
                         (small_n_threshold = 100);
 
                     DO $d$ BEGIN PERFORM
-                        cubelet.schedule_maintenance(%1$L,
+                        cubelet.schedule_maintenance(%L,
                         0.3); END $d$
                 "#,
-                &[&index, &opclass],
+                &[&index, &opclass, &index],
             ),
         );
     }
@@ -1003,15 +1003,15 @@ fn a_flat_index_lists_and_sweeps_its_rows() {
         let index = format!("{table}_idx");
         Spi::run(&format_sql(
             r#"
-                CREATE TABLE %1$I (
+                CREATE TABLE %I (
                     id BIGINT,
                     embedding VECTOR(8)
                 );
 
-                CREATE INDEX %2$I ON %1$I
-                    USING cubelet (embedding %3$I)
+                CREATE INDEX %I ON %I
+                    USING cubelet (embedding %I)
             "#,
-            &[&table, &index, &opclass],
+            &[&table, &index, &table, &opclass],
         ))
         .expect("an empty flat index");
         let meta = index_meta(&index);
@@ -1666,12 +1666,12 @@ fn the_worker_rebuilds_no_flat_index_it_found_locked() {
                 DO $d$ BEGIN PERFORM
                     cubelet.schedule_maintenance('kept_idx'); END $d$;
 
-                ALTER DATABASE %1$I SET cubelet.auto_maintain = on;
+                ALTER DATABASE %I SET cubelet.auto_maintain = on;
 
-                ALTER DATABASE %1$I SET cubelet.maintain_concurrently
+                ALTER DATABASE %I SET cubelet.maintain_concurrently
                     = off
             "#,
-            &[&db],
+            &[&db, &db],
         ),
     );
     let file = || {
@@ -2021,10 +2021,10 @@ fn invalid_index(
     dblink_exec(
         conninfo,
         &format_sql(
-            "CREATE INDEX %1$I ON ric USING cubelet %2$s; UPDATE \
+            "CREATE INDEX %I ON ric USING cubelet %s; UPDATE \
              pg_index SET indisvalid = FALSE WHERE indexrelid = \
-             %1$L::REGCLASS",
-            &[&name, &spec],
+             %L::REGCLASS",
+            &[&name, &spec, &name],
         ),
     );
 }
@@ -2126,12 +2126,12 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
         &conninfo,
         &format_sql(
             r#"
-                ALTER DATABASE %1$I SET cubelet.auto_maintain = on;
+                ALTER DATABASE %I SET cubelet.auto_maintain = on;
 
-                ALTER DATABASE %1$I SET cubelet.maintain_concurrently
+                ALTER DATABASE %I SET cubelet.maintain_concurrently
                     = off
             "#,
-            &[&db],
+            &[&db, &db],
         ),
     );
     let (worker, _) = start_round(db);
@@ -2231,10 +2231,9 @@ fn a_round_drops_the_clipped_dead_copy_of_a_long_name() {
     dblink_exec(
         &conninfo,
         &format_sql(
-            "CREATE INDEX %1$I ON ric USING cubelet %2$s; DO $d$ \
-             BEGIN PERFORM cubelet.schedule_maintenance(%1$L, 1.0); \
-             END $d$",
-            &[&long, &RIC_IDX],
+            "CREATE INDEX %I ON ric USING cubelet %s; DO $d$ BEGIN \
+             PERFORM cubelet.schedule_maintenance(%L, 1.0); END $d$",
+            &[&long, &RIC_IDX, &long],
         ),
     );
     // Postgres clips the base to fit the suffix in 63 bytes.

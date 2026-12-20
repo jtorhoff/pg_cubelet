@@ -8,16 +8,17 @@ use pgrx::{prelude::*, spi::Spi};
 
 use crate::{catalog, spi::format_sql};
 
-/// `CREATE OPERATOR CLASS` (`%1$I`) on pgvector's type `%3$I` in
-/// schema `%2$I`, ordered by `$op`: no `%I` quotes an operator, so
-/// each has a template of its own.
+/// `CREATE OPERATOR CLASS` on a type in pgvector's schema, ordered
+/// by `$op`. Its args: the opclass, the schema and type, the
+/// operator's schema, then schema and type for each operand. No
+/// `%I` quotes an operator, so each has a template of its own.
 macro_rules! vector_opclass_ddl {
     ($op:literal) => {
         concat!(
-            "CREATE OPERATOR CLASS %1$I FOR TYPE %2$I.%3$I USING ",
-            "cubelet AS OPERATOR 1 %2$I.",
+            "CREATE OPERATOR CLASS %I FOR TYPE %I.%I USING ",
+            "cubelet AS OPERATOR 1 %I.",
             $op,
-            " (%2$I.%3$I, %2$I.%3$I) FOR ORDER BY float_ops",
+            " (%I.%I, %I.%I) FOR ORDER BY float_ops",
         )
     };
 }
@@ -101,7 +102,13 @@ fn install_opclasses() {
             other => error!("pg_cubelet: no opclass DDL for {other}"),
         };
         run_ddl(
-            &format_sql(template, &[&opclass, &ns, &oc.ty]),
+            &format_sql(
+                template,
+                &[
+                    &opclass, &ns, &oc.ty, &ns, &ns, &oc.ty, &ns,
+                    &oc.ty,
+                ],
+            ),
             &format!("create operator class {opclass}"),
         );
         made.push(opclass);
@@ -129,10 +136,9 @@ fn install_opclasses() {
         }
         run_ddl(
             &format_sql(
-                "CREATE OPERATOR CLASS %1$I DEFAULT FOR TYPE %2$I \
-                 USING cubelet FAMILY integer_ops AS OPERATOR 1 = \
-                 (%2$I, %2$I)",
-                &[&opclass, &ty],
+                "CREATE OPERATOR CLASS %I DEFAULT FOR TYPE %I USING \
+                 cubelet FAMILY integer_ops AS OPERATOR 1 = (%I, %I)",
+                &[&opclass, &ty, &ty, &ty],
             ),
             &format!("create operator class {opclass}"),
         );

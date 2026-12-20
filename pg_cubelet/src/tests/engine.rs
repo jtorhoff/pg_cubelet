@@ -122,14 +122,15 @@ fn am_scan_results_are_sorted_by_true_distance() {
 
     let query = &vectors[123];
     // A literal, not `$1`: `explain_lines` takes no arguments.
+    let literal = vector_literal(query);
     let sql = format_sql(
         r#"
-            SELECT (embedding <-> %1$L::VECTOR) AS d
-            FROM %2$I
-            ORDER BY embedding <-> %1$L::VECTOR
+            SELECT (embedding <-> %L::VECTOR) AS d
+            FROM %I
+            ORDER BY embedding <-> %L::VECTOR
             LIMIT 50
         "#,
-        &[&vector_literal(query), &table],
+        &[&literal, &table, &literal],
     );
 
     // Without it the planner seqscans this tiny table, which is
@@ -1628,9 +1629,9 @@ fn a_sample_e3m4_would_round_away_trains_on_its_own_values() {
     Spi::run(&format_sql(
         "CREATE TABLE e3m4_refused AS SELECT g::BIGINT AS id, \
          (SELECT array_agg((100 + sin(g * 0.37 + i * 1.3))::REAL) \
-         FROM generate_series(1, %1$L) i)::VECTOR(%1$L) AS embedding \
-         FROM generate_series(1, %2$L) g",
-        &[&dim, &rows],
+         FROM generate_series(1, %L) i)::VECTOR(%L) AS embedding \
+         FROM generate_series(1, %L) g",
+        &[&dim, &dim, &rows],
     ))
     .expect("create table");
     Spi::run(&format_sql(
@@ -2928,22 +2929,22 @@ fn nulls_build_the_same_pages_held_streamed_and_spilled() {
     );
     Spi::run(&format_sql(
         r#"
-            UPDATE %1$I
+            UPDATE %I
             SET
                 tenant = id %% 7
             WHERE
                 id %% 5 <> 0;
 
-            INSERT INTO %1$I
+            INSERT INTO %I
             SELECT
                 id + 100000,
                 NULL,
                 id %% 3
-            FROM %1$I
+            FROM %I
             WHERE
                 id <= 200;
         "#,
-        &[&table],
+        &[&table, &table, &table],
     ))
     .expect("nulls");
     let with = "small_n_threshold = 100, seed = 8";
@@ -3880,14 +3881,14 @@ fn dead_rows_are_no_sample_and_no_neighbours() {
     stream_table("stream_crowd_seed", 16, 600);
     Spi::run(&format_sql(
         r#"
-            CREATE TABLE %1$I AS
+            CREATE TABLE %I AS
             SELECT
                 100000 + g AS id,
                 ARRAY_FILL(1000 + g %% 7, ARRAY[16])::VECTOR(16)
                     AS embedding
             FROM GENERATE_SERIES(1, 2000) AS g;
 
-            INSERT INTO %1$I
+            INSERT INTO %I
             SELECT
                 l.id + 1000 * g,
                 l.embedding
@@ -3895,11 +3896,11 @@ fn dead_rows_are_no_sample_and_no_neighbours() {
                 stream_crowd_seed AS l,
                 GENERATE_SERIES(0, 30) AS g;
 
-            DELETE FROM %1$I
+            DELETE FROM %I
             WHERE
                 id NOT BETWEEN 30001 AND 30600;
         "#,
-        &[&table],
+        &[&table, &table, &table],
     ))
     .expect("dead rows");
 

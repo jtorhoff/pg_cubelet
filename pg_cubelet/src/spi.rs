@@ -18,7 +18,9 @@ use crate::pg;
 /// query of an `EXPLAIN`, the statements a HINT joins). For SQL
 /// where no `$n` can go: a name, a statement that takes no
 /// parameters (DDL, `SET`, `REINDEX`), the SQL a message shows.
-/// Values in a statement that does take them stay `$n`.
+/// Values in a statement that does take them stay `$n`. A template
+/// takes only `%I`, `%L`, `%s` and `%%`, each conversion the next
+/// arg.
 #[track_caller]
 pub(crate) fn format_sql(
     template: &'static str,
@@ -43,66 +45,34 @@ pub(crate) fn format_sql(
     }
 }
 
-/// How many args `template` takes, counted as Postgres's
-/// `format()` takes them: a `%n$` names arg n, any other conversion
-/// the one after the last taken, and a `*` width takes one too.
+/// How many args `template` takes: one per `%I`, `%L` or `%s`,
+/// each the next. `%%` is a literal `%`; no other conversion (a
+/// `%n$` position, a flag, a width) is let in.
+#[track_caller]
 fn placeholders(template: &str) -> usize {
-    let bytes = template.as_bytes();
-    // A `%n$` position at `at`: n and where it ends.
-    let position = |at: usize| {
-        let digits = bytes[at..]
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        (digits > 0 && bytes.get(at + digits) == Some(&b'$')).then(
-            || {
-                let n: usize =
-                    template[at..at + digits].parse().unwrap_or(0);
-
-                (n, at + digits + 1)
-            },
-        )
-    };
-    let (mut last, mut highest, mut at) = (0, 0, 0);
-    while at < bytes.len() {
-        if bytes[at] != b'%' {
-            at += 1;
+    let mut chars = template.chars();
+    let mut count = 0;
+    while let Some(c) = chars.next() {
+        if c != '%' {
             continue;
         }
-        at += 1;
-        if bytes.get(at) == Some(&b'%') {
-            at += 1;
-            continue;
-        }
-        let value = position(at).map(|(n, after)| {
-            at = after;
-            n
-        });
-        while bytes.get(at) == Some(&b'-') {
-            at += 1;
-        }
-        if bytes.get(at) == Some(&b'*') {
-            at += 1;
-            let width = match position(at) {
-                Some((n, after)) => {
-                    at = after;
-                    n
-                }
-                None => last + 1,
-            };
-            highest = highest.max(width);
-            last = width;
-        }
-        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
-            at += 1;
-        }
-        let arg = value.unwrap_or(last + 1);
-        highest = highest.max(arg);
-        last = arg;
-        at += 1;
+        let refused = match chars.next() {
+            Some('%') => continue,
+            Some('I' | 'L' | 's') => {
+                count += 1;
+                continue;
+            }
+            Some(other) => format!("%{other}"),
+            None => "a % at its end".to_string(),
+        };
+        // internal: a template uses a conversion this refuses.
+        panic!(
+            "pg_cubelet: format({template}) takes only %I, %L, %s \
+             and %%, not {refused}"
+        );
     }
 
-    highest
+    count
 }
 
 /// Column `name` of `row`; NULL is `None`. A panic names the
@@ -137,14 +107,33 @@ mod tests {
     use super::placeholders;
 
     #[test]
-    fn placeholders_count_each_or_the_highest_position() {
+    fn placeholders_count_each_conversion() {
         assert_eq!(placeholders("SELECT 1"), 0);
         assert_eq!(placeholders("%I.%I WHERE x = %L; %s"), 4);
         assert_eq!(placeholders("LIKE '%%x' AND id %% 3 = %L"), 1);
-        assert_eq!(placeholders("%1$I %2$L %1$I %3$s"), 3);
-        assert_eq!(placeholders("%1$I.%I"), 2);
-        assert_eq!(placeholders("%2$I, %I"), 3);
-        assert_eq!(placeholders("%*s %-10L"), 3);
-        assert_eq!(placeholders("%*2$s"), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "takes only %I, %L, %s and %%, not %1")]
+    fn placeholders_refuse_a_position() {
+        placeholders("%1$I");
+    }
+
+    #[test]
+    #[should_panic(expected = "and %%, not %-")]
+    fn placeholders_refuse_a_width() {
+        placeholders("%-10L");
+    }
+
+    #[test]
+    #[should_panic(expected = "and %%, not a % at its end")]
+    fn placeholders_refuse_a_trailing_percent() {
+        placeholders("100%");
+    }
+
+    #[test]
+    #[should_panic(expected = "and %%, not %é")]
+    fn placeholders_name_a_refused_char_whole() {
+        placeholders("%é");
     }
 }

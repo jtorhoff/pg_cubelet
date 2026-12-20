@@ -385,8 +385,8 @@ fn the_vacuum_hint_waits_for_the_commit_in_a_block() {
 }
 
 /// `format_sql` quotes a name only where it must and every value,
-/// takes positional args, and refuses a call that gives a template
-/// the wrong number of args.
+/// and refuses a call that gives a template the wrong number of
+/// args.
 #[pg_test]
 fn format_sql_quotes_each_name_and_value() {
     assert_eq!(format_sql("SELECT 1", &[]), "SELECT 1");
@@ -407,7 +407,7 @@ fn format_sql_quotes_each_name_and_value() {
          \"select\", \"émbed\""
     );
     assert_eq!(
-        format_sql("%1$I %1$L %%", &[&"x y"]),
+        format_sql("%I %L %%", &[&"x y", &"x y"]),
         "\"x y\" 'x y' %"
     );
 }

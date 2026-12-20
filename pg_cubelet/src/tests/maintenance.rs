@@ -457,15 +457,16 @@ fn empty_flat_index(
     temporary: bool,
 ) {
     let sql = if temporary {
-        "CREATE TEMP TABLE %1$I (id BIGINT, embedding VECTOR(4)); \
-         CREATE INDEX %2$I ON %1$I USING cubelet (embedding \
+        "CREATE TEMP TABLE %I (id BIGINT, embedding VECTOR(4)); \
+         CREATE INDEX %I ON %I USING cubelet (embedding \
          vector_l2_ops) WITH (small_n_threshold = 10)"
     } else {
-        "CREATE TABLE %1$I (id BIGINT, embedding VECTOR(4)); CREATE \
-         INDEX %2$I ON %1$I USING cubelet (embedding vector_l2_ops) \
+        "CREATE TABLE %I (id BIGINT, embedding VECTOR(4)); CREATE \
+         INDEX %I ON %I USING cubelet (embedding vector_l2_ops) \
          WITH (small_n_threshold = 10)"
     };
-    Spi::run(&format_sql(sql, &[&table, &format!("{table}_idx")]))
+    let index = format!("{table}_idx");
+    Spi::run(&format_sql(sql, &[&table, &index, &table]))
         .expect("an empty flat index");
 }
 
@@ -514,15 +515,16 @@ fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
     let index = format!("{table}_idx");
     // 500 rows build flat under the default threshold of 1,000.
     build_index_with_drift(table, 31, 500, 1_499);
+    let owner = format!("{table}_owner");
     Spi::run(&format_sql(
         r#"
-            CREATE ROLE %2$I;
+            CREATE ROLE %I;
 
-            ALTER TABLE %1$I OWNER TO %2$I;
+            ALTER TABLE %I OWNER TO %I;
 
-            ANALYZE %1$I
+            ANALYZE %I
         "#,
-        &[&table, &format!("{table}_owner")],
+        &[&owner, &table, &owner, &table],
     ))
     .expect("an owner and a row estimate");
     let schedules = || {
@@ -626,21 +628,21 @@ fn a_round_goes_by_the_rows_a_rebuild_finds() {
         insert_rows(table, 1, kept);
         Spi::run(&format_sql(
             r#"
-                DO $$ BEGIN INSERT INTO %1$I SELECT g,
+                DO $$ BEGIN INSERT INTO %I SELECT g,
                     array_fill(g::REAL,
-                    ARRAY[4])::VECTOR(4) FROM generate_series(%2$L,
+                    ARRAY[4])::VECTOR(4) FROM generate_series(%L,
                     20) g; RAISE EXCEPTION 'undone'; EXCEPTION
                     WHEN raise_exception THEN NULL; END $$;
 
-                INSERT INTO %1$I
+                INSERT INTO %I
                 SELECT
                     g,
                     NULL
                 FROM GENERATE_SERIES(101, 130) AS g;
 
-                ANALYZE %1$I
+                ANALYZE %I
             "#,
-            &[&table, &(kept + 1)],
+            &[&table, &(kept + 1), &table, &table],
         ))
         .expect("inserts rolled back, rows without a vector");
         let (inserted, ..) = drift_of(&format!("{table}_idx"));
@@ -775,16 +777,16 @@ fn a_round_rebuilds_a_flat_index_built_under_zero() {
     for table in ["zero_scheduled", "zero_found"] {
         Spi::run(&format_sql(
             r#"
-                CREATE TABLE %1$I (
+                CREATE TABLE %I (
                     id BIGINT,
                     embedding VECTOR(4)
                 );
 
-                CREATE INDEX %2$I ON %1$I
+                CREATE INDEX %I ON %I
                     USING cubelet (embedding vector_l2_ops) WITH
                     (small_n_threshold = 0)
             "#,
-            &[&table, &format!("{table}_idx")],
+            &[&table, &format!("{table}_idx"), &table],
         ))
         .expect("an empty index");
         assert!(index_meta(&format!("{table}_idx")).is_flat);
