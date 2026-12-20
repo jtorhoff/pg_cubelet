@@ -53,11 +53,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      # One cache per Postgres major (pgrx-pg-sys builds differently on each) and root Cargo.toml.
-      # rust-cache does not hash the root Cargo.toml, where the profiles are:
-      # on an exact key match it never saves, so a profile change would leave
-      # a cache whose every crate is stale. Saved from main only (PR caches
-      # would crowd it out of the repo's 10 GB).
+      # One cache per Postgres major: pgrx-pg-sys builds differently on each.
+      # The key hashes the root Cargo.toml (profiles), which rust-cache
+      # skips: after an exact hit it never saves, so a profile change
+      # would leave every crate stale. Saved from main only: PR caches
+      # would crowd it out of the repo's 10 GB.
       - uses: Swatinem/rust-cache@v2
         with:
           key: pg${{ matrix.pg }}-${{ hashFiles('Cargo.toml') }}
@@ -115,8 +115,7 @@ jobs:
 
       # pg_cubelet/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
       # libpg_query 18.1.0 (built from its release tarball, checked against its sha256), which
-      # scripts/sql-format.py loads. No SQL object depends on the CPU, so one leg checks it: amd64,
-      # the required one.
+      # scripts/sql-format.py loads. Nothing in it depends on the CPU: amd64 (the required leg) checks it.
       - name: Cache libpg_query
         id: libpg-query-cache
         if: matrix.pg == 19 && matrix.arch == 'amd64'
