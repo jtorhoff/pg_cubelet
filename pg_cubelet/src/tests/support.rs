@@ -238,15 +238,16 @@ fn insert_literal_rows(
 
 /// `INSERT INTO table (columns) VALUES ..` with a row per literal,
 /// Postgres's `format(row, id, literal, tail)` each (`row` like
-/// `(%L, %L::vector, %s)`), ids from `first_id`. `columns` and
-/// `tails` are SQL: literals or [`format_sql`]'s.
+/// `(%L, %L::vector, %L)`), ids from `first_id`. `columns` is SQL
+/// (a literal); a tail is a value for a `%L` row (`None`: NULL) or
+/// [`format_sql`]'s SQL for a `%s` one.
 fn insert_sql_rows(
     table: &str,
     columns: &str,
     row: &'static str,
     first_id: i64,
     literals: Vec<String>,
-    tails: Vec<String>,
+    tails: Vec<Option<String>>,
 ) -> spi::Result<()> {
     let sql = Spi::get_one_with_args::<String>(
         r#"
@@ -491,21 +492,20 @@ fn last_scan_mode() -> String {
 }
 
 /// Bulk-inserts `(1-based id, vector, tenant)` rows into
-/// `table(id, embedding, tenant)`; `tenant_sql(i)` produces row
-/// `i`'s tenant column as a ready SQL literal (`"7"`,
-/// `"'t-7'"`, `"NULL"`).
+/// `table(id, embedding, tenant)`; `tenant(i)` is row `i`'s tenant
+/// value as text, `None` for NULL.
 fn bulk_insert_vectors_with_tenant(
     table: &str,
     vectors: &[Vec<f32>],
-    tenant_sql: impl Fn(usize) -> String,
+    tenant: impl Fn(usize) -> Option<String>,
 ) {
     insert_sql_rows(
         table,
         "id, embedding, tenant",
-        "(%L, %L::vector, %s)",
+        "(%L, %L::vector, %L)",
         1,
         vectors.iter().map(|v| vector_literal(v)).collect(),
-        (0..vectors.len()).map(tenant_sql).collect(),
+        (0..vectors.len()).map(tenant).collect(),
     )
     .expect("bulk insert vectors with tenant");
 }
@@ -683,7 +683,9 @@ fn insert_in_chunks(
             "(%L, %L::vector%s)",
             first as i64 + 1,
             chunk.iter().map(|v| vector_literal(v)).collect(),
-            (first..first + chunk.len()).map(&extra).collect(),
+            (first..first + chunk.len())
+                .map(|row| Some(extra(row)))
+                .collect(),
         )
         .expect("insert chunk");
     }
@@ -842,7 +844,7 @@ fn build_residual_table(
     ))
     .expect("create table");
     bulk_insert_vectors_with_tenant(table, vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %s USING cubelet (embedding \
@@ -1103,7 +1105,7 @@ fn am_format_native(
     let vectors = deterministic_clustered_vectors(91, n, dim, 6);
     if filtered {
         bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-            (i % 5).to_string()
+            Some((i % 5).to_string())
         });
     } else {
         bulk_insert_vectors(table, &vectors);

@@ -21,7 +21,7 @@ use pgrx::pg_sys;
 
 use super::filter::FilterKind;
 use super::metric::{Metric, exact_key, exact_key_fp16s};
-use crate::vector::Components;
+use crate::{spi::format_sql, vector::Components};
 
 /// The indexed table, the index's OID and the scan's snapshot, for
 /// `'scan`.
@@ -55,10 +55,7 @@ impl<'scan> Heap<'scan> {
         // SAFETY: an open relation (`from_raw`).
         let rel = unsafe { pgrx::PgRelation::from_pg(self.rel) };
 
-        crate::spi::format_sql(
-            "%I.%I",
-            &[&rel.namespace(), &rel.name()],
-        )
+        format_sql("%I.%I", &[&rel.namespace(), &rel.name()])
     }
 
     /// A fetch of rows by TID.
@@ -271,7 +268,7 @@ impl Fetch<'_> {
         crate::errors::bad_data(message(&format!(
             "heap tuple ({block},{offset}) of {table}"
         )))
-        .hint(crate::spi::format_sql(
+        .hint(format_sql(
             "inspect the row (its ctid as of this statement; an \
              update since moves it): SELECT * FROM %s WHERE ctid = \
              %L",
@@ -530,12 +527,12 @@ fn bad_vector_at(
         ))
         .raise()
     };
-    let table = crate::spi::format_sql("%I.%I", &[&schema, &name]);
+    let table = format_sql("%I.%I", &[&schema, &name]);
 
     crate::errors::bad_data(message(&format!(
         "heap tuple {tid} of {table}"
     )))
-    .hint(crate::spi::format_sql(
+    .hint(format_sql(
         "inspect the row, then fix or delete it: SELECT * FROM %s \
          WHERE ctid = %L",
         &[&table, &tid],

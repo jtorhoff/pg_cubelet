@@ -15,7 +15,7 @@ use crate::engine::{
     heap::IndexRow,
     metapage::{self, MetaPage},
 };
-use crate::errors;
+use crate::{errors, spi::format_sql};
 
 // The handler takes `internal`, which pgrx cannot derive SQL for, so
 // its `CREATE FUNCTION`/`CREATE ACCESS METHOD` text is given
@@ -243,12 +243,12 @@ unsafe extern "C-unwind" fn aminsert(
                 let hint = match crate::pg::relation_name(
                     (*heap).rd_id,
                 ) {
-                    Some((schema, name)) => crate::spi::format_sql(
+                    Some((schema, name)) => format_sql(
                         "insert a pgvector value, e.g. INSERT INTO \
                          %I.%I (...) VALUES ('[1,2,3]'::%I)",
                         &[&schema, &name, &ty],
                     ),
-                    None => crate::spi::format_sql(
+                    None => format_sql(
                         "insert a pgvector value, e.g. INSERT INTO \
                          the table (...) VALUES ('[1,2,3]'::%I)",
                         &[&ty],

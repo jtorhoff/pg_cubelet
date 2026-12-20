@@ -5,6 +5,11 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **The SQL in a HINT is quoted by Postgres.** Every name a message or HINT shows, and the statement it
+  suggests, comes from Postgres's `format()`, as do the statements pg_cubelet runs; values go in as
+  parameters. A name that needs quoting is quoted as `quote_ident` would. The HINT after a `REINDEX
+  CONCURRENTLY` whose schedule did not follow quotes its threshold too (`schedule_maintenance('idx',
+  '0.2')`).
 - **The planner prices the centroid directory as it is laid out.** It counted 4 bytes a list too few
   and no page header, so 1,000 lists of 768 dimensions priced 377 directory pages, not the 500 an index
   has; a plan of many lists of wide vectors costs a little more. No reindex.

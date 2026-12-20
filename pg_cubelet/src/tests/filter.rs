@@ -143,7 +143,7 @@ fn am_metapage_tag_is_4_filtered_or_not() {
     );
     let vectors = deterministic_clustered_vectors(3, 60, 8, 4);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % 4).to_string()
+        Some((i % 4).to_string())
     });
 
     run_fmt(
@@ -205,7 +205,7 @@ fn am_filtered_mode_l_is_exact_at_low_selectivity() {
     let vectors =
         deterministic_clustered_vectors(21, n, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -298,7 +298,7 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
     let vectors =
         deterministic_clustered_vectors(33, n, dim, n_clusters);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        ((i % n_clusters) % n_tenants).to_string()
+        Some(((i % n_clusters) % n_tenants).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -381,7 +381,7 @@ fn am_filtered_scan_fraction_ramp_improves_recall() {
     );
     let vectors = uniform_random_vectors(101, n, dim);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -500,7 +500,7 @@ fn am_filtered_mode_boundary_and_force_override() {
     );
     let vectors = deterministic_clustered_vectors(44, n, dim, 15);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -591,7 +591,7 @@ fn am_filtered_text_filter_matches_exactly_with_recheck() {
     let vectors =
         deterministic_clustered_vectors(55, n, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        format!("'tenant-{}'", i % n_tenants)
+        Some(format!("tenant-{}", i % n_tenants))
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -688,9 +688,9 @@ fn am_filtered_null_filter_values() {
     // Every 10th row has a NULL tenant.
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         if i % 10 == 0 {
-            "NULL".to_string()
+            None
         } else {
-            (i % n_tenants).to_string()
+            Some((i % n_tenants).to_string())
         }
     });
     run_fmt(
@@ -760,9 +760,9 @@ fn am_filtered_flat_bootstrap_is_exact() {
     let vectors = deterministic_clustered_vectors(77, n, dim, 8);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         if i % 20 == 0 {
-            "NULL".to_string()
+            None
         } else {
-            (i % 10).to_string()
+            Some((i % 10).to_string())
         }
     });
     run_fmt(
@@ -819,7 +819,7 @@ fn am_filtered_vacuum_sweep_preserves_filter_values() {
     let vectors =
         deterministic_clustered_vectors(88, n, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -939,7 +939,7 @@ fn am_filtered_keys_only_query_never_uses_the_pg_cubelet_index() {
     );
     let vectors = deterministic_clustered_vectors(99, 200, 8, 4);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % 4).to_string()
+        Some((i % 4).to_string())
     });
     // The row a keys-only pg_cubelet scan would silently lose:
     // NULL vector, matching tenant.
@@ -1027,7 +1027,7 @@ fn am_filtered_index_unfiltered_scan_matches_plain_index() {
             &[&table, &dim],
         );
         bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-            (i % 10).to_string()
+            Some((i % 10).to_string())
         });
         let cols = if with_filter {
             "(embedding vector_l2_ops, tenant)"

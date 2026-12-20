@@ -190,7 +190,10 @@ fn doctor_names_unreadable_indexes() {
         doctor_check(&doctor_rows(), "index_format");
     assert_eq!(status, "fail", "{detail}");
     for (table, _) in unreadable {
-        assert!(detail.contains(&format!("public.{table}_idx")));
+        assert!(detail.contains(&format_sql(
+            "public.%I",
+            &[&format!("{table}_idx")],
+        )));
     }
     assert!(detail.contains("public.doctor_tag_idx"), "{detail}");
     let hint = hint.unwrap_or_default();

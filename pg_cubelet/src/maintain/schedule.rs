@@ -1142,9 +1142,8 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                                 index_relid::OID = l.indexrelid
                         )
                         -- A build in progress may be the copy's: a
-                        -- REINDEX TABLE
-                        -- reports the TOAST table once past its
-                        -- indexes.
+                        -- REINDEX TABLE reports the TOAST table once
+                        -- past its indexes.
                         AND NOT EXISTS (
                             SELECT 1
                             FROM
@@ -1205,7 +1204,8 @@ pub(crate) fn settle(
                         FROM cubelet.index_maintenance
                         WHERE
                             index_relid::OID = $2
-                    ) -- The copy, not a stranger that took its name.
+                    )
+                -- The copy, not a stranger that took its name.
                 AND EXISTS (
                     SELECT 1
                     FROM

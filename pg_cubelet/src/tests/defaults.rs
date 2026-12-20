@@ -529,9 +529,10 @@ fn am_build_notices_that_plain_storage_would_keep_the_vector_inline()
     assert_eq!(notices.len(), 1, "one notice, once per build");
     let notice = notices[0];
     assert!(
-        notice.message.contains(&format!(
-            "ALTER TABLE public.{table} ALTER COLUMN embedding SET \
-             STORAGE PLAIN"
+        notice.message.contains(&format_sql(
+            "ALTER TABLE public.%I ALTER COLUMN embedding SET \
+             STORAGE PLAIN",
+            &[&table],
         )),
         "{}",
         notice.message
@@ -548,7 +549,10 @@ fn am_build_notices_that_plain_storage_would_keep_the_vector_inline()
         notice.detail
     );
     assert!(
-        notice.hint.contains(&format!("VACUUM FULL public.{table}")),
+        notice.hint.contains(&format_sql(
+            "VACUUM FULL public.%I",
+            &[&table]
+        )),
         "{}",
         notice.hint
     );

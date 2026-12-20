@@ -371,7 +371,7 @@ fn am_insert_filtered_v3_pages() {
     let vectors =
         deterministic_clustered_vectors(65, n + 3, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors[..n], |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -628,12 +628,14 @@ fn am_insert_staleness_biases_mode_selection_toward_l() {
     let vectors =
         deterministic_clustered_vectors(67, n + 1_500, dim, 30);
     bulk_insert_vectors_with_tenant(table, &vectors[..n], |i| {
-        if i < 120 {
-            0
-        } else {
-            1 + (i % 28)
-        }
-        .to_string()
+        Some(
+            if i < 120 {
+                0
+            } else {
+                1 + (i % 28)
+            }
+            .to_string(),
+        )
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \

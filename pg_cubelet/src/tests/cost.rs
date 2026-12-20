@@ -264,7 +264,7 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
     );
     let vectors = deterministic_clustered_vectors(311, n, dim, 20);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -348,9 +348,9 @@ fn am_costestimate_prices_a_constant_key_by_its_selectivity() {
     // Tenant 0: 50 %, tenant 1: 2.5 %, the rest over 400 tenants.
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         match i % 1000 {
-            0..500 => "0".to_string(),
-            500..525 => "1".to_string(),
-            _ => (2 + i % 400).to_string(),
+            0..500 => Some("0".to_string()),
+            500..525 => Some("1".to_string()),
+            _ => Some((2 + i % 400).to_string()),
         }
     });
     run_fmt(

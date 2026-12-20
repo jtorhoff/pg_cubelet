@@ -215,14 +215,15 @@ extension_sql!(
                         || 'REINDEX CONCURRENTLY to '
                         || ARRAY_TO_STRING(v_rebuilt, ' or '),
                     HINT = CASE
-                        WHEN CARDINALITY(v_rebuilt) = 1 THEN FORMAT(
-                            'Schedule the rebuilt index again: '
-                                || 'SELECT cubelet.'
-                                || 'schedule_maintenance(%L, %L)',
-                            v_rebuilt[1],
-                            v_threshold
-                        )
-                        ELSE FORMAT(
+                        WHEN CARDINALITY(v_rebuilt) = 1
+                            THEN pg_catalog.format(
+                                'Schedule the rebuilt index again: '
+                                    || 'SELECT cubelet.'
+                                    || 'schedule_maintenance(%L, %L)',
+                                v_rebuilt[1],
+                                v_threshold
+                            )
+                        ELSE pg_catalog.format(
                             'Schedule the rebuilt index again: '
                                 || 'SELECT cubelet.'
                                 || 'schedule_maintenance('

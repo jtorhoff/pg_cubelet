@@ -11,6 +11,7 @@ use crate::{
     catalog,
     errors::{SqlError, invalid, undefined_column},
     engine::filter::FilterKind,
+    spi::format_sql,
 };
 
 /// The opclass for `metric` on a column of pgvector type `ty`.
@@ -70,10 +71,7 @@ fn missing_column(
         "cubelet.create_index: {what} \"{column}\" not found on \
          {display}"
     ))
-    .hint(crate::spi::format_sql(
-        "\\d %s lists its columns",
-        &[&table_ident],
-    ))
+    .hint(format_sql("\\d %s lists its columns", &[&table_ident]))
     .raise()
 }
 
@@ -113,8 +111,7 @@ pub(crate) fn create_index(
     let display = catalog::display_name(&tbl);
     let schema = tbl.namespace().to_string();
     let table = tbl.name().to_string();
-    let table_ident =
-        crate::spi::format_sql("%I.%I", &[&schema, &table]);
+    let table_ident = format_sql("%I.%I", &[&schema, &table]);
 
     let column_type = catalog::column_type(relid, col)
         .unwrap_or_else(|| {
@@ -153,11 +150,11 @@ pub(crate) fn create_index(
         .map(str::to_string)
         .unwrap_or_else(|| default_pg_index_name(&table, col));
     let sql = match filter_column {
-        Some(filter) => crate::spi::format_sql(
+        Some(filter) => format_sql(
             "CREATE INDEX %I ON %I.%I USING cubelet (%I %I, %I)",
             &[&name, &schema, &table, &col, &opclass, &filter],
         ),
-        None => crate::spi::format_sql(
+        None => format_sql(
             "CREATE INDEX %I ON %I.%I USING cubelet (%I %I)",
             &[&name, &schema, &table, &col, &opclass],
         ),

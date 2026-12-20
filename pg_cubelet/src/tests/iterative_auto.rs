@@ -981,7 +981,7 @@ fn am_iterative_scan_deepens_under_a_pushed_key() {
         &[&table],
     );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % 4).to_string()
+        Some((i % 4).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -1353,7 +1353,7 @@ fn am_iterative_scan_walks_past_probe_steps_the_pushed_key_empties() {
         &[&table, &dim],
     );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        u8::from(i % n_clusters == far_cluster).to_string()
+        Some(u8::from(i % n_clusters == far_cluster).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \

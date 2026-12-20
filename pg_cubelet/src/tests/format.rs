@@ -259,7 +259,7 @@ fn am_format_another_format_is_refused_until_reindex() {
         );
 
         let named = format!("pg_cubelet index '{index}' {what}");
-        let hint = format!("REINDEX INDEX public.{index}");
+        let hint = format_sql("REINDEX INDEX public.%I", &[&index]);
         let refused = |error: SqlError| {
             assert_sql_error(
                 &error,
@@ -633,7 +633,7 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
     let vectors =
         deterministic_clustered_vectors(82, n, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -807,7 +807,7 @@ fn one_list_filtered_index(
     );
     let vectors = deterministic_clustered_vectors(85, 300, 4, 5);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % 3).to_string()
+        Some((i % 3).to_string())
     });
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -1108,7 +1108,7 @@ fn exact_scans_return_a_row_at_a_nan_distance_last() {
     .expect("create table");
     let vectors = deterministic_clustered_vectors(91, 400, 4, 4);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % 100).to_string()
+        Some((i % 100).to_string())
     });
     Spi::run(&format_sql(
         r#"

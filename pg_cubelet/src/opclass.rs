@@ -340,18 +340,10 @@ fn join_extension(names: &[&str]) {
             .select(
                 r#"
                     SELECT
-                        pg_catalog.format(
-                            'ALTER EXTENSION pg_cubelet '
-                            || 'ADD OPERATOR CLASS %I.%I '
-                            || 'USING cubelet',
-                            n.nspname,
-                            c.opcname
-                        ) AS statement,
-                        pg_catalog.format(
-                            'add operator class %I.%I',
-                            n.nspname,
-                            c.opcname
-                        ) AS what
+                        pg_catalog.format($2, n.nspname, c.opcname)
+                            AS statement,
+                        pg_catalog.format($3, n.nspname, c.opcname)
+                            AS what
                     FROM
                         pg_catalog.pg_opclass AS c
                     JOIN
@@ -375,18 +367,8 @@ fn join_extension(names: &[&str]) {
                         )
                     UNION ALL
                     SELECT
-                        pg_catalog.format(
-                            'ALTER EXTENSION pg_cubelet '
-                            || 'ADD OPERATOR FAMILY %I.%I '
-                            || 'USING cubelet',
-                            n.nspname,
-                            f.opfname
-                        ),
-                        pg_catalog.format(
-                            'add operator family %I.%I',
-                            n.nspname,
-                            f.opfname
-                        )
+                        pg_catalog.format($4, n.nspname, f.opfname),
+                        pg_catalog.format($5, n.nspname, f.opfname)
                     FROM
                         pg_catalog.pg_opfamily AS f
                     JOIN
@@ -410,7 +392,17 @@ fn join_extension(names: &[&str]) {
                         )
                 "#,
                 None,
-                &[names.into()],
+                &[
+                    names.into(),
+                    "ALTER EXTENSION pg_cubelet ADD OPERATOR CLASS \
+                     %I.%I USING cubelet"
+                        .into(),
+                    "add operator class %I.%I".into(),
+                    "ALTER EXTENSION pg_cubelet ADD OPERATOR FAMILY \
+                     %I.%I USING cubelet"
+                        .into(),
+                    "add operator family %I.%I".into(),
+                ],
             )
             .expect(
                 "pg_cubelet: operator class membership query \
@@ -472,8 +464,8 @@ extension_sql!(
             WHERE
                 e.extname = 'pg_cubelet';
             PERFORM
-                set_config('search_path', format('%I, pg_temp',
-                    v_schema), TRUE);
+                pg_catalog.set_config('search_path',
+                    pg_catalog.format('%I, pg_temp', v_schema), TRUE);
             BEGIN
                 PERFORM
                     cubelet._install_opclasses ();

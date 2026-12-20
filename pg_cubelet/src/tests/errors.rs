@@ -355,17 +355,14 @@ fn the_memory_hint_sets_what_the_batch_needs() {
         ),
         "SET cubelet.build_work_mem = '101MB'; REINDEX INDEX i"
     );
-    assert!(
+    assert_eq!(
         crate::engine::build::memory_hint(
             mb,
             false,
             "REINDEX INDEX i"
-        )
-        .starts_with(
-            "ALTER SYSTEM SET cubelet.build_work_mem = '1MB'; \
-                 SELECT pg_reload_conf(); then, in a new session: \
-                 REINDEX INDEX i"
-        )
+        ),
+        "ALTER SYSTEM SET cubelet.build_work_mem = '1MB'; SELECT \
+         pg_reload_conf(); then, in a new session: REINDEX INDEX i"
     );
 }
 
@@ -385,4 +382,86 @@ fn the_vacuum_hint_waits_for_the_commit_in_a_block() {
         "once older transactions end: VACUUM s.t; REINDEX INDEX \
          s.i"
     );
+}
+
+/// `format_sql` quotes a name only where it must and every value,
+/// takes positional args, and refuses a call that gives a template
+/// the wrong number of args.
+#[pg_test]
+fn format_sql_quotes_each_name_and_value() {
+    assert_eq!(format_sql("SELECT 1", &[]), "SELECT 1");
+    assert_eq!(
+        format_sql(
+            "%I.%I = %L, %I, %I, %I, %I",
+            &[
+                &"Odd Schema",
+                &"a\"b",
+                &"it's",
+                &"plain",
+                &"Mixed",
+                &"select",
+                &"émbed",
+            ],
+        ),
+        "\"Odd Schema\".\"a\"\"b\" = 'it''s', plain, \"Mixed\", \
+         \"select\", \"émbed\""
+    );
+    assert_eq!(
+        format_sql("%1$I %1$L %%", &[&"x y"]),
+        "\"x y\" 'x y' %"
+    );
+}
+
+#[pg_test(error = "pg_cubelet: format(%I) takes 1 args, not 2")]
+fn format_sql_refuses_an_arg_the_template_lacks() {
+    format_sql("%I", &[&"a", &"b"]);
+}
+
+/// A HINT on a hot standby can take no XID: `format_sql` runs
+/// read-only, where pgrx's `Spi::get_one_with_args` takes one.
+#[pg_test]
+fn format_sql_takes_no_transaction_id() {
+    // SAFETY: reads backend state.
+    let xid = || unsafe { pg_sys::GetTopTransactionIdIfAny() };
+    assert_eq!(xid(), pg_sys::InvalidTransactionId, "none yet");
+    format_sql("%I", &[&"a"]);
+    assert_eq!(xid(), pg_sys::InvalidTransactionId, "none taken");
+    Spi::get_one_with_args::<i32>("SELECT $1", &[1.into()])
+        .expect("select");
+    assert_ne!(
+        xid(),
+        pg_sys::InvalidTransactionId,
+        "pgrx's takes one"
+    );
+}
+
+/// With no active snapshot (a worker between statements),
+/// `format_sql` pushes one for its query and pops it again.
+#[pg_test]
+fn format_sql_runs_with_no_active_snapshot() {
+    let mut held = Vec::new();
+    // SAFETY: each active snapshot is registered before it is
+    // popped, so popping frees none, and each is pushed back, in
+    // order, before it is unregistered.
+    unsafe {
+        while pg_sys::ActiveSnapshotSet() {
+            let snapshot =
+                pg_sys::RegisterSnapshot(pg_sys::GetActiveSnapshot());
+            pg_sys::PopActiveSnapshot();
+            held.push(snapshot);
+        }
+    }
+    let sql = format_sql("%I", &[&"No Snapshot"]);
+    // SAFETY: reads backend state.
+    let left = unsafe { pg_sys::ActiveSnapshotSet() };
+    // SAFETY: as above, in reverse.
+    unsafe {
+        for &snapshot in held.iter().rev() {
+            pg_sys::PushActiveSnapshot(snapshot);
+            pg_sys::UnregisterSnapshot(snapshot);
+        }
+    }
+    assert_eq!(sql, "\"No Snapshot\"");
+    assert!(!left, "the snapshot format_sql pushed is popped");
+    assert!(!held.is_empty(), "the test ran with none");
 }

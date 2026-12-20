@@ -619,8 +619,6 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         };
         (count(true), count(false))
     };
-    // A name as the hints show it.
-    let shown = |name: &str| format_sql("%I", &[&name]);
     let long = "x".repeat(63);
     let cut = format!("{}_ccnew", &long[..57]);
     for (index, copy) in [
@@ -628,9 +626,9 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         ("Cic Torn", "Cic Torn_ccnew"),
         (&long, &cut),
     ] {
-        let rebuild = format!(
-            "REINDEX INDEX CONCURRENTLY public.{}",
-            shown(index)
+        let rebuild = format_sql(
+            "REINDEX INDEX CONCURRENTLY public.%I",
+            &[&index],
         );
         // The first list's head. Eight lists: calibration reads
         // only the lists its queries probe, and its one level of
@@ -650,7 +648,7 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
             refused(&format_sql("REINDEX INDEX %I", &[&index]));
         assert_eq!(
             plain,
-            format!("REINDEX INDEX public.{}", shown(index))
+            format_sql("REINDEX INDEX public.%I", &[&index])
         );
         assert_eq!(indexes(), (0, 1), "the index, still invalid");
         // No list page: the hint's own statement works.
@@ -662,11 +660,11 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
             "REINDEX INDEX CONCURRENTLY %I",
             &[&index],
         ));
-        let drop = format!(
-            "DROP INDEX CONCURRENTLY IF EXISTS public.{}",
-            shown(copy)
+        let drop = format_sql(
+            "DROP INDEX CONCURRENTLY IF EXISTS public.%I",
+            &[&copy],
         );
-        assert_eq!(hint, format!("{drop}; {rebuild}"));
+        assert_eq!(hint, format_sql("%s; %s", &[&drop, &rebuild]));
         assert_eq!(indexes(), (1, 1), "the index and its copy");
         tear(0);
         let (drop, rebuild) = hint.split_once("; ").expect("two");
@@ -685,9 +683,9 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         ));
         assert_eq!(
             hint,
-            format!(
-                "REINDEX INDEX CONCURRENTLY public.{}",
-                shown(copy)
+            format_sql(
+                "REINDEX INDEX CONCURRENTLY public.%I",
+                &[&copy],
             )
         );
         dblink_exec("torn", &format_sql("DROP INDEX %I", &[&copy]));
@@ -760,7 +758,10 @@ fn a_repack_copys_hints_name_the_index() {
         )
     };
     let reindex = |index: &str| {
-        format!("REINDEX INDEX CONCURRENTLY \"Re Pack\".{index}")
+        format_sql(
+            "REINDEX INDEX CONCURRENTLY %I.%I",
+            &[&"Re Pack", &index],
+        )
     };
     // Eight lists: calibration's one level of eight probes them
     // all, the torn one too. The seed keeps the runs alike.
@@ -809,9 +810,9 @@ fn a_repack_copys_hints_name_the_index() {
             "not calibrated",
         );
         assert!(
-            hint.ends_with(&format!(
-                "VACUUM \"Re Pack\".repacked; {}",
-                reindex(index)
+            hint.ends_with(&format_sql(
+                "VACUUM %I.repacked; %s",
+                &[&"Re Pack", &reindex(index)],
             )),
             "{hint}"
         );
@@ -947,6 +948,15 @@ fn a_concurrent_reindex_carries_the_schedule() {
     assert!(
         followed(&notices),
         "the REINDEX says the schedule did not follow: {notices:?}"
+    );
+    // Its HINT schedules the rebuilt index, both values quoted.
+    assert!(
+        notices.iter().any(|n| n.contains(
+            "Schedule the rebuilt index again: SELECT \
+             cubelet.schedule_maintenance('public.cic_sched_cos', \
+             '0.3')"
+        )),
+        "{notices:?}"
     );
     // Unscheduled, the twin's REINDEX has nothing to say.
     let ((), notices) = capture_level(pg_sys::LOG, || {
@@ -1606,7 +1616,7 @@ fn the_worker_passes_over_a_locked_outgrown_flat_index() {
     hold(&conninfo, &["BEGIN", "DROP INDEX held_idx"]);
 
     let (worker, pid) = start_round(db);
-    wait_until(&conninfo, gone, pid);
+    wait_until(&conninfo, gone, &[&pid]);
     worker.wait_for_shutdown().expect("the round ended");
     assert_ne!(oid("free_idx"), free, "rebuilt");
     assert_eq!(oid("held_idx"), held, "passed over");
@@ -1621,7 +1631,7 @@ fn the_worker_passes_over_a_locked_outgrown_flat_index() {
     )
     .expect("release the holder");
     let (worker, pid) = start_round(db);
-    wait_until(&conninfo, gone, pid);
+    wait_until(&conninfo, gone, &[&pid]);
     worker.wait_for_shutdown().expect("the round ended");
     assert_ne!(oid("held_idx"), held, "rebuilt once free");
     assert_eq!(scheduled(), 2);
@@ -1685,7 +1695,7 @@ fn the_worker_rebuilds_no_flat_index_it_found_locked() {
         &conninfo,
         "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
          granted",
-        pid,
+        &[&pid],
     );
     release();
     worker.wait_for_shutdown().expect("the round ended");
@@ -1842,9 +1852,9 @@ const OLD_SNAPSHOT: [&str; 2] = [
 fn wait_until(
     conninfo: &str,
     count: &'static str,
-    pid: i32,
+    args: &[&dyn Display],
 ) {
-    let count = format_sql(count, &[&pid]);
+    let count = format_sql(count, args);
     for _ in 0..6_000 {
         if dblink_i64(conninfo, &count) > 0 {
             return;
@@ -1868,7 +1878,7 @@ fn fail_a_round(
 ) {
     hold(conninfo, &OLD_SNAPSHOT);
     let (worker, pid) = start_round(db);
-    wait_until(conninfo, WAITING_FOR_SNAPSHOTS, pid);
+    wait_until(conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
     Spi::run_with_args("SELECT pg_cancel_backend($1)", &[pid.into()])
         .expect("cancel the rebuild");
     release();
@@ -1924,7 +1934,7 @@ fn sigterm_ends_a_concurrent_rebuild_and_a_round_drops_its_copy() {
     let (conninfo, before) = drifted_schedule(db);
     hold(&conninfo, &OLD_SNAPSHOT);
     let (worker, pid) = start_round(db);
-    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, pid);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
     let exited = terminated_promptly(&worker, pid);
     release();
     assert!(exited, "the rebuild outlived a SIGTERM");
@@ -1964,7 +1974,7 @@ fn sigterm_ends_a_plain_reindex() {
         &conninfo,
         "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
          granted",
-        pid,
+        &[&pid],
     );
     let exited = terminated_promptly(&worker, pid);
     release();
@@ -2298,7 +2308,7 @@ fn sigterm_ends_a_drop_of_a_dead_copy() {
         &conninfo,
         "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
          granted",
-        pid,
+        &[&pid],
     );
     let exited = terminated_promptly(&worker, pid);
     release();
@@ -2927,7 +2937,7 @@ fn a_reindex_held_before_its_carry(db: &str) -> String {
                 AND NOT l.granted
                 AND d.datname = current_database()
         "#,
-        0,
+        &[],
     );
 
     conninfo
@@ -3093,7 +3103,7 @@ fn a_reindex_carries_no_schedule_onto_a_copy_scheduled_meanwhile() {
                 AND NOT l.granted
                 AND a.datname = current_database()
         "#,
-        0,
+        &[],
     );
     Spi::run(
         r#"
@@ -3164,7 +3174,7 @@ fn a_round_purges_nothing_beside_a_session_without_statements() {
                         )
             ) AS gone
         "#,
-        0,
+        &[],
     );
     a_round(db);
     assert_eq!(all_schedules(&conninfo), 0, "purged after it");

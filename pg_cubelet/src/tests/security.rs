@@ -307,8 +307,12 @@ fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
         );
         assert_sql_hint(
             &error,
-            &format!(
-                "SELECT 'public.{table}_idx'::pg_catalog.regclass"
+            &format_sql(
+                "SELECT %L::pg_catalog.regclass",
+                &[&format_sql(
+                    "public.%I",
+                    &[&format!("{table}_idx")],
+                )],
             ),
         );
     }

@@ -1526,8 +1526,9 @@ fn a_small_build_work_mem_trains_in_batches() {
     let hint = over[0].hint.as_str();
     assert!(
         hint.starts_with("SET cubelet.build_work_mem = '")
-            && hint.ends_with(&format!(
-                "REINDEX INDEX public.{table}_idx"
+            && hint.ends_with(&format_sql(
+                "REINDEX INDEX public.%I",
+                &[&format!("{table}_idx")],
             )),
         "{hint}"
     );
@@ -3294,7 +3295,10 @@ fn a_page_corrupted_before_calibration_is_a_corrupt_index() {
     assert!(error.message.contains("0 rows, not"), "{error:?}");
     assert_sql_hint(
         &error,
-        &format!("REINDEX INDEX public.{table}_idx"),
+        &format_sql(
+            "REINDEX INDEX public.%I",
+            &[&format!("{table}_idx")],
+        ),
     );
     Spi::run(&format_sql(
         "DROP INDEX %I",
@@ -3442,7 +3446,7 @@ fn a_failed_builds_hint_names_what_to_run_again() {
                 run_sql("SET search_path = pg_catalog");
                 let definition = Spi::get_one_with_args::<String>(
                     "SELECT pg_get_indexdef($1::REGCLASS)",
-                    &[format!("public.{index}").into()],
+                    &[format_sql("public.%I", &[&index]).into()],
                 )
                 .expect("pg_get_indexdef")
                 .expect("a definition");
@@ -3528,7 +3532,7 @@ fn a_held_build_reports_its_heap_scan() {
             &[
                 &format!("{table}_idx"),
                 &table,
-                &format!("public.{table}_q"),
+                &format_sql("public.%I", &[&format!("{table}_q")]),
             ],
         );
         let (_, reports) = capture_reports(|| {
@@ -3958,9 +3962,8 @@ fn the_stats_page_counts_negative_and_extreme_values() {
         &[&table],
     ))
     .expect("create table");
-    // The tenants are SQL: each value once through `format_sql`.
-    let literal = |v: i64| format_sql("%L", &[&v]);
-    let literals: Vec<String> =
+    let literal = |v: i64| Some(v.to_string());
+    let literals: Vec<Option<String>> =
         (0..40).map(|k| literal(k - 20)).collect();
     bulk_insert_vectors_with_tenant(
         table,
@@ -3968,7 +3971,7 @@ fn the_stats_page_counts_negative_and_extreme_values() {
         |i| match i % 11 {
             0 => literal(i64::MIN),
             1 | 2 => literal(i64::MAX),
-            3 => "NULL".to_string(),
+            3 => None,
             4 => literal(-1),
             _ => literals[i % 40].clone(),
         },

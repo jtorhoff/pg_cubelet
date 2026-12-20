@@ -324,8 +324,8 @@ AS $$
             WHERE
                 e.extname = 'pg_cubelet';
             PERFORM
-                set_config('search_path', format('%I, pg_temp',
-                    v_schema), TRUE);
+                pg_catalog.set_config('search_path',
+                    pg_catalog.format('%I, pg_temp', v_schema), TRUE);
             BEGIN
                 PERFORM
                     cubelet._install_opclasses ();
@@ -443,14 +443,15 @@ AS $$
                         || 'REINDEX CONCURRENTLY to '
                         || ARRAY_TO_STRING(v_rebuilt, ' or '),
                     HINT = CASE
-                        WHEN CARDINALITY(v_rebuilt) = 1 THEN FORMAT(
-                            'Schedule the rebuilt index again: '
-                                || 'SELECT cubelet.'
-                                || 'schedule_maintenance(%L, %L)',
-                            v_rebuilt[1],
-                            v_threshold
-                        )
-                        ELSE FORMAT(
+                        WHEN CARDINALITY(v_rebuilt) = 1
+                            THEN pg_catalog.format(
+                                'Schedule the rebuilt index again: '
+                                    || 'SELECT cubelet.'
+                                    || 'schedule_maintenance(%L, %L)',
+                                v_rebuilt[1],
+                                v_threshold
+                            )
+                        ELSE pg_catalog.format(
                             'Schedule the rebuilt index again: '
                                 || 'SELECT cubelet.'
                                 || 'schedule_maintenance('

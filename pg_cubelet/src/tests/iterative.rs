@@ -70,7 +70,7 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
         &[&table, &dim],
     );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        format_sql("%L", &[&(i % n_tenants)])
+        Some((i % n_tenants).to_string())
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -370,9 +370,9 @@ fn am_iterative_scan_rescan_starts_fresh() {
     // (mode L).
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         if i.is_multiple_of(5) {
-            "0".to_string()
+            Some("0".to_string())
         } else {
-            format_sql("%L", &[&(1 + i % 79)])
+            Some((1 + i % 79).to_string())
         }
     });
     Spi::run(&format_sql(
@@ -526,8 +526,7 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
         &[&table, &dim],
     );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        label(i)
-            .map_or("NULL".to_string(), |l| format_sql("%L", &[&l]))
+        label(i).map(|l| l.to_string())
     });
     // rescore_multiplier = 10: the premise is two batches, the
     // first half of the lists whole and then the rest; at
@@ -666,7 +665,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
         &[&table, &dim],
     );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        format_sql("%L", &[&(i % n_tenants)])
+        Some((i % n_tenants).to_string())
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -717,7 +716,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
         &[&table],
     );
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        format_sql("%L", &[&(i % 10)])
+        Some((i % 10).to_string())
     });
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
