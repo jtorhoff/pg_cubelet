@@ -142,8 +142,18 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+      # The gha cache needs a container builder and the Actions runtime token, which only an action gets.
+      - uses: docker/setup-buildx-action@v4
       - name: Build the image
-        run: docker build --build-arg PG_MAJOR=19 --tag pg_cubelet:pg19 --platform linux/amd64/v3 .
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: PG_MAJOR=19
+          tags: pg_cubelet:pg19
+          platforms: linux/amd64/v3
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Smoke test
         run: ./scripts/docker-smoke.sh pg_cubelet:pg19 19
 
