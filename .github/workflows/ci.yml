@@ -53,6 +53,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # pgrx-bindgen reruns when any PATH directory changes (apt writes /usr/bin) unless it finds
+      # clang beside libclang: pin both to the newest LLVM that has both. Before the cache, whose
+      # key it joins: bindgen also reruns when either path changes.
+      - name: Pin LLVM
+        id: llvm
+        run: |
+          for llvm in $(ls -d /usr/lib/llvm-* | sort -rV); do
+            if [ -x "$llvm/bin/clang" ] && compgen -G "$llvm/lib/libclang*.so*" > /dev/null; then
+              echo "LIBCLANG_PATH=$llvm/lib" >> "$GITHUB_ENV"
+              echo "CLANG_PATH=$llvm/bin/clang" >> "$GITHUB_ENV"
+              echo "dir=${llvm##*/}" >> "$GITHUB_OUTPUT"
+              echo "Using $llvm"
+              exit 0
+            fi
+          done
+          echo "::error::no /usr/lib/llvm-* has both clang and libclang"
+          exit 1
       # One cache per Postgres major: pgrx-pg-sys builds differently on each.
       # The key hashes the root Cargo.toml (profiles), which rust-cache
       # skips: after an exact hit it never saves, so a profile change
@@ -60,7 +77,7 @@ jobs:
       # would crowd it out of the repo's 10 GB.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: pg${{ matrix.pg }}-${{ hashFiles('Cargo.toml') }}
+          key: pg${{ matrix.pg }}-${{ steps.llvm.outputs.dir }}-${{ hashFiles('Cargo.toml') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install PostgreSQL ${{ matrix.pg }} (PGDG)
@@ -74,8 +91,27 @@ jobs:
           # cargo pgrx test installs the extension into the system Postgres dirs
           sudo chmod a+rwx "$($PG_CONFIG --pkglibdir)" "$($PG_CONFIG --sharedir)/extension"
 
+      # vector.so is built against the server headers: key on their exact package. Portable, as
+      # runners differ in CPU; staged in DESTDIR, which the cache keeps.
+      - name: pgvector cache key
+        id: pgvector-key
+        run: echo "pg=$(dpkg-query -W -f='${Version}' postgresql-server-dev-${{ matrix.pg }})" >> "$GITHUB_OUTPUT"
+      - name: Cache pgvector
+        id: pgvector-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pgvector
+          key: pgvector-${{ hashFiles('scripts/install-pgvector.sh') }}-${{ steps.pgvector-key.outputs.pg }}-${{ runner.os }}-${{ runner.arch }}
       - name: Install pgvector
-        run: sudo ./scripts/install-pgvector.sh "$PG_CONFIG"
+        env:
+          CACHE_HIT: ${{ steps.pgvector-cache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" != true ]; then
+            PGVECTOR_PORTABLE=1 DESTDIR="$RUNNER_TEMP/pgvector" ./scripts/install-pgvector.sh "$PG_CONFIG"
+          fi
+          # Not -a: it would hand /, /usr and the rest to the runner user.
+          sudo cp -r "$RUNNER_TEMP/pgvector/." /
+
 
       # Keyed by arch too: an amd64 cargo-pgrx restored on the arm64 runner won't execute.
       - name: Cache cargo-pgrx
@@ -169,7 +205,9 @@ jobs:
           platforms: linux/amd64/v3
           load: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # max keeps the build stage's layers (toolchain, dependencies); min would rebuild them
+          # on every source change. Saved from main only, to keep PR layers out of the 10 GB.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
       - name: Smoke test
         run: ./scripts/docker-smoke.sh pg_cubelet:pg19 19
 
