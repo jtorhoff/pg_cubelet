@@ -48,6 +48,7 @@ use pgrx::prelude::*;
 
 use super::{
     calibrate,
+    calibration_queries::{self, Drawn},
     kmeans::{self, KMeans, MAX_BATCH_ROWS},
     filter::FilterKind,
     heap::{IndexRow, ScanRange},
@@ -69,7 +70,6 @@ use super::{
     },
     stats::FilterStats,
 };
-use super::calibration_queries::{self, Drawn};
 
 /// Rows per assign-and-encode batch.
 const ASSIGN_BATCH_ROWS: usize = 65_536;

@@ -799,7 +799,7 @@ pub(crate) fn try_write<const N: usize, T, E>(
         for (buf, _) in &mut pages {
             buf.unlock_to_raise();
         }
-        crate::engine::buffer::corrupt!(
+        corrupt!(
             index,
             "pg_cubelet: corrupt page at block {block} — {problem}"
         );

@@ -1,6 +1,8 @@
 //! The SIMD paths this backend runs, and the log line for any whose
 //! startup self-check against the scalar path failed.
 
+#![forbid(unsafe_code)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::kernel::{self, Kernel};

@@ -113,6 +113,7 @@ use pgrx::prelude::*;
 use crate::engine::{
     blockscan::Candidate,
     buffer::Index,
+    cpu_paths,
     filter::{FilterKind, kind_for_subtype},
     heap::Heap,
     metapage::{self, MetaPage},
@@ -326,7 +327,7 @@ pub(crate) fn amgettuple(
                 // Every scan path uses the distance kernel (flat and
                 // mode L through `heap`'s `exact_key`s), not only
                 // IVF's.
-                crate::engine::cpu_paths::report_rejected_paths();
+                cpu_paths::report_rejected_paths();
                 let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
                 // The scan paths index per-record data by `meta.dim`

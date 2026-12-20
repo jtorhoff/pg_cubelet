@@ -336,7 +336,7 @@ denominators for the filtered-search claims).
   a different `pg_cubelet_native` system entry (a different build) in the config,
   same as sweeping `m`/`ef_construction` would for hnsw.
 - *Protocol constraints, encoded as assertions:*
-  - Query `k <= 100` (`workloads.run_sweep_point`): `engine/scan`'s
+  - Query `k <= 100` (`workloads.run_sweep_point`): `engine/options`'s
     `ASSUMED_TOP_K=100` fixes the exact-rescore pool size (no real `LIMIT`
     propagation into the AM), so a larger `k` doesn't error inside the
     engine -- it silently under-returns. The harness asserts this instead of
