@@ -12,7 +12,7 @@
 //! one definition on a table are ambiguous: neither schedule is
 //! moved, and the trigger raises a NOTICE to a client whose REINDEX
 //! replaced a scheduled one (the worker settles its own rebuild,
-//! `schedule::settle`). A copy scheduled since its swap keeps its
+//! `round::settle`). A copy scheduled since its swap keeps its
 //! own schedule.
 
 #![forbid(unsafe_code)]

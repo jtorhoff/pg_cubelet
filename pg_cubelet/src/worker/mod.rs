@@ -27,6 +27,9 @@
 //! after `ALTER EXTENSION UPDATE`), rounds run nothing: old code must
 //! not run against a catalog it does not know.
 
+pub(crate) mod top_level;
+pub(crate) mod wake;
+
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
@@ -567,7 +570,7 @@ impl Launcher {
         self.reap_dead();
         let naptime = naptime();
         let now = Instant::now();
-        let asked = crate::wake::take(|dboid| {
+        let asked = wake::take(|dboid| {
             self.served.waits(dboid, now, naptime)
         });
         self.served.record(&asked, now, naptime);
@@ -629,7 +632,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
     // The owner of `postgres` must not redirect its queries.
     BackgroundWorker::transaction(pin_search_path);
-    crate::wake::launcher_started();
+    wake::launcher_started();
 
     let mut launcher = Launcher::new();
     // Held while enabled: `cubelet.doctor()` reads it as "maintenance
@@ -704,7 +707,7 @@ fn pause(duration: Duration) -> bool {
 }
 
 /// Pins the session's `search_path`: statements run as a table's
-/// owner (`crate::top_level`) fire event triggers, which must not
+/// owner ([`top_level`]) fire event triggers, which must not
 /// resolve names in a schema that owner controls.
 fn pin_search_path() {
     Spi::run("SET search_path = pg_catalog, pg_temp")

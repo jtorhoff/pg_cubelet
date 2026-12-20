@@ -1,10 +1,10 @@
 //! The worker's `REINDEX CONCURRENTLY`, the default
 //! (`cubelet.maintain_concurrently`). It cannot run in a function
 //! or a transaction, so the round only picks the indexes due
-//! ([`super::schedule::due_round`]); after it commits, the worker
+//! ([`super::round::due_round`]); after it commits, the worker
 //! rebuilds each as a client's top-level statement would run
-//! (`crate::top_level`), which also fires the REINDEX trigger that
-//! carries the schedule (`super::carry`).
+//! (`crate::worker::top_level`), which also fires the REINDEX
+//! trigger that carries the schedule (`super::carry`).
 //!
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
@@ -18,8 +18,11 @@ use std::panic::AssertUnwindSafe;
 
 use pgrx::{bgworkers::BackgroundWorker, prelude::*, spi::Spi};
 
-use super::schedule::{self, Due};
-use crate::{guard, top_level::run_top_level};
+use super::{
+    leftovers::{self, dead_copies},
+    round::{self, Due},
+};
+use crate::{guard, worker::top_level::run_top_level};
 
 /// Rebuilds each index of `due`; returns how many succeeded. Call
 /// it outside a transaction.
@@ -38,13 +41,13 @@ const DROP_LOCK_WAIT_MS: i32 = 5_000;
 const DROP_FAILURES_PER_ROUND: u32 = 3;
 
 /// Drops the dead copies of the scheduled indexes
-/// ([`schedule::dead_copies`]), each waiting at most
+/// ([`dead_copies`]), each waiting at most
 /// [`DROP_LOCK_WAIT_MS`] for a lock. A failed drop is a WARNING,
 /// retried next round, and skips its table's other copies. Call it
 /// outside a transaction; an ERROR outside a drop ends the worker,
 /// so `lock_timeout` needs no reset on that path.
 pub(crate) fn drop_dead_copies() {
-    let dead = BackgroundWorker::transaction(schedule::dead_copies);
+    let dead = BackgroundWorker::transaction(dead_copies);
     if dead.is_empty() {
         return;
     }
@@ -95,16 +98,17 @@ fn rebuild(due: &Due) -> bool {
         .err()
         .map(|caught| {
             let mut message = caught.message;
-            let drops =
-                match bookkeeping(due, || schedule::leftovers(due)) {
-                    Ok(drops) => drops,
-                    Err(e) => {
-                        message.push_str(&format!(
+            let drops = match bookkeeping(due, || {
+                leftovers::leftovers(due)
+            }) {
+                Ok(drops) => drops,
+                Err(e) => {
+                    message.push_str(&format!(
                         "; looking up its leftover copy failed: {e}"
                     ));
-                        Vec::new()
-                    }
-                };
+                    Vec::new()
+                }
+            };
             for drop in drops {
                 if let Err(e) = run_top_level(&drop, due.owner()) {
                     warning!(
@@ -123,13 +127,13 @@ fn rebuild(due: &Due) -> bool {
     // Unrecorded, a failing rebuild would never park: retry once,
     // as a failure.
     if let Err(e) =
-        bookkeeping(due, || schedule::settle(due, failure.as_deref()))
+        bookkeeping(due, || round::settle(due, failure.as_deref()))
     {
         let message = match &failure {
             Some(f) => format!("{f}; recording it failed: {e}"),
             None => format!("recording the rebuild failed: {e}"),
         };
-        if bookkeeping(due, || schedule::settle(due, Some(&message)))
+        if bookkeeping(due, || round::settle(due, Some(&message)))
             .is_err()
         {
             warning!(

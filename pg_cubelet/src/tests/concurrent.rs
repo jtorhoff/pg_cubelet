@@ -1735,7 +1735,7 @@ fn an_insert_that_warns_asks_for_a_round() {
     )
     .expect("the database oid")
     .unwrap();
-    let asked = || crate::wake::wanted(dboid);
+    let asked = || crate::worker::wake::wanted(dboid);
     let index = |table: &str| {
         format_sql(
             "CREATE INDEX %I ON %I USING cubelet (embedding \
@@ -1798,7 +1798,7 @@ fn an_insert_that_warns_asks_for_a_round() {
     dblink_exec(&conninfo, &rows("woken", 800, 800));
     assert!(asked(), "its 800th row, 200 of them analyzed");
 
-    crate::wake::take(|_| false);
+    crate::worker::wake::take(|_| false);
     dblink_exec(&conninfo, &rows("woken", 801, 801));
     assert!(!asked(), "801 rows: no warning");
     dblink_exec(

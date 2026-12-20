@@ -13,7 +13,7 @@ the diff adds or changes:
 - **Privileges.** A `#[pg_extern]` that reads or changes an index,
   table or the worker's queue must check ownership or `SELECT` itself
   when it bypasses SQL's ACLs (see `maintain/inspect.rs`,
-  `maintain/schedule.rs`). No row counts, page contents or other
+  `maintain/api.rs`). No row counts, page contents or other
   relations' names leaking to a role without `SELECT`.
 - **Acting as another role.** Reads of user tables belong inside
   our `ambuild`, which Postgres's `index_build()` runs as the table

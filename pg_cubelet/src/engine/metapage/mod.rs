@@ -783,7 +783,7 @@ pub(crate) struct FlatRows {
 
 /// A flat index's [`FlatRows`]; `None` for a clustered index. Read
 /// as [`peek`] does, so a corrupt page raises nothing: the
-/// maintenance worker asks every index (`maintain::schedule`).
+/// maintenance worker asks every index (`maintain::outgrown`).
 pub(crate) fn peek_flat_rows(index: Index) -> Option<FlatRows> {
     if index.n_blocks() == 0 {
         return None;
