@@ -1,7 +1,13 @@
 //! Index maintenance: reading an index's state ([`inspect`]) and the
-//! worker-driven schedule ([`schedule`]): a threshold-gated
-//! `REINDEX INDEX`, of scheduled indexes only (a round schedules
-//! an outgrown flat index itself).
+//! worker-driven schedule: a threshold-gated `REINDEX INDEX`, of
+//! scheduled indexes only (a round schedules an outgrown flat index
+//! itself, [`outgrown`]).
+//!
+//! The schedule is `cubelet.index_maintenance` ([`table`]), set
+//! and read through [`api`]. A round ([`round`]) reindexes in a
+//! function or picks what [`concurrent`] rebuilds. After a
+//! `REINDEX CONCURRENTLY`, [`carry`] moves the schedule to the
+//! copy, and [`leftovers`] cleans up after a failed one.
 //!
 //! ## Flat indexes
 //! A flat index scores every row, and an insert cannot rebuild it
@@ -51,22 +57,24 @@
 
 #![forbid(unsafe_code)]
 
+mod api;
 mod carry;
 mod concurrent;
 mod inspect;
-mod schedule;
+mod leftovers;
+mod outgrown;
+mod round;
+mod table;
 
 pub(crate) use self::{
+    api::{maintenance_status, schedule_maintenance},
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{drop_dead_copies, rebuild_all},
     inspect::{index_calibration, index_drift, index_format},
-    schedule::{
-        due_round, maintenance_status, run_round,
-        schedule_maintenance,
-    },
+    round::{due_round, run_round},
 };
 #[cfg(feature = "pg_test")]
-pub(crate) use self::schedule::schedule_by_worker;
+pub(crate) use self::table::schedule_by_worker;
 
 use pgrx::{PgRelation, prelude::*};
 
@@ -187,7 +195,7 @@ pub(crate) fn wake_for_outgrown(
         && !index.is_temporary()
         && growth_of(index, rows).schedules()
     {
-        crate::wake::request_round();
+        crate::worker::wake::request_round();
     }
 }
 
