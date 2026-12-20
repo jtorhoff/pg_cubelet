@@ -15,14 +15,29 @@ fn dir_page_count_matches_naive_division() {
     assert_eq!(dir_page_count(10 * per_page, 8), 10);
 }
 
+/// Pages of `usable` bytes: an 8-byte header, then entries of `dim`
+/// f32s, a list head and a list count. At 8 dimensions an entry is
+/// 40 bytes, so 128 bytes hold 3 and 127 hold 2.
 #[test]
-fn dir_page_count_within_is_dir_page_count_at_usable() {
-    for (n_lists, dim) in [(0, 8), (1000, 768), (4097, 1024)] {
+fn dir_page_count_within_counts_whole_entries_after_the_header() {
+    for (n_lists, usable, pages) in [
+        (0, 128, 1),
+        (1, 128, 1),
+        (3, 128, 1),
+        (4, 128, 2),
+        (6, 128, 2),
+        (3, 127, 2),
+        (1, 48, 1),
+        (2, 48, 2),
+    ] {
         assert_eq!(
-            dir_page_count_within(n_lists, dim, USABLE),
-            dir_page_count(n_lists, dim)
+            dir_page_count_within(n_lists, 8, usable),
+            pages,
+            "{n_lists} lists in {usable} bytes"
         );
     }
+    // 8,168 bytes: two 768-d entries a page.
+    assert_eq!(dir_page_count_within(1000, 768, USABLE), 500);
 }
 
 #[test]
