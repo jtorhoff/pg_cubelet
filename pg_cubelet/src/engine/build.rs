@@ -69,7 +69,7 @@ use super::{
     },
     stats::FilterStats,
 };
-use crate::calibration_queries::{self, Drawn};
+use super::calibration_queries::{self, Drawn};
 
 /// Rows per assign-and-encode batch.
 const ASSIGN_BATCH_ROWS: usize = 65_536;

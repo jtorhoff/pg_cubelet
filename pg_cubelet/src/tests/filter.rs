@@ -70,15 +70,17 @@ fn am_filtered_ddl_validation_errors() {
 /// text-filter test.
 #[pg_test]
 fn am_ambuild_rejects_nondeterministic_filter_collation() {
+    use crate::am::build_checks;
+
     // The accepting (deterministic) case must not raise.
-    crate::build_checks::reject_nondeterministic_filter_collation(
+    build_checks::reject_nondeterministic_filter_collation(
         true, "tenant", "public.t",
     );
 
     // The rejecting (nondeterministic) case must raise, naming
     // the column and the reason.
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        crate::build_checks::reject_nondeterministic_filter_collation(
+        build_checks::reject_nondeterministic_filter_collation(
             false, "tenant", "public.t",
         );
         Ok(())

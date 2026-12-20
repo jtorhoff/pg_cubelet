@@ -1,8 +1,6 @@
 use pgrx::prelude::*;
 
 mod am;
-mod build_checks;
-mod calibration_queries;
 mod catalog;
 mod comments;
 mod create_index;

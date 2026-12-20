@@ -5,6 +5,7 @@
 
 use std::ffi::c_void;
 
+pub(crate) mod build_checks;
 mod cost;
 
 use pgrx::{PgBox, PgMemoryContexts, prelude::*};
@@ -14,7 +15,7 @@ use crate::engine::{
     heap::IndexRow,
     metapage::{self, MetaPage},
 };
-use crate::{build_checks, errors};
+use crate::errors;
 
 // The handler takes `internal`, which pgrx cannot derive SQL for, so
 // its `CREATE FUNCTION`/`CREATE ACCESS METHOD` text is given

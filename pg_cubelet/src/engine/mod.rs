@@ -33,6 +33,8 @@
 //!   two-mode filtered scan's cardinality estimate.
 //! - [`build`]: `ambuild`'s body.
 //! - [`rebuild`]: the SQL that rebuilds an index, for HINTs.
+//! - [`calibration_queries`]: the `calibration_queries` reloption:
+//!   its table spec parsed, and the query rows drawn from it.
 //! - [`calibrate`]: the build-time sample that picks the default
 //!   probe count and rescore pool for a recall target.
 //! - [`blockscan`]: the block scan of a list page and the error-bound
@@ -58,6 +60,7 @@ pub(crate) mod buffer;
 pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod calibrate;
+pub(crate) mod calibration_queries;
 pub(crate) mod cost;
 pub(crate) mod cpu_paths;
 pub(crate) mod distance;
