@@ -724,6 +724,10 @@ fn create_index_refuses_a_bad_metric_column_or_filter_column() {
     ] {
         let error = sql_error(sql);
         assert_sql_error(&error, sqlstate, &[message]);
+        assert!(
+            error.message.starts_with("cubelet.create_index: "),
+            "{sql}: {error:?}"
+        );
         match hint {
             Some(hint) => assert_sql_hint(&error, hint),
             None => {

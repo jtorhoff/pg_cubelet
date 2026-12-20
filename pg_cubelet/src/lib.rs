@@ -12,6 +12,7 @@ mod gucs;
 mod maintain;
 mod opclass;
 mod pg;
+mod spi;
 mod top_level;
 mod vector;
 mod wake;

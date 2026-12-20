@@ -11,9 +11,9 @@ use pgrx::{
 
 use crate::catalog;
 
-/// Creates the AM-scoped `vector_{cosine,l2,ip}_ops` opclasses, the
-/// `halfvec_{cosine,l2,ip}_ops` ones where pgvector has `halfvec`
-/// (0.7.0 on: [`halfvec_type`]), plus
+/// Creates the AM-scoped opclasses of [`VECTOR_OPCLASSES`] (the
+/// `halfvec` ones where pgvector has the type, 0.7.0 on:
+/// [`halfvec_type`]), plus
 /// the DEFAULT equality opclasses for the one optional FILTER key
 /// column a composite `USING cubelet (embedding <opclass>,
 /// tenant_id)` index carries: `int2_ops`/`int4_ops`/`int8_ops` (one
@@ -73,11 +73,10 @@ fn install_opclasses() {
     if halfvec_type(&ns) {
         types.push("halfvec");
     }
-    for (ty, metric, op) in types.into_iter().flat_map(|ty| {
-        [("cosine", "<=>"), ("l2", "<->"), ("ip", "<#>")]
-            .map(|(metric, op)| (ty, metric, op))
-    }) {
-        let opclass = vector_opclass(ty, metric);
+    for oc in
+        VECTOR_OPCLASSES.iter().filter(|o| types.contains(&o.ty))
+    {
+        let (opclass, ty, op) = (oc.name, oc.ty, oc.operator);
         if opclass_exists(opclass) {
             continue;
         }
@@ -155,22 +154,93 @@ fn run_ddl(
     });
 }
 
+/// A `cubelet` operator class over a pgvector type: its name, the
+/// type, the metric and pgvector's distance operator it orders by.
+pub(crate) struct VectorOpclass {
+    pub(crate) name: &'static str,
+    pub(crate) ty: &'static str,
+    /// `cosine`, `l2` or `ip`.
+    pub(crate) metric: &'static str,
+    pub(crate) operator: &'static str,
+}
+
+/// Every one: `vector`'s, then `halfvec`'s, each cosine, l2, ip.
+pub(crate) const VECTOR_OPCLASSES: [VectorOpclass; 6] = [
+    VectorOpclass {
+        name: "vector_cosine_ops",
+        ty: "vector",
+        metric: "cosine",
+        operator: "<=>",
+    },
+    VectorOpclass {
+        name: "vector_l2_ops",
+        ty: "vector",
+        metric: "l2",
+        operator: "<->",
+    },
+    VectorOpclass {
+        name: "vector_ip_ops",
+        ty: "vector",
+        metric: "ip",
+        operator: "<#>",
+    },
+    VectorOpclass {
+        name: "halfvec_cosine_ops",
+        ty: "halfvec",
+        metric: "cosine",
+        operator: "<=>",
+    },
+    VectorOpclass {
+        name: "halfvec_l2_ops",
+        ty: "halfvec",
+        metric: "l2",
+        operator: "<->",
+    },
+    VectorOpclass {
+        name: "halfvec_ip_ops",
+        ty: "halfvec",
+        metric: "ip",
+        operator: "<#>",
+    },
+];
+
+/// The names of [`VECTOR_OPCLASSES`] over `ty`.
+pub(crate) fn opclass_names(ty: &str) -> Vec<&'static str> {
+    VECTOR_OPCLASSES
+        .iter()
+        .filter(|o| o.ty == ty)
+        .map(|o| o.name)
+        .collect()
+}
+
+/// Whether `metric` is one an operator class has.
+pub(crate) fn is_metric(metric: &str) -> bool {
+    VECTOR_OPCLASSES.iter().any(|o| o.metric == metric)
+}
+
+/// The metric of operator class `name`, if it is one of
+/// [`VECTOR_OPCLASSES`].
+pub(crate) fn metric_of(name: &str) -> Option<&'static str> {
+    VECTOR_OPCLASSES
+        .iter()
+        .find(|o| o.name == name)
+        .map(|o| o.metric)
+}
+
 /// The opclass for `metric` (`cosine`, `l2` or `ip`) on `ty`
 /// (`vector` or `halfvec`).
 pub(crate) fn vector_opclass(
     ty: &str,
     metric: &str,
 ) -> &'static str {
-    match (ty, metric) {
-        ("vector", "cosine") => "vector_cosine_ops",
-        ("vector", "l2") => "vector_l2_ops",
-        ("vector", "ip") => "vector_ip_ops",
-        ("halfvec", "cosine") => "halfvec_cosine_ops",
-        ("halfvec", "l2") => "halfvec_l2_ops",
-        ("halfvec", "ip") => "halfvec_ip_ops",
-        // internal
-        _ => error!("pg_cubelet: no opclass for {metric} on {ty}"),
-    }
+    VECTOR_OPCLASSES
+        .iter()
+        .find(|o| o.ty == ty && o.metric == metric)
+        .map(|o| o.name)
+        .unwrap_or_else(|| {
+            // internal
+            error!("pg_cubelet: no opclass for {metric} on {ty}")
+        })
 }
 
 /// Whether pgvector, installed in `ns`, has `halfvec` (0.7.0 on).
@@ -306,15 +376,7 @@ fn join_extension(names: &[&str]) {
                 )
                 .map(|row| {
                     let text = |column: &str| {
-                        row.get_by_name::<String, _>(column)
-                            .expect(
-                                "pg_cubelet: operator class \
-                                 membership column",
-                            )
-                            .expect(
-                                "pg_cubelet: operator class \
-                                 membership column is NOT NULL",
-                            )
+                        crate::spi::col::<String>(&row, column)
                     };
                     (text("kind"), text("schema"), text("name"))
                 })
@@ -411,3 +473,26 @@ extension_sql!(
     name = "pg_cubelet_am_opclasses",
     requires = [cubelet, am_handler, install_opclasses],
 );
+
+#[cfg(test)]
+mod tests {
+    use super::VECTOR_OPCLASSES;
+
+    /// Each row's name is its type and metric's, and it orders by
+    /// pgvector's operator for the metric: a typo in one row would
+    /// create a wrong opclass.
+    #[test]
+    fn each_vector_opclass_is_named_and_ordered_by_its_metric() {
+        for o in &VECTOR_OPCLASSES {
+            assert_eq!(o.name, format!("{}_{}_ops", o.ty, o.metric));
+            let operator = match o.metric {
+                "cosine" => "<=>",
+                "l2" => "<->",
+                "ip" => "<#>",
+                other => panic!("no metric {other}"),
+            };
+            assert_eq!(o.operator, operator, "{}", o.name);
+        }
+        assert_eq!(VECTOR_OPCLASSES.len(), 6);
+    }
+}

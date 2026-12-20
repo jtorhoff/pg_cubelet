@@ -341,6 +341,10 @@ fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
             "42804",
             &["has type ambuild_vec, not vector"],
         );
+        assert!(
+            error.message.starts_with("pg_cubelet: "),
+            "{error:?}"
+        );
         assert_sql_hint(&error, "vector(n)");
         assert!(
             !error

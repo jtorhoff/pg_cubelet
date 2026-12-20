@@ -116,13 +116,11 @@ pub(crate) fn check(
             "index a vector(n) or halfvec(n) column, or ALTER \
              TABLE ... ALTER COLUMN ... TYPE vector(n) first"
         };
-        SqlError::new(
-            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-            format!(
-                "pg_cubelet: column \"{}\" of {display} has type \
-                 {}, not vector or halfvec",
-                column.name, column.type_name
-            ),
+        not_a_vector(
+            "pg_cubelet",
+            &column.name,
+            &display,
+            &column.type_name,
         )
         .hint(hint)
         .raise();
@@ -197,22 +195,53 @@ pub(crate) fn component_bytes(type_name: &str) -> Option<usize> {
 /// (`catalog::index_first_opclass_name`). Postgres has matched the
 /// opclass's type to the column's.
 fn metric_for_opclass(opclass: &str) -> Metric {
-    let metric = match opclass {
-        "vector_cosine_ops" | "halfvec_cosine_ops" => "cosine",
-        "vector_l2_ops" | "halfvec_l2_ops" => "l2",
-        "vector_ip_ops" | "halfvec_ip_ops" => "ip",
-        other => errors::unsupported(format!(
-            "pg_cubelet: operator class '{other}' is not supported \
+    let Some(metric) = crate::opclass::metric_of(opclass) else {
+        errors::unsupported(format!(
+            "pg_cubelet: operator class '{opclass}' is not supported \
              by the pg_cubelet access method"
         ))
         .hint(
             "use vector_cosine_ops, vector_l2_ops or vector_ip_ops \
              (halfvec_..._ops on a halfvec column)",
         )
-        .raise(),
+        .raise()
     };
 
     Metric::from_opclass_metric(metric)
+}
+
+/// 42804 for column `column` of `display`, whose type `ty` is
+/// neither `vector` nor `halfvec`; `prefix` opens the message
+/// (`pg_cubelet`, or the function that refused it). The caller adds
+/// the hint.
+pub(crate) fn not_a_vector(
+    prefix: &str,
+    column: &str,
+    display: &str,
+    ty: &str,
+) -> SqlError {
+    errors::wrong_type(format!(
+        "{prefix}: column \"{column}\" of {display} has type \
+         {ty}, not vector or halfvec"
+    ))
+}
+
+/// 42804 for filter column `column` of `display`, of a type `ty` no
+/// scan pushes down; `prefix` as [`not_a_vector`]'s.
+pub(crate) fn bad_filter_type(
+    prefix: &str,
+    column: &str,
+    display: &str,
+    ty: &str,
+) -> SqlError {
+    errors::wrong_type(format!(
+        "{prefix}: filter column \"{column}\" of {display} has type \
+         {ty}"
+    ))
+    .hint(
+        "a pg_cubelet filter column must be smallint, integer, \
+         bigint, text, or varchar",
+    )
 }
 
 /// Rejects a text/varchar filter column with a nondeterministic
@@ -268,17 +297,11 @@ fn validate_filter_column(
             error!("pg_cubelet: filter column not found on {display}")
         });
     let Some(kind) = FilterKind::from_typname(&fcol.type_name) else {
-        SqlError::new(
-            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-            format!(
-                "pg_cubelet: filter column \"{}\" of {display} has \
-                 type {}",
-                fcol.name, fcol.type_name
-            ),
-        )
-        .hint(
-            "a pg_cubelet filter column must be smallint, integer, \
-             bigint, text, or varchar",
+        bad_filter_type(
+            "pg_cubelet",
+            &fcol.name,
+            display,
+            &fcol.type_name,
         )
         .raise()
     };
@@ -353,24 +376,19 @@ fn notice_if_plain_storage_would_help(
     };
     let table = spi::quote_qualified_identifier(schema, table);
     let column = spi::quote_identifier(column);
-    pg_sys::panic::ErrorReport::new(
-        PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
-        format!(
-            "pg_cubelet: {table}.{column} is stored out of line \
-             (STORAGE {storage}), so every rescored row costs a \
-             TOAST fetch; keep the {}-byte vector inline with: \
-             ALTER TABLE {table} ALTER COLUMN {column} SET STORAGE \
-             PLAIN",
-            bytes
-        ),
-        pgrx::function_name!(),
-    )
-    .set_detail(
+    errors::Notice::new(format!(
+        "pg_cubelet: {table}.{column} is stored out of line (STORAGE \
+         {storage}), so every rescored row costs a TOAST fetch; keep \
+         the {}-byte vector inline with: ALTER TABLE {table} ALTER \
+         COLUMN {column} SET STORAGE PLAIN",
+        bytes
+    ))
+    .detail(
         "measured on an r6id.4xlarge at 1M x 768d: about 0.65 ms \
          less per 200-row rescore (2.96 to 2.29 ms per query at 20 \
          lists)",
     )
-    .set_hint(format!(
+    .hint(format!(
         "existing rows move inline when the table is rewritten: \
          VACUUM FULL {table}. A row must fit one 8 KB page: about \
          {} dimensions at most, fewer next to other wide columns.",
@@ -380,7 +398,7 @@ fn notice_if_plain_storage_would_help(
             "2,000"
         }
     ))
-    .report(PgLogLevel::NOTICE);
+    .notice();
 }
 
 #[cfg(test)]

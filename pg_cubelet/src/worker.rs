@@ -353,17 +353,7 @@ fn scan_all_databases() -> Vec<pg_sys::Oid> {
                 &[],
             )
             .expect("pg_cubelet: launcher pg_database scan failed")
-            .map(|row| {
-                row.get_by_name::<pg_sys::Oid, _>("oid")
-                    .expect(
-                        "pg_cubelet: launcher pg_database scan row \
-                         failed",
-                    )
-                    .expect(
-                        "pg_cubelet: pg_database.oid unexpectedly \
-                         NULL",
-                    )
-            })
+            .map(|row| crate::spi::col::<pg_sys::Oid>(&row, "oid"))
             .collect()
     })
 }
@@ -386,17 +376,7 @@ fn explicit_databases(names: &[String]) -> Vec<pg_sys::Oid> {
                 "pg_cubelet: launcher explicit database lookup \
                  failed",
             )
-            .map(|row| {
-                row.get_by_name::<pg_sys::Oid, _>("oid")
-                    .expect(
-                        "pg_cubelet: launcher explicit database \
-                         lookup row failed",
-                    )
-                    .expect(
-                        "pg_cubelet: pg_database.oid unexpectedly \
-                         NULL",
-                    )
-            })
+            .map(|row| crate::spi::col::<pg_sys::Oid>(&row, "oid"))
             .collect()
     })
 }

@@ -84,21 +84,17 @@ impl Problem {
     /// At a rebuild: a WARNING, and the build calibrates on table
     /// rows.
     pub(crate) fn fallback(self) -> Draw {
-        pg_sys::panic::ErrorReport::new(
-            PgSqlErrorCode::ERRCODE_WARNING,
-            format!(
-                "pg_cubelet: calibration_queries: {}; calibrating on \
-                 table rows instead",
-                self.message
-            ),
-            pgrx::function_name!(),
-        )
-        .set_hint(
+        crate::errors::Notice::new(format!(
+            "pg_cubelet: calibration_queries: {}; calibrating on \
+             table rows instead",
+            self.message
+        ))
+        .hint(
             "ALTER INDEX ... RESET (calibration_queries) stops this; \
              fix or restore the table and REINDEX to calibrate on it \
              again.",
         )
-        .report(PgLogLevel::WARNING);
+        .warning();
 
         Draw::Fallback
     }
@@ -804,25 +800,10 @@ fn columns_of(
             )
             .expect("pg_cubelet: column catalog query failed")
             .map(|row| Column {
-                name: row
-                    .get_by_name::<String, _>("name")
-                    .expect("pg_cubelet: column name read failed")
-                    .expect("pg_cubelet: attname is never NULL"),
-                type_name: row
-                    .get_by_name::<String, _>("type_name")
-                    .expect("pg_cubelet: type name read failed")
-                    .expect("pg_cubelet: format_type is never NULL"),
-                typmod: row
-                    .get_by_name::<i32, _>("typmod")
-                    .expect("pg_cubelet: typmod read failed")
-                    .expect("pg_cubelet: atttypmod is never NULL"),
-                is_vector: row
-                    .get_by_name::<bool, _>("is_vector")
-                    .expect("pg_cubelet: type match read failed")
-                    .expect(
-                        "pg_cubelet: the type comparison is never \
-                         NULL",
-                    ),
+                name: crate::spi::col(&row, "name"),
+                type_name: crate::spi::col(&row, "type_name"),
+                typmod: crate::spi::col(&row, "typmod"),
+                is_vector: crate::spi::col(&row, "is_vector"),
             })
             .collect()
     })

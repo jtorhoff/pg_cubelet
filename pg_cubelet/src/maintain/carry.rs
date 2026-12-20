@@ -84,22 +84,18 @@ pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
     let twins = match found {
         Ok(twins) => twins,
         Err(caught) => {
-            pg_sys::panic::ErrorReport::new(
-                PgSqlErrorCode::ERRCODE_WARNING,
-                format!(
-                    "pg_cubelet: the copied index's maintenance \
-                     schedule will not move: {}",
-                    caught.message
-                ),
-                pgrx::function_name!(),
-            )
-            .set_hint(
+            crate::errors::Notice::new(format!(
+                "pg_cubelet: the copied index's maintenance schedule \
+                 will not move: {}",
+                caught.message
+            ))
+            .hint(
                 "if the index was scheduled, run \
                  cubelet.schedule_maintenance(idx) on it again after \
                  the REINDEX; cubelet.maintenance_status() lists the \
                  schedules",
             )
-            .report(PgLogLevel::WARNING);
+            .warning();
 
             return;
         }
