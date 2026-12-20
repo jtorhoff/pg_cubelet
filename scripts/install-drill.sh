@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # pg_cubelet fresh-install drill: a fresh `CREATE EXTENSION pg_cubelet` at the current
-# crate version. In-place upgrades (from 0.14.0 on) are gated by upgrade-drill.sh.
+# crate version. In-place upgrades (from 0.1.0 on) are gated by upgrade-drill.sh.
 #
 # Against the shared pgrx pg19 instance this proves, end to end:
 #   1. `cargo pgrx install` writes the base-install script as

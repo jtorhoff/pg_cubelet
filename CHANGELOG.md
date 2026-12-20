@@ -5,6 +5,9 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **The planner prices the centroid directory as it is laid out.** It counted 4 bytes a list too few
+  and no page header, so 1,000 lists of 768 dimensions priced 377 directory pages, not the 500 an index
+  has; a plan of many lists of wide vectors costs a little more. No reindex.
 - **An insert finds its list faster.** It ranks the centroids by a dot product each, four at a time, and
   takes the exact distance only of those too close to tell (usually one), and it keeps the index's
   rotation for the backend instead of drawing it for every row. The list a row goes to is the same.

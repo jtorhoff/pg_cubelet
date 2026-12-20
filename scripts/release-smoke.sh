@@ -85,8 +85,8 @@ for script in "$REPO_ROOT"/pg_cubelet/sql/pg_cubelet--*--*.sql; do
     find_one "${script##*/}" -name "${script##*/}" >/dev/null
     upgrade_scripts=$((upgrade_scripts + 1))
 done
-# 0.14.0 is the first release that upgrades in place: nothing upgrades into it.
-[ "$ext_version" = 0.14.0 ] || [ -n "$(find "$STAGE" -type f -name "pg_cubelet--*--$ext_version.sql")" ] \
+# 0.1.0 is the first release: nothing upgrades into it.
+[ "$ext_version" = 0.1.0 ] || [ -n "$(find "$STAGE" -type f -name "pg_cubelet--*--$ext_version.sql")" ] \
     || fail "tarball carries no upgrade script into $ext_version (pg_cubelet/sql/pg_cubelet--<prev>--$ext_version.sql)"
 echo "PASS: tarball carries $(basename "$lib"), pg_cubelet.control, pg_cubelet--$ext_version.sql and $upgrade_scripts upgrade scripts" >&2
 

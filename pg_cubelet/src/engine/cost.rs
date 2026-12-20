@@ -5,7 +5,8 @@
 //! Shaped on the measured cost structure (the code pass cheap, the
 //! heap rescore dominant):
 //! - Directory and probed list pages: `seq_page_cost` each, sized
-//!   with `pages`'s layout math over the lists the scan probes.
+//!   with `pages`'s layout math: every list's directory entry, the
+//!   list pages of the lists the scan probes.
 //! - Code pass: `probed_tuples * cpu_operator_cost *`
 //!   [`CODE_OP_FACTOR`].
 //! - Exact rescore: `pool` random heap fetches (the index's pool; the
@@ -37,7 +38,7 @@
 
 use super::{
     metapage::MetaPage,
-    pages::Geometry,
+    pages::{self, Geometry},
     scan::{PlannedFilter, ScanMode},
 };
 
@@ -214,11 +215,12 @@ fn clustered(
     let probe_frac = (inputs.nprobe as f64 / n_lists).clamp(0.0, 1.0);
     let probed_tuples = inputs.rows * probe_frac;
 
-    // Directory: one entry per list = dim*4 centroid bytes + 4-byte
-    // head.
-    let dir_entry_bytes = (inputs.dim as f64) * 4.0 + 4.0;
-    let dir_pages =
-        (n_lists * dir_entry_bytes / inputs.usable_page_bytes).ceil();
+    // The directory's pages as the build lays them out.
+    let dir_pages = pages::dir_page_count_within(
+        inputs.n_lists as usize,
+        inputs.dim as usize,
+        inputs.usable_page_bytes as usize,
+    ) as f64;
 
     let probed_list_pages =
         (probed_tuples / records_per_page(inputs)).ceil();
@@ -851,16 +853,26 @@ mod tests {
                     "{dim}d, filter {has_filter}"
                 );
 
-                // The probed pages the estimate reports are the
-                // layout's, too.
+                // The directory and probed pages the estimate
+                // reports are the layout's, too: an 8-byte page
+                // header, then entries of `dim` f32s, a list head
+                // and a list count, two a page at 768 dimensions
+                // and one at 1024.
                 let (_, _, pages) =
                     estimate(&inputs, &default_costs());
                 let probed = inputs.rows * f64::from(inputs.nprobe)
                     / f64::from(inputs.n_lists);
-                let dir = (f64::from(inputs.n_lists)
-                    * (f64::from(dim) * 4.0 + 4.0)
-                    / inputs.usable_page_bytes)
-                    .ceil();
+                let per_dir_page = (8168 - 8) / (dim * 4 + 8);
+                assert_eq!(
+                    per_dir_page,
+                    if dim == 768 {
+                        2
+                    } else {
+                        1
+                    }
+                );
+                let dir =
+                    f64::from(inputs.n_lists.div_ceil(per_dir_page));
                 assert_eq!(
                     pages,
                     dir + (probed / layout as f64).ceil(),
