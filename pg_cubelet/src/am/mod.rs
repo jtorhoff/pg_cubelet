@@ -164,8 +164,8 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
         // dimension, heap attnum, filter column) as an empty
         // flat index.
         let idx = Index::from_raw(index);
-        // Refuses a page of another format: `..meta` below must not
-        // stamp it current.
+        // Refuses a page this build does not read; `..meta` below
+        // keeps the format it read.
         let meta = metapage::read(idx);
         metapage::write_init_fork_direct(
             idx,
