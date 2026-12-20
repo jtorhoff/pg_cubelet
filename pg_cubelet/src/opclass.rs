@@ -73,11 +73,10 @@ fn install_opclasses() {
     if halfvec_type(&ns) {
         types.push("halfvec");
     }
-    for (ty, metric, op) in types.into_iter().flat_map(|ty| {
-        [("cosine", "<=>"), ("l2", "<->"), ("ip", "<#>")]
-            .map(|(metric, op)| (ty, metric, op))
-    }) {
-        let opclass = vector_opclass(ty, metric);
+    for oc in
+        VECTOR_OPCLASSES.iter().filter(|o| types.contains(&o.ty))
+    {
+        let (opclass, ty, op) = (oc.name, oc.ty, oc.operator);
         if opclass_exists(opclass) {
             continue;
         }
@@ -155,22 +154,82 @@ fn run_ddl(
     });
 }
 
+/// A `cubelet` operator class over a pgvector type: its name, the
+/// type, the metric and pgvector's distance operator it orders by.
+pub(crate) struct VectorOpclass {
+    pub(crate) name: &'static str,
+    pub(crate) ty: &'static str,
+    /// `cosine`, `l2` or `ip`.
+    pub(crate) metric: &'static str,
+    pub(crate) operator: &'static str,
+}
+
+const fn vector_opclass_of(
+    name: &'static str,
+    ty: &'static str,
+    metric: &'static str,
+    operator: &'static str,
+) -> VectorOpclass {
+    VectorOpclass {
+        name,
+        ty,
+        metric,
+        operator,
+    }
+}
+
+/// Every one: `vector`'s, then `halfvec`'s, each cosine, l2, ip.
+pub(crate) const VECTOR_OPCLASSES: [VectorOpclass; 6] = [
+    vector_opclass_of("vector_cosine_ops", "vector", "cosine", "<=>"),
+    vector_opclass_of("vector_l2_ops", "vector", "l2", "<->"),
+    vector_opclass_of("vector_ip_ops", "vector", "ip", "<#>"),
+    vector_opclass_of(
+        "halfvec_cosine_ops",
+        "halfvec",
+        "cosine",
+        "<=>",
+    ),
+    vector_opclass_of("halfvec_l2_ops", "halfvec", "l2", "<->"),
+    vector_opclass_of("halfvec_ip_ops", "halfvec", "ip", "<#>"),
+];
+
+/// The names of [`VECTOR_OPCLASSES`] over `ty`.
+pub(crate) fn opclass_names(ty: &str) -> Vec<&'static str> {
+    VECTOR_OPCLASSES
+        .iter()
+        .filter(|o| o.ty == ty)
+        .map(|o| o.name)
+        .collect()
+}
+
+/// Whether `metric` is one an operator class has.
+pub(crate) fn is_metric(metric: &str) -> bool {
+    VECTOR_OPCLASSES.iter().any(|o| o.metric == metric)
+}
+
+/// The metric of operator class `name`, if it is one of
+/// [`VECTOR_OPCLASSES`].
+pub(crate) fn metric_of(name: &str) -> Option<&'static str> {
+    VECTOR_OPCLASSES
+        .iter()
+        .find(|o| o.name == name)
+        .map(|o| o.metric)
+}
+
 /// The opclass for `metric` (`cosine`, `l2` or `ip`) on `ty`
 /// (`vector` or `halfvec`).
 pub(crate) fn vector_opclass(
     ty: &str,
     metric: &str,
 ) -> &'static str {
-    match (ty, metric) {
-        ("vector", "cosine") => "vector_cosine_ops",
-        ("vector", "l2") => "vector_l2_ops",
-        ("vector", "ip") => "vector_ip_ops",
-        ("halfvec", "cosine") => "halfvec_cosine_ops",
-        ("halfvec", "l2") => "halfvec_l2_ops",
-        ("halfvec", "ip") => "halfvec_ip_ops",
-        // internal
-        _ => error!("pg_cubelet: no opclass for {metric} on {ty}"),
-    }
+    VECTOR_OPCLASSES
+        .iter()
+        .find(|o| o.ty == ty && o.metric == metric)
+        .map(|o| o.name)
+        .unwrap_or_else(|| {
+            // internal
+            error!("pg_cubelet: no opclass for {metric} on {ty}")
+        })
 }
 
 /// Whether pgvector, installed in `ns`, has `halfvec` (0.7.0 on).

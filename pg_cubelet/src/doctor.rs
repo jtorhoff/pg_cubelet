@@ -9,6 +9,7 @@ use pgrx::{pg_sys, spi::Spi};
 use crate::{
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
     engine::{features::Feature, metapage},
+    opclass::opclass_names,
     maintain::{FlatGrowth, flat_growth},
     worker,
 };
@@ -560,19 +561,14 @@ fn pgvector_check(version: Option<String>) -> DoctorRow {
     }
 }
 
-const VECTOR_OPCLASSES: [&str; 3] =
-    ["vector_cosine_ops", "vector_l2_ops", "vector_ip_ops"];
-const HALFVEC_OPCLASSES: [&str; 3] =
-    ["halfvec_cosine_ops", "halfvec_l2_ops", "halfvec_ip_ops"];
-
 /// The `vector` opclasses, and the `halfvec` ones where pgvector has
 /// the type.
 fn expected_opclasses() -> Vec<&'static str> {
-    let mut expected = VECTOR_OPCLASSES.to_vec();
+    let mut expected = opclass_names("vector");
     if crate::catalog::pgvector_namespace()
         .is_ok_and(|ns| crate::opclass::halfvec_type(&ns))
     {
-        expected.extend(HALFVEC_OPCLASSES);
+        expected.extend(opclass_names("halfvec"));
     }
 
     expected
@@ -628,7 +624,7 @@ fn opclass_check(
     // the opclasses were made.
     if missing
         .iter()
-        .all(|m| HALFVEC_OPCLASSES.contains(&m.as_str()))
+        .all(|m| opclass_names("halfvec").contains(&m.as_str()))
     {
         return warn(
             "operator_classes",
@@ -1753,7 +1749,8 @@ mod tests {
 
     #[test]
     fn missing_opclasses_fail_with_the_remedy_for_the_cause() {
-        let all = [VECTOR_OPCLASSES, HALFVEC_OPCLASSES].concat();
+        let all = [opclass_names("vector"), opclass_names("halfvec")]
+            .concat();
         assert_eq!(
             status_of(&opclass_check(true, &all, vec![])),
             "ok"
@@ -1775,7 +1772,10 @@ mod tests {
         let without_halfvec = opclass_check(
             true,
             &all,
-            HALFVEC_OPCLASSES.map(String::from).to_vec(),
+            opclass_names("halfvec")
+                .into_iter()
+                .map(String::from)
+                .collect(),
         );
         assert_eq!(status_of(&without_halfvec), "warn");
         assert!(

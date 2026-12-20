@@ -17,16 +17,15 @@ fn opclass_for_metric(
     metric: &str,
     ty: &str,
 ) -> &'static str {
-    match metric {
-        "cosine" | "l2" | "ip" => {
-            crate::opclass::vector_opclass(ty, metric)
-        }
-        other => invalid(format!(
-            "cubelet.create_index: metric '{other}' is not supported"
+    if !crate::opclass::is_metric(metric) {
+        invalid(format!(
+            "cubelet.create_index: metric '{metric}' is not supported"
         ))
         .hint("pass metric => 'cosine', 'l2', or 'ip'")
-        .raise(),
+        .raise();
     }
+
+    crate::opclass::vector_opclass(ty, metric)
 }
 
 /// `filter_column`: an equality operator class has to exist for its

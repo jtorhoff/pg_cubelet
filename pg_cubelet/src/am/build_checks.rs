@@ -197,19 +197,16 @@ pub(crate) fn component_bytes(type_name: &str) -> Option<usize> {
 /// (`catalog::index_first_opclass_name`). Postgres has matched the
 /// opclass's type to the column's.
 fn metric_for_opclass(opclass: &str) -> Metric {
-    let metric = match opclass {
-        "vector_cosine_ops" | "halfvec_cosine_ops" => "cosine",
-        "vector_l2_ops" | "halfvec_l2_ops" => "l2",
-        "vector_ip_ops" | "halfvec_ip_ops" => "ip",
-        other => errors::unsupported(format!(
-            "pg_cubelet: operator class '{other}' is not supported \
+    let Some(metric) = crate::opclass::metric_of(opclass) else {
+        errors::unsupported(format!(
+            "pg_cubelet: operator class '{opclass}' is not supported \
              by the pg_cubelet access method"
         ))
         .hint(
             "use vector_cosine_ops, vector_l2_ops or vector_ip_ops \
              (halfvec_..._ops on a halfvec column)",
         )
-        .raise(),
+        .raise()
     };
 
     Metric::from_opclass_metric(metric)
