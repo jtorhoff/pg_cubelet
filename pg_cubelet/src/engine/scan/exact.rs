@@ -6,7 +6,7 @@ use pgrx::prelude::*;
 use crate::engine::{
     blockscan::nan_last,
     buffer::Index,
-    chain::{self, Chain, Walker},
+    chain::{Chain, Walker},
     heap::{Heap, tid_of},
     metapage::{INVALID_BLOCK, MetaPage},
     metric::key_to_distance,
@@ -78,7 +78,7 @@ pub(super) fn mode_l_scan(
     record_lists_probed(
         heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
     );
-    let geometry = chain::geometry(index, meta);
+    let geometry = walker.geometry(meta);
     let matches = matching_tids(&walker, &geometry, pred, &heads);
 
     rescore_and_sort(heap, meta, query, matches.into_iter())

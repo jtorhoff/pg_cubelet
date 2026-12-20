@@ -10,7 +10,7 @@ use crate::engine::{
         nan_last,
     },
     buffer::Index,
-    chain::{self, Chain, Walker},
+    chain::{Chain, Walker},
     cpu_paths::kernel_for_scan,
     heap::{Heap, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage},
@@ -75,8 +75,9 @@ fn scan_list(
 ) {
     // Worked out once per list: every page of an index has the same
     // geometry.
-    let geometry = chain::geometry(index, meta);
-    Walker::new(index).list_pages(
+    let walker = Walker::new(index);
+    let geometry = walker.geometry(meta);
+    walker.list_pages(
         head_block,
         &geometry,
         Chain::List,

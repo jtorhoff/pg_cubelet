@@ -23,9 +23,11 @@ use super::{
 /// Which chain a walk follows, as its errors name it.
 #[derive(Clone, Copy)]
 pub(crate) enum Chain {
-    /// A list's pages.
+    /// A list's pages, for a walk that does not know the list's
+    /// number.
     List,
-    /// The pages of list number `.0`.
+    /// The pages of list number `.0`, for one that does
+    /// (`_debug_list_pages`).
     NumberedList(usize),
     /// The centroid directory's pages.
     Directory,
@@ -44,7 +46,8 @@ impl fmt::Display for Chain {
     }
 }
 
-/// The walks of one index, its hop ceiling read once.
+/// The walks of one index. The hop ceiling is its block count when
+/// the walker is made: a walker kept across a long sweep keeps it.
 pub(crate) struct Walker<'rel> {
     index: Index<'rel>,
     max_hops: u64,
@@ -71,8 +74,25 @@ impl<'rel> Walker<'rel> {
         }
     }
 
+    /// The geometry of `meta`'s list pages, checked once for a walk.
+    /// A width the metapage's validation let through cannot fail it.
+    pub(crate) fn geometry(
+        &self,
+        meta: &MetaPage,
+    ) -> Geometry {
+        match Geometry::checked(meta.code_bytes(), meta.has_filter())
+        {
+            Ok(geometry) => geometry,
+            Err(problem) => corrupt!(
+                self.index,
+                "pg_cubelet: corrupt metapage — {problem}"
+            ),
+        }
+    }
+
     /// Visits each page of the list chain from `head` in order,
-    /// share-locked and parsed with `geometry` ([`geometry`]).
+    /// share-locked and parsed with `geometry`
+    /// ([`geometry`](Self::geometry)).
     pub(crate) fn list_pages(
         &self,
         head: pg_sys::BlockNumber,
@@ -165,6 +185,7 @@ impl<'rel> Walker<'rel> {
 }
 
 /// The guard of one walk: [`step`](Self::step) before each page.
+#[must_use = "a walk must `step` its guard before each page"]
 pub(crate) struct Hops<'rel> {
     index: Index<'rel>,
     chain: Chain,
@@ -174,7 +195,7 @@ pub(crate) struct Hops<'rel> {
 
 impl Hops<'_> {
     /// Before reading the next page: raises on a cancel, or once the
-    /// walk has taken more hops than the relation has blocks.
+    /// walk has taken more hops than [`metapage::max_chain_hops`].
     pub(crate) fn step(&mut self) {
         pgrx::check_for_interrupts();
         self.taken += 1;
@@ -186,20 +207,5 @@ impl Hops<'_> {
                 self.chain
             );
         }
-    }
-}
-
-/// The geometry of `meta`'s list pages, checked once for a walk. A
-/// width the metapage's validation let through cannot fail it.
-pub(crate) fn geometry(
-    index: Index,
-    meta: &MetaPage,
-) -> Geometry {
-    match Geometry::checked(meta.code_bytes(), meta.has_filter()) {
-        Ok(geometry) => geometry,
-        Err(problem) => corrupt!(
-            index,
-            "pg_cubelet: corrupt metapage — {problem}"
-        ),
     }
 }

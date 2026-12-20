@@ -32,7 +32,7 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::{self, Image, Index, Lock},
-    chain::{self, Chain, Walker},
+    chain::{Chain, Walker},
     heap::tid_of,
     metapage::{INVALID_BLOCK, MetaPage},
     pages::{Geometry, ListBody, ListPage},
@@ -66,7 +66,7 @@ pub(crate) fn bulk_delete(
     }
 
     let walker = Walker::new(index);
-    let geometry = chain::geometry(index, meta);
+    let geometry = walker.geometry(meta);
 
     let mut live = 0u64;
     let mut dead = 0u64;
@@ -183,7 +183,7 @@ pub(crate) fn debug_list_pages(
         return out;
     }
     let walker = Walker::new(index);
-    let geometry = chain::geometry(index, meta);
+    let geometry = walker.geometry(meta);
     for (list_idx, head) in
         walker.list_heads(meta).into_iter().enumerate()
     {
