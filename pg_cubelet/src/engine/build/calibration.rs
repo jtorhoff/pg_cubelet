@@ -1,6 +1,7 @@
 //! Whether the build calibrates, on which queries, and the
 //! `calibrate` phase on the written lists.
 
+// `pg_test`-only: the torn-page hook below reads it.
 #[cfg(feature = "pg_test")]
 use std::cell::Cell;
 
@@ -28,7 +29,7 @@ use super::{
 use super::hooks::TEST_PAGE_ENTRIES;
 
 /// The lists as the build wrote them: each one's pages are
-/// consecutive from its head ([`write_lists`]).
+/// consecutive from its head (`write::write_lists`).
 struct WrittenLists<'a> {
     index: Index<'a>,
     heads: &'a [u32],
@@ -91,6 +92,8 @@ impl calibrate::ListPages for WrittenLists<'_> {
 /// still find the index flat. Says when `calibration_queries` goes
 /// unused. Draws its sample before k-means, so a table of queries
 /// that cannot be used fails a CREATE INDEX early.
+///
+/// [`train`]: super::train::train
 pub(super) fn plan_calibration(
     ctx: &BuildCtx,
     counted: &Counted,

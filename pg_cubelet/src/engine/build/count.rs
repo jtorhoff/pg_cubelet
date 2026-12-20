@@ -42,6 +42,8 @@ const MAX_DRAW: u32 = 4 * COUNT_BLOCKS;
 /// widen no count: they are of the rows seen, however few (a
 /// `STORAGE PLAIN` column's rows a block are), and the build says
 /// so ([`report_short_count`]).
+///
+/// [`report_short_count`]: super::report::report_short_count
 fn next_draw(
     n: u32,
     blocks: u32,

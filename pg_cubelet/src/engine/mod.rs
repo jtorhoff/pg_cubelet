@@ -33,7 +33,7 @@
 //!   and list pages (used by `build`, `scan`, and `vacuum`).
 //! - [`stats`]: the per-index filter-value sketch feeding the
 //!   two-mode filtered scan's cardinality estimate.
-//! - [`build`]: `ambuild`'s body.
+//! - [`build`]: `ambuild`'s body, a module per phase.
 //! - [`rebuild`]: the SQL that rebuilds an index, for HINTs.
 //! - [`calibration_queries`]: the `calibration_queries` reloption:
 //!   its table spec parsed, and the query rows drawn from it.

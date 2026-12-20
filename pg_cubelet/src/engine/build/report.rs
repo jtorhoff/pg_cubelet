@@ -145,6 +145,8 @@ pub(super) fn retry_hint(index: Index) -> String {
 /// it draws `full` rows of the `planned` ([`most_sample`]), or a
 /// least batch ([`kmeans::MIN_ROWS_PER_LIST`]) of `batch` bytes
 /// is over the `available`.
+///
+/// [`most_sample`]: super::memory::most_sample
 pub(super) fn report_short_memory(
     ctx: &BuildCtx,
     (full, planned): (usize, usize),

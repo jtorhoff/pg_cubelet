@@ -1,6 +1,7 @@
 //! The `sample` and `kmeans` phases: the k-means sample drawn by
 //! place among the live rows, then trained a batch at a time.
 
+// `pg_test`-only: the own-sample hook below reads it.
 #[cfg(feature = "pg_test")]
 use std::cell::Cell;
 

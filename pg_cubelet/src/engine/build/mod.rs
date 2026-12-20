@@ -45,6 +45,11 @@
 //! [`memory`] divides the setting, [`report`] holds what the build
 //! tells the user, [`phases`] the phase log and [`hooks`] the
 //! tests' levers.
+//!
+//! [`metapage::write`]: super::metapage::write
+//! [`kmeans::MIN_ROWS_PER_LIST`]: super::kmeans::MIN_ROWS_PER_LIST
+//! [`batch_memory`]: memory::batch_memory
+//! [`SampleRows`]: super::sorter::SampleRows
 
 use pgrx::prelude::*;
 

@@ -342,7 +342,7 @@ class System:
 
     def pg_cubelet_native_is_flat(self, n_rows: int) -> bool:
         """Whether a pg_cubelet_native build of `n_rows` rows is the small-N
-        exact bootstrap: `engine/build.rs`'s rule (no rows, or fewer than
+        exact bootstrap: `engine/build/`'s rule (no rows, or fewer than
         `small_n_threshold`, default `DEFAULT_SMALL_N_THRESHOLD` = 1000)."""
         return n_rows == 0 or n_rows < self.build_params.get("small_n_threshold", 1_000)
 
@@ -357,7 +357,7 @@ class System:
         per-measured-query check) instead of a silently-blended result.
 
         `is_flat` (the metapage's small-N exact bootstrap flag, set by
-        `engine/build.rs`; `engine/scan` reports it as the "flat" path)
+        `engine/build/`; `engine/scan` reports it as the "flat" path)
         beats every other rule. An unfiltered query against a NON-flat
         index -- filtered-built or not, since a query without this index's
         filter equality qual supplies no scankey at all -- is always mode H.

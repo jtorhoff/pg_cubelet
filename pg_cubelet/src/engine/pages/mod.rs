@@ -1,5 +1,5 @@
 //! On-disk layout of the engine's page kinds, shared by the writer
-//! (`build.rs`), the rewriters (`insert.rs`, `vacuum.rs`) and the
+//! (`build/`), the rewriters (`insert.rs`, `vacuum.rs`) and the
 //! reader (`scan`) so they cannot disagree about offsets. Pages are
 //! fixed-layout byte regions at `PageGetContents` (no line pointers),
 //! sized from `metapage::usable_page_bytes()`.
