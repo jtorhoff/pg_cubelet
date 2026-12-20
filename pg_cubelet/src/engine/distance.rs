@@ -206,6 +206,11 @@ pub(crate) fn dot_tile(
     }
 }
 
+/// Whether this build has a SIMD [`dot_tile`] for this CPU family
+/// (the CPU may still lack its features).
+pub(crate) const TILE_CPU_BUILT: bool =
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
 /// The x86_64 features [`tile_fma`] checks, which
 /// `cubelet.doctor()` names.
 pub(crate) const TILE_NEEDS: &[Feature] =
@@ -468,6 +473,10 @@ mod tile_avx2 {
         }
     }
 }
+
+/// Whether this build has SIMD distance paths for this CPU family
+/// (the CPU may still lack their features).
+pub(crate) const DISTANCE_CPU_BUILT: bool = Kernel::ALL.len() > 1;
 
 impl Kernel {
     /// Narrowest path first.

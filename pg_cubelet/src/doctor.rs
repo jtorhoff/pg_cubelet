@@ -223,15 +223,11 @@ impl CpuPaths {
         let needs = Needs::read();
         let scan = kernel::detect();
         let best = Kernel::best();
-        let simd = cfg!(any(
-            target_arch = "x86_64",
-            target_arch = "aarch64"
-        ));
         let paths = vec![
             CpuPath {
                 what: "scan",
                 runs: Runs::of(
-                    kernel::SIMD_BUILT,
+                    kernel::SCAN_CPU_BUILT,
                     (scan != kernel::Isa::Scalar)
                         .then(|| scan.name()),
                 ),
@@ -244,7 +240,7 @@ impl CpuPaths {
             CpuPath {
                 what: "distance",
                 runs: Runs::of(
-                    Kernel::ALL.len() > 1,
+                    distance::DISTANCE_CPU_BUILT,
                     (best != Kernel::Scalar).then(|| best.name()),
                 ),
                 rejected: Kernel::rejected()
@@ -255,7 +251,10 @@ impl CpuPaths {
             },
             CpuPath {
                 what: "k-means",
-                runs: Runs::of(simd, distance::dot_tile_path()),
+                runs: Runs::of(
+                    distance::TILE_CPU_BUILT,
+                    distance::dot_tile_path(),
+                ),
                 rejected: Vec::new(),
                 lacks: lacks(needs.tile),
             },

@@ -62,7 +62,7 @@ impl Isa {
 
 /// Whether this build has SIMD scan paths for this CPU family (the
 /// CPU may still lack their features).
-pub(crate) const SIMD_BUILT: bool =
+pub(crate) const SCAN_CPU_BUILT: bool =
     cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
 
 /// Most records a page block holds (and `acc` values one block call
