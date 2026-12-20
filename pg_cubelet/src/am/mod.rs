@@ -14,19 +14,7 @@ use crate::engine::{
     heap::IndexRow,
     metapage::{self, MetaPage},
 };
-use crate::{
-    build_checks, errors,
-    gucs::{self, IterativeScan},
-};
-
-pub(crate) fn iterative_scan() -> IterativeScan {
-    gucs::ITERATIVE_SCAN.get()
-}
-
-/// `cubelet.max_scan_tuples`, always >= 1.
-pub(crate) fn max_scan_tuples() -> u64 {
-    gucs::MAX_SCAN_TUPLES.get() as u64
-}
+use crate::{build_checks, errors};
 
 // The handler takes `internal`, which pgrx cannot derive SQL for, so
 // its `CREATE FUNCTION`/`CREATE ACCESS METHOD` text is given

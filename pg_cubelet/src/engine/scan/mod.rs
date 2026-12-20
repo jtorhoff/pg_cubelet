@@ -130,6 +130,15 @@ pub(crate) fn scan_prune() -> bool {
     crate::gucs::SCAN_PRUNE.get()
 }
 
+pub(crate) fn iterative_scan() -> crate::gucs::IterativeScan {
+    crate::gucs::ITERATIVE_SCAN.get()
+}
+
+/// `cubelet.max_scan_tuples`, always >= 1.
+pub(crate) fn max_scan_tuples() -> u64 {
+    crate::gucs::MAX_SCAN_TUPLES.get() as u64
+}
+
 pub(crate) struct ScanState {
     /// `(heap TID, exact distance)` ascending: the whole answer, or
     /// an iterative scan's latest batch. Computed by each rescan's

@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pgrx::prelude::*;
 
-use crate::am::{iterative_scan, max_scan_tuples};
 use crate::gucs::IterativeScan;
 use crate::engine::{
     blockscan::{
@@ -30,7 +29,9 @@ use super::last_scan::{
     record_lists_probed, record_scan_batch, record_scan_counters,
     record_scan_deepened,
 };
-use super::{ScanState, Restart, scan_prune};
+use super::{
+    Restart, ScanState, iterative_scan, max_scan_tuples, scan_prune,
+};
 use super::params::{
     ASSUMED_TOP_K, early_stop, effective_nprobe, effective_pool,
 };
