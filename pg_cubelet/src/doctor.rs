@@ -186,14 +186,14 @@ impl Needs {
         // Distance's narrowest SIMD path. NEON, aarch64's baseline,
         // needs nothing.
         #[cfg(target_arch = "x86_64")]
-        let distance = distance::Kernel::Avx2.needs();
+        let distance = distance::Kernel::Avx2.cpu_needs();
         #[cfg(not(target_arch = "x86_64"))]
         let distance: &[Feature] = &[];
 
         Needs {
-            scan: kernel::needs(kernel::Isa::Avx2),
+            scan: kernel::cpu_needs(kernel::Isa::Avx2),
             distance,
-            tile: distance::TILE_NEEDS,
+            tile: distance::TILE_CPU_NEEDS,
             fp16: crate::vector::FP16_CPU_NEEDS,
             e3m4: crate::vector::FP8_CPU_NEEDS,
         }
@@ -204,8 +204,8 @@ impl Needs {
         use crate::engine::{distance::Kernel, kernel};
         let wider = Kernel::ALL
             .iter()
-            .map(|k| k.needs())
-            .chain([kernel::needs(kernel::Isa::Avx512)]);
+            .map(|k| k.cpu_needs())
+            .chain([kernel::cpu_needs(kernel::Isa::Avx512)]);
 
         [self.scan, self.distance, self.tile, self.fp16, self.e3m4]
             .into_iter()
@@ -1450,16 +1450,16 @@ mod tests {
         for isa in [kernel::Isa::Avx2, kernel::Isa::Avx512] {
             assert_eq!(
                 kernel::supported(isa),
-                has(kernel::needs(isa)),
+                has(kernel::cpu_needs(isa)),
                 "{isa:?}"
             );
         }
         for &k in Kernel::ALL {
-            assert_eq!(k.supported(), has(k.needs()), "{k:?}");
+            assert_eq!(k.supported(), has(k.cpu_needs()), "{k:?}");
         }
         assert_eq!(
             distance::dot_tile_path().is_some(),
-            has(distance::TILE_NEEDS)
+            has(distance::TILE_CPU_NEEDS)
         );
         let built = |path: Option<&str>, rejected: Option<&str>| {
             path.is_some() || rejected.is_some()

@@ -77,7 +77,7 @@ pub(crate) fn valid_block_lanes(lanes: usize) -> bool {
 
 /// The x86_64 features [`supported`] checks for `isa`, which
 /// `cubelet.doctor()` names.
-pub(crate) fn needs(isa: Isa) -> &'static [Feature] {
+pub(crate) fn cpu_needs(isa: Isa) -> &'static [Feature] {
     match isa {
         Isa::Avx2 => &[Feature::Avx2],
         Isa::Avx512 => &[
@@ -95,7 +95,9 @@ pub(crate) fn supported(isa: Isa) -> bool {
     match isa {
         Isa::Scalar => true,
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 | Isa::Avx512 => super::features::has(needs(isa)),
+        Isa::Avx2 | Isa::Avx512 => {
+            super::features::has(cpu_needs(isa))
+        }
         // NEON is part of the aarch64 baseline.
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => true,

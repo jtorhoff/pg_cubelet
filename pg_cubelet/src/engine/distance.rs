@@ -213,14 +213,14 @@ pub(crate) const TILE_CPU_BUILT: bool =
 
 /// The x86_64 features [`tile_fma`] checks, which
 /// `cubelet.doctor()` names.
-pub(crate) const TILE_NEEDS: &[Feature] =
+pub(crate) const TILE_CPU_NEEDS: &[Feature] =
     &[Feature::Avx2, Feature::Fma];
 
 #[cfg(target_arch = "x86_64")]
 fn tile_fma() -> bool {
     static FMA: OnceLock<bool> = OnceLock::new();
 
-    *FMA.get_or_init(|| super::features::has(TILE_NEEDS))
+    *FMA.get_or_init(|| super::features::has(TILE_CPU_NEEDS))
 }
 
 /// The path [`dot_tile`] takes (k-means' assignment), if not the
@@ -574,7 +574,7 @@ impl Kernel {
 
     /// The x86_64 features [`supported`](Self::supported) checks,
     /// which `cubelet.doctor()` names.
-    pub(crate) fn needs(self) -> &'static [Feature] {
+    pub(crate) fn cpu_needs(self) -> &'static [Feature] {
         match self {
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => &[Feature::Avx2, Feature::Fma],
@@ -589,7 +589,7 @@ impl Kernel {
             Kernel::Scalar => true,
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 | Kernel::Avx512 => {
-                super::features::has(self.needs())
+                super::features::has(self.cpu_needs())
             }
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => {
