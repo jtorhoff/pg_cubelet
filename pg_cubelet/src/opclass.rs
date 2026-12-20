@@ -4,12 +4,23 @@
 
 #![forbid(unsafe_code)]
 
-use pgrx::{
-    prelude::*,
-    spi::{Spi, quote_identifier, quote_qualified_identifier},
-};
+use pgrx::{prelude::*, spi::Spi};
 
-use crate::catalog;
+use crate::{catalog, spi::format_sql};
+
+/// `CREATE OPERATOR CLASS` (`%1$I`) on pgvector's type `%3$I` in
+/// schema `%2$I`, ordered by `$op`: no `%I` quotes an operator, so
+/// each has a template of its own.
+macro_rules! vector_opclass_ddl {
+    ($op:literal) => {
+        concat!(
+            "CREATE OPERATOR CLASS %1$I FOR TYPE %2$I.%3$I USING ",
+            "cubelet AS OPERATOR 1 %2$I.",
+            $op,
+            " (%2$I.%3$I, %2$I.%3$I) FOR ORDER BY float_ops",
+        )
+    };
+}
 
 /// Creates the AM-scoped opclasses of [`VECTOR_OPCLASSES`] (the
 /// `halfvec` ones where pgvector has the type, 0.7.0 on:
@@ -68,7 +79,6 @@ fn install_opclasses() {
 
         return;
     };
-    let ns_ident = quote_identifier(&ns);
     let mut types = vec!["vector"];
     if halfvec_type(&ns) {
         types.push("halfvec");
@@ -76,18 +86,19 @@ fn install_opclasses() {
     for oc in
         VECTOR_OPCLASSES.iter().filter(|o| types.contains(&o.ty))
     {
-        let (opclass, ty, op) = (oc.name, oc.ty, oc.operator);
+        let opclass = oc.name;
         if opclass_exists(opclass) {
             continue;
         }
-        let vector_type = quote_qualified_identifier(ns.as_str(), ty);
+        let template = match oc.operator {
+            "<=>" => vector_opclass_ddl!("<=>"),
+            "<->" => vector_opclass_ddl!("<->"),
+            "<#>" => vector_opclass_ddl!("<#>"),
+            // internal
+            other => error!("pg_cubelet: no opclass DDL for {other}"),
+        };
         run_ddl(
-            &format!(
-                "CREATE OPERATOR CLASS {opclass} FOR TYPE \
-                 {vector_type} USING cubelet AS OPERATOR 1 \
-                 {ns_ident}.{op} ({vector_type}, {vector_type}) \
-                 FOR ORDER BY float_ops"
-            ),
+            &format_sql(template, &[&opclass, &ns, &oc.ty]),
             &format!("create operator class {opclass}"),
         );
         made.push(opclass);
@@ -114,10 +125,11 @@ fn install_opclasses() {
             continue;
         }
         run_ddl(
-            &format!(
-                "CREATE OPERATOR CLASS {opclass} DEFAULT FOR TYPE \
-                 {ty} USING cubelet FAMILY integer_ops AS \
-                 OPERATOR 1 = ({ty}, {ty})"
+            &format_sql(
+                "CREATE OPERATOR CLASS %1$I DEFAULT FOR TYPE %2$I \
+                 USING cubelet FAMILY integer_ops AS OPERATOR 1 = \
+                 (%2$I, %2$I)",
+                &[&opclass, &ty],
             ),
             &format!("create operator class {opclass}"),
         );
@@ -246,8 +258,20 @@ pub(crate) fn vector_opclass(
 /// Whether pgvector, installed in `ns`, has `halfvec` (0.7.0 on).
 pub(crate) fn halfvec_type(ns: &str) -> bool {
     Spi::get_one_with_args::<bool>(
-        "SELECT pg_catalog.to_regtype($1) IS NOT NULL",
-        &[quote_qualified_identifier(ns, "halfvec").into()],
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    pg_catalog.pg_type AS t
+                JOIN
+                    pg_catalog.pg_namespace AS n
+                    ON n.oid = t.typnamespace
+                WHERE
+                    n.nspname = $1
+                    AND t.typname = 'halfvec'
+            )
+        "#,
+        &[ns.into()],
     )
     .expect("pg_cubelet: halfvec type lookup failed")
     .unwrap_or(false)
@@ -308,15 +332,22 @@ fn join_extension(names: &[&str]) {
     }
     let names: Vec<String> =
         names.iter().map(|name| name.to_string()).collect();
-    let loose: Vec<(String, String, String)> = Spi::connect(
-        |client| {
-            client
+    let loose: Vec<(String, String)> = Spi::connect(|client| {
+        client
                 .select(
                     r#"
                         SELECT
-                            'OPERATOR CLASS' AS kind,
-                            n.nspname::TEXT AS schema,
-                            c.opcname::TEXT AS name
+                            pg_catalog.format(
+                                'ALTER EXTENSION pg_cubelet ADD '
+                                'OPERATOR CLASS %I.%I USING cubelet',
+                                n.nspname,
+                                c.opcname
+                            ) AS statement,
+                            pg_catalog.format(
+                                'add operator class %I.%I',
+                                n.nspname,
+                                c.opcname
+                            ) AS what
                         FROM
                             pg_catalog.pg_opclass AS c
                         JOIN
@@ -341,9 +372,17 @@ fn join_extension(names: &[&str]) {
                                 )
                         UNION ALL
                         SELECT
-                            'OPERATOR FAMILY',
-                            n.nspname::TEXT,
-                            f.opfname::TEXT
+                            pg_catalog.format(
+                                'ALTER EXTENSION pg_cubelet ADD '
+                                'OPERATOR FAMILY %I.%I USING cubelet',
+                                n.nspname,
+                                f.opfname
+                            ),
+                            pg_catalog.format(
+                                'add operator family %I.%I',
+                                n.nspname,
+                                f.opfname
+                            )
                         FROM
                             pg_catalog.pg_opfamily AS f
                         JOIN
@@ -378,21 +417,13 @@ fn join_extension(names: &[&str]) {
                     let text = |column: &str| {
                         crate::spi::col::<String>(&row, column)
                     };
-                    (text("kind"), text("schema"), text("name"))
+                    (text("statement"), text("what"))
                 })
                 .collect()
-        },
-    );
+    });
 
-    for (kind, schema, name) in loose {
-        let object = quote_qualified_identifier(&schema, &name);
-        run_ddl(
-            &format!(
-                "ALTER EXTENSION pg_cubelet ADD {kind} {object} \
-                 USING cubelet"
-            ),
-            &format!("add {kind} {object} to the extension"),
-        );
+    for (statement, what) in loose {
+        run_ddl(&statement, &format!("{what} to the extension"));
     }
 }
 
@@ -438,8 +469,8 @@ extension_sql!(
             WHERE
                 e.extname = 'pg_cubelet';
             PERFORM
-                set_config('search_path', quote_ident(v_schema) ||
-                    ', pg_temp', TRUE);
+                set_config('search_path', format('%I, pg_temp',
+                    v_schema), TRUE);
             BEGIN
                 PERFORM
                     cubelet._install_opclasses ();

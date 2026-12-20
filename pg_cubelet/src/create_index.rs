@@ -146,27 +146,28 @@ pub(crate) fn create_index(
     if let Some(column) = filter_column {
         require_filter_column(relid, &display, &table_ident, column);
     }
-    let filter_key = filter_column
-        .map(|c| format!(", {}", spi::quote_identifier(c)))
-        .unwrap_or_default();
-
-    let col_ident = spi::quote_identifier(col);
     let name = index_name
         .map(str::to_string)
         .unwrap_or_else(|| default_pg_index_name(&table, col));
-    let name_ident = spi::quote_identifier(&name);
+    let sql = match filter_column {
+        Some(filter) => crate::spi::format_sql(
+            "CREATE INDEX %I ON %I.%I USING cubelet (%I %I, %I)",
+            &[&name, &schema, &table, &col, &opclass, &filter],
+        ),
+        None => crate::spi::format_sql(
+            "CREATE INDEX %I ON %I.%I USING cubelet (%I %I)",
+            &[&name, &schema, &table, &col, &opclass],
+        ),
+    };
 
     // `CheckTableNotInUse` refuses DDL on a relation this session
     // holds open, and the `PgRelation` argument holds it: release it
     // first.
     drop(tbl);
 
-    Spi::run(&format!(
-        "CREATE INDEX {name_ident} ON {table_ident} USING cubelet \
-         ({col_ident} {opclass}{filter_key})"
-    ))
-    // internal
-    .unwrap_or_else(|e| error!("cubelet.create_index: {e}"));
+    Spi::run(&sql)
+        // internal
+        .unwrap_or_else(|e| error!("cubelet.create_index: {e}"));
 }
 
 #[cfg(test)]

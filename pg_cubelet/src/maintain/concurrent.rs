@@ -49,7 +49,7 @@ pub(crate) fn drop_dead_copies() {
         return;
     }
     BackgroundWorker::transaction(|| {
-        Spi::run(&format!(
+        Spi::run_with_args(
             r#"
                 SELECT
                     pg_catalog.set_config(
@@ -58,9 +58,8 @@ pub(crate) fn drop_dead_copies() {
                             CASE
                                 WHEN
                                     s.setting::INTEGER = 0
-                                    OR s.setting::INTEGER
-                                    > {DROP_LOCK_WAIT_MS}
-                                    THEN {DROP_LOCK_WAIT_MS}
+                                    OR s.setting::INTEGER > $1
+                                    THEN $1
                                 ELSE s.setting::INTEGER
                             END
                         )::TEXT,
@@ -69,8 +68,9 @@ pub(crate) fn drop_dead_copies() {
                 FROM pg_catalog.pg_settings AS s
                 WHERE
                     s.name = 'lock_timeout'
-            "#
-        ))
+            "#,
+            &[DROP_LOCK_WAIT_MS.into()],
+        )
         .expect("pg_cubelet: capping lock_timeout failed")
     });
     let mut failed: Vec<pg_sys::Oid> = Vec::new();
@@ -82,7 +82,7 @@ pub(crate) fn drop_dead_copies() {
             continue;
         }
         let drop = copy.statement();
-        if let Err(e) = run_top_level(&drop, copy.owner()) {
+        if let Err(e) = run_top_level(drop, copy.owner()) {
             warning!(
                 "pg_cubelet: dropping a dead index copy failed: {}; \
                  the next round retries, or run {drop} as the \
@@ -101,7 +101,7 @@ pub(crate) fn drop_dead_copies() {
 }
 
 fn rebuild(due: &Due) -> bool {
-    let failure = run_top_level(&due.statement(), due.owner())
+    let failure = run_top_level(due.statement(), due.owner())
         .err()
         .map(|caught| {
             let mut message = caught.message;

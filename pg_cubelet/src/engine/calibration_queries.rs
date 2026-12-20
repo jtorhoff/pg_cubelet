@@ -709,17 +709,17 @@ fn fetch(
     // rebuild, which holds the indexed table's lock. The
     // subtransaction's rollback gives the lock back, and the timeout
     // with it.
-    Spi::run(&format!(
+    Spi::run_with_args(
         r#"
             SELECT pg_catalog.set_config('lock_timeout', (CASE WHEN
-                s.setting::INTEGER = 0 OR s.setting::INTEGER >
-                {LOCK_WAIT_MS} THEN {LOCK_WAIT_MS} ELSE
-                s.setting::INTEGER END)::TEXT, TRUE)
+                s.setting::INTEGER = 0 OR s.setting::INTEGER > $1
+                THEN $1 ELSE s.setting::INTEGER END)::TEXT, TRUE)
             FROM pg_catalog.pg_settings AS s
             WHERE
                 s.name = 'lock_timeout'
-        "#
-    ))
+        "#,
+        &[LOCK_WAIT_MS.into()],
+    )
     .expect("pg_cubelet: setting lock_timeout failed");
     if !crate::pg::try_lock_relation(
         relid,
@@ -741,33 +741,36 @@ fn fetch(
     }
     // The estimate above is a fast refusal, not a pass: it is stale
     // after a load or absent for a view.
-    if count_past_cap(&name, &column.name) {
+    if count_past_cap(spec, &column.name) {
         return Err(too_big(&format!("more than {MAX_ROWS:.0}")));
     }
 
-    read(&name, &column.name, indexed_type, dim, seed, limit)
+    read(spec, &column.name, indexed_type, dim, seed, limit)
 }
 
-/// Whether `table` holds more than [`MAX_ROWS`] queries in `column`,
-/// reading no more rows than that.
+/// Whether `spec`'s table holds more than [`MAX_ROWS`] queries in
+/// `column`, reading no more rows than that.
 fn count_past_cap(
-    table: &str,
+    spec: &Spec,
     column: &str,
 ) -> bool {
-    let counted = Spi::get_one::<i64>(&format!(
+    let sql = crate::spi::format_sql(
         r#"
             SELECT pg_catalog.count(*)
             FROM (
                 SELECT 1
-                FROM {table}
+                FROM %I.%I
                 WHERE
-                    {col} IS NOT NULL
-                LIMIT {cap}
+                    %I IS NOT NULL
+                LIMIT $1
             ) AS s
         "#,
-        col = quote_identifier(column),
-        cap = MAX_ROWS as i64 + 1,
-    ))
+        &[&spec.schema, &spec.table, &column],
+    );
+    let counted = Spi::get_one_with_args::<i64>(
+        &sql,
+        &[(MAX_ROWS as i64 + 1).into()],
+    )
     .expect("pg_cubelet: counting calibration_queries failed")
     .unwrap_or(0);
 
@@ -814,7 +817,7 @@ fn columns_of(
 /// draws the same ones; equal vectors hash equal and count once),
 /// each checked.
 fn read(
-    table: &str,
+    spec: &Spec,
     column: &str,
     indexed_type: pg_sys::Oid,
     dim: u32,
@@ -823,8 +826,10 @@ fn read(
 ) -> Result<Drawn, Problem> {
     let half = crate::pg::type_name(indexed_type).as_deref()
         == Some("halfvec");
+    let table = quote_qualified_identifier(&spec.schema, &spec.table);
+    // For the hint only: the statement quotes its own.
     let col = quote_identifier(column);
-    let sql = format!(
+    let sql = crate::spi::format_sql(
         r#"
             SELECT
                 d.q,
@@ -835,24 +840,29 @@ fn read(
                     s.h
                 FROM (
                     SELECT
-                        {col} AS q,
+                        %3$I AS q,
                         pg_catalog.hashtextextended(
-                            {col}::PG_CATALOG.TEXT, $1) AS h
-                    FROM {table}
+                            %3$I::PG_CATALOG.TEXT, $1) AS h
+                    FROM %1$I.%2$I
                     WHERE
-                        {col} IS NOT NULL
+                        %3$I IS NOT NULL
                 ) AS s
                 ORDER BY s.h
             ) AS d
             ORDER BY d.h
-            LIMIT {limit}
-        "#
+            LIMIT $2
+        "#,
+        &[&spec.schema, &spec.table, &column],
     );
     let mut vectors = Vec::new();
     let mut rejected = None;
     Spi::connect(|client| {
         let mut rows = client
-            .select(&sql, None, &[(seed as i64).into()])
+            .select(
+                &sql,
+                None,
+                &[(seed as i64).into(), (limit as i64).into()],
+            )
             .expect("pg_cubelet: reading calibration_queries failed");
         // The column was checked before the lock; what the statement
         // returns is what is parsed.
@@ -914,7 +924,7 @@ fn read(
                 }
             };
             if let Err(problem) =
-                check_vector(table, &vector, dim as usize)
+                check_vector(&table, &vector, dim as usize)
             {
                 rejected = Some(problem);
 

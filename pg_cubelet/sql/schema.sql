@@ -324,8 +324,8 @@ AS $$
             WHERE
                 e.extname = 'pg_cubelet';
             PERFORM
-                set_config('search_path', quote_ident(v_schema) ||
-                    ', pg_temp', TRUE);
+                set_config('search_path', format('%I, pg_temp',
+                    v_schema), TRUE);
             BEGIN
                 PERFORM
                     cubelet._install_opclasses ();

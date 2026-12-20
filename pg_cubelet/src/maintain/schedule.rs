@@ -847,6 +847,8 @@ pub(crate) struct Due {
     index_relid: pg_sys::Oid,
     /// `schema.index`, quoted.
     qualified: String,
+    /// Its `REINDEX INDEX CONCURRENTLY`.
+    statement: String,
     /// The index's own name, which its leftover copies extend.
     name: String,
     /// The table's owner, as whom the rebuild runs.
@@ -863,8 +865,8 @@ impl Due {
         self.owner
     }
 
-    pub(crate) fn statement(&self) -> String {
-        format!("REINDEX INDEX CONCURRENTLY {}", self.qualified)
+    pub(crate) fn statement(&self) -> &str {
+        &self.statement
     }
 }
 
@@ -878,6 +880,11 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
                         pg_catalog.format(
                             '%I.%I', n.nspname, c.relname
                         ) AS qualified,
+                        pg_catalog.format(
+                            'REINDEX INDEX CONCURRENTLY %I.%I',
+                            n.nspname,
+                            c.relname
+                        ) AS statement,
                         c.relname::TEXT AS name,
                         t.relowner AS owner,
                         x.indrelid AS table_relid,
@@ -917,6 +924,7 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
             table_relid: get("table_relid"),
             relam: get("relam"),
             qualified: crate::spi::col(&row, "qualified"),
+            statement: crate::spi::col(&row, "statement"),
             name: crate::spi::col(&row, "name"),
             invalid_before: crate::spi::col(&row, "invalid_before"),
         })
@@ -966,7 +974,9 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
                 r#"
                     SELECT
                         pg_catalog.format(
-                            '%I.%I', ln.nspname, lc.relname
+                            'DROP INDEX CONCURRENTLY %I.%I',
+                            ln.nspname,
+                            lc.relname
                         )
                     FROM
                         pg_catalog.pg_index AS n
@@ -1026,17 +1036,17 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
             .expect("pg_cubelet: rebuild leftover lookup failed")
             .filter_map(|row| {
                 row.get::<String>(1)
-                    .expect("pg_cubelet: rebuild leftover name")
+                    .expect("pg_cubelet: rebuild leftover drop")
             })
-            .map(|name| format!("DROP INDEX CONCURRENTLY {name}"))
             .collect()
     })
 }
 
 /// A dead copy of a scheduled index, which [`dead_copies`] found.
 pub(crate) struct DeadCopy {
-    /// `schema.index`, quoted.
-    qualified: String,
+    /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a
+    /// client may drop it first).
+    statement: String,
     /// The table's owner, as whom the drop runs.
     owner: pg_sys::Oid,
     table: pg_sys::Oid,
@@ -1051,12 +1061,8 @@ impl DeadCopy {
         self.table
     }
 
-    /// `IF EXISTS`: a client may drop it first.
-    pub(crate) fn statement(&self) -> String {
-        format!(
-            "DROP INDEX CONCURRENTLY IF EXISTS {}",
-            self.qualified
-        )
+    pub(crate) fn statement(&self) -> &str {
+        &self.statement
     }
 }
 
@@ -1078,8 +1084,10 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                 r#"
                     SELECT
                         pg_catalog.format(
-                            '%I.%I', ln.nspname, lc.relname
-                        ) AS qualified,
+                            'DROP INDEX CONCURRENTLY IF EXISTS %I.%I',
+                            ln.nspname,
+                            lc.relname
+                        ) AS statement,
                         t.relowner AS owner,
                         n.indrelid AS table_relid
                     FROM
@@ -1163,7 +1171,7 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
             )
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {
-                qualified: crate::spi::col(&row, "qualified"),
+                statement: crate::spi::col(&row, "statement"),
                 owner: crate::spi::col(&row, "owner"),
                 table: crate::spi::col(&row, "table_relid"),
             })

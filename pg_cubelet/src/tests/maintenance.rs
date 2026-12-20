@@ -451,7 +451,7 @@ fn schedules_where(filter: &str) -> i64 {
 fn due_statements() -> Vec<String> {
     crate::maintain::due_round()
         .iter()
-        .map(|d| d.statement())
+        .map(|d| d.statement().to_string())
         .collect()
 }
 
@@ -901,7 +901,7 @@ fn due_round_returns_what_is_due_and_records_the_rest() {
 
     let mut due: Vec<String> = crate::maintain::due_round()
         .iter()
-        .map(|d| d.statement())
+        .map(|d| d.statement().to_string())
         .collect();
     due.sort();
     assert_eq!(due.len(), 1, "{due:?}");
