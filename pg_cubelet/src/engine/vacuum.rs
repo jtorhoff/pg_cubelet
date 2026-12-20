@@ -136,11 +136,7 @@ fn sweep_page(
         return next_block;
     }
 
-    let mut compacted = ListBody::with_capacity(
-        geometry.has_filter,
-        geometry.code_bytes,
-        keep.len(),
-    );
+    let mut compacted = ListBody::with_capacity(geometry, keep.len());
     for &i in &keep {
         compacted.push(&list_page.record(i));
     }
@@ -296,6 +292,7 @@ fn test_edit_record(
             let n_in_page = pages::read_u32(buf, 4) as usize;
             let layout = pages::list_layout(
                 n_in_page,
+                meta.format,
                 code_bytes,
                 meta.has_filter(),
             );

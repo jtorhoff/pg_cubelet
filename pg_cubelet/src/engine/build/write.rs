@@ -6,7 +6,8 @@ use pgrx::prelude::*;
 use crate::engine::{
     buffer::{self, Image, Index},
     metapage::{
-        self, Fallback, INVALID_BLOCK, MetaPage, QueriesSource,
+        self, Fallback, Format, INVALID_BLOCK, MetaPage,
+        QueriesSource,
     },
     pages::{self, ListBody},
     sorter::Records,
@@ -32,6 +33,7 @@ fn layout_lists(
     for (i, &count) in counts.iter().enumerate() {
         let page_count = pages::list_page_count(
             count as usize,
+            Format::CURRENT,
             code_bytes,
             has_filter,
         )
@@ -94,7 +96,7 @@ pub(super) fn write_index(
     let opts = ctx.opts;
     let (filter_kind, filter_heap_attnum) = ctx.meta_filter();
     let meta = MetaPage {
-        format: metapage::Format::CURRENT,
+        format: Format::CURRENT,
         metric: ctx.metric,
         is_flat,
         heap_attnum: ctx.heap_attnum,
@@ -180,8 +182,9 @@ fn write_lists(
     has_filter: bool,
     lengths: &[u32],
 ) {
-    let capacity =
-        pages::list_entries_per_page(code_bytes, has_filter);
+    let geometry =
+        pages::Geometry::new(Format::CURRENT, code_bytes, has_filter);
+    let capacity = geometry.capacity;
     for (list, (&head, &count)) in
         heads.iter().zip(counts).enumerate()
     {
@@ -194,8 +197,7 @@ fn write_lists(
             check_for_interrupts();
             let n =
                 capacity.min(count.saturating_sub(page * capacity));
-            let mut body =
-                ListBody::with_capacity(has_filter, code_bytes, n);
+            let mut body = ListBody::with_capacity(&geometry, n);
             for _ in 0..n {
                 let Some((at, record)) = records.next() else {
                     // internal: the sort holds `counts`' records.

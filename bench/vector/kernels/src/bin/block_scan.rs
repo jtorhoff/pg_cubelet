@@ -13,6 +13,14 @@ mod engine {
             8168
         }
         pub(crate) const INVALID_BLOCK: u32 = u32::MAX;
+        /// The real enum's variants, which `pages` matches on.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Format {
+            V3,
+        }
+        impl Format {
+            pub(crate) const CURRENT: Format = Format::V3;
+        }
     }
     #[path = "../../../../../pg_cubelet/src/engine/blockscan.rs"]
     pub mod blockscan;
@@ -40,6 +48,7 @@ use engine::blockscan::{
     CandBuf, Candidate, ScanCounters, Scoring, scan_page,
 };
 use engine::kernel::{Isa, Kernel};
+use engine::metapage::Format;
 use engine::metric::Metric;
 use engine::pages::{Geometry, ListBody, ListPage, ListRecord};
 use engine::rabitq::{self, QueryPrep};
@@ -192,7 +201,8 @@ fn pages_of(
     has_filter: bool,
 ) -> Vec<Vec<u8>> {
     let code_bytes = r.words * 8;
-    let cap = Geometry::new(code_bytes, has_filter).capacity;
+    let cap = Geometry::new(Format::CURRENT, code_bytes, has_filter)
+        .capacity;
     let n = r.rnorm.len();
 
     (0..n)
@@ -200,8 +210,11 @@ fn pages_of(
         .map(|start| {
             let end = (start + cap).min(n);
             let mut body = ListBody::with_capacity(
-                has_filter,
-                code_bytes,
+                &Geometry::new(
+                    Format::CURRENT,
+                    code_bytes,
+                    has_filter,
+                ),
                 end - start,
             );
             for i in start..end {
@@ -290,7 +303,7 @@ fn main() {
         let recs = records(&mut rng, n, dim);
         let (prep, dp) = prep_for(&mut rng, dim, metric);
         let code_bytes = dp / 8;
-        let geo = Geometry::new(code_bytes, false);
+        let geo = Geometry::new(Format::CURRENT, code_bytes, false);
         let pages = pages_of(&recs, false);
 
         let record_major = measure(&cfg, n, || {
@@ -330,9 +343,13 @@ fn main() {
                 let mut buf = CandBuf::best(300);
                 let mut counters = ScanCounters::default();
                 for page in &pages {
-                    let parsed =
-                        ListPage::parse(page, code_bytes, false)
-                            .expect("a page");
+                    let parsed = ListPage::parse(
+                        page,
+                        Format::CURRENT,
+                        code_bytes,
+                        false,
+                    )
+                    .expect("a page");
                     scan_page(
                         &parsed,
                         &scoring,

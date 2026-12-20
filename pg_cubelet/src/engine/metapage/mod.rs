@@ -18,7 +18,8 @@
 //! one. A later format keeps reading and writing every older one a
 //! release wrote (docs/contributing.md): [`decode`] is the one place
 //! a page's tag and format word are read, and [`MetaPage::format`]
-//! carries what it found to the list page code. Only a build
+//! carries what it found to the list page code (`pages::Geometry`,
+//! whose `layout` matches on it). Only a build
 //! (`CREATE INDEX`, `REINDEX`) stamps the word:
 //! the in-place page update ([`bump_inserted_on_page`]) keeps what
 //! it read, so an upgrade rewrites no index.
@@ -77,6 +78,12 @@ pub(crate) const FORMAT_VERSION: u32 = 3;
 /// index's one list holds its TIDs.
 pub(crate) const LAYOUT_VERSION: u32 = 3;
 
+// The constants name what `Format::CURRENT` writes.
+const _: () = assert!(
+    Format::CURRENT.parts().0 == FORMAT_VERSION
+        && Format::CURRENT.parts().1 == LAYOUT_VERSION
+);
+
 /// The index format a [`MetaPage`] was read in: which list page
 /// layout its readers and writers use. One variant per format this
 /// build reads, kept once a release wrote it (docs/contributing.md).
@@ -96,7 +103,7 @@ impl Format {
     /// The `(format, layout)` numbers a page of this format stores.
     /// Literal, not `FORMAT_VERSION`: a bump must not relabel an
     /// older format.
-    fn parts(self) -> (u32, u32) {
+    const fn parts(self) -> (u32, u32) {
         match self {
             Format::V3 => (3, 3),
         }
@@ -748,20 +755,54 @@ pub(crate) fn format_message(
     name: &str,
     stored: Stored,
 ) -> String {
-    let what = if stored.format != FORMAT_VERSION {
+    refusal_text(name, stored, &Format::ALL.map(Format::parts))
+}
+
+/// [`format_message`] for a build that reads the `(format, layout)`
+/// pairs `readable`: a known format names its layouts, another
+/// format the formats.
+fn refusal_text(
+    name: &str,
+    stored: Stored,
+    readable: &[(u32, u32)],
+) -> String {
+    let layouts: Vec<u32> = readable
+        .iter()
+        .filter(|(format, _)| *format == stored.format)
+        .map(|(_, layout)| *layout)
+        .collect();
+    let what = if layouts.is_empty() {
+        let mut formats: Vec<u32> =
+            readable.iter().map(|(format, _)| *format).collect();
+        formats.dedup();
         format!(
-            "format version {} (this build reads {FORMAT_VERSION})",
-            stored.format
+            "format version {} (this build reads {})",
+            stored.format,
+            listed(&formats)
         )
     } else {
         format!(
             "format version {} with page layout {} (this build \
-             reads layout {LAYOUT_VERSION})",
-            stored.format, stored.layout
+             reads layout {})",
+            stored.format,
+            stored.layout,
+            listed(&layouts)
         )
     };
 
     format!("pg_cubelet index '{name}' has {what}: REINDEX it")
+}
+
+/// `3`, `3 and 4`, `2, 3 and 4`.
+fn listed(numbers: &[u32]) -> String {
+    let words: Vec<String> =
+        numbers.iter().map(u32::to_string).collect();
+    match words.split_last() {
+        Some((last, rest)) if !rest.is_empty() => {
+            format!("{} and {last}", rest.join(", "))
+        }
+        _ => words.concat(),
+    }
 }
 
 /// `(format_version, readable)` of block 0 of `index`, read fresh:

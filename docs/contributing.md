@@ -63,9 +63,11 @@ has to follow the restart immediately. Within a cycle:
   layout of any index page bumps it, and the new build keeps reading and writing every older format a release
   wrote (none yet: 0.1.0 is the first), as Postgres's btree and GIN do. `metapage::decode` is the one place
   block 0's tag and format word are read: an older format still read gets its own `metapage::Format` variant,
-  which `MetaPage::format` carries, and every reader and writer of the pages it changes (the planner, the scan,
-  the insert, VACUUM, the maintenance readers) matches on it, so none compiles until it handles that format,
-  and an index works across the update without a REINDEX. A REINDEX only gains what the new format adds, which
+  which `MetaPage::format` carries. Every list page reader and writer (the planner, the scan, the insert,
+  VACUUM, the maintenance readers, the build) gets its offsets from a `pages::Geometry` built from that format,
+  and `Geometry::layout` is the one match on it: a new variant does not compile until that match lays its pages
+  out (and decides whether the capacity still holds), and an index works across the update without a REINDEX.
+  The 55000 refusal lists every format in `Format::ALL`. A REINDEX only gains what the new format adds, which
   the changelog says. An update rewrites no index, so an index keeps its format until `REINDEX`; the change
   ships tests of each released format at each entry point. Any format or
   page layout a build does not read (a newer one after a downgrade, an older one only a development build

@@ -446,6 +446,23 @@ fn the_refusal_text_names_the_index_the_format_and_reindex() {
     );
 }
 #[test]
+fn the_refusal_text_lists_every_format_and_layout_read() {
+    let readable = [(3, 3), (4, 1), (4, 2)];
+    assert_eq!(
+        refusal_text("docs_idx", at(5, 0), &readable),
+        "pg_cubelet index 'docs_idx' has format version 5 (this \
+         build reads 3 and 4): REINDEX it"
+    );
+    assert_eq!(
+        refusal_text("docs_idx", at(4, 0), &readable),
+        "pg_cubelet index 'docs_idx' has format version 4 with \
+         page layout 0 (this build reads layout 1 and 2): \
+         REINDEX it"
+    );
+    assert_eq!(listed(&[2, 3, 4]), "2, 3 and 4");
+}
+
+#[test]
 fn the_report_shows_the_defaults_in_force_and_what_the_build_measured()
  {
     let calibrated = meta(128);

@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::{
     kernel::Kernel,
+    metapage::Format,
     pages::{Geometry, ListBody, ListRecord, SCALAR_SIZE},
     rabitq::{
         Code, encode, estimate_bits, key_from_parts, lo_from_parts,
@@ -494,15 +495,19 @@ fn pages_of(
     has_filter: bool,
 ) -> Vec<Box<Page>> {
     let code_bytes = r.codes[0].bits.len() * 8;
-    let cap = Geometry::new(code_bytes, has_filter).capacity;
+    let cap = Geometry::new(Format::CURRENT, code_bytes, has_filter)
+        .capacity;
 
     (0..r.codes.len())
         .step_by(cap)
         .map(|start| {
             let end = (start + cap).min(r.codes.len());
             let mut body = ListBody::with_capacity(
-                has_filter,
-                code_bytes,
+                &Geometry::new(
+                    Format::CURRENT,
+                    code_bytes,
+                    has_filter,
+                ),
                 end - start,
             );
             for i in start..end {
@@ -612,9 +617,13 @@ fn scan_all(
     };
     let mut counters = ScanCounters::default();
     for page in pages_of(&s.r, has_filter) {
-        let parsed =
-            ListPage::parse(&page.0[..8168], code_bytes, has_filter)
-                .expect("page");
+        let parsed = ListPage::parse(
+            &page.0[..8168],
+            Format::CURRENT,
+            code_bytes,
+            has_filter,
+        )
+        .expect("page");
         scan_page(&parsed, &scoring, filter, &mut buf, &mut counters);
     }
 
@@ -634,7 +643,9 @@ fn scanning_pages_scores_every_record_like_the_record_major_path() {
         (200, Metric::Ip),
         (1536, Metric::L2),
     ] {
-        let cap = Geometry::new(padded_dim(d) / 8, false).capacity;
+        let cap =
+            Geometry::new(Format::CURRENT, padded_dim(d) / 8, false)
+                .capacity;
         for n in [1, 31, 63, 64, 65, cap, cap + 1, 2 * cap + 5] {
             let s = setup(&mut rng, d, n, metric);
             let (cands, counters) =
@@ -716,9 +727,14 @@ fn a_pushed_filter_scores_only_the_records_that_pass_it_and_skips_empty_blocks()
             let blocks: u64 = pages_of(&s.r, true)
                 .iter()
                 .map(|p| {
-                    ListPage::parse(&p.0[..8168], 96, true)
-                        .unwrap()
-                        .n_blocks() as u64
+                    ListPage::parse(
+                        &p.0[..8168],
+                        Format::CURRENT,
+                        96,
+                        true,
+                    )
+                    .unwrap()
+                    .n_blocks() as u64
                 })
                 .sum();
             assert_eq!(
@@ -766,8 +782,13 @@ fn the_scalar_arrays_are_native_values_per_block() {
     let mut rng = Rng::new(9);
     let s = setup(&mut rng, 256, 70, Metric::L2);
     let pages = pages_of(&s.r, false);
-    let page =
-        ListPage::parse(&pages[0].0[..8168], 32, false).unwrap();
+    let page = ListPage::parse(
+        &pages[0].0[..8168],
+        Format::CURRENT,
+        32,
+        false,
+    )
+    .unwrap();
     let mut scalars = BlockScalars::new();
     page.block_scalars(0, &mut scalars);
     for (i, code) in
@@ -788,8 +809,12 @@ fn page_keys_are_every_records_estimate_in_order() {
 
     for (d, metric) in [(100, Metric::L2), (768, Metric::Cosine)] {
         for has_filter in [false, true] {
-            let cap =
-                Geometry::new(padded_dim(d) / 8, has_filter).capacity;
+            let cap = Geometry::new(
+                Format::CURRENT,
+                padded_dim(d) / 8,
+                has_filter,
+            )
+            .capacity;
             for n in [1, 64, 65, cap + 3] {
                 let s = setup(&mut rng, d, n, metric);
                 let scoring = Scoring {
@@ -803,6 +828,7 @@ fn page_keys_are_every_records_estimate_in_order() {
                 for page in pages_of(&s.r, has_filter) {
                     let parsed = ListPage::parse(
                         &page.0[..8168],
+                        Format::CURRENT,
                         s.dp / 8,
                         has_filter,
                     )

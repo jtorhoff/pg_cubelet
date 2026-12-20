@@ -419,7 +419,8 @@ struct MemPages {
 impl MemPages {
     fn of(f: &Fixture) -> MemPages {
         let code_bytes = f.codes.len() / f.vectors.len();
-        let capacity = list_entries_per_page(code_bytes, false);
+        let capacity =
+            list_entries_per_page(Format::CURRENT, code_bytes, false);
         let pages = f
             .lists
             .iter()
@@ -427,8 +428,11 @@ impl MemPages {
                 rows.chunks(capacity)
                     .map(|chunk| {
                         let mut body = ListBody::with_capacity(
-                            false,
-                            code_bytes,
+                            &Geometry::new(
+                                Format::CURRENT,
+                                code_bytes,
+                                false,
+                            ),
                             chunk.len(),
                         );
                         for &r in chunk {

@@ -984,6 +984,7 @@ fn rabitq_list_pages_hand_out_their_codes_in_place() {
             let buf = held.contents();
             let page = crate::engine::pages::ListPage::parse(
                 buf,
+                meta.format,
                 meta.code_bytes(),
                 meta.has_filter(),
             )
