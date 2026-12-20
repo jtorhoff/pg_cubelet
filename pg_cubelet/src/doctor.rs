@@ -8,7 +8,7 @@ use pgrx::{pg_sys, spi::Spi};
 
 use crate::{
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
-    engine::metapage,
+    engine::{features::Feature, metapage},
     maintain::{FlatGrowth, flat_growth},
     worker,
 };
@@ -170,113 +170,14 @@ enum Chosen {
     Nothing,
 }
 
-/// An x86_64 feature that a build may assume or a path checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Feature {
-    Sse42,
-    Popcnt,
-    Avx,
-    Avx2,
-    Fma,
-    F16c,
-    Avx512f,
-    Avx512bw,
-    Avx512vpopcntdq,
-}
-
-impl Feature {
-    const ALL: [Feature; 9] = [
-        Feature::Sse42,
-        Feature::Popcnt,
-        Feature::Avx,
-        Feature::Avx2,
-        Feature::Fma,
-        Feature::F16c,
-        Feature::Avx512f,
-        Feature::Avx512bw,
-        Feature::Avx512vpopcntdq,
-    ];
-
-    /// As the detail shows it. The detail joins names with ", ",
-    /// so none may hold it (the pg_test splits on it).
-    fn name(self) -> &'static str {
-        match self {
-            Feature::Sse42 => "SSE4.2",
-            Feature::Popcnt => "POPCNT",
-            Feature::Avx => "AVX",
-            Feature::Avx2 => "AVX2",
-            Feature::Fma => "FMA",
-            Feature::F16c => "F16C",
-            Feature::Avx512f => "AVX-512F",
-            Feature::Avx512bw => "AVX-512BW",
-            Feature::Avx512vpopcntdq => "AVX-512 VPOPCNTDQ",
-        }
-    }
-
-    /// The feature `rust` names, as `target_feature` and
-    /// `is_x86_feature_detected!` spell it.
-    fn of(rust: &str) -> Feature {
-        match rust {
-            "sse4.2" => Feature::Sse42,
-            "popcnt" => Feature::Popcnt,
-            "avx" => Feature::Avx,
-            "avx2" => Feature::Avx2,
-            "fma" => Feature::Fma,
-            "f16c" => Feature::F16c,
-            "avx512f" => Feature::Avx512f,
-            "avx512bw" => Feature::Avx512bw,
-            "avx512vpopcntdq" => Feature::Avx512vpopcntdq,
-            // internal
-            _ => panic!("pg_cubelet: no doctor name for {rust}"),
-        }
-    }
-
-    /// Whether the build assumes it (its target enables it).
-    fn assumed(self) -> bool {
-        match self {
-            Feature::Sse42 => cfg!(target_feature = "sse4.2"),
-            Feature::Popcnt => cfg!(target_feature = "popcnt"),
-            Feature::Avx => cfg!(target_feature = "avx"),
-            Feature::Avx2 => cfg!(target_feature = "avx2"),
-            Feature::Fma => cfg!(target_feature = "fma"),
-            Feature::F16c => cfg!(target_feature = "f16c"),
-            Feature::Avx512f => cfg!(target_feature = "avx512f"),
-            Feature::Avx512bw => cfg!(target_feature = "avx512bw"),
-            Feature::Avx512vpopcntdq => {
-                cfg!(target_feature = "avx512vpopcntdq")
-            }
-        }
-    }
-
-    /// Whether this CPU has it.
-    #[cfg(target_arch = "x86_64")]
-    fn present(self) -> bool {
-        match self {
-            Feature::Sse42 => is_x86_feature_detected!("sse4.2"),
-            Feature::Popcnt => is_x86_feature_detected!("popcnt"),
-            Feature::Avx => is_x86_feature_detected!("avx"),
-            Feature::Avx2 => is_x86_feature_detected!("avx2"),
-            Feature::Fma => is_x86_feature_detected!("fma"),
-            Feature::F16c => is_x86_feature_detected!("f16c"),
-            Feature::Avx512f => is_x86_feature_detected!("avx512f"),
-            Feature::Avx512bw => {
-                is_x86_feature_detected!("avx512bw")
-            }
-            Feature::Avx512vpopcntdq => {
-                is_x86_feature_detected!("avx512vpopcntdq")
-            }
-        }
-    }
-}
-
 /// What each path's narrowest SIMD path checks, as its module
 /// exports it.
 struct Needs {
-    scan: &'static [&'static str],
-    distance: &'static [&'static str],
-    tile: &'static [&'static str],
-    fp16: &'static [&'static str],
-    e3m4: &'static [&'static str],
+    scan: &'static [Feature],
+    distance: &'static [Feature],
+    tile: &'static [Feature],
+    fp16: &'static [Feature],
+    e3m4: &'static [Feature],
 }
 
 impl Needs {
@@ -285,14 +186,14 @@ impl Needs {
         // Distance's narrowest SIMD path. NEON, aarch64's baseline,
         // needs nothing.
         #[cfg(target_arch = "x86_64")]
-        let distance = distance::Kernel::Avx2.needs();
+        let distance = distance::Kernel::Avx2.cpu_needs();
         #[cfg(not(target_arch = "x86_64"))]
-        let distance: &[&str] = &[];
+        let distance: &[Feature] = &[];
 
         Needs {
-            scan: kernel::needs(kernel::Isa::Avx2),
+            scan: kernel::cpu_needs(kernel::Isa::Avx2),
             distance,
-            tile: distance::TILE_NEEDS,
+            tile: distance::TILE_CPU_NEEDS,
             fp16: crate::vector::FP16_CPU_NEEDS,
             e3m4: crate::vector::FP8_CPU_NEEDS,
         }
@@ -303,14 +204,14 @@ impl Needs {
         use crate::engine::{distance::Kernel, kernel};
         let wider = Kernel::ALL
             .iter()
-            .map(|k| k.needs())
-            .chain([kernel::needs(kernel::Isa::Avx512)]);
+            .map(|k| k.cpu_needs())
+            .chain([kernel::cpu_needs(kernel::Isa::Avx512)]);
 
         [self.scan, self.distance, self.tile, self.fp16, self.e3m4]
             .into_iter()
             .chain(wider)
             .flatten()
-            .map(|rust| Feature::of(rust))
+            .copied()
             .collect()
     }
 }
@@ -322,15 +223,11 @@ impl CpuPaths {
         let needs = Needs::read();
         let scan = kernel::detect();
         let best = Kernel::best();
-        let simd = cfg!(any(
-            target_arch = "x86_64",
-            target_arch = "aarch64"
-        ));
         let paths = vec![
             CpuPath {
                 what: "scan",
                 runs: Runs::of(
-                    kernel::SIMD_BUILT,
+                    kernel::SCAN_CPU_BUILT,
                     (scan != kernel::Isa::Scalar)
                         .then(|| scan.name()),
                 ),
@@ -343,7 +240,7 @@ impl CpuPaths {
             CpuPath {
                 what: "distance",
                 runs: Runs::of(
-                    Kernel::ALL.len() > 1,
+                    distance::DISTANCE_CPU_BUILT,
                     (best != Kernel::Scalar).then(|| best.name()),
                 ),
                 rejected: Kernel::rejected()
@@ -354,7 +251,10 @@ impl CpuPaths {
             },
             CpuPath {
                 what: "k-means",
-                runs: Runs::of(simd, distance::dot_tile_path()),
+                runs: Runs::of(
+                    distance::TILE_CPU_BUILT,
+                    distance::dot_tile_path(),
+                ),
                 rejected: Vec::new(),
                 lacks: lacks(needs.tile),
             },
@@ -423,17 +323,17 @@ fn runtime(
 
 /// Of the features `needs` names, those this CPU lacks.
 #[cfg(target_arch = "x86_64")]
-fn lacks(needs: &[&str]) -> Vec<&'static str> {
+fn lacks(needs: &[Feature]) -> Vec<&'static str> {
     needs
         .iter()
-        .map(|rust| Feature::of(rust))
+        .copied()
         .filter(|f| !f.present())
         .map(Feature::name)
         .collect()
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn lacks(_: &[&str]) -> Vec<&'static str> {
+fn lacks(_: &[Feature]) -> Vec<&'static str> {
     Vec::new()
 }
 
@@ -1538,71 +1438,45 @@ mod tests {
         );
     }
 
-    /// Each gate checks the features its module exports for the
-    /// doctor to name: on this CPU, the gate passes exactly when
-    /// they are all present.
+    /// Each gate against the features its `#[target_feature]`
+    /// kernels enable, spelled out here as literals rather than read
+    /// from the lists the gates check: a list that drops or swaps a
+    /// feature disagrees with them on a CPU without it.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn each_gate_checks_the_features_it_names() {
+    fn each_gate_checks_the_features_its_kernels_enable() {
+        use std::arch::is_x86_feature_detected as has;
+
         use crate::engine::{distance, distance::Kernel, kernel};
-        let has = |needs: &[&str]| {
-            needs.iter().all(|rust| Feature::of(rust).present())
-        };
-        for isa in [kernel::Isa::Avx2, kernel::Isa::Avx512] {
-            assert_eq!(
-                kernel::supported(isa),
-                has(kernel::needs(isa)),
-                "{isa:?}"
-            );
-        }
-        for &k in Kernel::ALL {
-            assert_eq!(k.supported(), has(k.needs()), "{k:?}");
-        }
+        use crate::vector::{E3M4, FP16};
+        let (avx, avx2, fma) =
+            (has!("avx"), has!("avx2"), has!("fma"));
+        let f16c = has!("f16c");
+        let avx512 = has!("avx512f")
+            && has!("avx512bw")
+            && has!("avx512vpopcntdq");
+        assert_eq!(kernel::supported(kernel::Isa::Avx2), avx2);
         assert_eq!(
-            distance::dot_tile_path().is_some(),
-            has(distance::TILE_NEEDS)
+            kernel::supported(kernel::Isa::Avx512),
+            avx2 && avx512
         );
+        assert_eq!(Kernel::Avx2.supported(), avx2 && fma);
+        assert_eq!(Kernel::Avx512.supported(), has!("avx512f"));
+        assert_eq!(Kernel::Avx2.reads_fp16s(), avx2 && fma && f16c);
+        assert_eq!(Kernel::Avx512.reads_fp16s(), has!("avx512f"));
+        assert_eq!(distance::dot_tile_path().is_some(), avx2 && fma);
+        // A conversion is built here when it is used or rejected.
         let built = |path: Option<&str>, rejected: Option<&str>| {
             path.is_some() || rejected.is_some()
         };
         assert_eq!(
-            built(
-                crate::vector::FP16::cpu_path(),
-                crate::vector::FP16::cpu_rejected()
-            ),
-            has(crate::vector::FP16_CPU_NEEDS)
+            built(FP16::cpu_path(), FP16::cpu_rejected()),
+            avx && f16c
         );
         assert_eq!(
-            built(
-                crate::vector::E3M4::cpu_path(),
-                crate::vector::E3M4::cpu_rejected()
-            ),
-            has(crate::vector::FP8_CPU_NEEDS)
+            built(E3M4::cpu_path(), E3M4::cpu_rejected()),
+            avx2
         );
-        // `Feature::of` panics on a name it lacks: every name the
-        // modules export has a doctor name.
-        Needs::read().checked();
-    }
-
-    /// `Feature::ALL` lists each feature once, in rank order. A new
-    /// variant fails to compile here: list it in `ALL` too, or
-    /// `cpu_paths` drops it unseen.
-    #[test]
-    fn feature_all_lists_each_feature_once() {
-        let rank = |f: Feature| match f {
-            Feature::Sse42 => 0,
-            Feature::Popcnt => 1,
-            Feature::Avx => 2,
-            Feature::Avx2 => 3,
-            Feature::Fma => 4,
-            Feature::F16c => 5,
-            Feature::Avx512f => 6,
-            Feature::Avx512bw => 7,
-            Feature::Avx512vpopcntdq => 8,
-        };
-        let ranks: Vec<usize> =
-            Feature::ALL.iter().map(|&f| rank(f)).collect();
-        assert_eq!(ranks, (0..9).collect::<Vec<_>>());
     }
 
     /// Each path the CPU falls back on warns alone, naming it and

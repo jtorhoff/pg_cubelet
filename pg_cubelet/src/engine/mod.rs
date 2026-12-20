@@ -8,6 +8,7 @@
 //!   read/write.
 //! - [`options`]: `WITH (...)` reloptions.
 //! - [`metric`]: exact distance math.
+//! - [`features`]: the x86_64 CPU features the SIMD paths check.
 //! - [`distance`]: the SIMD f32 kernels (L2, dot, cosine) `metric`
 //!   calls.
 //! - [`rng`]: the deterministic generator behind the rotation, the
@@ -67,6 +68,7 @@ pub(crate) mod chain;
 pub(crate) mod cost;
 pub(crate) mod cpu_paths;
 pub(crate) mod distance;
+pub(crate) mod features;
 pub(crate) mod filter;
 pub(crate) mod heap;
 pub(crate) mod insert;

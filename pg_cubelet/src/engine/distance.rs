@@ -11,6 +11,8 @@
 
 use std::sync::OnceLock;
 
+use super::features::Feature;
+
 const LANES: usize = 16;
 // 157 floats run every loop stage of every path: body, single step
 // and tail.
@@ -204,18 +206,21 @@ pub(crate) fn dot_tile(
     }
 }
 
-/// The x86_64 features [`tile_fma`] checks, for `cubelet.doctor()`
-/// to name; its tests hold the two in step.
-pub(crate) const TILE_NEEDS: &[&str] = &["avx2", "fma"];
+/// Whether this build has a SIMD [`dot_tile`] for this CPU family
+/// (the CPU may still lack its features).
+pub(crate) const TILE_CPU_BUILT: bool =
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
+/// The x86_64 features [`tile_fma`] checks, which
+/// `cubelet.doctor()` names.
+pub(crate) const TILE_CPU_NEEDS: &[Feature] =
+    &[Feature::Avx2, Feature::Fma];
 
 #[cfg(target_arch = "x86_64")]
 fn tile_fma() -> bool {
     static FMA: OnceLock<bool> = OnceLock::new();
 
-    *FMA.get_or_init(|| {
-        is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("fma")
-    })
+    *FMA.get_or_init(|| super::features::has(TILE_CPU_NEEDS))
 }
 
 /// The path [`dot_tile`] takes (k-means' assignment), if not the
@@ -469,6 +474,10 @@ mod tile_avx2 {
     }
 }
 
+/// Whether this build has SIMD distance paths for this CPU family
+/// (the CPU may still lack their features).
+pub(crate) const DISTANCE_CPU_BUILT: bool = Kernel::ALL.len() > 1;
+
 impl Kernel {
     /// Narrowest path first.
     #[cfg(target_arch = "x86_64")]
@@ -564,14 +573,13 @@ impl Kernel {
     }
 
     /// The x86_64 features [`supported`](Self::supported) checks,
-    /// for `cubelet.doctor()` to name; its tests hold the two in
-    /// step.
-    pub(crate) fn needs(self) -> &'static [&'static str] {
+    /// which `cubelet.doctor()` names.
+    pub(crate) fn cpu_needs(self) -> &'static [Feature] {
         match self {
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx2 => &["avx2", "fma"],
+            Kernel::Avx2 => &[Feature::Avx2, Feature::Fma],
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => &["avx512f"],
+            Kernel::Avx512 => &[Feature::Avx512f],
             _ => &[],
         }
     }
@@ -580,12 +588,9 @@ impl Kernel {
         match self {
             Kernel::Scalar => true,
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx2 => {
-                is_x86_feature_detected!("avx2")
-                    && is_x86_feature_detected!("fma")
+            Kernel::Avx2 | Kernel::Avx512 => {
+                super::features::has(self.cpu_needs())
             }
-            #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512 => is_x86_feature_detected!("avx512f"),
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => {
                 std::arch::is_aarch64_feature_detected!("neon")
@@ -601,7 +606,9 @@ impl Kernel {
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512 => {
                 self.supported()
-                    && is_x86_feature_detected!("avx512vpopcntdq")
+                    && super::features::has(&[
+                        Feature::Avx512vpopcntdq,
+                    ])
             }
             _ => self.supported(),
         }
@@ -792,7 +799,8 @@ impl Kernel {
             Kernel::Scalar => false,
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => {
-                self.supported() && is_x86_feature_detected!("f16c")
+                self.supported()
+                    && super::features::has(&[Feature::F16c])
             }
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512 => self.supported(),

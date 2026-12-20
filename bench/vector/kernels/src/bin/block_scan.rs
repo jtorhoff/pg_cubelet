@@ -18,6 +18,10 @@ mod engine {
     pub mod blockscan;
     #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
     pub mod distance;
+    // Only the doctor reads its `name`s, `ALL` and `assumed`.
+    #[allow(dead_code)]
+    #[path = "../../../../../pg_cubelet/src/engine/features.rs"]
+    pub mod features;
     #[path = "../../../../../pg_cubelet/src/engine/kernel.rs"]
     pub mod kernel;
     #[path = "../../../../../pg_cubelet/src/engine/metric.rs"]
