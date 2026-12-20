@@ -37,6 +37,8 @@
 
 use std::sync::OnceLock;
 
+use super::features::Feature;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Isa {
     Scalar,
@@ -73,14 +75,17 @@ pub(crate) fn valid_block_lanes(lanes: usize) -> bool {
     matches!(lanes, 16 | 32 | 64)
 }
 
-/// The x86_64 features [`supported`] checks for `isa`, for
-/// `cubelet.doctor()` to name; its tests hold the two in step.
-pub(crate) fn needs(isa: Isa) -> &'static [&'static str] {
+/// The x86_64 features [`supported`] checks for `isa`, which
+/// `cubelet.doctor()` names.
+pub(crate) fn needs(isa: Isa) -> &'static [Feature] {
     match isa {
-        Isa::Avx2 => &["avx2"],
-        Isa::Avx512 => {
-            &["avx2", "avx512f", "avx512bw", "avx512vpopcntdq"]
-        }
+        Isa::Avx2 => &[Feature::Avx2],
+        Isa::Avx512 => &[
+            Feature::Avx2,
+            Feature::Avx512f,
+            Feature::Avx512bw,
+            Feature::Avx512vpopcntdq,
+        ],
         Isa::Scalar | Isa::Neon => &[],
     }
 }
@@ -90,14 +95,7 @@ pub(crate) fn supported(isa: Isa) -> bool {
     match isa {
         Isa::Scalar => true,
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => is_x86_feature_detected!("avx2"),
-        #[cfg(target_arch = "x86_64")]
-        Isa::Avx512 => {
-            is_x86_feature_detected!("avx2")
-                && is_x86_feature_detected!("avx512f")
-                && is_x86_feature_detected!("avx512bw")
-                && is_x86_feature_detected!("avx512vpopcntdq")
-        }
+        Isa::Avx2 | Isa::Avx512 => super::features::has(needs(isa)),
         // NEON is part of the aarch64 baseline.
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => true,

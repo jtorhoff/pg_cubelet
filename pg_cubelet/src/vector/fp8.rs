@@ -14,6 +14,8 @@
 
 use std::sync::OnceLock;
 
+use super::features::Feature;
+
 /// A component's bits as an 8-bit float of `E` exponent and `M`
 /// mantissa bits: 7 together, `E` at least 2 and `M` at least 1,
 /// or nothing that makes, converts or checks one compiles
@@ -44,10 +46,9 @@ static SERVES: [OnceLock<bool>; 8] = [const { OnceLock::new() }; 8];
 /// CPU may still lack its features).
 pub(crate) const FP8_CPU_BUILT: bool = cpu::BUILT;
 
-/// The x86_64 features the CPU's conversion needs, for
-/// `cubelet.doctor()` to name; its tests hold them in step with
-/// [`cpu`]'s check.
-pub(crate) const FP8_CPU_NEEDS: &[&str] = &["avx2"];
+/// The x86_64 features [`cpu`]'s conversion checks, which
+/// `cubelet.doctor()` names.
+pub(crate) const FP8_CPU_NEEDS: &[Feature] = &[Feature::Avx2];
 
 impl<const E: i32, const M: i32> FP8<E, M> {
     /// That `E` and `M` are a format: what reads this does not
@@ -521,7 +522,7 @@ mod cpu {
     pub(super) const BUILT: bool = true;
 
     fn avx2() -> bool {
-        is_x86_feature_detected!("avx2")
+        super::super::features::has(super::FP8_CPU_NEEDS)
     }
 
     pub(super) fn path() -> Option<&'static str> {

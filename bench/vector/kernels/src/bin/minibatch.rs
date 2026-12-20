@@ -42,6 +42,10 @@
 // `distance.rs` allows its own dead code outside tests.
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
+// Only the doctor reads its names.
+#[allow(dead_code)]
+#[path = "../../../../../pg_cubelet/src/engine/features.rs"]
+mod features;
 #[allow(dead_code)]
 #[path = "../../../../../pg_cubelet/src/engine/kmeans.rs"]
 mod kmeans;

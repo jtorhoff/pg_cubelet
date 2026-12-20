@@ -9,6 +9,9 @@
 use pgrx::prelude::*;
 
 use crate::errors;
+// For `fp8` and `fp16`, as `super::features`: the bench includes
+// them beside their own copy.
+use crate::engine::features;
 
 mod fp8;
 mod fp16;

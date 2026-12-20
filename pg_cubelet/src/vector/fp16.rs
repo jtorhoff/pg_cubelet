@@ -5,6 +5,8 @@
 
 use std::sync::OnceLock;
 
+use super::features::Feature;
+
 /// A component's binary16 bits. A newtype: its `u16` is bits, not a
 /// number. `Default` is +0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,10 +21,10 @@ static SERVES: OnceLock<bool> = OnceLock::new();
 /// CPU may still lack its features).
 pub(crate) const FP16_CPU_BUILT: bool = cpu::BUILT;
 
-/// The x86_64 features the CPU's conversion needs, for
-/// `cubelet.doctor()` to name; its tests hold them in step with
-/// [`cpu`]'s check.
-pub(crate) const FP16_CPU_NEEDS: &[&str] = &["avx", "f16c"];
+/// The x86_64 features [`cpu`]'s conversion checks, which
+/// `cubelet.doctor()` names.
+pub(crate) const FP16_CPU_NEEDS: &[Feature] =
+    &[Feature::Avx, Feature::F16c];
 
 impl FP16 {
     pub(crate) const fn from_bits(bits: u16) -> Self {
@@ -336,8 +338,7 @@ mod cpu {
     pub(super) const BUILT: bool = true;
 
     fn f16c() -> bool {
-        is_x86_feature_detected!("avx")
-            && is_x86_feature_detected!("f16c")
+        super::super::features::has(super::FP16_CPU_NEEDS)
     }
 
     pub(super) fn path() -> Option<&'static str> {
