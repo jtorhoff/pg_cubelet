@@ -79,7 +79,7 @@ pub(crate) const LAYOUT_VERSION: u32 = 3;
 
 /// The index format a [`MetaPage`] was read in: which list page
 /// layout its readers and writers use. One variant per format this
-/// build reads, as [`Decoded`] has.
+/// build reads, kept once a release wrote it (docs/contributing.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
     /// Format 3, page layout 3: what pg_cubelet 0.1.0 writes.
@@ -89,12 +89,31 @@ pub(crate) enum Format {
 impl Format {
     /// What a build writes.
     pub(crate) const CURRENT: Format = Format::V3;
+    /// Every format this build reads, where [`decode`] looks a page
+    /// up.
+    const ALL: [Format; 1] = [Format::V3];
+
+    /// The `(format, layout)` numbers a page of this format stores.
+    /// Literal, not `FORMAT_VERSION`: a bump must not relabel an
+    /// older format.
+    fn parts(self) -> (u32, u32) {
+        match self {
+            Format::V3 => (3, 3),
+        }
+    }
+
+    /// The format a page's numbers name, if this build reads it.
+    fn of(stored: Stored) -> Option<Format> {
+        Format::ALL
+            .into_iter()
+            .find(|f| f.parts() == (stored.format, stored.layout))
+    }
 
     /// The format word a page of this format stores.
     pub(crate) fn word(self) -> u32 {
-        match self {
-            Format::V3 => 3 | 3 << 8,
-        }
+        let (format, layout) = self.parts();
+
+        format | layout << 8
     }
 }
 
@@ -145,11 +164,9 @@ fn read_payload(index: Index) -> Payload {
         .expect("a page holds a metapage payload") // internal
 }
 
-/// What block 0's payload holds, decided once by [`decode`]: one
-/// variant per format this build reads, kept once a release wrote
-/// it (docs/contributing.md). Every reader `match`es it whole, so a
-/// new format's variant is a compile error at each reader until it
-/// is handled.
+/// What block 0's payload holds, decided once by [`decode`]. The
+/// metapage's fields are the tag's, whatever the format: a
+/// reader that depends on the format matches the [`Format`].
 enum Decoded {
     /// A layout tag this build does not know: pg_pinecone's 2 and 3,
     /// a corrupt page.
@@ -158,8 +175,8 @@ enum Decoded {
     /// a newer one (a downgrade's) or one only a development build
     /// wrote. No field is read: its codes may be unknown here.
     Unreadable(Stored),
-    /// Format 3, page layout 3: what pg_cubelet 0.1.0 writes.
-    Format3(MetaPageRaw),
+    /// A format this build reads.
+    Readable(Format, MetaPageRaw),
 }
 
 /// The tag, then the format word, then the fields (module docs).
@@ -171,11 +188,11 @@ fn decode(payload: &Payload) -> Decoded {
     let stored =
         Stored::from_word(tag, word_at(payload, FORMAT_OFFSET));
 
-    // Literal numbers, not `FORMAT_VERSION`: a bump must not decode
-    // its pages as an older format's.
-    match (stored.format, stored.layout) {
-        (3, 3) => Decoded::Format3(MetaPageRaw::decode(payload)),
-        _ => Decoded::Unreadable(stored),
+    match Format::of(stored) {
+        Some(format) => {
+            Decoded::Readable(format, MetaPageRaw::decode(payload))
+        }
+        None => Decoded::Unreadable(stored),
     }
 }
 
@@ -186,8 +203,8 @@ impl Decoded {
         match self {
             Decoded::UnknownTag(_) => None,
             Decoded::Unreadable(stored) => Some(*stored),
-            Decoded::Format3(raw) => {
-                Some(Stored::from_word(raw.tag, raw.format_version))
+            Decoded::Readable(format, _) => {
+                Some(Stored::from_word(META_TAG, format.word()))
             }
         }
     }
@@ -197,7 +214,8 @@ impl Decoded {
 /// `Copy`, so the cache hands out values, not borrows.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MetaPage {
-    /// The format the index was built in, kept until a `REINDEX`.
+    /// The format the index was built in, kept until a `REINDEX`:
+    /// only a build sets it, a rewrite keeps what [`read`] gave.
     pub(crate) format: Format,
     pub(crate) metric: Metric,
     pub(crate) is_flat: bool,
@@ -528,8 +546,8 @@ pub(crate) fn read(index: Index) -> MetaPage {
         return meta;
     }
 
-    let raw = match decode(&read_payload(index)) {
-        Decoded::Format3(raw) => raw,
+    let (format, raw) = match decode(&read_payload(index)) {
+        Decoded::Readable(format, raw) => (format, raw),
         Decoded::Unreadable(stored) => refuse_format(index, stored),
         Decoded::UnknownTag(tag) => {
             crate::errors::wrong_state(format!(
@@ -543,7 +561,7 @@ pub(crate) fn read(index: Index) -> MetaPage {
             .raise();
         }
     };
-    let result = from_raw(index, raw);
+    let result = from_raw(index, format, raw);
 
     // Every reader trusts `dim`, `n_lists` and the codec for
     // sizes and offsets; a corrupt page (`n_lists = u32::MAX`)
@@ -556,10 +574,11 @@ pub(crate) fn read(index: Index) -> MetaPage {
     result
 }
 
-/// The fields of a format 3 page, before
+/// The fields of a page of `format`, before
 /// [`validate_untrusted_fields`].
 fn from_raw(
     index: Index,
+    format: Format,
     raw: MetaPageRaw,
 ) -> MetaPage {
     let calibration = [
@@ -576,7 +595,7 @@ fn from_raw(
     ) = unpack_calibration(calibration);
 
     MetaPage {
-        format: Format::V3,
+        format,
         metric: metric_of(index, raw.metric),
         is_flat: raw.is_flat != 0,
         heap_attnum: raw.heap_attnum as i16,
@@ -760,7 +779,7 @@ pub(crate) fn peek(index: Index) -> (Option<i32>, bool) {
 /// [`peek`]'s answer for a decoded page.
 fn describe(decoded: &Decoded) -> (Option<i32>, bool) {
     let readable = match decoded {
-        Decoded::Format3(_) => true,
+        Decoded::Readable(..) => true,
         Decoded::Unreadable(_) | Decoded::UnknownTag(_) => false,
     };
     let format = decoded.stored().map(|stored| {
@@ -780,7 +799,7 @@ pub(crate) fn peek_too_few_live(index: Index) -> bool {
 /// False for a flat index, and for a page of another format or tag.
 fn too_few_live_in(payload: &Payload) -> bool {
     let raw = match decode(payload) {
-        Decoded::Format3(raw) => raw,
+        Decoded::Readable(_, raw) => raw,
         Decoded::Unreadable(_) | Decoded::UnknownTag(_) => {
             return false;
         }
@@ -815,7 +834,7 @@ pub(crate) fn peek_flat_rows(index: Index) -> Option<FlatRows> {
 /// `None` too for a page of another format or tag.
 fn flat_rows_in(payload: &Payload) -> Option<FlatRows> {
     let raw = match decode(payload) {
-        Decoded::Format3(raw) => raw,
+        Decoded::Readable(_, raw) => raw,
         Decoded::Unreadable(_) | Decoded::UnknownTag(_) => {
             return None;
         }
@@ -1077,7 +1096,7 @@ pub(crate) fn counter_offset(
     };
 
     match decode(payload) {
-        Decoded::Format3(_) => Ok(std::mem::offset_of!(
+        Decoded::Readable(..) => Ok(std::mem::offset_of!(
             MetaPageRaw,
             inserted_since_build
         )),
@@ -1115,7 +1134,7 @@ pub(crate) fn bump_inserted_on_page(
 /// page uncached anyway, and the drift readers.
 pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
     match decode(&read_payload(index)) {
-        Decoded::Format3(raw) => raw.inserted_since_build,
+        Decoded::Readable(_, raw) => raw.inserted_since_build,
         // Callers `read` first, which raised for any other page.
         // internal
         Decoded::Unreadable(stored) => error!(

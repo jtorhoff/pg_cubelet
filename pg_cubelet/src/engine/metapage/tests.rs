@@ -37,9 +37,7 @@ fn an_unknown_tag_has_no_format() {
 fn decode_reads_fields_only_of_this_format_and_layout() {
     let meta = meta(128);
     let written = payload_of(&meta);
-    // A bumped `FORMAT_VERSION` fails here until `decode` has its
-    // arm.
-    let Decoded::Format3(raw) = decode(&written) else {
+    let Decoded::Readable(Format::V3, raw) = decode(&written) else {
         panic!("this build's page does not decode as format 3");
     };
     assert_eq!(raw, MetaPageRaw::decode(&written));
@@ -89,6 +87,27 @@ fn only_a_whole_page_of_this_format_has_a_counter() {
         let mut page = written;
         page[..4].copy_from_slice(&tag.to_ne_bytes());
         assert!(counter_offset(&page).is_err(), "tag {tag}");
+    }
+}
+
+/// The format a page is read in is the one written back: a rewrite
+/// keeps an older index's format.
+#[test]
+fn every_format_decodes_as_itself_and_writes_its_word() {
+    for format in Format::ALL {
+        let written = payload_of(&MetaPage {
+            format,
+            ..meta(128)
+        });
+        let Decoded::Readable(read, raw) = decode(&written) else {
+            panic!("{format:?} does not decode");
+        };
+        assert_eq!(read, format);
+        assert_eq!(raw.format_version, format.word());
+        assert_eq!(
+            decode(&written).stored(),
+            Some(Stored::from_word(META_TAG, format.word()))
+        );
     }
 }
 

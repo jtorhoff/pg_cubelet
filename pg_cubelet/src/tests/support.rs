@@ -1027,7 +1027,8 @@ fn drift_of(index_name: &str) -> (i64, i64, f64) {
 /// The format word a build of this version writes: the format in
 /// its low byte, the page layout in the next.
 fn current_format_word() -> i64 {
-    i64::from(crate::engine::metapage::Format::CURRENT.word())
+    // Spelled out, not `Format::word`: the writer is not the oracle.
+    i64::from(3u32 | 3 << 8)
 }
 
 /// `cubelet.index_format(index)` as `(format_version, readable)`.
