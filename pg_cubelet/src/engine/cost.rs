@@ -39,7 +39,7 @@
 use super::{
     metapage::MetaPage,
     pages::{self, Geometry},
-    scan::plan::{self, Batch, For, PlannedFilter, ScanMode},
+    scan::plan::{Batch, For, PlannedFilter, ScanMode, batch},
 };
 
 /// Fraction of one `cpu_operator_cost` a single code estimate costs
@@ -258,9 +258,10 @@ pub(crate) struct Plan {
 }
 
 /// The [`Plan`] for a path on `meta`. `planned` is what a pushed key
-/// gets ([`plan::filtered_mode`]): mode L reads every list and
+/// gets ([`super::scan::plan::filtered_mode`]): mode L reads every
+/// list and
 /// rescores every match; otherwise the scan's own pool and probe
-/// count ([`plan::batch`]).
+/// count ([`batch`]).
 pub(crate) fn plan(
     meta: &MetaPage,
     planner_rows: f64,
@@ -275,7 +276,7 @@ pub(crate) fn plan(
         }) => ((fraction * rows).ceil() as u32, meta.n_lists),
         _ => {
             let Batch { pool, nprobe } =
-                plan::batch(meta, pushed_key, For::Planner);
+                batch(meta, pushed_key, For::Planner);
 
             (pool as u32, nprobe as u32)
         }

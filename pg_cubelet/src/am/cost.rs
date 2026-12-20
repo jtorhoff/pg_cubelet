@@ -147,8 +147,8 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         index.vector_attnum(),
     )
     .unwrap_or(0.0);
-    // An unseen value is priced key-blind, in the mode the scan
-    // would run it in.
+    // An unseen key is priced as matching every row, in the mode
+    // the scan runs.
     let planned = (path.pushed_key
         && meta.has_filter()
         && !meta.is_flat)

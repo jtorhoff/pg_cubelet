@@ -370,11 +370,34 @@ fn am_costestimate_prices_the_batch_an_unset_session_scans() {
         Spi::run("RESET cubelet.rescore_multiplier").expect("reset");
         Spi::run("RESET cubelet.scan_fraction").expect("reset");
     }
+
+    // And through `amcostestimate`: the `SET`s move no price.
+    run_fmt("ANALYZE %I", &[&table]);
+    Spi::run("SET enable_seqscan = OFF").expect("index plans only");
+    let q = vector_literal(&vectors[5]);
+    let priced = || {
+        index_scan_cost(&explain_lines(&format_sql(
+            r#"
+                SELECT id
+                FROM %I
+                ORDER BY embedding <-> %L::VECTOR
+                LIMIT 10
+            "#,
+            &[&table, &q],
+        )))
+    };
+    let unset = priced();
+    Spi::run("SET cubelet.rescore_multiplier = 7")
+        .expect("a session pool");
+    Spi::run("SET cubelet.scan_fraction = 1.0")
+        .expect("a session probe count");
+    assert_eq!(priced(), unset, "a SET sweep moved the plan's cost");
 }
 
 /// A key the planner cannot see (a generic plan's `Param`) is priced
 /// in the mode `cubelet.force_scan_mode` runs it in: mode L rescores
-/// every row it might match, above mode H's pool.
+/// every row it might match, above mode H's pool; unforced, as mode
+/// H.
 #[pg_test]
 fn am_costestimate_prices_an_unseen_key_in_the_forced_mode() {
     install_am_opclasses();
@@ -428,6 +451,11 @@ fn am_costestimate_prices_an_unseen_key_in_the_forced_mode() {
         mode_l > mode_h,
         "a forced mode-L scan of an unseen key rescores every row: \
          L {mode_l}, H {mode_h}"
+    );
+    assert_eq!(
+        startup("auto"),
+        mode_h,
+        "unforced, an unseen key matches every row: mode H"
     );
 }
 

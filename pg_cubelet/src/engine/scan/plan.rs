@@ -70,10 +70,9 @@ impl PlannedFilter {
 }
 
 /// The mode of a filtered scan on a filtered, clustered index whose
-/// key is `point` (`None`: a value the planner cannot see; `scan`
-/// module docs):
-/// `cubelet.force_scan_mode` if set, else the estimated fraction
-/// against `cubelet.mode_l_threshold`.
+/// key is `point` (`None`: no single value, as a generic plan's
+/// `Param`; `scan` module docs): `cubelet.force_scan_mode` if set,
+/// else the estimated fraction against `cubelet.mode_l_threshold`.
 pub(crate) fn filtered_mode(
     index: Index,
     meta: &MetaPage,
@@ -92,7 +91,8 @@ pub(crate) fn filtered_mode(
 }
 
 /// Estimated qualifying fraction of a filtered scan whose key is
-/// `point` (`None`: unseen), on a filtered, clustered index.
+/// `point` (`None`: no single value), on a filtered, clustered
+/// index.
 fn estimate_fraction(
     index: Index,
     meta: &MetaPage,
@@ -111,8 +111,8 @@ fn estimate_fraction(
         stats::read(index, meta.stats_start)
             .estimate_fraction(value, inserted)
     } else {
-        // A key the planner cannot see is assumed unselective, like
-        // a missing stats page.
+        // No single value is assumed to match every row, like a
+        // missing stats page.
         1.0
     }
 }
