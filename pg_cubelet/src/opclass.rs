@@ -306,15 +306,7 @@ fn join_extension(names: &[&str]) {
                 )
                 .map(|row| {
                     let text = |column: &str| {
-                        row.get_by_name::<String, _>(column)
-                            .expect(
-                                "pg_cubelet: operator class \
-                                 membership column",
-                            )
-                            .expect(
-                                "pg_cubelet: operator class \
-                                 membership column is NOT NULL",
-                            )
+                        crate::spi::col::<String>(&row, column)
                     };
                     (text("kind"), text("schema"), text("name"))
                 })

@@ -228,26 +228,14 @@ fn candidates() -> Vec<Candidate> {
             )
             .expect("pg_cubelet: maintenance candidate scan failed")
             .map(|row| Candidate {
-                index_relid: row
-                    .get_by_name::<pg_sys::Oid, _>("index_relid")
-                    .expect(
-                        "pg_cubelet: maintenance candidate \
-                         index_relid query failed",
-                    )
-                    .expect(
-                        "pg_cubelet: maintenance candidate \
-                         index_relid unexpectedly NULL",
-                    ),
-                drift_threshold: row
-                    .get_by_name::<f64, _>("drift_threshold")
-                    .expect(
-                        "pg_cubelet: maintenance candidate \
-                         drift_threshold query failed",
-                    )
-                    .expect(
-                        "pg_cubelet: maintenance candidate \
-                         drift_threshold unexpectedly NULL",
-                    ),
+                index_relid: crate::spi::col::<pg_sys::Oid>(
+                    &row,
+                    "index_relid",
+                ),
+                drift_threshold: crate::spi::col::<f64>(
+                    &row,
+                    "drift_threshold",
+                ),
             })
             .collect()
     })
@@ -286,25 +274,15 @@ fn attempt(
             "pg_cubelet: _maintenance_attempt unexpectedly returned \
              no rows",
         );
-        let gone = row
-            .get_by_name::<bool, _>("gone")
-            .expect(
-                "pg_cubelet: maintenance attempt gone query failed",
-            )
-            .expect("pg_cubelet: maintenance attempt gone is NULL");
+        let gone = crate::spi::col::<bool>(&row, "gone");
         if gone {
             return Attempt::Gone;
         }
-        let error = row.get_by_name::<String, _>("error").expect(
-            "pg_cubelet: maintenance attempt error query failed",
-        );
+        let error = crate::spi::opt::<String>(&row, "error");
         if let Some(message) = error {
             return Attempt::Failed(message);
         }
-        let drift =
-            row.get_by_name::<f64, _>("drift_fraction").expect(
-                "pg_cubelet: maintenance attempt drift query failed",
-            );
+        let drift = crate::spi::opt::<f64>(&row, "drift_fraction");
         // `index_drift` always reports a fraction; if it ever does
         // not, only this index's schedule records it.
         let Some(drift) = drift else {
@@ -314,16 +292,7 @@ fn attempt(
             );
         };
         Attempt::Checked {
-            reindexed: row
-                .get_by_name::<bool, _>("reindexed")
-                .expect(
-                    "pg_cubelet: maintenance attempt reindexed \
-                     query failed",
-                )
-                .expect(
-                    "pg_cubelet: maintenance attempt reindexed \
-                     unexpectedly NULL",
-                ),
+            reindexed: crate::spi::col::<bool>(&row, "reindexed"),
             drift,
         }
     })
@@ -647,15 +616,7 @@ fn unscheduled() -> Vec<(pg_sys::Oid, pg_sys::Oid)> {
             .expect("pg_cubelet: unscheduled index listing failed")
             .map(|row| {
                 let oid = |column: &str| {
-                    row.get_by_name::<pg_sys::Oid, _>(column)
-                        .expect(
-                            "pg_cubelet: unscheduled index query \
-                             failed",
-                        )
-                        .expect(
-                            "pg_cubelet: unscheduled index column \
-                             unexpectedly NULL",
-                        )
+                    crate::spi::col::<pg_sys::Oid>(&row, column)
                 };
 
                 (oid("index_relid"), oid("relfilenode"))
@@ -951,27 +912,16 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
             .expect("pg_cubelet: due index lookup failed")
             .next()?;
         let get = |name: &str| -> pg_sys::Oid {
-            row.get_by_name(name)
-                .expect("pg_cubelet: due index column")
-                .expect("pg_cubelet: due index column is NULL")
+            crate::spi::col(&row, name)
         };
         Some(Due {
             index_relid,
             owner: get("owner"),
             table_relid: get("table_relid"),
             relam: get("relam"),
-            qualified: row
-                .get_by_name("qualified")
-                .expect("pg_cubelet: due index name")
-                .expect("pg_cubelet: due index name is NULL"),
-            name: row
-                .get_by_name("name")
-                .expect("pg_cubelet: due index name")
-                .expect("pg_cubelet: due index name is NULL"),
-            invalid_before: row
-                .get_by_name("invalid_before")
-                .expect("pg_cubelet: due index invalid indexes")
-                .expect("pg_cubelet: invalid indexes are NULL"),
+            qualified: crate::spi::col(&row, "qualified"),
+            name: crate::spi::col(&row, "name"),
+            invalid_before: crate::spi::col(&row, "invalid_before"),
         })
     })
 }
@@ -1216,18 +1166,9 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
             )
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {
-                qualified: row
-                    .get_by_name("qualified")
-                    .expect("pg_cubelet: dead copy name")
-                    .expect("pg_cubelet: dead copy name NULL"),
-                owner: row
-                    .get_by_name("owner")
-                    .expect("pg_cubelet: dead copy owner")
-                    .expect("pg_cubelet: dead copy owner NULL"),
-                table: row
-                    .get_by_name("table_relid")
-                    .expect("pg_cubelet: dead copy table")
-                    .expect("pg_cubelet: dead copy table NULL"),
+                qualified: crate::spi::col(&row, "qualified"),
+                owner: crate::spi::col(&row, "owner"),
+                table: crate::spi::col(&row, "table_relid"),
             })
             .collect()
     })
@@ -1353,50 +1294,27 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
             )
             .expect("pg_cubelet: maintenance_status scan failed")
             .map(|row| ScheduleRow {
-                index_relid: row
-                    .get_by_name::<pg_sys::Oid, _>("index_relid")
-                    .expect(
-                        "pg_cubelet: maintenance_status index_relid \
-                         query failed",
-                    )
-                    .expect(
-                        "pg_cubelet: maintenance_status index_relid \
-                         unexpectedly NULL",
-                    ),
-                drift_threshold: row
-                    .get_by_name::<f64, _>("drift_threshold")
-                    .expect(
-                        "pg_cubelet: maintenance_status \
-                         drift_threshold query failed",
-                    )
-                    .expect(
-                        "pg_cubelet: maintenance_status \
-                         drift_threshold unexpectedly NULL",
-                    ),
-                queue_parked: row
-                    .get_by_name::<bool, _>("queue_parked")
-                    .expect(
-                        "pg_cubelet: maintenance_status \
-                         queue_parked query failed",
-                    )
-                    .expect(
-                        "pg_cubelet: maintenance_status \
-                         queue_parked unexpectedly NULL",
-                    ),
-                last_error: row
-                    .get_by_name::<String, _>("last_error")
-                    .expect(
-                        "pg_cubelet: maintenance_status last_error \
-                         query failed",
-                    ),
-                last_maintained_at: row
-                    .get_by_name::<TimestampWithTimeZone, _>(
-                        "last_maintained_at",
-                    )
-                    .expect(
-                        "pg_cubelet: maintenance_status \
-                         last_maintained_at query failed",
-                    ),
+                index_relid: crate::spi::col::<pg_sys::Oid>(
+                    &row,
+                    "index_relid",
+                ),
+                drift_threshold: crate::spi::col::<f64>(
+                    &row,
+                    "drift_threshold",
+                ),
+                queue_parked: crate::spi::col::<bool>(
+                    &row,
+                    "queue_parked",
+                ),
+                last_error: crate::spi::opt::<String>(
+                    &row,
+                    "last_error",
+                ),
+                last_maintained_at: crate::spi::opt::<
+                    TimestampWithTimeZone,
+                >(
+                    &row, "last_maintained_at"
+                ),
             })
             .collect()
     });
