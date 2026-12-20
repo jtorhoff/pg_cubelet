@@ -46,10 +46,11 @@ extension_sql!(
 );
 
 // The drift read and the REINDEX inside one plpgsql `EXCEPTION`
-// block (module docs). The function runs as the worker, so no
-// per-index grant is needed; only the REINDEX runs as the table's
-// current owner (`SET ROLE`, resolved each attempt), so Postgres's
-// own ownership check applies instead of the worker's superuser.
+// block (`maintain` module docs). The function runs as the worker,
+// so no per-index grant is needed; only the REINDEX runs as the
+// table's current owner (`SET ROLE`, resolved each attempt), so
+// Postgres's own ownership check applies instead of the worker's
+// superuser.
 // A failure's rollback undoes the `SET ROLE`, so `RESET ROLE` covers
 // the success path. The function's `SET search_path` pins name
 // resolution for the whole call, restored on any exit.

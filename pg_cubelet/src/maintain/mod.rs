@@ -5,8 +5,9 @@
 //!
 //! The schedule is `cubelet.index_maintenance` ([`table`]), set
 //! and read through [`api`]. A round ([`round`]) reindexes in a
-//! function or picks what [`concurrent`] rebuilds; [`carry`] and
-//! [`leftovers`] clean up after a `REINDEX CONCURRENTLY`.
+//! function or picks what [`concurrent`] rebuilds. After a
+//! `REINDEX CONCURRENTLY`, [`carry`] moves the schedule to the
+//! copy, and [`leftovers`] cleans up after a failed one.
 //!
 //! ## Flat indexes
 //! A flat index scores every row, and an insert cannot rebuild it

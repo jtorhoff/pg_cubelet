@@ -132,7 +132,7 @@ pub(super) fn rekey_swapped_out() {
 /// `due` left behind: an invalid `<index>_ccnew` (unfinished) or
 /// `_ccold` (swapped out) of its exact definition that was not
 /// there before. A user's own concurrent build is never one.
-pub(crate) fn leftovers(due: &Due) -> Vec<String> {
+pub(super) fn leftovers(due: &Due) -> Vec<String> {
     Spi::connect(|client| {
         client
             .select(
@@ -206,7 +206,7 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
 }
 
 /// A dead copy of a scheduled index, which [`dead_copies`] found.
-pub(crate) struct DeadCopy {
+pub(super) struct DeadCopy {
     /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a
     /// client may drop it first).
     statement: String,
@@ -216,15 +216,15 @@ pub(crate) struct DeadCopy {
 }
 
 impl DeadCopy {
-    pub(crate) fn owner(&self) -> pg_sys::Oid {
+    pub(super) fn owner(&self) -> pg_sys::Oid {
         self.owner
     }
 
-    pub(crate) fn table(&self) -> pg_sys::Oid {
+    pub(super) fn table(&self) -> pg_sys::Oid {
         self.table
     }
 
-    pub(crate) fn statement(&self) -> &str {
+    pub(super) fn statement(&self) -> &str {
         &self.statement
     }
 }
@@ -236,7 +236,7 @@ impl DeadCopy {
 /// Postgres's docs say to drop it. Skips a table with an index
 /// build running, which may be the copy's own. Empty while
 /// `cubelet.auto_maintain` is off.
-pub(crate) fn dead_copies() -> Vec<DeadCopy> {
+pub(super) fn dead_copies() -> Vec<DeadCopy> {
     if !crate::gucs::AUTO_MAINTAIN.get() {
         return Vec::new();
     }

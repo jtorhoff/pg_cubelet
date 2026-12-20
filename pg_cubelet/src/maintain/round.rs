@@ -175,7 +175,7 @@ pub(crate) fn due_round() -> Vec<Due> {
 /// Records how `due`'s rebuild ended (`failure`: its message). A
 /// rebuild that swapped the copy in moves the schedule to it, unless
 /// the REINDEX trigger already did (`super::carry`).
-pub(crate) fn settle(
+pub(super) fn settle(
     due: &Due,
     failure: Option<&str>,
 ) {
