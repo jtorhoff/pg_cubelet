@@ -53,10 +53,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # pgrx-bindgen reruns when any PATH directory changes (apt writes /usr/bin) unless it finds
+      # clang beside libclang: pin both to the newest LLVM that has both. Before the cache, whose
+      # key it joins: bindgen also reruns when either path changes.
+      - name: Pin LLVM
+        id: llvm
+        run: |
+          for llvm in $(ls -d /usr/lib/llvm-* | sort -rV); do
+            if [ -x "$llvm/bin/clang" ] && compgen -G "$llvm/lib/libclang*.so*" > /dev/null; then
+              echo "LIBCLANG_PATH=$llvm/lib" >> "$GITHUB_ENV"
+              echo "CLANG_PATH=$llvm/bin/clang" >> "$GITHUB_ENV"
+              echo "dir=${llvm##*/}" >> "$GITHUB_OUTPUT"
+              echo "Using $llvm"
+              exit 0
+            fi
+          done
+          echo "::error::no /usr/lib/llvm-* has both clang and libclang"
+          exit 1
       # One cache per Postgres major: pgrx-pg-sys builds differently on each.
+      # The key hashes the root Cargo.toml (profiles), which rust-cache
+      # skips: after an exact hit it never saves, so a profile change
+      # would leave every crate stale. Saved from main only: PR caches
+      # would crowd it out of the repo's 10 GB.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: pg${{ matrix.pg }}
+          key: pg${{ matrix.pg }}-${{ steps.llvm.outputs.dir }}-${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install PostgreSQL ${{ matrix.pg }} (PGDG)
         run: |
@@ -69,8 +91,27 @@ jobs:
           # cargo pgrx test installs the extension into the system Postgres dirs
           sudo chmod a+rwx "$($PG_CONFIG --pkglibdir)" "$($PG_CONFIG --sharedir)/extension"
 
+      # vector.so is built against the server headers: key on their exact package. Portable, as
+      # runners differ in CPU; staged in DESTDIR, which the cache keeps.
+      - name: pgvector cache key
+        id: pgvector-key
+        run: echo "pg=$(dpkg-query -W -f='${Version}' postgresql-server-dev-${{ matrix.pg }})" >> "$GITHUB_OUTPUT"
+      - name: Cache pgvector
+        id: pgvector-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pgvector
+          key: pgvector-${{ hashFiles('scripts/install-pgvector.sh') }}-${{ steps.pgvector-key.outputs.pg }}-${{ runner.os }}-${{ runner.arch }}
       - name: Install pgvector
-        run: sudo ./scripts/install-pgvector.sh "$PG_CONFIG"
+        env:
+          CACHE_HIT: ${{ steps.pgvector-cache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" != true ]; then
+            PGVECTOR_PORTABLE=1 DESTDIR="$RUNNER_TEMP/pgvector" ./scripts/install-pgvector.sh "$PG_CONFIG"
+          fi
+          # Not -a: it would hand /, /usr and the rest to the runner user.
+          sudo cp -r "$RUNNER_TEMP/pgvector/." /
+
 
       # Keyed by arch too: an amd64 cargo-pgrx restored on the arm64 runner won't execute.
       - name: Cache cargo-pgrx
@@ -84,8 +125,12 @@ jobs:
         if: steps.cargo-pgrx-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-pgrx --version 0.20.1 --locked --force
 
+      # pgrx-pg-sys's build script reruns (bindgen, ~2 min) when config.toml
+      # is newer than its last run, and init rewrites it: backdate it.
       - name: cargo pgrx init
-        run: cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+        run: |
+          cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+          touch -d @0 "${PGRX_HOME:-$HOME/.pgrx}/config.toml"
 
       # Workspace clippy lives here because the extension crate needs $PGRX_HOME.
       # The pg_test run also covers the test module.
@@ -106,9 +151,16 @@ jobs:
 
       # pg_cubelet/sql/schema.sql: the generated install script, committed for review (pg19's), formatted with
       # libpg_query 18.1.0 (built from its release tarball, checked against its sha256), which
-      # scripts/sql-format.py loads.
+      # scripts/sql-format.py loads. Nothing in it depends on the CPU: amd64 (the required leg) checks it.
+      - name: Cache libpg_query
+        id: libpg-query-cache
+        if: matrix.pg == 19 && matrix.arch == 'amd64'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/libpg_query
+          key: libpg_query-18.1.0-${{ runner.os }}-${{ runner.arch }}
       - name: Install libpg_query
-        if: matrix.pg == 19
+        if: matrix.pg == 19 && matrix.arch == 'amd64' && steps.libpg-query-cache.outputs.cache-hit != 'true'
         run: |
           curl -fsSL -o "$RUNNER_TEMP/libpg_query.tar.gz" https://github.com/pganalyze/libpg_query/archive/refs/tags/18.1.0.tar.gz
           echo "2d3486cf6a9d3955b53e66235db39d62b54216c820cd392ab66dc842c5b1316d  $RUNNER_TEMP/libpg_query.tar.gz" | sha256sum -c -
@@ -116,11 +168,11 @@ jobs:
           cd "$RUNNER_TEMP/libpg_query-18.1.0"
           make -j"$(nproc)"
           make install prefix="$RUNNER_TEMP/libpg_query"
-          echo "LIBPG_QUERY=$RUNNER_TEMP/libpg_query" >> "$GITHUB_ENV"
       - name: Schema snapshot is current
-        if: matrix.pg == 19
+        if: matrix.pg == 19 && matrix.arch == 'amd64'
         env:
           CARGO_PGRX_SCHEMA_FLAGS: --profile ci-test
+          LIBPG_QUERY: ${{ runner.temp }}/libpg_query
         run: ./scripts/schema-snapshot.sh --check pg19
 
       - name: cargo pgrx test
@@ -153,7 +205,9 @@ jobs:
           platforms: linux/amd64/v3
           load: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # max keeps the build stage's layers (toolchain, dependencies); min would rebuild them
+          # on every source change. Saved from main only, to keep PR layers out of the 10 GB.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
       - name: Smoke test
         run: ./scripts/docker-smoke.sh pg_cubelet:pg19 19
 
