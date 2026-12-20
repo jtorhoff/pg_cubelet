@@ -22,6 +22,7 @@ use std::thread;
 use super::{
     blockscan::{nan_last, page_keys},
     kernel::Kernel,
+    metapage::Format,
     metric::{Metric, exact_distance},
     pages::{Geometry, ListPage},
     rng::{SplitMix64, domain},
@@ -871,8 +872,12 @@ impl<'a> Sweep<'a> {
             "pg_cubelet: calibration needs a count per centroid"
         );
         let rotation = Rotation::new(built.seed, built.dim);
-        let geometry =
-            Geometry::new(rotation.padded() / 8, built.has_filter);
+        // The pages a build just wrote: this build's format.
+        let geometry = Geometry::new(
+            Format::CURRENT,
+            rotation.padded() / 8,
+            built.has_filter,
+        );
         let states = queries
             .iter()
             .zip(truth)

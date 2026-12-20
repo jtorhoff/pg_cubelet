@@ -73,7 +73,7 @@ use super::{
     buffer::{self, Image, Index, Lock},
     cache::Directory,
     chain::{Chain, Walker},
-    metapage::{self, FlatRows, INVALID_BLOCK, MetaPage},
+    metapage::{self, FlatRows, Format, INVALID_BLOCK, MetaPage},
     metric::{Metric, first_non_finite, normalise_into},
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq, scan,
@@ -177,6 +177,7 @@ pub(crate) fn insert_row(
     append_to_chain(
         idx,
         head,
+        meta.format,
         meta.code_bytes(),
         meta.has_filter(),
         &record,
@@ -294,11 +295,13 @@ fn should_warn_flat_growth(
 fn append_to_chain(
     index: Index,
     head: pg_sys::BlockNumber,
+    format: Format,
     code_bytes: usize,
     has_filter: bool,
     record: &ListRecord<'_>,
 ) {
-    let geometry = pages::Geometry::new(code_bytes, has_filter);
+    let geometry =
+        pages::Geometry::new(format, code_bytes, has_filter);
     let capacity = geometry.capacity;
     let mut hops = Walker::new(index).hops(Chain::List);
     let mut block = head;
@@ -310,6 +313,7 @@ fn append_to_chain(
         let mut tail = index.read(block, Lock::Exclusive);
         let list_page = match ListPage::parse(
             tail.contents(),
+            format,
             code_bytes,
             has_filter,
         ) {
@@ -374,11 +378,8 @@ fn append_to_chain(
         if n < capacity {
             // A tail VACUUM emptied has no array layout yet: write it
             // whole.
-            let mut appended = ListBody::with_capacity(
-                has_filter,
-                code_bytes,
-                n + 1,
-            );
+            let mut appended =
+                ListBody::with_capacity(&geometry, n + 1);
             for i in 0..n {
                 appended.push(&list_page.record(i));
             }
@@ -411,8 +412,7 @@ fn append_to_chain(
         }
         let mut fresh = index.extend();
         let fresh_block = fresh.block();
-        let mut single =
-            ListBody::with_capacity(has_filter, code_bytes, 1);
+        let mut single = ListBody::with_capacity(&geometry, 1);
         single.push(record);
         let body = single.finish(INVALID_BLOCK);
         buffer::write(

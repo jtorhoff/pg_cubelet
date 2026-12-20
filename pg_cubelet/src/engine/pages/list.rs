@@ -35,13 +35,13 @@ pub(crate) struct ListBody {
 }
 
 impl ListBody {
+    /// A page of `geo`'s index for `records` records.
     pub(crate) fn with_capacity(
-        has_filter: bool,
-        code_bytes: usize,
+        geo: &Geometry,
         records: usize,
     ) -> ListBody {
-        let geo = Geometry::new(code_bytes, has_filter);
-        let (filter_values, filter_flags) = if has_filter {
+        let geo = *geo;
+        let (filter_values, filter_flags) = if geo.has_filter {
             (records, records)
         } else {
             (0, 0)
@@ -236,6 +236,7 @@ impl<'a> ListPage<'a> {
     /// `code_bytes` is `D / 8`.
     pub(crate) fn parse(
         buf: &'a [u8],
+        format: Format,
         code_bytes: usize,
         has_filter: bool,
     ) -> Result<ListPage<'a>, String> {
@@ -254,7 +255,7 @@ impl<'a> ListPage<'a> {
 
         ListPage::parse_with(
             buf,
-            &Geometry::checked(code_bytes, has_filter)?,
+            &Geometry::checked(format, code_bytes, has_filter)?,
         )
     }
 

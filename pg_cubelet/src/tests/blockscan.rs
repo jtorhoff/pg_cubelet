@@ -1403,9 +1403,12 @@ fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
     let open = open_index_oid(am_format_oid(&index));
     let idx = open.index();
     let meta = crate::engine::metapage::read(idx);
-    let capacity =
-        crate::engine::pages::Geometry::new(meta.code_bytes(), false)
-            .capacity;
+    let capacity = crate::engine::pages::Geometry::new(
+        meta.format,
+        meta.code_bytes(),
+        false,
+    )
+    .capacity;
     // Fill the single list's tail to capacity.
     let held = 40usize;
     assert!(held < capacity, "premise: one page holds the build");

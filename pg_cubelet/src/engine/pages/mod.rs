@@ -42,7 +42,10 @@
 
 use std::borrow::Cow;
 
-use super::{metapage, rotation::padded_dim};
+use super::{
+    metapage::{self, Format},
+    rotation::padded_dim,
+};
 
 mod dir;
 mod list;
@@ -147,8 +150,8 @@ pub(crate) fn record_overhead(has_filter: bool) -> usize {
     SCALARS_PER_RECORD * SCALAR_SIZE + PB_SIZE + TID_SIZE + filter
 }
 
-/// Most records a page of `usable` bytes holds with blocks of `lanes`
-/// records (0 when not even one fits).
+/// Most records a `Format::V3` page of `usable` bytes holds with
+/// blocks of `lanes` records (0 when not even one fits).
 fn capacity_with(
     lanes: usize,
     code_bytes: usize,
@@ -180,6 +183,9 @@ fn capacity_with(
 /// The block width and record capacity of one index's list pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Geometry {
+    /// The index's format: [`layout`](Self::layout) lays its pages
+    /// out.
+    pub(crate) format: Format,
     pub(crate) code_bytes: usize,
     pub(crate) has_filter: bool,
     /// Records per block: the widest of 64, 32 and 16 that fits the
@@ -191,10 +197,12 @@ pub(crate) struct Geometry {
 
 impl Geometry {
     pub(crate) fn new(
+        format: Format,
         code_bytes: usize,
         has_filter: bool,
     ) -> Geometry {
         Geometry::within(
+            format,
             code_bytes,
             has_filter,
             metapage::usable_page_bytes(),
@@ -204,6 +212,7 @@ impl Geometry {
     /// [`new`](Self::new) for a code width a page can hold: whole
     /// words, at least one.
     pub(crate) fn checked(
+        format: Format,
         code_bytes: usize,
         has_filter: bool,
     ) -> Result<Geometry, String> {
@@ -217,16 +226,23 @@ impl Geometry {
             ));
         }
 
-        Ok(Geometry::new(code_bytes, has_filter))
+        Ok(Geometry::new(format, code_bytes, has_filter))
     }
 
-    /// For a page of `usable` contents bytes.
+    /// For a page of `usable` contents bytes. A new format's arm
+    /// sizes its pages here; [`layout`](Self::layout) lays them
+    /// out.
     pub(crate) fn within(
+        format: Format,
         code_bytes: usize,
         has_filter: bool,
         usable: usize,
     ) -> Geometry {
+        let capacity_of = match format {
+            Format::V3 => capacity_with,
+        };
         let mut best = Geometry {
+            format,
             code_bytes,
             has_filter,
             lanes: BLOCK_LANES[BLOCK_LANES.len() - 1],
@@ -234,7 +250,7 @@ impl Geometry {
         };
         for lanes in BLOCK_LANES {
             let capacity =
-                capacity_with(lanes, code_bytes, has_filter, usable);
+                capacity_of(lanes, code_bytes, has_filter, usable);
             if capacity > best.capacity {
                 best = Geometry {
                     lanes,
@@ -264,7 +280,20 @@ impl Geometry {
     /// do not depend on `n` up to the capacity: an append writes one
     /// slot of each in place ([`append_in_place`]) rather than
     /// shifting them all.
+    ///
+    /// One of the two matches on the format in list page code (the
+    /// other is [`within`](Self::within)'s): a new format's arm
+    /// lays its pages out here.
     pub(crate) fn layout(
+        &self,
+        n: usize,
+    ) -> ListLayout {
+        match self.format {
+            Format::V3 => self.layout_v3(n),
+        }
+    }
+
+    fn layout_v3(
         &self,
         n: usize,
     ) -> ListLayout {
@@ -302,23 +331,27 @@ impl Geometry {
 
 /// Records per list page of an index with these codes.
 pub(crate) fn list_entries_per_page(
+    format: Format,
     code_bytes: usize,
     has_filter: bool,
 ) -> usize {
-    Geometry::new(code_bytes, has_filter).capacity
+    Geometry::new(format, code_bytes, has_filter).capacity
 }
 
 /// List pages for `count` records; 0 for an empty list, whose head is
 /// [`metapage::INVALID_BLOCK`].
 pub(crate) fn list_page_count(
     count: usize,
+    format: Format,
     code_bytes: usize,
     has_filter: bool,
 ) -> usize {
     if count == 0 {
         0
     } else {
-        count.div_ceil(list_entries_per_page(code_bytes, has_filter))
+        count.div_ceil(list_entries_per_page(
+            format, code_bytes, has_filter,
+        ))
     }
 }
 
@@ -341,10 +374,11 @@ pub(crate) struct ListLayout {
 #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
 pub(crate) fn list_layout(
     n_in_page: usize,
+    format: Format,
     code_bytes: usize,
     has_filter: bool,
 ) -> ListLayout {
-    Geometry::new(code_bytes, has_filter).layout(n_in_page)
+    Geometry::new(format, code_bytes, has_filter).layout(n_in_page)
 }
 
 /// `buf[off..off + len]`, or why not.

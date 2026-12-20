@@ -80,8 +80,11 @@ impl<'rel> Walker<'rel> {
         &self,
         meta: &MetaPage,
     ) -> Geometry {
-        match Geometry::checked(meta.code_bytes(), meta.has_filter())
-        {
+        match Geometry::checked(
+            meta.format,
+            meta.code_bytes(),
+            meta.has_filter(),
+        ) {
             Ok(geometry) => geometry,
             Err(problem) => corrupt!(
                 self.index,

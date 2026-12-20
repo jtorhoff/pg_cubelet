@@ -37,7 +37,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    metapage::MetaPage,
+    metapage::{Format, MetaPage},
     pages::{self, Geometry},
     scan::plan::{Batch, For, PlannedFilter, ScanMode, batch},
 };
@@ -108,6 +108,8 @@ pub(crate) struct CostInputs {
     /// Usable bytes per index page
     /// (`metapage::usable_page_bytes()`).
     pub(crate) usable_page_bytes: f64,
+    /// The index's format, which lays its list pages out.
+    pub(crate) format: Format,
 }
 
 /// The exact-rescore pool the scan will build, capped by the row
@@ -125,9 +127,14 @@ fn records_per_page(inputs: &CostInputs) -> f64 {
     let code_bytes = inputs.code_bits as usize / 8;
     let usable = inputs.usable_page_bytes as usize;
 
-    Geometry::within(code_bytes, inputs.has_filter, usable)
-        .capacity
-        .max(1) as f64
+    Geometry::within(
+        inputs.format,
+        code_bytes,
+        inputs.has_filter,
+        usable,
+    )
+    .capacity
+    .max(1) as f64
 }
 
 /// The indexed column's datum: a varlena header and `dim` components.
@@ -365,6 +372,7 @@ pub(crate) fn inputs(
         rescore_pages_fetched,
         usable_page_bytes: super::metapage::usable_page_bytes()
             as f64,
+        format: meta.format,
     }
 }
 
@@ -437,6 +445,7 @@ mod tests {
             // Mackert–Lohman for 200 fetches over 620 pages
             rescore_pages_fetched: 180.0,
             usable_page_bytes: 8168.0,
+            format: Format::CURRENT,
         };
         let (_startup, total, _pages) = estimate(&inputs, &costs);
         let seq = seqscan_equivalent(
@@ -469,6 +478,7 @@ mod tests {
             pool: 1000,
             rescore_pages_fetched: 0.0,
             usable_page_bytes: 8168.0,
+            format: Format::CURRENT,
         };
         let (_startup, total, _pages) = estimate(&inputs, &costs);
         let seq = seqscan_equivalent(
@@ -501,6 +511,7 @@ mod tests {
             pool: 300,
             rescore_pages_fetched: 900.0,
             usable_page_bytes: 8168.0,
+            format: Format::CURRENT,
         };
         // Before the seqscan's share scales it: one heap size for
         // every width here.
@@ -539,6 +550,7 @@ mod tests {
             pool,
             rescore_pages_fetched: pooled * 0.9,
             usable_page_bytes: 8168.0,
+            format: Format::CURRENT,
         }
     }
 
@@ -634,6 +646,7 @@ mod tests {
             pool: 100,
             rescore_pages_fetched: fetched,
             usable_page_bytes: 8168.0,
+            format: Format::CURRENT,
         }
     }
 
@@ -850,6 +863,7 @@ mod tests {
                     ..million_by_768(16, 200)
                 };
                 let layout = list_entries_per_page(
+                    Format::CURRENT,
                     code_bits as usize / 8,
                     has_filter,
                 );

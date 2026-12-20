@@ -42,8 +42,8 @@ fn dir_page_count_within_counts_whole_entries_after_the_header() {
 
 #[test]
 fn list_page_count_zero_for_empty_list() {
-    assert_eq!(list_page_count(0, 64, false), 0);
-    assert_eq!(list_page_count(0, 64, true), 0);
+    assert_eq!(list_page_count(0, Format::CURRENT, 64, false), 0);
+    assert_eq!(list_page_count(0, Format::CURRENT, 64, true), 0);
 }
 
 #[test]
@@ -117,7 +117,8 @@ fn the_block_width_is_the_one_that_fits_the_most_records_the_wider_on_a_tie()
             let best = *caps.iter().max().unwrap();
             let lanes = [64, 32, 16]
                 [caps.iter().position(|c| *c == best).unwrap()];
-            let geo = Geometry::new(bytes, has_filter);
+            let geo =
+                Geometry::new(Format::CURRENT, bytes, has_filter);
             assert_eq!(
                 (geo.lanes, geo.capacity),
                 (lanes, best),
@@ -141,14 +142,18 @@ fn the_block_width_and_capacity_of_the_common_dimensions_are_pinned()
         (832, false, 64, 64),
         (896, false, 64, 48),
     ] {
-        let geo = Geometry::new(dim / 8, has_filter);
+        let geo = Geometry::new(Format::CURRENT, dim / 8, has_filter);
         assert_eq!(
             (geo.lanes, geo.capacity),
             (lanes, capacity),
             "D = {dim}, filter {has_filter}"
         );
         assert_eq!(
-            list_entries_per_page(dim / 8, has_filter),
+            list_entries_per_page(
+                Format::CURRENT,
+                dim / 8,
+                has_filter
+            ),
             capacity
         );
     }
@@ -157,7 +162,7 @@ fn the_block_width_and_capacity_of_the_common_dimensions_are_pinned()
 #[test]
 fn a_block_of_64_cannot_hold_a_1024_dimensional_code_in_one_page() {
     assert_eq!(capacity_with(64, 128, false, USABLE), 0);
-    assert!(Geometry::new(128, false).lanes < 64);
+    assert!(Geometry::new(Format::CURRENT, 128, false).lanes < 64);
 }
 
 #[test]
@@ -169,7 +174,7 @@ fn the_code_blocks_start_on_a_cache_line_of_an_aligned_page() {
     assert!((CONTENTS + CODES_OFFSET).is_multiple_of(64));
 
     for dim in (256..=2048usize).step_by(64) {
-        let geo = Geometry::new(dim / 8, false);
+        let geo = Geometry::new(Format::CURRENT, dim / 8, false);
         assert!(geo.block_bytes().is_multiple_of(64), "D = {dim}");
         let layout = geo.layout(geo.capacity);
         for b in 0..geo.blocks(geo.capacity) {
@@ -188,7 +193,8 @@ fn layout_arrays_sit_at_a_full_pages_offsets_whatever_the_count() {
     for (code_bytes, has_filter) in
         [(32, false), (96, true), (128, false), (256, true)]
     {
-        let geo = Geometry::new(code_bytes, has_filter);
+        let geo =
+            Geometry::new(Format::CURRENT, code_bytes, has_filter);
         let counts = [
             1,
             2,
@@ -220,7 +226,13 @@ fn layout_arrays_sit_at_a_full_pages_offsets_whatever_the_count() {
             };
             assert_eq!(l.end, end, "{count} records");
             assert_eq!(
-                list_layout(count, code_bytes, has_filter).end,
+                list_layout(
+                    count,
+                    Format::CURRENT,
+                    code_bytes,
+                    has_filter
+                )
+                .end,
                 end
             );
         }
@@ -233,7 +245,8 @@ fn a_full_page_fits_and_one_more_record_does_not_at_every_supported_dimension()
  {
     for dim in (256..=2048usize).step_by(64) {
         for has_filter in [false, true] {
-            let geo = Geometry::new(dim / 8, has_filter);
+            let geo =
+                Geometry::new(Format::CURRENT, dim / 8, has_filter);
             assert!(
                 geo.capacity >= 16,
                 "D = {dim}: a block's worth must fit"
@@ -258,12 +271,18 @@ fn a_full_page_fits_and_one_more_record_does_not_at_every_supported_dimension()
 #[test]
 fn the_most_records_a_list_needs_pages_for_follow_the_capacity() {
     let (bytes, filter) = (code_bytes(768), false);
-    let cap = list_entries_per_page(bytes, filter);
-    assert_eq!(list_page_count(1, bytes, filter), 1);
-    assert_eq!(list_page_count(cap, bytes, filter), 1);
-    assert_eq!(list_page_count(cap + 1, bytes, filter), 2);
+    let cap = list_entries_per_page(Format::CURRENT, bytes, filter);
+    assert_eq!(list_page_count(1, Format::CURRENT, bytes, filter), 1);
     assert_eq!(
-        list_page_count(1000, bytes, filter),
+        list_page_count(cap, Format::CURRENT, bytes, filter),
+        1
+    );
+    assert_eq!(
+        list_page_count(cap + 1, Format::CURRENT, bytes, filter),
+        2
+    );
+    assert_eq!(
+        list_page_count(1000, Format::CURRENT, bytes, filter),
         1000_usize.div_ceil(cap)
     );
 }
@@ -315,7 +334,10 @@ fn body_of(
     has_filter: bool,
     next: u32,
 ) -> Vec<u8> {
-    let mut body = ListBody::with_capacity(has_filter, code_bytes, n);
+    let mut body = ListBody::with_capacity(
+        &Geometry::new(Format::CURRENT, code_bytes, has_filter),
+        n,
+    );
     for i in 0..n {
         body.push(&record_of(i, code_bytes, has_filter));
     }
@@ -340,15 +362,24 @@ fn parse(
     code_bytes: usize,
     has_filter: bool,
 ) -> ListPage<'_> {
-    ListPage::parse(&page.0[..USABLE], code_bytes, has_filter)
-        .expect("a page this module wrote")
+    ListPage::parse(
+        &page.0[..USABLE],
+        Format::CURRENT,
+        code_bytes,
+        has_filter,
+    )
+    .expect("a page this module wrote")
 }
 
 #[test]
 fn an_append_in_place_writes_the_page_the_writer_would() {
     for code_bytes in [32, 96, 128, 256] {
         for has_filter in [false, true] {
-            let geo = Geometry::new(code_bytes, has_filter);
+            let geo = Geometry::new(
+                Format::CURRENT,
+                code_bytes,
+                has_filter,
+            );
             let mut page =
                 page_with(&body_of(1, code_bytes, has_filter, 77));
             for n in 1..geo.capacity {
@@ -391,7 +422,11 @@ fn an_append_in_place_writes_the_page_the_writer_would() {
 fn a_page_round_trips_through_the_writer_and_the_reader() {
     for code_bytes in [32, 96, 128, 256] {
         for has_filter in [false, true] {
-            let geo = Geometry::new(code_bytes, has_filter);
+            let geo = Geometry::new(
+                Format::CURRENT,
+                code_bytes,
+                has_filter,
+            );
             let lanes = geo.lanes;
             for n in [
                 0,
@@ -472,9 +507,12 @@ fn a_page_round_trips_through_the_writer_and_the_reader() {
 #[test]
 fn a_small_page_has_the_documented_bytes() {
     let (code_bytes, n) = (32usize, 3usize);
-    let geo = Geometry::new(code_bytes, false);
+    let geo = Geometry::new(Format::CURRENT, code_bytes, false);
     assert_eq!(geo.lanes, 32);
-    let mut body = ListBody::with_capacity(false, code_bytes, n);
+    let mut body = ListBody::with_capacity(
+        &Geometry::new(Format::CURRENT, code_bytes, false),
+        n,
+    );
     for r in 0..n {
         body.push(&ListRecord {
             code: Cow::Owned(
@@ -549,13 +587,16 @@ fn appending_and_compacting_give_the_bytes_of_a_fresh_build() {
     for (code_bytes, has_filter) in
         [(32, false), (96, true), (128, false)]
     {
-        let geo = Geometry::new(code_bytes, has_filter);
+        let geo =
+            Geometry::new(Format::CURRENT, code_bytes, has_filter);
         let n = (geo.lanes + 1).min(geo.capacity - 1);
         let page = page_with(&body_of(n, code_bytes, has_filter, 5));
         let parsed = parse(&page, code_bytes, has_filter);
 
-        let mut appended =
-            ListBody::with_capacity(has_filter, code_bytes, n + 1);
+        let mut appended = ListBody::with_capacity(
+            &Geometry::new(Format::CURRENT, code_bytes, has_filter),
+            n + 1,
+        );
         for i in 0..n {
             appended.push(&parsed.record(i));
         }
@@ -569,16 +610,14 @@ fn appending_and_compacting_give_the_bytes_of_a_fresh_build() {
         let keep: Vec<usize> =
             (0..n).filter(|i| i % 3 != 1).collect();
         let mut compacted = ListBody::with_capacity(
-            has_filter,
-            code_bytes,
+            &Geometry::new(Format::CURRENT, code_bytes, has_filter),
             keep.len(),
         );
         for &i in &keep {
             compacted.push(&parsed.record(i));
         }
         let mut fresh = ListBody::with_capacity(
-            has_filter,
-            code_bytes,
+            &Geometry::new(Format::CURRENT, code_bytes, has_filter),
             keep.len(),
         );
         for &i in &keep {
@@ -597,13 +636,25 @@ fn sixty_five_and_a_thousand_records_fill_pages_and_blocks_exactly() {
     for (code_bytes, has_filter, total) in
         [(32, false, 65), (96, false, 1000), (32, true, 1000)]
     {
-        let geo = Geometry::new(code_bytes, has_filter);
-        let pages = list_page_count(total, code_bytes, has_filter);
+        let geo =
+            Geometry::new(Format::CURRENT, code_bytes, has_filter);
+        let pages = list_page_count(
+            total,
+            Format::CURRENT,
+            code_bytes,
+            has_filter,
+        );
         let mut seen = 0usize;
         for p in 0..pages {
             let n = geo.capacity.min(total - seen);
-            let mut body =
-                ListBody::with_capacity(has_filter, code_bytes, n);
+            let mut body = ListBody::with_capacity(
+                &Geometry::new(
+                    Format::CURRENT,
+                    code_bytes,
+                    has_filter,
+                ),
+                n,
+            );
             for i in seen..seen + n {
                 body.push(&record_of(i, code_bytes, has_filter));
             }
@@ -654,34 +705,63 @@ fn filter_masks_select_the_non_null_values_inside_the_range() {
 #[test]
 fn a_page_claiming_more_records_than_fit_is_refused() {
     let mut body = body_of(2, 32, false, 0);
-    let capacity = Geometry::new(32, false).capacity;
+    let capacity = Geometry::new(Format::CURRENT, 32, false).capacity;
     body[4..8].copy_from_slice(&(capacity as u32 + 1).to_le_bytes());
     let page = page_with(&body);
-    let error = ListPage::parse(&page.0[..USABLE], 32, false)
-        .err()
-        .expect("refused");
+    let error = ListPage::parse(
+        &page.0[..USABLE],
+        Format::CURRENT,
+        32,
+        false,
+    )
+    .err()
+    .expect("refused");
     assert!(
         error.contains("exceeds this page's capacity"),
         "{error}"
     );
     body[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
     let page = page_with(&body);
-    assert!(ListPage::parse(&page.0[..USABLE], 32, false).is_err());
+    assert!(
+        ListPage::parse(
+            &page.0[..USABLE],
+            Format::CURRENT,
+            32,
+            false
+        )
+        .is_err()
+    );
     body[4..8].copy_from_slice(&(capacity as u32).to_le_bytes());
     let page = page_with(&body);
-    assert!(ListPage::parse(&page.0[..USABLE], 32, false).is_ok());
+    assert!(
+        ListPage::parse(
+            &page.0[..USABLE],
+            Format::CURRENT,
+            32,
+            false
+        )
+        .is_ok()
+    );
 }
 
 #[test]
 fn a_code_width_that_is_not_whole_words_or_does_not_fit_is_refused() {
     let buf = [0u8; 64];
-    assert!(ListPage::parse(&buf, 12, false).is_err());
-    assert!(ListPage::parse(&buf, 0, false).is_err());
-    assert!(ListPage::parse(&buf[..4], 8, false).is_err());
+    assert!(
+        ListPage::parse(&buf, Format::CURRENT, 12, false).is_err()
+    );
+    assert!(
+        ListPage::parse(&buf, Format::CURRENT, 0, false).is_err()
+    );
+    assert!(
+        ListPage::parse(&buf[..4], Format::CURRENT, 8, false)
+            .is_err()
+    );
 
     for width in [usize::MAX & !7, 1 << 62, 8 * 1024, USABLE + 8] {
         assert!(
-            ListPage::parse(&buf, width, true).is_err(),
+            ListPage::parse(&buf, Format::CURRENT, width, true)
+                .is_err(),
             "width {width}"
         );
     }
@@ -693,15 +773,31 @@ fn a_buffer_shorter_than_the_arrays_it_claims_is_refused() {
     let page = page_with(&body);
     // The last array a page of 100 records reads is the TIDs, 100
     // of the page's slots.
-    let tids_end = Geometry::new(32, false).layout(100).tids_off
+    let tids_end = Geometry::new(Format::CURRENT, 32, false)
+        .layout(100)
+        .tids_off
         + 100 * TID_SIZE;
     for len in [LIST_HEADER_SIZE, 40, 500, tids_end - 1] {
         assert!(
-            ListPage::parse(&page.0[..len], 32, false).is_err(),
+            ListPage::parse(
+                &page.0[..len],
+                Format::CURRENT,
+                32,
+                false
+            )
+            .is_err(),
             "a {len}-byte buffer cannot hold 100 records"
         );
     }
-    assert!(ListPage::parse(&page.0[..tids_end], 32, false).is_ok());
+    assert!(
+        ListPage::parse(
+            &page.0[..tids_end],
+            Format::CURRENT,
+            32,
+            false
+        )
+        .is_ok()
+    );
 }
 
 /// Everything a reader may do with a page that parsed.
@@ -711,7 +807,9 @@ fn exercise(
     has_filter: bool,
 ) {
     assert!(
-        page.n <= Geometry::new(code_bytes, has_filter).capacity,
+        page.n
+            <= Geometry::new(Format::CURRENT, code_bytes, has_filter)
+                .capacity,
         "a parsed page holds no more records than a page does"
     );
     let mut scalars = BlockScalars::new();
@@ -755,7 +853,8 @@ fn list_page_parse_survives_random_and_mutated_pages() {
         let code_bytes =
             [8usize, 32, 96, 128, 192, 256][rng.below(6)];
         let has_filter = rng.below(2) == 1;
-        let geo = Geometry::new(code_bytes, has_filter);
+        let geo =
+            Geometry::new(Format::CURRENT, code_bytes, has_filter);
         let mut page = Box::new(Page([0; 8192]));
         let mut len = USABLE;
         match round % 5 {
@@ -807,10 +906,15 @@ fn list_page_parse_survives_random_and_mutated_pages() {
             }
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            ListPage::parse(&page.0[..len], code_bytes, has_filter)
-                .map(|p| {
-                    exercise(&p, code_bytes, has_filter);
-                })
+            ListPage::parse(
+                &page.0[..len],
+                Format::CURRENT,
+                code_bytes,
+                has_filter,
+            )
+            .map(|p| {
+                exercise(&p, code_bytes, has_filter);
+            })
         }));
         match outcome {
             Ok(Ok(())) => parsed_ok += 1,
@@ -852,8 +956,12 @@ fn list_page_parse_survives_odd_code_widths() {
             .for_each(|b| *b = rng.u64() as u8);
         let has_filter = rng.below(2) == 1;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let _ =
-                ListPage::parse(&page.0[..USABLE], width, has_filter);
+            let _ = ListPage::parse(
+                &page.0[..USABLE],
+                Format::CURRENT,
+                width,
+                has_filter,
+            );
         }));
         assert!(outcome.is_ok(), "panic at code width {width}");
     }
