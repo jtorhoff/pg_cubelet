@@ -120,7 +120,19 @@ pub(crate) fn dir_page_count(
     n_lists: usize,
     dim: usize,
 ) -> usize {
-    n_lists.div_ceil(dir_entries_per_page(dim)).max(1)
+    dir_page_count_within(n_lists, dim, metapage::usable_page_bytes())
+}
+
+/// [`dir_page_count`] for pages of `usable` bytes: no Postgres, for
+/// the planner's cost math.
+pub(crate) fn dir_page_count_within(
+    n_lists: usize,
+    dim: usize,
+    usable: usize,
+) -> usize {
+    let per_page = (usable - DIR_HEADER_SIZE) / dir_entry_size(dim);
+
+    n_lists.div_ceil(per_page).max(1)
 }
 
 /// Bytes a record takes outside its code: three scalars, `pb`, the

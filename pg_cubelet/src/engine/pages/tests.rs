@@ -16,6 +16,16 @@ fn dir_page_count_matches_naive_division() {
 }
 
 #[test]
+fn dir_page_count_within_is_dir_page_count_at_usable() {
+    for (n_lists, dim) in [(0, 8), (1000, 768), (4097, 1024)] {
+        assert_eq!(
+            dir_page_count_within(n_lists, dim, USABLE),
+            dir_page_count(n_lists, dim)
+        );
+    }
+}
+
+#[test]
 fn list_page_count_zero_for_empty_list() {
     assert_eq!(list_page_count(0, 64, false), 0);
     assert_eq!(list_page_count(0, 64, true), 0);
