@@ -7,8 +7,9 @@
 use pgrx::{PgRelation, PgSqlErrorCode, prelude::*, spi::Spi};
 
 use crate::{
+    am::build_checks::{self, bad_filter_type},
     catalog,
-    errors::{SqlError, invalid},
+    errors::{SqlError, invalid, undefined_column},
     engine::filter::FilterKind,
 };
 
@@ -38,31 +39,39 @@ fn require_filter_column(
 ) {
     let column_type = catalog::column_type(relid, column)
         .unwrap_or_else(|| {
-            SqlError::new(
-                PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
-                format!(
-                    "cubelet.create_index: filter column \
-                     \"{column}\" not found on {display}"
-                ),
+            missing_column(
+                "filter column",
+                column,
+                display,
+                table_ident,
             )
-            .hint(format!("\\d {table_ident} lists its columns"))
-            .raise()
         });
 
     if FilterKind::from_typname(&column_type).is_none() {
-        SqlError::new(
-            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-            format!(
-                "cubelet.create_index: filter column \"{column}\" \
-                 of {display} has type {column_type}"
-            ),
-        )
-        .hint(
-            "a pg_cubelet filter column must be smallint, integer, \
-             bigint, text, or varchar",
+        bad_filter_type(
+            "cubelet.create_index",
+            column,
+            display,
+            &column_type,
         )
         .raise();
     }
+}
+
+/// 42703 for `column` (`what`: a column or a filter column), which
+/// is not on `display`; psql's `\d` lists `table_ident`'s columns.
+fn missing_column(
+    what: &str,
+    column: &str,
+    display: &str,
+    table_ident: &str,
+) -> ! {
+    undefined_column(format!(
+        "cubelet.create_index: {what} \"{column}\" not found on \
+         {display}"
+    ))
+    .hint(format!("\\d {table_ident} lists its columns"))
+    .raise()
 }
 
 /// A safe, deterministic Postgres index-name default:
@@ -106,26 +115,14 @@ pub(crate) fn create_index(
 
     let column_type = catalog::column_type(relid, col)
         .unwrap_or_else(|| {
-            SqlError::new(
-                PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
-                format!(
-                    "cubelet.create_index: column \"{col}\" not \
-                     found on {display}"
-                ),
-            )
-            .hint(format!("\\d {table_ident} lists its columns"))
-            .raise()
+            missing_column("column", col, &display, &table_ident)
         });
-    if crate::am::build_checks::component_bytes(&column_type)
-        .is_none()
-    {
-        SqlError::new(
-            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-            format!(
-                "cubelet.create_index: column \"{col}\" of \
-                 {display} has type {column_type}, not vector or \
-                 halfvec"
-            ),
+    if build_checks::component_bytes(&column_type).is_none() {
+        build_checks::not_a_vector(
+            "cubelet.create_index",
+            col,
+            &display,
+            &column_type,
         )
         .hint("pass a vector(n) or halfvec(n) column")
         .raise();

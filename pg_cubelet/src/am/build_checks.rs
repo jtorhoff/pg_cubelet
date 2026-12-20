@@ -116,13 +116,11 @@ pub(crate) fn check(
             "index a vector(n) or halfvec(n) column, or ALTER \
              TABLE ... ALTER COLUMN ... TYPE vector(n) first"
         };
-        SqlError::new(
-            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-            format!(
-                "pg_cubelet: column \"{}\" of {display} has type \
-                 {}, not vector or halfvec",
-                column.name, column.type_name
-            ),
+        not_a_vector(
+            "pg_cubelet",
+            &column.name,
+            &display,
+            &column.type_name,
         )
         .hint(hint)
         .raise();
@@ -212,6 +210,40 @@ fn metric_for_opclass(opclass: &str) -> Metric {
     Metric::from_opclass_metric(metric)
 }
 
+/// 42804 for column `column` of `display`, whose type `ty` is
+/// neither `vector` nor `halfvec`; `prefix` opens the message
+/// (`pg_cubelet`, or the function that refused it). The caller adds
+/// the hint.
+pub(crate) fn not_a_vector(
+    prefix: &str,
+    column: &str,
+    display: &str,
+    ty: &str,
+) -> SqlError {
+    errors::wrong_type(format!(
+        "{prefix}: column \"{column}\" of {display} has type \
+         {ty}, not vector or halfvec"
+    ))
+}
+
+/// 42804 for filter column `column` of `display`, of a type `ty` no
+/// scan pushes down; `prefix` as [`not_a_vector`]'s.
+pub(crate) fn bad_filter_type(
+    prefix: &str,
+    column: &str,
+    display: &str,
+    ty: &str,
+) -> SqlError {
+    errors::wrong_type(format!(
+        "{prefix}: filter column \"{column}\" of {display} has type \
+         {ty}"
+    ))
+    .hint(
+        "a pg_cubelet filter column must be smallint, integer, \
+         bigint, text, or varchar",
+    )
+}
+
 /// Rejects a text/varchar filter column with a nondeterministic
 /// collation (see [`validate_filter_column`]). Takes a plain bool so
 /// a test can drive both outcomes: the test Postgres has no ICU.
@@ -265,17 +297,11 @@ fn validate_filter_column(
             error!("pg_cubelet: filter column not found on {display}")
         });
     let Some(kind) = FilterKind::from_typname(&fcol.type_name) else {
-        SqlError::new(
-            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-            format!(
-                "pg_cubelet: filter column \"{}\" of {display} has \
-                 type {}",
-                fcol.name, fcol.type_name
-            ),
-        )
-        .hint(
-            "a pg_cubelet filter column must be smallint, integer, \
-             bigint, text, or varchar",
+        bad_filter_type(
+            "pg_cubelet",
+            &fcol.name,
+            display,
+            &fcol.type_name,
         )
         .raise()
     };

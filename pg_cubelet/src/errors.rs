@@ -62,6 +62,10 @@ shorthand! {
     bad_data => ERRCODE_DATA_EXCEPTION,
     /// 55000: indexed, but in the wrong state.
     wrong_state => ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    /// 42703: a column the call names is not on the table.
+    undefined_column => ERRCODE_UNDEFINED_COLUMN,
+    /// 42804: a column of a type the index cannot take.
+    wrong_type => ERRCODE_DATATYPE_MISMATCH,
     /// 0A000: a combination pg_cubelet refuses by design.
     unsupported => ERRCODE_FEATURE_NOT_SUPPORTED,
     /// 42501: must own, missing privilege.

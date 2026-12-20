@@ -142,6 +142,8 @@ above. `scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `er
 | bad argument value or unknown name | 22023 | `invalid` | `metric 'bogus' is not supported` |
 | vector content (dimension, non-finite) | 22000 | `bad_data` | `cannot index a vector with a non-finite value` |
 | indexed, but in the wrong state | 55000 | `wrong_state` | `index metapage has unknown version` |
+| column not on the table | 42703 | `undefined_column` | `filter column "x" not found on t` |
+| column of a type the index cannot take | 42804 | `wrong_type` | `column "x" of t has type text, not vector or halfvec` |
 | refused by design | 0A000 | `unsupported` | `partial indexes are not supported` |
 | privilege | 42501 | `no_privilege` | `must own the table` |
 | dimension or row caps | 54000 | `limit` | `supports at most N dimensions` |
