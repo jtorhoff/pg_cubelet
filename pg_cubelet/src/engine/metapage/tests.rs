@@ -17,7 +17,7 @@ fn the_format_word_is_the_low_byte() {
         [(0, 0), (1, 1), (3, 3), (0x203, 3), (u32::MAX, u32::MAX)]
     {
         let page = payload(META_TAG, word);
-        assert_eq!(format_of(&page, META_TAG), Some(format));
+        assert_eq!(format_of(&page), Some(format));
     }
 }
 
@@ -27,7 +27,66 @@ fn the_format_word_is_the_low_byte() {
 fn an_unknown_tag_has_no_format() {
     for tag in [0, 2, 3, 5, u32::MAX] {
         let page = payload(tag, 2);
-        assert_eq!(format_of(&page, tag), None);
+        assert_eq!(format_of(&page), None);
+    }
+}
+
+/// Only a page of this tag, format and page layout yields fields:
+/// the ones its build wrote.
+#[test]
+fn decode_reads_fields_only_of_this_format_and_layout() {
+    let meta = meta(128);
+    let written = payload_of(&meta);
+    let Decoded::Current(raw) = decode(&written) else {
+        panic!("this build's page is not current");
+    };
+    assert_eq!(raw, MetaPageRaw::decode(&written));
+    assert_eq!(decode(&written).stored(), Some(Stored::CURRENT));
+    for stored in [at(2, 0), at(3, 0), at(3, 2), at(4, 0)] {
+        let mut page = written;
+        page[FORMAT_OFFSET..]
+            .copy_from_slice(&stored.word().to_ne_bytes());
+        assert!(
+            matches!(
+                decode(&page),
+                Decoded::OtherFormat(s) if s == stored
+            ),
+            "{stored:?}"
+        );
+    }
+    for tag in [0, 2, 3, 5, u32::MAX] {
+        let mut page = written;
+        page[..4].copy_from_slice(&tag.to_ne_bytes());
+        assert!(
+            matches!(
+                decode(&page),
+                Decoded::UnknownTag(t) if t == tag
+            ),
+            "tag {tag}"
+        );
+    }
+}
+
+/// The insert counter sits at byte 60 of a page of this format,
+/// and is refused in any other page.
+#[test]
+fn only_a_whole_page_of_this_format_has_a_counter() {
+    let written = payload_of(&meta(128));
+    assert_eq!(counter_offset(&written), Ok(60));
+    // A body past the payload: `pd_lower` beyond it.
+    let mut longer = written.to_vec();
+    longer.extend_from_slice(&[0; 8]);
+    assert_eq!(counter_offset(&longer), Ok(60));
+    for len in [0, 4, 64, PAYLOAD_LEN - 1] {
+        assert!(counter_offset(&written[..len]).is_err(), "{len}");
+    }
+    let mut older = written;
+    older[FORMAT_OFFSET..].copy_from_slice(&2u32.to_ne_bytes());
+    assert!(counter_offset(&older).is_err());
+    for tag in [2u32, 3, 99] {
+        let mut page = written;
+        page[..4].copy_from_slice(&tag.to_ne_bytes());
+        assert!(counter_offset(&page).is_err(), "tag {tag}");
     }
 }
 
