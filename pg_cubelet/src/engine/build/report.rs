@@ -4,12 +4,11 @@
 
 use pgrx::prelude::*;
 
-use crate::errors::Notice;
-
 use crate::engine::{
     buffer::Index, calibrate, calibration_queries::Drawn, kmeans,
     options::Options, rebuild::Rebuild,
 };
+use crate::errors::Notice;
 
 use super::{
     BuildCtx,

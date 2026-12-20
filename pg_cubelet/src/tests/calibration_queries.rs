@@ -816,18 +816,27 @@ fn native_calib_queries_a_rebuild_falls_back_to_rows_with_a_warning()
          'public.calq_fb_view')",
     )
     .expect("set");
-    let (_, warnings) = capture_warnings(|| {
+    let (_, reports) = capture_reports(|| {
         Spi::run("REINDEX INDEX calq_fb_idx")
             .expect("a REINDEX never fails for this");
     });
-    let warning = warnings
+    let report = reports
         .iter()
-        .find(|w| w.contains("calibrating on table rows instead"))
-        .unwrap_or_else(|| panic!("{warnings:?}"));
+        .find(|r| {
+            r.elevel == pg_sys::WARNING as i32
+                && r.message
+                    .contains("calibrating on table rows instead")
+        })
+        .unwrap_or_else(|| panic!("{reports:?}"));
+    let warning = &report.message;
     assert!(
         warning.contains("SQLSTATE P0001")
             && !warning.contains("SECRET-TEXT"),
         "{warning}"
+    );
+    assert!(
+        report.hint.contains("RESET (calibration_queries)"),
+        "{report:?}"
     );
     calq_is("calq_fb_idx", "fallback", 0);
     let error = sql_error(&calq_create_sql(

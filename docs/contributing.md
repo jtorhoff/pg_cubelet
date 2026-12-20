@@ -135,7 +135,8 @@ A user-facing error is an `errors::SqlError`: a real SQLSTATE, a message that sa
 HINT that names the next SQL to run. `error!()` raises XX000 and is only for can't-happen internals
 (extension-owned SQL failing, a catalog lookup that cannot miss); mark each one `// internal` on the line
 above. `scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `error!()`, on
-`ereport!(ERROR, ..)` (a WARNING/NOTICE with a SQLSTATE is fine) and on `error_with_hint()`.
+`ereport!(ERROR, ..)` (a WARNING/NOTICE with a SQLSTATE is fine) and on `error_with_hint()`. A NOTICE or
+WARNING goes through `errors::Notice`, with `.detail()` and `.hint()`.
 
 | Class | SQLSTATE | Constructor | Example |
 |---|---|---|---|
@@ -149,8 +150,8 @@ above. `scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `er
 | dimension or row caps | 54000 | `limit` | `supports at most N dimensions` |
 | unreadable native index page | XX002 | `corrupt_index` | `corrupt list page`; the HINT is `REINDEX INDEX <name>`, or during a build the statement to run again |
 
-A shape Postgres already names keeps its code (42703 missing column, 42804 wrong type, 42809 wrong relation
-kind), not `invalid`. Keep the prefix (`cubelet.create_index: ...`) in the message, since docs and tests key
+A shape Postgres already names keeps its code (the 42703 and 42804 rows above, 42809 wrong relation kind),
+not `invalid`. Keep the prefix (`cubelet.create_index: ...`) in the message, since docs and tests key
 on it; the fix, which used to follow ` — `, is the HINT.
 
 ## Unsafe code

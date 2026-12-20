@@ -99,7 +99,7 @@ pub(crate) fn qualified(
 
 /// A NOTICE or WARNING, with an optional DETAIL and HINT: what a
 /// build or a DDL step tells the user without failing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "send it: .notice(), .warning() or .notice_or_warning()"]
 pub(crate) struct Notice {
     message: String,
     detail: Option<String>,

@@ -11,9 +11,9 @@ use pgrx::{
 
 use crate::catalog;
 
-/// Creates the AM-scoped `vector_{cosine,l2,ip}_ops` opclasses, the
-/// `halfvec_{cosine,l2,ip}_ops` ones where pgvector has `halfvec`
-/// (0.7.0 on: [`halfvec_type`]), plus
+/// Creates the AM-scoped opclasses of [`VECTOR_OPCLASSES`] (the
+/// `halfvec` ones where pgvector has the type, 0.7.0 on:
+/// [`halfvec_type`]), plus
 /// the DEFAULT equality opclasses for the one optional FILTER key
 /// column a composite `USING cubelet (embedding <opclass>,
 /// tenant_id)` index carries: `int2_ops`/`int4_ops`/`int8_ops` (one
@@ -164,33 +164,44 @@ pub(crate) struct VectorOpclass {
     pub(crate) operator: &'static str,
 }
 
-const fn vector_opclass_of(
-    name: &'static str,
-    ty: &'static str,
-    metric: &'static str,
-    operator: &'static str,
-) -> VectorOpclass {
-    VectorOpclass {
-        name,
-        ty,
-        metric,
-        operator,
-    }
-}
-
 /// Every one: `vector`'s, then `halfvec`'s, each cosine, l2, ip.
 pub(crate) const VECTOR_OPCLASSES: [VectorOpclass; 6] = [
-    vector_opclass_of("vector_cosine_ops", "vector", "cosine", "<=>"),
-    vector_opclass_of("vector_l2_ops", "vector", "l2", "<->"),
-    vector_opclass_of("vector_ip_ops", "vector", "ip", "<#>"),
-    vector_opclass_of(
-        "halfvec_cosine_ops",
-        "halfvec",
-        "cosine",
-        "<=>",
-    ),
-    vector_opclass_of("halfvec_l2_ops", "halfvec", "l2", "<->"),
-    vector_opclass_of("halfvec_ip_ops", "halfvec", "ip", "<#>"),
+    VectorOpclass {
+        name: "vector_cosine_ops",
+        ty: "vector",
+        metric: "cosine",
+        operator: "<=>",
+    },
+    VectorOpclass {
+        name: "vector_l2_ops",
+        ty: "vector",
+        metric: "l2",
+        operator: "<->",
+    },
+    VectorOpclass {
+        name: "vector_ip_ops",
+        ty: "vector",
+        metric: "ip",
+        operator: "<#>",
+    },
+    VectorOpclass {
+        name: "halfvec_cosine_ops",
+        ty: "halfvec",
+        metric: "cosine",
+        operator: "<=>",
+    },
+    VectorOpclass {
+        name: "halfvec_l2_ops",
+        ty: "halfvec",
+        metric: "l2",
+        operator: "<->",
+    },
+    VectorOpclass {
+        name: "halfvec_ip_ops",
+        ty: "halfvec",
+        metric: "ip",
+        operator: "<#>",
+    },
 ];
 
 /// The names of [`VECTOR_OPCLASSES`] over `ty`.
@@ -462,3 +473,26 @@ extension_sql!(
     name = "pg_cubelet_am_opclasses",
     requires = [cubelet, am_handler, install_opclasses],
 );
+
+#[cfg(test)]
+mod tests {
+    use super::VECTOR_OPCLASSES;
+
+    /// Each row's name is its type and metric's, and it orders by
+    /// pgvector's operator for the metric: a typo in one row would
+    /// create a wrong opclass.
+    #[test]
+    fn each_vector_opclass_is_named_and_ordered_by_its_metric() {
+        for o in &VECTOR_OPCLASSES {
+            assert_eq!(o.name, format!("{}_{}_ops", o.ty, o.metric));
+            let operator = match o.metric {
+                "cosine" => "<=>",
+                "l2" => "<->",
+                "ip" => "<#>",
+                other => panic!("no metric {other}"),
+            };
+            assert_eq!(o.operator, operator, "{}", o.name);
+        }
+        assert_eq!(VECTOR_OPCLASSES.len(), 6);
+    }
+}

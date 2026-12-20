@@ -800,13 +800,10 @@ fn columns_of(
             )
             .expect("pg_cubelet: column catalog query failed")
             .map(|row| Column {
-                name: crate::spi::col::<String>(&row, "name"),
-                type_name: crate::spi::col::<String>(
-                    &row,
-                    "type_name",
-                ),
-                typmod: crate::spi::col::<i32>(&row, "typmod"),
-                is_vector: crate::spi::col::<bool>(&row, "is_vector"),
+                name: crate::spi::col(&row, "name"),
+                type_name: crate::spi::col(&row, "type_name"),
+                typmod: crate::spi::col(&row, "typmod"),
+                is_vector: crate::spi::col(&row, "is_vector"),
             })
             .collect()
     })

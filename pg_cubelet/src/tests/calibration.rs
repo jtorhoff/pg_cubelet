@@ -964,7 +964,7 @@ fn native_calib_reports_a_target_the_pinned_pool_cannot_reach() {
     rq_load("calib_hard", 1, &calib_uniform(0x8D, 5_000, 32), None);
     // Seed-dependent: the seed picks centroids under which pool 100
     // misses 0.999; under others it reaches it.
-    let (_, notices) = capture_notices(|| {
+    let (_, reports) = capture_reports(|| {
         Spi::run(
             "CREATE INDEX calib_hard_idx ON calib_hard USING \
              cubelet (embedding vector_l2_ops) WITH \
@@ -980,9 +980,15 @@ fn native_calib_reports_a_target_the_pinned_pool_cannot_reach() {
         "the pinned pool stays: {row:?}"
     );
     assert_eq!(row.calib_reached, Some(false), "{row:?}");
+    // A NOTICE says the target was not reached, and that the pinned
+    // pool is why.
     assert!(
-        notices.iter().any(|m| m.contains("not reached")),
-        "a NOTICE says the target was not reached: {notices:?}"
+        reports.iter().any(|r| {
+            r.elevel == pg_sys::NOTICE as i32
+                && r.message.contains("not reached")
+                && r.hint.contains("rescore_multiplier pins the pool")
+        }),
+        "{reports:?}"
     );
     let q = rq_literal(&calib_uniform(0x8E, 1, 32)[0]);
     let found = rq_via_index(

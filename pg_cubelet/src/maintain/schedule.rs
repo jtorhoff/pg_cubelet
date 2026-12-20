@@ -228,11 +228,8 @@ fn candidates() -> Vec<Candidate> {
             )
             .expect("pg_cubelet: maintenance candidate scan failed")
             .map(|row| Candidate {
-                index_relid: crate::spi::col::<pg_sys::Oid>(
-                    &row,
-                    "index_relid",
-                ),
-                drift_threshold: crate::spi::col::<f64>(
+                index_relid: crate::spi::col(&row, "index_relid"),
+                drift_threshold: crate::spi::col(
                     &row,
                     "drift_threshold",
                 ),
@@ -292,7 +289,7 @@ fn attempt(
             );
         };
         Attempt::Checked {
-            reindexed: crate::spi::col::<bool>(&row, "reindexed"),
+            reindexed: crate::spi::col(&row, "reindexed"),
             drift,
         }
     })
@@ -1294,26 +1291,16 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
             )
             .expect("pg_cubelet: maintenance_status scan failed")
             .map(|row| ScheduleRow {
-                index_relid: crate::spi::col::<pg_sys::Oid>(
-                    &row,
-                    "index_relid",
-                ),
-                drift_threshold: crate::spi::col::<f64>(
+                index_relid: crate::spi::col(&row, "index_relid"),
+                drift_threshold: crate::spi::col(
                     &row,
                     "drift_threshold",
                 ),
-                queue_parked: crate::spi::col::<bool>(
+                queue_parked: crate::spi::col(&row, "queue_parked"),
+                last_error: crate::spi::opt(&row, "last_error"),
+                last_maintained_at: crate::spi::opt(
                     &row,
-                    "queue_parked",
-                ),
-                last_error: crate::spi::opt::<String>(
-                    &row,
-                    "last_error",
-                ),
-                last_maintained_at: crate::spi::opt::<
-                    TimestampWithTimeZone,
-                >(
-                    &row, "last_maintained_at"
+                    "last_maintained_at",
                 ),
             })
             .collect()
