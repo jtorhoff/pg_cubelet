@@ -17,7 +17,7 @@ pub(crate) fn run_top_level(
     sql: &str,
     role: pg_sys::Oid,
 ) -> Result<(), Caught> {
-    // Built from catalog names, which hold no NUL.
+    // Postgres text (`format_sql`'s output), which holds no NUL.
     let sql =
         CString::new(sql).expect("pg_cubelet: NUL in a statement");
     let mut user = pg_sys::InvalidOid;

@@ -715,9 +715,9 @@ impl Indexes {
                         r#"
                             SELECT
                                 c.oid,
-                                pg_catalog.quote_ident(n.nspname) ||
-                                    '.' || pg_catalog.quote_ident(
-                                    c.relname) AS name,
+                                pg_catalog.format(
+                                    '%I.%I', n.nspname, c.relname
+                                ) AS name,
                                 x.indisvalid
                             FROM
                                 pg_catalog.pg_class AS c

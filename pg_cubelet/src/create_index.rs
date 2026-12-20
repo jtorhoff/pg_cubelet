@@ -11,6 +11,7 @@ use crate::{
     catalog,
     errors::{SqlError, invalid, undefined_column},
     engine::filter::FilterKind,
+    spi::format_sql,
 };
 
 /// The opclass for `metric` on a column of pgvector type `ty`.
@@ -70,7 +71,7 @@ fn missing_column(
         "cubelet.create_index: {what} \"{column}\" not found on \
          {display}"
     ))
-    .hint(format!("\\d {table_ident} lists its columns"))
+    .hint(format_sql("\\d %s lists its columns", &[&table_ident]))
     .raise()
 }
 
@@ -110,8 +111,7 @@ pub(crate) fn create_index(
     let display = catalog::display_name(&tbl);
     let schema = tbl.namespace().to_string();
     let table = tbl.name().to_string();
-    let table_ident =
-        spi::quote_qualified_identifier(&schema, &table);
+    let table_ident = format_sql("%I.%I", &[&schema, &table]);
 
     let column_type = catalog::column_type(relid, col)
         .unwrap_or_else(|| {
@@ -146,27 +146,28 @@ pub(crate) fn create_index(
     if let Some(column) = filter_column {
         require_filter_column(relid, &display, &table_ident, column);
     }
-    let filter_key = filter_column
-        .map(|c| format!(", {}", spi::quote_identifier(c)))
-        .unwrap_or_default();
-
-    let col_ident = spi::quote_identifier(col);
     let name = index_name
         .map(str::to_string)
         .unwrap_or_else(|| default_pg_index_name(&table, col));
-    let name_ident = spi::quote_identifier(&name);
+    let sql = match filter_column {
+        Some(filter) => format_sql(
+            "CREATE INDEX %I ON %I.%I USING cubelet (%I %I, %I)",
+            &[&name, &schema, &table, &col, &opclass, &filter],
+        ),
+        None => format_sql(
+            "CREATE INDEX %I ON %I.%I USING cubelet (%I %I)",
+            &[&name, &schema, &table, &col, &opclass],
+        ),
+    };
 
     // `CheckTableNotInUse` refuses DDL on a relation this session
     // holds open, and the `PgRelation` argument holds it: release it
     // first.
     drop(tbl);
 
-    Spi::run(&format!(
-        "CREATE INDEX {name_ident} ON {table_ident} USING cubelet \
-         ({col_ident} {opclass}{filter_key})"
-    ))
-    // internal
-    .unwrap_or_else(|e| error!("cubelet.create_index: {e}"));
+    Spi::run(&sql)
+        // internal
+        .unwrap_or_else(|e| error!("cubelet.create_index: {e}"));
 }
 
 #[cfg(test)]

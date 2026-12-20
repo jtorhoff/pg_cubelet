@@ -100,6 +100,8 @@ pub(crate) use self::hooks::{
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::write::test_overwrite_directory_entry;
+#[cfg(feature = "pg_test")]
+pub(crate) use self::{memory::memory_hint, report::vacuum_hint};
 
 /// The optional filter key column (`CREATE INDEX ... USING cubelet
 /// (embedding <opclass>, tenant_id)`), validated before the build.

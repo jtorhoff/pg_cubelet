@@ -11,9 +11,11 @@ fn open_index_oid(
     .expect("a cubelet index")
 }
 
-use std::sync::Mutex;
+use std::{fmt::Display, sync::Mutex};
 
 use pgrx::{pg_sys::submodules::panic::CaughtError, prelude::*};
+
+use crate::spi::format_sql;
 
 /// Extracts the message text of a `CaughtError`, regardless of
 /// which variant it came from (an `error!()`, a raw Postgres
@@ -191,6 +193,84 @@ fn run_sql(sql: &str) {
     Spi::run(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
 }
 
+/// Runs what [`format_sql`] makes of `template` and `args`: a
+/// statement with a name in it, or one that takes no `$n`.
+#[track_caller]
+fn run_fmt(
+    template: &'static str,
+    args: &[&dyn Display],
+) {
+    run_sql(&format_sql(template, args));
+}
+
+/// `rel` quoted for a statement's `%s`: a test may name a table
+/// `schema.table`, which one `%I` would quote as a single name.
+fn qualified(rel: &str) -> String {
+    match rel.split_once('.') {
+        Some((schema, name)) => {
+            format_sql("%I.%I", &[&schema, &name])
+        }
+        None => format_sql("%I", &[&rel]),
+    }
+}
+
+/// Inserts `(first_id + i, literals[i]::vector)` into
+/// `table(id, embedding)`, in order.
+fn insert_literal_rows(
+    table: &str,
+    first_id: i64,
+    literals: Vec<String>,
+) -> spi::Result<()> {
+    Spi::run_with_args(
+        &format_sql(
+            r#"
+                INSERT INTO %s (id, embedding)
+                SELECT
+                    $1 + u.ord - 1,
+                    u.v::VECTOR
+                FROM UNNEST($2::TEXT[]) WITH ORDINALITY AS u(v, ord)
+            "#,
+            &[&qualified(table)],
+        ),
+        &[first_id.into(), literals.into()],
+    )
+}
+
+/// `INSERT INTO table (columns) VALUES ..` with a row per literal,
+/// Postgres's `format(row, id, literal, tail)` each (`row` like
+/// `(%L, %L::vector, %L)`), ids from `first_id`. `columns` is SQL
+/// (a literal); a tail is a value for a `%L` row (`None`: NULL) or
+/// [`format_sql`]'s SQL for a `%s` one.
+fn insert_sql_rows(
+    table: &str,
+    columns: &str,
+    row: &'static str,
+    first_id: i64,
+    literals: Vec<String>,
+    tails: Vec<Option<String>>,
+) -> spi::Result<()> {
+    let sql = Spi::get_one_with_args::<String>(
+        r#"
+            SELECT FORMAT('INSERT INTO %s (%s) VALUES %s', $1::TEXT,
+                $2::TEXT, STRING_AGG(FORMAT($3::TEXT, $4 + u.ord - 1,
+                u.v, u.tail), ',' ORDER BY u.ord))
+            FROM UNNEST($5::TEXT[],
+                $6::TEXT[]) WITH ORDINALITY AS u(v, tail, ord)
+        "#,
+        &[
+            qualified(table).into(),
+            columns.into(),
+            row.into(),
+            first_id.into(),
+            literals.into(),
+            tails.into(),
+        ],
+    )?
+    .expect("format returns the INSERT");
+
+    Spi::run(&sql)
+}
+
 /// `cubelet._install_opclasses`: `CREATE EXTENSION pg_cubelet` skips
 /// the opclasses without pgvector, and the shared test bootstrap runs
 /// before any test's `CREATE EXTENSION vector`, so every test
@@ -213,20 +293,19 @@ fn install_am_opclasses() {
 fn ctid_map(
     table: &str
 ) -> std::collections::HashMap<String, String> {
+    let sql = format_sql(
+        r#"
+            SELECT
+                id::TEXT AS id,
+                ctid::TEXT AS ctid
+            FROM %s
+        "#,
+        &[&qualified(table)],
+    );
+
     Spi::connect(|client| {
         client
-            .select(
-                &format!(
-                    r#"
-                        SELECT
-                            id::TEXT AS id,
-                            ctid::TEXT AS ctid
-                        FROM {table}
-                    "#
-                ),
-                None,
-                &[],
-            )
+            .select(&sql, None, &[])
             .expect("select ctids")
             .map(|row| {
                 let id = row
@@ -253,9 +332,11 @@ fn ctid_to_id(raw: &str) -> String {
 
 /// The `EXPLAIN` plan of `sql`, one `String` per output line.
 fn explain_lines(sql: &str) -> Vec<String> {
+    let explain = format_sql("EXPLAIN %s", &[&sql]);
+
     Spi::connect(|client| {
         client
-            .select(&format!("EXPLAIN {sql}"), None, &[])
+            .select(&explain, None, &[])
             .expect("explain")
             .map(|row| {
                 row.get_by_name::<String, _>("QUERY PLAN")
@@ -314,19 +395,10 @@ fn bulk_insert_vectors(
     table: &str,
     vectors: &[Vec<f32>],
 ) {
-    let mut sql =
-        format!("INSERT INTO {table} (id, embedding) VALUES ");
-    for (i, v) in vectors.iter().enumerate() {
-        if i > 0 {
-            sql.push(',');
-        }
-        sql.push_str(&format!(
-            "({}, '{}'::vector)",
-            i + 1,
-            vector_literal(v)
-        ));
-    }
-    Spi::run(&sql).expect("bulk insert vectors");
+    let literals =
+        vectors.iter().map(|v| vector_literal(v)).collect();
+    insert_literal_rows(table, 1, literals)
+        .expect("bulk insert vectors");
 }
 
 /// The `id`s of `table`'s `k` nearest neighbors of `query` by `<->`:
@@ -356,20 +428,21 @@ fn nearest_ids(
         "SET cubelet.am_enabled = on"
     })
     .expect("set cubelet.am_enabled");
+    let sql = format_sql(
+        r#"
+            SELECT id
+            FROM %s
+            ORDER BY embedding <-> $1::VECTOR
+            LIMIT $2
+        "#,
+        &[&qualified(table)],
+    );
     let ids = Spi::connect(|client| {
         client
             .select(
-                &format!(
-                    r#"
-                        SELECT id
-                        FROM {table}
-                        ORDER BY embedding <-> '{}'::VECTOR
-                        LIMIT {k}
-                    "#,
-                    vector_literal(query)
-                ),
+                &sql,
                 None,
-                &[],
+                &[vector_literal(query).into(), (k as i64).into()],
             )
             .expect("nearest_ids query")
             .map(|row| {
@@ -396,14 +469,14 @@ fn expect_ddl_error(
     needle: &str,
 ) {
     // The needle may sit in the message or the HINT.
-    Spi::run(&format!(
-        "DO $pg_cubelet_ddl$ DECLARE hint text; BEGIN {sql}; RAISE \
+    Spi::run(&format_sql(
+        "DO $pg_cubelet_ddl$ DECLARE hint text; BEGIN %s; RAISE \
          EXCEPTION 'pg_cubelet-test: statement did not error'; \
-         EXCEPTION WHEN raise_exception THEN RAISE; WHEN others \
-         THEN GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT; IF \
-         position($pg_cubelet_needle${needle}$pg_cubelet_needle$ IN \
-         SQLERRM || ' ' || coalesce(hint, '')) = 0 THEN RAISE; END \
-         IF; END $pg_cubelet_ddl$"
+         EXCEPTION WHEN raise_exception THEN RAISE; WHEN others THEN \
+         GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT; IF \
+         position(%L IN SQLERRM || ' ' || coalesce(hint, '')) = 0 \
+         THEN RAISE; END IF; END $pg_cubelet_ddl$",
+        &[&sql, &needle],
     ))
     .unwrap_or_else(|e| {
         panic!("DDL error assertion failed for `{sql}`: {e}")
@@ -419,29 +492,22 @@ fn last_scan_mode() -> String {
 }
 
 /// Bulk-inserts `(1-based id, vector, tenant)` rows into
-/// `table(id, embedding, tenant)`; `tenant_sql(i)` produces row
-/// `i`'s tenant column as a ready SQL literal (`"7"`,
-/// `"'t-7'"`, `"NULL"`).
+/// `table(id, embedding, tenant)`; `tenant(i)` is row `i`'s tenant
+/// value as text, `None` for NULL.
 fn bulk_insert_vectors_with_tenant(
     table: &str,
     vectors: &[Vec<f32>],
-    tenant_sql: impl Fn(usize) -> String,
+    tenant: impl Fn(usize) -> Option<String>,
 ) {
-    let mut sql = format!(
-        "INSERT INTO {table} (id, embedding, tenant) VALUES "
-    );
-    for (i, v) in vectors.iter().enumerate() {
-        if i > 0 {
-            sql.push(',');
-        }
-        sql.push_str(&format!(
-            "({}, '{}'::vector, {})",
-            i + 1,
-            vector_literal(v),
-            tenant_sql(i)
-        ));
-    }
-    Spi::run(&sql).expect("bulk insert vectors with tenant");
+    insert_sql_rows(
+        table,
+        "id, embedding, tenant",
+        "(%L, %L::vector, %L)",
+        1,
+        vectors.iter().map(|v| vector_literal(v)).collect(),
+        (0..vectors.len()).map(tenant).collect(),
+    )
+    .expect("bulk insert vectors with tenant");
 }
 
 /// [`nearest_ids`]'s filtered sibling: the `id`s of `table`'s `k`
@@ -469,22 +535,23 @@ fn filtered_nearest_ids(
         "SET cubelet.am_enabled = on"
     })
     .expect("set cubelet.am_enabled");
+    let sql = format_sql(
+        r#"
+            SELECT id
+            FROM %s
+            WHERE
+                %s
+            ORDER BY embedding <-> $1::VECTOR
+            LIMIT $2
+        "#,
+        &[&qualified(table), &where_sql],
+    );
     let ids = Spi::connect(|client| {
         client
             .select(
-                &format!(
-                    r#"
-                        SELECT id
-                        FROM {table}
-                        WHERE
-                            {where_sql}
-                        ORDER BY embedding <-> '{}'::VECTOR
-                        LIMIT {k}
-                    "#,
-                    vector_literal(query)
-                ),
+                &sql,
                 None,
-                &[],
+                &[vector_literal(query).into(), (k as i64).into()],
             )
             .expect("filtered_nearest_ids query")
             .map(|row| {
@@ -512,16 +579,16 @@ fn assert_filtered_plan_uses_index(
 ) {
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
-    let plan = explain_lines(&format!(
+    let plan = explain_lines(&format_sql(
         r#"
             SELECT id
-            FROM {table}
+            FROM %s
             WHERE
-                {where_sql}
-            ORDER BY embedding <-> '{}'::VECTOR
-            LIMIT {k}
+                %s
+            ORDER BY embedding <-> %L::VECTOR
+            LIMIT %L
         "#,
-        vector_literal(query)
+        &[&qualified(table), &where_sql, &vector_literal(query), &k],
     ))
     .join("\n");
     Spi::run("SET enable_seqscan = on")
@@ -609,31 +676,26 @@ fn insert_in_chunks(
     extra: impl Fn(usize) -> String,
 ) {
     for (chunk_no, chunk) in vectors.chunks(250).enumerate() {
-        let rows: Vec<String> = chunk
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let row = chunk_no * 250 + i;
-                format!(
-                    "({}, '{}'::vector{})",
-                    row + 1,
-                    vector_literal(v),
-                    extra(row)
-                )
-            })
-            .collect();
-        Spi::run(&format!(
-            "INSERT INTO {table} ({columns}) VALUES {}",
-            rows.join(",")
-        ))
+        let first = chunk_no * 250;
+        insert_sql_rows(
+            table,
+            columns,
+            "(%L, %L::vector%s)",
+            first as i64 + 1,
+            chunk.iter().map(|v| vector_literal(v)).collect(),
+            (first..first + chunk.len())
+                .map(|row| Some(extra(row)))
+                .collect(),
+        )
         .expect("insert chunk");
     }
 }
 
 fn index_meta(index_name: &str) -> crate::engine::metapage::MetaPage {
-    let oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{index_name}'::REGCLASS::OID"
-    ))
+    let oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[index_name.into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
 
@@ -669,8 +731,11 @@ fn last_scan_stats() -> (i32, i64, bool) {
 }
 
 fn set_iterative_scan(mode: &str) {
-    Spi::run(&format!("SET cubelet.iterative_scan = '{mode}'"))
-        .expect("set iterative_scan");
+    Spi::run(&format_sql(
+        "SET cubelet.iterative_scan = %L",
+        &[&mode],
+    ))
+    .expect("set iterative_scan");
 }
 
 /// Back to the boot value (`auto`).
@@ -703,24 +768,25 @@ fn ranked_rows(
         "SET cubelet.am_enabled = on"
     })
     .expect("set cubelet.am_enabled");
-    let q = vector_literal(query);
+    let sql = format_sql(
+        r#"
+            SELECT
+                id,
+                (embedding <-> $1::VECTOR) AS d
+            FROM %s
+            WHERE
+                %s
+            ORDER BY embedding <-> $1::VECTOR
+            LIMIT $2
+        "#,
+        &[&qualified(table), &where_sql],
+    );
     let rows = Spi::connect(|client| {
         client
             .select(
-                &format!(
-                    r#"
-                        SELECT
-                            id,
-                            (embedding <-> '{q}'::VECTOR) AS d
-                        FROM {table}
-                        WHERE
-                            {where_sql}
-                        ORDER BY embedding <-> '{q}'::VECTOR
-                        LIMIT {k}
-                    "#
-                ),
+                &sql,
                 None,
-                &[],
+                &[vector_literal(query).into(), (k as i64).into()],
             )
             .expect("ranked_rows query")
             .map(|row| {
@@ -766,23 +832,24 @@ fn build_residual_table(
     index_with: &str,
 ) {
     let dim = vectors[0].len();
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %s (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
+        "#,
+        &[&qualified(table), &dim],
     ))
     .expect("create table");
     bulk_insert_vectors_with_tenant(table, vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         {index_with})"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %s USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100, %s)",
+        &[&format!("{table}_idx"), &qualified(table), &index_with],
     ))
     .expect("create index");
 }
@@ -798,16 +865,16 @@ fn assert_residual_plan_uses_index(
 ) {
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
-    let plan = explain_lines(&format!(
+    let plan = explain_lines(&format_sql(
         r#"
             SELECT id
-            FROM {table}
+            FROM %s
             WHERE
-                {where_sql}
-            ORDER BY embedding <-> '{}'::VECTOR
-            LIMIT {k}
+                %s
+            ORDER BY embedding <-> %L::VECTOR
+            LIMIT %L
         "#,
-        vector_literal(query)
+        &[&qualified(table), &where_sql, &vector_literal(query), &k],
     ))
     .join("\n");
     Spi::run("SET enable_seqscan = on")
@@ -884,13 +951,14 @@ fn build_index_with_drift(
     n_extra: usize,
 ) -> Vec<Vec<f32>> {
     let dim = 4;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %s (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&qualified(table), &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(
@@ -900,9 +968,10 @@ fn build_index_with_drift(
         5,
     );
     bulk_insert_vectors(table, &vectors[..n_build]);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %s USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&format!("{table}_idx"), &qualified(table)],
     ))
     .expect("create pg_cubelet index");
     insert_more_vectors(table, &vectors, n_build, n_build + n_extra);
@@ -920,19 +989,12 @@ fn insert_more_vectors(
     start: usize,
     end: usize,
 ) {
-    let mut sql =
-        format!("INSERT INTO {table} (id, embedding) VALUES ");
-    for (i, v) in vectors[start..end].iter().enumerate() {
-        if i > 0 {
-            sql.push(',');
-        }
-        sql.push_str(&format!(
-            "({}, '{}'::vector)",
-            start + i + 1,
-            vector_literal(v)
-        ));
-    }
-    Spi::run(&sql).expect("insert additional vectors");
+    let literals = vectors[start..end]
+        .iter()
+        .map(|v| vector_literal(v))
+        .collect();
+    insert_literal_rows(table, start as i64 + 1, literals)
+        .expect("insert additional vectors");
 }
 
 /// `cubelet.index_drift(index_name)`'s three columns, read
@@ -941,15 +1003,12 @@ fn drift_of(index_name: &str) -> (i64, i64, f64) {
     Spi::connect(|client| {
         let mut rows = client
             .select(
-                &format!(
-                    r#"
-                        SELECT *
-                        FROM cubelet.index_drift(
-                            '{index_name}'::REGCLASS)
-                    "#
-                ),
+                r#"
+                    SELECT *
+                    FROM cubelet.index_drift($1::REGCLASS)
+                "#,
                 None,
-                &[],
+                &[index_name.into()],
             )
             .expect("index_drift query");
         let row = rows.next().expect("index_drift returned a row");
@@ -973,23 +1032,25 @@ fn current_format_word() -> i64 {
 
 /// `cubelet.index_format(index)` as `(format_version, readable)`.
 fn am_format_of(index: &str) -> (Option<i32>, bool) {
-    let (format, readable) = Spi::get_two::<i32, bool>(&format!(
+    let (format, readable) = Spi::get_two_with_args::<i32, bool>(
         r#"
             SELECT
                 format_version,
                 readable
-            FROM cubelet.index_format('{index}')
-        "#
-    ))
+            FROM cubelet.index_format($1::REGCLASS)
+        "#,
+        &[index.into()],
+    )
     .expect("index_format query");
 
     (format, readable.expect("readable is not NULL"))
 }
 
 fn am_format_oid(relation: &str) -> pg_sys::Oid {
-    Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{relation}'::REGCLASS::OID"
-    ))
+    Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[relation.into()],
+    )
     .expect("oid query")
     .expect("oid not null")
 }
@@ -1035,15 +1096,16 @@ fn am_format_native(
     } else {
         ""
     };
-    Spi::run(&format!(
-        "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding \
-         vector({dim}){tenant})"
+    Spi::run(&format_sql(
+        "CREATE TABLE %s (id bigint PRIMARY KEY, embedding \
+         vector(%L)%s)",
+        &[&qualified(table), &dim, &tenant],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(91, n, dim, 6);
     if filtered {
         bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-            (i % 5).to_string()
+            Some((i % 5).to_string())
         });
     } else {
         bulk_insert_vectors(table, &vectors);
@@ -1053,10 +1115,10 @@ fn am_format_native(
     } else {
         ""
     };
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops{key}) WITH (small_n_threshold = \
-         10, seed = 91)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %s USING cubelet (embedding \
+         vector_l2_ops%s) WITH (small_n_threshold = 10, seed = 91)",
+        &[&format!("{table}_idx"), &qualified(table), &key],
     ))
     .expect("create native pg_cubelet index");
 
@@ -1073,18 +1135,22 @@ fn insert_random_vectors(
     n: usize,
     dim: usize,
 ) {
-    Spi::run(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            SELECT
-                i,
-                ('[' || (
-                       SELECT STRING_AGG(random()::TEXT, ',')
-                       FROM GENERATE_SERIES(1, {dim})
-                   ) || ']')::VECTOR
-            FROM GENERATE_SERIES(1, {n}) AS i
-        "#
-    ))
+    Spi::run_with_args(
+        &format_sql(
+            r#"
+                INSERT INTO %s (id, embedding)
+                SELECT
+                    i,
+                    ('[' || (
+                           SELECT STRING_AGG(random()::TEXT, ',')
+                           FROM GENERATE_SERIES(1, $1)
+                       ) || ']')::VECTOR
+                FROM GENERATE_SERIES(1, $2) AS i
+            "#,
+            &[&qualified(table)],
+        ),
+        &[(dim as i64).into(), (n as i64).into()],
+    )
     .expect("insert random vectors");
 }
 
@@ -1096,13 +1162,14 @@ fn vector_of(
     col: &str,
 ) -> Option<Vec<f32>> {
     Spi::get_one_with_args::<Vec<Option<f32>>>(
-        &format!(
+        &format_sql(
             r#"
-                SELECT {col}::REAL[]
-                FROM {table}
+                SELECT %I::REAL[]
+                FROM %s
                 WHERE
                     id = $1
-            "#
+            "#,
+            &[&col, &qualified(table)],
         ),
         &[id.into()],
     )
@@ -1153,14 +1220,16 @@ fn rq_table(
     extra_columns: &str,
 ) {
     install_am_opclasses();
-    Spi::run(&format!(
-        "CREATE TABLE {table} (id bigint PRIMARY KEY, embedding \
-         vector({dim}){extra_columns})"
+    let rel = qualified(table);
+    Spi::run(&format_sql(
+        "CREATE TABLE %s (id bigint PRIMARY KEY, embedding \
+         vector(%L)%s)",
+        &[&rel, &dim, &extra_columns],
     ))
     .expect("create table");
-    Spi::run(&format!(
-        "ALTER TABLE {table} ALTER COLUMN embedding SET STORAGE \
-         PLAIN"
+    Spi::run(&format_sql(
+        "ALTER TABLE %s ALTER COLUMN embedding SET STORAGE PLAIN",
+        &[&rel],
     ))
     .expect("keep vectors inline");
 }
@@ -1174,31 +1243,36 @@ fn rq_load(
     tenant: Option<&dyn Fn(i64) -> i64>,
 ) {
     const CHUNK: usize = 250;
-    let columns = if tenant.is_some() {
-        ", tenant"
-    } else {
-        ""
-    };
+    let with_tenant = format_sql(
+        r#"
+            INSERT INTO %s (id, embedding, tenant)
+            SELECT
+                $1 + u.ord - 1,
+                u.v::VECTOR,
+                u.t
+            FROM UNNEST($2::TEXT[],
+                $3::BIGINT[]) WITH ORDINALITY AS u(v, t, ord)
+        "#,
+        &[&qualified(table)],
+    );
 
     for (chunk_no, chunk) in vectors.chunks(CHUNK).enumerate() {
-        let mut sql = format!(
-            "INSERT INTO {table} (id, embedding{columns}) VALUES "
-        );
-        for (i, v) in chunk.iter().enumerate() {
-            let id = first_id + (chunk_no * CHUNK + i) as i64;
-            if i > 0 {
-                sql.push(',');
+        let first = first_id + (chunk_no * CHUNK) as i64;
+        let literals: Vec<String> =
+            chunk.iter().map(|v| rq_literal(v)).collect();
+        let loaded = match tenant {
+            Some(tenant) => {
+                let tenants: Vec<i64> = (0..chunk.len() as i64)
+                    .map(|i| tenant(first + i))
+                    .collect();
+                Spi::run_with_args(
+                    &with_tenant,
+                    &[first.into(), literals.into(), tenants.into()],
+                )
             }
-            sql.push_str(&format!(
-                "({id}, '{}'::vector",
-                rq_literal(v)
-            ));
-            if let Some(tenant) = tenant {
-                sql.push_str(&format!(", {}", tenant(id)));
-            }
-            sql.push(')');
-        }
-        Spi::run(&sql).expect("load vectors");
+            None => insert_literal_rows(table, first, literals),
+        };
+        loaded.expect("load vectors");
     }
 }
 
@@ -1211,17 +1285,22 @@ fn rq_index(
     options: &str,
 ) -> String {
     let index = format!("{table}_idx");
-    let with = if options.is_empty() {
-        String::new()
+    let rel = qualified(table);
+    let args: [&dyn Display; 5] =
+        [&index, &rel, &metric.opclass, &key, &options];
+    let sql = if options.is_empty() {
+        format_sql(
+            "CREATE INDEX %I ON %s USING cubelet (embedding %I%s)",
+            &args[..4],
+        )
     } else {
-        format!(" WITH ({options})")
+        format_sql(
+            "CREATE INDEX %I ON %s USING cubelet (embedding %I%s) \
+             WITH (%s)",
+            &args,
+        )
     };
-    Spi::run(&format!(
-        "CREATE INDEX {index} ON {table} USING cubelet (embedding \
-         {}{key}){with}",
-        metric.opclass
-    ))
-    .expect("create native pg_cubelet index");
+    Spi::run(&sql).expect("create native pg_cubelet index");
 
     index
 }
@@ -1254,11 +1333,25 @@ fn rq_query_sql(
     query: &str,
     k: usize,
 ) -> String {
-    format!(
-        "SELECT id FROM {table} {where_sql} ORDER BY embedding {} \
-         '{query}'::vector LIMIT {k}",
-        metric.op
-    )
+    let rel = qualified(table);
+    let args: [&dyn Display; 4] = [&rel, &where_sql, &query, &k];
+    let template = match metric.op {
+        "<->" => {
+            "SELECT id FROM %s %s ORDER BY embedding <-> %L::vector \
+             LIMIT %L"
+        }
+        "<=>" => {
+            "SELECT id FROM %s %s ORDER BY embedding <=> %L::vector \
+             LIMIT %L"
+        }
+        "<#>" => {
+            "SELECT id FROM %s %s ORDER BY embedding <#> %L::vector \
+             LIMIT %L"
+        }
+        other => panic!("no RqMetric has operator {other}"),
+    };
+
+    format_sql(template, &args)
 }
 
 /// The exact answers: a seqscan with the pg_cubelet access method
@@ -1337,8 +1430,9 @@ fn rq_recall(
 }
 
 fn rq_set_pool(multiplier: i32) {
-    Spi::run(&format!(
-        "SET cubelet.rescore_multiplier = {multiplier}"
+    Spi::run(&format_sql(
+        "SET cubelet.rescore_multiplier = %L",
+        &[&multiplier],
     ))
     .expect("set pool");
 }
@@ -1472,9 +1566,10 @@ fn rq_page(
     index: &str,
     block: u32,
 ) -> Vec<u8> {
-    Spi::get_one::<Vec<u8>>(&format!(
-        "SELECT get_raw_page('{index}', 'main', {block})"
-    ))
+    Spi::get_one_with_args::<Vec<u8>>(
+        "SELECT get_raw_page($1, 'main', $2)",
+        &[index.into(), i64::from(block).into()],
+    )
     .expect("get_raw_page")
     .expect("page is not NULL")
 }
@@ -1686,20 +1781,19 @@ fn rq_decode(
 fn rq_tid_ids(
     table: &str
 ) -> std::collections::HashMap<(u32, u16), i64> {
+    let sql = format_sql(
+        r#"
+            SELECT
+                ctid::TEXT AS ctid,
+                id
+            FROM %s
+        "#,
+        &[&qualified(table)],
+    );
+
     Spi::connect(|client| {
         client
-            .select(
-                &format!(
-                    r#"
-                        SELECT
-                            ctid::TEXT AS ctid,
-                            id
-                        FROM {table}
-                    "#
-                ),
-                None,
-                &[],
-            )
+            .select(&sql, None, &[])
             .expect("select ctids")
             .map(|row| {
                 let ctid = row
@@ -1900,14 +1994,12 @@ fn calib_of(index: &str) -> CalibRow {
     Spi::connect(|client| {
         let row = client
             .select(
-                &format!(
-                    r#"
-                        SELECT *
-                        FROM cubelet.index_calibration('{index}')
-                    "#
-                ),
+                r#"
+                    SELECT *
+                    FROM cubelet.index_calibration($1::REGCLASS)
+                "#,
                 None,
-                &[],
+                &[index.into()],
             )
             .expect("index_calibration")
             .next()
@@ -1984,10 +2076,15 @@ fn unit_table(
     dim: usize,
     n: usize,
 ) {
-    run_sql(&format!(
-        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, \
-         embedding VECTOR({dim}))"
-    ));
+    run_fmt(
+        r#"
+            CREATE TABLE %s (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L)
+            )
+        "#,
+        &[&qualified(table), &dim],
+    );
     let rows: Vec<Vec<f32>> =
         deterministic_clustered_vectors(29, n, dim, 8)
             .into_iter()

@@ -28,7 +28,7 @@ fn rq_built(name: &str) -> Built {
         &table,
         case.metric,
         "",
-        &format!("seed = {}", case.index_seed),
+        &format_sql("seed = %L", &[&case.index_seed]),
     );
     rq_assert_format_3(&index);
     set_iterative_scan("auto");
@@ -51,22 +51,19 @@ fn rq_probe_lists(
     lists: f64,
 ) {
     let n_lists = f64::from(index_meta(index).n_lists);
-    Spi::run(&format!(
-        "SET cubelet.scan_fraction = {}",
-        (lists - 0.5) / n_lists
+    Spi::run(&format_sql(
+        "SET cubelet.scan_fraction = %L",
+        &[&((lists - 0.5) / n_lists)],
     ))
     .expect("probe a fixed list count");
 }
 
 fn rq_prune(on: bool) {
-    Spi::run(&format!(
-        "SET cubelet.scan_prune = {}",
-        if on {
-            "on"
-        } else {
-            "off"
-        }
-    ))
+    Spi::run(if on {
+        "SET cubelet.scan_prune = on"
+    } else {
+        "SET cubelet.scan_prune = off"
+    })
     .expect("set scan_prune");
 }
 
@@ -315,7 +312,7 @@ fn native_prune_explicit_off_rescores_the_whole_pool_behind_a_residual_where()
         table,
         case.metric,
         "",
-        &format!("seed = {}", case.index_seed),
+        &format_sql("seed = %L", &[&case.index_seed]),
     );
     rq_assert_format_3(&index);
     let queries: Vec<String> =
@@ -653,7 +650,7 @@ fn native_prune_iterative_scan_fills_limit_100_with_the_ids_of_the_unpruned_scan
     Spi::run("SET enable_seqscan = OFF").expect("index scans only");
 
     for (key, share) in [(7, "1 %"), (8, "10 %")] {
-        let where_sql = format!("WHERE tenant = {key}");
+        let where_sql = format_sql("WHERE tenant = %L", &[&key]);
         let run = |on: bool| -> Vec<(Vec<i64>, i64)> {
             rq_prune(on);
             queries
@@ -721,13 +718,13 @@ fn native_block_layout_65_and_1000_records() {
                 "n_lists = 1, small_n_threshold = 10, seed = 5",
             );
             rq_assert_format_3(&index);
-            let counts: Vec<i32> = Spi::get_one(&format!(
+            let counts: Vec<i32> = Spi::get_one_with_args(
                 r#"
                     SELECT ARRAY_AGG(n_records ORDER BY blkno)
-                    FROM cubelet._debug_list_pages(
-                        '{index}')
-                "#
-            ))
+                    FROM cubelet._debug_list_pages($1::REGCLASS)
+                "#,
+                &[index.as_str().into()],
+            )
             .expect("page counts")
             .expect("the list has pages");
             let mut want = vec![per_page as i32; total / per_page];
@@ -784,13 +781,13 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
     );
     rq_assert_format_3(&index);
     let page_counts = || -> Vec<i32> {
-        Spi::get_one(&format!(
+        Spi::get_one_with_args(
             r#"
-                SELECT ARRAY_AGG(n_records ORDER BY list_idx,
-                    blkno)
-                FROM cubelet._debug_list_pages('{index}')
-            "#
-        ))
+                SELECT ARRAY_AGG(n_records ORDER BY list_idx, blkno)
+                FROM cubelet._debug_list_pages($1::REGCLASS)
+            "#,
+            &[index.as_str().into()],
+        )
         .expect("page counts")
         .expect("pages")
     };
@@ -798,21 +795,11 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
     // The heap rows go in SQL (the test transaction cannot
     // VACUUM) and the index sweep is run on their TIDs,
     // as VACUUM's `ambulkdelete` would.
-    let drop_rows = |predicate: &str| {
+    // `select` picks the rows' ids.
+    let drop_rows = |select: &str| {
         let ids: Vec<i64> = Spi::connect(|client| {
             client
-                .select(
-                    &format!(
-                        r#"
-                            SELECT id
-                            FROM blk_vac
-                            WHERE
-                                {predicate}
-                        "#
-                    ),
-                    None,
-                    &[],
-                )
+                .select(select, None, &[])
                 .expect("select the rows to drop")
                 .map(|row| {
                     row.get_by_name::<i64, _>("id").unwrap().unwrap()
@@ -831,13 +818,14 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
                 (block.parse().unwrap(), offset.parse().unwrap())
             })
             .collect();
-        Spi::run(&format!(
+        Spi::run_with_args(
             r#"
                 DELETE FROM blk_vac
                 WHERE
-                    {predicate}
-            "#
-        ))
+                    id = ANY ($1)
+            "#,
+            &[ids.clone().into()],
+        )
         .expect("delete");
         let sweep = {
             let rel_open = open_index_oid(am_format_oid(&index));
@@ -859,7 +847,14 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
     };
     let before = page_counts();
 
-    let dropped = drop_rows("id % 3 = 0");
+    let dropped = drop_rows(
+        r#"
+            SELECT id
+            FROM blk_vac
+            WHERE
+                id % 3 = 0
+        "#,
+    );
     let pages = rq_assert_pages_hold_reference_codes(
         &index,
         "blk_vac",
@@ -878,7 +873,15 @@ fn native_block_vacuum_compaction_keeps_blocks_valid() {
         "{before:?}"
     );
 
-    drop_rows("id <= 800 AND id % 17 <> 0");
+    drop_rows(
+        r#"
+            SELECT id
+            FROM blk_vac
+            WHERE
+                id <= 800
+                AND id % 17 <> 0
+        "#,
+    );
     let pages = rq_assert_pages_hold_reference_codes(
         &index,
         "blk_vac",
@@ -968,13 +971,13 @@ fn native_block_insert_into_the_tail_block() {
         );
         if [61, 64, 65, 96, 97, 128, 129, 150, 151, 170].contains(&id)
         {
-            let counts: Vec<i32> = Spi::get_one(&format!(
+            let counts: Vec<i32> = Spi::get_one_with_args(
                 r#"
                     SELECT ARRAY_AGG(n_records ORDER BY blkno)
-                    FROM cubelet._debug_list_pages(
-                        '{index}')
-                "#
-            ))
+                    FROM cubelet._debug_list_pages($1::REGCLASS)
+                "#,
+                &[index.as_str().into()],
+            )
             .expect("page counts")
             .expect("pages");
             let want: Vec<i32> = if id <= 150 {
@@ -1109,12 +1112,13 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
         "n_lists = 2, small_n_threshold = 10, seed = 7",
     );
     let records = || -> i64 {
-        Spi::get_one(&format!(
+        Spi::get_one_with_args(
             r#"
                 SELECT SUM(n_records)::BIGINT
-                FROM cubelet._debug_list_pages('{index}')
-            "#
-        ))
+                FROM cubelet._debug_list_pages($1::REGCLASS)
+            "#,
+            &[index.as_str().into()],
+        )
         .expect("record count")
         .expect("records")
     };
@@ -1209,18 +1213,22 @@ fn an_insert_into_a_tail_page_logs_its_record_not_the_page() {
         // flush position.
         Spi::run("SELECT pg_switch_wal()").expect("switch wal");
         let (data_bytes, image_bytes): (i64, i64) = {
-            let row = scalar(&format!(
+            let row = Spi::get_one_with_args::<String>(
                 r#"
-                    SELECT COALESCE(SUM(block_data_length), 0) ||
-                        ',' || COALESCE(SUM(block_fpi_length), 0)
-                    FROM pg_get_wal_block_info('{start}',
+                    SELECT COALESCE(SUM(block_data_length),
+                        0) || ',' || COALESCE(SUM(block_fpi_length),
+                        0)
+                    FROM pg_get_wal_block_info($1::PG_LSN,
                         pg_current_wal_flush_lsn(), FALSE)
                     WHERE
-                        relfilenode = pg_relation_filenode(
-                            '{index}')
+                        relfilenode
+                            = pg_relation_filenode($2::REGCLASS)
                         AND relblocknumber <> 0
-                "#
-            ));
+                "#,
+                &[start.as_str().into(), index.as_str().into()],
+            )
+            .expect("a query")
+            .expect("a value");
             let (d, i) = row.split_once(',').expect("two sums");
             (d.parse().expect("bytes"), i.parse().expect("bytes"))
         };
@@ -1229,12 +1237,13 @@ fn an_insert_into_a_tail_page_logs_its_record_not_the_page() {
             break;
         }
     }
-    let counts: Vec<i32> = Spi::get_one(&format!(
+    let counts: Vec<i32> = Spi::get_one_with_args(
         r#"
             SELECT ARRAY_AGG(n_records ORDER BY blkno)
-            FROM cubelet._debug_list_pages('{index}')
-        "#
-    ))
+            FROM cubelet._debug_list_pages($1::REGCLASS)
+        "#,
+        &[index.as_str().into()],
+    )
     .expect("page counts")
     .expect("pages");
     assert_eq!(
@@ -1274,12 +1283,13 @@ fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_i
         "",
         "n_lists = 1, small_n_threshold = 10, seed = 7",
     );
-    let block: i64 = Spi::get_one(&format!(
+    let block: i64 = Spi::get_one_with_args(
         r#"
             SELECT blkno::BIGINT
-            FROM cubelet._debug_list_pages('{index}')
-        "#
-    ))
+            FROM cubelet._debug_list_pages($1::REGCLASS)
+        "#,
+        &[index.as_str().into()],
+    )
     .expect("the list page")
     .expect("a block");
     {
@@ -1293,14 +1303,20 @@ fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_i
         );
         drop(rel_open);
     }
-    let error = sql_error(&format!(
-        r#"
-            INSERT INTO short_lower
-            VALUES
-                (41, '{}')
-        "#,
-        rq_literal(&rows[0])
-    ));
+    let error = error_of(|| {
+        Spi::run_with_args(
+            r#"
+                INSERT INTO short_lower
+                VALUES
+                    (41, $1::VECTOR)
+            "#,
+            &[rq_literal(&rows[0]).into()],
+        )
+        .expect(
+            "statement should raise a Postgres ERROR, not an \
+             SpiError",
+        );
+    });
     assert_sql_error(
         &error,
         "XX002",
@@ -1329,12 +1345,13 @@ fn a_logged_edit_above_pd_lower_is_refused_not_lost() {
         "",
         "n_lists = 1, small_n_threshold = 10, seed = 7",
     );
-    let block: i64 = Spi::get_one(&format!(
+    let block: i64 = Spi::get_one_with_args(
         r#"
             SELECT blkno::BIGINT
-            FROM cubelet._debug_list_pages('{index}')
-        "#
-    ))
+            FROM cubelet._debug_list_pages($1::REGCLASS)
+        "#,
+        &[index.as_str().into()],
+    )
     .expect("the list page")
     .expect("a block");
     let block = block as u32;
@@ -1394,12 +1411,15 @@ fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
     assert!(held < capacity, "premise: one page holds the build");
     let more: Vec<Vec<f32>> = (held..capacity).map(row).collect();
     rq_load("full_tail", held as i64 + 1, &more, None);
-    let (block, n): (i64, i32) = Spi::get_two(&format!(
+    let (block, n): (i64, i32) = Spi::get_two_with_args(
         r#"
-            SELECT blkno::BIGINT, n_records
-            FROM cubelet._debug_list_pages('{index}')
-        "#
-    ))
+            SELECT
+                blkno::BIGINT,
+                n_records
+            FROM cubelet._debug_list_pages($1::REGCLASS)
+        "#,
+        &[index.as_str().into()],
+    )
     .map(|(b, n)| (b.expect("a block"), n.expect("a count")))
     .expect("the list page");
     assert_eq!(n as usize, capacity, "premise: the tail is full");
@@ -1408,11 +1428,17 @@ fn an_insert_past_a_full_tail_cut_at_its_header_is_corrupt() {
     drop(open);
 
     let caught = crate::guard::rolled_back_caught(|| {
-        Spi::run(&format!(
-            "INSERT INTO full_tail VALUES ({}, '{}')",
-            capacity + 1,
-            vector_literal(&row(capacity))
-        ))
+        Spi::run_with_args(
+            r#"
+                INSERT INTO full_tail
+                VALUES
+                    ($1, $2::VECTOR)
+            "#,
+            &[
+                (capacity as i64 + 1).into(),
+                vector_literal(&row(capacity)).into(),
+            ],
+        )
     })
     .expect_err("the insert must refuse the tail");
     assert_eq!(
@@ -1497,7 +1523,11 @@ fn an_insert_past_a_short_metapage_is_a_corrupt_index_error() {
     drop(open);
     let caught = crate::guard::rolled_back_caught(|| {
         Spi::run(
-            "INSERT INTO short_meta VALUES (100000, '[1,2,3,4]')",
+            r#"
+                INSERT INTO short_meta
+                VALUES
+                    (100000, '[1,2,3,4]')
+            "#,
         )
     })
     .expect_err("the insert must refuse the metapage");
@@ -1526,7 +1556,13 @@ fn an_insert_past_a_metapage_lower_beyond_the_page_is_corrupt() {
         .damage_lower(9000);
     drop(open);
     let caught = crate::guard::rolled_back_caught(|| {
-        Spi::run("INSERT INTO long_meta VALUES (100000, '[1,2,3,4]')")
+        Spi::run(
+            r#"
+            INSERT INTO long_meta
+            VALUES
+                (100000, '[1,2,3,4]')
+        "#,
+        )
     })
     .expect_err("the insert must refuse the metapage");
     assert_eq!(
@@ -1589,10 +1625,16 @@ fn a_write_to_a_page_of_bad_bounds_raises_it_unlocked() {
 /// cubelet index rather than raising.
 #[pg_test]
 fn a_table_opens_as_no_index() {
-    Spi::run("CREATE TABLE open_not_index (id int)")
-        .expect("create table");
+    Spi::run(
+        r#"
+        CREATE TABLE open_not_index (
+            id INTEGER
+        )
+    "#,
+    )
+    .expect("create table");
     let oid = Spi::get_one::<pg_sys::Oid>(
-        "SELECT 'open_not_index'::regclass::oid",
+        "SELECT 'open_not_index'::REGCLASS::OID",
     )
     .expect("oid")
     .expect("an oid");
@@ -1649,9 +1691,9 @@ fn native_block_scan_matches_the_record_major_reference() {
             &table,
             case.metric,
             "",
-            &format!(
-                "seed = {}, small_n_threshold = 100",
-                case.index_seed
+            &format_sql(
+                "seed = %L, small_n_threshold = 100",
+                &[&case.index_seed],
             ),
         );
         rq_assert_format_3(&index);
@@ -1730,9 +1772,9 @@ fn native_block_scan_matches_the_record_major_reference() {
         Spi::run("SET cubelet.iterative_scan = 'off'")
             .expect("no iterative scan");
         let n_lists = f64::from(index_meta(&index).n_lists);
-        Spi::run(&format!(
-            "SET cubelet.scan_fraction = {}",
-            (nprobe as f64 - 0.5) / n_lists
+        Spi::run(&format_sql(
+            "SET cubelet.scan_fraction = %L",
+            &[&((nprobe as f64 - 0.5) / n_lists)],
         ))
         .expect("fixed lists");
         rq_set_pool((pool / 100) as i32);
@@ -1778,12 +1820,13 @@ fn native_block_wide_codes_use_narrower_blocks() {
             "n_lists = 4, small_n_threshold = 50, seed = 3",
         );
         rq_assert_format_3(&index);
-        let max_page: i32 = Spi::get_one(&format!(
+        let max_page: i32 = Spi::get_one_with_args(
             r#"
                 SELECT MAX(n_records)
-                FROM cubelet._debug_list_pages('{index}')
-            "#
-        ))
+                FROM cubelet._debug_list_pages($1::REGCLASS)
+            "#,
+            &[index.as_str().into()],
+        )
         .expect("page counts")
         .expect("pages");
         assert_eq!(

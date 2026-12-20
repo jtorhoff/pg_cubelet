@@ -11,6 +11,7 @@ use crate::{
     catalog,
     engine::{build::FilterSpec, filter::FilterKind, metric::Metric},
     errors::{self, SqlError},
+    spi::format_sql,
 };
 
 /// What `CREATE INDEX` asked for, as `ambuild`'s `IndexInfo` holds
@@ -374,14 +375,16 @@ fn notice_if_plain_storage_would_help(
     else {
         return;
     };
-    let table = spi::quote_qualified_identifier(schema, table);
-    let column = spi::quote_identifier(column);
+    let shown = format_sql("%I.%I.%I", &[&schema, &table, &column]);
+    let alter = format_sql(
+        "ALTER TABLE %I.%I ALTER COLUMN %I SET STORAGE PLAIN",
+        &[&schema, &table, &column],
+    );
+    let vacuum = format_sql("VACUUM FULL %I.%I", &[&schema, &table]);
     errors::Notice::new(format!(
-        "pg_cubelet: {table}.{column} is stored out of line (STORAGE \
+        "pg_cubelet: {shown} is stored out of line (STORAGE \
          {storage}), so every rescored row costs a TOAST fetch; keep \
-         the {}-byte vector inline with: ALTER TABLE {table} ALTER \
-         COLUMN {column} SET STORAGE PLAIN",
-        bytes
+         the {bytes}-byte vector inline with: {alter}"
     ))
     .detail(
         "measured on an r6id.4xlarge at 1M x 768d: about 0.65 ms \
@@ -390,7 +393,7 @@ fn notice_if_plain_storage_would_help(
     )
     .hint(format!(
         "existing rows move inline when the table is rewritten: \
-         VACUUM FULL {table}. A row must fit one 8 KB page: about \
+         {vacuum}. A row must fit one 8 KB page: about \
          {} dimensions at most, fewer next to other wide columns.",
         if component_bytes == 2 {
             "4,000"

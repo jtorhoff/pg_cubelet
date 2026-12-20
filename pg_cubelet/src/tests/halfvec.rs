@@ -6,48 +6,60 @@ fn on_path<T>(
     exact: bool,
     f: impl FnOnce() -> T,
 ) -> T {
-    Spi::run(&format!(
-        "SET enable_seqscan = {0}; SET cubelet.am_enabled = {1}",
-        if exact {
-            "on"
-        } else {
-            "off"
-        },
-        if exact {
-            "off"
-        } else {
-            "on"
-        },
-    ))
+    Spi::run(if exact {
+        r#"
+            SET enable_seqscan = on;
+
+            SET cubelet.am_enabled = off
+        "#
+    } else {
+        r#"
+            SET enable_seqscan = off;
+
+            SET cubelet.am_enabled = on
+        "#
+    })
     .expect("set the path");
     let out = f();
-    Spi::run("RESET enable_seqscan; RESET cubelet.am_enabled")
-        .expect("reset the path");
+    Spi::run(
+        r#"
+        RESET enable_seqscan;
+
+        RESET cubelet.am_enabled
+    "#,
+    )
+    .expect("reset the path");
 
     out
 }
 
-/// The query `nearest_by` runs.
+/// A `match` over the ORDER BY operator `$op`, which no `%I` or
+/// `%L` can stand for: the template with it between `$before`
+/// and `$after`.
+macro_rules! halfvec_by_op {
+    ($op:expr, $before:literal, $after:literal $(,)?) => {
+        match $op {
+            "<->" => concat!($before, "<->", $after),
+            "<=>" => concat!($before, "<=>", $after),
+            "<#>" => concat!($before, "<#>", $after),
+            other => panic!("no ORDER BY operator {other}"),
+        }
+    };
+}
+
+/// The query `nearest_by` runs: `$1` the row, `$2` the LIMIT.
 fn nearest_sql(
     table: &str,
     column: &str,
     op: &str,
-    of: i64,
-    k: usize,
 ) -> String {
-    format!(
-        r#"
-            SELECT id
-            FROM {table}
-            ORDER BY
-                {column} {op} (
-                    SELECT {column}
-                    FROM {table}
-                    WHERE id = {of}
-                )
-            LIMIT {k}
-        "#
-    )
+    let template = halfvec_by_op!(
+        op,
+        "SELECT id FROM %1$I ORDER BY %2$I ",
+        " (SELECT %2$I FROM %1$I WHERE id = $1) LIMIT $2",
+    );
+
+    format_sql(template, &[&table, &column])
 }
 
 /// The ids of `table`'s `k` nearest rows to row `of`'s `column` by
@@ -64,9 +76,9 @@ fn nearest_by(
         Spi::connect(|client| {
             client
                 .select(
-                    &nearest_sql(table, column, op, of, k),
+                    &nearest_sql(table, column, op),
                     None,
-                    &[],
+                    &[of.into(), (k as i64).into()],
                 )
                 .expect("nearest query")
                 .map(|row| row.get::<i64>(1).unwrap().unwrap())
@@ -83,27 +95,28 @@ fn tenant_nearest_sql(
     op: &str,
     of: i64,
 ) -> String {
-    let query = Spi::get_one::<String>(&format!(
-        r#"
-            SELECT {column}::TEXT
-            FROM {table}
-            WHERE
-                id = {of}
-        "#
-    ))
+    let query = Spi::get_one_with_args::<String>(
+        &format_sql(
+            r#"
+                SELECT %I::TEXT
+                FROM %I
+                WHERE
+                    id = $1
+            "#,
+            &[&column, &table],
+        ),
+        &[of.into()],
+    )
     .expect("query row")
     .expect("a row");
+    // A literal, not `$1`: `EXPLAIN` takes no parameters.
+    let template = halfvec_by_op!(
+        op,
+        "SELECT id FROM %I WHERE tenant = 3 ORDER BY %I ",
+        " %L LIMIT 10",
+    );
 
-    format!(
-        r#"
-            SELECT id
-            FROM {table}
-            WHERE
-                tenant = 3
-            ORDER BY {column} {op} '{query}'
-            LIMIT 10
-        "#
-    )
+    format_sql(template, &[&table, &column, &query])
 }
 
 /// `id`, `embedding vector(dim)` and `h halfvec(dim)` holding the
@@ -115,30 +128,33 @@ fn halfvec_table(
     dim: usize,
     n: usize,
 ) {
-    Spi::run(&format!(
+    let src = format!("{table}_src");
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table}_src (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&src, &dim],
     ))
     .expect("create source");
     bulk_insert_vectors(
-        &format!("{table}_src"),
+        &src,
         &deterministic_clustered_vectors(5, n, dim, 12),
     );
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} AS
+            CREATE TABLE %1$I AS
             SELECT
                 id,
-                embedding::HALFVEC::VECTOR({dim}) AS embedding,
-                embedding::HALFVEC({dim}) AS h,
-                id % 5 AS tenant
-            FROM {table}_src
+                embedding::HALFVEC::VECTOR(%3$L) AS embedding,
+                embedding::HALFVEC(%3$L) AS h,
+                id %% 5 AS tenant
+            FROM %2$I
             ORDER BY id
-        "#
+        "#,
+        &[&table, &src, &dim],
     ))
     .expect("create table");
 }
@@ -168,12 +184,13 @@ fn a_halfvec_datum_reads_as_pgvector_casts_it() {
     Spi::connect(|client| {
         let row = client
             .select(
-                &format!(
-                    "SELECT '{literal}'::HALFVEC, \
-                     '{literal}'::HALFVEC::VECTOR::REAL[]"
-                ),
+                r#"
+                    SELECT
+                        $1::HALFVEC,
+                        $1::HALFVEC::VECTOR::REAL[]
+                "#,
                 None,
-                &[],
+                &[literal.into()],
             )
             .expect("select")
             .first();
@@ -214,11 +231,28 @@ fn a_halfvec_index_answers_as_a_vector_index_on_its_values() {
             [(10_000, ""), (100, ""), (100, ", tenant")]
         {
             let answers = |column: &str, ty: &str| {
-                Spi::run(&format!(
-                    "CREATE INDEX {table}_idx ON {table} USING \
-                     cubelet ({column} {ty}_{metric}_ops{filter}) \
-                     WITH (small_n_threshold = {threshold}, seed = \
-                     9, rescore_multiplier = 10)"
+                let create = match filter {
+                    "" => {
+                        "CREATE INDEX %I ON %I USING cubelet (%I \
+                         %I) WITH (small_n_threshold = %L, seed = 9, \
+                         rescore_multiplier = 10)"
+                    }
+                    ", tenant" => {
+                        "CREATE INDEX %I ON %I USING cubelet (%I \
+                         %I, tenant) WITH (small_n_threshold = %L, \
+                         seed = 9, rescore_multiplier = 10)"
+                    }
+                    other => panic!("no filter {other}"),
+                };
+                Spi::run(&format_sql(
+                    create,
+                    &[
+                        &format!("{table}_idx"),
+                        &table,
+                        &column,
+                        &format!("{ty}_{metric}_ops"),
+                        &threshold,
+                    ],
                 ))
                 .expect("create index");
                 let ids: Vec<Vec<i64>> = (1..=20)
@@ -233,8 +267,11 @@ fn a_halfvec_index_answers_as_a_vector_index_on_its_values() {
                         )
                     })
                     .collect();
-                Spi::run(&format!("DROP INDEX {table}_idx"))
-                    .expect("drop index");
+                Spi::run(&format_sql(
+                    "DROP INDEX %I",
+                    &[&format!("{table}_idx")],
+                ))
+                .expect("drop index");
                 ids
             };
             let half = answers("h", "halfvec");
@@ -271,15 +308,21 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
     {
         for mode in ["h", "l"] {
             let answers = |column: &str, ty: &str| {
-                Spi::run(&format!(
-                    "CREATE INDEX {table}_idx ON {table} USING \
-                     cubelet ({column} {ty}_{metric}_ops, tenant) \
-                     WITH (small_n_threshold = 100, seed = 9, \
-                     rescore_multiplier = 10)"
+                Spi::run(&format_sql(
+                    "CREATE INDEX %I ON %I USING cubelet (%I %I, \
+                     tenant) WITH (small_n_threshold = 100, seed = \
+                     9, rescore_multiplier = 10)",
+                    &[
+                        &format!("{table}_idx"),
+                        &table,
+                        &column,
+                        &format!("{ty}_{metric}_ops"),
+                    ],
                 ))
                 .expect("create index");
-                Spi::run(&format!(
-                    "SET cubelet.force_scan_mode = '{mode}'"
+                Spi::run(&format_sql(
+                    "SET cubelet.force_scan_mode = %L",
+                    &[&mode],
                 ))
                 .expect("force the mode");
                 let before = fp16s_read();
@@ -323,8 +366,11 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
                 }
                 Spi::run("RESET cubelet.force_scan_mode")
                     .expect("reset the mode");
-                Spi::run(&format!("DROP INDEX {table}_idx"))
-                    .expect("drop index");
+                Spi::run(&format_sql(
+                    "DROP INDEX %I",
+                    &[&format!("{table}_idx")],
+                ))
+                .expect("drop index");
 
                 ids
             };
@@ -359,9 +405,14 @@ fn a_flat_halfvec_scan_reads_a_dimension_with_a_tail() {
         // Each query row's answers, then its tenant's.
         let answers = |column: &str, ty: &str| {
             // Below the default threshold: flat.
-            Spi::run(&format!(
-                "CREATE INDEX {table}_idx ON {table} USING cubelet \
-                 ({column} {ty}_{metric}_ops, tenant)"
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet (%I %I, tenant)",
+                &[
+                    &format!("{table}_idx"),
+                    &table,
+                    &column,
+                    &format!("{ty}_{metric}_ops"),
+                ],
             ))
             .expect("create index");
             let before = fp16s_read();
@@ -400,8 +451,11 @@ fn a_flat_halfvec_scan_reads_a_dimension_with_a_tail() {
             } else {
                 assert_eq!(read, 0);
             }
-            Spi::run(&format!("DROP INDEX {table}_idx"))
-                .expect("drop index");
+            Spi::run(&format_sql(
+                "DROP INDEX %I",
+                &[&format!("{table}_idx")],
+            ))
+            .expect("drop index");
 
             (all, tenant)
         };
@@ -429,22 +483,35 @@ fn a_halfvec_index_takes_inserts_and_create_index_picks_its_opclass()
     install_am_opclasses();
     let table = "halfvec_insert";
     halfvec_table(table, 16, 2_000);
-    Spi::run(&format!(
-        "SELECT cubelet.create_index('{table}', 'h', 'l2', \
-         filter_column => 'tenant')"
-    ))
+    Spi::run_with_args(
+        "SELECT cubelet.create_index($1::REGCLASS, 'h', 'l2', \
+         filter_column => 'tenant')",
+        &[table.into()],
+    )
     .expect("create_index");
-    let def = Spi::get_one::<String>(&format!(
-        "SELECT indexdef FROM pg_indexes WHERE tablename = '{table}' \
-         AND indexdef LIKE '%cubelet%'"
-    ))
+    let def = Spi::get_one_with_args::<String>(
+        r#"
+            SELECT indexdef
+            FROM pg_indexes
+            WHERE
+                tablename = $1
+                AND indexdef LIKE '%cubelet%'
+        "#,
+        &[table.into()],
+    )
     .expect("indexdef")
     .expect("an index");
     assert!(def.contains("halfvec_l2_ops"), "{def}");
-    Spi::run(&format!(
-        "INSERT INTO {table} (id, h, tenant) SELECT 100000, \
-         ('[' || array_to_string(array_fill(7, ARRAY[16]), ',') || \
-         ']')::HALFVEC, 1"
+    Spi::run(&format_sql(
+        r#"
+            INSERT INTO %I (id, h, tenant)
+            SELECT
+                100000,
+                ('[' || array_to_string(array_fill(7, ARRAY[16]),
+                    ',') || ']')::HALFVEC,
+                1
+        "#,
+        &[&table],
     ))
     .expect("insert");
     assert_eq!(
@@ -460,8 +527,9 @@ fn a_vector_opclass_on_a_halfvec_column_is_refused() {
     install_am_opclasses();
     let table = "halfvec_wrong_opclass";
     halfvec_table(table, 8, 50);
-    let message = sql_error(&format!(
-        "CREATE INDEX ON {table} USING cubelet (h vector_l2_ops)"
+    let message = sql_error(&format_sql(
+        "CREATE INDEX ON %I USING cubelet (h vector_l2_ops)",
+        &[&table],
     ))
     .message;
     assert!(
@@ -484,9 +552,16 @@ fn create_index_names_the_install_when_a_halfvec_opclass_is_missing()
          halfvec_l2_ops USING cubelet",
     );
     run_sql("DROP OPERATOR CLASS halfvec_l2_ops USING cubelet");
-    let error = sql_error(&format!(
-        "SELECT cubelet.create_index('{table}', 'h', 'l2')"
-    ));
+    let error = error_of(|| {
+        Spi::run_with_args(
+            "SELECT cubelet.create_index($1::REGCLASS, 'h', 'l2')",
+            &[table.into()],
+        )
+        .expect(
+            "statement should raise a Postgres ERROR, not an \
+             SpiError",
+        );
+    });
     assert_sql_error(&error, "42704", &["halfvec_l2_ops"]);
     assert_sql_hint(&error, "cubelet._install_opclasses()");
 }
@@ -503,41 +578,50 @@ fn a_halfvec_build_holds_fp16s_and_writes_a_vector_builds_pages() {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
     let index = format!("{table}_idx");
-    let pages = |columns: &str, never_hold: bool| {
+    // `tenant`: a second key column.
+    let pages = |column: &str,
+                 opclass: &str,
+                 tenant: bool,
+                 never_hold: bool| {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
-        Spi::run(&format!(
-            "CREATE INDEX {index} ON {table} USING cubelet \
-             ({columns}) WITH (small_n_threshold = 100, seed = 3)"
+        let create = if tenant {
+            "CREATE INDEX %I ON %I USING cubelet (%I %I, tenant) \
+             WITH (small_n_threshold = 100, seed = 3)"
+        } else {
+            "CREATE INDEX %I ON %I USING cubelet (%I %I) WITH \
+             (small_n_threshold = 100, seed = 3)"
+        };
+        Spi::run(&format_sql(
+            create,
+            &[&index, &table, &column, &opclass],
         ))
         .expect("create index");
         crate::engine::build::TEST_NEVER_HOLD.set(false);
         // Past the 24-byte page header: `pd_lsn` and `pd_checksum`
         // differ between builds.
-        let digest = Spi::get_one::<String>(&format!(
+        let digest = Spi::get_one_with_args::<String>(
             r#"
-                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
-                    '{index}', b::INTEGER), 25), '' ORDER BY b))
-                FROM GENERATE_SERIES(
-                    1, pg_relation_size('{index}') / 8192 - 1
-                ) AS b
-            "#
-        ))
+                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page($1,
+                    b::INTEGER), 25), '' ORDER BY b))
+                FROM GENERATE_SERIES(1,
+                    pg_relation_size($1::REGCLASS) / 8192 - 1) AS b
+            "#,
+            &[index.as_str().into()],
+        )
         .expect("digest query")
         .expect("digest not NULL");
-        Spi::run(&format!("DROP INDEX {index}")).expect("drop index");
+        Spi::run(&format_sql("DROP INDEX %I", &[&index]))
+            .expect("drop index");
         digest
     };
 
     for metric in ["l2", "cosine", "ip"] {
-        let full =
-            pages(&format!("embedding vector_{metric}_ops"), false);
-        let held = pages(&format!("h halfvec_{metric}_ops"), false);
-        let streamed =
-            pages(&format!("h halfvec_{metric}_ops, tenant"), true);
-        let filtered = pages(
-            &format!("embedding vector_{metric}_ops, tenant"),
-            false,
-        );
+        let vector = format!("vector_{metric}_ops");
+        let half = format!("halfvec_{metric}_ops");
+        let full = pages("embedding", &vector, false, false);
+        let held = pages("h", &half, false, false);
+        let streamed = pages("h", &half, true, true);
+        let filtered = pages("embedding", &vector, true, false);
         assert_eq!(held, full, "{metric}");
         assert_eq!(streamed, filtered, "{metric}");
     }
@@ -552,29 +636,33 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
     install_am_opclasses();
     let (rows, dim, lists) = (12_000, 64, 20);
     unit_table("halfvec_sample_src", dim, rows);
-    run_sql(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE halfvec_sample AS
-            SELECT embedding, embedding::HALFVEC({dim}) AS h
-            FROM halfvec_sample_src;
+            CREATE TABLE halfvec_sample AS SELECT embedding,
+                embedding::HALFVEC(%L) AS h FROM halfvec_sample_src;
 
             SET cubelet.build_work_mem = '1MB';
+
             -- `emit_log_hook` sees only what passes it.
             SET log_min_messages = debug1;
-        "#
-    ));
+        "#,
+        &[&dim],
+    );
     // 1 MB less the sort's eighth, 24 bytes a row of the draw
     // and the 20 centroids and their sums leaves 619,264 bytes: a
     // row is 96 as E3M4, where a `vector`'s own is 284 and a
     // `halfvec`'s 156.
     let want = 6_450;
-    for column in ["embedding vector_l2_ops", "h halfvec_l2_ops"] {
+    for (column, opclass) in
+        [("embedding", "vector_l2_ops"), ("h", "halfvec_l2_ops")]
+    {
         let (_, reports) = capture_reports(|| {
-            run_sql(&format!(
+            run_fmt(
                 "CREATE INDEX halfvec_sample_idx ON halfvec_sample \
-                 USING cubelet ({column}) WITH (small_n_threshold = \
-                 100, seed = 5, n_lists = {lists})"
-            ))
+                 USING cubelet (%I %I) WITH (small_n_threshold = \
+                 100, seed = 5, n_lists = %L)",
+                &[&column, &opclass, &lists],
+            )
         });
         run_sql("DROP INDEX halfvec_sample_idx");
         let said = format!(
@@ -582,8 +670,14 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
         );
         assert!(
             reports.iter().any(|r| r.message.contains(&said)),
-            "{column}, {want}: {reports:?}"
+            "{column} {opclass}, {want}: {reports:?}"
         );
     }
-    run_sql("RESET cubelet.build_work_mem; RESET log_min_messages");
+    run_sql(
+        r#"
+        RESET cubelet.build_work_mem;
+
+        RESET log_min_messages
+    "#,
+    );
 }

@@ -21,7 +21,7 @@ use pgrx::pg_sys;
 
 use super::filter::FilterKind;
 use super::metric::{Metric, exact_key, exact_key_fp16s};
-use crate::vector::Components;
+use crate::{spi::format_sql, vector::Components};
 
 /// The indexed table, the index's OID and the scan's snapshot, for
 /// `'scan`.
@@ -55,10 +55,7 @@ impl<'scan> Heap<'scan> {
         // SAFETY: an open relation (`from_raw`).
         let rel = unsafe { pgrx::PgRelation::from_pg(self.rel) };
 
-        pgrx::spi::quote_qualified_identifier(
-            rel.namespace(),
-            rel.name(),
-        )
+        format_sql("%I.%I", &[&rel.namespace(), &rel.name()])
     }
 
     /// A fetch of rows by TID.
@@ -271,10 +268,11 @@ impl Fetch<'_> {
         crate::errors::bad_data(message(&format!(
             "heap tuple ({block},{offset}) of {table}"
         )))
-        .hint(format!(
+        .hint(format_sql(
             "inspect the row (its ctid as of this statement; an \
-             update since moves it): SELECT * FROM {table} WHERE \
-             ctid = '({block},{offset})'"
+             update since moves it): SELECT * FROM %s WHERE ctid = \
+             %L",
+            &[&table, &format!("({block},{offset})")],
         ))
         .raise()
     }
@@ -516,19 +514,28 @@ fn bad_vector_at(
     message: impl FnOnce(&str) -> String,
 ) -> ! {
     let (block, offset) = pgrx::itemptr::item_pointer_get_both(tid);
-    let table = crate::pg::relation_name(table).map_or_else(
-        || format!("relation {}", table.to_u32()),
-        |(schema, name)| {
-            pgrx::spi::quote_qualified_identifier(schema, name)
-        },
-    );
+    let tid = format!("({block},{offset})");
+    let Some((schema, name)) = crate::pg::relation_name(table) else {
+        let table = table.to_u32();
+
+        crate::errors::bad_data(message(&format!(
+            "heap tuple {tid} of relation {table}"
+        )))
+        .hint(format!(
+            "inspect the row at ctid {tid} of relation {table}, then \
+             fix or delete it"
+        ))
+        .raise()
+    };
+    let table = format_sql("%I.%I", &[&schema, &name]);
 
     crate::errors::bad_data(message(&format!(
-        "heap tuple ({block},{offset}) of {table}"
+        "heap tuple {tid} of {table}"
     )))
-    .hint(format!(
-        "inspect the row, then fix or delete it: SELECT * FROM \
-         {table} WHERE ctid = '({block},{offset})'"
+    .hint(format_sql(
+        "inspect the row, then fix or delete it: SELECT * FROM %s \
+         WHERE ctid = %L",
+        &[&table, &tid],
     ))
     .raise()
 }

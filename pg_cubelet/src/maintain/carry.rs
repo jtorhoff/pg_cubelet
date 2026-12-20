@@ -122,8 +122,8 @@ pub(crate) fn take_concurrent_copies()
 
 extension_sql!(
     r#"
-        CREATE FUNCTION cubelet._carry_schedules ()
-            RETURNS event_trigger
+        CREATE FUNCTION cubelet._carry_schedules()
+            RETURNS EVENT_TRIGGER
             LANGUAGE plpgsql
             SECURITY DEFINER
             SET search_path = pg_catalog, pg_temp
@@ -214,16 +214,23 @@ extension_sql!(
                         || 'maintenance schedule did not follow '
                         || 'REINDEX CONCURRENTLY to '
                         || ARRAY_TO_STRING(v_rebuilt, ' or '),
-                    HINT = FORMAT(
-                        'Schedule the rebuilt index again: SELECT '
-                            || 'cubelet.schedule_maintenance(%s, %s)',
-                        CASE
-                            WHEN CARDINALITY(v_rebuilt) = 1
-                                THEN QUOTE_LITERAL(v_rebuilt[1])
-                            ELSE '''<index>'''
-                        END,
-                        v_threshold
-                    );
+                    HINT = CASE
+                        WHEN CARDINALITY(v_rebuilt) = 1
+                            THEN pg_catalog.format(
+                                'Schedule the rebuilt index again: '
+                                    || 'SELECT cubelet.'
+                                    || 'schedule_maintenance(%L, %L)',
+                                v_rebuilt[1],
+                                v_threshold
+                            )
+                        ELSE pg_catalog.format(
+                            'Schedule the rebuilt index again: '
+                                || 'SELECT cubelet.'
+                                || 'schedule_maintenance('
+                                || '''<index>'', %L)',
+                            v_threshold
+                        )
+                    END;
             END LOOP;
         END;
         $$;
@@ -236,7 +243,7 @@ extension_sql!(
 
         CREATE EVENT TRIGGER pg_cubelet_on_reindex ON ddl_command_end
             WHEN TAG IN ('REINDEX')
-                EXECUTE FUNCTION cubelet._carry_schedules ();
+            EXECUTE FUNCTION cubelet._carry_schedules ();
     "#,
     name = "pg_cubelet_carry_schedules",
     requires = [

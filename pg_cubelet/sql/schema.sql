@@ -266,10 +266,10 @@ CREATE TABLE cubelet.index_maintenance (
     parked_reason text,
     attempts int NOT NULL DEFAULT 0,
     last_error text,
-    last_checked_at timestamptz,
-    last_maintained_at timestamptz,
+    last_checked_at timestamp with time zone,
+    last_maintained_at timestamp with time zone,
     last_drift_fraction double precision,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamp with time zone NOT NULL DEFAULT now()
 );
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;
@@ -324,8 +324,8 @@ AS $$
             WHERE
                 e.extname = 'pg_cubelet';
             PERFORM
-                set_config('search_path', quote_ident(v_schema) ||
-                    ', pg_temp', TRUE);
+                pg_catalog.set_config('search_path',
+                    pg_catalog.format('%I, pg_temp', v_schema), TRUE);
             BEGIN
                 PERFORM
                     cubelet._install_opclasses ();
@@ -442,16 +442,23 @@ AS $$
                         || 'maintenance schedule did not follow '
                         || 'REINDEX CONCURRENTLY to '
                         || ARRAY_TO_STRING(v_rebuilt, ' or '),
-                    HINT = FORMAT(
-                        'Schedule the rebuilt index again: SELECT '
-                            || 'cubelet.schedule_maintenance(%s, %s)',
-                        CASE
-                            WHEN CARDINALITY(v_rebuilt) = 1
-                                THEN QUOTE_LITERAL(v_rebuilt[1])
-                            ELSE '''<index>'''
-                        END,
-                        v_threshold
-                    );
+                    HINT = CASE
+                        WHEN CARDINALITY(v_rebuilt) = 1
+                            THEN pg_catalog.format(
+                                'Schedule the rebuilt index again: '
+                                    || 'SELECT cubelet.'
+                                    || 'schedule_maintenance(%L, %L)',
+                                v_rebuilt[1],
+                                v_threshold
+                            )
+                        ELSE pg_catalog.format(
+                            'Schedule the rebuilt index again: '
+                                || 'SELECT cubelet.'
+                                || 'schedule_maintenance('
+                                || '''<index>'', %L)',
+                            v_threshold
+                        )
+                    END;
             END LOOP;
         END;
         $$;

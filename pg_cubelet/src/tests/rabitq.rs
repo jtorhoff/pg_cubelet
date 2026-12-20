@@ -20,15 +20,15 @@ fn rq_recall_case(name: &str) {
         &table,
         case.metric,
         "",
-        &format!("seed = {}", case.index_seed),
+        &format_sql("seed = %L", &[&case.index_seed]),
     );
     rq_assert_format_3(&index);
     Spi::run("SET cubelet.iterative_scan = 'off'")
         .expect("no iterative scan");
     let n_lists = f64::from(index_meta(&index).n_lists);
-    Spi::run(&format!(
-        "SET cubelet.scan_fraction = {}",
-        (RQ_PROBED_LISTS - 0.5) / n_lists
+    Spi::run(&format_sql(
+        "SET cubelet.scan_fraction = %L",
+        &[&((RQ_PROBED_LISTS - 0.5) / n_lists)],
     ))
     .expect(
         "probe the lists these thresholds were set at, not the \
@@ -597,7 +597,7 @@ fn rabitq_iterative_scan_fills_limit_100_under_a_one_percent_filter()
 
     // The same on an index without the key: the qual is the
     // executor's, the scan still deepens.
-    Spi::run(&format!("DROP INDEX {pushed}"))
+    Spi::run(&format_sql("DROP INDEX %I", &[&pushed]))
         .expect("drop pushed index");
     let plain = rq_index(table, RQ_L2, "", "seed = 47");
     rq_assert_format_3(&plain);
@@ -758,26 +758,29 @@ fn rabitq_codes_are_identical_across_build_parallelism() {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
     let digest = |index: &str| -> (i64, String) {
-        let blocks = Spi::get_one::<i64>(&format!(
-            "SELECT pg_relation_size('{index}') / 8192"
-        ))
+        let blocks = Spi::get_one_with_args::<i64>(
+            "SELECT pg_relation_size($1::REGCLASS) / 8192",
+            &[index.into()],
+        )
         .expect("size")
         .expect("not null");
-        let md5 = Spi::get_one::<String>(&format!(
+        let md5 = Spi::get_one_with_args::<String>(
             r#"
-                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page(
-                    '{index}', b::INTEGER), 25), '' ORDER BY b))
-                FROM GENERATE_SERIES(0, {blocks} - 1) AS b
-            "#
-        ))
+                SELECT md5(STRING_AGG(SUBSTRING(get_raw_page($1,
+                    b::INTEGER), 25), '' ORDER BY b))
+                FROM GENERATE_SERIES(0, $2 - 1) AS b
+            "#,
+            &[index.into(), blocks.into()],
+        )
         .expect("digest")
         .expect("digest not null");
         (blocks, md5)
     };
     let mut digests = Vec::new();
     for (i, parallelism) in [0, 1, 4].into_iter().enumerate() {
-        Spi::run(&format!(
-            "SET cubelet.build_parallelism = {parallelism}"
+        Spi::run(&format_sql(
+            "SET cubelet.build_parallelism = %L",
+            &[&parallelism],
         ))
         .expect("parallelism");
         if i > 0 {
@@ -843,9 +846,10 @@ fn rabitq_reindex_with_a_new_seed_refreshes_the_cached_rotation_state()
     assert!(before >= 0.9, "seed 5: recall@10 {before:.4}");
     assert_eq!(rq_decode(&index, false).seed, 5);
 
-    Spi::run(&format!("ALTER INDEX {index} SET (seed = 6)"))
+    Spi::run(&format_sql("ALTER INDEX %I SET (seed = 6)", &[&index]))
         .expect("new seed");
-    Spi::run(&format!("REINDEX INDEX {index}")).expect("REINDEX");
+    Spi::run(&format_sql("REINDEX INDEX %I", &[&index]))
+        .expect("REINDEX");
     rq_assert_format_3(&index);
     assert_eq!(
         rq_decode(&index, false).seed,
@@ -876,15 +880,15 @@ fn rabitq_max_dimension_builds_and_scans() {
     let table = "rq_maxdim";
     // Not `rq_table`: a 2,037-d row cannot be STORAGE PLAIN, the
     // vector is TOASTed.
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let spec = tk::MixtureSpec {
         dim,
         components: 8,

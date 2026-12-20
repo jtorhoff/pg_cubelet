@@ -11,8 +11,8 @@ fn public_objects_carry_a_comment() {
                         SELECT
                             'function' AS kind,
                             p.oid::REGPROCEDURE::TEXT AS name,
-                            obj_description(p.oid, 'pg_proc') AS
-                                comment
+                            obj_description(p.oid,
+                                'pg_proc') AS comment
                         FROM
                             pg_catalog.pg_proc AS p
                         JOIN
@@ -125,8 +125,11 @@ fn guc_defaults() {
 
     for guc in ["auto_maintain", "maintain_concurrently"] {
         assert_eq!(
-            Spi::get_one::<String>(&format!("SHOW cubelet.{guc}"))
-                .expect("SHOW"),
+            Spi::get_one_with_args::<String>(
+                "SELECT pg_catalog.current_setting($1)",
+                &[format!("cubelet.{guc}").into()],
+            )
+            .expect("SHOW"),
             Some("on".to_string()),
             "cubelet.{guc}"
         );

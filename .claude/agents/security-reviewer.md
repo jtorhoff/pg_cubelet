@@ -21,8 +21,19 @@ the diff adds or changes:
   the owner's privileges first (`calibration_queries.rs`), so it
   never reads what the owner cannot. Running user-defined code
   (views, functions, operators) outside that is a finding.
-- **SQL text.** Identifiers via `quote_identifier`/`quote_ident`,
-  values as SPI arguments, never `format!` of user strings. Catalog
+- **SQL text.** No SQL built in Rust, no exceptions, tests
+  included: each statement is a literal (or `concat!` of literals),
+  each value a `$n` SPI argument. A name, or a statement that takes
+  no `$n` (DDL, `SET`, `REINDEX`), comes from `spi::format_sql` or
+  `pg_catalog.format()` with `%I`/`%L`, its args passed as
+  parameters; PL/pgSQL uses `EXECUTE format(...) USING`. A
+  **must**: `format!`, `push_str`, `+` or `.replace` into SQL
+  (even of a constant), a template that is not a literal, a `%s`
+  arg that is not a literal or `format_sql`'s output. No
+  exemption for the SQL a message, HINT or NOTICE shows, or a
+  name it quotes: those come from `format_sql` too. Any
+  `quote_identifier`, `quote_ident`, `quote_literal` or
+  hand-made quoting (`replace('\'', "''")`) is a **must**. Catalog
   functions and operators schema-qualified (`pg_catalog.`) in SPI,
   install and upgrade SQL, so a hostile `search_path` cannot capture
   them. No `SECURITY DEFINER` without a pinned `search_path`.

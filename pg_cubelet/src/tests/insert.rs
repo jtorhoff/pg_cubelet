@@ -8,19 +8,18 @@
 fn meta_inserted_since_build(index: &str) -> i64 {
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
-    let off = 24 + 60;
+    let off: i32 = 24 + 60;
 
-    Spi::get_one::<i64>(&format!(
+    Spi::get_one_with_args::<i64>(
         r#"
-            SELECT get_byte(p, {off})::BIGINT + (get_byte(p,
-                {o1})::BIGINT << 8) + (get_byte(p, {o2})::BIGINT
-                << 16) + (get_byte(p, {o3})::BIGINT << 24)
-            FROM get_raw_page('{index}', 'main', 0) AS p
+            SELECT get_byte(p, $2)::BIGINT + (get_byte(p,
+                $2 + 1)::BIGINT << 8) + (get_byte(p,
+                $2 + 2)::BIGINT << 16) + (get_byte(p,
+                $2 + 3)::BIGINT << 24)
+            FROM get_raw_page($1, 'main', 0) AS p
         "#,
-        o1 = off + 1,
-        o2 = off + 2,
-        o3 = off + 3,
-    ))
+        &[index.into(), off.into()],
+    )
     .expect("counter query")
     .expect("not null")
 }
@@ -38,13 +37,14 @@ fn am_insert_then_scan_finds_inserted_rows() {
     let n_extra = 50;
     let n_clusters = 50;
 
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     // One deterministic pool; rows 0..n build the index, rows
@@ -57,24 +57,27 @@ fn am_insert_then_scan_finds_inserted_rows() {
         n_clusters,
     );
     bulk_insert_vectors(table, &vectors[..n]);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 61)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 61)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered index");
     assert_eq!(meta_inserted_since_build(&format!("{table}_idx")), 0);
 
+    let insert = format_sql(
+        r#"
+            INSERT INTO %I (id, embedding)
+            VALUES
+                ($1, $2::VECTOR)
+        "#,
+        &[&table],
+    );
     for (i, v) in vectors[n..].iter().enumerate() {
-        Spi::run(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    ({}, '{}'::VECTOR)
-            "#,
-            n + i + 1,
-            vector_literal(v)
-        ))
+        Spi::run_with_args(
+            &insert,
+            &[((n + i + 1) as i64).into(), vector_literal(v).into()],
+        )
         .expect("insert row through aminsert");
     }
     assert_eq!(
@@ -127,30 +130,32 @@ fn am_insert_null_vector_skipped() {
     install_am_opclasses();
     let table = "am_insert_null_vec";
     let dim = 8;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(62, 500, dim, 5);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 62)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 62)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered index");
 
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            INSERT INTO {table} (id, embedding)
+            INSERT INTO %I (id, embedding)
             VALUES
                 (100000, NULL)
-        "#
+        "#,
+        &[&table],
     ))
     .expect("NULL-vector insert must not error");
     assert_eq!(
@@ -173,31 +178,33 @@ fn am_insert_flat_mode_and_reindex_transition() {
     let table = "am_insert_flat";
     let dim = 8;
     let threshold = 200;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(63, 500, dim, 5);
     // below threshold -> flat
     bulk_insert_vectors(table, &vectors[..100]);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = \
-         {threshold}, seed = 63)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = %L, seed = 63)",
+        &[&format!("{table}_idx"), &table, &threshold],
     ))
     .expect("create flat index");
     let is_flat = |index: &str| -> i64 {
-        Spi::get_one::<i64>(&format!(
+        Spi::get_one_with_args::<i64>(
             r#"
                 SELECT get_byte(p, 29)::BIGINT
-                FROM get_raw_page('{index}', 'main', 0) AS p
-            "#
-        ))
+                FROM get_raw_page($1, 'main', 0) AS p
+            "#,
+            &[index.into()],
+        )
         .expect("is_flat query")
         .expect("not null")
     };
@@ -212,19 +219,12 @@ fn am_insert_flat_mode_and_reindex_transition() {
     // Insert rows 101..500 — grows past the threshold (and past
     // 2x = 400, where the WARNING fires); scans stay
     // exact throughout (the flat path reads the heap).
-    let mut sql =
-        format!("INSERT INTO {table} (id, embedding) VALUES ");
-    for (i, v) in vectors[100..].iter().enumerate() {
-        if i > 0 {
-            sql.push(',');
-        }
-        sql.push_str(&format!(
-            "({}, '{}'::vector)",
-            101 + i,
-            vector_literal(v)
-        ));
-    }
-    Spi::run(&sql).expect("bulk insert through aminsert");
+    insert_literal_rows(
+        table,
+        101,
+        vectors[100..].iter().map(|v| vector_literal(v)).collect(),
+    )
+    .expect("bulk insert through aminsert");
     assert_eq!(
         meta_inserted_since_build(&format!("{table}_idx")),
         400,
@@ -239,7 +239,11 @@ fn am_insert_flat_mode_and_reindex_transition() {
 
     // The documented transition: REINDEX converts to IVF (500 >=
     // 200) and resets the counter.
-    Spi::run(&format!("REINDEX INDEX {table}_idx")).expect("reindex");
+    Spi::run(&format_sql(
+        "REINDEX INDEX %I",
+        &[&format!("{table}_idx")],
+    ))
+    .expect("reindex");
     assert_eq!(
         is_flat(&format!("{table}_idx")),
         0,
@@ -269,13 +273,14 @@ fn am_insert_chain_extension_stays_exact() {
     let dim = 8;
     let n_build = 100;
     let n_insert = 700;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(
@@ -285,17 +290,19 @@ fn am_insert_chain_extension_stays_exact() {
         4,
     );
     bulk_insert_vectors(table, &vectors[..n_build]);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 64, n_lists = 1)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10, seed = 64, \
+         n_lists = 1)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create 1-list index");
 
     let blocks = |index: &str| -> i64 {
-        Spi::get_one::<i64>(&format!(
-            "SELECT pg_relation_size('{index}') / 8192"
-        ))
+        Spi::get_one_with_args::<i64>(
+            "SELECT pg_relation_size($1::REGCLASS) / 8192",
+            &[index.into()],
+        )
         .expect("size query")
         .expect("not null")
     };
@@ -306,19 +313,15 @@ fn am_insert_chain_extension_stays_exact() {
         "pre-insert block count"
     );
 
-    let mut sql =
-        format!("INSERT INTO {table} (id, embedding) VALUES ");
-    for (i, v) in vectors[n_build..].iter().enumerate() {
-        if i > 0 {
-            sql.push(',');
-        }
-        sql.push_str(&format!(
-            "({}, '{}'::vector)",
-            n_build + 1 + i,
-            vector_literal(v)
-        ));
-    }
-    Spi::run(&sql).expect("bulk insert through aminsert");
+    insert_literal_rows(
+        table,
+        n_build as i64 + 1,
+        vectors[n_build..]
+            .iter()
+            .map(|v| vector_literal(v))
+            .collect(),
+    )
+    .expect("bulk insert through aminsert");
     assert_eq!(
         blocks(&format!("{table}_idx")),
         8,
@@ -354,41 +357,50 @@ fn am_insert_filtered_v3_pages() {
     let dim = 16;
     let n = 4_000;
     let n_tenants = 50; // 2% each
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant INTEGER
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors =
         deterministic_clustered_vectors(65, n + 3, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors[..n], |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 65)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 65)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
 
     // Three inserts: tenant 7, tenant 8, and a NULL tenant.
-    for (offset, tenant_sql) in [(0usize, "7"), (1, "8"), (2, "NULL")]
+    let insert = format_sql(
+        r#"
+            INSERT INTO %I (id, embedding, tenant)
+            VALUES
+                ($1, $2::VECTOR, $3)
+        "#,
+        &[&table],
+    );
+    for (offset, tenant) in
+        [(0usize, Some(7)), (1, Some(8)), (2, None)]
     {
-        Spi::run(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding, tenant)
-                VALUES
-                    ({}, '{}'::VECTOR, {})
-            "#,
-            n + 1 + offset,
-            vector_literal(&vectors[n + offset]),
-            tenant_sql
-        ))
+        Spi::run_with_args(
+            &insert,
+            &[
+                ((n + 1 + offset) as i64).into(),
+                vector_literal(&vectors[n + offset]).into(),
+                tenant.into(),
+            ],
+        )
         .expect("insert through aminsert");
     }
     let id7 = (n + 1) as i64;
@@ -401,8 +413,11 @@ fn am_insert_filtered_v3_pages() {
     // vector would test probe coverage, not filter storage) and
     // never leak it under the other tenant's filter.
     for force in ["l", "h"] {
-        Spi::run(&format!("SET cubelet.force_scan_mode = '{force}'"))
-            .expect("force mode");
+        Spi::run(&format_sql(
+            "SET cubelet.force_scan_mode = %L",
+            &[&force],
+        ))
+        .expect("force mode");
         let hits7 = filtered_nearest_ids(
             table,
             "tenant = 7",
@@ -475,34 +490,38 @@ fn am_insert_then_vacuum_sweep_interop() {
     let dim = 16;
     let n = 3_000;
     let n_extra = 40;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors =
         deterministic_clustered_vectors(66, n + n_extra, dim, 30);
     bulk_insert_vectors(table, &vectors[..n]);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 66)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 66)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered index");
+    let insert = format_sql(
+        r#"
+            INSERT INTO %I (id, embedding)
+            VALUES
+                ($1, $2::VECTOR)
+        "#,
+        &[&table],
+    );
     for (i, v) in vectors[n..].iter().enumerate() {
-        Spi::run(&format!(
-            r#"
-                INSERT INTO {table} (id, embedding)
-                VALUES
-                    ({}, '{}'::VECTOR)
-            "#,
-            n + i + 1,
-            vector_literal(v)
-        ))
+        Spi::run_with_args(
+            &insert,
+            &[((n + i + 1) as i64).into(), vector_literal(v).into()],
+        )
         .expect("insert through aminsert");
     }
 
@@ -527,9 +546,10 @@ fn am_insert_then_vacuum_sweep_interop() {
         .collect();
     let expected_dead = dead_set.len() as u64;
 
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     let sweep = {
@@ -591,14 +611,15 @@ fn am_insert_staleness_biases_mode_selection_toward_l() {
     let table = "am_insert_staleness";
     let dim = 8;
     let n = 3_000;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     // Tenant 0: exactly 120 rows = 4% of 3000 (> the 3% threshold
@@ -607,17 +628,20 @@ fn am_insert_staleness_biases_mode_selection_toward_l() {
     let vectors =
         deterministic_clustered_vectors(67, n + 1_500, dim, 30);
     bulk_insert_vectors_with_tenant(table, &vectors[..n], |i| {
-        if i < 120 {
-            0
-        } else {
-            1 + (i % 28)
-        }
-        .to_string()
+        Some(
+            if i < 120 {
+                0
+            } else {
+                1 + (i % 28)
+            }
+            .to_string(),
+        )
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 67)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 67)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create filtered index");
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
@@ -634,21 +658,26 @@ fn am_insert_staleness_biases_mode_selection_toward_l() {
 
     // 1500 inserts (none tenant 0): est = 120/(3000+1500) = 2.67%
     // < 3%.
-    let mut sql = format!(
-        "INSERT INTO {table} (id, embedding, tenant) VALUES "
-    );
-    for (i, v) in vectors[n..].iter().enumerate() {
-        if i > 0 {
-            sql.push(',');
-        }
-        sql.push_str(&format!(
-            "({}, '{}'::vector, {})",
-            n + 1 + i,
-            vector_literal(v),
-            1 + (i % 28)
-        ));
-    }
-    Spi::run(&sql).expect("bulk insert through aminsert");
+    let literals: Vec<String> =
+        vectors[n..].iter().map(|v| vector_literal(v)).collect();
+    let tenants: Vec<i64> =
+        (0..literals.len()).map(|i| 1 + (i % 28) as i64).collect();
+    Spi::run_with_args(
+        &format_sql(
+            r#"
+                INSERT INTO %I (id, embedding, tenant)
+                SELECT
+                    $1 + u.ord - 1,
+                    u.v::VECTOR,
+                    u.t
+                FROM UNNEST($2::TEXT[],
+                    $3::BIGINT[]) WITH ORDINALITY AS u(v, t, ord)
+            "#,
+            &[&table],
+        ),
+        &[(n as i64 + 1).into(), literals.into(), tenants.into()],
+    )
+    .expect("bulk insert through aminsert");
 
     let _ =
         filtered_nearest_ids(table, "tenant = 0", query, 10, false);
@@ -674,21 +703,23 @@ fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
     let table = "am_empty_list";
     let dim = 8;
     let n = 400;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(68, n, dim, 2);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 100, \
-         seed = 68, n_lists = 2)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 68, \
+         n_lists = 2)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create 2-list index");
 
@@ -696,9 +727,10 @@ fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
     // at a far-off point Q no real data is near —
     // strictly nearest for any query at Q.
     let q = vec![100.0f32; dim];
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     {
@@ -734,14 +766,17 @@ fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
     // so the insert must land in the nearest NON-empty
     // list — the same list the (fixed) scan probes first
     // for Q, so it's findable even at nprobe=1.
-    Spi::run(&format!(
-        r#"
-            INSERT INTO {table} (id, embedding)
-            VALUES
-                (9001, '{}'::VECTOR)
-        "#,
-        vector_literal(&q)
-    ))
+    Spi::run_with_args(
+        &format_sql(
+            r#"
+                INSERT INTO %I (id, embedding)
+                VALUES
+                    (9001, $1::VECTOR)
+            "#,
+            &[&table],
+        ),
+        &[vector_literal(&q).into()],
+    )
     .expect("insert near the empty list's centroid");
     let top1 = nearest_ids(table, &q, 1, false);
     assert_eq!(last_scan_mode(), "h");

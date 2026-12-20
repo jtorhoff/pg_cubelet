@@ -26,8 +26,8 @@ fn am_errors_carry_sqlstate_and_hint() {
 
     // `k_bits` is not a reloption since 0.1.0.
     let error = sql_error(
-        "CREATE INDEX err_am_bits ON err_am USING cubelet \
-         (embedding vector_l2_ops) WITH (k_bits = 512)",
+        "CREATE INDEX err_am_bits ON err_am USING cubelet (embedding \
+         vector_l2_ops) WITH (k_bits = 512)",
     );
     assert_sql_error(
         &error,
@@ -40,15 +40,15 @@ fn am_errors_carry_sqlstate_and_hint() {
 fn native_index_errors_carry_sqlstate_and_hint() {
     install_am_opclasses();
     let dim = crate::engine::pages::max_centroid_dimension() + 1;
-    Spi::run(&format!(
+    run_fmt(
         r#"
             CREATE TABLE err_native_wide (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&dim],
+    );
     let error = sql_error(
         "CREATE INDEX err_native_wide_idx ON err_native_wide USING \
          cubelet (embedding vector_l2_ops)",
@@ -67,8 +67,8 @@ fn maintain_errors_carry_sqlstate_and_hint() {
                 embedding VECTOR(2)
             );
 
-            CREATE INDEX err_maint_idx ON err_maint USING cubelet
-                (embedding vector_l2_ops)
+            CREATE INDEX err_maint_idx ON err_maint
+                USING cubelet (embedding vector_l2_ops)
         "#,
     )
     .expect("create an index");
@@ -87,8 +87,9 @@ fn maintain_errors_carry_sqlstate_and_hint() {
     assert_sql_hint(&error, "USING cubelet");
 
     let error = sql_error(
-        "SELECT cubelet.schedule_maintenance('err_maint_idx'\
-         ::REGCLASS, drift_threshold => 2)",
+        "SELECT \
+         cubelet.schedule_maintenance('err_maint_idx'::REGCLASS, \
+         drift_threshold => 2)",
     );
     assert_sql_error(&error, "22023", &["drift_threshold"]);
     assert_sql_hint(&error, "between 0");
@@ -147,7 +148,13 @@ fn a_malformed_vector_datum_is_refused() {
         assert_sql_hint(&error, "fix it");
 
         // A row's malformed vector names the SQL to find it.
-        run_sql("CREATE TABLE err_malformed (id int)");
+        run_sql(
+            r#"
+            CREATE TABLE err_malformed (
+                id INTEGER
+            )
+        "#,
+        );
         let table = crate::pg::relation_oid(
             "err_malformed",
             crate::pg::schema_oid("public").expect("public"),
@@ -189,7 +196,7 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
         pg_sys::Datum::from(v)
     };
     let vector = Spi::get_one::<pg_sys::Oid>(
-        "SELECT 'vector'::pg_catalog.regtype::pg_catalog.oid",
+        "SELECT 'vector'::PG_CATALOG.REGTYPE::PG_CATALOG.OID",
     )
     .expect("vector oid")
     .expect("pgvector");
@@ -206,21 +213,33 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     // table keeps the malformed row, the other is indexed clean.
     let vectors = deterministic_clustered_vectors(25, 50, 4, 3);
     for table in ["err_mv_build", "err_mv"] {
-        run_sql(&format!(
-            "CREATE TABLE {table} (id BIGINT PRIMARY KEY, embedding \
-             VECTOR(4))"
-        ));
+        run_fmt(
+            r#"
+                CREATE TABLE %I (
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4)
+                )
+            "#,
+            &[&table],
+        );
         bulk_insert_vectors(table, &vectors);
     }
     let create = |table: &str| {
-        format!(
-            "CREATE INDEX ON {table} USING cubelet (embedding \
-             vector_l2_ops) WITH (small_n_threshold = 10)"
+        format_sql(
+            "CREATE INDEX ON %I USING cubelet (embedding \
+             vector_l2_ops) WITH (small_n_threshold = 10)",
+            &[&table],
         )
     };
 
-    with_datum("INSERT INTO err_mv_build VALUES (999, $1)")
-        .expect("store the malformed vector");
+    with_datum(
+        r#"
+        INSERT INTO err_mv_build
+        VALUES
+            (999, $1)
+    "#,
+    )
+    .expect("store the malformed vector");
     let error = sql_error(&create("err_mv_build"));
     assert_sql_error(
         &error,
@@ -235,20 +254,21 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
         let hint = error.hint.clone().unwrap_or_default();
         let (_, row) =
             hint.split_once(": ").expect("the hint names SQL");
-        assert_eq!(
-            Spi::get_one::<i64>(&format!(
-                "SELECT id FROM ({row}) AS r"
-            )),
-            Ok(Some(id)),
-            "{hint}"
-        );
+        // The hint's own `SELECT *`, run as is: `id` comes first.
+        assert_eq!(Spi::get_one::<i64>(row), Ok(Some(id)), "{hint}");
     };
     hint_selects(&error, 999);
 
     run_sql(&create("err_mv"));
     let error = error_of(|| {
-        with_datum("INSERT INTO err_mv VALUES (998, $1)")
-            .expect("should raise");
+        with_datum(
+            r#"
+            INSERT INTO err_mv
+            VALUES
+                (998, $1)
+        "#,
+        )
+        .expect("should raise");
     });
     assert_sql_error(
         &error,
@@ -260,8 +280,12 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     // A flat index's scan reads the heap itself: there the row,
     // stored past `aminsert` (the index not ready), is named too.
     run_sql(
-        "CREATE TABLE err_mv_flat (id BIGINT PRIMARY KEY, embedding \
-         VECTOR(4))",
+        r#"
+            CREATE TABLE err_mv_flat (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(4)
+            )
+        "#,
     );
     bulk_insert_vectors("err_mv_flat", &vectors);
     run_sql(
@@ -269,13 +293,23 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
          (embedding vector_l2_ops)",
     );
     set_index_ready("err_mv_flat_idx", false);
-    with_datum("INSERT INTO err_mv_flat VALUES (997, $1)")
-        .expect("store the malformed vector");
+    with_datum(
+        r#"
+        INSERT INTO err_mv_flat
+        VALUES
+            (997, $1)
+    "#,
+    )
+    .expect("store the malformed vector");
     set_index_ready("err_mv_flat_idx", true);
     run_sql("SET enable_seqscan = off");
     let error = sql_error(
-        "SELECT id FROM err_mv_flat ORDER BY embedding <-> \
-         '[1,2,3,4]' LIMIT 1",
+        r#"
+            SELECT id
+            FROM err_mv_flat
+            ORDER BY embedding <-> '[1,2,3,4]'
+            LIMIT 1
+        "#,
     );
     assert_eq!(last_scan_mode(), "flat");
     assert_sql_error(
@@ -290,7 +324,12 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
 
     let error = error_of(|| {
         with_datum(
-            "SELECT id FROM err_mv ORDER BY embedding <-> $1 LIMIT 1",
+            r#"
+                SELECT id
+                FROM err_mv
+                ORDER BY embedding <-> $1
+                LIMIT 1
+            "#,
         )
         .expect("should raise");
     });
@@ -301,4 +340,128 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
         &["the query vector is malformed"],
     );
     assert_sql_hint(&error, "'[1,2,3]'::vector");
+}
+
+/// The build's memory HINT: a SET and the rebuild in a client, the
+/// server-wide setting for the worker's build.
+#[pg_test]
+fn the_memory_hint_sets_what_the_batch_needs() {
+    let mb = 1u64 << 20;
+    assert_eq!(
+        crate::engine::build::memory_hint(
+            100 * mb + 1,
+            true,
+            "REINDEX INDEX i"
+        ),
+        "SET cubelet.build_work_mem = '101MB'; REINDEX INDEX i"
+    );
+    assert_eq!(
+        crate::engine::build::memory_hint(
+            mb,
+            false,
+            "REINDEX INDEX i"
+        ),
+        "ALTER SYSTEM SET cubelet.build_work_mem = '1MB'; SELECT \
+         pg_reload_conf(); then, in a new session: REINDEX INDEX i"
+    );
+}
+
+/// The VACUUM HINT waits for COMMIT inside a transaction block,
+/// and only for older transactions outside one.
+#[pg_test]
+fn the_vacuum_hint_waits_for_the_commit_in_a_block() {
+    use crate::engine::build::vacuum_hint;
+
+    assert_eq!(
+        vacuum_hint(true, "s.t", "REINDEX INDEX s.i"),
+        "after COMMIT, once older transactions end: VACUUM s.t; \
+         REINDEX INDEX s.i"
+    );
+    assert_eq!(
+        vacuum_hint(false, "s.t", "REINDEX INDEX s.i"),
+        "once older transactions end: VACUUM s.t; REINDEX INDEX \
+         s.i"
+    );
+}
+
+/// `format_sql` quotes a name only where it must and every value,
+/// takes positional args, and refuses a call that gives a template
+/// the wrong number of args.
+#[pg_test]
+fn format_sql_quotes_each_name_and_value() {
+    assert_eq!(format_sql("SELECT 1", &[]), "SELECT 1");
+    assert_eq!(
+        format_sql(
+            "%I.%I = %L, %I, %I, %I, %I",
+            &[
+                &"Odd Schema",
+                &"a\"b",
+                &"it's",
+                &"plain",
+                &"Mixed",
+                &"select",
+                &"émbed",
+            ],
+        ),
+        "\"Odd Schema\".\"a\"\"b\" = 'it''s', plain, \"Mixed\", \
+         \"select\", \"émbed\""
+    );
+    assert_eq!(
+        format_sql("%1$I %1$L %%", &[&"x y"]),
+        "\"x y\" 'x y' %"
+    );
+}
+
+#[pg_test(error = "pg_cubelet: format(%I) takes 1 args, not 2")]
+fn format_sql_refuses_an_arg_the_template_lacks() {
+    format_sql("%I", &[&"a", &"b"]);
+}
+
+/// A HINT on a hot standby can take no XID: `format_sql` runs
+/// read-only, where pgrx's `Spi::get_one_with_args` takes one.
+#[pg_test]
+fn format_sql_takes_no_transaction_id() {
+    // SAFETY: reads backend state.
+    let xid = || unsafe { pg_sys::GetTopTransactionIdIfAny() };
+    assert_eq!(xid(), pg_sys::InvalidTransactionId, "none yet");
+    format_sql("%I", &[&"a"]);
+    assert_eq!(xid(), pg_sys::InvalidTransactionId, "none taken");
+    Spi::get_one_with_args::<i32>("SELECT $1", &[1.into()])
+        .expect("select");
+    assert_ne!(
+        xid(),
+        pg_sys::InvalidTransactionId,
+        "pgrx's takes one"
+    );
+}
+
+/// With no active snapshot (a worker between statements),
+/// `format_sql` pushes one for its query and pops it again.
+#[pg_test]
+fn format_sql_runs_with_no_active_snapshot() {
+    let mut held = Vec::new();
+    // SAFETY: each active snapshot is registered before it is
+    // popped, so popping frees none, and each is pushed back, in
+    // order, before it is unregistered.
+    unsafe {
+        while pg_sys::ActiveSnapshotSet() {
+            let snapshot =
+                pg_sys::RegisterSnapshot(pg_sys::GetActiveSnapshot());
+            pg_sys::PopActiveSnapshot();
+            held.push(snapshot);
+        }
+    }
+    let sql = format_sql("%I", &[&"No Snapshot"]);
+    // SAFETY: reads backend state.
+    let left = unsafe { pg_sys::ActiveSnapshotSet() };
+    // SAFETY: as above, in reverse.
+    unsafe {
+        for &snapshot in held.iter().rev() {
+            pg_sys::PushActiveSnapshot(snapshot);
+            pg_sys::UnregisterSnapshot(snapshot);
+        }
+    }
+    assert_eq!(sql, "\"No Snapshot\"");
+    assert!(!left, "the snapshot format_sql pushed is popped");
+    assert!(!held.is_empty(), "the test ran with none");
 }

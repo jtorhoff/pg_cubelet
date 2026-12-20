@@ -26,8 +26,8 @@ use crate::{
 extension_sql!(
     r#"
         CREATE TABLE cubelet.index_maintenance (
-            index_relid regclass PRIMARY KEY,
-            drift_threshold double precision NOT NULL DEFAULT 0.2
+            index_relid REGCLASS PRIMARY KEY,
+            drift_threshold DOUBLE PRECISION NOT NULL DEFAULT 0.2
                 CHECK (drift_threshold > 0 AND drift_threshold <= 1),
             -- The role `cubelet.schedule_maintenance` verified as
             -- owning (or being superuser over) the index's table at
@@ -39,24 +39,23 @@ extension_sql!(
             -- rustdoc: it re-resolves the CURRENT table owner fresh,
             -- every round, rather than trusting this column not to
             -- have gone stale).
-            scheduled_by regrole NOT NULL,
-            queue_parked boolean NOT NULL DEFAULT FALSE,
-            parked_reason text,
-            attempts int NOT NULL DEFAULT 0,
-            last_error text,
-            last_checked_at timestamptz,
-            last_maintained_at timestamptz,
-            last_drift_fraction double precision,
-            created_at timestamptz NOT NULL DEFAULT now()
+            scheduled_by REGROLE NOT NULL,
+            queue_parked BOOLEAN NOT NULL DEFAULT FALSE,
+            parked_reason TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            last_checked_at TIMESTAMP WITH TIME ZONE,
+            last_maintained_at TIMESTAMP WITH TIME ZONE,
+            last_drift_fraction DOUBLE PRECISION,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
         );
 
         REVOKE ALL ON cubelet.index_maintenance FROM PUBLIC;
 
         -- State (an operator's standing maintenance policy per
         -- index): dumped.
-        SELECT
-            pg_catalog.pg_extension_config_dump(
-                'cubelet.index_maintenance', '');
+        SELECT pg_catalog.pg_extension_config_dump(
+            'cubelet.index_maintenance', '');
     "#,
     name = "pg_cubelet_index_maintenance",
     requires = [cubelet],
@@ -72,10 +71,13 @@ extension_sql!(
 // resolution for the whole call, restored on any exit.
 extension_sql!(
     r#"
-        CREATE FUNCTION cubelet._maintenance_attempt(p_index_relid
-            oid, p_drift_threshold double precision, OUT reindexed
-            boolean, OUT drift_fraction double precision, OUT gone
-            boolean, OUT error text)
+        CREATE FUNCTION cubelet._maintenance_attempt(
+            p_index_relid oid,
+            p_drift_threshold double precision,
+            OUT reindexed boolean,
+            OUT drift_fraction double precision,
+            OUT gone boolean,
+            OUT error text)
             LANGUAGE plpgsql
             SET search_path = pg_catalog, pg_temp
             AS $$
@@ -196,10 +198,11 @@ pub(crate) fn schedule_maintenance(
                 drift_threshold, scheduled_by)
             VALUES
                 ($1::OID::REGCLASS, $2, CURRENT_USER::REGROLE)
-            ON CONFLICT (index_relid) DO UPDATE SET drift_threshold =
-                EXCLUDED.drift_threshold, scheduled_by =
-                EXCLUDED.scheduled_by, queue_parked = FALSE,
-                parked_reason = NULL, attempts = 0, last_error = NULL
+            ON CONFLICT (index_relid) DO UPDATE SET drift_threshold
+                = EXCLUDED.drift_threshold,
+                scheduled_by = EXCLUDED.scheduled_by,
+                queue_parked = FALSE, parked_reason = NULL,
+                attempts = 0, last_error = NULL
         "#,
         &[idx.oid().into(), drift_threshold.into()],
     )
@@ -404,10 +407,8 @@ fn rekey_swapped_out() {
                             c.relam,
                             c.reloptions,
                             OCTET_LENGTH(c.relname) AS name_bytes,
-                            SUBSTRING(
-                                c.relname
-                                FROM '^(.*)_ccold[0-9]{0,9}$'
-                            ) AS base
+                            SUBSTRING(c.relname
+                                FROM '^(.*)_ccold[0-9]{0,9}$') AS base
                         FROM
                             cubelet.index_maintenance AS m
                         JOIN
@@ -437,29 +438,27 @@ fn rekey_swapped_out() {
                             AND STARTS_WITH(nc.relname, o.base)
                             -- Postgres clips a long name to fit
                             -- the suffix.
-                            AND (
-                                nc.relname = o.base
-                                OR o.name_bytes >= 60
-                            )
+                            AND (nc.relname = o.base
+                                OR o.name_bytes >= 60)
                             AND nc.relam = o.relam
                             AND n.indkey::TEXT = o.indkey::TEXT
                             AND n.indclass::TEXT = o.indclass::TEXT
                             AND n.indcollation::TEXT
-                            = o.indcollation::TEXT
-                            AND n.indoption::TEXT
-                            = o.indoption::TEXT
-                            AND nc.reloptions
-                            IS NOT DISTINCT FROM o.reloptions
-                            AND n.indexprs::TEXT
-                            IS NOT DISTINCT FROM o.indexprs::TEXT
-                            AND n.indpred::TEXT
-                            IS NOT DISTINCT FROM o.indpred::TEXT
+                                = o.indcollation::TEXT
+                            AND n.indoption::TEXT = o.indoption::TEXT
+                            AND nc.reloptions IS NOT DISTINCT
+                                FROM o.reloptions
+                            AND n.indexprs::TEXT IS NOT DISTINCT
+                                FROM o.indexprs::TEXT
+                            AND n.indpred::TEXT IS NOT DISTINCT
+                                FROM o.indpred::TEXT
                             AND NOT EXISTS (
-                                SELECT 1
-                                FROM cubelet.index_maintenance
-                                WHERE
-                                    index_relid::OID = n.indexrelid
-                            )
+                                    SELECT 1
+                                    FROM cubelet.index_maintenance
+                                    WHERE
+                                        index_relid::OID
+                                            = n.indexrelid
+                                )
                         GROUP BY o.indexrelid
                         HAVING
                             COUNT(*) = 1
@@ -471,14 +470,13 @@ fn rekey_swapped_out() {
                     WHERE
                         m.index_relid::OID = p.old_relid
                         AND NOT EXISTS (
-                            SELECT 1
-                            FROM pair AS q
-                            WHERE
-                                q.new_relid = p.new_relid
-                                AND q.old_relid <> p.old_relid
-                        )
-                    RETURNING
-                        p.old_relid::REGCLASS::TEXT,
+                                SELECT 1
+                                FROM pair AS q
+                                WHERE
+                                    q.new_relid = p.new_relid
+                                    AND q.old_relid <> p.old_relid
+                            )
+                    RETURNING p.old_relid::REGCLASS::TEXT,
                         p.new_relid::REGCLASS::TEXT
                 "#,
                 None,
@@ -563,8 +561,8 @@ fn record_success(
                 last_error = NULL,
                 last_checked_at = NOW(),
                 last_drift_fraction = $2,
-                last_maintained_at = CASE WHEN $3 THEN NOW() ELSE
-                    last_maintained_at END
+                last_maintained_at = CASE WHEN $3 THEN NOW()
+                    ELSE last_maintained_at END
             WHERE
                 index_relid::OID = $1::OID
         "#,
@@ -767,13 +765,12 @@ pub(crate) fn schedule_by_worker(
     Spi::get_one_with_args::<String>(
         r#"
             WITH scheduled AS (
-                INSERT INTO cubelet.index_maintenance (
-                    index_relid, scheduled_by)
+                INSERT INTO cubelet.index_maintenance (index_relid,
+                    scheduled_by)
                 SELECT
                     x.indexrelid::REGCLASS,
                     $2::OID::REGROLE
-                FROM
-                    pg_catalog.pg_index AS x
+                FROM pg_catalog.pg_index AS x
                 WHERE
                     x.indexrelid = $1
                     AND x.indisvalid
@@ -847,6 +844,8 @@ pub(crate) struct Due {
     index_relid: pg_sys::Oid,
     /// `schema.index`, quoted.
     qualified: String,
+    /// Its `REINDEX INDEX CONCURRENTLY`.
+    statement: String,
     /// The index's own name, which its leftover copies extend.
     name: String,
     /// The table's owner, as whom the rebuild runs.
@@ -863,8 +862,8 @@ impl Due {
         self.owner
     }
 
-    pub(crate) fn statement(&self) -> String {
-        format!("REINDEX INDEX CONCURRENTLY {}", self.qualified)
+    pub(crate) fn statement(&self) -> &str {
+        &self.statement
     }
 }
 
@@ -876,19 +875,26 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
                 r#"
                     SELECT
                         pg_catalog.format(
-                            '%I.%I', n.nspname, c.relname
+                            '%I.%I',
+                            n.nspname,
+                            c.relname
                         ) AS qualified,
+                        pg_catalog.format(
+                            'REINDEX INDEX CONCURRENTLY %I.%I',
+                            n.nspname,
+                            c.relname
+                        ) AS statement,
                         c.relname::TEXT AS name,
                         t.relowner AS owner,
                         x.indrelid AS table_relid,
                         c.relam,
                         ARRAY (
-                            SELECT i.indexrelid
-                            FROM pg_catalog.pg_index AS i
-                            WHERE
-                                i.indrelid = x.indrelid
-                                AND NOT i.indisvalid
-                        ) AS invalid_before
+                        SELECT i.indexrelid
+                        FROM pg_catalog.pg_index AS i
+                        WHERE
+                            i.indrelid = x.indrelid
+                            AND NOT i.indisvalid
+                    ) AS invalid_before
                     FROM
                         pg_catalog.pg_class AS c
                     JOIN
@@ -917,6 +923,7 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
             table_relid: get("table_relid"),
             relam: get("relam"),
             qualified: crate::spi::col(&row, "qualified"),
+            statement: crate::spi::col(&row, "statement"),
             name: crate::spi::col(&row, "name"),
             invalid_before: crate::spi::col(&row, "invalid_before"),
         })
@@ -966,7 +973,9 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
                 r#"
                     SELECT
                         pg_catalog.format(
-                            '%I.%I', ln.nspname, lc.relname
+                            'DROP INDEX CONCURRENTLY %I.%I',
+                            ln.nspname,
+                            lc.relname
                         )
                     FROM
                         pg_catalog.pg_index AS n
@@ -998,22 +1007,20 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
                         AND STARTS_WITH($4, b.base)
                         -- Postgres clips a long name to fit the
                         -- suffix.
-                        AND (
-                            b.base = $4
-                            OR OCTET_LENGTH(lc.relname) >= 60
-                        )
+                        AND (b.base = $4
+                            OR OCTET_LENGTH(lc.relname) >= 60)
                         AND lc.relam = nc.relam
                         AND l.indkey::TEXT = n.indkey::TEXT
                         AND l.indclass::TEXT = n.indclass::TEXT
                         AND l.indcollation::TEXT
-                        = n.indcollation::TEXT
+                            = n.indcollation::TEXT
                         AND l.indoption::TEXT = n.indoption::TEXT
-                        AND lc.reloptions
-                        IS NOT DISTINCT FROM nc.reloptions
-                        AND l.indexprs::TEXT
-                        IS NOT DISTINCT FROM n.indexprs::TEXT
-                        AND l.indpred::TEXT
-                        IS NOT DISTINCT FROM n.indpred::TEXT
+                        AND lc.reloptions IS NOT DISTINCT
+                            FROM nc.reloptions
+                        AND l.indexprs::TEXT IS NOT DISTINCT
+                            FROM n.indexprs::TEXT
+                        AND l.indpred::TEXT IS NOT DISTINCT
+                            FROM n.indpred::TEXT
                 "#,
                 None,
                 &[
@@ -1026,17 +1033,17 @@ pub(crate) fn leftovers(due: &Due) -> Vec<String> {
             .expect("pg_cubelet: rebuild leftover lookup failed")
             .filter_map(|row| {
                 row.get::<String>(1)
-                    .expect("pg_cubelet: rebuild leftover name")
+                    .expect("pg_cubelet: rebuild leftover drop")
             })
-            .map(|name| format!("DROP INDEX CONCURRENTLY {name}"))
             .collect()
     })
 }
 
 /// A dead copy of a scheduled index, which [`dead_copies`] found.
 pub(crate) struct DeadCopy {
-    /// `schema.index`, quoted.
-    qualified: String,
+    /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a
+    /// client may drop it first).
+    statement: String,
     /// The table's owner, as whom the drop runs.
     owner: pg_sys::Oid,
     table: pg_sys::Oid,
@@ -1051,12 +1058,8 @@ impl DeadCopy {
         self.table
     }
 
-    /// `IF EXISTS`: a client may drop it first.
-    pub(crate) fn statement(&self) -> String {
-        format!(
-            "DROP INDEX CONCURRENTLY IF EXISTS {}",
-            self.qualified
-        )
+    pub(crate) fn statement(&self) -> &str {
+        &self.statement
     }
 }
 
@@ -1078,8 +1081,10 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                 r#"
                     SELECT
                         pg_catalog.format(
-                            '%I.%I', ln.nspname, lc.relname
-                        ) AS qualified,
+                            'DROP INDEX CONCURRENTLY IF EXISTS %I.%I',
+                            ln.nspname,
+                            lc.relname
+                        ) AS statement,
                         t.relowner AS owner,
                         n.indrelid AS table_relid
                     FROM
@@ -1116,22 +1121,20 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                         AND STARTS_WITH(nc.relname, b.base)
                         -- Postgres clips a long name to fit the
                         -- suffix.
-                        AND (
-                            b.base = nc.relname
-                            OR OCTET_LENGTH(lc.relname) >= 60
-                        )
+                        AND (b.base = nc.relname
+                            OR OCTET_LENGTH(lc.relname) >= 60)
                         AND lc.relam = nc.relam
                         AND l.indkey::TEXT = n.indkey::TEXT
                         AND l.indclass::TEXT = n.indclass::TEXT
                         AND l.indcollation::TEXT
-                        = n.indcollation::TEXT
+                            = n.indcollation::TEXT
                         AND l.indoption::TEXT = n.indoption::TEXT
-                        AND lc.reloptions
-                        IS NOT DISTINCT FROM nc.reloptions
-                        AND l.indexprs::TEXT
-                        IS NOT DISTINCT FROM n.indexprs::TEXT
-                        AND l.indpred::TEXT
-                        IS NOT DISTINCT FROM n.indpred::TEXT
+                        AND lc.reloptions IS NOT DISTINCT
+                            FROM nc.reloptions
+                        AND l.indexprs::TEXT IS NOT DISTINCT
+                            FROM n.indexprs::TEXT
+                        AND l.indpred::TEXT IS NOT DISTINCT
+                            FROM n.indpred::TEXT
                         AND NOT EXISTS (
                             SELECT 1
                             FROM cubelet.index_maintenance
@@ -1139,8 +1142,8 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                                 index_relid::OID = l.indexrelid
                         )
                         -- A build in progress may be the copy's: a
-                        -- REINDEX TABLE reports the TOAST table
-                        -- once past its indexes.
+                        -- REINDEX TABLE reports the TOAST table once
+                        -- past its indexes.
                         AND NOT EXISTS (
                             SELECT 1
                             FROM
@@ -1151,10 +1154,9 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
                                 ON d.oid = p.datid
                             WHERE
                                 d.datname
-                                = pg_catalog.current_database()
-                                AND p.relid IN (
-                                    n.indrelid, t.reltoastrelid
-                                )
+                                    = pg_catalog.current_database()
+                                AND p.relid IN (n.indrelid,
+                                    t.reltoastrelid)
                         )
                     ORDER BY ln.nspname, lc.relname
                 "#,
@@ -1163,7 +1165,7 @@ pub(crate) fn dead_copies() -> Vec<DeadCopy> {
             )
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {
-                qualified: crate::spi::col(&row, "qualified"),
+                statement: crate::spi::col(&row, "statement"),
                 owner: crate::spi::col(&row, "owner"),
                 table: crate::spi::col(&row, "table_relid"),
             })
@@ -1192,17 +1194,17 @@ pub(crate) fn settle(
             WHERE
                 index_relid::OID = $1
                 AND NOT EXISTS (
-                    SELECT 1
-                    FROM pg_catalog.pg_class
-                    WHERE
-                        oid = $1
-                )
+                        SELECT 1
+                        FROM pg_catalog.pg_class
+                        WHERE
+                            oid = $1
+                    )
                 AND NOT EXISTS (
-                    SELECT 1
-                    FROM cubelet.index_maintenance
-                    WHERE
-                        index_relid::OID = $2
-                )
+                        SELECT 1
+                        FROM cubelet.index_maintenance
+                        WHERE
+                            index_relid::OID = $2
+                    )
                 -- The copy, not a stranger that took its name.
                 AND EXISTS (
                     SELECT 1

@@ -16,33 +16,40 @@ fn maintenance_schedule_maintenance_requires_table_ownership() {
     install_am_opclasses();
     let table = "maint_owner_guard";
     let dim = 4;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(20, 100, dim, 3);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
     let role = "maint_non_owner";
-    Spi::run(&format!("CREATE ROLE {role}")).expect("create role");
-    Spi::run(&format!("GRANT USAGE ON SCHEMA cubelet TO {role}"))
-        .expect("grant schema usage");
+    Spi::run(&format_sql("CREATE ROLE %I", &[&role]))
+        .expect("create role");
+    Spi::run(&format_sql(
+        "GRANT USAGE ON SCHEMA cubelet TO %I",
+        &[&role],
+    ))
+    .expect("grant schema usage");
 
-    Spi::run(&format!("SET ROLE {role}")).expect("SET ROLE");
+    Spi::run(&format_sql("SET ROLE %I", &[&role])).expect("SET ROLE");
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
-            "SELECT cubelet.schedule_maintenance('{table}_idx')"
-        ))
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+            &[format!("{table}_idx").into()],
+        )
         .expect("should raise ERROR");
         Ok(())
     })
@@ -64,24 +71,26 @@ fn am_ambuild_rejects_partial_index() {
     install_am_opclasses();
     let table = "am_partial_index_guard";
     let dim = 4;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(21, 50, dim, 3);
     bulk_insert_vectors(table, &vectors);
 
+    let partial = format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WHERE id > 10",
+        &[&format!("{table}_idx"), &table],
+    );
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             (embedding vector_l2_ops) WHERE id > 10"
-        ))
-        .expect("should raise ERROR");
+        Spi::run(&partial).expect("should raise ERROR");
         Ok(())
     })
     .catch_others(|caught| Err(error_message(caught)))
@@ -102,37 +111,44 @@ fn maintenance_index_drift_requires_select_privilege() {
     install_am_opclasses();
     let table = "maint_drift_acl_guard";
     let dim = 4;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(22, 100, dim, 3);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
     let role = "maint_drift_no_select";
-    Spi::run(&format!("CREATE ROLE {role}")).expect("create role");
-    Spi::run(&format!("GRANT USAGE ON SCHEMA cubelet TO {role}"))
-        .expect("grant schema usage");
+    Spi::run(&format_sql("CREATE ROLE %I", &[&role]))
+        .expect("create role");
+    Spi::run(&format_sql(
+        "GRANT USAGE ON SCHEMA cubelet TO %I",
+        &[&role],
+    ))
+    .expect("grant schema usage");
     // Deliberately no grant on `table` itself.
 
-    Spi::run(&format!("SET ROLE {role}")).expect("SET ROLE");
+    Spi::run(&format_sql("SET ROLE %I", &[&role])).expect("SET ROLE");
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
+        Spi::run_with_args(
             r#"
                 SELECT *
-                FROM cubelet.index_drift('{table}_idx')
-            "#
-        ))
+                FROM cubelet.index_drift($1::REGCLASS)
+            "#,
+            &[format!("{table}_idx").into()],
+        )
         .expect("should raise ERROR");
         Ok(())
     })
@@ -158,43 +174,49 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     install_am_opclasses();
     let table = "maint_drift_select_ok";
     let dim = 4;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(23, 100, dim, 3);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create pg_cubelet index");
 
     let role = "maint_drift_with_select";
-    Spi::run(&format!("CREATE ROLE {role}")).expect("create role");
-    Spi::run(&format!("GRANT USAGE ON SCHEMA cubelet TO {role}"))
-        .expect("grant schema usage");
-    Spi::run(&format!("GRANT SELECT ON {table} TO {role}"))
-        .expect("grant select");
+    Spi::run(&format_sql("CREATE ROLE %I", &[&role]))
+        .expect("create role");
+    Spi::run(&format_sql(
+        "GRANT USAGE ON SCHEMA cubelet TO %I",
+        &[&role],
+    ))
+    .expect("grant schema usage");
+    Spi::run(&format_sql(
+        "GRANT SELECT ON %I TO %I",
+        &[&table, &role],
+    ))
+    .expect("grant select");
 
-    Spi::run(&format!("SET ROLE {role}")).expect("SET ROLE");
+    Spi::run(&format_sql("SET ROLE %I", &[&role])).expect("SET ROLE");
     let (inserted, total, drift_fraction) = Spi::connect(|client| {
         let mut rows = client
             .select(
-                &format!(
-                    r#"
-                            SELECT *
-                            FROM cubelet.index_drift(
-                                '{table}_idx')
-                        "#
-                ),
+                r#"
+                    SELECT *
+                    FROM cubelet.index_drift($1::REGCLASS)
+                "#,
                 None,
-                &[],
+                &[format!("{table}_idx").into()],
             )
             .expect("index_drift must succeed with SELECT granted");
         let row = rows.next().expect("index_drift returned a row");
@@ -222,27 +244,59 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
 fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
     install_am_opclasses();
     let table = "maint_gone_table";
-    run_sql(&format!(
-        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, embedding \
-         VECTOR(4))"
-    ));
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(4)
+            )
+        "#,
+        &[&table],
+    );
     bulk_insert_vectors(
         table,
         &deterministic_clustered_vectors(24, 100, 4, 3),
     );
-    run_sql(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
-    ));
-    run_sql(&format!(
-        "UPDATE pg_index SET indrelid = 4294967290 WHERE indexrelid \
-         = '{table}_idx'::regclass"
-    ));
+    let index = format!("{table}_idx");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&index, &table],
+    );
+    Spi::run_with_args(
+        r#"
+            UPDATE pg_index
+            SET
+                indrelid = 4294967290
+            WHERE
+                indexrelid = $1::REGCLASS
+        "#,
+        &[index.as_str().into()],
+    )
+    .unwrap_or_else(|e| panic!("point pg_index at no table: {e:?}"));
 
-    for func in ["index_drift", "index_calibration"] {
-        let error = sql_error(&format!(
-            "SELECT * FROM cubelet.{func}('{table}_idx')"
-        ));
+    for (func, sql) in [
+        (
+            "index_drift",
+            r#"
+                SELECT *
+                FROM cubelet.index_drift($1::REGCLASS)
+            "#,
+        ),
+        (
+            "index_calibration",
+            r#"
+                SELECT *
+                FROM cubelet.index_calibration($1::REGCLASS)
+            "#,
+        ),
+    ] {
+        let error = error_of(|| {
+            Spi::run_with_args(sql, &[index.as_str().into()]).expect(
+                "statement should raise a Postgres ERROR, not an \
+                 SpiError",
+            );
+        });
         assert_sql_error(
             &error,
             "42P01",
@@ -253,8 +307,12 @@ fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
         );
         assert_sql_hint(
             &error,
-            &format!(
-                "SELECT 'public.{table}_idx'::pg_catalog.regclass"
+            &format_sql(
+                "SELECT %L::pg_catalog.regclass",
+                &[&format_sql(
+                    "public.%I",
+                    &[&format!("{table}_idx")],
+                )],
             ),
         );
     }
@@ -265,30 +323,33 @@ fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
 #[pg_test]
 fn debug_list_pages_rejects_non_pg_cubelet_relation() {
     let table = "debug_pages_non_pg_cubelet_guard";
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY
             )
-        "#
+        "#,
+        &[&table],
     ))
     .expect("create table");
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            INSERT INTO {table}
+            INSERT INTO %I
             VALUES
                 (1)
-        "#
+        "#,
+        &[&table],
     ))
     .expect("insert one row");
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
+        Spi::run_with_args(
             r#"
                 SELECT *
-                FROM cubelet._debug_list_pages('{table}')
-            "#
-        ))
+                FROM cubelet._debug_list_pages($1::REGCLASS)
+            "#,
+            &[table.into()],
+        )
         .expect("should raise ERROR");
         Ok(())
     })
@@ -314,27 +375,29 @@ fn metapage_read_rejects_corrupt_n_lists() {
     install_am_opclasses();
     let table = "metapage_corrupt_n_lists";
     let dim = 4;
-    Spi::run(&format!(
+    Spi::run(&format_sql(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
+        "#,
+        &[&table, &dim],
     ))
     .expect("create table");
     let vectors = deterministic_clustered_vectors(83, 50, dim, 3);
     bulk_insert_vectors(table, &vectors);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 10, \
-         seed = 83)"
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 10, seed = 83)",
+        &[&format!("{table}_idx"), &table],
     ))
     .expect("create clustered pg_cubelet index");
 
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     {
@@ -348,12 +411,13 @@ fn metapage_read_rejects_corrupt_n_lists() {
     }
 
     let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        Spi::run(&format!(
+        Spi::run_with_args(
             r#"
                 SELECT *
-                FROM cubelet.index_drift('{table}_idx')
-            "#
-        ))
+                FROM cubelet.index_drift($1::REGCLASS)
+            "#,
+            &[format!("{table}_idx").into()],
+        )
         .expect("should raise ERROR");
         Ok(())
     })

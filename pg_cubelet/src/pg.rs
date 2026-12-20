@@ -552,3 +552,73 @@ pub(crate) fn command_counter_increment() {
     // SAFETY: what each statement boundary runs.
     unsafe { pg_sys::CommandCounterIncrement() }
 }
+
+/// `format(template, VARIADIC args)` by read-only SPI: pgrx's
+/// `Spi::get_one_with_args` takes an XID, which a scan's HINT on a
+/// hot standby cannot, and runs writable once the transaction has
+/// one. Pushes a snapshot if none is active. `None` outside a
+/// transaction or for no row.
+pub(crate) fn format_text(
+    template: &'static str,
+    args: Vec<String>,
+) -> Option<String> {
+    use pgrx::IntoDatum;
+
+    let (Some(template), Some(args)) =
+        (template.into_datum(), args.into_datum())
+    else {
+        return None;
+    };
+    let mut types = [pg_sys::TEXTOID, pg_sys::TEXTARRAYOID];
+    let values = [template, args];
+    // SAFETY: SPI in a transaction (checked), connected and
+    // finished here; the datums are of the types given; the snapshot
+    // pushed is popped before the finish; the result is copied out
+    // of SPI's memory before `SPI_finish` frees it. An ERROR in
+    // between unwinds, and the (sub)transaction's abort ends the
+    // connection and the snapshot.
+    unsafe {
+        if !pg_sys::IsTransactionState() {
+            return None;
+        }
+        pg_sys::SPI_connect();
+        let pushed = !pg_sys::ActiveSnapshotSet();
+        if pushed {
+            pg_sys::PushActiveSnapshot(
+                pg_sys::GetTransactionSnapshot(),
+            );
+        }
+        let rc = pg_sys::SPI_execute_with_args(
+            c"SELECT pg_catalog.format($1, VARIADIC $2)".as_ptr(),
+            2,
+            types.as_mut_ptr(),
+            values.as_ptr(),
+            std::ptr::null(),
+            true,
+            1,
+        );
+        let table = pg_sys::SPI_tuptable;
+        let text = (rc == pg_sys::SPI_OK_SELECT as i32
+            && pg_sys::SPI_processed == 1
+            && !table.is_null())
+        .then(|| {
+            let value = pg_sys::SPI_getvalue(
+                *(*table).vals,
+                (*table).tupdesc,
+                1,
+            );
+            (!value.is_null()).then(|| {
+                std::ffi::CStr::from_ptr(value)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
+        .flatten();
+        if pushed {
+            pg_sys::PopActiveSnapshot();
+        }
+        pg_sys::SPI_finish();
+
+        text
+    }
+}

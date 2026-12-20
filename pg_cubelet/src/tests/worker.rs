@@ -21,10 +21,10 @@ struct TestSerializeGuard;
 
 impl TestSerializeGuard {
     fn acquire() -> Self {
-        Spi::run(&format!(
-            "SELECT pg_catalog.\
-             pg_advisory_lock({TEST_SERIALIZE_LOCK_MAGIC})"
-        ))
+        Spi::run_with_args(
+            "SELECT pg_catalog.pg_advisory_lock($1)",
+            &[TEST_SERIALIZE_LOCK_MAGIC.into()],
+        )
         .expect("acquire test-serialize lock");
 
         Self
@@ -35,10 +35,10 @@ impl Drop for TestSerializeGuard {
     fn drop(&mut self) {
         // Best-effort: a failure releasing this must never mask
         // whatever the test itself was already panicking about.
-        let _ = Spi::run(&format!(
-            "SELECT pg_catalog.\
-             pg_advisory_unlock({TEST_SERIALIZE_LOCK_MAGIC})"
-        ));
+        let _ = Spi::run_with_args(
+            "SELECT pg_catalog.pg_advisory_unlock($1)",
+            &[TEST_SERIALIZE_LOCK_MAGIC.into()],
+        );
     }
 }
 
@@ -51,17 +51,17 @@ struct WorkerLockTestGuard;
 
 impl WorkerLockTestGuard {
     fn acquire() -> Self {
-        Spi::run(&format!(
+        Spi::run_with_args(
             r#"
-                SELECT pg_catalog.pg_advisory_lock({}, (
+                SELECT pg_catalog.pg_advisory_lock($1, (
                     SELECT oid::INTEGER
                     FROM pg_catalog.pg_database
                     WHERE
                         datname = pg_catalog.current_database()
                 ))
             "#,
-            crate::worker::WORKER_LOCK_MAGIC
-        ))
+            &[crate::worker::WORKER_LOCK_MAGIC.into()],
+        )
         .expect("acquire worker lock");
 
         Self
@@ -70,17 +70,17 @@ impl WorkerLockTestGuard {
 
 impl Drop for WorkerLockTestGuard {
     fn drop(&mut self) {
-        let _ = Spi::run(&format!(
+        let _ = Spi::run_with_args(
             r#"
-                SELECT pg_catalog.pg_advisory_unlock({}, (
+                SELECT pg_catalog.pg_advisory_unlock($1, (
                     SELECT oid::INTEGER
                     FROM pg_catalog.pg_database
                     WHERE
                         datname = pg_catalog.current_database()
                 ))
             "#,
-            crate::worker::WORKER_LOCK_MAGIC
-        ));
+            &[crate::worker::WORKER_LOCK_MAGIC.into()],
+        );
     }
 }
 
@@ -132,9 +132,10 @@ fn worker_version_guard_skips_maintenance_while_the_versions_differ()
     let table = "wvg_skip";
     build_index_with_drift(table, 1, 1000, 300);
     let index = format!("{table}_idx");
-    Spi::run(&format!(
-        "SELECT cubelet.schedule_maintenance('{index}', 0.1)"
-    ))
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.1)",
+        &[index.as_str().into()],
+    )
     .expect("schedule_maintenance");
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");

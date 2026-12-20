@@ -11,40 +11,43 @@
 fn am_filtered_ddl_validation_errors() {
     install_am_opclasses();
     let table = "am_filtered_ddl";
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(8),
                 tenant BIGINT,
                 region INTEGER,
                 flag BOOLEAN
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
 
     // More than one filter column.
     expect_ddl_error(
-        &format!(
-            "CREATE INDEX {table}_i1 ON {table} USING cubelet \
-             (embedding vector_l2_ops, tenant, region)"
+        &format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops, tenant, region)",
+            &[&format!("{table}_i1"), &table],
         ),
         "at most one filter column",
     );
     // Filter column first / vector column not first.
     expect_ddl_error(
-        &format!(
-            "CREATE INDEX {table}_i2 ON {table} USING cubelet \
-             (tenant, embedding vector_l2_ops)"
+        &format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (tenant, embedding \
+             vector_l2_ops)",
+            &[&format!("{table}_i2"), &table],
         ),
         "FIRST column must be the vector column",
     );
     // Expression instead of a plain filter column.
     expect_ddl_error(
-        &format!(
-            "CREATE INDEX {table}_i3 ON {table} USING cubelet \
-             (embedding vector_l2_ops, (tenant + 1))"
+        &format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops, (tenant + 1))",
+            &[&format!("{table}_i3"), &table],
         ),
         "not an expression",
     );
@@ -54,9 +57,10 @@ fn am_filtered_ddl_validation_errors() {
     // own type check remains as the backstop for exotic
     // binary-coercible/custom-opclass cases).
     expect_ddl_error(
-        &format!(
-            "CREATE INDEX {table}_i4 ON {table} USING cubelet \
-             (embedding vector_l2_ops, flag)"
+        &format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops, flag)",
+            &[&format!("{table}_i4"), &table],
         ),
         "no default operator class",
     );
@@ -111,7 +115,7 @@ fn the_filter_check_reads_the_column_collation() {
     )
     .expect("create table");
     let relid =
-        Spi::get_one::<pg_sys::Oid>("SELECT 'coll_t'::regclass::oid")
+        Spi::get_one::<pg_sys::Oid>("SELECT 'coll_t'::REGCLASS::OID")
             .expect("oid")
             .expect("an oid");
     let collation =
@@ -127,43 +131,45 @@ fn the_filter_check_reads_the_column_collation() {
 fn am_metapage_tag_is_4_filtered_or_not() {
     install_am_opclasses();
     let table = "am_filtered_meta_ver";
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(8),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
     let vectors = deterministic_clustered_vectors(3, 60, 8, 4);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % 4).to_string()
+        Some((i % 4).to_string())
     });
 
-    Spi::run(&format!(
-        "CREATE INDEX {table}_plain ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
-    ))
-    .expect("create unfiltered index");
-    Spi::run(&format!(
-        "CREATE INDEX {table}_filt ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant)"
-    ))
-    .expect("create filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&format!("{table}_plain"), &table],
+    );
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant)",
+        &[&format!("{table}_filt"), &table],
+    );
 
     Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
         .expect("create pageinspect");
     let version_of = |index: &str| -> i64 {
-        Spi::get_one::<i64>(&format!(
+        Spi::get_one_with_args::<i64>(
             r#"
                 SELECT get_byte(p, 24)::BIGINT + (get_byte(p,
-                    25)::BIGINT << 8) + (get_byte(p, 26)::BIGINT
-                    << 16) + (get_byte(p, 27)::BIGINT << 24)
-                FROM get_raw_page('{index}', 'main', 0) AS p
-            "#
-        ))
+                    25)::BIGINT << 8) + (get_byte(p,
+                    26)::BIGINT << 16) + (get_byte(p,
+                    27)::BIGINT << 24)
+                FROM get_raw_page($1, 'main', 0) AS p
+            "#,
+            &[index.into()],
+        )
         .expect("version tag query")
         .expect("not null")
     };
@@ -186,27 +192,27 @@ fn am_filtered_mode_l_is_exact_at_low_selectivity() {
     // == n_clusters -> 1% selectivity, fully correlated
     let n_tenants = 100;
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant INTEGER
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors =
         deterministic_clustered_vectors(21, n, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 21)"
-    ))
-    .expect("create filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 21)",
+        &[&format!("{table}_idx"), &table],
+    );
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -220,7 +226,7 @@ fn am_filtered_mode_l_is_exact_at_low_selectivity() {
     for tenant in [0usize, 7, 42, 99] {
         // a row OF this tenant's cluster
         let query = &vectors[tenant + n_tenants];
-        let where_sql = format!("tenant = {tenant}");
+        let where_sql = format_sql("tenant = %L", &[&tenant]);
         let exact =
             filtered_nearest_ids(table, &where_sql, query, 10, true);
         let approx =
@@ -279,27 +285,27 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
     let n_clusters = 20;
     let n_tenants = 5; // tenant = cluster % 5 -> 20% selectivity
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors =
         deterministic_clustered_vectors(33, n, dim, n_clusters);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        ((i % n_clusters) % n_tenants).to_string()
+        Some(((i % n_clusters) % n_tenants).to_string())
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 33)"
-    ))
-    .expect("create filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 33)",
+        &[&format!("{table}_idx"), &table],
+    );
 
     assert_filtered_plan_uses_index(
         table,
@@ -314,7 +320,7 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
         let row = qi * (n / num_queries) + 3;
         let tenant = (row % n_clusters) % n_tenants;
         let query = &vectors[row];
-        let where_sql = format!("tenant = {tenant}");
+        let where_sql = format_sql("tenant = %L", &[&tenant]);
         let exact: std::collections::HashSet<i64> =
             filtered_nearest_ids(table, &where_sql, query, 10, true)
                 .into_iter()
@@ -363,26 +369,26 @@ fn am_filtered_scan_fraction_ramp_improves_recall() {
     // the ramp is based on.
     let n_lists: u32 = 400;
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors = uniform_random_vectors(101, n, dim);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 101, n_lists = {n_lists})"
-    ))
-    .expect("create filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 101, n_lists = %L)",
+        &[&format!("{table}_idx"), &table, &n_lists],
+    );
 
     // The unfiltered default at this `n_lists`.
     let old_fraction = 4.0 / (n_lists as f64).sqrt();
@@ -393,18 +399,17 @@ fn am_filtered_scan_fraction_ramp_improves_recall() {
     Spi::run("SET cubelet.force_scan_mode = 'h'").expect("force h");
 
     let measure_recall = |fraction_override: Option<f64>| -> f64 {
-        Spi::run(&format!(
-            "SET cubelet.scan_fraction = {}",
-            fraction_override.unwrap_or(0.0)
-        ))
-        .expect("set scan_fraction");
+        run_fmt(
+            "SET cubelet.scan_fraction = %L",
+            &[&fraction_override.unwrap_or(0.0)],
+        );
         let num_queries = 8;
         let mut total_recall = 0.0;
         for qi in 0..num_queries {
             let row = qi * (n / num_queries) + 5;
             let tenant = row % n_tenants;
             let query = &vectors[row];
-            let where_sql = format!("tenant = {tenant}");
+            let where_sql = format_sql("tenant = %L", &[&tenant]);
             let exact: std::collections::HashSet<i64> =
                 filtered_nearest_ids(
                     table, &where_sql, query, 10, true,
@@ -483,26 +488,26 @@ fn am_filtered_mode_boundary_and_force_override() {
     let n = 3_000;
     let n_tenants = 5; // 20% each
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors = deterministic_clustered_vectors(44, n, dim, 15);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 44)"
-    ))
-    .expect("create filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 44)",
+        &[&format!("{table}_idx"), &table],
+    );
 
     let query = &vectors[123];
     let run = |k: usize| {
@@ -573,27 +578,27 @@ fn am_filtered_text_filter_matches_exactly_with_recheck() {
     let n = 4_000;
     let n_tenants = 50; // 2% each
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant TEXT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors =
         deterministic_clustered_vectors(55, n, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        format!("'tenant-{}'", i % n_tenants)
+        Some(format!("tenant-{}", i % n_tenants))
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 55)"
-    ))
-    .expect("create text-filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 55)",
+        &[&format!("{table}_idx"), &table],
+    );
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -605,7 +610,8 @@ fn am_filtered_text_filter_matches_exactly_with_recheck() {
     );
 
     for t in [0usize, 7, 49] {
-        let where_sql = format!("tenant = 'tenant-{t}'");
+        let where_sql =
+            format_sql("tenant = %L", &[&format!("tenant-{t}")]);
         let query = &vectors[t + n_tenants];
         let exact =
             filtered_nearest_ids(table, &where_sql, query, 10, true);
@@ -635,14 +641,18 @@ fn am_filtered_text_filter_matches_exactly_with_recheck() {
     assert!(!approx.is_empty(), "mode H must find same-tenant rows");
 
     for id in &approx {
-        let tenant: String = Spi::get_one::<String>(&format!(
-            r#"
-                SELECT tenant
-                FROM {table}
-                WHERE
-                    id = {id}
-            "#
-        ))
+        let tenant: String = Spi::get_one_with_args::<String>(
+            &format_sql(
+                r#"
+                    SELECT tenant
+                    FROM %I
+                    WHERE
+                        id = $1
+                "#,
+                &[&table],
+            ),
+            &[(*id).into()],
+        )
         .expect("tenant lookup")
         .expect("tenant not null");
         assert_eq!(
@@ -663,32 +673,32 @@ fn am_filtered_null_filter_values() {
     let n = 3_000;
     let n_tenants = 50;
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors =
         deterministic_clustered_vectors(66, n, dim, n_tenants);
     // Every 10th row has a NULL tenant.
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         if i % 10 == 0 {
-            "NULL".to_string()
+            None
         } else {
-            (i % n_tenants).to_string()
+            Some((i % n_tenants).to_string())
         }
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 66)"
-    ))
-    .expect("create filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 66)",
+        &[&format!("{table}_idx"), &table],
+    );
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -737,29 +747,29 @@ fn am_filtered_flat_bootstrap_is_exact() {
     let dim = 12;
     let n = 400; // below the default small_n_threshold
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors = deterministic_clustered_vectors(77, n, dim, 8);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         if i % 20 == 0 {
-            "NULL".to_string()
+            None
         } else {
-            (i % 10).to_string()
+            Some((i % 10).to_string())
         }
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant)"
-    ))
-    .expect("create flat filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant)",
+        &[&format!("{table}_idx"), &table],
+    );
 
     assert_filtered_plan_uses_index(
         table,
@@ -770,7 +780,7 @@ fn am_filtered_flat_bootstrap_is_exact() {
 
     for t in [1usize, 3, 9] {
         let query = &vectors[t + 10];
-        let where_sql = format!("tenant = {t}");
+        let where_sql = format_sql("tenant = %L", &[&t]);
         let exact =
             filtered_nearest_ids(table, &where_sql, query, 10, true);
         let approx =
@@ -796,27 +806,27 @@ fn am_filtered_vacuum_sweep_preserves_filter_values() {
     let n = 3_000;
     let n_tenants = 50;
 
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors =
         deterministic_clustered_vectors(88, n, dim, n_tenants);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 88)"
-    ))
-    .expect("create filtered index");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 88)",
+        &[&format!("{table}_idx"), &table],
+    );
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("1-2% keys: mode L");
 
@@ -844,9 +854,10 @@ fn am_filtered_vacuum_sweep_preserves_filter_values() {
         .collect();
     let expected_dead = dead_set.len() as u64;
 
-    let index_oid = Spi::get_one::<pg_sys::Oid>(&format!(
-        "SELECT '{table}_idx'::REGCLASS::OID"
-    ))
+    let index_oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT $1::REGCLASS::OID",
+        &[format!("{table}_idx").into()],
+    )
     .expect("index oid query")
     .expect("index oid not null");
     let sweep = {
@@ -916,46 +927,47 @@ fn am_filtered_vacuum_sweep_preserves_filter_values() {
 fn am_filtered_keys_only_query_never_uses_the_pg_cubelet_index() {
     install_am_opclasses();
     let table = "am_filtered_keys_only";
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(8),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
     let vectors = deterministic_clustered_vectors(99, 200, 8, 4);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % 4).to_string()
+        Some((i % 4).to_string())
     });
     // The row a keys-only pg_cubelet scan would silently lose:
     // NULL vector, matching tenant.
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            INSERT INTO {table} (id, embedding, tenant)
+            INSERT INTO %I (id, embedding, tenant)
             VALUES
                 (9001, NULL, 3)
-        "#
-    ))
-    .expect("insert null-vector row");
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 99)"
-    ))
-    .expect("create filtered index");
+        "#,
+        &[&table],
+    );
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 99)",
+        &[&format!("{table}_idx"), &table],
+    );
 
     Spi::run("SET enable_seqscan = OFF")
         .expect("set enable_seqscan off");
-    let plan = explain_lines(&format!(
+    let plan = explain_lines(&format_sql(
         r#"
             SELECT id
-            FROM {table}
+            FROM %I
             WHERE
                 tenant = 3
-        "#
+        "#,
+        &[&table],
     ))
     .join("\n");
     assert!(
@@ -965,14 +977,15 @@ fn am_filtered_keys_only_query_never_uses_the_pg_cubelet_index() {
     let ids: Vec<i64> = Spi::connect(|client| {
         client
             .select(
-                &format!(
+                &format_sql(
                     r#"
                         SELECT id
-                        FROM {table}
+                        FROM %I
                         WHERE
                             tenant = 3
                         ORDER BY id
-                    "#
+                    "#,
+                    &[&table],
                 ),
                 None,
                 &[],
@@ -1003,29 +1016,29 @@ fn am_filtered_index_unfiltered_scan_matches_plain_index() {
     let vectors = deterministic_clustered_vectors(111, n, dim, 20);
 
     let mk = |table: &str, with_filter: bool| {
-        Spi::run(&format!(
+        run_fmt(
             r#"
-                CREATE TABLE {table} (
+                CREATE TABLE %I (
                     id BIGINT PRIMARY KEY,
-                    embedding VECTOR({dim}),
+                    embedding VECTOR(%L),
                     tenant BIGINT
                 )
-            "#
-        ))
-        .expect("create table");
+            "#,
+            &[&table, &dim],
+        );
         bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-            (i % 10).to_string()
+            Some((i % 10).to_string())
         });
         let cols = if with_filter {
             "(embedding vector_l2_ops, tenant)"
         } else {
             "(embedding vector_l2_ops)"
         };
-        Spi::run(&format!(
-            "CREATE INDEX {table}_idx ON {table} USING cubelet \
-             {cols} WITH (small_n_threshold = 100, seed = 111)"
-        ))
-        .expect("create index");
+        run_fmt(
+            "CREATE INDEX %I ON %I USING cubelet \
+             %s WITH (small_n_threshold = 100, seed = 111)",
+            &[&format!("{table}_idx"), &table, &cols],
+        );
     };
     mk("am_unfilt_plain", false);
     mk("am_unfilt_filt", true);

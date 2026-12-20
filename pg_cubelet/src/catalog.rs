@@ -2,7 +2,8 @@
 //! `cubelet.create_index` and the maintenance surface, through
 //! `pg.rs`'s syscache wrappers; only [`extension_version`] uses SPI
 //! (no `pg_extension` wrapper yet). Identifiers returned come from
-//! `pg_catalog`, safe to splice into SQL via `quote_identifier`.
+//! `pg_catalog`; SQL takes them as `%I` args of
+//! `spi::format_sql`.
 
 #![forbid(unsafe_code)]
 

@@ -63,6 +63,14 @@ check belongs in `pg_cubelet/src/doctor.rs` and in that table, and an error abou
 - **User-facing errors are `errors::SqlError` with a real SQLSTATE and a HINT naming the next SQL to run.**
   `error!()` is XX000: only for can't-happen internals, marked `// internal`; `scripts/check-error-macros.py`
   enforces it. Codes: docs/contributing.md#errors.
+- **No SQL is built in Rust, no exceptions, tests included.** A statement is a string literal (or a `concat!` of
+  literals) and its values are `$n` SPI arguments. Where no `$n` can go (a name; DDL, `SET`, `REINDEX` and other
+  statements that take no parameters), Postgres builds the text: `spi::format_sql` or `pg_catalog.format()` in a
+  query, `%I` for a name and `%L` for a value, each passed as an argument; `%s` only for SQL that is itself a
+  literal or `format_sql`'s. PL/pgSQL: `EXECUTE format(...) USING`. Never `format!`, `push_str`, `+` or
+  `.replace` into SQL. The same holds for the SQL a message, HINT or NOTICE shows, and for a name it quotes: both
+  come from `format_sql` (read-only SPI, so safe in a scan on a standby); prose may surround its output. No
+  `quote_identifier`, `quote_ident`, `quote_literal` or hand-made quoting anywhere.
 - **Clean-room provenance.** Algorithm modules are implemented from published papers only —
   no code from any proprietary or third-party implementation. Cite the
   paper in the module header; test against an independent oracle, not another implementation.

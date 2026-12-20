@@ -12,34 +12,34 @@ fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
  {
     install_am_opclasses();
     let table = "am_cost_realistic";
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(16)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
     insert_random_vectors(table, 50_000, 16);
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops) WITH (small_n_threshold = 1000, \
-         rescore_multiplier = 2)"
-    ))
-    .expect("create clustered index");
-    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 1000, \
+         rescore_multiplier = 2)",
+        &[&format!("{table}_idx"), &table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
 
     // Deliberately NO `SET enable_seqscan = off` anywhere in this
     // test.
-    let explain = format!(
+    let explain = format_sql(
         r#"
             SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '[{}]'::VECTOR
+            FROM %I
+            ORDER BY embedding <-> %L::VECTOR
             LIMIT 10
         "#,
-        vec!["0.5"; 16].join(",")
+        &[&table, &format!("[{}]", vec!["0.5"; 16].join(","))],
     );
     let plan = explain_lines(&explain).join("\n");
     assert!(
@@ -74,32 +74,32 @@ fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
 fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
     install_am_opclasses();
     let table = "am_cost_tiny";
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
                 embedding VECTOR(16)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table],
+    );
     insert_random_vectors(table, 500, 16);
     // Default small_n_threshold (1_000) -> 500 rows build FLAT.
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
-    ))
-    .expect("create flat index");
-    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
 
-    let plan = explain_lines(&format!(
+    let plan = explain_lines(&format_sql(
         r#"
             SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '[{}]'::VECTOR
+            FROM %I
+            ORDER BY embedding <-> %L::VECTOR
             LIMIT 10
         "#,
-        vec!["0.5"; 16].join(",")
+        &[&table, &format!("[{}]", vec!["0.5"; 16].join(","))],
     ))
     .join("\n");
     assert!(
@@ -126,38 +126,37 @@ fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
     install_am_opclasses();
     let table = "am_cost_out_of_line";
     let (n, dim) = (1_000, 768);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT,
-                embedding VECTOR({dim})
+                embedding VECTOR(%L)
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors = gaussian_mixture(78, n, dim, 16, SEPARATION_768D);
     insert_in_chunks(table, "id, embedding", &vectors, |_| {
         String::new()
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops)"
-    ))
-    .expect("create clustered index");
-    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
-    assert!(!index_meta(&format!("{table}_idx")).is_flat);
-    let sizes = format!(
-        r#"
-            SELECT
-                pg_relation_size(oid) / 8192,
-                pg_relation_size(reltoastrelid) / 8192
-            FROM pg_class
-            WHERE
-                oid = '{table}'::REGCLASS
-        "#
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&format!("{table}_idx"), &table],
     );
+    run_fmt("ANALYZE %I", &[&table]);
+    assert!(!index_meta(&format!("{table}_idx")).is_flat);
+    let sizes = r#"
+        SELECT
+            pg_relation_size(oid) / 8192,
+            pg_relation_size(reltoastrelid) / 8192
+        FROM pg_class
+        WHERE
+            oid = $1::REGCLASS
+    "#;
     let (heap_pages, toast_pages) =
-        Spi::get_two::<i64, i64>(&sizes).expect("relation sizes");
+        Spi::get_two_with_args::<i64, i64>(sizes, &[table.into()])
+            .expect("relation sizes");
     let (heap_pages, toast_pages) =
         (heap_pages.expect("a heap"), toast_pages.expect("TOAST"));
     assert!(
@@ -169,14 +168,15 @@ fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
     // Deliberately NO `SET enable_seqscan = off`.
     let q = vector_literal(&vectors[7]);
     let explain = |quals: &str| {
-        explain_lines(&format!(
+        explain_lines(&format_sql(
             r#"
                 SELECT id
-                FROM {table}
-                {quals}
-                ORDER BY embedding <-> '{q}'::VECTOR
+                FROM %I
+                %s
+                ORDER BY embedding <-> %L::VECTOR
                 LIMIT 10
-            "#
+            "#,
+            &[&table, &quals, &q],
         ))
     };
     let plan = explain("");
@@ -201,11 +201,17 @@ fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
          {all}, half {half}, few {few}"
     );
 
-    Spi::run(&format!(
-        "UPDATE {table} SET embedding = NULL WHERE id > 100"
-    ))
-    .expect("NULL nine vectors in ten");
-    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+    run_fmt(
+        r#"
+            UPDATE %I
+            SET
+                embedding = NULL
+            WHERE
+                id > 100
+        "#,
+        &[&table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
     let nulls = startup("");
     assert!(
         nulls > half,
@@ -246,27 +252,27 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
     install_am_opclasses();
     let table = "am_cost_pushed";
     let (n, dim, n_tenants) = (6_000, 16, 50);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors = deterministic_clustered_vectors(311, n, dim, 20);
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
-        (i % n_tenants).to_string()
+        Some((i % n_tenants).to_string())
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 100, seed = 311)"
-    ))
-    .expect("create filtered native index");
-    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 311)",
+        &[&format!("{table}_idx"), &table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
 
     let meta = index_meta(&format!("{table}_idx"));
     assert!(
@@ -280,23 +286,25 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
     Spi::run("SET cubelet.mode_l_threshold = 0.01")
         .expect("the 2 % key runs in mode H");
     let q = vector_literal(&vectors[7]);
-    let plain = explain_lines(&format!(
+    let plain = explain_lines(&format_sql(
         r#"
             SELECT id
-            FROM {table}
-            ORDER BY embedding <-> '{q}'::VECTOR
+            FROM %I
+            ORDER BY embedding <-> %L::VECTOR
             LIMIT 10
-        "#
+        "#,
+        &[&table, &q],
     ));
-    let keyed = explain_lines(&format!(
+    let keyed = explain_lines(&format_sql(
         r#"
             SELECT id
-            FROM {table}
+            FROM %I
             WHERE
                 tenant = 7
-            ORDER BY embedding <-> '{q}'::VECTOR
+            ORDER BY embedding <-> %L::VECTOR
             LIMIT 10
-        "#
+        "#,
+        &[&table, &q],
     ));
     assert!(
         keyed.join("\n").contains("Index Cond"),
@@ -326,46 +334,47 @@ fn am_costestimate_prices_a_constant_key_by_its_selectivity() {
     install_am_opclasses();
     let table = "am_cost_selectivity";
     let (n, dim) = (100_000, 16);
-    Spi::run(&format!(
+    run_fmt(
         r#"
-            CREATE TABLE {table} (
+            CREATE TABLE %I (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR({dim}),
+                embedding VECTOR(%L),
                 tenant BIGINT
             )
-        "#
-    ))
-    .expect("create table");
+        "#,
+        &[&table, &dim],
+    );
     let vectors = deterministic_clustered_vectors(57, n, dim, 40);
     // Tenant 0: 50 %, tenant 1: 2.5 %, the rest over 400 tenants.
     bulk_insert_vectors_with_tenant(table, &vectors, |i| {
         match i % 1000 {
-            0..500 => "0".to_string(),
-            500..525 => "1".to_string(),
-            _ => (2 + i % 400).to_string(),
+            0..500 => Some("0".to_string()),
+            500..525 => Some("1".to_string()),
+            _ => Some((2 + i % 400).to_string()),
         }
     });
-    Spi::run(&format!(
-        "CREATE INDEX {table}_idx ON {table} USING cubelet \
-         (embedding vector_l2_ops, tenant) WITH (small_n_threshold \
-         = 1000, rescore_multiplier = 2, seed = 57)"
-    ))
-    .expect("create filtered native index");
-    Spi::run(&format!("ANALYZE {table}")).expect("analyze");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 1000, \
+         rescore_multiplier = 2, seed = 57)",
+        &[&format!("{table}_idx"), &table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
     Spi::run("SET cubelet.mode_l_threshold = 0.03")
         .expect("2.5 % routes to mode L");
 
     let q = vector_literal(&vectors[7]);
     let plan = |tenant: &str| {
-        explain_lines(&format!(
+        explain_lines(&format_sql(
             r#"
                 SELECT id
-                FROM {table}
+                FROM %I
                 WHERE
-                    tenant = {tenant}
-                ORDER BY embedding <-> '{q}'::VECTOR
+                    tenant = %L
+                ORDER BY embedding <-> %L::VECTOR
                 LIMIT 10
-            "#
+            "#,
+            &[&table, &tenant, &q],
         ))
         .join("\n")
     };
@@ -384,12 +393,12 @@ fn am_costestimate_prices_a_constant_key_by_its_selectivity() {
 
     Spi::run("SET plan_cache_mode = force_generic_plan")
         .expect("keep the parameter");
-    Spi::run(&format!(
-        "PREPARE am_cost_selectivity_q (int8) AS SELECT id FROM \
-         {table} WHERE tenant = $1 ORDER BY embedding <-> \
-         '{q}'::vector LIMIT 10"
-    ))
-    .expect("prepare");
+    run_fmt(
+        "PREPARE am_cost_selectivity_q (int8) AS SELECT id FROM %I \
+         WHERE tenant = $1 ORDER BY embedding <-> %L::vector LIMIT \
+         10",
+        &[&table, &q],
+    );
     let generic =
         explain_lines("EXECUTE am_cost_selectivity_q (1)").join("\n");
     assert!(

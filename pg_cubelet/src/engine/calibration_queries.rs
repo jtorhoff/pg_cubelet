@@ -18,17 +18,16 @@
 
 use std::panic::AssertUnwindSafe;
 
-use pgrx::{
-    PgSqlErrorCode,
-    prelude::*,
-    spi::{Spi, quote_identifier, quote_qualified_identifier},
-};
+use pgrx::{PgSqlErrorCode, prelude::*, spi::Spi};
 
 use super::{
     calibrate::MIN_SAMPLES, metapage::QueriesSource,
     metric::first_non_finite,
 };
-use crate::guard::{self, Caught, sqlstate};
+use crate::{
+    guard::{self, Caught, sqlstate},
+    spi::format_sql,
+};
 
 /// Fewer queries than this cannot calibrate (the floor of the row
 /// sample).
@@ -561,12 +560,11 @@ fn grant_hint(
     role: &Option<String>,
 ) -> String {
     match role {
-        Some(role) => {
-            format!("GRANT {grant} TO {};", quote_identifier(role))
-        }
-        None => {
-            format!("GRANT {grant} to the indexed table's owner.")
-        }
+        Some(role) => format_sql("GRANT %s TO %I;", &[&grant, role]),
+        None => format_sql(
+            "GRANT %s to the indexed table's owner.",
+            &[&grant],
+        ),
     }
 }
 
@@ -583,7 +581,7 @@ fn fetch(
     limit: usize,
 ) -> Result<Drawn, Problem> {
     let heap_name = crate::catalog::display_name_of(heap_id);
-    let name = quote_qualified_identifier(&spec.schema, &spec.table);
+    let name = format_sql("%I.%I", &[&spec.schema, &spec.table]);
     let role = crate::pg::role_name(owner);
     let who = role.as_deref().unwrap_or("an unknown role");
     let missing = || {
@@ -611,10 +609,7 @@ fn fetch(
                 spec.schema
             ),
             grant_hint(
-                &format!(
-                    "USAGE ON SCHEMA {}",
-                    quote_identifier(&spec.schema)
-                ),
+                &format_sql("USAGE ON SCHEMA %I", &[&spec.schema]),
                 &role,
             ),
         ));
@@ -702,24 +697,25 @@ fn fetch(
                 "permission denied for table \"{name}\": a build \
                  reads it as the owner of \"{heap_name}\" ({who})"
             ),
-            grant_hint(&format!("SELECT ON {name}"), &role),
+            grant_hint(&format_sql("SELECT ON %s", &[&name]), &role),
         ));
     }
     // No wait: a refresh that holds the table must not stall a
     // rebuild, which holds the indexed table's lock. The
     // subtransaction's rollback gives the lock back, and the timeout
     // with it.
-    Spi::run(&format!(
+    Spi::run_with_args(
         r#"
-            SELECT pg_catalog.set_config('lock_timeout', (CASE WHEN
-                s.setting::INTEGER = 0 OR s.setting::INTEGER >
-                {LOCK_WAIT_MS} THEN {LOCK_WAIT_MS} ELSE
-                s.setting::INTEGER END)::TEXT, TRUE)
+            SELECT pg_catalog.set_config('lock_timeout',
+                (CASE WHEN s.setting::INTEGER = 0
+                OR s.setting::INTEGER > $1 THEN $1
+                ELSE s.setting::INTEGER END)::TEXT, TRUE)
             FROM pg_catalog.pg_settings AS s
             WHERE
                 s.name = 'lock_timeout'
-        "#
-    ))
+        "#,
+        &[LOCK_WAIT_MS.into()],
+    )
     .expect("pg_cubelet: setting lock_timeout failed");
     if !crate::pg::try_lock_relation(
         relid,
@@ -741,33 +737,36 @@ fn fetch(
     }
     // The estimate above is a fast refusal, not a pass: it is stale
     // after a load or absent for a view.
-    if count_past_cap(&name, &column.name) {
+    if count_past_cap(spec, &column.name) {
         return Err(too_big(&format!("more than {MAX_ROWS:.0}")));
     }
 
-    read(&name, &column.name, indexed_type, dim, seed, limit)
+    read(spec, &column.name, indexed_type, dim, seed, limit)
 }
 
-/// Whether `table` holds more than [`MAX_ROWS`] queries in `column`,
-/// reading no more rows than that.
+/// Whether `spec`'s table holds more than [`MAX_ROWS`] queries in
+/// `column`, reading no more rows than that.
 fn count_past_cap(
-    table: &str,
+    spec: &Spec,
     column: &str,
 ) -> bool {
-    let counted = Spi::get_one::<i64>(&format!(
+    let sql = format_sql(
         r#"
             SELECT pg_catalog.count(*)
             FROM (
                 SELECT 1
-                FROM {table}
+                FROM %I.%I
                 WHERE
-                    {col} IS NOT NULL
-                LIMIT {cap}
+                    %I IS NOT NULL
+                LIMIT $1
             ) AS s
         "#,
-        col = quote_identifier(column),
-        cap = MAX_ROWS as i64 + 1,
-    ))
+        &[&spec.schema, &spec.table, &column],
+    );
+    let counted = Spi::get_one_with_args::<i64>(
+        &sql,
+        &[(MAX_ROWS as i64 + 1).into()],
+    )
     .expect("pg_cubelet: counting calibration_queries failed")
     .unwrap_or(0);
 
@@ -784,8 +783,8 @@ fn columns_of(
                 r#"
                     SELECT
                         a.attname::TEXT AS name,
-                        pg_catalog.format_type(a.atttypid, NULL) AS
-                            type_name,
+                        pg_catalog.format_type(a.atttypid,
+                            NULL) AS type_name,
                         a.atttypmod AS typmod,
                         a.atttypid = $2::OID AS is_vector
                     FROM pg_catalog.pg_attribute AS a
@@ -814,7 +813,7 @@ fn columns_of(
 /// draws the same ones; equal vectors hash equal and count once),
 /// each checked.
 fn read(
-    table: &str,
+    spec: &Spec,
     column: &str,
     indexed_type: pg_sys::Oid,
     dim: u32,
@@ -823,8 +822,8 @@ fn read(
 ) -> Result<Drawn, Problem> {
     let half = crate::pg::type_name(indexed_type).as_deref()
         == Some("halfvec");
-    let col = quote_identifier(column);
-    let sql = format!(
+    let table = format_sql("%I.%I", &[&spec.schema, &spec.table]);
+    let sql = format_sql(
         r#"
             SELECT
                 d.q,
@@ -835,24 +834,29 @@ fn read(
                     s.h
                 FROM (
                     SELECT
-                        {col} AS q,
+                        %3$I AS q,
                         pg_catalog.hashtextextended(
-                            {col}::PG_CATALOG.TEXT, $1) AS h
-                    FROM {table}
+                            %3$I::PG_CATALOG.TEXT, $1) AS h
+                    FROM %1$I.%2$I
                     WHERE
-                        {col} IS NOT NULL
+                        %3$I IS NOT NULL
                 ) AS s
                 ORDER BY s.h
             ) AS d
             ORDER BY d.h
-            LIMIT {limit}
-        "#
+            LIMIT $2
+        "#,
+        &[&spec.schema, &spec.table, &column],
     );
     let mut vectors = Vec::new();
     let mut rejected = None;
     Spi::connect(|client| {
         let mut rows = client
-            .select(&sql, None, &[(seed as i64).into()])
+            .select(
+                &sql,
+                None,
+                &[(seed as i64).into(), (limit as i64).into()],
+            )
             .expect("pg_cubelet: reading calibration_queries failed");
         // The column was checked before the lock; what the statement
         // returns is what is parsed.
@@ -901,12 +905,12 @@ fn read(
                         malformed.message(&format!(
                             "a query in \"{table}\""
                         )),
-                        format!(
+                        format_sql(
                             "Re-embed or delete the row: SELECT * \
-                             FROM {table} WHERE pg_catalog.\
-                             hashtextextended({col}::pg_catalog.\
-                             text, {}) = {hash}",
-                            seed as i64
+                             FROM %s WHERE pg_catalog.\
+                             hashtextextended(%I::pg_catalog.\
+                             text, %L) = %L",
+                            &[&table, &column, &(seed as i64), &hash],
                         ),
                     ));
 
@@ -914,7 +918,7 @@ fn read(
                 }
             };
             if let Err(problem) =
-                check_vector(table, &vector, dim as usize)
+                check_vector(&table, &vector, dim as usize)
             {
                 rejected = Some(problem);
 

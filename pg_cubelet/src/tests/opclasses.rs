@@ -23,10 +23,11 @@ fn opclasses_appear_when_vector_is_created_after_pg_cubelet() {
     for opclass in
         ["vector_cosine_ops", "vector_l2_ops", "vector_ip_ops"]
     {
-        run_sql(&format!(
+        run_fmt(
             "CREATE INDEX ON part_c7_restore USING cubelet \
-             (embedding {opclass}, tenant_id)"
-        ));
+             (embedding %I, tenant_id)",
+            &[&opclass],
+        );
     }
     let loose = Spi::get_one::<i64>(
         r#"
@@ -69,8 +70,7 @@ fn install_opclasses_runs_twice() {
                 SELECT STRING_AGG(k, ',' ORDER BY k)
                 FROM (
                     SELECT FORMAT('c:%s:%s.%s', c.oid,
-                        c.opcnamespace::REGNAMESPACE, c.opcname)
-                        AS k
+                        c.opcnamespace::REGNAMESPACE, c.opcname) AS k
                     FROM
                         pg_opclass AS c
                     JOIN
@@ -150,8 +150,11 @@ fn opclasses_appear_when_vector_is_altered() {
     assert!(!has_opclass(), "dropped");
 
     run_sql(
-        "CREATE FUNCTION altered_vector () RETURNS INT LANGUAGE sql \
-         AS 'SELECT 1'",
+        r#"
+            CREATE FUNCTION altered_vector() RETURNS INTEGER
+                LANGUAGE sql
+                AS 'SELECT 1'
+        "#,
     );
     run_sql("ALTER EXTENSION vector ADD FUNCTION altered_vector ()");
     assert!(has_opclass(), "re-created");
