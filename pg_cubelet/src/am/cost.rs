@@ -152,8 +152,10 @@ fn price(path: &PlannedPath<'_>) -> Priced {
             .then(|| path.key_value())
             .flatten()
             .map(|value| {
-                crate::engine::scan::planned_filtered_mode(
-                    index, &meta, value,
+                crate::engine::scan::plan::filtered_mode(
+                    index,
+                    &meta,
+                    Some(value),
                 )
             });
     drop(open);

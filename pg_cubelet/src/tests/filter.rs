@@ -349,7 +349,7 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
     );
 }
 
-/// `scan::params::effective_nprobe`: a filtered mode-H scan's
+/// `scan::plan::batch`: a filtered mode-H scan's
 /// default probe fraction ramps above the unfiltered
 /// `4/sqrt(n_lists)`, and must recall no worse than that fraction
 /// (pinned via `cubelet.scan_fraction`); on this fixture, better.

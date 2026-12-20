@@ -323,6 +323,55 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
     );
 }
 
+/// The planner prices the batch the scan runs under no session
+/// override (`scan::plan::batch`), and keeps that price under a
+/// `SET` the scan follows.
+#[pg_test]
+fn am_costestimate_prices_the_batch_an_unset_session_scans() {
+    use crate::engine::scan::plan::{Batch, For, batch};
+
+    install_am_opclasses();
+    let table = "am_cost_batch";
+    let (n, dim) = (3_000, 8);
+    run_fmt(
+        "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
+         VECTOR(%L))",
+        &[&table, &dim],
+    );
+    let vectors = deterministic_clustered_vectors(57, n, dim, 10);
+    bulk_insert_vectors(table, &vectors);
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 57)",
+        &[&format!("{table}_idx"), &table],
+    );
+    let meta = index_meta(&format!("{table}_idx"));
+    assert!(!meta.is_flat, "premise: a clustered index");
+    let scan = For::Scan {
+        n_lists: meta.n_lists as usize,
+        iterative: false,
+    };
+
+    for filtered in [false, true] {
+        let planned = batch(&meta, filtered, For::Planner);
+        assert_eq!(batch(&meta, filtered, scan), planned);
+
+        Spi::run("SET cubelet.rescore_multiplier = 7")
+            .expect("a session pool");
+        Spi::run("SET cubelet.scan_fraction = 1.0")
+            .expect("a session probe count");
+        let session = Batch {
+            pool: 7 * crate::engine::options::ASSUMED_TOP_K,
+            nprobe: meta.n_lists as usize,
+        };
+        assert_ne!(planned, session, "premise: the SET moves it");
+        assert_eq!(batch(&meta, filtered, scan), session);
+        assert_eq!(batch(&meta, filtered, For::Planner), planned);
+        Spi::run("RESET cubelet.rescore_multiplier").expect("reset");
+        Spi::run("RESET cubelet.scan_fraction").expect("reset");
+    }
+}
+
 /// A constant key is priced by the mode its sketch estimate
 /// routes it to: a mode-L key matching 2.5 % of the rows
 /// rescores all of them and loses to the sequential scan, a

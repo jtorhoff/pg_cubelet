@@ -1,15 +1,174 @@
-//! The pool and probe count a scan uses: the session overrides, the
-//! build's calibrated defaults, and the fallback values a pushed key
-//! or an iterative scan keeps.
+//! What a scan runs, decided once for the scan and for
+//! `amcostestimate`'s price of it: a filtered scan's mode
+//! ([`filtered_mode`]) and a batch's pool and probe count
+//! ([`batch`]). The planner prices without the session's overrides,
+//! so that a `SET` sweep does not move plans.
 
-use crate::gucs::{
-    IterativeScan, RESCORE_MULTIPLIER_OVERRIDE,
-    SCAN_FRACTION_OVERRIDE,
-};
+#![forbid(unsafe_code)]
+
 use crate::engine::{
-    metapage::MetaPage,
+    buffer::Index,
+    metapage::{self, INVALID_BLOCK, MetaPage},
     options::{ASSUMED_TOP_K, FALLBACK_POOL, fallback_nprobe},
+    stats,
 };
+use crate::gucs::{
+    FORCE_SCAN_MODE, ForceScanMode, IterativeScan, MODE_L_THRESHOLD,
+    RESCORE_MULTIPLIER_OVERRIDE, SCAN_FRACTION_OVERRIDE,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanMode {
+    L,
+    H,
+}
+
+impl ScanMode {
+    fn name(self) -> &'static str {
+        match self {
+            ScanMode::L => "L",
+            ScanMode::H => "H",
+        }
+    }
+}
+
+/// `cubelet.force_scan_mode`, unless `auto`.
+fn forced_scan_mode() -> Option<ScanMode> {
+    match FORCE_SCAN_MODE.get() {
+        ForceScanMode::Auto => None,
+        ForceScanMode::L => Some(ScanMode::L),
+        ForceScanMode::H => Some(ScanMode::H),
+    }
+}
+
+/// A filtered scan's mode and the share of rows its key matches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlannedFilter {
+    pub(crate) mode: ScanMode,
+    /// The estimated fraction of rows the key matches.
+    pub(crate) fraction: f64,
+}
+
+impl PlannedFilter {
+    /// Logs the decision at DEBUG1, as the scan runs it.
+    pub(super) fn log(self) {
+        let name = self.mode.name();
+        if forced_scan_mode().is_some() {
+            pgrx::debug1!(
+                "pg_cubelet: filtered scan mode={name} (forced by \
+                 cubelet.force_scan_mode)"
+            );
+        } else {
+            pgrx::debug1!(
+                "pg_cubelet: filtered scan mode={name} \
+                 estimated_fraction={:.6} mode_l_threshold={}",
+                self.fraction,
+                MODE_L_THRESHOLD.get()
+            );
+        }
+    }
+}
+
+/// The mode of a filtered scan on a filtered, clustered index whose
+/// key is `point` (`None`: a wider interval; `scan` module docs):
+/// `cubelet.force_scan_mode` if set, else the estimated fraction
+/// against `cubelet.mode_l_threshold`.
+pub(crate) fn filtered_mode(
+    index: Index,
+    meta: &MetaPage,
+    point: Option<i64>,
+) -> PlannedFilter {
+    let fraction = estimate_fraction(index, meta, point);
+    let mode = forced_scan_mode().unwrap_or(
+        if fraction <= MODE_L_THRESHOLD.get() {
+            ScanMode::L
+        } else {
+            ScanMode::H
+        },
+    );
+
+    PlannedFilter { mode, fraction }
+}
+
+/// Estimated qualifying fraction of a filtered scan whose key is
+/// `point` (`None`: a wider interval), on a filtered, clustered
+/// index.
+fn estimate_fraction(
+    index: Index,
+    meta: &MetaPage,
+    point: Option<i64>,
+) -> f64 {
+    if meta.stats_start == INVALID_BLOCK {
+        // No stats page (shouldn't happen for a filtered index
+        // ambuild wrote — it always writes one) — assume
+        // unselective, the mode that degrades gracefully.
+        1.0
+    } else if let Some(value) = point {
+        // The on-disk insert counter, not the cached copy (which
+        // never sees inserts): the staleness correction must track
+        // the true count to keep biasing toward mode L (`stats.rs`).
+        let inserted = metapage::read_inserted_count_fresh(index);
+        stats::read(index, meta.stats_start)
+            .estimate_fraction(value, inserted)
+    } else {
+        // The sketch only knows equality: a wider interval is assumed
+        // unselective, like a missing stats page.
+        1.0
+    }
+}
+
+/// Who a [`batch`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum For {
+    /// A scan, under the session's settings, over the directory's
+    /// `n_lists` lists; `iterative` past `off`'s first batch.
+    Scan { n_lists: usize, iterative: bool },
+    /// `amcostestimate`: `off`'s first batch over the metapage's
+    /// lists, without the session's overrides.
+    Planner,
+}
+
+/// What a mode-H batch probes and rescores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Batch {
+    /// Rows exact-rescored per batch.
+    pub(crate) pool: usize,
+    /// Lists in the first batch.
+    pub(crate) nprobe: usize,
+}
+
+/// The [`Batch`] of a scan on `meta`, `filtered` behind a pushed key.
+pub(crate) fn batch(
+    meta: &MetaPage,
+    filtered: bool,
+    caller: For,
+) -> Batch {
+    let (multiplier, fraction, n_lists, iterative) = match caller {
+        For::Scan { n_lists, iterative } => (
+            RESCORE_MULTIPLIER_OVERRIDE.get(),
+            SCAN_FRACTION_OVERRIDE.get(),
+            n_lists,
+            iterative,
+        ),
+        For::Planner => (0, 0.0, meta.n_lists as usize, false),
+    };
+
+    Batch {
+        pool: pool_for(
+            multiplier,
+            meta.rescore_multiplier,
+            meta.default_pool(),
+            filtered,
+        ),
+        nprobe: nprobe_for(
+            meta.default_nprobe(),
+            n_lists,
+            fraction,
+            filtered,
+            iterative,
+        ),
+    }
+}
 
 /// Whether a batch stops its rescore early
 /// ([`crate::engine::blockscan::rescore_progressive`]): the first
@@ -45,22 +204,11 @@ fn pool_for(
     }
 }
 
-pub(super) fn effective_pool(
-    meta: &MetaPage,
-    pushed_key: bool,
-) -> usize {
-    pool_for(
-        RESCORE_MULTIPLIER_OVERRIDE.get(),
-        meta.rescore_multiplier,
-        meta.default_pool(),
-        pushed_key,
-    )
-}
-
-/// The index's default probe count (calibrated, else
-/// [`fallback_nprobe`]), unless [`SCAN_FRACTION_OVERRIDE`] is set:
-/// then it's computed from that fraction and the directory's current
-/// size (`n_lists_now`). The override wins, filtered or not.
+/// The index's default probe count (`stored`: calibrated, else
+/// [`fallback_nprobe`]), unless [`SCAN_FRACTION_OVERRIDE`]
+/// (`session_fraction`) is set: then it's computed from that
+/// fraction and the directory's current size (`n_lists_now`). The
+/// override wins, filtered or not.
 ///
 /// A mode-H filtered scan tests the key in the codes loop, so probing
 /// more lists is nearly free: it ramps to `min(0.5, 16 /
@@ -74,46 +222,6 @@ pub(super) fn effective_pool(
 /// rows it returns (recall@100 behind a 10 % residual: 0.63 at 48
 /// lists, 0.53 at 25). The pool needs no such care: the scan deepens
 /// until the executor is satisfied.
-pub(super) fn effective_nprobe(
-    meta: &MetaPage,
-    n_lists_now: usize,
-    is_filtered: bool,
-    iterative: bool,
-) -> usize {
-    nprobe_for(
-        meta.default_nprobe(),
-        n_lists_now,
-        SCAN_FRACTION_OVERRIDE.get(),
-        is_filtered,
-        iterative,
-    )
-}
-
-/// What `amcostestimate` prices a first batch at: [`effective_pool`]
-/// and [`effective_nprobe`] without the session overrides, so that a
-/// `SET` sweep does not move plans.
-pub(crate) fn planned_pool_and_nprobe(
-    meta: &MetaPage,
-    pushed_key: bool,
-) -> (u32, u32) {
-    let pool = pool_for(
-        0,
-        meta.rescore_multiplier,
-        meta.default_pool(),
-        pushed_key,
-    );
-    let lists = meta.n_lists as usize;
-    let nprobe = nprobe_for(
-        meta.default_nprobe(),
-        lists,
-        0.0,
-        pushed_key,
-        false,
-    );
-
-    (pool as u32, nprobe as u32)
-}
-
 fn nprobe_for(
     stored: u32,
     n_lists_now: usize,
