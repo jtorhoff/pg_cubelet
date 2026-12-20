@@ -228,27 +228,26 @@ unsafe extern "C-unwind" fn aminsert(
         );
         let decode = || {
             let Some(vector) = row.vector_or_else(|malformed| {
-                let table = crate::pg::relation_name((*heap).rd_id)
-                    .map_or_else(
-                        || "the table".to_string(),
-                        |(schema, name)| {
-                            spi::quote_qualified_identifier(
-                                schema, name,
-                            )
-                        },
-                    );
                 let ty = if half {
                     "halfvec"
                 } else {
                     "vector"
                 };
-                malformed.raise(
-                    "the inserted vector",
-                    format!(
+                let hint = match crate::pg::relation_name(
+                    (*heap).rd_id,
+                ) {
+                    Some((schema, name)) => crate::spi::format_sql(
                         "insert a pgvector value, e.g. INSERT INTO \
-                         {table} (...) VALUES ('[1,2,3]'::{ty})"
+                         %I.%I (...) VALUES ('[1,2,3]'::%I)",
+                        &[&schema, &name, &ty],
                     ),
-                )
+                    None => crate::spi::format_sql(
+                        "insert a pgvector value, e.g. INSERT INTO \
+                         the table (...) VALUES ('[1,2,3]'::%I)",
+                        &[&ty],
+                    ),
+                };
+                malformed.raise("the inserted vector", hint)
             }) else {
                 unreachable!("a NULL vector returned above")
             };

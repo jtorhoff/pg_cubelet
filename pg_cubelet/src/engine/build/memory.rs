@@ -2,7 +2,10 @@
 //! a batch, the k-means sample's draw and its sort, and the
 //! records' sorts; and the setting a short build asks for.
 
-use crate::engine::{kmeans::MAX_BATCH_ROWS, source::Batch};
+use crate::{
+    engine::{kmeans::MAX_BATCH_ROWS, source::Batch},
+    spi::format_sql,
+};
 
 /// Rows per assign-and-encode batch.
 const ASSIGN_BATCH_ROWS: usize = 65_536;
@@ -123,23 +126,24 @@ pub(super) fn memory_for(
 /// The SQL that builds again with `need` bytes of memory. No
 /// session's SET reaches a build that is no `client`'s (the
 /// `auto_maintain` worker's).
-pub(super) fn memory_hint(
+pub(crate) fn memory_hint(
     need: u64,
     client: bool,
     reindex: &str,
 ) -> String {
-    let set = format!(
-        "SET cubelet.build_work_mem = '{}MB'",
-        need.div_ceil(1 << 20)
-    );
+    let memory = format!("{}MB", need.div_ceil(1 << 20));
 
     if client {
-        format!("{set}; {reindex}")
+        format_sql(
+            "SET cubelet.build_work_mem = %L; %s",
+            &[&memory, &reindex],
+        )
     } else {
         // A session open since before may not have it yet.
-        format!(
-            "ALTER SYSTEM {set}; SELECT pg_reload_conf(); then, in \
-             a new session: {reindex}"
+        format_sql(
+            "ALTER SYSTEM SET cubelet.build_work_mem = %L; SELECT \
+             pg_reload_conf(); then, in a new session: %s",
+            &[&memory, &reindex],
         )
     }
 }
@@ -203,15 +207,6 @@ mod tests {
             assert!(batch_memory(need, full, false) >= batch);
             assert!(batch_memory(need - mb, full, false) < batch);
         }
-        assert_eq!(
-            memory_hint(100 * mb + 1, true, "REINDEX INDEX i"),
-            "SET cubelet.build_work_mem = '101MB'; REINDEX INDEX i"
-        );
-        assert!(
-            memory_hint(mb, false, "REINDEX INDEX i").starts_with(
-                "ALTER SYSTEM SET cubelet.build_work_mem"
-            )
-        );
     }
 
     /// A build holds the setting's kB, up to the 2 TB an integer

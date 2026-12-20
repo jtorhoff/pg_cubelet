@@ -9,9 +9,10 @@
 #![forbid(unsafe_code)]
 
 use super::buffer::Index;
-use crate::errors::qualified;
+use crate::{errors::qualified, spi::format_sql};
 
-/// How to rebuild an index, its names quoted for SQL.
+/// How to rebuild an index, its names quoted for SQL by Postgres
+/// ([`qualified`]).
 pub(crate) struct Rebuild {
     name: String,
     concurrently: bool,
@@ -70,20 +71,23 @@ impl Rebuild {
     }
 
     pub(crate) fn reindex(&self) -> String {
-        let how = if self.concurrently {
-            "CONCURRENTLY "
+        let template = if self.concurrently {
+            "REINDEX INDEX CONCURRENTLY %s"
         } else {
-            ""
+            "REINDEX INDEX %s"
         };
 
-        format!("REINDEX INDEX {how}{}", self.name)
+        format_sql(template, &[&self.name])
     }
 
     /// Drops the copy, if it is one (`IF EXISTS`: the worker drops
     /// those its own rebuilds leave).
     pub(crate) fn drop_copy(&self) -> Option<String> {
         self.copy.as_ref().map(|copy| {
-            format!("DROP INDEX CONCURRENTLY IF EXISTS {copy}")
+            format_sql(
+                "DROP INDEX CONCURRENTLY IF EXISTS %s",
+                &[copy],
+            )
         })
     }
 }

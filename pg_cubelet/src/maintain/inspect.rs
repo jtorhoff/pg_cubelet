@@ -5,7 +5,7 @@
 use pgrx::{PgRelation, prelude::*};
 
 use super::{compute_drift, open_native, require_native_index};
-use crate::{engine::metapage, errors, pg};
+use crate::{engine::metapage, errors, pg, spi::format_sql};
 
 /// Requires `SELECT` on `idx`'s table: these readers compute from the
 /// index pages, outside the executor's ACL check, and would otherwise
@@ -25,14 +25,10 @@ fn require_readable(
                 idx.name()
             ),
         )
-        .hint(format!(
+        .hint(format_sql(
             "check the index still exists: SELECT \
-             '{}'::pg_catalog.regclass",
-            spi::quote_qualified_identifier(
-                idx.namespace(),
-                idx.name()
-            )
-            .replace('\'', "''")
+             %L::pg_catalog.regclass",
+            &[&format_sql("%I.%I", &[&idx.namespace(), &idx.name()])],
         ))
         .raise()
     };

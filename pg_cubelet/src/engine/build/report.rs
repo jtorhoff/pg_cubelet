@@ -8,7 +8,7 @@ use crate::engine::{
     buffer::Index, calibrate, calibration_queries::Drawn, kmeans,
     options::Options, rebuild::Rebuild,
 };
-use crate::errors::Notice;
+use crate::{errors::Notice, spi::format_sql};
 
 use super::{
     BuildCtx,
@@ -97,7 +97,9 @@ pub(super) fn retry_hint(index: Index) -> String {
     if !index.created_in_this_subxact() {
         let rebuild = Rebuild::of(index);
         let sql = match rebuild.drop_copy() {
-            Some(drop) => format!("{drop}; {}", rebuild.reindex()),
+            Some(drop) => {
+                format_sql("%s; %s", &[&drop, &rebuild.reindex()])
+            }
             None => rebuild.reindex(),
         };
         // A REINDEX alone would not redo what rewrote the table.
@@ -219,7 +221,7 @@ pub(super) fn report_calibration(
 /// The SQL that clears dead rows and calibrates on the rest: they
 /// are removable once older transactions end, and this one if
 /// `block` (a transaction block).
-pub(super) fn vacuum_hint(
+pub(crate) fn vacuum_hint(
     block: bool,
     table: &str,
     reindex: &str,
@@ -230,7 +232,9 @@ pub(super) fn vacuum_hint(
         "once older transactions end"
     };
 
-    format!("{after}: VACUUM {table}; {reindex}")
+    let sql = format_sql("VACUUM %s; %s", &[&table, &reindex]);
+
+    format!("{after}: {sql}")
 }
 
 #[cfg(test)]
@@ -257,22 +261,6 @@ mod tests {
         assert_eq!(
             rows_a_list(2_500_000, 5_000_000, 5_000_000, 20_000),
             (125, 250)
-        );
-    }
-
-    /// The hint waits for COMMIT inside a transaction block, and
-    /// only for older transactions outside one.
-    #[test]
-    fn the_vacuum_hint_waits_for_the_commit_in_a_block() {
-        assert_eq!(
-            vacuum_hint(true, "s.t", "REINDEX INDEX s.i"),
-            "after COMMIT, once older transactions end: VACUUM s.t; \
-             REINDEX INDEX s.i"
-        );
-        assert_eq!(
-            vacuum_hint(false, "s.t", "REINDEX INDEX s.i"),
-            "once older transactions end: VACUUM s.t; REINDEX INDEX \
-             s.i"
         );
     }
 }

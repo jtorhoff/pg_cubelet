@@ -2,6 +2,8 @@
 
 use pgrx::PgSqlErrorCode;
 
+use crate::spi::format_sql;
+
 /// A Postgres ERROR with a real SQLSTATE: the message says what is
 /// wrong, the HINT the next SQL to run. `error!()` (XX000) is for
 /// can't-happen internal errors only.
@@ -81,19 +83,18 @@ pub(crate) fn reindex_command(
     schema: Option<&str>,
     name: &str,
 ) -> String {
-    format!("REINDEX INDEX {}", qualified(schema, name))
+    format_sql("REINDEX INDEX %s", &[&qualified(schema, name)])
 }
 
-/// `name`, qualified by `schema` if given, quoted for SQL.
+/// `name`, qualified by `schema` if given, quoted for SQL by
+/// Postgres.
 pub(crate) fn qualified(
     schema: Option<&str>,
     name: &str,
 ) -> String {
     match schema {
-        Some(schema) => {
-            pgrx::spi::quote_qualified_identifier(schema, name)
-        }
-        None => pgrx::spi::quote_identifier(name),
+        Some(schema) => format_sql("%I.%I", &[&schema, &name]),
+        None => format_sql("%I", &[&name]),
     }
 }
 

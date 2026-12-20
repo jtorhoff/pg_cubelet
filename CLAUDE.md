@@ -68,7 +68,9 @@ check belongs in `pg_cubelet/src/doctor.rs` and in that table, and an error abou
   statements that take no parameters), Postgres builds the text: `spi::format_sql` or `pg_catalog.format()` in a
   query, `%I` for a name and `%L` for a value, each passed as an argument; `%s` only for SQL that is itself a
   literal or `format_sql`'s. PL/pgSQL: `EXECUTE format(...) USING`. Never `format!`, `push_str`, `+` or
-  `quote_identifier` into SQL that runs. A HINT that only shows SQL is not SQL.
+  `.replace` into SQL. The same holds for the SQL a message, HINT or NOTICE shows, and for a name it quotes: both
+  come from `format_sql` (read-only SPI, so safe in a scan on a standby); prose may surround its output. No
+  `quote_identifier`, `quote_ident`, `quote_literal` or hand-made quoting anywhere.
 - **Clean-room provenance.** Algorithm modules are implemented from published papers only —
   no code from any proprietary or third-party implementation. Cite the
   paper in the module header; test against an independent oracle, not another implementation.

@@ -70,7 +70,10 @@ fn missing_column(
         "cubelet.create_index: {what} \"{column}\" not found on \
          {display}"
     ))
-    .hint(format!("\\d {table_ident} lists its columns"))
+    .hint(crate::spi::format_sql(
+        "\\d %s lists its columns",
+        &[&table_ident],
+    ))
     .raise()
 }
 
@@ -111,7 +114,7 @@ pub(crate) fn create_index(
     let schema = tbl.namespace().to_string();
     let table = tbl.name().to_string();
     let table_ident =
-        spi::quote_qualified_identifier(&schema, &table);
+        crate::spi::format_sql("%I.%I", &[&schema, &table]);
 
     let column_type = catalog::column_type(relid, col)
         .unwrap_or_else(|| {

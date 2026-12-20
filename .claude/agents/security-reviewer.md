@@ -27,10 +27,13 @@ the diff adds or changes:
   no `$n` (DDL, `SET`, `REINDEX`), comes from `spi::format_sql` or
   `pg_catalog.format()` with `%I`/`%L`, its args passed as
   parameters; PL/pgSQL uses `EXECUTE format(...) USING`. A
-  **must**: `format!`, `push_str`, `+` or `quote_identifier` into
-  SQL that runs (even of a constant), a template that is not a
-  literal, a `%s` arg that is not a literal or `format_sql`'s
-  output. A HINT that only shows SQL is exempt. Catalog
+  **must**: `format!`, `push_str`, `+` or `.replace` into SQL
+  (even of a constant), a template that is not a literal, a `%s`
+  arg that is not a literal or `format_sql`'s output. No
+  exemption for the SQL a message, HINT or NOTICE shows, or a
+  name it quotes: those come from `format_sql` too. Any
+  `quote_identifier`, `quote_ident`, `quote_literal` or
+  hand-made quoting (`replace('\'', "''")`) is a **must**. Catalog
   functions and operators schema-qualified (`pg_catalog.`) in SPI,
   install and upgrade SQL, so a hostile `search_path` cannot capture
   them. No `SECURITY DEFINER` without a pinned `search_path`.

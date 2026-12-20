@@ -442,16 +442,22 @@ AS $$
                         || 'maintenance schedule did not follow '
                         || 'REINDEX CONCURRENTLY to '
                         || ARRAY_TO_STRING(v_rebuilt, ' or '),
-                    HINT = FORMAT(
-                        'Schedule the rebuilt index again: SELECT '
-                            || 'cubelet.schedule_maintenance(%s, %s)',
-                        CASE
-                            WHEN CARDINALITY(v_rebuilt) = 1
-                                THEN QUOTE_LITERAL(v_rebuilt[1])
-                            ELSE '''<index>'''
-                        END,
-                        v_threshold
-                    );
+                    HINT = CASE
+                        WHEN CARDINALITY(v_rebuilt) = 1 THEN FORMAT(
+                            'Schedule the rebuilt index again: '
+                                || 'SELECT cubelet.'
+                                || 'schedule_maintenance(%L, %L)',
+                            v_rebuilt[1],
+                            v_threshold
+                        )
+                        ELSE FORMAT(
+                            'Schedule the rebuilt index again: '
+                                || 'SELECT cubelet.'
+                                || 'schedule_maintenance('
+                                || '''<index>'', %L)',
+                            v_threshold
+                        )
+                    END;
             END LOOP;
         END;
         $$;

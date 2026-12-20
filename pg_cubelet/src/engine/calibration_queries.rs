@@ -18,17 +18,16 @@
 
 use std::panic::AssertUnwindSafe;
 
-use pgrx::{
-    PgSqlErrorCode,
-    prelude::*,
-    spi::{Spi, quote_identifier, quote_qualified_identifier},
-};
+use pgrx::{PgSqlErrorCode, prelude::*, spi::Spi};
 
 use super::{
     calibrate::MIN_SAMPLES, metapage::QueriesSource,
     metric::first_non_finite,
 };
-use crate::guard::{self, Caught, sqlstate};
+use crate::{
+    guard::{self, Caught, sqlstate},
+    spi::format_sql,
+};
 
 /// Fewer queries than this cannot calibrate (the floor of the row
 /// sample).
@@ -561,12 +560,11 @@ fn grant_hint(
     role: &Option<String>,
 ) -> String {
     match role {
-        Some(role) => {
-            format!("GRANT {grant} TO {};", quote_identifier(role))
-        }
-        None => {
-            format!("GRANT {grant} to the indexed table's owner.")
-        }
+        Some(role) => format_sql("GRANT %s TO %I;", &[&grant, role]),
+        None => format_sql(
+            "GRANT %s to the indexed table's owner.",
+            &[&grant],
+        ),
     }
 }
 
@@ -583,7 +581,7 @@ fn fetch(
     limit: usize,
 ) -> Result<Drawn, Problem> {
     let heap_name = crate::catalog::display_name_of(heap_id);
-    let name = quote_qualified_identifier(&spec.schema, &spec.table);
+    let name = format_sql("%I.%I", &[&spec.schema, &spec.table]);
     let role = crate::pg::role_name(owner);
     let who = role.as_deref().unwrap_or("an unknown role");
     let missing = || {
@@ -611,10 +609,7 @@ fn fetch(
                 spec.schema
             ),
             grant_hint(
-                &format!(
-                    "USAGE ON SCHEMA {}",
-                    quote_identifier(&spec.schema)
-                ),
+                &format_sql("USAGE ON SCHEMA %I", &[&spec.schema]),
                 &role,
             ),
         ));
@@ -702,7 +697,7 @@ fn fetch(
                 "permission denied for table \"{name}\": a build \
                  reads it as the owner of \"{heap_name}\" ({who})"
             ),
-            grant_hint(&format!("SELECT ON {name}"), &role),
+            grant_hint(&format_sql("SELECT ON %s", &[&name]), &role),
         ));
     }
     // No wait: a refresh that holds the table must not stall a
@@ -754,7 +749,7 @@ fn count_past_cap(
     spec: &Spec,
     column: &str,
 ) -> bool {
-    let sql = crate::spi::format_sql(
+    let sql = format_sql(
         r#"
             SELECT pg_catalog.count(*)
             FROM (
@@ -826,10 +821,8 @@ fn read(
 ) -> Result<Drawn, Problem> {
     let half = crate::pg::type_name(indexed_type).as_deref()
         == Some("halfvec");
-    let table = quote_qualified_identifier(&spec.schema, &spec.table);
-    // For the hint only: the statement quotes its own.
-    let col = quote_identifier(column);
-    let sql = crate::spi::format_sql(
+    let table = format_sql("%I.%I", &[&spec.schema, &spec.table]);
+    let sql = format_sql(
         r#"
             SELECT
                 d.q,
@@ -911,12 +904,12 @@ fn read(
                         malformed.message(&format!(
                             "a query in \"{table}\""
                         )),
-                        format!(
+                        format_sql(
                             "Re-embed or delete the row: SELECT * \
-                             FROM {table} WHERE pg_catalog.\
-                             hashtextextended({col}::pg_catalog.\
-                             text, {}) = {hash}",
-                            seed as i64
+                             FROM %s WHERE pg_catalog.\
+                             hashtextextended(%I::pg_catalog.\
+                             text, %L) = %L",
+                            &[&table, &column, &(seed as i64), &hash],
                         ),
                     ));
 

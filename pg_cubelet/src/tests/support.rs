@@ -238,7 +238,7 @@ fn insert_literal_rows(
 
 /// `INSERT INTO table (columns) VALUES ..` with a row per literal,
 /// Postgres's `format(row, id, literal, tail)` each (`row` like
-/// `(%s, %L::vector, %s)`), ids from `first_id`. `columns` and
+/// `(%L, %L::vector, %s)`), ids from `first_id`. `columns` and
 /// `tails` are SQL: literals or [`format_sql`]'s.
 fn insert_sql_rows(
     table: &str,
@@ -510,7 +510,7 @@ fn bulk_insert_vectors_with_tenant(
     insert_sql_rows(
         table,
         "id, embedding, tenant",
-        "(%s, %L::vector, %s)",
+        "(%L, %L::vector, %s)",
         1,
         vectors.iter().map(|v| vector_literal(v)).collect(),
         (0..vectors.len()).map(tenant_sql).collect(),
@@ -688,7 +688,7 @@ fn insert_in_chunks(
         insert_sql_rows(
             table,
             columns,
-            "(%s, %L::vector%s)",
+            "(%L, %L::vector%s)",
             first as i64 + 1,
             chunk.iter().map(|v| vector_literal(v)).collect(),
             (first..first + chunk.len()).map(&extra).collect(),

@@ -299,3 +299,48 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     );
     assert_sql_hint(&error, "'[1,2,3]'::vector");
 }
+
+/// The build's memory HINT: a SET and the rebuild in a client, the
+/// server-wide setting for the worker's build.
+#[pg_test]
+fn the_memory_hint_sets_what_the_batch_needs() {
+    let mb = 1u64 << 20;
+    assert_eq!(
+        crate::engine::build::memory_hint(
+            100 * mb + 1,
+            true,
+            "REINDEX INDEX i"
+        ),
+        "SET cubelet.build_work_mem = '101MB'; REINDEX INDEX i"
+    );
+    assert!(
+        crate::engine::build::memory_hint(
+            mb,
+            false,
+            "REINDEX INDEX i"
+        )
+        .starts_with(
+            "ALTER SYSTEM SET cubelet.build_work_mem = '1MB'; \
+                 SELECT pg_reload_conf(); then, in a new session: \
+                 REINDEX INDEX i"
+        )
+    );
+}
+
+/// The VACUUM HINT waits for COMMIT inside a transaction block,
+/// and only for older transactions outside one.
+#[pg_test]
+fn the_vacuum_hint_waits_for_the_commit_in_a_block() {
+    use crate::engine::build::vacuum_hint;
+
+    assert_eq!(
+        vacuum_hint(true, "s.t", "REINDEX INDEX s.i"),
+        "after COMMIT, once older transactions end: VACUUM s.t; \
+         REINDEX INDEX s.i"
+    );
+    assert_eq!(
+        vacuum_hint(false, "s.t", "REINDEX INDEX s.i"),
+        "once older transactions end: VACUUM s.t; REINDEX INDEX \
+         s.i"
+    );
+}
