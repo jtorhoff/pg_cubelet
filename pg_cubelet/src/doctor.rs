@@ -1438,45 +1438,44 @@ mod tests {
         );
     }
 
-    /// Each gate checks the features its module exports for the
-    /// doctor to name: on this CPU, the gate passes exactly when
-    /// they are all present.
+    /// Each gate against the features its `#[target_feature]`
+    /// kernels enable, spelled out here as literals rather than read
+    /// from the lists the gates check: a list that drops or swaps a
+    /// feature disagrees with them on a CPU without it.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn each_gate_checks_the_features_it_names() {
+    fn each_gate_checks_the_features_its_kernels_enable() {
+        use std::arch::is_x86_feature_detected as has;
+
         use crate::engine::{distance, distance::Kernel, kernel};
-        let has =
-            |needs: &[Feature]| needs.iter().all(|&f| f.present());
-        for isa in [kernel::Isa::Avx2, kernel::Isa::Avx512] {
-            assert_eq!(
-                kernel::supported(isa),
-                has(kernel::cpu_needs(isa)),
-                "{isa:?}"
-            );
-        }
-        for &k in Kernel::ALL {
-            assert_eq!(k.supported(), has(k.cpu_needs()), "{k:?}");
-        }
+        use crate::vector::{E3M4, FP16};
+        let (avx, avx2, fma) =
+            (has!("avx"), has!("avx2"), has!("fma"));
+        let f16c = has!("f16c");
+        let avx512 = has!("avx512f")
+            && has!("avx512bw")
+            && has!("avx512vpopcntdq");
+        assert_eq!(kernel::supported(kernel::Isa::Avx2), avx2);
         assert_eq!(
-            distance::dot_tile_path().is_some(),
-            has(distance::TILE_CPU_NEEDS)
+            kernel::supported(kernel::Isa::Avx512),
+            avx2 && avx512
         );
+        assert_eq!(Kernel::Avx2.supported(), avx2 && fma);
+        assert_eq!(Kernel::Avx512.supported(), has!("avx512f"));
+        assert_eq!(Kernel::Avx2.reads_fp16s(), avx2 && fma && f16c);
+        assert_eq!(Kernel::Avx512.reads_fp16s(), has!("avx512f"));
+        assert_eq!(distance::dot_tile_path().is_some(), avx2 && fma);
+        // A conversion is built here when it is used or rejected.
         let built = |path: Option<&str>, rejected: Option<&str>| {
             path.is_some() || rejected.is_some()
         };
         assert_eq!(
-            built(
-                crate::vector::FP16::cpu_path(),
-                crate::vector::FP16::cpu_rejected()
-            ),
-            has(crate::vector::FP16_CPU_NEEDS)
+            built(FP16::cpu_path(), FP16::cpu_rejected()),
+            avx && f16c
         );
         assert_eq!(
-            built(
-                crate::vector::E3M4::cpu_path(),
-                crate::vector::E3M4::cpu_rejected()
-            ),
-            has(crate::vector::FP8_CPU_NEEDS)
+            built(E3M4::cpu_path(), E3M4::cpu_rejected()),
+            avx2
         );
     }
 

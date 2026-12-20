@@ -335,10 +335,12 @@ mod cpu {
 mod cpu {
     use std::arch::x86_64::*;
 
+    use super::super::features;
+
     pub(super) const BUILT: bool = true;
 
     fn f16c() -> bool {
-        super::super::features::has(super::FP16_CPU_NEEDS)
+        features::has(super::FP16_CPU_NEEDS)
     }
 
     pub(super) fn path() -> Option<&'static str> {

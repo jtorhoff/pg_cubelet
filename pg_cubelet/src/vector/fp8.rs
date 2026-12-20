@@ -517,12 +517,12 @@ mod cpu {
 mod cpu {
     use std::arch::x86_64::*;
 
-    use super::{FP8, NAN};
+    use super::{super::features, FP8, NAN};
 
     pub(super) const BUILT: bool = true;
 
     fn avx2() -> bool {
-        super::super::features::has(super::FP8_CPU_NEEDS)
+        features::has(super::FP8_CPU_NEEDS)
     }
 
     pub(super) fn path() -> Option<&'static str> {

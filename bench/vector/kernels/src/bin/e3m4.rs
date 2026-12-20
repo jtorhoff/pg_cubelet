@@ -13,7 +13,7 @@
 //! value, to the ties between neighbours and to the `f32`s either
 //! side of each.
 
-// Only the doctor reads its names.
+// Only the doctor reads its `name`s, `ALL` and `assumed`.
 #[allow(dead_code)]
 #[path = "../../../../../pg_cubelet/src/engine/features.rs"]
 mod features;

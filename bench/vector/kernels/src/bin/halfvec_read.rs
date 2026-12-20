@@ -18,7 +18,7 @@
 
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
-// Only the doctor reads its names.
+// Only the doctor reads its `name`s, `ALL` and `assumed`.
 #[allow(dead_code)]
 #[path = "../../../../../pg_cubelet/src/engine/features.rs"]
 mod features;

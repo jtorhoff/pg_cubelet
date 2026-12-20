@@ -1,7 +1,8 @@
-//! The x86_64 CPU features the SIMD paths check. Each path's gate
-//! is the list of features it names ([`has`]), so the list
-//! `cubelet.doctor()` shows and the check cannot drift apart. No
-//! pgrx, so `bench/vector/kernels` can include this file.
+//! The x86_64 CPU features the SIMD paths check. Each path checks
+//! its exported list ([`has`]), the list `cubelet.doctor()` shows;
+//! the distance kernel's preference and FP16 reads add one feature
+//! each to theirs. No pgrx, so `bench/vector/kernels` can include
+//! this file.
 
 #![forbid(unsafe_code)]
 
