@@ -97,7 +97,7 @@ impl Format {
     /// What a build writes.
     pub(crate) const CURRENT: Format = Format::V3;
     /// Every format this build reads, where [`decode`] looks a page
-    /// up.
+    /// up and what the 55000 refusal lists.
     const ALL: [Format; 1] = [Format::V3];
 
     /// The `(format, layout)` numbers a page of this format stores.
@@ -734,7 +734,7 @@ fn format_of(payload: &Payload) -> Option<u32> {
 }
 
 /// Raises the `55000` refusal of an index in a format or page layout
-/// other than this build's.
+/// this build does not read.
 fn refuse_format(
     index: Index,
     stored: Stored,
@@ -749,8 +749,8 @@ fn refuse_format(
     )
 }
 
-/// The refusal text of an index in a format or page layout other
-/// than this build's.
+/// The refusal text of an index in a format or page layout this
+/// build does not read.
 pub(crate) fn format_message(
     name: &str,
     stored: Stored,
@@ -766,14 +766,16 @@ fn refusal_text(
     stored: Stored,
     readable: &[(u32, u32)],
 ) -> String {
-    let layouts: Vec<u32> = readable
+    let mut layouts: Vec<u32> = readable
         .iter()
         .filter(|(format, _)| *format == stored.format)
         .map(|(_, layout)| *layout)
         .collect();
+    layouts.sort_unstable();
     let what = if layouts.is_empty() {
         let mut formats: Vec<u32> =
             readable.iter().map(|(format, _)| *format).collect();
+        formats.sort_unstable();
         formats.dedup();
         format!(
             "format version {} (this build reads {})",

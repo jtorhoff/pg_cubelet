@@ -150,8 +150,8 @@ pub(crate) fn record_overhead(has_filter: bool) -> usize {
     SCALARS_PER_RECORD * SCALAR_SIZE + PB_SIZE + TID_SIZE + filter
 }
 
-/// Most records a page of `usable` bytes holds with blocks of `lanes`
-/// records (0 when not even one fits).
+/// Most records a `Format::V3` page of `usable` bytes holds with
+/// blocks of `lanes` records (0 when not even one fits).
 fn capacity_with(
     lanes: usize,
     code_bytes: usize,
@@ -229,13 +229,18 @@ impl Geometry {
         Ok(Geometry::new(format, code_bytes, has_filter))
     }
 
-    /// For a page of `usable` contents bytes.
+    /// For a page of `usable` contents bytes. A new format's arm
+    /// sizes its pages here; [`layout`](Self::layout) lays them
+    /// out.
     pub(crate) fn within(
         format: Format,
         code_bytes: usize,
         has_filter: bool,
         usable: usize,
     ) -> Geometry {
+        let capacity_of = match format {
+            Format::V3 => capacity_with,
+        };
         let mut best = Geometry {
             format,
             code_bytes,
@@ -245,7 +250,7 @@ impl Geometry {
         };
         for lanes in BLOCK_LANES {
             let capacity =
-                capacity_with(lanes, code_bytes, has_filter, usable);
+                capacity_of(lanes, code_bytes, has_filter, usable);
             if capacity > best.capacity {
                 best = Geometry {
                     lanes,
@@ -276,9 +281,9 @@ impl Geometry {
     /// slot of each in place ([`append_in_place`]) rather than
     /// shifting them all.
     ///
-    /// The one match on the format in the list page code: a new
-    /// format's arm lays its pages out here, and decides whether
-    /// [`within`](Self::within)'s capacity still holds.
+    /// One of the two matches on the format in list page code (the
+    /// other is [`within`](Self::within)'s): a new format's arm
+    /// lays its pages out here.
     pub(crate) fn layout(
         &self,
         n: usize,

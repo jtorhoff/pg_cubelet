@@ -65,15 +65,15 @@ has to follow the restart immediately. Within a cycle:
   block 0's tag and format word are read: an older format still read gets its own `metapage::Format` variant,
   which `MetaPage::format` carries. Every list page reader and writer (the planner, the scan, the insert,
   VACUUM, the maintenance readers, the build) gets its offsets from a `pages::Geometry` built from that format,
-  and `Geometry::layout` is the one match on it: a new variant does not compile until that match lays its pages
-  out (and decides whether the capacity still holds), and an index works across the update without a REINDEX.
-  The 55000 refusal lists every format in `Format::ALL`. A REINDEX only gains what the new format adds, which
-  the changelog says. An update rewrites no index, so an index keeps its format until `REINDEX`; the change
-  ships tests of each released format at each entry point. Any format or
-  page layout a build does not read (a newer one after a downgrade, an older one only a development build
-  wrote) raises 55000 `REINDEX it` (`metapage::read`) rather than misread it; nothing answers for it in a
-  degraded mode, and there is no rebuild helper. While a format is unreleased, a change to its list pages
-  bumps `LAYOUT_VERSION` instead, the second byte of the same word (pg_cubelet 0.1.0 writes layout 3), and no
+  and `Geometry::within` and `Geometry::layout` are the only matches on it: a new variant does not compile until
+  they size and lay out its pages, and an index works across the update without a REINDEX. The 55000 refusal
+  names the formats in `Format::ALL`, or for a known format with another layout, that format's layouts. A
+  REINDEX only gains what the new format adds, which the changelog says. An update rewrites no index, so an
+  index keeps its format until `REINDEX`; the change ships tests of each released format at each entry point.
+  Any format or page layout a build does not read (a newer one after a downgrade, an older one only a
+  development build wrote) raises 55000 `REINDEX it` (`metapage::read`) rather than misread it; nothing answers
+  for it in a degraded mode, and there is no rebuild helper. While a format is unreleased, a change to its list
+  pages bumps `LAYOUT_VERSION` instead, the second byte of the same word (pg_cubelet 0.1.0 writes layout 3), and no
   format number is spent: no release wrote the older layout, so a build refuses it like any format it does not
   read. Once a format ships, a layout change takes a new format, with its own `metapage::Format` variant.
   The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to the metapage's own fields that
