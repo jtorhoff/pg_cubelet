@@ -17,9 +17,8 @@
 //! field. A newer one is a downgrade's; no release wrote an older
 //! one. A later format keeps reading and writing every older one a
 //! release wrote (docs/contributing.md): [`decode`] is the one place
-//! a page's tag and format word are read, and a new [`Decoded`] arm
-//! makes every reader's `match` say what it does with it. Only a
-//! build (`CREATE INDEX`, `REINDEX`) stamps the word:
+//! a page's tag and format word are read. Only a build
+//! (`CREATE INDEX`, `REINDEX`) stamps the word:
 //! the in-place page update ([`bump_inserted_on_page`]) keeps what
 //! it read, so an upgrade rewrites no index.
 //!
@@ -135,9 +134,10 @@ fn read_payload(index: Index) -> Payload {
         .expect("a page holds a metapage payload") // internal
 }
 
-/// What block 0's payload holds, decided once by [`decode`]. The
-/// readers `match` it whole, so a new format's arm is an error at
-/// each until it is handled.
+/// What block 0's payload holds, decided once by [`decode`]. Every
+/// reader `match`es it whole: adding a variant (a later format that
+/// still reads this one) is a compile error at each reader until it
+/// is handled.
 enum Decoded {
     /// A layout tag this build does not know: pg_pinecone's 2 and 3,
     /// a corrupt page.
@@ -725,15 +725,29 @@ pub(crate) fn format_message(
     format!("pg_cubelet index '{name}' has {what}: REINDEX it")
 }
 
-/// What block 0 of `index` says about its format, read fresh: no
-/// cache, no refusal (what `cubelet.index_format` reports). `None`:
-/// no block 0, or a layout tag this build does not know.
-pub(crate) fn peek(index: Index) -> Option<Stored> {
+/// `(format_version, readable)` of block 0 of `index`, read fresh:
+/// no cache, no refusal (what `cubelet.index_format` reports).
+/// Readable only in this build's format and page layout; no format
+/// without a block 0 or for a layout tag this build does not know.
+pub(crate) fn peek(index: Index) -> (Option<i32>, bool) {
     if index.n_blocks() == 0 {
-        return None;
+        return (None, false);
     }
 
-    decode(&read_payload(index)).stored()
+    describe(&decode(&read_payload(index)))
+}
+
+/// [`peek`]'s answer for a decoded page.
+fn describe(decoded: &Decoded) -> (Option<i32>, bool) {
+    let readable = match decoded {
+        Decoded::Current(_) => true,
+        Decoded::OtherFormat(_) | Decoded::UnknownTag(_) => false,
+    };
+    let format = decoded.stored().map(|stored| {
+        i32::try_from(stored.format).unwrap_or(i32::MAX)
+    });
+
+    (format, readable)
 }
 
 /// Whether the last build of `index` found too few live rows to
@@ -792,21 +806,6 @@ fn flat_rows_in(payload: &Payload) -> Option<FlatRows> {
         inserted: raw.inserted_since_build,
         small_n_threshold: raw.small_n_threshold,
     })
-}
-
-/// `(format_version, readable)` as `cubelet.index_format` reports a
-/// [`peek`] result: readable only for an index of this build's format
-/// and page layout.
-pub(crate) fn describe_format(
-    peeked: Option<Stored>
-) -> (Option<i32>, bool) {
-    match peeked {
-        Some(stored) => (
-            Some(i32::try_from(stored.format).unwrap_or(i32::MAX)),
-            stored.is_current(),
-        ),
-        None => (None, false),
-    }
 }
 
 /// A ceiling on the links of any page chain in `index`: its block
@@ -1099,9 +1098,14 @@ pub(crate) fn read_inserted_count_fresh(index: Index) -> u32 {
         Decoded::Current(raw) => raw.inserted_since_build,
         // Callers `read` first, which raised for any other page.
         // internal
-        Decoded::OtherFormat(_) | Decoded::UnknownTag(_) => error!(
-            "pg_cubelet: no inserted count in a metapage this \
-             build does not read"
+        Decoded::OtherFormat(stored) => error!(
+            "pg_cubelet: no inserted count in a metapage of format \
+             word {:#x}",
+            stored.word()
+        ),
+        // internal
+        Decoded::UnknownTag(tag) => error!(
+            "pg_cubelet: no inserted count in metapage layout {tag}"
         ),
     }
 }

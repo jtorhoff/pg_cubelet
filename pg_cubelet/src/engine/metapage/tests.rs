@@ -146,24 +146,27 @@ fn the_layout_rides_in_the_second_byte_of_the_format_word() {
     }
 }
 
+/// The doctor's, the worker's and `cubelet.index_format`'s answer:
+/// readable only in this format and page layout.
 #[test]
-fn describe_format_reads_only_an_index_of_this_format_and_layout() {
-    for (stored, described) in [
-        (at(2, 0), (Some(2), false)),
-        (Stored::CURRENT, (Some(3), true)),
-        (at(4, 0), (Some(4), false)),
-        (at(u32::MAX, 0), (Some(i32::MAX), false)),
-        (at(3, 1), (Some(3), false)),
-        (at(3, 2), (Some(3), false)),
-        (at(3, 4), (Some(3), false)),
+fn peek_reads_only_an_index_of_this_format_and_layout() {
+    let written = payload_of(&meta(128));
+    for (word, described) in [
+        (at(2, 0).word(), (Some(2), false)),
+        (Stored::CURRENT.word(), (Some(3), true)),
+        (at(4, 0).word(), (Some(4), false)),
+        (u32::MAX, (Some(i32::MAX), false)),
+        (at(3, 1).word(), (Some(3), false)),
+        (at(3, 2).word(), (Some(3), false)),
+        (at(3, 4).word(), (Some(3), false)),
     ] {
-        assert_eq!(
-            describe_format(Some(stored)),
-            described,
-            "{stored:?}"
-        );
+        let mut page = written;
+        page[FORMAT_OFFSET..].copy_from_slice(&word.to_ne_bytes());
+        assert_eq!(describe(&decode(&page)), described, "{word:#x}");
     }
-    assert_eq!(describe_format(None), (None, false));
+    let mut unknown = written;
+    unknown[..4].copy_from_slice(&99u32.to_ne_bytes());
+    assert_eq!(describe(&decode(&unknown)), (None, false));
 }
 
 #[test]

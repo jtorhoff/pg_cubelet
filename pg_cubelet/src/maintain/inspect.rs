@@ -67,7 +67,7 @@ pub(crate) fn index_drift(
 pub(crate) fn index_format(idx: PgRelation) -> (Option<i32>, bool) {
     let open = open_native(&idx, "cubelet.index_format");
 
-    metapage::describe_format(metapage::peek(open.index()))
+    metapage::peek(open.index())
 }
 
 /// Implements `cubelet.index_calibration` (needs `SELECT`, like

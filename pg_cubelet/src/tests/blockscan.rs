@@ -1508,7 +1508,7 @@ fn an_error_in_the_bulk_delete_callback_unwinds_through_the_sweep() {
     drop(open);
 }
 
-/// An insert whose metapage ends before its payload does is a
+/// An insert whose metapage is shorter than its payload is a
 /// corrupt-index error naming the REINDEX, not an internal
 /// error raised with the metapage locked.
 #[pg_test]
