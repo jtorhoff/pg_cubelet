@@ -1977,7 +1977,7 @@ fn calibrate_written(
     let built = calibrate::Built {
         metric: ctx.metric,
         seed: ctx.seed,
-        kernel: super::scan::kernel_for_scan(),
+        kernel: super::cpu_paths::kernel_for_scan(),
         dim: ctx.dim_n,
         has_filter: ctx.has_filter(),
         centroids: &km.centroids,

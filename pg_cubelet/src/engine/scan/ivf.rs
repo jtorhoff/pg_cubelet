@@ -1,8 +1,6 @@
 //! The IVF probe: scoring list pages by RaBitQ codes, the rescore,
 //! and an iterative scan's continuation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use pgrx::prelude::*;
 
 use crate::gucs::IterativeScan;
@@ -13,15 +11,12 @@ use crate::engine::{
     },
     buffer::{Index, Lock},
     heap::Heap,
-    kernel::{self, Kernel},
+    cpu_paths::kernel_for_scan,
     metapage::{self, INVALID_BLOCK, MetaPage},
-    metric::{
-        Metric, first_non_finite, key_to_distance, normalise_into,
-    },
+    metric::{first_non_finite, key_to_distance},
     options::ASSUMED_TOP_K,
     pages::{Geometry, ListPage},
-    rabitq::{self, QueryPrep},
-    rotation::Rotation,
+    scorer::Scorer,
 };
 
 use super::directory::{cached_directory, cached_rotation};
@@ -35,236 +30,31 @@ use super::{
 };
 use super::params::{early_stop, effective_nprobe, effective_pool};
 
-/// The estimator's per-scan state: the query as the metric scores it,
-/// its rotation, the kernel and one reusable [`QueryPrep`]. Built
-/// once per scan; [`prepare`](Self::prepare) refills the prep for
-/// each probed list. Owned (nothing points into the relcache), so an
-/// iterative scan can keep it between `amgettuple` calls.
-pub(crate) struct Scorer {
-    pub(super) metric: Metric,
-    pub(super) seed: u64,
-    kernel: Kernel,
-    /// `q`, or `q / |q|` for cosine (the unit vector the codes are
-    /// scored against).
-    q: Vec<f32>,
-    /// `P^T q`, once per scan.
-    ptq: Vec<f32>,
-    prep: QueryPrep,
-}
-
-impl Scorer {
-    pub(super) fn new(
-        index: Index,
-        meta: &MetaPage,
-        query: &[f32],
-    ) -> Scorer {
-        if let Some(at) = first_non_finite(query) {
-            crate::errors::bad_data(format!(
-                "pg_cubelet: the query vector has a non-finite \
-                 value (NaN or Infinity) in component {}",
-                at + 1
-            ))
-            .hint("pass a query vector with finite components")
-            .raise();
-        }
-        let rotation = cached_rotation(index, meta);
-
-        Scorer::build(
-            meta.metric,
-            meta.seed,
-            kernel_for_scan(),
-            &rotation,
-            query,
-        )
+/// The [`Scorer`] of `query` against `index`: errors on a
+/// non-finite component; the rotation is the backend's cached one.
+fn scorer(
+    index: Index,
+    meta: &MetaPage,
+    query: &[f32],
+) -> Scorer {
+    if let Some(at) = first_non_finite(query) {
+        crate::errors::bad_data(format!(
+            "pg_cubelet: the query vector has a non-finite \
+             value (NaN or Infinity) in component {}",
+            at + 1
+        ))
+        .hint("pass a query vector with finite components")
+        .raise();
     }
+    let rotation = cached_rotation(index, meta);
 
-    /// The estimator state for a finite `query` against an index of
-    /// this `metric` and `seed`, whose `rotation` the caller
-    /// built once. It reads no Postgres state, so the build's
-    /// calibration scores its sample queries with it on worker
-    /// threads: the same arithmetic as a scan's.
-    pub(crate) fn build(
-        metric: Metric,
-        seed: u64,
-        kernel: Kernel,
-        rotation: &Rotation,
-        query: &[f32],
-    ) -> Scorer {
-        let q = if metric == Metric::Cosine {
-            let mut unit = Vec::new();
-            normalise_into(query, &mut unit);
-            unit
-        } else {
-            query.to_vec()
-        };
-        let ptq = rotation.apply(&q);
-
-        Scorer {
-            metric,
-            seed,
-            kernel,
-            q,
-            ptq,
-            prep: QueryPrep::new(rotation.padded()),
-        }
-    }
-
-    /// Fills the prep for list number `list`, whose centroid is `c`
-    /// (rotated: `ptc`): the form with the smaller error scale
-    /// for IP and cosine, the centred one for L2.
-    pub(crate) fn prepare(
-        &mut self,
-        list: u32,
-        c: &[f32],
-        ptc: &[f32],
-    ) {
-        rabitq::prepare_query_into(
-            &mut self.prep,
-            self.metric,
-            &self.q,
-            &self.ptq,
-            c,
-            ptc,
-            self.seed,
-            list,
-        );
-    }
-
-    /// With the planes [`key`](Self::key) reads; a scan scores by
-    /// the tables alone. Before the first
-    /// [`prepare`](Self::prepare): the prep starts over.
-    #[cfg(feature = "pg_test")]
-    pub(crate) fn with_planes(mut self) -> Scorer {
-        self.prep = QueryPrep::with_planes(self.ptq.len());
-
-        self
-    }
-
-    /// How a page's blocks are scored against the list last
-    /// [`prepare`](Self::prepare)d; `with_lo` computes the
-    /// pruning bound too.
-    pub(crate) fn scoring(
-        &self,
-        with_lo: bool,
-    ) -> Scoring<'_> {
-        Scoring {
-            kernel: self.kernel,
-            prep: &self.prep,
-            metric: self.metric,
-            dp: self.ptq.len(),
-            with_lo,
-        }
-    }
-
-    /// The key (estimated distance, ascending is better) of one
-    /// stored record, against the list
-    /// last [`prepare`](Self::prepare)d: `code` is its `D / 64`
-    /// words, `dot`, `rnorm` and `rc` its stored scalars. What a
-    /// scan's block scoring gives the record, here from the planes:
-    /// the scorer must be made [`with_planes`](Self::with_planes).
-    #[cfg(feature = "pg_test")]
-    #[inline]
-    pub(crate) fn key(
-        &self,
-        code: &[u64],
-        dot: f32,
-        rnorm: f32,
-        rc: f32,
-    ) -> f32 {
-        let (est, _err) =
-            rabitq::estimate_bits(self.kernel, &self.prep, code, dot);
-
-        rabitq::key_from_parts(
-            self.metric,
-            &self.prep,
-            rnorm,
-            rc,
-            est,
-        )
-    }
-}
-
-/// The popcount kernel of this backend. It also logs the rejected
-/// paths ([`report_rejected_paths`]), so main thread only.
-pub(crate) fn kernel_for_scan() -> Kernel {
-    report_rejected_paths();
-
-    Kernel::detect()
-}
-
-/// Logs once per backend any SIMD path that failed its check
-/// against the scalar one (none on healthy hardware). Index scans,
-/// IVF builds (calibration) and inserts call it, and builds and
-/// inserts again once done. The f16 and E3M4 conversions check
-/// themselves when first used and are not checked here: most
-/// backends never convert, and one that did is reported by the next
-/// call.
-/// Main thread only (`pgrx::log!`).
-pub(crate) fn report_rejected_paths() {
-    static KERNELS: AtomicBool = AtomicBool::new(false);
-    static F16: AtomicBool = AtomicBool::new(false);
-    static E3M4: AtomicBool = AtomicBool::new(false);
-    let mut rejected = Vec::new();
-    // Plain loads on the insert path once all are reported.
-    if !KERNELS.load(Ordering::Relaxed) {
-        // Run the checks before taking the flag: one that panics
-        // leaves it for the next call.
-        let scan =
-            kernel::rejected().iter().map(|i| ("scan", i.name()));
-        let distance = crate::engine::distance::Kernel::rejected()
-            .iter()
-            .map(|k| ("distance", k.name()));
-        let found: Vec<_> = scan.chain(distance).collect();
-        if !KERNELS.swap(true, Ordering::Relaxed) {
-            rejected.extend(found);
-        }
-    }
-    if let Some(name) =
-        conversion_to_report(&F16, crate::vector::FP16::cpu_checked)
-    {
-        rejected.push(("f16 conversion", name));
-    }
-    if let Some(name) =
-        conversion_to_report(&E3M4, crate::vector::E3M4::cpu_checked)
-    {
-        rejected.push(("E3M4 conversion", name));
-    }
-
-    for line in rejection_lines(&rejected) {
-        pgrx::log!("{line}");
-    }
-}
-
-/// A conversion's rejected path to log, once: `checked` gives
-/// `None` until its check has run, then the path it rejected, if
-/// any. `reported` is set by the first answer, so `checked` is not
-/// asked again.
-fn conversion_to_report(
-    reported: &AtomicBool,
-    checked: impl FnOnce() -> Option<Option<&'static str>>,
-) -> Option<&'static str> {
-    if reported.load(Ordering::Relaxed) {
-        return None;
-    }
-    let rejected = checked()?;
-    if reported.swap(true, Ordering::Relaxed) {
-        return None;
-    }
-
-    rejected
-}
-
-/// The log line of each rejected `(what, name)` path.
-fn rejection_lines(rejected: &[(&str, &str)]) -> Vec<String> {
-    rejected
-        .iter()
-        .map(|(what, name)| {
-            format!(
-                "pg_cubelet: the {name} {what} path disagrees with \
-                 the scalar one and is not used"
-            )
-        })
-        .collect()
+    Scorer::build(
+        meta.metric,
+        meta.seed,
+        kernel_for_scan(),
+        &rotation,
+        query,
+    )
 }
 
 /// Walks one list's chain, handing each page to
@@ -520,7 +310,7 @@ impl IvfCont {
         // buffers: once per scan — never recomputed
         // per candidate or per list. The rotation's own tables are
         // the backend's cached ones.
-        let scorer = Scorer::new(index, meta, &query);
+        let scorer = scorer(index, meta, &query);
 
         let directory = cached_directory(index, meta);
 
@@ -825,59 +615,6 @@ fn drop_seen(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A conversion is reported once its check has run, once: not
-    /// before, not again, and asked no more once answered.
-    #[test]
-    fn a_conversion_is_reported_once_checked_and_once() {
-        let reported = AtomicBool::new(false);
-        let asked = &std::cell::Cell::new(0);
-        let checked = |answer| {
-            move || {
-                asked.set(asked.get() + 1);
-                answer
-            }
-        };
-        assert_eq!(
-            conversion_to_report(&reported, checked(None)),
-            None
-        );
-        let rejected = Some(Some("F16C"));
-        assert_eq!(
-            conversion_to_report(&reported, checked(rejected)),
-            Some("F16C")
-        );
-        assert_eq!(
-            conversion_to_report(&reported, checked(rejected)),
-            None
-        );
-        assert_eq!(asked.get(), 2);
-        let passed = AtomicBool::new(false);
-        assert_eq!(
-            conversion_to_report(&passed, checked(Some(None))),
-            None
-        );
-        assert!(passed.load(Ordering::Relaxed));
-    }
-
-    /// One line a rejected path, naming it and what it serves; none
-    /// on healthy hardware.
-    #[test]
-    fn rejected_paths_log_a_line_each() {
-        assert!(rejection_lines(&[]).is_empty());
-        assert_eq!(
-            rejection_lines(&[
-                ("scan", "AVX-512"),
-                ("f16 conversion", "F16C"),
-            ]),
-            [
-                "pg_cubelet: the AVX-512 scan path disagrees with \
-                 the scalar one and is not used",
-                "pg_cubelet: the F16C f16 conversion path disagrees \
-                 with the scalar one and is not used",
-            ]
-        );
-    }
 
     fn candidate(
         block: u32,

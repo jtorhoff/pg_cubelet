@@ -44,6 +44,10 @@
 //!   flat-mode counter + transition warning, stats-staleness
 //!   counter).
 //! - [`cost`]: `amcostestimate` math.
+//! - [`cpu_paths`]: the backend's popcount kernel, and the log line
+//!   for a SIMD path that failed its self-check.
+//! - [`scorer`]: a query's RaBitQ estimator state, for the scan and
+//!   the build's calibration.
 //! - [`rotation`] / [`rabitq`] / [`kernel`]: the RaBitQ quantiser —
 //!   random orthonormal rotation, `D`-bit codes with an unbiased
 //!   distance estimator and error bound, and the block-table
@@ -55,6 +59,7 @@ pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod calibrate;
 pub(crate) mod cost;
+pub(crate) mod cpu_paths;
 pub(crate) mod distance;
 pub(crate) mod filter;
 pub(crate) mod heap;
@@ -71,6 +76,7 @@ pub(crate) mod rng;
 pub(crate) mod rotation;
 pub(crate) mod rows;
 pub(crate) mod scan;
+pub(crate) mod scorer;
 pub(crate) mod sorter;
 pub(crate) mod source;
 pub(crate) mod stats;

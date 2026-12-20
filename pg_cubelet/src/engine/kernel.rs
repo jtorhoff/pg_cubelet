@@ -143,8 +143,9 @@ pub(crate) fn detect() -> Isa {
 }
 
 /// The paths [`detect`] skipped for disagreeing with the scalar one
-/// (none on healthy hardware): `scan::report_rejected_paths` logs
-/// them, so this module needs no Postgres to be tested.
+/// (none on healthy hardware):
+/// `cpu_paths::report_rejected_paths` logs them, so this module
+/// needs no Postgres to be tested.
 pub(crate) fn rejected() -> &'static [Isa] {
     &detected().rejected
 }

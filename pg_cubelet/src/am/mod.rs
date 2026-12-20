@@ -131,7 +131,7 @@ unsafe extern "C-unwind" fn ambuild(
                 checked.filter,
             );
         // The build may have run the f16 conversion's first check.
-        crate::engine::scan::report_rejected_paths();
+        crate::engine::cpu_paths::report_rejected_paths();
         let res =
             pg_sys::palloc0(size_of::<pg_sys::IndexBuildResult>())
                 .cast::<pg_sys::IndexBuildResult>();
@@ -260,7 +260,7 @@ unsafe extern "C-unwind" fn aminsert(
             &meta,
         );
         // The insert may have run the f16 conversion's first check.
-        crate::engine::scan::report_rejected_paths();
+        crate::engine::cpu_paths::report_rejected_paths();
         false
     }
 }

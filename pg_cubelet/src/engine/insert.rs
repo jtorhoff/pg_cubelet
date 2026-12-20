@@ -101,7 +101,7 @@ pub(crate) fn insert_row(
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
 ) {
-    scan::report_rejected_paths();
+    super::cpu_paths::report_rejected_paths();
     if meta.is_flat && meta.n_lists == 0 {
         // A listless flat insert is the counter bump alone.
         warn_flat_growth(idx, meta, bump_inserted_count(idx));

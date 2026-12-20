@@ -26,7 +26,7 @@ use super::{
     pages::{Geometry, ListPage},
     rng::{SplitMix64, domain},
     rotation::Rotation,
-    scan::Scorer,
+    scorer::Scorer,
 };
 
 pub(crate) const TOP_K: usize = 10;
