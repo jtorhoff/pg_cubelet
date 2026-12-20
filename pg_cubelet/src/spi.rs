@@ -18,7 +18,9 @@ use crate::pg;
 /// query of an `EXPLAIN`, the statements a HINT joins). For SQL
 /// where no `$n` can go: a name, a statement that takes no
 /// parameters (DDL, `SET`, `REINDEX`), the SQL a message shows.
-/// Values in a statement that does take them stay `$n`.
+/// Values in a statement that does take them stay `$n`. A template
+/// takes only `%I`, `%L`, `%s` and `%%`, each conversion the next
+/// arg.
 #[track_caller]
 pub(crate) fn format_sql(
     template: &'static str,
@@ -48,21 +50,26 @@ pub(crate) fn format_sql(
 /// `%n$` position, a flag, a width) is let in.
 #[track_caller]
 fn placeholders(template: &str) -> usize {
-    let mut bytes = template.bytes();
+    let mut chars = template.chars();
     let mut count = 0;
-    while let Some(byte) = bytes.next() {
-        if byte != b'%' {
+    while let Some(c) = chars.next() {
+        if c != '%' {
             continue;
         }
-        match bytes.next() {
-            Some(b'%') => {}
-            Some(b'I' | b'L' | b's') => count += 1,
-            // internal: a template's conversions are plain.
-            _ => panic!(
-                "pg_cubelet: format({template}) takes only %I, %L, \
-                 %s and %%"
-            ),
-        }
+        let refused = match chars.next() {
+            Some('%') => continue,
+            Some('I' | 'L' | 's') => {
+                count += 1;
+                continue;
+            }
+            Some(other) => format!("%{other}"),
+            None => "a % at its end".to_string(),
+        };
+        // internal: a template uses a conversion this refuses.
+        panic!(
+            "pg_cubelet: format({template}) takes only %I, %L, %s \
+             and %%, not {refused}"
+        );
     }
 
     count
@@ -107,20 +114,26 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "takes only %I, %L, %s and %%")]
+    #[should_panic(expected = "takes only %I, %L, %s and %%, not %1")]
     fn placeholders_refuse_a_position() {
         placeholders("%1$I");
     }
 
     #[test]
-    #[should_panic(expected = "takes only %I, %L, %s and %%")]
+    #[should_panic(expected = "and %%, not %-")]
     fn placeholders_refuse_a_width() {
         placeholders("%-10L");
     }
 
     #[test]
-    #[should_panic(expected = "takes only %I, %L, %s and %%")]
+    #[should_panic(expected = "and %%, not a % at its end")]
     fn placeholders_refuse_a_trailing_percent() {
         placeholders("100%");
+    }
+
+    #[test]
+    #[should_panic(expected = "and %%, not %é")]
+    fn placeholders_name_a_refused_char_whole() {
+        placeholders("%é");
     }
 }
