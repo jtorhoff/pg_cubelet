@@ -1,0 +1,289 @@
+//! The `scan` phase: every row assigned to its centroid and
+//! encoded into the records' sort.
+
+use std::borrow::Cow;
+use std::thread;
+
+use pgrx::prelude::*;
+
+use crate::engine::{
+    calibrate,
+    heap::ScanRange,
+    kmeans::KMeans,
+    metric::{Metric, normalise_into},
+    pages::{self, ListRecord},
+    rabitq::{self, Code, EncodeScratch},
+    rotation::Rotation,
+    sorter::{Records, Values},
+    source::{Batch, HeldRows},
+};
+
+use super::{
+    BuildCtx, Encoded, RowCount, check_rows, hooks::test_sort_memory,
+    memory::sort_memory, phases::Phases,
+};
+
+/// The `scan` phase: assigns and encodes every row, live rows into
+/// the exact pass, every record into the sort.
+pub(super) fn encode<'q>(
+    ctx: &BuildCtx,
+    km: &KMeans,
+    held: Option<HeldRows>,
+    pass_queries: &'q [calibrate::Query<'q>],
+    phases: &mut Phases,
+) -> (Encoded, calibrate::ExactPass<'q>) {
+    let (dim_n, code_bytes, has_filter) =
+        (ctx.dim_n, ctx.code_bytes, ctx.has_filter());
+    let (metric, parallelism) = (ctx.metric, ctx.parallelism);
+    let n_lists = km.centroids.len();
+    // Only a calibrating build is handed queries.
+    let calibrating = !pass_queries.is_empty();
+    let rotation = Rotation::new(ctx.seed, dim_n);
+    let mut pass =
+        calibrate::ExactPass::new(metric, pass_queries, parallelism);
+    let held_bytes = held.as_ref().map_or(0, HeldRows::bytes);
+    let (records_memory, values_memory) = sort_memory(
+        ctx.memory,
+        held_bytes,
+        ctx.batch_rows,
+        dim_n,
+        n_lists,
+        code_bytes,
+        has_filter,
+    );
+    let mut records = Records::new(
+        code_bytes,
+        has_filter,
+        test_sort_memory().unwrap_or(records_memory),
+    );
+    let mut values = has_filter.then(|| {
+        Values::new(test_sort_memory().unwrap_or(values_memory))
+    });
+    let mut counts = vec![0u32; n_lists];
+    let mut nulls = 0u32;
+    let mut total = 0u64;
+    let mut process = |batch: &Batch| {
+        if batch.is_empty() {
+            return;
+        }
+        total += batch.len() as u64;
+        check_rows(total, RowCount::SoFar);
+        let vectors = batch.vectors();
+        let a = assign_rows_parallel(
+            &vectors,
+            km,
+            &rotation,
+            metric,
+            parallelism,
+        );
+        if calibrating {
+            let (mut live_vectors, mut live_rows) =
+                (Vec::new(), Vec::new());
+            for (i, row) in batch.rows().iter().enumerate() {
+                if row.alive {
+                    live_vectors.push(vectors[i]);
+                    live_rows.push((row.tid, a.cluster[i]));
+                }
+            }
+            pass.feed(&live_vectors, &live_rows);
+        }
+        for &c in &a.cluster {
+            counts[c as usize] += 1;
+        }
+        records.put(batch.rows().iter().enumerate().map(|(i, r)| {
+            (
+                a.cluster[i],
+                ListRecord {
+                    code: Cow::Borrowed(
+                        &a.codes
+                            [i * code_bytes..(i + 1) * code_bytes],
+                    ),
+                    rnorm: a.rnorm[i],
+                    dot: a.dot[i],
+                    rc: a.rc[i],
+                    tid: r.tid,
+                    fval: r.fval,
+                    fnull: r.fnull,
+                },
+            )
+        }));
+        if let Some(values) = values.as_mut() {
+            nulls += batch.rows().iter().filter(|r| r.fnull).count()
+                as u32;
+            values.put(
+                batch
+                    .rows()
+                    .iter()
+                    .filter(|r| !r.fnull)
+                    .map(|r| r.fval),
+            );
+        }
+        // On the caller's thread: the workers have joined.
+        check_for_interrupts();
+        phases.sample();
+    };
+    match &held {
+        Some(held) => {
+            for batch in held.batches() {
+                process(batch);
+            }
+        }
+        None => {
+            let batch_rows = ctx.batch_rows;
+            let mut batch = Batch::with_capacity(dim_n, batch_rows);
+            ctx.scan(ScanRange::Table, &mut |row, alive| {
+                if let Some((entry, vector)) = ctx.read(&row, alive) {
+                    batch.push(entry, &vector);
+                    if batch.len() >= batch_rows {
+                        process(&batch);
+                        batch.clear();
+                    }
+                }
+            });
+            process(&batch);
+        }
+    }
+    drop(held);
+    phases.end("scan");
+
+    (
+        Encoded {
+            records,
+            values,
+            counts,
+            nulls,
+            total,
+        },
+        pass,
+    )
+}
+
+/// A batch's final-centroid assignments and RaBitQ codes, in the
+/// batch's row order.
+struct Assigned {
+    cluster: Vec<u32>,
+    /// `code_bytes` per row: the code's words, little-endian (the
+    /// on-disk form).
+    codes: Vec<u8>,
+    rnorm: Vec<f32>,
+    dot: Vec<f32>,
+    rc: Vec<f32>,
+}
+
+impl Assigned {
+    fn with_capacity(
+        rows: usize,
+        code_bytes: usize,
+    ) -> Assigned {
+        Assigned {
+            cluster: Vec::with_capacity(rows),
+            codes: Vec::with_capacity(rows * code_bytes),
+            rnorm: Vec::with_capacity(rows),
+            dot: Vec::with_capacity(rows),
+            rc: Vec::with_capacity(rows),
+        }
+    }
+
+    fn append(
+        &mut self,
+        mut other: Assigned,
+    ) {
+        self.cluster.append(&mut other.cluster);
+        self.codes.append(&mut other.codes);
+        self.rnorm.append(&mut other.rnorm);
+        self.dot.append(&mut other.dot);
+        self.rc.append(&mut other.rc);
+    }
+}
+
+/// One worker's share: `rows` assigned to their nearest centroid
+/// ([`KMeans::assign_rows`]) and encoded against it, with one
+/// [`EncodeScratch`] and one [`Code`] for the whole chunk. A cosine
+/// index encodes the unit vector (`x / |x|`); the assignment itself
+/// uses the stored vector, by [`Metric::partition`].
+fn assign_chunk(
+    rows: &[&[f32]],
+    km: &KMeans,
+    rotation: &Rotation,
+    metric: Metric,
+) -> Assigned {
+    let mut out = Assigned::with_capacity(
+        rows.len(),
+        pages::code_bytes(rotation.dim()),
+    );
+    let mut scratch = EncodeScratch::default();
+    let mut code = Code {
+        bits: Vec::new(),
+        rnorm: 0.0,
+        dot: 1.0,
+        rc: 0.0,
+    };
+    let mut unit = Vec::new();
+    let mut clusters = vec![0usize; rows.len()];
+    km.assign_rows(rows, metric, &mut clusters);
+    for (&row, &cluster) in rows.iter().zip(&clusters) {
+        let x: &[f32] = if metric == Metric::Cosine {
+            normalise_into(row, &mut unit);
+            &unit
+        } else {
+            row
+        };
+        rabitq::encode_into(
+            rotation,
+            x,
+            &km.centroids[cluster],
+            &mut scratch,
+            &mut code,
+        );
+        out.cluster.push(cluster as u32);
+        for word in &code.bits {
+            out.codes.extend_from_slice(&word.to_le_bytes());
+        }
+        out.rnorm.push(code.rnorm);
+        out.dot.push(code.dot);
+        out.rc.push(code.rc);
+    }
+
+    out
+}
+
+/// Assigns and encodes a batch of rows. No reduction, so no fixed
+/// chunk order is needed: row `i`'s result is the same on any thread.
+/// The result keeps `vectors`' order for the caller's positional
+/// zip.
+fn assign_rows_parallel(
+    vectors: &[&[f32]],
+    km: &KMeans,
+    rotation: &Rotation,
+    metric: Metric,
+    parallelism: usize,
+) -> Assigned {
+    if parallelism <= 1 || vectors.is_empty() {
+        return assign_chunk(vectors, km, rotation, metric);
+    }
+
+    let workers = parallelism.min(vectors.len());
+    let chunk_len = vectors.len().div_ceil(workers);
+
+    thread::scope(|scope| {
+        let handles: Vec<_> = vectors
+            .chunks(chunk_len)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    assign_chunk(chunk, km, rotation, metric)
+                })
+            })
+            .collect();
+        // Ascending chunk order: `vectors`' row order.
+        let mut all = Assigned::with_capacity(
+            vectors.len(),
+            pages::code_bytes(rotation.dim()),
+        );
+        for handle in handles {
+            all.append(handle.join().expect(
+                "pg_cubelet: build-assign worker thread panicked",
+            ));
+        }
+        all
+    })
+}
