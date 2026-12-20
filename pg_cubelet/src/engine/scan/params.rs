@@ -8,7 +8,7 @@ use crate::gucs::{
 };
 use crate::engine::{
     metapage::MetaPage,
-    options::{FALLBACK_POOL, fallback_nprobe},
+    options::{ASSUMED_TOP_K, FALLBACK_POOL, fallback_nprobe},
 };
 
 /// Whether a batch stops its rescore early
@@ -141,15 +141,6 @@ fn nprobe_for(
 
     (stored as usize).min(n_lists_now)
 }
-
-/// The scan can't learn the query's `LIMIT` (no `IndexAmRoutine`
-/// hook), so the pool is `rescore_multiplier * ASSUMED_TOP_K`, the
-/// largest `LIMIT` tuned for full pool resolution. A `LIMIT` up to
-/// the pool is filled in exact order among the rows rescored (under
-/// `auto`'s first batch the early stop certifies only the top `k =
-/// max(10, pool / 10)`). Past the pool, `off` under-returns rather
-/// than misordering; `auto` goes on.
-pub(crate) const ASSUMED_TOP_K: usize = 100;
 
 #[cfg(test)]
 mod tests {

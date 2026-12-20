@@ -377,7 +377,7 @@ impl MetaPage {
     pub(crate) fn default_pool(&self) -> u32 {
         if self.rescore_multiplier > 0 {
             self.rescore_multiplier
-                * super::scan::ASSUMED_TOP_K as u32
+                * super::options::ASSUMED_TOP_K as u32
         } else if self.calibrated() && self.calib_pool > 0 {
             self.calib_pool
         } else {

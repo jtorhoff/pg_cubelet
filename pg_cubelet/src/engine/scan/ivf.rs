@@ -18,6 +18,7 @@ use crate::engine::{
     metric::{
         Metric, first_non_finite, key_to_distance, normalise_into,
     },
+    options::ASSUMED_TOP_K,
     pages::{Geometry, ListPage},
     rabitq::{self, QueryPrep},
     rotation::Rotation,
@@ -32,9 +33,7 @@ use super::last_scan::{
 use super::{
     Restart, ScanState, iterative_scan, max_scan_tuples, scan_prune,
 };
-use super::params::{
-    ASSUMED_TOP_K, early_stop, effective_nprobe, effective_pool,
-};
+use super::params::{early_stop, effective_nprobe, effective_pool};
 
 /// The estimator's per-scan state: the query as the metric scores it,
 /// its rotation, the kernel and one reusable [`QueryPrep`]. Built

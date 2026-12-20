@@ -58,6 +58,14 @@ const DEFAULT_RESCORE_MULTIPLIER: i32 = 0;
 /// The uncalibrated pool (`rescore_multiplier` 10), kept for the
 /// scans calibration does not cover and for indexes it skipped.
 pub(crate) const FALLBACK_POOL: u32 = 1_000;
+/// The scan can't learn the query's `LIMIT` (no `IndexAmRoutine`
+/// hook), so the pool is `rescore_multiplier * ASSUMED_TOP_K`, the
+/// largest `LIMIT` tuned for full pool resolution. A `LIMIT` up to
+/// the pool is filled in exact order among the rows rescored (under
+/// `auto`'s first batch the early stop certifies only the top `k =
+/// max(10, pool / 10)`). Past the pool, `off` under-returns rather
+/// than misordering; `auto` goes on.
+pub(crate) const ASSUMED_TOP_K: usize = 100;
 pub(crate) const DEFAULT_TARGET_RECALL: f64 = 0.95;
 pub(crate) const MIN_TARGET_RECALL: f64 = 0.5;
 pub(crate) const MAX_TARGET_RECALL: f64 = 0.999;
@@ -360,7 +368,6 @@ pub(crate) fn effective(index: Index) -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::scan::ASSUMED_TOP_K;
 
     #[test]
     fn fallback_probe_count_is_ceil_4_sqrt_n_lists() {

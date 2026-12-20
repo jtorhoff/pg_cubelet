@@ -23,8 +23,9 @@
 //! scored by its estimate, the best `pool` rescored from the heap,
 //! sorted, streamed. Under `iterative_scan = off` a `LIMIT` above the
 //! pool gets fewer rows, never wrongly ordered ones, like `ivfflat`
-//! with too few `probes`. [`ASSUMED_TOP_K`] stands in for the unknown
-//! `LIMIT`.
+//! with too few `probes`.
+//! [`ASSUMED_TOP_K`](super::options::ASSUMED_TOP_K) stands in for
+//! the unknown `LIMIT`.
 //!
 //! ## Early stop (`cubelet.scan_prune`)
 //!
@@ -102,7 +103,7 @@ pub(crate) use self::{
     ivf::{Scorer, kernel_for_scan, report_rejected_paths, tid_of},
     last_scan::{last_scan_mode_name, last_scan_stats},
     mode::{PlannedFilter, ScanMode, planned_filtered_mode},
-    params::{ASSUMED_TOP_K, planned_pool_and_nprobe},
+    params::planned_pool_and_nprobe,
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::directory::test_corrupt_directory_n_entries;
