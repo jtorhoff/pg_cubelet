@@ -38,7 +38,7 @@ jobs:
   # The arm64 leg runs the NEON kernels; nothing else tests them on Linux.
   pgrx-tests:
     name: pgrx-tests-pg${{ matrix.pg }}-${{ matrix.arch }}
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-26.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -163,7 +163,7 @@ jobs:
   # crashes), a distance kernel that reads no FP16s, or output summary.py cannot read.
   simd-bench:
     name: simd-bench-${{ matrix.arch }}
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-26.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
