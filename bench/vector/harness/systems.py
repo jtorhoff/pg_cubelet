@@ -362,7 +362,7 @@ class System:
         index -- filtered-built or not, since a query without this index's
         filter equality qual supplies no scankey at all -- is always mode H.
         A filtered query's mode follows `cubelet.force_scan_mode` if forced,
-        else the same estimate-vs-threshold rule `choose_filtered_mode`
+        else the same estimate-vs-threshold rule `scan::plan::filtered_mode`
         applies, using the harness's own already-measured
         `realized_selectivity` (not the target one) as the estimate's stand-in.
 

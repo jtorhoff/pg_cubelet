@@ -35,7 +35,7 @@
 //! 1.9-sigma bound loses true neighbours) is below the k-th best
 //! exact key, k = max(10, pool / 10); it fills at least `min(pool,
 //! ASSUMED_TOP_K)` rows. Only that batch stops early
-//! ([`params::early_stop`]): a later batch returned short would hand
+//! ([`plan::early_stop`]): a later batch returned short would hand
 //! its left-out candidates over after farther rows.
 //! [`super::blockscan`] has the loop.
 //!
@@ -95,14 +95,11 @@ mod exact;
 mod filter;
 mod ivf;
 mod last_scan;
-mod mode;
-mod params;
+pub(crate) mod plan;
 
 pub(crate) use self::{
     directory::{cached_directory, cached_rotation},
     last_scan::{last_scan_mode_name, last_scan_stats},
-    mode::{PlannedFilter, ScanMode, planned_filtered_mode},
-    params::planned_pool_and_nprobe,
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::directory::test_corrupt_directory_n_entries;
@@ -125,7 +122,7 @@ use self::last_scan::{
     ScanPath, record_scan_batch, record_scan_capped,
     record_scan_mode, reset_scan_stats,
 };
-use self::mode::choose_filtered_mode;
+use self::plan::ScanMode;
 
 pub(crate) fn scan_prune() -> bool {
     crate::gucs::SCAN_PRUNE.get()
@@ -378,8 +375,13 @@ pub(crate) fn amgettuple(
                         Vec::new()
                     }
                     (FilterState::Match(pred), false) => {
-                        match choose_filtered_mode(index, &meta, pred)
-                        {
+                        let planned = plan::filtered_mode(
+                            index,
+                            &meta,
+                            pred.point(),
+                        );
+                        planned.log();
+                        match planned.mode {
                             ScanMode::L => {
                                 record_scan_mode(ScanPath::L);
                                 let rows = mode_l_scan(

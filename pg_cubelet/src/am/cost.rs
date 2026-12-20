@@ -147,15 +147,18 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         index.vector_attnum(),
     )
     .unwrap_or(0.0);
-    let planned =
-        (path.pushed_key && meta.has_filter() && !meta.is_flat)
-            .then(|| path.key_value())
-            .flatten()
-            .map(|value| {
-                crate::engine::scan::planned_filtered_mode(
-                    index, &meta, value,
-                )
-            });
+    // An unseen key is priced as matching every row, in the mode
+    // the scan runs.
+    let planned = (path.pushed_key
+        && meta.has_filter()
+        && !meta.is_flat)
+        .then(|| {
+            crate::engine::scan::plan::filtered_mode(
+                index,
+                &meta,
+                path.key_value(),
+            )
+        });
     drop(open);
 
     let plan = crate::engine::cost::plan(
@@ -249,7 +252,7 @@ pub(super) unsafe extern "C-unwind" fn amcostestimate(
 /// The key value the planner can see, for the sketch: every clause
 /// compares the filter column with one non-NULL `Const`. `None`
 /// otherwise (a generic plan's `Param`, two values), which prices the
-/// scan key-blind.
+/// key as matching every row.
 ///
 /// # Safety
 /// `path` is the planner's index path.

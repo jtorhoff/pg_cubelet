@@ -28,7 +28,7 @@ use super::last_scan::{
 use super::{
     Restart, ScanState, iterative_scan, max_scan_tuples, scan_prune,
 };
-use super::params::{early_stop, effective_nprobe, effective_pool};
+use super::plan::{self, Batch, For, early_stop};
 
 /// The [`Scorer`] of `query` against `index`: errors on a
 /// non-finite component; the rotation is the backend's cached one.
@@ -204,11 +204,11 @@ pub(super) struct IvfCont {
     /// The last probe kept every record it scanned (the bounded
     /// buffer dropped none).
     kept_all: bool,
-    /// Lists in the first batch (`effective_nprobe`); a continuation
+    /// Lists in the first batch ([`plan::batch`]); a continuation
     /// batch probes as many again.
     pub(super) nprobe: usize,
     pub(super) pred: Option<Predicate>,
-    /// Rows exact-rescored per batch ([`effective_pool`]).
+    /// Rows exact-rescored per batch ([`plan::batch`]).
     pub(super) pool: usize,
     /// `cubelet.max_scan_tuples`: no batch starts once this many
     /// rows have been rescored, and a slice is cut to what is left.
@@ -271,11 +271,13 @@ impl IvfCont {
         // `n_lists` is about `sqrt(rows)`.
         let ranked_lists = directory.ranked(meta.metric, &query);
 
-        let nprobe = effective_nprobe(
+        let Batch { pool, nprobe } = plan::batch(
             meta,
-            directory.n_entries(),
             pred.is_some(),
-            mode != IterativeScan::Off,
+            For::Scan {
+                n_lists: directory.n_entries(),
+                iterative: mode != IterativeScan::Off,
+            },
         );
         // `off` never probes past the first `nprobe` lists.
         let keep = if mode == IterativeScan::Off {
@@ -299,7 +301,7 @@ impl IvfCont {
             kept_all: true,
             nprobe,
             pred,
-            pool: effective_pool(meta, pred.is_some()),
+            pool,
             cap: max_scan_tuples(),
             rescored: 0,
             past_first: false,

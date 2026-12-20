@@ -10,6 +10,10 @@ pg_pinecone's history.
   parameters. A name that needs quoting is quoted as `quote_ident` would. The HINT after a `REINDEX
   CONCURRENTLY` whose schedule did not follow quotes its threshold too (`schedule_maintenance('idx',
   '0.2')`).
+- **The planner prices a key it cannot see in the forced scan mode.** Under `cubelet.force_scan_mode =
+  l`, a filtered scan whose key is a generic plan's parameter was priced as a mode-H scan while it ran in
+  mode L, which rescores every matching row; it is now priced as mode L over every row. Plans without a
+  forced mode are unchanged. No reindex.
 - **The planner prices the centroid directory as it is laid out.** It counted 4 bytes a list too few
   and no page header, so 1,000 lists of 768 dimensions priced 377 directory pages, not the 500 an index
   has; a plan of many lists of wide vectors costs a little more. No reindex.

@@ -323,6 +323,142 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
     );
 }
 
+/// The planner prices the batch the scan runs under no session
+/// override (`scan::plan::batch`), and keeps that price under a
+/// `SET` the scan follows.
+#[pg_test]
+fn am_costestimate_prices_the_batch_an_unset_session_scans() {
+    use crate::engine::scan::plan::{Batch, For, batch};
+
+    install_am_opclasses();
+    let table = "am_cost_batch";
+    let (n, dim) = (3_000, 8);
+    run_fmt(
+        "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
+         VECTOR(%L))",
+        &[&table, &dim],
+    );
+    let vectors = deterministic_clustered_vectors(57, n, dim, 10);
+    bulk_insert_vectors(table, &vectors);
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 57)",
+        &[&format!("{table}_idx"), &table],
+    );
+    let meta = index_meta(&format!("{table}_idx"));
+    assert!(!meta.is_flat, "premise: a clustered index");
+    let scan = For::Scan {
+        n_lists: meta.n_lists as usize,
+        iterative: false,
+    };
+
+    for filtered in [false, true] {
+        let planned = batch(&meta, filtered, For::Planner);
+        assert_eq!(batch(&meta, filtered, scan), planned);
+
+        Spi::run("SET cubelet.rescore_multiplier = 7")
+            .expect("a session pool");
+        Spi::run("SET cubelet.scan_fraction = 1.0")
+            .expect("a session probe count");
+        let session = Batch {
+            pool: 7 * crate::engine::options::ASSUMED_TOP_K,
+            nprobe: meta.n_lists as usize,
+        };
+        assert_ne!(planned, session, "premise: the SET moves it");
+        assert_eq!(batch(&meta, filtered, scan), session);
+        assert_eq!(batch(&meta, filtered, For::Planner), planned);
+        Spi::run("RESET cubelet.rescore_multiplier").expect("reset");
+        Spi::run("RESET cubelet.scan_fraction").expect("reset");
+    }
+
+    // And through `amcostestimate`: the `SET`s move no price.
+    run_fmt("ANALYZE %I", &[&table]);
+    Spi::run("SET enable_seqscan = OFF").expect("index plans only");
+    let q = vector_literal(&vectors[5]);
+    let priced = || {
+        index_scan_cost(&explain_lines(&format_sql(
+            r#"
+                SELECT id
+                FROM %I
+                ORDER BY embedding <-> %L::VECTOR
+                LIMIT 10
+            "#,
+            &[&table, &q],
+        )))
+    };
+    let unset = priced();
+    Spi::run("SET cubelet.rescore_multiplier = 7")
+        .expect("a session pool");
+    Spi::run("SET cubelet.scan_fraction = 1.0")
+        .expect("a session probe count");
+    assert_eq!(priced(), unset, "a SET sweep moved the plan's cost");
+}
+
+/// A key the planner cannot see (a generic plan's `Param`) is priced
+/// in the mode `cubelet.force_scan_mode` runs it in: mode L rescores
+/// every row it might match, above mode H's pool; unforced, as mode
+/// H.
+#[pg_test]
+fn am_costestimate_prices_an_unseen_key_in_the_forced_mode() {
+    install_am_opclasses();
+    let table = "am_cost_forced";
+    let (n, dim) = (4_000, 8);
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L),
+                tenant BIGINT
+            )
+        "#,
+        &[&table, &dim],
+    );
+    let vectors = deterministic_clustered_vectors(61, n, dim, 10);
+    bulk_insert_vectors_with_tenant(table, &vectors, |i| {
+        Some((i % 20).to_string())
+    });
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100, seed \
+         = 61)",
+        &[&format!("{table}_idx"), &table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
+    Spi::run("SET enable_seqscan = OFF").expect("index plans only");
+    Spi::run("SET plan_cache_mode = force_generic_plan")
+        .expect("keep the parameter");
+    let q = vector_literal(&vectors[3]);
+    // Prepared after each `SET`: a cached plan is not replanned.
+    let startup = |mode: &str| {
+        run_fmt("SET cubelet.force_scan_mode = %L", &[&mode]);
+        run_fmt(
+            "PREPARE am_cost_forced_q (int8) AS SELECT id FROM %I \
+             WHERE tenant = $1 ORDER BY embedding <-> %L::vector \
+             LIMIT 10",
+            &[&table, &q],
+        );
+        let lines = explain_lines("EXECUTE am_cost_forced_q (1)");
+        Spi::run("DEALLOCATE am_cost_forced_q").expect("deallocate");
+        assert!(
+            lines.join("\n").contains("Index Cond"),
+            "the key is pushed: {lines:?}"
+        );
+
+        index_scan_cost(&lines).0
+    };
+    let (mode_l, mode_h) = (startup("l"), startup("h"));
+    assert!(
+        mode_l > mode_h,
+        "a forced mode-L scan of an unseen key rescores every row: \
+         L {mode_l}, H {mode_h}"
+    );
+    assert_eq!(
+        startup("auto"),
+        mode_h,
+        "unforced, an unseen key matches every row: mode H"
+    );
+}
+
 /// A constant key is priced by the mode its sketch estimate
 /// routes it to: a mode-L key matching 2.5 % of the rows
 /// rescores all of them and loses to the sequential scan, a

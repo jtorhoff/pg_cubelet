@@ -39,7 +39,7 @@
 use super::{
     metapage::MetaPage,
     pages::{self, Geometry},
-    scan::{PlannedFilter, ScanMode},
+    scan::plan::{Batch, For, PlannedFilter, ScanMode, batch},
 };
 
 /// Fraction of one `cpu_operator_cost` a single code estimate costs
@@ -100,7 +100,7 @@ pub(crate) struct CostInputs {
     pub(crate) has_filter: bool,
     pub(crate) n_lists: u32,
     pub(crate) nprobe: u32,
-    /// Rows the scan rescores (`scan::planned_pool_and_nprobe`).
+    /// Rows the scan rescores (`scan::plan::batch`).
     pub(crate) pool: u32,
     /// Mackert–Lohman estimate for `pool` heap fetches, computed by
     /// the caller (it needs the `PlannerInfo`).
@@ -257,10 +257,11 @@ pub(crate) struct Plan {
     pub(crate) selectivity: f64,
 }
 
-/// The [`Plan`] for a path on `meta`. `planned` is what a visible key
-/// gets (`scan::planned_filtered_mode`): mode L reads every list and
+/// The [`Plan`] for a path on `meta`. `planned` is what a pushed key
+/// gets ([`super::scan::plan::filtered_mode`]): mode L reads every
+/// list and
 /// rescores every match; otherwise the scan's own pool and probe
-/// count ([`super::scan::planned_pool_and_nprobe`]).
+/// count ([`batch`]).
 pub(crate) fn plan(
     meta: &MetaPage,
     planner_rows: f64,
@@ -273,7 +274,12 @@ pub(crate) fn plan(
             mode: ScanMode::L,
             fraction,
         }) => ((fraction * rows).ceil() as u32, meta.n_lists),
-        _ => super::scan::planned_pool_and_nprobe(meta, pushed_key),
+        _ => {
+            let Batch { pool, nprobe } =
+                batch(meta, pushed_key, For::Planner);
+
+            (pool as u32, nprobe as u32)
+        }
     };
 
     Plan {

@@ -349,10 +349,10 @@ fn am_filtered_mode_h_recall_at_mid_selectivity() {
     );
 }
 
-/// `scan::params::effective_nprobe`: a filtered mode-H scan's
-/// default probe fraction ramps above the unfiltered
-/// `4/sqrt(n_lists)`, and must recall no worse than that fraction
-/// (pinned via `cubelet.scan_fraction`); on this fixture, better.
+/// `scan::plan::batch`: a filtered mode-H scan's default probe
+/// fraction ramps above the unfiltered `4/sqrt(n_lists)`, and must
+/// recall no worse than that fraction (pinned via
+/// `cubelet.scan_fraction`); on this fixture, better.
 ///
 /// Uses [`uniform_random_vectors`], not the correlated fixture:
 /// this measures the nprobe/recall curve, not the filter pushdown.
