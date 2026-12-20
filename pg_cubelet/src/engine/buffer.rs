@@ -20,6 +20,18 @@ use pgrx::{PgList, pg_sys};
 
 use super::{metapage, pages};
 
+/// XX002 for a page of `$index` the reader cannot trust:
+/// [`Index::corrupt`] with a `format!` message.
+macro_rules! corrupt {
+    ($index:expr, $($arg:tt)+) => {
+        $crate::engine::buffer::Index::corrupt(
+            $index,
+            format!($($arg)+),
+        )
+    };
+}
+pub(crate) use corrupt;
+
 /// An open `cubelet` index the caller holds a lock on, for `'rel`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Index<'rel> {
@@ -295,6 +307,25 @@ impl<'rel> Index<'rel> {
             pg_sys::pfree(name.cast());
             Some(copy)
         }
+    }
+
+    /// `REINDEX INDEX <name>` for this index, the HINT of every
+    /// unreadable-index error.
+    pub(crate) fn reindex_hint(self) -> String {
+        crate::errors::reindex_command(
+            self.schema().as_deref(),
+            &self.name(),
+        )
+    }
+
+    /// XX002 for a page of this index the reader cannot trust.
+    pub(crate) fn corrupt(
+        self,
+        message: String,
+    ) -> ! {
+        crate::errors::corrupt_index(message)
+            .hint(self.reindex_hint())
+            .raise()
     }
 
     /// The index's name, unqualified.
@@ -768,7 +799,7 @@ pub(crate) fn try_write<const N: usize, T, E>(
         for (buf, _) in &mut pages {
             buf.unlock_to_raise();
         }
-        crate::errors::corrupt!(
+        crate::engine::buffer::corrupt!(
             index,
             "pg_cubelet: corrupt page at block {block} — {problem}"
         );

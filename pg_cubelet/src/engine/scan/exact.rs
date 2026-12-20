@@ -99,7 +99,7 @@ fn matching_tids(
             check_for_interrupts();
             hops += 1;
             if hops > max_hops {
-                crate::errors::corrupt!(
+                crate::engine::buffer::corrupt!(
                     index,
                     "pg_cubelet: list page chain exceeds the \
                      relation's own block count — cyclic or corrupt \
@@ -115,7 +115,7 @@ fn matching_tids(
                 Ok(list_page) => list_page,
                 Err(problem) => {
                     drop(page);
-                    crate::errors::corrupt!(
+                    crate::engine::buffer::corrupt!(
                         index,
                         "pg_cubelet: corrupt list page at block \
                          {block} — {problem}"

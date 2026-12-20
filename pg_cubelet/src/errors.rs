@@ -2,8 +2,6 @@
 
 use pgrx::PgSqlErrorCode;
 
-use crate::engine::buffer::Index;
-
 /// A Postgres ERROR with a real SQLSTATE: the message says what is
 /// wrong, the HINT the next SQL to run. `error!()` (XX000) is for
 /// can't-happen internal errors only.
@@ -74,12 +72,6 @@ shorthand! {
     corrupt_index => ERRCODE_INDEX_CORRUPTED,
 }
 
-/// `REINDEX INDEX <name>` for `index`, the HINT of every
-/// unreadable-index error.
-pub(crate) fn reindex_hint(index: Index) -> String {
-    reindex_command(index.schema().as_deref(), &index.name())
-}
-
 /// `REINDEX INDEX` of `name`, qualified unless the schema is gone.
 pub(crate) fn reindex_command(
     schema: Option<&str>,
@@ -100,21 +92,6 @@ pub(crate) fn qualified(
         None => pgrx::spi::quote_identifier(name),
     }
 }
-
-/// XX002 for a native index page the reader cannot trust.
-pub(crate) fn corrupt_index_error(
-    index: Index,
-    message: String,
-) -> ! {
-    corrupt_index(message).hint(reindex_hint(index)).raise()
-}
-
-macro_rules! corrupt {
-    ($index:expr, $($arg:tt)+) => {
-        $crate::errors::corrupt_index_error($index, format!($($arg)+))
-    };
-}
-pub(crate) use corrupt;
 
 /// Raises a Postgres ERROR with an explicit SQLSTATE and optional
 /// DETAIL/HINT; see [`SqlError`]: `error!()` is always XX000, and

@@ -279,7 +279,7 @@ pub(crate) fn read(
         Ok(stats) => stats,
         Err(problem) => {
             drop(page);
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: corrupt stats page at block {block} — \
                  {problem}"

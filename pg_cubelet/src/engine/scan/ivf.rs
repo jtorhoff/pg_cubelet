@@ -80,7 +80,7 @@ fn scan_list(
         match Geometry::checked(meta.code_bytes(), meta.has_filter())
         {
             Ok(geometry) => geometry,
-            Err(problem) => crate::errors::corrupt!(
+            Err(problem) => crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: corrupt metapage — {problem}"
             ),
@@ -95,7 +95,7 @@ fn scan_list(
         check_for_interrupts();
         hops += 1;
         if hops > max_hops {
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: list page chain exceeds the relation's \
                  own block count — cyclic or corrupt chain"
@@ -107,7 +107,7 @@ fn scan_list(
                 Ok(list_page) => list_page,
                 Err(problem) => {
                     drop(page);
-                    crate::errors::corrupt!(
+                    crate::engine::buffer::corrupt!(
                         index,
                         "pg_cubelet: corrupt list page at block \
                          {block} — {problem}"

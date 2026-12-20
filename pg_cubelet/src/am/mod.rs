@@ -210,7 +210,7 @@ unsafe extern "C-unwind" fn aminsert(
         let meta = metapage::read(idx);
         let columns = (*(*index).rd_att).natts as usize;
         if meta.has_filter() && columns < 2 {
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 idx,
                 "pg_cubelet: corrupt metapage — a filter column \
                  on an index with no column for it"

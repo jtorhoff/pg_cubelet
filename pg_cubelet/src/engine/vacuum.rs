@@ -77,7 +77,7 @@ pub(crate) fn bulk_delete(
             crate::pg::vacuum_delay();
             hops += 1;
             if hops > max_hops {
-                crate::errors::corrupt!(
+                crate::engine::buffer::corrupt!(
                     index,
                     "pg_cubelet: list page chain exceeds the \
                      relation's own block count — cyclic or corrupt \
@@ -115,7 +115,7 @@ pub(crate) fn read_list_heads(
         check_for_interrupts();
         hops += 1;
         if hops > max_hops {
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: centroid directory chain exceeds the \
                  relation's own block count — cyclic or corrupt \
@@ -128,7 +128,7 @@ pub(crate) fn read_list_heads(
                 Ok(dir_page) => dir_page,
                 Err(problem) => {
                     drop(page);
-                    crate::errors::corrupt!(
+                    crate::engine::buffer::corrupt!(
                         index,
                         "pg_cubelet: corrupt directory page at \
                          block {block} — {problem}"
@@ -138,7 +138,7 @@ pub(crate) fn read_list_heads(
         // Same total-count bound as `scan::cached_directory`.
         if out.len() + dir_page.n_entries > meta.n_lists as usize {
             drop(page);
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: corrupt centroid directory — more \
                  entries across its pages than the metapage's \
@@ -181,7 +181,7 @@ fn sweep_page(
         Ok(list_page) => list_page,
         Err(problem) => {
             drop(page);
-            crate::errors::corrupt!(
+            crate::engine::buffer::corrupt!(
                 index,
                 "pg_cubelet: corrupt list page at block {block} — \
                  {problem}"
@@ -259,7 +259,7 @@ pub(crate) fn debug_list_pages(
             check_for_interrupts();
             hops += 1;
             if hops > max_hops {
-                crate::errors::corrupt!(
+                crate::engine::buffer::corrupt!(
                     index,
                     "pg_cubelet: list {list_idx} chain exceeds the \
                      relation's own block count — cyclic or corrupt \
@@ -275,7 +275,7 @@ pub(crate) fn debug_list_pages(
                 Ok(list_page) => list_page,
                 Err(problem) => {
                     drop(page);
-                    crate::errors::corrupt!(
+                    crate::engine::buffer::corrupt!(
                         index,
                         "pg_cubelet: corrupt list page at block \
                          {block} — {problem}"
