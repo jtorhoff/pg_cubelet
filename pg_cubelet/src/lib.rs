@@ -378,6 +378,7 @@ mod tests {
     include!("tests/doctor.rs");
     include!("tests/worker.rs");
     include!("tests/engine.rs");
+    include!("tests/build.rs");
     include!("tests/insert.rs");
     include!("tests/filter.rs");
     include!("tests/defaults.rs");
