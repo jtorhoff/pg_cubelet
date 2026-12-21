@@ -75,20 +75,7 @@ fn am_build_and_scan_recall_smoke() {
     ))
     .expect("create pg_cubelet index");
 
-    let num_queries = 20;
-    let mut total_recall = 0.0;
-    for qi in 0..num_queries {
-        let query = &vectors[qi * (n / num_queries)];
-        let exact: std::collections::HashSet<i64> =
-            nearest_ids(table, query, 10, true).into_iter().collect();
-        let approx: std::collections::HashSet<i64> =
-            nearest_ids(table, query, 10, false)
-                .into_iter()
-                .collect();
-        let hits = exact.intersection(&approx).count();
-        total_recall += hits as f64 / 10.0;
-    }
-    let mean_recall = total_recall / num_queries as f64;
+    let mean_recall = self_row_recall(table, &vectors);
     assert!(mean_recall >= 0.9, "mean recall@10 = {mean_recall}");
 }
 
@@ -828,14 +815,13 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
     // Sanity: surviving rows still serve normal ANN queries
     // correctly.
     let probe = &vectors[7];
-    let exact: std::collections::HashSet<i64> =
-        nearest_ids(table, probe, 10, true).into_iter().collect();
-    let approx: std::collections::HashSet<i64> =
-        nearest_ids(table, probe, 10, false).into_iter().collect();
-    let hits = exact.intersection(&approx).count();
+    let recall = recall_of(
+        &nearest_ids(table, probe, 10, true),
+        &nearest_ids(table, probe, 10, false),
+    );
     assert!(
-        hits >= 8,
-        "surviving-row recall regressed after the sweep: {hits}/10"
+        recall >= 0.8,
+        "surviving-row recall regressed after the sweep: {recall}"
     );
 }
 

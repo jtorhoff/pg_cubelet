@@ -232,19 +232,6 @@ fn am_parallel_build_recall_smoke() {
     Spi::run("RESET cubelet.build_parallelism")
         .expect("restore default");
 
-    let num_queries = 20;
-    let mut total_recall = 0.0;
-    for qi in 0..num_queries {
-        let query = &vectors[qi * (n / num_queries)];
-        let exact: std::collections::HashSet<i64> =
-            nearest_ids(table, query, 10, true).into_iter().collect();
-        let approx: std::collections::HashSet<i64> =
-            nearest_ids(table, query, 10, false)
-                .into_iter()
-                .collect();
-        let hits = exact.intersection(&approx).count();
-        total_recall += hits as f64 / 10.0;
-    }
-    let mean_recall = total_recall / num_queries as f64;
+    let mean_recall = self_row_recall(table, &vectors);
     assert!(mean_recall >= 0.9, "mean recall@10 = {mean_recall}");
 }

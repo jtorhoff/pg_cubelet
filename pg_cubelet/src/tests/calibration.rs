@@ -17,7 +17,10 @@ fn calib_measure(
     rq_assert_uses_index(table, metric, "", &queries[0]);
     let truth = rq_exact(table, metric, "", &queries, 10);
 
-    rq_recall(&rq_via_index(table, metric, "", &queries, 10), &truth)
+    pooled_recall(
+        &truth,
+        &rq_via_index(table, metric, "", &queries, 10),
+    )
 }
 
 fn calib_assert_reaches_target(
@@ -940,7 +943,7 @@ fn native_calib_sample_recall_is_the_recall_of_a_real_scan_of_the_same_rows()
         &queries,
         11,
     ));
-    let measured = rq_recall(&found, &truth);
+    let measured = pooled_recall(&truth, &found);
     eprintln!(
         "sample recall {:?}, the same rows through real scans \
          {measured:.4}",
@@ -1101,7 +1104,7 @@ fn calib_seed_runs(
             CalibSeedRun {
                 seed,
                 row,
-                fresh: rq_recall(&found, &truth),
+                fresh: pooled_recall(&truth, &found),
             }
         })
         .collect()

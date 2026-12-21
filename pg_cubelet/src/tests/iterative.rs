@@ -94,7 +94,12 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
 
     nearest_ids(table, &vectors[5], 10, false);
     assert_eq!(last_scan_mode(), "h");
-    let (batches, rescored, capped) = last_scan_stats();
+    let ScanStats {
+        batches,
+        rescored,
+        capped,
+        ..
+    } = scan_stats();
     assert!(batches == 1 && rescored >= 10 && !capped);
     let stats = scan_stats();
     let probed = i64::from(stats.lists_probed);
@@ -106,7 +111,7 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
     // 30 rows carry tenant 7: mode L rescores exactly those.
     filtered_nearest_ids(table, "tenant = 7", &vectors[7], 10, false);
     assert_eq!(last_scan_mode(), "l");
-    assert_eq!(last_scan_stats(), (1, 30, false));
+    assert_eq!(scan_stats().summary(), (1, 30, false));
     let stats = scan_stats();
     assert!(stats.deepened == 0, "{stats:?}");
     assert_eq!(
@@ -170,7 +175,7 @@ fn am_iterative_scan_relaxed_fills_limit_under_a_selective_residual()
             off.len()
         );
         assert_eq!(
-            last_scan_stats().0,
+            scan_stats().batches,
             1,
             "off scans exactly one batch"
         );
@@ -183,7 +188,9 @@ fn am_iterative_scan_relaxed_fills_limit_under_a_selective_residual()
             10,
             "relaxed_order must fill the LIMIT"
         );
-        let (batches, _rescored, capped) = last_scan_stats();
+        let ScanStats {
+            batches, capped, ..
+        } = scan_stats();
         assert!(
             batches > 1,
             "relaxed_order must continue: {batches} batches"
@@ -222,7 +229,7 @@ fn am_iterative_scan_strict_order_is_monotone_but_lossy() {
     set_iterative_scan("strict_order");
     let strict = ranked_rows(table, where_sql, query, k, false);
     assert!(
-        last_scan_stats().0 > 1,
+        scan_stats().batches > 1,
         "strict_order must continue too"
     );
 
@@ -296,7 +303,7 @@ fn am_iterative_scan_fills_a_limit_above_the_rescore_pool() {
         150,
         "lists are disjoint: no row twice"
     );
-    assert!(last_scan_stats().0 >= 2);
+    assert!(scan_stats().batches >= 2);
 }
 
 /// Test 4: `max_scan_tuples` counts rescored rows and is checked
@@ -320,7 +327,7 @@ fn am_iterative_scan_max_scan_tuples_ends_the_scan_quietly() {
         set_iterative_scan(mode);
         let rows = ranked_rows(table, "true", query, 1_000, false);
         assert_eq!(
-            last_scan_stats(),
+            scan_stats().summary(),
             (2, 150, true),
             "{mode}: ends after batch 2"
         );
@@ -336,14 +343,14 @@ fn am_iterative_scan_max_scan_tuples_ends_the_scan_quietly() {
     set_iterative_scan("relaxed_order");
     let rows = ranked_rows(table, "true", query, 1_000, false);
     assert_eq!(rows.len(), 100);
-    assert_eq!(last_scan_stats(), (1, 100, true));
+    assert_eq!(scan_stats().summary(), (1, 100, true));
 
     // A cap the LIMIT never reaches is not reported as hit.
     Spi::run("RESET cubelet.max_scan_tuples")
         .expect("reset max_scan_tuples");
     let rows = ranked_rows(table, "true", query, 250, false);
     assert_eq!(rows.len(), 250);
-    assert!(!last_scan_stats().2);
+    assert!(!scan_stats().capped);
 }
 
 /// Test 5: a rescan (nested loop, parameterised scan key or query
@@ -393,7 +400,7 @@ fn am_iterative_scan_rescan_starts_fresh() {
     assert_eq!(last_scan_mode(), "h");
     assert_eq!(h.len(), 200);
     assert_eq!(
-        last_scan_stats().0,
+        scan_stats().batches,
         1,
         "premise: batch 1 fills the LIMIT"
     );
@@ -625,7 +632,7 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
     set_iterative_scan("relaxed_order");
     let relaxed =
         ids_of(&ranked_rows(table, where_sql, query, 100, false));
-    assert_eq!(last_scan_stats().0, 2);
+    assert_eq!(scan_stats().batches, 2);
     assert_eq!(
         relaxed
             .iter()
@@ -688,7 +695,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
                 ranked_rows(table, &where_sql, query, 200, false);
             assert_eq!(last_scan_mode(), "l");
             assert_eq!(
-                last_scan_stats(),
+                scan_stats().summary(),
                 (1, rows.len() as i64, false),
                 "{mode}"
             );
@@ -734,7 +741,9 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
             ranked_rows(table, "tenant = 3", &vectors[3], 100, false);
         assert_eq!(last_scan_mode(), "flat");
         assert_eq!(rows, exact, "{mode}");
-        let (batches, _, capped) = last_scan_stats();
+        let ScanStats {
+            batches, capped, ..
+        } = scan_stats();
         assert!(batches == 1 && !capped, "{mode}");
     }
 }
@@ -801,7 +810,7 @@ fn am_iterative_scan_first_batch_is_identical_to_off() {
                 "{mode}, LIMIT {limit}, scan_prune {prune}"
             );
             assert_eq!(
-                last_scan_stats().0,
+                scan_stats().batches,
                 1,
                 "{mode}: the LIMIT is met by batch 1"
             );
