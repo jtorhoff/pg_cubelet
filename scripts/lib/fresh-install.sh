@@ -5,8 +5,8 @@
 
 fresh_scalar() { sql -tAc "$1"; }
 
-# <version>: CREATE EXTENSION pg_cubelet installs at exactly <version>. pgvector comes first: pg_cubelet
-# installs its opclasses against it.
+# <version>: CREATE EXTENSION pg_cubelet installs at exactly <version>. pgvector first: CREATE EXTENSION
+# pg_cubelet installs its opclasses only if vector is already there (else an event trigger does, later).
 check_create_extension() {
     local installed
     sql -c "CREATE EXTENSION IF NOT EXISTS vector"
@@ -30,8 +30,8 @@ check_schema() {
 # scan of it returns the nearest row. <table> stays, with its index.
 check_native_scan() {
     local table="$1" query plan id
-    # The name goes into SQL as it is.
-    [[ $table =~ ^[a-z_][a-z0-9_]*$ ]] || fail "check_native_scan: '$table' is no plain lower-case name"
+    # Unquoted into SQL and the index name: only a bare lower-case identifier is safe.
+    [[ $table =~ ^[a-z_][a-z0-9_]*$ ]] || fail "check_native_scan: '$table' is not a bare lower-case identifier"
     sql -c "CREATE TABLE $table (id bigint PRIMARY KEY, embedding vector(3))"
     sql -c "INSERT INTO $table SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 50) g"
     sql -c "SELECT cubelet.create_index('$table', 'embedding')" >/dev/null

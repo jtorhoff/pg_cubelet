@@ -96,7 +96,8 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
     assert_eq!(last_scan_mode(), "h");
     let stats = scan_stats();
     assert!(
-        stats.batches == 1 && stats.rescored >= 10 && !stats.capped
+        stats.batches == 1 && stats.rescored >= 10 && !stats.capped,
+        "{stats:?}"
     );
     let probed = i64::from(stats.lists_probed);
     assert!(
