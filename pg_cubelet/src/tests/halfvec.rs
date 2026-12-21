@@ -627,10 +627,10 @@ fn a_halfvec_build_holds_fp16s_and_writes_a_vector_builds_pages() {
     }
 }
 
-/// Rows E3M4 rounds little are held as E3M4 bytes where the
-/// column's own values (a `vector`'s `f32`s, a `halfvec`'s FP16s)
-/// do not all fit: more rows a batch train in as much memory, the
-/// same number for either column.
+/// A sample of 32 dimensions or more is held as E3M4 bytes where
+/// the column's own values (a `vector`'s `f32`s, a `halfvec`'s
+/// FP16s) do not all fit: more rows a batch train in as much
+/// memory, the same number for either column.
 #[pg_test]
 fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
     install_am_opclasses();
@@ -649,10 +649,10 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
         &[&dim],
     );
     // 1 MB less the sort's eighth, 24 bytes a row of the draw
-    // and the 20 centroids and their sums leaves 619,264 bytes: a
-    // row is 96 as E3M4, where a `vector`'s own is 284 and a
-    // `halfvec`'s 156.
-    let want = 6_450;
+    // and the 20 centroids and their sums leaves 619,264 bytes,
+    // 618,752 less the center and a row less it: a row is 96 as
+    // E3M4, where a `vector`'s own is 284 and a `halfvec`'s 156.
+    let want = 6_445;
     for (column, opclass) in
         [("embedding", "vector_l2_ops"), ("h", "halfvec_l2_ops")]
     {

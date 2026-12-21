@@ -38,6 +38,9 @@ pub(crate) mod domain {
     /// Which blocks a build's count reads when it does not read
     /// them all (`source.rs`). ASCII "BLOCKS__".
     pub(crate) const BLOCKS: u64 = 0x424C_4F43_4B53_5F5F;
+    /// The rows a build's count keeps for the k-means sample's
+    /// center (`source.rs`). ASCII "CENTER__".
+    pub(crate) const CENTER: u64 = 0x4345_4E54_4552_5F5F;
 }
 
 /// A SplitMix64 generator, seeded once and then advanced via

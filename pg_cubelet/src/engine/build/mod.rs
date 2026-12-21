@@ -52,6 +52,8 @@
 //! [`Budget::batch`]: memory::Budget::batch
 //! [`SampleRows`]: super::sorter::SampleRows
 
+use std::sync::Arc;
+
 use pgrx::prelude::*;
 
 use super::{
@@ -331,6 +333,9 @@ struct Counted {
     /// The table's rows with a vector, and the live ones.
     rows: u64,
     live: u64,
+    /// The mean of live rows it kept at random: what a sample held
+    /// as E3M4 is held about.
+    center: Arc<[f32]>,
 }
 
 /// Whether and how the build calibrates.

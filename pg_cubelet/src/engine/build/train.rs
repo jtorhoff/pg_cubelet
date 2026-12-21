@@ -1,10 +1,6 @@
 //! The `sample` and `kmeans` phases: the k-means sample drawn by
 //! place among the live rows, then trained a batch at a time.
 
-// `pg_test`-only: the own-sample hook below reads it.
-#[cfg(feature = "pg_test")]
-use std::cell::Cell;
-
 use pgrx::prelude::*;
 
 use crate::engine::{
@@ -19,15 +15,15 @@ use crate::engine::{
 
 use super::{
     BuildCtx, Counted, Plan, Trained,
-    hooks::{test_batch_rows, test_cancel_batches, test_keep_rows},
+    hooks::{
+        test_batch_rows, test_cancel_batches, test_keep_rows,
+        test_own_sample,
+    },
     phases::{Phases, SCAN_SAMPLE_ROWS},
     report::{
         report_fallback, report_short_count, report_short_memory,
     },
 };
-// `pg_test`-only, as `Cell` above.
-#[cfg(feature = "pg_test")]
-use super::hooks::TEST_OWN_SAMPLE;
 
 /// Sample, then k-means. A flat index, planned so or because the
 /// counted rows were gone by the sample, gets one zero centroid.
@@ -78,37 +74,24 @@ fn sample_and_train(
     } else {
         Vec::new()
     };
-    let mut sampler = Sampler::new(places, query_rows, fit, dim_n);
-    #[cfg(feature = "pg_test")]
-    if TEST_OWN_SAMPLE.with(Cell::get) {
-        sampler = sampler.unprobed();
-    }
-    let mut later = LaterBatches::new(dim_n, ctx.memory.spill());
-    let (mut sample, found) = loop {
-        let mut spill =
-            |place: usize, one: &Sample| later.put(place, one);
-        fill_sampler(
-            ctx,
-            counted,
-            held,
-            &mut sampler,
-            &mut spill,
-            phases,
-        );
-        match sampler.finish(&mut spill) {
-            Ok(filled) => break filled,
-            // The table's first rows settled it, and are unlike
-            // the rest. Once: own values are not rounded.
-            Err(own) => {
-                debug1!(
-                    "pg_cubelet: E3M4 rounds the k-means sample \
-                     away: it is read again"
-                );
-                later = LaterBatches::new(dim_n, ctx.memory.spill());
-                sampler = *own;
-            }
-        }
+    let empty = if fit.rounds() && !test_own_sample() {
+        Sample::about(counted.center.clone(), 0)
+    } else {
+        Sample::zeroed(fit.native(), dim_n, 0)
     };
+    let mut sampler = Sampler::new(places, query_rows, fit, empty);
+    let mut later = LaterBatches::new(dim_n, ctx.memory.spill());
+    let mut spill =
+        |place: usize, one: &Sample| later.put(place, one);
+    fill_sampler(
+        ctx,
+        counted,
+        held,
+        &mut sampler,
+        &mut spill,
+        phases,
+    );
+    let (mut sample, found) = sampler.finish();
     later.finish();
     let held_as = sample.held();
     if fit.rounds() {
