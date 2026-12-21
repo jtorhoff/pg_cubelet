@@ -46,19 +46,19 @@
 //!
 //! `auto` serves `off`'s first batch (calibrated lists, early stop)
 //! and keeps the query, the pushed key and the candidates it fetched.
-//! If the executor asks for more, [`restart_relaxed`] starts a
+//! If the executor asks for more, its [`ivf::Restart`] starts a
 //! `relaxed_order` scan from the nearest lists, leaving out those
 //! candidates. The batch kept only its best `pool`, so the lists are
 //! probed again. A batch that probed and fetched everything starts
 //! none.
 //!
-//! `relaxed_order`/`strict_order`: [`IvfCont`] keeps the ranked lists
-//! and the estimate-ranked candidates of the lists probed so far.
-//! Each drained batch rescores the next pool-sized slice (deepen: a
-//! residual runs after the pool cut, so its rows can sit below it),
-//! and only when none are left probes the next `nprobe` lists (widen;
-//! lists are disjoint). The first batch is `off`'s over the same
-//! lists.
+//! `relaxed_order`/`strict_order`: [`ivf::IvfCont`] keeps the ranked
+//! lists and the estimate-ranked candidates of the lists probed so
+//! far. Each drained batch rescores the next pool-sized slice
+//! (deepen: a residual runs after the pool cut, so its rows can sit
+//! below it), and only when none are left probes the next `nprobe`
+//! lists (widen; lists are disjoint). The first batch is `off`'s over
+//! the same lists.
 //!
 //! Order holds per batch only (`relaxed_order`); `strict_order` drops
 //! rows closer than the last one returned (an exact version needs
@@ -107,7 +107,6 @@ pub(crate) use self::directory::test_corrupt_directory_n_entries;
 use pgrx::prelude::*;
 
 use crate::engine::{
-    blockscan::Candidate,
     buffer::Index,
     cpu_paths,
     filter::{FilterKind, kind_for_subtype},
@@ -116,11 +115,10 @@ use crate::engine::{
 };
 
 use self::exact::{exact_scan_all, mode_l_scan};
-use self::filter::{FilterState, Predicate, extract_filter};
-use self::ivf::{IvfCont, ivf_first_batch, restart_relaxed};
+use self::filter::{FilterState, extract_filter};
+use self::ivf::{More, ivf_first_batch};
 use self::last_scan::{
-    ScanPath, record_scan_batch, record_scan_capped,
-    record_scan_mode, reset_scan_stats,
+    ScanPath, record_scan_batch, record_scan_mode, reset_scan_stats,
 };
 use self::plan::ScanMode;
 
@@ -145,23 +143,10 @@ pub(crate) struct ScanState {
     cursor: usize,
     /// True exactly for text-hash filters.
     recheck: bool,
-    /// An iterative mode-H scan's continuation; `None` under `off`,
-    /// on the complete paths and once over. Boxed: it dwarfs the
-    /// rest.
-    cont: Option<Box<IvfCont>>,
-    /// `auto`: what going on as `relaxed_order` needs; `None`
-    /// otherwise and once started.
-    restart: Option<Box<Restart>>,
-}
-
-/// What an `auto` scan keeps after its first batch: the query and
-/// pushed key to restart from, and the candidates the batch fetched,
-/// found or not (the restart leaves them out; they count against
-/// `cubelet.max_scan_tuples`).
-struct Restart {
-    query: Vec<f32>,
-    pred: Option<Predicate>,
-    fetched: Vec<Candidate>,
+    /// An iterative mode-H scan's continuation, or what `auto`
+    /// needs to go on as `relaxed_order`; `None` under `off`, on the
+    /// complete paths and once over.
+    more: Option<More>,
 }
 
 impl ScanState {
@@ -170,8 +155,7 @@ impl ScanState {
             results: None,
             cursor: 0,
             recheck: false,
-            cont: None,
-            restart: None,
+            more: None,
         }
     }
 
@@ -313,8 +297,7 @@ pub(crate) fn amgettuple(
     state: &mut ScanState,
 ) -> Option<pg_sys::ItemPointerData> {
     if state.results.is_none() {
-        state.cont = None;
-        state.restart = None;
+        state.more = None;
         reset_scan_stats();
         let results = match scan.query() {
             // A NULL query vector matches nothing.
@@ -364,9 +347,11 @@ pub(crate) fn amgettuple(
                     }
                     (FilterState::None, false) => {
                         record_scan_mode(ScanPath::H);
-                        ivf_first_batch(
-                            state, index, heap, &meta, query, None,
-                        )
+                        let (rows, more) = ivf_first_batch(
+                            index, heap, &meta, query, None,
+                        );
+                        state.more = more;
+                        rows
                     }
                     (FilterState::MatchNothing, false) => {
                         // Nothing can match; recorded as L, the exact
@@ -393,10 +378,11 @@ pub(crate) fn amgettuple(
                             ScanMode::H => {
                                 record_scan_mode(ScanPath::H);
                                 let pred = Some(*pred);
-                                ivf_first_batch(
-                                    state, index, heap, &meta, query,
-                                    pred,
-                                )
+                                let (rows, more) = ivf_first_batch(
+                                    index, heap, &meta, query, pred,
+                                );
+                                state.more = more;
+                                rows
                             }
                         }
                     }
@@ -431,48 +417,9 @@ fn next_iterative_batch(
     scan: &Scan<'_>,
     state: &mut ScanState,
 ) -> Option<Vec<(pg_sys::ItemPointerData, f32)>> {
-    // `auto`: the executor drained the first batch (`off`'s) and
-    // wants more.
-    if state.cont.is_none()
-        && let Some(restart) = state.restart.take()
-    {
-        state.cont =
-            Some(Box::new(restart_relaxed(scan.index, *restart)));
-    }
-    let cont = state.cont.as_mut()?;
-    if cont.exhausted() {
-        state.cont = None;
-
-        return None;
-    }
-    let left = cont.cands.len() - cont.rescored_upto;
-    if cont.rescored >= cont.cap {
-        record_scan_capped();
-        pgrx::debug1!(
-            "pg_cubelet: iterative scan stopped by \
-             cubelet.max_scan_tuples ({}): {} rows rescored, {left} \
-             candidates and {} of {} lists unprobed",
-            cont.cap,
-            cont.rescored,
-            cont.heads.len() - cont.next,
-            cont.heads.len()
-        );
-        state.cont = None;
-
-        return None;
-    }
-    check_for_interrupts();
-    let step = cont.nprobe.max(1);
-    let mut batch = cont.next_batch(scan.index, scan.heap, step);
-    cont.settle(&mut batch);
-    pgrx::debug1!(
-        "pg_cubelet: iterative scan batch: {} rows, {} rescored so \
-         far, {left} candidates were left, {} of {} lists probed",
-        batch.len(),
-        cont.rescored,
-        cont.next,
-        cont.heads.len()
-    );
+    let (batch, more) =
+        state.more.take()?.next(scan.index, scan.heap)?;
+    state.more = Some(more);
 
     Some(batch)
 }
