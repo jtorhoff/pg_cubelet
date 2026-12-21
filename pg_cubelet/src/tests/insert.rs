@@ -259,18 +259,11 @@ fn am_insert_flat_mode_and_reindex_transition() {
     assert_eq!(last_scan_mode(), "h");
 }
 
-/// Chain extension: inserts past a list page's capacity must
-/// extend the chain (the two-page GenericXLog record) and
-/// stay fully scannable. `n_lists = 1` and d = 8 (one 256-bit
-/// code, the narrowest) pin capacity analytically: one list
-/// page holds 150 records on 8KB pages (blocks of 32 records:
-/// 40 + 5 x 1,024 + 150 x 20 <= 8,168), so 100 build rows + 700
-/// inserts (800 records, six pages) guarantees five extensions.
 /// The insert that warns a flat index outgrew `small_n_threshold`
-/// returns its rows, for `aminsert` to ask the worker's round; no
-/// other insert does.
+/// hands its rows to the callback, for `aminsert` to ask the
+/// worker's round; no other insert does.
 #[pg_test]
-fn the_insert_that_outgrows_a_flat_index_returns_its_rows() {
+fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
     install_am_opclasses();
     let table = "am_insert_outgrows";
     let dim = 4;
@@ -297,19 +290,16 @@ fn the_insert_that_outgrows_a_flat_index_returns_its_rows() {
     let rel = rel_open.index();
     let meta = crate::engine::metapage::read(rel);
     assert!(meta.is_flat, "50 rows under a threshold of 100");
-    let outgrown: Vec<(usize, crate::engine::metapage::FlatRows)> =
-        (50..200)
-            .filter_map(|i| {
-                let vector = vectors[i].clone();
-                crate::engine::insert::insert_row(
-                    rel,
-                    || (vector, None),
-                    (0, i as u16 + 1),
-                    &meta,
-                )
-                .map(|rows| (i, rows))
-            })
-            .collect();
+    let mut outgrown = Vec::new();
+    for (i, vector) in vectors.iter().enumerate().skip(50) {
+        crate::engine::insert::insert_row(
+            rel,
+            || (vector.clone(), None),
+            (0, i as u16 + 1),
+            &meta,
+            |rows| outgrown.push((i, rows)),
+        );
+    }
     drop(rel_open);
     assert_eq!(
         outgrown,
@@ -325,6 +315,13 @@ fn the_insert_that_outgrows_a_flat_index_returns_its_rows() {
     );
 }
 
+/// Chain extension: inserts past a list page's capacity must
+/// extend the chain (the two-page GenericXLog record) and
+/// stay fully scannable. `n_lists = 1` and d = 8 (one 256-bit
+/// code, the narrowest) pin capacity analytically: one list
+/// page holds 150 records on 8KB pages (blocks of 32 records:
+/// 40 + 5 x 1,024 + 150 x 20 <= 8,168), so 100 build rows + 700
+/// inserts (800 records, six pages) guarantees five extensions.
 #[pg_test]
 fn am_insert_chain_extension_stays_exact() {
     install_am_opclasses();

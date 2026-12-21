@@ -25,7 +25,7 @@
 //! Each page is its own GenericXLog record.
 //!
 //! The build holds at most `cubelet.build_work_mem`
-//! ([`build_memory`]), unless k-means' least batch takes more
+//! ([`Budget`]), unless k-means' least batch takes more
 //! ([`kmeans::MIN_ROWS_PER_LIST`]; beside it the sample's draw
 //! and sort, [`Budget::batch`]), and streams the rest through
 //! external sorts: the k-means sample past its first batch
@@ -48,6 +48,7 @@
 //!
 //! [`metapage::write`]: super::metapage::write
 //! [`kmeans::MIN_ROWS_PER_LIST`]: super::kmeans::MIN_ROWS_PER_LIST
+//! [`Budget`]: memory::Budget
 //! [`Budget::batch`]: memory::Budget::batch
 //! [`SampleRows`]: super::sorter::SampleRows
 

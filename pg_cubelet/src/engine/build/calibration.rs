@@ -184,10 +184,10 @@ impl<'a> Calibration<'a> {
     }
 }
 
-/// Calibrates a planned calibration whose index is still clustered
-/// and whose sample kept [`calibrate::MIN_SAMPLES`] queries. Else
-/// says why a clustered index of enough rows goes uncalibrated, if
-/// it does.
+/// Runs calibration if the plan calls for it, the index is still
+/// clustered and the sample kept [`calibrate::MIN_SAMPLES`]
+/// queries; else skips it, saying why where that needs saying
+/// ([`fallback`]).
 pub(super) fn decide_calibration<'a>(
     ctx: &BuildCtx,
     counted: &Counted,

@@ -173,14 +173,13 @@ enum Chosen {
 
 impl CpuPaths {
     fn read() -> Self {
-        use crate::engine::cpu_paths::{Check, PATHS};
+        use crate::engine::cpu_paths::PATHS;
         let paths = PATHS
             .iter()
             .map(|path| CpuPath {
                 what: path.what,
                 runs: Runs::of(path.built, (path.runs)()),
-                rejected: (path.rejected)(Check::Run)
-                    .expect("a check doctor runs answers"),
+                rejected: (path.rejected)(),
                 lacks: lacks((path.needs)()),
             })
             .collect();
@@ -1091,6 +1090,14 @@ mod tests {
         "f16 conversion",
         "E3M4 conversion",
     ];
+
+    /// Doctor's rows are `cpu_paths::PATHS`, in the order these
+    /// tests name them.
+    #[test]
+    fn the_paths_are_the_five_doctor_names() {
+        let whats = crate::engine::cpu_paths::PATHS.map(|p| p.what);
+        assert_eq!(whats, WHATS);
+    }
 
     /// x86_64 paths: `Some` runs that SIMD path, `None` falls back
     /// to the scalar code (lacking nothing unless the case says).

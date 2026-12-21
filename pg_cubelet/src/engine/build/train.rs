@@ -279,7 +279,9 @@ impl LaterBatches {
 }
 
 /// The rows of a batch of the k-means sample of `full` rows that
-/// the build's memory holds ([`batch_memory`]).
+/// the build's memory holds ([`Budget::batch`]).
+///
+/// [`Budget::batch`]: super::memory::Budget::batch
 fn batch_fit(
     ctx: &BuildCtx,
     seen: usize,
