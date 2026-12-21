@@ -193,8 +193,6 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
                 generation: 0,
                 next_chain_id: 1,
                 built_lists: 0,
-                recycle_xid: 0,
-                split_interrupted: false,
                 ..meta
             },
         );
@@ -341,10 +339,8 @@ pub(crate) unsafe fn guarded_callback(
 }
 
 /// List splits and the reuse of retired pages
-/// (`engine::split::maintain`), but under `ANALYZE` alone. The rows
-/// a split reads are any version of them (`SnapshotAny`): a split
-/// re-encodes every record it keeps. NULL `stats` (no bulk-delete
-/// ran) keeps the index's statistics.
+/// (`engine::split::maintain`); nothing under `ANALYZE` alone. NULL
+/// `stats` (no bulk-delete ran) keeps the index's statistics.
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(
     info: *mut pg_sys::IndexVacuumInfo,
@@ -364,23 +360,62 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
             index.oid(),
             &raw mut pg_sys::SnapshotAnyData,
         );
-        let done = crate::engine::split::maintain(index, heap);
-        if done != Default::default() {
-            let line = format!(
-                "pg_cubelet: index \"{}\": {} lists split, {} rows \
-                 moved, {} pages freed",
+        // An error stops the maintenance, not the VACUUM, which must
+        // go on to advance `relfrozenxid`: a WARNING, and the next
+        // VACUUM repairs what it left (`engine::split`). A cancel
+        // or a termination still ends the VACUUM.
+        let done = crate::guard::isolated_unless(
+            std::panic::AssertUnwindSafe(|| {
+                crate::engine::split::maintain(index, heap)
+            }),
+            |caught| caught.ends_the_call(),
+        );
+        let verbose = (*info).message_level >= pg_sys::INFO as i32;
+        match done {
+            Ok(done) => report_maintenance(index, &done, verbose),
+            Err(caught) => warning!(
+                "pg_cubelet: index \"{}\": list maintenance stopped: \
+                 {}; the next VACUUM repairs what it left",
                 index.name(),
-                done.splits,
-                done.moved,
-                done.freed
-            );
-            if (*info).message_level >= pg_sys::INFO as i32 {
-                info!("{line}");
-            } else {
-                debug1!("{line}");
-            }
+                caught.message
+            ),
         }
         stats
+    }
+}
+
+/// The log line of a cleanup that did something: INFO under `VACUUM
+/// (VERBOSE)`, else LOG, so the server log shows autovacuum's.
+fn report_maintenance(
+    index: Index,
+    done: &crate::engine::split::Outcome,
+    verbose: bool,
+) {
+    if *done == Default::default() {
+        return;
+    }
+    let line = format!(
+        "pg_cubelet: index \"{}\": {} lists split ({} left unsplit, \
+         {} at the list ceiling), {} rows moved, {} dead rows \
+         dropped, {} second copies dropped, {} pages freed{}",
+        index.name(),
+        done.splits,
+        done.unsplit,
+        done.full,
+        done.moved,
+        done.dead,
+        done.deduped,
+        done.freed,
+        if done.repaired {
+            "; an interrupted split stamped for repair"
+        } else {
+            ""
+        }
+    );
+    if verbose {
+        info!("{line}");
+    } else {
+        log!("{line}");
     }
 }
 

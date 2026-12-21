@@ -4,8 +4,8 @@
 /// The payload's layout tag, its first word.
 pub(super) const META_TAG: u32 = 5;
 /// Offset of the `format_version` word in the metapage payload: the
-/// last of its 112 bytes.
-pub(crate) const FORMAT_OFFSET: usize = 108;
+/// last of its 120 bytes.
+pub(crate) const FORMAT_OFFSET: usize = 116;
 
 /// The on-disk payload, `repr(C)` for a stable byte layout. An
 /// unfiltered index stores [`FilterKind::None`](
@@ -81,6 +81,12 @@ pub(super) struct MetaPageRaw {
     pub(super) recycle_xid: u64,
     /// Bit 0: a split began and has not finished.
     pub(super) split_state: u32,
+    /// 1 when a row may be in two lists, 0 when none is: VACUUM
+    /// drops the second copies once the stamp is past every snapshot
+    /// (`engine::split`).
+    pub(super) pending_copies: u32,
+    /// Padding: written as zero.
+    pub(super) _pad1: u32,
     /// The index format (parent module docs). Last, so the struct
     /// has no tail padding.
     pub(super) format_version: u32,
@@ -183,6 +189,8 @@ payload_codec!(MetaPageRaw {
     built_lists,
     recycle_xid,
     split_state,
+    pending_copies,
+    _pad1,
     format_version,
 });
 
@@ -236,7 +244,9 @@ mod tests {
             built_lists: 24,
             recycle_xid: 0x1112_1314_1516_1718,
             split_state: 25,
-            format_version: 26,
+            pending_copies: 26,
+            _pad1: 27,
+            format_version: 28,
         };
         let bytes = raw.encode();
         let word = |at: usize| word_at(&bytes, at);
@@ -258,7 +268,10 @@ mod tests {
             u64::from_ne_bytes(bytes[96..104].try_into().unwrap()),
             0x1112_1314_1516_1718
         );
-        assert_eq!((word(104), word(108)), (25, 26));
+        assert_eq!(
+            [word(104), word(108), word(112), word(116)],
+            [25, 26, 27, 28]
+        );
         assert_eq!(MetaPageRaw::decode(&bytes), raw);
     }
 }

@@ -1660,7 +1660,7 @@ fn rq_block_geometry(
 /// records, byte-interleaved), rnorm f32, dot f32, rc f32, pb u16,
 /// tids (block u32 + offset u16), [fvals i64, fnulls u8], each with
 /// room for a full page, `n` live. Directory: `(next, n)` then per
-/// entry `dim` f32, `list_head u32`, `list_count u32`.
+/// entry `dim` f32, `list_head u32`, `chain_id u32`.
 fn rq_decode(
     index: &str,
     filtered: bool,

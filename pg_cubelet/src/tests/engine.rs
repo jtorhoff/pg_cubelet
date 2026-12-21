@@ -1086,7 +1086,7 @@ fn am_dim_cap_rejected_even_for_a_flat_size_table() {
 /// A column at exactly `max_centroid_dimension()` builds clustered
 /// and scans; one past it is rejected naming the cap. Pins the cap on
 /// 8KB pages (2038 = (8192 - 24 page header - 8 dir header - 8
-/// list_head/list_count) / 4) so a layout change can't move it
+/// list_head/chain_id) / 4) so a layout change can't move it
 /// silently.
 #[pg_test]
 fn am_dim_cap_exact_boundary() {

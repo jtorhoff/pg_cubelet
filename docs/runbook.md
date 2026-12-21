@@ -137,7 +137,7 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 row to the nearest existing centroid. **VACUUM splits a list that has grown** past 1.5 times the size a fresh
 build of the current rows would give it: 2-means on that list's rows, and rows of its 4 nearest lists that
 are closer to a new centroid move there. Autovacuum's insert threshold sets the pace; a manual `VACUUM`
-splits at once (`VACUUM (VERBOSE)` reports the splits). The default probe count grows with the square root
+splits at once (`VACUUM (VERBOSE)` reports the splits at INFO, other VACUUMs in the server log). The default probe count grows with the square root
 of the list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw,
 the split index scanned within -4..+6% of a fresh build at the same recall, the unsplit one +19..+50%. A
 REINDEX still recalibrates; `cubelet.schedule_maintenance` schedules one at `drift_threshold` inserts
@@ -276,12 +276,10 @@ scheduling and the attempt). A split shows up as a repeated `must be owner of in
 `ALTER TABLE ... OWNER TO <role>` (which reassigns the table's indexes with it), then re-run
 `schedule_maintenance` to unpark.
 
-**What this does NOT do.** No incremental per-list re-cluster/split-merge: a scheduled REINDEX always rebuilds the
-whole index from the live heap, never patches individual IVF lists in place. No adaptive/
-self-tuning threshold — `drift_threshold` is whatever you set it to, forever, until you
-reschedule. Background re-cluster below the full-rebuild threshold stays evidence-gated: the churn
-benchmark found zero recall drift over several cycles, so nothing here tries to recluster
-preemptively — REINDEX past the threshold is the only rebuild path.
+**What this does NOT do.** No merge of shrunken lists: VACUUM's list splits (above) are the only in-place
+re-cluster, and they do not recalibrate. A scheduled REINDEX rebuilds the whole index from the live heap. No
+adaptive threshold: `drift_threshold` is whatever you set it to until you reschedule, and nothing reclusters
+below it but those splits.
 
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `cubelet.build_work_mem`
 (256 MB unless set, at least 64 MB; [reference](reference.md)): it encodes the rows into
@@ -335,7 +333,7 @@ A changed function signature or default lives in the catalog, so it takes effect
 
 **A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
 
-**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and `VACUUM` (autovacuum too) fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 3): REINDEX it` (SQLSTATE 55000), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
+**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and `VACUUM` (autovacuum too) fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 

@@ -4,7 +4,8 @@
 //! and counts its hops ([`metapage::max_chain_hops`]), so a corrupt,
 //! cyclic `next_block` raises instead of spinning.
 //!
-//! The read-only walks are here whole. VACUUM's sweep and an insert's
+//! The read-only walks are here whole; a list's checks its chain id
+//! on every page. VACUUM's sweep and an insert's
 //! tail append rewrite the page they hold, so they read it
 //! themselves and take only the [`Hops`] guard.
 
@@ -17,18 +18,24 @@ use pgrx::pg_sys;
 use super::{
     buffer::{Index, Lock, corrupt},
     metapage::{self, INVALID_BLOCK, MetaPage},
-    pages::{DirPage, Geometry, ListPage},
+    pages::{self, DirPage, Geometry, ListPage},
 };
+
+/// A list's chain as a directory entry names it: the first block,
+/// the id its pages carry, and the metapage generation of the
+/// directory it was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainRef {
+    pub(crate) head: pg_sys::BlockNumber,
+    pub(crate) id: u32,
+    pub(crate) generation: u32,
+}
 
 /// Which chain a walk follows, as its errors name it.
 #[derive(Clone, Copy)]
 pub(crate) enum Chain {
-    /// A list's pages, for a walk that does not know the list's
-    /// number.
+    /// A list's pages.
     List,
-    /// The pages of list number `.0`, for one that does
-    /// (`_debug_list_pages`).
-    NumberedList(usize),
     /// The centroid directory's pages.
     Directory,
 }
@@ -40,7 +47,6 @@ impl fmt::Display for Chain {
     ) -> fmt::Result {
         match self {
             Chain::List => f.write_str("list page"),
-            Chain::NumberedList(list) => write!(f, "list {list}"),
             Chain::Directory => f.write_str("centroid directory"),
         }
     }
@@ -98,21 +104,38 @@ impl<'rel> Walker<'rel> {
         }
     }
 
-    /// Visits each page of the list chain from `head` in order,
-    /// share-locked and parsed with `geometry`
-    /// ([`geometry`](Self::geometry)).
-    pub(crate) fn list_pages(
+    /// Visits each page of the chain a directory entry names, in
+    /// order, share-locked and parsed with `geometry`
+    /// ([`geometry`](Self::geometry)). Every page must carry the
+    /// chain's id, checked before the page is parsed
+    /// (`pages::chain_id_of`). A reader whose directory is older than
+    /// a split's reuse of its pages (`engine::split`) finds another
+    /// id. On a primary the reuse waits for every snapshot that could
+    /// hold that directory, so there it is corruption; on a standby
+    /// nothing makes the replay wait, and where the generation has
+    /// moved since it cancels the query as a recovery conflict would.
+    pub(crate) fn chain_pages(
         &self,
-        head: pg_sys::BlockNumber,
+        chain: ChainRef,
         geometry: &Geometry,
-        chain: Chain,
         mut visit: impl FnMut(pg_sys::BlockNumber, &ListPage<'_>),
     ) {
-        let mut hops = self.hops(chain);
-        let mut block = head;
+        let mut hops = self.hops(Chain::List);
+        let mut block = chain.head;
         while block != INVALID_BLOCK {
             hops.step();
             let page = self.index.read(block, Lock::Share);
+            let found = pages::chain_id_of(page.contents());
+            if found != Some(chain.id) {
+                drop(page);
+                retired_chain(
+                    self.index,
+                    block,
+                    chain.id,
+                    found.unwrap_or(pages::NO_CHAIN),
+                    chain.generation,
+                )
+            }
             let list_page =
                 match ListPage::parse_with(page.contents(), geometry)
                 {
@@ -129,38 +152,6 @@ impl<'rel> Walker<'rel> {
             visit(block, &list_page);
             block = list_page.next_block;
         }
-    }
-
-    /// [`list_pages`](Self::list_pages) of the chain a directory
-    /// entry names: every page must carry `chain_id`. A reader whose
-    /// directory is older than a split's reuse of its pages
-    /// (`engine::split`) finds another id. On a primary the reuse
-    /// waits for every snapshot that could hold that directory, so
-    /// there it is corruption; on a standby nothing makes the replay
-    /// wait, so it cancels the query as a recovery conflict would.
-    pub(crate) fn chain_pages(
-        &self,
-        head: pg_sys::BlockNumber,
-        chain_id: u32,
-        geometry: &Geometry,
-        mut visit: impl FnMut(pg_sys::BlockNumber, &ListPage<'_>),
-    ) {
-        self.list_pages(
-            head,
-            geometry,
-            Chain::List,
-            |block, page| {
-                if page.chain_id != chain_id {
-                    retired_chain(
-                        self.index,
-                        block,
-                        chain_id,
-                        page.chain_id,
-                    )
-                }
-                visit(block, page)
-            },
-        );
     }
 
     /// Visits the centroid directory's pages in order, share-locked.
@@ -245,8 +236,11 @@ fn retired_chain(
     block: pg_sys::BlockNumber,
     want: u32,
     found: u32,
+    generation: u32,
 ) -> ! {
-    if crate::pg::recovery_in_progress() {
+    let moved =
+        || metapage::read_generation_fresh(index) != Some(generation);
+    if crate::pg::recovery_in_progress() && moved() {
         crate::errors::SqlError::new(
             pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
             format!(

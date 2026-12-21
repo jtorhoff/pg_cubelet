@@ -896,7 +896,7 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
         "#,
         &[format!("{table}_idx").into()],
     );
-    assert_sql_error(&dump, "XX002", &["list 0 chain exceeds"]);
+    assert_sql_error(&dump, "XX002", &["list page chain exceeds"]);
 }
 
 /// A directory whose pages claim more entries than the metapage's

@@ -387,8 +387,6 @@ pub(super) fn meta(dim: u32) -> MetaPage {
         generation: 3,
         next_chain_id: 11,
         built_lists: 10,
-        recycle_xid: 0,
-        split_interrupted: false,
     }
 }
 
@@ -750,4 +748,20 @@ fn only_a_readable_flat_index_reads_its_rows() {
     let mut unknown = payload_of(&flat);
     unknown[..4].copy_from_slice(&99u32.to_ne_bytes());
     assert_eq!(flat_rows_in(&unknown), None);
+}
+
+/// The calibrated probe count grows with the square root of the
+/// lists past the build's, never past the lists.
+#[test]
+fn the_probe_count_scales_with_the_root_of_the_list_growth() {
+    // No base, or no growth: as calibrated.
+    assert_eq!(scaled_nprobe(10, 0, 400), 10);
+    assert_eq!(scaled_nprobe(10, 100, 100), 10);
+    assert_eq!(scaled_nprobe(10, 100, 50), 10);
+    // 4x the lists: 2x the probes; 2x: ceil(10 * 1.414...).
+    assert_eq!(scaled_nprobe(10, 100, 400), 20);
+    assert_eq!(scaled_nprobe(10, 100, 200), 15);
+    // Every list probed stays every list, near enough: within one.
+    assert_eq!(scaled_nprobe(100, 100, 101), 101);
+    assert_eq!(scaled_nprobe(100, 100, 102), 101);
 }

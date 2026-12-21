@@ -107,14 +107,11 @@ fn matching_tids(
 ) -> Vec<(u32, u16)> {
     let mut matches = Vec::new();
     for entry in 0..directory.n_entries() {
-        let head = directory.list_head(entry);
-        if head == INVALID_BLOCK {
+        if directory.list_head(entry) == INVALID_BLOCK {
             continue;
         }
-        let chain_id = directory.chain_id(entry);
         walker.chain_pages(
-            head,
-            chain_id,
+            directory.chain(entry),
             geometry,
             |_, list_page| {
                 for i in 0..list_page.n {

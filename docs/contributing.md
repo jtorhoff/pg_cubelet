@@ -73,10 +73,10 @@ has to follow the restart immediately. Within a cycle:
   Any format or page layout a build does not read (a newer one after a downgrade, an older one only a
   development build wrote) raises 55000 `REINDEX it` (`metapage::read`) rather than misread it; nothing answers
   for it in a degraded mode, and there is no rebuild helper. While a format is unreleased, a change to its list
-  pages bumps `LAYOUT_VERSION` instead, the second byte of the same word (pg_cubelet 0.1.0 writes layout 3), and no
+  pages bumps `LAYOUT_VERSION` instead, the second byte of the same word (pg_cubelet 0.1.0 writes layout 4), and no
   format number is spent: no release wrote the older layout, so a build refuses it like any format it does not
   read. Once a format ships, a layout change takes a new format, with its own `metapage::Format` variant.
-  The metapage struct itself carries a layout tag (`META_TAG`, 4): a change to the metapage's own fields that
+  The metapage struct itself carries a layout tag (`META_TAG`, 5): a change to the metapage's own fields that
   a reader could misread takes a new tag, which keeps reading the released ones.
 - A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is
   idempotent and adds missing opclasses, with the new library: the update runs after the restart). Existing

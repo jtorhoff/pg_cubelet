@@ -1,31 +1,118 @@
 // List splits in VACUUM's cleanup (`engine::split`).
 
-/// `table(id, embedding VECTOR(dim))` with an index of `built` rows
-/// of `vectors`, then the rest inserted: the lists the build sized
-/// for `built` rows hold them all.
-fn split_fixture(
-    table: &str,
-    vectors: &[Vec<f32>],
+/// A split fixture: `table(id, embedding VECTOR(dim)[, tenant
+/// BIGINT])` indexed with `opclass` once `built` rows of `vectors`
+/// are in, then the rest inserted, so the lists the build sized for
+/// `built` rows hold them all. `tenant` gives row `i`'s filter value.
+struct SplitCase<'a> {
+    table: &'a str,
+    opclass: &'a str,
     built: usize,
-) -> pg_sys::Oid {
-    Spi::run(&format_sql(
-        "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
-         VECTOR(%L))",
-        &[&table, &vectors[0].len()],
-    ))
-    .expect("create table");
-    insert_more_vectors(table, vectors, 0, built);
-    Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops) WITH (small_n_threshold = 100, seed = 7)",
-        &[&format!("{table}_idx"), &table],
-    ))
-    .expect("create index");
-    insert_more_vectors(table, vectors, built, vectors.len());
+    tenant: Option<fn(usize) -> Option<i64>>,
+    options: &'a str,
+}
 
+impl SplitCase<'_> {
+    fn new(table: &str) -> SplitCase<'_> {
+        SplitCase {
+            table,
+            opclass: "vector_l2_ops",
+            built: 500,
+            tenant: None,
+            options: "small_n_threshold = 100, seed = 7",
+        }
+    }
+
+    fn index(&self) -> String {
+        format!("{}_idx", self.table)
+    }
+
+    /// Creates, loads and indexes the table; returns the index oid.
+    fn build(
+        &self,
+        vectors: &[Vec<f32>],
+    ) -> pg_sys::Oid {
+        let column = if self.tenant.is_some() {
+            ", tenant BIGINT"
+        } else {
+            ""
+        };
+        // `column` is one of two literals.
+        Spi::run(&format_sql(
+            "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
+             VECTOR(%L)%s)",
+            &[&self.table, &vectors[0].len(), &column],
+        ))
+        .expect("create table");
+        self.insert(vectors, 0, self.built);
+        let key = if self.tenant.is_some() {
+            ", tenant"
+        } else {
+            ""
+        };
+        // `self.opclass` and `key` are literals; the options too.
+        Spi::run(&format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (embedding %s%s) \
+             WITH (%s)",
+            &[
+                &self.index(),
+                &self.table,
+                &self.opclass,
+                &key,
+                &self.options,
+            ],
+        ))
+        .expect("create index");
+        self.insert(vectors, self.built, vectors.len());
+
+        split_oid(&self.index())
+    }
+
+    /// Rows `from..to` of `vectors`, ids from `from + 1`.
+    fn insert(
+        &self,
+        vectors: &[Vec<f32>],
+        from: usize,
+        to: usize,
+    ) {
+        let Some(tenant) = self.tenant else {
+            insert_more_vectors(self.table, vectors, from, to);
+
+            return;
+        };
+        let ids: Vec<i64> = (from as i64 + 1..=to as i64).collect();
+        let literals: Vec<String> = vectors[from..to]
+            .iter()
+            .map(|v| vector_literal(v))
+            .collect();
+        let tenants: Vec<Option<i64>> =
+            (from..to).map(tenant).collect();
+        Spi::run_with_args(
+            &format_sql(
+                r#"
+                    INSERT INTO %I (id, embedding, tenant)
+                    SELECT
+                        u.id,
+                        u.v::VECTOR,
+                        u.t
+                    FROM UNNEST(
+                        $1::BIGINT[],
+                        $2::TEXT[],
+                        $3::BIGINT[]
+                    ) AS u(id, v, t)
+                "#,
+                &[&self.table],
+            ),
+            &[ids.into(), literals.into(), tenants.into()],
+        )
+        .expect("insert rows with tenants");
+    }
+}
+
+fn split_oid(index: &str) -> pg_sys::Oid {
     Spi::get_one_with_args::<pg_sys::Oid>(
         "SELECT $1::REGCLASS::OID",
-        &[format!("{table}_idx").into()],
+        &[index.into()],
     )
     .expect("index oid query")
     .expect("index oid")
@@ -42,16 +129,78 @@ fn split_listed_tids(oid: pg_sys::Oid) -> Vec<String> {
         .collect()
 }
 
-/// The share of `queries`' exact ten nearest the index returns.
+/// The split state, read past the cache.
+fn split_state(
+    oid: pg_sys::Oid
+) -> crate::engine::metapage::SplitState {
+    let open = open_index_oid(oid);
+
+    crate::engine::metapage::read_split_state(open.index())
+}
+
+/// Through the index, or (`exact`) a seqscan.
+fn split_path(exact: bool) {
+    let (seqscan, am) = if exact {
+        ("on", "off")
+    } else {
+        ("off", "on")
+    };
+    Spi::run(&format_sql(
+        "SET enable_seqscan = %L; SET cubelet.am_enabled = %L",
+        &[&seqscan, &am],
+    ))
+    .expect("choose the path");
+}
+
+/// The ids of `table`'s `k` nearest rows to `query` by `op`, through
+/// the index or (`exact`) a seqscan.
+fn split_nearest(
+    table: &str,
+    op: &str,
+    query: &[f32],
+    k: usize,
+    exact: bool,
+) -> Vec<i64> {
+    split_path(exact);
+    // `op` is one of the opclasses' operators, a literal.
+    let sql = format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY embedding %s $1::VECTOR
+            LIMIT $2
+        "#,
+        &[&table, &op],
+    );
+    let ids = Spi::connect(|client| {
+        client
+            .select(
+                &sql,
+                None,
+                &[vector_literal(query).into(), (k as i64).into()],
+            )
+            .expect("nearest query")
+            .map(|row| row.get::<i64>(1).unwrap().unwrap())
+            .collect()
+    });
+    split_path(false);
+    Spi::run("SET enable_seqscan = on").expect("restore seqscan");
+
+    ids
+}
+
+/// The share of `queries`' exact ten nearest by `op` the index
+/// returns.
 fn split_recall(
     table: &str,
+    op: &str,
     vectors: &[Vec<f32>],
     queries: impl Iterator<Item = usize>,
 ) -> f64 {
     let (mut hit, mut all) = (0, 0);
     for q in queries {
-        let exact = nearest_ids(table, &vectors[q], 10, true);
-        let found = nearest_ids(table, &vectors[q], 10, false);
+        let exact = split_nearest(table, op, &vectors[q], 10, true);
+        let found = split_nearest(table, op, &vectors[q], 10, false);
         hit += exact.iter().filter(|id| found.contains(id)).count();
         all += exact.len();
     }
@@ -59,33 +208,33 @@ fn split_recall(
     hit as f64 / all as f64
 }
 
-#[pg_test]
-fn vacuum_splits_grown_lists_and_keeps_every_row_once() {
-    install_am_opclasses();
-    let table = "split_grown";
-    let vectors = deterministic_clustered_vectors(3, 4_000, 8, 40);
-    let oid = split_fixture(table, &vectors, 500);
-    let before = index_meta(&format!("{table}_idx"));
+/// Splits, then checks every row is listed (twice at most until the
+/// copies go), every list within the bound, recall, and that a
+/// cleanup past the stamp leaves each row once. Returns the split's
+/// outcome.
+fn split_and_check(
+    case: &SplitCase<'_>,
+    op: &str,
+    vectors: &[Vec<f32>],
+) -> crate::engine::split::Outcome {
+    let oid = case.build(vectors);
+    let before = index_meta(&case.index());
 
     let done = crate::am::test_vacuum_cleanup(oid, false);
 
-    let after = index_meta(&format!("{table}_idx"));
+    let after = index_meta(&case.index());
     assert!(done.splits > 0, "{done:?}");
-    assert_eq!(
-        after.n_lists,
-        before.n_lists + done.splits,
-        "a split adds one list"
-    );
+    assert_eq!(after.n_lists, before.n_lists + done.splits);
     assert_eq!(after.built_lists, before.n_lists);
     assert_ne!(after.generation, before.generation);
-    assert!(!after.split_interrupted);
-    assert_ne!(after.recycle_xid, 0, "the retired chains wait");
+    let state = split_state(oid);
+    assert!(!state.interrupted);
+    assert!(state.recycle.is_some(), "the retired chains wait");
+    assert!(state.copies, "copies may wait");
     let tids = split_listed_tids(oid);
     let unique: std::collections::HashSet<&String> =
         tids.iter().collect();
-    assert_eq!(tids.len(), vectors.len(), "every row once");
-    assert_eq!(unique.len(), tids.len(), "no row twice");
-    // Each list near the size a fresh build would give it.
+    assert_eq!(unique.len(), vectors.len(), "every row listed");
     let bound = crate::engine::split::split_bound(
         vectors.len() as u64,
         before.total_vectors,
@@ -104,162 +253,392 @@ fn vacuum_splits_grown_lists_and_keeps_every_row_once() {
         per_list.values().all(|&n| f64::from(n) <= bound),
         "a list over {bound}: {per_list:?}"
     );
+    if before.calibrated() {
+        assert!(after.default_nprobe() >= before.default_nprobe());
+    }
+    let n = vectors.len();
     let recall =
-        split_recall(table, &vectors, (0..4_000).step_by(97));
-    assert!(recall >= 0.9, "recall@10 {recall}");
+        split_recall(case.table, op, vectors, (0..n).step_by(97));
+    assert!(recall >= 0.9, "{}: recall@10 {recall}", case.opclass);
 
-    // Nothing left to split: a second cleanup changes nothing.
-    let again = crate::am::test_vacuum_cleanup(oid, false);
-    assert_eq!(again.splits, 0, "{again:?}");
+    // Past the stamp: the second copies go, and retired pages free.
+    let past = crate::am::test_vacuum_cleanup(oid, true);
+    assert_eq!(past.deduped as usize, tids.len() - unique.len());
+    assert!(past.freed > 0, "{past:?}");
+    let state = split_state(oid);
+    assert_eq!((state.recycle, state.copies), (None, false));
+    assert_eq!(split_listed_tids(oid).len(), vectors.len());
+
+    done
+}
+
+#[pg_test]
+fn vacuum_splits_grown_lists_and_keeps_every_row_once() {
+    install_am_opclasses();
+    // Overlapping clusters: rows sit between lists to move.
+    let vectors = gaussian_mixture(3, 4_000, 8, 40, 2.0);
+    let case = SplitCase::new("split_grown");
+
+    let done = split_and_check(&case, "<->", &vectors);
+
+    assert!(done.moved > 0, "rows moved between lists: {done:?}");
+    let again = crate::am::test_vacuum_cleanup(
+        split_oid(&case.index()),
+        false,
+    );
+    assert_eq!(again.splits, 0, "nothing left to split: {again:?}");
+}
+
+/// Cosine (vectors scaled apart, so unit ones differ from them) and
+/// inner product (not unit) split as L2 does.
+#[pg_test]
+fn cosine_and_inner_product_indexes_split() {
+    install_am_opclasses();
+    let vectors: Vec<Vec<f32>> =
+        deterministic_clustered_vectors(13, 4_000, 8, 40)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let scale = 1.0 + (i % 7) as f32;
+                v.into_iter().map(|x| x * scale).collect()
+            })
+            .collect();
+    for (table, opclass, op) in [
+        ("split_cosine", "vector_cosine_ops", "<=>"),
+        ("split_ip", "vector_ip_ops", "<#>"),
+    ] {
+        let case = SplitCase {
+            opclass,
+            ..SplitCase::new(table)
+        };
+        split_and_check(&case, op, &vectors);
+    }
+}
+
+/// A split keeps each row's filter value: mode L, exact, returns the
+/// exact answer for a value and never a NULL row.
+#[pg_test]
+fn a_filtered_index_keeps_its_filter_values_through_a_split() {
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(17, 4_000, 8, 40);
+    let case = SplitCase {
+        tenant: Some(|i| (i % 9 != 0).then_some((i % 5) as i64)),
+        ..SplitCase::new("split_filtered")
+    };
+    split_and_check(&case, "<->", &vectors);
+
+    Spi::run("SET cubelet.force_scan_mode = 'l'").expect("mode L");
+    let sql = format_sql(
+        r#"
+            SELECT array_agg(id ORDER BY id)
+            FROM (
+                SELECT id
+                FROM %I
+                WHERE
+                    tenant = $1
+                ORDER BY embedding <-> $2::VECTOR
+                LIMIT 10
+            ) AS t
+        "#,
+        &[&case.table],
+    );
+    for (tenant, q) in [(0i64, 11usize), (3, 1_207), (4, 3_333)] {
+        let run = |exact: bool| {
+            split_path(exact);
+            Spi::get_one_with_args::<Vec<i64>>(
+                &sql,
+                &[tenant.into(), vector_literal(&vectors[q]).into()],
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(run(false), run(true), "tenant {tenant}");
+    }
+    split_path(false);
+    Spi::run(
+        "RESET cubelet.force_scan_mode; SET enable_seqscan = on",
+    )
+    .unwrap();
+}
+
+/// At 960 dimensions a directory page holds two entries: splits
+/// append directory pages and replace entries on earlier ones, every
+/// way a publish writes the directory.
+#[pg_test]
+fn splits_grow_a_directory_of_two_entries_a_page() {
+    install_am_opclasses();
+    assert_eq!(crate::engine::pages::dir_entries_per_page(960), 2);
+    let vectors = deterministic_clustered_vectors(19, 1_600, 960, 16);
+    let case = SplitCase {
+        built: 200,
+        ..SplitCase::new("split_wide")
+    };
+
+    let done = split_and_check(&case, "<->", &vectors);
+
+    assert!(done.splits >= 4, "{done:?}");
 }
 
 #[pg_test]
 fn rows_inserted_after_a_split_are_found() {
     install_am_opclasses();
-    let table = "split_then_insert";
     let vectors = deterministic_clustered_vectors(5, 3_000, 8, 30);
-    let oid = split_fixture(table, &vectors[..2_000], 400);
+    let case = SplitCase {
+        built: 400,
+        ..SplitCase::new("split_then_insert")
+    };
+    let oid = case.build(&vectors[..2_000]);
     assert!(crate::am::test_vacuum_cleanup(oid, false).splits > 0);
 
-    insert_more_vectors(table, &vectors, 2_000, 3_000);
+    case.insert(&vectors, 2_000, 3_000);
 
-    assert_eq!(split_listed_tids(oid).len(), 3_000);
+    let listed: std::collections::HashSet<String> =
+        split_listed_tids(oid).into_iter().collect();
+    assert_eq!(listed.len(), 3_000);
     for id in (2_001..=3_000).step_by(50) {
         let v = &vectors[id - 1];
         assert_eq!(
-            nearest_ids(table, v, 1, false),
+            split_nearest(case.table, "<->", v, 1, false),
             vec![id as i64],
             "row {id} finds itself"
         );
     }
 }
 
-/// The pages of the chains a split retired are written free once no
-/// snapshot can read them, and inserts take them before extending.
+/// The pages a split retired are reused by inserts once freed.
 #[pg_test]
 fn retired_pages_are_freed_and_reused() {
     install_am_opclasses();
-    let table = "split_reuse";
     let vectors = deterministic_clustered_vectors(9, 6_000, 8, 40);
-    let oid = split_fixture(table, &vectors[..4_000], 500);
+    let case = SplitCase::new("split_reuse");
+    let oid = case.build(&vectors[..4_000]);
     assert!(crate::am::test_vacuum_cleanup(oid, false).splits > 0);
-
     let done = crate::am::test_vacuum_cleanup(oid, true);
     assert!(done.freed > 0, "{done:?}");
-    assert_eq!(
-        index_meta(&format!("{table}_idx")).recycle_xid,
-        0,
-        "the stamp is cleared"
-    );
     let blocks = || {
         Spi::get_one_with_args::<i64>(
             "SELECT pg_relation_size($1::REGCLASS) / \
              current_setting('block_size')::BIGINT",
-            &[format!("{table}_idx").into()],
+            &[case.index().into()],
         )
         .unwrap()
         .unwrap()
     };
     let size = blocks();
 
-    insert_more_vectors(table, &vectors, 4_000, 4_400);
+    case.insert(&vectors, 4_000, 4_400);
 
     assert_eq!(blocks(), size, "the inserts took freed pages");
     assert_eq!(split_listed_tids(oid).len(), 4_400);
-    let recall =
-        split_recall(table, &vectors, (0..4_400).step_by(89));
+    let recall = split_recall(
+        case.table,
+        "<->",
+        &vectors,
+        (0..4_400).step_by(89),
+    );
     assert!(recall >= 0.9, "recall@10 {recall}");
 }
 
-/// An insert passes over a sealed list, and a scan returns a row two
-/// lists hold once.
-#[pg_test]
-fn a_sealed_list_takes_no_insert_and_a_copy_is_returned_once() {
-    install_am_opclasses();
-    let table = "split_sealed";
-    let vectors = deterministic_clustered_vectors(11, 1_000, 8, 10);
-    let oid = split_fixture(table, &vectors, 1_000);
+/// The entry nearest `probe`.
+fn split_home(
+    oid: pg_sys::Oid,
+    probe: &[f32],
+) -> usize {
     let open = open_index_oid(oid);
     let index = open.index();
     let meta = crate::engine::metapage::read(index);
     let directory =
         crate::engine::scan::cached_directory(index, &meta);
-    let probe = &vectors[0];
-    let home = (0..directory.n_entries())
-        .min_by(|&a, &b| {
-            let d = |i| {
-                crate::engine::metric::exact_key(
-                    crate::engine::metric::Metric::L2,
-                    probe,
-                    directory.centroid(i),
-                )
-            };
-            d(a).total_cmp(&d(b))
-        })
-        .unwrap();
-    crate::engine::split::test_seal(index, &meta, home, true);
-    drop(open);
+    let d = |i: usize| {
+        crate::engine::metric::exact_key(
+            crate::engine::metric::Metric::L2,
+            probe,
+            directory.centroid(i),
+        )
+    };
 
-    // A copy of row 1 in its home list, inserted while it is sealed.
+    (0..directory.n_entries())
+        .min_by(|&a, &b| d(a).total_cmp(&d(b)))
+        .unwrap()
+}
+
+/// Runs `f` on index `oid` and its metapage.
+fn split_with(
+    oid: pg_sys::Oid,
+    f: impl FnOnce(
+        crate::engine::buffer::Index,
+        &crate::engine::metapage::MetaPage,
+    ),
+) {
+    let open = open_index_oid(oid);
+    let meta = crate::engine::metapage::read(open.index());
+    f(open.index(), &meta);
+}
+
+/// An insert passes over a sealed list, a scan returns a row two
+/// lists hold once, and after an interrupted split the copy goes
+/// only once the stamp is past every snapshot.
+#[pg_test]
+fn a_sealed_list_takes_no_insert_and_a_copy_is_returned_once() {
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(11, 1_000, 8, 10);
+    let case = SplitCase {
+        built: 1_000,
+        ..SplitCase::new("split_sealed")
+    };
+    let oid = case.build(&vectors);
+    let probe = &vectors[0];
+    let home = split_home(oid, probe);
+    split_with(oid, |index, meta| {
+        crate::engine::split::test_seal(index, meta, home, true)
+    });
+
     Spi::run(&format_sql(
         "INSERT INTO %I VALUES (1001, %L)",
-        &[&table, &vector_literal(probe)],
+        &[&case.table, &vector_literal(probe)],
     ))
     .expect("insert near the sealed list");
-    let open = open_index_oid(oid);
-    let tail = crate::engine::split::test_tail_tids(
-        open.index(),
-        &meta,
-        home,
-    );
-    drop(open);
+
     let ctid = Spi::get_one::<String>(&format_sql(
         "SELECT ctid::TEXT FROM %I WHERE id = 1001",
-        &[&table],
+        &[&case.table],
     ))
     .unwrap()
     .unwrap();
+    let mut tail = Vec::new();
+    split_with(oid, |index, meta| {
+        tail = crate::engine::split::test_tail_tids(index, meta, home)
+    });
     assert!(!tail.contains(&ctid), "the sealed list took the row");
-    let mut two = nearest_ids(table, probe, 2, false);
+    let mut two = split_nearest(case.table, "<->", probe, 2, false);
     two.sort_unstable();
     assert_eq!(two, vec![1, 1001]);
 
     // Row 1001's record copied into its home list too, as a split
-    // does before its publish: the scan returns it once.
-    let open = open_index_oid(oid);
-    crate::engine::split::test_seal(open.index(), &meta, home, false);
-    crate::engine::split::test_copy_into(
-        open.index(),
-        &meta,
-        home,
-        &ctid,
-        probe,
-    );
-    crate::engine::split::test_seal(open.index(), &meta, home, true);
-    drop(open);
-    let found = nearest_ids(table, probe, 5, false);
+    // does: the scan returns it once.
+    split_with(oid, |index, meta| {
+        crate::engine::split::test_seal(index, meta, home, false);
+        crate::engine::split::test_copy_into(
+            index, meta, home, &ctid, probe,
+        );
+        crate::engine::split::test_seal(index, meta, home, true);
+    });
+    let found = split_nearest(case.table, "<->", probe, 5, false);
     assert_eq!(
         found.iter().filter(|&&id| id == 1001).count(),
         1,
         "{found:?}"
     );
 
-    // VACUUM after an interrupted split: the copy and the seal go.
-    let open = open_index_oid(oid);
-    crate::engine::split::test_mark_interrupted(open.index());
-    drop(open);
-    crate::am::test_vacuum_cleanup(oid, false);
-    let tids = split_listed_tids(oid);
-    assert_eq!(tids.len(), 1_001, "the second copy is dropped");
-    let meta = index_meta(&format!("{table}_idx"));
-    assert!(!meta.split_interrupted);
-    let open = open_index_oid(oid);
-    // Too small to split: unsealed, so it takes inserts again.
-    let unsealed = crate::engine::split::test_tail_tids(
-        open.index(),
-        &meta,
-        home,
+    // An interrupted split: stamped, unsealed, the copy kept while a
+    // snapshot could need it, then dropped.
+    split_with(oid, |index, _| {
+        crate::engine::split::test_mark_interrupted(index)
+    });
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(done.repaired, "{done:?}");
+    let state = split_state(oid);
+    assert!(!state.interrupted);
+    assert!(state.recycle.is_some() && state.copies);
+    let listed = split_listed_tids(oid);
+    let unique: std::collections::HashSet<&String> =
+        listed.iter().collect();
+    assert_eq!(unique.len(), 1_001);
+    assert!(listed.len() > unique.len(), "the copy waits");
+    let past = crate::am::test_vacuum_cleanup(oid, true);
+    assert_eq!(past.deduped as usize, listed.len() - unique.len());
+    assert_eq!(split_listed_tids(oid).len(), 1_001);
+    // Split or unsealed: the home list takes inserts again.
+    let home = split_home(oid, probe);
+    Spi::run(&format_sql(
+        "INSERT INTO %I VALUES (1002, %L)",
+        &[&case.table, &vector_literal(probe)],
+    ))
+    .expect("insert near the unsealed list");
+    let ctid = Spi::get_one::<String>(&format_sql(
+        "SELECT ctid::TEXT FROM %I WHERE id = 1002",
+        &[&case.table],
+    ))
+    .unwrap()
+    .unwrap();
+    split_with(oid, |index, meta| {
+        tail = crate::engine::split::test_tail_tids(index, meta, home)
+    });
+    assert!(tail.contains(&ctid), "the list takes rows again");
+}
+
+/// With every list sealed an insert has nowhere to go: a retryable
+/// 55P03, not a corrupt index.
+#[pg_test]
+fn an_insert_with_every_list_sealed_is_told_to_retry() {
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(23, 600, 8, 2);
+    let case = SplitCase {
+        built: 600,
+        options: "n_lists = 2, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new("split_all_sealed")
+    };
+    let oid = case.build(&vectors);
+    split_with(oid, |index, meta| {
+        for entry in 0..2 {
+            crate::engine::split::test_seal(index, meta, entry, true);
+        }
+    });
+    let insert = format_sql(
+        "INSERT INTO %I VALUES (601, $1::VECTOR)",
+        &[&case.table],
     );
-    drop(open);
-    assert!(!unsealed.is_empty());
+
+    let error = error_of(|| {
+        Spi::run_with_args(
+            &insert,
+            &[vector_literal(&vectors[0]).into()],
+        )
+        .expect("an ERROR, not an SpiError");
+    });
+
+    assert_sql_error(&error, "55P03", &["sealed for a split"]);
+    assert_sql_hint(&error, "retry the statement");
+}
+
+/// A directory entry whose chain id its pages do not carry, with no
+/// split since: a corrupt index to a scan and an insert alike.
+#[pg_test]
+fn a_chain_id_the_pages_do_not_carry_is_a_corrupt_index() {
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(29, 1_000, 8, 10);
+    let case = SplitCase {
+        built: 1_000,
+        ..SplitCase::new("split_bad_chain")
+    };
+    let oid = case.build(&vectors);
+    let probe = vector_literal(&vectors[0]);
+    let home = split_home(oid, &vectors[0]);
+    split_with(oid, |index, meta| {
+        crate::engine::split::test_set_entry_chain_id(
+            index, meta, home, 999_999,
+        )
+    });
+    let scan = format_sql(
+        "SELECT id FROM %I ORDER BY embedding <-> $1::VECTOR LIMIT 3",
+        &[&case.table],
+    );
+    let insert = format_sql(
+        "INSERT INTO %I VALUES (1001, $1::VECTOR)",
+        &[&case.table],
+    );
+
+    Spi::run("SET enable_seqscan = off").unwrap();
+    let scanned = error_of(|| {
+        Spi::run_with_args(&scan, &[probe.as_str().into()])
+            .expect("an ERROR, not an SpiError");
+    });
+    Spi::run("SET enable_seqscan = on").unwrap();
+    let inserted = error_of(|| {
+        Spi::run_with_args(&insert, &[probe.as_str().into()])
+            .expect("an ERROR, not an SpiError");
+    });
+
+    assert_sql_error(&scanned, "XX002", &["999999"]);
+    assert_sql_error(&inserted, "XX002", &["another chain id"]);
 }

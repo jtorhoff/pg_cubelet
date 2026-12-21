@@ -13,7 +13,7 @@ use crate::engine::{
     },
     buffer::Index,
     cache::Directory,
-    chain::Walker,
+    chain::{ChainRef, Walker},
     cpu_paths::kernel_for_scan,
     heap::{Heap, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage},
@@ -71,7 +71,7 @@ fn scorer(
 /// arrays.
 fn scan_list(
     index: Index,
-    (head_block, chain_id): (pg_sys::BlockNumber, u32),
+    chain: ChainRef,
     meta: &MetaPage,
     scoring: &Scoring<'_>,
     filter: Option<(i64, i64)>,
@@ -82,7 +82,7 @@ fn scan_list(
     // geometry.
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
-    walker.chain_pages(head_block, chain_id, &geometry, |_, page| {
+    walker.chain_pages(chain, &geometry, |_, page| {
         blockscan::scan_page(page, scoring, filter, buf, counters);
     });
 }
@@ -301,7 +301,7 @@ impl IvfCont {
             let scoring = self.scorer.scoring(self.order.prunes());
             scan_list(
                 index,
-                (head, directory.chain_id(entry)),
+                directory.chain(entry),
                 &self.meta,
                 &scoring,
                 filter,

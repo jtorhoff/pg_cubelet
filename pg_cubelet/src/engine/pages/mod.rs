@@ -36,9 +36,10 @@
 //! The chain id ties a page to the directory entry it was written
 //! for: a split (`engine::split`) retires whole chains and VACUUM
 //! reuses their pages, so a reader holding an older directory checks
-//! it to tell its list's page from a reused one. `flags` holds
-//! [`SEALED`] (a split froze the chain: inserts go elsewhere) and
-//! [`FREE`] (a reusable page, in the free space map).
+//! it to tell its list's page from a reused one; [`NO_CHAIN`], 0, is
+//! no chain's. `flags` ([`PageFlags`]) holds `SEALED` (a split froze
+//! the chain: inserts go elsewhere) and `FREE` (a reusable page, in
+//! the free space map).
 //!
 //! The filter value sits beside the code, not in a sidecar, so mode H
 //! can skip records before scoring and mode L can collect TIDs
@@ -57,10 +58,13 @@ use super::{
 mod dir;
 mod list;
 
-pub(crate) use dir::DirPage;
+pub(crate) use dir::{
+    DirPage, dir_entry, dir_page_body, dir_used_bytes, put_dir_entry,
+    set_dir_count, set_dir_next,
+};
 pub(crate) use list::{
     BlockScalars, ListBody, ListPage, ListRecord, append_in_place,
-    free_page_body, is_free, set_flags_in_place,
+    chain_id_of, free_page_body, is_free, set_flags_in_place,
 };
 
 // next_block: u32, n_entries: u32
@@ -71,12 +75,9 @@ pub(crate) const LIST_HEADER_SIZE: usize = 16;
 pub(crate) const CHAIN_ID_OFFSET: usize = 8;
 /// Where a list page's flags sit in its header.
 pub(crate) const FLAGS_OFFSET: usize = 12;
-/// A list page flag: the chain is frozen for a split; inserts append
-/// to another list.
-pub(crate) const SEALED: u32 = 1;
-/// A list page flag: the page belongs to no chain and waits for
-/// reuse.
-pub(crate) const FREE: u32 = 2;
+/// The chain id of no chain: a free page's. A build numbers its
+/// chains from 1.
+pub(crate) const NO_CHAIN: u32 = 0;
 
 /// `PageGetContents`'s offset in a page,
 /// `MAXALIGN(sizeof(PageHeaderData))` (a test pins it).

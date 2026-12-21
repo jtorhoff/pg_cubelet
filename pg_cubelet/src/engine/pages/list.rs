@@ -199,35 +199,77 @@ pub(crate) fn append_in_place(
     Ok(())
 }
 
+/// A list page's header flags (`pages` module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageFlags(u32);
+
+impl PageFlags {
+    /// The chain is frozen for a split: inserts append to another
+    /// list.
+    const SEALED: u32 = 1;
+    /// The page belongs to no chain and waits for reuse.
+    const FREE: u32 = 2;
+
+    pub(crate) fn sealed(self) -> bool {
+        self.0 & Self::SEALED != 0
+    }
+
+    /// These flags with the seal set or cleared.
+    pub(crate) fn with_sealed(
+        self,
+        sealed: bool,
+    ) -> PageFlags {
+        if sealed {
+            PageFlags(self.0 | Self::SEALED)
+        } else {
+            PageFlags(self.0 & !Self::SEALED)
+        }
+    }
+}
+
 /// Sets `flags` in the header of the list page whose contents are
 /// `buf`, in place.
 pub(crate) fn set_flags_in_place(
     buf: &mut [u8],
-    flags: u32,
+    flags: PageFlags,
 ) {
     buf[FLAGS_OFFSET..FLAGS_OFFSET + 4]
-        .copy_from_slice(&flags.to_le_bytes());
+        .copy_from_slice(&flags.0.to_le_bytes());
+}
+
+/// The chain id in the header of the list page whose contents are
+/// `buf`, read before the page is parsed: a reader checks it first,
+/// so a reused page of another kind is not parsed as its list's.
+pub(crate) fn chain_id_of(buf: &[u8]) -> Option<u32> {
+    (buf.len() >= LIST_HEADER_SIZE)
+        .then(|| read_u32(buf, CHAIN_ID_OFFSET))
 }
 
 impl ListPage<'_> {
     pub(crate) fn sealed(&self) -> bool {
-        self.flags & SEALED != 0
+        self.flags.sealed()
+    }
+
+    pub(crate) fn flags(&self) -> PageFlags {
+        self.flags
     }
 }
 
-/// Whether the page whose contents are `buf` is a freed list page
-/// ([`FREE`], [`free_page_body`]).
-pub(crate) fn is_free(buf: &[u8]) -> bool {
-    buf.len() >= LIST_HEADER_SIZE
-        && read_u32(buf, FLAGS_OFFSET) & FREE != 0
+/// Whether the page whose used contents (up to `pd_lower`) are
+/// `used` is a page VACUUM freed: exactly [`free_page_body`]. A free
+/// space map entry can outlive a crash, so a page is taken only on
+/// this signature, which no directory page (at least one entry) and
+/// no list page of a chain (its id) matches.
+pub(crate) fn is_free(used: &[u8]) -> bool {
+    used == free_page_body()
 }
 
 /// The body VACUUM writes over a page it frees: an empty list page
-/// of no chain, flagged [`FREE`].
+/// of [`NO_CHAIN`], flagged free.
 pub(crate) fn free_page_body() -> Vec<u8> {
     let mut body = vec![0; LIST_HEADER_SIZE];
     body[..4].copy_from_slice(&metapage::INVALID_BLOCK.to_le_bytes());
-    set_flags_in_place(&mut body, FREE);
+    set_flags_in_place(&mut body, PageFlags(PageFlags::FREE));
 
     body
 }
@@ -258,8 +300,7 @@ pub(crate) struct ListPage<'a> {
     pub(crate) n: usize,
     /// The chain the page was written for (module docs).
     pub(crate) chain_id: u32,
-    /// [`SEALED`] and [`FREE`].
-    pub(crate) flags: u32,
+    flags: PageFlags,
     geo: Geometry,
     codes: &'a [u8],
     rnorm: &'a [u8],
@@ -315,7 +356,7 @@ impl<'a> ListPage<'a> {
         let next_block = read_u32(buf, 0);
         let n = read_u32(buf, 4) as usize;
         let chain_id = read_u32(buf, CHAIN_ID_OFFSET);
-        let flags = read_u32(buf, FLAGS_OFFSET);
+        let flags = PageFlags(read_u32(buf, FLAGS_OFFSET));
         if n > geo.capacity {
             return Err(format!(
                 "n_in_page {n} exceeds this page's capacity {}",

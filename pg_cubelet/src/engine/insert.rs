@@ -78,7 +78,7 @@ use pgrx::prelude::*;
 use super::{
     buffer::{self, Image, Index, Lock},
     cache::Directory,
-    chain::{Chain, Walker},
+    chain::{Chain, ChainRef, Walker},
     metapage::{self, FlatRows, Format, INVALID_BLOCK, MetaPage},
     metric::{Metric, first_non_finite, normalise_into},
     pages::{self, ListBody, ListPage, ListRecord},
@@ -176,6 +176,21 @@ pub(crate) fn insert_row(
         let Some(entry) =
             nearest_list(&directory, meta.metric, &vector, &sealed)
         else {
+            if !sealed.is_empty() {
+                // A split leaves another list unsealed
+                // (`engine::split`), but a VACUUM may have sealed
+                // the last one since this backend found the others.
+                crate::errors::SqlError::new(
+                    PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
+                    format!(
+                        "pg_cubelet: every list of index \"{}\" is \
+                         sealed for a split",
+                        idx.name()
+                    ),
+                )
+                .hint("retry the statement once the VACUUM is done")
+                .raise()
+            }
             crate::engine::buffer::corrupt!(
                 idx,
                 "pg_cubelet: corrupt index — no list has a head page \
@@ -204,8 +219,7 @@ pub(crate) fn insert_row(
         }
         let refused = match append_to_chain(
             idx,
-            directory.list_head(entry),
-            directory.chain_id(entry),
+            directory.chain(entry),
             meta.format,
             meta.code_bytes(),
             meta.has_filter(),
@@ -342,8 +356,7 @@ fn should_warn_flat_growth(
 /// another chain than `chain_id`.
 pub(crate) fn append_to_chain(
     index: Index,
-    head: pg_sys::BlockNumber,
-    chain_id: u32,
+    chain: ChainRef,
     format: Format,
     code_bytes: usize,
     has_filter: bool,
@@ -353,13 +366,18 @@ pub(crate) fn append_to_chain(
         pages::Geometry::new(format, code_bytes, has_filter);
     let capacity = geometry.capacity;
     let mut hops = Walker::new(index).hops(Chain::List);
-    let mut block = head;
+    let mut block = chain.head;
+    let chain_id = chain.id;
 
     loop {
         // A corrupt, cyclic chain must raise, not spin holding page
         // locks.
         hops.step();
         let mut tail = index.read(block, Lock::Exclusive);
+        // Before the parse: a reused page may be of another kind.
+        if pages::chain_id_of(tail.contents()) != Some(chain_id) {
+            return Err(Refused::Retired);
+        }
         let list_page = match ListPage::parse(
             tail.contents(),
             format,
@@ -376,9 +394,6 @@ pub(crate) fn append_to_chain(
                 )
             }
         };
-        if list_page.chain_id != chain_id {
-            return Err(Refused::Retired);
-        }
         // Under the lock: a concurrent extender may have linked a new
         // tail.
         let next_block = list_page.next_block;

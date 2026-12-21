@@ -272,20 +272,34 @@ pub(crate) struct MetaPage {
     /// readers use [`read_inserted_count_fresh`] or
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
-    /// Bumped by each directory change since the build (a split):
-    /// [`read`] reloads a cached copy of another.
+    /// Bumped by each directory change since the build (a split's
+    /// publish): [`read`] reloads a cached copy of another.
     pub(crate) generation: u32,
-    /// The id the next new list chain gets.
+    /// The id the next new list chain gets, as the build wrote it: a
+    /// split reads its state fresh ([`read_split_state`]).
     pub(crate) next_chain_id: u32,
     /// `n_lists` at the build: the base [`MetaPage::default_nprobe`]
     /// scales the calibrated probe count from.
     pub(crate) built_lists: u32,
-    /// The full transaction id after the last split's retirement, 0
-    /// when no retired page waits for reuse.
-    pub(crate) recycle_xid: u64,
-    /// A split began and did not finish (an error or a crash): the
-    /// next VACUUM repairs what it left.
-    pub(crate) split_interrupted: bool,
+}
+
+/// What a split (`engine::split`) keeps in the metapage beside the
+/// directory, read fresh from block 0 ([`read_split_state`]): a split
+/// changes these in place without moving the generation, so the
+/// cached [`MetaPage`] does not follow them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitState {
+    pub(crate) n_lists: u32,
+    pub(crate) next_chain_id: u32,
+    /// The next full transaction id after the last retirement:
+    /// retired pages, and the second copies of moved rows, wait until
+    /// no snapshot is older. `None` when nothing waits.
+    pub(crate) recycle: Option<std::num::NonZeroU64>,
+    /// A split began and did not finish (an error or a crash).
+    pub(crate) interrupted: bool,
+    /// A row may be in two lists: a split copied it, or one that did
+    /// not finish may have.
+    pub(crate) copies: bool,
 }
 
 impl MetaPage {
@@ -689,8 +703,30 @@ fn from_raw(
         generation: raw.generation,
         next_chain_id: raw.next_chain_id,
         built_lists: raw.built_lists,
-        recycle_xid: raw.recycle_xid,
-        split_interrupted: raw.split_state & SPLIT_RUNNING != 0,
+    }
+}
+
+fn split_state_of(raw: &MetaPageRaw) -> SplitState {
+    SplitState {
+        n_lists: raw.n_lists,
+        next_chain_id: raw.next_chain_id,
+        recycle: std::num::NonZeroU64::new(raw.recycle_xid),
+        interrupted: raw.split_state & SPLIT_RUNNING != 0,
+        copies: raw.pending_copies != 0,
+    }
+}
+
+/// The split state in block 0 now, past the cache ([`SplitState`]).
+/// Callers [`read`] first, which raised for a page this build does
+/// not read.
+pub(crate) fn read_split_state(index: Index) -> SplitState {
+    match decode(&read_payload(index)) {
+        Decoded::Readable(_, raw) => split_state_of(&raw),
+        // internal
+        Decoded::Unreadable(_) | Decoded::UnknownTag(_) => error!(
+            "pg_cubelet: no split state in a metapage this build \
+             does not read"
+        ),
     }
 }
 
@@ -1005,12 +1041,10 @@ fn payload_of(meta: &MetaPage) -> Payload {
         generation: meta.generation,
         next_chain_id: meta.next_chain_id,
         built_lists: meta.built_lists,
-        recycle_xid: meta.recycle_xid,
-        split_state: if meta.split_interrupted {
-            SPLIT_RUNNING
-        } else {
-            0
-        },
+        recycle_xid: 0,
+        split_state: 0,
+        pending_copies: 0,
+        _pad1: 0,
         format_version: meta.format.word(),
     }
     .encode()
@@ -1247,44 +1281,79 @@ pub(crate) fn bump_inserted_on_page(
 }
 
 /// The fields of a metapage image's payload a split
-/// (`engine::split`) changes in place, through [`edit_on_page`].
+/// (`engine::split`) changes in place, through [`edit_on_page`]. Only
+/// [`publish`](Self::publish) moves the generation: the others leave
+/// the directory as it was.
 pub(crate) struct SplitFields<'a>(&'a mut MetaPageRaw);
 
 impl SplitFields<'_> {
-    pub(crate) fn n_lists(&self) -> u32 {
-        self.0.n_lists
+    /// Takes `n` chain ids for chains about to be written and returns
+    /// the first, before any page carries them: an unpublished
+    /// chain's id is never handed out again. `Err` where the ids
+    /// would wrap.
+    pub(crate) fn reserve_chain_ids(
+        &mut self,
+        n: u32,
+    ) -> Result<u32, String> {
+        let first = self.0.next_chain_id;
+        self.0.next_chain_id =
+            first.checked_add(n).ok_or_else(|| {
+                format!("next_chain_id {first} has no {n} ids left")
+            })?;
+
+        Ok(first)
     }
 
-    pub(crate) fn next_chain_id(&self) -> u32 {
-        self.0.next_chain_id
-    }
-
-    /// One more list, chains `chains` ids further and `recycle_xid`
-    /// the retirement's stamp: the publish of a split.
+    /// The publish of a split: one more list, a new generation,
+    /// `recycle_xid` the retirement's stamp, and rows that may be in
+    /// two lists until VACUUM drops the second copies. `Err`
+    /// (nothing changed) where the directory the caller grew does
+    /// not match: `entries` entries before the new one, or at the
+    /// ceiling of lists.
     pub(crate) fn publish(
         &mut self,
-        chains: u32,
+        entries: usize,
+        first_new: u32,
         recycle_xid: u64,
-    ) {
+    ) -> Result<(), String> {
+        let lists = self.0.n_lists;
+        if lists as usize != entries
+            || lists >= super::options::MAX_N_LISTS
+            || first_new >= self.0.next_chain_id
+        {
+            return Err(format!(
+                "n_lists {lists} and next_chain_id {} for a \
+                 directory of {entries} entries and new chain \
+                 {first_new}",
+                self.0.next_chain_id
+            ));
+        }
         self.0.n_lists += 1;
-        self.0.next_chain_id += chains;
+        self.0.generation = self.0.generation.wrapping_add(1);
         self.0.recycle_xid = recycle_xid;
+        self.0.pending_copies = 1;
+
+        Ok(())
     }
 
-    /// A stamp for pages left by an interrupted split, unless one is
-    /// pending.
-    pub(crate) fn stamp_if_none(
+    /// After an interrupted split: a stamp for the pages it may have
+    /// written, unless one waits, and every list's rows may have a
+    /// second copy (it may have appended a row to a neighbour).
+    pub(crate) fn repair(
         &mut self,
         recycle_xid: u64,
     ) {
         if self.0.recycle_xid == 0 {
             self.0.recycle_xid = recycle_xid;
         }
+        self.0.pending_copies = 1;
     }
 
-    /// Nothing waits for reuse.
+    /// Nothing waits any more: the pages are reused and the second
+    /// copies dropped.
     pub(crate) fn clear_recycle(&mut self) {
         self.0.recycle_xid = 0;
+        self.0.pending_copies = 0;
     }
 
     pub(crate) fn set_split_running(
@@ -1300,10 +1369,9 @@ impl SplitFields<'_> {
 }
 
 /// Changes the split fields of the metapage whose image `contents`
-/// is (a registered GenericXLog image, block 0 held exclusively), and
-/// moves the generation: [`read`] serves a cached copy until it
-/// moves. The payload is decoded as [`read`] does, so only a page of
-/// this build's format is changed.
+/// is (a registered GenericXLog image, block 0 held exclusively). The
+/// payload is decoded as [`read`] does, so only a page of this
+/// build's format is changed.
 pub(crate) fn edit_on_page<T>(
     contents: &mut [u8],
     edit: impl FnOnce(&mut SplitFields<'_>) -> T,
@@ -1320,7 +1388,6 @@ pub(crate) fn edit_on_page<T>(
         unreachable!("counter_offset decoded it") // internal
     };
     let out = edit(&mut SplitFields(&mut raw));
-    raw.generation = raw.generation.wrapping_add(1);
     *payload = raw.encode();
 
     Ok(out)

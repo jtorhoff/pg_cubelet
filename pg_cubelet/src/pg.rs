@@ -46,6 +46,14 @@ pub(crate) fn next_full_xid() -> u64 {
     unsafe { pg_sys::ReadNextFullTransactionId().value }
 }
 
+/// `maintenance_work_mem`, in bytes.
+pub(crate) fn maintenance_work_mem_bytes() -> usize {
+    // SAFETY: reads a backend global (a GUC, in kB).
+    let kb = unsafe { pg_sys::maintenance_work_mem };
+
+    usize::try_from(kb).unwrap_or(0).saturating_mul(1024)
+}
+
 /// Whether this server is a standby replaying WAL.
 pub(crate) fn recovery_in_progress() -> bool {
     // SAFETY: plain backend state.

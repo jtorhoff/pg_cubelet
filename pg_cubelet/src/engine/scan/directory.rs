@@ -1,5 +1,6 @@
 //! The centroid directory and the rotation, read or built once per
-//! relcache lifetime into the backend's cache.
+//! relcache lifetime (the directory once per metapage generation
+//! too) into the backend's cache.
 
 use std::rc::Rc;
 
@@ -115,7 +116,7 @@ fn read_directory(
         ))
         .raise()
     };
-    // `P^T c` for every entry, once per relcache lifetime.
+    // `P^T c` for every entry, once per directory read.
     let rotation = cached_rotation(index, meta);
 
     let walked = Walker::new(index).dir_pages_of(meta, |dir_page| {
@@ -135,6 +136,7 @@ fn read_directory(
     });
     let still = metapage::read_generation_fresh(index)
         == Some(meta.generation);
+    directory.set_generation(meta.generation);
 
     (walked.is_ok() && still).then_some(directory)
 }

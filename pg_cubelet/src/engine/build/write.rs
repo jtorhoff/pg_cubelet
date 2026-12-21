@@ -133,8 +133,6 @@ pub(super) fn write_index(
         generation: 0,
         next_chain_id: chain_id(n_lists),
         built_lists: n_lists as u32,
-        recycle_xid: 0,
-        split_interrupted: false,
     };
     metapage::write(idx, &meta);
     if let Some(mut values) = values {
@@ -267,21 +265,17 @@ fn write_dir_pages(
             INVALID_BLOCK
         };
 
-        let mut body = Vec::with_capacity(
-            pages::DIR_HEADER_SIZE
-                + (end - start) * pages::dir_entry_size(dim),
-        );
-        body.extend_from_slice(&next.to_le_bytes());
-        body.extend_from_slice(&((end - start) as u32).to_le_bytes());
-        for i in start..end {
-            for &f in &centroids[i] {
-                body.extend_from_slice(&f.to_le_bytes());
-            }
-            body.extend_from_slice(&list_heads[i].to_le_bytes());
-            body.extend_from_slice(&chain_id(i).to_le_bytes());
-        }
+        let entries: Vec<Vec<u8>> = (start..end)
+            .map(|i| {
+                pages::dir_entry(
+                    &centroids[i],
+                    list_heads[i],
+                    chain_id(i),
+                )
+            })
+            .collect();
 
-        write_page(index, &body);
+        write_page(index, &pages::dir_page_body(next, &entries));
     }
 }
 

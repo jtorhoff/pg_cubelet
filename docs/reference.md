@@ -29,7 +29,7 @@ every GUC and function, the error-message table, and known limits.
 
 ### Native engine: RaBitQ codes
 
-A native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions. The pages are on-disk format 3, page layout 3 (see [Index format version](#index-format-version)).
+A native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions. The pages are on-disk format 3, page layout 4 (see [Index format version](#index-format-version)).
 
 A `halfvec` column (pgvector 0.7.0 on) takes `halfvec_cosine_ops`, `halfvec_l2_ops` or `halfvec_ip_ops`. Every FP16 (an IEEE 754 binary16, a `halfvec` component) is an `f32` exactly, so the index of a `halfvec` column is the index of a `vector` column holding the same values: same codes, same calibration, same answers. A build counts a `halfvec` table's pages twice when it decides whether to hold the rows ([build memory](#native-engine-probe-count-pool-and-storage-plain)). The rescore and a flat index's scan compute the exact distance in `f32` from those FP16s, as for `vector`; pgvector's own `halfvec` and `vector` operators can differ from it, and from each other, in the last bits, so a near-tie can rank the other way.
 
@@ -72,7 +72,7 @@ All of it runs on the build's data: the truth during the build's scan, the searc
 
 - **`target_recall`**: reloption, default `0.95`, `0.5` to `0.999` (a value outside is refused with SQLSTATE 22023). It applies at the next `CREATE INDEX` or `REINDEX`; `ALTER INDEX .. SET` alone changes nothing.
 - **`calibration_queries`**: reloption, text, default empty: `'schema.table'` or `'schema.table(column)'`, a table, view or materialized view of real queries to calibrate on instead of rows of the indexed table (below); a foreign table is refused (a foreign server that does not answer would stall the build), and a view over the indexed table passes the check but calibrates on its own rows (do not). The schema is required (a build runs with a restricted `search_path`, which the functions a view calls see too); the column defaults to the one `vector` column of the indexed dimension (name it when several match or the column is a bare `vector`); identifiers fold to lower case unless double-quoted. Like `target_recall` it applies at the next `CREATE INDEX` or `REINDEX` (`ALTER INDEX .. SET (calibration_queries = '..')` alone changes nothing; `RESET` drops it). It is ignored by a flat index and a table below 500 rows, which are not calibrated (a NOTICE says so).
-- **`cubelet.index_calibration(index)`**: one row: `nprobe` and `pool`, what an unfiltered scan uses by default; `calib_nprobe`, `calib_pool`, `calib_recall` (the sample's mean recall@10 at that pair; a table row is left out of its own search), `calib_samples`, `calib_reached` and `target_recall`, what the build measured; `queries_source`, what the sample was made of (`rows` of the table, `table` for a `calibration_queries` sample, `fallback` when that table could not be read at the last rebuild and rows were used; `NULL` when nothing was measured), `queries_count`, the queries drawn from the table (`calib_samples` when `queries_source` is `table`, else 0), and `calib_fallback`: `too_few_live` when a clustered build of 500 rows or more found fewer than 500 live (or fewer than 50 sample rows still live) and did not calibrate (the fallback defaults apply until a `VACUUM` and `REINDEX`), else `NULL`. Needs `SELECT` on the table; works on any `pg_cubelet` index.
+- **`cubelet.index_calibration(index)`**: one row: `nprobe` and `pool`, what an unfiltered scan uses by default (`nprobe` is `calib_nprobe` scaled by `sqrt(n_lists / built lists)` once VACUUM has split lists); `calib_nprobe`, `calib_pool`, `calib_recall` (the sample's mean recall@10 at that pair; a table row is left out of its own search), `calib_samples`, `calib_reached` and `target_recall`, what the build measured; `queries_source`, what the sample was made of (`rows` of the table, `table` for a `calibration_queries` sample, `fallback` when that table could not be read at the last rebuild and rows were used; `NULL` when nothing was measured), `queries_count`, the queries drawn from the table (`calib_samples` when `queries_source` is `table`, else 0), and `calib_fallback`: `too_few_live` when a clustered build of 500 rows or more found fewer than 500 live (or fewer than 50 sample rows still live) and did not calibrate (the fallback defaults apply until a `VACUUM` and `REINDEX`), else `NULL`. Needs `SELECT` on the table; works on any `pg_cubelet` index.
 
 ```sql
 SELECT * FROM cubelet.index_calibration('items_idx');
@@ -99,7 +99,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 
 ### Native engine: probe count, pool and `STORAGE PLAIN`
 
-An unfiltered native scan ranks the index's centroids, probes the `nprobe` nearest lists, keeps the best `pool` rows by estimated distance ([RaBitQ codes](#native-engine-rabitq-codes)) and rescores those exactly from the heap: all of them under `iterative_scan = off`, best estimate first and stopping as soon as the estimator's bound shows the rest cannot enter the top rows in the first batch of `auto` ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)); the pool is the most either rescores. Both numbers are the index's [calibrated defaults](#native-engine-calibrated-defaults); where nothing was calibrated they are the fallback defaults (`ceil(4 x sqrt(n_lists))` lists, 127 at 1,000 lists, and 1,000 rows). A pool pinned by the `rescore_multiplier` reloption is `rescore_multiplier x 100` rows.
+An unfiltered native scan ranks the index's centroids, probes the `nprobe` nearest lists, keeps the best `pool` rows by estimated distance ([RaBitQ codes](#native-engine-rabitq-codes)) and rescores those exactly from the heap: all of them under `iterative_scan = off`, best estimate first and stopping as soon as the estimator's bound shows the rest cannot enter the top rows in the first batch of `auto` ([early stop](#native-engine-blocked-scan-and-error-bound-early-stop)); the pool is the most either rescores. Both numbers are the index's [calibrated defaults](#native-engine-calibrated-defaults), the probe count scaled by `sqrt(n_lists / built lists)` once VACUUM has split lists ([runbook](runbook.md)); where nothing was calibrated they are the fallback defaults (`ceil(4 x sqrt(n_lists))` lists, 127 at 1,000 lists, and 1,000 rows). A pool pinned by the `rescore_multiplier` reloption is `rescore_multiplier x 100` rows.
 
 Which scans use them:
 
@@ -312,7 +312,7 @@ takes the reloptions too.
 ### Index format version
 
 An access-method index records its on-disk format in its metapage. pg_cubelet writes format 3 (RaBitQ codes)
-with page layout 3, and `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION
+with page layout 4, and `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION
 pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 
 - **A released older format stays readable and writable**, as Postgres's btree and GIN keep theirs: a
@@ -324,14 +324,14 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
   serve (the planner reads its block 0), an `INSERT` into its table, `VACUUM` of dead rows (autovacuum of the
   table too), `index_drift`, `index_calibration`, `schedule_maintenance` and `_debug_list_pages` fail with
   SQLSTATE 55000, `pg_cubelet index '...' has format version N (this build reads 3): REINDEX it` (`... has
-  format version 3 with page layout N (this build reads layout 3): REINDEX it` for another layout) and a
+  format version 3 with page layout N (this build reads layout 4): REINDEX it` for another layout) and a
   HINT naming the `REINDEX INDEX`. A scheduled one fails its maintenance attempt each round until it parks
   (the worker does not rebuild it); `maintenance_status()` lists it with NULL drift. `index_format` still
   answers (`readable = false`), and `REINDEX` repairs it. The layout is the second byte of the format word,
   so the layout changes of a format that has not shipped need no new format number; once a format ships, a
   layout change takes a new format, which keeps the old one readable.
-- **A block 0 of no known layout tag** (pg_cubelet has written only tag 4; pg_pinecone's 2 and 3, or a
-  corrupt page) fails every entry point above with SQLSTATE 55000,
+- **A block 0 of no known layout tag** (pg_cubelet writes tag 5; pg_pinecone's 2 and 3, a development
+  build's 4, or a corrupt page) fails every entry point above with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
   repairs it.
 
@@ -360,7 +360,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
-| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 3): REINDEX it` for another layout) | An index of a format this build does not read: a newer release built it (a downgrade), or a development build. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 4): REINDEX it` for another layout) | An index of a format this build does not read: a newer release built it (a downgrade), or a development build. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
 | 22000 | `pg_cubelet: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |
 | 22000 | `pg_cubelet: heap tuple (b,o) of ... has vector dimension N, the index M` | A scan's heap fetch met a row whose vector has another dimension than the index: a corrupt row, since the column's `vector(n)` forbids it. `REINDEX` cannot fix it. | `inspect the row (its ctid as of this statement; an update since moves it): SELECT * FROM ... WHERE ctid = '(b,o)'`; fix or delete it. A row updated since has another ctid: find it by its key, or run the failing query again for the current one. |
 | 22000 | `pg_cubelet: the vector ... is malformed: dimension N in M payload bytes` | A `vector` value whose dimension its length does not hold: corrupt data, or another type's value. Names the heap tuple, the query vector or the inserted vector. | Fix or delete the row the message names; pass the query as a `vector`. |

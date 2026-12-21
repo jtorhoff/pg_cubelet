@@ -32,6 +32,10 @@ macro_rules! corrupt {
 }
 pub(crate) use corrupt;
 
+/// Free space map lookups [`Index::allocate`] tries before it
+/// extends the relation.
+const ALLOCATE_TRIES: usize = 8;
+
 /// An open `cubelet` index the caller holds a lock on, for `'rel`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Index<'rel> {
@@ -398,23 +402,42 @@ impl<'rel> Index<'rel> {
     /// A page for a list chain, locked exclusively: write it whole
     /// with [`Image::Full`]. A page VACUUM freed (`engine::split`)
     /// if the free space map has one this backend can lock at once
-    /// and that still reads as free, else [`extend`](Self::extend).
+    /// and that still carries the free signature
+    /// (`pages::is_free`), else [`extend`](Self::extend). Only list
+    /// chains take reused pages: a directory page is extended.
     /// The conditional lock, as nbtree's `_bt_allocbuf`: the caller
     /// may hold a tail page, and a page the map names stale may be
     /// in use.
     pub(crate) fn allocate(self) -> PageBuf {
-        loop {
+        // Pages another backend held the lock of: still free,
+        // perhaps, so they go back in the map the lookup took them
+        // from, after it, or it would hand them out again.
+        let mut held = Vec::new();
+        let mut found = None;
+        for _ in 0..ALLOCATE_TRIES {
             // SAFETY: an open relation (`from_raw`).
             let block = unsafe { pg_sys::GetFreeIndexPage(self.rel) };
             if block == pg_sys::InvalidBlockNumber {
-                return self.extend();
+                break;
             }
-            if let Some(page) = self.try_read_exclusive(block)
-                && (page.is_new() || pages::is_free(page.contents()))
-            {
-                return page;
+            match self.try_read_exclusive(block) {
+                Some(page)
+                    if page.is_new()
+                        || pages::is_free(page.used_contents()) =>
+                {
+                    found = Some(page);
+                    break;
+                }
+                // In use again: the map was stale.
+                Some(_) => {}
+                None => held.push(block),
             }
         }
+        for block in held {
+            self.record_free_page(block);
+        }
+
+        found.unwrap_or_else(|| self.extend())
     }
 
     /// Page `block`, pinned and locked exclusively if no other

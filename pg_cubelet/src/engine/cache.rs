@@ -1,6 +1,7 @@
 //! The backend's cache of each index's metapage, centroid directory
-//! and rotation: read or built once per relcache lifetime, not once
-//! per call.
+//! and rotation: read or built once per relcache lifetime and
+//! metapage generation (a split reloads the directory; the rotation
+//! survives), not once per call.
 //!
 //! Owned by Rust and refcounted, so nothing a scan holds can dangle:
 //! an invalidation processed mid-scan (the first lock a backend takes
@@ -33,6 +34,7 @@ use pgrx::pg_sys;
 use super::{
     blockscan::nan_last,
     buffer::Index,
+    chain::ChainRef,
     distance,
     metapage::{INVALID_BLOCK, MetaPage},
     metric::{Metric, exact_distance, l2_norm},
@@ -51,6 +53,8 @@ pub(crate) struct Directory {
     heads: Vec<u32>,
     chains: Vec<u32>,
     rotated: Vec<f32>,
+    /// The metapage generation it was read at.
+    generation: u32,
 }
 
 impl Directory {
@@ -69,6 +73,7 @@ impl Directory {
             heads: Vec::new(),
             chains: Vec::new(),
             rotated: Vec::new(),
+            generation: 0,
         };
         directory.centroids.try_reserve_exact(n * dim)?;
         directory.norms.try_reserve_exact(n)?;
@@ -134,6 +139,27 @@ impl Directory {
         i: usize,
     ) -> u32 {
         self.chains[i]
+    }
+
+    /// Entry `i`'s chain.
+    pub(crate) fn chain(
+        &self,
+        i: usize,
+    ) -> ChainRef {
+        ChainRef {
+            head: self.heads[i],
+            id: self.chains[i],
+            generation: self.generation,
+        }
+    }
+
+    /// Records the metapage generation the directory was read at,
+    /// which its [`ChainRef`]s carry.
+    pub(crate) fn set_generation(
+        &mut self,
+        generation: u32,
+    ) {
+        self.generation = generation;
     }
 
     /// The entries with a non-empty list and their distance to

@@ -157,7 +157,7 @@ fn sweep_page(
     }
     // A sealed chain stays sealed (`engine::split`).
     let mut body = compacted.finish(next_block, list_page.chain_id);
-    pages::set_flags_in_place(&mut body, list_page.flags);
+    pages::set_flags_in_place(&mut body, list_page.flags());
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(&body)
     });
@@ -197,13 +197,16 @@ pub(crate) fn debug_list_pages(
     }
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
-    for (list_idx, head) in
-        walker.list_heads(meta).into_iter().enumerate()
-    {
-        walker.list_pages(
-            head,
+    // Through the cache, whose read retries past a split's publish.
+    let directory =
+        crate::engine::scan::cached_directory(index, meta);
+    for list_idx in 0..directory.n_entries() {
+        if directory.list_head(list_idx) == INVALID_BLOCK {
+            continue;
+        }
+        walker.chain_pages(
+            directory.chain(list_idx),
             &geometry,
-            Chain::NumberedList(list_idx),
             |block, list_page| {
                 let next_block = list_page.next_block;
                 let tids: Vec<String> = (0..list_page.n)
