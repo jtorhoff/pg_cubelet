@@ -245,14 +245,20 @@ pub(crate) const CENTER_ROWS: usize = 256;
 /// Reservoir", ACM TOMS 1985), which reads a row only to keep it.
 pub(crate) struct Reservoir {
     rows: Vec<Vec<f32>>,
+    dim: usize,
     seen: u64,
     rng: SplitMix64,
 }
 
 impl Reservoir {
-    pub(crate) fn new(seed: u64) -> Reservoir {
+    /// Of rows of `dim` components.
+    pub(crate) fn new(
+        seed: u64,
+        dim: usize,
+    ) -> Reservoir {
         Reservoir {
             rows: Vec::with_capacity(CENTER_ROWS),
+            dim,
             seen: 0,
             rng: SplitMix64::for_domain(seed, domain::CENTER),
         }
@@ -264,26 +270,28 @@ impl Reservoir {
         read: impl FnOnce() -> Vec<f32>,
     ) {
         self.seen += 1;
-        if self.rows.len() < CENTER_ROWS {
-            self.rows.push(read());
-
+        let at = if self.rows.len() < CENTER_ROWS {
+            self.rows.len()
+        } else {
+            // A table past `u32::MAX` rows is refused once counted.
+            let bound = u32::try_from(self.seen).unwrap_or(u32::MAX);
+            self.rng.next_bounded(bound) as usize
+        };
+        if at >= CENTER_ROWS {
             return;
         }
-        // A table past `u32::MAX` rows is refused once counted.
-        let bound = u32::try_from(self.seen).unwrap_or(u32::MAX);
-        let at = self.rng.next_bounded(bound) as usize;
-        if at < CENTER_ROWS {
-            self.rows[at] = read();
+        let row = read();
+        assert_eq!(row.len(), self.dim, "pg_cubelet: a row's length");
+        if at == self.rows.len() {
+            self.rows.push(row);
+        } else {
+            self.rows[at] = row;
         }
     }
 
-    /// The mean of the rows kept, of `dim` components: the origin
-    /// for none.
-    pub(crate) fn center(
-        &self,
-        dim: usize,
-    ) -> Arc<[f32]> {
-        let mut sums = vec![0f64; dim];
+    /// The mean of the rows kept: the origin for none.
+    pub(crate) fn center(&self) -> Arc<[f32]> {
+        let mut sums = vec![0f64; self.dim];
         for row in &self.rows {
             for (sum, &x) in sums.iter_mut().zip(row) {
                 *sum += f64::from(x);
@@ -645,13 +653,13 @@ mod tests {
     /// their mean; none, the origin.
     #[test]
     fn a_reservoir_keeps_its_first_rows() {
-        let mut r = Reservoir::new(1);
-        assert_eq!(&*r.center(2), [0.0, 0.0]);
+        let mut r = Reservoir::new(1, 2);
+        assert_eq!(&*r.center(), [0.0, 0.0]);
         for i in 0..CENTER_ROWS {
             r.offer(|| vec![i as f32, 1e6]);
         }
         let mean = (CENTER_ROWS - 1) as f32 / 2.0;
-        assert_eq!(&*r.center(2), [mean, 1e6]);
+        assert_eq!(&*r.center(), [mean, 1e6]);
     }
 
     /// Past [`CENTER_ROWS`], each row is as likely to be kept (each
@@ -663,7 +671,7 @@ mod tests {
         let mut kept = vec![0u32; rows];
         let mut reads = 0;
         for seed in 0..seeds {
-            let mut r = Reservoir::new(seed);
+            let mut r = Reservoir::new(seed, 1);
             for i in 0..rows {
                 r.offer(|| {
                     reads += 1;
@@ -684,7 +692,7 @@ mod tests {
         assert!((per - want).abs() < 0.1 * want, "{per}");
         // The same seed keeps the same rows.
         let keep = |seed| {
-            let mut r = Reservoir::new(seed);
+            let mut r = Reservoir::new(seed, 1);
             (0..rows).for_each(|i| r.offer(|| vec![i as f32]));
 
             r.rows

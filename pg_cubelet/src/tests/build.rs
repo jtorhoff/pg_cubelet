@@ -261,7 +261,8 @@ fn a_spilled_sort_writes_the_pages_an_in_memory_one_does() {
 /// of its last draw: a table of rows about an offset, drawn first
 /// from 2 blocks and widened to every block, builds the pages a
 /// count of every block does (a center that kept the earlier
-/// draws' rows builds others).
+/// draws' rows builds others), and the pages a count that holds
+/// the table does: the streamed count keeps the same rows.
 #[pg_test]
 fn a_count_drawn_again_keeps_the_center_of_its_last_draw() {
     install_am_opclasses();
@@ -288,7 +289,54 @@ fn a_count_drawn_again_keeps_the_center_of_its_last_draw() {
     crate::engine::build::TEST_FIRST_DRAW.set(None);
     let every = build();
     crate::engine::build::TEST_NEVER_HOLD.set(false);
+    let held = build();
     assert_eq!(redrawn, every);
+    assert_eq!(held, every);
+}
+
+/// The center is of live rows only: rows of 100,000 deleted in
+/// this transaction, a fifth of the table, would put it where
+/// E3M4 rounds the live rows (100, give or take 1) onto a few
+/// points, and k-means leaves copies of a centroid. Streamed and
+/// held.
+#[pg_test]
+fn the_center_is_of_live_rows_only() {
+    install_am_opclasses();
+    Spi::run(
+        "CREATE TABLE center_dead AS SELECT g::BIGINT AS id, (SELECT \
+         array_agg((CASE WHEN g % 5 = 0 THEN 100000 ELSE 100 END + \
+         sin(g * 0.37 + i * 1.3))::REAL) FROM generate_series(1, 32) \
+         i)::VECTOR(32) AS embedding FROM generate_series(1, 3000) g",
+    )
+    .expect("create table");
+    Spi::run(
+        r#"
+            DELETE FROM center_dead
+            WHERE
+                id % 5 = 0
+        "#,
+    )
+    .expect("delete");
+    for never_hold in [true, false] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        Spi::run(
+            "CREATE INDEX center_dead_idx ON center_dead USING \
+             cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100, seed = 4)",
+        )
+        .expect("create index");
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        let centroids = rq_decode("center_dead_idx", false).centroids;
+        let mut bits: Vec<Vec<u32>> = centroids
+            .iter()
+            .map(|c| c.iter().map(|x| x.to_bits()).collect())
+            .collect();
+        let lists = bits.len();
+        bits.sort_unstable();
+        bits.dedup();
+        assert_eq!(bits.len(), lists, "streamed {never_hold}");
+        Spi::run("DROP INDEX center_dead_idx").expect("drop");
+    }
 }
 
 /// A count from a few random blocks scales the table up: the lists

@@ -84,7 +84,7 @@ pub(super) fn count_rows(
             .filter(|&n| n < blocks)
             .map(|n| draw_blocks(blocks, n, ctx.seed));
         let mut count = Count::default();
-        let mut kept = Reservoir::new(ctx.seed);
+        let mut kept = Reservoir::new(ctx.seed, ctx.dim_n);
         // Rows of some blocks are no table to build from.
         let mut held = (hold && chosen.is_none()).then(|| {
             let limit =
@@ -162,7 +162,7 @@ pub(super) fn count_rows(
                 chosen,
                 rows,
                 live,
-                center: kept.center(ctx.dim_n),
+                center: kept.center(),
             },
             held,
         );

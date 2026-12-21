@@ -266,6 +266,15 @@ impl Sample {
         }
     }
 
+    /// The center an E3M4 sample is held about: a row's bytes mean
+    /// a row only beside it.
+    pub(crate) fn center(&self) -> Option<&Arc<[f32]>> {
+        match &self.values {
+            Values::FP8E3M4 { center, .. } => Some(center),
+            Values::FP32(_) | Values::FP16(_) => None,
+        }
+    }
+
     pub(crate) fn held(&self) -> Held {
         match &self.values {
             Values::FP32(_) => Held::FP32,
@@ -714,6 +723,36 @@ mod tests {
             assert_eq!(Fit::of(half, 5_000, 71, 31, mb).e3m4, None);
             assert!(Fit::of(half, 5_000, 71, 32, mb).e3m4.is_some());
         }
+    }
+
+    /// An E3M4 fit is of the memory less the center and a row less
+    /// it, `2 x dim x 4` bytes: the rows of `batch_size` there, and
+    /// none of memory short of them.
+    #[test]
+    fn e3m4_is_charged_the_center_and_a_row_less_it() {
+        let (live, lists, dim) = (1_000_000, 1_000, 64);
+        let charge = 2 * 64 * 4;
+        let row = Held::FP8E3M4.row_bytes(dim);
+        for memory in [1u64 << 20, 7 << 20, 64 << 20] {
+            let want = kmeans::batch_size(
+                live,
+                lists,
+                dim,
+                row,
+                memory - charge,
+            );
+            let fit = Fit::of(false, live, lists, dim, memory);
+            assert_eq!(fit.e3m4, Some(want), "{memory}");
+        }
+        // Premise: between the least batch and a full one, the
+        // charge is rows.
+        let mid = 7 << 20;
+        let of = |m| kmeans::batch_size(live, lists, dim, row, m);
+        assert!(of(mid - charge) < of(mid), "premise");
+        // Short of the charge: the least batch, as of no memory.
+        let least = kmeans::batch_size(live, lists, dim, row, 0);
+        let short = Fit::of(false, live, lists, dim, charge - 1);
+        assert_eq!(short.e3m4, Some(least));
     }
 
     /// docs/reference.md's table: the least `cubelet.build_work_mem`

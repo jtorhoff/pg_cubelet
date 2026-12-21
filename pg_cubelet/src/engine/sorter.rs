@@ -6,7 +6,7 @@
 //! [`SampleRows`] sorts the k-means sample past its first batch by
 //! place, for the batches after.
 
-use std::{borrow::Cow, panic::AssertUnwindSafe, thread};
+use std::{borrow::Cow, panic::AssertUnwindSafe, sync::Arc, thread};
 
 use pgrx::{
     PgSqlErrorCode, PgTryBuilder, pg_sys, pg_sys::panic::CaughtError,
@@ -326,6 +326,9 @@ pub(crate) struct SampleRows {
     sort: Sort,
     /// How each row is held.
     held: Held,
+    /// The center of the first E3M4 row put: every row put and
+    /// batch read is about it.
+    center: Option<Arc<[f32]>>,
     /// One datum; `u32`s for the varlena header's alignment.
     buf: Vec<u32>,
     /// The datum's bytes, header included.
@@ -348,6 +351,7 @@ impl SampleRows {
 
         SampleRows {
             held,
+            center: None,
             sort: Sort::new(
                 pg_sys::BYTEAOID,
                 pg_sys::ByteaLessOperator,
@@ -364,6 +368,22 @@ impl SampleRows {
         self.len - HEADER - PLACE_BYTES
     }
 
+    /// That `sample` is about the center the rows were put about,
+    /// if any were.
+    fn check_center(
+        &self,
+        sample: &Sample,
+    ) {
+        let (Some(put), Some(of)) = (&self.center, sample.center())
+        else {
+            return;
+        };
+        assert!(
+            Arc::ptr_eq(put, of),
+            "pg_cubelet: a spilled row's center"
+        );
+    }
+
     /// Puts the row at `place` in: the one row of `row`, held as
     /// the rows are, which their length alone does not tell.
     pub(crate) fn put(
@@ -376,6 +396,10 @@ impl SampleRows {
             self.held,
             "pg_cubelet: a spilled row's form"
         );
+        if self.center.is_none() {
+            self.center = row.center().cloned();
+        }
+        self.check_center(row);
         // Big-endian: bytea's `<` is byte order.
         let mut datum = place.to_be_bytes().to_vec();
         row.write_row(0, &mut datum);
@@ -422,6 +446,7 @@ impl SampleRows {
             self.held,
             "pg_cubelet: a spilled row's form"
         );
+        self.check_center(batch);
         let Some(datum) = self.sort.next() else {
             return false;
         };
