@@ -261,8 +261,8 @@ fn a_spilled_sort_writes_the_pages_an_in_memory_one_does() {
 /// of its last draw: a table of rows about an offset, drawn first
 /// from 2 blocks and widened to every block, builds the pages a
 /// count of every block does (a center that kept the earlier
-/// draws' rows builds others), and the pages a count that holds
-/// the table does: the streamed count keeps the same rows.
+/// draws' rows builds others). A count that holds the table
+/// builds the same pages: it keeps the same rows.
 #[pg_test]
 fn a_count_drawn_again_keeps_the_center_of_its_last_draw() {
     install_am_opclasses();
@@ -294,11 +294,12 @@ fn a_count_drawn_again_keeps_the_center_of_its_last_draw() {
     assert_eq!(held, every);
 }
 
-/// The center is of live rows only: rows of 100,000 deleted in
-/// this transaction, a fifth of the table, would put it where
-/// E3M4 rounds the live rows (100, give or take 1) onto a few
-/// points, and k-means leaves copies of a centroid. Streamed and
-/// held.
+/// The center is of live rows only. A fifth of the rows, of
+/// components near 100,000, are deleted in this transaction: in
+/// the center they would move it to about 20,000, E3M4 would round
+/// the live rows (100, give or take 1) onto a few points, and
+/// k-means would leave copies of a centroid. Streamed and held,
+/// the same pages.
 #[pg_test]
 fn the_center_is_of_live_rows_only() {
     install_am_opclasses();
@@ -317,6 +318,7 @@ fn the_center_is_of_live_rows_only() {
         "#,
     )
     .expect("delete");
+    let mut digests = Vec::new();
     for never_hold in [true, false] {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
         Spi::run(
@@ -325,6 +327,7 @@ fn the_center_is_of_live_rows_only() {
              (small_n_threshold = 100, seed = 4)",
         )
         .expect("create index");
+        digests.push(index_digest("center_dead_idx"));
         crate::engine::build::TEST_NEVER_HOLD.set(false);
         let centroids = rq_decode("center_dead_idx", false).centroids;
         let mut bits: Vec<Vec<u32>> = centroids
@@ -337,6 +340,7 @@ fn the_center_is_of_live_rows_only() {
         assert_eq!(bits.len(), lists, "streamed {never_hold}");
         Spi::run("DROP INDEX center_dead_idx").expect("drop");
     }
+    assert_eq!(digests[0], digests[1]);
 }
 
 /// A count from a few random blocks scales the table up: the lists
@@ -2991,8 +2995,7 @@ fn sample_rows_are_read_back_by_place() {
         let mut read = vec![0.0; dim as usize];
         let mut put = read.clone();
         for memory in [64u64 << 10, 64 << 20] {
-            let mut rows =
-                SampleRows::new(held, dim as usize, memory);
+            let mut rows = SampleRows::new(&one, memory);
             // No stretch of places in order.
             for i in 0..n {
                 let place = i * 2_003 % n;
@@ -3021,10 +3024,57 @@ fn sample_rows_are_read_back_by_place() {
             drop(rows);
             assert_eq!(temp_files(), 0);
         }
-        let mut none = SampleRows::new(held, dim as usize, 64 << 10);
+        let mut none = SampleRows::new(&one, 64 << 10);
         none.finish();
         assert!(!none.next_into(&mut back, 0));
     }
+}
+
+/// Sample rows are put and read back about the center of the
+/// sample they were made from, the one `Arc`: a row or a batch
+/// about another, of equal values or not, panics; rows of no
+/// center pass.
+#[pg_test]
+fn sample_rows_refuse_a_row_about_another_center() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::engine::{
+        rows::{Held, Sample},
+        sorter::SampleRows,
+    };
+    let refused = |f: &mut dyn FnMut()| -> String {
+        let caught = catch_unwind(AssertUnwindSafe(f))
+            .expect_err("a sample about another center");
+        caught
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                caught.downcast_ref::<&str>().map(|s| s.to_string())
+            })
+            .unwrap_or_default()
+    };
+    let center =
+        || -> std::sync::Arc<[f32]> { vec![100.0; 8].into() };
+    let a = Sample::about(center(), 1);
+    // Equal values, another `Arc`.
+    let b = Sample::about(center(), 1);
+    let said = refused(&mut || {
+        let mut rows = SampleRows::new(&a, 64 << 10);
+        rows.put(0, &b);
+    });
+    assert!(said.contains("a spilled row's center"), "{said}");
+    let said = refused(&mut || {
+        let mut rows = SampleRows::new(&a, 64 << 10);
+        rows.put(0, &a);
+        rows.finish();
+        rows.next_into(&mut b.like(1), 0);
+    });
+    assert!(said.contains("a spilled row's center"), "{said}");
+    let f32s = Sample::zeroed(Held::FP32, 8, 1);
+    let mut rows = SampleRows::new(&f32s, 64 << 10);
+    rows.put(0, &Sample::zeroed(Held::FP32, 8, 1));
+    rows.finish();
+    assert!(rows.next_into(&mut f32s.like(1), 0));
 }
 
 /// The sample rows' sort stops at `temp_file_limit` as the
@@ -3038,7 +3088,7 @@ fn the_sample_rows_sort_stops_at_temp_file_limit() {
     Spi::run("SET temp_file_limit = '100kB'").expect("set limit");
     let error = error_of(|| {
         let one = Sample::zeroed(Held::FP32, 32, 1);
-        let mut rows = SampleRows::new(Held::FP32, 32, 64 << 10);
+        let mut rows = SampleRows::new(&one, 64 << 10);
         for place in 0..20_000u32 {
             rows.put(place, &one);
         }

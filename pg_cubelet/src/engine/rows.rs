@@ -266,13 +266,27 @@ impl Sample {
         }
     }
 
-    /// The center an E3M4 sample is held about: a row's bytes mean
-    /// a row only beside it.
-    pub(crate) fn center(&self) -> Option<&Arc<[f32]>> {
-        match &self.values {
-            Values::FP8E3M4 { center, .. } => Some(center),
-            Values::FP32(_) | Values::FP16(_) => None,
+    /// Whether `other`'s rows are about the same center as this
+    /// sample's, the one `Arc` (a row's E3M4 bytes mean a row only
+    /// beside its center); samples of no center are.
+    pub(crate) fn same_center(
+        &self,
+        other: &Sample,
+    ) -> bool {
+        match (&self.values, &other.values) {
+            (
+                Values::FP8E3M4 { center: a, .. },
+                Values::FP8E3M4 { center: b, .. },
+            ) => Arc::ptr_eq(a, b),
+            (Values::FP8E3M4 { .. }, _)
+            | (_, Values::FP8E3M4 { .. }) => false,
+            _ => true,
         }
+    }
+
+    /// Bytes a row takes as it is held ([`Held::row_bytes`]).
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.held().row_bytes(self.dim)
     }
 
     pub(crate) fn held(&self) -> Held {
@@ -726,12 +740,12 @@ mod tests {
     }
 
     /// An E3M4 fit is of the memory less the center and a row less
-    /// it, `2 x dim x 4` bytes: the rows of `batch_size` there, and
-    /// none of memory short of them.
+    /// it (`2 x dim x 4` bytes): `batch_size` of that. Short of the
+    /// charge, the least batch.
     #[test]
     fn e3m4_is_charged_the_center_and_a_row_less_it() {
         let (live, lists, dim) = (1_000_000, 1_000, 64);
-        let charge = 2 * 64 * 4;
+        let charge = (2 * dim * 4) as u64;
         let row = Held::FP8E3M4.row_bytes(dim);
         for memory in [1u64 << 20, 7 << 20, 64 << 20] {
             let want = kmeans::batch_size(

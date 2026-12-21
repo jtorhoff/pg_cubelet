@@ -270,23 +270,30 @@ impl Reservoir {
         read: impl FnOnce() -> Vec<f32>,
     ) {
         self.seen += 1;
-        let at = if self.rows.len() < CENTER_ROWS {
-            self.rows.len()
-        } else {
-            // A table past `u32::MAX` rows is refused once counted.
-            let bound = u32::try_from(self.seen).unwrap_or(u32::MAX);
-            self.rng.next_bounded(bound) as usize
-        };
-        if at >= CENTER_ROWS {
+        if self.rows.len() < CENTER_ROWS {
+            let row = self.read_row(read);
+            self.rows.push(row);
+
             return;
         }
-        let row = read();
-        assert_eq!(row.len(), self.dim, "pg_cubelet: a row's length");
-        if at == self.rows.len() {
-            self.rows.push(row);
-        } else {
-            self.rows[at] = row;
+        // A table past `u32::MAX` rows is refused once counted.
+        let bound = u32::try_from(self.seen).unwrap_or(u32::MAX);
+        let at = self.rng.next_bounded(bound) as usize;
+        if at < CENTER_ROWS {
+            self.rows[at] = self.read_row(read);
         }
+    }
+
+    /// `read`'s row, of `dim` components.
+    fn read_row(
+        &self,
+        read: impl FnOnce() -> Vec<f32>,
+    ) -> Vec<f32> {
+        let row = read();
+        // internal: a column's rows are of its dimensions.
+        assert_eq!(row.len(), self.dim, "pg_cubelet: a row's length");
+
+        row
     }
 
     /// The mean of the rows kept: the origin for none.
@@ -662,6 +669,26 @@ mod tests {
         assert_eq!(&*r.center(), [mean, 1e6]);
     }
 
+    /// A row of another length than the reservoir's is refused,
+    /// while it fills and after.
+    #[test]
+    fn a_reservoir_refuses_a_row_of_another_length() {
+        for (before, len) in [(0, 3), (0, 1), (CENTER_ROWS, 3)] {
+            let refused = std::panic::catch_unwind(|| {
+                let mut r = Reservoir::new(1, 2);
+                for _ in 0..before {
+                    r.offer(|| vec![0.0; 2]);
+                }
+                // Past the fill, a row is read only if kept: offer
+                // until one is.
+                for _ in 0..100 * CENTER_ROWS {
+                    r.offer(|| vec![0.0; len]);
+                }
+            });
+            assert!(refused.is_err(), "{before} rows, then {len}");
+        }
+    }
+
     /// Past [`CENTER_ROWS`], each row is as likely to be kept (each
     /// of 1,024 a quarter of the time, over 400 seeds), and a row
     /// is read only to be kept: `256 x ln(4)` more of them, about.
@@ -678,6 +705,7 @@ mod tests {
                     vec![i as f32]
                 });
             }
+            assert_eq!(r.rows.len(), CENTER_ROWS, "seed {seed}");
             for row in &r.rows {
                 kept[row[0] as usize] += 1;
             }

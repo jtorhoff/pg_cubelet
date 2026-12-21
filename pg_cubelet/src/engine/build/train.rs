@@ -81,7 +81,7 @@ fn sample_and_train(
         Sample::zeroed(fit.native(), dim_n, 0)
     };
     let mut sampler = Sampler::new(places, query_rows, fit, empty);
-    let mut later = LaterBatches::new(dim_n, ctx.memory.spill());
+    let mut later = LaterBatches::new(ctx.memory.spill());
     let mut spill =
         |place: usize, one: &Sample| later.put(place, one);
     fill_sampler(
@@ -194,20 +194,12 @@ fn sample_and_train(
 struct LaterBatches {
     /// From the first row put, held as it is.
     rows: Option<SampleRows>,
-    dim: usize,
     memory: u64,
 }
 
 impl LaterBatches {
-    fn new(
-        dim: usize,
-        memory: u64,
-    ) -> Self {
-        LaterBatches {
-            rows: None,
-            dim,
-            memory,
-        }
+    fn new(memory: u64) -> Self {
+        LaterBatches { rows: None, memory }
     }
 
     /// Puts `one`, the sample's row at `place`.
@@ -216,10 +208,10 @@ impl LaterBatches {
         place: usize,
         one: &Sample,
     ) {
-        let (dim, memory) = (self.dim, self.memory);
-        let rows = self.rows.get_or_insert_with(|| {
-            SampleRows::new(one.held(), dim, memory)
-        });
+        let memory = self.memory;
+        let rows = self
+            .rows
+            .get_or_insert_with(|| SampleRows::new(one, memory));
         // Below `ROWS_PER_LIST` rows for each of `MAX_BATCH_ROWS`
         // lists.
         let place =

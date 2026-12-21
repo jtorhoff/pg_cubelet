@@ -6,14 +6,14 @@
 //! [`SampleRows`] sorts the k-means sample past its first batch by
 //! place, for the batches after.
 
-use std::{borrow::Cow, panic::AssertUnwindSafe, sync::Arc, thread};
+use std::{borrow::Cow, panic::AssertUnwindSafe, thread};
 
 use pgrx::{
     PgSqlErrorCode, PgTryBuilder, pg_sys, pg_sys::panic::CaughtError,
 };
 
 use super::pages::ListRecord;
-use super::rows::{Held, Sample};
+use super::rows::Sample;
 
 /// A `tuplesort` datum sort, ended on drop: datums are put, then
 /// sorted once, then read.
@@ -324,11 +324,9 @@ impl Records {
 /// (`kmeans::draw_sample`), not a stretch of it.
 pub(crate) struct SampleRows {
     sort: Sort,
-    /// How each row is held.
-    held: Held,
-    /// The center of the first E3M4 row put: every row put and
-    /// batch read is about it.
-    center: Option<Arc<[f32]>>,
+    /// How each row is held, of no rows: every row put and batch
+    /// read is held so, about its center if any.
+    form: Sample,
     /// One datum; `u32`s for the varlena header's alignment.
     buf: Vec<u32>,
     /// The datum's bytes, header included.
@@ -341,17 +339,15 @@ pub(crate) struct SampleRows {
 const PLACE_BYTES: usize = 4;
 
 impl SampleRows {
-    /// Of rows of `dim` dimensions, each held as `held`.
+    /// Of rows held as `form`'s are.
     pub(crate) fn new(
-        held: Held,
-        dim: usize,
+        form: &Sample,
         memory: u64,
     ) -> SampleRows {
-        let len = HEADER + PLACE_BYTES + held.row_bytes(dim);
+        let len = HEADER + PLACE_BYTES + form.row_bytes();
 
         SampleRows {
-            held,
-            center: None,
+            form: form.like(0),
             sort: Sort::new(
                 pg_sys::BYTEAOID,
                 pg_sys::ByteaLessOperator,
@@ -368,18 +364,20 @@ impl SampleRows {
         self.len - HEADER - PLACE_BYTES
     }
 
-    /// That `sample` is about the center the rows were put about,
-    /// if any were.
-    fn check_center(
+    /// Panics unless `sample` holds its rows as these are held.
+    fn check_form(
         &self,
         sample: &Sample,
     ) {
-        let (Some(put), Some(of)) = (&self.center, sample.center())
-        else {
-            return;
-        };
+        // internal: every sample of a build is like its first.
+        assert_eq!(
+            sample.held(),
+            self.form.held(),
+            "pg_cubelet: a spilled row's form"
+        );
+        // internal: as above.
         assert!(
-            Arc::ptr_eq(put, of),
+            sample.same_center(&self.form),
             "pg_cubelet: a spilled row's center"
         );
     }
@@ -391,15 +389,7 @@ impl SampleRows {
         place: u32,
         row: &Sample,
     ) {
-        assert_eq!(
-            row.held(),
-            self.held,
-            "pg_cubelet: a spilled row's form"
-        );
-        if self.center.is_none() {
-            self.center = row.center().cloned();
-        }
-        self.check_center(row);
+        self.check_form(row);
         // Big-endian: bytea's `<` is byte order.
         let mut datum = place.to_be_bytes().to_vec();
         row.write_row(0, &mut datum);
@@ -441,12 +431,7 @@ impl SampleRows {
         batch: &mut Sample,
         at: usize,
     ) -> bool {
-        assert_eq!(
-            batch.held(),
-            self.held,
-            "pg_cubelet: a spilled row's form"
-        );
-        self.check_center(batch);
+        self.check_form(batch);
         let Some(datum) = self.sort.next() else {
             return false;
         };
