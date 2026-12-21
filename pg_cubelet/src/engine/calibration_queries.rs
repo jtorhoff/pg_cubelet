@@ -25,6 +25,10 @@ use super::{
     metric::first_non_finite,
 };
 use crate::{
+    errors::{
+        SqlError, bad_data, invalid, no_privilege, undefined_column,
+        wrong_type,
+    },
     guard::{self, Caught, sqlstate},
     spi::format_sql,
 };
@@ -45,69 +49,36 @@ const MAX_ROWS: f32 = 100_000.0;
 /// to stall a rebuild that holds the indexed table.
 const LOCK_WAIT_MS: i32 = 2_000;
 
-/// Why a table of queries cannot be used.
-#[derive(Debug)]
-pub(crate) struct Problem {
-    code: PgSqlErrorCode,
-    message: String,
-    /// What to do about it, for the CREATE INDEX error.
-    hint: String,
+/// The message of a table of queries that cannot be used.
+fn about(problem: impl std::fmt::Display) -> String {
+    format!("pg_cubelet: calibration_queries: {problem}")
 }
 
-impl Problem {
-    fn new(
-        code: PgSqlErrorCode,
-        message: String,
-        hint: impl Into<String>,
-    ) -> Problem {
-        Problem {
-            code,
-            message,
-            hint: hint.into(),
-        }
-    }
+/// At a rebuild: a WARNING, and the build calibrates on table rows.
+fn fallback(error: SqlError) -> Draw {
+    crate::errors::Notice::new(format!(
+        "{}; calibrating on table rows instead",
+        error.message
+    ))
+    .hint(
+        "ALTER INDEX ... RESET (calibration_queries) stops this; \
+         fix or restore the table and REINDEX to calibrate on it \
+         again.",
+    )
+    .warning();
 
-    /// At CREATE INDEX: the ERROR.
-    pub(crate) fn error(self) -> ! {
-        crate::errors::error_with_code(
-            self.code,
-            format!(
-                "pg_cubelet: calibration_queries: {}",
-                self.message
-            ),
-            None,
-            Some(&self.hint),
-        )
-    }
+    Draw::Fallback
+}
 
-    /// At a rebuild: a WARNING, and the build calibrates on table
-    /// rows.
-    pub(crate) fn fallback(self) -> Draw {
-        crate::errors::Notice::new(format!(
-            "pg_cubelet: calibration_queries: {}; calibrating on \
-             table rows instead",
-            self.message
-        ))
-        .hint(
-            "ALTER INDEX ... RESET (calibration_queries) stops this; \
-             fix or restore the table and REINDEX to calibrate on it \
-             again.",
-        )
-        .warning();
-
-        Draw::Fallback
-    }
-
-    /// [`Self::fallback`] at a rebuild, else [`Self::error`].
-    fn report(
-        self,
-        rebuild: bool,
-    ) -> Draw {
-        if rebuild {
-            self.fallback()
-        } else {
-            self.error()
-        }
+/// [`fallback`] at a rebuild, else the ERROR.
+fn report(
+    error: SqlError,
+    rebuild: bool,
+) -> Draw {
+    if rebuild {
+        fallback(error)
+    } else {
+        error.raise()
     }
 }
 
@@ -237,11 +208,9 @@ pub(crate) fn parse_spec(raw: &str) -> Result<Spec, String> {
 }
 
 /// [`parse_spec`] with the error a user sees.
-pub(crate) fn parse(raw: &str) -> Result<Spec, Problem> {
+pub(crate) fn parse(raw: &str) -> Result<Spec, SqlError> {
     parse_spec(raw).map_err(|message| {
-        Problem::new(
-            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
-            message,
+        invalid(about(message)).hint(
             "Name the schema: 'public.queries' or \
              'public.queries(embedding)'.",
         )
@@ -284,43 +253,37 @@ pub(crate) fn choose_column<'a>(
     wanted: Option<&str>,
     ty: &str,
     dim: u32,
-) -> Result<&'a Column, Problem> {
+) -> Result<&'a Column, SqlError> {
     if let Some(wanted) = wanted {
         let column = columns
             .iter()
             .find(|c| c.name == wanted)
             .ok_or_else(|| {
-                Problem::new(
-                    PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
-                    format!(
-                        "table \"{table}\" has no column \
-                         \"{wanted}\""
-                    ),
-                    format!(
-                        "Name a {ty} column: 'schema.table(column)'."
-                    ),
-                )
+                undefined_column(about(format!(
+                    "table \"{table}\" has no column \"{wanted}\""
+                )))
+                .hint(format!(
+                    "Name a {ty} column: 'schema.table(column)'."
+                ))
             })?;
         if !column.is_vector {
-            return Err(Problem::new(
-                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                format!(
-                    "column \"{wanted}\" of \"{table}\" has type \
-                     {}, not {ty}({dim})",
-                    column.type_name
-                ),
+            return Err(wrong_type(about(format!(
+                "column \"{wanted}\" of \"{table}\" has type {}, \
+                 not {ty}({dim})",
+                column.type_name
+            )))
+            .hint(
                 "The queries are embedded with the model of the \
                  indexed column.",
             ));
         }
         if column.typmod >= 0 && column.typmod != dim as i32 {
-            return Err(Problem::new(
-                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                format!(
-                    "column \"{wanted}\" of \"{table}\" is \
-                     {ty}({}), the indexed column is {ty}({dim})",
-                    column.typmod
-                ),
+            return Err(wrong_type(about(format!(
+                "column \"{wanted}\" of \"{table}\" is {ty}({}), \
+                 the indexed column is {ty}({dim})",
+                column.typmod
+            )))
+            .hint(
                 "The queries are embedded with the model of the \
                  indexed column.",
             ));
@@ -342,26 +305,22 @@ pub(crate) fn choose_column<'a>(
                 .map(|c| describe(c, ty))
                 .collect();
             if vectors.is_empty() {
-                Err(Problem::new(
-                    PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN,
-                    format!("table \"{table}\" has no {ty} column"),
-                    format!(
-                        "Name a {ty} column: 'schema.table(column)'."
-                    ),
-                ))
+                Err(undefined_column(about(format!(
+                    "table \"{table}\" has no {ty} column"
+                )))
+                .hint(format!(
+                    "Name a {ty} column: 'schema.table(column)'."
+                )))
             } else {
-                Err(Problem::new(
-                    PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                    format!(
-                        "table \"{table}\" has no {ty}({dim}) \
-                         column (its {ty} columns: {})",
-                        vectors.join(", ")
-                    ),
-                    format!(
-                        "Name a column: 'schema.table(column)'; a \
-                         bare {ty} column can be named."
-                    ),
-                ))
+                Err(wrong_type(about(format!(
+                    "table \"{table}\" has no {ty}({dim}) column \
+                     (its {ty} columns: {})",
+                    vectors.join(", ")
+                )))
+                .hint(format!(
+                    "Name a column: 'schema.table(column)'; a bare \
+                     {ty} column can be named."
+                )))
             }
         }
         many => {
@@ -369,16 +328,16 @@ pub(crate) fn choose_column<'a>(
                 .iter()
                 .map(|c| format!("\"{}\"", c.name))
                 .collect();
-            Err(Problem::new(
+            Err(SqlError::new(
                 PgSqlErrorCode::ERRCODE_AMBIGUOUS_COLUMN,
-                format!(
+                about(format!(
                     "table \"{table}\" has {} {ty}({dim}) columns \
                      ({})",
                     many.len(),
                     names.join(", ")
-                ),
-                format!("Name one of them: '{table}(column)'."),
-            ))
+                )),
+            )
+            .hint(format!("Name one of them: '{table}(column)'.")))
         }
     }
 }
@@ -388,15 +347,14 @@ pub(crate) fn check_vector(
     table: &str,
     vector: &[f32],
     dim: usize,
-) -> Result<(), Problem> {
+) -> Result<(), SqlError> {
     if vector.len() != dim {
-        return Err(Problem::new(
-            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-            format!(
-                "a query in \"{table}\" has {} dimensions, the \
-                 index has {dim}",
-                vector.len()
-            ),
+        return Err(wrong_type(about(format!(
+            "a query in \"{table}\" has {} dimensions, the index \
+             has {dim}",
+            vector.len()
+        )))
+        .hint(
             "Embed the queries with the model of the indexed column.",
         ));
     }
@@ -407,15 +365,12 @@ pub(crate) fn check_vector(
             "Infinity"
         };
 
-        return Err(Problem::new(
-            PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
-            format!(
-                "a query in \"{table}\" has a non-finite value \
-                 ({what}) in component {}",
-                at + 1
-            ),
-            "Remove the row, or re-embed it.",
-        ));
+        return Err(bad_data(about(format!(
+            "a query in \"{table}\" has a non-finite value ({what}) \
+             in component {}",
+            at + 1
+        )))
+        .hint("Remove the row, or re-embed it."));
     }
 
     Ok(())
@@ -503,7 +458,7 @@ pub(crate) fn draw(
     };
     let spec = match parse(raw) {
         Ok(spec) => spec,
-        Err(problem) => return problem.report(rebuild),
+        Err(error) => return report(error, rebuild),
     };
     let indexed_type = crate::pg::column_type(heap_id, heap_attnum);
     // An interruption says nothing about the table: it is raised
@@ -525,7 +480,7 @@ pub(crate) fn draw(
 
     match attempt {
         Ok(Ok(drawn)) => Draw::Drawn(drawn),
-        Ok(Err(problem)) => problem.report(rebuild),
+        Ok(Err(error)) => report(error, rebuild),
         Err(caught) => {
             // A rebuild's WARNING reaches whoever ran it, not the
             // owner: the text of an error a view
@@ -544,13 +499,14 @@ pub(crate) fn draw(
             } else {
                 caught.message
             };
-            Problem::new(
-                caught.code,
-                message,
-                "Make the table readable to the owner of the indexed \
-                 table, or leave calibration_queries out.",
-            )
-            .report(rebuild)
+            let error = SqlError::new(caught.code, about(message))
+                .hint(
+                    "Make the table readable to the owner of the \
+                     indexed table, or leave calibration_queries \
+                     out.",
+                );
+
+            report(error, rebuild)
         }
     }
 }
@@ -579,17 +535,17 @@ fn fetch(
     dim: u32,
     seed: u64,
     limit: usize,
-) -> Result<Drawn, Problem> {
+) -> Result<Drawn, SqlError> {
     let heap_name = crate::catalog::display_name_of(heap_id);
     let name = format_sql("%I.%I", &[&spec.schema, &spec.table]);
     let role = crate::pg::role_name(owner);
     let who = role.as_deref().unwrap_or("an unknown role");
     let missing = || {
-        Problem::new(
+        SqlError::new(
             PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE,
-            format!("table \"{name}\" does not exist"),
-            "Create the table, or leave calibration_queries out.",
+            about(format!("table \"{name}\" does not exist")),
         )
+        .hint("Create the table, or leave calibration_queries out.")
     };
     let namespace =
         crate::pg::schema_oid(&spec.schema).ok_or_else(missing)?;
@@ -601,51 +557,49 @@ fn fetch(
     .expect("pg_cubelet: has_schema_privilege failed")
     .unwrap_or(false);
     if !may_use_schema {
-        return Err(Problem::new(
-            PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
-            format!(
-                "permission denied for schema \"{}\": a build reads \
-                 the table as the owner of \"{heap_name}\" ({who})",
-                spec.schema
-            ),
-            grant_hint(
-                &format_sql("USAGE ON SCHEMA %I", &[&spec.schema]),
-                &role,
-            ),
-        ));
+        return Err(no_privilege(about(format!(
+            "permission denied for schema \"{}\": a build reads the \
+             table as the owner of \"{heap_name}\" ({who})",
+            spec.schema
+        )))
+        .hint(grant_hint(
+            &format_sql("USAGE ON SCHEMA %I", &[&spec.schema]),
+            &role,
+        )));
     }
     let relid = crate::pg::relation_oid(&spec.table, namespace)
         .ok_or_else(missing)?;
     if relid == heap_id {
-        return Err(Problem::new(
-            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
-            format!(
-                "\"{name}\" is the indexed table itself: its rows \
-                 are the default sample, and as queries each would \
-                 find itself"
-            ),
+        return Err(invalid(about(format!(
+            "\"{name}\" is the indexed table itself: its rows are \
+             the default sample, and as queries each would find \
+             itself"
+        )))
+        .hint(
             "Name a table of queries that are not rows of the \
              indexed table.",
         ));
     }
     let kind = crate::pg::relation_kind(relid);
     if kind == 'f' {
-        return Err(Problem::new(
+        return Err(SqlError::new(
             PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
-            format!(
+            about(format!(
                 "\"{name}\" is a foreign table: a foreign server \
                  that does not answer would stall the build"
-            ),
+            )),
+        )
+        .hint(
             "Copy the queries into a local table or a materialized \
              view.",
         ));
     }
     if !"rpvm".contains(kind) {
-        return Err(Problem::new(
+        return Err(SqlError::new(
             PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
-            format!("\"{name}\" is not a table or view"),
-            "Name a table or view that holds the queries.",
-        ));
+            about(format!("\"{name}\" is not a table or view")),
+        )
+        .hint("Name a table or view that holds the queries."));
     }
     let rows = Spi::get_one_with_args::<f32>(
         r#"
@@ -659,13 +613,11 @@ fn fetch(
     .expect("pg_cubelet: reltuples query failed")
     .unwrap_or(-1.0);
     let too_big = |rows: &str| {
-        Problem::new(
-            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
-            format!(
-                "table \"{name}\" has {rows} rows: drawing the \
-                 queries sorts all of them, and a few hundred are \
-                 enough"
-            ),
+        invalid(about(format!(
+            "table \"{name}\" has {rows} rows: drawing the queries \
+             sorts all of them, and a few hundred are enough"
+        )))
+        .hint(
             "Name a table or a view over a sample of at most \
              100,000 queries.",
         )
@@ -691,14 +643,14 @@ fn fetch(
     .expect("pg_cubelet: has_column_privilege failed")
     .unwrap_or(false);
     if !may_select {
-        return Err(Problem::new(
-            PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
-            format!(
-                "permission denied for table \"{name}\": a build \
-                 reads it as the owner of \"{heap_name}\" ({who})"
-            ),
-            grant_hint(&format_sql("SELECT ON %s", &[&name]), &role),
-        ));
+        return Err(no_privilege(about(format!(
+            "permission denied for table \"{name}\": a build reads \
+             it as the owner of \"{heap_name}\" ({who})"
+        )))
+        .hint(grant_hint(
+            &format_sql("SELECT ON %s", &[&name]),
+            &role,
+        )));
     }
     // No wait: a refresh that holds the table must not stall a
     // rebuild, which holds the indexed table's lock. The
@@ -721,13 +673,13 @@ fn fetch(
         relid,
         pg_sys::AccessShareLock as pg_sys::LOCKMODE,
     ) {
-        return Err(Problem::new(
+        return Err(SqlError::new(
             PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
-            format!(
+            about(format!(
                 "table \"{name}\" is locked by another transaction"
-            ),
-            "Retry once the other transaction has finished.",
-        ));
+            )),
+        )
+        .hint("Retry once the other transaction has finished."));
     }
     // A table dropped or renamed before the lock was granted is not
     // the one that was checked.
@@ -819,7 +771,7 @@ fn read(
     dim: u32,
     seed: u64,
     limit: usize,
-) -> Result<Drawn, Problem> {
+) -> Result<Drawn, SqlError> {
     let half = crate::pg::type_name(indexed_type).as_deref()
         == Some("halfvec");
     let table = format_sql("%I.%I", &[&spec.schema, &spec.table]);
@@ -868,14 +820,13 @@ fn read(
             )
             .value();
         if returned != indexed_type {
-            rejected = Some(Problem::new(
-                PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                format!(
+            rejected = Some(
+                wrong_type(about(format!(
                     "column \"{column}\" of \"{table}\" changed \
                      type while it was being read"
-                ),
-                "Retry.",
-            ));
+                )))
+                .hint("Retry."),
+            );
 
             return;
         }
@@ -900,45 +851,42 @@ fn read(
                         // `hashtextextended` is strict; the value is
                         // not NULL.
                         .expect("pg_cubelet: a query's hash is NULL");
-                    rejected = Some(Problem::new(
-                        PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
-                        malformed.message(&format!(
+                    rejected = Some(
+                        bad_data(about(malformed.message(&format!(
                             "a query in \"{table}\""
-                        )),
-                        format_sql(
+                        ))))
+                        .hint(format_sql(
                             "Re-embed or delete the row: SELECT * \
                              FROM %s WHERE pg_catalog.\
                              hashtextextended(%I::pg_catalog.\
                              text, %L) = %L",
                             &[&table, &column, &(seed as i64), &hash],
-                        ),
-                    ));
+                        )),
+                    );
 
                     return;
                 }
             };
-            if let Err(problem) =
+            if let Err(error) =
                 check_vector(&table, &vector, dim as usize)
             {
-                rejected = Some(problem);
+                rejected = Some(error);
 
                 return;
             }
             vectors.push(vector);
         }
     });
-    if let Some(problem) = rejected {
-        return Err(problem);
+    if let Some(error) = rejected {
+        return Err(error);
     }
     if vectors.len() < MIN_QUERIES {
-        return Err(Problem::new(
-            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
-            format!(
-                "table \"{table}\" has {} distinct queries in \
-                 column \"{column}\": calibration needs at least \
-                 {MIN_QUERIES}",
-                vectors.len()
-            ),
+        return Err(invalid(about(format!(
+            "table \"{table}\" has {} distinct queries in column \
+             \"{column}\": calibration needs at least {MIN_QUERIES}",
+            vectors.len()
+        )))
+        .hint(
             "Add a few hundred real queries, embedded with the \
              model of the indexed column.",
         ));
@@ -1081,7 +1029,12 @@ mod tests {
                 && problem.message.contains("\"b\""),
             "{problem:?}"
         );
-        assert!(problem.hint.contains("public.q(column)"));
+        assert!(
+            problem
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("public.q(column)"))
+        );
         assert_eq!(
             choose_column(
                 "public.q",
