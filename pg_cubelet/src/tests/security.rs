@@ -237,6 +237,27 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     assert_eq!(drift_fraction, 0.0);
 }
 
+/// `index_fit` reads every list page outside SQL's ACL checks too:
+/// it needs the same `SELECT` as `index_drift`.
+#[pg_test]
+fn index_fit_requires_select_privilege() {
+    install_am_opclasses();
+    build_index_with_drift("fit_acl", 45, 1000, 0);
+    Spi::run(
+        r#"
+            CREATE ROLE fit_no_select;
+
+            GRANT USAGE ON SCHEMA cubelet TO fit_no_select;
+
+            SET ROLE fit_no_select
+        "#,
+    )
+    .expect("a role without SELECT on the table");
+    let error =
+        sql_error("SELECT * FROM cubelet.index_fit('fit_acl_idx')");
+    assert_sql_error(&error, "42501", &["insufficient privilege"]);
+}
+
 /// A table gone between opening the index and the `SELECT` check
 /// (here: `pg_index` pointed at no table) is 42P01 naming the
 /// index, not an internal error about an OID.

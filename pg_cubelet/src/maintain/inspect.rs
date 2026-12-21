@@ -1,11 +1,16 @@
-//! Reading an index's state: drift, on-disk format and calibration.
+//! Reading an index's state: drift, fit, on-disk format and
+//! calibration.
 
 #![forbid(unsafe_code)]
 
 use pgrx::{PgRelation, prelude::*};
 
 use super::{compute_drift, open_native, require_native_index};
-use crate::{engine::metapage, errors, pg, spi::format_sql};
+use crate::{
+    engine::{fit, metapage},
+    errors, pg,
+    spi::format_sql,
+};
 
 /// Requires `SELECT` on `idx`'s table: these readers compute from the
 /// index pages, outside the executor's ACL check, and would otherwise
@@ -58,6 +63,28 @@ pub(crate) fn index_drift(
         Some(drift.inserted),
         Some(drift.total),
         Some(drift.fraction),
+    )
+}
+
+/// Implements `cubelet.index_fit` (needs `SELECT`, see
+/// [`require_readable`]): `(records, built_records, growth,
+/// mean_residual)` from every list page (`engine::fit`), all
+/// `NULL` for a flat index.
+pub(crate) fn index_fit(
+    idx: PgRelation
+) -> (Option<i64>, Option<i64>, Option<f64>, Option<f64>) {
+    let (open, meta) =
+        require_native_index(&idx, "cubelet.index_fit");
+    require_readable(&idx, "cubelet.index_fit");
+    let Some(fit) = fit::measure(open.index(), &meta) else {
+        return (None, None, None, None);
+    };
+
+    (
+        Some(fit.records as i64),
+        Some(i64::from(meta.total_vectors)),
+        fit.growth(meta.total_vectors),
+        Some(fit.mean_residual),
     )
 }
 

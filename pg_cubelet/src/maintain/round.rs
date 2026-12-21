@@ -8,10 +8,10 @@ use pgrx::{prelude::*, spi::Spi};
 
 use super::{
     leftovers::rekey_swapped_out,
-    outgrown::{rebuild_waits, schedule_outgrown},
+    outgrown::{flat_due, schedule_outgrown},
     table::{
-        Attempt, attempt, candidates, purge_gone, record_failure,
-        record_success,
+        Attempt, Measured, attempt, candidates, purge_gone,
+        record_failure, record_success,
     },
 };
 
@@ -27,19 +27,25 @@ pub(crate) fn run_round() -> u32 {
     }
     schedule_outgrown();
     let mut reindexed = 0u32;
-    for c in candidates() {
-        let reindex_at = (!rebuild_waits(c.index_relid))
-            .then_some(c.drift_threshold);
-        match attempt(c.index_relid, reindex_at) {
-            Attempt::Gone => purge_gone(c.index_relid),
+    for index_relid in candidates() {
+        let flat = flat_due(index_relid);
+        match attempt(index_relid, true, flat) {
+            Attempt::Gone => purge_gone(index_relid),
             Attempt::Failed(message) => {
-                record_failure(c.index_relid, &message)
+                record_failure(index_relid, &message)
             }
             Attempt::Checked {
                 reindexed: rebuilt,
                 drift,
+                measured,
+                ..
             } => {
-                record_success(c.index_relid, rebuilt, drift);
+                record_success(
+                    index_relid,
+                    rebuilt,
+                    drift,
+                    &measured,
+                );
                 reindexed += u32::from(rebuilt);
             }
         }
@@ -48,8 +54,8 @@ pub(crate) fn run_round() -> u32 {
     reindexed
 }
 
-/// An index whose drift reached its threshold, for a `REINDEX
-/// CONCURRENTLY` after the round commits (`super::concurrent`).
+/// An index that reached a threshold, for a `REINDEX CONCURRENTLY`
+/// after the round commits (`super::concurrent`).
 pub(crate) struct Due {
     index_relid: pg_sys::Oid,
     /// `schema.index`, quoted.
@@ -150,21 +156,22 @@ pub(crate) fn due_round() -> Vec<Due> {
     }
     schedule_outgrown();
     let mut due_now = Vec::new();
-    for c in candidates() {
-        match attempt(c.index_relid, None) {
-            Attempt::Gone => purge_gone(c.index_relid),
+    for index_relid in candidates() {
+        let flat = flat_due(index_relid);
+        match attempt(index_relid, false, flat) {
+            Attempt::Gone => purge_gone(index_relid),
             Attempt::Failed(message) => {
-                record_failure(c.index_relid, &message)
+                record_failure(index_relid, &message)
             }
-            Attempt::Checked { drift, .. }
-                if drift < c.drift_threshold
-                    || rebuild_waits(c.index_relid) =>
-            {
-                record_success(c.index_relid, false, drift)
-            }
-            Attempt::Checked { .. } => match due(c.index_relid) {
+            Attempt::Checked {
+                due: false,
+                drift,
+                measured,
+                ..
+            } => record_success(index_relid, false, drift, &measured),
+            Attempt::Checked { .. } => match due(index_relid) {
                 Some(d) => due_now.push(d),
-                None => purge_gone(c.index_relid),
+                None => purge_gone(index_relid),
             },
         }
     }
@@ -245,7 +252,7 @@ pub(super) fn settle(
     };
 
     match failure {
-        None => record_success(keyed, true, 0.0),
+        None => record_success(keyed, true, 0.0, &Measured::NONE),
         Some(message) => record_failure(keyed, message),
     }
 }

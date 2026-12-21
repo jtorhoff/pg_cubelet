@@ -5,6 +5,20 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **Scheduled maintenance rebuilds an index when its lists have grown or fit their rows badly, not by
+  its insert count.** `cubelet.schedule_maintenance(idx, growth_threshold => 2.5, misfit_threshold =>
+  0.03)` replaces `drift_threshold`: the worker rebuilds once the lists hold 2.5 times the rows the build
+  wrote, or once the records' mean squared distance to their centroid has risen 3% over the one it read
+  after the last build. Measured on wiki_dpr (768d) and SIFT (128d) against a fresh build of the same
+  rows: rows like the built ones cost nothing until the table doubles (7% more work at recall@10 0.95 at
+  2.5 times), and nothing at all in place of built ones, where `drift_fraction` reads up to 0.5 and the
+  old 0.2 rebuilt for nothing; rows unlike them (a new topic) cost 8 to 16% and 0.03 to 0.05 of recall
+  after a tenth of the rows, before the drift reached 0.2. `cubelet.index_fit(idx)` reports `records`,
+  `built_records`, `growth` and `mean_residual` from the list pages; `maintenance_status()` shows both
+  thresholds and the worker's last `growth` and `misfit` in place of `drift_threshold`.
+  `cubelet.index_drift` stays, as a report. A scheduled flat index is rebuilt once it has grown to twice
+  its `small_n_threshold`, whatever its thresholds (a high drift threshold held it before). The worker
+  reads every list page after a rebuild and once inserts moved a fiftieth of the built rows. No reindex.
 - **A build draws its samples without bias, and faster.** The k-means sample and its shuffle (which sets
   the first centroids and the batches), calibration's query rows and the count's blocks took a random
   index by a multiply-shift, which favours some indices by about `bound / 2^32`; a draw that would favour
@@ -19,8 +33,8 @@ pg_pinecone's history.
 - **The SQL in a HINT is quoted by Postgres.** Every name a message or HINT shows, and the statement it
   suggests, comes from Postgres's `format()`, as do the statements pg_cubelet runs; values go in as
   parameters. A name that needs quoting is quoted as `quote_ident` would. The HINT after a `REINDEX
-  CONCURRENTLY` whose schedule did not follow quotes its threshold too (`schedule_maintenance('idx',
-  '0.2')`).
+  CONCURRENTLY` whose schedule did not follow quotes its thresholds too (`schedule_maintenance('idx',
+  '2.5', '0.03')`).
 - **The planner prices a key it cannot see in the forced scan mode.** Under `cubelet.force_scan_mode =
   l`, a filtered scan whose key is a generic plan's parameter was priced as a mode-H scan while it ran in
   mode L, which rescores every matching row; it is now priced as mode L over every row. Plans without a

@@ -12,17 +12,17 @@
 //! ## Flat indexes
 //! A flat index scores every row, and an insert cannot rebuild it
 //! (`engine::insert`). Once inserts have grown one to twice its
-//! `small_n_threshold`, a round schedules it at the default drift
-//! threshold, which its drift is past by then: the same round
-//! rebuilds it into lists, and it stays scheduled.
+//! `small_n_threshold`, a round schedules it at the default
+//! thresholds and the same round rebuilds it into lists, and it
+//! stays scheduled.
 //!
 //! Only where the table's statistics say that the rebuild makes
 //! lists ([`FlatGrowth`]): the insert counter also counts rows
 //! deleted or rolled back since, so a small table can reach it,
 //! and a rebuild that leaves the index flat changes nothing. For
 //! the same reason a round rebuilds a scheduled flat index, whose
-//! drift says nothing, only from twice its threshold and not
-//! against the statistics.
+//! records have no centroid to fit, only from twice its threshold,
+//! and not against the statistics: the thresholds do not apply.
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round
@@ -34,16 +34,40 @@
 //! indexes a failed or cut-short `REINDEX CONCURRENTLY` left
 //! ([`drop_dead_copies`]).
 //!
-//! ## Drift
-//! [`index_drift`] works on any pg_cubelet index:
-//! `inserted_since_build / (total_vectors + inserted_since_build)`,
-//! the counter read fresh (`metapage::read_inserted_count_fresh`:
-//! inserts never invalidate the cached metapage).
+//! ## Triggers
+//! A clustered index is due once [`index_fit`] (`engine::fit`)
+//! shows either of what costs a scan (measured on wiki_dpr and
+//! SIFT against a fresh build of the same rows):
+//! - **Growth**, records per row the build wrote, reaches
+//!   `growth_threshold` (2.5): the lists keep the build's count and
+//!   lengthen, which costs nothing to twice the rows and 7% more
+//!   read at 2.5 times.
+//! - **Misfit**, the rise of the records' mean squared distance to
+//!   their centroid over the baseline, reaches `misfit_threshold`
+//!   (0.03): rows unlike the built ones, which cost recall and
+//!   reads early (8 to 16% after a tenth of the rows). It is about
+//!   the share of such rows times how much farther they sit.
+//!   Rows like the built ones leave it near 0, however many
+//!   replace them.
 //!
-//! The counter can overcount (an aborted insert's bump survives, see
-//! `engine::insert`). That errs towards maintaining sooner, and the
-//! REINDEX it triggers resets it, so no separate recount is kept.
+//! The baseline is the first read of the index's file (its
+//! `relfilenode`, which every rebuild changes), so an index
+//! scheduled long after its build measures from then. A build's
+//! k-means fits its own rows, which therefore sit closer than
+//! rows it never saw, by about 3 / (rows a list it trained on):
+//! below about 10,000 rows, rows like the built ones reach the
+//! misfit threshold once they are about half the index, where a
+//! rebuild takes milliseconds.
 //!
+//! A read takes every list page, so a round reads again only
+//! after a rebuild or once inserts moved a fiftieth of the built
+//! rows; between reads the last one stands. Deletes alone do not
+//! prompt one.
+//!
+//! [`index_drift`]'s `inserted_since_build / (total_vectors +
+//! inserted_since_build)` is reported, not a trigger: an `UPDATE`
+//! counts as an insert, and a delete not at all.
+
 //! ## Failure handling
 //! Each attempt runs in `cubelet._maintenance_attempt`, whose
 //! plpgsql `EXCEPTION` block is a subtransaction: a Rust-level
@@ -70,7 +94,9 @@ pub(crate) use self::{
     api::{maintenance_status, schedule_maintenance},
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{drop_dead_copies, rebuild_all},
-    inspect::{index_calibration, index_drift, index_format},
+    inspect::{
+        index_calibration, index_drift, index_fit, index_format,
+    },
     round::{due_round, run_round},
 };
 #[cfg(feature = "pg_test")]

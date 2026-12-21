@@ -133,7 +133,8 @@ extension_sql!(
             v_new oid[];
             v_ambiguous boolean[];
             v_rebuilt text[];
-            v_threshold double precision;
+            v_growth double precision;
+            v_misfit double precision;
         BEGIN
             -- Drained whole first: stale pairs (a REINDEX that
             -- failed) must not outlive this statement.
@@ -185,10 +186,11 @@ extension_sql!(
             END LOOP;
             -- A scheduled index one of several copies replaced: its
             -- schedule stays behind, to be purged.
-            FOR v_rebuilt, v_threshold IN
+            FOR v_rebuilt, v_growth, v_misfit IN
                 SELECT
                     ARRAY_AGG(DISTINCT c.new_relid::REGCLASS::TEXT),
-                    m.drift_threshold
+                    m.growth_threshold,
+                    m.misfit_threshold
                 FROM
                     UNNEST(v_old, v_new, v_ambiguous)
                         AS c(old_relid, new_relid, ambiguous)
@@ -206,7 +208,10 @@ extension_sql!(
                         WHERE
                             oid = c.old_relid
                     )
-                GROUP BY c.old_relid, m.drift_threshold
+                GROUP BY
+                    c.old_relid,
+                    m.growth_threshold,
+                    m.misfit_threshold
             LOOP
                 RAISE NOTICE USING
                     MESSAGE = 'pg_cubelet: the table has another '
@@ -219,16 +224,19 @@ extension_sql!(
                             THEN pg_catalog.format(
                                 'Schedule the rebuilt index again: '
                                     || 'SELECT cubelet.'
-                                    || 'schedule_maintenance(%L, %L)',
+                                    || 'schedule_maintenance(%L, %L, '
+                                    || '%L)',
                                 v_rebuilt[1],
-                                v_threshold
+                                v_growth,
+                                v_misfit
                             )
                         ELSE pg_catalog.format(
                             'Schedule the rebuilt index again: '
                                 || 'SELECT cubelet.'
                                 || 'schedule_maintenance('
-                                || '''<index>'', %L)',
-                            v_threshold
+                                || '''<index>'', %L, %L)',
+                            v_growth,
+                            v_misfit
                         )
                     END;
             END LOOP;

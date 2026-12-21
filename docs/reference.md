@@ -12,7 +12,7 @@ every GUC and function, the error-message table, and known limits.
 | `cubelet.worker_naptime_ms` | `2000` | Milliseconds the launcher and every per-database worker sleep between rounds. The insert that warns of a flat index grown out of its `small_n_threshold` does not wait for it, once per nap in a database ([runbook](runbook.md#index-maintenance)). `SIGHUP`. |
 | `cubelet.databases` | *(empty = scan `pg_database`)* | CSV list of databases the launcher spawns workers for. `SIGHUP`. |
 | `cubelet.am_enabled` | `on` | Planner kill switch for `pg_cubelet`-AM indexes — `off` reports `disable_cost`, so the planner always falls back to a seqscan. |
-| `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once `cubelet.schedule_maintenance`'s drift threshold is reached, and schedules a flat index that inserts grew to twice its `small_n_threshold`, once its table's statistics show `small_n_threshold` vectors — see [the runbook's maintenance section](runbook.md#index-maintenance). |
+| `cubelet.auto_maintain` | `on` | Whether the background worker automatically `REINDEX`es a native-engine index once one of `cubelet.schedule_maintenance`'s thresholds is reached, and schedules a flat index that inserts grew to twice its `small_n_threshold`, once its table's statistics show `small_n_threshold` vectors — see [the runbook's maintenance section](runbook.md#index-maintenance). |
 | `cubelet.maintain_concurrently` | `on` | Whether that worker `REINDEX` is `CONCURRENTLY`, letting writes go on. `off`: a plain `REINDEX`, faster and with half the extra disk, that blocks writes to the table for the rebuild. Superuser only (`ALTER SYSTEM` or `ALTER DATABASE .. SET`). |
 | `cubelet.build_parallelism` | `-1` (auto: half the cores) | Worker-thread count for a native-engine `ambuild`'s k-means training/assignment. `0` forces fully serial (for determinism cross-checks); every value produces byte-identical index pages for the same `(seed, data, cubelet.build_work_mem)` on one machine (the distance kernels differ by instruction set in the last bits, so a near-tie can fall the other way on another CPU). |
 | `cubelet.build_work_mem` | `256MB` | Most memory a native-engine build holds (`CREATE INDEX`, `REINDEX`, the worker's `REINDEX`), in place of `maintenance_work_mem`, which does not change a build: see [Build memory](#native-engine-probe-count-pool-and-storage-plain). At least `64MB`, with no maximum of its own (an integer setting takes up to 2 TB, as `maintenance_work_mem` does): `SET` refuses a smaller value, and one given before the library is loaded (in `postgresql.conf`, or anywhere without `shared_preload_libraries`) is dropped with a WARNING when it loads, leaving `256MB`. Past the setting the build sorts on temporary files, and k-means trains on its sample in smaller batches: the least to set for a full batch is [listed by dimension](#native-engine-probe-count-pool-and-storage-plain). No session's `SET` reaches the worker: `ALTER SYSTEM` or `ALTER DATABASE .. SET` it there. |
@@ -270,9 +270,9 @@ The worker itself schedules a flat index that outgrew its `small_n_threshold`
 ([runbook](runbook.md#index-maintenance)), with its own role as `scheduled_by`: nobody need own or schedule
 anything for that. A role that may `INSERT` into a table so causes a rebuild of its flat index, once it has
 inserted twice the threshold's worth of rows and the table's statistics show the threshold's worth, which
-rows deleted again or rolled back are not in. From then on the index is rebuilt at each 20% of drift like
-any scheduled one, and drift counts every insert, also one rolled back: that role can then cause rebuilds,
-which run as the table's owner, without leaving a row. Only a role that may `DELETE` from
+rows deleted again or rolled back are not in. From then on the index is rebuilt like any scheduled one once
+it reaches a threshold, and both count every record until VACUUM sweeps it, also a rolled-back insert's: that
+role can then cause rebuilds, which run as the table's owner, without leaving a row. Only a role that may `DELETE` from
 `cubelet.index_maintenance` ends such a schedule.
 
 ## Functions
@@ -282,16 +282,17 @@ All live in schema `cubelet`.
 | Function | What it does |
 |---|---|
 | `create_index(tbl, col, metric, index_name, filter_column)` | `CREATE INDEX ... USING cubelet` in one call; see [below](#create_index) |
-| `index_drift(idx)` | `(inserted_since_build, total, drift_fraction)`: how far inserts have moved the index from its build |
-| `schedule_maintenance(idx, drift_threshold => 0.2)` | Lets the background worker `REINDEX` the index once `drift_fraction` reaches the threshold (with `cubelet.auto_maintain` on; a flat index only once it has grown to twice its `small_n_threshold`, and not while its table's statistics say the rebuild stays flat, see [the runbook](runbook.md#index-maintenance)); owner only, see [Privileges](#privileges). Re-running it updates the threshold and clears a park |
-| `maintenance_status()` | One row per scheduled index (scheduled with `schedule_maintenance`, or by the worker for a flat index that outgrew its threshold): threshold, a fresh drift read, `queue_parked`, `last_error`, `last_maintained_at`. A flat index can show a drift past its threshold: the worker rebuilds it only once it has grown to twice its `small_n_threshold`, and not while its table's statistics say the rebuild stays flat |
+| `index_drift(idx)` | `(inserted_since_build, total, drift_fraction)`: rows inserted since the build, an `UPDATE` among them. Reported, not a trigger |
+| `index_fit(idx)` | `(records, built_records, growth, mean_residual)` from every list page: the records (dead ones VACUUM has not swept too), the rows the build wrote, their ratio, and the records' mean squared distance to their centroid; `NULL`s for a flat index. Needs `SELECT` on the table; see [the runbook](runbook.md#index-maintenance) |
+| `schedule_maintenance(idx, growth_threshold => 2.5, misfit_threshold => 0.03)` | Lets the background worker `REINDEX` the index once `index_fit`'s `growth` reaches `growth_threshold` (above 1), or its `mean_residual` over the one read after the index's last build, less 1, reaches `misfit_threshold` (above 0); `'infinity'` turns either off (with `cubelet.auto_maintain` on; a flat index, whatever its thresholds, only once it has grown to twice its `small_n_threshold`, and not while its table's statistics say the rebuild stays flat, see [the runbook](runbook.md#index-maintenance)); owner only, see [Privileges](#privileges). Re-running it updates the thresholds and clears a park |
+| `maintenance_status()` | One row per scheduled index (scheduled with `schedule_maintenance`, or by the worker for a flat index that outgrew its threshold): the thresholds, a fresh drift read, the `growth` and `misfit` of the worker's last read of the lists (`NULL` before one, `misfit` also on the read after a rebuild, which is the baseline, and both for a flat index), `queue_parked`, `last_error`, `last_maintained_at` |
 | `index_format(idx)` | `(format_version, readable)` of any `pg_cubelet` index, without raising on one this build does not read; see [Index format version](#index-format-version) |
 | `index_calibration(idx)` | The probe count and pool a scan uses, what the build measured and what its sample was made of, and whether too few live rows left it uncalibrated (`calib_fallback`); `NULL`s and zero counts for a flat or old index. Needs `SELECT` on the table; see [Calibrated defaults](#native-engine-calibrated-defaults) |
 | `last_scan_mode()` / `last_scan_stats()` | This session's last scan: its path (`flat`, `h`, `l`) and its batch and scan counters; see [Iterative scan](#iterative-scan) |
 | `doctor()` | One row per install check; see [below](#cubeletdoctor) |
 | `worker_version()` | `(compiled, installed, idle)` of the background worker's version guard; any role, see [Limits](#limits) |
 
-`index_drift`, `index_calibration` and `schedule_maintenance` fail with 55000 for an index of a format this
+`index_drift`, `index_fit`, `index_calibration` and `schedule_maintenance` fail with 55000 for an index of a format this
 build does not read; `maintenance_status()` lists it with NULL drift
 ([Index format version](#index-format-version)).
 
@@ -322,7 +323,7 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 - **Any other format or page layout**, newer (a downgrade after a newer release built the index) or older but
   written by no release (a development build's), is **refused until `REINDEX`**: a query the index could
   serve (the planner reads its block 0), an `INSERT` into its table, `VACUUM` of dead rows (autovacuum of the
-  table too), `index_drift`, `index_calibration`, `schedule_maintenance` and `_debug_list_pages` fail with
+  table too), `index_drift`, `index_fit`, `index_calibration`, `schedule_maintenance` and `_debug_list_pages` fail with
   SQLSTATE 55000, `pg_cubelet index '...' has format version N (this build reads 3): REINDEX it` (`... has
   format version 3 with page layout N (this build reads layout 3): REINDEX it` for another layout) and a
   HINT naming the `REINDEX INDEX`. A scheduled one fails its maintenance attempt each round until it parks

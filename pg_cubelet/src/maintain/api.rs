@@ -36,39 +36,58 @@ fn require_table_owner(
 /// Implements `cubelet.schedule_maintenance`: upserts the schedule
 /// and clears a park (the only way to retry one). Requires table
 /// ownership (see [`require_table_owner`]); `scheduled_by` records
-/// the caller.
+/// the caller. A new threshold keeps the baseline: the build it was
+/// read after is the same.
 pub(crate) fn schedule_maintenance(
     idx: PgRelation,
-    drift_threshold: f64,
+    growth_threshold: f64,
+    misfit_threshold: f64,
 ) {
     // 55000 for an index this build cannot read.
     let _ =
         require_native_index(&idx, "cubelet.schedule_maintenance");
     require_table_owner(&idx, "cubelet.schedule_maintenance");
-    if !(drift_threshold > 0.0 && drift_threshold <= 1.0) {
+    // `infinity` passes: that trigger is off. NaN fails both.
+    if growth_threshold.is_nan() || growth_threshold <= 1.0 {
         errors::invalid(format!(
-            "cubelet.schedule_maintenance: drift_threshold must be \
-             in the range (0, 1], got {drift_threshold}"
+            "cubelet.schedule_maintenance: growth_threshold must be \
+             above 1, got {growth_threshold}"
         ))
         .hint(
-            "pass a drift_threshold between 0 (exclusive) and 1, \
-             e.g. 0.2",
+            "pass the records per built row to rebuild at, e.g. \
+             2.5, or 'infinity' for never",
+        )
+        .raise();
+    }
+    if misfit_threshold.is_nan() || misfit_threshold <= 0.0 {
+        errors::invalid(format!(
+            "cubelet.schedule_maintenance: misfit_threshold must be \
+             above 0, got {misfit_threshold}"
+        ))
+        .hint(
+            "pass the rise of the mean residual to rebuild at, e.g. \
+             0.03, or 'infinity' for never",
         )
         .raise();
     }
     Spi::run_with_args(
         r#"
             INSERT INTO cubelet.index_maintenance (index_relid,
-                drift_threshold, scheduled_by)
+                growth_threshold, misfit_threshold, scheduled_by)
             VALUES
-                ($1::OID::REGCLASS, $2, CURRENT_USER::REGROLE)
-            ON CONFLICT (index_relid) DO UPDATE SET drift_threshold
-                = EXCLUDED.drift_threshold,
+                ($1::OID::REGCLASS, $2, $3, CURRENT_USER::REGROLE)
+            ON CONFLICT (index_relid) DO UPDATE SET growth_threshold
+                = EXCLUDED.growth_threshold,
+                misfit_threshold = EXCLUDED.misfit_threshold,
                 scheduled_by = EXCLUDED.scheduled_by,
                 queue_parked = FALSE, parked_reason = NULL,
                 attempts = 0, last_error = NULL
         "#,
-        &[idx.oid().into(), drift_threshold.into()],
+        &[
+            idx.oid().into(),
+            growth_threshold.into(),
+            misfit_threshold.into(),
+        ],
     )
     .expect("pg_cubelet: schedule_maintenance upsert failed");
 }
@@ -76,10 +95,13 @@ pub(crate) fn schedule_maintenance(
 /// One `cubelet.maintenance_status()` row.
 pub(crate) struct MaintenanceStatusRow {
     pub(crate) index_name: String,
-    pub(crate) drift_threshold: f64,
+    pub(crate) growth_threshold: f64,
+    pub(crate) misfit_threshold: f64,
     pub(crate) inserted_since_build: Option<i64>,
     pub(crate) total: Option<i64>,
     pub(crate) drift_fraction: Option<f64>,
+    pub(crate) growth: Option<f64>,
+    pub(crate) misfit: Option<f64>,
     pub(crate) queue_parked: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) last_maintained_at: Option<TimestampWithTimeZone>,
@@ -87,15 +109,20 @@ pub(crate) struct MaintenanceStatusRow {
 
 struct ScheduleRow {
     index_relid: pg_sys::Oid,
-    drift_threshold: f64,
+    growth_threshold: f64,
+    misfit_threshold: f64,
+    growth: Option<f64>,
+    misfit: Option<f64>,
     queue_parked: bool,
     last_error: Option<String>,
     last_maintained_at: Option<TimestampWithTimeZone>,
 }
 
 /// Implements `cubelet.maintenance_status`: one row per schedule with
-/// a fresh drift read (the table holds a handful of rows). A dropped
-/// index shows `'<dropped:OID>'` and `NULL` drift, never an error.
+/// a fresh drift read (the table holds a handful of rows) and the
+/// growth and misfit the last round measured: a fresh one reads
+/// every list page. A dropped index shows `'<dropped:OID>'` and
+/// `NULL` drift, never an error.
 pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
     let rows: Vec<ScheduleRow> = Spi::connect(|client| {
         client
@@ -103,7 +130,10 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
                 r#"
                     SELECT
                         index_relid::OID AS index_relid,
-                        drift_threshold,
+                        growth_threshold,
+                        misfit_threshold,
+                        last_growth,
+                        last_misfit,
                         queue_parked,
                         last_error,
                         last_maintained_at
@@ -116,10 +146,16 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
             .expect("pg_cubelet: maintenance_status scan failed")
             .map(|row| ScheduleRow {
                 index_relid: crate::spi::col(&row, "index_relid"),
-                drift_threshold: crate::spi::col(
+                growth_threshold: crate::spi::col(
                     &row,
-                    "drift_threshold",
+                    "growth_threshold",
                 ),
+                misfit_threshold: crate::spi::col(
+                    &row,
+                    "misfit_threshold",
+                ),
+                growth: crate::spi::opt(&row, "last_growth"),
+                misfit: crate::spi::opt(&row, "last_misfit"),
                 queue_parked: crate::spi::col(&row, "queue_parked"),
                 last_error: crate::spi::opt(&row, "last_error"),
                 last_maintained_at: crate::spi::opt(
@@ -135,10 +171,13 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
             let (index_name, drift) = live_drift(r.index_relid);
             MaintenanceStatusRow {
                 index_name,
-                drift_threshold: r.drift_threshold,
+                growth_threshold: r.growth_threshold,
+                misfit_threshold: r.misfit_threshold,
                 inserted_since_build: drift.map(|d| d.inserted),
                 total: drift.map(|d| d.total),
                 drift_fraction: drift.map(|d| d.fraction),
+                growth: r.growth,
+                misfit: r.misfit,
                 queue_parked: r.queue_parked,
                 last_error: r.last_error,
                 last_maintained_at: r.last_maintained_at,

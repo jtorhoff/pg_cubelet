@@ -1294,7 +1294,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
     let more = tk::mixture(&calq_spec(8), 400, 0, 0xC9).vectors;
     rq_load("calq_own.t", 701, &more, None);
     Spi::run(
-        "SELECT cubelet.schedule_maintenance('calq_own.t_idx', 0.1)",
+        "SELECT cubelet.schedule_maintenance('calq_own.t_idx', 1.1)",
     )
     .expect("schedule");
     Spi::run("SET cubelet.auto_maintain = on")

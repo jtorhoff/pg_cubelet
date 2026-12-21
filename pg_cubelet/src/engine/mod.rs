@@ -28,6 +28,8 @@
 //! - [`heap`]: safe access to the indexed table's rows — fetches by
 //!   TID for the rescore, a flat index's sequential scan and the
 //!   build's scan.
+//! - [`fit`]: how well the records fit their lists, which the
+//!   maintenance worker compares against the build's.
 //! - [`chain`]: the walks along a list's page chain and the
 //!   centroid directory's, with their cancel and cycle guards.
 //! - [`pages`]: shared on-disk layout math for the centroid-directory
@@ -70,6 +72,7 @@ pub(crate) mod cpu_paths;
 pub(crate) mod distance;
 pub(crate) mod features;
 pub(crate) mod filter;
+pub(crate) mod fit;
 pub(crate) mod heap;
 pub(crate) mod insert;
 pub(crate) mod kernel;

@@ -27,6 +27,15 @@ COMMENT ON FUNCTION cubelet.index_drift(
     'count and a fraction of the total. Example: SELECT * FROM '
     'cubelet.index_drift(''items_embedding_cubelet_idx'')';
 
+COMMENT ON FUNCTION cubelet.index_fit(
+    regclass
+) IS
+    'How well a native index''s records fit their lists: their count '
+    'against the build''s, and their mean squared distance to their '
+    'centroid, which the maintenance worker compares with its '
+    'build''s. Example: SELECT * FROM '
+    'cubelet.index_fit(''items_embedding_cubelet_idx'')';
+
 COMMENT ON FUNCTION cubelet.index_format(
     regclass
 ) IS
@@ -42,10 +51,11 @@ COMMENT ON FUNCTION cubelet.index_calibration(
     'FROM cubelet.index_calibration(''items_embedding_cubelet_idx'')';
 
 COMMENT ON FUNCTION cubelet.schedule_maintenance(
-    regclass, double precision
+    regclass, double precision, double precision
 ) IS
     'Registers a native index for automatic REINDEX by the worker '
-    'once its drift reaches drift_threshold (needs '
+    'once its growth or misfit (cubelet.index_fit) reaches '
+    'growth_threshold or misfit_threshold (needs '
     'cubelet.auto_maintain = on; a flat index only once it has grown '
     'to twice its small_n_threshold). Example: SELECT '
     'cubelet.schedule_maintenance(''items_embedding_cubelet_idx'')';
@@ -53,8 +63,9 @@ COMMENT ON FUNCTION cubelet.schedule_maintenance(
 COMMENT ON FUNCTION cubelet.maintenance_status() IS
     'One row per index scheduled for maintenance (with '
     'cubelet.schedule_maintenance, or by the worker for a flat index '
-    'that outgrew its small_n_threshold), with its current drift and '
-    'last error. Example: SELECT * FROM cubelet.maintenance_status()';
+    'that outgrew its small_n_threshold), with its drift, last '
+    'growth and misfit, and last error. Example: SELECT * FROM '
+    'cubelet.maintenance_status()';
 
 COMMENT ON FUNCTION cubelet.last_scan_mode() IS
     'Which scan path the last pg_cubelet index scan of this session '
@@ -69,8 +80,8 @@ COMMENT ON FUNCTION cubelet.last_scan_stats() IS
 COMMENT ON TABLE cubelet.index_maintenance IS
     'The native indexes scheduled for maintenance (with '
     'cubelet.schedule_maintenance, or by the worker for a flat index '
-    'that outgrew its small_n_threshold) and their drift threshold. '
-    'Read it through cubelet.maintenance_status().';
+    'that outgrew its small_n_threshold) and their thresholds. Read '
+    'it through cubelet.maintenance_status().';
 
 -- pg_cubelet::am::am_handler
 CREATE FUNCTION cubelet._am_handler(
@@ -167,6 +178,20 @@ RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$index_drift_wrapper$$;
 
+-- pg_cubelet::cubelet::index_fit
+CREATE FUNCTION cubelet.index_fit(
+    idx regclass                   /* PgRelation */
+)
+RETURNS TABLE (
+    records bigint,                /* Option < i64 > */
+    built_records bigint,          /* Option < i64 > */
+    growth double precision,       /* Option < f64 > */
+    mean_residual double precision /* Option < f64 > */
+)
+RETURNS NULL ON NULL INPUT
+LANGUAGE c /* Rust */
+AS $$MODULE_PATHNAME$$, $$index_fit_wrapper$$;
+
 -- pg_cubelet::cubelet::index_format
 CREATE FUNCTION cubelet.index_format(
     index regclass      /* PgRelation */
@@ -206,10 +231,13 @@ AS $$MODULE_PATHNAME$$, $$last_scan_stats_wrapper$$;
 CREATE FUNCTION cubelet.maintenance_status()
 RETURNS TABLE (
     index_name text,                            /* String */
-    drift_threshold double precision,           /* f64 */
+    growth_threshold double precision,          /* f64 */
+    misfit_threshold double precision,          /* f64 */
     inserted_since_build bigint,                /* Option < i64 > */
     total bigint,                               /* Option < i64 > */
     drift_fraction double precision,            /* Option < f64 > */
+    growth double precision,                    /* Option < f64 > */
+    misfit double precision,                    /* Option < f64 > */
     queue_parked bool,                          /* bool */
     last_error text,                            /* Option < String > */
     last_maintained_at timestamp with time zone /* Option < TimestampWithTimeZone > */
@@ -220,8 +248,9 @@ AS $$MODULE_PATHNAME$$, $$maintenance_status_wrapper$$;
 
 -- pg_cubelet::cubelet::schedule_maintenance
 CREATE FUNCTION cubelet.schedule_maintenance(
-    idx regclass,                          /* PgRelation */
-    drift_threshold double precision = 0.2 /* f64 */
+    idx regclass,                            /* PgRelation */
+    growth_threshold double precision = 2.5, /* f64 */
+    misfit_threshold double precision = 0.03 /* f64 */
 )
 RETURNS void
 RETURNS NULL ON NULL INPUT
@@ -247,6 +276,9 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 
 -- requires:
 --   cubelet
+-- `cubelet.index_fit`'s growth to rebuild at.
+-- The rise of its mean_residual over the baseline to
+-- rebuild at.
 -- The role `cubelet.schedule_maintenance` verified as
 -- owning (or being superuser over) the index's table at
 -- scheduling time, or the worker's own for a flat index
@@ -257,10 +289,18 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- rustdoc: it re-resolves the CURRENT table owner fresh,
 -- every round, rather than trusting this column not to
 -- have gone stale).
+-- The index file (`relfilenode`) the baseline was read
+-- from, and its mean_residual: the first read of a file
+-- (a build or rebuild) sets both.
+-- `inserted_since_build` at the last read of the lists,
+-- NULL until one.
+-- What that read found.
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
-    drift_threshold double precision NOT NULL DEFAULT 0.2
-        CHECK (drift_threshold > 0 AND drift_threshold <= 1),
+    growth_threshold double precision NOT NULL DEFAULT 2.5
+        CHECK (growth_threshold > 1),
+    misfit_threshold double precision NOT NULL DEFAULT 0.03
+        CHECK (misfit_threshold > 0),
     scheduled_by regrole NOT NULL,
     queue_parked boolean NOT NULL DEFAULT false,
     parked_reason text,
@@ -269,7 +309,12 @@ CREATE TABLE cubelet.index_maintenance (
     last_checked_at timestamp with time zone,
     last_maintained_at timestamp with time zone,
     last_drift_fraction double precision,
-    created_at timestamp with time zone NOT NULL DEFAULT now()
+    created_at timestamp with time zone NOT NULL DEFAULT now(),
+    baseline_file oid,
+    baseline_residual double precision,
+    measured_at_inserted bigint,
+    last_growth double precision,
+    last_misfit double precision
 );
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;
@@ -361,7 +406,8 @@ AS $$
             v_new oid[];
             v_ambiguous boolean[];
             v_rebuilt text[];
-            v_threshold double precision;
+            v_growth double precision;
+            v_misfit double precision;
         BEGIN
             -- Drained whole first: stale pairs (a REINDEX that
             -- failed) must not outlive this statement.
@@ -413,10 +459,11 @@ AS $$
             END LOOP;
             -- A scheduled index one of several copies replaced: its
             -- schedule stays behind, to be purged.
-            FOR v_rebuilt, v_threshold IN
+            FOR v_rebuilt, v_growth, v_misfit IN
                 SELECT
                     ARRAY_AGG(DISTINCT c.new_relid::REGCLASS::TEXT),
-                    m.drift_threshold
+                    m.growth_threshold,
+                    m.misfit_threshold
                 FROM
                     UNNEST(v_old, v_new, v_ambiguous)
                         AS c(old_relid, new_relid, ambiguous)
@@ -434,7 +481,10 @@ AS $$
                         WHERE
                             oid = c.old_relid
                     )
-                GROUP BY c.old_relid, m.drift_threshold
+                GROUP BY
+                    c.old_relid,
+                    m.growth_threshold,
+                    m.misfit_threshold
             LOOP
                 RAISE NOTICE USING
                     MESSAGE = 'pg_cubelet: the table has another '
@@ -447,16 +497,19 @@ AS $$
                             THEN pg_catalog.format(
                                 'Schedule the rebuilt index again: '
                                     || 'SELECT cubelet.'
-                                    || 'schedule_maintenance(%L, %L)',
+                                    || 'schedule_maintenance(%L, %L, '
+                                    || '%L)',
                                 v_rebuilt[1],
-                                v_threshold
+                                v_growth,
+                                v_misfit
                             )
                         ELSE pg_catalog.format(
                             'Schedule the rebuilt index again: '
                                 || 'SELECT cubelet.'
                                 || 'schedule_maintenance('
-                                || '''<index>'', %L)',
-                            v_threshold
+                                || '''<index>'', %L, %L)',
+                            v_growth,
+                            v_misfit
                         )
                     END;
             END LOOP;
@@ -475,11 +528,23 @@ CREATE EVENT TRIGGER pg_cubelet_on_reindex
 --   cubelet
 --   pg_cubelet_index_maintenance
 --   index_drift
+--   index_fit
 CREATE FUNCTION cubelet._maintenance_attempt(
     p_index_relid oid,
-    p_drift_threshold double precision,
+    -- Whether to REINDEX an index found due.
+    p_rebuild boolean,
+    -- A flat index's verdict (`maintain`, "Flat indexes"),
+    -- NULL for one the thresholds decide.
+    p_flat_due boolean,
+    OUT due boolean,
     OUT reindexed boolean,
     OUT drift_fraction double precision,
+    OUT inserted bigint,
+    OUT measured boolean,
+    OUT index_file oid,
+    OUT mean_residual double precision,
+    OUT growth double precision,
+    OUT misfit double precision,
     OUT gone boolean,
     OUT error text
 )
@@ -487,11 +552,15 @@ LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
 AS $$
         DECLARE
             d record;
+            f record;
+            m record;
             v_schema name;
             v_index name;
             v_owner name;
         BEGIN
+            due := FALSE;
             reindexed := FALSE;
+            measured := FALSE;
             gone := FALSE;
             error := NULL;
             drift_fraction := NULL;
@@ -507,11 +576,13 @@ AS $$
             SELECT
                 n.nspname,
                 c.relname,
-                pg_catalog.pg_get_userbyid(t.relowner)
+                pg_catalog.pg_get_userbyid(t.relowner),
+                c.relfilenode
             INTO
                 v_schema,
                 v_index,
-                v_owner
+                v_owner,
+                index_file
             FROM
                 pg_catalog.pg_class c
                 JOIN pg_catalog.pg_namespace n ON n.oid =
@@ -531,7 +602,56 @@ AS $$
             FROM
                 cubelet.index_drift (p_index_relid::regclass);
             drift_fraction := d.drift_fraction;
-            IF drift_fraction >= p_drift_threshold THEN
+            inserted := d.inserted_since_build;
+            IF p_flat_due IS NOT NULL THEN
+                due := p_flat_due;
+            ELSE
+                SELECT
+                    s.growth_threshold,
+                    s.misfit_threshold,
+                    s.baseline_file,
+                    s.baseline_residual,
+                    s.measured_at_inserted,
+                    s.last_growth,
+                    s.last_misfit
+                INTO
+                    m
+                FROM
+                    cubelet.index_maintenance s
+                WHERE
+                    s.index_relid::oid = p_index_relid;
+                growth := m.last_growth;
+                misfit := m.last_misfit;
+                -- Every list page is read: on a new file, and once
+                -- inserts moved a fiftieth of the build's rows since
+                -- the last read. Between reads the last one stands,
+                -- so a failed rebuild is tried again.
+                IF m.baseline_file IS DISTINCT FROM index_file
+                    OR m.measured_at_inserted IS NULL
+                    OR inserted - m.measured_at_inserted >=
+                        GREATEST(1, (d.total - inserted) / 50)
+                THEN
+                    SELECT
+                        *
+                    INTO
+                        f
+                    FROM
+                        cubelet.index_fit (p_index_relid::regclass);
+                    measured := TRUE;
+                    mean_residual := f.mean_residual;
+                    growth := f.growth;
+                    -- None on a new file: this read is its baseline.
+                    misfit := CASE
+                        WHEN m.baseline_file = index_file
+                            AND m.baseline_residual > 0
+                            THEN f.mean_residual /
+                                m.baseline_residual - 1
+                    END;
+                END IF;
+                due := COALESCE(growth >= m.growth_threshold, FALSE)
+                    OR COALESCE(misfit >= m.misfit_threshold, FALSE);
+            END IF;
+            IF due AND p_rebuild THEN
                 EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
                 EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
                     v_schema, v_index);
@@ -545,7 +665,7 @@ AS $$
         $$;
 
 REVOKE execute ON FUNCTION cubelet._maintenance_attempt(
-    oid, double precision
+    oid, boolean, boolean
 ) FROM public;
 
 CREATE SCHEMA IF NOT EXISTS cubelet;

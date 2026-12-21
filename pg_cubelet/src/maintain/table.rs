@@ -11,8 +11,13 @@ extension_sql!(
     r#"
         CREATE TABLE cubelet.index_maintenance (
             index_relid REGCLASS PRIMARY KEY,
-            drift_threshold DOUBLE PRECISION NOT NULL DEFAULT 0.2
-                CHECK (drift_threshold > 0 AND drift_threshold <= 1),
+            -- `cubelet.index_fit`'s growth to rebuild at.
+            growth_threshold DOUBLE PRECISION NOT NULL DEFAULT 2.5
+                CHECK (growth_threshold > 1),
+            -- The rise of its mean_residual over the baseline to
+            -- rebuild at.
+            misfit_threshold DOUBLE PRECISION NOT NULL DEFAULT 0.03
+                CHECK (misfit_threshold > 0),
             -- The role `cubelet.schedule_maintenance` verified as
             -- owning (or being superuser over) the index's table at
             -- scheduling time, or the worker's own for a flat index
@@ -31,7 +36,19 @@ extension_sql!(
             last_checked_at TIMESTAMP WITH TIME ZONE,
             last_maintained_at TIMESTAMP WITH TIME ZONE,
             last_drift_fraction DOUBLE PRECISION,
-            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT
+                NOW(),
+            -- The index file (`relfilenode`) the baseline was read
+            -- from, and its mean_residual: the first read of a file
+            -- (a build or rebuild) sets both.
+            baseline_file OID,
+            baseline_residual DOUBLE PRECISION,
+            -- `inserted_since_build` at the last read of the lists,
+            -- NULL until one.
+            measured_at_inserted BIGINT,
+            -- What that read found.
+            last_growth DOUBLE PRECISION,
+            last_misfit DOUBLE PRECISION
         );
 
         REVOKE ALL ON cubelet.index_maintenance FROM PUBLIC;
@@ -45,7 +62,7 @@ extension_sql!(
     requires = [cubelet],
 );
 
-// The drift read and the REINDEX inside one plpgsql `EXCEPTION`
+// The measurement and the REINDEX inside one plpgsql `EXCEPTION`
 // block (`maintain` module docs). The function runs as the worker,
 // so no per-index grant is needed; only the REINDEX runs as the
 // table's current owner (`SET ROLE`, resolved each attempt), so
@@ -58,9 +75,20 @@ extension_sql!(
     r#"
         CREATE FUNCTION cubelet._maintenance_attempt(
             p_index_relid oid,
-            p_drift_threshold double precision,
+            -- Whether to REINDEX an index found due.
+            p_rebuild boolean,
+            -- A flat index's verdict (`maintain`, "Flat indexes"),
+            -- NULL for one the thresholds decide.
+            p_flat_due boolean,
+            OUT due boolean,
             OUT reindexed boolean,
             OUT drift_fraction double precision,
+            OUT inserted bigint,
+            OUT measured boolean,
+            OUT index_file oid,
+            OUT mean_residual double precision,
+            OUT growth double precision,
+            OUT misfit double precision,
             OUT gone boolean,
             OUT error text)
             LANGUAGE plpgsql
@@ -68,11 +96,15 @@ extension_sql!(
             AS $$
         DECLARE
             d record;
+            f record;
+            m record;
             v_schema name;
             v_index name;
             v_owner name;
         BEGIN
+            due := FALSE;
             reindexed := FALSE;
+            measured := FALSE;
             gone := FALSE;
             error := NULL;
             drift_fraction := NULL;
@@ -88,11 +120,13 @@ extension_sql!(
             SELECT
                 n.nspname,
                 c.relname,
-                pg_catalog.pg_get_userbyid(t.relowner)
+                pg_catalog.pg_get_userbyid(t.relowner),
+                c.relfilenode
             INTO
                 v_schema,
                 v_index,
-                v_owner
+                v_owner,
+                index_file
             FROM
                 pg_catalog.pg_class c
                 JOIN pg_catalog.pg_namespace n ON n.oid =
@@ -112,7 +146,56 @@ extension_sql!(
             FROM
                 cubelet.index_drift (p_index_relid::regclass);
             drift_fraction := d.drift_fraction;
-            IF drift_fraction >= p_drift_threshold THEN
+            inserted := d.inserted_since_build;
+            IF p_flat_due IS NOT NULL THEN
+                due := p_flat_due;
+            ELSE
+                SELECT
+                    s.growth_threshold,
+                    s.misfit_threshold,
+                    s.baseline_file,
+                    s.baseline_residual,
+                    s.measured_at_inserted,
+                    s.last_growth,
+                    s.last_misfit
+                INTO
+                    m
+                FROM
+                    cubelet.index_maintenance s
+                WHERE
+                    s.index_relid::oid = p_index_relid;
+                growth := m.last_growth;
+                misfit := m.last_misfit;
+                -- Every list page is read: on a new file, and once
+                -- inserts moved a fiftieth of the build's rows since
+                -- the last read. Between reads the last one stands,
+                -- so a failed rebuild is tried again.
+                IF m.baseline_file IS DISTINCT FROM index_file
+                    OR m.measured_at_inserted IS NULL
+                    OR inserted - m.measured_at_inserted >=
+                        GREATEST(1, (d.total - inserted) / 50)
+                THEN
+                    SELECT
+                        *
+                    INTO
+                        f
+                    FROM
+                        cubelet.index_fit (p_index_relid::regclass);
+                    measured := TRUE;
+                    mean_residual := f.mean_residual;
+                    growth := f.growth;
+                    -- None on a new file: this read is its baseline.
+                    misfit := CASE
+                        WHEN m.baseline_file = index_file
+                            AND m.baseline_residual > 0
+                            THEN f.mean_residual /
+                                m.baseline_residual - 1
+                    END;
+                END IF;
+                due := COALESCE(growth >= m.growth_threshold, FALSE)
+                    OR COALESCE(misfit >= m.misfit_threshold, FALSE);
+            END IF;
+            IF due AND p_rebuild THEN
                 EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
                 EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
                     v_schema, v_index);
@@ -126,25 +209,24 @@ extension_sql!(
         $$;
 
         REVOKE EXECUTE ON FUNCTION cubelet._maintenance_attempt (oid,
-            double precision) FROM PUBLIC;
+            boolean, boolean) FROM PUBLIC;
     "#,
     name = "pg_cubelet_maintenance_attempt",
-    requires = [cubelet, "pg_cubelet_index_maintenance", index_drift],
+    requires = [
+        cubelet,
+        "pg_cubelet_index_maintenance",
+        index_drift,
+        index_fit
+    ],
 );
 
-pub(super) struct Candidate {
-    pub(super) index_relid: pg_sys::Oid,
-    pub(super) drift_threshold: f64,
-}
-
-pub(super) fn candidates() -> Vec<Candidate> {
+/// The schedules a round attempts: every one not parked.
+pub(super) fn candidates() -> Vec<pg_sys::Oid> {
     Spi::connect(|client| {
         client
             .select(
                 r#"
-                    SELECT
-                        index_relid::OID AS index_relid,
-                        drift_threshold
+                    SELECT index_relid::OID AS index_relid
                     FROM cubelet.index_maintenance
                     WHERE
                         NOT queue_parked
@@ -153,44 +235,72 @@ pub(super) fn candidates() -> Vec<Candidate> {
                 &[],
             )
             .expect("pg_cubelet: maintenance candidate scan failed")
-            .map(|row| Candidate {
-                index_relid: crate::spi::col(&row, "index_relid"),
-                drift_threshold: crate::spi::col(
-                    &row,
-                    "drift_threshold",
-                ),
-            })
+            .map(|row| crate::spi::col(&row, "index_relid"))
             .collect()
     })
+}
+
+/// What an attempt measured of a clustered index, for
+/// [`record_success`]: `index_fit` if it read the list pages
+/// (`measured`), else the last read's growth and misfit.
+pub(super) struct Measured {
+    inserted: Option<i64>,
+    measured: bool,
+    file: Option<pg_sys::Oid>,
+    mean_residual: Option<f64>,
+    growth: Option<f64>,
+    misfit: Option<f64>,
+}
+
+impl Measured {
+    /// Nothing measured: a rebuild's record.
+    pub(super) const NONE: Measured = Measured {
+        inserted: None,
+        measured: false,
+        file: None,
+        mean_residual: None,
+        growth: None,
+        misfit: None,
+    };
 }
 
 /// How one `_maintenance_attempt` call ended.
 pub(super) enum Attempt {
     /// The index was dropped since it was scheduled.
     Gone,
-    /// The drift check or the REINDEX raised this message.
+    /// The check or the REINDEX raised this message.
     Failed(String),
-    /// Checked; `drift` is what `index_drift` reported.
-    Checked { reindexed: bool, drift: f64 },
+    /// Checked: whether it was `due`, whether this call rebuilt it,
+    /// and what it read.
+    Checked {
+        due: bool,
+        reindexed: bool,
+        drift: f64,
+        measured: Measured,
+    },
 }
 
-/// One `_maintenance_attempt`: REINDEXes once the drift reaches
-/// `reindex_at`; `None` only checks.
+/// One `_maintenance_attempt`: measures `index_relid` and finds it
+/// due once a threshold is reached, or as `flat_due` says of a flat
+/// index; REINDEXes it then if `rebuild`.
 pub(super) fn attempt(
     index_relid: pg_sys::Oid,
-    reindex_at: Option<f64>,
+    rebuild: bool,
+    flat_due: Option<bool>,
 ) -> Attempt {
-    let drift_threshold = reindex_at.unwrap_or(f64::INFINITY);
-
     Spi::connect(|client| {
         let mut rows = client
             .select(
                 r#"
                     SELECT *
-                    FROM cubelet._maintenance_attempt($1, $2)
+                    FROM cubelet._maintenance_attempt($1, $2, $3)
                 "#,
                 None,
-                &[index_relid.into(), drift_threshold.into()],
+                &[
+                    index_relid.into(),
+                    rebuild.into(),
+                    flat_due.into(),
+                ],
             )
             .expect("pg_cubelet: _maintenance_attempt call failed");
         let row = rows.next().expect(
@@ -215,8 +325,17 @@ pub(super) fn attempt(
             );
         };
         Attempt::Checked {
+            due: crate::spi::col(&row, "due"),
             reindexed: crate::spi::col(&row, "reindexed"),
             drift,
+            measured: Measured {
+                inserted: crate::spi::opt(&row, "inserted"),
+                measured: crate::spi::col(&row, "measured"),
+                file: crate::spi::opt(&row, "index_file"),
+                mean_residual: crate::spi::opt(&row, "mean_residual"),
+                growth: crate::spi::opt(&row, "growth"),
+                misfit: crate::spi::opt(&row, "misfit"),
+            },
         }
     })
 }
@@ -346,11 +465,15 @@ pub(super) fn record_failure(
     }
 }
 
-/// A successful attempt (REINDEX or not): resets the failure count.
+/// A successful attempt (REINDEX or not): resets the failure count
+/// and keeps what it `measured`. A list read of a new file is its
+/// baseline; a rebuild clears the last read, so the next round
+/// reads the new file.
 pub(super) fn record_success(
     index_relid: pg_sys::Oid,
     reindexed: bool,
     drift: f64,
+    measured: &Measured,
 ) {
     let drift = if reindexed {
         0.0
@@ -366,16 +489,46 @@ pub(super) fn record_success(
                 last_checked_at = NOW(),
                 last_drift_fraction = $2,
                 last_maintained_at = CASE WHEN $3 THEN NOW()
-                    ELSE last_maintained_at END
+                    ELSE last_maintained_at END,
+                last_growth = CASE WHEN $3 THEN NULL ELSE $4 END,
+                last_misfit = CASE WHEN $3 THEN NULL ELSE $5 END,
+                -- Each sees the row as it was.
+                baseline_file = CASE
+                    WHEN $6 AND NOT $3
+                        AND baseline_file IS DISTINCT FROM $7
+                        THEN $7
+                    ELSE baseline_file
+                END,
+                baseline_residual = CASE
+                    WHEN $6 AND NOT $3
+                        AND baseline_file IS DISTINCT FROM $7
+                        THEN $8
+                    ELSE baseline_residual
+                END,
+                measured_at_inserted = CASE
+                    WHEN $3 THEN NULL
+                    WHEN $6 THEN $9
+                    ELSE measured_at_inserted
+                END
             WHERE
                 index_relid::OID = $1::OID
         "#,
-        &[index_relid.into(), drift.into(), reindexed.into()],
+        &[
+            index_relid.into(),
+            drift.into(),
+            reindexed.into(),
+            measured.growth.into(),
+            measured.misfit.into(),
+            measured.measured.into(),
+            measured.file.into(),
+            measured.mean_residual.into(),
+            measured.inserted.into(),
+        ],
     )
     .expect("pg_cubelet: maintenance success record update failed");
 }
 
-/// Schedules `index_relid` at the default drift threshold in the
+/// Schedules `index_relid` at the default thresholds in the
 /// current role's name, and returns its name. `None`, and no row,
 /// for an index dropped or made invalid (a `DROP INDEX
 /// CONCURRENTLY` under way) since the round listed it, or

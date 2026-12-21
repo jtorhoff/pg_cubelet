@@ -172,11 +172,9 @@ fn outgrown(
 
 /// Schedules each unscheduled flat index that inserts grew to twice
 /// its `small_n_threshold`, where an insert first warns, if its
-/// table holds lists by its statistics: at the default drift
-/// threshold, in the name of the round's role. Built below its
-/// threshold, its drift is past half by then: this round finds it
-/// due. (One built of dead rows alone can be larger: it waits for
-/// its drift.)
+/// table holds lists by its statistics: at the default thresholds,
+/// in the name of the round's role. This round finds it due
+/// ([`flat_due`]).
 pub(super) fn schedule_outgrown() {
     let unscheduled = unscheduled();
     ASKED.with_borrow_mut(|asked| {
@@ -192,26 +190,26 @@ pub(super) fn schedule_outgrown() {
             log!(
                 "pg_cubelet: flat index {name} has grown to twice \
                  its small_n_threshold: scheduled for maintenance \
-                 at the default drift threshold, as \
-                 cubelet.schedule_maintenance would, which \
-                 rebuilds it into lists once it is due"
+                 at the default thresholds, as \
+                 cubelet.schedule_maintenance would, and rebuilt \
+                 into lists"
             );
         }
     }
 }
 
-/// Whether a round leaves `index_relid` as it is, whatever its
-/// drift: a flat index it does not rebuild yet
-/// ([`super::FlatGrowth::rebuilds`]), since a rebuild that leaves
-/// it flat changes nothing; or one it cannot ask now, whose lock
-/// may be an `ALTER INDEX` that keeps it flat: the next round asks
-/// again. Not one whose read raises: its attempt says why.
-pub(super) fn rebuild_waits(index_relid: pg_sys::Oid) -> bool {
+/// What a round's attempt is told of `index_relid`
+/// (`_maintenance_attempt`'s `p_flat_due`): `None` for an index
+/// its thresholds decide; `Some(true)` for a flat index to rebuild
+/// ([`super::FlatGrowth::rebuilds`]); `Some(false)` for one it
+/// leaves as it is, since a rebuild that leaves it flat changes
+/// nothing, or for one it cannot ask now, whose lock may be an
+/// `ALTER INDEX` that keeps it flat: the next round asks again.
+/// `None` for one whose read raises: its attempt says why.
+pub(super) fn flat_due(index_relid: pg_sys::Oid) -> Option<bool> {
     match asked(index_relid, flat_growth) {
-        Ok(Some(growth)) => {
-            growth.is_some_and(|growth| !growth.rebuilds())
-        }
-        Ok(None) => true,
-        Err(_) => false,
+        Ok(Some(growth)) => growth.map(|growth| growth.rebuilds()),
+        Ok(None) => Some(false),
+        Err(_) => None,
     }
 }

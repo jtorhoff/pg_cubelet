@@ -41,6 +41,14 @@ extension_sql!(
         'SELECT * FROM '
         'cubelet.index_drift(''items_embedding_cubelet_idx'')';
 
+        COMMENT ON FUNCTION cubelet.index_fit (regclass) IS
+            'How well a native index''s records fit their lists: '
+        'their count against the build''s, and their mean '
+        'squared distance to their centroid, which the '
+        'maintenance worker compares with its build''s. Example: '
+        'SELECT * FROM '
+        'cubelet.index_fit(''items_embedding_cubelet_idx'')';
+
         COMMENT ON FUNCTION cubelet.index_format (regclass) IS
             'The on-disk format version of a cubelet index and '
         'whether this build reads it. Example: SELECT * FROM '
@@ -54,9 +62,10 @@ extension_sql!(
         'x'')';
 
         COMMENT ON FUNCTION cubelet.schedule_maintenance (regclass,
-            double precision) IS
+            double precision, double precision) IS
             'Registers a native index for automatic REINDEX by the '
-        'worker once its drift reaches drift_threshold (needs '
+        'worker once its growth or misfit (cubelet.index_fit) '
+        'reaches growth_threshold or misfit_threshold (needs '
         'cubelet.auto_maintain = on; a flat index only once it '
         'has grown to twice its small_n_threshold). Example: '
         'SELECT cubelet.schedule_maintenance(''items_embedding_'
@@ -66,7 +75,8 @@ extension_sql!(
             'One row per index scheduled for maintenance (with '
         'cubelet.schedule_maintenance, or by the worker for a '
         'flat index that outgrew its small_n_threshold), with '
-        'its current drift and last error. Example: SELECT * '
+        'its drift, last growth and misfit, and last error. '
+        'Example: SELECT * '
         'FROM cubelet.maintenance_status()';
 
         COMMENT ON FUNCTION cubelet.last_scan_mode () IS
@@ -85,7 +95,7 @@ extension_sql!(
             'The native indexes scheduled for maintenance (with '
         'cubelet.schedule_maintenance, or by the worker for a '
         'flat index that outgrew its small_n_threshold) and '
-        'their drift threshold. Read it through '
+        'their thresholds. Read it through '
         'cubelet.maintenance_status().';
     "#,
     name = "pg_cubelet_comments",

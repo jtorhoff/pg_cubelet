@@ -884,7 +884,7 @@ fn a_concurrent_reindex_carries_the_schedule() {
 
                     DO $d$ BEGIN PERFORM
                         cubelet.schedule_maintenance(%L,
-                        0.3); END $d$
+                        3); END $d$
                 "#,
                 &[&index, &opclass, &index],
             ),
@@ -899,7 +899,7 @@ fn a_concurrent_reindex_carries_the_schedule() {
                     FROM cubelet.index_maintenance
                     WHERE
                         index_relid = %L::REGCLASS
-                        AND drift_threshold = 0.3
+                        AND growth_threshold = 3
                 "#,
                 &[&index],
             ),
@@ -954,7 +954,7 @@ fn a_concurrent_reindex_carries_the_schedule() {
         notices.iter().any(|n| n.contains(
             "Schedule the rebuilt index again: SELECT \
              cubelet.schedule_maintenance('public.cic_sched_cos', \
-             '0.3')"
+             '3', '0.03')"
         )),
         "{notices:?}"
     );
@@ -1353,8 +1353,9 @@ fn a_listless_flat_index_counts_its_inserts() {
 }
 
 /// A scratch database with `ric_idx`, a cubelet index on a
-/// 1,000-row table `ric` that 200 more rows drifted past its
-/// schedule's 0.05, and the worker's maintenance on; returns the
+/// 1,000-row table `ric` that 200 more rows grew past its
+/// schedule's growth threshold of 1.1, and the worker's maintenance
+/// on; returns the
 /// conninfo and the index oid. The table's owner, `<db>_owner`, is
 /// no superuser: the worker rebuilds as that role.
 fn drifted_schedule(db: &str) -> (String, i64) {
@@ -1374,7 +1375,7 @@ fn drifted_schedule(db: &str) -> (String, i64) {
     dblink_exec(
         &conninfo,
         "DO $d$ BEGIN PERFORM \
-         cubelet.schedule_maintenance('ric_idx', 0.05); END $d$",
+         cubelet.schedule_maintenance('ric_idx', 1.1); END $d$",
     );
     dblink_exec(
         &conninfo,
@@ -2001,7 +2002,8 @@ fn idle_schedule(db: &str) -> String {
     dblink_exec(
         &conninfo,
         "DO $d$ BEGIN PERFORM \
-         cubelet.schedule_maintenance('ric_idx', 1.0); END $d$",
+         cubelet.schedule_maintenance('ric_idx', 'infinity', \
+         'infinity'); END $d$",
     );
 
     conninfo
@@ -2090,7 +2092,8 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     dblink_exec(
         &conninfo,
         "DO $d$ BEGIN PERFORM \
-         cubelet.schedule_maintenance('ric_idx_ccold', 1.0); END $d$",
+         cubelet.schedule_maintenance('ric_idx_ccold', 'infinity', \
+         'infinity'); END $d$",
     );
     dblink_exec(
         &conninfo,
@@ -2232,7 +2235,8 @@ fn a_round_drops_the_clipped_dead_copy_of_a_long_name() {
         &conninfo,
         &format_sql(
             "CREATE INDEX %I ON ric USING cubelet %s; DO $d$ BEGIN \
-             PERFORM cubelet.schedule_maintenance(%L, 1.0); END $d$",
+             PERFORM cubelet.schedule_maintenance(%L, 'infinity', \
+             'infinity'); END $d$",
             &[&long, &RIC_IDX, &long],
         ),
     );
@@ -2484,7 +2488,7 @@ fn a_failed_concurrent_reindex_moves_no_schedule_later() {
 
             DO $d$ BEGIN PERFORM
                 cubelet.schedule_maintenance('stale_idx',
-                0.3); END $d$
+                3); END $d$
         "#,
     );
     Spi::run_with_args(
@@ -2807,7 +2811,7 @@ fn a_failed_rebuild_leaves_the_rest_of_the_round() {
             r#"
                 DO $d$ BEGIN PERFORM
                     cubelet.schedule_maintenance('ric_b_idx',
-                    0.05); END $d$;
+                    1.1); END $d$;
 
                 ALTER TABLE ric_b OWNER TO %I
             "#,
@@ -2871,7 +2875,8 @@ fn a_failed_rebuild_leaves_the_rest_of_the_round() {
     dblink_exec(&here, &format_sql("DROP ROLE %I", &[&blocked]));
 }
 
-/// A scratch database `db` whose `gate_idx` is scheduled at 0.3,
+/// A scratch database `db` whose `gate_idx` is scheduled at a
+/// growth threshold of 3,
 /// and a `REINDEX INDEX CONCURRENTLY` of it on connection `cic`
 /// that has dropped the index it copied and not yet moved the
 /// schedule: an event trigger that fires before pg_cubelet's waits
@@ -2887,7 +2892,7 @@ fn a_reindex_held_before_its_carry(db: &str) -> String {
                 (small_n_threshold = 100);
 
             DO $d$ BEGIN PERFORM
-                cubelet.schedule_maintenance('gate_idx', 0.3); END $d$
+                cubelet.schedule_maintenance('gate_idx', 3); END $d$
         "#,
     );
     dblink_exec(
@@ -2993,7 +2998,7 @@ fn gate_schedules(
                 FROM cubelet.index_maintenance
                 WHERE
                     index_relid = 'gate_idx'::REGCLASS
-                    AND drift_threshold = %L
+                    AND growth_threshold = %L
             "#,
             &[&threshold],
         ),
@@ -3017,7 +3022,7 @@ fn a_round_leaves_a_gone_schedule_to_a_running_reindex() {
 
             DO $d$ BEGIN PERFORM
                 cubelet.schedule_maintenance('gone_idx',
-                0.3); END $d$;
+                3); END $d$;
 
             DROP INDEX gone_idx
         "#,
@@ -3026,13 +3031,13 @@ fn a_round_leaves_a_gone_schedule_to_a_running_reindex() {
     assert_eq!(all_schedules(&conninfo), 2, "none purged yet");
     end_the_held_reindex();
     assert_eq!(
-        gate_schedules(&conninfo, 0.3),
+        gate_schedules(&conninfo, 3.0),
         1,
         "the schedule followed the REINDEX"
     );
     a_round(db);
     assert_eq!(
-        (gate_schedules(&conninfo, 0.3), all_schedules(&conninfo)),
+        (gate_schedules(&conninfo, 3.0), all_schedules(&conninfo)),
         (1, 1),
         "the dropped index's is purged once no REINDEX runs"
     );
@@ -3051,11 +3056,11 @@ fn a_reindex_carries_no_schedule_onto_a_scheduled_copy() {
     dblink_exec(
         &conninfo,
         "DO $d$ BEGIN PERFORM \
-         cubelet.schedule_maintenance('gate_idx', 0.4); END $d$",
+         cubelet.schedule_maintenance('gate_idx', 4); END $d$",
     );
     end_the_held_reindex();
     assert_eq!(
-        (gate_schedules(&conninfo, 0.4), all_schedules(&conninfo)),
+        (gate_schedules(&conninfo, 4.0), all_schedules(&conninfo)),
         (1, 2),
         "the copy's own schedule stands, the other is left"
     );
@@ -3081,7 +3086,7 @@ fn a_reindex_carries_no_schedule_onto_a_copy_scheduled_meanwhile() {
         &[
             conninfo.as_str().into(),
             "DO $d$ BEGIN PERFORM \
-             cubelet.schedule_maintenance('gate_idx', 0.4); END $d$"
+             cubelet.schedule_maintenance('gate_idx', 4); END $d$"
                 .into(),
         ],
     )
@@ -3114,7 +3119,7 @@ fn a_reindex_carries_no_schedule_onto_a_copy_scheduled_meanwhile() {
     .expect("commit the copy's schedule");
     the_reindex_ends();
     assert_eq!(
-        (gate_schedules(&conninfo, 0.4), all_schedules(&conninfo)),
+        (gate_schedules(&conninfo, 4.0), all_schedules(&conninfo)),
         (1, 2),
         "the copy's own schedule stands, the other is left"
     );
@@ -3140,7 +3145,7 @@ fn a_round_purges_nothing_beside_a_session_without_statements() {
 
             DO $d$ BEGIN PERFORM
                 cubelet.schedule_maintenance('blind_idx',
-                0.3); END $d$;
+                3); END $d$;
 
             DROP INDEX blind_idx
         "#,

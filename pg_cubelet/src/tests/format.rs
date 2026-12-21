@@ -207,7 +207,8 @@ fn am_format_older_index_is_refused_until_reindex() {
 /// below) or older (2, layout 2), is refused at every entry point
 /// with 55000 and a HINT naming the REINDEX: scan, insert (a NULL
 /// vector, which has no index record, still inserts), VACUUM, the
-/// drift and calibration readers, scheduling and the page lister.
+/// drift, fit and calibration readers, scheduling and the page
+/// lister.
 /// `maintenance_status` still lists it, with NULL drift, beside a
 /// readable index's drift (an unknown layout tag too);
 /// `index_format` reports it, and REINDEX repairs the index.
@@ -309,6 +310,10 @@ fn am_format_another_format_is_refused_until_reindex() {
             r#"
                 SELECT *
                 FROM cubelet.index_drift($1::REGCLASS)
+            "#,
+            r#"
+                SELECT *
+                FROM cubelet.index_fit($1::REGCLASS)
             "#,
             r#"
                 SELECT *

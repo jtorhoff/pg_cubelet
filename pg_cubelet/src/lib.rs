@@ -204,10 +204,10 @@ mod cubelet {
     /// Read-only drift metric: rows appended via `aminsert` since
     /// `idx`'s last build/REINDEX (`inserted_since_build`), the
     /// current row count (`total`) and `drift_fraction =
-    /// inserted_since_build / total`, the number
-    /// `cubelet.schedule_maintenance`'s threshold compares against.
-    /// NULLs for an index of an older layout tag, whose counts are
-    /// not read. Errors if `idx` isn't a pg_cubelet index.
+    /// inserted_since_build / total`. Reported, not a trigger: the
+    /// worker goes by `cubelet.index_fit`. NULLs for an index of an
+    /// older layout tag, whose counts are not read. Errors if `idx`
+    /// isn't a pg_cubelet index.
     #[pg_extern]
     fn index_drift(
         idx: PgRelation
@@ -220,6 +220,32 @@ mod cubelet {
         ),
     > {
         TableIterator::once(crate::maintain::index_drift(idx))
+    }
+
+    /// How well `idx`'s records fit their lists, read from every
+    /// list page: `records` (VACUUM's unswept dead ones too),
+    /// `built_records` (what the last build wrote), `growth =
+    /// records / built_records` and `mean_residual`, the records'
+    /// mean squared distance to their centroid. The maintenance
+    /// worker rebuilds a scheduled index once `growth` or the rise
+    /// of `mean_residual` over its build's reaches a threshold of
+    /// `cubelet.schedule_maintenance`. NULLs for a flat index. Needs
+    /// `SELECT` on the table. Errors if `idx` isn't a pg_cubelet
+    /// index.
+    #[pg_extern]
+    #[allow(clippy::type_complexity)]
+    fn index_fit(
+        idx: PgRelation
+    ) -> TableIterator<
+        'static,
+        (
+            name!(records, Option<i64>),
+            name!(built_records, Option<i64>),
+            name!(growth, Option<f64>),
+            name!(mean_residual, Option<f64>),
+        ),
+    > {
+        TableIterator::once(crate::maintain::index_fit(idx))
     }
 
     /// The on-disk format of pg_cubelet index `index` and whether
@@ -282,16 +308,24 @@ mod cubelet {
 
     /// Schedules `idx` (a pg_cubelet index) for worker-driven
     /// maintenance: with `cubelet.auto_maintain` on, the background
-    /// worker REINDEXes it once `cubelet.index_drift(idx)`'s
-    /// `drift_fraction` reaches `drift_threshold`: `CONCURRENTLY`
-    /// unless `cubelet.maintain_concurrently` is off. Re-running it
-    /// updates the threshold and clears any park (see `maintain`).
+    /// worker REINDEXes it once `cubelet.index_fit(idx)`'s `growth`
+    /// reaches `growth_threshold`, or its `mean_residual` has risen
+    /// by `misfit_threshold` over the one read after the index's
+    /// last build: `CONCURRENTLY` unless
+    /// `cubelet.maintain_concurrently` is off. `'infinity'` turns a
+    /// trigger off. Re-running it updates the thresholds and clears
+    /// any park (see `maintain`).
     #[pg_extern]
     fn schedule_maintenance(
         idx: PgRelation,
-        drift_threshold: default!(f64, 0.2),
+        growth_threshold: default!(f64, 2.5),
+        misfit_threshold: default!(f64, 0.03),
     ) {
-        crate::maintain::schedule_maintenance(idx, drift_threshold)
+        crate::maintain::schedule_maintenance(
+            idx,
+            growth_threshold,
+            misfit_threshold,
+        )
     }
 
     /// Builds a pg_cubelet index on `tbl.col`: `CREATE INDEX ...
@@ -319,18 +353,23 @@ mod cubelet {
 
     /// Lists every index registered via
     /// `cubelet.schedule_maintenance`, with a fresh drift read per
-    /// row. An index dropped since it was scheduled shows `index_name
-    /// = '<dropped:OID>'` and `NULL` drift columns.
+    /// row and the `growth` and `misfit` the worker last measured
+    /// (`NULL` before it has, and for a flat index). An index
+    /// dropped since it was scheduled shows `index_name =
+    /// '<dropped:OID>'` and `NULL` drift columns.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn maintenance_status() -> TableIterator<
         'static,
         (
             name!(index_name, String),
-            name!(drift_threshold, f64),
+            name!(growth_threshold, f64),
+            name!(misfit_threshold, f64),
             name!(inserted_since_build, Option<i64>),
             name!(total, Option<i64>),
             name!(drift_fraction, Option<f64>),
+            name!(growth, Option<f64>),
+            name!(misfit, Option<f64>),
             name!(queue_parked, bool),
             name!(last_error, Option<String>),
             name!(last_maintained_at, Option<TimestampWithTimeZone>),
@@ -341,10 +380,13 @@ mod cubelet {
                 |r| {
                     (
                         r.index_name,
-                        r.drift_threshold,
+                        r.growth_threshold,
+                        r.misfit_threshold,
                         r.inserted_since_build,
                         r.total,
                         r.drift_fraction,
+                        r.growth,
+                        r.misfit,
                         r.queue_parked,
                         r.last_error,
                         r.last_maintained_at,
