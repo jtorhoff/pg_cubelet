@@ -95,12 +95,11 @@ fn install_opclasses() {
         if opclass_exists(opclass) {
             continue;
         }
-        let template = match oc.operator {
-            "<=>" => vector_opclass_ddl!("<=>"),
-            "<->" => vector_opclass_ddl!("<->"),
-            "<#>" => vector_opclass_ddl!("<#>"),
-            // internal
-            other => error!("pg_cubelet: no opclass DDL for {other}"),
+        // pgvector's distance operator for the metric.
+        let template = match oc.metric {
+            Metric::Cosine => vector_opclass_ddl!("<=>"),
+            Metric::L2 => vector_opclass_ddl!("<->"),
+            Metric::Ip => vector_opclass_ddl!("<#>"),
         };
         run_ddl(
             &format_sql(
@@ -198,12 +197,11 @@ impl VectorType {
 }
 
 /// A `cubelet` operator class over a pgvector type: its name, the
-/// type, the metric and pgvector's distance operator it orders by.
+/// type and the metric.
 pub(crate) struct VectorOpclass {
     pub(crate) name: &'static str,
     pub(crate) ty: VectorType,
     pub(crate) metric: Metric,
-    pub(crate) operator: &'static str,
 }
 
 /// Every one: `vector`'s, then `halfvec`'s, each cosine, l2, ip.
@@ -212,37 +210,31 @@ pub(crate) const VECTOR_OPCLASSES: [VectorOpclass; 6] = [
         name: "vector_cosine_ops",
         ty: VectorType::Vector,
         metric: Metric::Cosine,
-        operator: "<=>",
     },
     VectorOpclass {
         name: "vector_l2_ops",
         ty: VectorType::Vector,
         metric: Metric::L2,
-        operator: "<->",
     },
     VectorOpclass {
         name: "vector_ip_ops",
         ty: VectorType::Vector,
         metric: Metric::Ip,
-        operator: "<#>",
     },
     VectorOpclass {
         name: "halfvec_cosine_ops",
         ty: VectorType::Halfvec,
         metric: Metric::Cosine,
-        operator: "<=>",
     },
     VectorOpclass {
         name: "halfvec_l2_ops",
         ty: VectorType::Halfvec,
         metric: Metric::L2,
-        operator: "<->",
     },
     VectorOpclass {
         name: "halfvec_ip_ops",
         ty: VectorType::Halfvec,
         metric: Metric::Ip,
-        operator: "<#>",
     },
 ];
 
@@ -539,22 +531,15 @@ mod tests {
     use super::{metric_named, metric_of};
     use crate::engine::metric::Metric;
 
-    /// Each row's name is its type and metric's, and it orders by
-    /// pgvector's operator for the metric: a typo in one row would
-    /// create a wrong opclass.
+    /// Each row's name is its type and metric's: a typo in one row
+    /// would create a wrong opclass.
     #[test]
-    fn each_vector_opclass_is_named_and_ordered_by_its_metric() {
+    fn each_vector_opclass_is_named_by_its_metric() {
         for o in &VECTOR_OPCLASSES {
             assert_eq!(
                 o.name,
                 format!("{}_{}_ops", o.ty.name(), o.metric.name())
             );
-            let operator = match o.metric {
-                Metric::Cosine => "<=>",
-                Metric::L2 => "<->",
-                Metric::Ip => "<#>",
-            };
-            assert_eq!(o.operator, operator, "{}", o.name);
             assert_eq!(metric_of(o.name), Some(o.metric));
         }
         assert_eq!(VECTOR_OPCLASSES.len(), 6);

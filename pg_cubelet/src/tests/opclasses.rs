@@ -117,6 +117,47 @@ fn install_opclasses_runs_twice() {
     assert_eq!(catalog(), once, "the second run must create nothing");
 }
 
+/// Each vector opclass orders by pgvector's operator for its
+/// metric: a swapped one would order by the wrong distance.
+#[pg_test]
+fn vector_opclasses_order_by_their_metrics_operator() {
+    create_extension_vector();
+    let pairs = Spi::get_one::<String>(
+        r#"
+            SELECT STRING_AGG(k, ',' ORDER BY k)
+            FROM (
+                SELECT c.opcname || ' ' || o.oprname AS k
+                FROM
+                    pg_opclass AS c
+                JOIN
+                    pg_am AS a
+                    ON a.oid = c.opcmethod
+                JOIN
+                    pg_type AS t
+                    ON t.oid = c.opcintype
+                JOIN
+                    pg_amop AS m
+                    ON m.amopfamily = c.opcfamily
+                    AND m.amopstrategy = 1
+                JOIN
+                    pg_operator AS o
+                    ON o.oid = m.amopopr
+                WHERE
+                    a.amname = 'cubelet'
+                    AND t.typname IN ('vector', 'halfvec')
+            ) AS s
+        "#,
+    );
+    assert_eq!(
+        pairs.ok().flatten().as_deref(),
+        Some(concat!(
+            "halfvec_cosine_ops <=>,halfvec_ip_ops <#>,",
+            "halfvec_l2_ops <->,vector_cosine_ops <=>,",
+            "vector_ip_ops <#>,vector_l2_ops <->",
+        ))
+    );
+}
+
 /// An `ALTER EXTENSION vector`, such as the update to 0.7.0 that
 /// brings `halfvec`, installs what is missing. The test server has
 /// one pgvector version: an `ADD` stands in for the `UPDATE`.
