@@ -119,11 +119,12 @@ pub(super) fn retry_hint(index: Index) -> String {
 }
 
 /// Says where the memory is too little for the k-means sample:
-/// it draws `full` rows of the `planned` ([`most_sample`]), or a
-/// least batch ([`kmeans::MIN_ROWS_PER_LIST`]) of `batch` bytes
-/// is over the `available`.
+/// it draws `full` rows of the `planned`
+/// ([`Budget::most_sample`]), or a least batch
+/// ([`kmeans::MIN_ROWS_PER_LIST`]) of `batch` bytes is over the
+/// `available`.
 ///
-/// [`most_sample`]: super::memory::most_sample
+/// [`Budget::most_sample`]: super::memory::Budget::most_sample
 pub(super) fn report_short_memory(
     ctx: &BuildCtx,
     (full, planned): (usize, usize),
@@ -133,7 +134,7 @@ pub(super) fn report_short_memory(
     const MB: u64 = 1 << 20;
     let reindex = Rebuild::of(ctx.idx).reindex();
     let client = crate::pg::is_client_backend();
-    let setting = ctx.memory / MB;
+    let setting = ctx.memory.bytes() / MB;
     let short_draw = full < planned;
     let short_batch = batch > available;
     // One setting for both: the draw of all `planned` rows, and

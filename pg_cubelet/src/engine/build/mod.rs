@@ -27,7 +27,7 @@
 //! The build holds at most `cubelet.build_work_mem`
 //! ([`build_memory`]), unless k-means' least batch takes more
 //! ([`kmeans::MIN_ROWS_PER_LIST`]; beside it the sample's draw
-//! and sort, [`batch_memory`]), and streams the rest through
+//! and sort, [`Budget::batch`]), and streams the rest through
 //! external sorts: the k-means sample past its first batch
 //! ([`SampleRows`]), then the records ([`Records`]). It runs in
 //! phases, each logged at `DEBUG1` with its wall time ([`Phases`]):
@@ -48,7 +48,7 @@
 //!
 //! [`metapage::write`]: super::metapage::write
 //! [`kmeans::MIN_ROWS_PER_LIST`]: super::kmeans::MIN_ROWS_PER_LIST
-//! [`batch_memory`]: memory::batch_memory
+//! [`Budget::batch`]: memory::Budget::batch
 //! [`SampleRows`]: super::sorter::SampleRows
 
 use pgrx::prelude::*;
@@ -75,7 +75,7 @@ use self::{
     },
     count::count_rows,
     encode::encode,
-    memory::{batch_rows, build_memory},
+    memory::Budget,
     phases::Phases,
     train::train,
     write::write_index,
@@ -241,7 +241,7 @@ struct BuildCtx<'a> {
     metric: Metric,
     opts: &'a Options,
     rebuild: bool,
-    memory: u64,
+    memory: Budget,
     seed: u64,
     /// Worker threads for k-means and the assign/encode pass
     /// (`options::build_parallelism`).
@@ -400,7 +400,7 @@ pub(crate) unsafe fn build_index(
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
     let dim_n = dim as usize;
-    let memory = build_memory(crate::gucs::BUILD_WORK_MEM.get());
+    let memory = Budget::of_kb(crate::gucs::BUILD_WORK_MEM.get());
     let ctx = BuildCtx {
         heap,
         index,
@@ -422,7 +422,7 @@ pub(crate) unsafe fn build_index(
             opts.seed as u64
         },
         parallelism: crate::engine::options::build_parallelism(),
-        batch_rows: batch_rows(dim_n, memory),
+        batch_rows: memory.batch_rows(dim_n),
         code_bytes: pages::code_bytes(dim_n),
         filter: filter.as_ref().map(|f| (f.kind, f.heap_attnum)),
     };

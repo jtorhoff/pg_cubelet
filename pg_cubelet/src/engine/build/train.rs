@@ -20,7 +20,6 @@ use crate::engine::{
 use super::{
     BuildCtx, Counted, Plan, Trained,
     hooks::{test_batch_rows, test_cancel_batches, test_keep_rows},
-    memory::{batch_memory, most_sample, spill_memory},
     phases::{Phases, SCAN_SAMPLE_ROWS},
     report::{
         report_fallback, report_short_count, report_short_memory,
@@ -70,7 +69,7 @@ fn sample_and_train(
     };
     let seen = counted.count.live_seen as usize;
     let planned = kmeans::full_sample(seen, n_lists);
-    let full = planned.min(most_sample(ctx.memory));
+    let full = planned.min(ctx.memory.most_sample());
     let fit = batch_fit(ctx, seen, n_lists, full);
     let (places, rng) = kmeans::draw_sample(seen, full, ctx.seed);
     let query_rows = if plan.calibrating && plan.drawn.is_none() {
@@ -84,8 +83,7 @@ fn sample_and_train(
     if TEST_OWN_SAMPLE.with(Cell::get) {
         sampler = sampler.unprobed();
     }
-    let mut later =
-        LaterBatches::new(dim_n, spill_memory(ctx.memory));
+    let mut later = LaterBatches::new(dim_n, ctx.memory.spill());
     let (mut sample, found) = loop {
         let mut spill =
             |place: usize, one: &Sample| later.put(place, one);
@@ -106,10 +104,7 @@ fn sample_and_train(
                     "pg_cubelet: E3M4 rounds the k-means sample \
                      away: it is read again"
                 );
-                later = LaterBatches::new(
-                    dim_n,
-                    spill_memory(ctx.memory),
-                );
+                later = LaterBatches::new(dim_n, ctx.memory.spill());
                 sampler = *own;
             }
         }
@@ -154,14 +149,14 @@ fn sample_and_train(
     }
     // A draw the memory cuts short has its own NOTICE.
     let want = kmeans::full_sample(live, n_lists)
-        .min(most_sample(ctx.memory));
+        .min(ctx.memory.most_sample());
     if seen < want {
         report_short_count(seen, want, live, n_lists);
     }
     let available = if in_batches {
-        batch_memory(ctx.memory, full, false)
+        ctx.memory.batch(full, false)
     } else {
-        ctx.memory
+        ctx.memory.bytes()
     };
     let batch_bytes = kmeans::batch_bytes(
         seen,
@@ -293,9 +288,8 @@ fn batch_fit(
 ) -> Fit {
     let of =
         |memory| Fit::of(ctx.half, seen, n_lists, ctx.dim_n, memory);
-    let whole = of(ctx.memory);
-    let mut fit =
-        of(batch_memory(ctx.memory, full, full <= whole.own()));
+    let whole = of(ctx.memory.bytes());
+    let mut fit = of(ctx.memory.batch(full, full <= whole.own()));
     // One batch as E3M4 too, where that holds the sample.
     if whole.holds_as_e3m4(full) {
         fit = fit.with_e3m4_of(whole);

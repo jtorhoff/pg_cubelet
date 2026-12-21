@@ -20,8 +20,7 @@ use crate::engine::{
 
 use super::{
     BuildCtx, Encoded, RowCount, calibration::Calibration,
-    check_rows, hooks::test_sort_memory, memory::sort_memory,
-    phases::Phases,
+    check_rows, hooks::test_sort_memory, phases::Phases,
 };
 
 /// The `scan` phase: assigns and encodes every row, live rows into
@@ -45,8 +44,7 @@ pub(super) fn encode<'q>(
         parallelism,
     );
     let held_bytes = held.as_ref().map_or(0, HeldRows::bytes);
-    let (records_memory, values_memory) = sort_memory(
-        ctx.memory,
+    let (records_memory, values_memory) = ctx.memory.sorts(
         held_bytes,
         ctx.batch_rows,
         dim_n,
