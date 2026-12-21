@@ -708,28 +708,6 @@ fn index_meta(index_name: &str) -> crate::engine::metapage::MetaPage {
     }
 }
 
-/// `cubelet.last_scan_stats()`: `(batches, rescored, capped)` of
-/// this backend's most recent index scan.
-fn last_scan_stats() -> (i32, i64, bool) {
-    let (batches, rescored, capped) =
-        Spi::get_three::<i32, i64, bool>(
-            r#"
-                SELECT
-                    batches,
-                    rescored,
-                    capped
-                FROM cubelet.last_scan_stats()
-            "#,
-        )
-        .expect("last_scan_stats query");
-
-    (
-        batches.expect("batches is never NULL"),
-        rescored.expect("rescored is never NULL"),
-        capped.expect("capped is never NULL"),
-    )
-}
-
 fn set_iterative_scan(mode: &str) {
     Spi::run(&format_sql(
         "SET cubelet.iterative_scan = %L",
@@ -809,7 +787,8 @@ fn ids_of(rows: &[(i64, f64)]) -> Vec<i64> {
     rows.iter().map(|(id, _)| *id).collect()
 }
 
-/// Share of `exact` that `got` also contains.
+/// One query's recall: the share of `exact` that `got` also
+/// contains.
 fn recall_of(
     exact: &[i64],
     got: &[i64],
@@ -819,6 +798,67 @@ fn recall_of(
 
     exact.iter().filter(|id| got.contains(id)).count() as f64
         / exact.len() as f64
+}
+
+/// Recall over queries, each `truth[q]` against `found[q]`: the
+/// neighbours found over those asked for, all queries together,
+/// as calibration counts it. It is [`recall_of`]'s mean only
+/// where every truth is as long.
+fn pooled_recall(
+    truth: &[Vec<i64>],
+    found: &[Vec<i64>],
+) -> f64 {
+    let (mut hits, mut slots) = (0usize, 0usize);
+    for (t, f) in truth.iter().zip(found) {
+        hits += t.iter().filter(|id| f.contains(id)).count();
+        slots += t.len();
+    }
+
+    hits as f64 / slots as f64
+}
+
+/// Mean [`recall_of`] of the index's top `k` for `queries[q]`
+/// under `wheres[q]`, against `truth[q]`.
+fn recall_over(
+    table: &str,
+    wheres: &[String],
+    queries: &[Vec<f32>],
+    truth: &[Vec<i64>],
+    k: usize,
+) -> f64 {
+    let mut recall = 0.0;
+    for ((where_sql, query), exact) in
+        wheres.iter().zip(queries).zip(truth)
+    {
+        recall += recall_of(
+            exact,
+            &filtered_nearest_ids(table, where_sql, query, k, false),
+        );
+    }
+
+    recall / queries.len() as f64
+}
+
+/// Mean recall@10 of the index against a seqscan, for 20
+/// queries: every `len / 20`-th row of `vectors` (the rows of
+/// `table`).
+fn self_row_recall(
+    table: &str,
+    vectors: &[Vec<f32>],
+) -> f64 {
+    let num_queries = 20;
+    let step = vectors.len() / num_queries;
+    let total: f64 = (0..num_queries)
+        .map(|q| {
+            let query = &vectors[q * step];
+            recall_of(
+                &nearest_ids(table, query, 10, true),
+                &nearest_ids(table, query, 10, false),
+            )
+        })
+        .sum();
+
+    total / num_queries as f64
 }
 
 /// `(id, embedding, tenant)` rows over `vectors` (`tenant = row %
@@ -912,6 +952,15 @@ struct ScanStats {
     lists_probed: i32,
 }
 
+impl ScanStats {
+    /// `(batches, rescored, capped)`: how the scan ended.
+    fn summary(&self) -> (i32, i64, bool) {
+        (self.batches, self.rescored, self.capped)
+    }
+}
+
+/// `cubelet.last_scan_stats()`: this backend's most recent index
+/// scan.
 fn scan_stats() -> ScanStats {
     Spi::connect(|client| {
         let row = client
@@ -1415,19 +1464,6 @@ fn rq_assert_uses_index(
         plan.contains(&format!("{table}_idx")),
         "the query must run on the pg_cubelet index: {plan}"
     );
-}
-
-fn rq_recall(
-    found: &[Vec<i64>],
-    truth: &[Vec<i64>],
-) -> f64 {
-    let (mut hits, mut slots) = (0usize, 0usize);
-    for (f, t) in found.iter().zip(truth) {
-        hits += t.iter().filter(|id| f.contains(id)).count();
-        slots += t.len();
-    }
-
-    hits as f64 / slots as f64
 }
 
 fn rq_set_pool(multiplier: i32) {

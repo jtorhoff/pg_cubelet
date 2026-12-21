@@ -232,26 +232,6 @@ fn am_calibrated_defaults_hold_recall_95_for_less_than_the_fallback_at_128d_l2()
     );
 }
 
-fn recall_over(
-    table: &str,
-    wheres: &[String],
-    queries: &[Vec<f32>],
-    truth: &[Vec<i64>],
-    k: usize,
-) -> f64 {
-    let mut recall = 0.0;
-    for ((where_sql, query), exact) in
-        wheres.iter().zip(queries).zip(truth)
-    {
-        recall += recall_of(
-            exact,
-            &filtered_nearest_ids(table, where_sql, query, k, false),
-        );
-    }
-
-    recall / queries.len() as f64
-}
-
 /// Mode H on a pushed, vector-correlated key (each tenant is
 /// whole blobs), at 1 % and 10 % selectivity, half the
 /// queries from inside their tenant's region and half from

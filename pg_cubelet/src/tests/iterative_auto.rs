@@ -223,7 +223,7 @@ fn am_iterative_scan_auto_fills_limit_100_behind_a_one_percent_key() {
             ids.iter().all(|id| id % 100 == 0),
             "only rows of the key come back"
         );
-        (ids.len(), last_scan_stats())
+        (ids.len(), scan_stats().summary())
     };
 
     // The shipped defaults: lists, pool and mode as a user has
@@ -328,7 +328,7 @@ fn am_iterative_scan_auto_continues_without_repeating_the_first_batch()
         150,
         "the continuation leaves the first batch out"
     );
-    assert!(last_scan_stats().0 >= 2);
+    assert!(scan_stats().batches >= 2);
 
     let hundred = ranked_rows(table, "true", query, 100, false);
     assert_eq!(
@@ -336,7 +336,7 @@ fn am_iterative_scan_auto_continues_without_repeating_the_first_batch()
         ids_of(&off),
         "LIMIT 100 is the first batch"
     );
-    assert_eq!(last_scan_stats().0, 1, "and needs no continuation");
+    assert_eq!(scan_stats().batches, 1, "and needs no continuation");
 
     Spi::run("SET cubelet.max_scan_tuples = 120").expect("cap");
     let cut = ranked_rows(table, "true", query, 300, false);
@@ -346,7 +346,7 @@ fn am_iterative_scan_auto_continues_without_repeating_the_first_batch()
         "the first batch of 100 plus the 20 the cap leaves"
     );
     assert!(
-        last_scan_stats().2,
+        scan_stats().capped,
         "capped: the cap ended it, not the lists"
     );
 
@@ -358,7 +358,7 @@ fn am_iterative_scan_auto_continues_without_repeating_the_first_batch()
         ids_of(&off),
         "the first batch is never cut"
     );
-    assert!(last_scan_stats().2);
+    assert!(scan_stats().capped);
 }
 
 /// The continuation leaves out every candidate the first batch
@@ -401,7 +401,7 @@ fn am_iterative_scan_auto_does_not_fetch_a_dead_candidate_of_the_first_batch_aga
         "off: the 40 live rows of the same 100 candidates"
     );
     assert_eq!(
-        last_scan_stats().1,
+        scan_stats().rescored,
         100,
         "all 100 candidates were fetched"
     );
@@ -475,7 +475,9 @@ fn am_iterative_scan_cap_holds_after_an_empty_first_batch() {
     for mode in ["auto", "relaxed_order"] {
         set_iterative_scan(mode);
         let ids = rq_ids(&sql);
-        let (_, rescored, capped) = last_scan_stats();
+        let ScanStats {
+            rescored, capped, ..
+        } = scan_stats();
         assert!(
             rescored <= 50 && capped && ids.len() <= 50,
             "{mode}: {} rows, {rescored} rescored, capped {capped}",
@@ -539,7 +541,8 @@ fn am_iterative_scan_auto_fills_a_selective_residual_where() {
             10,
             "the default fills the LIMIT (query row {row})"
         );
-        assert!(last_scan_stats().0 > 1 && !last_scan_stats().2);
+        let stats = scan_stats();
+        assert!(stats.batches > 1 && !stats.capped, "{stats:?}");
         recall += recall_of(&exact, &got);
     }
     assert!(under_filled > 0, "premise: off under-fills here");
@@ -600,7 +603,12 @@ fn am_iterative_scan_auto_behind_a_residual_where_ends_quietly_at_a_cap_below_th
         let rows =
             filtered_nearest_ids(table, &where_sql, query, 10, false);
         assert_eq!(rows.len(), 10, "query row {row}");
-        let (batches, rescored, capped) = last_scan_stats();
+        let ScanStats {
+            batches,
+            rescored,
+            capped,
+            ..
+        } = scan_stats();
         assert!(
             batches > 1 && rescored > pool && !capped,
             "row {row}"
@@ -612,7 +620,11 @@ fn am_iterative_scan_auto_behind_a_residual_where_ends_quietly_at_a_cap_below_th
             .expect("a cap below the pool");
         let rows =
             filtered_nearest_ids(table, &where_sql, query, 10, false);
-        assert_eq!(last_scan_stats(), (1, pool, true), "row {row}");
+        assert_eq!(
+            scan_stats().summary(),
+            (1, pool, true),
+            "row {row}"
+        );
         assert!(
             rows.len() <= 10 && rows.iter().all(passes),
             "row {row}: {rows:?}"
@@ -625,7 +637,12 @@ fn am_iterative_scan_auto_behind_a_residual_where_ends_quietly_at_a_cap_below_th
             .expect("a cap above the pool");
         let rows =
             filtered_nearest_ids(table, &where_sql, query, 10, false);
-        let (batches, rescored, capped) = last_scan_stats();
+        let ScanStats {
+            batches,
+            rescored,
+            capped,
+            ..
+        } = scan_stats();
         assert!(
             batches > 1 && rescored == 350 && capped,
             "row {row}"

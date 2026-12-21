@@ -67,17 +67,10 @@ done
 [ "$launcher" -ge 1 ] || fail "the pg_cubelet launcher background worker did not start"
 echo "PASS: Postgres $PG_MAJOR started with pg_cubelet preloaded (launcher running)" >&2
 
-psql_pg -c "CREATE EXTENSION vector"
-psql_pg -c "CREATE EXTENSION pg_cubelet"
-installed="$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'")"
-[ "$installed" = "$crate_version" ] || fail "CREATE EXTENSION installed '$installed', expected '$crate_version'"
-echo "PASS: CREATE EXTENSION pg_cubelet installed at $installed" >&2
-
-[ "$(scalar "SELECT to_regclass('cubelet.index_maintenance') IS NOT NULL")" = "t" ] \
-    || fail "cubelet.index_maintenance missing after a fresh install"
-doctor_fail="$(scalar "SELECT coalesce(string_agg(check_name || ': ' || detail, '; '), '') FROM cubelet.doctor() WHERE status = 'fail'")"
-[ -z "$doctor_fail" ] || fail "cubelet.doctor() reports a failure: $doctor_fail"
-echo "PASS: core schema objects present, cubelet.doctor() reports no failure" >&2
+sql() { psql_pg "$@"; }
+. "$REPO_ROOT/scripts/lib/fresh-install.sh"
+check_create_extension "$crate_version"
+check_schema
 
 # The amd64 image is built for x86-64-v3 (Dockerfile): cpu_paths must name what that build assumes
 # and, whole, what it detects at runtime.
@@ -97,18 +90,8 @@ else
     echo "SKIP: the x86-64-v3 cpu_paths check (image architecture '$image_arch')" >&2
 fi
 
-psql_pg -c "CREATE TABLE smoke_am (id bigint PRIMARY KEY, embedding vector(3))"
-psql_pg -c "INSERT INTO smoke_am SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 50) g"
-psql_pg -c "SELECT cubelet.create_index('smoke_am', 'embedding')" >/dev/null
+check_native_scan smoke_am
 am_query="SELECT id FROM smoke_am ORDER BY embedding <=> '[50,1,0]' LIMIT 1"
-am_plan="$(PGOPTIONS='-c enable_seqscan=off' scalar "EXPLAIN (COSTS OFF) $am_query")"
-case "$am_plan" in
-    *smoke_am_embedding_cubelet_idx*) ;;
-    *) fail "the planner did not use the pg_cubelet index: $am_plan" ;;
-esac
-am_id="$(PGOPTIONS='-c enable_seqscan=off' scalar "$am_query")"
-[ "$am_id" = "50" ] || fail "native index scan returned '$am_id', expected the nearest row '50'"
-echo "PASS: native index (access method) scan returned the nearest row" >&2
 
 # VACUUM runs the index's bulk delete and cleanup; the index must still answer afterwards.
 psql_pg -c "DELETE FROM smoke_am WHERE id = 50"

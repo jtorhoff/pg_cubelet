@@ -189,7 +189,7 @@ fn native_prune_case(name: &str) {
         "{name}: identical ids at the calibrated defaults"
     );
     let (recall_on, recall_off) =
-        (rq_recall(&on, &truth), rq_recall(&off, &truth));
+        (pooled_recall(&truth, &on), pooled_recall(&truth, &off));
     let mean =
         |v: &[i64]| v.iter().sum::<i64>() as f64 / v.len() as f64;
     let calibrated = calib_of(&b.index);
@@ -345,7 +345,7 @@ fn native_prune_explicit_off_rescores_the_whole_pool_behind_a_residual_where()
     let (whole, whole_rescored) =
         rq_run_where(table, case.metric, residual, &queries, 10);
     let (recall, whole_recall) =
-        (rq_recall(&rows, &truth), rq_recall(&whole, &truth));
+        (pooled_recall(&truth, &rows), pooled_recall(&truth, &whole));
     stat_line(&format!(
         "native_prune off behind a 1 % residual (20,000 x 256d, \
          pool {pool}, LIMIT 10): recall {recall:.3} ({:.1} rows, \

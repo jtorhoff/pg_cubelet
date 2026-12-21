@@ -101,9 +101,9 @@ fn rq_check_recall(
     let truth = rq_exact(table, metric, "", queries, 10);
     if floor_only {
         rq_set_pool(10);
-        let recall_1000 = rq_recall(
-            &rq_via_index(table, metric, "", queries, 10),
+        let recall_1000 = pooled_recall(
             &truth,
+            &rq_via_index(table, metric, "", queries, 10),
         );
         eprintln!("rabitq {label}: pool 1000 {recall_1000:.4}");
         assert!(
@@ -124,20 +124,20 @@ fn rq_check_recall(
         10,
     );
     let ceiling =
-        rq_recall(&ceiling_found, &truth[..ceiling_queries]);
+        pooled_recall(&truth[..ceiling_queries], &ceiling_found);
     rq_set_pool(2);
     let pool_200 = rq_via_index(table, metric, "", queries, 10);
     let (recall_200, recall_200_on_ceiling_queries) = (
-        rq_recall(&pool_200, &truth),
-        rq_recall(
-            &pool_200[..ceiling_queries],
+        pooled_recall(&truth, &pool_200),
+        pooled_recall(
             &truth[..ceiling_queries],
+            &pool_200[..ceiling_queries],
         ),
     );
     rq_set_pool(10);
-    let recall_1000 = rq_recall(
-        &rq_via_index(table, metric, "", queries, 10),
+    let recall_1000 = pooled_recall(
         &truth,
+        &rq_via_index(table, metric, "", queries, 10),
     );
     eprintln!(
         "rabitq {label}: exact-estimator ceiling {ceiling:.4}, pool \
@@ -311,9 +311,9 @@ fn rabitq_inserted_rows_reach_recall_parity_with_built_rows() {
         Spi::run("SET cubelet.iterative_scan = 'off'")
             .expect("iterative off");
         rq_set_pool(2);
-        recalls.push(rq_recall(
-            &rq_via_index(table, RQ_COSINE, "", &queries, 10),
+        recalls.push(pooled_recall(
             &truth,
+            &rq_via_index(table, RQ_COSINE, "", &queries, 10),
         ));
     }
     eprintln!(
@@ -500,7 +500,7 @@ fn rabitq_filtered_mode_h_with_a_one_percent_correlated_filter_fills_the_limit()
             "pool {}: the LIMIT must be filled",
             multiplier * 100
         );
-        let recall = rq_recall(&found, &truth);
+        let recall = pooled_recall(&truth, &found);
         assert!(
             recall >= floor,
             "pool {}: filtered recall@10 {recall:.4}",
@@ -566,7 +566,7 @@ fn rabitq_iterative_scan_fills_limit_100_under_a_one_percent_filter()
                 query,
                 100,
             ));
-            stats.push((ids.len(), last_scan_stats()));
+            stats.push((ids.len(), scan_stats().summary()));
             assert!(
                 ids.iter().all(|id| id % 100 == 0),
                 "{iterative}: only rows of the filter come back"
@@ -627,7 +627,7 @@ fn rabitq_iterative_scan_fills_limit_100_under_a_one_percent_filter()
             100,
             "residual qual: the LIMIT is filled"
         );
-        assert!(last_scan_stats().0 > 1);
+        assert!(scan_stats().batches > 1);
     }
 }
 
@@ -839,9 +839,9 @@ fn rabitq_reindex_with_a_new_seed_refreshes_the_cached_rotation_state()
         .collect();
     let truth = rq_exact("rq_reseed", RQ_COSINE, "", &queries, 10);
     rq_set_pool(2);
-    let before = rq_recall(
-        &rq_via_index("rq_reseed", RQ_COSINE, "", &queries, 10),
+    let before = pooled_recall(
         &truth,
+        &rq_via_index("rq_reseed", RQ_COSINE, "", &queries, 10),
     );
     assert!(before >= 0.9, "seed 5: recall@10 {before:.4}");
     assert_eq!(rq_decode(&index, false).seed, 5);
@@ -856,9 +856,9 @@ fn rabitq_reindex_with_a_new_seed_refreshes_the_cached_rotation_state()
         6,
         "the rebuilt pages carry the new seed"
     );
-    let after = rq_recall(
-        &rq_via_index("rq_reseed", RQ_COSINE, "", &queries, 10),
+    let after = pooled_recall(
         &truth,
+        &rq_via_index("rq_reseed", RQ_COSINE, "", &queries, 10),
     );
     assert!(
         after >= 0.9,
@@ -935,9 +935,9 @@ fn rabitq_max_dimension_builds_and_scans() {
     Spi::run("SET cubelet.iterative_scan = 'off'")
         .expect("no iterative scan");
     rq_set_pool(10);
-    let recall = rq_recall(
-        &rq_via_index(table, RQ_L2, "", &queries, 10),
+    let recall = pooled_recall(
         &truth,
+        &rq_via_index(table, RQ_L2, "", &queries, 10),
     );
     assert!(
         recall >= 0.95,
