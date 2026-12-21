@@ -424,6 +424,40 @@ fn doctor_raises_a_cancel_or_termination_during_the_listing() {
     );
 }
 
+/// A listing column that does not decode, a bug, is reported as the
+/// listing's failure, naming the column, not raised as an ERROR.
+#[pg_test]
+fn doctor_reports_a_listing_column_that_does_not_decode() {
+    let listed = crate::doctor::guarded(|| {
+        Spi::connect(|client| {
+            let rows = client
+                .select(
+                    r#"
+                        SELECT 1::INTEGER AS name
+                    "#,
+                    None,
+                    &[],
+                )
+                .expect("select");
+
+            Ok(rows
+                .map(|row| {
+                    (
+                        pg_sys::Oid::from(1u32),
+                        crate::spi::col(&row, "name"),
+                        true,
+                    )
+                })
+                .collect())
+        })
+    });
+    let message = listed.unwrap_err();
+    assert!(
+        message.contains("column name") && message.contains("XX000"),
+        "{message}"
+    );
+}
+
 /// An index whose block 0 Postgres itself refuses to read (a torn
 /// header here; a checksum or the disk likewise) is a failed
 /// `index_format` row that names it and the error, not an ERROR
