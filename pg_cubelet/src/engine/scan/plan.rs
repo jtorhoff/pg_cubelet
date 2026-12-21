@@ -133,7 +133,8 @@ pub(crate) enum For {
 pub(crate) struct Batch {
     /// Rows exact-rescored per batch.
     pub(crate) pool: usize,
-    /// Lists in the first batch.
+    /// Lists in the first batch. At least 1 for an iterative scan,
+    /// whose later batches probe as many again.
     pub(crate) nprobe: usize,
 }
 
@@ -294,6 +295,19 @@ mod tests {
             }
         }
         assert_eq!(nprobe_for(26, 1000, 0.0, false, true), 127);
+    }
+
+    #[test]
+    fn an_iterative_scan_always_probes_a_list() {
+        for n in [0usize, 1, 1000] {
+            for fraction in [0.0, 1e-9, 1.0] {
+                for filtered in [false, true] {
+                    let nprobe =
+                        nprobe_for(0, n, fraction, filtered, true);
+                    assert!(nprobe >= 1, "{n} {fraction} {filtered}");
+                }
+            }
+        }
     }
 
     #[test]
