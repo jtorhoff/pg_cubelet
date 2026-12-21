@@ -94,14 +94,10 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
 
     nearest_ids(table, &vectors[5], 10, false);
     assert_eq!(last_scan_mode(), "h");
-    let ScanStats {
-        batches,
-        rescored,
-        capped,
-        ..
-    } = scan_stats();
-    assert!(batches == 1 && rescored >= 10 && !capped);
     let stats = scan_stats();
+    assert!(
+        stats.batches == 1 && stats.rescored >= 10 && !stats.capped
+    );
     let probed = i64::from(stats.lists_probed);
     assert!(
         stats.deepened == 0 && 0 < probed && probed < lists,
@@ -111,8 +107,8 @@ fn am_last_scan_stats_reports_one_batch_per_native_scan() {
     // 30 rows carry tenant 7: mode L rescores exactly those.
     filtered_nearest_ids(table, "tenant = 7", &vectors[7], 10, false);
     assert_eq!(last_scan_mode(), "l");
-    assert_eq!(scan_stats().summary(), (1, 30, false));
     let stats = scan_stats();
+    assert_eq!(stats.summary(), (1, 30, false));
     assert!(stats.deepened == 0, "{stats:?}");
     assert_eq!(
         i64::from(stats.lists_probed),

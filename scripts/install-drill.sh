@@ -131,14 +131,19 @@ fail() {
 }
 sql() { db "$@"; }
 . "$REPO_ROOT/scripts/lib/fresh-install.sh"
+
 # 2. fresh CREATE EXTENSION installs at exactly the crate version.
 check_create_extension "$cur_version"
+
 # 3. core schema objects exist, and cubelet.doctor() reports no failure.
 check_schema
+
 # 4. a native index built by create_index answers through the planner (no network).
 check_native_scan drill_docs
+
+# 5. DROP EXTENSION tears the schema down cleanly. The table's index depends on the extension's
+# access method, so the table goes first.
 db -c "DROP TABLE drill_docs"
-# 5. DROP EXTENSION tears the schema down cleanly.
 check_drop_extension
 
 echo "PASS: fresh-install drill succeeded for pg_cubelet $cur_version." >&2

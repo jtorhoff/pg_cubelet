@@ -788,9 +788,7 @@ fn ids_of(rows: &[(i64, f64)]) -> Vec<i64> {
 }
 
 /// One query's recall: the share of `exact` that `got` also
-/// contains. A mean over queries weighs each query alike
-/// ([`recall_over`], [`self_row_recall`]); [`pooled_recall`]
-/// weighs each neighbour alike.
+/// contains.
 fn recall_of(
     exact: &[i64],
     got: &[i64],
@@ -819,8 +817,8 @@ fn pooled_recall(
     hits as f64 / slots as f64
 }
 
-/// The mean [`recall_of`] of `k` nearest under each of `wheres`
-/// (one a query) against `truth`, through the index.
+/// Mean [`recall_of`] of the index's top `k` for `queries[q]`
+/// under `wheres[q]`, against `truth[q]`.
 fn recall_over(
     table: &str,
     wheres: &[String],
@@ -841,15 +839,15 @@ fn recall_over(
     recall / queries.len() as f64
 }
 
-/// The mean recall@10 of 20 of `vectors`, `table`'s rows, spread
-/// over them, each as a query: the index against a seqscan.
+/// Mean recall@10 of the index against a seqscan, for 20 evenly
+/// spaced rows of `vectors` (`table`'s) used as queries.
 fn self_row_recall(
     table: &str,
     vectors: &[Vec<f32>],
 ) -> f64 {
-    let queries = 20;
-    let step = vectors.len() / queries;
-    let total: f64 = (0..queries)
+    let num_queries = 20;
+    let step = vectors.len() / num_queries;
+    let total: f64 = (0..num_queries)
         .map(|q| {
             let query = &vectors[q * step];
             recall_of(
@@ -859,7 +857,7 @@ fn self_row_recall(
         })
         .sum();
 
-    total / queries as f64
+    total / num_queries as f64
 }
 
 /// `(id, embedding, tenant)` rows over `vectors` (`tenant = row %

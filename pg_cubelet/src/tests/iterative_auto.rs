@@ -541,7 +541,8 @@ fn am_iterative_scan_auto_fills_a_selective_residual_where() {
             10,
             "the default fills the LIMIT (query row {row})"
         );
-        assert!(scan_stats().batches > 1 && !scan_stats().capped);
+        let stats = scan_stats();
+        assert!(stats.batches > 1 && !stats.capped);
         recall += recall_of(&exact, &got);
     }
     assert!(under_filled > 0, "premise: off under-fills here");
