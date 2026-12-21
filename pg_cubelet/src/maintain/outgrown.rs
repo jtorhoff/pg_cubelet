@@ -198,18 +198,45 @@ pub(super) fn schedule_outgrown() {
     }
 }
 
-/// What a round's attempt is told of `index_relid`
-/// (`_maintenance_attempt`'s `p_flat_due`): `None` for an index
-/// its thresholds decide; `Some(true)` for a flat index to rebuild
-/// ([`super::FlatGrowth::rebuilds`]); `Some(false)` for one it
-/// leaves as it is, since a rebuild that leaves it flat changes
-/// nothing, or for one it cannot ask now, whose lock may be an
-/// `ALTER INDEX` that keeps it flat: the next round asks again.
-/// `None` for one whose read raises: its attempt says why.
-pub(super) fn flat_due(index_relid: pg_sys::Oid) -> Option<bool> {
+/// What a round tells an attempt of an index
+/// (`_maintenance_attempt`'s `p_flat_due`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FlatVerdict {
+    /// It holds lists: the thresholds decide.
+    Thresholds,
+    /// A flat index to rebuild
+    /// ([`super::FlatGrowth::rebuilds`]).
+    Rebuild,
+    /// A flat index left as it is, since a rebuild that leaves it
+    /// flat changes nothing, or one it cannot ask now, whose lock
+    /// may be an `ALTER INDEX` that keeps it flat: the next round
+    /// asks again.
+    Leave,
+}
+
+impl FlatVerdict {
+    /// As `p_flat_due` takes it: `NULL` for the thresholds.
+    pub(super) fn flat_due(self) -> Option<bool> {
+        match self {
+            FlatVerdict::Thresholds => None,
+            FlatVerdict::Rebuild => Some(true),
+            FlatVerdict::Leave => Some(false),
+        }
+    }
+}
+
+/// [`FlatVerdict`] of `index_relid`, or the message of a read
+/// that raised, for the round to record as a failed attempt: the
+/// thresholds cannot decide for a flat index.
+pub(super) fn flat_due(
+    index_relid: pg_sys::Oid
+) -> Result<FlatVerdict, String> {
     match asked(index_relid, flat_growth) {
-        Ok(Some(growth)) => growth.map(|growth| growth.rebuilds()),
-        Ok(None) => Some(false),
-        Err(_) => None,
+        Ok(Some(None)) => Ok(FlatVerdict::Thresholds),
+        Ok(Some(Some(growth))) if growth.rebuilds() => {
+            Ok(FlatVerdict::Rebuild)
+        }
+        Ok(Some(Some(_)) | None) => Ok(FlatVerdict::Leave),
+        Err(caught) => Err(caught.message),
     }
 }

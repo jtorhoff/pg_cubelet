@@ -558,6 +558,7 @@ AS $$
             v_schema name;
             v_index name;
             v_owner name;
+            v_file oid;
         BEGIN
             due := FALSE;
             reindexed := FALSE;
@@ -604,29 +605,38 @@ AS $$
                 cubelet.index_drift (p_index_relid::regclass);
             drift_fraction := d.drift_fraction;
             inserted := d.inserted_since_build;
-            IF p_flat_due IS NOT NULL THEN
-                due := p_flat_due;
-            ELSE
-                SELECT
-                    s.growth_threshold,
-                    s.misfit_threshold,
-                    s.baseline_file,
-                    s.baseline_residual,
-                    s.measured_at_inserted,
-                    s.last_growth,
-                    s.last_misfit
-                INTO
-                    m
-                FROM
-                    cubelet.index_maintenance s
-                WHERE
-                    s.index_relid::oid = p_index_relid;
+            SELECT
+                s.growth_threshold,
+                s.misfit_threshold,
+                s.baseline_file,
+                s.baseline_residual,
+                s.measured_at_inserted,
+                s.last_growth,
+                s.last_misfit
+            INTO
+                m
+            FROM
+                cubelet.index_maintenance s
+            WHERE
+                s.index_relid::oid = p_index_relid;
+            -- The last read of this file stands until one reads
+            -- again, so a failed rebuild is tried again; another
+            -- file's says nothing.
+            IF m.baseline_file = index_file THEN
                 growth := m.last_growth;
                 misfit := m.last_misfit;
+            END IF;
+            IF p_flat_due IS NOT NULL THEN
+                due := p_flat_due;
+            ELSIF m.growth_threshold = 'infinity'
+                AND m.misfit_threshold = 'infinity'
+            THEN
+                -- Both triggers off: no read could make it due.
+                NULL;
+            ELSE
                 -- Every list page is read: on a new file, and once
                 -- inserts moved a fiftieth of the build's rows since
-                -- the last read. Between reads the last one stands,
-                -- so a failed rebuild is tried again.
+                -- the last read.
                 IF m.baseline_file IS DISTINCT FROM index_file
                     OR m.baseline_residual IS NULL
                     OR m.measured_at_inserted IS NULL
@@ -639,21 +649,36 @@ AS $$
                         f
                     FROM
                         cubelet.index_fit (p_index_relid::regclass);
+                    -- A rebuild that swapped the file in meanwhile
+                    -- leaves this read to the next round.
+                    SELECT
+                        c.relfilenode
+                    INTO
+                        v_file
+                    FROM
+                        pg_catalog.pg_class c
+                    WHERE
+                        c.oid = p_index_relid;
                     -- No mean is no read: a flat index, which
                     -- `p_flat_due` passed over, keeps no baseline.
-                    measured := f.mean_residual IS NOT NULL;
-                    mean_residual := f.mean_residual;
-                    growth := f.growth;
-                    -- None on a new file, whose baseline this read
-                    -- is, and from a baseline of 0: every record on
-                    -- its centroid, as a rebuild of those rows
-                    -- leaves them again; growth decides there.
-                    misfit := CASE
-                        WHEN m.baseline_file = index_file
-                            AND m.baseline_residual > 0
-                            THEN f.mean_residual /
-                                m.baseline_residual - 1
-                    END;
+                    IF v_file = index_file
+                        AND f.mean_residual IS NOT NULL
+                    THEN
+                        measured := TRUE;
+                        mean_residual := f.mean_residual;
+                        growth := f.growth;
+                        -- None on a new file, whose baseline this
+                        -- read is, and from a baseline of 0: every
+                        -- record on its centroid, as a rebuild of
+                        -- those rows leaves them again; growth
+                        -- decides there.
+                        misfit := CASE
+                            WHEN m.baseline_file = index_file
+                                AND m.baseline_residual > 0
+                                THEN f.mean_residual /
+                                    m.baseline_residual - 1
+                        END;
+                    END IF;
                 END IF;
                 due := COALESCE(growth >= m.growth_threshold, FALSE)
                     OR COALESCE(misfit >= m.misfit_threshold, FALSE);

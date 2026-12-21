@@ -10,7 +10,7 @@ use super::{
     leftovers::rekey_swapped_out,
     outgrown::{flat_due, schedule_outgrown},
     table::{
-        Attempt, Measured, attempt, candidates, purge_gone,
+        Attempt, Measured, Outcome, attempt, candidates, purge_gone,
         record_failure, record_success,
     },
 };
@@ -28,18 +28,24 @@ pub(crate) fn run_round() -> u32 {
     schedule_outgrown();
     let mut reindexed = 0u32;
     for index_relid in candidates() {
-        let flat = flat_due(index_relid);
+        let flat = match flat_due(index_relid) {
+            Ok(flat) => flat,
+            Err(message) => {
+                record_failure(index_relid, &message);
+                continue;
+            }
+        };
         match attempt(index_relid, true, flat) {
             Attempt::Gone => purge_gone(index_relid),
             Attempt::Failed(message) => {
                 record_failure(index_relid, &message)
             }
             Attempt::Checked {
-                reindexed: rebuilt,
+                outcome,
                 drift,
                 measured,
-                ..
             } => {
+                let rebuilt = outcome == Outcome::Rebuilt;
                 record_success(
                     index_relid,
                     rebuilt,
@@ -157,17 +163,22 @@ pub(crate) fn due_round() -> Vec<Due> {
     schedule_outgrown();
     let mut due_now = Vec::new();
     for index_relid in candidates() {
-        let flat = flat_due(index_relid);
+        let flat = match flat_due(index_relid) {
+            Ok(flat) => flat,
+            Err(message) => {
+                record_failure(index_relid, &message);
+                continue;
+            }
+        };
         match attempt(index_relid, false, flat) {
             Attempt::Gone => purge_gone(index_relid),
             Attempt::Failed(message) => {
                 record_failure(index_relid, &message)
             }
             Attempt::Checked {
-                due: false,
+                outcome: Outcome::NotDue,
                 drift,
                 measured,
-                ..
             } => record_success(index_relid, false, drift, &measured),
             Attempt::Checked { .. } => match due(index_relid) {
                 Some(d) => due_now.push(d),
@@ -252,7 +263,7 @@ pub(super) fn settle(
     };
 
     match failure {
-        None => record_success(keyed, true, 0.0, &Measured::NONE),
+        None => record_success(keyed, true, 0.0, &Measured::Nothing),
         Some(message) => record_failure(keyed, message),
     }
 }

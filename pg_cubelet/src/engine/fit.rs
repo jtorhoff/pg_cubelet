@@ -62,6 +62,7 @@ pub(crate) fn measure(
     for (list, head) in
         walker.list_heads(meta).into_iter().enumerate()
     {
+        let mut nan = None;
         walker.list_pages(
             head,
             &geometry,
@@ -71,17 +72,20 @@ pub(crate) fn measure(
                 for i in 0..page.n {
                     let rnorm = page.rnorm(i);
                     if rnorm.is_nan() {
-                        corrupt!(
-                            index,
-                            "pg_cubelet: corrupt list page at block \
-                             {block} — record {i}'s distance to its \
-                             centroid is NaN"
-                        )
+                        nan.get_or_insert((block, i));
                     }
                     residuals.add(rnorm);
                 }
             },
         );
+        // Raised with no page held: the HINT runs SPI.
+        if let Some((block, i)) = nan {
+            corrupt!(
+                index,
+                "pg_cubelet: corrupt list page at block {block} — \
+                 record {i}'s distance to its centroid is NaN"
+            )
+        }
     }
 
     Some(Fit {

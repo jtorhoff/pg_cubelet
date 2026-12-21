@@ -193,21 +193,21 @@ ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABA
 SELECT pg_reload_conf();
 ```
 
-Misfit is about the share of rows unlike the built ones times how much farther they sit: 0.03 is a tenth
-of the rows 1.3 times as far. The work a query does rose by about 1.7 times the misfit on both data sets,
-so 0.03 is about 5% more. The worker reads the list pages after each
-rebuild (the baseline, from then on in `cubelet.index_maintenance.baseline_residual`) and again once
-inserts have moved a fiftieth of the built rows; between reads the last one stands, and deletes alone
-prompt none. Two consequences:
+Misfit is about the share of rows unlike the built ones times how much their squared distance exceeds the
+built rows': 0.03 is a tenth of the rows at 1.3 times the squared distance. The work a query does rose by
+about 1.7 times the misfit on both data sets, so 0.03 is about 5% more. The worker reads the list pages
+after each rebuild (the baseline, from then on in `cubelet.index_maintenance.baseline_residual`) and again
+once inserts have moved a fiftieth of the built rows; between reads the last read of that file stands, and
+deletes alone prompt none. With both thresholds at `'infinity'` it reads nothing. Three consequences:
 
 - The baseline is the index as the worker first reads it, so an index scheduled long after its build
   measures misfit from then: `REINDEX` it once to measure from a build.
 - An index whose records all sit on their centroids (no more distinct vectors than lists) has a baseline
   of 0, which a rebuild of those rows leaves again: misfit stays `NULL` there, and growth decides.
 - A build's k-means fits its own rows, which sit closer to their centroids than rows it never saw, by
-  about 3 / (rows a list it trained on): 9% at 1,000 rows, 2.5% at 10,000, 1% at 100,000. Below about
-  10,000 rows, rows like the built ones reach 0.03 once they are about half the index, where a rebuild
-  takes milliseconds.
+  about 3 / (rows per list), the rows per list being about the square root of the table's rows: 9% for a
+  table of 1,000 rows, 2.5% for 10,000, 1% for 100,000. Below about 2,500 rows, rows like the built ones
+  reach 0.03 once they are about half the index, where a rebuild takes milliseconds.
 
 **A flat index that outgrows its threshold is scheduled for you.** A flat index (a table below
 `small_n_threshold` at its build) scores every row for a query, which stops paying as the table grows. Once
@@ -268,13 +268,14 @@ With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDE
 this index for the whole rebuild, unattended, on the worker's naptime cadence. Use it only inside a
 maintenance window.
 
-**Choosing the thresholds.** A rebuild costs about two queries' work a row (the build's k-means,
-assignment and encoding, from the 1M x 768d build figures in the [reference](reference.md)); time a `REINDEX`
-on your own table before you count on that. What it saves grows with the queries a row sees before the next
-one, so the threshold that costs least overall falls with the square root of queries per inserted row: a
-misfit of about `1 / sqrt(queries per inserted row)`, 0.1 at 100 queries an insert and 0.03 at 1,000, and
-a growth of about 2.5 at 100 and 2.2 at 1,000. The defaults sit where recall starts to fall (misfit) and
-where reads start to rise (growth). Raise them where queries are rare, lower `misfit_threshold` where
+**Choosing the thresholds.** These are estimates, not measurements. A rebuild costs roughly two queries'
+work a row (the build's k-means, assignment and encoding, from the 1M x 768d build figures in the
+[reference](reference.md)); time a `REINDEX` on your own table before you count on that. What it saves grows
+with the queries a row sees before the next one, so the threshold that costs least overall falls with the
+square root of queries per inserted row. By that rough rule: a misfit of about `1 / sqrt(queries per
+inserted row)`, 0.1 at 100 queries an insert and 0.03 at 1,000, and a growth of about 2.5 at 100 and 2.2
+at 1,000. The defaults sit where the measurements show recall starting to fall (misfit) and reads
+starting to rise (growth). Raise them where queries are rare, lower `misfit_threshold` where
 recall matters more than rebuilds.
 
 **Who may schedule, and who the REINDEX runs as.** `cubelet.schedule_maintenance` requires the

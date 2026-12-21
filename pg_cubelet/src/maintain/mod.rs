@@ -36,40 +36,26 @@
 //!
 //! ## Triggers
 //! A clustered index is due once [`index_fit`] (`engine::fit`)
-//! shows either of what costs a scan (measured on wiki_dpr and
-//! SIFT against a fresh build of the same rows):
+//! shows either (the runbook has the measurements):
 //! - **Growth**, records per row the build wrote, reaches
-//!   `growth_threshold` (2.5): the lists keep the build's count and
-//!   lengthen, which costs nothing to twice the rows and 7% more
-//!   read at 2.5 times.
-//! - **Misfit**, the rise of the records' mean squared distance to
-//!   their centroid over the baseline, reaches `misfit_threshold`
-//!   (0.03): rows unlike the built ones, which cost recall and
-//!   reads early (8 to 16% after a tenth of the rows). It is about
-//!   the share of such rows times how much farther they sit.
-//!   Rows like the built ones leave it near 0, however many
-//!   replace them.
+//!   `growth_threshold` (2.5): the lists keep the build's count
+//!   and lengthen.
+//! - **Misfit**, the rise of the records' mean squared distance
+//!   to their centroid over the baseline, reaches
+//!   `misfit_threshold` (0.03): rows unlike the built ones, which
+//!   cost recall early. Rows like them leave it near 0.
 //!
 //! The baseline is the first read of the index's file (its
-//! `relfilenode`, which every rebuild changes), so an index
-//! scheduled long after its build measures from then. A baseline
-//! of 0, every record on its centroid, measures no misfit: a
-//! rebuild of those rows leaves it 0 again, so growth decides. A build's
-//! k-means fits its own rows, which therefore sit closer than
-//! rows it never saw, by about 3 / (rows a list it trained on):
-//! below about 10,000 rows, rows like the built ones reach the
-//! misfit threshold once they are about half the index, where a
-//! rebuild takes milliseconds.
+//! `relfilenode`, which every rebuild changes); a read the file
+//! changed under is dropped. A baseline of 0, every record on its
+//! centroid, measures no misfit, as a rebuild leaves it 0 again.
+//! A round reads every list page only on a new file or once
+//! inserts moved a fiftieth of the built rows; between reads the
+//! last one of that file stands.
 //!
-//! A read takes every list page, so a round reads again only
-//! after a rebuild or once inserts moved a fiftieth of the built
-//! rows; between reads the last one stands. Deletes alone do not
-//! prompt one.
+//! [`index_drift`] is reported, not a trigger: an `UPDATE` counts
+//! as an insert, and a delete not at all.
 //!
-//! [`index_drift`]'s `inserted_since_build / (total_vectors +
-//! inserted_since_build)` is reported, not a trigger: an `UPDATE`
-//! counts as an insert, and a delete not at all.
-
 //! ## Failure handling
 //! Each attempt runs in `cubelet._maintenance_attempt`, whose
 //! plpgsql `EXCEPTION` block is a subtransaction: a Rust-level

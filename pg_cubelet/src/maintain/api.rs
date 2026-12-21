@@ -9,6 +9,7 @@ use super::{ACCESS_SHARE, Drift, compute_drift, require_native_index};
 use crate::{
     engine::{buffer::OpenIndex, metapage},
     errors, pg,
+    spi::format_sql,
 };
 
 /// Requires the caller to own `idx`'s table (or be a member of the
@@ -47,16 +48,25 @@ pub(crate) fn schedule_maintenance(
     let _ =
         require_native_index(&idx, "cubelet.schedule_maintenance");
     require_table_owner(&idx, "cubelet.schedule_maintenance");
+    // What a HINT suggests: the defaults, the name quoted by
+    // Postgres.
+    let suggested = || {
+        format_sql(
+            "SELECT cubelet.schedule_maintenance(%L, 2.5, 0.03)",
+            &[&format_sql("%I.%I", &[&idx.namespace(), &idx.name()])],
+        )
+    };
     // `infinity` passes: that trigger is off. NaN fails both.
     if growth_threshold.is_nan() || growth_threshold <= 1.0 {
         errors::invalid(format!(
             "cubelet.schedule_maintenance: growth_threshold must be \
              above 1, got {growth_threshold}"
         ))
-        .hint(
-            "pass the records per built row to rebuild at, e.g. \
-             2.5, or 'infinity' for never",
-        )
+        .hint(format!(
+            "pass the records per built row to rebuild at, or \
+             'infinity' for never: {}",
+            suggested()
+        ))
         .raise();
     }
     if misfit_threshold.is_nan() || misfit_threshold <= 0.0 {
@@ -64,11 +74,22 @@ pub(crate) fn schedule_maintenance(
             "cubelet.schedule_maintenance: misfit_threshold must be \
              above 0, got {misfit_threshold}"
         ))
-        .hint(
-            "pass the rise of the mean residual to rebuild at, e.g. \
-             0.03, or 'infinity' for never",
-        )
+        .hint(format!(
+            "pass the rise of the mean residual to rebuild at, or \
+             'infinity' for never: {}",
+            suggested()
+        ))
         .raise();
+    }
+    if growth_threshold.is_infinite()
+        && misfit_threshold.is_infinite()
+    {
+        errors::Notice::new(
+            "pg_cubelet: with both thresholds at 'infinity' the \
+             worker never rebuilds the index, nor reads its lists",
+        )
+        .hint(suggested())
+        .notice();
     }
     Spi::run_with_args(
         r#"

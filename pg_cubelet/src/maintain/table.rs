@@ -5,6 +5,7 @@
 
 use pgrx::{prelude::*, spi::Spi};
 
+use super::outgrown::FlatVerdict;
 use crate::pg;
 
 extension_sql!(
@@ -101,6 +102,7 @@ extension_sql!(
             v_schema name;
             v_index name;
             v_owner name;
+            v_file oid;
         BEGIN
             due := FALSE;
             reindexed := FALSE;
@@ -147,29 +149,38 @@ extension_sql!(
                 cubelet.index_drift (p_index_relid::regclass);
             drift_fraction := d.drift_fraction;
             inserted := d.inserted_since_build;
-            IF p_flat_due IS NOT NULL THEN
-                due := p_flat_due;
-            ELSE
-                SELECT
-                    s.growth_threshold,
-                    s.misfit_threshold,
-                    s.baseline_file,
-                    s.baseline_residual,
-                    s.measured_at_inserted,
-                    s.last_growth,
-                    s.last_misfit
-                INTO
-                    m
-                FROM
-                    cubelet.index_maintenance s
-                WHERE
-                    s.index_relid::oid = p_index_relid;
+            SELECT
+                s.growth_threshold,
+                s.misfit_threshold,
+                s.baseline_file,
+                s.baseline_residual,
+                s.measured_at_inserted,
+                s.last_growth,
+                s.last_misfit
+            INTO
+                m
+            FROM
+                cubelet.index_maintenance s
+            WHERE
+                s.index_relid::oid = p_index_relid;
+            -- The last read of this file stands until one reads
+            -- again, so a failed rebuild is tried again; another
+            -- file's says nothing.
+            IF m.baseline_file = index_file THEN
                 growth := m.last_growth;
                 misfit := m.last_misfit;
+            END IF;
+            IF p_flat_due IS NOT NULL THEN
+                due := p_flat_due;
+            ELSIF m.growth_threshold = 'infinity'
+                AND m.misfit_threshold = 'infinity'
+            THEN
+                -- Both triggers off: no read could make it due.
+                NULL;
+            ELSE
                 -- Every list page is read: on a new file, and once
                 -- inserts moved a fiftieth of the build's rows since
-                -- the last read. Between reads the last one stands,
-                -- so a failed rebuild is tried again.
+                -- the last read.
                 IF m.baseline_file IS DISTINCT FROM index_file
                     OR m.baseline_residual IS NULL
                     OR m.measured_at_inserted IS NULL
@@ -182,21 +193,36 @@ extension_sql!(
                         f
                     FROM
                         cubelet.index_fit (p_index_relid::regclass);
+                    -- A rebuild that swapped the file in meanwhile
+                    -- leaves this read to the next round.
+                    SELECT
+                        c.relfilenode
+                    INTO
+                        v_file
+                    FROM
+                        pg_catalog.pg_class c
+                    WHERE
+                        c.oid = p_index_relid;
                     -- No mean is no read: a flat index, which
                     -- `p_flat_due` passed over, keeps no baseline.
-                    measured := f.mean_residual IS NOT NULL;
-                    mean_residual := f.mean_residual;
-                    growth := f.growth;
-                    -- None on a new file, whose baseline this read
-                    -- is, and from a baseline of 0: every record on
-                    -- its centroid, as a rebuild of those rows
-                    -- leaves them again; growth decides there.
-                    misfit := CASE
-                        WHEN m.baseline_file = index_file
-                            AND m.baseline_residual > 0
-                            THEN f.mean_residual /
-                                m.baseline_residual - 1
-                    END;
+                    IF v_file = index_file
+                        AND f.mean_residual IS NOT NULL
+                    THEN
+                        measured := TRUE;
+                        mean_residual := f.mean_residual;
+                        growth := f.growth;
+                        -- None on a new file, whose baseline this
+                        -- read is, and from a baseline of 0: every
+                        -- record on its centroid, as a rebuild of
+                        -- those rows leaves them again; growth
+                        -- decides there.
+                        misfit := CASE
+                            WHEN m.baseline_file = index_file
+                                AND m.baseline_residual > 0
+                                THEN f.mean_residual /
+                                    m.baseline_residual - 1
+                        END;
+                    END IF;
                 END IF;
                 due := COALESCE(growth >= m.growth_threshold, FALSE)
                     OR COALESCE(misfit >= m.misfit_threshold, FALSE);
@@ -246,28 +272,35 @@ pub(super) fn candidates() -> Vec<pg_sys::Oid> {
     })
 }
 
-/// What an attempt measured of a clustered index, for
-/// [`record_success`]: `index_fit` if it read the list pages
-/// (`measured`), else the last read's growth and misfit.
-pub(super) struct Measured {
-    inserted: Option<i64>,
-    measured: bool,
-    file: Option<pg_sys::Oid>,
-    mean_residual: Option<f64>,
-    growth: Option<f64>,
-    misfit: Option<f64>,
+/// What an attempt knows of a clustered index's lists, for
+/// [`record_success`].
+pub(super) enum Measured {
+    /// Nothing: a rebuild's record, which clears the last read.
+    Nothing,
+    /// No read this time: the last one's growth and misfit stand.
+    Standing {
+        growth: Option<f64>,
+        misfit: Option<f64>,
+    },
+    /// A read of every list page of `file`, `inserted` rows after
+    /// its build: a new file's first one is its baseline.
+    Read {
+        file: pg_sys::Oid,
+        inserted: i64,
+        mean_residual: f64,
+        growth: Option<f64>,
+        misfit: Option<f64>,
+    },
 }
 
-impl Measured {
-    /// Nothing measured: a rebuild's record.
-    pub(super) const NONE: Measured = Measured {
-        inserted: None,
-        measured: false,
-        file: None,
-        mean_residual: None,
-        growth: None,
-        misfit: None,
-    };
+/// What an attempt that ran found, and did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    NotDue,
+    /// Due, and left to the caller (`rebuild` false).
+    Due,
+    /// Due, and rebuilt by the attempt.
+    Rebuilt,
 }
 
 /// How one `_maintenance_attempt` call ended.
@@ -276,23 +309,21 @@ pub(super) enum Attempt {
     Gone,
     /// The check or the REINDEX raised this message.
     Failed(String),
-    /// Checked: whether it was `due`, whether this call rebuilt it,
-    /// and what it read.
+    /// Checked, with what it read.
     Checked {
-        due: bool,
-        reindexed: bool,
+        outcome: Outcome,
         drift: f64,
         measured: Measured,
     },
 }
 
 /// One `_maintenance_attempt`: measures `index_relid` and finds it
-/// due once a threshold is reached, or as `flat_due` says of a flat
+/// due once a threshold is reached, or as `flat` says of a flat
 /// index; REINDEXes it then if `rebuild`.
 pub(super) fn attempt(
     index_relid: pg_sys::Oid,
     rebuild: bool,
-    flat_due: Option<bool>,
+    flat: FlatVerdict,
 ) -> Attempt {
     Spi::connect(|client| {
         let mut rows = client
@@ -305,7 +336,7 @@ pub(super) fn attempt(
                 &[
                     index_relid.into(),
                     rebuild.into(),
-                    flat_due.into(),
+                    flat.flat_due().into(),
                 ],
             )
             .expect("pg_cubelet: _maintenance_attempt call failed");
@@ -330,18 +361,43 @@ pub(super) fn attempt(
                     .to_string(),
             );
         };
-        Attempt::Checked {
-            due: crate::spi::col(&row, "due"),
-            reindexed: crate::spi::col(&row, "reindexed"),
-            drift,
-            measured: Measured {
-                inserted: crate::spi::opt(&row, "inserted"),
-                measured: crate::spi::col(&row, "measured"),
-                file: crate::spi::opt(&row, "index_file"),
-                mean_residual: crate::spi::opt(&row, "mean_residual"),
-                growth: crate::spi::opt(&row, "growth"),
-                misfit: crate::spi::opt(&row, "misfit"),
+        let outcome = match (
+            crate::spi::col::<bool>(&row, "due"),
+            crate::spi::col::<bool>(&row, "reindexed"),
+        ) {
+            (_, true) => Outcome::Rebuilt,
+            (true, false) => Outcome::Due,
+            (false, false) => Outcome::NotDue,
+        };
+        let growth = crate::spi::opt(&row, "growth");
+        let misfit = crate::spi::opt(&row, "misfit");
+        // A read reports its file, its count and its mean.
+        let read = (
+            crate::spi::col::<bool>(&row, "measured"),
+            crate::spi::opt(&row, "index_file"),
+            crate::spi::opt(&row, "inserted"),
+            crate::spi::opt(&row, "mean_residual"),
+        );
+        let measured = match read {
+            (
+                true,
+                Some(file),
+                Some(inserted),
+                Some(mean_residual),
+            ) => Measured::Read {
+                file,
+                inserted,
+                mean_residual,
+                growth,
+                misfit,
             },
+            _ => Measured::Standing { growth, misfit },
+        };
+
+        Attempt::Checked {
+            outcome,
+            drift,
+            measured,
         }
     })
 }
@@ -486,6 +542,20 @@ pub(super) fn record_success(
     } else {
         drift
     };
+    let (growth, misfit) = match *measured {
+        Measured::Nothing => (None, None),
+        Measured::Standing { growth, misfit }
+        | Measured::Read { growth, misfit, .. } => (growth, misfit),
+    };
+    let (read, file, mean_residual, inserted) = match *measured {
+        Measured::Read {
+            file,
+            inserted,
+            mean_residual,
+            ..
+        } => (true, Some(file), Some(mean_residual), Some(inserted)),
+        _ => (false, None, None, None),
+    };
     Spi::run_with_args(
         r#"
             UPDATE cubelet.index_maintenance
@@ -531,12 +601,12 @@ pub(super) fn record_success(
             index_relid.into(),
             drift.into(),
             reindexed.into(),
-            measured.growth.into(),
-            measured.misfit.into(),
-            measured.measured.into(),
-            measured.file.into(),
-            measured.mean_residual.into(),
-            measured.inserted.into(),
+            growth.into(),
+            misfit.into(),
+            read.into(),
+            file.into(),
+            mean_residual.into(),
+            inserted.into(),
         ],
     )
     .expect("pg_cubelet: maintenance success record update failed");
