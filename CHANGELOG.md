@@ -5,6 +5,17 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **VACUUM splits grown lists.** A list past 1.5 times the size a fresh build of the current rows would
+  give it is split in `amvacuumcleanup`: 2-means on its rows, then rows of its 4 nearest lists closer to a
+  new centroid move to it (SPFresh's LIRE). Inserts never wait on a split: a list being split takes no
+  rows, which go to the next-nearest list. Scans read a consistent directory throughout and return a row
+  that two lists hold while it moves once. The split list's old pages are reused once no snapshot can
+  read them; a standby query that reads one a replayed split reused is cancelled (40001), unless
+  `hot_standby_feedback` is on. The default probe count scales with the square root of the list count. In
+  simulation on SIFT1M and wiki_dpr, at up to 4x growth and with topics the build never saw, the scan
+  cost at recall@10 0.95 stayed within -4..+6% of a fresh build (+19..+50% without splits). The metapage
+  (tag 5) and list pages (layout 4) changed: indexes built by a development build need a REINDEX.
+
 - **A build draws its samples without bias, and faster.** The k-means sample and its shuffle (which sets
   the first centroids and the batches), calibration's query rows and the count's blocks took a random
   index by a multiply-shift, which favours some indices by about `bound / 2^32`; a draw that would favour

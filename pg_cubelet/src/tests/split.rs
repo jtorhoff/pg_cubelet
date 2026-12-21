@@ -1,8 +1,8 @@
 // List splits in VACUUM's cleanup (`engine::split`).
 
-/// `table(id, embedding VECTOR(dim))` with an index of `built` rows of
-/// `vectors`, then the rest inserted: the lists the build sized for
-/// `built` rows hold them all.
+/// `table(id, embedding VECTOR(dim))` with an index of `built` rows
+/// of `vectors`, then the rest inserted: the lists the build sized
+/// for `built` rows hold them all.
 fn split_fixture(
     table: &str,
     vectors: &[Vec<f32>],

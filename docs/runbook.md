@@ -132,15 +132,16 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 - **Dump and restore.** `pg_dump` writes the option into the `CREATE INDEX`, which a restore runs after loading the data but before it restores GRANTs and refreshes materialized views. The build then fails, and the restore goes on without the index (or stops, with `--exit-on-error` or `ON_ERROR_STOP`), when the owner of the indexed table reads the queries through a GRANT (a table or schema another role owns) or the queries are a materialized view. A parallel `pg_restore -j` can also build the index before the queries table is loaded (it does not know the dependency). Restore without `-j` when the queries are a table (or a view over tables) the indexed table's owner owns, in `public` or a schema that role owns; otherwise create the index after the restore.
 - **Refresh.** Replace the rows when the workload moves and `REINDEX`: inserts into the table of queries recalibrate nothing.
 
-**When centroids are rebuilt.** The IVF centroids (and the calibrated probe count and pool) are computed
-once at `CREATE INDEX` and recomputed **only** by a full build/REINDEX — there is no incremental or
-scheduled centroid refresh, and `aminsert` never moves them (it assigns each new row to the nearest
-existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none for an
-unscheduled clustered index** (its centroids never change after the initial build until you `REINDEX` by hand),
-or — once `cubelet.schedule_maintenance` schedules it and `cubelet.auto_maintain` is on (the
-default) — once it reaches
-`drift_threshold` inserts (default `0.2`, i.e. roughly every 20% of net row growth; see below).
-Deletes don't count toward drift and never trigger a recompute on their own.
+**When centroids change.** The IVF centroids (and the calibrated probe count and pool) are computed at
+`CREATE INDEX` and recomputed in full only by a REINDEX. `aminsert` never moves them: it assigns each new
+row to the nearest existing centroid. **VACUUM splits a list that has grown** past 1.5 times the size a fresh
+build of the current rows would give it: 2-means on that list's rows, and rows of its 4 nearest lists that
+are closer to a new centroid move there. Autovacuum's insert threshold sets the pace; a manual `VACUUM`
+splits at once (`VACUUM (VERBOSE)` reports the splits). The default probe count grows with the square root
+of the list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw,
+the split index scanned within -4..+6% of a fresh build at the same recall, the unsplit one +19..+50%. A
+REINDEX still recalibrates; `cubelet.schedule_maintenance` schedules one at `drift_threshold` inserts
+(default `0.2`, see below). Deletes never trigger a recompute.
 
 **The drift model.** `aminsert` appends new rows in place (nearest-centroid, 1-2 pages/record) —
 cheap, but every append leaves the index's IVF clustering (its centroids and lists) a little

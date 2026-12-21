@@ -61,19 +61,17 @@ fn scorer(
     )
 }
 
-/// Walks one list's chain (its pages must carry `chain_id`,
-/// [`Walker::chain_pages`]), handing each page to
+/// Walks one list's chain from its head (its pages must carry the
+/// chain id, [`Walker::chain_pages`]), handing each page to
 /// [`blockscan::scan_page`] to score against the prepared list.
 ///
 /// `filter` is mode H's pushed key range: a record whose filter value
 /// is NULL or outside it is skipped before scoring (a block with no
 /// passing record is not scored). `None` never reads the filter
 /// arrays.
-#[allow(clippy::too_many_arguments)]
 fn scan_list(
     index: Index,
-    head_block: pg_sys::BlockNumber,
-    chain_id: u32,
+    (head_block, chain_id): (pg_sys::BlockNumber, u32),
     meta: &MetaPage,
     scoring: &Scoring<'_>,
     filter: Option<(i64, i64)>,
@@ -303,8 +301,7 @@ impl IvfCont {
             let scoring = self.scorer.scoring(self.order.prunes());
             scan_list(
                 index,
-                head,
-                directory.chain_id(entry),
+                (head, directory.chain_id(entry)),
                 &self.meta,
                 &scoring,
                 filter,

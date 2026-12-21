@@ -18,9 +18,9 @@
 //! when it moved. VACUUM rewrites list records in place, and
 //! `aminsert` appends to list chains and never touches the
 //! directory. The rotation is a function of the metapage's seed and
-//! dimension, so a new generation keeps it. The one metapage field inserts do
-//! change, `inserted_since_build`, is advisory through this cache
-//! ([`MetaPage::inserted_since_build`]).
+//! dimension, so a new generation keeps it. The one metapage field
+//! inserts do change, `inserted_since_build`, is advisory through
+//! this cache ([`MetaPage::inserted_since_build`]).
 
 use std::{
     cell::{Cell, RefCell},

@@ -12,12 +12,17 @@
 //! within `MAX_GENERIC_XLOG_PAGES`.
 //!
 //! **Empty lists stay empty.** A list empty at build time has no head
-//! in the directory, and each backend caches the directory on the
-//! grounds that only a rebuild changes it. Such an insert goes to the
-//! nearest centroid with a non-empty list instead: assignment is
-//! approximate anyway, that centroid ranks next, and the rescore is
-//! exact. A list never loses its head (VACUUM keeps emptied pages in
-//! the chain).
+//! in the directory. Such an insert goes to the nearest centroid with
+//! a non-empty list instead: assignment is approximate anyway, that
+//! centroid ranks next, and the rescore is exact. A list never loses
+//! its head (VACUUM keeps emptied pages in the chain).
+//!
+//! **Splits.** VACUUM splits a grown list (`engine::split`): it seals
+//! the list's tail first, and an insert that finds it sealed goes to
+//! the nearest list not sealed, as above. A tail whose chain id is
+//! not the directory's, or a moved metapage generation, means a
+//! split published since this backend read the directory: it is
+//! read again and the row placed anew.
 //!
 //! ## Concurrency
 //! The chain walk locks one page at a time, exclusively, and re-reads

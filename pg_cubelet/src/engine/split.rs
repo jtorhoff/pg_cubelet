@@ -353,7 +353,7 @@ fn split(
         vec![HashSet::new(); neighbours.len()];
     let mut holds: Vec<HashSet<(u32, u16)>> = Vec::new();
     for (n, &neighbour) in neighbours.iter().enumerate() {
-        let (found, tids) = closer_rows(
+        let Closer { found, held } = closer_rows(
             index,
             &meta,
             &directory,
@@ -367,7 +367,7 @@ fn split(
             moved_out[n].insert(row.held.tid);
             incoming.push((dest, row));
         }
-        holds.push(tids);
+        holds.push(held);
     }
     drop(fetch);
 
@@ -426,9 +426,10 @@ fn split(
         });
     }
     if halves.iter().any(Vec::is_empty) {
-        // Only possible if every row of a half left for a neighbour,
-        // which `assign_split_rows` prevents.
-        error!("pg_cubelet: a list split left a half empty"); // internal
+        // Only if every row of a half left for a neighbour, which
+        // `assign_split_rows` prevents.
+        // internal
+        error!("pg_cubelet: a list split left a half empty");
     }
     let ids = [meta.next_chain_id, meta.next_chain_id + 1];
     let heads = [
@@ -636,6 +637,14 @@ fn assign_split_rows(
     dests
 }
 
+/// What [`closer_rows`] found in a neighbour.
+struct Closer {
+    /// The rows that move, and the half each goes to.
+    found: Vec<(Dest, Row)>,
+    /// Every TID the neighbour holds.
+    held: HashSet<(u32, u16)>,
+}
+
 /// The rows of neighbour `neighbour` nearer one of `halves` than to
 /// its own centroid (module docs, 4), with the half each goes to,
 /// and the TIDs the neighbour holds. A record's code bounds its
@@ -649,7 +658,7 @@ fn closer_rows(
     neighbour: usize,
     halves: [&[f32]; 2],
     vector: &mut impl FnMut((u32, u16)) -> Option<Vec<f32>>,
-) -> (Vec<(Dest, Row)>, HashSet<(u32, u16)>) {
+) -> Closer {
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
     let rotation = cached_rotation(index, meta);
@@ -728,7 +737,10 @@ fn closer_rows(
     // Deterministic order: the chains' records follow it.
     found.sort_by_key(|(_, row)| row.held.tid);
 
-    (found, records.into_keys().collect())
+    Closer {
+        found,
+        held: records.into_keys().collect(),
+    }
 }
 
 fn code_bytes(code: &rabitq::Code) -> Vec<u8> {
@@ -953,7 +965,8 @@ fn publish(
     else {
         corrupt!(
             index,
-            "pg_cubelet: corrupt centroid directory — no entry {entry}"
+            "pg_cubelet: corrupt centroid directory — no entry \
+             {entry}"
         )
     };
     let new_entry = seen;
@@ -968,7 +981,8 @@ fn publish(
             fields.publish(2, crate::pg::next_full_xid());
         });
         if let Err(problem) = edited {
-            error!("pg_cubelet: corrupt metapage — {problem}"); // internal
+            // internal: `dir_blocks` read this page's format.
+            error!("pg_cubelet: corrupt metapage — {problem}");
         }
     };
     let set_count = |contents: &mut [u8], n: usize| {
