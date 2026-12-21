@@ -3236,6 +3236,37 @@ fn a_cancel_in_the_copied_index_lookup_is_raised() {
     );
 }
 
+/// A copy's lookup that fails, here for a role that may not read
+/// `pg_index`, warns that the schedule stays behind: the REINDEX
+/// goes on.
+#[pg_test]
+fn a_failed_copied_index_lookup_warns() {
+    run_sql("CREATE ROLE carry_no_catalog");
+    run_sql("REVOKE SELECT ON pg_catalog.pg_index FROM PUBLIC");
+    run_sql("SET ROLE carry_no_catalog");
+    let (_, reports) = capture_reports(|| {
+        crate::maintain::note_concurrent_copy(pg_sys::InvalidOid);
+    });
+    run_sql("RESET ROLE");
+    let warnings: Vec<&LogReport> = reports
+        .iter()
+        .filter(|r| r.elevel == pg_sys::WARNING as i32)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{reports:?}");
+    let warning = warnings[0];
+    assert_eq!(
+        warning.message,
+        "pg_cubelet: the copied index's maintenance schedule will \
+         not move: permission denied for table pg_index"
+    );
+    assert_eq!(
+        warning.hint,
+        "if the index was scheduled, run \
+         cubelet.schedule_maintenance(idx) on it again after the \
+         REINDEX; cubelet.maintenance_status() lists the schedules"
+    );
+}
+
 /// Another session's temporary index is none of
 /// `cubelet.doctor()`'s: its pages are in that backend's own
 /// buffers, and reading them raises.
