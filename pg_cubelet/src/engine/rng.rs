@@ -145,11 +145,10 @@ impl SplitMix64 {
         out
     }
 
-    /// Fisher–Yates shuffle of the *entire* slice. Not for what
-    /// is stored or regenerated from a stored seed: this shuffle's
+    /// Fisher–Yates shuffle of the *entire* slice: not for what is
+    /// stored or regenerated from a stored seed, as this shuffle's
     /// draws changed once (to unbiased) and may again. The
-    /// rotation takes
-    /// [`shuffle_multiply_shift`](Self::shuffle_multiply_shift).
+    /// rotation takes [`Self::shuffle_multiply_shift`].
     pub(crate) fn shuffle<T>(
         &mut self,
         slice: &mut [T],
@@ -374,8 +373,8 @@ mod tests {
         assert_eq!(sorted, (0..256).collect::<Vec<_>>());
     }
 
-    /// Past `u32::MAX` rows, `j as u32` would wrap: refused in
-    /// release too.
+    /// Past `u32::MAX` rows, `j as u32 + 1` would overflow:
+    /// refused in release too.
     #[cfg(target_pointer_width = "64")]
     #[test]
     #[should_panic(expected = "rows")]
