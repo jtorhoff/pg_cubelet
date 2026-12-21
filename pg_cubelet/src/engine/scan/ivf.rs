@@ -22,6 +22,7 @@ use crate::engine::{
     scorer::Scorer,
 };
 
+use super::directory::check_sweeps;
 use super::directory::{cached_directory, cached_rotation};
 use super::filter::Predicate;
 use super::last_scan::{
@@ -310,6 +311,8 @@ impl IvfCont {
             );
         }
         let probed = lists.len();
+        // The lists read, on a standby: is every record still there?
+        check_sweeps(index, &directory);
         let mut cands = buf.into_candidates();
         let kept_all = cands.len() as u64 == counters.scanned;
         self.skip.remove_from(&mut cands);

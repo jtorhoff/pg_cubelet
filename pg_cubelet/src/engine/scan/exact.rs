@@ -14,7 +14,7 @@ use crate::engine::{
     pages::Geometry,
 };
 
-use super::directory::cached_directory;
+use super::directory::{cached_directory, check_sweeps};
 use super::filter::{FilterState, Predicate};
 use super::ivf::rescore_and_sort;
 use super::last_scan::record_lists_probed;
@@ -86,6 +86,8 @@ pub(super) fn mode_l_scan(
     let geometry = walker.geometry(meta);
     let mut matches =
         matching_tids(&walker, &geometry, pred, &directory);
+    // On a standby: is every record still there?
+    check_sweeps(index, &directory);
     matches.sort_unstable();
     matches.dedup();
 

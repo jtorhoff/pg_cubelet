@@ -209,9 +209,29 @@ impl PageFlags {
     const SEALED: u32 = 1;
     /// The page belongs to no chain and waits for reuse.
     const FREE: u32 = 2;
+    /// On a chain's head: a split copied rows from or to the chain,
+    /// so it may share a row with another list until the copy
+    /// cleanup (`engine::split`).
+    const TOUCHED: u32 = 4;
 
     pub(crate) fn sealed(self) -> bool {
         self.0 & Self::SEALED != 0
+    }
+
+    pub(crate) fn touched(self) -> bool {
+        self.0 & Self::TOUCHED != 0
+    }
+
+    /// These flags with the touched mark set or cleared.
+    pub(crate) fn with_touched(
+        self,
+        touched: bool,
+    ) -> PageFlags {
+        if touched {
+            PageFlags(self.0 | Self::TOUCHED)
+        } else {
+            PageFlags(self.0 & !Self::TOUCHED)
+        }
     }
 
     /// These flags with the seal set or cleared.

@@ -55,6 +55,9 @@ pub(crate) struct Directory {
     rotated: Vec<f32>,
     /// The metapage generation it was read at.
     generation: u32,
+    /// The copy cleanups before it was read
+    /// (`metapage::SplitState::sweeps`).
+    sweeps: u32,
 }
 
 impl Directory {
@@ -74,6 +77,7 @@ impl Directory {
             chains: Vec::new(),
             rotated: Vec::new(),
             generation: 0,
+            sweeps: 0,
         };
         directory.centroids.try_reserve_exact(n * dim)?;
         directory.norms.try_reserve_exact(n)?;
@@ -154,12 +158,19 @@ impl Directory {
     }
 
     /// Records the metapage generation the directory was read at,
-    /// which its [`ChainRef`]s carry.
-    pub(crate) fn set_generation(
+    /// which its [`ChainRef`]s carry, and the copy cleanups before.
+    pub(crate) fn set_read_at(
         &mut self,
         generation: u32,
+        sweeps: u32,
     ) {
         self.generation = generation;
+        self.sweeps = sweeps;
+    }
+
+    /// The copy cleanups before the directory was read.
+    pub(crate) fn sweeps(&self) -> u32 {
+        self.sweeps
     }
 
     /// The entries with a non-empty list and their distance to

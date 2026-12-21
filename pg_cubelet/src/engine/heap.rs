@@ -193,36 +193,9 @@ fn another_dimension(
 /// What [`Fetch::split_read`] found.
 pub(crate) enum SplitRead {
     Vector(Vec<f32>),
-    /// No version (a pruned chain) or a NULL vector: the record is
-    /// dead.
+    /// No version at all (a pruned chain, its line pointer dead) or
+    /// a NULL vector: the record is dead to everyone.
     Gone,
-    /// A version the latest snapshot does not see, its vector out of
-    /// line: not read (the record keeps its code).
-    Unread,
-}
-
-/// A registered snapshot of now, for [`Fetch::split_read`];
-/// unregistered on drop (an error leaves it to the resource owner).
-pub(crate) struct Latest(pg_sys::Snapshot);
-
-impl Latest {
-    pub(crate) fn take() -> Latest {
-        // SAFETY: registered under the current resource owner, which
-        // releases it if `drop` never runs.
-        Latest(unsafe {
-            pg_sys::RegisterSnapshot(pg_sys::GetLatestSnapshot())
-        })
-    }
-}
-
-impl Drop for Latest {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            return;
-        }
-        // SAFETY: registered by `take`, unregistered once.
-        unsafe { pg_sys::UnregisterSnapshot(self.0) }
-    }
 }
 
 /// Rows of a [`Heap`] by TID: an index fetch and its slot.
@@ -303,25 +276,26 @@ impl Fetch<'_> {
     }
 
     /// What a split (`engine::split`) reads of the row at `tid`
-    /// (`attnum`'s vector), its first version under the heap's
-    /// `SnapshotAny`: every version of a HOT chain has the indexed
-    /// column's value. A version `latest` does not see may be dead,
-    /// and VACUUM of the TOAST table may have removed an out-of-line
-    /// value of it already: such a value is not read
-    /// ([`SplitRead::Unread`]). A malformed vector, or one of
-    /// another dimension than `dim`, is 22000 naming the row.
+    /// (`attnum`'s vector): its first version under the heap's
+    /// `SnapshotAny`, live or dead, as every version of a HOT chain
+    /// has the indexed column's value. A record stays while any
+    /// version may be seen, as VACUUM keeps it, so its vector is
+    /// read and the record re-encoded. A dead version's out-of-line
+    /// value may be gone already (VACUUM of the TOAST table does not
+    /// wait for this VACUUM's snapshot): its detoast raises, which
+    /// the split's own subtransaction confines. A malformed vector,
+    /// or one of another dimension than `dim`, is 22000 naming the
+    /// row.
     pub(crate) fn split_read(
         &mut self,
         tid: pg_sys::ItemPointerData,
         attnum: i16,
         dim: usize,
-        latest: &Latest,
     ) -> SplitRead {
         let mut found_tid = tid;
         // SAFETY: a live fetch and slot (`Heap::fetch`), the heap's
-        // snapshot and `latest`'s registered one; the datum is a
-        // `vector` (module docs), its varlena header checked before
-        // it is detoasted.
+        // snapshot; the datum is a `vector` (module docs), detoasted
+        // before its header is read.
         let vector = unsafe {
             let (mut call_again, mut all_dead) = (false, false);
             if !pg_sys::table_index_fetch_tuple(
@@ -342,18 +316,6 @@ impl Fetch<'_> {
             );
             if isnull {
                 return SplitRead::Gone;
-            }
-            let seen = pg_sys::table_tuple_satisfies_snapshot(
-                self.heap.rel,
-                self.slot,
-                latest.0,
-            );
-            if !seen
-                && pg_sys::VARATT_IS_EXTERNAL_ONDISK(
-                    datum.cast_mut_ptr::<std::ffi::c_void>(),
-                )
-            {
-                return SplitRead::Unread;
             }
             crate::vector::parse(datum, self.half).unwrap_or_else(
                 |malformed| {

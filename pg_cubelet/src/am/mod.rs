@@ -361,25 +361,20 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
             &raw mut pg_sys::SnapshotAnyData,
         );
         // An error stops the maintenance, not the VACUUM, which must
-        // go on to advance `relfrozenxid`: a WARNING, and the next
-        // VACUUM repairs what it left (`engine::split`). A cancel
-        // or a termination still ends the VACUUM.
-        let done = crate::guard::isolated_unless(
+        // go on to advance `relfrozenxid`; each split runs in its
+        // own subtransaction too (`engine::split`). A cancel or a
+        // termination still ends the VACUUM. What was done before an
+        // error stays on the pages: `done` outlives it.
+        let mut done = crate::engine::split::Outcome::default();
+        let stopped = crate::guard::isolated_unless(
             std::panic::AssertUnwindSafe(|| {
-                crate::engine::split::maintain(index, heap)
+                crate::engine::split::maintain(index, heap, &mut done)
             }),
             |caught| caught.ends_the_call(),
-        );
+        )
+        .err();
         let verbose = (*info).message_level >= pg_sys::INFO as i32;
-        match done {
-            Ok(done) => report_maintenance(index, &done, verbose),
-            Err(caught) => warning!(
-                "pg_cubelet: index \"{}\": list maintenance stopped: \
-                 {}; the next VACUUM repairs what it left",
-                index.name(),
-                caught.message
-            ),
-        }
+        report_maintenance(index, &done, stopped.as_ref(), verbose);
         stats
     }
 }
@@ -389,25 +384,66 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
 fn report_maintenance(
     index: Index,
     done: &crate::engine::split::Outcome,
+    stopped: Option<&crate::guard::Caught>,
     verbose: bool,
 ) {
-    if *done == Default::default() {
+    let failures = done
+        .failed
+        .iter()
+        .map(|(entry, caught)| (Some(*entry), caught))
+        .chain(stopped.map(|caught| (None, caught)));
+    for (entry, caught) in failures {
+        let what = match entry {
+            Some(entry) => format!("the split of list {entry}"),
+            None => "list maintenance".to_string(),
+        };
+        let next = if caught.transient {
+            "the next VACUUM tries again".to_string()
+        } else {
+            format!(
+                "it fails the same way until the cause is gone; \
+                 SELECT * FROM cubelet.doctor(), or {}",
+                index.reindex_hint()
+            )
+        };
+        let mut warning = errors::Notice::new(format!(
+            "pg_cubelet: index \"{}\": {what} stopped: {}",
+            index.name(),
+            caught.message
+        ))
+        .detail(format!(
+            "SQLSTATE {}; the VACUUM went on; {next}",
+            crate::guard::sqlstate(caught.code)
+        ));
+        if let Some(hint) = &caught.hint {
+            warning = warning.hint(hint.clone());
+        }
+        warning.warning();
+    }
+    if done.is_empty() {
         return;
     }
     let line = format!(
-        "pg_cubelet: index \"{}\": {} lists split ({} left unsplit, \
-         {} at the list ceiling), {} rows moved, {} dead rows \
-         dropped, {} second copies dropped, {} pages freed{}",
+        "pg_cubelet: index \"{}\": {} lists split, {} rows moved, \
+         {} dead rows dropped, {} second copies dropped, {} pages \
+         freed; left unsplit: {} with too few rows, {} whose rows \
+         2-means cannot part, {} with a half left empty, {} below {} \
+         lists, {} at the list ceiling, {} by an error{}",
         index.name(),
         done.splits,
-        done.unsplit,
-        done.full,
         done.moved,
         done.dead,
         done.deduped,
         done.freed,
+        done.too_few,
+        done.unparted,
+        done.empty_half,
+        done.few_lists,
+        crate::engine::split::MIN_LISTS,
+        done.full,
+        done.failed.len(),
         if done.repaired {
-            "; an interrupted split stamped for repair"
+            "; an unfinished split stamped for repair"
         } else {
             ""
         }
@@ -441,10 +477,13 @@ pub(crate) fn test_vacuum_cleanup(
             oid,
             &raw mut pg_sys::SnapshotAnyData,
         );
-        let done =
-            crate::engine::split::maintain_with(index, heap, |_| {
-                removable
-            });
+        let mut done = crate::engine::split::Outcome::default();
+        crate::engine::split::maintain_with(
+            index,
+            heap,
+            |_| removable,
+            &mut done,
+        );
         pg_sys::index_close(rel, lock);
         pg_sys::table_close(table, lock);
         done

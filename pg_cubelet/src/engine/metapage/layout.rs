@@ -81,12 +81,14 @@ pub(super) struct MetaPageRaw {
     pub(super) recycle_xid: u64,
     /// Bit 0: a split began and has not finished.
     pub(super) split_state: u32,
-    /// 1 when a row may be in two lists, 0 when none is: VACUUM
-    /// drops the second copies once the stamp is past every snapshot
-    /// (`engine::split`).
-    pub(super) pending_copies: u32,
-    /// Padding: written as zero.
-    pub(super) _pad1: u32,
+    /// The first chain id since the last copy cleanup, 0 for none (1:
+    /// every list): those lists, and the lists marked touched, may
+    /// hold a row another list holds too, until VACUUM drops the
+    /// second copies past the stamp (`engine::split`).
+    pub(super) pending_from_chain: u32,
+    /// Bumped by each copy cleanup, which drops records a scan of an
+    /// older directory may still need: a standby scan checks it.
+    pub(super) sweeps: u32,
     /// The index format (parent module docs). Last, so the struct
     /// has no tail padding.
     pub(super) format_version: u32,
@@ -189,8 +191,8 @@ payload_codec!(MetaPageRaw {
     built_lists,
     recycle_xid,
     split_state,
-    pending_copies,
-    _pad1,
+    pending_from_chain,
+    sweeps,
     format_version,
 });
 
@@ -244,8 +246,8 @@ mod tests {
             built_lists: 24,
             recycle_xid: 0x1112_1314_1516_1718,
             split_state: 25,
-            pending_copies: 26,
-            _pad1: 27,
+            pending_from_chain: 26,
+            sweeps: 27,
             format_version: 28,
         };
         let bytes = raw.encode();

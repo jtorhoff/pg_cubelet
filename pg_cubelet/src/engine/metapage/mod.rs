@@ -297,9 +297,13 @@ pub(crate) struct SplitState {
     pub(crate) recycle: Option<std::num::NonZeroU64>,
     /// A split began and did not finish (an error or a crash).
     pub(crate) interrupted: bool,
-    /// A row may be in two lists: a split copied it, or one that did
-    /// not finish may have.
-    pub(crate) copies: bool,
+    /// The first chain id whose list may share a row with another,
+    /// with the lists marked touched (`pages::PageFlags`); `Some(1)`
+    /// is every list (a split that did not finish). `None` when no
+    /// row is in two lists.
+    pub(crate) pending_from: Option<u32>,
+    /// The copy cleanups so far ([`SplitFields::begin_sweep`]).
+    pub(crate) sweeps: u32,
 }
 
 impl MetaPage {
@@ -653,6 +657,17 @@ pub(crate) fn read_generation_fresh(index: Index) -> Option<u32> {
     generation_in(&read_payload(index))
 }
 
+/// The copy cleanups in block 0 now, past the cache
+/// ([`SplitState::sweeps`]), read as [`read_generation_fresh`] does:
+/// `None` for a page of another tag.
+pub(crate) fn read_sweeps_fresh(index: Index) -> Option<u32> {
+    let payload = read_payload(index);
+
+    (tag_of(&payload) == META_TAG).then(|| {
+        word_at(&payload, std::mem::offset_of!(MetaPageRaw, sweeps))
+    })
+}
+
 /// The fields of a page of `format`, before
 /// [`validate_untrusted_fields`].
 fn from_raw(
@@ -712,7 +727,9 @@ fn split_state_of(raw: &MetaPageRaw) -> SplitState {
         next_chain_id: raw.next_chain_id,
         recycle: std::num::NonZeroU64::new(raw.recycle_xid),
         interrupted: raw.split_state & SPLIT_RUNNING != 0,
-        copies: raw.pending_copies != 0,
+        pending_from: (raw.pending_from_chain != 0)
+            .then_some(raw.pending_from_chain),
+        sweeps: raw.sweeps,
     }
 }
 
@@ -1043,8 +1060,8 @@ fn payload_of(meta: &MetaPage) -> Payload {
         built_lists: meta.built_lists,
         recycle_xid: 0,
         split_state: 0,
-        pending_copies: 0,
-        _pad1: 0,
+        pending_from_chain: 0,
+        sweeps: 0,
         format_version: meta.format.word(),
     }
     .encode()
@@ -1305,8 +1322,9 @@ impl SplitFields<'_> {
     }
 
     /// The publish of a split: one more list, a new generation,
-    /// `recycle_xid` the retirement's stamp, and rows that may be in
-    /// two lists until VACUUM drops the second copies. `Err`
+    /// `recycle_xid` the retirement's stamp, and the lists from
+    /// `first_new` on may share rows with others until VACUUM drops
+    /// the second copies. `Err`
     /// (nothing changed) where the directory the caller grew does
     /// not match: `entries` entries before the new one, or at the
     /// ceiling of lists.
@@ -1331,7 +1349,11 @@ impl SplitFields<'_> {
         self.0.n_lists += 1;
         self.0.generation = self.0.generation.wrapping_add(1);
         self.0.recycle_xid = recycle_xid;
-        self.0.pending_copies = 1;
+        if self.0.pending_from_chain == 0
+            || first_new < self.0.pending_from_chain
+        {
+            self.0.pending_from_chain = first_new;
+        }
 
         Ok(())
     }
@@ -1346,14 +1368,22 @@ impl SplitFields<'_> {
         if self.0.recycle_xid == 0 {
             self.0.recycle_xid = recycle_xid;
         }
-        self.0.pending_copies = 1;
+        self.0.pending_from_chain = 1;
     }
 
     /// Nothing waits any more: the pages are reused and the second
     /// copies dropped.
     pub(crate) fn clear_recycle(&mut self) {
         self.0.recycle_xid = 0;
-        self.0.pending_copies = 0;
+        self.0.pending_from_chain = 0;
+    }
+
+    /// Before a copy cleanup drops a record: a new generation, and
+    /// one more sweep, which a standby scan of an older directory
+    /// checks (`scan::directory::check_sweeps`).
+    pub(crate) fn begin_sweep(&mut self) {
+        self.0.sweeps = self.0.sweeps.wrapping_add(1);
+        self.0.generation = self.0.generation.wrapping_add(1);
     }
 
     pub(crate) fn set_split_running(

@@ -454,7 +454,9 @@ pub(crate) fn append_to_chain(
                 appended.push(&list_page.record(i));
             }
             appended.push(record);
-            let body = appended.finish(next_block, chain_id);
+            let mut body = appended.finish(next_block, chain_id);
+            // The page's flags stay: a head's touched mark.
+            pages::set_flags_in_place(&mut body, list_page.flags());
             write_whole(index, &mut tail, &body);
 
             return Ok(());

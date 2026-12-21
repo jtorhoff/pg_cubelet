@@ -12,8 +12,9 @@ pg_pinecone's history.
   read: a copied row stays in its old list until no snapshot can need it, and a scan returns a row two
   lists hold once. The split list's old pages and the old copies go at the first VACUUM past every
   snapshot; a standby query that reads a page a replayed split reused is cancelled (40001), unless
-  `hot_standby_feedback` is on. The default probe count scales with the square root of the list count. An
-  error in a split is a WARNING, and the VACUUM goes on; the next one repairs what it left. Each VACUUM
+  `hot_standby_feedback` is on, and so is one that read lists whose old copies a replayed VACUUM dropped.
+  The default probe count scales with the square root of the list count. An error in one list's split is a
+  WARNING naming its SQLSTATE; the other lists split, the VACUUM goes on, and the next one retries. Each VACUUM
   that splits or frees logs a line (INFO under `VERBOSE`, else LOG). Memory stays within
   `maintenance_work_mem`. In simulation on SIFT1M and wiki_dpr, at up to 4x growth and with topics the
   build never saw, the scan cost at recall@10 0.95 stayed within -4..+6% of a fresh build (+19..+50%

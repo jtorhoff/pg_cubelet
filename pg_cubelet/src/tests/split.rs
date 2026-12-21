@@ -230,7 +230,7 @@ fn split_and_check(
     let state = split_state(oid);
     assert!(!state.interrupted);
     assert!(state.recycle.is_some(), "the retired chains wait");
-    assert!(state.copies, "copies may wait");
+    assert!(state.pending_from.is_some(), "copies may wait");
     let tids = split_listed_tids(oid);
     let unique: std::collections::HashSet<&String> =
         tids.iter().collect();
@@ -266,7 +266,7 @@ fn split_and_check(
     assert_eq!(past.deduped as usize, tids.len() - unique.len());
     assert!(past.freed > 0, "{past:?}");
     let state = split_state(oid);
-    assert_eq!((state.recycle, state.copies), (None, false));
+    assert_eq!((state.recycle, state.pending_from), (None, None));
     assert_eq!(split_listed_tids(oid).len(), vectors.len());
 
     done
@@ -539,7 +539,7 @@ fn a_sealed_list_takes_no_insert_and_a_copy_is_returned_once() {
     assert!(done.repaired, "{done:?}");
     let state = split_state(oid);
     assert!(!state.interrupted);
-    assert!(state.recycle.is_some() && state.copies);
+    assert!(state.recycle.is_some() && state.pending_from == Some(1));
     let listed = split_listed_tids(oid);
     let unique: std::collections::HashSet<&String> =
         listed.iter().collect();
@@ -641,4 +641,47 @@ fn a_chain_id_the_pages_do_not_carry_is_a_corrupt_index() {
 
     assert_sql_error(&scanned, "XX002", &["999999"]);
     assert_sql_error(&inserted, "XX002", &["another chain id"]);
+}
+
+/// An error in one list's split stops that split alone: the others
+/// go on, and the failed list is unsealed and stamped for repair.
+#[pg_test]
+fn an_error_in_one_split_leaves_the_others_to_split() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(31, 4_000, 8, 40, 2.0);
+    let case = SplitCase::new("split_one_fails");
+    let oid = case.build(&vectors);
+    let mut largest = (0, 0);
+    split_with(oid, |index, meta| {
+        let directory =
+            crate::engine::scan::cached_directory(index, meta);
+        for entry in 0..directory.n_entries() {
+            let rows = crate::engine::split::test_tail_tids(
+                index, meta, entry,
+            )
+            .len();
+            if rows > largest.1 {
+                largest = (entry, rows);
+            }
+        }
+    });
+    crate::engine::split::TEST_FAIL_SPLIT.set(Some(largest.0));
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    crate::engine::split::TEST_FAIL_SPLIT.set(None);
+    assert_eq!(done.failed.len(), 1, "{done:?}");
+    assert_eq!(done.failed[0].0, largest.0);
+    assert!(done.failed[0].1.message.contains("a test failed"));
+    assert!(done.splits > 0, "the others split: {done:?}");
+    assert!(done.repaired);
+    let state = split_state(oid);
+    assert!(!state.interrupted);
+    assert!(state.recycle.is_some() && state.pending_from == Some(1));
+    // Unsealed: it takes inserts, and the next VACUUM splits it.
+    let again = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(again.failed.is_empty(), "{again:?}");
+    let listed: std::collections::HashSet<String> =
+        split_listed_tids(oid).into_iter().collect();
+    assert_eq!(listed.len(), vectors.len());
 }

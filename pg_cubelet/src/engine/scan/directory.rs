@@ -118,6 +118,9 @@ fn read_directory(
     };
     // `P^T c` for every entry, once per directory read.
     let rotation = cached_rotation(index, meta);
+    // A cleanup moves the generation too: the check after the walk
+    // covers this read.
+    let sweeps = metapage::read_sweeps_fresh(index).unwrap_or(0);
 
     let walked = Walker::new(index).dir_pages_of(meta, |dir_page| {
         for i in 0..dir_page.n_entries {
@@ -136,9 +139,42 @@ fn read_directory(
     });
     let still = metapage::read_generation_fresh(index)
         == Some(meta.generation);
-    directory.set_generation(meta.generation);
+    directory.set_read_at(meta.generation, sweeps);
 
     (walked.is_ok() && still).then_some(directory)
+}
+
+/// On a standby: cancels the scan (40001) if a copy cleanup
+/// (`engine::split`) replayed since `directory` was read. It may have
+/// dropped a row's copy in a list this directory names, the other
+/// copy being in a list it does not; nothing held the primary's
+/// cleanup back for this scan. A primary's cleanup waits for every
+/// snapshot that could hold an older directory.
+pub(crate) fn check_sweeps(
+    index: Index,
+    directory: &Directory,
+) {
+    if !crate::pg::recovery_in_progress()
+        || metapage::read_sweeps_fresh(index)
+            == Some(directory.sweeps())
+    {
+        return;
+    }
+
+    crate::errors::SqlError::new(
+        pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+        format!(
+            "pg_cubelet: index \"{}\" changed under this scan: a \
+             VACUUM replayed from the primary dropped records it \
+             read",
+            index.name()
+        ),
+    )
+    .hint(
+        "retry the query; hot_standby_feedback = on keeps the \
+         primary from dropping records a standby query still reads",
+    )
+    .raise()
 }
 
 /// Test-only: overwrites directory page `block`'s `n_entries`, the

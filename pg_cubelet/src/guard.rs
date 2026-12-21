@@ -25,7 +25,6 @@ pub(crate) struct Caught {
     /// changing anything.
     pub(crate) transient: bool,
     pub(crate) code: PgSqlErrorCode,
-    #[cfg(feature = "pg_test")]
     pub(crate) hint: Option<String>,
     #[cfg(feature = "pg_test")]
     pub(crate) detail: Option<String>,
@@ -73,7 +72,6 @@ impl Caught {
             message: report.message().to_string(),
             transient: is_transient(&sqlstate(code)),
             code,
-            #[cfg(feature = "pg_test")]
             hint: report.hint().map(str::to_string),
             #[cfg(feature = "pg_test")]
             detail: report.detail().map(str::to_string),
