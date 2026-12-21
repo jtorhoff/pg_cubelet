@@ -513,12 +513,8 @@ fn missing_opclasses(expected: &[&str]) -> Vec<String> {
                 &[],
             )
             .map(|rows| {
-                rows.filter_map(|row| {
-                    row.get_by_name::<String, _>("name")
-                        .ok()
-                        .flatten()
-                })
-                .collect()
+                rows.map(|row| crate::spi::col(&row, "name"))
+                    .collect()
             })
             .unwrap_or_default()
     });
@@ -599,9 +595,10 @@ struct Indexes {
 pub(crate) type Listed = (pg_sys::Oid, String, bool);
 
 /// Runs the listing in a subtransaction, rolled back: an ERROR (a
-/// lock timeout, out of memory) becomes the failure `index_format`
-/// reports, so the other rows still come. A cancel, which a
-/// statement timeout is too, and a termination are raised again.
+/// lock timeout, out of memory, a column that does not decode)
+/// becomes the failure `index_format` reports, so the other rows
+/// still come. A cancel, which a statement timeout is too, and a
+/// termination are raised again.
 pub(crate) fn guarded(
     run: impl FnOnce() -> Result<Vec<Listed>, String>
     + std::panic::UnwindSafe
@@ -668,31 +665,13 @@ impl Indexes {
                         &[],
                     )
                     .map_err(|e| e.to_string())
-                    .and_then(|rows| {
+                    .map(|rows| {
                         rows.map(|row| {
-                            (|| {
-                                Some((
-                                    row.get_by_name::<pg_sys::Oid, _>(
-                                        "oid",
-                                    )
-                                    .ok()
-                                    .flatten()?,
-                                    row.get_by_name::<String, _>(
-                                        "name",
-                                    )
-                                    .ok()
-                                    .flatten()?,
-                                    row.get_by_name::<bool, _>(
-                                        "indisvalid",
-                                    )
-                                    .ok()
-                                    .flatten()?,
-                                ))
-                            })()
-                            .ok_or_else(|| {
-                                "a row could not be decoded"
-                                    .to_owned()
-                            })
+                            (
+                                crate::spi::col(&row, "oid"),
+                                crate::spi::col(&row, "name"),
+                                crate::spi::col(&row, "indisvalid"),
+                            )
                         })
                         .collect()
                     })
@@ -1026,12 +1005,8 @@ impl Schedules {
                     &[],
                 )
                 .map(|rows| {
-                    rows.filter_map(|row| {
-                        row.get_by_name::<String, _>("name")
-                            .ok()
-                            .flatten()
-                    })
-                    .collect()
+                    rows.map(|row| crate::spi::col(&row, "name"))
+                        .collect()
                 })
                 .unwrap_or_default()
         });

@@ -419,8 +419,42 @@ fn doctor_raises_a_cancel_or_termination_during_the_listing() {
         Ok(vec![row])
     );
     assert_eq!(
-        crate::doctor::guarded(|| Err("undecoded".to_string())),
-        Err("undecoded".to_string())
+        crate::doctor::guarded(|| Err("unlisted".to_string())),
+        Err("unlisted".to_string())
+    );
+}
+
+/// A column the listing cannot read as its type is a bug, but the
+/// listing's failure, naming the column: not an ERROR.
+#[pg_test]
+fn doctor_reports_a_listing_column_that_does_not_decode() {
+    let listed = crate::doctor::guarded(|| {
+        Spi::connect(|client| {
+            let rows = client
+                .select(
+                    r#"
+                        SELECT 1::INTEGER AS name
+                    "#,
+                    None,
+                    &[],
+                )
+                .expect("select");
+
+            Ok(rows
+                .map(|row| {
+                    (
+                        pg_sys::Oid::from(1u32),
+                        crate::spi::col(&row, "name"),
+                        true,
+                    )
+                })
+                .collect())
+        })
+    });
+    let message = listed.unwrap_err();
+    assert!(
+        message.contains("column name") && message.contains("XX000"),
+        "{message}"
     );
 }
 
