@@ -385,7 +385,6 @@ pub(super) fn meta(dim: u32) -> MetaPage {
         stats_start: INVALID_BLOCK,
         inserted_since_build: 0,
         generation: 3,
-        next_chain_id: 11,
         built_lists: 10,
     }
 }
@@ -766,41 +765,38 @@ fn the_probe_count_scales_with_the_root_of_the_list_growth() {
     assert_eq!(scaled_nprobe(100, 100, 102), 101);
 }
 
-/// A publish's new chains, every chain after a crash, or only the
-/// touched lists: which chain ids the copy cleanup reads.
+/// A publish and a stopped split each move the stamp forward: pages
+/// that begin to wait later need the later one.
 #[test]
-fn the_copies_cover_the_new_chains_or_every_one() {
-    assert!(Copies::All.covers(1) && Copies::All.covers(u32::MAX));
-    assert!(!Copies::From(5).covers(4));
-    assert!(Copies::From(5).covers(5) && Copies::From(5).covers(6));
+fn the_stamp_only_moves_forward_until_it_is_cleared() {
+    let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));
+    let stamp = |raw: &MetaPageRaw| {
+        split_state_of(raw).recycle.map(|x| x.get())
+    };
+    assert_eq!(stamp(&raw), None);
+    assert_eq!(raw.next_chain_id, raw.n_lists + 1);
+
+    let first = SplitFields(&mut raw).reserve_chain_ids(2).unwrap();
+    assert_eq!((first, raw.next_chain_id), (11, 13));
+    SplitFields(&mut raw).publish(10, first, 90).unwrap();
+    assert_eq!((raw.n_lists, raw.generation), (11, 4));
+    assert_eq!(stamp(&raw), Some(90));
+    SplitFields(&mut raw).stamp(95);
+    assert_eq!(stamp(&raw), Some(95));
+    SplitFields(&mut raw).clear_recycle();
+    assert_eq!(stamp(&raw), None);
 }
 
-/// A publish keeps the smallest first chain since the last cleanup;
-/// a repair widens to every list; a stopped split leaves a touched
-/// scope alone; clearing ends it all.
+/// A publish refuses a directory of another length and a chain id
+/// never reserved, and changes nothing; ids never wrap.
 #[test]
-fn the_waiting_copies_widen_and_never_narrow() {
+fn a_publish_that_does_not_match_changes_nothing() {
     let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));
-    let waiting = |raw: &MetaPageRaw| split_state_of(raw).waiting;
-    assert_eq!(waiting(&raw), None);
-    let mut fields = SplitFields(&mut raw);
-    fields.stopped(77);
-    let w = waiting(&raw).unwrap();
-    assert_eq!(
-        (w.stamp.get(), w.copies),
-        (77, Copies::From(u32::MAX))
-    );
-    raw.next_chain_id = 30;
-    raw.n_lists = 10;
-    SplitFields(&mut raw).publish(10, 20, 90).unwrap();
-    raw.n_lists = 11;
-    SplitFields(&mut raw).publish(11, 25, 95).unwrap();
-    let w = waiting(&raw).unwrap();
-    assert_eq!((w.stamp.get(), w.copies), (95, Copies::From(20)));
-    SplitFields(&mut raw).stopped(99);
-    assert_eq!(waiting(&raw).unwrap().copies, Copies::From(20));
-    SplitFields(&mut raw).repair(100);
-    assert_eq!(waiting(&raw).unwrap().copies, Copies::All);
-    SplitFields(&mut raw).clear_recycle();
-    assert_eq!(waiting(&raw), None);
+    let before = raw;
+    assert!(SplitFields(&mut raw).publish(9, 5, 90).is_err());
+    assert!(SplitFields(&mut raw).publish(10, 11, 90).is_err());
+    assert_eq!(raw, before);
+    raw.next_chain_id = u32::MAX;
+    assert!(SplitFields(&mut raw).reserve_chain_ids(1).is_err());
+    assert_eq!(raw.next_chain_id, u32::MAX);
 }

@@ -1,67 +1,47 @@
 //! List splits, run by `amvacuumcleanup`: an index's lists stay near
 //! the size a build would give its rows, instead of growing until a
-//! REINDEX. Clean-room from the paper: SPFresh's LIRE protocol (Xu
-//! et al., "SPFresh: Incremental In-Place Update for Billion-Scale
-//! Vector Search", SOSP 2023): a list grown past a bound is split by
-//! 2-means, and rows of its nearest lists closer to a new centroid
-//! move there.
+//! REINDEX. The split of SPFresh's LIRE protocol (Xu et al.,
+//! "SPFresh: Incremental In-Place Update for Billion-Scale Vector
+//! Search", SOSP 2023), without its reassignment of neighbours' rows:
+//! 2-means (Lloyd's, seeded by k-means++: Arthur & Vassilvitskii,
+//! "k-means++: The Advantages of Careful Seeding", SODA 2007) parts
+//! a list grown past a bound in two. Clean-room from the papers: no
+//! code from any proprietary or third-party implementation.
 //!
 //! ## When
 //! A build of `n` rows into `L` lists has `n / L` rows a list, and
 //! the default `L = sqrt(n)` gives a fresh build of `n'` rows
 //! `sqrt(n n') / L`: a list over [`SPLIT_FACTOR`] times that is
 //! split. Simulated on SIFT1M and wiki_dpr at up to 4x growth and
-//! with topics the build never saw, splits with [`NEIGHBOURS`]
-//! neighbours kept the scan cost at matched recall within -4..+6%
-//! of a fresh build, where the unsplit index paid +19..+50%. An
-//! index of fewer than [`MIN_LISTS`] lists is not split: inserts
-//! need a list that is not sealed.
+//! with topics the build never saw, splits kept the scan cost at
+//! matched recall within -4..+10% of a fresh build, where the
+//! unsplit index paid +6..+50%. An index of fewer than [`MIN_LISTS`]
+//! lists is not split: inserts need a list that is not sealed.
 //!
 //! ## How, for list `l`
 //! 1. Seal: the `SEALED` flag on `l`'s tail. An insert that meets it
 //!    appends to the nearest unsealed list (`engine::insert`), so
 //!    `l`'s records are frozen.
-//! 2. 2-means on a sample of `l`'s rows, read from the heap (any
-//!    version, `SnapshotAny`), into centroids `c1` and `c2`. Mark
-//!    the [`NEIGHBOURS`] lists nearest `l` touched (their heads):
-//!    rows move to and from them.
-//! 3. Take two chain ids in the metapage, then stream `l`'s rows:
-//!    each goes to the nearest of `c1`, `c2` and the [`NEIGHBOURS`]
-//!    centroids nearest `l`'s. A row for a half is written to that
-//!    half's new chain (`A` or `B`, on pages nothing names); one for
-//!    a neighbour is appended to its chain, but only once both
-//!    halves hold a row: a split that would leave one empty stops
-//!    having sent nothing. A pruned row is dead and dropped. No
-//!    buffer lock is held between rows ([`ChainWriter`]): the VACUUM
-//!    stays cancellable.
-//! 4. A neighbour's row closer to `c1` or `c2` than to its own
-//!    centroid is copied to that half: its code bounds that distance
-//!    (the scan's pruning bound, `blockscan`), and only a row the
-//!    bound does not rule out is read from the heap and measured.
-//!    Left out where `l`'s TIDs, held to copy no row twice, are past
-//!    `maintenance_work_mem`.
-//! 5. Publish, in one WAL record: entry `l` becomes `(c1, A)`, a new
+//! 2. 2-means on a sample of `l`'s rows, read from the heap
+//!    (`heap::Fetch::split_read`), into centroids `c1` and `c2`.
+//! 3. Take two chain ids in the metapage, then stream `l`'s rows into
+//!    chain `A` (nearer `c1`) or `B`, encoded anew, on pages nothing
+//!    names. A row with no tuple left is dead and dropped. No buffer
+//!    lock is held between rows ([`ChainWriter`]): the VACUUM stays
+//!    cancellable.
+//! 4. Publish, in one WAL record: entry `l` becomes `(c1, A)`, a new
 //!    last entry `(c2, B)`, and the metapage counts the list, moves
 //!    its generation and stamps the retirement.
 //!
-//! No row goes missing for any scan: each row is in a chain the
-//! directory the scan read names, before and after 5. A row copied in
-//! 4 is in two lists until the stamp is past every snapshot, so a
-//! scan of the old directory still finds it in its neighbour; the
-//! first VACUUM past the stamp drops the copy farther from its
-//! centroid ([`dedupe`]), reading only the new lists and the touched
-//! ones (every list after a crash). Scans drop a second copy by TID
-//! meanwhile (`scan::ivf`, `scan::exact`). A scan keeps the directory
-//! it read (`metapage::read` reloads one of another generation). On a
-//! standby nothing holds the cleanup back for a query of an older
-//! directory: the cleanup counts itself in the metapage, and such a
-//! scan, having read its lists, is cancelled if the count moved
-//! (`scan::directory::check_sweeps`).
+//! Before 4 a scan reads `l`'s old chain, after it `A` and `B`: each
+//! row is in one list of any directory. A scan keeps the directory
+//! it read (`metapage::read` reloads one of another generation), and
+//! the old chain's pages stay as they were until they are reused.
 //!
 //! ## Page reuse
-//! After 5 no entry names `l`'s old chain. Its pages are reused once
+//! After 4 no entry names `l`'s old chain. Its pages are reused once
 //! no snapshot is older than the stamp, the next full transaction id
-//! read under the metapage's lock in 5 (a scan that read the old
+//! read under the metapage's lock in 4 (a scan that read the old
 //! generation took its snapshot before), as nbtree reuses deleted
 //! pages: the first VACUUM past it writes them free
 //! (`pages::free_page_body`) and records them in the free space map,
@@ -69,32 +49,27 @@
 //! reused when its chain id is no entry's: only this module writes
 //! chains of new ids, and inserts extend only chains an entry names.
 //! Nothing holds a standby's queries against the stamp (but
-//! `hot_standby_feedback`): there a scan checks every page's chain
-//! id (`chain::Walker::chain_pages`) and is cancelled where a reused
+//! `hot_standby_feedback`): a scan checks every page's chain id
+//! (`chain::Walker::chain_pages`) and is cancelled where a reused
 //! page carries another.
 //!
 //! ## Interruption
-//! The metapage's split flag is set before the first seal and
-//! cleared after the last split. A crash between leaves at most a
-//! sealed list (split first, or unsealed), pages of a chain never
-//! published (its ids were taken: reused as retired ones) and rows in
-//! two lists. The next VACUUM stamps what it left, and the one past
-//! that stamp drops every second copy.
+//! Until 4 nothing names the new chains, so a split that stops leaves
+//! `l` whole. The metapage's split flag is set before the first seal
+//! and cleared after the last split: a crash or a cancel between
+//! leaves at most a sealed list, which the next VACUUM unseals, and
+//! unnamed pages, which it frees with the retired ones.
 //!
 //! Each split runs in a subtransaction of its own, and
-//! `amvacuumcleanup` runs the whole in one: an error is a WARNING
-//! naming its SQLSTATE, and the other lists and the VACUUM go on. A
-//! list whose split came to nothing (an error, too few rows, rows
-//! alike, a half left empty) is unsealed, what it left is stamped,
-//! and its head keeps its row count: it is not tried again until it
-//! has grown a quarter, or each VACUUM would leave the same copies.
+//! `amvacuumcleanup` runs the whole in one: an error is a WARNING,
+//! and the other lists and the VACUUM go on. A list whose split came
+//! to nothing (an error, too few rows, rows alike, a half left empty
+//! or as long as the list was) keeps its row count on its head and is
+//! not tried again until it has grown a quarter.
 
 #![forbid(unsafe_code)]
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-};
+use std::{borrow::Cow, collections::HashSet};
 
 // The test failure point's.
 #[cfg(feature = "pg_test")]
@@ -103,95 +78,87 @@ use std::cell::Cell;
 use pgrx::prelude::*;
 
 use super::{
-    blockscan::{self, CandBuf, ScanCounters, nan_last},
-    buffer::{self, Image, Index, Lock, PageBuf, corrupt},
-    cache::Directory,
+    buffer::{self, Image, Index, Lock, PageBuf, PageImage, corrupt},
     chain::{Chain, ChainRef, Walker},
-    cpu_paths::kernel_for_scan,
     distance,
-    heap::{Heap, SplitRead, tid_of},
-    insert::{Refused, append_to_chain},
-    metapage::{self, Copies, INVALID_BLOCK, MetaPage, SplitFields},
+    heap::{Heap, Latest, SplitRead, tid_of},
+    metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
     metric::{Metric, exact_key},
     options::MAX_N_LISTS,
-    pages::{
-        self, Geometry, ListBody, ListPage, ListRecord, PageFlags,
-    },
+    pages::{self, Geometry, ListBody, ListPage, ListRecord},
     rabitq,
     rng::{SplitMix64, domain},
     rotation::Rotation,
     scan::{cached_directory, cached_rotation},
-    scorer::Scorer,
-    sorter::Bytes,
-    vacuum::{SweepStats, sweep_chain},
 };
+use crate::{errors::Notice, guard::Caught};
 
 /// How far past a fresh build's list size a list grows before it is
 /// split (module docs): its halves then hold about 0.75 of it.
 pub(crate) const SPLIT_FACTOR: f64 = 1.5;
-/// The lists nearest a split one whose rows may move into its halves,
-/// and its rows into them (module docs).
-pub(crate) const NEIGHBOURS: usize = 4;
 /// Lloyd iterations of a split's 2-means.
 const ITERATIONS: usize = 10;
+/// Runs of 2-means a split picks the best of.
+const RESTARTS: usize = 4;
 /// A list of fewer rows is not split, whatever the bound: its halves
 /// would be too small to estimate centroids from.
 const MIN_SPLIT_ROWS: usize = 64;
 /// The fewest non-empty lists an index is split with: one is sealed
 /// while it splits, and an insert needs another.
 pub(crate) const MIN_LISTS: usize = 2;
-/// Runs of 2-means a split picks the best of.
-const RESTARTS: usize = 4;
-/// A half is split again in the same VACUUM only below this share of
-/// the list it came from.
+/// A half past the bound is split again in the same VACUUM only below
+/// this share of the list it came from.
 const SHRINK: f64 = 0.9;
-/// Surveys of the lists one VACUUM splits by: a split's rows for a
-/// neighbour can grow it past the bound, which the next finds.
-const ROUNDS: usize = 3;
-/// Bytes a split spends on a TID of its list it holds (step 4).
-const HELD_ENTRY_BYTES: usize = 48;
 
 /// What one VACUUM's [`maintain`] did, for its log line.
 #[derive(Debug, Default)]
 pub(crate) struct Outcome {
     pub(crate) splits: u32,
-    /// Rows a split list sent to a neighbour, and rows of neighbours
-    /// copied into a split's halves; a split that stopped included.
-    pub(crate) moved: u64,
-    /// Rows of a split list whose heap tuple was gone: dropped.
+    /// Rows of split lists with no heap tuple left: dropped.
     pub(crate) dead: u64,
-    /// Second copies dropped, once past the stamp.
-    pub(crate) deduped: u64,
     /// Pages written free for reuse.
     pub(crate) freed: u32,
-    /// Splits that left out step 4 (module docs): the list held more
-    /// rows than `maintenance_work_mem` tracks.
-    pub(crate) no_reassign: u32,
     /// Lists past the bound left unsplit, by why.
     pub(crate) unsplit: Unsplit,
-    /// A split a crash cut short was stamped for repair, or one that
-    /// stopped (an error, a half left empty) for its cleanup.
+    /// A VACUUM a crash or a cancel cut short was cleaned up after.
     pub(crate) repaired: bool,
-    /// Splits an error stopped, with the entry and the error; the
-    /// others went on. A failed repair of one is here too.
-    pub(crate) failed: Vec<(usize, crate::guard::Caught)>,
+    /// Lists an error stopped: the others went on.
+    pub(crate) failed: Vec<Failure>,
+}
+
+/// An error [`maintain`] went on after.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    /// The list's directory entry.
+    pub(crate) entry: usize,
+    pub(crate) step: Step,
+    pub(crate) caught: Caught,
+}
+
+/// What a [`Failure`] stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Split,
+    /// Unsealing the list after its split failed: it may stay sealed
+    /// until the next VACUUM.
+    Repair,
 }
 
 /// Lists past the bound a VACUUM left unsplit.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unsplit {
-    /// Too few live rows.
+    /// Too few rows left.
     pub(crate) too_few: u32,
-    /// Rows 2-means cannot part (all alike).
+    /// Rows 2-means cannot part (all alike), or a half left empty.
     pub(crate) unparted: u32,
-    /// A half left empty once rows went to neighbours.
-    pub(crate) empty_half: u32,
+    /// Split, but a half stayed nearly as long as the list was.
+    pub(crate) not_shrunk: u32,
+    /// Not grown since a split of it came to nothing.
+    pub(crate) waiting: u32,
     /// An index of fewer than [`MIN_LISTS`] lists.
     pub(crate) few_lists: u32,
     /// At `MAX_N_LISTS`.
     pub(crate) full: u32,
-    /// Not grown since a split of it came to nothing.
-    pub(crate) waiting: u32,
 }
 
 impl Outcome {
@@ -200,22 +167,16 @@ impl Outcome {
     pub(crate) fn is_empty(&self) -> bool {
         let Outcome {
             splits,
-            moved,
             dead,
-            deduped,
             freed,
-            no_reassign,
             unsplit,
             repaired,
             failed,
         } = self;
 
         *splits == 0
-            && *moved == 0
             && *dead == 0
-            && *deduped == 0
             && *freed == 0
-            && *no_reassign == 0
             && *unsplit == Unsplit::default()
             && !repaired
             && failed.is_empty()
@@ -240,10 +201,10 @@ pub(crate) fn split_bound(
 }
 
 /// `amvacuumcleanup`'s list maintenance (module docs): past the
-/// stamp, drops second copies and reuses retired pages; stamps an
-/// interrupted split for repair; then splits each sealed list and
-/// each list past [`split_bound`], largest first. `heap` reads rows
-/// under `SnapshotAny`.
+/// stamp, reuses retired pages; unseals what an interrupted VACUUM
+/// left sealed; then splits each list past [`split_bound`], largest
+/// first. What it did goes to `outcome`, which outlives an error.
+/// `heap` reads rows under `SnapshotAny`.
 pub(crate) fn maintain(
     index: Index,
     heap: Heap,
@@ -258,8 +219,7 @@ pub(crate) fn maintain(
 }
 
 /// [`maintain`] with `removable` deciding whether the stamp is past
-/// every snapshot: a test's own transaction holds it back. What it
-/// did goes to `outcome`, which outlives an error.
+/// every snapshot: a test's own transaction holds it back.
 pub(crate) fn maintain_with(
     index: Index,
     heap: Heap,
@@ -271,245 +231,204 @@ pub(crate) fn maintain_with(
         return;
     }
     let state = metapage::read_split_state(index);
-    if let Some(waiting) = state.waiting
-        && removable(waiting.stamp.get())
-    {
-        outcome.deduped = dedupe(index, &meta, waiting.copies);
+    let past = state.recycle.is_some_and(|x| removable(x.get()));
+    if past {
+        // An interrupted VACUUM's unnamed pages too: no scan ever
+        // read them.
         outcome.freed = recycle(index, &meta);
         edit_meta(index, |fields| fields.clear_recycle());
     }
     if state.interrupted {
         outcome.repaired = true;
-        edit_meta(index, |fields| {
-            fields.repair(crate::pg::next_full_xid())
-        });
+        if !past {
+            stamp(index);
+        }
     }
 
     let lists = survey(index, &meta);
+    for list in lists.iter().filter(|l| l.sealed) {
+        unseal(index, &meta, list.entry);
+    }
     let rows: u64 = lists.iter().map(|l| l.rows as u64).sum();
     let bound =
         split_bound(rows, meta.total_vectors, meta.built_lists)
             .unwrap_or(f64::INFINITY);
-    // Lists this VACUUM leaves unsplit: not tried again.
-    let mut left = HashSet::new();
-    let mut queue = due(&lists, bound, &mut left, outcome);
-    if queue.is_empty() {
-        if state.interrupted {
-            set_running(index, false);
+    let queue = due(&lists, bound, &mut outcome.unsplit);
+    if lists.len() < MIN_LISTS && !queue.is_empty() {
+        outcome.unsplit.few_lists = queue.len() as u32;
+        Notice::new(format!(
+            "pg_cubelet: index \"{}\" has fewer than {MIN_LISTS} \
+             lists, too few to split one",
+            index.name()
+        ))
+        .hint(format!(
+            "to give it more lists, set n_lists and run {}",
+            index.reindex_hint()
+        ))
+        .warning();
+    } else if !queue.is_empty() {
+        set_running(index, true);
+        let unsealed = split_all(index, heap, queue, bound, outcome);
+        if !unsealed {
+            // The flag stays: the next VACUUM repairs.
+            return;
         }
+        set_running(index, false);
 
         return;
     }
-    if lists.len() < MIN_LISTS {
-        warning!(
-            "pg_cubelet: index \"{}\" has fewer than {MIN_LISTS} \
-             lists: its lists past the split bound stay unsplit, as \
-             an insert needs a list that is not sealed",
-            index.name()
-        );
-    }
 
-    set_running(index, true);
-    // A failed repair leaves the split flag set: the next VACUUM
-    // repairs as after a crash.
-    let mut unrepaired = false;
-    for round in 0..ROUNDS {
-        if round > 0 {
-            // A split's rows for a neighbour may have grown it past
-            // the bound.
-            let meta = metapage::read(index);
-            queue =
-                due(&survey(index, &meta), bound, &mut left, outcome);
-        }
-        // Sealed first, then largest: `pop` takes the greatest.
-        queue.sort_unstable();
-        while let Some(pending) = queue.pop() {
-            check_for_interrupts();
-            let entry = pending.entry;
-            left.insert(entry);
-            let meta = metapage::read(index);
-            let full = metapage::read_split_state(index).n_lists
-                >= MAX_N_LISTS;
-            if full || lists.len() < MIN_LISTS {
-                if full && outcome.unsplit.full == 0 {
-                    warning!(
-                        "pg_cubelet: index \"{}\" has the most \
-                         lists an index holds ({MAX_N_LISTS}): its \
-                         lists past the split bound stay unsplit",
-                        index.name()
-                    );
-                }
-                if full {
-                    outcome.unsplit.full += 1;
-                } else {
-                    outcome.unsplit.few_lists += 1;
-                }
-                unseal_entry(index, &meta, entry);
-                continue;
-            }
-            // Its own subtransaction: an error in one list (a heap
-            // row it cannot read) leaves the others to split. What
-            // it moved stays on the pages, and in `tally`.
-            let mut tally = Tally::default();
-            let tried = crate::guard::isolated_unless(
-                std::panic::AssertUnwindSafe(|| {
-                    split(index, heap, entry, &mut tally)
-                }),
-                |caught| caught.ends_the_call(),
-            );
-            outcome.moved += tally.moved;
-            let end = match tried {
-                Ok(end) => end,
-                Err(caught) => {
-                    outcome.failed.push((entry, caught));
-                    // Unsealed, marked tried and stamped: its copies
-                    // wait among the lists it marked touched.
-                    let repaired = crate::guard::isolated_unless(
-                        std::panic::AssertUnwindSafe(|| {
-                            came_to_nothing(index, &meta, entry, true)
-                        }),
-                        |caught| caught.ends_the_call(),
-                    );
-                    match repaired {
-                        Ok(()) => outcome.repaired = true,
-                        Err(caught) => {
-                            unrepaired = true;
-                            outcome.failed.push((entry, caught));
-                        }
-                    }
-                    continue;
-                }
-            };
-            match end {
-                Ended::Split(halves) => {
-                    outcome.splits += 1;
-                    outcome.dead += tally.dead;
-                    if tally.no_reassign {
-                        outcome.no_reassign += 1;
-                    }
-                    let again = requeue(halves, pending.rows, bound);
-                    // A later round may split a half again, once a
-                    // neighbour's split sent it rows, but not one
-                    // past the bound that did not shrink.
-                    for half in halves {
-                        if half.rows as f64 > bound
-                            && !again.contains(&half)
-                        {
-                            left.insert(half.entry);
-                        } else {
-                            left.remove(&half.entry);
-                        }
-                    }
-                    queue.extend(again);
-                    queue.sort_unstable();
-                }
-                Ended::TooFew => outcome.unsplit.too_few += 1,
-                Ended::Unparted => outcome.unsplit.unparted += 1,
-                Ended::EmptyHalf => {
-                    outcome.unsplit.empty_half += 1;
-                    outcome.repaired = true;
-                }
-            }
-        }
-    }
-    if !unrepaired {
+    if state.interrupted {
         set_running(index, false);
     }
 }
 
-/// The halves of a list of `parent` rows split again in the same
-/// VACUUM: those past `bound` that shrank below [`SHRINK`] of it, so
-/// a split that made no progress is not repeated.
-fn requeue(
-    halves: [Pending; 2],
-    parent: usize,
+/// Splits the lists of `queue`, largest first, and their halves still
+/// past `bound`. False if one may be left sealed.
+fn split_all(
+    index: Index,
+    heap: Heap,
+    mut queue: Vec<Pending>,
     bound: f64,
-) -> Vec<Pending> {
-    halves
-        .into_iter()
-        .filter(|h| {
-            h.rows as f64 > bound
-                && (h.rows as f64) < SHRINK * parent as f64
-        })
-        .collect()
+    outcome: &mut Outcome,
+) -> bool {
+    let mut unsealed = true;
+    queue.sort_unstable();
+    while let Some(list) = queue.pop() {
+        check_for_interrupts();
+        let entry = list.entry;
+        if metapage::read_split_state(index).n_lists >= MAX_N_LISTS {
+            outcome.unsplit.full = queue.len() as u32 + 1;
+            Notice::new(format!(
+                "pg_cubelet: index \"{}\" has the most lists an \
+                 index holds ({MAX_N_LISTS}): none is split",
+                index.name()
+            ))
+            .hint(format!(
+                "to even its lists out, run {}",
+                index.reindex_hint()
+            ))
+            .warning();
+            break;
+        }
+        // Its own subtransaction: an error in one list (a heap row
+        // it cannot read) leaves the others to split.
+        match isolated(|| split(index, heap, entry)) {
+            Ok(Ended::Split { halves, dead }) => {
+                outcome.splits += 1;
+                outcome.dead += dead;
+                for half in halves {
+                    if half.rows as f64 <= bound {
+                        continue;
+                    }
+                    if shrank(&half, list.rows) {
+                        queue.push(half);
+                    } else {
+                        outcome.unsplit.not_shrunk += 1;
+                        let meta = metapage::read(index);
+                        set_tried(index, &meta, &half);
+                    }
+                }
+                queue.sort_unstable();
+            }
+            Ok(Ended::TooFew) => outcome.unsplit.too_few += 1,
+            Ok(Ended::Unparted) => outcome.unsplit.unparted += 1,
+            Err(caught) => {
+                outcome.failed.push(Failure {
+                    entry,
+                    step: Step::Split,
+                    caught,
+                });
+                if let Err(caught) =
+                    isolated(|| came_to_nothing(index, &list, true))
+                {
+                    unsealed = false;
+                    outcome.failed.push(Failure {
+                        entry,
+                        step: Step::Repair,
+                        caught,
+                    });
+                }
+            }
+        }
+    }
+
+    unsealed
 }
 
-/// The lists of `lists` a VACUUM splits now: sealed ones, and those
-/// past `bound` but in `left` that have grown past their last try
-/// (the others count as waiting and join `left`).
+/// Runs `body` in a subtransaction of its own; a cancel or a
+/// termination is raised again.
+fn isolated<T>(body: impl FnOnce() -> T) -> Result<T, Caught> {
+    crate::guard::isolated_unless(
+        std::panic::AssertUnwindSafe(body),
+        |caught| caught.ends_the_call(),
+    )
+}
+
+/// Whether `half` holds less than [`SHRINK`] of the `parent` rows its
+/// list had: a split that made no progress is not repeated.
+fn shrank(
+    half: &Pending,
+    parent: usize,
+) -> bool {
+    (half.rows as f64) < SHRINK * parent as f64
+}
+
+/// The lists of `lists` to split: those past `bound` that have grown
+/// past their last try; the others past it count as waiting.
 fn due(
     lists: &[Pending],
     bound: f64,
-    left: &mut HashSet<usize>,
-    outcome: &mut Outcome,
+    unsplit: &mut Unsplit,
 ) -> Vec<Pending> {
-    let mut due = Vec::new();
-    for l in lists {
-        if left.contains(&l.entry)
-            || !(l.sealed || l.rows as f64 > bound)
-        {
-            continue;
-        }
-        // A sealed list is split, or unsealed, whatever came before.
-        if !l.sealed && !l.grown() {
-            outcome.unsplit.waiting += 1;
-            left.insert(l.entry);
-            continue;
-        }
-        due.push(*l);
-    }
+    let (due, waiting): (Vec<Pending>, Vec<Pending>) = lists
+        .iter()
+        .filter(|l| l.rows as f64 > bound)
+        .partition(|l| l.grown());
+    unsplit.waiting = waiting.len() as u32;
 
     due
 }
 
-/// After a split that came to nothing (an error, a half left empty,
-/// too few rows, rows it could not part): `l` marked with its rows,
-/// so it waits to grow, and unsealed; where it `wrote` (pages, rows
-/// for neighbours), those stamped for the cleanup.
+/// After a split of `list` that came to nothing: its head keeps its
+/// rows, so it waits to grow, and it is unsealed; pages it `wrote`
+/// are stamped, for a VACUUM to free.
 fn came_to_nothing(
     index: Index,
-    meta: &MetaPage,
-    entry: usize,
+    list: &Pending,
     wrote: bool,
 ) {
-    let directory = cached_directory(index, meta);
-    let walker = Walker::new(index);
-    let geometry = walker.geometry(meta);
-    let chain = directory.chain(entry);
-    let mut rows = 0usize;
-    walker.chain_pages(chain, &geometry, |_, page| rows += page.n);
-    set_tried(index, chain, rows);
+    let meta = metapage::read(index);
+    set_tried(index, &meta, list);
     if wrote {
-        let stamp = crate::pg::next_full_xid();
-        edit_meta(index, |fields| fields.stopped(stamp));
+        stamp(index);
     }
-    set_seal(index, chain, &geometry, false);
+    unseal(index, &meta, list.entry);
 }
 
-/// A list waiting for [`maintain`], or one [`survey`] found. Ordered
-/// sealed first, then by rows.
+/// A list [`survey`] found, or a half to split again. Ordered by
+/// rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Pending {
-    /// Its tail is sealed: a split did not finish.
-    sealed: bool,
     rows: usize,
     entry: usize,
+    /// Its tail is sealed: a VACUUM was interrupted.
+    sealed: bool,
     /// Its rows when a split of it last came to nothing, 0 for none.
     tried: u32,
 }
 
 impl Pending {
-    /// Grown a quarter past its last try, or never tried: a split
-    /// that came to nothing is not repeated on the same rows.
+    /// Never tried, or grown a quarter since: a split that came to
+    /// nothing is not repeated on the same rows.
     fn grown(&self) -> bool {
         self.tried == 0
             || self.rows as u64 * 4 >= u64::from(self.tried) * 5
     }
 }
 
-/// Each non-empty list's rows and whether it is sealed. Raises where
-/// the metapage's next chain id is not past every entry's: a new
-/// chain could take a live list's id.
+/// Each non-empty list. Raises where the metapage's next chain id is
+/// not past every entry's: a new chain could take a live list's id.
 fn survey(
     index: Index,
     meta: &MetaPage,
@@ -546,115 +465,74 @@ fn survey(
             crate::pg::vacuum_delay();
 
             Pending {
-                sealed,
                 rows,
                 entry,
+                sealed,
                 tried,
             }
         })
         .collect()
 }
 
-/// One half of a split list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Half {
-    A,
-    B,
-}
-
-impl Half {
-    fn at(self) -> usize {
-        match self {
-            Half::A => 0,
-            Half::B => 1,
-        }
-    }
-}
-
-/// Where a split sends a row of its list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dest {
-    Half(Half),
-    /// The neighbour's directory entry.
-    Neighbour(usize),
-}
-
 /// How a [`split`] ended, but in an error.
 enum Ended {
-    /// Published: the halves, as [`Pending`] lists.
-    Split([Pending; 2]),
-    /// Unsealed, marked tried, untouched: too few live rows ...
+    /// Published: the halves, and the dead rows dropped.
+    Split { halves: [Pending; 2], dead: u64 },
+    /// `l` as it was, but marked tried: too few live rows ...
     TooFew,
-    /// ... or rows 2-means cannot part.
+    /// ... or rows 2-means cannot part, or a half left empty.
     Unparted,
-    /// Unsealed and marked tried once a half was left empty, its
-    /// pages stamped. No row went to a neighbour: those wait until
-    /// both halves hold one.
-    EmptyHalf,
 }
 
-/// What a [`split`] did on the way, kept when it stops: the rows it
-/// moved, the dead ones it dropped (counted only if it published),
-/// and whether it left out step 4.
-#[derive(Default)]
-struct Tally {
-    moved: u64,
-    dead: u64,
-    no_reassign: bool,
-}
-
-/// Splits entry `entry`'s list (module docs), counting into `tally`.
-/// No buffer lock is held across a heap read or a page of another
-/// list: a VACUUM stays cancellable throughout.
+/// Splits entry `entry`'s list (module docs).
 fn split(
     index: Index,
     heap: Heap,
     entry: usize,
-    tally: &mut Tally,
 ) -> Ended {
     let meta = metapage::read(index);
     let directory = cached_directory(index, &meta);
     let walker = Walker::new(index);
     let geometry = walker.geometry(&meta);
     let chain = directory.chain(entry);
-    let dim = meta.dim as usize;
 
     // 1-2.
     set_seal(index, chain, &geometry, true);
     let mut rows = 0;
     walker.chain_pages(chain, &geometry, |_, page| rows += page.n);
-    let stride = rows.div_ceil(sample_cap(dim)).max(1);
+    let list = Pending {
+        rows,
+        entry,
+        sealed: true,
+        tried: 0,
+    };
+    let latest = Latest::take();
     let mut fetch = heap.fetch();
+    let mut read = |record: &ListRecord<'_>| {
+        check_for_interrupts();
+        match fetch.split_read(
+            tid_of(record.tid),
+            meta.heap_attnum,
+            meta.dim as usize,
+            &latest,
+        ) {
+            SplitRead::Vector(x) => {
+                Some(in_index_space(meta.metric, x))
+            }
+            SplitRead::Gone => None,
+        }
+    };
+    let stride = rows.div_ceil(sample_cap(meta.dim as usize)).max(1);
     let mut sample = Vec::new();
     let mut at = 0usize;
-    // `l`'s TIDs, within a budget: a list split again in one VACUUM
-    // holds copies of rows its neighbours still have, which 4 must
-    // not copy in again. Past the budget 4 is left out.
-    let budget =
-        crate::pg::maintenance_work_mem_bytes() / HELD_ENTRY_BYTES;
-    let mut held: Option<HashSet<(u32, u16)>> =
-        (rows <= budget).then(HashSet::new);
-    walk_records(index, chain, &geometry, |records| {
-        for record in records {
-            if let Some(held) = held.as_mut() {
-                held.insert(record.tid);
-            }
-            at += 1;
-            if !(at - 1).is_multiple_of(stride) {
-                continue;
-            }
-            check_for_interrupts();
-            if let SplitRead::Vector(x) = fetch.split_read(
-                tid_of(record.tid),
-                meta.heap_attnum,
-                dim,
-            ) {
-                sample.push(in_index_space(meta.metric, x));
-            }
+    walk_records(index, chain, &geometry, |record| {
+        if at.is_multiple_of(stride) {
+            sample.extend(read(record));
         }
+        at += 1;
     });
     if sample.len() * stride < MIN_SPLIT_ROWS {
-        came_to_nothing(index, &meta, entry, false);
+        came_to_nothing(index, &list, false);
 
         return Ended::TooFew;
     }
@@ -666,184 +544,68 @@ fn split(
         check_for_interrupts()
     });
     drop(sample);
-    let Some(halves) = parted else {
-        came_to_nothing(index, &meta, entry, false);
+    let Some(centroids) = parted else {
+        came_to_nothing(index, &list, false);
 
         return Ended::Unparted;
     };
-    let neighbours =
-        nearest_entries(&directory, directory.centroid(entry), entry);
-    // Before a row moves to or from one: the copy cleanup reads the
-    // lists so marked.
-    for &neighbour in &neighbours {
-        mark_touched(index, directory.chain(neighbour), &geometry);
-    }
 
     // 3.
     let first =
         edit_meta_result(index, |fields| fields.reserve_chain_ids(2));
     let rotation = cached_rotation(index, &meta);
-    let mut writers = [
-        ChainWriter::new(index, &geometry, first),
-        ChainWriter::new(index, &geometry, first + 1),
-    ];
-    walk_records(index, chain, &geometry, |records| {
-        for record in records {
-            check_for_interrupts();
-            let x = match fetch.split_read(
-                tid_of(record.tid),
-                meta.heap_attnum,
-                dim,
-            ) {
-                SplitRead::Vector(x) => {
-                    in_index_space(meta.metric, x)
-                }
-                SplitRead::Gone => {
-                    tally.dead += 1;
-                    continue;
-                }
-            };
-            // A row for a neighbour waits for both halves to hold
-            // one: a split that leaves a half empty must not have
-            // sent rows anywhere.
-            let started = writers.iter().all(|w| w.rows() > 0);
-            let half =
-                match assign(&x, &halves, &neighbours, &directory) {
-                    Dest::Half(half) => half,
-                    Dest::Neighbour(_) if !started => {
-                        nearer(&x, &halves)
-                    }
-                    Dest::Neighbour(neighbour) => {
-                        let centroid = directory.centroid(neighbour);
-                        let moved =
-                            encoded(&rotation, &x, centroid, record);
-                        match append_to_chain(
-                            index,
-                            directory.chain(neighbour),
-                            meta.format,
-                            meta.code_bytes(),
-                            meta.has_filter(),
-                            &moved,
-                        ) {
-                            Ok(()) => {
-                                tally.moved += 1;
-                                continue;
-                            }
-                            // Sealed by a split that did not finish.
-                            Err(Refused::Sealed) => {
-                                nearer(&x, &halves)
-                            }
-                            Err(Refused::Retired) => corrupt!(
-                                index,
-                                "pg_cubelet: corrupt index — list \
-                             {neighbour}'s chain carries another \
-                             chain id"
-                            ),
-                        }
-                    }
-                };
-            let centroid = &halves[half.at()];
-            writers[half.at()]
-                .push(&encoded(&rotation, &x, centroid, record));
-        }
+    let mut writers = [first, first + 1]
+        .map(|id| ChainWriter::new(index, &geometry, id));
+    let mut dead = 0;
+    walk_records(index, chain, &geometry, |record| {
+        let Some(x) = read(record) else {
+            dead += 1;
+
+            return;
+        };
+        let half = nearer(&x, &centroids);
+        writers[half].push(&encoded(
+            &rotation,
+            &x,
+            &centroids[half],
+            record,
+        ));
     });
+    let written = writers.map(ChainWriter::finish);
     #[cfg(feature = "pg_test")]
-    if TEST_FAIL_SPLIT.get() == Some(entry) {
-        // internal: a test's failure point, past step 3.
-        error!("pg_cubelet: a test failed the split of list {entry}");
+    test_failure_point(entry);
+    if written.iter().any(|w| w.rows == 0) {
+        came_to_nothing(index, &list, true);
+
+        return Ended::Unparted;
     }
 
     // 4.
-    let movers = match held.as_ref() {
-        Some(_) => &neighbours[..],
-        None => {
-            tally.no_reassign = true;
-
-            &[][..]
-        }
-    };
-    for &neighbour in movers {
-        closer_rows(
-            index,
-            &meta,
-            &directory,
-            neighbour,
-            &halves,
-            &mut |tid| match fetch.split_read(
-                tid_of(tid),
-                meta.heap_attnum,
-                dim,
-            ) {
-                SplitRead::Vector(x) => {
-                    Some(in_index_space(meta.metric, x))
-                }
-                SplitRead::Gone => None,
-            },
-            &mut |half, x, record| {
-                if let Some(held) = held.as_mut()
-                    && !held.insert(record.tid)
-                {
-                    return;
-                }
-                let centroid = &halves[half.at()];
-                writers[half.at()]
-                    .push(&encoded(&rotation, &x, centroid, &record));
-                tally.moved += 1;
-            },
-        );
-    }
-    drop(fetch);
-
-    let [a, b] = writers.map(ChainWriter::finish);
-    if a.rows == 0 || b.rows == 0 {
-        // Their pages carry ids no entry names: reused once stamped.
-        came_to_nothing(index, &meta, entry, true);
-
-        return Ended::EmptyHalf;
-    }
-
-    // 5.
-    let new_entry = publish(
-        index,
-        &meta,
+    let new_entry =
+        publish(index, &meta, entry, &centroids, &written);
+    let half = |rows, entry| Pending {
+        rows,
         entry,
-        [
-            NewList {
-                centroid: &halves[0],
-                head: a.head,
-                id: first,
-            },
-            NewList {
-                centroid: &halves[1],
-                head: b.head,
-                id: first + 1,
-            },
-        ],
-    );
+        sealed: false,
+        tried: 0,
+    };
 
-    Ended::Split([
-        Pending {
-            sealed: false,
-            rows: a.rows,
-            entry,
-            tried: 0,
-        },
-        Pending {
-            sealed: false,
-            rows: b.rows,
-            entry: new_entry,
-            tried: 0,
-        },
-    ])
+    Ended::Split {
+        halves: [
+            half(written[0].rows, entry),
+            half(written[1].rows, new_entry),
+        ],
+        dead,
+    }
 }
 
-/// The most rows a split's 2-means samples: half of
-/// `maintenance_work_mem` in vectors of `dim`, at least a few times
+/// The most rows a split's 2-means samples: half of the memory a
+/// VACUUM may use in vectors of `dim`, at least a few times
 /// [`MIN_SPLIT_ROWS`].
 fn sample_cap(dim: usize) -> usize {
     let per_row = dim * size_of::<f32>() + size_of::<Vec<f32>>();
 
-    (crate::pg::maintenance_work_mem_bytes() / 2 / per_row)
+    (crate::pg::vacuum_work_mem_bytes() / 2 / per_row)
         .max(4 * MIN_SPLIT_ROWS)
 }
 
@@ -986,141 +748,12 @@ fn lloyd(
     })
 }
 
-/// The [`NEIGHBOURS`] non-empty entries but `entry` whose centroids
-/// are nearest `centroid`, nearest first.
-fn nearest_entries(
-    directory: &Directory,
-    centroid: &[f32],
-    entry: usize,
-) -> Vec<usize> {
-    let mut near: Vec<(f32, usize)> = (0..directory.n_entries())
-        .filter(|&i| {
-            i != entry && directory.list_head(i) != INVALID_BLOCK
-        })
-        .map(|i| (sq(centroid, directory.centroid(i)), i))
-        .collect();
-    near.sort_by(|a, b| nan_last(a.0, b.0).then(a.1.cmp(&b.1)));
-    near.truncate(NEIGHBOURS);
-
-    near.into_iter().map(|(_, i)| i).collect()
-}
-
-/// The half nearer `x`.
+/// The nearer of `centroids` to `x`: 0 or 1.
 fn nearer(
     x: &[f32],
-    halves: &[Vec<f32>; 2],
-) -> Half {
-    if sq(x, &halves[0]) <= sq(x, &halves[1]) {
-        Half::A
-    } else {
-        Half::B
-    }
-}
-
-/// Where a row of the split list goes (module docs, 3): a neighbour
-/// strictly nearer than both halves, else the nearer half.
-fn assign(
-    x: &[f32],
-    halves: &[Vec<f32>; 2],
-    neighbours: &[usize],
-    directory: &Directory,
-) -> Dest {
-    let half = nearer(x, halves);
-    let own = sq(x, &halves[half.at()]);
-
-    neighbours
-        .iter()
-        .map(|&e| (sq(x, directory.centroid(e)), e))
-        .filter(|(d, _)| *d < own)
-        .min_by(|a, b| nan_last(a.0, b.0))
-        .map_or(Dest::Half(half), |(_, e)| Dest::Neighbour(e))
-}
-
-/// Hands `sink` the rows of neighbour `neighbour` nearer one of
-/// `halves` than to its own centroid (module docs, 4): the half, the
-/// vector and the record. A record's code bounds its distance to a
-/// half from below; only a record whose bound is under its own
-/// distance (`rnorm`, exact) is read by `vector` (`None`: dead, left
-/// where it is) and measured. A page at a time, the lock given back
-/// before the heap is read: nothing but one page's candidates is
-/// held.
-fn closer_rows(
-    index: Index,
-    meta: &MetaPage,
-    directory: &Directory,
-    neighbour: usize,
-    halves: &[Vec<f32>; 2],
-    vector: &mut impl FnMut((u32, u16)) -> Option<Vec<f32>>,
-    sink: &mut impl FnMut(Half, Vec<f32>, ListRecord<'static>),
-) {
-    let geometry = Walker::new(index).geometry(meta);
-    let rotation = cached_rotation(index, meta);
-    let kernel = kernel_for_scan();
-    let own = directory.centroid(neighbour);
-    let scorers: Vec<Scorer> = halves
-        .iter()
-        .map(|c| {
-            let mut scorer = Scorer::build(
-                Metric::L2,
-                meta.seed,
-                kernel,
-                &rotation,
-                c,
-            );
-            scorer.prepare(
-                neighbour as u32,
-                own,
-                directory.rotated(neighbour),
-            );
-            scorer
-        })
-        .collect();
-    walk_pages(
-        index,
-        directory.chain(neighbour),
-        &geometry,
-        |page| {
-            let mut lo: HashMap<(u32, u16), f32> = HashMap::new();
-            for scorer in &scorers {
-                let mut buf = CandBuf::unbounded();
-                let mut counters = ScanCounters::default();
-                blockscan::scan_page(
-                    page,
-                    &scorer.scoring(true),
-                    None,
-                    &mut buf,
-                    &mut counters,
-                );
-                for c in buf.into_candidates() {
-                    let bound = lo.entry(c.tid).or_insert(c.lo);
-                    *bound = bound.min(c.lo);
-                }
-            }
-
-            (0..page.n)
-                .filter(|&i| {
-                    let rnorm = page.rnorm(i);
-                    // A NaN bound rules nothing out.
-                    lo.get(&page.tid(i)).is_some_and(|&b| {
-                        b.is_nan() || b < rnorm * rnorm
-                    })
-                })
-                .map(|i| owned(page.record(i)))
-                .collect::<Vec<_>>()
-        },
-        |candidates| {
-            for record in candidates {
-                check_for_interrupts();
-                let Some(x) = vector(record.tid) else {
-                    continue;
-                };
-                let half = nearer(&x, halves);
-                if sq(&x, &halves[half.at()]) < sq(&x, own) {
-                    sink(half, x, record);
-                }
-            }
-        },
-    );
+    centroids: &[Vec<f32>; 2],
+) -> usize {
+    usize::from(sq(x, &centroids[1]) < sq(x, &centroids[0]))
 }
 
 /// `record` with its own copy of the code.
@@ -1155,7 +788,8 @@ fn encoded(
 }
 
 /// Page `block` of `chain`, locked; corrupt unless it carries the
-/// chain's id.
+/// chain's id and its whole header lies below `pd_lower` (an edit in
+/// place reaches no further).
 fn read_chain_page(
     index: Index,
     chain: ChainRef,
@@ -1163,7 +797,7 @@ fn read_chain_page(
     lock: Lock,
 ) -> PageBuf {
     let page = index.read(block, lock);
-    if pages::chain_id_of(page.contents()) != Some(chain.id) {
+    if pages::chain_id_of(page.used_contents()) != Some(chain.id) {
         drop(page);
         corrupt!(
             index,
@@ -1176,47 +810,33 @@ fn read_chain_page(
     page
 }
 
-/// Walks chain `chain` a page at a time: `under_lock` sees the page
-/// share-locked, `after` gets what it returned once the lock is given
-/// back, so it may read the heap and write pages. The pages must
-/// carry the chain's id.
-fn walk_pages<T>(
+/// Hands `each` the records of chain `chain`, a page's copied out
+/// under its lock and the lock given back first: `each` may read the
+/// heap and write pages.
+fn walk_records(
     index: Index,
     chain: ChainRef,
     geometry: &Geometry,
-    mut under_lock: impl FnMut(&ListPage<'_>) -> T,
-    mut after: impl FnMut(T),
+    mut each: impl FnMut(&ListRecord<'static>),
 ) {
     let mut hops = Walker::new(index).hops(Chain::List);
     let mut block = chain.head;
     while block != INVALID_BLOCK {
         hops.step();
         let page = read_chain_page(index, chain, block, Lock::Share);
-        let (taken, next) = {
+        let (records, next) = {
             let list_page = parse(index, &page, block, geometry);
-            (under_lock(&list_page), list_page.next_block)
+            let records: Vec<ListRecord<'static>> = (0..list_page.n)
+                .map(|i| owned(list_page.record(i)))
+                .collect();
+
+            (records, list_page.next_block)
         };
         drop(page);
-        after(taken);
+        records.iter().for_each(&mut each);
         crate::pg::vacuum_delay();
         block = next;
     }
-}
-
-/// [`walk_pages`] handing each page's records to `each`.
-fn walk_records(
-    index: Index,
-    chain: ChainRef,
-    geometry: &Geometry,
-    mut each: impl FnMut(&[ListRecord<'static>]),
-) {
-    walk_pages(
-        index,
-        chain,
-        geometry,
-        |page| (0..page.n).map(|i| owned(page.record(i))).collect(),
-        |records: Vec<_>| each(&records),
-    );
 }
 
 /// A new chain written forward. Records gather in memory a page at
@@ -1246,8 +866,10 @@ struct Taken {
     current: pg_sys::BlockNumber,
 }
 
-/// What a [`ChainWriter`] wrote.
+/// The chain a [`ChainWriter`] wrote, `head` `INVALID_BLOCK` for no
+/// row.
 struct Written {
+    id: u32,
     head: pg_sys::BlockNumber,
     rows: usize,
 }
@@ -1270,10 +892,6 @@ impl<'a> ChainWriter<'a> {
             on_page: 0,
             rows: 0,
         }
-    }
-
-    fn rows(&self) -> usize {
-        self.rows
     }
 
     fn push(
@@ -1342,6 +960,7 @@ impl<'a> ChainWriter<'a> {
     fn finish(mut self) -> Written {
         let Some(taken) = self.pages else {
             return Written {
+                id: self.id,
                 head: INVALID_BLOCK,
                 rows: 0,
             };
@@ -1349,82 +968,24 @@ impl<'a> ChainWriter<'a> {
         self.flush(taken.current, INVALID_BLOCK);
 
         Written {
+            id: self.id,
             head: taken.head,
             rows: self.rows,
         }
     }
 }
 
-/// The flags of the head of `chain`, its id checked.
-fn head_flags(
-    index: Index,
-    chain: ChainRef,
-    geometry: &Geometry,
-    lock: Lock,
-) -> (PageBuf, PageFlags) {
-    let head = read_chain_page(index, chain, chain.head, lock);
-    let flags = parse(index, &head, chain.head, geometry).flags();
-
-    (head, flags)
-}
-
-/// Sets the head of `chain`'s flags to `flags` (its lock exclusive).
-fn write_flags(
-    index: Index,
-    head: &mut PageBuf,
-    flags: PageFlags,
-) {
-    buffer::write(index, [(head, Image::Delta)], |[image]| {
-        pages::set_flags_in_place(image.contents_mut(), flags)
-    });
-}
-
-/// Marks the head of `chain` touched (`pages::PageFlags`): a split
-/// copies rows from or to the list, so the copy cleanup reads it.
-fn mark_touched(
-    index: Index,
-    chain: ChainRef,
-    geometry: &Geometry,
-) {
-    let (mut head, had) =
-        head_flags(index, chain, geometry, Lock::Exclusive);
-    if !had.touched() {
-        write_flags(index, &mut head, had.with_touched(true));
-    }
-}
-
-/// Whether the head of `chain` is marked touched.
-fn is_touched(
-    index: Index,
-    chain: ChainRef,
-    geometry: &Geometry,
-) -> bool {
-    head_flags(index, chain, geometry, Lock::Share).1.touched()
-}
-
-/// Clears the head of `chain`'s touched mark: its copies are gone.
-fn clear_touched(
-    index: Index,
-    chain: ChainRef,
-    geometry: &Geometry,
-) {
-    let (mut head, had) =
-        head_flags(index, chain, geometry, Lock::Exclusive);
-    if had.touched() {
-        write_flags(index, &mut head, had.with_touched(false));
-    }
-}
-
-/// Records on the head of `chain` the `rows` its list had when a
-/// split of it came to nothing (`pages` module docs).
+/// Records on the head of `list` its rows, as a split of it came to
+/// nothing (`pages` module docs).
 fn set_tried(
     index: Index,
-    chain: ChainRef,
-    rows: usize,
+    meta: &MetaPage,
+    list: &Pending,
 ) {
+    let chain = cached_directory(index, meta).chain(list.entry);
     let mut head =
         read_chain_page(index, chain, chain.head, Lock::Exclusive);
-    let rows = u32::try_from(rows).unwrap_or(u32::MAX).max(1);
+    let rows = u32::try_from(list.rows).unwrap_or(u32::MAX).max(1);
     buffer::write(index, [(&mut head, Image::Delta)], |[image]| {
         pages::set_tried_in_place(image.contents_mut(), rows)
     });
@@ -1470,8 +1031,8 @@ fn set_seal(
     }
 }
 
-/// Clears an entry's seal: a list left unsplit.
-fn unseal_entry(
+/// Clears an entry's seal.
+fn unseal(
     index: Index,
     meta: &MetaPage,
     entry: usize,
@@ -1535,36 +1096,30 @@ fn dir_blocks(
     out
 }
 
-/// A half's new list, for [`publish`].
-struct NewList<'a> {
-    centroid: &'a [f32],
-    head: pg_sys::BlockNumber,
-    id: u32,
-}
-
-/// Step 5 (module docs): entry `entry` becomes `halves[0]`, a new
-/// last entry `halves[1]`, and the metapage counts them, in one WAL
-/// record. Returns the new entry. The locks: a fresh directory page
-/// (if the last is full) that nothing names, then the metapage, then
-/// the directory pages in chain order; a scan takes the metapage and
-/// a directory page one at a time.
+/// Step 4 (module docs): entry `entry` becomes `centroids[0]` and
+/// `written[0]`, a new last entry the other half, and the metapage
+/// counts them, in one WAL record. Returns the new entry. The locks:
+/// a fresh directory page (if the last is full) that nothing names,
+/// then the metapage, then the directory pages in chain order; a scan
+/// takes the metapage and a directory page one at a time.
 fn publish(
     index: Index,
     meta: &MetaPage,
     entry: usize,
-    halves: [NewList<'_>; 2],
+    centroids: &[Vec<f32>; 2],
+    written: &[Written; 2],
 ) -> usize {
     let dim = meta.dim as usize;
     let per_page = pages::dir_entries_per_page(dim);
     let blocks = dir_blocks(index, meta);
     let (mut seen, mut home) = (0, None);
-    for (p, dir) in blocks.iter().enumerate() {
+    for dir in &blocks {
         if home.is_none() && entry < seen + dir.n_entries {
-            home = Some((p, entry - seen));
+            home = Some((dir, entry - seen));
         }
         seen += dir.n_entries;
     }
-    let (Some((home_page, slot)), Some(last)) = (home, blocks.last())
+    let (Some((home, slot)), Some(last)) = (home, blocks.last())
     else {
         corrupt!(
             index,
@@ -1573,17 +1128,14 @@ fn publish(
         )
     };
     let new_entry = seen;
-    let first_new = halves[0].id;
-    let [kept, added] =
-        halves.map(|h| pages::dir_entry(h.centroid, h.head, h.id));
-    let on_last = home_page + 1 == blocks.len();
-    let room = last.n_entries < per_page;
-    // The last page must end where its entries do: `grow` moves its
-    // `pd_lower` by one entry, and the record copies it back by it.
-    let last_lower = pages::CONTENTS_OFFSET
-        + pages::dir_used_bytes(last.n_entries, dim);
-    let stamp = |contents: &mut [u8]| {
-        metapage::edit_on_page(contents, |fields| {
+    let first_new = written[0].id;
+    let [kept, added] = [0, 1].map(|i| {
+        let half = &written[i];
+
+        pages::dir_entry(&centroids[i], half.head, half.id)
+    });
+    let stamped = |image: &mut PageImage| {
+        metapage::edit_on_page(image.contents_mut(), |fields| {
             fields.publish(
                 new_entry,
                 first_new,
@@ -1592,124 +1144,122 @@ fn publish(
         })
         .and_then(|published| published)
     };
-    let check_last = |image: &buffer::PageImage| {
-        if image.lower() == last_lower {
-            Ok(())
-        } else {
-            Err(format!(
-                "directory page {} ends at {}, its {} entries at \
-                 {last_lower}",
-                last.block,
-                image.lower(),
-                last.n_entries
-            ))
-        }
+    // A page must end where its entries do: an edit reaches no byte
+    // past `pd_lower`, and a new entry moves it by one entry.
+    let ends = |image: &PageImage, dir: &DirBlock| {
+        let want = pages::CONTENTS_OFFSET
+            + pages::dir_used_bytes(dir.n_entries, dim);
+        let lower = image.lower();
+
+        (lower == want).then_some(()).ok_or_else(|| {
+            format!(
+                "directory page {} ends at {lower}, its {} entries \
+                 at {want}",
+                dir.block, dir.n_entries
+            )
+        })
     };
-    let grow = |image: &mut buffer::PageImage| {
-        image.set_lower(last_lower + added.len());
+
+    // A directory page is never a reused one (`Index::allocate`).
+    let mut fresh =
+        (last.n_entries == per_page).then(|| index.extend());
+    // The last page gains the new entry, or the link to its page.
+    let append = |image: &mut PageImage, fresh: Option<u32>| {
+        if let Some(block) = fresh {
+            pages::set_dir_next(image.contents_mut(), block);
+
+            return;
+        }
+        image.set_lower(image.lower() + added.len());
         let body = image.contents_mut();
         pages::put_dir_entry(body, last.n_entries, &added);
         pages::set_dir_count(body, last.n_entries + 1);
     };
-
+    let keep = |image: &mut PageImage| {
+        pages::put_dir_entry(image.contents_mut(), slot, &kept)
+    };
+    let fresh_block = fresh.as_ref().map(PageBuf::block);
     let fresh_body = pages::dir_page_body(
         INVALID_BLOCK,
         std::slice::from_ref(&added),
     );
-    // A directory page is never a reused one (`Index::allocate`).
-    let mut fresh = (!room).then(|| index.extend());
-    let fresh_block =
-        fresh.as_ref().map_or(INVALID_BLOCK, |p| p.block());
-    let mut meta_page = index.read(0, Lock::Exclusive);
-    let mut home = (!on_last).then(|| {
-        index.read(blocks[home_page].block, Lock::Exclusive)
-    });
-    let mut last_page = index.read(last.block, Lock::Exclusive);
-    let done: Result<(), String> =
-        match (home.as_mut(), fresh.as_mut()) {
-            (None, None) => buffer::try_write(
-                index,
-                [
-                    (&mut meta_page, Image::Delta),
-                    (&mut last_page, Image::Delta),
-                ],
-                |[m, l]| {
-                    check_last(l)?;
-                    stamp(m.contents_mut())?;
-                    grow(l);
-                    pages::put_dir_entry(
-                        l.contents_mut(),
-                        slot,
-                        &kept,
-                    );
-                    Ok(())
-                },
-            ),
-            (Some(h), None) => buffer::try_write(
-                index,
-                [
-                    (&mut meta_page, Image::Delta),
-                    (h, Image::Delta),
-                    (&mut last_page, Image::Delta),
-                ],
-                |[m, h, l]| {
-                    check_last(l)?;
-                    stamp(m.contents_mut())?;
-                    pages::put_dir_entry(
-                        h.contents_mut(),
-                        slot,
-                        &kept,
-                    );
-                    grow(l);
-                    Ok(())
-                },
-            ),
-            (None, Some(f)) => buffer::try_write(
-                index,
-                [
-                    (&mut meta_page, Image::Delta),
-                    (&mut last_page, Image::Delta),
-                    (f, Image::Full),
-                ],
-                |[m, l, f]| {
-                    stamp(m.contents_mut())?;
-                    let body = l.contents_mut();
-                    pages::put_dir_entry(body, slot, &kept);
-                    pages::set_dir_next(body, fresh_block);
-                    f.write_body(&fresh_body);
-                    Ok(())
-                },
-            ),
-            (Some(h), Some(f)) => buffer::try_write(
-                index,
-                [
-                    (&mut meta_page, Image::Delta),
-                    (h, Image::Delta),
-                    (&mut last_page, Image::Delta),
-                    (f, Image::Full),
-                ],
-                |[m, h, l, f]| {
-                    stamp(m.contents_mut())?;
-                    pages::put_dir_entry(
-                        h.contents_mut(),
-                        slot,
-                        &kept,
-                    );
-                    pages::set_dir_next(
-                        l.contents_mut(),
-                        fresh_block,
-                    );
-                    f.write_body(&fresh_body);
-                    Ok(())
-                },
-            ),
-        };
+    let mut head = index.read(0, Lock::Exclusive);
+    let mut other = (home.block != last.block)
+        .then(|| index.read(home.block, Lock::Exclusive));
+    let mut tail = index.read(last.block, Lock::Exclusive);
+    let (delta, full) = (Image::Delta, Image::Full);
+    let done = match (other.as_mut(), fresh.as_mut()) {
+        (None, None) => buffer::try_write(
+            index,
+            [(&mut head, delta), (&mut tail, delta)],
+            |[m, l]| {
+                ends(l, last)?;
+                stamped(m)?;
+                keep(l);
+                append(l, None);
+
+                Ok(())
+            },
+        ),
+        (Some(other), None) => buffer::try_write(
+            index,
+            [(&mut head, delta), (other, delta), (&mut tail, delta)],
+            |[m, h, l]| {
+                ends(h, home)?;
+                ends(l, last)?;
+                stamped(m)?;
+                keep(h);
+                append(l, None);
+
+                Ok(())
+            },
+        ),
+        (None, Some(fresh)) => buffer::try_write(
+            index,
+            [(&mut head, delta), (&mut tail, delta), (fresh, full)],
+            |[m, l, f]| {
+                ends(l, last)?;
+                stamped(m)?;
+                keep(l);
+                append(l, fresh_block);
+                f.write_body(&fresh_body);
+
+                Ok(())
+            },
+        ),
+        (Some(other), Some(fresh)) => buffer::try_write(
+            index,
+            [
+                (&mut head, delta),
+                (other, delta),
+                (&mut tail, delta),
+                (fresh, full),
+            ],
+            |[m, h, l, f]| {
+                ends(h, home)?;
+                ends(l, last)?;
+                stamped(m)?;
+                keep(h);
+                append(l, fresh_block);
+                f.write_body(&fresh_body);
+
+                Ok(())
+            },
+        ),
+    };
+    let done: Result<(), String> = done;
     if let Err(problem) = done {
-        drop((meta_page, home, last_page, fresh));
+        drop((head, other, tail, fresh));
         corrupt!(index, "pg_cubelet: corrupt index — {problem}");
     }
 
     new_entry
+}
+
+/// Stamps pages nothing names, for a VACUUM past the stamp to free.
+fn stamp(index: Index) {
+    let fxid = crate::pg::next_full_xid();
+    edit_meta(index, |fields| fields.stamp(fxid));
 }
 
 /// Sets or clears the metapage's split flag, one record.
@@ -1755,176 +1305,6 @@ fn edit_meta_result<T>(
             )
         }
     }
-}
-
-/// Bytes of a [`dedupe`] copy record: TID (block, offset) and entry
-/// big-endian, so they sort by TID then entry, then `rnorm`.
-const COPY_BYTES: usize = 4 + 2 + 4 + 4;
-/// Bytes of a [`dedupe`] drop record: entry and TID big-endian, so
-/// they sort by entry, then whether one copy stays in that list.
-const DROP_BYTES: usize = 4 + 4 + 2 + 1;
-
-/// Drops the second copies splits left (module docs): of every row
-/// two lists hold, the copy farther from its list's centroid, and of
-/// one a list holds twice, all but one. Every copy is in a list
-/// `copies` covers or one marked touched: those alone are read,
-/// once, into a sort by TID (on disk past `maintenance_work_mem`);
-/// a merge pass picks the drops, which a second sort hands out a
-/// list at a time. The sweep counter moves first, for standby scans
-/// of an older directory (`scan::directory::check_sweeps`). Returns
-/// the copies dropped.
-fn dedupe(
-    index: Index,
-    meta: &MetaPage,
-    copies: Copies,
-) -> u64 {
-    let directory = cached_directory(index, meta);
-    let walker = Walker::new(index);
-    let geometry = walker.geometry(meta);
-    let memory = crate::pg::maintenance_work_mem_bytes() as u64;
-    let scope: Vec<usize> = (0..directory.n_entries())
-        .filter(|&e| {
-            directory.list_head(e) != INVALID_BLOCK
-                && (copies.covers(directory.chain_id(e))
-                    || is_touched(
-                        index,
-                        directory.chain(e),
-                        &geometry,
-                    ))
-        })
-        .collect();
-
-    let mut sorted = Bytes::new(COPY_BYTES, memory);
-    let mut record = [0u8; COPY_BYTES];
-    for &e in &scope {
-        walker.chain_pages(
-            directory.chain(e),
-            &geometry,
-            |_, page| {
-                for i in 0..page.n {
-                    let (block, offset) = page.tid(i);
-                    record[..4].copy_from_slice(&block.to_be_bytes());
-                    record[4..6]
-                        .copy_from_slice(&offset.to_be_bytes());
-                    record[6..10]
-                        .copy_from_slice(&(e as u32).to_be_bytes());
-                    record[10..].copy_from_slice(
-                        &page.rnorm(i).to_le_bytes(),
-                    );
-                    sorted.put(&record);
-                }
-            },
-        );
-        crate::pg::vacuum_delay();
-    }
-    sorted.finish();
-
-    // One TID's copies at a time: keep the nearest, drop the rest.
-    let mut drops = Bytes::new(DROP_BYTES, memory);
-    let mut group: Vec<(u32, f32)> = Vec::new();
-    let mut tid = None;
-    let mut flush = |tid: (u32, u16), group: &mut Vec<(u32, f32)>| {
-        if group.len() > 1 {
-            let keep = group
-                .iter()
-                .min_by(|a, b| nan_last(a.1, b.1).then(a.0.cmp(&b.0)))
-                .map(|&(e, _)| e)
-                .expect("a group of copies"); // internal
-            let mut entries: Vec<u32> =
-                group.iter().map(|&(e, _)| e).collect();
-            entries.sort_unstable();
-            entries.dedup();
-            for e in entries {
-                let mut drop = [0u8; DROP_BYTES];
-                drop[..4].copy_from_slice(&e.to_be_bytes());
-                drop[4..8].copy_from_slice(&tid.0.to_be_bytes());
-                drop[8..10].copy_from_slice(&tid.1.to_be_bytes());
-                // In the kept list one copy stays.
-                drop[10] = u8::from(e == keep);
-                let n = group.iter().filter(|g| g.0 == e).count();
-                if e != keep || n > 1 {
-                    drops.put(&drop);
-                }
-            }
-        }
-        group.clear();
-    };
-    while let Some(bytes) = sorted.next() {
-        let at = (
-            u32::from_be_bytes(bytes[..4].try_into().unwrap()),
-            u16::from_be_bytes(bytes[4..6].try_into().unwrap()),
-        );
-        let entry =
-            u32::from_be_bytes(bytes[6..10].try_into().unwrap());
-        let rnorm =
-            f32::from_le_bytes(bytes[10..].try_into().unwrap());
-        if tid != Some(at) {
-            if let Some(tid) = tid {
-                flush(tid, &mut group);
-            }
-            tid = Some(at);
-        }
-        group.push((entry, rnorm));
-    }
-    if let Some(tid) = tid {
-        flush(tid, &mut group);
-    }
-    drop(sorted);
-    drops.finish();
-
-    edit_meta(index, |fields| fields.begin_sweep());
-    let mut stats = SweepStats { live: 0, dead: 0 };
-    // One list's drops at a time: what it drops whole, and what it
-    // keeps one copy of.
-    let mut list: Option<u32> = None;
-    let (mut all, mut once) = (HashSet::new(), HashSet::new());
-    let mut sweep =
-        |e: u32,
-         all: &mut HashSet<(u32, u16)>,
-         once: &mut HashSet<(u32, u16)>| {
-            let mut seen = HashSet::new();
-            sweep_chain(
-                &walker,
-                directory.list_head(e as usize),
-                &geometry,
-                &mut |tid| {
-                    let tid =
-                        pgrx::itemptr::item_pointer_get_both(tid);
-
-                    all.contains(&tid)
-                        || once.contains(&tid) && !seen.insert(tid)
-                },
-                &mut stats,
-            );
-            all.clear();
-            once.clear();
-        };
-    while let Some(bytes) = drops.next() {
-        let e = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-        let tid = (
-            u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
-            u16::from_be_bytes(bytes[8..10].try_into().unwrap()),
-        );
-        if list != Some(e) {
-            if let Some(previous) = list {
-                sweep(previous, &mut all, &mut once);
-            }
-            list = Some(e);
-        }
-        if bytes[10] == 1 {
-            once.insert(tid);
-        } else {
-            all.insert(tid);
-        }
-    }
-    if let Some(previous) = list {
-        sweep(previous, &mut all, &mut once);
-    }
-    for &e in &scope {
-        clear_touched(index, directory.chain(e), &geometry);
-    }
-
-    stats.dead
 }
 
 /// Writes free and records in the free space map every page no chain
@@ -1986,12 +1366,30 @@ fn recycle(
     freed
 }
 
+/// TEST-ONLY: [`TEST_FAIL_SPLIT`]'s entry and SQLSTATE.
+#[cfg(feature = "pg_test")]
+type FailSplit = (usize, PgSqlErrorCode);
+
 #[cfg(feature = "pg_test")]
 thread_local! {
-    /// TEST-ONLY: the entry whose split raises, once step 3 sent its
-    /// rows (the seal, touched marks, pages and appends all made).
-    pub(crate) static TEST_FAIL_SPLIT: Cell<Option<usize>> =
+    /// TEST-ONLY: the entry whose split raises once its new chains
+    /// are written, and with what.
+    pub(crate) static TEST_FAIL_SPLIT: Cell<Option<FailSplit>> =
         const { Cell::new(None) };
+}
+
+#[cfg(feature = "pg_test")]
+fn test_failure_point(entry: usize) {
+    if let Some((failing, code)) = TEST_FAIL_SPLIT.get()
+        && failing == entry
+    {
+        crate::errors::error_with_code(
+            code,
+            format!("a test failed the split of list {entry}"),
+            None,
+            None,
+        )
+    }
 }
 
 /// TEST-ONLY: seals or unseals entry `entry`'s list.
@@ -2032,75 +1430,36 @@ pub(crate) fn test_tail_tids(
     out
 }
 
-/// TEST-ONLY: appends a record of `x` at heap TID `ctid` (`(b,o)`) to
-/// entry `entry`'s list, as a split's copy before its publish.
+/// TEST-ONLY: entry `entry`'s `tried` (`pages` module docs).
 #[cfg(feature = "pg_test")]
-pub(crate) fn test_copy_into(
+pub(crate) fn test_tried(
     index: Index,
     meta: &MetaPage,
     entry: usize,
-    ctid: &str,
-    x: &[f32],
-) {
-    let (block, offset) = ctid
-        .trim_matches(|c| c == '(' || c == ')')
-        .split_once(',')
-        .expect("a ctid");
-    let directory = cached_directory(index, meta);
-    let rotation = cached_rotation(index, meta);
-    let template = ListRecord {
-        code: Cow::Owned(Vec::new()),
-        rnorm: 0.0,
-        dot: 1.0,
-        rc: 0.0,
-        tid: (block.parse().unwrap(), offset.parse().unwrap()),
-        fval: 0,
-        fnull: false,
-    };
-    let record =
-        encoded(&rotation, x, directory.centroid(entry), &template);
-    let appended = append_to_chain(
-        index,
-        directory.chain(entry),
-        meta.format,
-        meta.code_bytes(),
-        meta.has_filter(),
-        &record,
-    );
-    assert!(appended.is_ok(), "the list took the copy");
-}
-
-/// TEST-ONLY: entry `entry`'s head: whether it is marked touched,
-/// and its `tried`.
-#[cfg(feature = "pg_test")]
-pub(crate) fn test_head(
-    index: Index,
-    meta: &MetaPage,
-    entry: usize,
-) -> (bool, u32) {
+) -> u32 {
     let directory = cached_directory(index, meta);
     let geometry = Walker::new(index).geometry(meta);
     let chain = directory.chain(entry);
     let head = read_chain_page(index, chain, chain.head, Lock::Share);
-    let page = parse(index, &head, chain.head, &geometry);
 
-    (page.flags().touched(), page.tried)
+    parse(index, &head, chain.head, &geometry).tried
 }
 
-/// TEST-ONLY: marks entry `entry`'s head touched and sets its
-/// `tried`.
+/// TEST-ONLY: sets entry `entry`'s `tried`.
 #[cfg(feature = "pg_test")]
-pub(crate) fn test_mark_head(
+pub(crate) fn test_set_tried(
     index: Index,
     meta: &MetaPage,
     entry: usize,
-    tried: usize,
+    rows: usize,
 ) {
-    let directory = cached_directory(index, meta);
-    let geometry = Walker::new(index).geometry(meta);
-    let chain = directory.chain(entry);
-    mark_touched(index, chain, &geometry);
-    set_tried(index, chain, tried);
+    let list = Pending {
+        rows,
+        entry,
+        sealed: false,
+        tried: 0,
+    };
+    set_tried(index, meta, &list);
 }
 
 /// TEST-ONLY: writes `n` copies of entry 0's first record through a
@@ -2112,31 +1471,26 @@ pub(crate) fn test_write_chain(
     n: usize,
 ) -> Vec<usize> {
     let directory = cached_directory(index, meta);
-    let geometry = Walker::new(index).geometry(meta);
+    let walker = Walker::new(index);
+    let geometry = walker.geometry(meta);
     let id = edit_meta_result(index, |f| f.reserve_chain_ids(1));
     let mut writer = ChainWriter::new(index, &geometry, id);
-    let mut template = None;
-    walk_records(index, directory.chain(0), &geometry, |records| {
-        template.get_or_insert_with(|| {
-            owned(ListRecord {
-                code: records[0].code.clone(),
-                ..records[0]
-            })
-        });
+    let mut left = n;
+    walk_records(index, directory.chain(0), &geometry, |record| {
+        while left > 0 {
+            writer.push(record);
+            left -= 1;
+        }
     });
-    let template = template.expect("a record in list 0");
-    for _ in 0..n {
-        writer.push(&template);
-    }
     let written = writer.finish();
-    assert_eq!(written.rows, n);
-    let mut pages = Vec::new();
+    assert_eq!((written.id, written.rows), (id, n));
     let chain = ChainRef {
         head: written.head,
         id,
         generation: meta.generation,
     };
-    walk_records(index, chain, &geometry, |r| pages.push(r.len()));
+    let mut pages = Vec::new();
+    walker.chain_pages(chain, &geometry, |_, p| pages.push(p.n));
 
     pages
 }
@@ -2270,95 +1624,57 @@ mod tests {
         }
     }
 
-    fn pending(
-        sealed: bool,
+    fn list(
         rows: usize,
         entry: usize,
+        tried: u32,
     ) -> Pending {
         Pending {
-            sealed,
             rows,
             entry,
-            tried: 0,
+            sealed: false,
+            tried,
         }
     }
 
     #[test]
-    fn pending_lists_go_sealed_first_then_largest() {
-        let mut queue = vec![
-            pending(false, 900, 1),
-            pending(true, 10, 2),
-            pending(false, 1_000, 3),
-        ];
-        queue.sort_unstable();
-        let order: Vec<usize> = std::iter::from_fn(|| queue.pop())
-            .map(|p| p.entry)
-            .collect();
-        assert_eq!(order, [2, 3, 1]);
-    }
-
-    /// A half goes back on the queue only past the bound and below
-    /// `SHRINK` of its list: a split that made no progress is not
-    /// repeated.
-    #[test]
-    fn only_a_half_that_shrank_past_the_bound_is_split_again() {
-        let halves = [pending(false, 890, 1), pending(false, 110, 2)];
-        let again: Vec<usize> = requeue(halves, 1_000, 100.0)
-            .iter()
-            .map(|p| p.entry)
-            .collect();
-        assert_eq!(again, [1, 2]);
-        // 900 of 1,000 is not below 0.9 of it.
-        let halves = [pending(false, 900, 1), pending(false, 100, 2)];
-        assert!(requeue(halves, 1_000, 100.0).is_empty());
-        // At the bound: not past it.
-        let halves = [pending(false, 500, 1), pending(false, 500, 2)];
-        assert!(requeue(halves, 1_000, 500.0).is_empty());
+    fn a_half_as_long_as_its_list_is_not_split_again() {
+        assert!(shrank(&list(899, 1, 0), 1_000));
+        assert!(!shrank(&list(900, 1, 0), 1_000));
     }
 
     /// A list whose split came to nothing waits until it has grown a
-    /// quarter; a sealed one is due whatever its last try.
+    /// quarter.
     #[test]
     fn a_list_tried_without_result_waits_to_grow() {
-        let tried = |rows, tried| Pending {
-            tried,
-            ..pending(false, rows, 7)
-        };
-        assert!(tried(1_000, 0).grown());
-        assert!(!tried(1_000, 1_000).grown());
-        assert!(!tried(1_249, 1_000).grown());
-        assert!(tried(1_250, 1_000).grown());
+        assert!(list(1_000, 7, 0).grown());
+        assert!(!list(1_249, 7, 1_000).grown());
+        assert!(list(1_250, 7, 1_000).grown());
 
-        let mut outcome = Outcome::default();
-        let mut left = HashSet::new();
+        let mut unsplit = Unsplit::default();
         let lists = [
-            tried(1_000, 1_000),
-            Pending {
-                sealed: true,
-                entry: 6,
-                ..tried(1_000, 1_000)
-            },
-            pending(false, 1_000, 8),
-            pending(false, 10, 9),
+            list(1_000, 1, 1_000),
+            list(1_000, 2, 0),
+            list(100, 3, 0),
+            list(2_000, 4, 1_000),
         ];
-        let due = due(&lists, 100.0, &mut left, &mut outcome);
-        assert_eq!(due.len(), 2, "{due:?}");
-        assert!(due[0].entry == 6 && due[1].entry == 8);
-        assert_eq!(outcome.unsplit.waiting, 1);
-        assert!(left.contains(&7));
+        let due: Vec<usize> = due(&lists, 100.0, &mut unsplit)
+            .iter()
+            .map(|l| l.entry)
+            .collect();
+        assert_eq!(due, [2, 4], "past the bound and grown");
+        assert_eq!(unsplit.waiting, 1);
     }
 
     /// Any field set makes an outcome worth a log line.
     #[test]
     fn an_outcome_is_empty_only_with_nothing_in_it() {
         assert!(Outcome::default().is_empty());
-        let each: [fn(&mut Outcome); 7] = [
+        let each: [fn(&mut Outcome); 5] = [
             |o| o.splits = 1,
             |o| o.dead = 1,
-            |o| o.deduped = 1,
-            |o| o.no_reassign = 1,
+            |o| o.freed = 1,
             |o| o.unsplit.waiting = 1,
-            |o| o.unsplit.few_lists = 1,
             |o| o.repaired = true,
         ];
         for set in each {

@@ -6,21 +6,22 @@ pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones
 pg_pinecone's history.
 
 - **VACUUM splits grown lists.** A list past 1.5 times the size a fresh build of the current rows would
-  give it is split in `amvacuumcleanup`: 2-means on a sample of its rows, then rows of its 4 nearest lists
-  closer to a new centroid are copied to it (SPFresh's LIRE). Inserts never wait on a split: a list being
-  split takes no rows, which go to the next-nearest list. A scan finds every row whatever directory it
-  read: a copied row stays in its old list until no snapshot can need it, and a scan returns a row two
-  lists hold once. The split list's old pages and the old copies go at the first VACUUM past every
-  snapshot. Unless `hot_standby_feedback` is on, a standby query is cancelled (40001) if it reads a page a
-  replayed split reused, or a list whose old copies a replayed VACUUM dropped. The default probe count
-  scales with the square root of the list count. An error in one list's split is a WARNING naming its
-  SQLSTATE; the other lists split and the VACUUM goes on. A list whose split came to nothing is tried again
-  once it has grown a quarter. A VACUUM that changed an index's lists, or left one past the bound unsplit,
-  logs a line (INFO under `VERBOSE`, else LOG). A split works within about `maintenance_work_mem`; a list
-  of more rows than that tracks is split without its neighbours' rows, which the line counts. In simulation on SIFT1M and wiki_dpr, at up to 4x growth and with topics the
-  build never saw, the scan cost at recall@10 0.95 stayed within -4..+6% of a fresh build (+19..+50%
-  without splits). The metapage (tag 5) and list pages (layout 4) changed: indexes built by a development
-  build need a REINDEX.
+  give it is split in two by 2-means, so an index that takes inserts keeps lists near a fresh build's size
+  between REINDEXes. The other lists' rows stay where they are. In simulation on SIFT1M and wiki_dpr, at up
+  to 4x growth and with topics the build never saw, the scan cost at recall@10 0.95 stayed within -4..+10%
+  of a fresh build (+6..+50% without splits). The default probe count grows with the square root of the
+  list count.
+  - Inserts do not wait: a list being split takes no rows, and they go to the next-nearest list. With every
+    list sealed (an index of very few lists) an insert is refused with 55P03: retry it.
+  - The old list's pages are reused by the first VACUUM no older snapshot holds back. A standby query that
+    reads a page a replayed VACUUM reused is cancelled (40001) unless `hot_standby_feedback` is on.
+  - An error in one list's split is a WARNING; the other lists split and the VACUUM goes on. A list whose
+    split came to nothing is tried again once it has grown a quarter. An index of one list is not split.
+  - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
+    split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
+    `autovacuum_work_mem`).
+  - The metapage (tag 5) and list pages (layout 4) changed: an index a development build wrote needs a
+    REINDEX.
 - **A build draws its samples without bias, and faster.** The k-means sample and its shuffle (which sets
   the first centroids and the batches), calibration's query rows and the count's blocks took a random
   index by a multiply-shift, which favours some indices by about `bound / 2^32`; a draw that would favour

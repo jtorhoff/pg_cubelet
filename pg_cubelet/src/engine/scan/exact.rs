@@ -14,7 +14,7 @@ use crate::engine::{
     pages::Geometry,
 };
 
-use super::directory::{cached_directory, check_sweeps};
+use super::directory::cached_directory;
 use super::filter::{FilterState, Predicate};
 use super::ivf::rescore_and_sort;
 use super::last_scan::record_lists_probed;
@@ -67,8 +67,7 @@ pub(super) fn exact_scan_all(
 /// value matches from all list pages, then rescore them all exactly
 /// (recall 1.0; text-hash collisions fall to the executor recheck).
 /// No pool cap: the estimate routed only small match sets here, and a
-/// cap would forfeit exactness. A row a split (`engine::split`) is
-/// moving can be in two lists: it is rescored once.
+/// cap would forfeit exactness.
 pub(super) fn mode_l_scan(
     index: Index,
     heap: Heap,
@@ -84,19 +83,9 @@ pub(super) fn mode_l_scan(
             .count(),
     );
     let geometry = walker.geometry(meta);
-    let mut matches =
-        matching_tids(&walker, &geometry, pred, &directory);
-    // On a standby: is every record still there?
-    check_sweeps(index, &directory);
-    matches.sort_unstable();
-    matches.dedup();
+    let matches = matching_tids(&walker, &geometry, pred, &directory);
 
-    rescore_and_sort(
-        heap,
-        meta,
-        query,
-        matches.into_iter().map(tid_of),
-    )
+    rescore_and_sort(heap, meta, query, matches.into_iter())
 }
 
 /// The TIDs of `directory`'s lists whose stored filter value `pred`
@@ -106,12 +95,9 @@ fn matching_tids(
     geometry: &Geometry,
     pred: &Predicate,
     directory: &Directory,
-) -> Vec<(u32, u16)> {
+) -> Vec<pg_sys::ItemPointerData> {
     let mut matches = Vec::new();
     for entry in 0..directory.n_entries() {
-        if directory.list_head(entry) == INVALID_BLOCK {
-            continue;
-        }
         walker.chain_pages(
             directory.chain(entry),
             geometry,
@@ -120,7 +106,7 @@ fn matching_tids(
                     if !list_page.fnull(i)
                         && pred.matches(list_page.fval(i))
                     {
-                        matches.push(list_page.tid(i));
+                        matches.push(tid_of(list_page.tid(i)));
                     }
                 }
             },

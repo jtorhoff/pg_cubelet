@@ -46,23 +46,24 @@ pub(crate) fn next_full_xid() -> u64 {
     unsafe { pg_sys::ReadNextFullTransactionId().value }
 }
 
-/// `maintenance_work_mem`, in bytes.
-pub(crate) fn maintenance_work_mem_bytes() -> usize {
-    // SAFETY: reads a backend global (a GUC, in kB).
-    let kb = unsafe { pg_sys::maintenance_work_mem };
+/// The memory a VACUUM may use, in bytes: `autovacuum_work_mem` in an
+/// autovacuum worker if set, else `maintenance_work_mem`, as
+/// Postgres's own index cleanups take it.
+pub(crate) fn vacuum_work_mem_bytes() -> usize {
+    // SAFETY: reads backend globals (GUCs, in kB).
+    let kb = unsafe {
+        let own = pg_sys::autovacuum_work_mem;
+        if pg_sys::MyBackendType
+            == pg_sys::BackendType::B_AUTOVAC_WORKER
+            && own != -1
+        {
+            own
+        } else {
+            pg_sys::maintenance_work_mem
+        }
+    };
 
     usize::try_from(kb).unwrap_or(0).saturating_mul(1024)
-}
-
-/// Whether this server is a standby replaying WAL.
-pub(crate) fn recovery_in_progress() -> bool {
-    #[cfg(feature = "pg_test")]
-    if TEST_STANDBY.get() {
-        return true;
-    }
-
-    // SAFETY: plain backend state.
-    unsafe { pg_sys::RecoveryInProgress() }
 }
 
 /// Whether a `CREATE EXTENSION` or `ALTER EXTENSION UPDATE` script is
@@ -670,11 +671,4 @@ pub(crate) fn parse_ident(text: &str) -> Vec<Vec<u8>> {
     };
 
     names.iter().flatten().map(<[u8]>::to_vec).collect()
-}
-
-#[cfg(feature = "pg_test")]
-thread_local! {
-    /// TEST-ONLY: [`recovery_in_progress`] answers as on a standby.
-    pub(crate) static TEST_STANDBY: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
 }

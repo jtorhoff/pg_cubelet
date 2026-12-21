@@ -67,11 +67,6 @@ impl<'rel> Walker<'rel> {
         }
     }
 
-    /// The index walked.
-    pub(crate) fn index(&self) -> Index<'rel> {
-        self.index
-    }
-
     /// The guard of one walk along `chain`.
     pub(crate) fn hops(
         &self,
@@ -108,12 +103,13 @@ impl<'rel> Walker<'rel> {
     /// order, share-locked and parsed with `geometry`
     /// ([`geometry`](Self::geometry)). Every page must carry the
     /// chain's id, checked before the page is parsed
-    /// (`pages::chain_id_of`). A reader whose directory is older than
-    /// a split's reuse of its pages (`engine::split`) finds another
-    /// id. On a primary the reuse waits for every snapshot that could
-    /// hold that directory, so there it is corruption; on a standby
-    /// nothing makes the replay wait, and where the generation has
-    /// moved since it cancels the query as a recovery conflict would.
+    /// (`pages::chain_id_of`). A standby's scan whose directory is
+    /// older than the reuse of a page (`engine::split`) finds another
+    /// id: nothing makes the replay wait for it, and where the
+    /// generation has moved since, the query is cancelled as a
+    /// recovery conflict would. (A primary's reuse waits for every
+    /// snapshot that could hold that directory.) With the generation
+    /// unmoved it is corruption.
     pub(crate) fn chain_pages(
         &self,
         chain: ChainRef,
@@ -162,13 +158,7 @@ impl<'rel> Walker<'rel> {
         visit: impl FnMut(&DirPage<'_>),
     ) {
         if self.dir_pages_of(meta, visit).is_err() {
-            corrupt!(
-                self.index,
-                "pg_cubelet: corrupt centroid directory — more \
-                 entries across its pages than the metapage's \
-                 n_lists ({})",
-                meta.n_lists
-            );
+            too_many_entries(self.index, meta.n_lists);
         }
     }
 
@@ -225,6 +215,9 @@ impl<'rel> Walker<'rel> {
                     .map(|i| dir_page.list_head(i)),
             );
         });
+        if heads.len() != meta.n_lists as usize {
+            too_few_entries(self.index, meta.n_lists);
+        }
 
         heads
     }
@@ -238,21 +231,21 @@ fn retired_chain(
     found: u32,
     generation: u32,
 ) -> ! {
-    let moved =
-        || metapage::read_generation_fresh(index) != Some(generation);
-    if crate::pg::recovery_in_progress() && moved() {
+    // Not whether this is a standby: it may have been promoted since
+    // the scan read its directory.
+    if metapage::read_generation_fresh(index) != Some(generation) {
         crate::errors::SqlError::new(
             pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
             format!(
                 "pg_cubelet: index \"{}\" changed under this scan: \
-                 a list split replayed from the primary reused block \
-                 {block}",
+                 a VACUUM that split a list reused block {block}",
                 index.name()
             ),
         )
         .hint(
-            "retry the query; hot_standby_feedback = on keeps the \
-             primary from reusing pages a standby query still reads",
+            "retry the query; on a standby, hot_standby_feedback = \
+             on keeps the primary from reusing pages a query still \
+             reads",
         )
         .raise()
     }
@@ -261,6 +254,32 @@ fn retired_chain(
         index,
         "pg_cubelet: corrupt list page at block {block} — chain id \
          {found}, the directory names {want}"
+    )
+}
+
+/// Raises for directory pages that hold more entries than an
+/// unmoved metapage's `n_lists`.
+pub(crate) fn too_many_entries(
+    index: Index,
+    n_lists: u32,
+) -> ! {
+    corrupt!(
+        index,
+        "pg_cubelet: corrupt centroid directory — more entries \
+         across its pages than the metapage's n_lists ({n_lists})"
+    )
+}
+
+/// As [`too_many_entries`], for fewer: a walk that took them for all
+/// would pass lists over, or take their pages for unused.
+pub(crate) fn too_few_entries(
+    index: Index,
+    n_lists: u32,
+) -> ! {
+    corrupt!(
+        index,
+        "pg_cubelet: corrupt centroid directory — fewer entries \
+         across its pages than the metapage's n_lists ({n_lists})"
     )
 }
 

@@ -21,16 +21,17 @@
 //! the list's tail first, and an insert that finds it sealed goes to
 //! the nearest list not sealed, as above. A tail whose chain id is
 //! not the directory's, or a moved metapage generation, means a
-//! split published (or its copy cleanup ran) since this backend read
-//! the directory: it is read again and the row placed anew.
+//! split published since this backend read the directory: it is
+//! read again and the row placed anew.
 //!
 //! ## Concurrency
 //! The chain walk locks one page at a time, exclusively, and re-reads
 //! `next_block` under the lock before treating a page as the tail:
 //! `next_block` only goes `INVALID -> valid`, so a page that grew a
 //! `next` forwards the walk. Racing extenders of one tail serialize
-//! on its lock; extenders of different tails on the relation
-//! extension lock (`buffer::Index::extend`). The counter bump locks
+//! on its lock; extenders of different tails get different
+//! pages (`buffer::Index::allocate`: a freed page's conditional lock,
+//! or the relation extension lock). The counter bump locks
 //! block 0 alone and releases it before the walk, so no path holds
 //! two page locks but tail + fresh page, which no other backend can
 //! reach yet.
@@ -77,7 +78,6 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::{self, Image, Index, Lock},
-    cache::Directory,
     chain::{Chain, ChainRef, Walker},
     metapage::{self, FlatRows, Format, INVALID_BLOCK, MetaPage},
     metric::{Metric, first_non_finite, normalise_into},
@@ -85,20 +85,8 @@ use super::{
     rabitq, scan,
 };
 
-/// The non-empty list whose centroid is nearest to `vector` (module
-/// docs), but those in `sealed`. A list at a NaN distance (`inf -
-/// inf` from finite inputs) is picked only if every one is.
-fn nearest_list(
-    directory: &Directory,
-    metric: Metric,
-    vector: &[f32],
-    sealed: &[usize],
-) -> Option<usize> {
-    directory.nearest(metric, vector, sealed)
-}
-
 /// Why [`append_to_chain`] did not append.
-pub(crate) enum Refused {
+enum Refused {
     /// A split sealed the chain: append to another list.
     Sealed,
     /// The chain's pages carry another chain id: a split retired it
@@ -171,15 +159,16 @@ pub(crate) fn insert_row(
     loop {
         // k-means centroids come from data, so some list is
         // non-empty; a flat index's one chain always has a head; no
-        // chain is ever removed, and a split seals one list at a
-        // time. A directory with no head is a corrupt one.
+        // list loses its head, and a split seals one at a time. A
+        // directory with no head is a corrupt one.
         let Some(entry) =
-            nearest_list(&directory, meta.metric, &vector, &sealed)
+            directory.nearest(meta.metric, &vector, &sealed)
         else {
             if !sealed.is_empty() {
                 // A split leaves another list unsealed
                 // (`engine::split`), but a VACUUM may have sealed
-                // the last one since this backend found the others.
+                // the last one since this backend found the others,
+                // or one interrupted may have left its seal.
                 crate::errors::SqlError::new(
                     PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
                     format!(
@@ -188,7 +177,14 @@ pub(crate) fn insert_row(
                         idx.name()
                     ),
                 )
-                .hint("retry the statement once the VACUUM is done")
+                .hint(format!(
+                    "retry the statement; if no VACUUM of the table \
+                     is running, run {}",
+                    crate::spi::format_sql(
+                        "VACUUM %s",
+                        &[&idx.table_sql_name()],
+                    )
+                ))
                 .raise()
             }
             crate::engine::buffer::corrupt!(
@@ -217,16 +213,15 @@ pub(crate) fn insert_row(
                 warn_flat_growth(idx, &meta, inserted, outgrown);
             }
         }
-        let refused = match append_to_chain(
+        let Err(refused) = append_to_chain(
             idx,
             directory.chain(entry),
             meta.format,
             meta.code_bytes(),
             meta.has_filter(),
             &record,
-        ) {
-            Ok(()) => return,
-            Err(refused) => refused,
+        ) else {
+            return;
         };
         let now = metapage::read(idx);
         if now.generation != meta.generation {
@@ -350,11 +345,11 @@ fn should_warn_flat_growth(
         && (effective_total / threshold).is_power_of_two()
 }
 
-/// Walks `head`'s chain to its tail and appends one record: in place
-/// (one page) or by extending the chain (two pages, one record). See
-/// the module docs on locking. Refuses a sealed tail, and a page of
-/// another chain than `chain_id`.
-pub(crate) fn append_to_chain(
+/// Walks `chain` to its tail and appends one record: in place (one
+/// page) or by extending the chain (two pages, one record). See the
+/// module docs on locking. Refuses a sealed tail, and a page of
+/// another chain.
+fn append_to_chain(
     index: Index,
     chain: ChainRef,
     format: Format,
@@ -454,9 +449,7 @@ pub(crate) fn append_to_chain(
                 appended.push(&list_page.record(i));
             }
             appended.push(record);
-            let mut body = appended.finish(next_block, chain_id);
-            // A head's flags and `tried` stay.
-            pages::keep_header(&mut body, &list_page);
+            let body = appended.finish_rewrite(&list_page);
             write_whole(index, &mut tail, &body);
 
             return Ok(());
@@ -531,7 +524,7 @@ pub(crate) fn test_set_pd_lower(
 
 #[cfg(test)]
 mod tests {
-    use super::{flat_outgrown, nearest_list, should_warn_flat_growth};
+    use super::{flat_outgrown, should_warn_flat_growth};
     use crate::engine::{
         cache::Directory, metapage::INVALID_BLOCK, metric::Metric,
     };
@@ -555,22 +548,12 @@ mod tests {
                     directory.push(centroid, head, 1, |_, _| ());
                 }
                 assert_eq!(
-                    nearest_list(
-                        &directory,
-                        metric,
-                        &[1.0, 0.0],
-                        &[]
-                    ),
+                    directory.nearest(metric, &[1.0, 0.0], &[]),
                     Some(3),
                     "{metric:?}"
                 );
                 assert_eq!(
-                    nearest_list(
-                        &directory,
-                        metric,
-                        &[1.0, 0.0],
-                        &[3]
-                    ),
+                    directory.nearest(metric, &[1.0, 0.0], &[3]),
                     Some(2),
                     "{metric:?}: a sealed list is passed over"
                 );

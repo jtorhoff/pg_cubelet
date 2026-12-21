@@ -273,12 +273,8 @@ pub(crate) struct MetaPage {
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
     /// Bumped by each directory change since the build (a split's
-    /// publish) and each copy cleanup ([`SplitFields::begin_sweep`]):
-    /// [`read`] reloads a cached copy of another.
+    /// publish): [`read`] reloads a cached copy of another.
     pub(crate) generation: u32,
-    /// The id the next new list chain gets, as the build wrote it: a
-    /// split reads its state fresh ([`read_split_state`]).
-    pub(crate) next_chain_id: u32,
     /// `n_lists` at the build: the base [`MetaPage::default_nprobe`]
     /// scales the calibrated probe count from.
     pub(crate) built_lists: u32,
@@ -292,14 +288,12 @@ pub(crate) struct MetaPage {
 pub(crate) struct SplitState {
     pub(crate) n_lists: u32,
     pub(crate) next_chain_id: u32,
-    /// What waits for every snapshot to pass a stamp: retired pages
-    /// and the second copies of moved rows. `None` when nothing does.
-    pub(crate) waiting: Option<Waiting>,
-    /// A split began and did not finish (a crash, or an error the
-    /// VACUUM did not get past).
+    /// The stamp every snapshot must pass before the pages no list
+    /// names are reused. `None` when none wait.
+    pub(crate) recycle: Option<std::num::NonZeroU64>,
+    /// A VACUUM began to split and did not finish (a crash, a cancel,
+    /// a list it could not unseal).
     pub(crate) interrupted: bool,
-    /// The copy cleanups so far ([`SplitFields::begin_sweep`]).
-    pub(crate) sweeps: u32,
 }
 
 impl MetaPage {
@@ -468,10 +462,9 @@ fn fallback_in(words: [u32; 3]) -> Fallback {
     Fallback::from_bits(words[0] >> FALLBACK_SHIFT & 0b11)
 }
 
-/// The share of lists recall needs falls as lists are added, the
-/// count they need grows with the square root of theirs (measured on
-/// split indexes, `engine::split`): the probe count calibrated at
-/// `built` lists, at `now`, at most `now`.
+/// The probe count for `now` lists, calibrated at `built`: it grows
+/// with the square root of the list count (as simulated for
+/// `engine::split`), at most `now`.
 pub(crate) fn scaled_nprobe(
     calibrated: u32,
     built: u32,
@@ -639,29 +632,15 @@ pub(crate) fn read(index: Index) -> MetaPage {
 
 /// The generation word of a payload of this tag.
 fn generation_in(payload: &Payload) -> Option<u32> {
-    (tag_of(payload) == META_TAG).then(|| {
-        word_at(
-            payload,
-            std::mem::offset_of!(MetaPageRaw, generation),
-        )
-    })
+    let at = std::mem::offset_of!(MetaPageRaw, generation);
+
+    (tag_of(payload) == META_TAG).then(|| word_at(payload, at))
 }
 
 /// The generation in block 0 now, past the cache: what a directory
 /// reader compares before and after its walk (`scan::directory`).
 pub(crate) fn read_generation_fresh(index: Index) -> Option<u32> {
     generation_in(&read_payload(index))
-}
-
-/// The copy cleanups in block 0 now, past the cache
-/// ([`SplitState::sweeps`]), read as [`read_generation_fresh`] does:
-/// `None` for a page of another tag.
-pub(crate) fn read_sweeps_fresh(index: Index) -> Option<u32> {
-    let payload = read_payload(index);
-
-    (tag_of(&payload) == META_TAG).then(|| {
-        word_at(&payload, std::mem::offset_of!(MetaPageRaw, sweeps))
-    })
 }
 
 /// The fields of a page of `format`, before
@@ -712,61 +691,16 @@ fn from_raw(
         stats_start: raw.stats_start,
         inserted_since_build: raw.inserted_since_build,
         generation: raw.generation,
-        next_chain_id: raw.next_chain_id,
         built_lists: raw.built_lists,
     }
 }
 
-/// What waits for every snapshot to pass `stamp`, the next full
-/// transaction id after the last retirement ([`SplitState`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Waiting {
-    pub(crate) stamp: std::num::NonZeroU64,
-    pub(crate) copies: Copies,
-}
-
-/// The lists that may share a row with another: those marked touched
-/// (`pages::PageFlags`), and ...
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Copies {
-    /// ... those of chain id `.0` or later (a publish's new chains);
-    From(u32),
-    /// ... every list (a split a crash cut short).
-    All,
-}
-
-impl Copies {
-    /// Whether a list of chain id `chain_id` may share a row.
-    pub(crate) fn covers(
-        self,
-        chain_id: u32,
-    ) -> bool {
-        match self {
-            Copies::From(first) => chain_id >= first,
-            Copies::All => true,
-        }
-    }
-}
-
-/// `pending_from_chain` for [`Copies::All`]: chain ids start at 1.
-const ALL_CHAINS: u32 = 1;
-/// `pending_from_chain` for touched lists only.
-const TOUCHED_ONLY: u32 = u32::MAX;
-
 fn split_state_of(raw: &MetaPageRaw) -> SplitState {
-    let copies = match raw.pending_from_chain {
-        ALL_CHAINS => Copies::All,
-        0 => Copies::From(TOUCHED_ONLY),
-        first => Copies::From(first),
-    };
-
     SplitState {
         n_lists: raw.n_lists,
         next_chain_id: raw.next_chain_id,
-        waiting: std::num::NonZeroU64::new(raw.recycle_xid)
-            .map(|stamp| Waiting { stamp, copies }),
+        recycle: std::num::NonZeroU64::new(raw.recycle_xid),
         interrupted: raw.split_state & SPLIT_RUNNING != 0,
-        sweeps: raw.sweeps,
     }
 }
 
@@ -1093,12 +1027,11 @@ fn payload_of(meta: &MetaPage) -> Payload {
         calib_recall_bits: calibration[1],
         target_recall_bits: calibration[2],
         generation: meta.generation,
-        next_chain_id: meta.next_chain_id,
+        // The build numbers its chains `1..=n_lists`.
+        next_chain_id: meta.n_lists + 1,
         built_lists: meta.built_lists,
         recycle_xid: 0,
         split_state: 0,
-        pending_from_chain: 0,
-        sweeps: 0,
         format_version: meta.format.word(),
     }
     .encode()
@@ -1358,12 +1291,11 @@ impl SplitFields<'_> {
         Ok(first)
     }
 
-    /// The publish of a split: one more list, a new generation,
-    /// `recycle_xid` the retirement's stamp, and the lists from
-    /// `first_new` on may share rows with others until VACUUM drops
-    /// the second copies. `Err` (nothing changed) where the directory
-    /// the caller grew does not match: `entries` entries before the
-    /// new one, or at the ceiling of lists.
+    /// The publish of a split: one more list, a new generation, and
+    /// `recycle_xid` the retirement's stamp. `Err` (nothing changed)
+    /// where the directory the caller grew does not match: `entries`
+    /// entries before the new one, at the ceiling of lists, or a
+    /// chain id (`first_new`) never reserved.
     pub(crate) fn publish(
         &mut self,
         entries: usize,
@@ -1384,63 +1316,23 @@ impl SplitFields<'_> {
         }
         self.0.n_lists += 1;
         self.0.generation = self.0.generation.wrapping_add(1);
-        self.0.recycle_xid = recycle_xid;
-        if self.0.pending_from_chain == 0
-            || first_new < self.0.pending_from_chain
-        {
-            self.0.pending_from_chain = first_new;
-        }
+        self.stamp(recycle_xid);
 
         Ok(())
     }
 
-    /// After a split a crash cut short: a stamp for the pages it may
-    /// have written, unless one waits, and any list may share a row
-    /// (it may have appended one to a neighbour it did not mark).
-    pub(crate) fn repair(
+    /// Pages no list names wait from now: always the newer stamp, as
+    /// it covers the pages of an older one too.
+    pub(crate) fn stamp(
         &mut self,
         recycle_xid: u64,
     ) {
-        self.stamp(recycle_xid);
-        self.0.pending_from_chain = ALL_CHAINS;
+        self.0.recycle_xid = recycle_xid;
     }
 
-    /// After a split that stopped (an error, a half left empty): a
-    /// stamp for the pages it wrote, unless one waits, and its copies
-    /// wait among the lists it marked touched.
-    pub(crate) fn stopped(
-        &mut self,
-        recycle_xid: u64,
-    ) {
-        self.stamp(recycle_xid);
-        if self.0.pending_from_chain == 0 {
-            self.0.pending_from_chain = TOUCHED_ONLY;
-        }
-    }
-
-    fn stamp(
-        &mut self,
-        recycle_xid: u64,
-    ) {
-        if self.0.recycle_xid == 0 {
-            self.0.recycle_xid = recycle_xid;
-        }
-    }
-
-    /// Nothing waits any more: the pages are reused and the second
-    /// copies dropped.
+    /// No page waits any more.
     pub(crate) fn clear_recycle(&mut self) {
         self.0.recycle_xid = 0;
-        self.0.pending_from_chain = 0;
-    }
-
-    /// Before a copy cleanup drops a record (`split::dedupe`, its one
-    /// caller, calls it first): a new generation, and one more sweep,
-    /// which a standby scan of an older directory checks
-    /// (`scan::directory::check_sweeps`).
-    pub(crate) fn begin_sweep(&mut self) {
-        self.0.sweeps = self.0.sweeps.wrapping_add(1);
-        self.0.generation = self.0.generation.wrapping_add(1);
     }
 
     pub(crate) fn set_split_running(

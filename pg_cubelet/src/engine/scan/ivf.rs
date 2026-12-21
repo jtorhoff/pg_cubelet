@@ -1,7 +1,7 @@
 //! The IVF probe: scoring list pages by RaBitQ codes, the rescore,
 //! and an iterative scan's continuation.
 
-use std::{collections::HashSet, rc::Rc};
+use std::rc::Rc;
 
 use pgrx::prelude::*;
 
@@ -22,7 +22,6 @@ use crate::engine::{
     scorer::Scorer,
 };
 
-use super::directory::check_sweeps;
 use super::directory::{cached_directory, cached_rotation};
 use super::filter::Predicate;
 use super::last_scan::{
@@ -193,10 +192,6 @@ struct IvfCont {
     /// split (`engine::split`) may publish another meanwhile, whose
     /// entries mean other lists.
     directory: Rc<Directory>,
-    /// The TIDs of every candidate admitted so far: a split copies a
-    /// record before it removes the original, so two lists can hold
-    /// one row for a while.
-    admitted: HashSet<(u32, u16)>,
     query: Vec<f32>,
     scorer: Scorer,
     lists: Lists,
@@ -257,7 +252,6 @@ impl IvfCont {
         IvfCont {
             meta: *meta,
             directory,
-            admitted: HashSet::new(),
             query,
             scorer,
             lists,
@@ -273,13 +267,13 @@ impl IvfCont {
 
     /// Probes the next `nprobe` lists (RaBitQ-estimated candidates,
     /// with the optional in-loop filter intersection) into
-    /// `pending`, but rows already admitted. Each list's prep needs
-    /// its centroid and the directory's `P^T c`.
+    /// `pending`. Each list's prep needs its centroid and the
+    /// directory's `P^T c`.
     fn probe(
         &mut self,
         index: Index,
     ) {
-        let directory = Rc::clone(&self.directory);
+        let directory = &self.directory;
         let mut buf = if self.order.bounded() {
             CandBuf::best(self.pool)
         } else {
@@ -311,12 +305,9 @@ impl IvfCont {
             );
         }
         let probed = lists.len();
-        // The lists read, on a standby: is every record still there?
-        check_sweeps(index, &directory);
         let mut cands = buf.into_candidates();
         let kept_all = cands.len() as u64 == counters.scanned;
         self.skip.remove_from(&mut cands);
-        cands.retain(|c| self.admitted.insert(c.tid));
         self.pending.refill(cands, kept_all);
         record_scan_counters(&counters);
         record_lists_probed(probed);

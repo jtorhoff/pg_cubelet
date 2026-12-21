@@ -4,8 +4,8 @@
 /// The payload's layout tag, its first word.
 pub(super) const META_TAG: u32 = 5;
 /// Offset of the `format_version` word in the metapage payload: the
-/// last of its 120 bytes.
-pub(crate) const FORMAT_OFFSET: usize = 116;
+/// last of its 112 bytes.
+pub(crate) const FORMAT_OFFSET: usize = 108;
 
 /// The on-disk payload, `repr(C)` for a stable byte layout. An
 /// unfiltered index stores [`FilterKind::None`](
@@ -75,20 +75,13 @@ pub(super) struct MetaPageRaw {
     /// `n_lists` when the index was built: the calibrated probe
     /// count's base.
     pub(super) built_lists: u32,
-    /// The next full transaction id when a split last retired a
-    /// chain, 0 when no retired page waits: its pages are reused once
-    /// no snapshot is older (`engine::split`).
+    /// The next full transaction id when pages last began to wait for
+    /// reuse (a split's retired chain, or one never published), 0
+    /// when none wait: they are reused once no snapshot is older
+    /// (`engine::split`).
     pub(super) recycle_xid: u64,
     /// Bit 0: a split began and has not finished.
     pub(super) split_state: u32,
-    /// The first chain id since the last copy cleanup, 0 for none (1:
-    /// every list): those lists, and the lists marked touched, may
-    /// hold a row another list holds too, until VACUUM drops the
-    /// second copies past the stamp (`engine::split`).
-    pub(super) pending_from_chain: u32,
-    /// Bumped by each copy cleanup, which drops records a scan of an
-    /// older directory may still need: a standby scan checks it.
-    pub(super) sweeps: u32,
     /// The index format (parent module docs). Last, so the struct
     /// has no tail padding.
     pub(super) format_version: u32,
@@ -191,8 +184,6 @@ payload_codec!(MetaPageRaw {
     built_lists,
     recycle_xid,
     split_state,
-    pending_from_chain,
-    sweeps,
     format_version,
 });
 
@@ -246,9 +237,7 @@ mod tests {
             built_lists: 24,
             recycle_xid: 0x1112_1314_1516_1718,
             split_state: 25,
-            pending_from_chain: 26,
-            sweeps: 27,
-            format_version: 28,
+            format_version: 26,
         };
         let bytes = raw.encode();
         let word = |at: usize| word_at(&bytes, at);
@@ -270,10 +259,7 @@ mod tests {
             u64::from_ne_bytes(bytes[96..104].try_into().unwrap()),
             0x1112_1314_1516_1718
         );
-        assert_eq!(
-            [word(104), word(108), word(112), word(116)],
-            [25, 26, 27, 28]
-        );
+        assert_eq!([word(104), word(108)], [25, 26]);
         assert_eq!(MetaPageRaw::decode(&bytes), raw);
     }
 }

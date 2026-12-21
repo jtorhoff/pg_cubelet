@@ -101,8 +101,22 @@ impl ListBody {
         }
     }
 
-    /// The bytes to write at `PageGetContents`: the header (no
-    /// flags), then each array at its offset, the unused slots zero.
+    /// [`finish`](Self::finish) for a page that replaces `old` where
+    /// it is: `old`'s links, chain id, flags and `tried`.
+    pub(crate) fn finish_rewrite(
+        self,
+        old: &ListPage<'_>,
+    ) -> Vec<u8> {
+        let mut body = self.finish(old.next_block, old.chain_id);
+        set_flags_in_place(&mut body, old.flags);
+        set_tried_in_place(&mut body, old.tried);
+
+        body
+    }
+
+    /// A new page's bytes to write at `PageGetContents`: the header
+    /// (no flags), then each array at its offset, the unused slots
+    /// zero.
     pub(crate) fn finish(
         self,
         next_block: u32,
@@ -209,29 +223,9 @@ impl PageFlags {
     const SEALED: u32 = 1;
     /// The page belongs to no chain and waits for reuse.
     const FREE: u32 = 2;
-    /// On a chain's head: a split copied rows from or to the chain,
-    /// so it may share a row with another list until the copy
-    /// cleanup (`engine::split`).
-    const TOUCHED: u32 = 4;
 
     pub(crate) fn sealed(self) -> bool {
         self.0 & Self::SEALED != 0
-    }
-
-    pub(crate) fn touched(self) -> bool {
-        self.0 & Self::TOUCHED != 0
-    }
-
-    /// These flags with the touched mark set or cleared.
-    pub(crate) fn with_touched(
-        self,
-        touched: bool,
-    ) -> PageFlags {
-        if touched {
-            PageFlags(self.0 | Self::TOUCHED)
-        } else {
-            PageFlags(self.0 & !Self::TOUCHED)
-        }
     }
 
     /// These flags with the seal set or cleared.
@@ -264,16 +258,6 @@ pub(crate) fn set_tried_in_place(
 ) {
     buf[TRIED_OFFSET..TRIED_OFFSET + 4]
         .copy_from_slice(&rows.to_le_bytes());
-}
-
-/// `body`, a rewrite of `old`, with `old`'s flags and `tried`: the
-/// header words [`ListBody::finish`] writes zero.
-pub(crate) fn keep_header(
-    body: &mut [u8],
-    old: &ListPage<'_>,
-) {
-    set_flags_in_place(body, old.flags);
-    set_tried_in_place(body, old.tried);
 }
 
 /// The chain id in the header of the list page whose contents are

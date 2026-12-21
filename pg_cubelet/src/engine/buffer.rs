@@ -461,6 +461,7 @@ impl<'rel> Index<'rel> {
                 Some(PageBuf::new(buffer, Lock::Exclusive))
             } else {
                 pg_sys::ReleaseBuffer(buffer);
+
                 None
             }
         }

@@ -135,13 +135,13 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 **When centroids change.** The IVF centroids (and the calibrated probe count and pool) are computed at
 `CREATE INDEX` and recomputed in full only by a REINDEX. `aminsert` never moves them: it assigns each new
 row to the nearest existing centroid. **VACUUM splits a list that has grown** past 1.5 times the size a fresh
-build of the current rows would give it: 2-means on that list's rows, and rows of its 4 nearest lists that
-are closer to a new centroid move there. Autovacuum's insert threshold sets the pace; a manual `VACUUM`
-splits at once (`VACUUM (VERBOSE)` reports the splits at INFO, other VACUUMs in the server log). The default probe count grows with the square root
-of the list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw,
-the split index scanned within -4..+6% of a fresh build at the same recall, the unsplit one +19..+50%. A
-REINDEX still recalibrates; `cubelet.schedule_maintenance` schedules one at `drift_threshold` inserts
-(default `0.2`, see below). Deletes never trigger a recompute.
+build of the current rows would give it, by 2-means on that list's rows; no other list's rows move.
+Autovacuum's insert threshold sets the pace; a manual `VACUUM` splits at once (`VACUUM (VERBOSE)` reports the
+splits at INFO, other VACUUMs in the server log). The default probe count grows with the square root of the
+list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw, the split
+index scanned within -4..+10% of a fresh build at the same recall, the unsplit one +6..+50%. A REINDEX still
+recalibrates; `cubelet.schedule_maintenance` schedules one at `drift_threshold` inserts (default `0.2`, see
+below). Deletes never trigger a recompute.
 
 **The drift model.** `aminsert` appends new rows in place (nearest-centroid, 1-2 pages/record) —
 cheap, but every append leaves the index's IVF clustering (its centroids and lists) a little

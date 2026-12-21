@@ -152,6 +152,7 @@ WARNING goes through `errors::Notice`, with `.detail()` and `.hint()`.
 | refused by design | 0A000 | `unsupported` | `partial indexes are not supported` |
 | privilege | 42501 | `no_privilege` | `must own the table` |
 | dimension or row caps | 54000 | `limit` | `supports at most N dimensions` |
+| busy: worth a retry | 55P03, 40001 | `SqlError::new` | `every list of index "x" is sealed for a split` |
 | unreadable native index page | XX002 | `corrupt_index` | `corrupt list page`; the HINT is `REINDEX INDEX <name>`, or during a build the statement to run again |
 
 A shape Postgres already names keeps its code (the 42703 and 42804 rows above, 42809 wrong relation kind),

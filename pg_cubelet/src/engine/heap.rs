@@ -193,9 +193,34 @@ fn another_dimension(
 /// What [`Fetch::split_read`] found.
 pub(crate) enum SplitRead {
     Vector(Vec<f32>),
-    /// No version at all (a pruned chain, its line pointer dead) or
-    /// a NULL vector: the record is dead to everyone.
+    /// No version with a vector is left: the record is dead to
+    /// everyone.
     Gone,
+}
+
+/// A registered snapshot of now, for [`Fetch::split_read`];
+/// unregistered on drop (an error leaves it to the resource owner).
+pub(crate) struct Latest(pg_sys::Snapshot);
+
+impl Latest {
+    pub(crate) fn take() -> Latest {
+        // SAFETY: registered with the current resource owner, which
+        // releases it if `drop` never runs.
+        Latest(unsafe {
+            pg_sys::RegisterSnapshot(pg_sys::GetLatestSnapshot())
+        })
+    }
+}
+
+impl Drop for Latest {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+
+        // SAFETY: registered by `take`, unregistered once.
+        unsafe { pg_sys::UnregisterSnapshot(self.0) }
+    }
 }
 
 /// Rows of a [`Heap`] by TID: an index fetch and its slot.
@@ -275,58 +300,123 @@ impl Fetch<'_> {
         Some(key)
     }
 
-    /// What a split (`engine::split`) reads of the row at `tid`
-    /// (`attnum`'s vector): its first version under the heap's
-    /// `SnapshotAny`, live or dead, as every version of a HOT chain
-    /// has the indexed column's value. A record stays while any
-    /// version may be seen, as VACUUM keeps it, so its vector is
-    /// read and the record re-encoded. A dead version's out-of-line
-    /// value may be gone already (VACUUM of the TOAST table does not
-    /// wait for this VACUUM's snapshot): its detoast raises, which
-    /// the split's own subtransaction confines. A malformed vector,
-    /// or one of another dimension than `dim`, is 22000 naming the
-    /// row.
+    /// The vector (`attnum`) a split (`engine::split`) encodes anew
+    /// for the record of `tid`: of the version `latest` sees, else
+    /// (an insert in progress, a row deleted since a snapshot still
+    /// open) of the newest version of its HOT chain that has one. Not
+    /// just any version: where the chain is older than the index
+    /// (`indcheckxmin`), an old one can hold another vector or NULL.
+    /// The heap's snapshot must be `SnapshotAny`. A deleted version's
+    /// out-of-line value may be gone already (VACUUM of the TOAST
+    /// table): an error (XX001). A malformed vector, or one of
+    /// another dimension than `dim`, is 22000 naming the row.
     pub(crate) fn split_read(
         &mut self,
         tid: pg_sys::ItemPointerData,
         attnum: i16,
         dim: usize,
+        latest: &Latest,
     ) -> SplitRead {
-        let mut found_tid = tid;
-        // SAFETY: a live fetch and slot (`Heap::fetch`), the heap's
-        // snapshot; the datum is a `vector` (module docs), detoasted
-        // before its header is read.
-        let vector = unsafe {
-            let (mut call_again, mut all_dead) = (false, false);
-            if !pg_sys::table_index_fetch_tuple(
-                self.fetch,
-                &mut found_tid,
+        let (mut again, mut found) = (false, tid);
+        if self.version(&mut found, latest.0, &mut again)
+            && self.column(attnum).is_some()
+        {
+            return self.split_vector(found, attnum, dim);
+        }
+        let (mut again, mut at, mut newest) = (false, tid, None);
+        while self.version(&mut at, self.heap.snapshot, &mut again) {
+            if self.column(attnum).is_some() {
+                newest = Some(at);
+            }
+        }
+        let Some(mut found) = newest else {
+            return SplitRead::Gone;
+        };
+        // SAFETY: the open table, its `SnapshotAny` and a live slot.
+        let still = unsafe {
+            pg_sys::table_tuple_fetch_row_version(
+                self.heap.rel,
+                &mut found,
                 self.heap.snapshot,
                 self.slot,
-                &mut call_again,
-                &mut all_dead,
-            ) {
-                return SplitRead::Gone;
-            }
-            let mut isnull = false;
-            let datum = pg_sys::slot_getattr(
+            )
+        };
+        if !still {
+            // Pruned since: dead to everyone.
+            return SplitRead::Gone;
+        }
+
+        self.split_vector(found, attnum, dim)
+    }
+
+    /// Puts the next version of the HOT chain at `tid` that
+    /// `snapshot` sees in the slot, `tid` its place; `again` is false
+    /// for the first and Postgres's to keep between calls.
+    fn version(
+        &mut self,
+        tid: &mut pg_sys::ItemPointerData,
+        snapshot: pg_sys::Snapshot,
+        again: &mut bool,
+    ) -> bool {
+        let first = !*again;
+        // SAFETY: a live fetch and slot (`Heap::fetch`); a registered
+        // snapshot or `SnapshotAny`.
+        let found = unsafe {
+            pg_sys::table_index_fetch_tuple(
+                self.fetch,
+                tid,
+                snapshot,
+                self.slot,
+                again,
+                std::ptr::null_mut(),
+            )
+        };
+
+        // An MVCC snapshot sees one version: Postgres leaves `again`
+        // false, and a second call would start over.
+        found && (first || *again)
+    }
+
+    /// The slot's column `attnum`, `None` if NULL.
+    fn column(
+        &mut self,
+        attnum: i16,
+    ) -> Option<pg_sys::Datum> {
+        let mut isnull = false;
+        // SAFETY: the slot holds a row; Postgres raises for a column
+        // it does not have.
+        let datum = unsafe {
+            pg_sys::slot_getattr(
                 self.slot,
                 attnum as i32,
                 &mut isnull,
-            );
-            if isnull {
-                return SplitRead::Gone;
-            }
-            crate::vector::parse(datum, self.half).unwrap_or_else(
-                |malformed| {
-                    self.bad_row(found_tid, |row| {
-                        malformed_vector(row, &malformed)
-                    })
-                },
             )
         };
+
+        (!isnull).then_some(datum)
+    }
+
+    /// The slot's vector, the row at `found`.
+    fn split_vector(
+        &mut self,
+        found: pg_sys::ItemPointerData,
+        attnum: i16,
+        dim: usize,
+    ) -> SplitRead {
+        let Some(datum) = self.column(attnum) else {
+            return SplitRead::Gone;
+        };
+        // SAFETY: a `vector` datum (module docs) of the slot's row,
+        // detoasted before its header is read.
+        let vector =
+            unsafe { crate::vector::parse(datum, self.half) }
+                .unwrap_or_else(|malformed| {
+                    self.bad_row(found, |row| {
+                        malformed_vector(row, &malformed)
+                    })
+                });
         if vector.len() != dim {
-            self.bad_row(found_tid, |row| {
+            self.bad_row(found, |row| {
                 another_dimension(row, vector.len(), dim)
             })
         }

@@ -35,8 +35,11 @@ use super::{
     chain::{Chain, Walker},
     heap::tid_of,
     metapage::{INVALID_BLOCK, MetaPage},
-    pages::{self, Geometry, ListBody, ListPage},
+    pages::{Geometry, ListBody, ListPage},
 };
+// `pg_test`-only, as `HashSet` above.
+#[cfg(feature = "pg_test")]
+use super::pages;
 
 /// [`bulk_delete`]'s result, folded into `IndexBulkDeleteResult` by
 /// `am::ambulkdelete`.
@@ -65,46 +68,28 @@ pub(crate) fn bulk_delete(
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
 
-    let mut stats = SweepStats { live: 0, dead: 0 };
+    let mut live = 0u64;
+    let mut dead = 0u64;
     for head in walker.list_heads(meta) {
-        sweep_chain(
-            &walker,
-            head,
-            &geometry,
-            &mut is_dead,
-            &mut stats,
-        );
+        let mut hops = walker.hops(Chain::List);
+        let mut block = head;
+        while block != INVALID_BLOCK {
+            hops.step();
+            // Between pages, with no buffer held: honour
+            // vacuum_cost_delay like core's index AMs.
+            crate::pg::vacuum_delay();
+            block = sweep_page(
+                index,
+                block,
+                &geometry,
+                &mut is_dead,
+                &mut live,
+                &mut dead,
+            );
+        }
     }
 
-    stats
-}
-
-/// Drops the records `is_dead` names from the chain at `head`,
-/// counting into `stats`: [`bulk_delete`]'s sweep of one list, and a
-/// split's removal of the rows it moved (`engine::split`).
-pub(crate) fn sweep_chain(
-    walker: &Walker,
-    head: pg_sys::BlockNumber,
-    geometry: &Geometry,
-    is_dead: &mut impl FnMut(pg_sys::ItemPointerData) -> bool,
-    stats: &mut SweepStats,
-) {
-    let mut hops = walker.hops(Chain::List);
-    let mut block = head;
-    while block != INVALID_BLOCK {
-        hops.step();
-        // Between pages, with no buffer held: honour
-        // vacuum_cost_delay like core's index AMs.
-        crate::pg::vacuum_delay();
-        block = sweep_page(
-            walker.index(),
-            block,
-            geometry,
-            is_dead,
-            &mut stats.live,
-            &mut stats.dead,
-        );
-    }
+    SweepStats { live, dead }
 }
 
 /// Sweeps one list page: rewrites it in place (same `next_block`,
@@ -156,8 +141,7 @@ fn sweep_page(
         compacted.push(&list_page.record(i));
     }
     // A sealed chain stays sealed (`engine::split`).
-    let mut body = compacted.finish(next_block, list_page.chain_id);
-    pages::keep_header(&mut body, &list_page);
+    let body = compacted.finish_rewrite(&list_page);
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(&body)
     });
@@ -201,9 +185,6 @@ pub(crate) fn debug_list_pages(
     let directory =
         crate::engine::scan::cached_directory(index, meta);
     for list_idx in 0..directory.n_entries() {
-        if directory.list_head(list_idx) == INVALID_BLOCK {
-            continue;
-        }
         walker.chain_pages(
             directory.chain(list_idx),
             &geometry,

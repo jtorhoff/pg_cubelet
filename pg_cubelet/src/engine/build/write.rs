@@ -131,7 +131,6 @@ pub(super) fn write_index(
         },
         inserted_since_build: 0,
         generation: 0,
-        next_chain_id: chain_id(n_lists),
         built_lists: n_lists as u32,
     };
     metapage::write(idx, &meta);

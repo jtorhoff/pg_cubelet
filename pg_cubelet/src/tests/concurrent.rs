@@ -211,14 +211,26 @@ fn build_under_writes(
     result.unwrap_or_else(|e| panic!("{build}: {e}"));
 }
 
-/// The build lists no row twice, and after VACUUM `index` lists
-/// each live row of `table` and no other TID (a split VACUUM makes
-/// may keep a moved row's copy a while, `engine::split`).
+/// After VACUUM, `index` lists each live row of `table` exactly
+/// once, and no other TID.
 fn assert_lists_every_row(
     conninfo: &str,
     table: &str,
     index: &str,
 ) {
+    dblink_exec(conninfo, &format_sql("VACUUM %I", &[&table]));
+    assert_eq!(
+        dblink_i64(
+            conninfo,
+            &format_sql(
+                "SELECT count(*) FROM pg_index WHERE indexrelid = \
+                 %L::REGCLASS AND indisvalid",
+                &[&index],
+            )
+        ),
+        1,
+        "{index} is valid"
+    );
     let listed = format_sql(
         r#"
             SELECT UNNEST(tids) AS t
@@ -236,19 +248,6 @@ fn assert_lists_every_row(
         ),
         0,
         "{index}: no TID listed twice"
-    );
-    dblink_exec(conninfo, &format_sql("VACUUM %I", &[&table]));
-    assert_eq!(
-        dblink_i64(
-            conninfo,
-            &format_sql(
-                "SELECT count(*) FROM pg_index WHERE indexrelid = \
-                 %L::REGCLASS AND indisvalid",
-                &[&index],
-            )
-        ),
-        1,
-        "{index} is valid"
     );
     assert_eq!(
         dblink_i64(

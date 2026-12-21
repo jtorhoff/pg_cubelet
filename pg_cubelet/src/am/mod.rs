@@ -11,11 +11,12 @@ mod cost;
 use pgrx::{PgBox, PgMemoryContexts, prelude::*};
 
 use crate::engine::{
+    split::{MIN_LISTS, Outcome, Step},
     buffer::Index,
     heap::IndexRow,
     metapage::{self, MetaPage},
 };
-use crate::{errors, spi::format_sql};
+use crate::{errors, guard::Caught, spi::format_sql};
 
 // The handler takes `internal`, which pgrx cannot derive SQL for, so
 // its `CREATE FUNCTION`/`CREATE ACCESS METHOD` text is given
@@ -191,7 +192,6 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
                 stats_start: metapage::INVALID_BLOCK,
                 inserted_since_build: 0,
                 generation: 0,
-                next_chain_id: 1,
                 built_lists: 0,
                 ..meta
             },
@@ -365,7 +365,7 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
         // own subtransaction too (`engine::split`). A cancel or a
         // termination still ends the VACUUM. What was done before an
         // error stays on the pages: `done` outlives it.
-        let mut done = crate::engine::split::Outcome::default();
+        let mut done = Outcome::default();
         let stopped = crate::guard::isolated_unless(
             std::panic::AssertUnwindSafe(|| {
                 crate::engine::split::maintain(index, heap, &mut done)
@@ -375,77 +375,70 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
         .err();
         let verbose = (*info).message_level >= pg_sys::INFO as i32;
         report_maintenance(index, &done, stopped.as_ref(), verbose);
+
         stats
     }
 }
 
-/// The log line of a cleanup that did something: INFO under `VACUUM
-/// (VERBOSE)`, else LOG, so the server log shows autovacuum's.
+/// The WARNINGs of the errors a cleanup went on after, and the log
+/// line of one that did something: INFO under `VACUUM (VERBOSE)`,
+/// else LOG, so the server log shows autovacuum's.
 pub(crate) fn report_maintenance(
     index: Index,
-    done: &crate::engine::split::Outcome,
-    stopped: Option<&crate::guard::Caught>,
+    done: &Outcome,
+    stopped: Option<&Caught>,
     verbose: bool,
 ) {
-    let failures = done
-        .failed
-        .iter()
-        .map(|(entry, caught)| (Some(*entry), caught))
-        .chain(stopped.map(|caught| (None, caught)));
-    for (entry, caught) in failures {
-        let what = match entry {
-            Some(entry) => format!("the split of list {entry}"),
-            None => "list maintenance".to_string(),
+    for failure in &done.failed {
+        let entry = failure.entry;
+        let (what, next) = match failure.step {
+            Step::Split => (
+                format!("the split of list {entry} stopped"),
+                "the list is tried again once it has grown a quarter",
+            ),
+            Step::Repair => (
+                format!("list {entry} was left as the split left it"),
+                "it may take no inserts until the next VACUUM \
+                 repairs it",
+            ),
         };
-        let mut warning = errors::Notice::new(format!(
-            "pg_cubelet: index \"{}\": {what} stopped: {}",
-            index.name(),
-            caught.message
-        ))
-        .detail(format!(
-            "SQLSTATE {}; the VACUUM went on; {}",
-            crate::guard::sqlstate(caught.code),
-            next_step(index, entry.is_some(), caught)
-        ));
-        if let Some(hint) = &caught.hint {
-            warning = warning.hint(hint.clone());
-        }
-        warning.warning();
+        warn_of(index, &what, next, &failure.caught);
+    }
+    if let Some(caught) = stopped {
+        let next = "the next VACUUM tries again";
+        warn_of(index, "list maintenance stopped", next, caught);
     }
     if done.is_empty() && stopped.is_none() {
         return;
     }
-    let u = &done.unsplit;
+    let left = &done.unsplit;
+    let errors =
+        done.failed.iter().filter(|f| f.step == Step::Split).count();
     let line = format!(
-        "pg_cubelet: index \"{}\": {} lists split ({} without \
-         the neighbours' rows, past maintenance_work_mem), {} rows \
-         moved, {} dead rows dropped, {} second copies dropped, {} \
-         pages freed; left unsplit: {} with too few rows, {} whose \
-         rows 2-means cannot part, {} with a half left empty, {} not \
-         grown since a split came to nothing, {} below {} lists, {} \
-         at the list ceiling, {} by an error{}{}",
+        "pg_cubelet: index \"{}\": {} lists split, {} dead rows \
+         dropped, {} pages freed; {} halves nearly as long as their \
+         list; left unsplit: {} with too few rows, {} whose rows \
+         2-means cannot part, {} not grown since, {} in an index of \
+         fewer than {MIN_LISTS} lists, {} at the list ceiling, {} by \
+         an error{}{}",
         index.name(),
         done.splits,
-        done.no_reassign,
-        done.moved,
         done.dead,
-        done.deduped,
         done.freed,
-        u.too_few,
-        u.unparted,
-        u.empty_half,
-        u.waiting,
-        u.few_lists,
-        crate::engine::split::MIN_LISTS,
-        u.full,
-        done.failed.len(),
+        left.not_shrunk,
+        left.too_few,
+        left.unparted,
+        left.waiting,
+        left.few_lists,
+        left.full,
+        errors,
         if done.repaired {
-            "; an unfinished split stamped for its cleanup"
+            "; cleaned up after an interrupted VACUUM"
         } else {
             ""
         },
         if stopped.is_some() {
-            "; the maintenance stopped early"
+            "; stopped early"
         } else {
             ""
         }
@@ -457,31 +450,37 @@ pub(crate) fn report_maintenance(
     }
 }
 
-/// What the WARNING of a failed split (`list`), or of maintenance
-/// that stopped, says comes next. A failed list waits to grow
-/// whatever the error (`engine::split`); an error of its own HINT
-/// names its fix, and a dead row's stored value that VACUUM of the
-/// TOAST table removed first (XX001) needs none.
-fn next_step(
+/// A WARNING of an error the VACUUM went on after: its SQLSTATE and
+/// DETAIL, what comes `next`, and its own HINT, else where to look if
+/// it comes back.
+fn warn_of(
     index: Index,
-    list: bool,
-    caught: &crate::guard::Caught,
-) -> String {
-    let again = if list {
-        "the list is tried again once it has grown a quarter"
-    } else {
-        "the next VACUUM tries again"
-    };
-    let passes = caught.transient
-        || crate::guard::sqlstate(caught.code) == "XX001";
-    if passes || caught.hint.is_some() {
-        return again.to_string();
-    }
+    what: &str,
+    next: &str,
+    caught: &Caught,
+) {
+    let detail = caught
+        .detail
+        .as_ref()
+        .map_or(String::new(), |detail| format!(" {detail}"));
+    let hint = caught.hint.clone().unwrap_or_else(|| {
+        format!(
+            "if it comes back: SELECT * FROM cubelet.doctor(), or {}",
+            index.reindex_hint()
+        )
+    });
 
-    format!(
-        "{again}; SELECT * FROM cubelet.doctor(), or {}",
-        index.reindex_hint()
-    )
+    errors::Notice::new(format!(
+        "pg_cubelet: index \"{}\": {what}: {}",
+        index.name(),
+        caught.message
+    ))
+    .detail(format!(
+        "SQLSTATE {}; the VACUUM went on; {next}.{detail}",
+        crate::guard::sqlstate(caught.code)
+    ))
+    .hint(hint)
+    .warning();
 }
 
 /// TEST-ONLY: `amvacuumcleanup`'s body on index `oid`, in the
@@ -492,7 +491,7 @@ fn next_step(
 pub(crate) fn test_vacuum_cleanup(
     oid: pg_sys::Oid,
     removable: bool,
-) -> crate::engine::split::Outcome {
+) -> Outcome {
     let lock = pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
     // SAFETY: the relations are opened and closed here, locked for
     // the call; `SnapshotAnyData` needs no registration.
@@ -506,7 +505,7 @@ pub(crate) fn test_vacuum_cleanup(
             oid,
             &raw mut pg_sys::SnapshotAnyData,
         );
-        let mut done = crate::engine::split::Outcome::default();
+        let mut done = Outcome::default();
         crate::engine::split::maintain_with(
             index,
             heap,
@@ -515,6 +514,7 @@ pub(crate) fn test_vacuum_cleanup(
         );
         pg_sys::index_close(rel, lock);
         pg_sys::table_close(table, lock);
+
         done
     }
 }

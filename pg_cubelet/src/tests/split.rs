@@ -39,8 +39,13 @@ impl SplitCase<'_> {
         };
         // `column` is one of two literals.
         Spi::run(&format_sql(
-            "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
-             VECTOR(%L)%s)",
+            r#"
+                CREATE TABLE %I (
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(%L)
+                    %s
+                )
+            "#,
             &[&self.table, &vectors[0].len(), &column],
         ))
         .expect("create table");
@@ -52,8 +57,11 @@ impl SplitCase<'_> {
         };
         // `self.opclass` and `key` are literals; the options too.
         Spi::run(&format_sql(
-            "CREATE INDEX %I ON %I USING cubelet (embedding %s%s) \
-             WITH (%s)",
+            r#"
+                CREATE INDEX %I ON %I
+                USING cubelet (embedding %s %s)
+                WITH (%s)
+            "#,
             &[
                 &self.index(),
                 &self.table,
@@ -224,9 +232,19 @@ fn split_longest(oid: pg_sys::Oid) -> usize {
     longest
 }
 
-/// Splits, then checks every row is listed (twice at most until the
-/// copies go), every list within the bound, recall, and that a
-/// cleanup past the stamp leaves each row once. Returns the split's
+/// The rows the lists hold, each once.
+fn split_rows(oid: pg_sys::Oid) -> usize {
+    let tids = split_listed_tids(oid);
+    let unique: std::collections::HashSet<&String> =
+        tids.iter().collect();
+    assert_eq!(unique.len(), tids.len(), "a row in two lists");
+
+    tids.len()
+}
+
+/// Splits, then checks each row is in one list, every list within
+/// the bound, the probe count, recall, and that a cleanup past the
+/// stamp frees the retired pages and no row. Returns the split's
 /// outcome.
 fn split_and_check(
     case: &SplitCase<'_>,
@@ -237,61 +255,37 @@ fn split_and_check(
     let before = index_meta(&case.index());
 
     let done = crate::am::test_vacuum_cleanup(oid, false);
-    let first = split_longest(oid);
-    // A split's rows can grow a neighbour in the last round: the
-    // next VACUUMs split it.
-    let mut splits = done.splits;
-    let settled = (0..3).any(|_| {
-        let more = crate::am::test_vacuum_cleanup(oid, false).splits;
-        splits += more;
-        more == 0
-    });
-    assert!(settled, "still splitting after four VACUUMs");
 
     let after = index_meta(&case.index());
-    assert!(done.splits > 0, "{done:?}");
-    assert_eq!(after.n_lists, before.n_lists + splits);
+    assert!(done.splits > 0 && done.failed.is_empty(), "{done:?}");
+    assert_eq!(done.unsplit, Default::default(), "{done:?}");
+    assert_eq!(after.n_lists, before.n_lists + done.splits);
     assert_eq!(after.built_lists, before.n_lists);
     assert_ne!(after.generation, before.generation);
     let state = split_state(oid);
     assert!(!state.interrupted);
-    let waiting = state.waiting.expect("the retired chains wait");
-    assert_eq!(
-        waiting.copies,
-        crate::engine::metapage::Copies::From(before.next_chain_id),
-        "the first new chain of the VACUUM"
-    );
-    assert!(split_touched(oid) > 0, "neighbours marked");
-    let tids = split_listed_tids(oid);
-    let unique: std::collections::HashSet<&String> =
-        tids.iter().collect();
-    assert_eq!(unique.len(), vectors.len(), "every row listed");
+    assert!(state.recycle.is_some(), "the retired chains wait");
+    assert_eq!(split_rows(oid), vectors.len(), "every row listed");
     let bound = crate::engine::split::split_bound(
         vectors.len() as u64,
         before.total_vectors,
         before.n_lists,
     )
     .unwrap();
-    let (last, bound) = (split_longest(oid) as f64, bound.ceil());
-    assert!(first as f64 <= 1.5 * bound, "{first} rows, {bound}");
-    assert!(last <= bound, "a list of {last} rows over {bound}");
+    let longest = split_longest(oid);
+    assert!(longest as f64 <= bound, "{longest} rows over {bound}");
     if before.calibrated() {
-        assert!(after.default_nprobe() >= before.default_nprobe());
+        assert!(after.default_nprobe() > before.default_nprobe());
     }
     let n = vectors.len();
     let recall =
         split_recall(case.table, op, vectors, (0..n).step_by(97));
     assert!(recall >= 0.9, "{}: recall@10 {recall}", case.opclass);
 
-    // Past the stamp: the second copies go, and retired pages free.
     let past = crate::am::test_vacuum_cleanup(oid, true);
-    assert_eq!(past.deduped as usize, tids.len() - unique.len());
-    assert!(past.freed > 0, "{past:?}");
-    let cleaned = split_state(oid);
-    assert_eq!(cleaned.waiting, None);
-    assert_eq!(cleaned.sweeps, state.sweeps + 1, "one cleanup");
-    assert_eq!(split_touched(oid), 0, "the marks cleared");
-    assert_eq!(split_listed_tids(oid).len(), vectors.len());
+    assert!(past.freed > 0 && past.splits == 0, "{past:?}");
+    assert_eq!(split_state(oid).recycle, None);
+    assert_eq!(split_rows(oid), vectors.len());
 
     done
 }
@@ -299,18 +293,13 @@ fn split_and_check(
 #[pg_test]
 fn vacuum_splits_grown_lists_and_keeps_every_row_once() {
     install_am_opclasses();
-    // Overlapping clusters: rows sit between lists to move.
     let vectors = gaussian_mixture(3, 4_000, 8, 40, 2.0);
     let case = SplitCase::new("split_grown");
 
-    let done = split_and_check(&case, "<->", &vectors);
+    split_and_check(&case, "<->", &vectors);
 
-    assert!(done.moved > 0, "rows moved between lists: {done:?}");
-    let again = crate::am::test_vacuum_cleanup(
-        split_oid(&case.index()),
-        false,
-    );
-    assert_eq!(again.splits, 0, "nothing left to split: {again:?}");
+    let meta = index_meta(&case.index());
+    assert!(meta.calibrated(), "the probe count was compared");
 }
 
 /// Cosine (vectors scaled apart, so unit ones differ from them) and
@@ -354,7 +343,7 @@ fn a_filtered_index_keeps_its_filter_values_through_a_split() {
     Spi::run("SET cubelet.force_scan_mode = 'l'").expect("mode L");
     let sql = format_sql(
         r#"
-            SELECT array_agg(id ORDER BY id)
+            SELECT ARRAY_AGG(id ORDER BY id)
             FROM (
                 SELECT id
                 FROM %I
@@ -416,9 +405,7 @@ fn rows_inserted_after_a_split_are_found() {
 
     case.insert(&vectors, 2_000, 3_000);
 
-    let listed: std::collections::HashSet<String> =
-        split_listed_tids(oid).into_iter().collect();
-    assert_eq!(listed.len(), 3_000);
+    assert_eq!(split_rows(oid), 3_000);
     for id in (2_001..=3_000).step_by(50) {
         let v = &vectors[id - 1];
         assert_eq!(
@@ -439,21 +426,13 @@ fn retired_pages_are_freed_and_reused() {
     assert!(crate::am::test_vacuum_cleanup(oid, false).splits > 0);
     let done = crate::am::test_vacuum_cleanup(oid, true);
     assert!(done.freed > 0, "{done:?}");
-    let blocks = || {
-        Spi::get_one_with_args::<i64>(
-            "SELECT pg_relation_size($1::REGCLASS) / \
-             current_setting('block_size')::BIGINT",
-            &[case.index().into()],
-        )
-        .unwrap()
-        .unwrap()
-    };
+    let blocks = || open_index_oid(oid).index().n_blocks();
     let size = blocks();
 
     case.insert(&vectors, 4_000, 4_400);
 
     assert_eq!(blocks(), size, "the inserts took freed pages");
-    assert_eq!(split_listed_tids(oid).len(), 4_400);
+    assert_eq!(split_rows(oid), 4_400);
     let recall = split_recall(
         case.table,
         "<->",
@@ -499,11 +478,39 @@ fn split_with(
     f(open.index(), &meta);
 }
 
-/// An insert passes over a sealed list, a scan returns a row two
-/// lists hold once, and after an interrupted split the copy goes
-/// only once the stamp is past every snapshot.
+/// Inserts row `id` with `vector` and returns the entry of the list
+/// that took it.
+fn split_insert_one(
+    case: &SplitCase<'_>,
+    oid: pg_sys::Oid,
+    id: i64,
+    vector: &[f32],
+) -> usize {
+    let ctid = Spi::get_one_with_args::<String>(
+        &format_sql(
+            "INSERT INTO %I VALUES ($1, $2::VECTOR) RETURNING \
+             ctid::TEXT",
+            &[&case.table],
+        ),
+        &[id.into(), vector_literal(vector).into()],
+    )
+    .expect("insert a row")
+    .unwrap();
+    let mut entry = None;
+    split_with(oid, |index, meta| {
+        entry = (0..meta.n_lists as usize).find(|&e| {
+            crate::engine::split::test_tail_tids(index, meta, e)
+                .contains(&ctid)
+        })
+    });
+
+    entry.expect("a list took the row")
+}
+
+/// An insert passes over a sealed list and is found; the next VACUUM
+/// unseals what an interrupted one left sealed.
 #[pg_test]
-fn a_sealed_list_takes_no_insert_and_a_copy_is_returned_once() {
+fn a_sealed_list_takes_no_insert_until_a_vacuum_unseals_it() {
     install_am_opclasses();
     let vectors = deterministic_clustered_vectors(11, 1_000, 8, 10);
     let case = SplitCase {
@@ -514,84 +521,23 @@ fn a_sealed_list_takes_no_insert_and_a_copy_is_returned_once() {
     let probe = &vectors[0];
     let home = split_home(oid, probe);
     split_with(oid, |index, meta| {
-        crate::engine::split::test_seal(index, meta, home, true)
+        crate::engine::split::test_seal(index, meta, home, true);
+        crate::engine::split::test_mark_interrupted(index);
     });
 
-    Spi::run(&format_sql(
-        "INSERT INTO %I VALUES (1001, %L)",
-        &[&case.table, &vector_literal(probe)],
-    ))
-    .expect("insert near the sealed list");
-
-    let ctid = Spi::get_one::<String>(&format_sql(
-        "SELECT ctid::TEXT FROM %I WHERE id = 1001",
-        &[&case.table],
-    ))
-    .unwrap()
-    .unwrap();
-    let mut tail = Vec::new();
-    split_with(oid, |index, meta| {
-        tail = crate::engine::split::test_tail_tids(index, meta, home)
-    });
-    assert!(!tail.contains(&ctid), "the sealed list took the row");
+    assert_ne!(split_insert_one(&case, oid, 1_001, probe), home);
     let mut two = split_nearest(case.table, "<->", probe, 2, false);
     two.sort_unstable();
-    assert_eq!(two, vec![1, 1001]);
+    assert_eq!(two, vec![1, 1_001]);
 
-    // Row 1001's record copied into its home list too, as a split
-    // does: the scan returns it once.
-    split_with(oid, |index, meta| {
-        crate::engine::split::test_seal(index, meta, home, false);
-        crate::engine::split::test_copy_into(
-            index, meta, home, &ctid, probe,
-        );
-        crate::engine::split::test_seal(index, meta, home, true);
-    });
-    let found = split_nearest(case.table, "<->", probe, 5, false);
-    assert_eq!(
-        found.iter().filter(|&&id| id == 1001).count(),
-        1,
-        "{found:?}"
-    );
-
-    // An interrupted split: stamped, unsealed, the copy kept while a
-    // snapshot could need it, then dropped.
-    split_with(oid, |index, _| {
-        crate::engine::split::test_mark_interrupted(index)
-    });
     let done = crate::am::test_vacuum_cleanup(oid, false);
     assert!(done.repaired, "{done:?}");
     let state = split_state(oid);
     assert!(!state.interrupted);
-    assert_eq!(
-        state.waiting.map(|w| w.copies),
-        Some(crate::engine::metapage::Copies::All)
-    );
-    let listed = split_listed_tids(oid);
-    let unique: std::collections::HashSet<&String> =
-        listed.iter().collect();
-    assert_eq!(unique.len(), 1_001);
-    assert!(listed.len() > unique.len(), "the copy waits");
-    let past = crate::am::test_vacuum_cleanup(oid, true);
-    assert_eq!(past.deduped as usize, listed.len() - unique.len());
-    assert_eq!(split_listed_tids(oid).len(), 1_001);
-    // Split or unsealed: the home list takes inserts again.
+    assert!(state.recycle.is_some(), "unnamed pages may wait");
     let home = split_home(oid, probe);
-    Spi::run(&format_sql(
-        "INSERT INTO %I VALUES (1002, %L)",
-        &[&case.table, &vector_literal(probe)],
-    ))
-    .expect("insert near the unsealed list");
-    let ctid = Spi::get_one::<String>(&format_sql(
-        "SELECT ctid::TEXT FROM %I WHERE id = 1002",
-        &[&case.table],
-    ))
-    .unwrap()
-    .unwrap();
-    split_with(oid, |index, meta| {
-        tail = crate::engine::split::test_tail_tids(index, meta, home)
-    });
-    assert!(tail.contains(&ctid), "the list takes rows again");
+    assert_eq!(split_insert_one(&case, oid, 1_002, probe), home);
+    assert_eq!(split_rows(oid), 1_002);
 }
 
 /// With every list sealed an insert has nowhere to go: a retryable
@@ -626,6 +572,7 @@ fn an_insert_with_every_list_sealed_is_told_to_retry() {
 
     assert_sql_error(&error, "55P03", &["sealed for a split"]);
     assert_sql_hint(&error, "retry the statement");
+    assert_sql_hint(&error, "VACUUM public.split_all_sealed");
 }
 
 /// A directory entry whose chain id its pages do not carry, with no
@@ -670,25 +617,6 @@ fn a_chain_id_the_pages_do_not_carry_is_a_corrupt_index() {
     assert_sql_error(&inserted, "XX002", &["another chain id"]);
 }
 
-/// Heads of `oid` marked touched.
-fn split_touched(oid: pg_sys::Oid) -> usize {
-    let mut touched = 0;
-    split_with(oid, |index, meta| {
-        let directory =
-            crate::engine::scan::cached_directory(index, meta);
-        touched = (0..directory.n_entries())
-            .filter(|&e| {
-                directory.list_head(e)
-                    != crate::engine::metapage::INVALID_BLOCK
-                    && crate::engine::split::test_head(index, meta, e)
-                        .0
-            })
-            .count();
-    });
-
-    touched
-}
-
 /// The entry with the most rows.
 fn split_largest(oid: pg_sys::Oid) -> usize {
     let mut largest = (0, 0);
@@ -709,10 +637,21 @@ fn split_largest(oid: pg_sys::Oid) -> usize {
     largest.0
 }
 
-/// An error in one list's split, once it sent rows to neighbours,
-/// stops that split alone: the others go on; the failed list is
-/// unsealed (it takes inserts), marked with its rows so it waits to
-/// grow, and its copies are dropped past the stamp.
+/// Entry `entry`'s row count when a split of it last came to nothing.
+fn split_tried(
+    oid: pg_sys::Oid,
+    entry: usize,
+) -> u32 {
+    let open = open_index_oid(oid);
+    let meta = crate::engine::metapage::read(open.index());
+
+    crate::engine::split::test_tried(open.index(), &meta, entry)
+}
+
+/// An error in one list's split, its new chains written, stops that
+/// split alone: the others go on; the failed list is unsealed (it
+/// takes inserts) and marked with its rows, so it waits to grow; the
+/// chains it wrote are freed past the stamp.
 #[pg_test]
 fn an_error_in_one_split_leaves_the_others_to_split() {
     install_am_opclasses();
@@ -720,132 +659,227 @@ fn an_error_in_one_split_leaves_the_others_to_split() {
     let case = SplitCase::new("split_one_fails");
     let oid = case.build(&vectors);
     let failing = split_largest(oid);
-    crate::engine::split::TEST_FAIL_SPLIT.set(Some(failing));
+    crate::engine::split::TEST_FAIL_SPLIT
+        .set(Some((failing, PgSqlErrorCode::ERRCODE_DATA_CORRUPTED)));
 
     let done = crate::am::test_vacuum_cleanup(oid, false);
 
     crate::engine::split::TEST_FAIL_SPLIT.set(None);
     assert_eq!(done.failed.len(), 1, "{done:?}");
-    assert_eq!(done.failed[0].0, failing);
-    assert!(done.failed[0].1.message.contains("a test failed"));
+    let failed = &done.failed[0];
+    assert_eq!(failed.entry, failing);
+    assert_eq!(failed.step, crate::engine::split::Step::Split);
+    assert!(failed.caught.message.contains("a test failed"));
     assert!(done.splits > 0, "the others split: {done:?}");
-    assert!(done.repaired);
     let state = split_state(oid);
     assert!(!state.interrupted);
-    assert!(state.waiting.is_some());
-    let mut tried = 0;
+    assert!(state.recycle.is_some());
+    assert_eq!(split_rows(oid), vectors.len());
+    assert!(split_tried(oid, failing) > 0, "marked with its rows");
+    // Its own centroid is nearest to itself.
+    let mut center = Vec::new();
     split_with(oid, |index, meta| {
-        tried =
-            crate::engine::split::test_head(index, meta, failing).1;
+        center = crate::engine::scan::cached_directory(index, meta)
+            .centroid(failing)
+            .to_vec()
     });
-    assert!(tried > 0, "marked with its rows");
-    // Unsealed: a row near it lands in it.
-    let probe = &vectors[split_member(oid, failing)];
-    Spi::run(&format_sql(
-        "INSERT INTO %I VALUES (99999, %L)",
-        &[&case.table, &vector_literal(probe)],
-    ))
-    .expect("insert near the failed list");
-    let ctid = Spi::get_one::<String>(&format_sql(
-        "SELECT ctid::TEXT FROM %I WHERE id = 99999",
-        &[&case.table],
-    ))
-    .unwrap()
-    .unwrap();
-    let mut tail = Vec::new();
-    split_with(oid, |index, meta| {
-        tail =
-            crate::engine::split::test_tail_tids(index, meta, failing)
-    });
-    assert!(tail.contains(&ctid), "the failed list takes rows");
+    assert_eq!(
+        split_insert_one(&case, oid, 99_999, &center),
+        failing,
+        "unsealed"
+    );
     // Not grown: the next VACUUM does not try it again.
-    let again = crate::am::test_vacuum_cleanup(oid, false);
-    assert!(again.failed.is_empty(), "{again:?}");
-    assert!(again.unsplit.waiting >= 1, "{again:?}");
-    // Past the stamp every copy goes.
-    crate::am::test_vacuum_cleanup(oid, true);
-    let listed = split_listed_tids(oid);
-    let unique: std::collections::HashSet<&String> =
-        listed.iter().collect();
-    assert_eq!(unique.len(), vectors.len() + 1);
-    assert_eq!(listed.len(), unique.len(), "no row listed twice");
+    let past = crate::am::test_vacuum_cleanup(oid, true);
+    assert!(past.failed.is_empty(), "{past:?}");
+    assert!(past.unsplit.waiting >= 1, "{past:?}");
+    assert!(past.freed > 0, "{past:?}");
+    assert_eq!(split_rows(oid), vectors.len() + 1);
 }
 
-/// The id of a row entry `entry` holds, less one: its vector's index.
-fn split_member(
-    oid: pg_sys::Oid,
-    entry: usize,
-) -> usize {
-    let mut ctid = String::new();
-    split_with(oid, |index, meta| {
-        ctid =
-            crate::engine::split::test_tail_tids(index, meta, entry)
-                .swap_remove(0)
-    });
-    let index_name = Spi::get_one_with_args::<String>(
-        "SELECT indrelid::REGCLASS::TEXT FROM pg_index WHERE \
-         indexrelid = $1",
-        &[oid.into()],
-    )
-    .unwrap()
-    .unwrap();
-    let id = Spi::get_one_with_args::<i64>(
-        &format_sql(
-            "SELECT id FROM %s WHERE ctid = $1::TID",
-            &[&index_name],
-        ),
-        &[ctid.into()],
-    )
-    .unwrap()
-    .unwrap();
-
-    id as usize - 1
-}
-
-/// The cleanup drops all but one of a row a list holds three times.
+/// A cancel ends the whole VACUUM, whatever list it met. The next one
+/// finishes the work: the sealed list is unsealed and split, the
+/// chains written for it are freed, and no row is lost.
 #[pg_test]
-fn the_cleanup_drops_a_row_a_list_holds_twice() {
+fn the_vacuum_after_a_cancelled_one_repairs_and_splits() {
     install_am_opclasses();
-    let vectors = deterministic_clustered_vectors(37, 1_000, 8, 10);
+    let vectors = gaussian_mixture(61, 4_000, 8, 40, 2.0);
+    let case = SplitCase::new("split_cancelled");
+    let oid = case.build(&vectors);
+    let first = split_largest(oid);
+    crate::engine::split::TEST_FAIL_SPLIT
+        .set(Some((first, PgSqlErrorCode::ERRCODE_QUERY_CANCELED)));
+
+    let error = error_of(|| {
+        crate::am::test_vacuum_cleanup(oid, false);
+    });
+
+    crate::engine::split::TEST_FAIL_SPLIT.set(None);
+    assert_sql_error(&error, "57014", &["a test failed"]);
+    let state = split_state(oid);
+    assert!(state.interrupted);
+    assert_eq!(state.recycle, None, "nothing was published");
+    assert_eq!(split_rows(oid), vectors.len());
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(done.repaired && done.splits > 0, "{done:?}");
+    assert_eq!(done.unsplit, Default::default(), "{done:?}");
+    assert!(!split_state(oid).interrupted);
+    assert_eq!(split_rows(oid), vectors.len());
+    let past = crate::am::test_vacuum_cleanup(oid, true);
+    assert!(past.freed > 0, "{past:?}");
+    assert_eq!(split_rows(oid), vectors.len());
+}
+
+/// The rows a HOT update gave their vector before the index existed:
+/// the index names the chain by its root, whose own version has no
+/// vector, or another. A split reads the newest, of a row deleted
+/// since too (an older snapshot may still see it).
+#[pg_test]
+fn a_split_reads_the_newest_version_of_a_hot_chain() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(67, 4_000, 8, 40, 2.0);
+    let case = SplitCase::new("split_hot");
+    Spi::run(
+        r#"
+            CREATE TABLE split_hot (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(8)
+            )
+            WITH (fillfactor = 40)
+        "#,
+    )
+    .unwrap();
+    case.insert(&vectors, 0, case.built);
+    // The root versions: NULL, or a vector far from the row's own.
+    Spi::run(
+        r#"
+            CREATE TEMPORARY TABLE split_hot_rows AS
+            SELECT
+                id,
+                embedding
+            FROM split_hot;
+
+            TRUNCATE split_hot;
+
+            INSERT INTO split_hot
+            SELECT
+                id,
+                CASE WHEN id % 2 = 0 THEN embedding + embedding END
+            FROM split_hot_rows;
+
+            UPDATE split_hot AS t
+            SET
+                embedding = r.embedding
+            FROM split_hot_rows AS r
+            WHERE
+                r.id = t.id
+        "#,
+    )
+    .unwrap();
+    Spi::run(
+        r#"
+            CREATE INDEX split_hot_idx ON split_hot
+            USING cubelet (embedding vector_l2_ops)
+            WITH (small_n_threshold = 100, seed = 7)
+        "#,
+    )
+    .unwrap();
+    let oid = split_oid(&case.index());
+    let rooted = split_listed_tids(oid);
+    let live = Spi::get_one::<Vec<String>>(
+        "SELECT array_agg(ctid::TEXT) FROM split_hot",
+    )
+    .unwrap()
+    .unwrap();
+    let moved = rooted.iter().filter(|t| !live.contains(t)).count();
+    assert!(moved > 400, "{moved} rows listed by another version");
+    case.insert(&vectors, case.built, vectors.len());
+    Spi::run("DELETE FROM split_hot WHERE id <= 500 AND id % 5 = 0")
+        .unwrap();
+    assert_eq!(split_rows(oid), vectors.len());
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    assert!(done.splits > 0 && done.failed.is_empty(), "{done:?}");
+    assert_eq!(done.dead, 0, "the deleted rows' tuples are there");
+    assert_eq!(split_rows(oid), vectors.len());
+    for id in (1..=500usize).filter(|id| id % 5 != 0).step_by(7) {
+        assert_eq!(
+            split_nearest(
+                case.table,
+                "<->",
+                &vectors[id - 1],
+                1,
+                false
+            ),
+            vec![id as i64],
+            "row {id} finds itself"
+        );
+    }
+}
+
+/// Rows alike: a half as long as its list was is not split again, nor
+/// is a list 2-means finds one point in; both wait to grow.
+#[pg_test]
+fn a_list_of_one_vector_is_left_unsplit() {
+    install_am_opclasses();
+    let mut vectors = deterministic_clustered_vectors(71, 500, 8, 10);
+    // Far from the others, so 2-means parts them from the rest.
+    vectors.extend(std::iter::repeat_n(vec![100.0; 8], 2_000));
+    let case = SplitCase::new("split_alike");
+    let oid = case.build(&vectors);
+
+    let first = crate::am::test_vacuum_cleanup(oid, false);
+
+    assert_eq!(first.unsplit.not_shrunk, 1, "{first:?}");
+    let alike = split_largest(oid);
+    assert!(split_tried(oid, alike) >= 2_000);
+    let again = crate::am::test_vacuum_cleanup(oid, false);
+    assert_eq!((again.splits, again.unsplit.waiting), (0, 1));
+
+    // As if it had grown a quarter since: tried, and cannot part.
+    split_with(oid, |index, meta| {
+        crate::engine::split::test_set_tried(index, meta, alike, 1)
+    });
+    let third = crate::am::test_vacuum_cleanup(oid, false);
+    assert_eq!((third.splits, third.unsplit.unparted), (0, 1));
+    assert!(split_tried(oid, alike) >= 2_000);
+    assert_eq!(split_rows(oid), vectors.len());
+    assert_eq!(
+        split_insert_one(&case, oid, 9_999, &[100.0; 8]),
+        alike,
+        "unsealed"
+    );
+}
+
+/// An index of one list is not split (a sealed one leaves an insert
+/// no other), and VACUUM says how to give it more.
+#[pg_test]
+fn an_index_of_one_list_is_left_with_a_warning() {
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(73, 2_000, 8, 10);
     let case = SplitCase {
-        built: 1_000,
-        ..SplitCase::new("split_repeat")
+        built: 200,
+        options: "n_lists = 1, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new("split_one_list")
     };
     let oid = case.build(&vectors);
-    let home = split_home(oid, &vectors[0]);
-    let ctid = Spi::get_one::<String>(&format_sql(
-        "SELECT ctid::TEXT FROM %I WHERE id = 1",
-        &[&case.table],
-    ))
-    .unwrap()
-    .unwrap();
-    split_with(oid, |index, meta| {
-        for _ in 0..2 {
-            crate::engine::split::test_copy_into(
-                index,
-                meta,
-                home,
-                &ctid,
-                &vectors[0],
-            );
-        }
-        crate::engine::split::test_mark_interrupted(index);
+
+    let (done, said) = capture_reports(|| {
+        crate::am::test_vacuum_cleanup(oid, false)
     });
-    assert_eq!(split_listed_tids(oid).len(), 1_002);
 
-    crate::am::test_vacuum_cleanup(oid, false);
-    let past = crate::am::test_vacuum_cleanup(oid, true);
-
-    assert_eq!(past.deduped, 2, "{past:?}");
-    let listed = split_listed_tids(oid);
-    assert_eq!(listed.len(), 1_000);
-    assert_eq!(listed.iter().filter(|t| **t == ctid).count(), 1);
+    assert_eq!((done.splits, done.unsplit.few_lists), (0, 1));
+    let said = format!("{said:?}");
+    assert!(said.contains("fewer than 2 lists"), "{said}");
+    assert!(said.contains("REINDEX INDEX"), "{said}");
+    assert_eq!(split_rows(oid), vectors.len());
 }
 
 /// An insert that rewrites a tail VACUUM emptied keeps the head's
-/// touched mark and `tried`: the cleanup's scope and the wait.
+/// `tried`: the list still waits to grow.
 #[pg_test]
-fn an_insert_into_an_emptied_head_keeps_its_marks() {
+fn an_insert_into_an_emptied_head_keeps_its_try() {
     install_am_opclasses();
     let vectors = deterministic_clustered_vectors(41, 1_000, 8, 10);
     let case = SplitCase {
@@ -858,7 +892,7 @@ fn an_insert_into_an_emptied_head_keeps_its_marks() {
     split_with(oid, |index, meta| {
         tids =
             crate::engine::split::test_tail_tids(index, meta, home);
-        crate::engine::split::test_mark_head(index, meta, home, 5);
+        crate::engine::split::test_set_tried(index, meta, home, 5);
     });
     assert!(tids.len() < 150, "one page: {}", tids.len());
     let dead: std::collections::HashSet<(
@@ -882,22 +916,11 @@ fn an_insert_into_an_emptied_head_keeps_its_marks() {
         );
     });
 
-    Spi::run(&format_sql(
-        "INSERT INTO %I VALUES (5000, %L)",
-        &[&case.table, &vector_literal(&vectors[0])],
-    ))
-    .expect("insert into the emptied list");
+    let took = split_insert_one(&case, oid, 5_000, &vectors[0]);
 
-    let mut head = (false, 0);
-    split_with(oid, |index, meta| {
-        head = crate::engine::split::test_head(index, meta, home);
-        assert_eq!(
-            crate::engine::split::test_tail_tids(index, meta, home)
-                .len(),
-            1
-        );
-    });
-    assert_eq!(head, (true, 5));
+    assert_eq!(took, home);
+    assert_eq!(split_tried(oid, home), 5);
+    assert_eq!(split_rows(oid), 1_001 - tids.len());
 }
 
 /// A chain written a page at a time: none for no record, one page up
@@ -933,10 +956,10 @@ fn a_split_writes_chains_of_whole_pages() {
     });
 }
 
-/// A list of more rows than `maintenance_work_mem` tracks is split
-/// without its neighbours' rows, and says so.
+/// A list of more rows than a VACUUM's memory holds is split by a
+/// sample of them.
 #[pg_test]
-fn a_list_past_the_memory_splits_without_its_neighbours_rows() {
+fn a_list_past_the_memory_is_split_by_a_sample() {
     install_am_opclasses();
     let vectors = gaussian_mixture(47, 4_000, 8, 12, 2.0);
     let case = SplitCase {
@@ -948,22 +971,17 @@ fn a_list_past_the_memory_splits_without_its_neighbours_rows() {
     Spi::run("SET maintenance_work_mem = '64kB'").unwrap();
 
     let done = crate::am::test_vacuum_cleanup(oid, false);
-    crate::am::test_vacuum_cleanup(oid, true);
 
     Spi::run("RESET maintenance_work_mem").unwrap();
-    assert!(done.splits > 0 && done.no_reassign > 0, "{done:?}");
-    let listed = split_listed_tids(oid);
-    let unique: std::collections::HashSet<&String> =
-        listed.iter().collect();
-    assert_eq!(unique.len(), vectors.len());
-    assert_eq!(listed.len(), unique.len(), "no row listed twice");
+    assert!(done.splits > 0 && done.failed.is_empty(), "{done:?}");
+    assert_eq!(split_rows(oid), vectors.len());
 }
 
-/// On a standby a scan of a directory older than a replayed cleanup
-/// is cancelled (40001): where its lists lost copies, and where a
-/// reused page is another chain's. On a primary neither can happen.
+/// A scan of a directory older than the reuse of its pages is
+/// cancelled (40001): only a standby's can be, as nothing makes the
+/// replay wait for it. Here the test's own directory plays it.
 #[pg_test]
-fn a_standby_scan_of_an_older_directory_is_cancelled() {
+fn a_scan_of_a_directory_older_than_the_reuse_is_cancelled() {
     install_am_opclasses();
     let vectors = gaussian_mixture(53, 4_000, 8, 40, 2.0);
     let case = SplitCase::new("split_standby");
@@ -972,38 +990,263 @@ fn a_standby_scan_of_an_older_directory_is_cancelled() {
     let index = open.index();
     let meta = crate::engine::metapage::read(index);
     let old = crate::engine::scan::cached_directory(index, &meta);
-    let done = crate::am::test_vacuum_cleanup(oid, false);
-    assert!(done.splits > 0, "{done:?}");
-    crate::engine::scan::check_sweeps(index, &old);
-    crate::am::test_vacuum_cleanup(oid, true);
-
-    // A primary's cleanup waited for this directory's scans.
-    crate::engine::scan::check_sweeps(index, &old);
-    crate::pg::TEST_STANDBY.set(true);
-    let swept = error_of(std::panic::AssertUnwindSafe(|| {
-        crate::engine::scan::check_sweeps(index, &old)
-    }));
-    let now = crate::engine::metapage::read(index);
-    let fresh = crate::engine::scan::cached_directory(index, &now);
-    crate::engine::scan::check_sweeps(index, &fresh);
     let walker = crate::engine::chain::Walker::new(index);
     let geometry = walker.geometry(&meta);
-    let retired = (0..old.n_entries())
-        .find(|&e| old.chain(e).id != fresh.chain(e).id)
-        .expect("a split list");
-    let reused = error_of(std::panic::AssertUnwindSafe(|| {
-        walker.chain_pages(old.chain(retired), &geometry, |_, _| ())
-    }));
-    crate::pg::TEST_STANDBY.set(false);
+    let rows = || {
+        let mut rows = 0;
+        for entry in 0..old.n_entries() {
+            walker.chain_pages(
+                old.chain(entry),
+                &geometry,
+                |_, p| rows += p.n,
+            );
+        }
+        rows
+    };
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(done.splits > 0, "{done:?}");
+    assert_eq!(rows(), vectors.len(), "the old chains are whole");
 
-    for error in [swept, reused] {
-        assert_sql_error(
-            &error,
-            "40001",
-            &["changed under this scan"],
-        );
-        assert_sql_hint(&error, "hot_standby_feedback");
+    crate::am::test_vacuum_cleanup(oid, true);
+
+    let error = error_of(std::panic::AssertUnwindSafe(|| {
+        rows();
+    }));
+    assert_sql_error(&error, "40001", &["changed under this scan"]);
+    assert_sql_hint(&error, "hot_standby_feedback");
+}
+
+/// The rows of a cursor's next `n`, through `ric_hold`.
+fn split_fetch(n: i32) -> Vec<i64> {
+    Spi::get_one_with_args::<Vec<i64>>(
+        r#"
+            SELECT ARRAY_AGG(id)
+            FROM dblink('ric_hold', $1) AS t(id BIGINT)
+        "#,
+        &[format_sql("FETCH %s FROM c", &[&n]).into()],
+    )
+    .expect("fetch from the cursor")
+    .unwrap_or_default()
+}
+
+/// Real VACUUMs, under a cursor another session holds open: they
+/// split, but free no page the cursor's scan may still read, and it
+/// goes on over the lists it started with, every row once. Once it
+/// is closed, the pages are freed.
+#[pg_test]
+fn a_cursor_open_across_splits_reads_on_and_holds_their_pages() {
+    let conninfo = split_db("cubelet_split_cursor", 500);
+    dblink_exec(&conninfo, &split_rows_sql(501, 4_000));
+    let lists = || {
+        dblink_i64(
+            &conninfo,
+            r#"
+                SELECT COUNT(DISTINCT list_idx)
+                FROM cubelet._debug_list_pages('grown_idx')
+            "#,
+        )
+    };
+    let free = || {
+        dblink_i64(
+            &conninfo,
+            r#"
+                SELECT COUNT(*)
+                FROM PG_FREESPACE('grown_idx')
+                WHERE
+                    avail > 0
+            "#,
+        )
+    };
+    let before = lists();
+    hold(
+        &conninfo,
+        &[
+            "BEGIN",
+            "SET LOCAL enable_seqscan = off",
+            "SET LOCAL enable_sort = off",
+            r#"
+                DECLARE c CURSOR FOR
+                SELECT id
+                FROM grown
+                ORDER BY embedding <-> (
+                                  SELECT embedding
+                                  FROM grown
+                                  WHERE
+                                      id = 77
+                              )
+            "#,
+        ],
+    );
+    let mut fetched = split_fetch(5);
+    assert_eq!(fetched[0], 77);
+
+    dblink_exec(&conninfo, "VACUUM grown");
+    assert!(lists() > before, "{before} lists, none split");
+    // A transaction later, so only the cursor holds the stamp back.
+    dblink_exec(&conninfo, &split_rows_sql(4_001, 4_001));
+    dblink_exec(&conninfo, "VACUUM grown");
+    assert_eq!(free(), 0, "the cursor may read the old chains");
+
+    fetched.extend(split_fetch(1_000));
+    let unique: std::collections::HashSet<&i64> =
+        fetched.iter().collect();
+    assert_eq!(unique.len(), fetched.len(), "a row returned twice");
+    assert_eq!(fetched.len(), 1_005);
+    release();
+
+    dblink_exec(&conninfo, &split_rows_sql(4_002, 4_002));
+    dblink_exec(&conninfo, "VACUUM grown");
+    assert!(free() > 0, "the retired pages are free");
+    assert_lists_every_row(&conninfo, "grown", "grown_idx");
+    assert_finds_rows(&conninfo, "grown", &[1, 77, 2_345, 4_002]);
+    split_drop_db("cubelet_split_cursor");
+}
+
+/// Other sessions insert, delete and search while a VACUUM splits:
+/// no row is lost, doubled or missed.
+#[pg_test]
+fn inserts_and_searches_go_on_while_vacuum_splits() {
+    let conninfo = split_db("cubelet_split_writes", 500);
+    dblink_exec(&conninfo, &split_rows_sql(501, 20_000));
+    Spi::run_with_args(
+        "SELECT dblink_connect('vac', $1)",
+        &[conninfo.as_str().into()],
+    )
+    .unwrap();
+    let (mut next, mut during) = (20_001, 0);
+    for _ in 0..3 {
+        Spi::run("SELECT dblink_send_query('vac', 'VACUUM grown')")
+            .unwrap();
+        loop {
+            dblink_exec(&conninfo, &split_rows_sql(next, next + 19));
+            dblink_exec(
+                &conninfo,
+                &format_sql(
+                    "DELETE FROM grown WHERE id = %L",
+                    &[&(next - 10_000)],
+                ),
+            );
+            for id in [next, next + 19] {
+                assert_eq!(split_finds(&conninfo, id), id);
+            }
+            next += 20;
+            let busy =
+                Spi::get_one::<i32>("SELECT dblink_is_busy('vac')");
+            if busy.unwrap() == Some(0) {
+                break;
+            }
+            during += 1;
+        }
+        Spi::get_one::<String>(
+            r#"
+                SELECT r
+                FROM dblink_get_result('vac') AS t(r TEXT)
+            "#,
+        )
+        .expect("the VACUUM");
+        // The end of the results, before the next query.
+        Spi::run(
+            r#"
+                SELECT r
+                FROM dblink_get_result('vac') AS t(r TEXT)
+            "#,
+        )
+        .unwrap();
     }
+    Spi::run("SELECT dblink_disconnect('vac')").unwrap();
+    assert!(during > 0, "no write met a running VACUUM");
+
+    // Few rows are dead: VACUUM alone would leave them listed.
+    dblink_exec(&conninfo, "VACUUM (INDEX_CLEANUP ON) grown");
+    assert_lists_every_row(&conninfo, "grown", "grown_idx");
+    split_drop_db("cubelet_split_writes");
+}
+
+/// A database `db` with `grown`: `rows` rows of [`split_rows_sql`],
+/// then `grown_idx`. No autovacuum: the test's VACUUMs are the only.
+fn split_db(
+    db: &str,
+    rows: i64,
+) -> String {
+    let conninfo = concurrent_db(db);
+    dblink_exec(&conninfo, "CREATE EXTENSION pg_freespacemap");
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE TABLE grown (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(16)
+            )
+            WITH (autovacuum_enabled = false)
+        "#,
+    );
+    dblink_exec(&conninfo, &split_rows_sql(1, rows));
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE INDEX grown_idx ON grown
+            USING cubelet (embedding vector_l2_ops)
+            WITH (small_n_threshold = 100, seed = 7)
+        "#,
+    );
+
+    conninfo
+}
+
+/// The nearest row of `grown` to row `id`, over every list: itself,
+/// however the lists changed, unless it was lost.
+fn split_finds(
+    conninfo: &str,
+    id: i64,
+) -> i64 {
+    dblink_i64(
+        conninfo,
+        &format_sql(
+            r#"
+                SET enable_seqscan = off;
+
+                SET cubelet.scan_fraction = 1;
+
+                SELECT id
+                FROM grown
+                ORDER BY embedding <-> (
+                                  SELECT embedding
+                                  FROM grown
+                                  WHERE
+                                      id = %L
+                              )
+                LIMIT 1
+            "#,
+            &[&id],
+        ),
+    )
+}
+
+/// Rows `from..=to` of `grown`, each vector its own.
+fn split_rows_sql(
+    from: i64,
+    to: i64,
+) -> String {
+    format_sql(
+        r#"
+            INSERT INTO grown
+            SELECT
+                g,
+                (
+                SELECT ARRAY_AGG(HASHINT8EXTENDED(g, i) / 1E16)
+                FROM GENERATE_SERIES(1, 16) AS i
+            )::VECTOR(16)
+            FROM GENERATE_SERIES(%L::BIGINT, %L::BIGINT) AS g
+        "#,
+        &[&from, &to],
+    )
+}
+
+fn split_drop_db(db: &str) {
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
+    );
 }
 
 /// The WARNING of a failed split keeps the error's SQLSTATE and says
@@ -1026,7 +1269,20 @@ fn the_report_names_the_error_and_counts_the_work() {
         ..Default::default()
     };
     done.unsplit.waiting = 2;
-    done.failed.push((7, caught));
+    done.failed.push(crate::engine::split::Failure {
+        entry: 7,
+        step: crate::engine::split::Step::Split,
+        caught,
+    });
+    let caught = crate::guard::rolled_back_caught(|| {
+        Spi::run("SELECT 'a'::INTEGER").unwrap()
+    })
+    .expect_err("not an integer");
+    done.failed.push(crate::engine::split::Failure {
+        entry: 7,
+        step: crate::engine::split::Step::Repair,
+        caught,
+    });
 
     let open = open_index_oid(oid);
     let ((), said) = capture_reports(|| {
@@ -1049,6 +1305,9 @@ fn the_report_names_the_error_and_counts_the_work() {
     for part in [
         "the split of list 7 stopped",
         "SQLSTATE 22012",
+        "cubelet.doctor()",
+        "until the next VACUUM repairs it",
+        "SQLSTATE 22P02",
         "once it has grown a quarter",
         "3 lists split",
         "2 not grown",

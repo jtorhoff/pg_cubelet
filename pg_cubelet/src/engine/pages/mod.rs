@@ -39,12 +39,10 @@
 //! reuses their pages, so a reader holding an older directory checks
 //! it to tell its list's page from a reused one; [`NO_CHAIN`], 0, is
 //! no chain's. `flags` ([`PageFlags`]) holds `SEALED` (a split froze
-//! the chain: inserts go elsewhere), `FREE` (a reusable page, in the
-//! free space map) and, on a head, `TOUCHED` (a split copied rows
-//! from or to the chain: the copy cleanup reads it). A head's
-//! `tried` is the rows of the list when a split of it last came to
-//! nothing; a whole-page rewrite keeps the flags and `tried`
-//! ([`keep_header`]).
+//! the chain: inserts go elsewhere) and `FREE` (a reusable page, in
+//! the free space map). A head's `tried` is the rows of the list when
+//! a split of it last came to nothing; a rewrite in place keeps both
+//! ([`ListBody::finish_rewrite`]).
 //!
 //! The filter value sits beside the code, not in a sidecar, so mode H
 //! can skip records before scoring and mode L can collect TIDs
@@ -69,8 +67,8 @@ pub(crate) use dir::{
 };
 pub(crate) use list::{
     BlockScalars, ListBody, ListPage, ListRecord, append_in_place,
-    PageFlags, chain_id_of, free_page_body, is_free, keep_header,
-    set_flags_in_place, set_tried_in_place,
+    chain_id_of, free_page_body, is_free, set_flags_in_place,
+    set_tried_in_place,
 };
 
 // next_block: u32, n_entries: u32

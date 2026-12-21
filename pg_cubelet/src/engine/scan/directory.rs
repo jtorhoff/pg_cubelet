@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::engine::{
     buffer::Index,
     cache::{self, Directory},
-    chain::Walker,
+    chain::{MoreEntries, Walker, too_few_entries, too_many_entries},
     metapage::{self, MetaPage},
     rotation::{self, Rotation},
 };
@@ -50,38 +50,36 @@ pub(crate) fn cached_directory(
     }
     let mut meta = *meta;
     loop {
-        if let Some(directory) = read_directory(index, &meta) {
-            let directory = Rc::new(directory);
-            cache::put_directory(
-                index,
-                meta.generation,
-                directory.clone(),
-            );
-
-            return directory;
-        }
+        let read = read_directory(index, &meta);
         let moved = metapage::read(index);
-        if moved.generation == meta.generation {
-            // The pages hold more entries than an unmoved metapage
-            // names.
-            crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: corrupt centroid directory — more \
-                 entries across its pages than the metapage's \
-                 n_lists ({})",
-                meta.n_lists
-            );
+        if moved.generation != meta.generation {
+            meta = moved;
+            continue;
         }
-        meta = moved;
+        // An unmoved metapage names the entries there are.
+        let Ok(directory) = read else {
+            too_many_entries(index, meta.n_lists);
+        };
+        if directory.n_entries() != meta.n_lists as usize {
+            too_few_entries(index, meta.n_lists);
+        }
+        let directory = Rc::new(directory);
+        cache::put_directory(
+            index,
+            meta.generation,
+            directory.clone(),
+        );
+
+        return directory;
     }
 }
 
-/// One walk of the directory `meta` names, `None` if a split moved
-/// the generation meanwhile.
+/// One walk of the directory `meta` names, which a split may move
+/// under it: `Err` where the pages hold more entries.
 fn read_directory(
     index: Index,
     meta: &MetaPage,
-) -> Option<Directory> {
+) -> Result<Directory, MoreEntries> {
     let dim = meta.dim as usize;
     let padded = rotation::padded_dim(dim);
     // Bounded by `metapage::read`'s validation, but the one place a
@@ -118,13 +116,8 @@ fn read_directory(
     };
     // `P^T c` for every entry, once per directory read.
     let rotation = cached_rotation(index, meta);
-    // A cleanup moves the generation too: the check after the walk
-    // covers this read.
-    // No metapage of this build any more: the caller's next read of
-    // it raises.
-    let sweeps = metapage::read_sweeps_fresh(index)?;
 
-    let walked = Walker::new(index).dir_pages_of(meta, |dir_page| {
+    Walker::new(index).dir_pages_of(meta, |dir_page| {
         for i in 0..dir_page.n_entries {
             let entry = dir_page.entry(i);
             directory.push(
@@ -138,51 +131,10 @@ fn read_directory(
                 |centroid, out| rotation.apply_into(centroid, out),
             );
         }
-    });
-    let still = metapage::read_generation_fresh(index)
-        == Some(meta.generation);
-    directory.set_read_at(meta.generation, sweeps);
+    })?;
+    directory.set_generation(meta.generation);
 
-    (walked.is_ok() && still).then_some(directory)
-}
-
-/// On a standby: cancels the scan (40001) if a copy cleanup
-/// (`engine::split`) replayed since `directory` was read. It may have
-/// dropped a row's copy in a list this directory names, the other
-/// copy being in a list it does not; nothing held the primary's
-/// cleanup back for this scan. A primary's cleanup waits for every
-/// snapshot that could hold an older directory.
-pub(crate) fn check_sweeps(
-    index: Index,
-    directory: &Directory,
-) {
-    if !crate::pg::recovery_in_progress() {
-        return;
-    }
-    let Some(sweeps) = metapage::read_sweeps_fresh(index) else {
-        // Not a page of this build: raises, as no retry helps.
-        metapage::read(index);
-
-        return;
-    };
-    if sweeps == directory.sweeps() {
-        return;
-    }
-
-    crate::errors::SqlError::new(
-        pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
-        format!(
-            "pg_cubelet: index \"{}\" changed under this scan: a \
-             VACUUM replayed from the primary dropped records it \
-             read",
-            index.name()
-        ),
-    )
-    .hint(
-        "retry the query; hot_standby_feedback = on keeps the \
-         primary from dropping records a standby query still reads",
-    )
-    .raise()
+    Ok(directory)
 }
 
 /// Test-only: overwrites directory page `block`'s `n_entries`, the
