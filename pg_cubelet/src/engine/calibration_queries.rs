@@ -138,9 +138,10 @@ fn split_column(raw: &str) -> Option<(&str, Option<&str>)> {
     Some((&raw[..open], Some(column)))
 }
 
-/// [`crate::pg::parse_ident`]'s names of `text`, `None` if it refuses
-/// it or a name is not UTF-8 (in a database that is not).
-fn identifiers(text: &str) -> Option<Vec<String>> {
+/// The `N` names [`crate::pg::parse_ident`] reads from `text`;
+/// `None` if it refuses it, there are not `N` or one is not UTF-8
+/// (in a database that is not).
+fn identifiers<const N: usize>(text: &str) -> Option<[String; N]> {
     // Its ERROR (22023) is caught in a subtransaction; any other one
     // is raised.
     let names = guard::isolated_unless(
@@ -151,42 +152,42 @@ fn identifiers(text: &str) -> Option<Vec<String>> {
         },
     )
     .ok()?;
-
-    names
+    let names: Vec<String> = names
         .into_iter()
         .map(|name| String::from_utf8(name).ok())
-        .collect()
+        .collect::<Option<_>>()?;
+
+    names.try_into().ok()
 }
 
 /// Parses the reloption: the schema is required because a build runs
 /// with a restricted search path.
 pub(crate) fn parse_spec(raw: &str) -> Result<Spec, String> {
-    let parsed = (|| {
-        // Trimmed as the stored option is when a build reads it.
-        let (name, column) = split_column(raw.trim())?;
-        let [schema, table] =
-            <[String; 2]>::try_from(identifiers(name)?).ok()?;
-        let column = match column {
-            Some(column) => {
-                let [column] =
-                    <[String; 1]>::try_from(identifiers(column)?)
-                        .ok()?;
-                Some(column)
-            }
-            None => None,
-        };
-
-        Some(Spec {
-            schema,
-            table,
-            column,
-        })
-    })();
-
-    parsed.ok_or_else(|| {
+    split_spec(raw).ok_or_else(|| {
         format!(
             "\"{raw}\" must be schema.table or schema.table(column)"
         )
+    })
+}
+
+/// [`parse_spec`]'s parse, `None` if `raw` has another shape.
+fn split_spec(raw: &str) -> Option<Spec> {
+    // Trimmed as the stored option is when a build reads it.
+    let (name, column) = split_column(raw.trim())?;
+    let [schema, table] = identifiers(name)?;
+    let column = match column {
+        Some(column) => {
+            let [column] = identifiers(column)?;
+
+            Some(column)
+        }
+        None => None,
+    };
+
+    Some(Spec {
+        schema,
+        table,
+        column,
     })
 }
 
