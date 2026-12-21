@@ -7,6 +7,7 @@ use pgrx::prelude::*;
 use crate::engine::{
     heap::{IndexRow, ScanRange},
     kmeans::MAX_BATCH_ROWS,
+    metric::Metric,
     source::{
         COUNT_BLOCKS, Count, HeldRows, Push, Reservoir, draw_blocks,
     },
@@ -63,7 +64,7 @@ fn next_draw(
 }
 
 /// The `count` phase: rows with a vector and live rows, from every
-/// block or from random ones, and the mean of some live rows at
+/// block or from random ones, and the median of some live rows at
 /// random; a table that fits half the memory is read and held,
 /// returned for the later phases, and never read again.
 pub(super) fn count_rows(
@@ -84,7 +85,8 @@ pub(super) fn count_rows(
             .filter(|&n| n < blocks)
             .map(|n| draw_blocks(blocks, n, ctx.seed));
         let mut count = Count::default();
-        let mut kept = Reservoir::new(ctx.seed, ctx.dim_n);
+        let unit = ctx.metric == Metric::Cosine;
+        let mut kept = Reservoir::new(ctx.seed, ctx.dim_n, unit);
         // Rows of some blocks are no table to build from.
         let mut held = (hold && chosen.is_none()).then(|| {
             let limit =

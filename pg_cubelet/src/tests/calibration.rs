@@ -966,18 +966,28 @@ fn native_calib_sample_recall_is_the_recall_of_a_real_scan_of_the_same_rows()
 fn native_calib_reports_a_target_the_pinned_pool_cannot_reach() {
     rq_table("calib_hard", 32, "");
     rq_load("calib_hard", 1, &calib_uniform(0x8D, 5_000, 32), None);
-    // Seed-dependent: the seed picks centroids under which pool 100
-    // misses 0.999; under others it reaches it.
-    let (_, reports) = capture_reports(|| {
-        Spi::run(
-            "CREATE INDEX calib_hard_idx ON calib_hard USING cubelet \
-             (embedding vector_l2_ops) WITH (small_n_threshold = \
-             100, seed = 1, rescore_multiplier = 1, target_recall = \
-             0.999)",
-        )
-        .expect("create index");
-    });
-    let row = calib_of("calib_hard_idx");
+    // Pool 100 misses 0.999 under about one seed's centroids in
+    // four: the first such seed, whatever trains the centroids.
+    let (row, reports) = (1..=40)
+        .find_map(|seed| {
+            Spi::run("DROP INDEX IF EXISTS calib_hard_idx")
+                .expect("drop index");
+            let (_, reports) = capture_reports(|| {
+                Spi::run(&format_sql(
+                    "CREATE INDEX calib_hard_idx ON calib_hard USING \
+                     cubelet (embedding vector_l2_ops) WITH \
+                     (small_n_threshold = 100, seed = %L, \
+                     rescore_multiplier = 1, target_recall = 0.999)",
+                    &[&seed],
+                ))
+                .expect("create index");
+            });
+            let row = calib_of("calib_hard_idx");
+
+            (row.calib_reached == Some(false))
+                .then_some((row, reports))
+        })
+        .expect("a seed whose pool misses the target");
     assert_eq!(
         row.calib_pool,
         Some(100),

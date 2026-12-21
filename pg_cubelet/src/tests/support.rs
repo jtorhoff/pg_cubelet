@@ -523,6 +523,18 @@ fn filtered_nearest_ids(
     k: usize,
     exact: bool,
 ) -> Vec<i64> {
+    filtered_nearest_ids_by("<->", table, where_sql, query, k, exact)
+}
+
+/// [`filtered_nearest_ids`] by `operator`'s distance.
+fn filtered_nearest_ids_by(
+    operator: &'static str,
+    table: &str,
+    where_sql: &str,
+    query: &[f32],
+    k: usize,
+    exact: bool,
+) -> Vec<i64> {
     Spi::run(if exact {
         "SET enable_seqscan = on"
     } else {
@@ -541,10 +553,10 @@ fn filtered_nearest_ids(
             FROM %s
             WHERE
                 %s
-            ORDER BY embedding <-> $1::VECTOR
+            ORDER BY embedding %s $1::VECTOR
             LIMIT $2
         "#,
-        &[&qualified(table), &where_sql],
+        &[&qualified(table), &where_sql, &operator],
     );
     let ids = Spi::connect(|client| {
         client

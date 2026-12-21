@@ -627,10 +627,10 @@ fn a_halfvec_build_holds_fp16s_and_writes_a_vector_builds_pages() {
     }
 }
 
-/// A sample of 32 dimensions or more is held as E3M4 bytes where
-/// the column's own values (a `vector`'s `f32`s, a `halfvec`'s
-/// FP16s) do not all fit: more rows a batch train in as much
-/// memory, the same number for either column.
+/// A sample of 32 dimensions or more is held as E3M4 bytes, so
+/// where the column's own values (a `vector`'s `f32`s, a
+/// `halfvec`'s FP16s) do not all fit, more rows a batch train in
+/// as much memory, the same number for either column.
 #[pg_test]
 fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
     install_am_opclasses();

@@ -292,16 +292,14 @@ when the count's random blocks hold fewer live rows than the sample asks, or the
 memory to hold a small table (neither needs anything done). Give `temp_tablespaces` room for about
 126 bytes a row at 768 dimensions (21 more with a filter column), and `temp_file_limit` too if set.
 A table past 160,000 rows trains k-means on 250 sample rows a list in batches of 100,000, and the
-rows past the first batch wait in a second sort: at 768 dimensions a quarter of the 2.1 GB of
-temporary files `f32`s would take for 10M rows and of the 7.4 GB for 100M, as a sample of 32
-dimensions or more is held as E3M4. Below a full batch (100,000 rows: about 80 MB at 768
-dimensions as E3M4; by dimension in the
-[reference](reference.md#native-engine-probe-count-pool-and-storage-plain)), the batches are
-smaller, and the sample's rows the same, up to those whose draw (24 bytes a row) takes a quarter of
-the setting: 700,000 at 64 MB, 2.8M at 256 MB, with a NOTICE past them. `maintenance_work_mem`,
-which sizes `VACUUM` and every other index's build, does not change a build. No session's `SET`
-reaches the worker's REINDEX: `ALTER SYSTEM` or `ALTER DATABASE .. SET` `cubelet.build_work_mem`
-for the worker.
+rows past the first batch wait in a second sort: at 768 dimensions about 0.5 GB of temporary files
+for 10M rows and 1.9 GB for 100M. Below a full batch (100,000 rows: about 80 MB at 768 dimensions;
+by dimension in the [reference](reference.md#native-engine-probe-count-pool-and-storage-plain)),
+the batches are smaller, and the sample's rows the same, up to those whose draw (24 bytes a row)
+takes a quarter of the setting: 700,000 at 64 MB, 2.8M at 256 MB, with a NOTICE past them.
+`maintenance_work_mem`, which sizes `VACUUM` and every other index's build, does not change a
+build. No session's `SET` reaches the worker's REINDEX: `ALTER SYSTEM` or `ALTER DATABASE .. SET`
+`cubelet.build_work_mem` for the worker.
 
 **The filtered probe-fraction ramp, and its limits.** A filtered scan in mode H
 automatically probes more IVF lists than an unfiltered one — `min(0.5, 4x the unfiltered

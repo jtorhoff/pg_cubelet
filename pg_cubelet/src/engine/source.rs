@@ -1,15 +1,20 @@
 //! Where the build's rows come from between its passes: the blocks
 //! its count reads, the batches its scan encodes, the rows it holds
 //! when the table fits, and the samples it takes by place among the
-//! live rows.
+//! live rows. The rows a center is taken of are kept by Waterman's
+//! algorithm R, as given in Vitter, "Random Sampling with a
+//! Reservoir", ACM TOMS 1985.
+//! Clean-room from the paper: no code from any proprietary or
+//! third-party implementation.
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
 use super::calibrate::Tid;
+use super::distance;
 use super::rng::{SplitMix64, domain};
-use super::rows::{Fit, Sample};
+use super::rows::{Fit, Held, Sample};
 
 /// Blocks a count first reads at random (1.6 GB of pages): one that
 /// comes up short reads more (`build::next_draw`).
@@ -232,33 +237,36 @@ impl HeldRows {
     }
 }
 
-/// Live rows the count keeps at random, whose mean is the center a
-/// sample held as E3M4 is held about: drawn from every block the
+/// Live rows the count keeps at random, whose median is the center
+/// a sample held as E3M4 is held about: drawn from every block the
 /// count reads, not its first rows, which can lie apart from the
-/// rest. 256 put it off their mean by about a sixteenth of the
-/// rows' distance from it, in a kB a dimension while the count
-/// runs.
+/// rest. 256 put it off the table's median by about a thirteenth
+/// of the rows' distance from it, in a kB a dimension while the
+/// count runs.
 pub(crate) const CENTER_ROWS: usize = 256;
 
 /// [`CENTER_ROWS`] of the live rows offered, each as likely: a
-/// reservoir (Vitter's algorithm R, "Random Sampling with a
-/// Reservoir", ACM TOMS 1985), which reads a row only to keep it.
+/// reservoir (algorithm R), which reads a row only to keep it.
 pub(crate) struct Reservoir {
     rows: Vec<Vec<f32>>,
     dim: usize,
+    /// Keeps each row normalized, as [`Sampler`] does.
+    unit: bool,
     seen: u64,
     rng: SplitMix64,
 }
 
 impl Reservoir {
-    /// Of rows of `dim` components.
+    /// Of rows of `dim` components, normalized if `unit`.
     pub(crate) fn new(
         seed: u64,
         dim: usize,
+        unit: bool,
     ) -> Reservoir {
         Reservoir {
             rows: Vec::with_capacity(CENTER_ROWS),
             dim,
+            unit,
             seen: 0,
             rng: SplitMix64::for_domain(seed, domain::CENTER),
         }
@@ -289,25 +297,37 @@ impl Reservoir {
         &self,
         read: impl FnOnce() -> Vec<f32>,
     ) -> Vec<f32> {
-        let row = read();
+        let mut row = read();
         // internal: a column's rows are of its dimensions.
         assert_eq!(row.len(), self.dim, "pg_cubelet: a row's length");
+        if self.unit {
+            distance::normalize(&mut row);
+        }
 
         row
     }
 
-    /// The mean of the rows kept: the origin for none.
+    /// The median of the rows kept, a component at a time: the
+    /// origin for none. Not their mean, which a few huge rows pull
+    /// so far off that E3M4 rounds the rest away.
     pub(crate) fn center(&self) -> Arc<[f32]> {
-        let mut sums = vec![0f64; self.dim];
-        for row in &self.rows {
-            for (sum, &x) in sums.iter_mut().zip(row) {
-                *sum += f64::from(x);
-            }
+        let n = self.rows.len();
+        if n == 0 {
+            return vec![0.0; self.dim].into();
         }
-        let n = self.rows.len().max(1) as f64;
+        let mut column = vec![0f32; n];
 
-        // Within the rows' own range: finite.
-        sums.iter().map(|&sum| (sum / n) as f32).collect()
+        (0..self.dim)
+            .map(|d| {
+                for (x, row) in column.iter_mut().zip(&self.rows) {
+                    *x = row[d];
+                }
+                column.sort_unstable_by(f32::total_cmp);
+
+                // Halved first: finite.
+                column[(n - 1) / 2] / 2.0 + column[n / 2] / 2.0
+            })
+            .collect()
     }
 }
 
@@ -333,6 +353,10 @@ pub(crate) struct Sampler {
     next_query: usize,
     /// Live rows offered so far.
     seen: usize,
+    /// Holds each k-means row normalized: a cosine index's rows
+    /// are of any norm, and one far shorter than its distance from
+    /// the center would lose its direction to E3M4's rounding.
+    unit: bool,
     /// The first batch.
     sample: Sample,
     /// A row on its way to the spill.
@@ -343,14 +367,15 @@ pub(crate) struct Sampler {
 impl Sampler {
     /// `places` as `draw_sample` returns them: the sample's row
     /// `p` is the live row at ordinal `places[p]`. The sample is
-    /// held as `empty` is, a first batch of as many of `places` as
-    /// `fit` holds so; the places past it are spilled
-    /// ([`offer`](Self::offer)).
+    /// held as `empty` is, normalized if `unit`, a first batch of
+    /// as many of `places` as `fit` holds so; the places past it
+    /// are spilled ([`offer`](Self::offer)).
     pub(crate) fn new(
         places: Vec<usize>,
         queries: Vec<u32>,
         fit: Fit,
         mut empty: Sample,
+        unit: bool,
     ) -> Sampler {
         let mut train: Vec<(usize, usize)> = places
             .iter()
@@ -364,9 +389,11 @@ impl Sampler {
                 && queries.windows(2).all(|w| w[0] < w[1]),
             "pg_cubelet: sample ordinals not distinct"
         );
+        // internal: the build makes `empty` by its fit.
         assert!(
             empty.rows() == 0
-                && (empty.held() == fit.native() || fit.rounds()),
+                && (empty.held() == fit.native()
+                    || empty.held() == Held::FP8E3M4 && fit.rounds()),
             "pg_cubelet: a sampler of another holding"
         );
         empty.resize(fit.rows(empty.held()).min(places.len()));
@@ -378,6 +405,7 @@ impl Sampler {
             queries,
             next_query: 0,
             seen: 0,
+            unit,
             sample: empty,
             one: None,
             found: Vec::new(),
@@ -409,14 +437,17 @@ impl Sampler {
         if place.is_none() && !query {
             return;
         }
-        let vector = read();
-        if let Some(place) = place {
-            self.keep(place, &vector, spill);
+        let mut vector = read();
+        if query {
+            self.found.push((tid, vector.clone()));
+            self.next_query += 1;
         }
 
-        if query {
-            self.found.push((tid, vector));
-            self.next_query += 1;
+        if let Some(place) = place {
+            if self.unit {
+                distance::normalize(&mut vector);
+            }
+            self.keep(place, &vector, spill);
         }
     }
 
@@ -441,9 +472,8 @@ impl Sampler {
     /// the rows seen (a concurrent build's table lost rows since
     /// the count), and the query rows.
     pub(crate) fn finish(self) -> Filled {
-        let (mut sample, places) = (self.sample, self.places);
-        let seen = self.seen;
-        sample.retain(|place| places[place] < seen);
+        let mut sample = self.sample;
+        sample.retain(|place| self.places[place] < self.seen);
 
         (sample, self.found)
     }
@@ -452,7 +482,6 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::super::kmeans::Sample as _;
-    use super::super::rows::Held;
     use super::*;
 
     #[test]
@@ -515,6 +544,7 @@ mod tests {
             vec![1, 6],
             own(Held::FP32, 3),
             f32s(1),
+            false,
         );
         let mut reads = Vec::new();
         for ordinal in 0..8u32 {
@@ -546,6 +576,7 @@ mod tests {
             Vec::new(),
             own(Held::FP32, 2),
             f32s(1),
+            false,
         );
     }
 
@@ -580,6 +611,7 @@ mod tests {
                     Vec::new(),
                     fit,
                     empty.like(0),
+                    false,
                 );
                 let mut spilled = Vec::new();
                 let mut spill = |place: usize, one: &Sample| {
@@ -643,6 +675,7 @@ mod tests {
             vec![7],
             own(Held::FP32, 2),
             f32s(1),
+            false,
         );
         for ordinal in 0..3u32 {
             s.offer(
@@ -657,16 +690,70 @@ mod tests {
     }
 
     /// Up to [`CENTER_ROWS`] every row is kept, and the center is
-    /// their mean; none, the origin.
+    /// their median; none, the origin.
     #[test]
     fn a_reservoir_keeps_its_first_rows() {
-        let mut r = Reservoir::new(1, 2);
+        let mut r = Reservoir::new(1, 2, false);
         assert_eq!(&*r.center(), [0.0, 0.0]);
         for i in 0..CENTER_ROWS {
             r.offer(|| vec![i as f32, 1e6]);
         }
-        let mean = (CENTER_ROWS - 1) as f32 / 2.0;
-        assert_eq!(&*r.center(), [mean, 1e6]);
+        let median = (CENTER_ROWS - 1) as f32 / 2.0;
+        assert_eq!(&*r.center(), [median, 1e6]);
+    }
+
+    /// A few huge rows leave the center among the rest, and rows
+    /// of `f32::MAX` leave it finite.
+    #[test]
+    fn a_center_stays_among_most_rows() {
+        let mut r = Reservoir::new(1, 1, false);
+        for x in [3.0, 1e30, 1.0, 2.0, f32::MAX] {
+            r.offer(|| vec![x]);
+        }
+        assert_eq!(&*r.center(), [3.0]);
+        let mut r = Reservoir::new(1, 1, false);
+        r.offer(|| vec![f32::MAX]);
+        assert_eq!(&*r.center(), [f32::MAX]);
+        r.offer(|| vec![f32::MAX]);
+        assert_eq!(&*r.center(), [f32::MAX]);
+    }
+
+    /// Of unit rows, the center is of their directions and the
+    /// sample holds them so, the query rows as they are.
+    #[test]
+    fn unit_rows_are_kept_normalized() {
+        let mut r = Reservoir::new(1, 2, true);
+        r.offer(|| vec![3e4, 4e4]);
+        let near = |a: &[f32], b: [f32; 2]| {
+            a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+        };
+        assert!(near(&r.center(), [0.6, 0.8]));
+        let mut s = Sampler::new(
+            vec![0],
+            vec![0],
+            own(Held::FP32, 1),
+            f32s(2),
+            true,
+        );
+        s.offer((0, 1), || vec![3e-4, 4e-4], &mut none);
+        let (sample, found) = s.finish();
+        let mut buf = [0f32; 2];
+        assert!(near(sample.row(0, &mut buf), [0.6, 0.8]));
+        assert_eq!(found[0].1, [3e-4, 4e-4]);
+    }
+
+    /// An `f32` column's sample is held as `f32`s or as E3M4, never
+    /// as FP16s.
+    #[test]
+    #[should_panic(expected = "another holding")]
+    fn a_sampler_refuses_another_holding() {
+        Sampler::new(
+            vec![0],
+            Vec::new(),
+            Fit::new(Held::FP32, 1, Some(1)),
+            Sample::zeroed(Held::FP16, 32, 0),
+            false,
+        );
     }
 
     /// A row of another length than the reservoir's is refused,
@@ -675,7 +762,7 @@ mod tests {
     fn a_reservoir_refuses_a_row_of_another_length() {
         for (before, len) in [(0, 3), (0, 1), (CENTER_ROWS, 3)] {
             let caught = std::panic::catch_unwind(|| {
-                let mut r = Reservoir::new(1, 2);
+                let mut r = Reservoir::new(1, 2, false);
                 for _ in 0..before {
                     r.offer(|| vec![0.0; 2]);
                 }
@@ -697,12 +784,11 @@ mod tests {
         }
     }
 
-    /// The rows seed 7 keeps of 1,024, slot by slot, as 93733e3's
-    /// reservoir kept them, before `offer` took its present shape:
-    /// a draw moved or bounded otherwise keeps others.
+    /// The rows seed 7 keeps of 1,024, slot by slot, pinned: a draw
+    /// moved or bounded otherwise keeps others.
     #[test]
     fn a_reservoir_keeps_the_rows_its_seed_kept() {
-        let mut r = Reservoir::new(7, 1);
+        let mut r = Reservoir::new(7, 1, false);
         for i in 0..1_024 {
             r.offer(|| vec![i as f32]);
         }
@@ -724,7 +810,7 @@ mod tests {
         let mut kept = vec![0u32; rows];
         let mut reads = 0;
         for seed in 0..seeds {
-            let mut r = Reservoir::new(seed, 1);
+            let mut r = Reservoir::new(seed, 1, false);
             for i in 0..rows {
                 r.offer(|| {
                     reads += 1;
@@ -746,7 +832,7 @@ mod tests {
         assert!((per - want).abs() < 0.1 * want, "{per}");
         // The same seed keeps the same rows.
         let keep = |seed| {
-            let mut r = Reservoir::new(seed, 1);
+            let mut r = Reservoir::new(seed, 1, false);
             (0..rows).for_each(|i| r.offer(|| vec![i as f32]));
 
             r.rows

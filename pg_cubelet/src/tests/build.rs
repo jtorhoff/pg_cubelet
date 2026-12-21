@@ -294,10 +294,10 @@ fn a_count_drawn_again_keeps_the_center_of_its_last_draw() {
     assert_eq!(held, every);
 }
 
-/// The center is of live rows only. A fifth of the rows, of
+/// The center is of live rows only. Four fifths of the rows, of
 /// components near 100,000, are deleted in this transaction:
-/// counted in the center, they would put it near 20,000, E3M4
-/// would round the live rows (100, give or take 1) onto a few
+/// counted in the center, they would put it there, E3M4 would
+/// round the live rows (100, give or take 1) onto a few
 /// points, and k-means would leave copies of a centroid. Streamed
 /// and held, the same pages.
 #[pg_test]
@@ -305,7 +305,7 @@ fn the_center_is_of_live_rows_only() {
     install_am_opclasses();
     Spi::run(
         "CREATE TABLE center_dead AS SELECT g::BIGINT AS id, (SELECT \
-         array_agg((CASE WHEN g % 5 = 0 THEN 100000 ELSE 100 END + \
+         array_agg((CASE WHEN g % 5 = 0 THEN 100 ELSE 100000 END + \
          sin(g * 0.37 + i * 1.3))::REAL) FROM generate_series(1, 32) \
          i)::VECTOR(32) AS embedding FROM generate_series(1, 3000) g",
     )
@@ -314,7 +314,7 @@ fn the_center_is_of_live_rows_only() {
         r#"
             DELETE FROM center_dead
             WHERE
-                id % 5 = 0
+                id % 5 <> 0
         "#,
     )
     .expect("delete");
@@ -694,7 +694,13 @@ fn an_e3m4_sample_recalls_as_its_own_values_do() {
         SEPARATION_128D,
     );
     let (rows, queries) = all.split_at(n);
-    e3m4_recalls_as_own_values("e3m4_recall", rows, queries, &[None]);
+    e3m4_recalls_as_own_values(
+        "e3m4_recall",
+        rows,
+        queries,
+        &[None],
+        false,
+    );
 }
 
 /// So do rows about a common offset, 100 and 1,000 in the first
@@ -736,6 +742,58 @@ fn an_e3m4_sample_about_an_offset_recalls_as_its_own_values_do() {
         &sorted,
         queries,
         &[None, Some(2_000)],
+        false,
+    );
+}
+
+/// So do rows among which one in a hundred is 10,000 times as
+/// long: about the rows' mean, which those pull away, E3M4 would
+/// round the rest away.
+#[pg_test]
+fn an_e3m4_sample_with_huge_rows_recalls_as_its_own_values_do() {
+    let n = 20_000;
+    let mut all =
+        gaussian_mixture(13, n + 30, 128, 100, SEPARATION_128D);
+    // Of every cluster: row `i` is of cluster `i % 100`.
+    for row in all[..n].iter_mut().step_by(101) {
+        row.iter_mut().for_each(|x| *x *= 1e4);
+    }
+    let (rows, queries) = all.split_at(n);
+    e3m4_recalls_as_own_values(
+        "e3m4_huge_recall",
+        rows,
+        queries,
+        &[None],
+        false,
+    );
+}
+
+/// So do a cosine index's rows of norms 1,000 times apart, about
+/// one direction. Not normalized first, a short row less the
+/// center is nearly the center negated, E3M4 rounds its own
+/// direction away, and the lists are not those own values train:
+/// recall at as many lists scanned moves, up or down.
+#[pg_test]
+fn an_e3m4_cosine_sample_of_any_norms_recalls_as_its_own_values() {
+    let n = 20_000;
+    let mut all =
+        gaussian_mixture(13, n + 30, 128, 100, SEPARATION_128D);
+    for (i, row) in all.iter_mut().enumerate() {
+        // Three in ten, of every cluster and `grp`.
+        let by = if i < n && i / 1_000 % 10 < 3 {
+            1e-3
+        } else {
+            1.0
+        };
+        row.iter_mut().for_each(|x| *x = (*x + 1.0) * by);
+    }
+    let (rows, queries) = all.split_at(n);
+    e3m4_recalls_as_own_values(
+        "e3m4_norms_recall",
+        rows,
+        queries,
+        &[None],
+        true,
     );
 }
 
@@ -747,9 +805,18 @@ fn e3m4_recalls_as_own_values(
     rows: &[Vec<f32>],
     queries: &[Vec<f32>],
     batches: &[Option<usize>],
+    cosine: bool,
 ) {
     use crate::engine::build::{TEST_BATCH_ROWS, TEST_OWN_SAMPLE};
     install_am_opclasses();
+    let (opclass, operator) = if cosine {
+        ("vector_cosine_ops", "<=>")
+    } else {
+        ("vector_l2_ops", "<->")
+    };
+    let nearest = |w: &String, q: &Vec<f32>, exact| {
+        filtered_nearest_ids_by(operator, table, w, q, 100, exact)
+    };
     let (n_queries, components, dim) =
         (queries.len(), 100, rows[0].len());
     Spi::run(&format_sql(
@@ -775,7 +842,7 @@ fn e3m4_recalls_as_own_values(
     let truth: Vec<Vec<i64>> = wheres
         .iter()
         .zip(queries)
-        .map(|(w, q)| filtered_nearest_ids(table, w, q, 100, true))
+        .map(|(w, q)| nearest(w, q, true))
         .collect();
     set_iterative_scan("relaxed_order");
     Spi::run("SET cubelet.rescore_multiplier = 10").expect("pool");
@@ -790,8 +857,13 @@ fn e3m4_recalls_as_own_values(
                 let (_, reports) = capture_reports(|| {
                     Spi::run(&format_sql(
                         "CREATE INDEX %I ON %I USING cubelet \
-                         (embedding vector_l2_ops) WITH (seed = %L)",
-                        &[&format!("{table}_idx"), &table, &seed],
+                         (embedding %I) WITH (seed = %L)",
+                        &[
+                            &format!("{table}_idx"),
+                            &table,
+                            &opclass,
+                            &seed,
+                        ],
                     ))
                     .expect("create index");
                 });
@@ -815,9 +887,14 @@ fn e3m4_recalls_as_own_values(
                     &[&(4.0 / (meta.n_lists as f64).sqrt())],
                 ))
                 .expect("scan_fraction");
+                let recalls =
+                    wheres.iter().zip(queries).zip(&truth).map(
+                        |((w, q), exact)| {
+                            recall_of(exact, &nearest(w, q, false))
+                        },
+                    );
                 *mean +=
-                    recall_over(table, &wheres, queries, &truth, 100)
-                        / 4.0;
+                    recalls.sum::<f64>() / n_queries as f64 / 4.0;
                 Spi::run(&format_sql(
                     "DROP INDEX %I",
                     &[&format!("{table}_idx")],

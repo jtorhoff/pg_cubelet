@@ -4,8 +4,10 @@
 //! instead, whatever the memory: each row less a center the count
 //! drew (this module's own rule, from no paper), a quarter of an
 //! `f32` row, so a batch is more rows where a full one does not fit
-//! ([`Fit`]). E3M4 moves a row by at most 2^-5 of its distance from
-//! the center, whatever offset the rows share.
+//! ([`Fit`]). E3M4 moves a row by about 2^-5 of its distance from
+//! the center at most, whatever offset the rows share: each
+//! component by 2^-5 of itself, or 2^-10 of the largest where that
+//! is more, under 2^-4 in all at an index's most dimensions.
 
 #![forbid(unsafe_code)]
 
@@ -314,6 +316,12 @@ impl Sample {
         vector: &[f32],
     ) {
         let at = place * self.dim..(place + 1) * self.dim;
+        // internal: a column's rows are of its dimensions.
+        assert_eq!(
+            vector.len(),
+            self.dim,
+            "pg_cubelet: a sample row's dimensions"
+        );
 
         match &mut self.values {
             Values::FP32(v) => v[at].copy_from_slice(vector),
@@ -679,17 +687,65 @@ mod tests {
         }
     }
 
-    /// A row more than an `f32` from the center comes back finite.
+    /// A row of 2,000 components, one large and the rest rounded to
+    /// 0, is E3M4's worst: moved by more than 2^-5 of its distance
+    /// from the center, by less than 2^-4.
     #[test]
-    fn a_row_past_the_center_by_more_than_an_f32_stays_finite() {
-        let center: Arc<[f32]> = vec![-f32::MAX; 32].into();
-        let mut sample = Sample::about(center, 1);
-        sample.set(0, &[f32::MAX; 32]);
-        let mut buf = vec![0f32; 32];
+    fn a_row_of_tiny_components_moves_by_less_than_a_sixteenth() {
+        let mut row = vec![0.99 / 1_024.0; 2_000];
+        row[0] = 1.0;
+        let mut sample = zeros(Held::FP8E3M4, 2_000, 1);
+        sample.set(0, &row);
+        let mut buf = vec![0f32; 2_000];
+        let back = sample.row(0, &mut buf);
+        let norm = |x: f32, y: f32| f64::from(x - y).powi(2);
+        let moved: f64 =
+            row.iter().zip(back).map(|(&x, &y)| norm(x, y)).sum();
+        let off: f64 = row.iter().map(|&x| norm(x, 0.0)).sum();
+        let share = (moved / off).sqrt();
 
-        assert!(
-            sample.row(0, &mut buf).iter().all(|x| x.is_finite())
-        );
+        assert!((0.04..1.0 / 16.0).contains(&share), "{share}");
+    }
+
+    /// A component more than an `f32` from the center leaves the
+    /// row's others as they are, and one that rounds past an `f32`
+    /// comes back finite.
+    #[test]
+    fn a_row_past_an_f32_from_the_center_keeps_the_rest() {
+        let mut center = vec![0.0; 32];
+        center[0] = -f32::MAX;
+        let mut row = vec![f32::MAX / 4.0; 32];
+        row[0] = f32::MAX;
+        let mut sample = Sample::about(center.into(), 1);
+        sample.set(0, &row);
+        let mut buf = vec![0f32; 32];
+        let back = sample.row(0, &mut buf);
+        assert!(back[0].is_finite());
+        let room = f32::MAX / 4.0 / 32.0;
+        assert!((back[1] - row[1]).abs() <= room, "{}", back[1]);
+
+        let mut sample =
+            Sample::about(vec![0.6 * f32::MAX; 32].into(), 1);
+        sample.set(0, &[f32::MAX; 32]);
+        assert_eq!(sample.row(0, &mut buf), [f32::MAX; 32]);
+    }
+
+    /// A row of another length is refused however it is held.
+    #[test]
+    fn a_sample_refuses_a_row_of_another_length() {
+        for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
+            for len in [3, 5] {
+                let caught = std::panic::catch_unwind(|| {
+                    zeros(held, 4, 1).set(0, &vec![1.0; len]);
+                })
+                .expect_err("a row of another length");
+                let said = caught
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_default();
+                assert!(said.contains("dimensions"), "{said}");
+            }
+        }
     }
 
     /// Samples are about the same center only of the one `Arc`, or

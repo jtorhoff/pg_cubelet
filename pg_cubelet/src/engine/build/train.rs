@@ -7,6 +7,7 @@ use crate::engine::{
     calibrate,
     heap::{IndexRow, ScanRange},
     kmeans::{self, KMeans},
+    metric::Metric,
     rebuild::Rebuild,
     rows::{Fit, Held, Sample},
     sorter::SampleRows,
@@ -80,7 +81,10 @@ fn sample_and_train(
     } else {
         Sample::zeroed(fit.native(), dim_n, 0)
     };
-    let mut sampler = Sampler::new(places, query_rows, fit, empty);
+    let unit =
+        empty.held() == Held::FP8E3M4 && ctx.metric == Metric::Cosine;
+    let mut sampler =
+        Sampler::new(places, query_rows, fit, empty, unit);
     let mut later = LaterBatches::new(ctx.memory.spill());
     let mut spill =
         |place: usize, one: &Sample| later.put(place, one);
@@ -95,15 +99,13 @@ fn sample_and_train(
     let (mut sample, found) = sampler.finish();
     later.finish();
     let held_as = sample.held();
-    if fit.rounds() {
-        debug1!(
-            "pg_cubelet: the k-means sample is held as {}",
-            match held_as {
-                Held::FP8E3M4 => "E3M4",
-                Held::FP32 | Held::FP16 => "the column's own values",
-            }
-        );
-    }
+    debug1!(
+        "pg_cubelet: the k-means sample is held as {}",
+        match held_as {
+            Held::FP8E3M4 => "E3M4",
+            Held::FP32 | Held::FP16 => "the column's own values",
+        }
+    );
     phases.end("sample");
     // The batches past the first, each read in the first's place.
     let batch_rows = fit.rows(held_as).max(1);
@@ -209,10 +211,9 @@ impl LaterBatches {
         place: usize,
         one: &Sample,
     ) {
-        let memory = self.memory;
         let rows = self
             .rows
-            .get_or_insert_with(|| SampleRows::new(one, memory));
+            .get_or_insert_with(|| SampleRows::new(one, self.memory));
         // Below `ROWS_PER_LIST` rows for each of `MAX_BATCH_ROWS`
         // lists.
         let place =
