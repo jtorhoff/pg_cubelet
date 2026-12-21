@@ -84,22 +84,11 @@ fn sample_and_train(
     if TEST_OWN_SAMPLE.with(Cell::get) {
         sampler = sampler.unprobed();
     }
-    let mut spilled: Option<SampleRows> = None;
+    let mut later =
+        LaterBatches::new(dim_n, spill_memory(ctx.memory));
     let (mut sample, found) = loop {
-        let mut spill = |place: usize, one: &Sample| {
-            let rows = spilled.get_or_insert_with(|| {
-                SampleRows::new(
-                    one.held(),
-                    dim_n,
-                    spill_memory(ctx.memory),
-                )
-            });
-            // Below `ROWS_PER_LIST` rows for each of
-            // `MAX_BATCH_ROWS` lists.
-            let place =
-                u32::try_from(place).expect("a sample row's place");
-            rows.put(place, one);
-        };
+        let mut spill =
+            |place: usize, one: &Sample| later.put(place, one);
         fill_sampler(
             ctx,
             counted,
@@ -117,14 +106,15 @@ fn sample_and_train(
                     "pg_cubelet: E3M4 rounds the k-means sample \
                      away: it is read again"
                 );
-                spilled = None;
+                later = LaterBatches::new(
+                    dim_n,
+                    spill_memory(ctx.memory),
+                );
                 sampler = *own;
             }
         }
     };
-    if let Some(rows) = spilled.as_mut() {
-        rows.finish();
-    }
+    later.finish();
     let held_as = sample.held();
     if fit.rounds() {
         debug1!(
@@ -138,22 +128,8 @@ fn sample_and_train(
     phases.end("sample");
     // The batches past the first, each read in the first's place.
     let batch_rows = fit.rows(held_as).max(1);
-    let in_batches = spilled.is_some();
-    let mut next = |batch: &mut Sample| {
-        let Some(rows) = spilled.as_mut() else {
-            return false;
-        };
-        test_cancel_batches();
-        check_for_interrupts();
-        batch.resize(batch_rows);
-        let mut n = 0;
-        while n < batch_rows && rows.next_into(batch, n) {
-            n += 1;
-        }
-        batch.resize(n);
-
-        n > 0
-    };
+    let in_batches = later.any();
+    let mut next = |batch: &mut Sample| later.next(batch, batch_rows);
     // A first batch that lost its every row leaves the next first.
     if sample.rows() == 0 && !next(&mut sample) {
         // A concurrent build's table lost every row.
@@ -227,10 +203,84 @@ fn sample_and_train(
     }
     drop(sample);
     // Its temporary files go before the records' sort starts.
-    drop(spilled);
+    drop(later);
     phases.end("kmeans");
 
     (Some(km), found)
+}
+
+/// The k-means sample's rows past its first batch: put into a sort
+/// by place as the sampler offers them, then read back a batch at a
+/// time in the first batch's place.
+struct LaterBatches {
+    /// From the first row put, held as it is.
+    rows: Option<SampleRows>,
+    dim: usize,
+    memory: u64,
+}
+
+impl LaterBatches {
+    fn new(
+        dim: usize,
+        memory: u64,
+    ) -> Self {
+        LaterBatches {
+            rows: None,
+            dim,
+            memory,
+        }
+    }
+
+    /// Puts `one`, the sample's row at `place`.
+    fn put(
+        &mut self,
+        place: usize,
+        one: &Sample,
+    ) {
+        let (dim, memory) = (self.dim, self.memory);
+        let rows = self.rows.get_or_insert_with(|| {
+            SampleRows::new(one.held(), dim, memory)
+        });
+        // Below `ROWS_PER_LIST` rows for each of `MAX_BATCH_ROWS`
+        // lists.
+        let place =
+            u32::try_from(place).expect("a sample row's place");
+        rows.put(place, one);
+    }
+
+    /// Whether the sample has rows past its first batch.
+    fn any(&self) -> bool {
+        self.rows.is_some()
+    }
+
+    /// Ends the puts: the rows read back from here.
+    fn finish(&mut self) {
+        if let Some(rows) = self.rows.as_mut() {
+            rows.finish();
+        }
+    }
+
+    /// Reads the next batch, at most `size` rows, into `batch`;
+    /// whether it got any. A cancel is taken between batches.
+    fn next(
+        &mut self,
+        batch: &mut Sample,
+        size: usize,
+    ) -> bool {
+        let Some(rows) = self.rows.as_mut() else {
+            return false;
+        };
+        test_cancel_batches();
+        check_for_interrupts();
+        batch.resize(size);
+        let mut n = 0;
+        while n < size && rows.next_into(batch, n) {
+            n += 1;
+        }
+        batch.resize(n);
+
+        n > 0
+    }
 }
 
 /// The rows of a batch of the k-means sample of `full` rows that
