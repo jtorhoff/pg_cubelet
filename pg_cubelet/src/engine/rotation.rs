@@ -21,7 +21,7 @@
 //! ```text
 //! D = max(256, ceil(d / 64) * 64)   rng = SplitMix64::for_domain(seed, rng::domain::ROTATION)
 //! per round r in 0..4: signs[r][i] = rng.next_sign() for i in 0..D, then perm[r] = identity(D)
-//!                      shuffled by rng.shuffle
+//!                      shuffled by rng.shuffle_multiply_shift
 //! apply(v) = P^T v: x = v zero-padded to D; per round: x[i] *= signs[r][i]; every 64-block :=
 //!                   H_64 * block / 8 (Sylvester order, H[i][j] = (-1)^popcount(i & j));
 //!                   y[perm[r][i]] = x[i]; x = y
@@ -104,7 +104,7 @@ impl Rotation {
                 .map(|_| rng.next_sign() * BLOCK_SCALE)
                 .collect();
             let mut perm: Vec<u32> = (0..dp as u32).collect();
-            rng.shuffle(&mut perm);
+            rng.shuffle_multiply_shift(&mut perm);
             for (p, (sign, target)) in
                 natural.into_iter().zip(perm).enumerate()
             {
@@ -675,7 +675,7 @@ mod hot_path_tests {
                 .map(|_| rng.next_sign() * BLOCK_SCALE)
                 .collect();
             let mut perm: Vec<usize> = (0..dp).collect();
-            rng.shuffle(&mut perm);
+            rng.shuffle_multiply_shift(&mut perm);
             for (value, sign) in x.iter_mut().zip(&signs) {
                 *value *= sign;
             }
