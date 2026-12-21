@@ -1441,6 +1441,199 @@ fn a_round_rebuilds_lists_that_rows_unlike_the_built_ones_reached() {
     );
 }
 
+/// A finite vector of huge components overflows its `f32`
+/// distance to infinity. The mean leaves that record out, so the
+/// row makes no index due and the reads after it stay finite.
+#[pg_test]
+fn a_round_passes_over_a_record_whose_distance_overflowed() {
+    install_am_opclasses();
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    let table = "misfit_huge";
+    let index = format!("{table}_idx");
+    build_index_with_drift(table, 46, 1000, 0);
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+        &[index.as_str().into()],
+    )
+    .expect("schedule_maintenance");
+    assert_eq!(crate::maintain::run_round(), 0, "the baseline");
+
+    let mut vectors = deterministic_clustered_vectors(46, 1020, 4, 5);
+    vectors[1000] = vec![1e20, 0.0, 0.0, 0.0];
+    insert_more_vectors(table, &vectors, 1000, 1020);
+    assert!(fit_of(&index).3.is_finite());
+    assert_eq!(
+        Spi::get_one_with_args::<i64>(
+            "SELECT overflowed FROM cubelet.index_fit($1::REGCLASS)",
+            &[index.as_str().into()],
+        )
+        .expect("index_fit"),
+        Some(1)
+    );
+    for round in 0..2 {
+        assert_eq!(crate::maintain::run_round(), 0, "round {round}");
+    }
+    let misfit: f64 = schedule_column(&index, "last_misfit")
+        .expect("a misfit")
+        .parse()
+        .expect("a number");
+    assert!(misfit.is_finite() && misfit < 0.03, "{misfit}");
+}
+
+/// Rows that each sit on their centroid give an index a baseline
+/// of 0, which a rebuild of such rows leaves again: misfit stays
+/// unmeasured there, and growth decides.
+#[pg_test]
+fn a_round_measures_no_misfit_from_a_baseline_of_zero() {
+    install_am_opclasses();
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    Spi::run(
+        r#"
+            CREATE TABLE misfit_zero (
+                id BIGINT,
+                embedding VECTOR(4)
+            );
+
+            INSERT INTO misfit_zero
+            SELECT
+                g,
+                ARRAY_FILL((g % 5)::REAL, ARRAY[4])::VECTOR(4)
+            FROM GENERATE_SERIES(1, 1000) AS g;
+
+            CREATE INDEX misfit_zero_idx ON misfit_zero
+                USING cubelet (embedding vector_l2_ops);
+
+            SELECT cubelet.schedule_maintenance('misfit_zero_idx')
+        "#,
+    )
+    .expect("an index of five points, scheduled");
+    assert_eq!(fit_of("misfit_zero_idx").3, 0.0, "premise");
+    assert_eq!(crate::maintain::run_round(), 0, "the baseline");
+    assert_eq!(
+        schedule_column("misfit_zero_idx", "baseline_residual")
+            .as_deref(),
+        Some("0")
+    );
+
+    Spi::run(
+        r#"
+            INSERT INTO misfit_zero
+            SELECT
+                g,
+                ARRAY_FILL(0.5::REAL, ARRAY[4])::VECTOR(4)
+            FROM GENERATE_SERIES(1001, 1020) AS g
+        "#,
+    )
+    .expect("rows between the points");
+    assert_eq!(crate::maintain::run_round(), 0, "no misfit");
+    assert_eq!(
+        schedule_column("misfit_zero_idx", "last_misfit"),
+        None
+    );
+    assert!(
+        schedule_column("misfit_zero_idx", "last_growth").is_some(),
+        "measured"
+    );
+}
+
+/// `'infinity'` turns the misfit trigger off: rows far from every
+/// built cluster, which make an index due at the default, do not.
+#[pg_test]
+fn an_infinite_misfit_threshold_rebuilds_nothing() {
+    install_am_opclasses();
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    let table = "misfit_off";
+    let index = format!("{table}_idx");
+    build_index_with_drift(table, 48, 1000, 0);
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 2.5, \
+         'infinity')",
+        &[index.as_str().into()],
+    )
+    .expect("schedule_maintenance");
+    assert_eq!(crate::maintain::run_round(), 0, "the baseline");
+
+    let mut vectors = deterministic_clustered_vectors(48, 1000, 4, 5);
+    vectors.extend(
+        (0..40)
+            .map(|i| vec![30.0 + i as f32 * 0.01, 30.0, 30.0, 30.0]),
+    );
+    insert_more_vectors(table, &vectors, 1000, 1040);
+    assert_eq!(crate::maintain::run_round(), 0, "misfit is off");
+    let misfit: f64 = schedule_column(&index, "last_misfit")
+        .expect("a misfit")
+        .parse()
+        .expect("a number");
+    assert!(misfit > 0.03, "past the default: {misfit}");
+}
+
+/// A schedule whose baseline went missing on the same file reads
+/// the lists again and takes one.
+#[pg_test]
+fn a_round_reads_a_missing_baseline_again() {
+    install_am_opclasses();
+    Spi::run("SET cubelet.auto_maintain = on").expect("on");
+    let index = "misfit_unset_idx";
+    build_index_with_drift("misfit_unset", 49, 1000, 0);
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+        &[index.into()],
+    )
+    .expect("schedule_maintenance");
+    assert_eq!(crate::maintain::run_round(), 0, "the baseline");
+    let baseline = schedule_column(index, "baseline_residual");
+    assert!(baseline.is_some());
+    Spi::run_with_args(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                baseline_residual = NULL
+            WHERE
+                index_relid = $1::REGCLASS
+        "#,
+        &[index.into()],
+    )
+    .expect("lose the baseline");
+
+    assert_eq!(crate::maintain::run_round(), 0, "no insert since");
+    assert_eq!(schedule_column(index, "baseline_residual"), baseline);
+}
+
+/// No finite vector encodes to a NaN distance: `index_fit` names
+/// the page that holds one rather than leave it out of the mean.
+#[pg_test]
+fn index_fit_refuses_a_nan_distance() {
+    install_am_opclasses();
+    build_index_with_drift("fit_nan", 47, 1000, 0);
+    let ctid = Spi::get_one::<String>(
+        "SELECT ctid::TEXT FROM fit_nan WHERE id = 1",
+    )
+    .expect("ctid")
+    .expect("a row");
+    let (block, offset) = ctid
+        .trim_matches(|c| c == '(' || c == ')')
+        .split_once(',')
+        .expect("(block,offset)");
+    let tid = crate::engine::heap::tid_of((
+        block.parse().unwrap(),
+        offset.parse().unwrap(),
+    ));
+    {
+        let open = open_index_oid(am_format_oid("fit_nan_idx"));
+        let index = open.index();
+        let meta = crate::engine::metapage::read(index);
+        assert!(crate::engine::vacuum::test_overwrite_rnorm(
+            index,
+            &meta,
+            tid,
+            f32::NAN
+        ));
+    }
+    let error =
+        sql_error("SELECT * FROM cubelet.index_fit('fit_nan_idx')");
+    assert!(error.message.contains("is NaN"), "{error:?}");
+}
+
 /// Rows like the built ones in place of some of them leave the
 /// index as it is, though its drift is past the 0.2 a schedule's
 /// threshold was before misfit.

@@ -68,16 +68,23 @@ pub(crate) fn index_drift(
 
 /// Implements `cubelet.index_fit` (needs `SELECT`, see
 /// [`require_readable`]): `(records, built_records, growth,
-/// mean_residual)` from every list page (`engine::fit`), all
-/// `NULL` for a flat index.
+/// mean_residual, overflowed)` from every list page
+/// (`engine::fit`), all `NULL` for a flat index.
+#[allow(clippy::type_complexity)]
 pub(crate) fn index_fit(
     idx: PgRelation
-) -> (Option<i64>, Option<i64>, Option<f64>, Option<f64>) {
+) -> (
+    Option<i64>,
+    Option<i64>,
+    Option<f64>,
+    Option<f64>,
+    Option<i64>,
+) {
     let (open, meta) =
         require_native_index(&idx, "cubelet.index_fit");
     require_readable(&idx, "cubelet.index_fit");
     let Some(fit) = fit::measure(open.index(), &meta) else {
-        return (None, None, None, None);
+        return (None, None, None, None, None);
     };
 
     (
@@ -85,6 +92,7 @@ pub(crate) fn index_fit(
         Some(i64::from(meta.total_vectors)),
         fit.growth(meta.total_vectors),
         Some(fit.mean_residual),
+        Some(fit.overflowed as i64),
     )
 }
 

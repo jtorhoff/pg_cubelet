@@ -270,6 +270,21 @@ pub(crate) fn test_overwrite_tid(
     })
 }
 
+/// Test-only: sets the stored distance to its centroid of the
+/// record whose TID is `tid`, returning whether it was found.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_overwrite_rnorm(
+    index: Index,
+    meta: &MetaPage,
+    tid: pg_sys::ItemPointerData,
+    rnorm: f32,
+) -> bool {
+    test_edit_record(index, meta, tid, |contents, layout, i| {
+        let at = layout.rnorm_off + i * pages::SCALAR_SIZE;
+        contents[at..at + 4].copy_from_slice(&rnorm.to_le_bytes());
+    })
+}
+
 /// Finds the list record whose heap TID is `tid` and applies `edit`
 /// to its page's contents (WAL-logged), returning whether it was
 /// found.

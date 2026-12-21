@@ -225,13 +225,15 @@ mod cubelet {
     /// How well `idx`'s records fit their lists, read from every
     /// list page: `records` (VACUUM's unswept dead ones too),
     /// `built_records` (what the last build wrote), `growth =
-    /// records / built_records` and `mean_residual`, the records'
-    /// mean squared distance to their centroid. The maintenance
-    /// worker rebuilds a scheduled index once `growth` or the rise
-    /// of `mean_residual` over its build's reaches a threshold of
-    /// `cubelet.schedule_maintenance`. NULLs for a flat index. Needs
-    /// `SELECT` on the table. Errors if `idx` isn't a pg_cubelet
-    /// index.
+    /// records / built_records`, `mean_residual`, the records' mean
+    /// squared distance to their centroid, and `overflowed`, the
+    /// records left out of it: their distance overflowed (a vector
+    /// of huge components). The maintenance worker rebuilds a
+    /// scheduled index once `growth` or the rise of `mean_residual`
+    /// over its build's reaches a threshold of
+    /// `cubelet.schedule_maintenance`. NULLs for a flat index.
+    /// Needs `SELECT` on the table. Errors if `idx` isn't a
+    /// pg_cubelet index, or on a NaN distance (a corrupt page).
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn index_fit(
@@ -243,6 +245,7 @@ mod cubelet {
             name!(built_records, Option<i64>),
             name!(growth, Option<f64>),
             name!(mean_residual, Option<f64>),
+            name!(overflowed, Option<i64>),
         ),
     > {
         TableIterator::once(crate::maintain::index_fit(idx))

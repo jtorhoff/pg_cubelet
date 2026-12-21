@@ -14,8 +14,9 @@ pg_pinecone's history.
   2.5 times), and nothing at all in place of built ones, where `drift_fraction` reads up to 0.5 and the
   old 0.2 rebuilt for nothing; rows unlike them (a new topic) cost 8 to 16% and 0.03 to 0.05 of recall
   after a tenth of the rows, before the drift reached 0.2. `cubelet.index_fit(idx)` reports `records`,
-  `built_records`, `growth` and `mean_residual` from the list pages; `maintenance_status()` shows both
-  thresholds and the worker's last `growth` and `misfit` in place of `drift_threshold`.
+  `built_records`, `growth`, `mean_residual` and `overflowed` from the list pages;
+  `maintenance_status()` shows both thresholds and the worker's last `growth` and `misfit` in place of
+  `drift_threshold`.
   `cubelet.index_drift` stays, as a report. A scheduled flat index is rebuilt once it has grown to twice
   its `small_n_threshold`, whatever its thresholds (a high drift threshold held it before). The worker
   reads every list page after a rebuild and once inserts moved a fiftieth of the built rows. No reindex.

@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    buffer::Index,
+    buffer::{Index, corrupt},
     chain::{Chain, Walker},
     metapage::MetaPage,
 };
@@ -24,8 +24,12 @@ pub(crate) struct Fit {
     /// Records in the lists, the dead ones VACUUM has not swept
     /// yet among them: a scan reads those too.
     pub(crate) records: u64,
-    /// Their mean squared distance to their centroid, 0 without a
-    /// record.
+    /// Records whose distance overflowed `f32` (a finite vector of
+    /// huge components): left out of the mean, which one such row
+    /// would make infinite for good.
+    pub(crate) overflowed: u64,
+    /// The other records' mean squared distance to their centroid,
+    /// 0 without one.
     pub(crate) mean_residual: f64,
 }
 
@@ -42,7 +46,8 @@ impl Fit {
 
 /// [`Fit`] of `index` from every list page, share-locked one at a
 /// time; `None` for a flat index or a listless reset image, whose
-/// records have no centroid.
+/// records have no centroid. A NaN distance, which no finite
+/// vector encodes to, is a corrupt index.
 pub(crate) fn measure(
     index: Index,
     meta: &MetaPage,
@@ -53,7 +58,7 @@ pub(crate) fn measure(
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
     let mut records = 0u64;
-    let mut sum = 0f64;
+    let mut residuals = Residuals::default();
     for (list, head) in
         walker.list_heads(meta).into_iter().enumerate()
     {
@@ -61,37 +66,90 @@ pub(crate) fn measure(
             head,
             &geometry,
             Chain::NumberedList(list),
-            |_, page| {
+            |block, page| {
                 records += page.n as u64;
-                sum += (0..page.n)
-                    .map(|i| f64::from(page.rnorm(i)).powi(2))
-                    .sum::<f64>();
+                for i in 0..page.n {
+                    let rnorm = page.rnorm(i);
+                    if rnorm.is_nan() {
+                        corrupt!(
+                            index,
+                            "pg_cubelet: corrupt list page at block \
+                             {block} — record {i}'s distance to its \
+                             centroid is NaN"
+                        )
+                    }
+                    residuals.add(rnorm);
+                }
             },
         );
     }
-    let mean_residual = if records == 0 {
-        0.0
-    } else {
-        sum / records as f64
-    };
 
     Some(Fit {
         records,
-        mean_residual,
+        overflowed: residuals.overflowed,
+        mean_residual: residuals.mean(),
     })
+}
+
+/// The finite `rnorm`s' squares, summed in `f64`, where the
+/// square of any finite `f32` is finite.
+#[derive(Default)]
+struct Residuals {
+    n: u64,
+    overflowed: u64,
+    sum: f64,
+}
+
+impl Residuals {
+    fn add(
+        &mut self,
+        rnorm: f32,
+    ) {
+        if rnorm.is_finite() {
+            self.n += 1;
+            self.sum += f64::from(rnorm).powi(2);
+        } else {
+            self.overflowed += 1;
+        }
+    }
+
+    /// 0 without a finite one.
+    fn mean(&self) -> f64 {
+        if self.n == 0 {
+            0.0
+        } else {
+            self.sum / self.n as f64
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Fit;
+    use super::{Fit, Residuals};
 
     #[test]
     fn growth_is_records_per_built_row() {
         let fit = Fit {
             records: 2_500,
+            overflowed: 0,
             mean_residual: 1.0,
         };
         assert_eq!(fit.growth(1_000), Some(2.5));
         assert_eq!(fit.growth(0), None);
+    }
+
+    #[test]
+    fn the_mean_counts_what_overflowed_apart() {
+        let mut residuals = Residuals::default();
+        assert_eq!(residuals.mean(), 0.0);
+        for rnorm in
+            [1.0, f32::INFINITY, 3.0, f32::INFINITY, f32::MAX]
+        {
+            residuals.add(rnorm);
+        }
+        let max = f64::from(f32::MAX).powi(2);
+        assert!(max.is_finite());
+        assert_eq!(residuals.mean(), (1.0 + 9.0 + max) / 3.0);
+        assert_eq!(residuals.overflowed, 2);
     }
 }

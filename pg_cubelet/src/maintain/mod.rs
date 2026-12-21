@@ -52,7 +52,9 @@
 //!
 //! The baseline is the first read of the index's file (its
 //! `relfilenode`, which every rebuild changes), so an index
-//! scheduled long after its build measures from then. A build's
+//! scheduled long after its build measures from then. A baseline
+//! of 0, every record on its centroid, measures no misfit: a
+//! rebuild of those rows leaves it 0 again, so growth decides. A build's
 //! k-means fits its own rows, which therefore sit closer than
 //! rows it never saw, by about 3 / (rows a list it trained on):
 //! below about 10,000 rows, rows like the built ones reach the

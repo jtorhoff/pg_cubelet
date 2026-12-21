@@ -160,14 +160,17 @@ VACUUM's pass over the index):
 
 ```sql
 SELECT * FROM cubelet.index_fit('docs_idx');
--- records | built_records | growth | mean_residual
--- --------+---------------+--------+---------------
---    1300 |          1000 |    1.3 |         0.049
+-- records | built_records | growth | mean_residual | overflowed
+-- --------+---------------+--------+---------------+-----------
+--    1300 |          1000 |    1.3 |         0.049 |          0
 ```
 
 `records` counts the dead rows VACUUM has not swept yet, which a scan reads too; `growth = records /
 built_records`; `mean_residual` is the records' mean squared distance to their centroid, which rows
-unlike the built ones raise. `cubelet.index_drift(idx)` still reports `inserted_since_build` and
+unlike the built ones raise. `overflowed` counts the records left out of that mean: a vector of components
+around 1e20 is finite, but its distance overflows, and one such row would make the mean infinite. A
+record whose distance is NaN, which no vector encodes to, makes `index_fit` (and the worker's attempt)
+fail as a corrupt index. `cubelet.index_drift(idx)` still reports `inserted_since_build` and
 `drift_fraction = inserted_since_build / total`, but it says neither: an `UPDATE` counts as an insert
 and a delete not at all, so a table that only churns reads 0.5 while its index is as good as new.
 
@@ -199,6 +202,8 @@ prompt none. Two consequences:
 
 - The baseline is the index as the worker first reads it, so an index scheduled long after its build
   measures misfit from then: `REINDEX` it once to measure from a build.
+- An index whose records all sit on their centroids (no more distinct vectors than lists) has a baseline
+  of 0, which a rebuild of those rows leaves again: misfit stays `NULL` there, and growth decides.
 - A build's k-means fits its own rows, which sit closer to their centroids than rows it never saw, by
   about 3 / (rows a list it trained on): 9% at 1,000 rows, 2.5% at 10,000, 1% at 100,000. Below about
   10,000 rows, rows like the built ones reach 0.03 once they are about half the index, where a rebuild

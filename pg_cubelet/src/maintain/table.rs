@@ -171,6 +171,7 @@ extension_sql!(
                 -- the last read. Between reads the last one stands,
                 -- so a failed rebuild is tried again.
                 IF m.baseline_file IS DISTINCT FROM index_file
+                    OR m.baseline_residual IS NULL
                     OR m.measured_at_inserted IS NULL
                     OR inserted - m.measured_at_inserted >=
                         GREATEST(1, (d.total - inserted) / 50)
@@ -181,10 +182,15 @@ extension_sql!(
                         f
                     FROM
                         cubelet.index_fit (p_index_relid::regclass);
-                    measured := TRUE;
+                    -- No mean is no read: a flat index, which
+                    -- `p_flat_due` passed over, keeps no baseline.
+                    measured := f.mean_residual IS NOT NULL;
                     mean_residual := f.mean_residual;
                     growth := f.growth;
-                    -- None on a new file: this read is its baseline.
+                    -- None on a new file, whose baseline this read
+                    -- is, and from a baseline of 0: every record on
+                    -- its centroid, as a rebuild of those rows
+                    -- leaves them again; growth decides there.
                     misfit := CASE
                         WHEN m.baseline_file = index_file
                             AND m.baseline_residual > 0
@@ -493,15 +499,23 @@ pub(super) fn record_success(
                 last_growth = CASE WHEN $3 THEN NULL ELSE $4 END,
                 last_misfit = CASE WHEN $3 THEN NULL ELSE $5 END,
                 -- Each sees the row as it was.
+                -- A new file's first read, or one with no baseline
+                -- yet, sets it.
                 baseline_file = CASE
                     WHEN $6 AND NOT $3
-                        AND baseline_file IS DISTINCT FROM $7
+                        AND (
+                            baseline_file IS DISTINCT FROM $7
+                            OR baseline_residual IS NULL
+                        )
                         THEN $7
                     ELSE baseline_file
                 END,
                 baseline_residual = CASE
                     WHEN $6 AND NOT $3
-                        AND baseline_file IS DISTINCT FROM $7
+                        AND (
+                            baseline_file IS DISTINCT FROM $7
+                            OR baseline_residual IS NULL
+                        )
                         THEN $8
                     ELSE baseline_residual
                 END,
