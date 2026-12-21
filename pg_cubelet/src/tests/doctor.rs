@@ -419,13 +419,13 @@ fn doctor_raises_a_cancel_or_termination_during_the_listing() {
         Ok(vec![row])
     );
     assert_eq!(
-        crate::doctor::guarded(|| Err("unlisted".to_string())),
-        Err("unlisted".to_string())
+        crate::doctor::guarded(|| Err("undecoded".to_string())),
+        Err("undecoded".to_string())
     );
 }
 
-/// A column the listing cannot read as its type is a bug, but the
-/// listing's failure, naming the column: not an ERROR.
+/// A listing column that does not decode, a bug, is reported as the
+/// listing's failure, naming the column, not raised as an ERROR.
 #[pg_test]
 fn doctor_reports_a_listing_column_that_does_not_decode() {
     let listed = crate::doctor::guarded(|| {
