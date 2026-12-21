@@ -697,13 +697,15 @@ mod tests {
         }
     }
 
-    /// The rows seed 7 keeps of 1,024, slot by slot, as the
-    /// reservoir kept them before `offer` took its present shape
-    /// (93733e3): a draw moved or bounded otherwise keeps others.
+    /// The rows seed 7 keeps of 1,024, slot by slot, as 93733e3's
+    /// reservoir kept them, before `offer` took its present shape:
+    /// a draw moved or bounded otherwise keeps others.
     #[test]
     fn a_reservoir_keeps_the_rows_its_seed_kept() {
         let mut r = Reservoir::new(7, 1);
-        (0..1_024).for_each(|i| r.offer(|| vec![i as f32]));
+        for i in 0..1_024 {
+            r.offer(|| vec![i as f32]);
+        }
         let kept: Vec<u64> =
             r.rows.iter().map(|row| row[0] as u64).collect();
         assert_eq!(kept[..6], [580, 636, 425, 976, 885, 782]);

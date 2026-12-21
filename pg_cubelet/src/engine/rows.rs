@@ -268,8 +268,8 @@ impl Sample {
 
     /// Whether `other`'s rows are about the same center as this
     /// sample's, the one `Arc` (a row's E3M4 bytes mean a row only
-    /// beside its center); samples of no center are, with each
-    /// other only, whatever else holds them apart.
+    /// beside its center); samples of no center are (FP32 with
+    /// FP16 too: the form is checked apart).
     pub(crate) fn same_center(
         &self,
         other: &Sample,
@@ -693,16 +693,14 @@ mod tests {
     }
 
     /// Samples are about the same center only of the one `Arc`, or
-    /// of none: E3M4 against its own values is not, either way.
+    /// of none: E3M4 against FP32 or FP16 is not, in either order.
     #[test]
     fn same_center_is_the_one_arc() {
         let center: Arc<[f32]> = vec![1.0; 4].into();
         let a = Sample::about(Arc::clone(&center), 1);
         let copy = Sample::about(center.to_vec().into(), 1);
-        let (f32s, f16s) = (
-            Sample::zeroed(Held::FP32, 4, 1),
-            Sample::zeroed(Held::FP16, 4, 2),
-        );
+        let f32s = Sample::zeroed(Held::FP32, 4, 1);
+        let f16s = Sample::zeroed(Held::FP16, 4, 2);
         assert!(a.same_center(&a.like(3)));
         assert!(a.same_center(&Sample::about(center, 2)));
         assert!(!a.same_center(&copy));
