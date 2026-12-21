@@ -1779,7 +1779,8 @@ fn am_iterative_scan_auto_recovers_from_an_error_mid_continuation() {
 
 /// A first batch that probed every list and fetched every row has
 /// nothing left to find, so `auto` reads what `off` reads;
-/// with a pool below the table it does go on.
+/// with a pool below the table, or lists left unprobed, it does go
+/// on.
 #[pg_test]
 fn am_iterative_scan_auto_starts_no_continuation_after_a_whole_first_batch()
  {
@@ -1823,6 +1824,25 @@ fn am_iterative_scan_auto_starts_no_continuation_after_a_whole_first_batch()
     );
     let stats = scan_stats();
     assert!(stats.lists_probed > off_lists, "{stats:?}");
+
+    // Every row of the probed lists fetched, but not every list
+    // probed.
+    Spi::run("SET cubelet.scan_fraction = 0.1")
+        .expect("leave lists unprobed");
+    Spi::run("SET cubelet.rescore_multiplier = 50")
+        .expect("a pool above the 4,000 rows");
+    set_iterative_scan("off");
+    let off = ranked_rows(table, "true", query, 5_000, false);
+    assert!(off.len() < 4_000, "{} rows", off.len());
+    let off_stats = scan_stats();
+    assert_eq!(off_stats.rescored as usize, off.len());
+    reset_iterative_scan();
+    assert_eq!(
+        ranked_rows(table, "true", query, 5_000, false).len(),
+        4_000
+    );
+    let stats = scan_stats();
+    assert!(stats.lists_probed > off_stats.lists_probed, "{stats:?}");
 }
 
 /// Missing test 3: cursor `FETCH` across a batch boundary, `MOVE`

@@ -196,10 +196,11 @@ enum Order {
 }
 
 impl Order {
-    /// An iterative scan keeps every candidate, since it deepens
-    /// past any pool, and rescores every batch whole: the early stop
-    /// leaves out candidates a batch cannot serve in order, and a
-    /// later batch would hand them out after farther rows.
+    /// The scan keeps only the best `pool` candidates. An iterative
+    /// one keeps them all, since it deepens past any pool, and
+    /// rescores every batch whole: the early stop leaves out
+    /// candidates a batch cannot serve in order, and a later batch
+    /// would hand them out after farther rows.
     fn bounded(&self) -> bool {
         matches!(self, Order::Single { .. })
     }
@@ -210,8 +211,8 @@ impl Order {
 
     /// `strict_order`: drops the rows of a freshly sorted batch that
     /// are closer than the last distance handed out, then
-    /// remembers this batch's last one (never a NaN). Without it
-    /// every batch is served as it is.
+    /// remembers this batch's last one (never a NaN). The other
+    /// orders leave the batch as it is.
     fn settle(
         &mut self,
         batch: &mut Vec<(pg_sys::ItemPointerData, f32)>,
@@ -249,6 +250,8 @@ impl Lists {
         heads: Vec<(u32, pg_sys::BlockNumber)>,
         total: usize,
     ) -> Self {
+        debug_assert!(heads.len() <= total);
+
         Lists {
             heads,
             next: 0,
@@ -332,6 +335,7 @@ impl Pending {
         &mut self,
         take: usize,
     ) -> &mut [Candidate] {
+        debug_assert!(0 < take && take <= self.left());
         let from = self.upto;
         // Only the slice's membership matters (it is rescored and
         // re-sorted), so partition in O(n) rather than sort.
@@ -355,6 +359,8 @@ impl Pending {
         // The fetched candidates go to the front, in order: what is
         // left of the slice is what a deeper batch rescores first.
         let slice = &mut self.cands[self.upto..];
+        // Ascending, or a swap would move a fetched one away.
+        debug_assert!(fetched.windows(2).all(|w| w[0] < w[1]));
         for (to, &at) in fetched.iter().enumerate() {
             slice.swap(to, at);
         }
@@ -692,6 +698,10 @@ impl IvfCont {
     /// the batch fetched every record of every list (a restart
     /// would find only the rows returned).
     fn into_restart(self) -> Option<Restart> {
+        debug_assert!(
+            self.order.bounded(),
+            "only a bounded batch keeps its fetched candidates"
+        );
         let whole = self.lists.all_probed()
             && self.pending.kept_all
             && self.pending.is_drained();
@@ -717,9 +727,8 @@ pub(super) struct Restart {
 impl Restart {
     /// The `relaxed_order` scan an `auto` scan goes on as once the
     /// executor drained its first batch and wants more. It probes
-    /// from the nearest lists again (the first batch kept only its
-    /// best candidates), leaves out the candidates the batch
-    /// fetched, and counts them against `cubelet.max_scan_tuples`.
+    /// from the nearest lists again: the first batch kept only its
+    /// best candidates.
     fn resume(
         self,
         index: Index,
@@ -746,6 +755,7 @@ impl Restart {
 }
 
 /// What an iterative mode-H scan goes on with after a batch.
+/// Boxed: an `IvfCont` dwarfs the rest of the scan state.
 pub(super) enum More {
     /// `auto`: start `relaxed_order` if the executor asks for more.
     Restart(Box<Restart>),
@@ -948,6 +958,74 @@ mod tests {
             order.settle(&mut batch);
             assert_eq!(batch.len(), 2);
         }
+    }
+
+    fn pending(ests: &[f32]) -> Pending {
+        let mut pending = Pending::new();
+        let cands = ests
+            .iter()
+            .enumerate()
+            .map(|(i, &est)| Candidate {
+                est,
+                ..candidate(0, i as u16)
+            })
+            .collect();
+        pending.refill(cands, true);
+
+        pending
+    }
+
+    fn offsets(cands: &[Candidate]) -> Vec<u16> {
+        cands.iter().map(|c| c.tid.1).collect()
+    }
+
+    #[test]
+    fn a_slice_is_the_best_estimates_left_and_a_nan_is_the_worst() {
+        let mut pending = pending(&[5.0, f32::NAN, 1.0, 4.0, 2.0]);
+        let mut best = offsets(pending.slice(2));
+        best.sort_unstable();
+        assert_eq!(best, [2, 4]);
+        pending.rescored(&[0, 1]);
+        assert_eq!(pending.left(), 3);
+
+        let mut next = offsets(pending.slice(2));
+        next.sort_unstable();
+        assert_eq!(next, [0, 3], "the NaN goes last");
+        pending.rescored(&[0, 1]);
+        assert_eq!(offsets(pending.slice(1)), [1]);
+    }
+
+    #[test]
+    fn the_fetched_go_first_and_the_rest_is_rescored_next() {
+        let mut pending = pending(&[1.0, 2.0, 3.0, 9.0]);
+        let slice = offsets(pending.slice(3));
+        // The early stop fetched the slice's second and third.
+        pending.rescored(&[1, 2]);
+        assert!(!pending.is_drained());
+        assert_eq!(pending.left(), 2);
+        pending.release_drained();
+        assert_eq!(pending.left(), 2, "not drained: kept");
+        let mut left = offsets(pending.slice(2));
+        left.sort_unstable();
+        assert_eq!(left, [slice[0], 3]);
+        assert_eq!(
+            offsets(&pending.into_fetched()),
+            [slice[1], slice[2]]
+        );
+    }
+
+    #[test]
+    fn drained_candidates_are_released_for_the_next_probe() {
+        let mut pending = pending(&[1.0, 2.0]);
+        pending.slice(2);
+        pending.rescored(&[0, 1]);
+        assert!(pending.is_drained());
+        pending.release_drained();
+        assert_eq!(pending.left(), 0);
+        // `refill` asserts it starts empty.
+        pending.refill(vec![candidate(1, 1)], false);
+        assert_eq!(pending.left(), 1);
+        assert!(!pending.kept_all);
     }
 
     #[test]
