@@ -333,8 +333,8 @@ struct Counted {
     /// The table's rows with a vector, and the live ones.
     rows: u64,
     live: u64,
-    /// The median of live rows it kept at random: what a sample
-    /// held as E3M4 is held about.
+    /// The median of live rows it kept at random: what the rows of
+    /// a sample held as E3M4 are held less, where that is shorter.
     center: Arc<[f32]>,
 }
 

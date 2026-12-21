@@ -1,19 +1,23 @@
 //! A batch of the k-means sample, held as the column's own values:
 //! a `vector`'s `f32`s or a `halfvec`'s FP16s ([`FP16`]). A sample
 //! of [`MIN_E3M4_DIM`] dimensions or more is held as E3M4 bytes
-//! instead, whatever the memory: each row less a center the count
-//! drew (this module's own rule, from no paper), a quarter of an
-//! `f32` row, so a batch is more rows where a full one does not fit
-//! ([`Fit`]). E3M4 moves a row by about 2^-5 of its distance from
-//! the center at most, whatever offset the rows share: each
-//! component by 2^-5 of itself, or 2^-10 of the largest where that
-//! is more, under 2^-4 in all at an index's most dimensions.
+//! instead, whatever the memory: a quarter of an `f32` row, so a
+//! batch is more rows where a full one does not fit ([`Fit`]).
+//! Each row is held less a center the count drew or as it is,
+//! whichever is the shorter, as it is where the squares of both
+//! overflow or vanish (this module's own rule, from no paper), and
+//! E3M4 moves it by about 2^-5 of that length at most: each
+//! component of what is held by 2^-5 of itself, or 2^-10 of the
+//! largest where that is more, under 2^-4 in all at an index's
+//! most dimensions. So neither an offset the rows share nor a
+//! group of them far off rounds the rows near the origin or the
+//! center away.
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
-use super::kmeans;
+use super::{distance, kmeans};
 use crate::vector::E3M4;
 
 /// The least dimensions a sample is held as E3M4 at. Below, the
@@ -35,10 +39,10 @@ pub(crate) enum Held {
     FP32,
     /// FP16s: a `halfvec` column.
     FP16,
-    /// An E3M4 byte a component of the row less the sample's
-    /// center, read times the row's own power of two (an `f32` a
-    /// row), so a row of any scale keeps 4 mantissa bits: either
-    /// column, rounded.
+    /// An E3M4 byte a component of the row, or of the row less the
+    /// sample's center, read times the row's own power of two (an
+    /// `f32` a row), so a row of any scale keeps 4 mantissa bits:
+    /// either column, rounded.
     FP8E3M4,
 }
 
@@ -208,7 +212,8 @@ enum Values {
     /// `scales[row]` is what the row's codes are read times: the
     /// inverse of what they were encoded times ([`E3M4::scale`]).
     /// The codes are of the row less `center`, which a read adds
-    /// back; `less` holds a row less it as it is encoded.
+    /// back, or where the scale is negative of the row itself;
+    /// `less` holds a row less the center as it is encoded.
     FP8E3M4 {
         codes: Vec<E3M4>,
         scales: Vec<f32>,
@@ -332,17 +337,31 @@ impl Sample {
                 center,
                 less,
             } => {
-                // Finite: rows are, but two far apart can be more
-                // than an `f32` apart.
                 for ((d, &x), &c) in
                     less.iter_mut().zip(vector).zip(center.iter())
                 {
-                    *d = (x - c).clamp(-f32::MAX, f32::MAX);
+                    *d = x - c;
                 }
-                let by = E3M4::scale(less);
-                E3M4::from_f32s(less, by, &mut codes[at]);
+                // The shorter rounds the least. Less the center only
+                // where that square is the smaller, so finite: under
+                // 2^64 a component, too little to carry the center
+                // past an `f32`.
+                let own = distance::dot(vector, vector)
+                    <= distance::dot(less, less);
+                let held = if own {
+                    vector
+                } else {
+                    less
+                };
+                let by = E3M4::scale(held);
+                E3M4::from_f32s(held, by, &mut codes[at]);
                 // Exact: a power of two, at most 2^126.
-                scales[place] = by.recip();
+                let scale = by.recip();
+                scales[place] = if own {
+                    -scale
+                } else {
+                    scale
+                };
             }
         }
     }
@@ -502,9 +521,12 @@ impl kmeans::Sample for Sample {
                 center,
                 ..
             } => {
-                E3M4::to_f32s(&codes[at], scales[i], buf);
-                for (x, &c) in buf.iter_mut().zip(center.iter()) {
-                    *x = (*x + c).clamp(-f32::MAX, f32::MAX);
+                let scale = scales[i];
+                E3M4::to_f32s(&codes[at], scale.abs(), buf);
+                if scale > 0.0 {
+                    for (x, &c) in buf.iter_mut().zip(center.iter()) {
+                        *x += c;
+                    }
                 }
                 buf
             }
@@ -658,7 +680,7 @@ mod tests {
         let dim = 64;
         let mut rng = SplitMix64::new(13);
         let mut noise = || rng.next_f32() * 2.0 - 1.0;
-        for offset in [0.0, 1_000.0, -3e30] {
+        for offset in [0.0, 1_000.0, -3e15] {
             let center: Vec<f32> =
                 (0..dim).map(|i| offset + i as f32).collect();
             let mut sample = Sample::about(center.clone().into(), 4);
@@ -687,6 +709,44 @@ mod tests {
         }
     }
 
+    /// A row is held about the nearer of the center and the origin,
+    /// a zero row as itself, and reads back from its bytes so.
+    #[test]
+    fn a_row_is_held_about_the_nearer_of_center_and_origin() {
+        let center: Arc<[f32]> = vec![1_000.0; 32].into();
+        let mut sample = Sample::about(center, 4);
+        let near = |by: f32| -> Vec<f32> {
+            (0..32).map(|i| by + (i as f32).sin()).collect()
+        };
+        let rows =
+            [near(0.0), near(1_000.0), vec![0.0; 32], near(-9e20)];
+        let mut back = sample.like(4);
+        let mut bytes = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            sample.set(i, row);
+            bytes.clear();
+            sample.write_row(i, &mut bytes);
+            back.read_row(i, &bytes);
+        }
+        let mut buf = vec![0f32; 32];
+        for sample in [&sample, &back] {
+            for (i, room) in [(0, 0.04), (1, 0.04), (2, 0.0)] {
+                let got = sample.row(i, &mut buf);
+                assert!(
+                    got.iter()
+                        .zip(&rows[i])
+                        .all(|(x, y)| (x - y).abs() <= room),
+                    "row {i}: {got:?}"
+                );
+            }
+            // Its square overflows.
+            let got = sample.row(3, &mut buf);
+            assert!(
+                got.iter().all(|x| (x / -9e20 - 1.0).abs() < 0.04)
+            );
+        }
+    }
+
     /// A row of 2,000 components, one large and the rest rounded to
     /// 0, is E3M4's worst: moved by more than 2^-5 of its distance
     /// from the center, by less than 2^-4.
@@ -698,36 +758,50 @@ mod tests {
         sample.set(0, &row);
         let mut buf = vec![0f32; 2_000];
         let back = sample.row(0, &mut buf);
-        let norm = |x: f32, y: f32| f64::from(x - y).powi(2);
+        let squared = |x: f32, y: f32| f64::from(x - y).powi(2);
         let moved: f64 =
-            row.iter().zip(back).map(|(&x, &y)| norm(x, y)).sum();
-        let off: f64 = row.iter().map(|&x| norm(x, 0.0)).sum();
+            row.iter().zip(back).map(|(&x, &y)| squared(x, y)).sum();
+        let off: f64 = row.iter().map(|&x| squared(x, 0.0)).sum();
         let share = (moved / off).sqrt();
 
         assert!((0.04..1.0 / 16.0).contains(&share), "{share}");
     }
 
-    /// A component more than an `f32` from the center leaves the
-    /// row's others as they are, and one that rounds past an `f32`
-    /// comes back finite.
+    /// A row and a center at either end of an `f32` leave the row
+    /// finite, its small components within their rounding.
     #[test]
-    fn a_row_past_an_f32_from_the_center_keeps_the_rest() {
-        let mut center = vec![0.0; 32];
-        center[0] = -f32::MAX;
+    fn a_row_past_an_f32_from_the_center_stays_finite() {
         let mut row = vec![f32::MAX / 4.0; 32];
         row[0] = f32::MAX;
-        let mut sample = Sample::about(center.into(), 1);
-        sample.set(0, &row);
-        let mut buf = vec![0f32; 32];
-        let back = sample.row(0, &mut buf);
-        assert!(back[0].is_finite());
-        let room = f32::MAX / 4.0 / 32.0;
-        assert!((back[1] - row[1]).abs() <= room, "{}", back[1]);
-
-        let mut sample =
-            Sample::about(vec![0.6 * f32::MAX; 32].into(), 1);
+        for of in [-f32::MAX, 0.6 * f32::MAX, f32::MAX] {
+            let mut sample = Sample::about(vec![of; 32].into(), 1);
+            sample.set(0, &row);
+            let mut buf = vec![0f32; 32];
+            let back = sample.row(0, &mut buf);
+            assert!(back.iter().all(|x| x.is_finite()), "{of}");
+            let room = f32::MAX / 4.0 / 32.0;
+            assert!((back[1] - row[1]).abs() <= room, "{of}");
+        }
+        // Next to the center, so held less it.
+        for of in [-f32::MAX, f32::MAX] {
+            let row = [of - of.signum() * 2f32.powi(107); 32];
+            let mut sample = Sample::about(vec![of; 32].into(), 1);
+            sample.set(0, &row);
+            let mut buf = vec![0f32; 32];
+            let back = sample.row(0, &mut buf);
+            assert!(back.iter().all(|x| x.is_finite()), "{of}");
+        }
+        let mut sample = Sample::about(vec![f32::MAX; 32].into(), 1);
         sample.set(0, &[f32::MAX; 32]);
-        assert_eq!(sample.row(0, &mut buf), [f32::MAX; 32]);
+        let mut buf = vec![0f32; 32];
+        assert!(
+            sample.row(0, &mut buf).iter().all(|x| x.is_finite())
+        );
+        // Its own square overflows, less the center it does not.
+        let mut sample = Sample::about(vec![1e20; 32].into(), 1);
+        sample.set(0, &[1.0001e20; 32]);
+        let back = sample.row(0, &mut buf);
+        assert!((back[0] / 1.0001e20 - 1.0).abs() < 1e-5);
     }
 
     /// A row of another length is refused however it is held.

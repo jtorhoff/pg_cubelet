@@ -238,11 +238,11 @@ impl HeldRows {
 }
 
 /// Live rows the count keeps at random, whose median is the center
-/// a sample held as E3M4 is held about: drawn from every block the
-/// count reads, not its first rows, which can lie apart from the
-/// rest. 256 put it off the table's median by about a thirteenth
-/// of the rows' distance from it, in a kB a dimension while the
-/// count runs.
+/// the rows of an E3M4 sample are held less: drawn from every
+/// block the count reads, not its first rows, which can lie apart
+/// from the rest. 256 put it off the table's median by about a
+/// thirteenth of the rows' distance from it, in a kB a dimension
+/// while the count runs.
 pub(crate) const CENTER_ROWS: usize = 256;
 
 /// [`CENTER_ROWS`] of the live rows offered, each as likely: a
@@ -309,7 +309,7 @@ impl Reservoir {
 
     /// The median of the rows kept, a component at a time: the
     /// origin for none. Not their mean, which a few huge rows pull
-    /// so far off that E3M4 rounds the rest away.
+    /// so far off that it takes no offset off the rest.
     pub(crate) fn center(&self) -> Arc<[f32]> {
         let n = self.rows.len();
         if n == 0 {
@@ -354,8 +354,8 @@ pub(crate) struct Sampler {
     /// Live rows offered so far.
     seen: usize,
     /// Holds each k-means row normalized: a cosine index's rows
-    /// are of any norm, and one far shorter than its distance from
-    /// the center would lose its direction to E3M4's rounding.
+    /// are of any norm, and about a center only their directions
+    /// are near together. Each then weighs the same.
     unit: bool,
     /// The first batch.
     sample: Sample,

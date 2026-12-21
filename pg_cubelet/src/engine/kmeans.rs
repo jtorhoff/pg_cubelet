@@ -39,9 +39,10 @@ const UPDATE_CHUNK_SIZE: usize = 2048;
 
 /// The rows k-means trains on, in the order drawn, read one at a
 /// time from any worker: a sample held in another form (a
-/// `halfvec`'s FP16s, or E3M4 bytes times a row's scale plus the
-/// sample's center) converts each row into the reading worker's
-/// buffer, once a pass, not once a centroid.
+/// `halfvec`'s FP16s, or E3M4 bytes times a row's scale, plus the
+/// sample's center where the row is held less it) converts each
+/// row into the reading worker's buffer, once a pass, not once a
+/// centroid.
 pub(crate) trait Sample: Sync {
     fn len(&self) -> usize;
 

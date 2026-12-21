@@ -297,9 +297,9 @@ fn a_count_drawn_again_keeps_the_center_of_its_last_draw() {
 /// The center is of live rows only. Four fifths of the rows, of
 /// components near 100,000, are deleted in this transaction:
 /// counted in the center, they would put it there, E3M4 would
-/// round the live rows (100, give or take 1) onto a few
-/// points, and k-means would leave copies of a centroid. Streamed
-/// and held, the same pages.
+/// round the live rows (100, give or take 1) about the origin,
+/// onto a few points, and k-means would leave copies of a
+/// centroid. Streamed and held, the same pages.
 #[pg_test]
 fn the_center_is_of_live_rows_only() {
     install_am_opclasses();
@@ -562,6 +562,13 @@ fn a_sample_of_32_dimensions_trains_as_e3m4_whatever_the_memory() {
             e3m4,
             "{table}: {messages:?}"
         );
+        assert_eq!(
+            messages
+                .iter()
+                .any(|m| m.contains("held as the column's own")),
+            !e3m4,
+            "{table}: {messages:?}"
+        );
     }
     Spi::run("RESET log_min_messages").expect("reset level");
 }
@@ -746,17 +753,23 @@ fn an_e3m4_sample_about_an_offset_recalls_as_its_own_values_do() {
     );
 }
 
-/// So do rows among which one in a hundred is 10,000 times as
-/// long: about the rows' mean, which those pull away, E3M4 would
-/// round the rest away.
+/// So do rows about an offset among which one in a hundred is
+/// 10,000 times as long: those pull the rows' mean far past the
+/// offset, and E3M4 would round the rest away about it or the
+/// origin.
 #[pg_test]
 fn an_e3m4_sample_with_huge_rows_recalls_as_its_own_values_do() {
     let n = 20_000;
     let mut all =
         gaussian_mixture(13, n + 30, 128, 100, SEPARATION_128D);
     // Of every cluster: row `i` is of cluster `i % 100`.
-    for row in all[..n].iter_mut().step_by(101) {
-        row.iter_mut().for_each(|x| *x *= 1e4);
+    for (i, row) in all.iter_mut().enumerate() {
+        let by = if i < n && i % 101 == 0 {
+            1e4
+        } else {
+            1.0
+        };
+        row.iter_mut().for_each(|x| *x = (*x + 400.0) * by);
     }
     let (rows, queries) = all.split_at(n);
     e3m4_recalls_as_own_values(
@@ -768,11 +781,33 @@ fn an_e3m4_sample_with_huge_rows_recalls_as_its_own_values_do() {
     );
 }
 
+/// So do rows in two groups far apart, for queries of the smaller,
+/// about the origin: the center is in the larger, about which
+/// E3M4 would round the smaller's rows onto each other.
+#[pg_test]
+fn an_e3m4_sample_of_two_groups_recalls_as_its_own_values_do() {
+    let n = 20_000;
+    let mut all =
+        gaussian_mixture(13, n + 30, 128, 100, SEPARATION_128D);
+    for (i, row) in all.iter_mut().enumerate() {
+        // Seven in ten, of every cluster and `grp`.
+        if i < n && i / 1_000 % 10 < 7 {
+            row.iter_mut().for_each(|x| *x += 400.0);
+        }
+    }
+    let (rows, queries) = all.split_at(n);
+    e3m4_recalls_as_own_values(
+        "e3m4_groups_recall",
+        rows,
+        queries,
+        &[None],
+        false,
+    );
+}
+
 /// So do a cosine index's rows of norms 1,000 times apart, about
-/// one direction. Not normalized first, a short row less the
-/// center is nearly the center negated, E3M4 rounds its own
-/// direction away, and the lists are not those own values train:
-/// recall at as many lists scanned moves, up or down.
+/// one direction. What is normalized is pinned by
+/// [`an_e3m4_build_trains_as_its_rounded_sample_does`].
 #[pg_test]
 fn an_e3m4_cosine_sample_of_any_norms_recalls_as_its_own_values() {
     let n = 20_000;
@@ -1154,6 +1189,96 @@ fn a_build_in_batches_trains_as_its_batches_do() {
         .expect("drop");
     }
     Spi::run("RESET log_min_messages").expect("reset level");
+}
+
+/// A build whose sample is held as E3M4 leaves the centroids that
+/// k-means gives the table's rows, in the sample's order, held so
+/// about the median of the count's rows: both normalized for a
+/// cosine index, neither for another. Rows of norms 10,000 times
+/// apart, about an offset; a `vector` and a `halfvec`, held and
+/// streamed.
+#[pg_test]
+fn an_e3m4_build_trains_as_its_rounded_sample_does() {
+    use crate::engine::{
+        build::TEST_NEVER_HOLD,
+        distance,
+        kmeans::{KMeans, default_n_lists, draw_sample},
+        metric::Metric,
+        rows::Sample,
+        source::Reservoir,
+    };
+    install_am_opclasses();
+    let (n, dim, seed) = (3_000, 32, 5);
+    Spi::run(
+        "CREATE TABLE e3m4_oracle AS SELECT id, embedding, \
+         embedding::HALFVEC(32) AS h FROM (SELECT g::BIGINT AS id, \
+         (SELECT array_agg(((2 + sin(g * 0.37 + i * 1.3)) * 10.0 ^ \
+         (g % 5 - 2))::REAL) FROM generate_series(1, 32) \
+         i)::VECTOR(32) AS embedding FROM generate_series(1, 3000) \
+         g) s",
+    )
+    .expect("create table");
+    for (column, ops, metric) in [
+        ("embedding", "vector_l2_ops", Metric::L2),
+        ("embedding", "vector_ip_ops", Metric::Ip),
+        ("embedding", "vector_cosine_ops", Metric::Cosine),
+        ("h", "halfvec_cosine_ops", Metric::Cosine),
+    ] {
+        let sql = format_sql(
+            r#"
+                SELECT %I::REAL[] AS v
+                FROM e3m4_oracle
+                ORDER BY ctid
+            "#,
+            &[&column],
+        );
+        let mut rows: Vec<Vec<f32>> = Spi::connect(|client| {
+            client
+                .select(&sql, None, &[])
+                .expect("rows")
+                .map(|row| {
+                    row.get_by_name::<Vec<f32>, _>("v")
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect()
+        });
+        if metric == Metric::Cosine {
+            rows.iter_mut().for_each(|row| distance::normalize(row));
+        }
+        let mut kept = Reservoir::new(seed, dim, false);
+        rows.iter().for_each(|row| kept.offer(|| row.clone()));
+        let (places, _) = draw_sample(n, n, seed);
+        let mut sample = Sample::about(kept.center(), n);
+        for (place, &ordinal) in places.iter().enumerate() {
+            sample.set(place, &rows[ordinal]);
+        }
+        let want = KMeans::train_sample(
+            &sample,
+            dim,
+            default_n_lists(n),
+            metric,
+            draw_sample(n, n, seed).1,
+            1,
+        );
+        for never_hold in [false, true] {
+            TEST_NEVER_HOLD.set(never_hold);
+            Spi::run(&format_sql(
+                "CREATE INDEX e3m4_oracle_idx ON e3m4_oracle USING \
+                 cubelet (%I %I) WITH (small_n_threshold = 100, \
+                 seed = %L)",
+                &[&column, &ops, &seed],
+            ))
+            .expect("create index");
+            TEST_NEVER_HOLD.set(false);
+            assert_eq!(
+                rq_decode("e3m4_oracle_idx", false).centroids,
+                want.centroids,
+                "{column} {ops}, streamed {never_hold}"
+            );
+            Spi::run("DROP INDEX e3m4_oracle_idx").expect("drop");
+        }
+    }
 }
 
 /// A cancel that arrives while the sample's batches past the first

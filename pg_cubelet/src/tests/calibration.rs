@@ -966,8 +966,8 @@ fn native_calib_sample_recall_is_the_recall_of_a_real_scan_of_the_same_rows()
 fn native_calib_reports_a_target_the_pinned_pool_cannot_reach() {
     rq_table("calib_hard", 32, "");
     rq_load("calib_hard", 1, &calib_uniform(0x8D, 5_000, 32), None);
-    // Pool 100 misses 0.999 under about one seed's centroids in
-    // four: the first such seed, whatever trains the centroids.
+    // Pool 100 misses 0.999 under some seeds' centroids only: the
+    // first such seed, whatever trains the centroids.
     let (row, reports) = (1..=40)
         .find_map(|seed| {
             Spi::run("DROP INDEX IF EXISTS calib_hard_idx")

@@ -56,19 +56,19 @@ pg_pinecone's history.
   and scored bit for bit as stored. Others are scaled by `1 / |v|`, a last-place bit off the quotient at
   most. No reindex: codes written before estimate as well, and the rescore reads the table's vectors.
 - **A build holds its k-means sample at a byte a component.** A sample of 32 dimensions or more holds each
-  row less a center as an 8-bit float a component (E3M4: 3 exponent and 4 mantissa bits, with a
-  power-of-two scale a row): about 80 MB for a full batch of 100,000 rows at 768 dimensions, against about
-  310 MB of `f32`s. A `cubelet.build_work_mem` too small for a full batch of `f32`s then takes batches of
-  up to 3.9 times the rows (twice, for a `halfvec` column). The center is the median, a component at a
-  time, of 256 live rows the count keeps at random, so E3M4 moves a row by about 2^-5 of its distance from
-  the center at most, whatever offset the rows share and however long a few of them are. A component far
-  larger than the rest in only some rows is not centered out: those rows' other components round more
-  coarsely. For a cosine index the rows of such a sample are normalized first, so a short row keeps its
-  direction and a long one weighs no more than another. A column of fewer dimensions keeps its own values:
-  there the rows of one of many lists lie close next to that rounding, and E3M4 saves less. Only the sample
-  is rounded: the codes, calibration and the rescore read the table's exact vectors, so only where the
-  centroids land moves. NEON and AVX2 convert the rows, and `cubelet.doctor()`'s `cpu_paths` names the
-  path. No reindex.
+  row as an 8-bit float a component (E3M4: 3 exponent and 4 mantissa bits, with a power-of-two scale a
+  row): about 80 MB for a full batch of 100,000 rows at 768 dimensions, against about 310 MB of `f32`s. A
+  `cubelet.build_work_mem` too small for a full batch of `f32`s then takes batches of up to 3.9 times the
+  rows (twice, for a `halfvec` column). A row is held less a center or as it is, whichever is the shorter:
+  the center is the median, a component at a time, of 256 live rows the count keeps at random. E3M4 moves a
+  row by about 2^-5 of that length at most, so an offset the rows share does not round them away, nor do a
+  few huge rows or a group far from the rest. Rows far from both the center and the origin round by the
+  nearer's distance, and beside a component far larger than the rest the others round more coarsely. For a
+  cosine index the rows of such a sample are normalized first, so each weighs the same. A column of fewer
+  dimensions keeps its own values: there the rows of one of many lists lie close next to that rounding, and
+  E3M4 saves less. Only the sample is rounded: the codes, calibration and the rescore read the table's
+  exact vectors, so only where the centroids land moves. NEON and AVX2 convert the rows, and
+  `cubelet.doctor()`'s `cpu_paths` names the path. No reindex.
 - **One way to refuse an index of another format, and no `reindex_native_indexes()`.** A later format
   keeps reading and writing every format a release wrote, as btree and GIN do, so an upgrade refuses no
   index. An index of a format or page layout this build does not read (a newer release's after a
