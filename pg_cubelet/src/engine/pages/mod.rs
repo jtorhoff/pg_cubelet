@@ -8,12 +8,12 @@
 //! `n_entries`), then `n_entries` entries of `[f32; dim]` (the
 //! centroid) + `list_head: u32` (the list's first page, or
 //! [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
-//! `list_count: u32` (informational).
+//! `chain_id: u32` (the id every page of that chain carries).
 //!
 //! **List page** (one list's records, chained): `ListPageHeader`
-//! (`next_block: u32`, `n_in_page: u32`), padding up to
-//! [`CODES_OFFSET`], then arrays of `cap` (the page's capacity)
-//! elements, the first `n_in_page` live:
+//! (`next_block: u32`, `n_in_page: u32`, `chain_id: u32`, `flags:
+//! u32`), padding up to [`CODES_OFFSET`], then arrays of `cap` (the
+//! page's capacity) elements, the first `n_in_page` live:
 //! ```text
 //! codes   blocks(cap) * lanes * D/8 bytes   RaBitQ codes in blocks of `lanes` records (below)
 //! rnorm   cap * f32                         |x - c|, the residual norm
@@ -32,6 +32,13 @@
 //! code. At [`CODES_OFFSET`] every row of a 64-lane block is one
 //! cache line. Array offsets don't depend on `n_in_page`, so an
 //! insert writes its slots in place and WAL logs only those bytes.
+//!
+//! The chain id ties a page to the directory entry it was written
+//! for: a split (`engine::split`) retires whole chains and VACUUM
+//! reuses their pages, so a reader holding an older directory checks
+//! it to tell its list's page from a reused one. `flags` holds
+//! [`SEALED`] (a split froze the chain: inserts go elsewhere) and
+//! [`FREE`] (a reusable page, in the free space map).
 //!
 //! The filter value sits beside the code, not in a sidecar, so mode H
 //! can skip records before scoring and mode L can collect TIDs
@@ -53,12 +60,23 @@ mod list;
 pub(crate) use dir::DirPage;
 pub(crate) use list::{
     BlockScalars, ListBody, ListPage, ListRecord, append_in_place,
+    free_page_body, is_free, set_flags_in_place,
 };
 
 // next_block: u32, n_entries: u32
 pub(crate) const DIR_HEADER_SIZE: usize = 8;
-// next_block: u32, n_in_page: u32
-pub(crate) const LIST_HEADER_SIZE: usize = 8;
+// next_block: u32, n_in_page: u32, chain_id: u32, flags: u32
+pub(crate) const LIST_HEADER_SIZE: usize = 16;
+/// Where a list page's chain id sits in its header.
+pub(crate) const CHAIN_ID_OFFSET: usize = 8;
+/// Where a list page's flags sit in its header.
+pub(crate) const FLAGS_OFFSET: usize = 12;
+/// A list page flag: the chain is frozen for a split; inserts append
+/// to another list.
+pub(crate) const SEALED: u32 = 1;
+/// A list page flag: the page belongs to no chain and waits for
+/// reuse.
+pub(crate) const FREE: u32 = 2;
 
 /// `PageGetContents`'s offset in a page,
 /// `MAXALIGN(sizeof(PageHeaderData))` (a test pins it).
@@ -104,7 +122,7 @@ pub(crate) fn code_bytes(dim: usize) -> usize {
 }
 
 pub(crate) fn dir_entry_size(dim: usize) -> usize {
-    dim * 4 + 4 + 4 // centroid f32s + list_head + list_count
+    dim * 4 + 4 + 4 // centroid f32s + list_head + chain_id
 }
 
 pub(crate) fn dir_entries_per_page(dim: usize) -> usize {

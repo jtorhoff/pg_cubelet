@@ -190,6 +190,11 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
                 centroid_dir_start: metapage::INVALID_BLOCK,
                 stats_start: metapage::INVALID_BLOCK,
                 inserted_since_build: 0,
+                generation: 0,
+                next_chain_id: 1,
+                built_lists: 0,
+                recycle_xid: 0,
+                split_interrupted: false,
                 ..meta
             },
         );
@@ -335,14 +340,80 @@ pub(crate) unsafe fn guarded_callback(
     }
 }
 
+/// List splits and the reuse of retired pages
+/// (`engine::split::maintain`), but under `ANALYZE` alone. The rows
+/// a split reads are any version of them (`SnapshotAny`): a split
+/// re-encodes every record it keeps. NULL `stats` (no bulk-delete
+/// ran) keeps the index's statistics.
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(
-    _info: *mut pg_sys::IndexVacuumInfo,
+    info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
-    // Cleanup does nothing; NULL `stats` (no bulk-delete ran) keeps
-    // the index's statistics.
-    stats
+    // SAFETY: Postgres hands `amvacuumcleanup` its vacuum info, the
+    // index and its table open and locked for the call;
+    // `SnapshotAnyData` is a static snapshot that needs no
+    // registration.
+    unsafe {
+        if (*info).analyze_only || (*info).heaprel.is_null() {
+            return stats;
+        }
+        let index = Index::from_raw((*info).index);
+        let heap = crate::engine::heap::Heap::from_raw(
+            (*info).heaprel,
+            index.oid(),
+            &raw mut pg_sys::SnapshotAnyData,
+        );
+        let done = crate::engine::split::maintain(index, heap);
+        if done != Default::default() {
+            let line = format!(
+                "pg_cubelet: index \"{}\": {} lists split, {} rows \
+                 moved, {} pages freed",
+                index.name(),
+                done.splits,
+                done.moved,
+                done.freed
+            );
+            if (*info).message_level >= pg_sys::INFO as i32 {
+                info!("{line}");
+            } else {
+                debug1!("{line}");
+            }
+        }
+        stats
+    }
+}
+
+/// TEST-ONLY: `amvacuumcleanup`'s body on index `oid`, in the
+/// test's transaction, its table locked as VACUUM locks it.
+/// `removable` stands in for the horizon test of the recycle stamp,
+/// which the test's own snapshot holds back.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_vacuum_cleanup(
+    oid: pg_sys::Oid,
+    removable: bool,
+) -> crate::engine::split::Outcome {
+    let lock = pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
+    // SAFETY: the relations are opened and closed here, locked for
+    // the call; `SnapshotAnyData` needs no registration.
+    unsafe {
+        let table_oid = pg_sys::IndexGetRelation(oid, false);
+        let table = pg_sys::table_open(table_oid, lock);
+        let rel = pg_sys::index_open(oid, lock);
+        let index = Index::from_raw(rel);
+        let heap = crate::engine::heap::Heap::from_raw(
+            table,
+            oid,
+            &raw mut pg_sys::SnapshotAnyData,
+        );
+        let done =
+            crate::engine::split::maintain_with(index, heap, |_| {
+                removable
+            });
+        pg_sys::index_close(rel, lock);
+        pg_sys::table_close(table, lock);
+        done
+    }
 }
 
 unsafe fn ensure_stats(

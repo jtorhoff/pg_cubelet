@@ -39,6 +39,19 @@ pub(crate) fn set_latch(pid: i32) {
     }
 }
 
+/// The next full transaction id, as a `u64`: what a split stamps
+/// retired pages with (`engine::split`).
+pub(crate) fn next_full_xid() -> u64 {
+    // SAFETY: reads shared state under its own lock.
+    unsafe { pg_sys::ReadNextFullTransactionId().value }
+}
+
+/// Whether this server is a standby replaying WAL.
+pub(crate) fn recovery_in_progress() -> bool {
+    // SAFETY: plain backend state.
+    unsafe { pg_sys::RecoveryInProgress() }
+}
+
 /// Whether a `CREATE EXTENSION` or `ALTER EXTENSION UPDATE` script is
 /// running.
 pub(crate) fn creating_extension() -> bool {

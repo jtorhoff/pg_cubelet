@@ -50,6 +50,23 @@ impl<'scan> Heap<'scan> {
         }
     }
 
+    /// Whether no snapshot that can still read the table is older
+    /// than the full transaction id `fxid`
+    /// (`GlobalVisCheckRemovableFullXid`): pages a split retired at
+    /// `fxid` are no longer read by any scan (`engine::split`).
+    pub(crate) fn xid_removable(
+        self,
+        fxid: u64,
+    ) -> bool {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe {
+            pg_sys::GlobalVisCheckRemovableFullXid(
+                self.rel,
+                pg_sys::FullTransactionId { value: fxid },
+            )
+        }
+    }
+
     /// The table's schema-qualified, quoted name, for a message.
     pub(crate) fn qualified_name(self) -> String {
         // SAFETY: an open relation (`from_raw`).
@@ -248,6 +265,61 @@ impl Fetch<'_> {
         };
 
         Some(key)
+    }
+
+    /// The vector column (`attnum`) of the row at `tid`, its version
+    /// visible to the snapshot (under `SnapshotAny`, the first
+    /// version of its HOT chain, live or dead): `None` if there is no
+    /// version (a pruned chain) or the vector is NULL. A split
+    /// (`engine::split`) re-encodes a row from it; every version of a
+    /// chain has the indexed column's value. A malformed vector, or
+    /// one of another dimension than `dim`, is 22000 naming the row.
+    pub(crate) fn vector(
+        &mut self,
+        tid: pg_sys::ItemPointerData,
+        attnum: i16,
+        dim: usize,
+    ) -> Option<Vec<f32>> {
+        let mut found_tid = tid;
+        // SAFETY: a live fetch and slot (`Heap::fetch`), the heap's
+        // snapshot; the datum is a `vector` (module docs), detoasted
+        // before its header is read.
+        let vector = unsafe {
+            let (mut call_again, mut all_dead) = (false, false);
+            if !pg_sys::table_index_fetch_tuple(
+                self.fetch,
+                &mut found_tid,
+                self.heap.snapshot,
+                self.slot,
+                &mut call_again,
+                &mut all_dead,
+            ) {
+                return None;
+            }
+            let mut isnull = false;
+            let datum = pg_sys::slot_getattr(
+                self.slot,
+                attnum as i32,
+                &mut isnull,
+            );
+            if isnull {
+                return None;
+            }
+            crate::vector::parse(datum, self.half).unwrap_or_else(
+                |malformed| {
+                    self.bad_row(found_tid, |row| {
+                        malformed_vector(row, &malformed)
+                    })
+                },
+            )
+        };
+        if vector.len() != dim {
+            self.bad_row(found_tid, |row| {
+                another_dimension(row, vector.len(), dim)
+            })
+        }
+
+        Some(vector)
     }
 
     /// 22000 for a heap vector no index could hold: a dimension

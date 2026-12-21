@@ -450,7 +450,7 @@ impl MemPages {
                                 fnull: false,
                             });
                         }
-                        body.finish(INVALID_BLOCK)
+                        body.finish(INVALID_BLOCK, 1)
                     })
                     .collect()
             })

@@ -3,9 +3,10 @@
 //! two-mode filtered scan needs.
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
-//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 4) is
-//! decoded. Any other tag — pg_pinecone's 2 and 3, a corrupt page —
-//! is a clear `ERROR` naming REINDEX rather than a guess.
+//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 5) is
+//! decoded. Any other tag — pg_pinecone's 2 and 3, a development
+//! build's 4, a corrupt page — is a clear `ERROR` naming REINDEX
+//! rather than a guess.
 //!
 //! ## Format version
 //!
@@ -74,9 +75,9 @@ pub(crate) const INVALID_BLOCK: u32 = 0xFFFFFFFF;
 /// docs, "Format version").
 pub(crate) const FORMAT_VERSION: u32 = 3;
 /// The list page layout this build writes and reads within format 3
-/// (module docs): the second byte of the format word. 3: a flat
-/// index's one list holds its TIDs.
-pub(crate) const LAYOUT_VERSION: u32 = 3;
+/// (module docs): the second byte of the format word. 4: list pages
+/// carry their chain id and flags, directory entries the chain id.
+pub(crate) const LAYOUT_VERSION: u32 = 4;
 
 // The constants name what `Format::CURRENT` writes.
 const _: () = assert!(
@@ -89,7 +90,7 @@ const _: () = assert!(
 /// build reads, kept once a release wrote it (docs/contributing.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
-    /// Format 3, page layout 3: what pg_cubelet 0.1.0 writes.
+    /// Format 3, page layout 4: what pg_cubelet 0.1.0 writes.
     V3,
 }
 
@@ -105,7 +106,7 @@ impl Format {
     /// older format.
     const fn parts(self) -> (u32, u32) {
         match self {
-            Format::V3 => (3, 3),
+            Format::V3 => (3, 4),
         }
     }
 
@@ -271,6 +272,20 @@ pub(crate) struct MetaPage {
     /// readers use [`read_inserted_count_fresh`] or
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
+    /// Bumped by each directory change since the build (a split):
+    /// [`read`] reloads a cached copy of another.
+    pub(crate) generation: u32,
+    /// The id the next new list chain gets.
+    pub(crate) next_chain_id: u32,
+    /// `n_lists` at the build: the base [`MetaPage::default_nprobe`]
+    /// scales the calibrated probe count from.
+    pub(crate) built_lists: u32,
+    /// The full transaction id after the last split's retirement, 0
+    /// when no retired page waits for reuse.
+    pub(crate) recycle_xid: u64,
+    /// A split began and did not finish (an error or a crash): the
+    /// next VACUUM repairs what it left.
+    pub(crate) split_interrupted: bool,
 }
 
 impl MetaPage {
@@ -439,6 +454,23 @@ fn fallback_in(words: [u32; 3]) -> Fallback {
     Fallback::from_bits(words[0] >> FALLBACK_SHIFT & 0b11)
 }
 
+/// The share of lists recall needs falls as lists are added, the
+/// count they need grows with the square root of theirs (measured on
+/// split indexes, `engine::split`): the probe count calibrated at
+/// `built` lists, at `now`, at most `now`.
+pub(crate) fn scaled_nprobe(
+    calibrated: u32,
+    built: u32,
+    now: u32,
+) -> u32 {
+    if built == 0 || now <= built {
+        return calibrated;
+    }
+    let ratio = (f64::from(now) / f64::from(built)).sqrt();
+
+    ((f64::from(calibrated) * ratio).ceil() as u32).min(now)
+}
+
 impl MetaPage {
     /// Whether a build calibrated the defaults (a flat index and a
     /// table below [`super::calibrate::MIN_ROWS`] have none).
@@ -452,7 +484,11 @@ impl MetaPage {
         if self.n_lists == 0 {
             0
         } else if self.calibrated() {
-            self.calib_nprobe
+            scaled_nprobe(
+                self.calib_nprobe,
+                self.built_lists,
+                self.n_lists,
+            )
         } else {
             super::options::fallback_nprobe(self.n_lists)
         }
@@ -546,14 +582,20 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
 }
 
 /// Reads and validates block 0 (module docs). Cached per relcache
-/// lifetime ([`super::cache`]): only a rebuild changes it. A format
-/// or page layout other than this build's raises 55000.
+/// lifetime ([`super::cache`]) and generation: a split bumps
+/// [`MetaPage::generation`], so each call reads that word fresh (one
+/// share-locked page) and decodes the page again only when it
+/// moved. A format or page layout other than this build's raises
+/// 55000.
 pub(crate) fn read(index: Index) -> MetaPage {
-    if let Some(meta) = super::cache::meta(index) {
+    let payload = read_payload(index);
+    if let Some(meta) = super::cache::meta(index)
+        && generation_in(&payload) == Some(meta.generation)
+    {
         return meta;
     }
 
-    let (format, raw) = match decode(&read_payload(index)) {
+    let (format, raw) = match decode(&payload) {
         Decoded::Readable(format, raw) => (format, raw),
         Decoded::Unreadable(stored) => refuse_format(index, stored),
         Decoded::UnknownTag(tag) => {
@@ -579,6 +621,22 @@ pub(crate) fn read(index: Index) -> MetaPage {
     super::cache::put_meta(index, result);
 
     result
+}
+
+/// The generation word of a payload of this tag.
+fn generation_in(payload: &Payload) -> Option<u32> {
+    (tag_of(payload) == META_TAG).then(|| {
+        word_at(
+            payload,
+            std::mem::offset_of!(MetaPageRaw, generation),
+        )
+    })
+}
+
+/// The generation in block 0 now, past the cache: what a directory
+/// reader compares before and after its walk (`scan::directory`).
+pub(crate) fn read_generation_fresh(index: Index) -> Option<u32> {
+    generation_in(&read_payload(index))
 }
 
 /// The fields of a page of `format`, before
@@ -628,8 +686,16 @@ fn from_raw(
         filter_heap_attnum: raw.filter_heap_attnum as i16,
         stats_start: raw.stats_start,
         inserted_since_build: raw.inserted_since_build,
+        generation: raw.generation,
+        next_chain_id: raw.next_chain_id,
+        built_lists: raw.built_lists,
+        recycle_xid: raw.recycle_xid,
+        split_interrupted: raw.split_state & SPLIT_RUNNING != 0,
     }
 }
+
+/// `split_state`'s bit for a split that began and has not finished.
+const SPLIT_RUNNING: u32 = 1;
 
 /// Raises a corrupt index for a field outside what a build writes
 /// (see the call site). Only a flat index may have no lists (an
@@ -936,6 +1002,15 @@ fn payload_of(meta: &MetaPage) -> Payload {
         calib_pool_samples: calibration[0],
         calib_recall_bits: calibration[1],
         target_recall_bits: calibration[2],
+        generation: meta.generation,
+        next_chain_id: meta.next_chain_id,
+        built_lists: meta.built_lists,
+        recycle_xid: meta.recycle_xid,
+        split_state: if meta.split_interrupted {
+            SPLIT_RUNNING
+        } else {
+            0
+        },
         format_version: meta.format.word(),
     }
     .encode()
@@ -1169,6 +1244,86 @@ pub(crate) fn bump_inserted_on_page(
     word.copy_from_slice(&count.to_ne_bytes());
 
     count
+}
+
+/// The fields of a metapage image's payload a split
+/// (`engine::split`) changes in place, through [`edit_on_page`].
+pub(crate) struct SplitFields<'a>(&'a mut MetaPageRaw);
+
+impl SplitFields<'_> {
+    pub(crate) fn n_lists(&self) -> u32 {
+        self.0.n_lists
+    }
+
+    pub(crate) fn next_chain_id(&self) -> u32 {
+        self.0.next_chain_id
+    }
+
+    /// One more list, chains `chains` ids further and `recycle_xid`
+    /// the retirement's stamp: the publish of a split.
+    pub(crate) fn publish(
+        &mut self,
+        chains: u32,
+        recycle_xid: u64,
+    ) {
+        self.0.n_lists += 1;
+        self.0.next_chain_id += chains;
+        self.0.recycle_xid = recycle_xid;
+    }
+
+    /// A stamp for pages left by an interrupted split, unless one is
+    /// pending.
+    pub(crate) fn stamp_if_none(
+        &mut self,
+        recycle_xid: u64,
+    ) {
+        if self.0.recycle_xid == 0 {
+            self.0.recycle_xid = recycle_xid;
+        }
+    }
+
+    /// Nothing waits for reuse.
+    pub(crate) fn clear_recycle(&mut self) {
+        self.0.recycle_xid = 0;
+    }
+
+    pub(crate) fn set_split_running(
+        &mut self,
+        running: bool,
+    ) {
+        if running {
+            self.0.split_state |= SPLIT_RUNNING;
+        } else {
+            self.0.split_state &= !SPLIT_RUNNING;
+        }
+    }
+}
+
+/// Changes the split fields of the metapage whose image `contents`
+/// is (a registered GenericXLog image, block 0 held exclusively), and
+/// moves the generation: [`read`] serves a cached copy until it
+/// moves. The payload is decoded as [`read`] does, so only a page of
+/// this build's format is changed.
+pub(crate) fn edit_on_page<T>(
+    contents: &mut [u8],
+    edit: impl FnOnce(&mut SplitFields<'_>) -> T,
+) -> Result<T, String> {
+    let at = counter_offset(contents)?;
+    debug_assert_eq!(
+        at,
+        std::mem::offset_of!(MetaPageRaw, inserted_since_build)
+    );
+    let payload: &mut Payload = (&mut contents[..PAYLOAD_LEN])
+        .try_into()
+        .expect("counter_offset checked the length"); // internal
+    let Decoded::Readable(_, mut raw) = decode(payload) else {
+        unreachable!("counter_offset decoded it") // internal
+    };
+    let out = edit(&mut SplitFields(&mut raw));
+    raw.generation = raw.generation.wrapping_add(1);
+    *payload = raw.encode();
+
+    Ok(out)
 }
 
 /// The current `inserted_since_build`, read from block 0 past the

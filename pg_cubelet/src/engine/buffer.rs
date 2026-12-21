@@ -395,6 +395,72 @@ impl<'rel> Index<'rel> {
         }
     }
 
+    /// A page for a list chain, locked exclusively: write it whole
+    /// with [`Image::Full`]. A page VACUUM freed (`engine::split`)
+    /// if the free space map has one this backend can lock at once
+    /// and that still reads as free, else [`extend`](Self::extend).
+    /// The conditional lock, as nbtree's `_bt_allocbuf`: the caller
+    /// may hold a tail page, and a page the map names stale may be
+    /// in use.
+    pub(crate) fn allocate(self) -> PageBuf {
+        loop {
+            // SAFETY: an open relation (`from_raw`).
+            let block = unsafe { pg_sys::GetFreeIndexPage(self.rel) };
+            if block == pg_sys::InvalidBlockNumber {
+                return self.extend();
+            }
+            if let Some(page) = self.try_read_exclusive(block)
+                && (page.is_new() || pages::is_free(page.contents()))
+            {
+                return page;
+            }
+        }
+    }
+
+    /// Page `block`, pinned and locked exclusively if no other
+    /// backend holds its lock; `None` (and no pin) if one does.
+    pub(crate) fn try_read_exclusive(
+        self,
+        block: pg_sys::BlockNumber,
+    ) -> Option<PageBuf> {
+        // SAFETY: an open relation (`from_raw`); the buffer is
+        // pinned before the lock is tried, and released or handed
+        // to `PageBuf`, which releases both.
+        unsafe {
+            let buffer = pg_sys::ReadBufferExtended(
+                self.rel,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                block,
+                pg_sys::ReadBufferMode::RBM_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if pg_sys::ConditionalLockBuffer(buffer) {
+                Some(PageBuf::new(buffer, Lock::Exclusive))
+            } else {
+                pg_sys::ReleaseBuffer(buffer);
+                None
+            }
+        }
+    }
+
+    /// Records `block` as free in the free space map, for
+    /// [`allocate`](Self::allocate).
+    pub(crate) fn record_free_page(
+        self,
+        block: pg_sys::BlockNumber,
+    ) {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe { pg_sys::RecordFreeIndexPage(self.rel, block) }
+    }
+
+    /// Updates the free space map's upper levels after
+    /// [`record_free_page`](Self::record_free_page)s, so searches
+    /// find them.
+    pub(crate) fn vacuum_free_space_map(self) {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe { pg_sys::IndexFreeSpaceMapVacuum(self.rel) }
+    }
+
     /// A new page at the end of the relation, locked exclusively and
     /// not yet initialized: write it with [`Image::Full`]. Takes the
     /// relation extension lock around the block number, so
@@ -648,6 +714,16 @@ impl PageBuf {
                      {special} are out of order or past the page"
                 )
             })
+    }
+
+    /// Whether the page was never initialized (`PageIsNew`): an
+    /// extension a crash cut short.
+    pub(crate) fn is_new(&self) -> bool {
+        // SAFETY: as `contents`.
+        unsafe {
+            (*self.page().cast::<pg_sys::PageHeaderData>()).pd_upper
+                == 0
+        }
     }
 
     /// The header's `pd_lower`: where the page's used bytes end.

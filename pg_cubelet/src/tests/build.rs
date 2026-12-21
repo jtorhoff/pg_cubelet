@@ -2773,8 +2773,11 @@ fn dead_rows_are_no_sample_and_no_neighbours() {
             "never held {never_hold}: recall {}",
             meta.calib_recall
         );
-        let directory = crate::engine::cache::directory(open.index())
-            .expect("a cached directory");
+        let directory = crate::engine::cache::directory(
+            open.index(),
+            meta.generation,
+        )
+        .expect("a cached directory");
         for i in 0..directory.n_entries() {
             let far = directory.centroid(i)[0];
             assert!(

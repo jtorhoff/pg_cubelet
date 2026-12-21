@@ -531,7 +531,7 @@ fn pages_of(
                     fnull: has_filter && r.fnulls[i],
                 });
             }
-            let bytes = body.finish(0);
+            let bytes = body.finish(0, 1);
             let mut page = Box::new(Page([0; 8192]));
             page.0[..bytes.len()].copy_from_slice(&bytes);
             page

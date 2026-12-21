@@ -7,7 +7,7 @@ use crate::engine::{
     buffer::Index,
     cache::{self, Directory},
     chain::Walker,
-    metapage::MetaPage,
+    metapage::{self, MetaPage},
     rotation::{self, Rotation},
 };
 
@@ -31,16 +31,56 @@ pub(crate) fn cached_rotation(
 }
 
 /// The centroid directory, read from its page chain on the first
-/// clustered scan per relcache lifetime and cached
-/// ([`crate::engine::cache`]): at 1M x 768d it is ~3MB of locked page
-/// reads.
+/// clustered scan per relcache lifetime and metapage generation, and
+/// cached ([`crate::engine::cache`]): at 1M x 768d it is ~3MB of
+/// locked page reads. Of `meta`'s generation or a later one.
+///
+/// A split (`engine::split`) changes the directory and bumps the
+/// generation in one WAL record, but a walk locks one page at a
+/// time: a walk is kept only if the generation it started at is
+/// still the one after it, else it starts again.
 pub(crate) fn cached_directory(
     index: Index,
     meta: &MetaPage,
 ) -> Rc<Directory> {
-    if let Some(directory) = cache::directory(index) {
+    if let Some(directory) = cache::directory(index, meta.generation)
+    {
         return directory;
     }
+    let mut meta = *meta;
+    loop {
+        if let Some(directory) = read_directory(index, &meta) {
+            let directory = Rc::new(directory);
+            cache::put_directory(
+                index,
+                meta.generation,
+                directory.clone(),
+            );
+
+            return directory;
+        }
+        let moved = metapage::read(index);
+        if moved.generation == meta.generation {
+            // The pages hold more entries than an unmoved metapage
+            // names.
+            crate::engine::buffer::corrupt!(
+                index,
+                "pg_cubelet: corrupt centroid directory — more \
+                 entries across its pages than the metapage's \
+                 n_lists ({})",
+                meta.n_lists
+            );
+        }
+        meta = moved;
+    }
+}
+
+/// One walk of the directory `meta` names, `None` if a split moved
+/// the generation meanwhile.
+fn read_directory(
+    index: Index,
+    meta: &MetaPage,
+) -> Option<Directory> {
     let dim = meta.dim as usize;
     let padded = rotation::padded_dim(dim);
     // Bounded by `metapage::read`'s validation, but the one place a
@@ -78,7 +118,7 @@ pub(crate) fn cached_directory(
     // `P^T c` for every entry, once per relcache lifetime.
     let rotation = cached_rotation(index, meta);
 
-    Walker::new(index).dir_pages(meta, |dir_page| {
+    let walked = Walker::new(index).dir_pages_of(meta, |dir_page| {
         for i in 0..dir_page.n_entries {
             let entry = dir_page.entry(i);
             directory.push(
@@ -88,15 +128,15 @@ pub(crate) fn cached_directory(
                     .iter()
                     .map(|&f| f32::from_le_bytes(f)),
                 dir_page.list_head(i),
+                dir_page.chain_id(i),
                 |centroid, out| rotation.apply_into(centroid, out),
             );
         }
     });
+    let still = metapage::read_generation_fresh(index)
+        == Some(meta.generation);
 
-    let directory = Rc::new(directory);
-    cache::put_directory(index, directory.clone());
-
-    directory
+    (walked.is_ok() && still).then_some(directory)
 }
 
 /// Test-only: overwrites directory page `block`'s `n_entries`, the

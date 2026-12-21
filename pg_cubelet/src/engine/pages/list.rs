@@ -101,16 +101,19 @@ impl ListBody {
         }
     }
 
-    /// The bytes to write at `PageGetContents`: the header, then each
-    /// array at its offset, the unused slots zero.
+    /// The bytes to write at `PageGetContents`: the header (no
+    /// flags), then each array at its offset, the unused slots zero.
     pub(crate) fn finish(
         self,
         next_block: u32,
+        chain_id: u32,
     ) -> Vec<u8> {
         let l = self.geo.layout(self.n as usize);
         let mut body = vec![0; l.end];
         body[..4].copy_from_slice(&next_block.to_le_bytes());
         body[4..8].copy_from_slice(&self.n.to_le_bytes());
+        body[CHAIN_ID_OFFSET..CHAIN_ID_OFFSET + 4]
+            .copy_from_slice(&chain_id.to_le_bytes());
         for (off, array) in [
             (l.codes_off, &self.codes),
             (l.rnorm_off, &self.rnorm),
@@ -196,6 +199,39 @@ pub(crate) fn append_in_place(
     Ok(())
 }
 
+/// Sets `flags` in the header of the list page whose contents are
+/// `buf`, in place.
+pub(crate) fn set_flags_in_place(
+    buf: &mut [u8],
+    flags: u32,
+) {
+    buf[FLAGS_OFFSET..FLAGS_OFFSET + 4]
+        .copy_from_slice(&flags.to_le_bytes());
+}
+
+impl ListPage<'_> {
+    pub(crate) fn sealed(&self) -> bool {
+        self.flags & SEALED != 0
+    }
+}
+
+/// Whether the page whose contents are `buf` is a freed list page
+/// ([`FREE`], [`free_page_body`]).
+pub(crate) fn is_free(buf: &[u8]) -> bool {
+    buf.len() >= LIST_HEADER_SIZE
+        && read_u32(buf, FLAGS_OFFSET) & FREE != 0
+}
+
+/// The body VACUUM writes over a page it frees: an empty list page
+/// of no chain, flagged [`FREE`].
+pub(crate) fn free_page_body() -> Vec<u8> {
+    let mut body = vec![0; LIST_HEADER_SIZE];
+    body[..4].copy_from_slice(&metapage::INVALID_BLOCK.to_le_bytes());
+    set_flags_in_place(&mut body, FREE);
+
+    body
+}
+
 /// The scalars of one block, copied out of the page as native values.
 pub(crate) struct BlockScalars {
     pub(crate) rnorm: [f32; 64],
@@ -220,6 +256,10 @@ impl BlockScalars {
 pub(crate) struct ListPage<'a> {
     pub(crate) next_block: u32,
     pub(crate) n: usize,
+    /// The chain the page was written for (module docs).
+    pub(crate) chain_id: u32,
+    /// [`SEALED`] and [`FREE`].
+    pub(crate) flags: u32,
     geo: Geometry,
     codes: &'a [u8],
     rnorm: &'a [u8],
@@ -274,6 +314,8 @@ impl<'a> ListPage<'a> {
         }
         let next_block = read_u32(buf, 0);
         let n = read_u32(buf, 4) as usize;
+        let chain_id = read_u32(buf, CHAIN_ID_OFFSET);
+        let flags = read_u32(buf, FLAGS_OFFSET);
         if n > geo.capacity {
             return Err(format!(
                 "n_in_page {n} exceeds this page's capacity {}",
@@ -284,6 +326,8 @@ impl<'a> ListPage<'a> {
             return Ok(ListPage {
                 next_block,
                 n,
+                chain_id,
+                flags,
                 geo,
                 codes: &[],
                 rnorm: &[],
@@ -311,6 +355,8 @@ impl<'a> ListPage<'a> {
         Ok(ListPage {
             next_block,
             n,
+            chain_id,
+            flags,
             geo,
             codes: region(
                 buf,

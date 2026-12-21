@@ -2,10 +2,10 @@
 //! fields mean is in the parent module.
 
 /// The payload's layout tag, its first word.
-pub(super) const META_TAG: u32 = 4;
+pub(super) const META_TAG: u32 = 5;
 /// Offset of the `format_version` word in the metapage payload: the
-/// last of its 88 bytes.
-pub(crate) const FORMAT_OFFSET: usize = 84;
+/// last of its 112 bytes.
+pub(crate) const FORMAT_OFFSET: usize = 108;
 
 /// The on-disk payload, `repr(C)` for a stable byte layout. An
 /// unfiltered index stores [`FilterKind::None`](
@@ -66,6 +66,21 @@ pub(super) struct MetaPageRaw {
     pub(super) calib_pool_samples: u32,
     pub(super) calib_recall_bits: u32,
     pub(super) target_recall_bits: u32,
+    /// Bumped by each change to the directory after the build (a
+    /// split, `engine::split`): caches of an older one reload.
+    pub(super) generation: u32,
+    /// The chain id the next new list chain gets; a build numbers
+    /// its lists `1..=n_lists`.
+    pub(super) next_chain_id: u32,
+    /// `n_lists` when the index was built: the calibrated probe
+    /// count's base.
+    pub(super) built_lists: u32,
+    /// The next full transaction id when a split last retired a
+    /// chain, 0 when no retired page waits: its pages are reused once
+    /// no snapshot is older (`engine::split`).
+    pub(super) recycle_xid: u64,
+    /// Bit 0: a split began and has not finished.
+    pub(super) split_state: u32,
     /// The index format (parent module docs). Last, so the struct
     /// has no tail padding.
     pub(super) format_version: u32,
@@ -163,6 +178,11 @@ payload_codec!(MetaPageRaw {
     calib_pool_samples,
     calib_recall_bits,
     target_recall_bits,
+    generation,
+    next_chain_id,
+    built_lists,
+    recycle_xid,
+    split_state,
     format_version,
 });
 
@@ -211,7 +231,12 @@ mod tests {
             calib_pool_samples: 19,
             calib_recall_bits: 20,
             target_recall_bits: 21,
-            format_version: 22,
+            generation: 22,
+            next_chain_id: 23,
+            built_lists: 24,
+            recycle_xid: 0x1112_1314_1516_1718,
+            split_state: 25,
+            format_version: 26,
         };
         let bytes = raw.encode();
         let word = |at: usize| word_at(&bytes, at);
@@ -226,9 +251,14 @@ mod tests {
             u64::from_ne_bytes(bytes[40..48].try_into().unwrap()),
             0x0102_0304_0506_0708
         );
-        for (at, want) in (48..=84).step_by(4).zip(13..) {
+        for (at, want) in (48..=92).step_by(4).zip(13..) {
             assert_eq!(word(at), want, "offset {at}");
         }
+        assert_eq!(
+            u64::from_ne_bytes(bytes[96..104].try_into().unwrap()),
+            0x1112_1314_1516_1718
+        );
+        assert_eq!((word(104), word(108)), (25, 26));
         assert_eq!(MetaPageRaw::decode(&bytes), raw);
     }
 }

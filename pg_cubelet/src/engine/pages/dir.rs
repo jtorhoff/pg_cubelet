@@ -49,7 +49,7 @@ impl<'a> DirPage<'a> {
     }
 
     /// Entry `i`: the centroid's `dim` little-endian `f32`s, then the
-    /// list head.
+    /// list head and the chain id.
     pub(crate) fn entry(
         &self,
         i: usize,
@@ -64,5 +64,14 @@ impl<'a> DirPage<'a> {
         i: usize,
     ) -> u32 {
         read_u32(self.entry(i), self.dim * 4)
+    }
+
+    /// The chain id of entry `i`'s list: every page of the chain
+    /// carries it.
+    pub(crate) fn chain_id(
+        &self,
+        i: usize,
+    ) -> u32 {
+        read_u32(self.entry(i), self.dim * 4 + 4)
     }
 }

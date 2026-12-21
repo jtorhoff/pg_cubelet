@@ -61,6 +61,11 @@ impl<'rel> Walker<'rel> {
         }
     }
 
+    /// The index walked.
+    pub(crate) fn index(&self) -> Index<'rel> {
+        self.index
+    }
+
     /// The guard of one walk along `chain`.
     pub(crate) fn hops(
         &self,
@@ -126,13 +131,65 @@ impl<'rel> Walker<'rel> {
         }
     }
 
+    /// [`list_pages`](Self::list_pages) of the chain a directory
+    /// entry names: every page must carry `chain_id`. A reader whose
+    /// directory is older than a split's reuse of its pages
+    /// (`engine::split`) finds another id. On a primary the reuse
+    /// waits for every snapshot that could hold that directory, so
+    /// there it is corruption; on a standby nothing makes the replay
+    /// wait, so it cancels the query as a recovery conflict would.
+    pub(crate) fn chain_pages(
+        &self,
+        head: pg_sys::BlockNumber,
+        chain_id: u32,
+        geometry: &Geometry,
+        mut visit: impl FnMut(pg_sys::BlockNumber, &ListPage<'_>),
+    ) {
+        self.list_pages(
+            head,
+            geometry,
+            Chain::List,
+            |block, page| {
+                if page.chain_id != chain_id {
+                    retired_chain(
+                        self.index,
+                        block,
+                        chain_id,
+                        page.chain_id,
+                    )
+                }
+                visit(block, page)
+            },
+        );
+    }
+
     /// Visits the centroid directory's pages in order, share-locked.
     /// Raises once they hold more entries than `meta`'s `n_lists`.
     pub(crate) fn dir_pages(
         &self,
         meta: &MetaPage,
-        mut visit: impl FnMut(&DirPage<'_>),
+        visit: impl FnMut(&DirPage<'_>),
     ) {
+        if self.dir_pages_of(meta, visit).is_err() {
+            corrupt!(
+                self.index,
+                "pg_cubelet: corrupt centroid directory — more \
+                 entries across its pages than the metapage's \
+                 n_lists ({})",
+                meta.n_lists
+            );
+        }
+    }
+
+    /// [`dir_pages`](Self::dir_pages), stopping with `Err` where
+    /// the pages hold more entries than `meta`'s `n_lists`: a split
+    /// that appended one after `meta` was read
+    /// (`scan::directory`), or corruption.
+    pub(crate) fn dir_pages_of(
+        &self,
+        meta: &MetaPage,
+        mut visit: impl FnMut(&DirPage<'_>),
+    ) -> Result<(), MoreEntries> {
         let dim = meta.dim as usize;
         let n_lists = meta.n_lists as usize;
         let mut seen = 0;
@@ -154,19 +211,14 @@ impl<'rel> Walker<'rel> {
                 }
             };
             if seen + dir_page.n_entries > n_lists {
-                drop(page);
-                corrupt!(
-                    self.index,
-                    "pg_cubelet: corrupt centroid directory — more \
-                     entries across its pages than the metapage's \
-                     n_lists ({})",
-                    meta.n_lists
-                );
+                return Err(MoreEntries);
             }
             seen += dir_page.n_entries;
             visit(&dir_page);
             block = dir_page.next_block;
         }
+
+        Ok(())
     }
 
     /// Each directory entry's `list_head`, in list order, without the
@@ -186,6 +238,42 @@ impl<'rel> Walker<'rel> {
         heads
     }
 }
+
+/// [`Walker::chain_pages`]'s error for a page of another chain.
+fn retired_chain(
+    index: Index,
+    block: pg_sys::BlockNumber,
+    want: u32,
+    found: u32,
+) -> ! {
+    if crate::pg::recovery_in_progress() {
+        crate::errors::SqlError::new(
+            pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+            format!(
+                "pg_cubelet: index \"{}\" changed under this scan: \
+                 a list split replayed from the primary reused block \
+                 {block}",
+                index.name()
+            ),
+        )
+        .hint(
+            "retry the query; hot_standby_feedback = on keeps the \
+             primary from reusing pages a standby query still reads",
+        )
+        .raise()
+    }
+
+    corrupt!(
+        index,
+        "pg_cubelet: corrupt list page at block {block} — chain id \
+         {found}, the directory names {want}"
+    )
+}
+
+/// The directory's pages hold more entries than the metapage read
+/// before the walk names ([`Walker::dir_pages_of`]).
+#[derive(Debug)]
+pub(crate) struct MoreEntries;
 
 /// The guard of one walk: [`step`](Self::step) before each page.
 #[must_use = "a walk must `step` its guard before each page"]

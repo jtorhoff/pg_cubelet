@@ -21,11 +21,11 @@ fn the_format_word_is_the_low_byte() {
     }
 }
 
-/// pg_pinecone's tags 2 and 3 are unknown, like any tag no build of
-/// this extension lists.
+/// pg_pinecone's tags 2 and 3 and a development build's 4 are
+/// unknown, like any tag no build of this extension lists.
 #[test]
 fn an_unknown_tag_has_no_format() {
-    for tag in [0, 2, 3, 5, u32::MAX] {
+    for tag in [0, 2, 3, 4, 6, u32::MAX] {
         let page = payload(tag, 2);
         assert_eq!(format_of(&page), None);
     }
@@ -41,8 +41,8 @@ fn decode_reads_fields_only_of_this_format_and_layout() {
         panic!("this build's page does not decode as format 3");
     };
     assert_eq!(raw, MetaPageRaw::decode(&written));
-    assert_eq!(decode(&written).stored(), Some(at(3, 3)));
-    for stored in [at(2, 0), at(3, 0), at(3, 2), at(3, 4), at(4, 0)] {
+    assert_eq!(decode(&written).stored(), Some(at(3, 4)));
+    for stored in [at(2, 0), at(3, 0), at(3, 3), at(3, 5), at(4, 0)] {
         let mut page = written;
         page[FORMAT_OFFSET..]
             .copy_from_slice(&stored.word().to_ne_bytes());
@@ -54,7 +54,7 @@ fn decode_reads_fields_only_of_this_format_and_layout() {
             "{stored:?}"
         );
     }
-    for tag in [0, 2, 3, 5, u32::MAX] {
+    for tag in [0, 2, 3, 4, 6, u32::MAX] {
         let mut page = written;
         page[..4].copy_from_slice(&tag.to_ne_bytes());
         assert!(
@@ -135,7 +135,7 @@ fn at(
 fn the_layout_rides_in_the_second_byte_of_the_format_word() {
     assert_eq!(
         Stored::from_word(META_TAG, Format::V3.word()),
-        at(3, 3)
+        at(3, 4)
     );
     for (word, format, layout) in [
         (0, 0, 0),
@@ -175,7 +175,8 @@ fn peek_reads_only_an_index_of_this_format_and_layout() {
         (u32::MAX, (Some(i32::MAX), false)),
         (at(3, 1).word(), (Some(3), false)),
         (at(3, 2).word(), (Some(3), false)),
-        (at(3, 4).word(), (Some(3), false)),
+        (at(3, 3).word(), (Some(3), false)),
+        (at(3, 5).word(), (Some(3), false)),
     ] {
         let mut page = written;
         page[FORMAT_OFFSET..].copy_from_slice(&word.to_ne_bytes());
@@ -383,6 +384,11 @@ pub(super) fn meta(dim: u32) -> MetaPage {
         filter_heap_attnum: 0,
         stats_start: INVALID_BLOCK,
         inserted_since_build: 0,
+        generation: 3,
+        next_chain_id: 11,
+        built_lists: 10,
+        recycle_xid: 0,
+        split_interrupted: false,
     }
 }
 
@@ -432,12 +438,12 @@ fn the_refusal_text_names_the_index_the_format_and_reindex() {
     assert_eq!(
         format_message("docs_idx", at(3, 0)),
         "pg_cubelet index 'docs_idx' has format version 3 with \
-         page layout 0 (this build reads layout 3): REINDEX it"
+         page layout 0 (this build reads layout 4): REINDEX it"
     );
     assert_eq!(
         format_message("docs_idx", at(3, 1)),
         "pg_cubelet index 'docs_idx' has format version 3 with \
-         page layout 1 (this build reads layout 3): REINDEX it"
+         page layout 1 (this build reads layout 4): REINDEX it"
     );
     assert_eq!(
         format_message("docs_idx", at(4, 0)),

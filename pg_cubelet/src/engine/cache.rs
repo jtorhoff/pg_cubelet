@@ -10,11 +10,15 @@
 //! relfilenode besides, so a rebuild is never served the old
 //! directory.
 //!
-//! Staleness: the metapage and the directory change only through a
-//! rebuild (VACUUM rewrites list records in place, `aminsert`
-//! appends to list chains and never touches the directory), and a
-//! rebuild swaps the relfilenode. The rotation is a function of the
-//! metapage's seed and dimension. The one metapage field inserts do
+//! Staleness: the metapage and the directory change through a
+//! rebuild, which swaps the relfilenode, and a split
+//! (`engine::split`), which bumps the metapage's generation in the
+//! record that changes the directory: `metapage::read` checks that
+//! word on every call and replaces the entry, directory and all,
+//! when it moved. VACUUM rewrites list records in place, and
+//! `aminsert` appends to list chains and never touches the
+//! directory. The rotation is a function of the metapage's seed and
+//! dimension, so a new generation keeps it. The one metapage field inserts do
 //! change, `inserted_since_build`, is advisory through this cache
 //! ([`MetaPage::inserted_since_build`]).
 
@@ -36,8 +40,8 @@ use super::{
 };
 
 /// An index's centroid directory: per entry the centroid, its norm,
-/// its list's first block and the rotated centroid `P^T c` the
-/// per-list query prep subtracts.
+/// its list's first block and chain id, and the rotated centroid `P^T
+/// c` the per-list query prep subtracts.
 pub(crate) struct Directory {
     dim: usize,
     padded: usize,
@@ -45,6 +49,7 @@ pub(crate) struct Directory {
     /// Each centroid's Euclidean norm.
     norms: Vec<f32>,
     heads: Vec<u32>,
+    chains: Vec<u32>,
     rotated: Vec<f32>,
 }
 
@@ -62,11 +67,13 @@ impl Directory {
             centroids: Vec::new(),
             norms: Vec::new(),
             heads: Vec::new(),
+            chains: Vec::new(),
             rotated: Vec::new(),
         };
         directory.centroids.try_reserve_exact(n * dim)?;
         directory.norms.try_reserve_exact(n)?;
         directory.heads.try_reserve_exact(n)?;
+        directory.chains.try_reserve_exact(n)?;
         directory.rotated.try_reserve_exact(n * padded)?;
 
         Ok(directory)
@@ -76,6 +83,7 @@ impl Directory {
         &mut self,
         centroid: impl IntoIterator<Item = f32>,
         head: u32,
+        chain_id: u32,
         rotate: impl FnOnce(&[f32], &mut [f32]),
     ) {
         let at = self.centroids.len();
@@ -87,6 +95,7 @@ impl Directory {
         ); // internal
         self.norms.push(l2_norm(&self.centroids[at..]));
         self.heads.push(head);
+        self.chains.push(chain_id);
         let to = self.rotated.len();
         self.rotated.resize(to + self.padded, 0.0);
         rotate(&self.centroids[at..], &mut self.rotated[to..]);
@@ -117,6 +126,14 @@ impl Directory {
         i: usize,
     ) -> pg_sys::BlockNumber {
         self.heads[i]
+    }
+
+    /// The chain id entry `i`'s pages carry (`pages` module docs).
+    pub(crate) fn chain_id(
+        &self,
+        i: usize,
+    ) -> u32 {
+        self.chains[i]
     }
 
     /// The entries with a non-empty list and their distance to
@@ -166,7 +183,8 @@ impl Directory {
         ranked
     }
 
-    /// The entry with a non-empty list nearest to `vector` by
+    /// The entry with a non-empty list, not in `skip` (an insert
+    /// passes the lists it found sealed), nearest to `vector` by
     /// [`exact_distance`] under `metric`'s [`Metric::partition`]
     /// (ties to the lower entry; one at a NaN distance only if
     /// every one is), found fast; `None` if every list is empty.
@@ -185,10 +203,14 @@ impl Directory {
         &self,
         metric: Metric,
         vector: &[f32],
+        skip: &[usize],
     ) -> Option<usize> {
         let metric = metric.partition();
         let live: Vec<usize> = (0..self.n_entries())
-            .filter(|&i| self.list_head(i) != INVALID_BLOCK)
+            .filter(|&i| {
+                self.list_head(i) != INVALID_BLOCK
+                    && !skip.contains(&i)
+            })
             .collect();
         let per_scale = distance::key_error_per_scale(self.dim);
         let xn = l2_norm(vector);
@@ -302,45 +324,60 @@ pub(crate) fn meta(index: Index) -> Option<MetaPage> {
     with_cache(|cache| live(cache, oid, relfilenode).map(|e| e.meta))
 }
 
-/// Caches `meta` for `index`, dropping a directory of an older
-/// relfilenode.
+/// Caches `meta` for `index`, dropping the directory of an older
+/// generation, and the rotation too of an older relfilenode.
 pub(crate) fn put_meta(
     index: Index,
     meta: MetaPage,
 ) {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
     with_cache(|cache| {
+        let rotation = live(cache, oid, relfilenode)
+            .and_then(|entry| entry.rotation.take());
         cache.insert(
             oid,
             Entry {
                 relfilenode,
                 meta,
                 directory: None,
-                rotation: None,
+                rotation,
             },
         )
     });
 }
 
-pub(crate) fn directory(index: Index) -> Option<Rc<Directory>> {
+/// `index`'s directory of metapage generation `generation` or a
+/// later one, if cached.
+pub(crate) fn directory(
+    index: Index,
+    generation: u32,
+) -> Option<Rc<Directory>> {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
 
     with_cache(|cache| {
         live(cache, oid, relfilenode)
+            .filter(|entry| {
+                entry.meta.generation.wrapping_sub(generation)
+                    < u32::MAX / 2
+            })
             .and_then(|entry| entry.directory.clone())
     })
 }
 
-/// Caches `directory` with `index`'s metapage entry, if that is still
-/// there (an invalidation may have dropped it while the directory was
-/// read).
+/// Caches `directory`, read at `generation`, with `index`'s metapage
+/// entry, if that is still there and of that generation (an
+/// invalidation or a newer metapage may have replaced it while the
+/// directory was read).
 pub(crate) fn put_directory(
     index: Index,
+    generation: u32,
     directory: Rc<Directory>,
 ) {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
     with_cache(|cache| {
-        if let Some(entry) = live(cache, oid, relfilenode) {
+        if let Some(entry) = live(cache, oid, relfilenode)
+            && entry.meta.generation == generation
+        {
             entry.directory = Some(directory);
         }
     });
@@ -441,7 +478,7 @@ mod tests {
             } else {
                 i as u32
             };
-            directory.push(c.iter().copied(), head, |_, _| ());
+            directory.push(c.iter().copied(), head, 1, |_, _| ());
         }
 
         directory
@@ -607,7 +644,11 @@ mod tests {
                             for bump in [0.0, 0.3, -0.7] {
                                 v[at % dim] += bump;
                                 assert_eq!(
-                                    directory.nearest(metric, &v),
+                                    directory.nearest(
+                                        metric,
+                                        &v,
+                                        &[]
+                                    ),
                                     nearest_one_by_one(
                                         &centroids, empty, by, &v
                                     ),
@@ -655,7 +696,7 @@ mod tests {
                 let directory = directory(&centroids, empty);
                 for v in &vectors {
                     assert_eq!(
-                        directory.nearest(metric, v),
+                        directory.nearest(metric, v, &[]),
                         nearest_one_by_one(&centroids, empty, by, v),
                         "{metric:?}, empty {empty:?}, {v:?}"
                     );
@@ -668,7 +709,10 @@ mod tests {
     fn nearest_of_no_live_list_is_none() {
         let centroids = scattered(5, 8, 0.0);
         let directory = directory(&centroids, &[0, 1, 2, 3, 4]);
-        assert_eq!(directory.nearest(Metric::L2, &[0.5; 8]), None);
+        assert_eq!(
+            directory.nearest(Metric::L2, &[0.5; 8], &[]),
+            None
+        );
     }
 
     /// x86 arithmetic makes NaNs with the sign bit set, which

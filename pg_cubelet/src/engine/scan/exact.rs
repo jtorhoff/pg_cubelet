@@ -6,13 +6,15 @@ use pgrx::prelude::*;
 use crate::engine::{
     blockscan::nan_last,
     buffer::Index,
-    chain::{Chain, Walker},
+    cache::Directory,
+    chain::Walker,
     heap::{Heap, tid_of},
     metapage::{INVALID_BLOCK, MetaPage},
     metric::key_to_distance,
     pages::Geometry,
 };
 
+use super::directory::cached_directory;
 use super::filter::{FilterState, Predicate};
 use super::ivf::rescore_and_sort;
 use super::last_scan::record_lists_probed;
@@ -65,7 +67,8 @@ pub(super) fn exact_scan_all(
 /// value matches from all list pages, then rescore them all exactly
 /// (recall 1.0; text-hash collisions fall to the executor recheck).
 /// No pool cap: the estimate routed only small match sets here, and a
-/// cap would forfeit exactness.
+/// cap would forfeit exactness. A row a split (`engine::split`) is
+/// moving can be in two lists: it is rescored once.
 pub(super) fn mode_l_scan(
     index: Index,
     heap: Heap,
@@ -74,36 +77,51 @@ pub(super) fn mode_l_scan(
     pred: &Predicate,
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
     let walker = Walker::new(index);
-    let heads = walker.list_heads(meta);
+    let directory = cached_directory(index, meta);
     record_lists_probed(
-        heads.iter().filter(|&&h| h != INVALID_BLOCK).count(),
+        (0..directory.n_entries())
+            .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
+            .count(),
     );
     let geometry = walker.geometry(meta);
-    let matches = matching_tids(&walker, &geometry, pred, &heads);
+    let mut matches =
+        matching_tids(&walker, &geometry, pred, &directory);
+    matches.sort_unstable();
+    matches.dedup();
 
-    rescore_and_sort(heap, meta, query, matches.into_iter())
+    rescore_and_sort(
+        heap,
+        meta,
+        query,
+        matches.into_iter().map(tid_of),
+    )
 }
 
-/// The TIDs of `heads`' lists whose stored filter value `pred`
+/// The TIDs of `directory`'s lists whose stored filter value `pred`
 /// matches, in chain order: mode L's candidate set.
 fn matching_tids(
     walker: &Walker,
     geometry: &Geometry,
     pred: &Predicate,
-    heads: &[pg_sys::BlockNumber],
-) -> Vec<pg_sys::ItemPointerData> {
+    directory: &Directory,
+) -> Vec<(u32, u16)> {
     let mut matches = Vec::new();
-    for &head in heads {
-        walker.list_pages(
+    for entry in 0..directory.n_entries() {
+        let head = directory.list_head(entry);
+        if head == INVALID_BLOCK {
+            continue;
+        }
+        let chain_id = directory.chain_id(entry);
+        walker.chain_pages(
             head,
+            chain_id,
             geometry,
-            Chain::List,
             |_, list_page| {
                 for i in 0..list_page.n {
                     if !list_page.fnull(i)
                         && pred.matches(list_page.fval(i))
                     {
-                        matches.push(tid_of(list_page.tid(i)));
+                        matches.push(list_page.tid(i));
                     }
                 }
             },

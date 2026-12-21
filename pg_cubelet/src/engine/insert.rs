@@ -81,16 +81,25 @@ use super::{
 };
 
 /// The non-empty list whose centroid is nearest to `vector` (module
-/// docs) and its head block. A list at a NaN distance (`inf - inf`
-/// from finite inputs) is picked only if every one is.
+/// docs), but those in `sealed`. A list at a NaN distance (`inf -
+/// inf` from finite inputs) is picked only if every one is.
 fn nearest_list(
     directory: &Directory,
     metric: Metric,
     vector: &[f32],
-) -> Option<(usize, pg_sys::BlockNumber)> {
-    directory
-        .nearest(metric, vector)
-        .map(|i| (i, directory.list_head(i)))
+    sealed: &[usize],
+) -> Option<usize> {
+    directory.nearest(metric, vector, sealed)
+}
+
+/// Why [`append_to_chain`] did not append.
+pub(crate) enum Refused {
+    /// A split sealed the chain: append to another list.
+    Sealed,
+    /// The chain's pages carry another chain id: a split retired it
+    /// and VACUUM reused a page since this backend read its
+    /// directory.
+    Retired,
 }
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
@@ -134,20 +143,6 @@ pub(crate) fn insert_row(
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
 
-    let directory = scan::cached_directory(idx, meta);
-    // k-means centroids come from data, so some list is non-empty;
-    // a flat index's one chain always has a head; no chain is ever
-    // removed. A directory with no head is a corrupt one.
-    let Some((entry, head)) =
-        nearest_list(&directory, meta.metric, &vector)
-    else {
-        crate::engine::buffer::corrupt!(
-            idx,
-            "pg_cubelet: corrupt index — no list has a head page to \
-             insert into"
-        )
-    };
-
     // Encoded relative to its list's centroid; the unit vector for
     // cosine, as the build.
     let rotation = scan::cached_rotation(idx, meta);
@@ -158,34 +153,78 @@ pub(crate) fn insert_row(
     } else {
         &vector
     };
-    let code =
-        rabitq::encode(&rotation, x, directory.centroid(entry));
-    let code_bytes: Vec<u8> =
-        code.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let record = ListRecord {
-        code: Cow::Borrowed(&code_bytes),
-        rnorm: code.rnorm,
-        dot: code.dot,
-        rc: code.rc,
-        tid: heap_tid,
-        fval,
-        fnull,
-    };
 
-    // After validation, before the append (module docs).
-    let inserted = bump_inserted_count(idx);
-    if meta.is_flat {
-        warn_flat_growth(idx, meta, inserted, outgrown);
+    let mut outgrown = Some(outgrown);
+
+    // A split (`engine::split`) seals the list it rewrites: the row
+    // goes to the nearest list not sealed, as to the nearest
+    // non-empty one (module docs). A split that has published since
+    // the directory was read moves the generation: read it again.
+    let mut meta = *meta;
+    let mut directory = scan::cached_directory(idx, &meta);
+    let mut sealed = Vec::new();
+    loop {
+        // k-means centroids come from data, so some list is
+        // non-empty; a flat index's one chain always has a head; no
+        // chain is ever removed, and a split seals one list at a
+        // time. A directory with no head is a corrupt one.
+        let Some(entry) =
+            nearest_list(&directory, meta.metric, &vector, &sealed)
+        else {
+            crate::engine::buffer::corrupt!(
+                idx,
+                "pg_cubelet: corrupt index — no list has a head page \
+                 to insert into"
+            )
+        };
+        let code =
+            rabitq::encode(&rotation, x, directory.centroid(entry));
+        let code_bytes: Vec<u8> =
+            code.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let record = ListRecord {
+            code: Cow::Borrowed(&code_bytes),
+            rnorm: code.rnorm,
+            dot: code.dot,
+            rc: code.rc,
+            tid: heap_tid,
+            fval,
+            fnull,
+        };
+        // After validation, before the append (module docs); once.
+        if let Some(outgrown) = outgrown.take() {
+            let inserted = bump_inserted_count(idx);
+            if meta.is_flat {
+                warn_flat_growth(idx, &meta, inserted, outgrown);
+            }
+        }
+        let refused = match append_to_chain(
+            idx,
+            directory.list_head(entry),
+            directory.chain_id(entry),
+            meta.format,
+            meta.code_bytes(),
+            meta.has_filter(),
+            &record,
+        ) {
+            Ok(()) => return,
+            Err(refused) => refused,
+        };
+        let now = metapage::read(idx);
+        if now.generation != meta.generation {
+            meta = now;
+            directory = scan::cached_directory(idx, &meta);
+            sealed.clear();
+        } else if let Refused::Retired = refused {
+            // No split published, yet the chain is another's.
+            crate::engine::buffer::corrupt!(
+                idx,
+                "pg_cubelet: corrupt index — list {entry}'s chain \
+                 carries another chain id"
+            )
+        } else {
+            sealed.push(entry);
+        }
     }
-
-    append_to_chain(
-        idx,
-        head,
-        meta.format,
-        meta.code_bytes(),
-        meta.has_filter(),
-        &record,
-    );
 }
 
 /// Refuses `vector` if a component is not finite: no build can
@@ -294,15 +333,17 @@ fn should_warn_flat_growth(
 
 /// Walks `head`'s chain to its tail and appends one record: in place
 /// (one page) or by extending the chain (two pages, one record). See
-/// the module docs on locking.
-fn append_to_chain(
+/// the module docs on locking. Refuses a sealed tail, and a page of
+/// another chain than `chain_id`.
+pub(crate) fn append_to_chain(
     index: Index,
     head: pg_sys::BlockNumber,
+    chain_id: u32,
     format: Format,
     code_bytes: usize,
     has_filter: bool,
     record: &ListRecord<'_>,
-) {
+) -> Result<(), Refused> {
     let geometry =
         pages::Geometry::new(format, code_bytes, has_filter);
     let capacity = geometry.capacity;
@@ -330,12 +371,18 @@ fn append_to_chain(
                 )
             }
         };
+        if list_page.chain_id != chain_id {
+            return Err(Refused::Retired);
+        }
         // Under the lock: a concurrent extender may have linked a new
         // tail.
         let next_block = list_page.next_block;
         if next_block != INVALID_BLOCK {
             block = next_block;
             continue;
+        }
+        if list_page.sealed() {
+            return Err(Refused::Sealed);
         }
         let n = list_page.n;
 
@@ -375,7 +422,7 @@ fn append_to_chain(
                 );
             }
 
-            return;
+            return Ok(());
         }
 
         if n < capacity {
@@ -387,17 +434,18 @@ fn append_to_chain(
                 appended.push(&list_page.record(i));
             }
             appended.push(record);
-            let body = appended.finish(next_block);
+            let body = appended.finish(next_block, chain_id);
             write_whole(index, &mut tail, &body);
 
-            return;
+            return Ok(());
         }
 
         // Tail full: extend. The fresh page is allocated under the
         // tail's lock so the link and the fresh contents commit as
         // one record; no walker sees one without the other.
         //
-        // `Index::extend` takes the extension lock: under
+        // A freed page is locked conditionally (`Index::allocate`);
+        // else `Index::extend` takes the extension lock: under
         // `aminsert`'s RowExclusiveLock two backends extending
         // different tails could otherwise get the same block and
         // cross-link the chains. Taking it while holding the tail is
@@ -413,11 +461,11 @@ fn append_to_chain(
                  pd_lower {lower} ends inside its header"
             );
         }
-        let mut fresh = index.extend();
+        let mut fresh = index.allocate();
         let fresh_block = fresh.block();
         let mut single = ListBody::with_capacity(&geometry, 1);
         single.push(record);
-        let body = single.finish(INVALID_BLOCK);
+        let body = single.finish(INVALID_BLOCK, chain_id);
         buffer::write(
             index,
             [(&mut tail, Image::Delta), (&mut fresh, Image::Full)],
@@ -429,7 +477,7 @@ fn append_to_chain(
             },
         );
 
-        return;
+        return Ok(());
     }
 }
 
@@ -482,12 +530,27 @@ mod tests {
                     ([1.0, 0.5], 13),
                     ([nan; 2], 14),
                 ] {
-                    directory.push(centroid, head, |_, _| ());
+                    directory.push(centroid, head, 1, |_, _| ());
                 }
                 assert_eq!(
-                    nearest_list(&directory, metric, &[1.0, 0.0]),
-                    Some((3, 13)),
+                    nearest_list(
+                        &directory,
+                        metric,
+                        &[1.0, 0.0],
+                        &[]
+                    ),
+                    Some(3),
                     "{metric:?}"
+                );
+                assert_eq!(
+                    nearest_list(
+                        &directory,
+                        metric,
+                        &[1.0, 0.0],
+                        &[3]
+                    ),
+                    Some(2),
+                    "{metric:?}: a sealed list is passed over"
                 );
             }
         }

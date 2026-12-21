@@ -1077,7 +1077,7 @@ fn drift_of(index_name: &str) -> (i64, i64, f64) {
 /// its low byte, the page layout in the next.
 fn current_format_word() -> i64 {
     // Spelled out, not `Format::word`: the writer is not the oracle.
-    i64::from(3u32 | 3 << 8)
+    i64::from(3u32 | 4 << 8)
 }
 
 /// `cubelet.index_format(index)` as `(format_version, readable)`.
@@ -1738,8 +1738,10 @@ fn rq_decode(
                 let tid_at = pb_at + 2 * c;
                 let fval_at = tid_at + 6 * c;
                 let fnull_at = fval_at + 8 * c;
+                // The chain id and flags at 8..16
+                // (`pages::CHAIN_ID_OFFSET`), then padding.
                 assert!(
-                    body[8..RQ_CODES_AT].iter().all(|b| *b == 0),
+                    body[16..RQ_CODES_AT].iter().all(|b| *b == 0),
                     "padding before the first block"
                 );
                 let byte = |i: usize, j: usize| {

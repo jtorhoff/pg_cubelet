@@ -398,6 +398,7 @@ mod tests {
     include!("tests/errors.rs");
     include!("tests/catalog.rs");
     include!("tests/concurrent.rs");
+    include!("tests/split.rs");
 }
 
 /// This module is required by `cargo pgrx test` invocations.

@@ -130,6 +130,11 @@ pub(super) fn write_index(
             INVALID_BLOCK
         },
         inserted_since_build: 0,
+        generation: 0,
+        next_chain_id: chain_id(n_lists),
+        built_lists: n_lists as u32,
+        recycle_xid: 0,
+        split_interrupted: false,
     };
     metapage::write(idx, &meta);
     if let Some(mut values) = values {
@@ -145,7 +150,6 @@ pub(super) fn write_index(
         dim_n,
         &km.centroids,
         &heads,
-        &counts,
         d_pages,
         dir_start,
     );
@@ -168,6 +172,13 @@ pub(super) fn write_index(
         counts,
         total,
     }
+}
+
+/// The chain id a build gives list `list` (`pages` module docs):
+/// `1..=n_lists`, so `n_lists` lists leave `n_lists + 1` for the
+/// first split.
+fn chain_id(list: usize) -> u32 {
+    list as u32 + 1
 }
 
 /// Writes each list's chain from `records`, which come list by list
@@ -222,7 +233,7 @@ fn write_lists(
             } else {
                 INVALID_BLOCK
             };
-            write_page(index, &body.finish(next));
+            write_page(index, &body.finish(next, chain_id(list)));
         }
     }
 
@@ -241,7 +252,6 @@ fn write_dir_pages(
     dim: usize,
     centroids: &[Vec<f32>],
     list_heads: &[u32],
-    list_counts: &[u32],
     d_pages: usize,
     dir_start: u32,
 ) {
@@ -268,7 +278,7 @@ fn write_dir_pages(
                 body.extend_from_slice(&f.to_le_bytes());
             }
             body.extend_from_slice(&list_heads[i].to_le_bytes());
-            body.extend_from_slice(&list_counts[i].to_le_bytes());
+            body.extend_from_slice(&chain_id(i).to_le_bytes());
         }
 
         write_page(index, &body);

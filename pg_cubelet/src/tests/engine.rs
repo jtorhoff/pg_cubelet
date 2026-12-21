@@ -587,7 +587,7 @@ fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
     .expect("version tag query")
     .expect("not null");
     assert_eq!(
-        version_tag, 4,
+        version_tag, 5,
         "init fork must hold a metapage, not a zero/garbage page"
     );
 }

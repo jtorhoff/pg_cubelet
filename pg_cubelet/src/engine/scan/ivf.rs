@@ -1,6 +1,8 @@
 //! The IVF probe: scoring list pages by RaBitQ codes, the rescore,
 //! and an iterative scan's continuation.
 
+use std::{collections::HashSet, rc::Rc};
+
 use pgrx::prelude::*;
 
 use crate::gucs::IterativeScan;
@@ -10,7 +12,8 @@ use crate::engine::{
         nan_last,
     },
     buffer::Index,
-    chain::{Chain, Walker},
+    cache::Directory,
+    chain::Walker,
     cpu_paths::kernel_for_scan,
     heap::{Heap, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage},
@@ -58,16 +61,19 @@ fn scorer(
     )
 }
 
-/// Walks one list's chain, handing each page to
+/// Walks one list's chain (its pages must carry `chain_id`,
+/// [`Walker::chain_pages`]), handing each page to
 /// [`blockscan::scan_page`] to score against the prepared list.
 ///
 /// `filter` is mode H's pushed key range: a record whose filter value
 /// is NULL or outside it is skipped before scoring (a block with no
 /// passing record is not scored). `None` never reads the filter
 /// arrays.
+#[allow(clippy::too_many_arguments)]
 fn scan_list(
     index: Index,
     head_block: pg_sys::BlockNumber,
+    chain_id: u32,
     meta: &MetaPage,
     scoring: &Scoring<'_>,
     filter: Option<(i64, i64)>,
@@ -78,16 +84,9 @@ fn scan_list(
     // geometry.
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
-    walker.list_pages(
-        head_block,
-        &geometry,
-        Chain::List,
-        |_, list_page| {
-            blockscan::scan_page(
-                list_page, scoring, filter, buf, counters,
-            );
-        },
-    );
+    walker.chain_pages(head_block, chain_id, &geometry, |_, page| {
+        blockscan::scan_page(page, scoring, filter, buf, counters);
+    });
 }
 
 /// Rescores `tids` exactly from the heap (an invisible tuple drops
@@ -191,6 +190,14 @@ fn rescore_candidates(
 /// (`scan_list` releases per page).
 struct IvfCont {
     meta: MetaPage,
+    /// The directory the lists were ranked in, kept for the scan: a
+    /// split (`engine::split`) may publish another meanwhile, whose
+    /// entries mean other lists.
+    directory: Rc<Directory>,
+    /// The TIDs of every candidate admitted so far: a split copies a
+    /// record before it removes the original, so two lists can hold
+    /// one row for a while.
+    admitted: HashSet<(u32, u16)>,
     query: Vec<f32>,
     scorer: Scorer,
     lists: Lists,
@@ -246,12 +253,15 @@ impl IvfCont {
         let ranked = ranked_lists
             .iter()
             .map(|&(i, _)| (i as u32, directory.list_head(i)));
+        let lists = Lists::new(ranked, keep);
 
         IvfCont {
             meta: *meta,
+            directory,
+            admitted: HashSet::new(),
             query,
             scorer,
-            lists: Lists::new(ranked, keep),
+            lists,
             nprobe,
             pred,
             pool,
@@ -264,14 +274,13 @@ impl IvfCont {
 
     /// Probes the next `nprobe` lists (RaBitQ-estimated candidates,
     /// with the optional in-loop filter intersection) into
-    /// `pending`. The directory is fetched from the cache here (a
-    /// later `amgettuple` may find it evicted and read again): each
-    /// list's prep needs its centroid and the cached `P^T c`.
+    /// `pending`, but rows already admitted. Each list's prep needs
+    /// its centroid and the directory's `P^T c`.
     fn probe(
         &mut self,
         index: Index,
     ) {
-        let directory = cached_directory(index, &self.meta);
+        let directory = Rc::clone(&self.directory);
         let mut buf = if self.order.bounded() {
             CandBuf::best(self.pool)
         } else {
@@ -295,6 +304,7 @@ impl IvfCont {
             scan_list(
                 index,
                 head,
+                directory.chain_id(entry),
                 &self.meta,
                 &scoring,
                 filter,
@@ -306,6 +316,7 @@ impl IvfCont {
         let mut cands = buf.into_candidates();
         let kept_all = cands.len() as u64 == counters.scanned;
         self.skip.remove_from(&mut cands);
+        cands.retain(|c| self.admitted.insert(c.tid));
         self.pending.refill(cands, kept_all);
         record_scan_counters(&counters);
         record_lists_probed(probed);
