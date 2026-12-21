@@ -39,11 +39,11 @@ pg_pinecone's history.
   (from 400 lists on: a table of 160,000 rows at the automatic list count), still held 100,000 rows at a
   time: the 10 Lloyd iterations run on the first batch as before, and each further batch is one step of
   mini-batch k-means (Sculley 2010), read back from a Postgres external sort the sample pass fills (on
-  temporary files past its memory: a quarter of 7.4 GB for 100M rows at 768 dimensions, those of `f32`s,
-  as the sample is held as E3M4). Measured on 1M rows in 1,000 lists at recall@10 0.95, over Lloyd's on
-  1,000 rows a list at once: after one batch of 10 rows a list a scan read 44% more rows (SIFT1M) and 39% more
-  (wiki_dpr 768-d), after the further batches 12% and 8% more; with batches of 100 rows a list, a table
-  of 1M rows, the further rows changed little (reference: K-means in batches). A
+  temporary files past its memory: at 768 dimensions a quarter of the 7.4 GB `f32`s would take for 100M
+  rows, as the sample is held as E3M4). Measured on 1M rows in 1,000 lists at recall@10 0.95, over Lloyd's
+  on 1,000 rows a list at once: after one batch of 10 rows a list a scan read 44% more rows (SIFT1M) and
+  39% more (wiki_dpr 768-d), after the further batches 12% and 8% more; with batches of 100 rows a list,
+  a table of 1M rows, the further rows changed little (reference: K-means in batches). A
   `cubelet.build_work_mem` too small for a full batch makes the batches smaller, not the sample. The
   draw takes at most a quarter of the setting, 24 bytes a sample row (700,000 rows at 64 MB, 2.8M at 256
   MB), and a NOTICE names the setting that draws the whole sample, or that holds a least batch of 10
@@ -61,7 +61,7 @@ pg_pinecone's history.
   power-of-two scale a row): about 80 MB for a full batch of 100,000 rows at 768 dimensions, against about
   310 MB of `f32`s. A `cubelet.build_work_mem` too small for a full batch of `f32`s then takes batches of
   up to 3.9 times the rows (twice, for a `halfvec` column). The center is the mean of 256 live rows the
-  count keeps at random, so E3M4 moves a row by at most 2^-5 of its distance from the rows' mean, whatever
+  count keeps at random, so E3M4 moves a row by at most 2^-5 of its distance from the center, whatever
   offset they share: rows about a large common offset, or with a few components far larger than the rest,
   round as little as unit vectors. A column of fewer dimensions keeps its own values: there the rows of
   one of many lists lie close next to that rounding, and E3M4 saves less. Only the sample is rounded: the

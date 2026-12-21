@@ -257,6 +257,40 @@ fn a_spilled_sort_writes_the_pages_an_in_memory_one_does() {
     assert_eq!(runs[0].0, runs[1].0);
 }
 
+/// A count that draws again from more blocks keeps only the center
+/// of its last draw: a table of rows about an offset, drawn first
+/// from 2 blocks and widened to every block, builds the pages a
+/// count of every block does (a center that kept the earlier
+/// draws' rows builds others).
+#[pg_test]
+fn a_count_drawn_again_keeps_the_center_of_its_last_draw() {
+    install_am_opclasses();
+    // Components of 100, give or take 1: a step of a row's own
+    // E3M4 is 4, so the center decides the centroids.
+    Spi::run(
+        "CREATE TABLE center_redrawn AS SELECT g::BIGINT AS id, \
+         (SELECT array_agg((100 + sin(g * 0.37 + i * 1.3))::REAL) \
+         FROM generate_series(1, 32) i)::VECTOR(32) AS embedding \
+         FROM generate_series(1, 3000) g",
+    )
+    .expect("create table");
+    let build = || {
+        build_and_digest(
+            "center_redrawn",
+            "embedding vector_l2_ops",
+            "small_n_threshold = 100, seed = 4",
+        )
+        .0
+    };
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    crate::engine::build::TEST_FIRST_DRAW.set(Some(2));
+    let redrawn = build();
+    crate::engine::build::TEST_FIRST_DRAW.set(None);
+    let every = build();
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    assert_eq!(redrawn, every);
+}
+
 /// A count from a few random blocks scales the table up: the lists
 /// and calibration are sized for every row.
 #[pg_test]
@@ -419,7 +453,8 @@ fn a_small_build_work_mem_trains_in_batches() {
 
 /// A sample of 32 dimensions or more trains k-means on E3M4 bytes
 /// with memory to spare, unit vectors, rows about a large offset
-/// or not; one of 31 on its own values.
+/// or not; one of 31 on its own values, a `vector`'s or a
+/// `halfvec`'s.
 #[pg_test]
 fn a_sample_of_32_dimensions_trains_as_e3m4_whatever_the_memory() {
     install_am_opclasses();
@@ -435,20 +470,32 @@ fn a_sample_of_32_dimensions_trains_as_e3m4_whatever_the_memory() {
          generate_series(1, 3000) g",
     )
     .expect("create table");
+    for (half, from, dim) in [
+        ("e3m4_half", "e3m4_wide", 32),
+        ("e3m4_half31", "e3m4_narrow", 31),
+    ] {
+        Spi::run(&format_sql(
+            "CREATE TABLE %I AS SELECT id, embedding::HALFVEC(%L) AS \
+             embedding FROM %I",
+            &[&half, &dim, &from],
+        ))
+        .expect("create halfvec table");
+    }
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    for (table, e3m4) in [
-        ("e3m4_unit", true),
-        ("e3m4_wide", true),
-        ("e3m4_offset", true),
-        ("e3m4_narrow", false),
+    for (table, ops, e3m4) in [
+        ("e3m4_unit", "vector_l2_ops", true),
+        ("e3m4_wide", "vector_l2_ops", true),
+        ("e3m4_offset", "vector_l2_ops", true),
+        ("e3m4_narrow", "vector_l2_ops", false),
+        ("e3m4_half", "halfvec_l2_ops", true),
+        ("e3m4_half31", "halfvec_l2_ops", false),
     ] {
         let (_, reports) = capture_reports(|| {
             Spi::run(&format_sql(
-                "CREATE INDEX %I ON %I USING cubelet (embedding \
-                 vector_l2_ops) WITH (small_n_threshold = 100, seed \
-                 = 3)",
-                &[&format!("{table}_idx"), &table],
+                "CREATE INDEX %I ON %I USING cubelet (embedding %I) \
+                 WITH (small_n_threshold = 100, seed = 3)",
+                &[&format!("{table}_idx"), &table, &ops],
             ))
             .expect("create index");
         });
@@ -503,8 +550,8 @@ fn a_sample_about_an_offset_trains_as_e3m4_in_little_memory() {
         .expect("set memory");
     // 1 MB less the sort's eighth, 24 bytes a row of the draw
     // and the 20 centroids and their sums leaves 619,264 bytes,
-    // 618,752 less the center and a row less it: a row is 96 as
-    // E3M4.
+    // 618,752 less the center and a row less it (2 x 64 x 4): a
+    // row is 96 as E3M4.
     for (name, ops, own) in [
         ("embedding", "vector_l2_ops", 6_445),
         ("h", "halfvec_l2_ops", 6_445),
@@ -542,7 +589,7 @@ fn a_sample_about_an_offset_trains_as_e3m4_in_little_memory() {
 /// as E3M4 or as its own values, and in batches from one row
 /// more. 1 MB less 20 centroids and their sums is 1,038,336
 /// bytes: 10,810 rows of 96 bytes as E3M4 (less the center and a
-/// row less it, 512), 3,656 of 284 as `f32`s.
+/// row less it, 2 x 64 x 4), 3,656 of 284 as `f32`s.
 #[pg_test]
 fn a_sample_is_one_batch_up_to_what_the_memory_holds() {
     use crate::engine::build::TEST_OWN_SAMPLE;
@@ -595,13 +642,14 @@ fn an_e3m4_sample_recalls_as_its_own_values_do() {
         SEPARATION_128D,
     );
     let (rows, queries) = all.split_at(n);
-    e3m4_recalls_as_own_values("e3m4_recall", rows, queries);
+    e3m4_recalls_as_own_values("e3m4_recall", rows, queries, &[None]);
 }
 
-/// So do rows about a common offset, 100 and 1,000 in four
-/// components, where a step of a row's own E3M4 is 4 against a
-/// noise of 1, the table in cluster order: its first rows are one
-/// cluster's.
+/// So do rows about a common offset, 100 and 1,000 in the first
+/// four dimensions, where a step of a row's own E3M4 is 4 at 100
+/// against a noise of 1, the table in cluster order (its first
+/// rows are one cluster's), in one batch and in batches of 2,000:
+/// a batch read back from the sort is about the same center.
 #[pg_test]
 fn an_e3m4_sample_about_an_offset_recalls_as_its_own_values_do() {
     let (n, components, dim) = (20_000, 100, 128);
@@ -635,17 +683,20 @@ fn an_e3m4_sample_about_an_offset_recalls_as_its_own_values_do() {
         "e3m4_offset_recall",
         &sorted,
         queries,
+        &[None, Some(2_000)],
     );
 }
 
 /// [`an_e3m4_sample_recalls_as_its_own_values_do`] of `rows` in
-/// `table`, in that order, and `queries`.
+/// `table`, in that order, and `queries`, at each of `batches`
+/// rows a batch (`None`: as the memory holds, one batch).
 fn e3m4_recalls_as_own_values(
     table: &str,
     rows: &[Vec<f32>],
     queries: &[Vec<f32>],
+    batches: &[Option<usize>],
 ) {
-    use crate::engine::build::TEST_OWN_SAMPLE;
+    use crate::engine::build::{TEST_BATCH_ROWS, TEST_OWN_SAMPLE};
     install_am_opclasses();
     let (n_queries, components, dim) =
         (queries.len(), 100, rows[0].len());
@@ -678,53 +729,64 @@ fn e3m4_recalls_as_own_values(
     Spi::run("SET cubelet.rescore_multiplier = 10").expect("pool");
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = debug1").expect("set level");
-    let mut means = [0f64; 2];
-    for (mean, own) in means.iter_mut().zip([true, false]) {
-        TEST_OWN_SAMPLE.with(|c| c.set(own));
-        for seed in 1..=4 {
-            let (_, reports) = capture_reports(|| {
+    for &batch in batches {
+        TEST_BATCH_ROWS.set(batch);
+        let mut means = [0f64; 2];
+        for (mean, own) in means.iter_mut().zip([true, false]) {
+            TEST_OWN_SAMPLE.with(|c| c.set(own));
+            for seed in 1..=4 {
+                let (_, reports) = capture_reports(|| {
+                    Spi::run(&format_sql(
+                        "CREATE INDEX %I ON %I USING cubelet \
+                         (embedding vector_l2_ops) WITH (seed = %L)",
+                        &[&format!("{table}_idx"), &table, &seed],
+                    ))
+                    .expect("create index");
+                });
+                assert_eq!(
+                    reports
+                        .iter()
+                        .any(|r| r.message.contains("held as E3M4")),
+                    !own,
+                    "premise, seed {seed}"
+                );
+                assert_eq!(
+                    reports
+                        .iter()
+                        .any(|r| r.message.contains("in batches of")),
+                    batch.is_some(),
+                    "premise, seed {seed}, {batch:?}"
+                );
+                let meta = index_meta(&format!("{table}_idx"));
                 Spi::run(&format_sql(
-                    "CREATE INDEX %I ON %I USING cubelet (embedding \
-                     vector_l2_ops) WITH (seed = %L)",
-                    &[&format!("{table}_idx"), &table, &seed],
+                    "SET cubelet.scan_fraction = %L",
+                    &[&(4.0 / (meta.n_lists as f64).sqrt())],
                 ))
-                .expect("create index");
-            });
-            assert_eq!(
-                reports
-                    .iter()
-                    .any(|r| r.message.contains("held as E3M4")),
-                !own,
-                "premise, seed {seed}"
-            );
-            let meta = index_meta(&format!("{table}_idx"));
-            Spi::run(&format_sql(
-                "SET cubelet.scan_fraction = %L",
-                &[&(4.0 / (meta.n_lists as f64).sqrt())],
-            ))
-            .expect("scan_fraction");
-            *mean +=
-                recall_over(table, &wheres, queries, &truth, 100)
-                    / 4.0;
-            Spi::run(&format_sql(
-                "DROP INDEX %I",
-                &[&format!("{table}_idx")],
-            ))
-            .expect("drop");
+                .expect("scan_fraction");
+                *mean +=
+                    recall_over(table, &wheres, queries, &truth, 100)
+                        / 4.0;
+                Spi::run(&format_sql(
+                    "DROP INDEX %I",
+                    &[&format!("{table}_idx")],
+                ))
+                .expect("drop");
+            }
         }
+        TEST_OWN_SAMPLE.with(|c| c.set(false));
+        TEST_BATCH_ROWS.set(None);
+        let [own, e3m4] = means;
+        assert!(
+            (own - e3m4).abs() <= 0.01,
+            "recall@100 {own:.4} trained on own values, {e3m4:.4} on \
+             E3M4, {batch:?}"
+        );
+        // Neither a scan of every row nor of the wrong lists.
+        assert!(
+            (0.4..0.95).contains(&own) && (0.4..0.95).contains(&e3m4),
+            "premise, a selective scan: {own:.4}, {e3m4:.4}"
+        );
     }
-    TEST_OWN_SAMPLE.with(|c| c.set(false));
-    let [own, e3m4] = means;
-    assert!(
-        (own - e3m4).abs() <= 0.01,
-        "recall@100 {own:.4} trained on own values, {e3m4:.4} on \
-         E3M4"
-    );
-    // Neither a scan of every row nor of the wrong lists.
-    assert!(
-        (0.4..0.95).contains(&own) && (0.4..0.95).contains(&e3m4),
-        "premise, a selective scan: {own:.4}, {e3m4:.4}"
-    );
 }
 
 /// This backend's temporary files.
@@ -2868,9 +2930,16 @@ fn sample_rows_are_read_back_by_place() {
     let row = |place: u32| -> Vec<f32> {
         (0..dim).map(|d| (place * 8 + d) as f32 / 64.0).collect()
     };
-    for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
-        let mut one = Sample::zeroed(held, dim as usize, 1);
-        let mut back = Sample::zeroed(held, dim as usize, 1);
+    // About a center off the origin, as a build's E3M4 is.
+    let center: Vec<f32> =
+        (0..dim).map(|d| 40.0 + d as f32).collect();
+    for mut one in [
+        Sample::zeroed(Held::FP32, dim as usize, 1),
+        Sample::zeroed(Held::FP16, dim as usize, 1),
+        Sample::about(center.into(), 1),
+    ] {
+        let held = one.held();
+        let mut back = one.like(1);
         let mut read = vec![0.0; dim as usize];
         let mut put = read.clone();
         for memory in [64u64 << 10, 64 << 20] {

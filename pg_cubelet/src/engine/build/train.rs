@@ -75,6 +75,7 @@ fn sample_and_train(
         Vec::new()
     };
     let empty = if fit.rounds() && !test_own_sample() {
+        assert_eq!(counted.center.len(), dim_n, "pg_cubelet: center");
         Sample::about(counted.center.clone(), 0)
     } else {
         Sample::zeroed(fit.native(), dim_n, 0)

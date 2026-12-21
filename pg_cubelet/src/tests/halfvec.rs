@@ -650,8 +650,9 @@ fn a_sample_that_does_not_fit_trains_on_more_rows_as_e3m4() {
     );
     // 1 MB less the sort's eighth, 24 bytes a row of the draw
     // and the 20 centroids and their sums leaves 619,264 bytes,
-    // 618,752 less the center and a row less it: a row is 96 as
-    // E3M4, where a `vector`'s own is 284 and a `halfvec`'s 156.
+    // 618,752 less the center and a row less it (2 x 64 x 4): a
+    // row is 96 as E3M4, where a `vector`'s own is 284 and a
+    // `halfvec`'s 156.
     let want = 6_445;
     for (column, opclass) in
         [("embedding", "vector_l2_ops"), ("h", "halfvec_l2_ops")]

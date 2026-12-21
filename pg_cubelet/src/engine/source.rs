@@ -233,10 +233,11 @@ impl HeldRows {
 }
 
 /// Live rows the count keeps at random, whose mean is the center a
-/// sample held as E3M4 is held about: drawn from the whole table,
-/// not its first rows, which can lie apart from the rest. 256 put
-/// it off their mean by about a sixteenth of the rows' distance
-/// from it, in a kB a dimension while the count runs.
+/// sample held as E3M4 is held about: drawn from every block the
+/// count reads, not its first rows, which can lie apart from the
+/// rest. 256 put it off their mean by about a sixteenth of the
+/// rows' distance from it, in a kB a dimension while the count
+/// runs.
 pub(crate) const CENTER_ROWS: usize = 256;
 
 /// [`CENTER_ROWS`] of the live rows offered, each as likely: a
@@ -347,6 +348,11 @@ impl Sampler {
             train.windows(2).all(|w| w[0].0 < w[1].0)
                 && queries.windows(2).all(|w| w[0] < w[1]),
             "pg_cubelet: sample ordinals not distinct"
+        );
+        assert!(
+            empty.rows() == 0
+                && (empty.held() == fit.native() || fit.rounds()),
+            "pg_cubelet: a sampler of another holding"
         );
         empty.resize(fit.rows(empty.held()).min(places.len()));
 

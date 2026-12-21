@@ -5,8 +5,7 @@
 //! drew (this module's own rule, from no paper), a quarter of an
 //! `f32` row, so a batch is more rows where a full one does not fit
 //! ([`Fit`]). E3M4 moves a row by at most 2^-5 of its distance from
-//! the center, so the sample's rounding goes with its spread about
-//! its mean, whatever offset its rows share.
+//! the center, whatever offset the rows share.
 
 #![forbid(unsafe_code)]
 
@@ -217,7 +216,8 @@ enum Values {
 }
 
 impl Sample {
-    /// `rows` rows of zeros, as `held`: as E3M4, about the origin.
+    /// `rows` rows of zeros held as `held`, which is not E3M4: an
+    /// E3M4 sample is [`about`](Self::about) a center (panics).
     pub(crate) fn zeroed(
         held: Held,
         dim: usize,
@@ -228,7 +228,7 @@ impl Sample {
             Held::FP32 => Values::FP32(vec![0.0; n]),
             Held::FP16 => Values::FP16(vec![FP16::default(); n]),
             Held::FP8E3M4 => {
-                return Sample::about(vec![0.0; dim].into(), rows);
+                unreachable!("pg_cubelet: E3M4 without a center")
             }
         };
 
@@ -480,6 +480,23 @@ mod tests {
     };
     use super::*;
 
+    /// `rows` rows of zeros held as `held`: as E3M4, about the
+    /// origin.
+    fn zeros(
+        held: Held,
+        dim: usize,
+        rows: usize,
+    ) -> Sample {
+        match held {
+            Held::FP8E3M4 => {
+                Sample::about(vec![0.0; dim].into(), rows)
+            }
+            Held::FP32 | Held::FP16 => {
+                Sample::zeroed(held, dim, rows)
+            }
+        }
+    }
+
     /// `values` as a sample held as `held`, and as `f32` rows.
     fn trains_as_its_f32s(
         held: Held,
@@ -487,7 +504,7 @@ mod tests {
         dim: usize,
     ) {
         let n = values.len() / dim;
-        let mut sample = Sample::zeroed(held, dim, n);
+        let mut sample = zeros(held, dim, n);
         for (i, row) in values.chunks_exact(dim).enumerate() {
             sample.set(i, row);
         }
@@ -582,7 +599,7 @@ mod tests {
         let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
         row.iter_mut().for_each(|x| *x /= norm);
         let top = row.iter().fold(0f32, |m, x| m.max(x.abs()));
-        let mut sample = Sample::zeroed(Held::FP8E3M4, dim, 2);
+        let mut sample = zeros(Held::FP8E3M4, dim, 2);
         sample.set(1, &row);
         let mut buf = vec![0f32; dim];
 
@@ -740,11 +757,11 @@ mod tests {
             .collect();
 
         for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
-            let mut from = Sample::zeroed(held, dim, rows.len());
+            let mut from = zeros(held, dim, rows.len());
             for (i, row) in rows.iter().enumerate() {
                 from.set(i, row);
             }
-            let mut to = Sample::zeroed(held, dim, 1);
+            let mut to = from.like(1);
             to.resize(rows.len());
             assert_eq!(to.rows(), rows.len());
             let mut bytes = Vec::new();
@@ -773,14 +790,14 @@ mod tests {
         let row = |i: usize| [1.0 - i as f32 / 4.0, 0.5];
 
         for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
-            let mut s = Sample::zeroed(held, 2, 5);
+            let mut s = zeros(held, 2, 5);
             for i in 0..5 {
                 s.set(i, &row(i));
             }
             s.retain(|i| i.is_multiple_of(2));
             assert_eq!(s.rows(), 3, "{held:?}");
             // The same rows as held, set alone.
-            let mut want = Sample::zeroed(held, 2, 3);
+            let mut want = zeros(held, 2, 3);
             for (j, i) in [0, 2, 4].into_iter().enumerate() {
                 want.set(j, &row(i));
             }
