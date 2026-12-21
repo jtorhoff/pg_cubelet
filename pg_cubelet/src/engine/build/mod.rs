@@ -25,9 +25,9 @@
 //! Each page is its own GenericXLog record.
 //!
 //! The build holds at most `cubelet.build_work_mem`
-//! ([`build_memory`]), unless k-means' least batch takes more
+//! ([`Budget`]), unless k-means' least batch takes more
 //! ([`kmeans::MIN_ROWS_PER_LIST`]; beside it the sample's draw
-//! and sort, [`batch_memory`]), and streams the rest through
+//! and sort, [`Budget::batch`]), and streams the rest through
 //! external sorts: the k-means sample past its first batch
 //! ([`SampleRows`]), then the records ([`Records`]). It runs in
 //! phases, each logged at `DEBUG1` with its wall time ([`Phases`]):
@@ -48,7 +48,8 @@
 //!
 //! [`metapage::write`]: super::metapage::write
 //! [`kmeans::MIN_ROWS_PER_LIST`]: super::kmeans::MIN_ROWS_PER_LIST
-//! [`batch_memory`]: memory::batch_memory
+//! [`Budget`]: memory::Budget
+//! [`Budget::batch`]: memory::Budget::batch
 //! [`SampleRows`]: super::sorter::SampleRows
 
 use pgrx::prelude::*;
@@ -70,12 +71,12 @@ use super::{
 
 use self::{
     calibration::{
-        calibrate_written, calibration_rows, pick_fallback,
+        Calibration, calibrate_written, decide_calibration,
         plan_calibration,
     },
     count::count_rows,
     encode::encode,
-    memory::{batch_rows, build_memory},
+    memory::Budget,
     phases::Phases,
     train::train,
     write::write_index,
@@ -241,7 +242,7 @@ struct BuildCtx<'a> {
     metric: Metric,
     opts: &'a Options,
     rebuild: bool,
-    memory: u64,
+    memory: Budget,
     seed: u64,
     /// Worker threads for k-means and the assign/encode pass
     /// (`options::build_parallelism`).
@@ -400,7 +401,7 @@ pub(crate) unsafe fn build_index(
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
     let dim_n = dim as usize;
-    let memory = build_memory(crate::gucs::BUILD_WORK_MEM.get());
+    let memory = Budget::of_kb(crate::gucs::BUILD_WORK_MEM.get());
     let ctx = BuildCtx {
         heap,
         index,
@@ -422,7 +423,7 @@ pub(crate) unsafe fn build_index(
             opts.seed as u64
         },
         parallelism: crate::engine::options::build_parallelism(),
-        batch_rows: batch_rows(dim_n, memory),
+        batch_rows: memory.batch_rows(dim_n),
         code_bytes: pages::code_bytes(dim_n),
         filter: filter.as_ref().map(|f| (f.kind, f.heap_attnum)),
     };
@@ -432,36 +433,25 @@ pub(crate) unsafe fn build_index(
     let plan = plan_calibration(&ctx, &counted);
     let trained =
         train(&ctx, &counted, &plan, held.as_ref(), &mut phases);
-    let queries =
-        calibration_rows(plan.drawn.as_ref(), &trained.found);
-    let calibrate_now = plan.calibrating
-        && !trained.is_flat
-        && queries.len() >= calibrate::MIN_SAMPLES;
-    let fallback = pick_fallback(
-        &ctx,
-        &counted,
-        &trained,
-        calibrate_now,
-        &queries,
-    );
-
-    let pass_queries: &[calibrate::Query] = if calibrate_now {
-        &queries
-    } else {
-        &[]
-    };
+    let calibration =
+        decide_calibration(&ctx, &counted, &plan, &trained);
     let (encoded, pass) =
-        encode(&ctx, &trained.km, held, pass_queries, &mut phases);
-    let written =
-        write_index(&ctx, encoded, &trained, fallback, &mut phases);
+        encode(&ctx, &trained.km, held, &calibration, &mut phases);
+    let written = write_index(
+        &ctx,
+        encoded,
+        &trained,
+        calibration.fallback(),
+        &mut phases,
+    );
     let total = written.total;
-    if calibrate_now {
+    if let Calibration::Run(queries) = &calibration {
         calibrate_written(
             &ctx,
             written,
             pass,
             &trained.km,
-            &queries,
+            queries,
             &plan,
             &mut phases,
         );

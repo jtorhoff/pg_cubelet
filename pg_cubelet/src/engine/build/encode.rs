@@ -19,8 +19,8 @@ use crate::engine::{
 };
 
 use super::{
-    BuildCtx, Encoded, RowCount, check_rows, hooks::test_sort_memory,
-    memory::sort_memory, phases::Phases,
+    BuildCtx, Encoded, RowCount, calibration::Calibration,
+    check_rows, hooks::test_sort_memory, phases::Phases,
 };
 
 /// The `scan` phase: assigns and encodes every row, live rows into
@@ -29,21 +29,22 @@ pub(super) fn encode<'q>(
     ctx: &BuildCtx,
     km: &KMeans,
     held: Option<HeldRows>,
-    pass_queries: &'q [calibrate::Query<'q>],
+    calibration: &'q Calibration<'q>,
     phases: &mut Phases,
 ) -> (Encoded, calibrate::ExactPass<'q>) {
     let (dim_n, code_bytes, has_filter) =
         (ctx.dim_n, ctx.code_bytes, ctx.has_filter());
     let (metric, parallelism) = (ctx.metric, ctx.parallelism);
     let n_lists = km.centroids.len();
-    // Only a calibrating build is handed queries.
-    let calibrating = !pass_queries.is_empty();
+    let calibrating = matches!(calibration, Calibration::Run(_));
     let rotation = Rotation::new(ctx.seed, dim_n);
-    let mut pass =
-        calibrate::ExactPass::new(metric, pass_queries, parallelism);
+    let mut pass = calibrate::ExactPass::new(
+        metric,
+        calibration.queries(),
+        parallelism,
+    );
     let held_bytes = held.as_ref().map_or(0, HeldRows::bytes);
-    let (records_memory, values_memory) = sort_memory(
-        ctx.memory,
+    let (records_memory, values_memory) = ctx.memory.sorts(
         held_bytes,
         ctx.batch_rows,
         dim_n,

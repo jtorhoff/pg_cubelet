@@ -259,6 +259,62 @@ fn am_insert_flat_mode_and_reindex_transition() {
     assert_eq!(last_scan_mode(), "h");
 }
 
+/// The insert that warns a flat index outgrew `small_n_threshold`
+/// hands its rows to the callback, for `aminsert` to ask the
+/// worker's round; no other insert does.
+#[pg_test]
+fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
+    install_am_opclasses();
+    let table = "am_insert_outgrows";
+    let dim = 4;
+    Spi::run(&format_sql(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L)
+            )
+        "#,
+        &[&table, &dim],
+    ))
+    .expect("create table");
+    let vectors = deterministic_clustered_vectors(71, 200, dim, 5);
+    bulk_insert_vectors(table, &vectors[..50]);
+    let index = format!("{table}_idx");
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&index, &table],
+    ))
+    .expect("create flat index");
+    let rel_open = open_index_oid(am_format_oid(&index));
+    let rel = rel_open.index();
+    let meta = crate::engine::metapage::read(rel);
+    assert!(meta.is_flat, "50 rows under a threshold of 100");
+    let mut outgrown = Vec::new();
+    for (i, vector) in vectors.iter().enumerate().skip(50) {
+        crate::engine::insert::insert_row(
+            rel,
+            || (vector.clone(), None),
+            (0, i as u16 + 1),
+            &meta,
+            |rows| outgrown.push((i, rows)),
+        );
+    }
+    drop(rel_open);
+    assert_eq!(
+        outgrown,
+        [(
+            199,
+            crate::engine::metapage::FlatRows {
+                built: 50,
+                inserted: 150,
+                small_n_threshold: 100,
+            }
+        )],
+        "only the insert at 200 rows, twice the threshold"
+    );
+}
+
 /// Chain extension: inserts past a list page's capacity must
 /// extend the chain (the two-page GenericXLog record) and
 /// stay fully scannable. `n_lists = 1` and d = 8 (one 256-bit

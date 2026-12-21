@@ -10,104 +10,119 @@ use crate::{
 /// Rows per assign-and-encode batch.
 const ASSIGN_BATCH_ROWS: usize = 65_536;
 
-/// Most a build holds, in bytes: a `cubelet.build_work_mem` of
-/// `kb`.
-pub(super) const fn build_memory(kb: i32) -> u64 {
-    kb as u64 * 1024
-}
-
 /// Bytes of vectors a batch holds at most.
 const BATCH_BYTES: u64 = 64 << 20;
-
-/// Rows a batch holds in `memory`: at most [`BATCH_BYTES`] and a
-/// quarter of `memory`, at most [`ASSIGN_BATCH_ROWS`].
-pub(super) fn batch_rows(
-    dim: usize,
-    memory: u64,
-) -> usize {
-    let bytes = BATCH_BYTES.min(memory / 4) / Batch::row_bytes(dim);
-
-    usize::try_from(bytes)
-        .unwrap_or(usize::MAX)
-        .clamp(1, ASSIGN_BATCH_ROWS)
-}
-
-/// Whether a table of `table_bytes` is held: its rows, twice the
-/// table's bytes for a `halfvec` (`half`: batches are `f32`s), take
-/// at most half the `memory`.
-pub(super) fn holds(
-    table_bytes: u64,
-    half: bool,
-    memory: u64,
-) -> bool {
-    table_bytes * (1 + u64::from(half)) <= memory / 2
-}
-
-/// The bytes the records' sort and the filter values' take: what
-/// `memory` leaves besides `held` bytes of rows, a batch with its
-/// codes and the centroids, at least 1 MB; an eighth for the values.
-pub(super) fn sort_memory(
-    memory: u64,
-    held: u64,
-    batch_rows: usize,
-    dim: usize,
-    n_lists: usize,
-    code_bytes: usize,
-    has_filter: bool,
-) -> (u64, u64) {
-    let batch = batch_rows as u64
-        * (Batch::row_bytes(dim) + code_bytes as u64 + 16);
-    let centroids = (n_lists * dim * size_of::<f32>()) as u64;
-    let left = memory
-        .saturating_sub(held)
-        .saturating_sub(batch)
-        .saturating_sub(centroids)
-        .max(1 << 20);
-    let values = if has_filter {
-        left / 8
-    } else {
-        0
-    };
-
-    (left - values, values)
-}
 
 /// Bytes a row of the k-means sample takes while it is drawn: its
 /// place and its row number, both ways (`Sampler`).
 pub(super) const DRAW_BYTES: u64 = 3 * size_of::<usize>() as u64;
 
-/// The most rows of the k-means sample that `memory` draws: those
-/// whose draw takes a quarter of it, at least a batch.
-pub(super) fn most_sample(memory: u64) -> usize {
-    usize::try_from(memory / 4 / DRAW_BYTES)
-        .unwrap_or(usize::MAX)
-        .max(MAX_BATCH_ROWS)
-}
+/// Most a build holds, `cubelet.build_work_mem`, and how its parts
+/// divide it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Budget(u64);
 
-/// The memory of the sort that holds the k-means sample past its
-/// first batch: an eighth of `memory`, at most [`BATCH_BYTES`].
-pub(super) fn spill_memory(memory: u64) -> u64 {
-    (memory / 8).min(BATCH_BYTES)
-}
-
-/// What a sample of `full` rows leaves of `memory` for a batch:
-/// all of it where one batch of the column's own values holds the
-/// sample, else less the draw and the later batches' sort.
-pub(super) fn batch_memory(
-    memory: u64,
-    full: usize,
-    one_batch: bool,
-) -> u64 {
-    if one_batch {
-        return memory;
+impl Budget {
+    /// A `cubelet.build_work_mem` of `kb`.
+    pub(super) const fn of_kb(kb: i32) -> Self {
+        Budget(kb as u64 * 1024)
     }
 
-    memory
-        .saturating_sub(spill_memory(memory))
-        .saturating_sub(full as u64 * DRAW_BYTES)
+    pub(super) const fn bytes(self) -> u64 {
+        self.0
+    }
+
+    /// Rows a batch of `dim` holds: at most [`BATCH_BYTES`] and a
+    /// quarter of the budget, at most [`ASSIGN_BATCH_ROWS`].
+    pub(super) fn batch_rows(
+        self,
+        dim: usize,
+    ) -> usize {
+        let bytes =
+            BATCH_BYTES.min(self.0 / 4) / Batch::row_bytes(dim);
+
+        usize::try_from(bytes)
+            .unwrap_or(usize::MAX)
+            .clamp(1, ASSIGN_BATCH_ROWS)
+    }
+
+    /// Whether a table of `table_bytes` is held: its rows, twice
+    /// the table's bytes for a `halfvec` (`half`: batches are
+    /// `f32`s), take at most half the budget.
+    pub(super) fn holds(
+        self,
+        table_bytes: u64,
+        half: bool,
+    ) -> bool {
+        table_bytes * (1 + u64::from(half)) <= self.0 / 2
+    }
+
+    /// The bytes the records' sort and the filter values' take:
+    /// what the budget leaves besides `held` bytes of rows, a batch
+    /// with its codes and the centroids, at least 1 MB; an eighth
+    /// for the values.
+    pub(super) fn sorts(
+        self,
+        held: u64,
+        batch_rows: usize,
+        dim: usize,
+        n_lists: usize,
+        code_bytes: usize,
+        has_filter: bool,
+    ) -> (u64, u64) {
+        let batch = batch_rows as u64
+            * (Batch::row_bytes(dim) + code_bytes as u64 + 16);
+        let centroids = (n_lists * dim * size_of::<f32>()) as u64;
+        let left = self
+            .0
+            .saturating_sub(held)
+            .saturating_sub(batch)
+            .saturating_sub(centroids)
+            .max(1 << 20);
+        let values = if has_filter {
+            left / 8
+        } else {
+            0
+        };
+
+        (left - values, values)
+    }
+
+    /// The most rows of the k-means sample the budget draws: those
+    /// whose draw takes a quarter of it, at least a batch.
+    pub(super) fn most_sample(self) -> usize {
+        usize::try_from(self.0 / 4 / DRAW_BYTES)
+            .unwrap_or(usize::MAX)
+            .max(MAX_BATCH_ROWS)
+    }
+
+    /// The memory of the sort that holds the k-means sample past
+    /// its first batch: an eighth of the budget, at most
+    /// [`BATCH_BYTES`].
+    pub(super) fn spill(self) -> u64 {
+        (self.0 / 8).min(BATCH_BYTES)
+    }
+
+    /// What a sample of `full` rows leaves of the budget for a
+    /// batch: all of it where one batch of the column's own values
+    /// holds the sample, else less the draw and the later batches'
+    /// sort.
+    pub(super) fn batch(
+        self,
+        full: usize,
+        one_batch: bool,
+    ) -> u64 {
+        if one_batch {
+            return self.0;
+        }
+
+        self.0
+            .saturating_sub(self.spill())
+            .saturating_sub(full as u64 * DRAW_BYTES)
+    }
 }
 
-/// The least memory whose batch ([`batch_memory`]) is `batch`
+/// The least memory whose batch ([`Budget::batch`]) is `batch`
 /// bytes, beside the draw of `full` rows where the sample is
 /// `in_batches`.
 pub(super) fn memory_for(
@@ -156,10 +171,10 @@ mod tests {
     /// a quarter.
     #[test]
     fn a_table_is_held_up_to_half_the_memory() {
-        assert!(holds(500, false, 1_000));
-        assert!(!holds(501, false, 1_000));
-        assert!(holds(250, true, 1_000));
-        assert!(!holds(251, true, 1_000));
+        assert!(Budget(1_000).holds(500, false));
+        assert!(!Budget(1_000).holds(501, false));
+        assert!(Budget(1_000).holds(250, true));
+        assert!(!Budget(1_000).holds(251, true));
     }
 
     /// A sample of one batch leaves a batch all the memory; a
@@ -168,16 +183,16 @@ mod tests {
     #[test]
     fn a_batch_leaves_room_for_the_later_batches() {
         let (mb, gb) = (1u64 << 20, 1u64 << 30);
-        assert_eq!(batch_memory(gb, 100_000, true), gb);
+        assert_eq!(Budget(gb).batch(100_000, true), gb);
         assert_eq!(
-            batch_memory(gb, 2_500_000, false),
+            Budget(gb).batch(2_500_000, false),
             gb - 64 * mb - 60_000_000
         );
         assert_eq!(
-            batch_memory(128 * mb, 250_000, false),
+            Budget(128 * mb).batch(250_000, false),
             112 * mb - 6_000_000
         );
-        assert_eq!(batch_memory(mb, 1_000_000, false), 0);
+        assert_eq!(Budget(mb).batch(1_000_000, false), 0);
     }
 
     /// The draw takes at most a quarter of the memory, so a batch
@@ -185,12 +200,12 @@ mod tests {
     #[test]
     fn the_draw_takes_a_quarter_of_the_memory() {
         let mb = 1u64 << 20;
-        assert_eq!(most_sample(64 * mb), 699_050);
-        assert_eq!(most_sample(256 * mb), 2_796_202);
-        assert_eq!(most_sample(mb), MAX_BATCH_ROWS);
+        assert_eq!(Budget(64 * mb).most_sample(), 699_050);
+        assert_eq!(Budget(256 * mb).most_sample(), 2_796_202);
+        assert_eq!(Budget(mb).most_sample(), MAX_BATCH_ROWS);
         for memory in [64 * mb, 256 * mb, 1 << 41] {
-            let left =
-                batch_memory(memory, most_sample(memory), false);
+            let left = Budget(memory)
+                .batch(Budget(memory).most_sample(), false);
             assert!(left >= memory / 8 * 5);
         }
     }
@@ -204,8 +219,8 @@ mod tests {
             [(10 * mb, 150_000), (800 * mb, 2_500_000)]
         {
             let need = memory_for(batch, full, true);
-            assert!(batch_memory(need, full, false) >= batch);
-            assert!(batch_memory(need - mb, full, false) < batch);
+            assert!(Budget(need).batch(full, false) >= batch);
+            assert!(Budget(need - mb).batch(full, false) < batch);
         }
     }
 
@@ -213,8 +228,9 @@ mod tests {
     /// setting takes.
     #[test]
     fn a_build_holds_the_settings_kilobytes() {
-        assert_eq!(build_memory(64 << 10), 64 << 20);
-        let most = build_memory(crate::gucs::MAX_BUILD_WORK_MEM);
+        assert_eq!(Budget::of_kb(64 << 10).bytes(), 64 << 20);
+        let most =
+            Budget::of_kb(crate::gucs::MAX_BUILD_WORK_MEM).bytes();
         assert_eq!(most, (1 << 41) - 1024);
     }
 
@@ -227,26 +243,19 @@ mod tests {
         let rest = 1_000 * (3_096 + 96 + 16) + 100 * 768 * 4;
         assert_eq!(Batch::row_bytes(768), 3_096);
         for held in [0, 20 * mb] {
-            let (records, values) =
-                sort_memory(64 * mb, held, 1_000, 768, 100, 96, true);
+            let (records, values) = Budget(64 * mb)
+                .sorts(held, 1_000, 768, 100, 96, true);
             assert_eq!(records + values + held + rest, 64 * mb);
             assert_eq!(values, (records + values) / 8);
             assert_eq!(
-                sort_memory(
-                    64 * mb,
-                    held,
-                    1_000,
-                    768,
-                    100,
-                    96,
-                    false
-                ),
+                Budget(64 * mb)
+                    .sorts(held, 1_000, 768, 100, 96, false),
                 (records + values, 0)
             );
         }
         // Nothing left: the floor.
         assert_eq!(
-            sort_memory(mb, mb, 1_000, 768, 100, 96, true),
+            Budget(mb).sorts(mb, 1_000, 768, 100, 96, true),
             (mb - mb / 8, mb / 8)
         );
     }
@@ -255,9 +264,15 @@ mod tests {
     /// memory, at least a row, at most 65,536 rows.
     #[test]
     fn a_batch_fits_its_share_of_the_memory() {
-        assert_eq!(batch_rows(768, 4 << 30), (64 << 20) / 3_096);
-        assert_eq!(batch_rows(768, 64 << 20), (16 << 20) / 3_096);
-        assert_eq!(batch_rows(2, 4 << 30), ASSIGN_BATCH_ROWS);
-        assert_eq!(batch_rows(1 << 24, 0), 1);
+        assert_eq!(
+            Budget(4 << 30).batch_rows(768),
+            (64 << 20) / 3_096
+        );
+        assert_eq!(
+            Budget(64 << 20).batch_rows(768),
+            (16 << 20) / 3_096
+        );
+        assert_eq!(Budget(4 << 30).batch_rows(2), ASSIGN_BATCH_ROWS);
+        assert_eq!(Budget(0).batch_rows(1 << 24), 1);
     }
 }

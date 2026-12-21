@@ -58,7 +58,8 @@
 //! worker schedules the index and rebuilds it, if the table's
 //! statistics say that makes lists (`maintain::FlatGrowth`), and
 //! the warning says to REINDEX one that stays flat. The insert
-//! that warns also asks the worker for that round, so it does not
+//! that warns hands the index's [`FlatRows`] to `am::aminsert`'s
+//! callback, which asks the worker for that round, so it does not
 //! wait for the worker's nap (`maintain::wake_for_outgrown`). A
 //! flat scan stays exact at any size; until the rebuild it costs
 //! latency, never recall.
@@ -94,18 +95,21 @@ fn nearest_list(
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
 /// filter value; the listless reset image never calls it, so there
-/// an insert never detoasts.
-/// `am::aminsert` has skipped NULL vectors.
+/// an insert never detoasts. `am::aminsert` has skipped NULL
+/// vectors. `outgrown` gets the index's [`FlatRows`] where this
+/// insert warns that it outgrew `small_n_threshold`.
 pub(crate) fn insert_row(
     idx: Index,
     decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
+    outgrown: impl FnOnce(FlatRows),
 ) {
     super::cpu_paths::report_rejected_paths();
     if meta.is_flat && meta.n_lists == 0 {
         // A listless flat insert is the counter bump alone.
-        warn_flat_growth(idx, meta, bump_inserted_count(idx));
+        let inserted = bump_inserted_count(idx);
+        warn_flat_growth(idx, meta, inserted, outgrown);
 
         // The heap scan sees the row without an index write.
         return;
@@ -171,7 +175,7 @@ pub(crate) fn insert_row(
     // After validation, before the append (module docs).
     let inserted = bump_inserted_count(idx);
     if meta.is_flat {
-        warn_flat_growth(idx, meta, inserted);
+        warn_flat_growth(idx, meta, inserted, outgrown);
     }
 
     append_to_chain(
@@ -222,13 +226,15 @@ fn bump_inserted_count(index: Index) -> u32 {
 }
 
 /// Warns that a flat index has outgrown `small_n_threshold`
-/// ([`should_warn_flat_growth`]), `inserted` rows since its build.
-/// The same insert asks the worker for the round that rebuilds it,
-/// where a round would (`maintain::wake_for_outgrown`).
+/// ([`should_warn_flat_growth`]), `inserted` rows since its build,
+/// and hands its rows to `outgrown`: the worker's round may rebuild
+/// it (`maintain::wake_for_outgrown`). Before the append, so an
+/// append that fails still asks: the counter bump is kept.
 fn warn_flat_growth(
     idx: Index,
     meta: &MetaPage,
     inserted: u32,
+    outgrown: impl FnOnce(FlatRows),
 ) {
     let effective_total =
         u64::from(meta.total_vectors) + u64::from(inserted);
@@ -250,14 +256,11 @@ fn warn_flat_growth(
             meta.small_n_threshold,
             effective_total,
         );
-        crate::maintain::wake_for_outgrown(
-            idx,
-            FlatRows {
-                built: meta.total_vectors,
-                inserted,
-                small_n_threshold: meta.small_n_threshold,
-            },
-        );
+        outgrown(FlatRows {
+            built: meta.total_vectors,
+            inserted,
+            small_n_threshold: meta.small_n_threshold,
+        });
     }
 }
 

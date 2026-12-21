@@ -1155,6 +1155,7 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
         || (rows[0].clone(), None),
         (block as u32, offset as u16),
         &meta,
+        |rows| panic!("a clustered index outgrew nothing: {rows:?}"),
     );
     drop(rel_open);
     assert_eq!(records(), before + 1, "the insert landed its record");

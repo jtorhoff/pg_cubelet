@@ -265,6 +265,9 @@ unsafe extern "C-unwind" fn aminsert(
             decode,
             pgrx::itemptr::item_pointer_get_both(*heap_tid),
             &meta,
+            // A flat index past its threshold: the worker's round
+            // may rebuild it.
+            |rows| crate::maintain::wake_for_outgrown(idx, rows),
         );
         // The insert may have run the f16 conversion's first check.
         crate::engine::cpu_paths::report_rejected_paths();

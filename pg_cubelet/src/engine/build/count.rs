@@ -15,7 +15,6 @@ use super::{
         never_hold, test_count_blocks, test_first_draw,
         test_hold_limit, test_no_hold_memory,
     },
-    memory::holds,
     phases::{Phases, SCAN_SAMPLE_ROWS},
     report::report_no_hold_memory,
 };
@@ -73,7 +72,7 @@ pub(super) fn count_rows(
     // SAFETY: as above.
     let blocks = unsafe { crate::pg::heap_blocks(ctx.heap) };
     let hold =
-        !never_hold() && holds(table_bytes, ctx.half, ctx.memory);
+        !never_hold() && ctx.memory.holds(table_bytes, ctx.half);
     let mut draw = test_count_blocks()
         .or(test_first_draw())
         .or(first_draw(hold, blocks));
@@ -84,7 +83,8 @@ pub(super) fn count_rows(
         let mut count = Count::default();
         // Rows of some blocks are no table to build from.
         let mut held = (hold && chosen.is_none()).then(|| {
-            let limit = test_hold_limit().unwrap_or(ctx.memory / 2);
+            let limit =
+                test_hold_limit().unwrap_or(ctx.memory.bytes() / 2);
             HeldRows::new(ctx.dim_n, ctx.batch_rows, limit)
         });
         // A held table is not read again.

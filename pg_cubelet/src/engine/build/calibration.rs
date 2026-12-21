@@ -154,9 +154,61 @@ pub(super) fn plan_calibration(
     }
 }
 
+/// Whether the build calibrates, decided once [`train`] has its
+/// sample: the one answer the pass, the write and the `calibrate`
+/// phase all read.
+///
+/// [`train`]: super::train::train
+pub(super) enum Calibration<'a> {
+    /// On the written lists, with these queries.
+    Run(Vec<calibrate::Query<'a>>),
+    /// Not calibrated, for the metapage's reason.
+    Skip(Fallback),
+}
+
+impl<'a> Calibration<'a> {
+    /// The queries the exact pass keeps distances for.
+    pub(super) fn queries(&self) -> &[calibrate::Query<'a>] {
+        match self {
+            Calibration::Run(queries) => queries,
+            Calibration::Skip(_) => &[],
+        }
+    }
+
+    /// Why the metapage says the index is not calibrated.
+    pub(super) fn fallback(&self) -> Fallback {
+        match self {
+            Calibration::Run(_) => Fallback::None,
+            Calibration::Skip(fallback) => *fallback,
+        }
+    }
+}
+
+/// Runs calibration if the plan calls for it, the index is still
+/// clustered and the sample kept [`calibrate::MIN_SAMPLES`]
+/// queries; else skips it, saying why where that needs saying
+/// ([`fallback`]).
+pub(super) fn decide_calibration<'a>(
+    ctx: &BuildCtx,
+    counted: &Counted,
+    plan: &'a Plan,
+    trained: &'a Trained,
+) -> Calibration<'a> {
+    let queries =
+        calibration_rows(plan.drawn.as_ref(), &trained.found);
+    if plan.calibrating
+        && !trained.is_flat
+        && queries.len() >= calibrate::MIN_SAMPLES
+    {
+        return Calibration::Run(queries);
+    }
+
+    Calibration::Skip(fallback(ctx, counted, trained, &queries))
+}
+
 /// The queries calibration runs: the drawn table's, else the rows
 /// the sampler kept (each leaves itself out).
-pub(super) fn calibration_rows<'a>(
+fn calibration_rows<'a>(
     drawn: Option<&'a Drawn>,
     found: &'a [(calibrate::Tid, Vec<f32>)],
 ) -> Vec<calibrate::Query<'a>> {
@@ -176,20 +228,17 @@ pub(super) fn calibration_rows<'a>(
     }
 }
 
-/// Says why a clustered index of enough rows goes uncalibrated, if
-/// it does.
-pub(super) fn pick_fallback(
+/// Why an index [`decide_calibration`] does not calibrate goes
+/// uncalibrated: none for a flat one or one of too few rows, else
+/// too few live rows, which it says.
+fn fallback(
     ctx: &BuildCtx,
     counted: &Counted,
     trained: &Trained,
-    calibrate_now: bool,
     queries: &[calibrate::Query],
 ) -> Fallback {
     let (rows, live) = (counted.rows, counted.live);
-    if trained.is_flat
-        || rows < calibrate::MIN_ROWS as u64
-        || calibrate_now
-    {
+    if trained.is_flat || rows < calibrate::MIN_ROWS as u64 {
         return Fallback::None;
     }
     // SAFETY: plain backend state.
