@@ -839,9 +839,9 @@ fn recall_over(
     recall / queries.len() as f64
 }
 
-/// Mean recall@10 of the index against a seqscan, with every
-/// `len / 20`-th row of `vectors`, the rows of `table`, as a
-/// query.
+/// Mean recall@10 of the index against a seqscan, for 20
+/// queries: every `len / 20`-th row of `vectors` (the rows of
+/// `table`).
 fn self_row_recall(
     table: &str,
     vectors: &[Vec<f32>],
