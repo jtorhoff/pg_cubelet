@@ -233,7 +233,7 @@ unsafe extern "C-unwind" fn validate_calibration_queries(
     if !text.trim().is_empty()
         && let Err(problem) = super::calibration_queries::parse(&text)
     {
-        problem.error();
+        problem.raise();
     }
 }
 
