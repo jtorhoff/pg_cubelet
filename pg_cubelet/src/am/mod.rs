@@ -124,6 +124,7 @@ unsafe extern "C-unwind" fn ambuild(
                 partial: !info.ii_Predicate.is_null(),
             },
         );
+        let copy_oid = (*index).rd_id;
         let opts =
             crate::engine::options::effective(Index::from_raw(index));
         let (heap_tuples, index_tuples) =
@@ -137,6 +138,9 @@ unsafe extern "C-unwind" fn ambuild(
                 checked.metric,
                 &opts,
                 checked.filter,
+                // The REINDEX trigger moves the copied index's
+                // schedule to this copy (`maintain::carry`).
+                || crate::maintain::note_concurrent_copy(copy_oid),
             );
         // The build may have run the f16 conversion's first check.
         crate::engine::cpu_paths::report_rejected_paths();
