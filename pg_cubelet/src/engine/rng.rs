@@ -8,11 +8,12 @@
 //! Flood 2014) instead of `rand`: ~15 lines, no dependencies to keep
 //! in step with pgrx's, and enough quality for random signs, a
 //! Fisher–Yates shuffle and Floyd's sampling (Bentley & Floyd, "A
-//! sample of brilliance", CACM 1987).
+//! sample of brilliance", CACM 1987). Bounded draws are Lemire's
+//! ("Fast Random Integer Generation in an Interval", ACM TOMACS
+//! 2019), unbiased; the rotation's shuffle keeps the biased ones it
+//! was built with ([`SplitMix64::shuffle_multiply_shift`]).
 
 #![forbid(unsafe_code)]
-
-use std::collections::BTreeSet;
 
 /// Domain-separation constants for [`SplitMix64::for_domain`].
 /// `SplitMix64::new` doesn't hash its seed, so two consumers seeded
@@ -84,40 +85,70 @@ impl SplitMix64 {
         }
     }
 
-    /// A uniform index in `0..bound` (`bound > 0`), via Lemire's
-    /// rejection-free bias reduction.
+    /// A uniform index in `0..bound` (`bound > 0`): Lemire's
+    /// multiply-shift, redrawn while the product's low half is
+    /// below `2^32 mod bound`, which leaves each index the same
+    /// number of draws. That is rare (at most `bound / 2^32` of
+    /// draws), and only then is the modulo taken.
     pub(crate) fn next_bounded(
         &mut self,
         bound: u32,
     ) -> u32 {
-        // 64-bit widening keeps the modulo bias low enough for our
-        // use (all `bound`s here are at most a few million —
-        // sample sizes/dimensions).
-        (((self.next_u64() >> 32) * bound as u64) >> 32) as u32
+        debug_assert!(bound > 0, "a bound of 0");
+        let mut m = self.product(bound);
+        if (m as u32) < bound {
+            let least = bound.wrapping_neg() % bound;
+            while (m as u32) < least {
+                m = self.product(bound);
+            }
+        }
+
+        (m >> 32) as u32
+    }
+
+    /// A draw's top 32 bits times `bound`: its top half is the
+    /// multiply-shift index in `0..bound`.
+    fn product(
+        &mut self,
+        bound: u32,
+    ) -> u64 {
+        (self.next_u64() >> 32) * u64::from(bound)
     }
 
     /// `count` distinct indices in `0..rows`, ascending, by Floyd's
-    /// algorithm: memory in `count`, not `rows`. Row numbers are
-    /// `u32`s, so `rows` is at most `u32::MAX`.
+    /// algorithm: memory in `count`, not `rows` (10 to 16 bytes an
+    /// index while drawn, the table's and the result's; 4 after).
+    /// Row numbers are `u32`s, so `rows` is at most `u32::MAX`.
     pub(crate) fn distinct(
         &mut self,
         rows: usize,
         count: usize,
     ) -> Vec<u32> {
-        debug_assert!(rows <= u32::MAX as usize, "{rows} rows");
+        assert!(rows <= u32::MAX as usize, "{rows} rows"); // internal
         let count = count.min(rows);
-        let mut chosen = BTreeSet::new();
+        let mut chosen = Chosen::new(count);
+        let mut out = Vec::with_capacity(count);
         for j in rows - count..rows {
             let t = self.next_bounded(j as u32 + 1);
-            if !chosen.insert(t) {
-                chosen.insert(j as u32);
-            }
+            let pick = if chosen.insert(t) {
+                t
+            } else {
+                // Every index chosen so far is below `j`.
+                let fresh = chosen.insert(j as u32);
+                debug_assert!(fresh, "{j} chosen twice");
+                j as u32
+            };
+            out.push(pick);
         }
+        out.sort_unstable();
 
-        chosen.into_iter().collect()
+        out
     }
 
-    /// Fisher–Yates shuffle of the *entire* slice.
+    /// Fisher–Yates shuffle of the *entire* slice: not for what is
+    /// stored or regenerated from a stored seed, as this shuffle's
+    /// draws changed once (to unbiased) and may again. The
+    /// rotation takes [`Self::shuffle_multiply_shift`].
     pub(crate) fn shuffle<T>(
         &mut self,
         slice: &mut [T],
@@ -125,6 +156,75 @@ impl SplitMix64 {
         for i in (1..slice.len()).rev() {
             let j = self.next_bounded(i as u32 + 1) as usize;
             slice.swap(i, j);
+        }
+    }
+
+    /// [`shuffle`](Self::shuffle) by the multiply-shift index
+    /// alone, never redrawn: an index's odds off by about
+    /// `len / 2^32`, for a `len` far below `2^32`. The
+    /// rotation's (on-disk format: an index's codes hold only
+    /// against the rotation its seed regenerates), so it stays.
+    pub(crate) fn shuffle_multiply_shift<T>(
+        &mut self,
+        slice: &mut [T],
+    ) {
+        for i in (1..slice.len()).rev() {
+            let j = (self.product(i as u32 + 1) >> 32) as usize;
+            slice.swap(i, j);
+        }
+    }
+}
+
+/// The indices [`SplitMix64::distinct`] has chosen: open
+/// addressing with linear probing (Knuth, TAOCP vol. 3, 6.4) at a
+/// load of at most 2/3, by Fibonacci hashing's top bits. An index
+/// is below `u32::MAX`, which marks a free slot.
+struct Chosen {
+    slots: Vec<u32>,
+    shift: u32,
+    /// Indices held, at most the `count` the table was made for:
+    /// past it, a probe could find no free slot.
+    held: usize,
+    count: usize,
+}
+
+impl Chosen {
+    const FREE: u32 = u32::MAX;
+
+    fn new(count: usize) -> Self {
+        let len = (count * 3).div_ceil(2).next_power_of_two().max(2);
+
+        Chosen {
+            slots: vec![Self::FREE; len],
+            shift: 64 - len.trailing_zeros(),
+            held: 0,
+            count,
+        }
+    }
+
+    /// Adds `index`; whether it was not there yet.
+    fn insert(
+        &mut self,
+        index: u32,
+    ) -> bool {
+        debug_assert!(index != Self::FREE);
+        let mask = self.slots.len() - 1;
+        let hash =
+            u64::from(index).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut at = (hash >> self.shift) as usize;
+
+        loop {
+            match self.slots[at] {
+                Self::FREE => {
+                    debug_assert!(self.held < self.count);
+                    self.held += 1;
+                    self.slots[at] = index;
+
+                    return true;
+                }
+                held if held == index => return false,
+                _ => at = (at + 1) & mask,
+            }
         }
     }
 }
@@ -185,6 +285,84 @@ mod tests {
         }
     }
 
+    /// At a bound of `3 * 2^30`, of every 4 draws multiply-shift
+    /// gives 2 to the index divisible by 3 and 1 to each of the
+    /// other two, so that index comes up half the time, not a
+    /// third.
+    #[test]
+    fn bounded_draws_are_unbiased_where_multiply_shift_is_not() {
+        let bound = 3u32 << 30;
+        let thirds = |draw: &mut dyn FnMut() -> u32| {
+            let n = 30_000;
+            let zero =
+                (0..n).filter(|_| draw().is_multiple_of(3)).count();
+
+            zero as f64 / n as f64
+        };
+        let mut rng = SplitMix64::new(11);
+        let fair = thirds(&mut || rng.next_bounded(bound));
+        assert!((fair - 1.0 / 3.0).abs() < 0.02, "{fair}");
+        let mut rng = SplitMix64::new(11);
+        let biased =
+            thirds(&mut || (rng.product(bound) >> 32) as u32);
+        assert!((biased - 0.5).abs() < 0.02, "{biased}");
+    }
+
+    /// The rotation's shuffle swaps by the multiply-shift index of
+    /// each draw, as it always has.
+    #[test]
+    fn the_rotations_shuffle_is_multiply_shift() {
+        let mut v: Vec<u32> = (0..300).collect();
+        SplitMix64::new(4).shuffle_multiply_shift(&mut v);
+        let mut rng = SplitMix64::new(4);
+        let mut w: Vec<u32> = (0..300).collect();
+        for i in (1..w.len()).rev() {
+            let x = rng.next_u64() >> 32;
+            w.swap(i, ((x * (i as u64 + 1)) >> 32) as usize);
+        }
+        assert_eq!(v, w);
+    }
+
+    /// The same set as Floyd's algorithm over a `BTreeSet`, the
+    /// same draws.
+    #[test]
+    fn distinct_is_floyds_sample() {
+        for (rows, count, seed) in
+            [(10, 10, 1), (1_000, 7, 2), (100_000, 30_000, 3)]
+        {
+            let mut rng = SplitMix64::new(seed);
+            let mut chosen = std::collections::BTreeSet::new();
+            for j in rows - count..rows {
+                let t = rng.next_bounded(j as u32 + 1);
+                if !chosen.insert(t) {
+                    chosen.insert(j as u32);
+                }
+            }
+            let floyd: Vec<u32> = chosen.into_iter().collect();
+            assert_eq!(
+                SplitMix64::new(seed).distinct(rows, count),
+                floyd
+            );
+        }
+    }
+
+    /// Each of 10 rows is in a sample of 3 three times in ten.
+    #[test]
+    fn distinct_is_uniform() {
+        let mut rng = SplitMix64::new(8);
+        let mut hits = [0u32; 10];
+        let draws = 30_000;
+        for _ in 0..draws {
+            for i in rng.distinct(10, 3) {
+                hits[i as usize] += 1;
+            }
+        }
+        for h in hits {
+            let share = f64::from(h) / f64::from(draws);
+            assert!((share - 0.3).abs() < 0.015, "{hits:?}");
+        }
+    }
+
     #[test]
     fn shuffle_is_a_permutation() {
         let mut rng = SplitMix64::new(99);
@@ -193,6 +371,15 @@ mod tests {
         let mut sorted = v.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..256).collect::<Vec<_>>());
+    }
+
+    /// Past `u32::MAX` rows, `j as u32 + 1` would overflow:
+    /// refused in release too.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "rows")]
+    fn distinct_refuses_more_rows_than_a_u32_holds() {
+        SplitMix64::new(1).distinct(u32::MAX as usize + 1, 0);
     }
 
     #[test]

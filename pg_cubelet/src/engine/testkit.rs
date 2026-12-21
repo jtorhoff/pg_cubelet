@@ -159,7 +159,7 @@ pub(crate) fn oracle_rotation(
     for _ in 0..4 {
         signs.push((0..dp).map(|_| rng.next_sign() as f64).collect());
         let mut perm: Vec<usize> = (0..dp).collect();
-        rng.shuffle(&mut perm);
+        rng.shuffle_multiply_shift(&mut perm);
         perms.push(perm);
     }
 

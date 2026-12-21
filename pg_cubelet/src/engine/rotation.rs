@@ -21,7 +21,7 @@
 //! ```text
 //! D = max(256, ceil(d / 64) * 64)   rng = SplitMix64::for_domain(seed, rng::domain::ROTATION)
 //! per round r in 0..4: signs[r][i] = rng.next_sign() for i in 0..D, then perm[r] = identity(D)
-//!                      shuffled by rng.shuffle
+//!                      shuffled by rng.shuffle_multiply_shift
 //! apply(v) = P^T v: x = v zero-padded to D; per round: x[i] *= signs[r][i]; every 64-block :=
 //!                   H_64 * block / 8 (Sylvester order, H[i][j] = (-1)^popcount(i & j));
 //!                   y[perm[r][i]] = x[i]; x = y
@@ -104,7 +104,7 @@ impl Rotation {
                 .map(|_| rng.next_sign() * BLOCK_SCALE)
                 .collect();
             let mut perm: Vec<u32> = (0..dp as u32).collect();
-            rng.shuffle(&mut perm);
+            rng.shuffle_multiply_shift(&mut perm);
             for (p, (sign, target)) in
                 natural.into_iter().zip(perm).enumerate()
             {
@@ -565,7 +565,11 @@ mod tests {
     /// the construction in this module's docs): integer inputs,
     /// so every value is a dyadic rational. On-disk format: change
     /// them only with a format bump.
-    const PINNED: [Pinned; 2] = [
+    ///
+    /// `PINNED[2]`'s seed is one whose rotation the unbiased
+    /// `shuffle` would change
+    /// (`the_third_pinned_seed_tells_the_shuffles_apart`).
+    const PINNED: [Pinned; 3] = [
         Pinned {
             seed: 0xC0DE_0064,
             d: 64,
@@ -595,6 +599,21 @@ mod tests {
             ],
             last: [0.584_716_8, 2.771_240_2],
             l1: 3_033.205_078,
+        },
+        Pinned {
+            seed: 0x5F4C,
+            d: 64,
+            input: (7, 3, 11),
+            first: [
+                0.093_75,
+                -2.536_132_812_5,
+                0.102_539_062_5,
+                2.082_031_25,
+                -1.537_597_656_25,
+                2.785_156_25,
+            ],
+            last: [-0.453_613_281_25, 0.688_964_843_75],
+            l1: 324.898_437_5,
         },
     ];
 
@@ -627,6 +646,45 @@ mod tests {
                 p.l1
             );
         }
+    }
+
+    /// Each round's permutation of the rotation's stream, by the
+    /// unbiased `shuffle` (`fair`) or the rotation's own.
+    fn permutations(
+        seed: u64,
+        dp: usize,
+        fair: bool,
+    ) -> Vec<Vec<usize>> {
+        let mut rng = SplitMix64::for_domain(seed, domain::ROTATION);
+
+        (0..ROUNDS)
+            .map(|_| {
+                for _ in 0..dp {
+                    rng.next_sign();
+                }
+                let mut perm: Vec<usize> = (0..dp).collect();
+                if fair {
+                    rng.shuffle(&mut perm);
+                } else {
+                    rng.shuffle_multiply_shift(&mut perm);
+                }
+
+                perm
+            })
+            .collect()
+    }
+
+    /// A rejection is rare at these bounds (one seed in about
+    /// 70,000 at D = 256): the third pinned seed has one, so the
+    /// pins fail if the rotation took the unbiased shuffle.
+    #[test]
+    fn the_third_pinned_seed_tells_the_shuffles_apart() {
+        let p = &PINNED[2];
+        let dp = padded_dim(p.d);
+        assert_ne!(
+            permutations(p.seed, dp, true),
+            permutations(p.seed, dp, false)
+        );
     }
 
     #[test]
@@ -675,7 +733,7 @@ mod hot_path_tests {
                 .map(|_| rng.next_sign() * BLOCK_SCALE)
                 .collect();
             let mut perm: Vec<usize> = (0..dp).collect();
-            rng.shuffle(&mut perm);
+            rng.shuffle_multiply_shift(&mut perm);
             for (value, sign) in x.iter_mut().zip(&signs) {
                 *value *= sign;
             }
