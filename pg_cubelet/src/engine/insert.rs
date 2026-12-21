@@ -21,8 +21,8 @@
 //! the list's tail first, and an insert that finds it sealed goes to
 //! the nearest list not sealed, as above. A tail whose chain id is
 //! not the directory's, or a moved metapage generation, means a
-//! split published since this backend read the directory: it is
-//! read again and the row placed anew.
+//! split published (or its copy cleanup ran) since this backend read
+//! the directory: it is read again and the row placed anew.
 //!
 //! ## Concurrency
 //! The chain walk locks one page at a time, exclusively, and re-reads
@@ -455,8 +455,8 @@ pub(crate) fn append_to_chain(
             }
             appended.push(record);
             let mut body = appended.finish(next_block, chain_id);
-            // The page's flags stay: a head's touched mark.
-            pages::set_flags_in_place(&mut body, list_page.flags());
+            // A head's flags and `tried` stay.
+            pages::keep_header(&mut body, &list_page);
             write_whole(index, &mut tail, &body);
 
             return Ok(());

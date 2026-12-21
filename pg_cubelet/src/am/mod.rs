@@ -381,7 +381,7 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
 
 /// The log line of a cleanup that did something: INFO under `VACUUM
 /// (VERBOSE)`, else LOG, so the server log shows autovacuum's.
-fn report_maintenance(
+pub(crate) fn report_maintenance(
     index: Index,
     done: &crate::engine::split::Outcome,
     stopped: Option<&crate::guard::Caught>,
@@ -397,53 +397,55 @@ fn report_maintenance(
             Some(entry) => format!("the split of list {entry}"),
             None => "list maintenance".to_string(),
         };
-        let next = if caught.transient {
-            "the next VACUUM tries again".to_string()
-        } else {
-            format!(
-                "it fails the same way until the cause is gone; \
-                 SELECT * FROM cubelet.doctor(), or {}",
-                index.reindex_hint()
-            )
-        };
         let mut warning = errors::Notice::new(format!(
             "pg_cubelet: index \"{}\": {what} stopped: {}",
             index.name(),
             caught.message
         ))
         .detail(format!(
-            "SQLSTATE {}; the VACUUM went on; {next}",
-            crate::guard::sqlstate(caught.code)
+            "SQLSTATE {}; the VACUUM went on; {}",
+            crate::guard::sqlstate(caught.code),
+            next_step(index, entry.is_some(), caught)
         ));
         if let Some(hint) = &caught.hint {
             warning = warning.hint(hint.clone());
         }
         warning.warning();
     }
-    if done.is_empty() {
+    if done.is_empty() && stopped.is_none() {
         return;
     }
+    let u = &done.unsplit;
     let line = format!(
-        "pg_cubelet: index \"{}\": {} lists split, {} rows moved, \
-         {} dead rows dropped, {} second copies dropped, {} pages \
-         freed; left unsplit: {} with too few rows, {} whose rows \
-         2-means cannot part, {} with a half left empty, {} below {} \
-         lists, {} at the list ceiling, {} by an error{}",
+        "pg_cubelet: index \"{}\": {} lists split ({} without \
+         the neighbours' rows, past maintenance_work_mem), {} rows \
+         moved, {} dead rows dropped, {} second copies dropped, {} \
+         pages freed; left unsplit: {} with too few rows, {} whose \
+         rows 2-means cannot part, {} with a half left empty, {} not \
+         grown since a split came to nothing, {} below {} lists, {} \
+         at the list ceiling, {} by an error{}{}",
         index.name(),
         done.splits,
+        done.no_reassign,
         done.moved,
         done.dead,
         done.deduped,
         done.freed,
-        done.too_few,
-        done.unparted,
-        done.empty_half,
-        done.few_lists,
+        u.too_few,
+        u.unparted,
+        u.empty_half,
+        u.waiting,
+        u.few_lists,
         crate::engine::split::MIN_LISTS,
-        done.full,
+        u.full,
         done.failed.len(),
         if done.repaired {
-            "; an unfinished split stamped for repair"
+            "; an unfinished split stamped for its cleanup"
+        } else {
+            ""
+        },
+        if stopped.is_some() {
+            "; the maintenance stopped early"
         } else {
             ""
         }
@@ -453,6 +455,33 @@ fn report_maintenance(
     } else {
         log!("{line}");
     }
+}
+
+/// What the WARNING of a failed split (`list`), or of maintenance
+/// that stopped, says comes next. A failed list waits to grow
+/// whatever the error (`engine::split`); an error of its own HINT
+/// names its fix, and a dead row's stored value that VACUUM of the
+/// TOAST table removed first (XX001) needs none.
+fn next_step(
+    index: Index,
+    list: bool,
+    caught: &crate::guard::Caught,
+) -> String {
+    let again = if list {
+        "the list is tried again once it has grown a quarter"
+    } else {
+        "the next VACUUM tries again"
+    };
+    let passes = caught.transient
+        || crate::guard::sqlstate(caught.code) == "XX001";
+    if passes || caught.hint.is_some() {
+        return again.to_string();
+    }
+
+    format!(
+        "{again}; SELECT * FROM cubelet.doctor(), or {}",
+        index.reindex_hint()
+    )
 }
 
 /// TEST-ONLY: `amvacuumcleanup`'s body on index `oid`, in the

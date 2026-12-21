@@ -120,7 +120,9 @@ fn read_directory(
     let rotation = cached_rotation(index, meta);
     // A cleanup moves the generation too: the check after the walk
     // covers this read.
-    let sweeps = metapage::read_sweeps_fresh(index).unwrap_or(0);
+    // No metapage of this build any more: the caller's next read of
+    // it raises.
+    let sweeps = metapage::read_sweeps_fresh(index)?;
 
     let walked = Walker::new(index).dir_pages_of(meta, |dir_page| {
         for i in 0..dir_page.n_entries {
@@ -154,10 +156,16 @@ pub(crate) fn check_sweeps(
     index: Index,
     directory: &Directory,
 ) {
-    if !crate::pg::recovery_in_progress()
-        || metapage::read_sweeps_fresh(index)
-            == Some(directory.sweeps())
-    {
+    if !crate::pg::recovery_in_progress() {
+        return;
+    }
+    let Some(sweeps) = metapage::read_sweeps_fresh(index) else {
+        // Not a page of this build: raises, as no retry helps.
+        metapage::read(index);
+
+        return;
+    };
+    if sweeps == directory.sweeps() {
         return;
     }
 

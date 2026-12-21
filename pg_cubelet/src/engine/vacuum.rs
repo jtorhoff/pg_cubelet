@@ -157,7 +157,7 @@ fn sweep_page(
     }
     // A sealed chain stays sealed (`engine::split`).
     let mut body = compacted.finish(next_block, list_page.chain_id);
-    pages::set_flags_in_place(&mut body, list_page.flags());
+    pages::keep_header(&mut body, &list_page);
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(&body)
     });

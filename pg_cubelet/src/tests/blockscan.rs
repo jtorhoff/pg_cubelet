@@ -1321,7 +1321,7 @@ fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_i
     assert_sql_error(
         &error,
         "XX002",
-        &["pd_lower 40 ends before its arrays"],
+        &["pd_lower 44 ends before its arrays"],
     );
     assert_sql_hint(&error, "REINDEX INDEX");
 }

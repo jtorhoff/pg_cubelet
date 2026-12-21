@@ -11,12 +11,13 @@ pg_pinecone's history.
   split takes no rows, which go to the next-nearest list. A scan finds every row whatever directory it
   read: a copied row stays in its old list until no snapshot can need it, and a scan returns a row two
   lists hold once. The split list's old pages and the old copies go at the first VACUUM past every
-  snapshot; a standby query that reads a page a replayed split reused is cancelled (40001), unless
-  `hot_standby_feedback` is on, and so is one that read lists whose old copies a replayed VACUUM dropped.
-  The default probe count scales with the square root of the list count. An error in one list's split is a
-  WARNING naming its SQLSTATE; the other lists split, the VACUUM goes on, and the next one retries. Each VACUUM
-  that splits or frees logs a line (INFO under `VERBOSE`, else LOG). Memory stays within
-  `maintenance_work_mem`. In simulation on SIFT1M and wiki_dpr, at up to 4x growth and with topics the
+  snapshot. Unless `hot_standby_feedback` is on, a standby query is cancelled (40001) if it reads a page a
+  replayed split reused, or a list whose old copies a replayed VACUUM dropped. The default probe count
+  scales with the square root of the list count. An error in one list's split is a WARNING naming its
+  SQLSTATE; the other lists split and the VACUUM goes on. A list whose split came to nothing is tried again
+  once it has grown a quarter. A VACUUM that changed an index's lists, or left one past the bound unsplit,
+  logs a line (INFO under `VERBOSE`, else LOG). A split works within about `maintenance_work_mem`; a list
+  of more rows than that tracks is split without its neighbours' rows, which the line counts. In simulation on SIFT1M and wiki_dpr, at up to 4x growth and with topics the
   build never saw, the scan cost at recall@10 0.95 stayed within -4..+6% of a fresh build (+19..+50%
   without splits). The metapage (tag 5) and list pages (layout 4) changed: indexes built by a development
   build need a REINDEX.

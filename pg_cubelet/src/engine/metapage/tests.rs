@@ -765,3 +765,42 @@ fn the_probe_count_scales_with_the_root_of_the_list_growth() {
     assert_eq!(scaled_nprobe(100, 100, 101), 101);
     assert_eq!(scaled_nprobe(100, 100, 102), 101);
 }
+
+/// A publish's new chains, every chain after a crash, or only the
+/// touched lists: which chain ids the copy cleanup reads.
+#[test]
+fn the_copies_cover_the_new_chains_or_every_one() {
+    assert!(Copies::All.covers(1) && Copies::All.covers(u32::MAX));
+    assert!(!Copies::From(5).covers(4));
+    assert!(Copies::From(5).covers(5) && Copies::From(5).covers(6));
+}
+
+/// A publish keeps the smallest first chain since the last cleanup;
+/// a repair widens to every list; a stopped split leaves a touched
+/// scope alone; clearing ends it all.
+#[test]
+fn the_waiting_copies_widen_and_never_narrow() {
+    let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));
+    let waiting = |raw: &MetaPageRaw| split_state_of(raw).waiting;
+    assert_eq!(waiting(&raw), None);
+    let mut fields = SplitFields(&mut raw);
+    fields.stopped(77);
+    let w = waiting(&raw).unwrap();
+    assert_eq!(
+        (w.stamp.get(), w.copies),
+        (77, Copies::From(u32::MAX))
+    );
+    raw.next_chain_id = 30;
+    raw.n_lists = 10;
+    SplitFields(&mut raw).publish(10, 20, 90).unwrap();
+    raw.n_lists = 11;
+    SplitFields(&mut raw).publish(11, 25, 95).unwrap();
+    let w = waiting(&raw).unwrap();
+    assert_eq!((w.stamp.get(), w.copies), (95, Copies::From(20)));
+    SplitFields(&mut raw).stopped(99);
+    assert_eq!(waiting(&raw).unwrap().copies, Copies::From(20));
+    SplitFields(&mut raw).repair(100);
+    assert_eq!(waiting(&raw).unwrap().copies, Copies::All);
+    SplitFields(&mut raw).clear_recycle();
+    assert_eq!(waiting(&raw), None);
+}

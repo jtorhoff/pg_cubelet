@@ -56,6 +56,11 @@ pub(crate) fn maintenance_work_mem_bytes() -> usize {
 
 /// Whether this server is a standby replaying WAL.
 pub(crate) fn recovery_in_progress() -> bool {
+    #[cfg(feature = "pg_test")]
+    if TEST_STANDBY.get() {
+        return true;
+    }
+
     // SAFETY: plain backend state.
     unsafe { pg_sys::RecoveryInProgress() }
 }
@@ -665,4 +670,11 @@ pub(crate) fn parse_ident(text: &str) -> Vec<Vec<u8>> {
     };
 
     names.iter().flatten().map(<[u8]>::to_vec).collect()
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: [`recovery_in_progress`] answers as on a standby.
+    pub(crate) static TEST_STANDBY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }

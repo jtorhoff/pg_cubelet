@@ -257,6 +257,25 @@ pub(crate) fn set_flags_in_place(
         .copy_from_slice(&flags.0.to_le_bytes());
 }
 
+/// Sets a head's `tried` (`pages` module docs) in place.
+pub(crate) fn set_tried_in_place(
+    buf: &mut [u8],
+    rows: u32,
+) {
+    buf[TRIED_OFFSET..TRIED_OFFSET + 4]
+        .copy_from_slice(&rows.to_le_bytes());
+}
+
+/// `body`, a rewrite of `old`, with `old`'s flags and `tried`: the
+/// header words [`ListBody::finish`] writes zero.
+pub(crate) fn keep_header(
+    body: &mut [u8],
+    old: &ListPage<'_>,
+) {
+    set_flags_in_place(body, old.flags);
+    set_tried_in_place(body, old.tried);
+}
+
 /// The chain id in the header of the list page whose contents are
 /// `buf`, read before the page is parsed: a reader checks it first,
 /// so a reused page of another kind is not parsed as its list's.
@@ -321,6 +340,8 @@ pub(crate) struct ListPage<'a> {
     /// The chain the page was written for (module docs).
     pub(crate) chain_id: u32,
     flags: PageFlags,
+    /// On a head: the rows when a split last came to nothing.
+    pub(crate) tried: u32,
     geo: Geometry,
     codes: &'a [u8],
     rnorm: &'a [u8],
@@ -377,6 +398,7 @@ impl<'a> ListPage<'a> {
         let n = read_u32(buf, 4) as usize;
         let chain_id = read_u32(buf, CHAIN_ID_OFFSET);
         let flags = PageFlags(read_u32(buf, FLAGS_OFFSET));
+        let tried = read_u32(buf, TRIED_OFFSET);
         if n > geo.capacity {
             return Err(format!(
                 "n_in_page {n} exceeds this page's capacity {}",
@@ -389,6 +411,7 @@ impl<'a> ListPage<'a> {
                 n,
                 chain_id,
                 flags,
+                tried,
                 geo,
                 codes: &[],
                 rnorm: &[],
@@ -418,6 +441,7 @@ impl<'a> ListPage<'a> {
             n,
             chain_id,
             flags,
+            tried,
             geo,
             codes: region(
                 buf,

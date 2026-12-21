@@ -4,7 +4,8 @@
 //! or the abort. [`Records`] sorts index records by (list, TID) for
 //! the page writer; [`Values`] sorts a filtered index's values;
 //! [`SampleRows`] sorts the k-means sample past its first batch by
-//! place, for the batches after.
+//! place, for the batches after; [`Bytes`] sorts fixed-length
+//! records, a split's copy cleanup's.
 
 use std::{borrow::Cow, panic::AssertUnwindSafe, thread};
 
@@ -445,6 +446,82 @@ impl SampleRows {
         batch.read_row(at, row);
 
         true
+    }
+}
+
+/// Records of `len` bytes sorted by their bytes (bytea's order): a
+/// key big-endian first sorts by it. For a split's copy cleanup
+/// (`engine::split`), whose records outgrow `maintenance_work_mem`.
+pub(crate) struct Bytes {
+    sort: Sort,
+    /// One datum; `u32`s for the varlena header's alignment.
+    buf: Vec<u32>,
+    /// The record's bytes, header excluded.
+    len: usize,
+}
+
+impl Bytes {
+    pub(crate) fn new(
+        len: usize,
+        memory: u64,
+    ) -> Bytes {
+        Bytes {
+            sort: Sort::new(
+                pg_sys::BYTEAOID,
+                pg_sys::ByteaLessOperator,
+                memory,
+            ),
+            buf: vec![0; (HEADER + len).div_ceil(4)],
+            len,
+        }
+    }
+
+    /// Puts `record`, `len` bytes, in.
+    pub(crate) fn put(
+        &mut self,
+        record: &[u8],
+    ) {
+        assert_eq!(
+            record.len(),
+            self.len,
+            "pg_cubelet: record length"
+        );
+        let n = self.buf.len() * size_of::<u32>();
+        // SAFETY: `u32`s seen as their own bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.buf.as_mut_ptr().cast::<u8>(),
+                n,
+            )
+        };
+        bytes[HEADER..HEADER + self.len].copy_from_slice(record);
+        let ptr = self.buf.as_mut_ptr().cast::<pg_sys::varlena>();
+        // SAFETY: `buf` holds the header and `len` bytes, 4-aligned:
+        // a varlena of a 4-byte header and its data.
+        unsafe {
+            pg_sys::SET_VARSIZE!(ptr, (HEADER + self.len) as i32);
+        }
+        let datum = pg_sys::Datum::from(ptr);
+        guarded(|| self.sort.put(datum));
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.sort.finish();
+    }
+
+    /// The next record, in byte order; it borrows the sort's memory
+    /// until the next call.
+    pub(crate) fn next(&mut self) -> Option<&[u8]> {
+        let datum = self.sort.next()?;
+        // SAFETY: a datum `put` made: a 4-byte header, then `len`
+        // bytes, alive until the next call, which `&mut self`
+        // orders after this borrow.
+        Some(unsafe {
+            std::slice::from_raw_parts(
+                datum.cast_mut_ptr::<u8>().add(HEADER),
+                self.len,
+            )
+        })
     }
 }
 

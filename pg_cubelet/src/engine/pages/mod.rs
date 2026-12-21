@@ -12,8 +12,9 @@
 //!
 //! **List page** (one list's records, chained): `ListPageHeader`
 //! (`next_block: u32`, `n_in_page: u32`, `chain_id: u32`, `flags:
-//! u32`), padding up to [`CODES_OFFSET`], then arrays of `cap` (the
-//! page's capacity) elements, the first `n_in_page` live:
+//! u32`, `tried: u32`), padding up to [`CODES_OFFSET`], then arrays
+//! of `cap` (the page's capacity) elements, the first `n_in_page`
+//! live:
 //! ```text
 //! codes   blocks(cap) * lanes * D/8 bytes   RaBitQ codes in blocks of `lanes` records (below)
 //! rnorm   cap * f32                         |x - c|, the residual norm
@@ -38,8 +39,12 @@
 //! reuses their pages, so a reader holding an older directory checks
 //! it to tell its list's page from a reused one; [`NO_CHAIN`], 0, is
 //! no chain's. `flags` ([`PageFlags`]) holds `SEALED` (a split froze
-//! the chain: inserts go elsewhere) and `FREE` (a reusable page, in
-//! the free space map).
+//! the chain: inserts go elsewhere), `FREE` (a reusable page, in the
+//! free space map) and, on a head, `TOUCHED` (a split copied rows
+//! from or to the chain: the copy cleanup reads it). A head's
+//! `tried` is the rows of the list when a split of it last came to
+//! nothing; a whole-page rewrite keeps the flags and `tried`
+//! ([`keep_header`]).
 //!
 //! The filter value sits beside the code, not in a sidecar, so mode H
 //! can skip records before scoring and mode L can collect TIDs
@@ -64,17 +69,22 @@ pub(crate) use dir::{
 };
 pub(crate) use list::{
     BlockScalars, ListBody, ListPage, ListRecord, append_in_place,
-    chain_id_of, free_page_body, is_free, set_flags_in_place,
+    PageFlags, chain_id_of, free_page_body, is_free, keep_header,
+    set_flags_in_place, set_tried_in_place,
 };
 
 // next_block: u32, n_entries: u32
 pub(crate) const DIR_HEADER_SIZE: usize = 8;
-// next_block: u32, n_in_page: u32, chain_id: u32, flags: u32
-pub(crate) const LIST_HEADER_SIZE: usize = 16;
+// next_block: u32, n_in_page: u32, chain_id: u32, flags: u32,
+// tried: u32
+pub(crate) const LIST_HEADER_SIZE: usize = 20;
 /// Where a list page's chain id sits in its header.
 pub(crate) const CHAIN_ID_OFFSET: usize = 8;
 /// Where a list page's flags sit in its header.
 pub(crate) const FLAGS_OFFSET: usize = 12;
+/// Where a chain's head keeps the rows its list had when a split of
+/// it last came to nothing (`engine::split`), 0 for none.
+pub(crate) const TRIED_OFFSET: usize = 16;
 /// The chain id of no chain: a free page's. A build numbers its
 /// chains from 1.
 pub(crate) const NO_CHAIN: u32 = 0;
