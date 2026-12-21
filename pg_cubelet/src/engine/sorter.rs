@@ -324,8 +324,8 @@ impl Records {
 /// (`kmeans::draw_sample`), not a stretch of it.
 pub(crate) struct SampleRows {
     sort: Sort,
-    /// How each row is held, of no rows: every row put and batch
-    /// read is held so, about its center if any.
+    /// A sample of no rows, held as the rows are and about their
+    /// center: every row put and batch read is like it.
     form: Sample,
     /// One datum; `u32`s for the varlena header's alignment.
     buf: Vec<u32>,

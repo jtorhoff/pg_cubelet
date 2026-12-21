@@ -192,7 +192,8 @@ fn sample_and_train(
 /// by place as the sampler offers them, then read back a batch at a
 /// time in the first batch's place.
 struct LaterBatches {
-    /// From the first row put, held as it is.
+    /// Made from the first row put: rows are held as it is, about
+    /// its center.
     rows: Option<SampleRows>,
     memory: u64,
 }

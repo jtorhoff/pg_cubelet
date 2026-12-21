@@ -674,7 +674,7 @@ mod tests {
     #[test]
     fn a_reservoir_refuses_a_row_of_another_length() {
         for (before, len) in [(0, 3), (0, 1), (CENTER_ROWS, 3)] {
-            let refused = std::panic::catch_unwind(|| {
+            let caught = std::panic::catch_unwind(|| {
                 let mut r = Reservoir::new(1, 2);
                 for _ in 0..before {
                     r.offer(|| vec![0.0; 2]);
@@ -684,9 +684,33 @@ mod tests {
                 for _ in 0..100 * CENTER_ROWS {
                     r.offer(|| vec![0.0; len]);
                 }
-            });
-            assert!(refused.is_err(), "{before} rows, then {len}");
+            })
+            .expect_err("a row of another length");
+            let said = caught
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                said.contains("a row's length"),
+                "{before} rows, then {len}: {said}"
+            );
         }
+    }
+
+    /// The rows seed 7 keeps of 1,024, slot by slot, as the
+    /// reservoir kept them before `offer` took its present shape
+    /// (93733e3): a draw moved or bounded otherwise keeps others.
+    #[test]
+    fn a_reservoir_keeps_the_rows_its_seed_kept() {
+        let mut r = Reservoir::new(7, 1);
+        (0..1_024).for_each(|i| r.offer(|| vec![i as f32]));
+        let kept: Vec<u64> =
+            r.rows.iter().map(|row| row[0] as u64).collect();
+        assert_eq!(kept[..6], [580, 636, 425, 976, 885, 782]);
+        let hash = kept
+            .iter()
+            .fold(0u64, |h, &i| h.wrapping_mul(31).wrapping_add(i));
+        assert_eq!(hash, 9_465_189_974_908_235_020);
     }
 
     /// Past [`CENTER_ROWS`], each row is as likely to be kept (each

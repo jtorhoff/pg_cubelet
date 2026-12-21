@@ -295,11 +295,11 @@ fn a_count_drawn_again_keeps_the_center_of_its_last_draw() {
 }
 
 /// The center is of live rows only. A fifth of the rows, of
-/// components near 100,000, are deleted in this transaction: in
-/// the center they would move it to about 20,000, E3M4 would round
-/// the live rows (100, give or take 1) onto a few points, and
-/// k-means would leave copies of a centroid. Streamed and held,
-/// the same pages.
+/// components near 100,000, are deleted in this transaction:
+/// counted in the center, they would put it near 20,000, E3M4
+/// would round the live rows (100, give or take 1) onto a few
+/// points, and k-means would leave copies of a centroid. Streamed
+/// and held, the same pages.
 #[pg_test]
 fn the_center_is_of_live_rows_only() {
     install_am_opclasses();
@@ -3030,10 +3030,10 @@ fn sample_rows_are_read_back_by_place() {
     }
 }
 
-/// Sample rows are put and read back about the center of the
-/// sample they were made from, the one `Arc`: a row or a batch
-/// about another, of equal values or not, panics; rows of no
-/// center pass.
+/// Sample rows are put and read back held as the sample they were
+/// made from, about its center, the one `Arc`: a row or a batch
+/// about another, of equal values or not, or of another form,
+/// panics; rows of no center pass.
 #[pg_test]
 fn sample_rows_refuse_a_row_about_another_center() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -3045,6 +3045,7 @@ fn sample_rows_refuse_a_row_about_another_center() {
     let refused = |f: &mut dyn FnMut()| -> String {
         let caught = catch_unwind(AssertUnwindSafe(f))
             .expect_err("a sample about another center");
+
         caught
             .downcast_ref::<String>()
             .cloned()
@@ -3070,7 +3071,20 @@ fn sample_rows_refuse_a_row_about_another_center() {
         rows.next_into(&mut b.like(1), 0);
     });
     assert!(said.contains("a spilled row's center"), "{said}");
+    // Of another form: FP16s against `f32`s, put or read.
     let f32s = Sample::zeroed(Held::FP32, 8, 1);
+    let f16s = Sample::zeroed(Held::FP16, 8, 1);
+    let said = refused(&mut || {
+        SampleRows::new(&f32s, 64 << 10).put(0, &f16s);
+    });
+    assert!(said.contains("a spilled row's form"), "{said}");
+    let said = refused(&mut || {
+        let mut rows = SampleRows::new(&f32s, 64 << 10);
+        rows.put(0, &f32s);
+        rows.finish();
+        rows.next_into(&mut f16s.like(1), 0);
+    });
+    assert!(said.contains("a spilled row's form"), "{said}");
     let mut rows = SampleRows::new(&f32s, 64 << 10);
     rows.put(0, &Sample::zeroed(Held::FP32, 8, 1));
     rows.finish();

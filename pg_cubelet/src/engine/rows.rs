@@ -268,7 +268,8 @@ impl Sample {
 
     /// Whether `other`'s rows are about the same center as this
     /// sample's, the one `Arc` (a row's E3M4 bytes mean a row only
-    /// beside its center); samples of no center are.
+    /// beside its center); samples of no center are, with each
+    /// other only, whatever else holds them apart.
     pub(crate) fn same_center(
         &self,
         other: &Sample,
@@ -278,9 +279,18 @@ impl Sample {
                 Values::FP8E3M4 { center: a, .. },
                 Values::FP8E3M4 { center: b, .. },
             ) => Arc::ptr_eq(a, b),
-            (Values::FP8E3M4 { .. }, _)
-            | (_, Values::FP8E3M4 { .. }) => false,
-            _ => true,
+            (
+                Values::FP8E3M4 { .. },
+                Values::FP32(_) | Values::FP16(_),
+            )
+            | (
+                Values::FP32(_) | Values::FP16(_),
+                Values::FP8E3M4 { .. },
+            ) => false,
+            (
+                Values::FP32(_) | Values::FP16(_),
+                Values::FP32(_) | Values::FP16(_),
+            ) => true,
         }
     }
 
@@ -682,6 +692,25 @@ mod tests {
         );
     }
 
+    /// Samples are about the same center only of the one `Arc`, or
+    /// of none: E3M4 against its own values is not, either way.
+    #[test]
+    fn same_center_is_the_one_arc() {
+        let center: Arc<[f32]> = vec![1.0; 4].into();
+        let a = Sample::about(Arc::clone(&center), 1);
+        let copy = Sample::about(center.to_vec().into(), 1);
+        let (f32s, f16s) = (
+            Sample::zeroed(Held::FP32, 4, 1),
+            Sample::zeroed(Held::FP16, 4, 2),
+        );
+        assert!(a.same_center(&a.like(3)));
+        assert!(a.same_center(&Sample::about(center, 2)));
+        assert!(!a.same_center(&copy));
+        assert!(!a.same_center(&f32s) && !f32s.same_center(&a));
+        assert!(!f16s.same_center(&a));
+        assert!(f32s.same_center(&f16s) && f16s.same_center(&f32s));
+    }
+
     /// A sample like another holds as it does, about its center.
     #[test]
     fn a_sample_like_another_is_about_its_center() {
@@ -740,8 +769,8 @@ mod tests {
     }
 
     /// An E3M4 fit is of the memory less the center and a row less
-    /// it (`2 x dim x 4` bytes): `batch_size` of that. Short of the
-    /// charge, the least batch.
+    /// it (`2 x dim x 4` bytes): `batch_size` of the memory less
+    /// that. Short of the charge, the least batch.
     #[test]
     fn e3m4_is_charged_the_center_and_a_row_less_it() {
         let (live, lists, dim) = (1_000_000, 1_000, 64);
