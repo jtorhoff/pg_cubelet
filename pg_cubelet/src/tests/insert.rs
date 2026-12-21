@@ -266,6 +266,65 @@ fn am_insert_flat_mode_and_reindex_transition() {
 /// page holds 150 records on 8KB pages (blocks of 32 records:
 /// 40 + 5 x 1,024 + 150 x 20 <= 8,168), so 100 build rows + 700
 /// inserts (800 records, six pages) guarantees five extensions.
+/// The insert that warns a flat index outgrew `small_n_threshold`
+/// returns its rows, for `aminsert` to ask the worker's round; no
+/// other insert does.
+#[pg_test]
+fn the_insert_that_outgrows_a_flat_index_returns_its_rows() {
+    install_am_opclasses();
+    let table = "am_insert_outgrows";
+    let dim = 4;
+    Spi::run(&format_sql(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L)
+            )
+        "#,
+        &[&table, &dim],
+    ))
+    .expect("create table");
+    let vectors = deterministic_clustered_vectors(71, 200, dim, 5);
+    bulk_insert_vectors(table, &vectors[..50]);
+    let index = format!("{table}_idx");
+    Spi::run(&format_sql(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&index, &table],
+    ))
+    .expect("create flat index");
+    let rel_open = open_index_oid(am_format_oid(&index));
+    let rel = rel_open.index();
+    let meta = crate::engine::metapage::read(rel);
+    assert!(meta.is_flat, "50 rows under a threshold of 100");
+    let outgrown: Vec<(usize, crate::engine::metapage::FlatRows)> =
+        (50..200)
+            .filter_map(|i| {
+                let vector = vectors[i].clone();
+                crate::engine::insert::insert_row(
+                    rel,
+                    || (vector, None),
+                    (0, i as u16 + 1),
+                    &meta,
+                )
+                .map(|rows| (i, rows))
+            })
+            .collect();
+    drop(rel_open);
+    assert_eq!(
+        outgrown,
+        [(
+            199,
+            crate::engine::metapage::FlatRows {
+                built: 50,
+                inserted: 150,
+                small_n_threshold: 100,
+            }
+        )],
+        "only the insert at 200 rows, twice the threshold"
+    );
+}
+
 #[pg_test]
 fn am_insert_chain_extension_stays_exact() {
     install_am_opclasses();

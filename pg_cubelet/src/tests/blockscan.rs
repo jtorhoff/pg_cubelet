@@ -1150,12 +1150,13 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
         !crate::engine::cache::is_cached(rel.oid()),
         "the invalidation evicted the cache"
     );
-    crate::engine::insert::insert_row(
+    let outgrown = crate::engine::insert::insert_row(
         rel,
         || (rows[0].clone(), None),
         (block as u32, offset as u16),
         &meta,
     );
+    assert_eq!(outgrown, None, "a clustered index outgrows nothing");
     drop(rel_open);
     assert_eq!(records(), before + 1, "the insert landed its record");
 }
