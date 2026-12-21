@@ -374,7 +374,8 @@ struct Written {
 }
 
 /// The `ambuild` body (module docs). Returns `(heap_tuples,
-/// index_tuples)` for `IndexBuildResult`.
+/// index_tuples)` for `IndexBuildResult`. `concurrent_copy` runs
+/// where the build is a `REINDEX CONCURRENTLY`'s copy.
 ///
 /// # Safety
 /// `heap`, `index` and `index_info` are what `ambuild` was handed:
@@ -391,12 +392,14 @@ pub(crate) unsafe fn build_index(
     metric: Metric,
     opts: &Options,
     filter: Option<FilterSpec>,
+    concurrent_copy: impl FnOnce(),
 ) -> (f64, f64) {
     // SAFETY: `ambuild` holds the new index open and locked.
     let idx = unsafe { Index::from_raw(index) };
     check_dimension(dim);
     // SAFETY: what `ambuild` was handed.
-    let rebuild = unsafe { is_rebuild(idx, index_info) };
+    let rebuild =
+        unsafe { is_rebuild(idx, index_info, concurrent_copy) };
     // SAFETY: `ambuild` holds the table open.
     let (heap_id, owner) =
         unsafe { ((*heap).rd_id, (*(*heap).rd_rel).relowner) };
@@ -479,8 +482,8 @@ fn check_dimension(dim: u32) {
     }
 }
 
-/// Whether this build is a rebuild. A concurrent one also notes
-/// the copy it replaces (`maintain::note_concurrent_copy`).
+/// Whether this build is a rebuild. A concurrent one also runs
+/// `concurrent_copy`.
 ///
 /// REINDEX, VACUUM FULL, CLUSTER and TRUNCATE rebuild through
 /// `reindex_index`, which marks the index; CREATE INDEX does not
@@ -496,6 +499,7 @@ fn check_dimension(dim: u32) {
 unsafe fn is_rebuild(
     idx: Index,
     index_info: *mut pg_sys::IndexInfo,
+    concurrent_copy: impl FnOnce(),
 ) -> bool {
     // SAFETY: the caller's.
     let concurrent = unsafe { (*index_info).ii_Concurrent };
@@ -503,9 +507,7 @@ unsafe fn is_rebuild(
         || (concurrent
             && !crate::pg::reports_create_index_concurrently());
     if rebuild && concurrent {
-        // The REINDEX trigger moves the copied index's schedule
-        // to this copy (`maintain::carry`).
-        crate::maintain::note_concurrent_copy(idx.oid());
+        concurrent_copy();
     }
 
     rebuild
