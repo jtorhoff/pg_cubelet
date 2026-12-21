@@ -142,38 +142,13 @@ done
 [ "$launcher" -ge 1 ] || fail "the pg_cubelet launcher background worker did not start"
 echo "PASS: Postgres $PG_MAJOR started with pg_cubelet preloaded (launcher running)" >&2
 
-psql_pg -c "CREATE EXTENSION vector"
-psql_pg -c "CREATE EXTENSION pg_cubelet"
-installed="$(scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'")"
-[ "$installed" = "$ext_version" ] || fail "CREATE EXTENSION installed '$installed', expected '$ext_version'"
-echo "PASS: CREATE EXTENSION pg_cubelet installed at $installed" >&2
-
-[ "$(scalar "SELECT to_regclass('cubelet.index_maintenance') IS NOT NULL")" = "t" ] \
-    || fail "cubelet.index_maintenance missing after fresh install"
-doctor_fail="$(scalar "SELECT coalesce(string_agg(check_name || ': ' || detail, '; '), '') FROM cubelet.doctor() WHERE status = 'fail'")"
-[ -z "$doctor_fail" ] || fail "cubelet.doctor() reports a failure: $doctor_fail"
-echo "PASS: core schema objects present, cubelet.doctor() reports no failure" >&2
-
-psql_pg -c "CREATE TABLE smoke_am (id bigint PRIMARY KEY, embedding vector(3))"
-psql_pg -c "INSERT INTO smoke_am SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 50) g"
-psql_pg -c "SELECT cubelet.create_index('smoke_am', 'embedding')" >/dev/null
-am_query="SELECT id FROM smoke_am ORDER BY embedding <=> '[50,1,0]' LIMIT 1"
-am_plan="$(PGOPTIONS='-c enable_seqscan=off' scalar "EXPLAIN (COSTS OFF) $am_query")"
-case "$am_plan" in
-    *smoke_am_embedding_cubelet_idx*) ;;
-    *) fail "the planner did not use the pg_cubelet index: $am_plan" ;;
-esac
-am_id="$(PGOPTIONS='-c enable_seqscan=off' scalar "$am_query")"
-[ "$am_id" = "50" ] || fail "native index scan returned '$am_id', expected the nearest row '50'"
-echo "PASS: native index (access method) scan returned the nearest row" >&2
-
+sql() { psql_pg "$@"; }
+. "$HERE/lib/fresh-install.sh"
+check_create_extension "$ext_version"
+check_schema
+check_native_scan smoke_am
 psql_pg -c "DROP TABLE smoke_am"
-psql_pg -c "DROP EXTENSION pg_cubelet"
-[ "$(scalar "SELECT count(*) FROM pg_extension WHERE extname = 'pg_cubelet'")" = "0" ] \
-    || fail "DROP EXTENSION pg_cubelet left the extension registered"
-[ "$(scalar "SELECT to_regnamespace('cubelet') IS NULL")" = "t" ] \
-    || fail "DROP EXTENSION pg_cubelet left the pg_cubelet schema behind"
-echo "PASS: DROP EXTENSION pg_cubelet removed the extension and its schema" >&2
+check_drop_extension
 
 "$BINDIR/pg_ctl" -D "$PGDATA" -m fast -w stop >/dev/null
 started=0

@@ -7,7 +7,7 @@
 #      `pg_cubelet--<crate version>.sql` into the sharedir (the release artifact's
 #      filename).
 #   2. `CREATE EXTENSION pg_cubelet` installs at exactly that version.
-#   3. the core schema objects exist (cubelet.index_maintenance / cubelet.doctor()).
+#   3. the core schema objects exist and cubelet.doctor() reports no failure.
 #   4. cubelet.create_index builds a native index the planner uses and that returns
 #      the nearest row (no network).
 #   5. `DROP EXTENSION pg_cubelet` tears the schema down cleanly.
@@ -125,54 +125,20 @@ DBNAME="pg_cubelet_install_drill_$PID"
 psql_pg -d postgres -c "CREATE DATABASE \"$DBNAME\""
 db() { psql_pg -d "$DBNAME" "$@"; }
 
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+sql() { db "$@"; }
+. "$REPO_ROOT/scripts/lib/fresh-install.sh"
 # 2. fresh CREATE EXTENSION installs at exactly the crate version.
-db -c "CREATE EXTENSION IF NOT EXISTS vector"   # pg_cubelet auto-installs its opclasses against pgvector
-db -c "CREATE EXTENSION pg_cubelet"
-installed="$(db -tAc "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'")"
-if [ "$installed" != "$cur_version" ]; then
-    echo "FAIL: CREATE EXTENSION installed '$installed', expected '$cur_version'" >&2
-    exit 1
-fi
-echo "PASS: CREATE EXTENSION pg_cubelet installed at $installed" >&2
-
-# 3. core schema objects exist.
-have="$(db -tAc "SELECT to_regclass('cubelet.index_maintenance') IS NOT NULL")"
-if [ "$have" != "t" ]; then
-    echo "FAIL: cubelet.index_maintenance missing after fresh install" >&2
-    exit 1
-fi
-db -c "SELECT * FROM cubelet.doctor()" >/dev/null
-echo "PASS: core schema objects present (index_maintenance/doctor())" >&2
-
+check_create_extension "$cur_version"
+# 3. core schema objects exist, and cubelet.doctor() reports no failure.
+check_schema
 # 4. a native index built by create_index answers through the planner (no network).
-db -c "CREATE TABLE drill_docs (id bigint PRIMARY KEY, embedding vector(3))"
-db -c "INSERT INTO drill_docs SELECT g, ('[' || g || ',1,0]')::vector FROM generate_series(1, 50) g"
-db -c "SELECT cubelet.create_index('drill_docs', 'embedding')"
-query="SELECT id FROM drill_docs ORDER BY embedding <=> '[50,1,0]' LIMIT 1"
-plan="$(PGOPTIONS='-c enable_seqscan=off' db -tAc "EXPLAIN (COSTS OFF) $query")"
-case "$plan" in
-    *drill_docs_embedding_cubelet_idx*) ;;
-    *) echo "FAIL: the planner did not use the pg_cubelet index: $plan" >&2; exit 1 ;;
-esac
-top_id="$(PGOPTIONS='-c enable_seqscan=off' db -tAc "$query")"
-if [ "$top_id" != "50" ]; then
-    echo "FAIL: the native index did not return the nearest row (got '$top_id', expected '50')" >&2
-    exit 1
-fi
-echo "PASS: create_index built a native index that returned the nearest row" >&2
-
+check_native_scan drill_docs
+db -c "DROP TABLE drill_docs"
 # 5. DROP EXTENSION tears the schema down cleanly.
-db -c "DROP EXTENSION pg_cubelet"
-still_there="$(db -tAc "SELECT count(*) FROM pg_extension WHERE extname = 'pg_cubelet'")"
-if [ "$still_there" != "0" ]; then
-    echo "FAIL: DROP EXTENSION pg_cubelet left the extension registered" >&2
-    exit 1
-fi
-schema_gone="$(db -tAc "SELECT to_regnamespace('cubelet') IS NULL")"
-if [ "$schema_gone" != "t" ]; then
-    echo "FAIL: DROP EXTENSION pg_cubelet left the pg_cubelet schema behind" >&2
-    exit 1
-fi
-echo "PASS: DROP EXTENSION pg_cubelet removed the extension and its schema" >&2
+check_drop_extension
 
 echo "PASS: fresh-install drill succeeded for pg_cubelet $cur_version." >&2
