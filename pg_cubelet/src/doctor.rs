@@ -171,119 +171,21 @@ enum Chosen {
     Nothing,
 }
 
-/// What each path's narrowest SIMD path checks, as its module
-/// exports it.
-struct Needs {
-    scan: &'static [Feature],
-    distance: &'static [Feature],
-    tile: &'static [Feature],
-    fp16: &'static [Feature],
-    e3m4: &'static [Feature],
-}
-
-impl Needs {
-    fn read() -> Self {
-        use crate::engine::{distance, kernel};
-        // Distance's narrowest SIMD path. NEON, aarch64's baseline,
-        // needs nothing.
-        #[cfg(target_arch = "x86_64")]
-        let distance = distance::Kernel::Avx2.cpu_needs();
-        #[cfg(not(target_arch = "x86_64"))]
-        let distance: &[Feature] = &[];
-
-        Needs {
-            scan: kernel::cpu_needs(kernel::Isa::Avx2),
-            distance,
-            tile: distance::TILE_CPU_NEEDS,
-            fp16: crate::vector::FP16_CPU_NEEDS,
-            e3m4: crate::vector::FP8_CPU_NEEDS,
-        }
-    }
-
-    /// Every feature any path checks: these and the wider paths'.
-    fn checked(&self) -> Vec<Feature> {
-        use crate::engine::{distance::Kernel, kernel};
-        let wider = Kernel::ALL
-            .iter()
-            .map(|k| k.cpu_needs())
-            .chain([kernel::cpu_needs(kernel::Isa::Avx512)]);
-
-        [self.scan, self.distance, self.tile, self.fp16, self.e3m4]
-            .into_iter()
-            .chain(wider)
-            .flatten()
-            .copied()
-            .collect()
-    }
-}
-
 impl CpuPaths {
     fn read() -> Self {
-        use crate::engine::{distance, distance::Kernel, kernel};
-        use crate::vector;
-        let needs = Needs::read();
-        let scan = kernel::detect();
-        let best = Kernel::best();
-        let paths = vec![
-            CpuPath {
-                what: "scan",
-                runs: Runs::of(
-                    kernel::SCAN_CPU_BUILT,
-                    (scan != kernel::Isa::Scalar)
-                        .then(|| scan.name()),
-                ),
-                rejected: kernel::rejected()
-                    .iter()
-                    .map(|isa| isa.name())
-                    .collect(),
-                lacks: lacks(needs.scan),
-            },
-            CpuPath {
-                what: "distance",
-                runs: Runs::of(
-                    distance::DISTANCE_CPU_BUILT,
-                    (best != Kernel::Scalar).then(|| best.name()),
-                ),
-                rejected: Kernel::rejected()
-                    .iter()
-                    .map(|k| k.name())
-                    .collect(),
-                lacks: lacks(needs.distance),
-            },
-            CpuPath {
-                what: "k-means",
-                runs: Runs::of(
-                    distance::TILE_CPU_BUILT,
-                    distance::dot_tile_path(),
-                ),
-                rejected: Vec::new(),
-                lacks: lacks(needs.tile),
-            },
-            CpuPath {
-                what: "f16 conversion",
-                runs: Runs::of(
-                    vector::FP16_CPU_BUILT,
-                    vector::FP16::cpu_path(),
-                ),
-                rejected: vector::FP16::cpu_rejected()
-                    .into_iter()
-                    .collect(),
-                lacks: lacks(needs.fp16),
-            },
-            CpuPath {
-                what: "E3M4 conversion",
-                runs: Runs::of(
-                    vector::FP8_CPU_BUILT,
-                    vector::E3M4::cpu_path(),
-                ),
-                rejected: vector::E3M4::cpu_rejected()
-                    .into_iter()
-                    .collect(),
-                lacks: lacks(needs.e3m4),
-            },
-        ];
+        use crate::engine::cpu_paths::{Check, PATHS};
+        let paths = PATHS
+            .iter()
+            .map(|path| CpuPath {
+                what: path.what,
+                runs: Runs::of(path.built, (path.runs)()),
+                rejected: (path.rejected)(Check::Run)
+                    .expect("a check doctor runs answers"),
+                lacks: lacks((path.needs)()),
+            })
+            .collect();
         let chosen = if cfg!(target_arch = "x86_64") {
-            runtime(Feature::assumed, &needs.checked())
+            runtime(Feature::assumed, &checked_features())
         } else if cfg!(target_arch = "aarch64") {
             Chosen::Baseline("NEON")
         } else {
@@ -292,6 +194,24 @@ impl CpuPaths {
 
         Self { paths, chosen }
     }
+}
+
+/// Every feature any path checks: the narrowest SIMD paths' and the
+/// wider ones'.
+fn checked_features() -> Vec<Feature> {
+    use crate::engine::{cpu_paths::PATHS, distance::Kernel, kernel};
+    let wider = Kernel::ALL
+        .iter()
+        .map(|k| k.cpu_needs())
+        .chain([kernel::cpu_needs(kernel::Isa::Avx512)]);
+
+    PATHS
+        .iter()
+        .map(|path| (path.needs)())
+        .chain(wider)
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// What an x86_64 build assumes, and which of the features the
