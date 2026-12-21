@@ -378,6 +378,107 @@ fn native_calib_queries_name_forms_and_the_default_column() {
     assert_sql_error(&error, "42804", &["vector(8)", "vector(16)"]);
 }
 
+fn calq_name(
+    schema: &str,
+    table: &str,
+    column: Option<&str>,
+) -> crate::engine::calibration_queries::Spec {
+    crate::engine::calibration_queries::Spec {
+        schema: schema.into(),
+        table: table.into(),
+        column: column.map(Into::into),
+    }
+}
+
+#[pg_test]
+fn native_calib_queries_a_name_is_schema_dot_table_and_a_column() {
+    use crate::engine::calibration_queries::parse_spec;
+
+    for (raw, want) in [
+        ("public.queries", calq_name("public", "queries", None)),
+        (
+            "public.queries(embedding)",
+            calq_name("public", "queries", Some("embedding")),
+        ),
+        (
+            "  public . queries ( embedding )  ",
+            calq_name("public", "queries", Some("embedding")),
+        ),
+        (
+            "Public.Real_Queries(Emb1)",
+            calq_name("public", "real_queries", Some("emb1")),
+        ),
+        ("app.q_1$x", calq_name("app", "q_1$x", None)),
+        (
+            "\"My Schema\".\"Q \"\"x\"\"\"(\"Emb\")",
+            calq_name("My Schema", "Q \"x\"", Some("Emb")),
+        ),
+        ("\"a.b\".\"c(d)\"", calq_name("a.b", "c(d)", None)),
+        ("s.t(\"A B\")", calq_name("s", "t", Some("A B"))),
+        ("s.t(\")\")", calq_name("s", "t", Some(")"))),
+        // Postgres's rules: a non-ASCII character is a letter
+        // (U+00A0 too, which is no blank), left as it is.
+        ("\u{c4}pp.Q\u{c4}", calq_name("\u{c4}pp", "q\u{c4}", None)),
+        (
+            "public\u{a0}.queries",
+            calq_name("public\u{a0}", "queries", None),
+        ),
+        // The value's ends are trimmed, as the stored option is.
+        (
+            "\u{a0}public.queries\u{a0}",
+            calq_name("public", "queries", None),
+        ),
+        (
+            "public.\tqueries\n(\temb\r\n)",
+            calq_name("public", "queries", Some("emb")),
+        ),
+        ("\"a(b\".\"c\"(d)", calq_name("a(b", "c", Some("d"))),
+        ("s.\"x\"\"\"(a)", calq_name("s", "x\"", Some("a"))),
+    ] {
+        assert_eq!(parse_spec(raw), Ok(want), "{raw:?}");
+    }
+    // Not truncated to NAMEDATALEN - 1, as before.
+    let long = "q".repeat(70);
+    assert_eq!(
+        parse_spec(&format!("public.{long}({long})")),
+        Ok(calq_name("public", &long, Some(&long))),
+    );
+}
+
+#[pg_test]
+fn native_calib_queries_any_other_name_is_refused_with_its_shape() {
+    use crate::engine::calibration_queries::parse_spec;
+
+    for raw in [
+        "",
+        "   ",
+        "queries",
+        "queries(embedding)",
+        "a.b.c",
+        "public.",
+        ".queries",
+        "public.queries(",
+        "public.queries()",
+        "public.queries(a, b)",
+        "public.queries(a)(b)",
+        "public.queries(a(b))",
+        "public.queries\"(a)",
+        "public.queries(a.b)",
+        "public.queries) ",
+        "public.queries embedding",
+        "public.\"queries",
+        "public.\"queries(a)",
+        "public.\"\"",
+        "public.q-1",
+        "public.1q",
+        "public.$q",
+        "public.q;drop table t",
+    ] {
+        let error = parse_spec(raw).expect_err(raw);
+        assert!(error.contains("schema.table"), "{raw:?}: {error}");
+    }
+}
+
 #[pg_test]
 fn native_calib_queries_are_refused_at_create_index_with_a_plain_message()
  {

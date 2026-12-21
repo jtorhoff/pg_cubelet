@@ -622,3 +622,26 @@ pub(crate) fn format_text(
         text
     }
 }
+
+/// The names `pg_catalog.parse_ident(text, strict => true)` reads
+/// from `text`, in the database's encoding: quoted, or bare and
+/// folded to lower case, as in SQL. Raises 22023 if `text` is not a
+/// dotted name.
+pub(crate) fn parse_ident(text: &str) -> Vec<Vec<u8>> {
+    use pgrx::IntoDatum;
+
+    // SAFETY: `parse_ident` takes a non-null `text` and `bool` and
+    // returns a `text[]` it built; the names are copied out while
+    // the array is alive.
+    let names = unsafe {
+        pgrx::direct_function_call::<pgrx::Array<&[u8]>>(
+            pg_sys::parse_ident,
+            &[text.into_datum(), true.into_datum()],
+        )
+    };
+    let Some(names) = names else {
+        return Vec::new();
+    };
+
+    names.iter().flatten().map(<[u8]>::to_vec).collect()
+}

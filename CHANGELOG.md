@@ -12,6 +12,9 @@ pg_pinecone's history.
   B-tree: 2.5M of 100M rows in 0.07 s against 0.43 s, 10M of 100M rows in 0.4 s against 3.1 s (Apple M1).
   A seed can pick other rows than before, so an index built again can differ as one of another seed would.
   The rotation is unchanged. No reindex.
+- **`calibration_queries` names are read by Postgres's `parse_ident()`.** Quoting and folding are as in
+  SQL, and so is one edge case that differed: between the names a blank is only an ASCII one (U+00A0 next
+  to a bare name is now part of it, as in a statement; the old parser skipped it).
 
 - **The SQL in a HINT is quoted by Postgres.** Every name a message or HINT shows, and the statement it
   suggests, comes from Postgres's `format()`, as do the statements pg_cubelet runs; values go in as

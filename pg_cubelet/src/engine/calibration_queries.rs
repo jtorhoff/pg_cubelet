@@ -8,7 +8,7 @@
 //! path to `pg_catalog` (hence the schema in the name). The owner's
 //! privileges are checked first, explicitly, so a rebuild a superuser
 //! drives (REINDEX, the maintenance worker) never reads what the
-//! owner cannot. Everything runs in a
+//! owner cannot. The read runs in a
 //! subtransaction that is rolled back: its locks end with the read
 //! and any ERROR comes out as an answer.
 //!
@@ -91,119 +91,74 @@ pub(crate) struct Spec {
     pub(crate) column: Option<String>,
 }
 
-struct Cursor<'a> {
-    chars: &'a [char],
-    at: usize,
+/// `raw` cut at its first `(` outside double quotes (after an even
+/// number of `"`: `""` inside them is two) into the name and what the
+/// parentheses hold; `None` if they are not closed at the end.
+fn split_column(raw: &str) -> Option<(&str, Option<&str>)> {
+    let mut quotes = 0;
+    let open = raw.find(|c| {
+        quotes += usize::from(c == '"');
+
+        c == '(' && quotes % 2 == 0
+    });
+    let Some(open) = open else {
+        return Some((raw, None));
+    };
+    let column = raw[open + 1..].strip_suffix(')')?;
+
+    Some((&raw[..open], Some(column)))
 }
 
-impl Cursor<'_> {
-    fn skip_blanks(&mut self) {
-        while self
-            .chars
-            .get(self.at)
-            .is_some_and(|c| c.is_whitespace())
-        {
-            self.at += 1;
-        }
-    }
+/// The `N` names [`crate::pg::parse_ident`] reads from `text`;
+/// `None` if it refuses it, there are not `N` or one is not UTF-8
+/// (in a database that is not).
+fn identifiers<const N: usize>(text: &str) -> Option<[String; N]> {
+    // Its ERROR (22023) is caught in a subtransaction; any other one
+    // is raised.
+    let names = guard::isolated_unless(
+        || crate::pg::parse_ident(text),
+        |caught| {
+            caught.code
+                != PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE
+        },
+    )
+    .ok()?;
+    let names: Vec<String> = names
+        .into_iter()
+        .map(|name| String::from_utf8(name).ok())
+        .collect::<Option<_>>()?;
 
-    fn eat(
-        &mut self,
-        want: char,
-    ) -> bool {
-        self.skip_blanks();
-        let found = self.chars.get(self.at) == Some(&want);
-        self.at += usize::from(found);
-
-        found
-    }
-
-    /// A SQL identifier: `"quoted"` as written (`""` is one quote),
-    /// or bare, folded to lower case.
-    fn identifier(&mut self) -> Option<String> {
-        self.skip_blanks();
-        if self.chars.get(self.at) == Some(&'"') {
-            self.at += 1;
-            let mut name = String::new();
-            loop {
-                match self.chars.get(self.at)? {
-                    '"' if self.chars.get(self.at + 1)
-                        == Some(&'"') =>
-                    {
-                        name.push('"');
-                        self.at += 2;
-                    }
-                    '"' => {
-                        self.at += 1;
-                        break;
-                    }
-                    c => {
-                        name.push(*c);
-                        self.at += 1;
-                    }
-                }
-            }
-
-            return (!name.is_empty()).then_some(name);
-        }
-        let first = |c: char| {
-            c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
-        };
-        let rest =
-            |c: char| first(c) || c.is_ascii_digit() || c == '$';
-        let start = self.at;
-        if !self.chars.get(self.at).copied().is_some_and(first) {
-            return None;
-        }
-        while self.chars.get(self.at).copied().is_some_and(rest) {
-            self.at += 1;
-        }
-
-        Some(
-            self.chars[start..self.at]
-                .iter()
-                .map(char::to_ascii_lowercase)
-                .collect(),
-        )
-    }
-
-    fn at_end(&mut self) -> bool {
-        self.skip_blanks();
-
-        self.at == self.chars.len()
-    }
+    names.try_into().ok()
 }
 
 /// Parses the reloption: the schema is required because a build runs
 /// with a restricted search path.
 pub(crate) fn parse_spec(raw: &str) -> Result<Spec, String> {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut cursor = Cursor {
-        chars: &chars,
-        at: 0,
-    };
-    let parsed = (|| {
-        let schema = cursor.identifier()?;
-        cursor.eat('.').then_some(())?;
-        let table = cursor.identifier()?;
-        let column = if cursor.eat('(') {
-            let column = cursor.identifier()?;
-            cursor.eat(')').then_some(())?;
-            Some(column)
-        } else {
-            None
-        };
-        cursor.at_end().then_some(Spec {
-            schema,
-            table,
-            column,
-        })
-    })();
-
-    parsed.ok_or_else(|| {
+    split_spec(raw).ok_or_else(|| {
         format!(
             "\"{raw}\" must be schema.table or schema.table(column)"
         )
+    })
+}
+
+/// [`parse_spec`]'s parse, `None` if `raw` has another shape.
+fn split_spec(raw: &str) -> Option<Spec> {
+    // Trimmed as the stored option is when a build reads it.
+    let (name, column) = split_column(raw.trim())?;
+    let [schema, table] = identifiers(name)?;
+    let column = match column {
+        Some(column) => {
+            let [column] = identifiers(column)?;
+
+            Some(column)
+        }
+        None => None,
+    };
+
+    Some(Spec {
+        schema,
+        table,
+        column,
     })
 }
 
@@ -901,76 +856,6 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn spec(
-        schema: &str,
-        table: &str,
-        column: Option<&str>,
-    ) -> Spec {
-        Spec {
-            schema: schema.into(),
-            table: table.into(),
-            column: column.map(Into::into),
-        }
-    }
-
-    #[test]
-    fn a_name_is_schema_dot_table_with_an_optional_column() {
-        for (raw, want) in [
-            ("public.queries", spec("public", "queries", None)),
-            (
-                "public.queries(embedding)",
-                spec("public", "queries", Some("embedding")),
-            ),
-            (
-                "  public . queries ( embedding )  ",
-                spec("public", "queries", Some("embedding")),
-            ),
-            (
-                "Public.Real_Queries(Emb1)",
-                spec("public", "real_queries", Some("emb1")),
-            ),
-            ("app.q_1$x", spec("app", "q_1$x", None)),
-            (
-                "\"My Schema\".\"Q \"\"x\"\"\"(\"Emb\")",
-                spec("My Schema", "Q \"x\"", Some("Emb")),
-            ),
-            ("\"a.b\".\"c(d)\"", spec("a.b", "c(d)", None)),
-            ("s.t(\"A B\")", spec("s", "t", Some("A B"))),
-        ] {
-            assert_eq!(parse_spec(raw), Ok(want), "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn anything_else_is_refused_with_the_shape_it_wants() {
-        for raw in [
-            "",
-            "   ",
-            "queries",
-            "queries(embedding)",
-            "a.b.c",
-            "public.",
-            ".queries",
-            "public.queries(",
-            "public.queries()",
-            "public.queries(a, b)",
-            "public.queries(a)(b)",
-            "public.queries) ",
-            "public.queries embedding",
-            "public.\"queries",
-            "public.\"\"",
-            "public.q-1",
-            "public.1q",
-            "public.q;drop table t",
-        ] {
-            let error = parse_spec(raw).expect_err(raw);
-            assert!(
-                error.contains("schema.table"),
-                "{raw:?}: {error}"
-            );
-        }
-    }
 
     fn vector_column(
         name: &str,
