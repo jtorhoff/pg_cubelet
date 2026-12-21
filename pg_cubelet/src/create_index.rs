@@ -10,24 +10,20 @@ use crate::{
     am::build_checks::{self, bad_filter_type},
     catalog,
     errors::{SqlError, invalid, undefined_column},
-    engine::filter::FilterKind,
+    engine::{filter::FilterKind, metric::Metric},
+    opclass::{self, VectorType},
     spi::format_sql,
 };
 
-/// The opclass for `metric` on a column of pgvector type `ty`.
-fn opclass_for_metric(
-    metric: &str,
-    ty: &str,
-) -> &'static str {
-    if !crate::opclass::is_metric(metric) {
+/// The metric `cubelet.create_index` was passed as `name`.
+fn metric_named(name: &str) -> Metric {
+    opclass::metric_named(name).unwrap_or_else(|| {
         invalid(format!(
-            "cubelet.create_index: metric '{metric}' is not supported"
+            "cubelet.create_index: metric '{name}' is not supported"
         ))
         .hint("pass metric => 'cosine', 'l2', or 'ip'")
-        .raise();
-    }
-
-    crate::opclass::vector_opclass(ty, metric)
+        .raise()
+    })
 }
 
 /// `filter_column`: an equality operator class has to exist for its
@@ -106,7 +102,7 @@ pub(crate) fn create_index(
     filter_column: Option<&str>,
 ) {
     // Before the column's checks: the metric's error comes first.
-    opclass_for_metric(metric, "vector");
+    let metric = metric_named(metric);
     let relid = tbl.oid();
     let display = catalog::display_name(&tbl);
     let schema = tbl.namespace().to_string();
@@ -117,7 +113,7 @@ pub(crate) fn create_index(
         .unwrap_or_else(|| {
             missing_column("column", col, &display, &table_ident)
         });
-    if build_checks::component_bytes(&column_type).is_none() {
+    let Some(ty) = VectorType::named(&column_type) else {
         build_checks::not_a_vector(
             "cubelet.create_index",
             col,
@@ -125,10 +121,10 @@ pub(crate) fn create_index(
             &column_type,
         )
         .hint("pass a vector(n) or halfvec(n) column")
-        .raise();
-    }
-    let opclass = opclass_for_metric(metric, &column_type);
-    if !crate::opclass::opclass_exists(opclass) {
+        .raise()
+    };
+    let opclass = opclass::vector_opclass(ty, metric);
+    if !opclass::opclass_exists(opclass) {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT,
             format!(

@@ -6,7 +6,7 @@
 
 use pgrx::{prelude::*, spi::Spi};
 
-use crate::{catalog, spi::format_sql};
+use crate::{catalog, engine::metric::Metric, spi::format_sql};
 
 /// `CREATE OPERATOR CLASS` on a type in pgvector's schema, ordered
 /// by `$op`. Its args: the opclass, the schema and type, the
@@ -83,14 +83,15 @@ fn install_opclasses() {
 
         return;
     };
-    let mut types = vec!["vector"];
+    let mut types = vec![VectorType::Vector];
     if halfvec_type(&ns) {
-        types.push("halfvec");
+        types.push(VectorType::Halfvec);
     }
     for oc in
         VECTOR_OPCLASSES.iter().filter(|o| types.contains(&o.ty))
     {
         let opclass = oc.name;
+        let ty = oc.ty.name();
         if opclass_exists(opclass) {
             continue;
         }
@@ -104,10 +105,7 @@ fn install_opclasses() {
         run_ddl(
             &format_sql(
                 template,
-                &[
-                    &opclass, &ns, &oc.ty, &ns, &ns, &oc.ty, &ns,
-                    &oc.ty,
-                ],
+                &[&opclass, &ns, &ty, &ns, &ns, &ty, &ns, &ty],
             ),
             &format!("create operator class {opclass}"),
         );
@@ -175,13 +173,36 @@ fn run_ddl(
     });
 }
 
+/// A pgvector type the access method indexes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VectorType {
+    Vector,
+    Halfvec,
+}
+
+impl VectorType {
+    /// Its name in pgvector's schema.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            VectorType::Vector => "vector",
+            VectorType::Halfvec => "halfvec",
+        }
+    }
+
+    /// The type named `name`, if it is one.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        [VectorType::Vector, VectorType::Halfvec]
+            .into_iter()
+            .find(|ty| ty.name() == name)
+    }
+}
+
 /// A `cubelet` operator class over a pgvector type: its name, the
 /// type, the metric and pgvector's distance operator it orders by.
 pub(crate) struct VectorOpclass {
     pub(crate) name: &'static str,
-    pub(crate) ty: &'static str,
-    /// `cosine`, `l2` or `ip`.
-    pub(crate) metric: &'static str,
+    pub(crate) ty: VectorType,
+    pub(crate) metric: Metric,
     pub(crate) operator: &'static str,
 }
 
@@ -189,44 +210,44 @@ pub(crate) struct VectorOpclass {
 pub(crate) const VECTOR_OPCLASSES: [VectorOpclass; 6] = [
     VectorOpclass {
         name: "vector_cosine_ops",
-        ty: "vector",
-        metric: "cosine",
+        ty: VectorType::Vector,
+        metric: Metric::Cosine,
         operator: "<=>",
     },
     VectorOpclass {
         name: "vector_l2_ops",
-        ty: "vector",
-        metric: "l2",
+        ty: VectorType::Vector,
+        metric: Metric::L2,
         operator: "<->",
     },
     VectorOpclass {
         name: "vector_ip_ops",
-        ty: "vector",
-        metric: "ip",
+        ty: VectorType::Vector,
+        metric: Metric::Ip,
         operator: "<#>",
     },
     VectorOpclass {
         name: "halfvec_cosine_ops",
-        ty: "halfvec",
-        metric: "cosine",
+        ty: VectorType::Halfvec,
+        metric: Metric::Cosine,
         operator: "<=>",
     },
     VectorOpclass {
         name: "halfvec_l2_ops",
-        ty: "halfvec",
-        metric: "l2",
+        ty: VectorType::Halfvec,
+        metric: Metric::L2,
         operator: "<->",
     },
     VectorOpclass {
         name: "halfvec_ip_ops",
-        ty: "halfvec",
-        metric: "ip",
+        ty: VectorType::Halfvec,
+        metric: Metric::Ip,
         operator: "<#>",
     },
 ];
 
 /// The names of [`VECTOR_OPCLASSES`] over `ty`.
-pub(crate) fn opclass_names(ty: &str) -> Vec<&'static str> {
+pub(crate) fn opclass_names(ty: VectorType) -> Vec<&'static str> {
     VECTOR_OPCLASSES
         .iter()
         .filter(|o| o.ty == ty)
@@ -234,25 +255,28 @@ pub(crate) fn opclass_names(ty: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether `metric` is one an operator class has.
-pub(crate) fn is_metric(metric: &str) -> bool {
-    VECTOR_OPCLASSES.iter().any(|o| o.metric == metric)
+/// The metric named `name` (`cosine`, `l2` or `ip`), if an
+/// operator class has it.
+pub(crate) fn metric_named(name: &str) -> Option<Metric> {
+    VECTOR_OPCLASSES
+        .iter()
+        .map(|o| o.metric)
+        .find(|m| m.name() == name)
 }
 
 /// The metric of operator class `name`, if it is one of
 /// [`VECTOR_OPCLASSES`].
-pub(crate) fn metric_of(name: &str) -> Option<&'static str> {
+pub(crate) fn metric_of(name: &str) -> Option<Metric> {
     VECTOR_OPCLASSES
         .iter()
         .find(|o| o.name == name)
         .map(|o| o.metric)
 }
 
-/// The opclass for `metric` (`cosine`, `l2` or `ip`) on `ty`
-/// (`vector` or `halfvec`).
+/// The opclass for `metric` on `ty`.
 pub(crate) fn vector_opclass(
-    ty: &str,
-    metric: &str,
+    ty: VectorType,
+    metric: Metric,
 ) -> &'static str {
     VECTOR_OPCLASSES
         .iter()
@@ -260,7 +284,11 @@ pub(crate) fn vector_opclass(
         .map(|o| o.name)
         .unwrap_or_else(|| {
             // internal
-            error!("pg_cubelet: no opclass for {metric} on {ty}")
+            error!(
+                "pg_cubelet: no opclass for {} on {}",
+                metric.name(),
+                ty.name()
+            )
         })
 }
 
@@ -507,7 +535,8 @@ extension_sql!(
 
 #[cfg(test)]
 mod tests {
-    use super::VECTOR_OPCLASSES;
+    use super::{VECTOR_OPCLASSES, VectorType, metric_named};
+    use crate::engine::metric::Metric;
 
     /// Each row's name is its type and metric's, and it orders by
     /// pgvector's operator for the metric: a typo in one row would
@@ -515,15 +544,31 @@ mod tests {
     #[test]
     fn each_vector_opclass_is_named_and_ordered_by_its_metric() {
         for o in &VECTOR_OPCLASSES {
-            assert_eq!(o.name, format!("{}_{}_ops", o.ty, o.metric));
+            assert_eq!(
+                o.name,
+                format!("{}_{}_ops", o.ty.name(), o.metric.name())
+            );
             let operator = match o.metric {
-                "cosine" => "<=>",
-                "l2" => "<->",
-                "ip" => "<#>",
-                other => panic!("no metric {other}"),
+                Metric::Cosine => "<=>",
+                Metric::L2 => "<->",
+                Metric::Ip => "<#>",
             };
             assert_eq!(o.operator, operator, "{}", o.name);
         }
         assert_eq!(VECTOR_OPCLASSES.len(), 6);
+    }
+
+    /// `cubelet.create_index` finds its metric and column type by
+    /// name.
+    #[test]
+    fn metric_and_type_names_round_trip() {
+        for m in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            assert_eq!(metric_named(m.name()), Some(m));
+        }
+        assert_eq!(metric_named("dot"), None);
+        for ty in [VectorType::Vector, VectorType::Halfvec] {
+            assert_eq!(VectorType::named(ty.name()), Some(ty));
+        }
+        assert_eq!(VectorType::named("sparsevec"), None);
     }
 }

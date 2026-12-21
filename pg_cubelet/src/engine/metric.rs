@@ -28,15 +28,13 @@ pub(crate) enum Metric {
 }
 
 impl Metric {
-    pub(crate) fn from_opclass_metric(metric: &str) -> Self {
-        match metric {
-            "l2" => Metric::L2,
-            "cosine" => Metric::Cosine,
-            "ip" => Metric::Ip,
-            other => panic!(
-                "pg_cubelet: unknown metric '{other}' — should be \
-                 unreachable"
-            ),
+    /// The name `cubelet.create_index` takes and an operator
+    /// class's name carries.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Metric::L2 => "l2",
+            Metric::Cosine => "cosine",
+            Metric::Ip => "ip",
         }
     }
 

@@ -9,7 +9,7 @@ use pgrx::{pg_sys, spi::Spi};
 use crate::{
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
     engine::{features::Feature, metapage},
-    opclass::opclass_names,
+    opclass::{VectorType, opclass_names},
     maintain::{FlatGrowth, flat_growth},
     worker,
 };
@@ -483,11 +483,11 @@ fn pgvector_check(version: Option<String>) -> DoctorRow {
 /// The `vector` opclasses, and the `halfvec` ones where pgvector has
 /// the type.
 fn expected_opclasses() -> Vec<&'static str> {
-    let mut expected = opclass_names("vector");
+    let mut expected = opclass_names(VectorType::Vector);
     if crate::catalog::pgvector_namespace()
         .is_ok_and(|ns| crate::opclass::halfvec_type(&ns))
     {
-        expected.extend(opclass_names("halfvec"));
+        expected.extend(opclass_names(VectorType::Halfvec));
     }
 
     expected
@@ -541,10 +541,9 @@ fn opclass_check(
     let detail = format!("missing: {}", missing.join(", "));
     // `vector` indexes still build: pgvector gained `halfvec` after
     // the opclasses were made.
-    if missing
-        .iter()
-        .all(|m| opclass_names("halfvec").contains(&m.as_str()))
-    {
+    if missing.iter().all(|m| {
+        opclass_names(VectorType::Halfvec).contains(&m.as_str())
+    }) {
         return warn(
             "operator_classes",
             detail,
@@ -1675,8 +1674,11 @@ mod tests {
 
     #[test]
     fn missing_opclasses_fail_with_the_remedy_for_the_cause() {
-        let all = [opclass_names("vector"), opclass_names("halfvec")]
-            .concat();
+        let all = [
+            opclass_names(VectorType::Vector),
+            opclass_names(VectorType::Halfvec),
+        ]
+        .concat();
         assert_eq!(
             status_of(&opclass_check(true, &all, vec![])),
             "ok"
@@ -1698,7 +1700,7 @@ mod tests {
         let without_halfvec = opclass_check(
             true,
             &all,
-            opclass_names("halfvec")
+            opclass_names(VectorType::Halfvec)
                 .into_iter()
                 .map(String::from)
                 .collect(),
