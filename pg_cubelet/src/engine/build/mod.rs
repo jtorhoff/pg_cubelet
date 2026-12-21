@@ -70,7 +70,7 @@ use super::{
 
 use self::{
     calibration::{
-        calibrate_written, calibration_rows, pick_fallback,
+        Calibration, calibrate_written, decide_calibration,
         plan_calibration,
     },
     count::count_rows,
@@ -432,36 +432,25 @@ pub(crate) unsafe fn build_index(
     let plan = plan_calibration(&ctx, &counted);
     let trained =
         train(&ctx, &counted, &plan, held.as_ref(), &mut phases);
-    let queries =
-        calibration_rows(plan.drawn.as_ref(), &trained.found);
-    let calibrate_now = plan.calibrating
-        && !trained.is_flat
-        && queries.len() >= calibrate::MIN_SAMPLES;
-    let fallback = pick_fallback(
-        &ctx,
-        &counted,
-        &trained,
-        calibrate_now,
-        &queries,
-    );
-
-    let pass_queries: &[calibrate::Query] = if calibrate_now {
-        &queries
-    } else {
-        &[]
-    };
+    let calibration =
+        decide_calibration(&ctx, &counted, &plan, &trained);
     let (encoded, pass) =
-        encode(&ctx, &trained.km, held, pass_queries, &mut phases);
-    let written =
-        write_index(&ctx, encoded, &trained, fallback, &mut phases);
+        encode(&ctx, &trained.km, held, &calibration, &mut phases);
+    let written = write_index(
+        &ctx,
+        encoded,
+        &trained,
+        calibration.fallback(),
+        &mut phases,
+    );
     let total = written.total;
-    if calibrate_now {
+    if let Calibration::Run(queries) = &calibration {
         calibrate_written(
             &ctx,
             written,
             pass,
             &trained.km,
-            &queries,
+            queries,
             &plan,
             &mut phases,
         );
