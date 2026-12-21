@@ -45,14 +45,15 @@
 //! asking for more after the first batch.
 //!
 //! `auto` serves `off`'s first batch (calibrated lists, early stop)
-//! and keeps the query, the pushed key and the candidates it fetched.
-//! If the executor asks for more, its [`ivf::Restart`] starts a
+//! and keeps the query, the pushed key and which candidates it
+//! fetched.
+//! If the executor asks for more, its `Restart` starts a
 //! `relaxed_order` scan from the nearest lists, leaving out those
 //! candidates. The batch kept only its best `pool`, so the lists are
 //! probed again. A batch that probed and fetched everything starts
 //! none.
 //!
-//! `relaxed_order`/`strict_order`: [`ivf::IvfCont`] keeps the ranked
+//! `relaxed_order`/`strict_order`: `IvfCont` keeps the ranked
 //! lists and the estimate-ranked candidates of the lists probed so
 //! far. Each drained batch rescores the next pool-sized slice
 //! (deepen: a residual runs after the pool cut, so its rows can sit

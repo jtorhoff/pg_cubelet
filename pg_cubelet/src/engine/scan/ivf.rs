@@ -28,6 +28,9 @@ use super::last_scan::{
 use super::{iterative_scan, max_scan_tuples, scan_prune};
 use super::plan::{self, Batch, For, early_stop};
 
+mod progress;
+use self::progress::{Budget, Lists, Order, Pending, Seen};
+
 /// The [`Scorer`] of `query` against `index`: errors on a
 /// non-finite component; the rotation is the backend's cached one.
 fn scorer(
@@ -181,280 +184,18 @@ fn rescore_candidates(
     (outcome, rows)
 }
 
-/// How an [`IvfCont`] keeps and serves its batches.
-enum Order {
-    /// `off`, and `auto`'s first batch: one bounded batch, keeping
-    /// the best `pool` candidates by estimate while it scans.
-    /// `prune`: it stops its rescore early ([`early_stop`]), `auto`
-    /// only.
-    Single { prune: bool },
-    /// `relaxed_order`: every batch served as it is.
-    Relaxed,
-    /// `strict_order`: rows closer than `last`, the last distance
-    /// handed out, are dropped from later batches.
-    Strict { last: f32 },
-}
-
-impl Order {
-    /// The scan keeps only the best `pool` candidates. An iterative
-    /// one keeps them all, since it deepens past any pool, and
-    /// rescores every batch whole: the early stop leaves out
-    /// candidates a batch cannot serve in order, and a later batch
-    /// would hand them out after farther rows.
-    fn bounded(&self) -> bool {
-        matches!(self, Order::Single { .. })
-    }
-
-    fn prunes(&self) -> bool {
-        matches!(self, Order::Single { prune: true })
-    }
-
-    /// `strict_order`: drops the rows of a freshly sorted batch that
-    /// are closer than the last distance handed out, then
-    /// remembers this batch's last one (never a NaN). The other
-    /// orders leave the batch as it is.
-    fn settle(
-        &mut self,
-        batch: &mut Vec<(pg_sys::ItemPointerData, f32)>,
-    ) {
-        let Order::Strict { last } = self else {
-            return;
-        };
-        let dropped =
-            batch.partition_point(|r| nan_last(r.1, *last).is_lt());
-        batch.drain(..dropped);
-
-        if let Some(&(_, dist)) = batch.last()
-            && !dist.is_nan()
-        {
-            *last = dist;
-        }
-    }
-}
-
-/// The ranked lists and how far the probe got.
-struct Lists {
-    /// `(list number, head block)` of the non-empty lists, nearest
-    /// centroid first. Lists are disjoint, so a list probed once
-    /// never comes back: no visited set, no duplicates.
-    heads: Vec<(u32, pg_sys::BlockNumber)>,
-    /// Position in `heads` of the next unprobed list.
-    next: usize,
-    /// The non-empty lists of the index, `heads.len()` but for
-    /// `off`, which keeps only `nprobe`.
-    total: usize,
-}
-
-impl Lists {
-    fn new(
-        heads: Vec<(u32, pg_sys::BlockNumber)>,
-        total: usize,
-    ) -> Self {
-        debug_assert!(heads.len() <= total);
-
-        Lists {
-            heads,
-            next: 0,
-            total,
-        }
-    }
-
-    /// The next `n` unprobed lists (fewer at the end), now probed.
-    fn take(
-        &mut self,
-        n: usize,
-    ) -> &[(u32, pg_sys::BlockNumber)] {
-        let from = self.next;
-        self.next = from.saturating_add(n).min(self.heads.len());
-
-        &self.heads[from..self.next]
-    }
-
-    /// Every kept list probed.
-    fn done(&self) -> bool {
-        self.next >= self.heads.len()
-    }
-
-    fn probed(&self) -> usize {
-        self.next
-    }
-
-    fn len(&self) -> usize {
-        self.heads.len()
-    }
-
-    /// Every non-empty list of the index probed, not only every
-    /// kept one.
-    fn all_probed(&self) -> bool {
-        self.next >= self.total
-    }
-}
-
-/// The estimated candidates of the lists probed last.
-struct Pending {
-    /// `cands[..upto]` already rescored; the rest is partitioned
-    /// slice by slice as needed.
-    cands: Vec<Candidate>,
-    upto: usize,
-    /// The last probe kept every record it scanned (the bounded
-    /// buffer dropped none).
-    kept_all: bool,
-}
-
-impl Pending {
-    fn new() -> Self {
-        Pending {
-            cands: Vec::new(),
-            upto: 0,
-            kept_all: true,
-        }
-    }
-
-    /// Candidates not yet rescored.
-    fn left(&self) -> usize {
-        self.cands.len() - self.upto
-    }
-
-    fn is_drained(&self) -> bool {
-        self.upto >= self.cands.len()
-    }
-
-    /// A fresh probe's candidates, replacing drained ones.
-    fn refill(
-        &mut self,
-        cands: Vec<Candidate>,
-        kept_all: bool,
-    ) {
-        debug_assert!(self.cands.is_empty() && self.upto == 0);
-        self.cands = cands;
-        self.kept_all = kept_all;
-    }
-
-    /// The next `take` (> 0) candidates by estimate, in no order.
-    fn slice(
-        &mut self,
-        take: usize,
-    ) -> &mut [Candidate] {
-        debug_assert!(0 < take && take <= self.left());
-        let from = self.upto;
-        // Only the slice's membership matters (it is rescored and
-        // re-sorted), so partition in O(n) rather than sort.
-        // `nan_last`: a NaN estimate lands on the worse side
-        // instead of panicking.
-        if take < self.left() {
-            self.cands[from..]
-                .select_nth_unstable_by(take - 1, |a, b| {
-                    nan_last(a.est, b.est)
-                });
-        }
-
-        &mut self.cands[from..from + take]
-    }
-
-    /// Marks the slice's `fetched` (indices into it) rescored.
-    fn rescored(
-        &mut self,
-        fetched: &[usize],
-    ) {
-        // The fetched candidates go to the front, in order: what is
-        // left of the slice is what a deeper batch rescores first.
-        let slice = &mut self.cands[self.upto..];
-        // Ascending, or a swap would move a fetched one away.
-        debug_assert!(fetched.windows(2).all(|w| w[0] < w[1]));
-        for (to, &at) in fetched.iter().enumerate() {
-            slice.swap(to, at);
-        }
-        self.upto += fetched.len();
-    }
-
-    /// Frees the candidates once all are rescored.
-    fn release_drained(&mut self) {
-        if self.is_drained() {
-            self.cands = Vec::new();
-            self.upto = 0;
-        }
-    }
-
-    /// The candidates rescored so far.
-    fn into_fetched(mut self) -> Vec<Candidate> {
-        self.cands.truncate(self.upto);
-
-        self.cands
-    }
-}
-
-/// `cubelet.max_scan_tuples` and what is spent of it.
-struct Budget {
-    /// No batch starts once this many rows have been rescored, and
-    /// a slice is cut to what is left.
-    cap: u64,
-    rescored: u64,
-    /// A batch was served: every later slice is cut to what the cap
-    /// leaves, even when the first batch rescored nothing.
-    past_first: bool,
-}
-
-impl Budget {
-    fn new(cap: u64) -> Self {
-        Budget {
-            cap,
-            rescored: 0,
-            past_first: false,
-        }
-    }
-
-    /// Going on past `fetched` rows another scan rescored.
-    fn resumed(
-        self,
-        fetched: u64,
-    ) -> Self {
-        Budget {
-            rescored: fetched,
-            past_first: true,
-            ..self
-        }
-    }
-
-    /// `take` cut to what the cap leaves; the first batch is never
-    /// cut.
-    fn cut(
-        &mut self,
-        take: usize,
-    ) -> usize {
-        let take = if self.past_first {
-            take.min(self.cap.saturating_sub(self.rescored) as usize)
-        } else {
-            take
-        };
-        self.past_first = true;
-
-        take
-    }
-
-    fn spend(
-        &mut self,
-        n: u64,
-    ) {
-        self.rescored += n;
-    }
-
-    fn spent(&self) -> bool {
-        self.rescored >= self.cap
-    }
-}
-
 /// What an iterative mode-H scan carries between `amgettuple` calls:
 /// the lists ranked once on the first call, the position of the next
 /// unprobed one, the probed lists' candidates not yet rescored, and
 /// everything a batch needs. All OWNED: no buffer stays pinned
 /// (`scan_list` releases per page).
-pub(super) struct IvfCont {
+struct IvfCont {
     meta: MetaPage,
     query: Vec<f32>,
     scorer: Scorer,
     lists: Lists,
-    /// Lists in the first batch ([`plan::batch`]); a continuation
-    /// batch probes as many again.
+    /// Lists a batch probes ([`plan::batch`]): at least one for an
+    /// iterative scan, whose later batches probe as many again.
     nprobe: usize,
     pred: Option<Predicate>,
     /// Rows exact-rescored per batch ([`plan::batch`]).
@@ -462,30 +203,20 @@ pub(super) struct IvfCont {
     pending: Pending,
     budget: Budget,
     order: Order,
-    /// Sorted heap TIDs of the candidates an `auto` scan's first
-    /// batch fetched; the restart leaves them out. Empty for
-    /// every other scan.
-    skip: Vec<(u32, u16)>,
+    skip: Seen,
 }
 
 impl IvfCont {
     /// Mode-H IVF probe setup (`scan` module docs have the design):
     /// rotates the query and ranks the lists, ready for
-    /// [`IvfCont::next_batch`]. `prune` is [`early_stop`] for the
-    /// setting `mode` was resolved from.
+    /// [`IvfCont::next_batch`].
     fn begin(
         index: Index,
         meta: &MetaPage,
         query: Vec<f32>,
         pred: Option<Predicate>,
-        mode: IterativeScan,
-        prune: bool,
+        order: Order,
     ) -> Self {
-        debug_assert_ne!(
-            mode,
-            IterativeScan::Auto,
-            "the caller resolves `auto`"
-        );
         // The query's rotation (`P^T q`), the kernel and the prep
         // buffers: once per scan — never recomputed
         // per candidate or per list. The rotation's own tables are
@@ -502,44 +233,36 @@ impl IvfCont {
             pred.is_some(),
             For::Scan {
                 n_lists: directory.n_entries(),
-                iterative: mode != IterativeScan::Off,
+                iterative: order.iterative(),
             },
         );
+        debug_assert!(!order.iterative() || nprobe > 0);
         // `off` never probes past the first `nprobe` lists.
-        let keep = if mode == IterativeScan::Off {
+        let keep = if order.bounded() {
             nprobe
         } else {
-            ranked_lists.len()
+            usize::MAX
         };
-        let heads = ranked_lists
+        let ranked = ranked_lists
             .iter()
-            .take(keep)
-            .map(|&(i, _)| (i as u32, directory.list_head(i)))
-            .collect();
-        let order = match mode {
-            IterativeScan::StrictOrder => Order::Strict {
-                last: f32::NEG_INFINITY,
-            },
-            IterativeScan::Off => Order::Single { prune },
-            _ => Order::Relaxed,
-        };
+            .map(|&(i, _)| (i as u32, directory.list_head(i)));
 
         IvfCont {
             meta: *meta,
             query,
             scorer,
-            lists: Lists::new(heads, ranked_lists.len()),
+            lists: Lists::new(ranked, keep),
             nprobe,
             pred,
             pool,
             pending: Pending::new(),
             budget: Budget::new(max_scan_tuples()),
             order,
-            skip: Vec::new(),
+            skip: Seen::default(),
         }
     }
 
-    /// Probes the next `n_lists` lists (RaBitQ-estimated candidates,
+    /// Probes the next `nprobe` lists (RaBitQ-estimated candidates,
     /// with the optional in-loop filter intersection) into
     /// `pending`. The directory is fetched from the cache here (a
     /// later `amgettuple` may find it evicted and read again): each
@@ -547,7 +270,6 @@ impl IvfCont {
     fn probe(
         &mut self,
         index: Index,
-        n_lists: usize,
     ) {
         let directory = cached_directory(index, &self.meta);
         let mut buf = if self.order.bounded() {
@@ -557,7 +279,7 @@ impl IvfCont {
         };
         let mut counters = ScanCounters::default();
         let filter = self.pred.map(|p| (p.lo, p.hi));
-        let lists = self.lists.take(n_lists);
+        let lists = self.lists.take(self.nprobe);
         for &(list, head) in lists {
             debug_assert_ne!(
                 head, INVALID_BLOCK,
@@ -583,7 +305,7 @@ impl IvfCont {
         let probed = lists.len();
         let mut cands = buf.into_candidates();
         let kept_all = cands.len() as u64 == counters.scanned;
-        drop_seen(&mut cands, &self.skip);
+        self.skip.remove_from(&mut cands);
         self.pending.refill(cands, kept_all);
         record_scan_counters(&counters);
         record_lists_probed(probed);
@@ -597,15 +319,14 @@ impl IvfCont {
     /// The next batch, exact-rescored, best first (settled by
     /// [`Order::settle`]): the next `pool` candidates of the probed
     /// lists by estimated distance (deepen), or once none are left
-    /// the best `pool` of the next `n_lists` lists (widen).
+    /// the best `pool` of the next `nprobe` lists (widen).
     fn next_batch(
         &mut self,
         index: Index,
         heap: Heap,
-        n_lists: usize,
     ) -> Vec<(pg_sys::ItemPointerData, f32)> {
         if self.pending.is_drained() {
-            self.probe(index, n_lists);
+            self.probe(index);
         } else {
             record_scan_deepened();
         }
@@ -670,8 +391,8 @@ impl IvfCont {
                 "pg_cubelet: iterative scan stopped by \
                  cubelet.max_scan_tuples ({}): {} rows rescored, \
                  {left} candidates and {} of {} lists unprobed",
-                self.budget.cap,
-                self.budget.rescored,
+                self.budget.cap(),
+                self.budget.rescored(),
                 self.lists.len() - self.lists.probed(),
                 self.lists.len()
             );
@@ -679,14 +400,13 @@ impl IvfCont {
             return None;
         }
         check_for_interrupts();
-        let step = self.nprobe.max(1);
-        let batch = self.next_batch(index, heap, step);
+        let batch = self.next_batch(index, heap);
         pgrx::debug1!(
             "pg_cubelet: iterative scan batch: {} rows, {} rescored \
              so far, {left} candidates were left, {} of {} lists \
              probed",
             batch.len(),
-            self.budget.rescored,
+            self.budget.rescored(),
             self.lists.probed(),
             self.lists.len()
         );
@@ -703,25 +423,31 @@ impl IvfCont {
             "only a bounded batch keeps its fetched candidates"
         );
         let whole = self.lists.all_probed()
-            && self.pending.kept_all
+            && self.pending.kept_all()
             && self.pending.is_drained();
 
         (!whole).then(|| Restart {
+            fetched: Seen::new(
+                self.pending
+                    .fetched()
+                    .iter()
+                    .map(|c| c.tid)
+                    .collect(),
+            ),
             query: self.query,
             pred: self.pred,
-            fetched: self.pending.into_fetched(),
         })
     }
 }
 
 /// What an `auto` scan keeps after its first batch: the query and
-/// pushed key to restart from, and the candidates the batch fetched,
-/// found or not (the restart leaves them out; they count against
-/// `cubelet.max_scan_tuples`).
-pub(super) struct Restart {
+/// pushed key to restart from, and the TIDs of the candidates the
+/// batch fetched, found or not (the restart leaves them out; they
+/// count against `cubelet.max_scan_tuples`).
+struct Restart {
     query: Vec<f32>,
     pred: Option<Predicate>,
-    fetched: Vec<Candidate>,
+    fetched: Seen,
 }
 
 impl Restart {
@@ -739,26 +465,24 @@ impl Restart {
             &meta,
             self.query,
             self.pred,
-            IterativeScan::RelaxedOrder,
-            false,
+            Order::relaxed(),
         );
-        let mut skip: Vec<(u32, u16)> =
-            self.fetched.iter().map(|c| c.tid).collect();
-        skip.sort_unstable();
 
         IvfCont {
             budget: cont.budget.resumed(self.fetched.len() as u64),
-            skip,
+            skip: self.fetched,
             ..cont
         }
     }
 }
 
 /// What an iterative mode-H scan goes on with after a batch.
-/// Boxed: an `IvfCont` dwarfs the rest of the scan state.
-pub(super) enum More {
+pub(super) struct More(Next);
+
+enum Next {
     /// `auto`: start `relaxed_order` if the executor asks for more.
-    Restart(Box<Restart>),
+    Restart(Restart),
+    /// Boxed: an `IvfCont` dwarfs the rest of the scan state.
     Cont(Box<IvfCont>),
 }
 
@@ -770,13 +494,13 @@ impl More {
         index: Index,
         heap: Heap,
     ) -> Option<(Vec<(pg_sys::ItemPointerData, f32)>, More)> {
-        let mut cont = match self {
-            More::Restart(restart) => Box::new(restart.resume(index)),
-            More::Cont(cont) => cont,
+        let mut cont = match self.0 {
+            Next::Restart(restart) => Box::new(restart.resume(index)),
+            Next::Cont(cont) => cont,
         };
         let batch = cont.next(index, heap)?;
 
-        Some((batch, More::Cont(cont)))
+        Some((batch, More(Next::Cont(cont))))
     }
 }
 
@@ -798,250 +522,22 @@ pub(super) fn ivf_first_batch(
     pred: Option<Predicate>,
 ) -> (Vec<(pg_sys::ItemPointerData, f32)>, Option<More>) {
     let setting = iterative_scan();
-    let mode = match setting {
-        IterativeScan::Auto => IterativeScan::Off,
-        explicit => explicit,
+    let order = match setting {
+        IterativeScan::Auto | IterativeScan::Off => {
+            Order::single(early_stop(setting, scan_prune()))
+        }
+        IterativeScan::RelaxedOrder => Order::relaxed(),
+        IterativeScan::StrictOrder => Order::strict(),
     };
-    let prune = early_stop(setting, scan_prune());
-    let mut cont =
-        IvfCont::begin(index, meta, query, pred, mode, prune);
-    let first = cont.next_batch(index, heap, cont.nprobe);
+    let mut cont = IvfCont::begin(index, meta, query, pred, order);
+    let first = cont.next_batch(index, heap);
     let more = if setting == IterativeScan::Auto {
-        cont.into_restart().map(|r| More::Restart(Box::new(r)))
-    } else if mode != IterativeScan::Off && !cont.exhausted() {
-        Some(More::Cont(Box::new(cont)))
+        cont.into_restart().map(Next::Restart)
+    } else if cont.order.iterative() && !cont.exhausted() {
+        Some(Next::Cont(Box::new(cont)))
     } else {
         None
     };
 
-    (first, more)
-}
-
-/// Removes the candidates whose TID is in `seen` (sorted).
-fn drop_seen(
-    cands: &mut Vec<Candidate>,
-    seen: &[(u32, u16)],
-) {
-    if !seen.is_empty() {
-        cands.retain(|c| seen.binary_search(&c.tid).is_err());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn candidate(
-        block: u32,
-        offset: u16,
-    ) -> Candidate {
-        Candidate {
-            tid: (block, offset),
-            est: 0.0,
-            lo: f32::NEG_INFINITY,
-        }
-    }
-
-    fn tids(cands: &[Candidate]) -> Vec<(u32, u16)> {
-        cands.iter().map(|c| c.tid).collect()
-    }
-
-    #[test]
-    fn drop_seen_removes_exactly_the_tids_it_is_given() {
-        let mut cands: Vec<Candidate> =
-            [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2)]
-                .into_iter()
-                .map(|(block, offset)| candidate(block, offset))
-                .collect();
-        drop_seen(&mut cands, &[(0, 2), (1, 1), (2, 2)]);
-        assert_eq!(tids(&cands), [(0, 1), (1, 2), (2, 1)]);
-    }
-
-    #[test]
-    fn drop_seen_with_nothing_seen_or_nothing_in_common_changes_nothing()
-     {
-        let mut cands = vec![candidate(3, 1), candidate(1, 7)];
-        drop_seen(&mut cands, &[]);
-        assert_eq!(tids(&cands), [(3, 1), (1, 7)]);
-        drop_seen(&mut cands, &[(0, 1), (3, 2), (9, 9)]);
-        assert_eq!(
-            tids(&cands),
-            [(3, 1), (1, 7)],
-            "a block and an offset are both compared"
-        );
-    }
-
-    #[test]
-    fn drop_seen_can_empty_the_candidates() {
-        let mut cands = vec![candidate(5, 5), candidate(6, 6)];
-        drop_seen(&mut cands, &[(5, 5), (6, 6)]);
-        assert!(cands.is_empty());
-    }
-
-    #[test]
-    fn the_first_cut_is_whole_and_later_ones_stop_at_the_cap() {
-        let mut budget = Budget::new(10);
-        assert_eq!(budget.cut(25), 25, "the first batch is whole");
-        budget.spend(25);
-        assert!(budget.spent());
-        assert_eq!(budget.cut(5), 0);
-
-        let mut budget = Budget::new(10);
-        assert_eq!(budget.cut(0), 0);
-        assert_eq!(
-            budget.cut(25),
-            10,
-            "an empty first batch still counts as served"
-        );
-        budget.spend(4);
-        assert!(!budget.spent());
-        assert_eq!(budget.cut(25), 6);
-        assert_eq!(budget.cut(3), 3);
-    }
-
-    #[test]
-    fn a_resumed_budget_counts_the_fetched_and_cuts_at_once() {
-        let mut budget = Budget::new(10).resumed(7);
-        assert!(!budget.spent());
-        assert_eq!(budget.cut(25), 3);
-        budget.spend(3);
-        assert!(budget.spent());
-        assert!(Budget::new(10).resumed(10).spent());
-    }
-
-    fn rows(dists: &[f32]) -> Vec<(pg_sys::ItemPointerData, f32)> {
-        dists
-            .iter()
-            .map(|&d| (pg_sys::ItemPointerData::default(), d))
-            .collect()
-    }
-
-    fn last(order: &Order) -> f32 {
-        match order {
-            Order::Strict { last } => *last,
-            _ => unreachable!("strict only"),
-        }
-    }
-
-    #[test]
-    fn strict_drops_rows_closer_than_the_last_one_handed_out() {
-        let mut order = Order::Strict {
-            last: f32::NEG_INFINITY,
-        };
-        let mut batch = rows(&[1.0, 2.0, 3.0]);
-        order.settle(&mut batch);
-        assert_eq!(batch.len(), 3, "nothing handed out yet");
-        assert_eq!(last(&order), 3.0);
-
-        let mut batch = rows(&[2.0, 3.0, 5.0, f32::NAN]);
-        order.settle(&mut batch);
-        assert_eq!(batch.len(), 3);
-        assert_eq!(batch[0].1, 3.0, "a tie with the last one stays");
-        assert_eq!(last(&order), 3.0, "a NaN is never remembered");
-
-        let mut batch = rows(&[1.0]);
-        order.settle(&mut batch);
-        assert!(batch.is_empty());
-        assert_eq!(last(&order), 3.0, "an empty batch keeps it");
-    }
-
-    #[test]
-    fn relaxed_and_single_serve_every_batch_as_it_is() {
-        for mut order in [
-            Order::Relaxed,
-            Order::Single { prune: false },
-            Order::Single { prune: true },
-        ] {
-            let mut batch = rows(&[1.0, 5.0]);
-            order.settle(&mut batch);
-            let mut batch = rows(&[2.0, 3.0]);
-            order.settle(&mut batch);
-            assert_eq!(batch.len(), 2);
-        }
-    }
-
-    fn pending(ests: &[f32]) -> Pending {
-        let mut pending = Pending::new();
-        let cands = ests
-            .iter()
-            .enumerate()
-            .map(|(i, &est)| Candidate {
-                est,
-                ..candidate(0, i as u16)
-            })
-            .collect();
-        pending.refill(cands, true);
-
-        pending
-    }
-
-    fn offsets(cands: &[Candidate]) -> Vec<u16> {
-        cands.iter().map(|c| c.tid.1).collect()
-    }
-
-    #[test]
-    fn a_slice_is_the_best_estimates_left_and_a_nan_is_the_worst() {
-        let mut pending = pending(&[5.0, f32::NAN, 1.0, 4.0, 2.0]);
-        let mut best = offsets(pending.slice(2));
-        best.sort_unstable();
-        assert_eq!(best, [2, 4]);
-        pending.rescored(&[0, 1]);
-        assert_eq!(pending.left(), 3);
-
-        let mut next = offsets(pending.slice(2));
-        next.sort_unstable();
-        assert_eq!(next, [0, 3], "the NaN goes last");
-        pending.rescored(&[0, 1]);
-        assert_eq!(offsets(pending.slice(1)), [1]);
-    }
-
-    #[test]
-    fn the_fetched_go_first_and_the_rest_is_rescored_next() {
-        let mut pending = pending(&[1.0, 2.0, 3.0, 9.0]);
-        let slice = offsets(pending.slice(3));
-        // The early stop fetched the slice's second and third.
-        pending.rescored(&[1, 2]);
-        assert!(!pending.is_drained());
-        assert_eq!(pending.left(), 2);
-        pending.release_drained();
-        assert_eq!(pending.left(), 2, "not drained: kept");
-        let mut left = offsets(pending.slice(2));
-        left.sort_unstable();
-        assert_eq!(left, [slice[0], 3]);
-        assert_eq!(
-            offsets(&pending.into_fetched()),
-            [slice[1], slice[2]]
-        );
-    }
-
-    #[test]
-    fn drained_candidates_are_released_for_the_next_probe() {
-        let mut pending = pending(&[1.0, 2.0]);
-        pending.slice(2);
-        pending.rescored(&[0, 1]);
-        assert!(pending.is_drained());
-        pending.release_drained();
-        assert_eq!(pending.left(), 0);
-        // `refill` asserts it starts empty.
-        pending.refill(vec![candidate(1, 1)], false);
-        assert_eq!(pending.left(), 1);
-        assert!(!pending.kept_all);
-    }
-
-    #[test]
-    fn lists_take_stops_at_the_end_and_all_probed_needs_the_total() {
-        let mut lists =
-            Lists::new(vec![(0, 10), (1, 11), (2, 12)], 5);
-        assert_eq!(lists.take(2), [(0, 10), (1, 11)]);
-        assert!(!lists.done());
-        assert_eq!(lists.take(usize::MAX), [(2, 12)]);
-        assert!(lists.done());
-        assert!(lists.take(1).is_empty());
-        assert_eq!((lists.probed(), lists.len()), (3, 3));
-        assert!(!lists.all_probed(), "`off` kept 3 of 5 lists");
-
-        let mut lists = Lists::new(vec![(4, 40)], 1);
-        lists.take(1);
-        assert!(lists.all_probed());
-    }
+    (first, more.map(More))
 }
