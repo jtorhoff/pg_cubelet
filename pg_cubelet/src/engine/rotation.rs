@@ -565,7 +565,10 @@ mod tests {
     /// the construction in this module's docs): integer inputs,
     /// so every value is a dyadic rational. On-disk format: change
     /// them only with a format bump.
-    const PINNED: [Pinned; 2] = [
+    /// The third's seed is one whose rotation the unbiased
+    /// `shuffle` would change
+    /// (`the_third_pinned_seed_tells_the_shuffles_apart`).
+    const PINNED: [Pinned; 3] = [
         Pinned {
             seed: 0xC0DE_0064,
             d: 64,
@@ -595,6 +598,21 @@ mod tests {
             ],
             last: [0.584_716_8, 2.771_240_2],
             l1: 3_033.205_078,
+        },
+        Pinned {
+            seed: 0x5F4C,
+            d: 64,
+            input: (7, 3, 11),
+            first: [
+                0.093_75,
+                -2.536_132_812_5,
+                0.102_539_062_5,
+                2.082_031_25,
+                -1.537_597_656_25,
+                2.785_156_25,
+            ],
+            last: [-0.453_613_281_25, 0.688_964_843_75],
+            l1: 324.898_437_5,
         },
     ];
 
@@ -627,6 +645,43 @@ mod tests {
                 p.l1
             );
         }
+    }
+
+    /// Each round's permutation of the rotation's stream, by the
+    /// unbiased `shuffle` (`fair`) or the rotation's own.
+    fn permutations(
+        seed: u64,
+        dp: usize,
+        fair: bool,
+    ) -> Vec<Vec<usize>> {
+        let mut rng = SplitMix64::for_domain(seed, domain::ROTATION);
+
+        (0..ROUNDS)
+            .map(|_| {
+                (0..dp).for_each(|_| _ = rng.next_sign());
+                let mut perm: Vec<usize> = (0..dp).collect();
+                if fair {
+                    rng.shuffle(&mut perm);
+                } else {
+                    rng.shuffle_multiply_shift(&mut perm);
+                }
+
+                perm
+            })
+            .collect()
+    }
+
+    /// A rejection is rare at these bounds (one seed in about
+    /// 70,000 at D = 256): the third pinned seed has one, so the
+    /// pins fail if the rotation took the unbiased shuffle.
+    #[test]
+    fn the_third_pinned_seed_tells_the_shuffles_apart() {
+        let p = &PINNED[2];
+        let dp = padded_dim(p.d);
+        assert_ne!(
+            permutations(p.seed, dp, true),
+            permutations(p.seed, dp, false)
+        );
     }
 
     #[test]

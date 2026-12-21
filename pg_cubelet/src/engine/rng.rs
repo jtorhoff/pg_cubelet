@@ -88,8 +88,8 @@ impl SplitMix64 {
     /// A uniform index in `0..bound` (`bound > 0`): Lemire's
     /// multiply-shift, redrawn while the product's low half is
     /// below `2^32 mod bound`, which leaves each index the same
-    /// number of draws. That is rare (`bound / 2^32` at most),
-    /// and only then is the modulo taken.
+    /// number of draws. That is rare (at most `bound / 2^32` of
+    /// draws), and only then is the modulo taken.
     pub(crate) fn next_bounded(
         &mut self,
         bound: u32,
@@ -116,30 +116,29 @@ impl SplitMix64 {
     }
 
     /// `count` distinct indices in `0..rows`, ascending, by Floyd's
-    /// algorithm: memory in `count`, not `rows` (6 to 12 bytes an
-    /// index while drawn, 4 after). Row numbers are `u32`s, so
-    /// `rows` is at most `u32::MAX`.
+    /// algorithm: memory in `count`, not `rows` (10 to 16 bytes an
+    /// index while drawn, the table's and the result's; 4 after).
+    /// Row numbers are `u32`s, so `rows` is at most `u32::MAX`.
     pub(crate) fn distinct(
         &mut self,
         rows: usize,
         count: usize,
     ) -> Vec<u32> {
-        debug_assert!(rows <= u32::MAX as usize, "{rows} rows");
+        assert!(rows <= u32::MAX as usize, "{rows} rows"); // internal
         let count = count.min(rows);
         let mut chosen = Chosen::new(count);
         let mut out = Vec::with_capacity(count);
         for j in rows - count..rows {
             let t = self.next_bounded(j as u32 + 1);
-            // Every index chosen so far is below `j`.
             let pick = if chosen.insert(t) {
                 t
             } else {
+                // Every index chosen so far is below `j`.
+                chosen.insert(j as u32);
                 j as u32
             };
-            chosen.insert(pick);
             out.push(pick);
         }
-        drop(chosen);
         out.sort_unstable();
 
         out
@@ -157,7 +156,8 @@ impl SplitMix64 {
     }
 
     /// [`shuffle`](Self::shuffle) by the multiply-shift index
-    /// alone, never redrawn: biased by at most `len / 2^32`. The
+    /// alone, never redrawn: an index's odds off by about
+    /// `len / 2^32`, for a `len` far below `2^32`. The
     /// rotation's (on-disk format: an index's codes hold only
     /// against the rotation its seed regenerates), so it stays.
     pub(crate) fn shuffle_multiply_shift<T>(
@@ -178,17 +178,23 @@ impl SplitMix64 {
 struct Chosen {
     slots: Vec<u32>,
     shift: u32,
+    /// Indices held, at most the `count` the table was made for:
+    /// past it, a probe could find no free slot.
+    held: usize,
+    count: usize,
 }
 
 impl Chosen {
     const FREE: u32 = u32::MAX;
 
     fn new(count: usize) -> Self {
-        let slots = (count + count / 2).next_power_of_two().max(2);
+        let len = (count * 3).div_ceil(2).next_power_of_two().max(2);
 
         Chosen {
-            slots: vec![Self::FREE; slots],
-            shift: 64 - slots.trailing_zeros(),
+            slots: vec![Self::FREE; len],
+            shift: 64 - len.trailing_zeros(),
+            held: 0,
+            count,
         }
     }
 
@@ -202,9 +208,12 @@ impl Chosen {
         let hash =
             u64::from(index).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut at = (hash >> self.shift) as usize;
+
         loop {
             match self.slots[at] {
                 Self::FREE => {
+                    debug_assert!(self.held < self.count);
+                    self.held += 1;
                     self.slots[at] = index;
 
                     return true;
