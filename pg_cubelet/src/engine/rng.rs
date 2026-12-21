@@ -134,7 +134,8 @@ impl SplitMix64 {
                 t
             } else {
                 // Every index chosen so far is below `j`.
-                chosen.insert(j as u32);
+                let fresh = chosen.insert(j as u32);
+                debug_assert!(fresh, "{j} chosen twice");
                 j as u32
             };
             out.push(pick);
@@ -144,7 +145,11 @@ impl SplitMix64 {
         out
     }
 
-    /// Fisher–Yates shuffle of the *entire* slice.
+    /// Fisher–Yates shuffle of the *entire* slice. Not for what
+    /// is stored or regenerated from a stored seed: this shuffle's
+    /// draws changed once (to unbiased) and may again. The
+    /// rotation takes
+    /// [`shuffle_multiply_shift`](Self::shuffle_multiply_shift).
     pub(crate) fn shuffle<T>(
         &mut self,
         slice: &mut [T],
@@ -281,9 +286,10 @@ mod tests {
         }
     }
 
-    /// At a bound of `3 * 2^30`, multiply-shift gives every third
-    /// index two draws of four and the others one: an index
-    /// divisible by 3 half the time, not a third.
+    /// At a bound of `3 * 2^30`, of every 4 draws multiply-shift
+    /// gives 2 to the index divisible by 3 and 1 to each of the
+    /// other two, so that index comes up half the time, not a
+    /// third.
     #[test]
     fn bounded_draws_are_unbiased_where_multiply_shift_is_not() {
         let bound = 3u32 << 30;
@@ -366,6 +372,15 @@ mod tests {
         let mut sorted = v.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..256).collect::<Vec<_>>());
+    }
+
+    /// Past `u32::MAX` rows, `j as u32` would wrap: refused in
+    /// release too.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "rows")]
+    fn distinct_refuses_more_rows_than_a_u32_holds() {
+        SplitMix64::new(1).distinct(u32::MAX as usize + 1, 0);
     }
 
     #[test]

@@ -9,7 +9,7 @@ pg_pinecone's history.
   sets the first centroids and the batches), calibration's query rows and the count's blocks took a
   random index by a multiply-shift, which favours some indices by about `bound / 2^32`; a draw that would
   favour one is now redrawn, so every index is as likely. The rows are chosen in a hash table instead of a
-  B-tree: 2.5M of 100M rows in 0.07 s against 0.43 s, 10M in 0.4 s against 3.1 s (Apple M1). A seed can
+  B-tree: 2.5M of 100M rows in 0.07 s against 0.43 s, 10M of 100M rows in 0.4 s against 3.1 s (Apple M1). A seed can
   pick other rows than before, so an index built again can differ as one of another seed would. The
   rotation is unchanged. No reindex.
 

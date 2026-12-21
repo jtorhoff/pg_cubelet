@@ -565,7 +565,8 @@ mod tests {
     /// the construction in this module's docs): integer inputs,
     /// so every value is a dyadic rational. On-disk format: change
     /// them only with a format bump.
-    /// The third's seed is one whose rotation the unbiased
+    ///
+    /// `PINNED[2]`'s seed is one whose rotation the unbiased
     /// `shuffle` would change
     /// (`the_third_pinned_seed_tells_the_shuffles_apart`).
     const PINNED: [Pinned; 3] = [
@@ -658,7 +659,9 @@ mod tests {
 
         (0..ROUNDS)
             .map(|_| {
-                (0..dp).for_each(|_| _ = rng.next_sign());
+                for _ in 0..dp {
+                    rng.next_sign();
+                }
                 let mut perm: Vec<usize> = (0..dp).collect();
                 if fair {
                     rng.shuffle(&mut perm);
