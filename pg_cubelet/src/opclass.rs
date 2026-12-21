@@ -535,7 +535,8 @@ extension_sql!(
 
 #[cfg(test)]
 mod tests {
-    use super::{VECTOR_OPCLASSES, VectorType, metric_named};
+    use super::{VECTOR_OPCLASSES, VectorType};
+    use super::{metric_named, metric_of};
     use crate::engine::metric::Metric;
 
     /// Each row's name is its type and metric's, and it orders by
@@ -554,6 +555,7 @@ mod tests {
                 Metric::Ip => "<#>",
             };
             assert_eq!(o.operator, operator, "{}", o.name);
+            assert_eq!(metric_of(o.name), Some(o.metric));
         }
         assert_eq!(VECTOR_OPCLASSES.len(), 6);
     }

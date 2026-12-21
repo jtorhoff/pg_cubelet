@@ -36,6 +36,34 @@ fn am_errors_carry_sqlstate_and_hint() {
     );
 }
 
+/// An operator class of the access method that is not one of
+/// `opclass::VECTOR_OPCLASSES` has no metric: the build refuses it.
+#[pg_test]
+fn an_opclass_outside_the_table_is_refused() {
+    install_am_opclasses();
+    Spi::run(
+        r#"
+            CREATE OPERATOR CLASS err_custom_ops FOR TYPE vector
+                USING cubelet AS
+                OPERATOR 1 <=> (vector, vector) FOR ORDER BY
+                    float_ops;
+
+            CREATE TABLE err_custom (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(2)
+            )
+        "#,
+    )
+    .expect("create opclass and table");
+
+    let error = sql_error(
+        "CREATE INDEX err_custom_idx ON err_custom USING cubelet ( \
+         embedding err_custom_ops)",
+    );
+    assert_sql_error(&error, "0A000", &["'err_custom_ops'"]);
+    assert_sql_hint(&error, "vector_cosine_ops");
+}
+
 #[pg_test]
 fn native_index_errors_carry_sqlstate_and_hint() {
     install_am_opclasses();
