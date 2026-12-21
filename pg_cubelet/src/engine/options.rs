@@ -231,9 +231,9 @@ unsafe extern "C-unwind" fn validate_calibration_queries(
         unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy();
 
     if !text.trim().is_empty()
-        && let Err(problem) = super::calibration_queries::parse(&text)
+        && let Err(error) = super::calibration_queries::parse(&text)
     {
-        problem.raise();
+        error.raise();
     }
 }
 

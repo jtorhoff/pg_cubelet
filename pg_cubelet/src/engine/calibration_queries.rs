@@ -499,12 +499,14 @@ pub(crate) fn draw(
             } else {
                 caught.message
             };
-            let error = SqlError::new(caught.code, about(message));
-            let hint = "Make the table readable to the owner of the \
-                        indexed table, or leave calibration_queries \
-                        out.";
+            let error = SqlError::new(caught.code, about(message))
+                .hint(
+                    "Make the table readable to the owner of the \
+                     indexed table, or leave calibration_queries \
+                     out.",
+                );
 
-            report(error.hint(hint), rebuild)
+            report(error, rebuild)
         }
     }
 }
