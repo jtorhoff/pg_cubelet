@@ -423,9 +423,26 @@ fn native_calib_queries_a_name_is_schema_dot_table_and_a_column() {
             "public\u{a0}.queries",
             calq_name("public\u{a0}", "queries", None),
         ),
+        // The value's ends are trimmed, as the stored option is.
+        (
+            "\u{a0}public.queries\u{a0}",
+            calq_name("public", "queries", None),
+        ),
+        (
+            "public.\tqueries\n(\temb\r\n)",
+            calq_name("public", "queries", Some("emb")),
+        ),
+        ("\"a(b\".\"c\"(d)", calq_name("a(b", "c", Some("d"))),
+        ("s.\"x\"\"\"(a)", calq_name("s", "x\"", Some("a"))),
     ] {
         assert_eq!(parse_spec(raw), Ok(want), "{raw:?}");
     }
+    // Not truncated to NAMEDATALEN - 1, as before.
+    let long = "q".repeat(70);
+    assert_eq!(
+        parse_spec(&format!("public.{long}({long})")),
+        Ok(calq_name("public", &long, Some(&long))),
+    );
 }
 
 #[pg_test]
@@ -444,6 +461,8 @@ fn native_calib_queries_any_other_name_is_refused_with_its_shape() {
         "public.queries()",
         "public.queries(a, b)",
         "public.queries(a)(b)",
+        "public.queries(a(b))",
+        "public.queries\"(a)",
         "public.queries(a.b)",
         "public.queries) ",
         "public.queries embedding",

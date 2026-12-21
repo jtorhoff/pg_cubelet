@@ -8,7 +8,7 @@
 //! path to `pg_catalog` (hence the schema in the name). The owner's
 //! privileges are checked first, explicitly, so a rebuild a superuser
 //! drives (REINDEX, the maintenance worker) never reads what the
-//! owner cannot. Everything runs in a
+//! owner cannot. The read runs in a
 //! subtransaction that is rolled back: its locks end with the read
 //! and any ERROR comes out as an answer.
 //!
@@ -138,36 +138,31 @@ fn split_column(raw: &str) -> Option<(&str, Option<&str>)> {
     Some((&raw[..open], Some(column)))
 }
 
-/// The names `pg_catalog.parse_ident(text, strict => true)` reads
-/// from `text`, `None` if it refuses it: quoted, or bare and folded
-/// to lower case, as in SQL.
+/// [`crate::pg::parse_ident`]'s names of `text`, `None` if it refuses
+/// it or a name is not UTF-8 (in a database that is not).
 fn identifiers(text: &str) -> Option<Vec<String>> {
     // Its ERROR (22023) is caught in a subtransaction; any other one
     // is raised.
-    let parsed = guard::isolated_unless(
-        || {
-            // SAFETY: `parse_ident` takes a non-null `text` and
-            // `bool` and returns a `text[]`.
-            unsafe {
-                pgrx::direct_function_call::<Vec<String>>(
-                    pg_sys::parse_ident,
-                    &[text.into_datum(), true.into_datum()],
-                )
-            }
-        },
+    let names = guard::isolated_unless(
+        || crate::pg::parse_ident(text),
         |caught| {
             caught.code
                 != PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE
         },
-    );
+    )
+    .ok()?;
 
-    parsed.ok().flatten()
+    names
+        .into_iter()
+        .map(|name| String::from_utf8(name).ok())
+        .collect()
 }
 
 /// Parses the reloption: the schema is required because a build runs
 /// with a restricted search path.
 pub(crate) fn parse_spec(raw: &str) -> Result<Spec, String> {
     let parsed = (|| {
+        // Trimmed as the stored option is when a build reads it.
         let (name, column) = split_column(raw.trim())?;
         let [schema, table] =
             <[String; 2]>::try_from(identifiers(name)?).ok()?;
