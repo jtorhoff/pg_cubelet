@@ -198,31 +198,6 @@ pub(crate) enum SplitRead {
     Gone,
 }
 
-/// A registered snapshot of now, for [`Fetch::split_read`];
-/// unregistered on drop (an error leaves it to the resource owner).
-pub(crate) struct Latest(pg_sys::Snapshot);
-
-impl Latest {
-    pub(crate) fn take() -> Latest {
-        // SAFETY: registered with the current resource owner, which
-        // releases it if `drop` never runs.
-        Latest(unsafe {
-            pg_sys::RegisterSnapshot(pg_sys::GetLatestSnapshot())
-        })
-    }
-}
-
-impl Drop for Latest {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            return;
-        }
-
-        // SAFETY: registered by `take`, unregistered once.
-        unsafe { pg_sys::UnregisterSnapshot(self.0) }
-    }
-}
-
 /// Rows of a [`Heap`] by TID: an index fetch and its slot.
 pub(crate) struct Fetch<'scan> {
     heap: Heap<'scan>,
@@ -301,30 +276,32 @@ impl Fetch<'_> {
     }
 
     /// The vector (`attnum`) a split (`engine::split`) encodes anew
-    /// for the record of `tid`: of the version `latest` sees, else
-    /// (an insert in progress, a row deleted since a snapshot still
-    /// open) of the newest version of its HOT chain that has one. Not
-    /// just any version: where the chain is older than the index
+    /// for the record of `tid`: of the version live now, else (an
+    /// insert in progress, a row deleted since a snapshot still open)
+    /// of the newest version of its HOT chain that has one. Not just
+    /// any version: where the chain is older than the index
     /// (`indcheckxmin`), an old one can hold another vector or NULL.
-    /// The heap's snapshot must be `SnapshotAny`. A deleted version's
-    /// out-of-line value may be gone already (VACUUM of the TOAST
-    /// table): an error (XX001). A malformed vector, or one of
-    /// another dimension than `dim`, is 22000 naming the row.
+    /// Not by an MVCC snapshot: a parallel VACUUM may take none. A
+    /// deleted version's out-of-line value may be gone already
+    /// (VACUUM of the TOAST table): an error (XX001). A malformed
+    /// vector, or one of another dimension than `dim`, is 22000
+    /// naming the row.
     pub(crate) fn split_read(
         &mut self,
         tid: pg_sys::ItemPointerData,
         attnum: i16,
         dim: usize,
-        latest: &Latest,
     ) -> SplitRead {
+        let live = &raw mut pg_sys::SnapshotSelfData;
+        let any = &raw mut pg_sys::SnapshotAnyData;
         let (mut again, mut found) = (false, tid);
-        if self.version(&mut found, latest.0, &mut again)
+        if self.version(&mut found, live, &mut again)
             && self.column(attnum).is_some()
         {
             return self.split_vector(found, attnum, dim);
         }
         let (mut again, mut at, mut newest) = (false, tid, None);
-        while self.version(&mut at, self.heap.snapshot, &mut again) {
+        while self.version(&mut at, any, &mut again) {
             if self.column(attnum).is_some() {
                 newest = Some(at);
             }
@@ -332,12 +309,12 @@ impl Fetch<'_> {
         let Some(mut found) = newest else {
             return SplitRead::Gone;
         };
-        // SAFETY: the open table, its `SnapshotAny` and a live slot.
+        // SAFETY: the open table, a static snapshot and a live slot.
         let still = unsafe {
             pg_sys::table_tuple_fetch_row_version(
                 self.heap.rel,
                 &mut found,
-                self.heap.snapshot,
+                any,
                 self.slot,
             )
         };
@@ -350,18 +327,18 @@ impl Fetch<'_> {
     }
 
     /// Puts the next version of the HOT chain at `tid` that
-    /// `snapshot` sees in the slot, `tid` its place; `again` is false
-    /// for the first and Postgres's to keep between calls.
+    /// `snapshot`, a static one, sees in the slot, `tid` its place.
+    /// `again` is false for the first and Postgres's to keep between
+    /// calls. (An MVCC snapshot would start over each time.)
     fn version(
         &mut self,
         tid: &mut pg_sys::ItemPointerData,
         snapshot: pg_sys::Snapshot,
         again: &mut bool,
     ) -> bool {
-        let first = !*again;
-        // SAFETY: a live fetch and slot (`Heap::fetch`); a registered
-        // snapshot or `SnapshotAny`.
-        let found = unsafe {
+        // SAFETY: a live fetch and slot (`Heap::fetch`) and a static
+        // snapshot.
+        unsafe {
             pg_sys::table_index_fetch_tuple(
                 self.fetch,
                 tid,
@@ -370,11 +347,7 @@ impl Fetch<'_> {
                 again,
                 std::ptr::null_mut(),
             )
-        };
-
-        // An MVCC snapshot sees one version: Postgres leaves `again`
-        // false, and a second call would start over.
-        found && (first || *again)
+        }
     }
 
     /// The slot's column `attnum`, `None` if NULL.

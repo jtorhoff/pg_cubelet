@@ -944,6 +944,51 @@ fn the_directory_walks_refuse_more_entries_than_n_lists() {
     assert_sql_error(&dump, "XX002", &[over]);
 }
 
+/// Fewer entries than `n_lists`: a scan would pass lists over, and a
+/// VACUUM would take their pages for unused.
+#[pg_test]
+fn the_directory_walks_refuse_fewer_entries_than_n_lists() {
+    let table = "dir_under_n_lists";
+    let index_oid = one_list_filtered_index(table, 2);
+    {
+        let index_open = open_index_oid(index_oid);
+        let index = index_open.index();
+        let meta = crate::engine::metapage::read(index);
+        crate::engine::scan::test_corrupt_directory_n_entries(
+            index,
+            meta.centroid_dir_start,
+            1,
+        );
+    }
+    let under = "fewer entries across its pages than the metapage's \
+                 n_lists (2)";
+
+    let scan = sql_error(&format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'
+            LIMIT 5
+        "#,
+        &[&table],
+    ));
+    assert_sql_error(&scan, "XX002", &[under]);
+    let sweep = error_of(|| {
+        let open = open_index_oid(index_oid);
+        let meta = crate::engine::metapage::read(open.index());
+        crate::engine::vacuum::bulk_delete(
+            open.index(),
+            &meta,
+            |_| false,
+        );
+    });
+    assert_sql_error(&sweep, "XX002", &[under]);
+    let cleanup = error_of(|| {
+        crate::am::test_vacuum_cleanup(index_oid, true);
+    });
+    assert_sql_error(&cleanup, "XX002", &[under]);
+}
+
 /// A stored vector whose finite 1e20 components overflow to Inf in
 /// our arithmetic (cosine: `Inf/Inf = NaN`) must abort neither a
 /// clustered `CREATE INDEX` (k-means, final assign) nor a later

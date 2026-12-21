@@ -13,8 +13,9 @@ pg_pinecone's history.
   list count.
   - Inserts do not wait: a list being split takes no rows, and they go to the next-nearest list. With every
     list sealed (an index of very few lists) an insert is refused with 55P03: retry it.
-  - The old list's pages are reused by the first VACUUM no older snapshot holds back. A standby query that
-    reads a page a replayed VACUUM reused is cancelled (40001) unless `hot_standby_feedback` is on.
+  - The old list's pages are reused by a later VACUUM, once no snapshot is older than the last split. A
+    standby query that reads a page a replayed VACUUM reused is cancelled (40001) unless
+    `hot_standby_feedback` is on.
   - An error in one list's split is a WARNING; the other lists split and the VACUUM goes on. A list whose
     split came to nothing is tried again once it has grown a quarter. An index of one list is not split.
   - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
@@ -201,8 +202,7 @@ pg_pinecone's history.
   with `auto_maintain` on, drops `<index>_ccold`). While a `REINDEX CONCURRENTLY` runs in its database, or
   a session there has `track_activities` off (the worker reads `pg_stat_activity`), the worker purges no
   schedule of a dropped index: the one the REINDEX is about to move stays. A cancel or a termination while
-  the copy looks up the index it copies ends the REINDEX. Page layout 3: indexes of layout 2 need a
-  `REINDEX`.
+  the copy looks up the index it copies ends the REINDEX.
 - **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
   `cubelet.schedule_maintenance` once its drift reaches the threshold, without a separate opt-in; an
   unscheduled index is never rebuilt. To keep scheduled indexes reporting drift only, `ALTER SYSTEM SET
@@ -226,7 +226,7 @@ pg_pinecone's history.
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
-  on-disk format is not: one metapage layout (tag 4, no `mode` byte) for filtered and unfiltered indexes,
+  on-disk format is not: one metapage layout (tag 5, no `mode` byte) for filtered and unfiltered indexes,
   and the list page layout below. A pg_pinecone index's metapage is an unknown version: every scan and
   insert refuses it until a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and
   build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at

@@ -40,10 +40,11 @@
 //!
 //! ## Page reuse
 //! After 4 no entry names `l`'s old chain. Its pages are reused once
-//! no snapshot is older than the stamp, the next full transaction id
-//! read under the metapage's lock in 4 (a scan that read the old
-//! generation took its snapshot before), as nbtree reuses deleted
-//! pages: the first VACUUM past it writes them free
+//! no snapshot is older than the index's one stamp: the next full
+//! transaction id, read under the metapage's lock in 4 (a scan that
+//! read the old generation took its snapshot before) and moved on by
+//! every later retirement, as nbtree reuses deleted pages. The first
+//! VACUUM past it writes them free
 //! (`pages::free_page_body`) and records them in the free space map,
 //! where `Index::allocate` finds them for list chains. A page is
 //! reused when its chain id is no entry's: only this module writes
@@ -57,15 +58,15 @@
 //! Until 4 nothing names the new chains, so a split that stops leaves
 //! `l` whole. The metapage's split flag is set before the first seal
 //! and cleared after the last split: a crash or a cancel between
-//! leaves at most a sealed list, which the next VACUUM unseals, and
-//! unnamed pages, which it frees with the retired ones.
+//! leaves at most a sealed list and unnamed pages. The next VACUUM
+//! unseals the list and stamps the pages, freed like retired ones.
 //!
 //! Each split runs in a subtransaction of its own, and
 //! `amvacuumcleanup` runs the whole in one: an error is a WARNING,
 //! and the other lists and the VACUUM go on. A list whose split came
 //! to nothing (an error, too few rows, rows alike, a half left empty
-//! or as long as the list was) keeps its row count on its head and is
-//! not tried again until it has grown a quarter.
+//! or nearly as long as the list was) keeps its row count on its head
+//! and is not tried again until it has grown a quarter.
 
 #![forbid(unsafe_code)]
 
@@ -81,7 +82,7 @@ use super::{
     buffer::{self, Image, Index, Lock, PageBuf, PageImage, corrupt},
     chain::{Chain, ChainRef, Walker},
     distance,
-    heap::{Heap, Latest, SplitRead, tid_of},
+    heap::{Heap, SplitRead, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
     metric::{Metric, exact_key},
     options::MAX_N_LISTS,
@@ -142,6 +143,8 @@ pub(crate) enum Step {
     /// Unsealing the list after its split failed: it may stay sealed
     /// until the next VACUUM.
     Repair,
+    /// Marking a half as long as its list, for it to wait.
+    Mark,
 }
 
 /// Lists past the bound a VACUUM left unsplit.
@@ -155,7 +158,7 @@ pub(crate) struct Unsplit {
     pub(crate) not_shrunk: u32,
     /// Not grown since a split of it came to nothing.
     pub(crate) waiting: u32,
-    /// An index of fewer than [`MIN_LISTS`] lists.
+    /// An index of fewer than [`MIN_LISTS`] non-empty lists.
     pub(crate) few_lists: u32,
     /// At `MAX_N_LISTS`.
     pub(crate) full: u32,
@@ -200,11 +203,11 @@ pub(crate) fn split_bound(
     Some((SPLIT_FACTOR * fresh).max(MIN_SPLIT_ROWS as f64))
 }
 
-/// `amvacuumcleanup`'s list maintenance (module docs): past the
-/// stamp, reuses retired pages; unseals what an interrupted VACUUM
-/// left sealed; then splits each list past [`split_bound`], largest
-/// first. What it did goes to `outcome`, which outlives an error.
-/// `heap` reads rows under `SnapshotAny`.
+/// `amvacuumcleanup`'s list maintenance (module docs): walks every
+/// list; past the stamp, reuses retired pages; unseals what an
+/// interrupted VACUUM left sealed; then splits each list past
+/// [`split_bound`], largest first. What it did goes to `outcome`,
+/// which outlives an error. `heap` reads rows under `SnapshotAny`.
 pub(crate) fn maintain(
     index: Index,
     heap: Heap,
@@ -231,6 +234,8 @@ pub(crate) fn maintain_with(
         return;
     }
     let state = metapage::read_split_state(index);
+    // First: `recycle` trusts the chain ids this checks.
+    let lists = survey(index, &meta);
     let past = state.recycle.is_some_and(|x| removable(x.get()));
     if past {
         // An interrupted VACUUM's unnamed pages too: no scan ever
@@ -238,17 +243,13 @@ pub(crate) fn maintain_with(
         outcome.freed = recycle(index, &meta);
         edit_meta(index, |fields| fields.clear_recycle());
     }
-    if state.interrupted {
-        outcome.repaired = true;
-        if !past {
-            stamp(index);
-        }
+    if state.interrupted && !past {
+        stamp(index);
     }
-
-    let lists = survey(index, &meta);
     for list in lists.iter().filter(|l| l.sealed) {
         unseal(index, &meta, list.entry);
     }
+    outcome.repaired = state.interrupted;
     let rows: u64 = lists.iter().map(|l| l.rows as u64).sum();
     let bound =
         split_bound(rows, meta.total_vectors, meta.built_lists)
@@ -256,16 +257,10 @@ pub(crate) fn maintain_with(
     let queue = due(&lists, bound, &mut outcome.unsplit);
     if lists.len() < MIN_LISTS && !queue.is_empty() {
         outcome.unsplit.few_lists = queue.len() as u32;
-        Notice::new(format!(
-            "pg_cubelet: index \"{}\" has fewer than {MIN_LISTS} \
-             lists, too few to split one",
-            index.name()
-        ))
-        .hint(format!(
-            "to give it more lists, set n_lists and run {}",
-            index.reindex_hint()
-        ))
-        .warning();
+        // More lists would not part rows all alike.
+        if (meta.n_lists as usize) < MIN_LISTS {
+            warn_few_lists(index);
+        }
     } else if !queue.is_empty() {
         set_running(index, true);
         let unsealed = split_all(index, heap, queue, bound, outcome);
@@ -281,6 +276,28 @@ pub(crate) fn maintain_with(
     if state.interrupted {
         set_running(index, false);
     }
+}
+
+/// The WARNING for a list grown in an index of too few lists.
+fn warn_few_lists(index: Index) {
+    let name = crate::errors::qualified(
+        index.schema().as_deref(),
+        &index.name(),
+    );
+    Notice::new(format!(
+        "pg_cubelet: index \"{}\" has fewer than {MIN_LISTS} lists, \
+         too few to split one",
+        index.name()
+    ))
+    .hint(format!(
+        "to size the lists by the table: {}; {}",
+        crate::spi::format_sql(
+            "ALTER INDEX %s RESET (n_lists)",
+            &[&name],
+        ),
+        index.reindex_hint()
+    ))
+    .warning();
 }
 
 /// Splits the lists of `queue`, largest first, and their halves still
@@ -301,7 +318,7 @@ fn split_all(
             outcome.unsplit.full = queue.len() as u32 + 1;
             Notice::new(format!(
                 "pg_cubelet: index \"{}\" has the most lists an \
-                 index holds ({MAX_N_LISTS}): none is split",
+                 index holds ({MAX_N_LISTS}): no more are split",
                 index.name()
             ))
             .hint(format!(
@@ -313,7 +330,15 @@ fn split_all(
         }
         // Its own subtransaction: an error in one list (a heap row
         // it cannot read) leaves the others to split.
-        match isolated(|| split(index, heap, entry)) {
+        let ended = isolated(|| {
+            let ended = split(index, heap, entry);
+            if let Ended::Nothing { list, wrote, .. } = &ended {
+                came_to_nothing(index, list, *wrote);
+            }
+
+            ended
+        });
+        match ended {
             Ok(Ended::Split { halves, dead }) => {
                 outcome.splits += 1;
                 outcome.dead += dead;
@@ -325,14 +350,25 @@ fn split_all(
                         queue.push(half);
                     } else {
                         outcome.unsplit.not_shrunk += 1;
-                        let meta = metapage::read(index);
-                        set_tried(index, &meta, &half);
+                        let marked = isolated(|| {
+                            let meta = metapage::read(index);
+                            set_tried(index, &meta, &half)
+                        });
+                        if let Err(caught) = marked {
+                            outcome.failed.push(Failure {
+                                entry: half.entry,
+                                step: Step::Mark,
+                                caught,
+                            });
+                        }
                     }
                 }
                 queue.sort_unstable();
             }
-            Ok(Ended::TooFew) => outcome.unsplit.too_few += 1,
-            Ok(Ended::Unparted) => outcome.unsplit.unparted += 1,
+            Ok(Ended::Nothing { why, .. }) => match why {
+                Why::TooFew => outcome.unsplit.too_few += 1,
+                Why::Unparted => outcome.unsplit.unparted += 1,
+            },
             Err(caught) => {
                 outcome.failed.push(Failure {
                     entry,
@@ -398,6 +434,10 @@ fn came_to_nothing(
     list: &Pending,
     wrote: bool,
 ) {
+    #[cfg(feature = "pg_test")]
+    if TEST_FAIL_REPAIR.get() {
+        crate::errors::bad_data("a test failed the repair").raise()
+    }
     let meta = metapage::read(index);
     set_tried(index, &meta, list);
     if wrote {
@@ -478,13 +518,24 @@ fn survey(
 enum Ended {
     /// Published: the halves, and the dead rows dropped.
     Split { halves: [Pending; 2], dead: u64 },
-    /// `l` as it was, but marked tried: too few live rows ...
+    /// `list` is whole but still sealed ([`came_to_nothing`]); new
+    /// pages were `wrote` or not.
+    Nothing {
+        list: Pending,
+        why: Why,
+        wrote: bool,
+    },
+}
+
+/// Why a [`split`] came to nothing.
+enum Why {
+    /// Too few live rows.
     TooFew,
-    /// ... or rows 2-means cannot part, or a half left empty.
+    /// Rows 2-means cannot part, or a half left empty.
     Unparted,
 }
 
-/// Splits entry `entry`'s list (module docs).
+/// Splits entry `entry`'s list (module docs), or leaves it sealed.
 fn split(
     index: Index,
     heap: Heap,
@@ -506,15 +557,14 @@ fn split(
         sealed: true,
         tried: 0,
     };
-    let latest = Latest::take();
     let mut fetch = heap.fetch();
     let mut read = |record: &ListRecord<'_>| {
         check_for_interrupts();
+
         match fetch.split_read(
             tid_of(record.tid),
             meta.heap_attnum,
             meta.dim as usize,
-            &latest,
         ) {
             SplitRead::Vector(x) => {
                 Some(in_index_space(meta.metric, x))
@@ -523,6 +573,8 @@ fn split(
         }
     };
     let stride = rows.div_ceil(sample_cap(meta.dim as usize)).max(1);
+    #[cfg(feature = "pg_test")]
+    TEST_MAX_STRIDE.set(TEST_MAX_STRIDE.get().max(stride));
     let mut sample = Vec::new();
     let mut at = 0usize;
     walk_records(index, chain, &geometry, |record| {
@@ -532,9 +584,11 @@ fn split(
         at += 1;
     });
     if sample.len() * stride < MIN_SPLIT_ROWS {
-        came_to_nothing(index, &list, false);
-
-        return Ended::TooFew;
+        return Ended::Nothing {
+            list,
+            why: Why::TooFew,
+            wrote: false,
+        };
     }
     let seed = SplitMix64::for_domain(
         meta.seed ^ u64::from(chain.id),
@@ -545,9 +599,11 @@ fn split(
     });
     drop(sample);
     let Some(centroids) = parted else {
-        came_to_nothing(index, &list, false);
-
-        return Ended::Unparted;
+        return Ended::Nothing {
+            list,
+            why: Why::Unparted,
+            wrote: false,
+        };
     };
 
     // 3.
@@ -575,9 +631,11 @@ fn split(
     #[cfg(feature = "pg_test")]
     test_failure_point(entry);
     if written.iter().any(|w| w.rows == 0) {
-        came_to_nothing(index, &list, true);
-
-        return Ended::Unparted;
+        return Ended::Nothing {
+            list,
+            why: Why::Unparted,
+            wrote: true,
+        };
     }
 
     // 4.
@@ -824,14 +882,15 @@ fn walk_records(
     while block != INVALID_BLOCK {
         hops.step();
         let page = read_chain_page(index, chain, block, Lock::Share);
-        let (records, next) = {
-            let list_page = parse(index, &page, block, geometry);
-            let records: Vec<ListRecord<'static>> = (0..list_page.n)
-                .map(|i| owned(list_page.record(i)))
-                .collect();
+        let (page, (records, next)) =
+            parsed(index, page, geometry, |list_page| {
+                let records: Vec<ListRecord<'static>> = (0
+                    ..list_page.n)
+                    .map(|i| owned(list_page.record(i)))
+                    .collect();
 
-            (records, list_page.next_block)
-        };
+                (records, list_page.next_block)
+            });
         drop(page);
         records.iter().for_each(&mut each);
         crate::pg::vacuum_delay();
@@ -1003,12 +1062,12 @@ fn set_seal(
     let mut block = chain.head;
     loop {
         hops.step();
-        let mut tail =
+        let tail =
             read_chain_page(index, chain, block, Lock::Exclusive);
-        let (next, had) = {
-            let page = parse(index, &tail, block, geometry);
-            (page.next_block, page.flags())
-        };
+        let (mut tail, (next, had)) =
+            parsed(index, tail, geometry, |page| {
+                (page.next_block, page.flags())
+            });
         if next != INVALID_BLOCK {
             block = next;
             continue;
@@ -1042,19 +1101,28 @@ fn unseal(
     set_seal(index, directory.chain(entry), &geometry, false);
 }
 
-fn parse<'a>(
+/// What `f` makes of `page`, parsed, and the page; a corrupt one is
+/// let go before the error (`PageBuf`).
+fn parsed<T>(
     index: Index,
-    page: &'a PageBuf,
-    block: pg_sys::BlockNumber,
+    page: PageBuf,
     geometry: &Geometry,
-) -> ListPage<'a> {
-    match ListPage::parse_with(page.contents(), geometry) {
-        Ok(list_page) => list_page,
-        Err(problem) => corrupt!(
-            index,
-            "pg_cubelet: corrupt list page at block {block} — \
-             {problem}"
-        ),
+    f: impl FnOnce(&ListPage<'_>) -> T,
+) -> (PageBuf, T) {
+    let out = ListPage::parse_with(page.contents(), geometry)
+        .map(|list_page| f(&list_page))
+        .map_err(|problem| problem.to_string());
+    match out {
+        Ok(out) => (page, out),
+        Err(problem) => {
+            let block = page.block();
+            drop(page);
+            corrupt!(
+                index,
+                "pg_cubelet: corrupt list page at block {block} — \
+                 {problem}"
+            )
+        }
     }
 }
 
@@ -1188,66 +1256,74 @@ fn publish(
         .then(|| index.read(home.block, Lock::Exclusive));
     let mut tail = index.read(last.block, Lock::Exclusive);
     let (delta, full) = (Image::Delta, Image::Full);
-    let done = match (other.as_mut(), fresh.as_mut()) {
-        (None, None) => buffer::try_write(
-            index,
-            [(&mut head, delta), (&mut tail, delta)],
-            |[m, l]| {
-                ends(l, last)?;
-                stamped(m)?;
-                keep(l);
-                append(l, None);
+    let done: Result<(), String> =
+        match (other.as_mut(), fresh.as_mut()) {
+            (None, None) => buffer::try_write(
+                index,
+                [(&mut head, delta), (&mut tail, delta)],
+                |[m, l]| {
+                    ends(l, last)?;
+                    stamped(m)?;
+                    keep(l);
+                    append(l, None);
 
-                Ok(())
-            },
-        ),
-        (Some(other), None) => buffer::try_write(
-            index,
-            [(&mut head, delta), (other, delta), (&mut tail, delta)],
-            |[m, h, l]| {
-                ends(h, home)?;
-                ends(l, last)?;
-                stamped(m)?;
-                keep(h);
-                append(l, None);
+                    Ok(())
+                },
+            ),
+            (Some(other), None) => buffer::try_write(
+                index,
+                [
+                    (&mut head, delta),
+                    (other, delta),
+                    (&mut tail, delta),
+                ],
+                |[m, h, l]| {
+                    ends(h, home)?;
+                    ends(l, last)?;
+                    stamped(m)?;
+                    keep(h);
+                    append(l, None);
 
-                Ok(())
-            },
-        ),
-        (None, Some(fresh)) => buffer::try_write(
-            index,
-            [(&mut head, delta), (&mut tail, delta), (fresh, full)],
-            |[m, l, f]| {
-                ends(l, last)?;
-                stamped(m)?;
-                keep(l);
-                append(l, fresh_block);
-                f.write_body(&fresh_body);
+                    Ok(())
+                },
+            ),
+            (None, Some(fresh)) => buffer::try_write(
+                index,
+                [
+                    (&mut head, delta),
+                    (&mut tail, delta),
+                    (fresh, full),
+                ],
+                |[m, l, f]| {
+                    ends(l, last)?;
+                    stamped(m)?;
+                    keep(l);
+                    append(l, fresh_block);
+                    f.write_body(&fresh_body);
 
-                Ok(())
-            },
-        ),
-        (Some(other), Some(fresh)) => buffer::try_write(
-            index,
-            [
-                (&mut head, delta),
-                (other, delta),
-                (&mut tail, delta),
-                (fresh, full),
-            ],
-            |[m, h, l, f]| {
-                ends(h, home)?;
-                ends(l, last)?;
-                stamped(m)?;
-                keep(h);
-                append(l, fresh_block);
-                f.write_body(&fresh_body);
+                    Ok(())
+                },
+            ),
+            (Some(other), Some(fresh)) => buffer::try_write(
+                index,
+                [
+                    (&mut head, delta),
+                    (other, delta),
+                    (&mut tail, delta),
+                    (fresh, full),
+                ],
+                |[m, h, l, f]| {
+                    ends(h, home)?;
+                    ends(l, last)?;
+                    stamped(m)?;
+                    keep(h);
+                    append(l, fresh_block);
+                    f.write_body(&fresh_body);
 
-                Ok(())
-            },
-        ),
-    };
-    let done: Result<(), String> = done;
+                    Ok(())
+                },
+            ),
+        };
     if let Err(problem) = done {
         drop((head, other, tail, fresh));
         corrupt!(index, "pg_cubelet: corrupt index — {problem}");
@@ -1376,6 +1452,12 @@ thread_local! {
     /// are written, and with what.
     pub(crate) static TEST_FAIL_SPLIT: Cell<Option<FailSplit>> =
         const { Cell::new(None) };
+    /// TEST-ONLY: [`came_to_nothing`] raises.
+    pub(crate) static TEST_FAIL_REPAIR: Cell<bool> =
+        const { Cell::new(false) };
+    /// TEST-ONLY: the largest stride a split sampled a list by.
+    pub(crate) static TEST_MAX_STRIDE: Cell<usize> =
+        const { Cell::new(0) };
 }
 
 #[cfg(feature = "pg_test")]
@@ -1442,7 +1524,7 @@ pub(crate) fn test_tried(
     let chain = directory.chain(entry);
     let head = read_chain_page(index, chain, chain.head, Lock::Share);
 
-    parse(index, &head, chain.head, &geometry).tried
+    parsed(index, head, &geometry, |page| page.tried).1
 }
 
 /// TEST-ONLY: sets entry `entry`'s `tried`.

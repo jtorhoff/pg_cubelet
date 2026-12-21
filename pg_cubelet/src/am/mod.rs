@@ -396,6 +396,10 @@ pub(crate) fn report_maintenance(
                 format!("the split of list {entry} stopped"),
                 "the list is tried again once it has grown a quarter",
             ),
+            Step::Mark => (
+                format!("marking list {entry} to wait stopped"),
+                "the next VACUUM may try to split the list again",
+            ),
             Step::Repair => (
                 format!("list {entry} was left as the split left it"),
                 "it may take no inserts until the next VACUUM \
@@ -418,8 +422,9 @@ pub(crate) fn report_maintenance(
         "pg_cubelet: index \"{}\": {} lists split, {} dead rows \
          dropped, {} pages freed; {} halves nearly as long as their \
          list; left unsplit: {} with too few rows, {} whose rows \
-         2-means cannot part, {} not grown since, {} in an index of \
-         fewer than {MIN_LISTS} lists, {} at the list ceiling, {} by \
+         2-means cannot part, {} not grown a quarter since a split \
+         came to nothing, {} in an index of fewer than {MIN_LISTS} \
+         non-empty lists, {} at the list ceiling, {} by \
          an error{}{}",
         index.name(),
         done.splits,
@@ -484,14 +489,33 @@ fn warn_of(
 }
 
 /// TEST-ONLY: `amvacuumcleanup`'s body on index `oid`, in the
-/// test's transaction, its table locked as VACUUM locks it.
-/// `removable` stands in for the horizon test of the recycle stamp,
-/// which the test's own snapshot holds back.
+/// test's transaction. `removable` stands in for the horizon test of
+/// the recycle stamp, which the test's own snapshot holds back.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_vacuum_cleanup(
     oid: pg_sys::Oid,
     removable: bool,
 ) -> Outcome {
+    let mut done = Outcome::default();
+    test_with_heap(oid, |index, heap| {
+        crate::engine::split::maintain_with(
+            index,
+            heap,
+            |_| removable,
+            &mut done,
+        )
+    });
+
+    done
+}
+
+/// TEST-ONLY: runs `f` on index `oid` and its table, locked as VACUUM
+/// locks them.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_with_heap(
+    oid: pg_sys::Oid,
+    f: impl FnOnce(Index, crate::engine::heap::Heap),
+) {
     let lock = pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
     // SAFETY: the relations are opened and closed here, locked for
     // the call; `SnapshotAnyData` needs no registration.
@@ -499,23 +523,14 @@ pub(crate) fn test_vacuum_cleanup(
         let table_oid = pg_sys::IndexGetRelation(oid, false);
         let table = pg_sys::table_open(table_oid, lock);
         let rel = pg_sys::index_open(oid, lock);
-        let index = Index::from_raw(rel);
         let heap = crate::engine::heap::Heap::from_raw(
             table,
             oid,
             &raw mut pg_sys::SnapshotAnyData,
         );
-        let mut done = Outcome::default();
-        crate::engine::split::maintain_with(
-            index,
-            heap,
-            |_| removable,
-            &mut done,
-        );
+        f(Index::from_raw(rel), heap);
         pg_sys::index_close(rel, lock);
         pg_sys::table_close(table, lock);
-
-        done
     }
 }
 

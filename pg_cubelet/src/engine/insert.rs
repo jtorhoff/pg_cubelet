@@ -181,7 +181,7 @@ pub(crate) fn insert_row(
                     "retry the statement; if no VACUUM of the table \
                      is running, run {}",
                     crate::spi::format_sql(
-                        "VACUUM %s",
+                        "VACUUM (INDEX_CLEANUP ON) %s",
                         &[&idx.table_sql_name()],
                     )
                 ))
