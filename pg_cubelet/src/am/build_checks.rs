@@ -11,6 +11,7 @@ use crate::{
     catalog,
     engine::{build::FilterSpec, filter::FilterKind, metric::Metric},
     errors::{self, SqlError},
+    opclass::VectorType,
     spi::format_sql,
 };
 
@@ -184,10 +185,9 @@ pub(crate) fn check(
 /// Bytes per component of a column of pgvector type `type_name`:
 /// `None` for a type the access method does not index.
 pub(crate) fn component_bytes(type_name: &str) -> Option<usize> {
-    match type_name {
-        "vector" => Some(4),
-        "halfvec" => Some(2),
-        _ => None,
+    match VectorType::named(type_name)? {
+        VectorType::Vector => Some(4),
+        VectorType::Halfvec => Some(2),
     }
 }
 
@@ -196,7 +196,7 @@ pub(crate) fn component_bytes(type_name: &str) -> Option<usize> {
 /// (`catalog::index_first_opclass_name`). Postgres has matched the
 /// opclass's type to the column's.
 fn metric_for_opclass(opclass: &str) -> Metric {
-    let Some(metric) = crate::opclass::metric_of(opclass) else {
+    crate::opclass::metric_of(opclass).unwrap_or_else(|| {
         errors::unsupported(format!(
             "pg_cubelet: operator class '{opclass}' is not supported \
              by the pg_cubelet access method"
@@ -206,9 +206,7 @@ fn metric_for_opclass(opclass: &str) -> Metric {
              (halfvec_..._ops on a halfvec column)",
         )
         .raise()
-    };
-
-    Metric::from_opclass_metric(metric)
+    })
 }
 
 /// 42804 for column `column` of `display`, whose type `ty` is
