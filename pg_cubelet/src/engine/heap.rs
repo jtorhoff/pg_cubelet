@@ -102,10 +102,14 @@ impl Drop for OpenTable {
 /// Hands `each` the vectors in column `attnum` (a `halfvec` for
 /// `half`) of the rows of `table` the active snapshot sees, NULLs
 /// left out, until it breaks. A plain scan: no planner and no
-/// function but pgvector's own type. The caller holds a lock on
-/// `table`, a table or materialized view, under which it found
-/// `attnum` to be of that type.
-pub(crate) fn scan_vectors(
+/// function but pgvector's own type.
+///
+/// # Safety
+/// `table` is a table or materialized view the caller holds a lock
+/// on, and column `attnum` of it, under that lock, a `halfvec` if
+/// `half`, else a `vector`, or a domain over it. A snapshot is
+/// active.
+pub(crate) unsafe fn scan_vectors(
     table: pg_sys::Oid,
     attnum: i16,
     half: bool,
@@ -113,9 +117,8 @@ pub(crate) fn scan_vectors(
         Result<Components<'_>, crate::vector::Malformed>,
     ) -> ControlFlow<()>,
 ) {
-    // SAFETY: a relation with a table's storage and a column of that
-    // type (the caller's); the scan and the slot are ended below, or
-    // by the abort after an ERROR.
+    // SAFETY: the caller's; the scan and the slot are ended below,
+    // or by the abort after an ERROR.
     unsafe {
         let no_lock = pg_sys::NoLock as pg_sys::LOCKMODE;
         let rel = pg_sys::table_open(table, no_lock);

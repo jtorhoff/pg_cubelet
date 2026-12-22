@@ -16,8 +16,8 @@ pg_pinecone's history.
     0.05 (one standard deviation) with held-out queries, and by 0.03 at most on eight states it was not
     tuned on; set `calibration_queries`, since rows of the table see less of a shift.
   - The worker runs none of the table's owner's code to test an index: it reads `calibration_queries` only from
-    a table or a materialized view, without row security, partitions or child tables, and else tests on table
-    rows.
+    a table or a populated materialized view of at most 800 MB, without row security, partitions or child
+    tables, and else tests on table rows.
   - `maintenance_status()` shows `debt_threshold`, `debt` and `overread` in place of `drift_threshold`.
     `cubelet.index_drift` stays, as a report.
   - A scheduled flat index is rebuilt once it has grown to twice its `small_n_threshold`, whatever its

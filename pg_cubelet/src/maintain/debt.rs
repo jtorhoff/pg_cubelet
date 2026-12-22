@@ -346,8 +346,12 @@ fn test_into(
     index: Index,
     meta: &MetaPage,
 ) {
-    let (queries, source) =
-        draw_queries(table, index, meta, Purpose::WorkerTest);
+    let (queries, source) = draw_queries(
+        table,
+        index,
+        meta,
+        Purpose::WorkerTest(index.oid()),
+    );
     if source == QueriesSource::Fallback && ledger.puts_off() {
         return;
     }

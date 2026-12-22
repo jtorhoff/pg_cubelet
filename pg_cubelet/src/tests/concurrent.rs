@@ -2272,6 +2272,35 @@ fn a_round_stops_at_another_version() {
     drop_scratch(db);
 }
 
+/// The worker runs its checks at READ COMMITTED whatever its
+/// database's default: their reads under a lock are to see what was
+/// committed before it.
+#[pg_test]
+fn the_worker_pins_what_a_databases_owner_can_set() {
+    Spi::run(
+        r#"
+            SET default_transaction_isolation = 'serializable';
+
+            SET search_path = public
+        "#,
+    )
+    .expect("the database's settings");
+    crate::worker::pin_session();
+    let setting = |name: &str| {
+        Spi::get_one_with_args::<String>(
+            "SELECT current_setting($1)",
+            &[name.into()],
+        )
+        .expect(name)
+        .unwrap()
+    };
+    assert_eq!(
+        setting("default_transaction_isolation"),
+        "read committed"
+    );
+    assert_eq!(setting("search_path"), "pg_catalog, pg_temp");
+}
+
 /// A round reads the searches Postgres counted, of other sessions.
 #[pg_test]
 fn a_round_reads_the_searches_postgres_counted() {

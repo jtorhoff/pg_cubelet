@@ -110,7 +110,7 @@ pub(crate) fn index_overread(
         &table,
         open.index(),
         &meta,
-        Purpose::Test,
+        Purpose::Test(idx.oid()),
     );
     let reading =
         match debt::measure(&table, open.index(), &meta, queries) {

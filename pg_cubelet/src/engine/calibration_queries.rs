@@ -39,6 +39,7 @@ use crate::{
     },
     guard::{self, Caught, sqlstate},
     opclass::VectorType,
+    vector::{Components, Malformed},
     spi::format_sql,
 };
 
@@ -70,17 +71,28 @@ pub(crate) enum Purpose {
     Create,
     /// A rebuild: a WARNING, and it calibrates on table rows.
     Rebuild,
-    /// The shadow test (`engine::shadow`) of
-    /// `cubelet.index_overread`: a WARNING.
-    Test,
-    /// The maintenance worker's: a WARNING too. It scans a table's
+    /// `cubelet.index_overread`'s shadow test (`engine::shadow`) of
+    /// this index: a WARNING.
+    Test(pg_sys::Oid),
+    /// The maintenance worker's, a WARNING too. It scans a table's
     /// own rows ([`scan`]) and refuses the rest: SQL may run
     /// functions its owner wrote, a view's or those the planner
     /// evaluates (in an index, a statistics object, a CHECK). An
     /// index's owner has it read unasked, and no limit of time or
     /// catch of an error would keep such code from holding up or
     /// ending the worker, which serves every owner.
-    WorkerTest,
+    WorkerTest(pg_sys::Oid),
+}
+
+/// `index`'s name for a message and its SQL, quoted; `...` if it is
+/// gone.
+fn index_name(index: pg_sys::Oid) -> String {
+    crate::pg::relation_name(index).map_or_else(
+        || "...".to_string(),
+        |(schema, name)| {
+            crate::errors::qualified(Some(&schema), &name)
+        },
+    )
 }
 
 /// The ERROR, or a WARNING and [`Draw::Fallback`], by `purpose`.
@@ -91,23 +103,30 @@ fn report(
     let (instead, hint) = match purpose {
         Purpose::Create => error.raise(),
         Purpose::Rebuild => (
-            "calibrating on table rows instead",
+            "calibrating on table rows instead".to_string(),
             "ALTER INDEX ... RESET (calibration_queries) stops \
              this; fix or restore the table and REINDEX to \
              calibrate on it again."
                 .to_string(),
         ),
-        Purpose::Test | Purpose::WorkerTest => {
+        Purpose::Test(index) | Purpose::WorkerTest(index) => {
+            let index = index_name(index);
             let fix = error.hint.as_deref().unwrap_or(
                 "Fix or restore the table: the next test uses it \
                  again.",
             );
 
             (
-                "the test of the index's overread cannot use it",
                 format!(
-                    "{fix} ALTER INDEX ... RESET \
-                     (calibration_queries) stops this."
+                    "the test of the overread of {index} cannot use \
+                     it"
+                ),
+                format!(
+                    "{fix} {} stops this.",
+                    format_sql(
+                        "ALTER INDEX %s RESET (calibration_queries);",
+                        &[&index],
+                    )
                 ),
             )
         }
@@ -340,9 +359,25 @@ pub(crate) fn choose_column<'a>(
                     names.join(", ")
                 )),
             )
-            .hint(format!("Name one of them: '{table}(column)'.")))
+            .hint(format!("Name one of them: {table}(column).")))
         }
     }
+}
+
+fn check_dim(
+    table: &str,
+    got: usize,
+    dim: usize,
+) -> Result<(), SqlError> {
+    if got == dim {
+        return Ok(());
+    }
+
+    Err(wrong_type(about(format!(
+        "a query in \"{table}\" has {got} dimensions, the index has \
+         {dim}"
+    )))
+    .hint("Embed the queries with the model of the indexed column."))
 }
 
 /// A query must have the index's dimension and finite components.
@@ -351,16 +386,7 @@ pub(crate) fn check_vector(
     vector: &[f32],
     dim: usize,
 ) -> Result<(), SqlError> {
-    if vector.len() != dim {
-        return Err(wrong_type(about(format!(
-            "a query in \"{table}\" has {} dimensions, the index \
-             has {dim}",
-            vector.len()
-        )))
-        .hint(
-            "Embed the queries with the model of the indexed column.",
-        ));
-    }
+    check_dim(table, vector.len(), dim)?;
     if let Some(at) = first_non_finite(vector) {
         let what = if vector[at].is_nan() {
             "NaN"
@@ -657,12 +683,9 @@ fn fetch(
     let may_read = |column: &Column| {
         let may_select = Spi::get_one_with_args::<bool>(
             "SELECT pg_catalog.has_column_privilege($1::OID, \
-             $2::OID, $3, 'SELECT')",
-            &[
-                owner.into(),
-                relid.into(),
-                column.name.as_str().into(),
-            ],
+             $2::OID, $3::SMALLINT, 'SELECT')",
+            // By its place, by which a scan reads it.
+            &[owner.into(), relid.into(), column.attnum.into()],
         )
         .expect("pg_cubelet: has_column_privilege failed")
         .unwrap_or(false);
@@ -715,12 +738,12 @@ fn fetch(
     {
         return Err(missing());
     }
-    if purpose == Purpose::WorkerTest {
-        // Of what the lock keeps as it is: the statement's snapshot
-        // is older.
+    if let Purpose::WorkerTest(index) = purpose {
+        // Checked again under a snapshot taken after the lock: the
+        // statement's may miss DDL committed before it.
         return crate::pg::with_latest_snapshot(|| {
             may_enter()?;
-            may_be_scanned(relid, &name)?;
+            may_be_scanned(relid, &name, index)?;
             let columns = columns_of(relid, indexed_type);
             let column = choose_column(
                 &name,
@@ -730,16 +753,20 @@ fn fetch(
                 dim,
             )?;
             may_read(column)?;
-            let vectors = scan(
-                relid,
-                &name,
-                column.attnum,
-                indexed_type,
-                dim,
-                seed,
-                limit,
-            )?
-            .ok_or_else(|| {
+            // SAFETY: locked above, and what `may_be_scanned` lets
+            // through; the snapshot is this closure's.
+            let scanned = unsafe {
+                scan(
+                    relid,
+                    &name,
+                    column.attnum,
+                    indexed_type,
+                    dim,
+                    seed,
+                    limit,
+                )
+            };
+            let vectors = scanned?.ok_or_else(|| {
                 too_big(&format!("more than {MAX_ROWS:.0}"))
             })?;
 
@@ -755,9 +782,10 @@ fn fetch(
     read(spec, &column.name, indexed_type, dim, seed, limit)
 }
 
-/// The most a table of queries may take for [`scan`] to read it: its
-/// NULLs and dead rows count for nothing else. A row a page, for
-/// [`MAX_ROWS`].
+/// The most a table of queries may take for [`scan`] to read it, as
+/// NULLs and dead rows, which [`MAX_ROWS`] does not count, cost it
+/// too: a page for each of [`MAX_ROWS`] rows. Out-of-line values
+/// come on top, but only of the index's dimension.
 const MAX_SCANNED_BYTES: i64 = 100_000 * 8_192;
 
 #[cfg(feature = "pg_test")]
@@ -778,10 +806,12 @@ fn max_scanned_bytes() -> i64 {
 
 /// Whether [`scan`] may read `relid`, called `name`: a table or a
 /// filled materialized view, without row security or children, of
-/// no more than [`MAX_SCANNED_BYTES`].
+/// no more than [`MAX_SCANNED_BYTES`]. A refusal's hint names the
+/// tested `index`.
 fn may_be_scanned(
     relid: pg_sys::Oid,
     name: &str,
+    index: pg_sys::Oid,
 ) -> Result<(), SqlError> {
     let look_up = |client: &SpiClient<'_>| {
         let row = client
@@ -827,11 +857,12 @@ fn may_be_scanned(
                  only to rebuild"
             )),
         )
-        .hint(
+        .hint(format_sql(
             "Name a table or a materialized view of the queries: \
-             ALTER INDEX ... SET (calibration_queries = \
-             'schema.materialized_view').",
-        ));
+             ALTER INDEX %s SET (calibration_queries = \
+             'schema.materialized_view');",
+            &[&index_name(index)],
+        )));
     }
     if !filled {
         return Err(wrong_state(about(format!(
@@ -848,10 +879,11 @@ fn may_be_scanned(
              included: a few hundred queries are enough",
             bytes / 1_000_000
         )))
-        .hint(
-            "VACUUM FULL it, or name a materialized view of a \
-             sample.",
-        ));
+        .hint(format_sql(
+            "Name a materialized view of a sample, or shrink the \
+             table: VACUUM FULL %s;",
+            &[&name],
+        )));
     }
 
     Ok(())
@@ -862,7 +894,11 @@ fn may_be_scanned(
 /// of column `attnum` of `relid`, which is locked and
 /// [`may_be_scanned`], those of the least seeded hash of their
 /// components. `None` past [`MAX_ROWS`] queries.
-fn scan(
+///
+/// # Safety
+/// The caller holds a lock on `relid`, a table or materialized view,
+/// and a snapshot is active.
+pub(crate) unsafe fn scan(
     relid: pg_sys::Oid,
     name: &str,
     attnum: i16,
@@ -872,31 +908,42 @@ fn scan(
     limit: usize,
 ) -> Result<Option<Vec<Vec<f32>>>, SqlError> {
     // The scan parses the column's bytes as this type's.
-    let ty =
-        crate::pg::base_type(crate::pg::column_type(relid, attnum));
-    if ty != indexed_type {
+    let ty = crate::pg::column_type(relid, attnum);
+    // A dropped column has none.
+    if ty == pg_sys::InvalidOid
+        || crate::pg::base_type(ty) != indexed_type
+    {
         return Err(wrong_type(about(format!(
             "a column of \"{name}\" changed type while it was being \
              read"
         )))
         .hint("Retry."));
     }
-    let half = VectorType::of_column(ty) == Some(VectorType::Halfvec);
+    let half = VectorType::of_column(indexed_type)
+        == Some(VectorType::Halfvec);
     let mut least: BTreeMap<u64, Vec<f32>> = BTreeMap::new();
     let mut rows = 0usize;
     let mut rejected = None;
-    super::heap::scan_vectors(relid, attnum, half, |vector| {
+    let each = |vector: Result<Components<'_>, Malformed>| {
         rows += 1;
-        let vector = match vector {
-            Ok(vector) => vector.to_vec(),
-            Err(malformed) => {
-                rejected =
-                    Some(
-                        bad_data(about(malformed.message(&format!(
-                            "a query in \"{name}\""
-                        ))))
-                        .hint("Re-embed or delete the row."),
-                    );
+        // The dimension first: a wrong one can be of 16,000, stored
+        // out of line, where no limit counts it.
+        let checked = vector
+            .map_err(|malformed| {
+                let what = format!("a query in \"{name}\"");
+
+                bad_data(about(malformed.message(&what)))
+                    .hint("Re-embed or delete the row.")
+            })
+            .and_then(|vector| {
+                check_dim(name, vector.dim(), dim as usize)?;
+
+                Ok(vector.to_vec())
+            });
+        let vector = match checked {
+            Ok(vector) => vector,
+            Err(error) => {
+                rejected = Some(error);
 
                 return ControlFlow::Break(());
             }
@@ -911,7 +958,10 @@ fn scan(
         } else {
             ControlFlow::Continue(())
         }
-    });
+    };
+    // SAFETY: the caller's; the column's type is checked above, under
+    // its lock.
+    unsafe { super::heap::scan_vectors(relid, attnum, half, each) };
     if let Some(error) = rejected {
         return Err(error);
     }

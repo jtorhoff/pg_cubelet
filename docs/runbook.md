@@ -23,7 +23,7 @@ be (grown to twice its threshold, its table's statistics showing the threshold's
 `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
 **Symptom**: `cubelet.maintenance_status()` shows an index whose `debt` is past its threshold that is never
 rebuilt, or whose `debt` stands still though it is searched and its `overread` is at least 0.05 (0.10
-without `calibration_queries`), or
+where the tests ran on table rows), or
 `cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
 not grown to twice its threshold is no symptom: the worker rebuilds it only into lists, see
 [Index maintenance](#index-maintenance).)
@@ -122,13 +122,13 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 CREATE TABLE real_queries (id serial PRIMARY KEY, embedding vector(768));
 -- load 200 to 1,000 recent queries, embedded with the model of items.embedding
 ALTER INDEX items_idx SET (calibration_queries = 'public.real_queries');  -- or WITH (...) at CREATE INDEX
-REINDEX INDEX items_idx;                                                  -- the table is read at the next build
+REINDEX INDEX items_idx;                                                  -- calibrates on it; tests of the overread read it already
 SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.index_calibration('items_idx');
 -- queries_source | queries_count | calib_nprobe | calib_recall
 -- table          |           200 |           15 |       0.9715
 ```
 
-- **Which queries.** 200 to 1,000 real queries, embedded with the same model as the indexed column, and never the queries you evaluate recall with: the build tunes to them, so recall measured on the same set reads too well. Up to 200 distinct queries are drawn (by `seed`; repeats count once; a table below 200 is used whole); fewer than 50 distinct is an error. The build reads the table once (0.03 s for 1,000 768-d rows, 1.8 s for 100,000), so a few thousand rows are plenty (above 100,000 the build refuses the table: name a view over a sample); they must not be rows of the indexed table.
+- **Which queries.** 200 to 1,000 real queries, embedded with the same model as the indexed column, and never the queries you evaluate recall with: the build tunes to them, so recall measured on the same set reads too well. Up to 200 distinct queries are drawn (by `seed`; repeats count once; a table below 200 is used whole); fewer than 50 distinct is an error. The build reads the table once (0.03 s for 1,000 768-d rows, 1.8 s for 100,000), so a few thousand rows are plenty (above 100,000 the build refuses the table: name a materialized view of a sample); they must not be rows of the indexed table.
 - **When.** Question/passage workloads, and tenants whose queries concentrate in a few regions of the space. Not needed when the queries look like the rows. On wiki_dpr 1M x 768-d six builds (seeds 42, 1, 2, 3, 4 and 5) read fresh recall@10 0.913 to 0.958 on 500 held-out queries calibrated on rows (two of six below 0.95), and 0.965 to 0.981 calibrated on 200 held-out vectors (six of six), at 15 to 22 probed lists instead of 8 to 14: about 0.01 ms of p50 per extra list (13 to 15 lists 0.54 to 0.55 ms, 8 to 15 lists 0.46 to 0.55 ms with recall 0.913 to 0.965; interleaved builds on one laptop, M4 Max, release build).
 - **Privileges.** The table is read as the owner of the indexed table (`USAGE` on its schema, `SELECT` on the column), whoever runs the statement: a superuser's `REINDEX` and the maintenance worker never read a table the owner cannot.
 - **Keep the table.** At `CREATE INDEX` a table that cannot be used (missing, wrong type or dimension, fewer than 50 distinct queries, no privilege, locked by another transaction) is an error that names the problem. At a rebuild it is a WARNING and the build calibrates on table rows, so a dropped, renamed, emptied or unreadable table never fails a `REINDEX` or the worker; `queries_source` then reads `fallback`. `ALTER INDEX items_idx RESET (calibration_queries)` drops the setting. `ALTER TABLE .. ALTER COLUMN .. TYPE` on the indexed column re-creates the index like `CREATE INDEX`, so an unusable table fails that statement.
@@ -198,8 +198,9 @@ SELECT * FROM cubelet.maintenance_status();       -- the debt, in rebuilds, and 
 ```
 
 `overread` there is not `index_overread`'s: it is that reading less the one after the build, averaged over the
-tests, so a fresh index shows about 0. It is `NULL` before a reading. Below 0.05 (0.10 without
-`calibration_queries`) it is taken for noise and adds no debt.
+tests, so a fresh index shows about 0. It is `NULL` before a reading. Below 0.05 it is taken for
+noise and adds no debt; below 0.10 where the tests ran on table rows: without `calibration_queries`, or with
+one the worker cannot use.
 
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
 background worker brings every scheduled index's debt up to date each round and REINDEXes it once `debt`

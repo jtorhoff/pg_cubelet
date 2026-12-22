@@ -66,8 +66,11 @@ pub(crate) const FRESH: f64 = -0.10;
 /// default probe count, and at least.
 const TRUTH_PROBES: usize = 4;
 const MIN_TRUTH_PROBES: usize = 64;
-/// Candidates rescored for them.
+/// Candidates rescored for them, at least and at most: an index's
+/// own pool goes to 100,000 (`rescore_multiplier`), and rescoring
+/// twice that many a query would cost more than a rebuild.
 const TRUTH_POOL: usize = 400;
+const MOST_TRUTH_POOL: usize = 4_000;
 
 /// A rebuild's CPU in scanned codes. Measured on an Apple M1: 9,100
 /// to 10,400 a row at 768 dimensions, 4,100 to 4,800 at 128.
@@ -80,8 +83,9 @@ pub(crate) fn rebuild_codes(
 
 /// The CPU of clustering a sample of `rows` rows into `lists` lists,
 /// in scanned codes: each iteration, and the assignment after them,
-/// compares every row with every centroid. A comparison took about
-/// 20 ns at 768 dimensions where a code took 13.
+/// compares every row with every centroid. A comparison is charged
+/// 1 + dim / 512 codes, 2.5 at 768 dimensions, above the 1.5
+/// measured (20 ns, where a code took 13).
 fn clustering_codes(
     rows: usize,
     lists: usize,
@@ -451,6 +455,10 @@ struct Neighbours {
     vectors: Vec<Vec<Vec<f32>>>,
 }
 
+fn truth_pool(default_pool: usize) -> usize {
+    (2 * default_pool).clamp(TRUTH_POOL, MOST_TRUTH_POOL)
+}
+
 /// The nearest [`TOP_K`] of each query, by a search several times as
 /// wide and deep as the index's own.
 fn neighbours(
@@ -462,7 +470,7 @@ fn neighbours(
 ) -> Neighbours {
     let probes = (TRUTH_PROBES * meta.default_nprobe() as usize)
         .max(MIN_TRUTH_PROBES);
-    let pool = TRUTH_POOL.max(2 * meta.default_pool() as usize);
+    let pool = truth_pool(meta.default_pool() as usize);
     let mut found = Neighbours {
         lists: Vec::with_capacity(queries.len()),
         vectors: Vec::with_capacity(queries.len()),
@@ -749,6 +757,15 @@ mod tests {
         }
         assert!(share(75_000, 1_500) < 1.0);
         assert!(share(100_000, 49_000) > 10.0);
+    }
+
+    #[test]
+    fn a_pinned_pool_does_not_widen_the_truth_without_end() {
+        for (default, pool) in
+            [(100, 400), (1_000, 2_000), (100_000, 4_000)]
+        {
+            assert_eq!(truth_pool(default), pool);
+        }
     }
 
     /// As a build partitions them: cosine's rows by direction alone.

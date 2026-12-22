@@ -1884,7 +1884,9 @@ fn unreadable_queries_keep_the_zero() {
 
     assert_eq!(rebuilt, 0);
     assert!(
-        warnings.iter().any(|w| w.contains("test of the index")),
+        warnings.iter().any(|w| w.contains(
+            "the test of the overread of public.debt_queries_idx"
+        )),
         "{warnings:?}"
     );
     let column = |name| schedule_column(index, name);
@@ -1903,6 +1905,24 @@ fn unreadable_queries_keep_the_zero() {
     assert_eq!(column("real_queries").as_deref(), Some("false"));
     assert_eq!(column("put_off").as_deref(), Some("false"));
     crate::maintain::TEST_SEARCHES.set(None);
+}
+
+/// The WARNINGs, each with its HINT, of a round that tests anew.
+fn warnings_of_a_new_test() -> Vec<String> {
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                ledger_file = NULL
+        "#,
+    );
+    let (_, reports) = capture_reports(crate::maintain::run_round);
+
+    reports
+        .into_iter()
+        .filter(|r| r.elevel == pg_sys::WARNING as i32)
+        .map(|r| format!("{} HINT {}", r.message, r.hint))
+        .collect()
 }
 
 /// The worker's tests read a table's own rows without SQL, so they
@@ -1934,6 +1954,12 @@ fn a_round_reads_queries_without_running_their_owners_code() {
             CREATE VIEW plain_view AS
             SELECT *
             FROM plain_q;
+
+            CREATE TABLE plain_part (
+                id BIGINT,
+                embedding VECTOR(16)
+            )
+                PARTITION BY RANGE (id);
 
             CREATE MATERIALIZED VIEW plain_sample AS
             SELECT *
@@ -1977,21 +2003,8 @@ fn a_round_reads_queries_without_running_their_owners_code() {
             "ALTER INDEX plain_idx SET (calibration_queries = %L)",
             &[&format!("public.{queries}")],
         ));
-        run_sql(
-            r#"
-                UPDATE cubelet.index_maintenance
-                SET
-                    ledger_file = NULL
-            "#,
-        );
-        let (_, reports) =
-            capture_reports(crate::maintain::run_round);
+        let warned = warnings_of_a_new_test();
         let real = schedule_column(index, "real_queries");
-        let warned: Vec<String> = reports
-            .into_iter()
-            .filter(|r| r.elevel == pg_sys::WARNING as i32)
-            .map(|r| format!("{} HINT {}", r.message, r.hint))
-            .collect();
 
         (real.as_deref() == Some("true"), warned)
     };
@@ -2003,11 +2016,16 @@ fn a_round_reads_queries_without_running_their_owners_code() {
         assert!(!real, "{what}");
         assert!(
             warned.iter().any(|w| w.contains("owner's code")
-                && w.contains("HINT Name a table or a materialized")),
+                && w.contains(
+                    "ALTER INDEX public.plain_idx SET \
+                     (calibration_queries"
+                )),
             "{what}: {warned:?}"
         );
     };
     refused("plain_view", "a view");
+    // It has no storage to scan, and no children to give it away.
+    refused("plain_part", "a partitioned table, no partitions");
     run_sql("ALTER TABLE plain_q ENABLE ROW LEVEL SECURITY");
     refused("plain_q", "row security");
     run_sql("ALTER TABLE plain_q DISABLE ROW LEVEL SECURITY");
@@ -2072,23 +2090,11 @@ fn a_round_refuses_queries_it_cannot_scan() {
             "ALTER INDEX scanned_idx SET (calibration_queries = %L)",
             &[&queries],
         ));
-        run_sql(
-            r#"
-                UPDATE cubelet.index_maintenance
-                SET
-                    ledger_file = NULL
-            "#,
-        );
-        let (_, reports) =
-            capture_reports(crate::maintain::run_round);
+        let warnings = warnings_of_a_new_test();
         let real = schedule_column("scanned_idx", "real_queries");
         assert_eq!(real.as_deref(), Some("false"), "{queries}");
 
-        reports
-            .into_iter()
-            .filter(|r| r.elevel == pg_sys::WARNING as i32)
-            .map(|r| format!("{} HINT {}", r.message, r.hint))
-            .collect::<String>()
+        warnings.concat()
     };
 
     let empty = warned("public.scanned_empty");
@@ -2107,6 +2113,58 @@ fn a_round_refuses_queries_it_cannot_scan() {
     let big = warned("public.scanned_big");
     TEST_MAX_BYTES.set(None);
     assert!(big.contains("dead rows and NULLs included"), "{big}");
+    assert!(big.contains("VACUUM FULL public.scanned_big;"), "{big}");
+}
+
+/// The scan parses a column's bytes by its type: one that is not the
+/// indexed type any more (altered before the lock) is not read.
+#[pg_test]
+fn a_scan_reads_no_column_of_another_type() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE retyped (
+                id BIGINT,
+                embedding HALFVEC(8)
+            );
+
+            INSERT INTO retyped
+            SELECT
+                g,
+                ARRAY_FILL(g, ARRAY[8])::HALFVEC(8)
+            FROM GENERATE_SERIES(1, 60) AS g
+        "#,
+    );
+    let oid = |sql: &'static str| {
+        Spi::get_one::<pg_sys::Oid>(sql).expect(sql).unwrap()
+    };
+    let table = oid("SELECT 'retyped'::REGCLASS::OID");
+    let vector = oid("SELECT 'VECTOR'::REGTYPE::OID");
+    let halfvec = oid("SELECT 'HALFVEC'::REGTYPE::OID");
+    let scan = |attnum, ty| {
+        // The test's statement began before the rows were there.
+        crate::pg::with_latest_snapshot(|| {
+            // SAFETY: a table of this transaction, which so has it
+            // locked, under the snapshot above.
+            unsafe {
+                crate::engine::calibration_queries::scan(
+                    table, "retyped", attnum, ty, 8, 7, 100,
+                )
+            }
+        })
+    };
+
+    for (attnum, ty) in [(1, vector), (2, vector), (3, vector)] {
+        let error = scan(attnum, ty).unwrap_err();
+        assert_eq!(
+            error.code,
+            PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+            "{error:?}"
+        );
+        assert!(error.message.contains("changed type"), "{error:?}");
+    }
+    let read = scan(2, halfvec).expect("its own type").unwrap();
+    assert_eq!(read.len(), 60);
 }
 
 /// The worker's scan reads a `halfvec` as one, and draws as many as
@@ -2140,7 +2198,7 @@ fn a_scan_draws_halfvec_queries_by_the_seed() {
             8,
             seed,
             60,
-            Purpose::WorkerTest,
+            Purpose::WorkerTest(heap.oid()),
         ) else {
             panic!("expected the table's queries");
         };
@@ -2295,8 +2353,8 @@ fn an_untestable_index_shows_no_overread() {
 }
 
 /// With `track_counts` off no search is counted: a round says so, as
-/// long as an index is scheduled. (Once: `worker::wake`. Other tests'
-/// rounds share the mark.)
+/// long as an index is scheduled, and once: other tests' rounds,
+/// which count, share the mark and can clear it, but not each time.
 #[pg_test]
 fn a_round_warns_that_searches_are_not_counted() {
     install_am_opclasses();
@@ -2314,6 +2372,7 @@ fn a_round_warns_that_searches_are_not_counted() {
         "SELECT cubelet.schedule_maintenance('debt_uncounted_idx')",
     );
     assert!(warned());
+    assert!((0..5).any(|_| !warned()), "said once");
     run_sql("SET track_counts = on");
     assert!(!warned());
     run_sql("SET track_counts = off");

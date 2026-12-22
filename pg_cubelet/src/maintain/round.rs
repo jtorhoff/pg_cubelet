@@ -16,7 +16,7 @@ use super::{
         record_failure, record_success,
     },
 };
-use crate::worker::wake;
+use crate::{spi::format_sql, worker::wake};
 
 /// What a round does first: the indexes for it to [`check`], each in
 /// a transaction of its own. None while `cubelet.auto_maintain` is
@@ -80,18 +80,23 @@ pub(crate) fn check(
         Ok(Found::NotOurs) => {
             match crate::pg::relation_name(index_relid) {
                 None => purge_gone(index_relid),
-                Some((schema, name)) => record_failure(
-                    index_relid,
-                    &format!(
-                        "pg_cubelet: {} is not a pg_cubelet index \
-                         (schedules are restored by name): delete \
-                         its row of cubelet.index_maintenance",
-                        crate::errors::qualified(
-                            Some(&schema),
-                            &name
-                        )
-                    ),
-                ),
+                Some((schema, name)) => {
+                    let name = crate::errors::qualified(
+                        Some(&schema),
+                        &name,
+                    );
+                    record_failure(
+                        index_relid,
+                        &format_sql(
+                            "pg_cubelet: %s is not a pg_cubelet \
+                             index (schedules are restored by name): \
+                             DELETE FROM cubelet.index_maintenance \
+                             WHERE index_relid = \
+                             %L::pg_catalog.regclass;",
+                            &[&name, &name],
+                        ),
+                    );
+                }
             }
 
             return Checked::Nothing;

@@ -631,7 +631,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     // SPI needs a database (module docs).
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
     // The owner of `postgres` must not redirect its queries.
-    BackgroundWorker::transaction(pin_search_path);
+    BackgroundWorker::transaction(pin_session);
     wake::launcher_started();
 
     let mut launcher = Launcher::new();
@@ -706,12 +706,16 @@ fn pause(duration: Duration) -> bool {
     true
 }
 
-/// Pins the session's `search_path`: statements run as a table's
-/// owner ([`top_level`]) fire event triggers, which must not
-/// resolve names in a schema that owner controls.
-fn pin_search_path() {
+/// Pins what a database's owner could set for its sessions: the
+/// `search_path`, as statements run as a table's owner
+/// ([`top_level`]) fire event triggers, which must not resolve names
+/// in a schema that owner controls; and the isolation level, as a
+/// check under a lock must see what was committed before it.
+pub(crate) fn pin_session() {
     Spi::run("SET search_path = pg_catalog, pg_temp")
         .expect("pg_cubelet: pinning the worker's search_path");
+    Spi::run("SET default_transaction_isolation = 'read committed'")
+        .expect("pg_cubelet: pinning the worker's isolation level");
 }
 
 /// One round, `None` if the guard skipped it. Each check is a
@@ -800,7 +804,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
 
     let ready = BackgroundWorker::transaction(
         std::panic::AssertUnwindSafe(|| {
-            pin_search_path();
+            pin_session();
             try_take_singleton_lock() && extension_ready()
         }),
     );
@@ -869,7 +873,7 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
-    BackgroundWorker::transaction(pin_search_path);
+    BackgroundWorker::transaction(pin_session);
 
     match interruptible_round(&mut VersionGuard::new()) {
         ControlFlow::Continue(Some(_)) => {}

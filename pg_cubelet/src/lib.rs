@@ -375,7 +375,7 @@ mod cubelet {
     /// the worker's last round. That is `index_overread`'s reading
     /// less the one after the build, averaged over the tests: about
     /// 0 for a fresh index, `NULL` before a reading and for a flat
-    /// index. Under 0.05 (0.10 without `calibration_queries`) it
+    /// index. Under 0.05 (0.10 where the tests ran on rows) it
     /// adds no debt. An index
     /// dropped since it was scheduled shows `index_name =
     /// '<dropped:OID>'` and `NULL` drift columns.
