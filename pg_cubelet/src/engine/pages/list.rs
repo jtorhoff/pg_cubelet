@@ -21,6 +21,7 @@ pub(crate) struct ListRecord<'a> {
 
 /// A list page's body under construction. The one writer for build,
 /// insert and VACUUM, so the layout has a single implementation.
+#[derive(Clone)]
 pub(crate) struct ListBody {
     geo: Geometry,
     n: u32,
@@ -218,8 +219,8 @@ pub(crate) fn append_in_place(
 pub(crate) struct PageFlags(u32);
 
 impl PageFlags {
-    /// The chain is frozen for a split: inserts append to another
-    /// list.
+    /// A split retired the chain, or is about to: an insert appends
+    /// only if the metapage's generation has not moved.
     const SEALED: u32 = 1;
     /// The page belongs to no chain and waits for reuse.
     const FREE: u32 = 2;
@@ -227,28 +228,22 @@ impl PageFlags {
     pub(crate) fn sealed(self) -> bool {
         self.0 & Self::SEALED != 0
     }
-
-    /// These flags with the seal set or cleared.
-    pub(crate) fn with_sealed(
-        self,
-        sealed: bool,
-    ) -> PageFlags {
-        if sealed {
-            PageFlags(self.0 | Self::SEALED)
-        } else {
-            PageFlags(self.0 & !Self::SEALED)
-        }
-    }
 }
 
 /// Sets `flags` in the header of the list page whose contents are
 /// `buf`, in place.
-pub(crate) fn set_flags_in_place(
+fn set_flags_in_place(
     buf: &mut [u8],
     flags: PageFlags,
 ) {
     buf[FLAGS_OFFSET..FLAGS_OFFSET + 4]
         .copy_from_slice(&flags.0.to_le_bytes());
+}
+
+/// Seals the list page whose contents are `buf`, in place.
+pub(crate) fn seal_in_place(buf: &mut [u8]) {
+    let flags = read_u32(buf, FLAGS_OFFSET) | PageFlags::SEALED;
+    set_flags_in_place(buf, PageFlags(flags));
 }
 
 /// Sets a head's `tried` (`pages` module docs) in place.
@@ -271,10 +266,6 @@ pub(crate) fn chain_id_of(buf: &[u8]) -> Option<u32> {
 impl ListPage<'_> {
     pub(crate) fn sealed(&self) -> bool {
         self.flags.sealed()
-    }
-
-    pub(crate) fn flags(&self) -> PageFlags {
-        self.flags
     }
 }
 

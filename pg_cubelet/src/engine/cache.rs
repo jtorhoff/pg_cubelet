@@ -209,8 +209,7 @@ impl Directory {
         ranked
     }
 
-    /// The entry with a non-empty list, not in `skip` (an insert
-    /// passes the lists it found sealed), nearest to `vector` by
+    /// The entry with a non-empty list nearest to `vector` by
     /// [`exact_distance`] under `metric`'s [`Metric::partition`]
     /// (ties to the lower entry; one at a NaN distance only if
     /// every one is), found fast; `None` if every list is empty.
@@ -229,14 +228,10 @@ impl Directory {
         &self,
         metric: Metric,
         vector: &[f32],
-        skip: &[usize],
     ) -> Option<usize> {
         let metric = metric.partition();
         let live: Vec<usize> = (0..self.n_entries())
-            .filter(|&i| {
-                self.list_head(i) != INVALID_BLOCK
-                    && !skip.contains(&i)
-            })
+            .filter(|&i| self.list_head(i) != INVALID_BLOCK)
             .collect();
         let per_scale = distance::key_error_per_scale(self.dim);
         let xn = l2_norm(vector);
@@ -670,11 +665,7 @@ mod tests {
                             for bump in [0.0, 0.3, -0.7] {
                                 v[at % dim] += bump;
                                 assert_eq!(
-                                    directory.nearest(
-                                        metric,
-                                        &v,
-                                        &[]
-                                    ),
+                                    directory.nearest(metric, &v),
                                     nearest_one_by_one(
                                         &centroids, empty, by, &v
                                     ),
@@ -722,7 +713,7 @@ mod tests {
                 let directory = directory(&centroids, empty);
                 for v in &vectors {
                     assert_eq!(
-                        directory.nearest(metric, v, &[]),
+                        directory.nearest(metric, v),
                         nearest_one_by_one(&centroids, empty, by, v),
                         "{metric:?}, empty {empty:?}, {v:?}"
                     );
@@ -735,10 +726,7 @@ mod tests {
     fn nearest_of_no_live_list_is_none() {
         let centroids = scattered(5, 8, 0.0);
         let directory = directory(&centroids, &[0, 1, 2, 3, 4]);
-        assert_eq!(
-            directory.nearest(Metric::L2, &[0.5; 8], &[]),
-            None
-        );
+        assert_eq!(directory.nearest(Metric::L2, &[0.5; 8]), None);
     }
 
     /// x86 arithmetic makes NaNs with the sign bit set, which

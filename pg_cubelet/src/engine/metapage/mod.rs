@@ -292,7 +292,7 @@ pub(crate) struct SplitState {
     /// names are reused. `None` when none wait.
     pub(crate) recycle: Option<std::num::NonZeroU64>,
     /// A VACUUM began to split and did not finish (a crash, a cancel,
-    /// a list it could not unseal).
+    /// pages it could not stamp).
     pub(crate) interrupted: bool,
 }
 

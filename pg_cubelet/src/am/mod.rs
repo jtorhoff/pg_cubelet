@@ -11,7 +11,7 @@ mod cost;
 use pgrx::{PgBox, PgMemoryContexts, prelude::*};
 
 use crate::engine::{
-    split::{MIN_LISTS, Outcome, Step},
+    split::{Outcome, Step},
     buffer::Index,
     heap::IndexRow,
     metapage::{self, MetaPage},
@@ -401,9 +401,9 @@ pub(crate) fn report_maintenance(
                 "the next VACUUM may try to split the list again",
             ),
             Step::Repair => (
-                format!("list {entry} was left as the split left it"),
-                "it may take no inserts until the next VACUUM \
-                 repairs it",
+                format!("cleaning up after list {entry} stopped"),
+                "the next VACUUM may try to split the list again; \
+                 a later one frees the pages the split wrote",
             ),
         };
         warn_of(index, &what, next, &failure.caught);
@@ -423,9 +423,8 @@ pub(crate) fn report_maintenance(
          dropped, {} pages freed; {} halves nearly as long as their \
          list; left unsplit: {} with too few rows, {} whose rows \
          2-means cannot part, {} not grown a quarter since a split \
-         came to nothing, {} in an index of fewer than {MIN_LISTS} \
-         non-empty lists, {} at the list ceiling, {} by \
-         an error{}{}",
+         came to nothing, {} that inserts kept ahead of, {} at the \
+         list ceiling, {} by an error{}{}",
         index.qualified_name(),
         done.splits,
         done.dead,
@@ -434,7 +433,7 @@ pub(crate) fn report_maintenance(
         left.too_few,
         left.unparted,
         left.waiting,
-        left.few_lists,
+        left.busy,
         left.full,
         errors,
         if done.repaired {

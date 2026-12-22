@@ -17,12 +17,13 @@
 //! centroid ranks next, and the rescore is exact. A list never loses
 //! its head (VACUUM keeps emptied pages in the chain).
 //!
-//! **Splits.** VACUUM splits a grown list (`engine::split`): it seals
-//! the list's tail first, and an insert that finds it sealed goes to
-//! the nearest list not sealed, as above. A tail whose chain id is
-//! not the directory's, or a moved metapage generation, means a
-//! split published since this backend read the directory: it is
-//! read again and the row placed anew.
+//! **Splits.** VACUUM splits a grown list (`engine::split`) while
+//! inserts append to it, and seals its tail as it publishes the
+//! halves. A sealed tail with the metapage's generation moved, or a
+//! tail of another chain id, means this backend's directory is older
+//! than the split: it is read again and the row placed anew. A seal
+//! with the generation unmoved is what a crash left: the row is
+//! appended.
 //!
 //! ## Concurrency
 //! The chain walk locks one page at a time, exclusively, and re-reads
@@ -34,7 +35,7 @@
 //! or the relation extension lock). The counter bump locks
 //! block 0 alone and releases it before the walk, so no path holds
 //! two page locks but tail + fresh page, which no other backend can
-//! reach yet.
+//! reach yet, and a sealed tail + block 0, in a split's order.
 //!
 //! ## The drift counter
 //! Every insert bumps `inserted_since_build` in its own record, after
@@ -85,15 +86,10 @@ use super::{
     rabitq, scan,
 };
 
-/// Why [`append_to_chain`] did not append.
-enum Refused {
-    /// A split sealed the chain: append to another list.
-    Sealed,
-    /// The chain's pages carry another chain id: a split retired it
-    /// and VACUUM reused a page since this backend read its
-    /// directory.
-    Retired,
-}
+/// [`append_to_chain`] did not append: a split has retired the chain
+/// since this backend read its directory (or the index is corrupt).
+#[derive(Debug)]
+pub(crate) struct Retired;
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
 /// filter value; the listless reset image never calls it, so there
@@ -149,44 +145,17 @@ pub(crate) fn insert_row(
 
     let mut outgrown = Some(outgrown);
 
-    // A split (`engine::split`) seals the list it rewrites: the row
-    // goes to the nearest list not sealed, as to the nearest
-    // non-empty one (module docs). A split that has published since
-    // the directory was read moves the generation: read it again.
+    // A split (`engine::split`) that has published since the
+    // directory was read moves the generation: read it again.
     let mut meta = *meta;
     let mut directory = scan::cached_directory(idx, &meta);
-    let mut sealed = Vec::new();
     loop {
         // k-means centroids come from data, so some list is
         // non-empty; a flat index's one chain always has a head; no
-        // list loses its head, and a split seals one at a time. A
-        // directory with no head is a corrupt one.
-        let Some(entry) =
-            directory.nearest(meta.metric, &vector, &sealed)
+        // list loses its head. A directory with no head is a corrupt
+        // one.
+        let Some(entry) = directory.nearest(meta.metric, &vector)
         else {
-            if !sealed.is_empty() {
-                // A split leaves another list unsealed
-                // (`engine::split`), but a VACUUM may have sealed
-                // the last one since this backend found the others,
-                // or one interrupted may have left its seal.
-                crate::errors::SqlError::new(
-                    PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
-                    format!(
-                        "pg_cubelet: every list of index {} is \
-                         sealed for a split",
-                        idx.qualified_name()
-                    ),
-                )
-                .hint(format!(
-                    "retry the statement; if no VACUUM of the table \
-                     is running, run {}",
-                    crate::spi::format_sql(
-                        "VACUUM (INDEX_CLEANUP ON) %s",
-                        &[&idx.table_sql_name()],
-                    )
-                ))
-                .raise()
-            }
             crate::engine::buffer::corrupt!(
                 idx,
                 "pg_cubelet: corrupt index — no list has a head page \
@@ -213,7 +182,7 @@ pub(crate) fn insert_row(
                 warn_flat_growth(idx, &meta, inserted, outgrown);
             }
         }
-        let Err(refused) = append_to_chain(
+        let Err(Retired) = append_to_chain(
             idx,
             directory.chain(entry),
             meta.format,
@@ -224,20 +193,16 @@ pub(crate) fn insert_row(
             return;
         };
         let now = metapage::read(idx);
-        if now.generation != meta.generation {
-            meta = now;
-            directory = scan::cached_directory(idx, &meta);
-            sealed.clear();
-        } else if let Refused::Retired = refused {
+        if now.generation == meta.generation {
             // No split published, yet the chain is another's.
             crate::engine::buffer::corrupt!(
                 idx,
                 "pg_cubelet: corrupt index — list {entry}'s chain \
                  carries another chain id"
             )
-        } else {
-            sealed.push(entry);
         }
+        meta = now;
+        directory = scan::cached_directory(idx, &meta);
     }
 }
 
@@ -347,16 +312,16 @@ fn should_warn_flat_growth(
 
 /// Walks `chain` to its tail and appends one record: in place (one
 /// page) or by extending the chain (two pages, one record). See the
-/// module docs on locking. Refuses a sealed tail, and a page of
-/// another chain.
-fn append_to_chain(
+/// module docs on locking. Refuses a chain a split has retired, and
+/// a page of another chain.
+pub(crate) fn append_to_chain(
     index: Index,
     chain: ChainRef,
     format: Format,
     code_bytes: usize,
     has_filter: bool,
     record: &ListRecord<'_>,
-) -> Result<(), Refused> {
+) -> Result<(), Retired> {
     let geometry =
         pages::Geometry::new(format, code_bytes, has_filter);
     let capacity = geometry.capacity;
@@ -371,7 +336,7 @@ fn append_to_chain(
         let mut tail = index.read(block, Lock::Exclusive);
         // Before the parse: a reused page may be of another kind.
         if pages::chain_id_of(tail.contents()) != Some(chain_id) {
-            return Err(Refused::Retired);
+            return Err(Retired);
         }
         let list_page = match ListPage::parse(
             tail.contents(),
@@ -396,8 +361,13 @@ fn append_to_chain(
             block = next_block;
             continue;
         }
-        if list_page.sealed() {
-            return Err(Refused::Sealed);
+        // Under the tail's lock, which a split holds from its seal to
+        // its publish.
+        if list_page.sealed()
+            && metapage::read_generation_fresh(index)
+                != Some(chain.generation)
+        {
+            return Err(Retired);
         }
         let n = list_page.n;
 
@@ -548,14 +518,9 @@ mod tests {
                     directory.push(centroid, head, 1, |_, _| ());
                 }
                 assert_eq!(
-                    directory.nearest(metric, &[1.0, 0.0], &[]),
+                    directory.nearest(metric, &[1.0, 0.0]),
                     Some(3),
                     "{metric:?}"
-                );
-                assert_eq!(
-                    directory.nearest(metric, &[1.0, 0.0], &[3]),
-                    Some(2),
-                    "{metric:?}: a sealed list is passed over"
                 );
             }
         }

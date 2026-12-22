@@ -11,16 +11,13 @@ pg_pinecone's history.
   to 4x growth and with topics the build never saw, the scan cost at recall@10 0.95 stayed within -4..+10%
   of a fresh build (+6..+50% without splits). The default probe count grows with the square root of the
   list count.
-  - Inserts do not wait: a list being split takes no rows, and they go to the next-nearest list. Where
-    that list is far away, a search can miss such a row until a REINDEX, or a larger rescore pool
-    (`cubelet.rescore_multiplier`), finds it. With every list sealed (an index of very few lists) an insert
-    is refused with 55P03: retry it.
+  - Inserts go on: a list being split keeps taking rows, which VACUUM copies in further rounds; it locks the
+    list's last page only to publish the halves. A list that inserts keep ahead of stays whole.
   - The old list's pages are reused by a later VACUUM, once no snapshot is older than the last split. A
     standby query that reads a page a replayed VACUUM reused is cancelled (40001) unless
     `hot_standby_feedback` is on.
   - An error in one list's split is a WARNING; the other lists split and the VACUUM goes on. A list whose
-    split came to nothing is tried again once it has grown a quarter. An index with only one non-empty list
-    is not split: VACUUM warns while that list is past the bound.
+    split came to nothing is tried again once it has grown a quarter.
   - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
     split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
     `autovacuum_work_mem`).

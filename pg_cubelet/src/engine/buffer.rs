@@ -730,7 +730,7 @@ impl PageBuf {
     /// What is wrong with the header's bounds, if anything: generic
     /// WAL copies a page back by them, so they must lie in order
     /// inside the page (as `PageHeaderIsValid` checks on a read).
-    fn bounds_problem(&self) -> Option<String> {
+    pub(crate) fn bounds_problem(&self) -> Option<String> {
         // SAFETY: as `contents`.
         let (lower, upper, special) = unsafe {
             let header =

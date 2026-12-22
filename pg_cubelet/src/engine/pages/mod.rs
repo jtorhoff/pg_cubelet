@@ -38,11 +38,11 @@
 //! for: a split (`engine::split`) retires whole chains and VACUUM
 //! reuses their pages, so a reader holding an older directory checks
 //! it to tell its list's page from a reused one; [`NO_CHAIN`], 0, is
-//! no chain's. `flags` ([`PageFlags`]) holds `SEALED` (a split froze
-//! the chain: inserts go elsewhere) and `FREE` (a reusable page, in
-//! the free space map). A head's `tried` is the rows of the list when
-//! a split of it last came to nothing; a rewrite in place keeps both
-//! ([`ListBody::finish_rewrite`]).
+//! no chain's. `flags` ([`PageFlags`]) holds `SEALED` (a split
+//! retired the chain: inserts read the directory again) and `FREE` (a
+//! reusable page, in the free space map). A head's `tried` is the
+//! rows of the list when a split of it last came to nothing; a
+//! rewrite in place keeps both ([`ListBody::finish_rewrite`]).
 //!
 //! The filter value sits beside the code, not in a sidecar, so mode H
 //! can skip records before scoring and mode L can collect TIDs
@@ -67,7 +67,7 @@ pub(crate) use dir::{
 };
 pub(crate) use list::{
     BlockScalars, ListBody, ListPage, ListRecord, append_in_place,
-    chain_id_of, free_page_body, is_free, set_flags_in_place,
+    chain_id_of, free_page_body, is_free, seal_in_place,
     set_tried_in_place,
 };
 
