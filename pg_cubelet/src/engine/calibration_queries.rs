@@ -186,6 +186,8 @@ pub(crate) struct Column {
     /// a domain or composite of that name may hand the read
     /// something else).
     pub(crate) is_vector: bool,
+    /// Whether its own type is a domain.
+    pub(crate) is_domain: bool,
 }
 
 fn describe(
@@ -202,7 +204,8 @@ fn describe(
 /// The column the queries are read from: the one named, or the one
 /// column of the indexed type `ty` (`vector` or `halfvec`) and
 /// dimension (a bare one has no dimension to match, so it is only
-/// ever named).
+/// ever named). A domain over the type counts only where no column
+/// is of the type itself.
 pub(crate) fn choose_column<'a>(
     table: &str,
     columns: &'a [Column],
@@ -247,10 +250,13 @@ pub(crate) fn choose_column<'a>(
 
         return Ok(column);
     }
-    let fits: Vec<&Column> = columns
+    let mut fits: Vec<&Column> = columns
         .iter()
         .filter(|c| c.is_vector && c.typmod == dim as i32)
         .collect();
+    if fits.iter().any(|c| !c.is_domain) {
+        fits.retain(|c| !c.is_domain);
+    }
 
     match fits.as_slice() {
         [one] => Ok(one),
@@ -714,13 +720,14 @@ fn columns_of(
                 let ty: pg_sys::Oid =
                     crate::spi::col(&row, "type_oid");
                 let typmod = crate::spi::col(&row, "typmod");
+                let base = crate::pg::base_type(ty);
 
                 Column {
                     name: crate::spi::col(&row, "name"),
                     type_name: crate::spi::col(&row, "type_name"),
                     typmod: crate::pg::base_typmod(ty, typmod),
-                    is_vector: crate::pg::base_type(ty)
-                        == indexed_type,
+                    is_vector: base == indexed_type,
+                    is_domain: base != ty,
                 }
             })
             .collect()
@@ -878,6 +885,7 @@ mod tests {
             type_name: "vector".into(),
             typmod: dim,
             is_vector: true,
+            is_domain: false,
         }
     }
 
@@ -890,6 +898,7 @@ mod tests {
             type_name: type_name.into(),
             typmod: -1,
             is_vector: false,
+            is_domain: false,
         }
     }
 
@@ -907,6 +916,33 @@ mod tests {
                 .unwrap()
                 .name,
             "embedding"
+        );
+    }
+
+    /// A domain is found where it is alone, two are ambiguous, and
+    /// none stands in the way of a column of the type itself.
+    #[test]
+    fn a_domain_column_is_the_default_only_without_a_plain_one() {
+        let domain = |name| Column {
+            type_name: "emb".into(),
+            is_domain: true,
+            ..vector_column(name, 8)
+        };
+        let choose = |columns: &[Column]| {
+            choose_column("public.q", columns, None, "vector", 8)
+                .map(|c| c.name.clone())
+                .map_err(|problem| problem.code)
+        };
+
+        let mixed =
+            [domain("made"), vector_column("plain", 8), domain("b")];
+        assert_eq!(choose(&mixed), Ok("plain".to_string()));
+        // A plain one of another dimension does not count.
+        let alone = [vector_column("plain", 4), domain("made")];
+        assert_eq!(choose(&alone), Ok("made".to_string()));
+        assert_eq!(
+            choose(&[domain("a"), domain("b")]),
+            Err(PgSqlErrorCode::ERRCODE_AMBIGUOUS_COLUMN)
         );
     }
 
@@ -1014,6 +1050,7 @@ mod tests {
             type_name: "vector".into(),
             typmod: -1,
             is_vector: false,
+            is_domain: false,
         }];
         let named = choose_column(
             "public.q",

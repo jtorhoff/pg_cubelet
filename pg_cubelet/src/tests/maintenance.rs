@@ -542,6 +542,8 @@ fn a_domain_column_is_calibrated_on_queries_of_its_type() {
     for queries in [
         "public.calq_domain_q(plain)",
         "public.calq_domain_q(made)",
+        // The plain one, not ambiguous.
+        "public.calq_domain_q",
         "public.calq_domain_only",
     ] {
         run_sql(&build(queries));
