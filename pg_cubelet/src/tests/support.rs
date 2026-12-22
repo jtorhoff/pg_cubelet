@@ -1089,7 +1089,7 @@ fn drift_of(index_name: &str) -> (i64, i64, f64) {
 /// its low byte, the page layout in the next.
 fn current_format_word() -> i64 {
     // Spelled out, not `Format::word`: the writer is not the oracle.
-    i64::from(3u32 | 3 << 8)
+    i64::from(3u32 | 4 << 8)
 }
 
 /// `cubelet.index_format(index)` as `(format_version, readable)`.
@@ -1672,7 +1672,7 @@ fn rq_block_geometry(
 /// records, byte-interleaved), rnorm f32, dot f32, rc f32, pb u16,
 /// tids (block u32 + offset u16), [fvals i64, fnulls u8], each with
 /// room for a full page, `n` live. Directory: `(next, n)` then per
-/// entry `dim` f32, `list_head u32`, `list_count u32`.
+/// entry `dim` f32, `list_head u32`, `chain_id u32`.
 fn rq_decode(
     index: &str,
     filtered: bool,
@@ -1750,9 +1750,12 @@ fn rq_decode(
                 let tid_at = pb_at + 2 * c;
                 let fval_at = tid_at + 6 * c;
                 let fnull_at = fval_at + 8 * c;
+                // The chain id and flags at 8..16
+                // (`pages::CHAIN_ID_OFFSET`), `tried` (0 here) at
+                // 16..20, then padding.
                 assert!(
-                    body[8..RQ_CODES_AT].iter().all(|b| *b == 0),
-                    "padding before the first block"
+                    body[16..RQ_CODES_AT].iter().all(|b| *b == 0),
+                    "`tried` and padding before the first block"
                 );
                 let byte = |i: usize, j: usize| {
                     body[RQ_CODES_AT

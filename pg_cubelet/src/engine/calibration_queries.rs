@@ -178,13 +178,16 @@ pub(crate) struct Column {
     pub(crate) name: String,
     /// For messages: `format_type` of the column's type.
     pub(crate) type_name: String,
-    /// `atttypmod`: the dimension of a `vector(n)`, -1 for a bare
-    /// `vector`.
+    /// The dimension of a `vector(n)`, or of a domain over one, -1
+    /// for a bare `vector`.
     pub(crate) typmod: i32,
-    /// Whether the column has the indexed column's type (its oid,
-    /// not just a type called `vector`: a domain or composite of
-    /// that name would hand the read something else).
+    /// Whether the column has the indexed column's type, each a
+    /// domain's base type (by oid, not just a type called `vector`:
+    /// a domain or composite of that name may hand the read
+    /// something else).
     pub(crate) is_vector: bool,
+    /// Whether its own type is a domain.
+    pub(crate) is_domain: bool,
 }
 
 fn describe(
@@ -201,7 +204,8 @@ fn describe(
 /// The column the queries are read from: the one named, or the one
 /// column of the indexed type `ty` (`vector` or `halfvec`) and
 /// dimension (a bare one has no dimension to match, so it is only
-/// ever named).
+/// ever named). A domain over the type counts only where no column
+/// of the type itself has the dimension.
 pub(crate) fn choose_column<'a>(
     table: &str,
     columns: &'a [Column],
@@ -246,10 +250,13 @@ pub(crate) fn choose_column<'a>(
 
         return Ok(column);
     }
-    let fits: Vec<&Column> = columns
+    let mut fits: Vec<&Column> = columns
         .iter()
         .filter(|c| c.is_vector && c.typmod == dim as i32)
         .collect();
+    if fits.iter().any(|c| !c.is_domain) {
+        fits.retain(|c| !c.is_domain);
+    }
 
     match fits.as_slice() {
         [one] => Ok(one),
@@ -415,7 +422,11 @@ pub(crate) fn draw(
         Ok(spec) => spec,
         Err(error) => return report(error, rebuild),
     };
-    let indexed_type = crate::pg::column_type(heap_id, heap_attnum);
+    // Its base type, if a domain: the queries are read as one.
+    let indexed_type = crate::pg::base_type(crate::pg::column_type(
+        heap_id,
+        heap_attnum,
+    ));
     // An interruption says nothing about the table: it is raised
     // again as it was.
     let attempt = guard::rolled_back_caught_unless(
@@ -693,7 +704,7 @@ fn columns_of(
                         pg_catalog.format_type(a.atttypid,
                             NULL) AS type_name,
                         a.atttypmod AS typmod,
-                        a.atttypid = $2::OID AS is_vector
+                        a.atttypid AS type_oid
                     FROM pg_catalog.pg_attribute AS a
                     WHERE
                         a.attrelid = $1::OID
@@ -702,14 +713,22 @@ fn columns_of(
                     ORDER BY a.attnum
                 "#,
                 None,
-                &[relid.into(), indexed_type.into()],
+                &[relid.into()],
             )
             .expect("pg_cubelet: column catalog query failed")
-            .map(|row| Column {
-                name: crate::spi::col(&row, "name"),
-                type_name: crate::spi::col(&row, "type_name"),
-                typmod: crate::spi::col(&row, "typmod"),
-                is_vector: crate::spi::col(&row, "is_vector"),
+            .map(|row| {
+                let ty: pg_sys::Oid =
+                    crate::spi::col(&row, "type_oid");
+                let typmod = crate::spi::col(&row, "typmod");
+                let base = crate::pg::base_type(ty);
+
+                Column {
+                    name: crate::spi::col(&row, "name"),
+                    type_name: crate::spi::col(&row, "type_name"),
+                    typmod: crate::pg::base_typmod(ty, typmod),
+                    is_vector: base == indexed_type,
+                    is_domain: base != ty,
+                }
             })
             .collect()
     })
@@ -774,7 +793,7 @@ fn read(
                  unreadable",
             )
             .value();
-        if returned != indexed_type {
+        if crate::pg::base_type(returned) != indexed_type {
             rejected = Some(
                 wrong_type(about(format!(
                     "column \"{column}\" of \"{table}\" changed \
@@ -791,8 +810,8 @@ fn read(
             ) else {
                 continue;
             };
-            // SAFETY: a non-NULL value of the indexed column's type
-            // (checked above), `half` says which.
+            // SAFETY: a non-NULL value of the indexed column's type,
+            // or a domain over it (checked above); `half` says which.
             let vector = match unsafe {
                 crate::vector::parse(datum, half)
             } {
@@ -866,6 +885,7 @@ mod tests {
             type_name: "vector".into(),
             typmod: dim,
             is_vector: true,
+            is_domain: false,
         }
     }
 
@@ -878,6 +898,7 @@ mod tests {
             type_name: type_name.into(),
             typmod: -1,
             is_vector: false,
+            is_domain: false,
         }
     }
 
@@ -895,6 +916,33 @@ mod tests {
                 .unwrap()
                 .name,
             "embedding"
+        );
+    }
+
+    /// A domain is found where it is alone, two are ambiguous, and
+    /// none stands in the way of a column of the type itself.
+    #[test]
+    fn a_domain_column_is_the_default_only_without_a_plain_one() {
+        let domain = |name| Column {
+            type_name: "emb".into(),
+            is_domain: true,
+            ..vector_column(name, 8)
+        };
+        let choose = |columns: &[Column]| {
+            choose_column("public.q", columns, None, "vector", 8)
+                .map(|c| c.name.clone())
+                .map_err(|problem| problem.code)
+        };
+
+        let mixed =
+            [domain("made"), vector_column("plain", 8), domain("b")];
+        assert_eq!(choose(&mixed), Ok("plain".to_string()));
+        // A plain one of another dimension does not count.
+        let alone = [vector_column("plain", 4), domain("made")];
+        assert_eq!(choose(&alone), Ok("made".to_string()));
+        assert_eq!(
+            choose(&[domain("a"), domain("b")]),
+            Err(PgSqlErrorCode::ERRCODE_AMBIGUOUS_COLUMN)
         );
     }
 
@@ -1002,6 +1050,7 @@ mod tests {
             type_name: "vector".into(),
             typmod: -1,
             is_vector: false,
+            is_domain: false,
         }];
         let named = choose_column(
             "public.q",

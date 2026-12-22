@@ -11,11 +11,12 @@ mod cost;
 use pgrx::{PgBox, PgMemoryContexts, prelude::*};
 
 use crate::engine::{
+    split::{self, Outcome, Step},
     buffer::Index,
     heap::IndexRow,
     metapage::{self, MetaPage},
 };
-use crate::{errors, spi::format_sql};
+use crate::{errors, guard::Caught, spi::format_sql};
 
 // The handler takes `internal`, which pgrx cannot derive SQL for, so
 // its `CREATE FUNCTION`/`CREATE ACCESS METHOD` text is given
@@ -190,6 +191,8 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
                 centroid_dir_start: metapage::INVALID_BLOCK,
                 stats_start: metapage::INVALID_BLOCK,
                 inserted_since_build: 0,
+                generation: 0,
+                built_lists: 0,
                 ..meta
             },
         );
@@ -221,13 +224,6 @@ unsafe extern "C-unwind" fn aminsert(
         let idx = Index::from_raw(index);
         let meta = metapage::read(idx);
         let columns = (*(*index).rd_att).natts as usize;
-        if meta.has_filter() && columns < 2 {
-            crate::engine::buffer::corrupt!(
-                idx,
-                "pg_cubelet: corrupt metapage — a filter column \
-                 on an index with no column for it"
-            );
-        }
         let half = crate::vector::indexes_halfvec((*index).rd_id);
         let row = IndexRow::from_raw(
             (*heap).rd_id,
@@ -335,14 +331,148 @@ pub(crate) unsafe fn guarded_callback(
     }
 }
 
+/// List splits and the reuse of retired pages
+/// (`engine::split::maintain`); nothing under `ANALYZE` alone. NULL
+/// `stats` (no bulk-delete ran) keeps the index's statistics.
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(
-    _info: *mut pg_sys::IndexVacuumInfo,
+    info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
-    // Cleanup does nothing; NULL `stats` (no bulk-delete ran) keeps
-    // the index's statistics.
-    stats
+    // SAFETY: Postgres hands `amvacuumcleanup` its vacuum info, the
+    // index and its table open and locked for the call;
+    // `SnapshotAnyData` is a static snapshot that needs no
+    // registration.
+    unsafe {
+        if (*info).analyze_only || (*info).heaprel.is_null() {
+            return stats;
+        }
+        let index = Index::from_raw((*info).index);
+        let heap = crate::engine::heap::Heap::from_raw(
+            (*info).heaprel,
+            index.oid(),
+            &raw mut pg_sys::SnapshotAnyData,
+        );
+        // An error stops the maintenance, not the VACUUM, which must
+        // go on to advance `relfrozenxid`; each split runs in its
+        // own subtransaction too (`engine::split`). A cancel or a
+        // termination still ends the VACUUM. What was done before an
+        // error stays on the pages: `done` outlives it.
+        let mut done = Outcome::default();
+        let stopped = crate::guard::isolated_unless(
+            std::panic::AssertUnwindSafe(|| {
+                split::maintain(index, heap, &mut done)
+            }),
+            |caught| caught.ends_the_call(),
+        )
+        .err();
+        let verbose = (*info).message_level >= pg_sys::INFO as i32;
+        report_maintenance(index, &done, stopped.as_ref(), verbose);
+
+        stats
+    }
+}
+
+/// The WARNING of the error that `stopped` a cleanup, and the log
+/// line of one that did something: INFO under `VACUUM (VERBOSE)`,
+/// else LOG, so the server log shows autovacuum's. The errors it went
+/// on after have had their WARNINGs (`Failure::warn`).
+pub(crate) fn report_maintenance(
+    index: Index,
+    done: &Outcome,
+    stopped: Option<&Caught>,
+    verbose: bool,
+) {
+    if let Some(caught) = stopped {
+        let next = "the next VACUUM tries again";
+        split::warn_of(
+            index,
+            "list maintenance stopped",
+            next,
+            caught,
+        );
+    }
+    if done.is_empty() && stopped.is_none() {
+        return;
+    }
+    let left = &done.unsplit;
+    let errors =
+        done.failed.iter().filter(|f| f.step == Step::Split).count();
+    let line = format!(
+        "pg_cubelet: index {}: {} lists split, {} dead rows \
+         dropped, {} pages freed; {} halves nearly as long as their \
+         list; left unsplit: {} with too few rows, {} whose rows \
+         2-means cannot part, {} not grown a quarter since a split \
+         came to nothing, {} that inserts kept ahead of, {} at the \
+         list ceiling, {} by an error{}{}",
+        index.qualified_name(),
+        done.splits,
+        done.dead,
+        done.freed,
+        left.not_shrunk,
+        left.too_few,
+        left.unparted,
+        left.waiting,
+        left.busy,
+        left.full,
+        errors,
+        if done.repaired {
+            "; cleaned up after an interrupted VACUUM"
+        } else {
+            ""
+        },
+        if stopped.is_some() {
+            "; stopped early"
+        } else {
+            ""
+        }
+    );
+    if verbose {
+        info!("{line}");
+    } else {
+        log!("{line}");
+    }
+}
+
+/// TEST-ONLY: `amvacuumcleanup`'s body on index `oid`, in the
+/// test's transaction. `removable` stands in for the horizon test of
+/// the recycle stamp, which the test's own snapshot holds back.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_vacuum_cleanup(
+    oid: pg_sys::Oid,
+    removable: bool,
+) -> Outcome {
+    let mut done = Outcome::default();
+    test_with_heap(oid, |index, heap| {
+        split::maintain_with(index, heap, |_| removable, &mut done)
+    });
+
+    done
+}
+
+/// TEST-ONLY: runs `f` on index `oid` and its table, locked as VACUUM
+/// locks them.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_with_heap(
+    oid: pg_sys::Oid,
+    f: impl FnOnce(Index, crate::engine::heap::Heap),
+) {
+    let lock = pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
+    // SAFETY: the relations are opened and closed here, locked for
+    // the call; `SnapshotAnyData` needs no registration.
+    unsafe {
+        let table_oid = pg_sys::IndexGetRelation(oid, false);
+        let table = pg_sys::table_open(table_oid, lock);
+        let rel = pg_sys::index_open(oid, lock);
+        let heap = crate::engine::heap::Heap::from_raw(
+            table,
+            oid,
+            &raw mut pg_sys::SnapshotAnyData,
+        );
+        f(Index::from_raw(rel), heap);
+        pg_sys::index_close(rel, lock);
+        pg_sys::table_close(table, lock);
+    }
 }
 
 unsafe fn ensure_stats(

@@ -32,6 +32,10 @@ macro_rules! corrupt {
 }
 pub(crate) use corrupt;
 
+/// Free space map lookups [`Index::allocate`] tries before it
+/// extends the relation.
+const ALLOCATE_TRIES: usize = 8;
+
 /// An open `cubelet` index the caller holds a lock on, for `'rel`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Index<'rel> {
@@ -328,6 +332,15 @@ impl<'rel> Index<'rel> {
             .raise()
     }
 
+    /// The index's name for a message: schema-qualified, quoted by
+    /// Postgres.
+    pub(crate) fn qualified_name(self) -> String {
+        crate::errors::qualified(
+            self.schema().as_deref(),
+            &self.name(),
+        )
+    }
+
     /// The index's name, unqualified.
     pub(crate) fn name(self) -> String {
         // SAFETY: an open relation's `rd_rel` and its NUL-terminated
@@ -348,6 +361,25 @@ impl<'rel> Index<'rel> {
         // column.
         unsafe {
             (*(*self.rel).rd_index).indkey.values.as_ptr().read()
+        }
+    }
+
+    /// The table column of the filter, the second key column, and the
+    /// type its operator class takes, if any. The column's own type
+    /// may be another with the same datums: a varchar, or a domain
+    /// `ALTER TABLE` gave it without a rebuild of the index.
+    pub(crate) fn filter_column(self) -> Option<(i16, pg_sys::Oid)> {
+        // SAFETY: an open index's `rd_index`; `indkey` and
+        // `rd_opcintype` hold its `indnkeyatts` key columns.
+        unsafe {
+            let index = (*self.rel).rd_index;
+
+            ((*index).indnkeyatts > 1).then(|| {
+                (
+                    (*index).indkey.values.as_ptr().add(1).read(),
+                    (*self.rel).rd_opcintype.add(1).read(),
+                )
+            })
         }
     }
 
@@ -393,6 +425,92 @@ impl<'rel> Index<'rel> {
             pg_sys::LockBuffer(buffer, lock.mode() as _);
             PageBuf::new(buffer, lock)
         }
+    }
+
+    /// A page for a list chain, locked exclusively: write it whole
+    /// with [`Image::Full`]. A page VACUUM freed (`engine::split`)
+    /// if the free space map has one this backend can lock at once
+    /// and that is still new or carries the free signature
+    /// (`pages::is_free`), else [`extend`](Self::extend). Only list
+    /// chains take reused pages: a directory page is extended.
+    /// The conditional lock, as nbtree's `_bt_allocbuf`: the caller
+    /// may hold a tail page, and a page the map names stale may be
+    /// in use.
+    pub(crate) fn allocate(self) -> PageBuf {
+        // Pages another backend held the lock of: still free,
+        // perhaps, so they go back in the map the lookup took them
+        // from, after it, or it would hand them out again.
+        let mut held = Vec::new();
+        let mut found = None;
+        for _ in 0..ALLOCATE_TRIES {
+            // SAFETY: an open relation (`from_raw`).
+            let block = unsafe { pg_sys::GetFreeIndexPage(self.rel) };
+            if block == pg_sys::InvalidBlockNumber {
+                break;
+            }
+            match self.try_read_exclusive(block) {
+                Some(page)
+                    if page.is_new()
+                        || pages::is_free(page.used_contents()) =>
+                {
+                    found = Some(page);
+                    break;
+                }
+                // In use again: the map was stale.
+                Some(_) => {}
+                None => held.push(block),
+            }
+        }
+        for block in held {
+            self.record_free_page(block);
+        }
+
+        found.unwrap_or_else(|| self.extend())
+    }
+
+    /// Page `block`, pinned and locked exclusively if no other
+    /// backend holds its lock; `None` (and no pin) if one does.
+    pub(crate) fn try_read_exclusive(
+        self,
+        block: pg_sys::BlockNumber,
+    ) -> Option<PageBuf> {
+        // SAFETY: an open relation (`from_raw`); the buffer is
+        // pinned before the lock is tried, and released or handed
+        // to `PageBuf`, which releases both.
+        unsafe {
+            let buffer = pg_sys::ReadBufferExtended(
+                self.rel,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                block,
+                pg_sys::ReadBufferMode::RBM_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if pg_sys::ConditionalLockBuffer(buffer) {
+                Some(PageBuf::new(buffer, Lock::Exclusive))
+            } else {
+                pg_sys::ReleaseBuffer(buffer);
+
+                None
+            }
+        }
+    }
+
+    /// Records `block` as free in the free space map, for
+    /// [`allocate`](Self::allocate).
+    pub(crate) fn record_free_page(
+        self,
+        block: pg_sys::BlockNumber,
+    ) {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe { pg_sys::RecordFreeIndexPage(self.rel, block) }
+    }
+
+    /// Updates the free space map's upper levels after
+    /// [`record_free_page`](Self::record_free_page)s, so searches
+    /// find them.
+    pub(crate) fn vacuum_free_space_map(self) {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe { pg_sys::IndexFreeSpaceMapVacuum(self.rel) }
     }
 
     /// A new page at the end of the relation, locked exclusively and
@@ -631,7 +749,7 @@ impl PageBuf {
     /// What is wrong with the header's bounds, if anything: generic
     /// WAL copies a page back by them, so they must lie in order
     /// inside the page (as `PageHeaderIsValid` checks on a read).
-    fn bounds_problem(&self) -> Option<String> {
+    pub(crate) fn bounds_problem(&self) -> Option<String> {
         // SAFETY: as `contents`.
         let (lower, upper, special) = unsafe {
             let header =
@@ -648,6 +766,16 @@ impl PageBuf {
                      {special} are out of order or past the page"
                 )
             })
+    }
+
+    /// Whether the page was never initialized (`PageIsNew`): an
+    /// extension a crash cut short.
+    pub(crate) fn is_new(&self) -> bool {
+        // SAFETY: as `contents`.
+        unsafe {
+            (*self.page().cast::<pg_sys::PageHeaderData>()).pd_upper
+                == 0
+        }
     }
 
     /// The header's `pd_lower`: where the page's used bytes end.
@@ -739,6 +867,27 @@ impl PageImage {
         unsafe {
             (*(self.page as *const pg_sys::PageHeaderData)).pd_lower
                 as usize
+        }
+    }
+
+    pub(crate) fn upper(&self) -> usize {
+        // SAFETY: as `contents_mut`.
+        unsafe {
+            (*(self.page as *const pg_sys::PageHeaderData)).pd_upper
+                as usize
+        }
+    }
+
+    /// TEST-ONLY: a header whose free space ends at `upper`.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn set_upper(
+        &mut self,
+        upper: u16,
+    ) {
+        // SAFETY: as `contents_mut`.
+        unsafe {
+            (*self.page.cast::<pg_sys::PageHeaderData>()).pd_upper =
+                upper;
         }
     }
 

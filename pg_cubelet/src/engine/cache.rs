@@ -1,6 +1,7 @@
 //! The backend's cache of each index's metapage, centroid directory
-//! and rotation: read or built once per relcache lifetime, not once
-//! per call.
+//! and rotation: read or built once per relcache lifetime and
+//! metapage generation (a split reloads the directory; the rotation
+//! survives), not once per call.
 //!
 //! Owned by Rust and refcounted, so nothing a scan holds can dangle:
 //! an invalidation processed mid-scan (the first lock a backend takes
@@ -10,13 +11,17 @@
 //! relfilenode besides, so a rebuild is never served the old
 //! directory.
 //!
-//! Staleness: the metapage and the directory change only through a
-//! rebuild (VACUUM rewrites list records in place, `aminsert`
-//! appends to list chains and never touches the directory), and a
-//! rebuild swaps the relfilenode. The rotation is a function of the
-//! metapage's seed and dimension. The one metapage field inserts do
-//! change, `inserted_since_build`, is advisory through this cache
-//! ([`MetaPage::inserted_since_build`]).
+//! Staleness: the metapage and the directory change through a
+//! rebuild, which swaps the relfilenode, and a split
+//! (`engine::split`), which bumps the metapage's generation in the
+//! record that changes the directory: `metapage::read` checks that
+//! word on every call and replaces the entry, directory and all,
+//! when it moved. VACUUM rewrites list records in place, and
+//! `aminsert` appends to list chains and never touches the
+//! directory. The rotation is a function of the metapage's seed and
+//! dimension, so a new generation keeps it. The one metapage field
+//! inserts do change, `inserted_since_build`, is advisory through
+//! this cache ([`MetaPage::inserted_since_build`]).
 
 use std::{
     cell::{Cell, RefCell},
@@ -29,6 +34,7 @@ use pgrx::pg_sys;
 use super::{
     blockscan::nan_last,
     buffer::Index,
+    chain::ChainRef,
     distance,
     metapage::{INVALID_BLOCK, MetaPage},
     metric::{Metric, exact_distance, l2_norm},
@@ -36,8 +42,8 @@ use super::{
 };
 
 /// An index's centroid directory: per entry the centroid, its norm,
-/// its list's first block and the rotated centroid `P^T c` the
-/// per-list query prep subtracts.
+/// its list's first block and chain id, and the rotated centroid `P^T
+/// c` the per-list query prep subtracts.
 pub(crate) struct Directory {
     dim: usize,
     padded: usize,
@@ -45,16 +51,22 @@ pub(crate) struct Directory {
     /// Each centroid's Euclidean norm.
     norms: Vec<f32>,
     heads: Vec<u32>,
+    chains: Vec<u32>,
     rotated: Vec<f32>,
+    /// The metapage generation it was read at, which its
+    /// [`ChainRef`]s carry.
+    generation: u32,
 }
 
 impl Directory {
-    /// An empty directory with room for `n` entries; `Err` rather
-    /// than an abort when the allocator refuses.
+    /// An empty directory with room for `n` entries, to be read at
+    /// metapage generation `generation`; `Err` rather than an abort
+    /// when the allocator refuses.
     pub(crate) fn try_with_capacity(
         dim: usize,
         padded: usize,
         n: usize,
+        generation: u32,
     ) -> Result<Self, std::collections::TryReserveError> {
         let mut directory = Directory {
             dim,
@@ -62,11 +74,14 @@ impl Directory {
             centroids: Vec::new(),
             norms: Vec::new(),
             heads: Vec::new(),
+            chains: Vec::new(),
             rotated: Vec::new(),
+            generation,
         };
         directory.centroids.try_reserve_exact(n * dim)?;
         directory.norms.try_reserve_exact(n)?;
         directory.heads.try_reserve_exact(n)?;
+        directory.chains.try_reserve_exact(n)?;
         directory.rotated.try_reserve_exact(n * padded)?;
 
         Ok(directory)
@@ -76,6 +91,7 @@ impl Directory {
         &mut self,
         centroid: impl IntoIterator<Item = f32>,
         head: u32,
+        chain_id: u32,
         rotate: impl FnOnce(&[f32], &mut [f32]),
     ) {
         let at = self.centroids.len();
@@ -87,6 +103,7 @@ impl Directory {
         ); // internal
         self.norms.push(l2_norm(&self.centroids[at..]));
         self.heads.push(head);
+        self.chains.push(chain_id);
         let to = self.rotated.len();
         self.rotated.resize(to + self.padded, 0.0);
         rotate(&self.centroids[at..], &mut self.rotated[to..]);
@@ -117,6 +134,26 @@ impl Directory {
         i: usize,
     ) -> pg_sys::BlockNumber {
         self.heads[i]
+    }
+
+    /// The chain id entry `i`'s pages carry (`pages` module docs).
+    pub(crate) fn chain_id(
+        &self,
+        i: usize,
+    ) -> u32 {
+        self.chains[i]
+    }
+
+    /// Entry `i`'s chain.
+    pub(crate) fn chain(
+        &self,
+        i: usize,
+    ) -> ChainRef {
+        ChainRef {
+            head: self.heads[i],
+            id: self.chains[i],
+            generation: self.generation,
+        }
     }
 
     /// The entries with a non-empty list and their distance to
@@ -302,45 +339,59 @@ pub(crate) fn meta(index: Index) -> Option<MetaPage> {
     with_cache(|cache| live(cache, oid, relfilenode).map(|e| e.meta))
 }
 
-/// Caches `meta` for `index`, dropping a directory of an older
-/// relfilenode.
+/// Caches `meta` for `index`, dropping the directory of an older
+/// generation, and the rotation too of an older relfilenode.
 pub(crate) fn put_meta(
     index: Index,
     meta: MetaPage,
 ) {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
     with_cache(|cache| {
+        let rotation = live(cache, oid, relfilenode)
+            .and_then(|entry| entry.rotation.take());
         cache.insert(
             oid,
             Entry {
                 relfilenode,
                 meta,
                 directory: None,
-                rotation: None,
+                rotation,
             },
         )
     });
 }
 
-pub(crate) fn directory(index: Index) -> Option<Rc<Directory>> {
+/// `index`'s directory of metapage generation `generation` or a
+/// later one, if cached.
+pub(crate) fn directory(
+    index: Index,
+    generation: u32,
+) -> Option<Rc<Directory>> {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
 
     with_cache(|cache| {
         live(cache, oid, relfilenode)
+            .filter(|entry| {
+                entry.meta.generation.wrapping_sub(generation)
+                    < u32::MAX / 2
+            })
             .and_then(|entry| entry.directory.clone())
     })
 }
 
-/// Caches `directory` with `index`'s metapage entry, if that is still
-/// there (an invalidation may have dropped it while the directory was
-/// read).
+/// Caches `directory` with `index`'s metapage entry, if that is
+/// still there and of the generation the directory was read at (an
+/// invalidation or a newer metapage may have replaced it while the
+/// directory was read).
 pub(crate) fn put_directory(
     index: Index,
     directory: Rc<Directory>,
 ) {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
     with_cache(|cache| {
-        if let Some(entry) = live(cache, oid, relfilenode) {
+        if let Some(entry) = live(cache, oid, relfilenode)
+            && entry.meta.generation == directory.generation
+        {
             entry.directory = Some(directory);
         }
     });
@@ -421,10 +472,15 @@ mod tests {
     fn a_directory_too_large_to_allocate_is_an_error() {
         // 2^60 floats: past `isize::MAX` bytes, refused up front.
         assert!(
-            Directory::try_with_capacity(1 << 20, 1 << 20, 1 << 40)
-                .is_err()
+            Directory::try_with_capacity(
+                1 << 20,
+                1 << 20,
+                1 << 40,
+                0
+            )
+            .is_err()
         );
-        assert!(Directory::try_with_capacity(8, 64, 4).is_ok());
+        assert!(Directory::try_with_capacity(8, 64, 4, 0).is_ok());
     }
 
     fn directory(
@@ -433,7 +489,7 @@ mod tests {
     ) -> Directory {
         let dim = centroids[0].len();
         let mut directory =
-            Directory::try_with_capacity(dim, 64, centroids.len())
+            Directory::try_with_capacity(dim, 64, centroids.len(), 0)
                 .unwrap();
         for (i, c) in centroids.iter().enumerate() {
             let head = if empty.contains(&i) {
@@ -441,7 +497,7 @@ mod tests {
             } else {
                 i as u32
             };
-            directory.push(c.iter().copied(), head, |_, _| ());
+            directory.push(c.iter().copied(), head, 1, |_, _| ());
         }
 
         directory

@@ -299,15 +299,7 @@ unsafe fn planned_key_value(
                 if (*konst).constisnull {
                     return None;
                 }
-                let kind = match (*konst).consttype {
-                    pg_sys::INT2OID => FilterKind::Int2,
-                    pg_sys::INT4OID => FilterKind::Int4,
-                    pg_sys::INT8OID => FilterKind::Int8,
-                    pg_sys::TEXTOID | pg_sys::VARCHAROID => {
-                        FilterKind::Text
-                    }
-                    _ => return None,
-                };
+                let kind = FilterKind::from_type((*konst).consttype)?;
                 let v = kind.datum_to_value((*konst).constvalue);
                 match value {
                     Some(prev) if prev != v => return None,

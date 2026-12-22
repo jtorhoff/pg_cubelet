@@ -233,7 +233,7 @@ fn pages_of(
                     fnull: false,
                 });
             }
-            let mut page = body.finish(0);
+            let mut page = body.finish(0, 1);
             page.resize(8168, 0);
             page
         })

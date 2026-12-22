@@ -27,6 +27,7 @@ python3 scripts/check-error-macros.py
 python3 -m unittest discover -s scripts/upgrade/tests
 cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg19 -- -D warnings
 cargo clippy --workspace --all-targets --no-default-features --features pg_cubelet/pg19,pg_cubelet/pg_test -- -D warnings
+cargo clippy --manifest-path bench/vector/kernels/Cargo.toml --locked --bins -- -D warnings   # includes engine files, outside the workspace
 ./scripts/schema-snapshot.sh --check pg19   # after a schema change drop --check to refresh pg_cubelet/sql/schema.sql (needs libpg_query 18.1.0)
 ```
 

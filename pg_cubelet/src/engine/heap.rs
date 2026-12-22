@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgrx::pg_sys;
 
+use super::buffer::{OpenIndex, corrupt};
 use super::filter::FilterKind;
 use super::metric::{Metric, exact_key, exact_key_fp16s};
 use crate::{spi::format_sql, vector::Components};
@@ -36,7 +37,8 @@ pub(crate) struct Heap<'scan> {
 impl<'scan> Heap<'scan> {
     /// # Safety
     /// `rel` is the open, locked table `cubelet` index `index` is
-    /// on, and `snapshot` a registered snapshot, both for `'scan`.
+    /// on, and `snapshot` a registered or static snapshot, both for
+    /// `'scan`.
     pub(crate) unsafe fn from_raw(
         rel: pg_sys::Relation,
         index: pg_sys::Oid,
@@ -48,6 +50,50 @@ impl<'scan> Heap<'scan> {
             snapshot,
             _scan: PhantomData,
         }
+    }
+
+    /// Whether no snapshot that can still read the table is older
+    /// than the full transaction id `fxid`
+    /// (`GlobalVisCheckRemovableFullXid`): pages a split retired at
+    /// `fxid` are no longer read by any scan (`engine::split`).
+    pub(crate) fn xid_removable(
+        self,
+        fxid: u64,
+    ) -> bool {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe {
+            pg_sys::GlobalVisCheckRemovableFullXid(
+                self.rel,
+                pg_sys::FullTransactionId { value: fxid },
+            )
+        }
+    }
+
+    /// `tid` as a list page holds it, for a fetch: XX002 unless it
+    /// can name a row. Postgres does not check: a fetch that has read
+    /// no page yet takes `InvalidBlockNumber` for the page it is on
+    /// and locks a buffer it does not have. Any other block past the
+    /// table's end is its own error.
+    fn checked(
+        self,
+        tid: pg_sys::ItemPointerData,
+    ) -> pg_sys::ItemPointerData {
+        let (block, offset) =
+            pgrx::itemptr::item_pointer_get_both(tid);
+        if block != pg_sys::InvalidBlockNumber && offset != 0 {
+            return tid;
+        }
+        let lock = pg_sys::NoLock as pg_sys::LOCKMODE;
+        let Some(open) = OpenIndex::open(self.index, lock) else {
+            // internal: the table's lock keeps it (`from_raw`).
+            pgrx::error!("pg_cubelet: the scan's index is gone")
+        };
+
+        corrupt!(
+            open.index(),
+            "pg_cubelet: corrupt list page — a record names heap \
+             tuple ({block},{offset})"
+        )
     }
 
     /// The table's schema-qualified, quoted name, for a message.
@@ -87,7 +133,7 @@ impl<'scan> Heap<'scan> {
         vector_attnum: i16,
         filter: Option<(i16, FilterKind)>,
     ) -> SeqScan<'scan> {
-        // SAFETY: an open table and a registered snapshot
+        // SAFETY: an open table and a registered or static snapshot
         // (`from_raw`); `SeqScan` ends both.
         unsafe {
             let scan = pg_sys::table_beginscan(
@@ -173,6 +219,14 @@ fn another_dimension(
     )
 }
 
+/// What [`Fetch::split_read`] found.
+pub(crate) enum SplitRead {
+    Vector(Vec<f32>),
+    /// No version with a vector is left: the record is dead to
+    /// everyone.
+    Gone,
+}
+
 /// Rows of a [`Heap`] by TID: an index fetch and its slot.
 pub(crate) struct Fetch<'scan> {
     heap: Heap<'scan>,
@@ -199,10 +253,11 @@ impl Fetch<'_> {
         query: &[f32],
         scratch: &mut [f32],
     ) -> Option<f32> {
-        let mut found_tid = tid;
+        let mut found_tid = self.heap.checked(tid);
         // SAFETY: a live fetch and slot (`Heap::fetch`), the scan's
-        // snapshot; the datum is a `vector` (module docs), detoasted
-        // before its header is read.
+        // snapshot, a TID of a valid block (`Heap::checked`); the
+        // datum is a `vector` (module docs), detoasted before its
+        // header is read.
         let key = unsafe {
             let (mut call_again, mut all_dead) = (false, false);
             if !pg_sys::table_index_fetch_tuple(
@@ -248,6 +303,130 @@ impl Fetch<'_> {
         };
 
         Some(key)
+    }
+
+    /// The vector (`attnum`) a split (`engine::split`) encodes anew
+    /// for the record of `tid`: of the version live now, else (an
+    /// insert in progress, a row deleted since a snapshot still open)
+    /// of the newest version of its HOT chain that has one. Not just
+    /// any version: where the chain is older than the index
+    /// (`indcheckxmin`), an old one can hold another vector or NULL.
+    /// Not by an MVCC snapshot: a parallel VACUUM may take none. A
+    /// deleted version's out-of-line value may be gone already
+    /// (VACUUM of the TOAST table): an error (XX001). A malformed
+    /// vector, or one of another dimension than `dim`, is 22000
+    /// naming the row.
+    pub(crate) fn split_read(
+        &mut self,
+        tid: pg_sys::ItemPointerData,
+        attnum: i16,
+        dim: usize,
+    ) -> SplitRead {
+        let live = &raw mut pg_sys::SnapshotSelfData;
+        let any = &raw mut pg_sys::SnapshotAnyData;
+        let tid = self.heap.checked(tid);
+        let (mut again, mut found) = (false, tid);
+        if self.version(&mut found, live, &mut again)
+            && self.column(attnum).is_some()
+        {
+            return self.split_vector(found, attnum, dim);
+        }
+        let (mut again, mut at, mut newest) = (false, tid, None);
+        while self.version(&mut at, any, &mut again) {
+            if self.column(attnum).is_some() {
+                newest = Some(at);
+            }
+        }
+        let Some(mut found) = newest else {
+            return SplitRead::Gone;
+        };
+        // SAFETY: the open table, a static snapshot and a live slot.
+        let still = unsafe {
+            pg_sys::table_tuple_fetch_row_version(
+                self.heap.rel,
+                &mut found,
+                any,
+                self.slot,
+            )
+        };
+        if !still {
+            // Pruned since: dead to everyone.
+            return SplitRead::Gone;
+        }
+
+        self.split_vector(found, attnum, dim)
+    }
+
+    /// Puts the next version of the HOT chain at `tid`, a
+    /// [`Heap::checked`] one, that `snapshot`, a static one, sees in
+    /// the slot, `tid` its place.
+    /// `again` is false for the first and Postgres's to keep between
+    /// calls. (An MVCC snapshot would start over each time.)
+    fn version(
+        &mut self,
+        tid: &mut pg_sys::ItemPointerData,
+        snapshot: pg_sys::Snapshot,
+        again: &mut bool,
+    ) -> bool {
+        // SAFETY: a live fetch and slot (`Heap::fetch`), a static
+        // snapshot and a TID of a valid block (above).
+        unsafe {
+            pg_sys::table_index_fetch_tuple(
+                self.fetch,
+                tid,
+                snapshot,
+                self.slot,
+                again,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// The slot's column `attnum`, `None` if NULL.
+    fn column(
+        &mut self,
+        attnum: i16,
+    ) -> Option<pg_sys::Datum> {
+        let mut isnull = false;
+        // SAFETY: the slot holds a row; `attnum` is a column of the
+        // index's (`metapage::read` checks it).
+        let datum = unsafe {
+            pg_sys::slot_getattr(
+                self.slot,
+                attnum as i32,
+                &mut isnull,
+            )
+        };
+
+        (!isnull).then_some(datum)
+    }
+
+    /// The slot's vector, the row at `found`.
+    fn split_vector(
+        &mut self,
+        found: pg_sys::ItemPointerData,
+        attnum: i16,
+        dim: usize,
+    ) -> SplitRead {
+        let Some(datum) = self.column(attnum) else {
+            return SplitRead::Gone;
+        };
+        // SAFETY: a `vector` datum (module docs) of the slot's row,
+        // detoasted before its header is read.
+        let vector =
+            unsafe { crate::vector::parse(datum, self.half) }
+                .unwrap_or_else(|malformed| {
+                    self.bad_row(found, |row| {
+                        malformed_vector(row, &malformed)
+                    })
+                });
+        if vector.len() != dim {
+            self.bad_row(found, |row| {
+                another_dimension(row, vector.len(), dim)
+            })
+        }
+
+        SplitRead::Vector(vector)
     }
 
     /// 22000 for a heap vector no index could hold: a dimension
