@@ -16,16 +16,16 @@ pg_pinecone's history.
     0.05 (one standard deviation) with held-out queries, and by 0.03 at most on eight states it was not
     tuned on; set `calibration_queries`, since rows of the table see less of a shift.
   - The worker runs none of the table's owner's code to test an index: it reads `calibration_queries` only from
-    a table or a populated materialized view of at most 800 MB, without row security, partitions or child
-    tables, and else tests on table rows.
+    a table or a populated materialized view of at most 800 MB, every query in it of the index's dimension,
+    without row security, partitions or child tables, and else tests on table rows.
   - `maintenance_status()` shows `debt_threshold`, `debt` and `overread` in place of `drift_threshold`.
     `cubelet.index_drift` stays, as a report.
-  - A scheduled flat index is rebuilt once it has grown to twice its `small_n_threshold`, whatever its
-    threshold (a high drift threshold held it before).
   - `cubelet.doctor()` warns while an index is scheduled and `track_counts` is off, which leaves searches
     uncounted.
 - **Each index a maintenance round checks is a transaction of its own**, so a round holds no index's locks
-  while it checks another.
+  while it checks another, and an open `cubelet.schedule_maintenance` holds up only its own index. The worker
+  runs without `transaction_timeout`, as autovacuum does. An index rebuilt or unscheduled while the rebuilds
+  before it ran is not rebuilt again.
 - **`pg_stat_user_indexes.idx_scan` counts the searches of a pg_cubelet index.** It stayed 0.
 - **VACUUM splits grown lists.** A list past 1.5 times the average list at the build, times the square root
   of the table's growth since, is split in two by 2-means. With the automatic list count that is 1.5 times a

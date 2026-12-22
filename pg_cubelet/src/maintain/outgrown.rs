@@ -12,7 +12,7 @@ use std::{
 use pgrx::{prelude::*, spi::Spi};
 
 use super::{
-    ACCESS_SHARE, compute_drift, flat_growth,
+    ACCESS_SHARE, compute_drift, flat_growth, round::without_waiting,
     table::schedule_by_worker,
 };
 use crate::{
@@ -201,7 +201,14 @@ pub(super) fn schedule_outgrown() {
         if !outgrown(index_relid, file) {
             continue;
         }
-        if let Some(name) = schedule_by_worker(index_relid) {
+        // Being scheduled by a transaction still open: the round that
+        // finds it ended goes on with the rest.
+        let Some(scheduled) =
+            without_waiting(|| schedule_by_worker(index_relid))
+        else {
+            break;
+        };
+        if let Some(name) = scheduled {
             log!(
                 "pg_cubelet: flat index {name} has grown to twice \
                  its small_n_threshold: scheduled for maintenance \

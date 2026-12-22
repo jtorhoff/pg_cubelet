@@ -204,9 +204,9 @@ one the worker cannot use.
 
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
 background worker brings every scheduled index's debt up to date each round and REINDEXes it once `debt`
-reaches `debt_threshold` (a flat index only once it has grown to twice its threshold, see below),
+reaches `debt_threshold` (a flat index only once it has grown to twice its `small_n_threshold`, see below),
 **while `cubelet.auto_maintain` is `on`** (the default). `'infinity'` never tests or rebuilds an index with
-lists (a flat one is still rebuilt once it has outgrown its threshold). To stop its tests and
+lists (a flat one is still rebuilt once it has outgrown its `small_n_threshold`). To stop its tests and
 rebuilds:
 
 ```sql
@@ -236,10 +236,13 @@ report, and the first round after charges the searches made meanwhile. What the 
   stops maintenance of every index in the database. Name a table or a materialized view. To get out of it, set
   `cubelet.auto_maintain = off` (a respawned worker would start over), end the worker with
   `pg_terminate_backend`, `ALTER INDEX .. RESET (calibration_queries)`, and turn it on again.
-- **If the queries cannot be read once**, it keeps the last reading and tests again after as many searches; the
-  second time in a row it tests on rows of the table.
-- **It passes over an index that is locked, or whose table is** (an open `ALTER TABLE` or `REINDEX`), and checks
-  it in a later round.
+- **If queries that its earlier tests read cannot be read**, it keeps the last reading and tests again after as
+  many searches; the second time in a row it tests on rows of the table. Queries it never read it replaces with
+  rows at once.
+- **It passes over an index that is locked, or whose table or schedule is** (an open `ALTER TABLE`, `REINDEX` or
+  `schedule_maintenance`), and checks it in a later round. A rebuild does wait for the transactions in its way.
+- **After a failover** it counts searches from the promotion on: those the server served as a standby are not
+  charged.
 - **An index it cannot test** keeps its last reading, or has none and runs up no debt; the server log says why
   (an `n_lists` far past what the table's rows call for, say). `REINDEX` it after the fix: that has it
   tested again.
@@ -265,8 +268,9 @@ warns on `worker`), `REINDEX` the index yourself. Where nothing refreshes the st
 table and the worker goes on. The warning repeats at each doubling. To keep an index flat, raise its
 `small_n_threshold` (`ALTER INDEX .. SET`): the worker goes by the threshold a rebuild would build under.
 
-A rebuild that leaves a flat index flat changes nothing, and a flat index runs up no debt: it reads every row
-whatever its age. So the worker rebuilds a scheduled flat index, whatever its threshold, by the same two counts: only once inserts have grown it to twice its threshold, and not while the table's
+A rebuild that leaves a flat index flat changes nothing, and a flat index runs up no debt: it reads every
+row whatever its age. So the worker rebuilds a scheduled flat index, whatever its `debt_threshold`, by the
+same two counts: only once inserts have grown it to twice its `small_n_threshold`, and not while the table's
 statistics say the rebuild would stay flat (a table without statistics goes by the index's own count).
 `cubelet.maintenance_status()` shows no debt for it.
 

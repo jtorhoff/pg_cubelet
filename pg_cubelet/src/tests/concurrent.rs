@@ -2089,57 +2089,11 @@ fn a_round_passes_over_a_locked_table() {
     assert_eq!(
         scheduled_where(
             &conninfo,
-            "attempts = 0 AND ledger_file IS NOT NULL"
+            "attempts = 0 AND last_error IS NULL AND ledger_file IS \
+             NOT NULL"
         ),
         1,
         "then checked"
-    );
-    drop_scratch(db);
-}
-
-/// A check that waits for its schedule's row holds no lock on the
-/// table, which whoever has the row may go on to change.
-#[pg_test]
-fn a_check_waits_for_its_schedule_without_the_tables_lock() {
-    let db = "cubelet_worker_row";
-    let conninfo = new_schedule(db);
-    hold(
-        &conninfo,
-        &[
-            "BEGIN",
-            "DO $d$ BEGIN PERFORM \
-             cubelet.schedule_maintenance('ric_idx'); END $d$",
-        ],
-    );
-    let (worker, pid) = start_round(db);
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
-        &[&pid],
-    );
-    let held = dblink_i64(
-        &conninfo,
-        &format_sql(
-            r#"
-                SELECT COUNT(*)
-                FROM pg_locks
-                WHERE
-                    pid = %L
-                    AND relation IN (
-                        'ric'::REGCLASS, 'ric_idx'::REGCLASS
-                    )
-            "#,
-            &[&pid],
-        ),
-    );
-    release();
-    worker.wait_for_shutdown().expect("the round ended");
-    assert_eq!(held, 0, "locks on the table and its index");
-    assert_eq!(
-        scheduled_where(&conninfo, "zero_reading IS NOT NULL"),
-        1,
-        "it had tested the index, and stored that"
     );
     drop_scratch(db);
 }
@@ -2164,32 +2118,34 @@ fn two_schedules(db: &str) -> String {
     conninfo
 }
 
-/// Holds the row of `index`'s schedule, as an open
-/// `schedule_maintenance` does.
-fn hold_schedule(
-    conninfo: &str,
-    index: &str,
-) {
+/// [`two_schedules`], both due for a plain REINDEX, and a writer on
+/// the table of one, `held`, for which that waits.
+fn hold_a_rebuild(
+    db: &str,
+    held: &str,
+) -> (String, pgrx::bgworkers::DynamicBackgroundWorker, i32) {
+    let conninfo = two_schedules(db);
+    for index in ["ric_idx", "zzz_idx"] {
+        dblink_exec(&conninfo, &owe_sql(index));
+    }
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "ALTER DATABASE %I SET cubelet.maintain_concurrently = \
+             off",
+            &[&db],
+        ),
+    );
     hold(
-        conninfo,
+        &conninfo,
         &[
             "BEGIN",
             &format_sql(
-                "DO $d$ BEGIN PERFORM \
-                 cubelet.schedule_maintenance(%L); END $d$",
-                &[&index],
+                "LOCK TABLE %I IN ROW EXCLUSIVE MODE",
+                &[&held],
             ),
         ],
     );
-}
-
-/// Each check commits by itself: while the second waits, what the
-/// first recorded is there for all to see, and its locks are gone.
-#[pg_test]
-fn a_round_commits_each_check() {
-    let db = "cubelet_worker_commits";
-    let conninfo = two_schedules(db);
-    hold_schedule(&conninfo, "zzz_idx");
     let (worker, pid) = start_round(db);
     wait_until(
         &conninfo,
@@ -2197,9 +2153,32 @@ fn a_round_commits_each_check() {
          granted",
         &[&pid],
     );
-    let first = "index_relid = 'ric_idx'::REGCLASS AND \
-                 last_checked_at IS NOT NULL";
-    let recorded = scheduled_where(&conninfo, first);
+
+    (conninfo, worker, pid)
+}
+
+/// The schedules of `index` that a rebuild was recorded for.
+fn rebuilt_index(
+    conninfo: &str,
+    index: &str,
+) -> i64 {
+    scheduled_where(
+        conninfo,
+        &format_sql(
+            "index_relid = %L::REGCLASS AND last_maintained_at IS \
+             NOT NULL",
+            &[&index],
+        ),
+    )
+}
+
+/// Each check commits by itself: while the second waits, what the
+/// first recorded is there for all to see, and its locks are gone.
+#[pg_test]
+fn a_round_commits_each_check() {
+    let db = "cubelet_worker_commits";
+    let (conninfo, worker, pid) = hold_a_rebuild(db, "zzz");
+    let recorded = rebuilt_index(&conninfo, "ric_idx");
     let held = dblink_i64(
         &conninfo,
         &format_sql(
@@ -2218,10 +2197,7 @@ fn a_round_commits_each_check() {
     release();
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!((recorded, held), (1, 0));
-    assert_eq!(
-        scheduled_where(&conninfo, "last_checked_at IS NOT NULL"),
-        2
-    );
+    assert_eq!(rebuilt_index(&conninfo, "zzz_idx"), 1);
     drop_scratch(db);
 }
 
@@ -2230,15 +2206,7 @@ fn a_round_commits_each_check() {
 #[pg_test]
 fn a_round_stops_at_another_version() {
     let db = "cubelet_worker_version";
-    let conninfo = two_schedules(db);
-    hold_schedule(&conninfo, "ric_idx");
-    let (worker, pid) = start_round(db);
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
-        &[&pid],
-    );
+    let (conninfo, worker, _) = hold_a_rebuild(db, "ric");
     dblink_exec(
         &conninfo,
         r#"
@@ -2252,22 +2220,119 @@ fn a_round_stops_at_another_version() {
     release();
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!(
-        scheduled_where(
-            &conninfo,
-            "index_relid = 'ric_idx'::REGCLASS AND last_checked_at \
-             IS NOT NULL"
+        (
+            rebuilt_index(&conninfo, "ric_idx"),
+            rebuilt_index(&conninfo, "zzz_idx")
         ),
-        1,
-        "the first check went on"
+        (1, 0),
+        "the check under way went on, the next did not"
     );
-    assert_eq!(
+    drop_scratch(db);
+}
+
+/// An open `schedule_maintenance`, of an index that has a schedule or
+/// of an outgrown flat one that has none, holds up no other index:
+/// the worker passes over what it holds.
+#[pg_test]
+fn an_open_schedule_holds_up_no_other_index() {
+    let db = "cubelet_worker_open";
+    let conninfo = two_schedules(db);
+    concurrent_table(&conninfo, "flat", 50);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX flat_idx ON flat USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..4 {
+        dblink_exec(&conninfo, &insert_batch_sql("flat", 50, batch));
+    }
+    dblink_exec(&conninfo, "ANALYZE flat");
+    hold(
+        &conninfo,
+        &[
+            "BEGIN",
+            "DO $d$ BEGIN PERFORM \
+             cubelet.schedule_maintenance('ric_idx'); PERFORM \
+             cubelet.schedule_maintenance('flat_idx'); END $d$",
+        ],
+    );
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
+    let checked = |index: &str| {
         scheduled_where(
             &conninfo,
-            "index_relid = 'zzz_idx'::REGCLASS AND last_checked_at \
-             IS NULL"
+            &format_sql(
+                "index_relid = %L::REGCLASS AND last_checked_at IS \
+                 NOT NULL",
+                &[&index],
+            ),
+        )
+    };
+    let during = (checked("ric_idx"), checked("zzz_idx"));
+    release();
+    assert!(ended, "the round waited for a schedule's row");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(during, (0, 1), "passed over, and the other checked");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(checked("ric_idx"), 1, "then checked");
+    drop_scratch(db);
+}
+
+/// An index whose schedule ended or whose owner rebuilt it while the
+/// rebuilds before it ran is not rebuilt again.
+#[pg_test]
+fn a_rebuild_whose_reason_is_gone_is_left_out() {
+    let db = "cubelet_worker_gone_reason";
+    let conninfo = two_schedules(db);
+    for index in ["ric_idx", "zzz_idx"] {
+        dblink_exec(&conninfo, &owe_sql(index));
+    }
+    // Holds the concurrent rebuild of the first in its last wait.
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_round(db);
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
+         granted",
+        &[&pid],
+    );
+    dblink_exec(
+        &conninfo,
+        "DO $d$ BEGIN PERFORM cubelet.schedule_maintenance(\
+         'zzz_idx', 'infinity'); END $d$",
+    );
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        (
+            rebuilt_index(&conninfo, "ric_idx"),
+            rebuilt_index(&conninfo, "zzz_idx")
         ),
-        1,
-        "not checked"
+        (1, 0)
+    );
+    drop_scratch(db);
+}
+
+/// One worker a database: a second does nothing.
+#[pg_test]
+fn a_second_worker_does_no_round() {
+    let db = "cubelet_worker_second";
+    let conninfo = new_schedule(db);
+    let lock = format_sql(
+        "DO $d$ BEGIN PERFORM pg_advisory_lock(%s, (SELECT \
+         oid::INTEGER FROM pg_database WHERE datname = \
+         current_database())); END $d$",
+        &[&crate::worker::WORKER_LOCK_MAGIC],
+    );
+    hold(&conninfo, &["BEGIN", &lock]);
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the second ended");
+    release();
+    assert_eq!(
+        scheduled_where(&conninfo, "last_checked_at IS NULL"),
+        1
     );
     drop_scratch(db);
 }
@@ -2280,6 +2345,8 @@ fn the_worker_pins_what_a_databases_owner_can_set() {
     Spi::run(
         r#"
             SET default_transaction_isolation = 'serializable';
+
+            SET transaction_timeout = '10min';
 
             SET search_path = public
         "#,
@@ -2299,6 +2366,7 @@ fn the_worker_pins_what_a_databases_owner_can_set() {
         "read committed"
     );
     assert_eq!(setting("search_path"), "pg_catalog, pg_temp");
+    assert_eq!(setting("transaction_timeout"), "0");
 }
 
 /// And not for one transaction: the rebuild after a check, with the
@@ -2327,7 +2395,27 @@ fn the_workers_rebuild_is_at_read_committed() {
 
             CREATE EVENT TRIGGER see_reindex ON ddl_command_end
                 WHEN TAG IN ('REINDEX')
-                EXECUTE FUNCTION see()
+                EXECUTE FUNCTION see();
+
+            CREATE TABLE seen_user (
+                rolname TEXT
+            );
+
+            GRANT INSERT ON seen_user TO PUBLIC;
+
+            CREATE FUNCTION see_user() RETURNS EVENT_TRIGGER
+                LANGUAGE plpgsql
+                AS $f$
+            BEGIN
+                INSERT INTO public.seen_user
+                VALUES
+                    (CURRENT_USER);
+            END
+            $f$;
+
+            CREATE EVENT TRIGGER see_reindex_user ON ddl_command_end
+                WHEN TAG IN ('REINDEX')
+                EXECUTE FUNCTION see_user()
         "#,
     );
     dblink_exec(
@@ -2358,6 +2446,19 @@ fn the_workers_rebuild_is_at_read_committed() {
         (seen("read committed"), seen("serializable")),
         (1, 0)
     );
+    let as_owner = dblink_i64(
+        &conninfo,
+        &format_sql(
+            r#"
+                SELECT COUNT(*)
+                FROM seen_user
+                WHERE
+                    rolname = %L
+            "#,
+            &[&format!("{db}_owner")],
+        ),
+    );
+    assert_eq!(as_owner, 1, "as the table's owner");
     drop_scratch(db);
 }
 

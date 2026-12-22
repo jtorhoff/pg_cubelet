@@ -94,6 +94,10 @@ pub(crate) fn drop_dead_copies() {
 }
 
 fn rebuild(due: &Due) -> bool {
+    // An error in the lookup is its WARNING: the next round asks.
+    if !bookkeeping(due, || round::still_due(due)).unwrap_or(false) {
+        return false;
+    }
     let failure = run_top_level(due.statement(), due.owner())
         .err()
         .map(|caught| {

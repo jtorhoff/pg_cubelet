@@ -105,7 +105,7 @@ impl Drop for OpenTable {
 /// `vector` or `halfvec`. False, and nothing read, unless `table` is
 /// a table or materialized view and its column is of `ty` or a domain
 /// over it: checked here, under a lock of the scan's own, as the
-/// bytes are parsed by it.
+/// bytes are parsed by it. Panics without an active snapshot.
 pub(crate) fn scan_vectors(
     table: pg_sys::Oid,
     attnum: i16,
@@ -117,7 +117,14 @@ pub(crate) fn scan_vectors(
     let Some(vector_type) = VectorType::of_column(ty) else {
         return false;
     };
+    // `of_column` goes by the name: what is parsed is a varlena.
+    // SAFETY: a syscache lookup by OID.
+    if unsafe { pg_sys::get_typlen(ty) } != -1 {
+        return false;
+    }
     let half = vector_type == VectorType::Halfvec;
+    // SAFETY: reads backend state.
+    assert!(unsafe { pg_sys::ActiveSnapshotSet() }); // internal
     // SAFETY: `try_table_open` takes any OID.
     let rel = unsafe { pg_sys::try_table_open(table, ACCESS_SHARE) };
     if rel.is_null() {

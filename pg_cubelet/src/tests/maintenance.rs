@@ -1113,6 +1113,25 @@ fn a_round_passes_over_an_index_it_cannot_schedule() {
     assert_eq!(schedules_where("TRUE"), 1, "only the plain one");
 }
 
+/// A read that fails for a reason that passes is asked again.
+#[pg_test]
+fn a_round_asks_again_after_a_passing_failure() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    build_index_with_drift("asks_again", 65, 500, 1_500);
+    run_sql("ANALYZE asks_again");
+    crate::maintain::TEST_FAIL_ONCE.set(true);
+    let (rebuilt, warnings) =
+        capture_warnings(crate::maintain::run_round);
+    assert_eq!(rebuilt, 0, "{warnings:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("fails once")),
+        "{warnings:?}"
+    );
+
+    assert_eq!(crate::maintain::run_round(), 1, "asked again");
+}
+
 /// Scheduling an outgrown flat index changes no schedule there
 /// is: one its owner scheduled keeps its threshold, which a flat
 /// index is rebuilt without, and a parked one stays parked. An
@@ -2110,7 +2129,7 @@ fn a_round_refuses_queries_it_cannot_scan() {
         "{empty}"
     );
     let dim = warned("public.scanned_dim(embedding)");
-    assert!(dim.contains("has 2 dimensions"), "{dim}");
+    assert!(dim.contains("a scheduled test reads every"), "{dim}");
     let many = warned("public.scanned_many");
     assert!(many.contains("more than 100000 rows"), "{many}");
     TEST_MAX_BYTES.set(Some(8_192));
@@ -2124,7 +2143,7 @@ fn a_round_refuses_queries_it_cannot_scan() {
 /// indexed type any more (altered before the lock) is not read.
 #[pg_test]
 fn a_scan_reads_no_column_of_another_type() {
-    use crate::engine::calibration_queries::{Column, scan};
+    use crate::engine::calibration_queries as queries;
     install_am_opclasses();
     run_sql(
         r#"
@@ -2146,8 +2165,8 @@ fn a_scan_reads_no_column_of_another_type() {
     let table = oid("SELECT 'retyped'::REGCLASS::OID");
     let vector = oid("SELECT 'VECTOR'::REGTYPE::OID");
     let halfvec = oid("SELECT 'HALFVEC'::REGTYPE::OID");
-    let scan = |attnum, ty, dim, limit| {
-        let column = Column {
+    let scan_of = |table, attnum, ty, dim, limit| {
+        let column = queries::Column {
             attnum,
             name: "embedding".into(),
             type_name: String::new(),
@@ -2157,8 +2176,13 @@ fn a_scan_reads_no_column_of_another_type() {
         };
         // The test's statement began before the rows were there.
         crate::pg::with_latest_snapshot(|| {
-            scan(table, "retyped", &column, ty, dim, 7, limit)
+            queries::scan(
+                table, "retyped", &column, ty, dim, 7, limit,
+            )
         })
+    };
+    let scan = |attnum, ty, dim, limit| {
+        scan_of(table, attnum, ty, dim, limit)
     };
     let int8 = oid("SELECT 'BIGINT'::REGTYPE::OID");
 
@@ -2178,19 +2202,56 @@ fn a_scan_reads_no_column_of_another_type() {
     let read = scan(2, halfvec, 8, 100).expect("its type").unwrap();
     assert_eq!(read.len(), 60);
 
-    // Refused as it is read: none is drawn to be checked after.
-    let error = scan(2, halfvec, 4, 0).unwrap_err();
-    assert!(error.message.contains("has 8 dimensions"), "{error:?}");
-    assert_eq!(
-        error.hint.as_deref(),
-        Some(
-            "Re-embed or delete such rows: SELECT * FROM retyped \
-             WHERE vector_dims(embedding) <> '4';"
-        )
-    );
+    // Refused as they are read, shorter or longer: none is drawn to
+    // be checked after.
+    for dim in [4, 16] {
+        let error = scan(2, halfvec, dim, 0).unwrap_err();
+        assert!(
+            error.message.contains("a scheduled test reads every"),
+            "{error:?}"
+        );
+    }
+    // A planted function that fits the domain better is not what the
+    // hint runs.
     run_sql(
-        "SELECT * FROM retyped WHERE vector_dims(embedding) <> '4'",
+        r#"
+            CREATE DOMAIN planted AS HALFVEC;
+
+            CREATE FUNCTION vector_dims(planted) RETURNS INTEGER
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'planted';
+            END
+            $$;
+
+            ALTER TABLE retyped
+                ALTER COLUMN embedding TYPE PLANTED;
+
+            CREATE VIEW reviewed AS
+            SELECT *
+            FROM retyped
+        "#,
     );
+    let hint = scan(2, halfvec, 4, 0).unwrap_err().hint.unwrap();
+    let sql = &hint[hint.find("SELECT").expect("the SQL")..];
+    let planted = sql_error(
+        r#"
+            SELECT vector_dims(embedding)
+            FROM retyped
+        "#,
+    );
+    assert_eq!(planted.message, "planted", "premise");
+    let found = Spi::connect(|client| {
+        client.select(sql, None, &[]).expect(sql).len()
+    });
+    assert_eq!(found, 60, "{hint}");
+    assert!(hint.contains("not as a superuser"), "{hint}");
+
+    // No table's storage behind it.
+    let table = oid("SELECT 'reviewed'::REGCLASS::OID");
+    let error = scan_of(table, 2, halfvec, 8, 100).unwrap_err();
+    assert!(error.message.contains("changed type"), "{error:?}");
 }
 
 /// The worker's scan reads a `halfvec` as one, and draws as many as
@@ -2240,6 +2301,16 @@ fn a_scan_draws_halfvec_queries_by_the_seed() {
     }
     assert_eq!(first, drawn(7));
     assert_ne!(first, drawn(8));
+
+    run_sql(
+        r#"
+            CREATE DOMAIN half_question AS HALFVEC(8);
+
+            ALTER TABLE half_queries
+                ALTER COLUMN embedding TYPE HALF_QUESTION
+        "#,
+    );
+    assert_eq!(first, drawn(7), "a domain over it");
 }
 
 /// An `n_lists` that would make a test cost more than a rebuild is
@@ -2256,6 +2327,12 @@ fn index_overread_refuses_a_costly_test() {
         notices.iter().any(|n| n.contains("more than a test may")),
         "{notices:?}"
     );
+    let (_, reports) =
+        capture_reports(|| records_of("over_costly_idx"));
+    let hint = "ALTER INDEX public.over_costly_idx SET (n_lists = \
+                <fewer>); REINDEX INDEX CONCURRENTLY \
+                public.over_costly_idx;";
+    assert!(reports.iter().any(|r| r.hint == hint), "{hint}");
 }
 
 /// A schedule restored by name to another kind of index fails and
@@ -2344,6 +2421,83 @@ fn a_cancel_in_a_rebuild_is_a_failed_attempt() {
     assert_eq!(error.as_deref(), Some("mine"));
     let attempts = schedule_column("cancel_a_idx", "attempts");
     assert_eq!(attempts.as_deref(), Some("1"));
+}
+
+/// A round that leaves the rebuild to the worker stores the debt it
+/// found due: what the rebuild is checked against when its turn
+/// comes, and what the next round goes on from if it fails.
+#[pg_test]
+fn a_due_round_stores_the_debt() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    let index = "due_debt_idx";
+    build_index_with_drift("due_debt", 67, 1_000, 0);
+    run_sql("SELECT cubelet.schedule_maintenance('due_debt_idx')");
+    let searched = |n| crate::maintain::TEST_SEARCHES.set(Some(n));
+    searched(0);
+    assert!(crate::maintain::due_round().is_empty(), "the zero");
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                overread = 0.5
+        "#,
+    );
+
+    searched(100_000_000);
+    assert_eq!(crate::maintain::due_round().len(), 1);
+
+    let column = |name| schedule_column(index, name);
+    let debt: f64 = column("debt").unwrap().parse().unwrap();
+    assert!(debt >= 1.0, "{debt}");
+    assert_eq!(column("searches").as_deref(), Some("100000000"));
+    crate::maintain::TEST_SEARCHES.set(None);
+}
+
+/// An index grown far past its build is sampled by the rows it has
+/// now, not those it was built on.
+#[pg_test]
+fn index_overread_samples_a_much_grown_index() {
+    install_am_opclasses();
+    shifted_index("over_grown", 285, 500, 0);
+    run_sql(
+        r#"
+            INSERT INTO over_grown
+            SELECT
+                g,
+                (
+                    SELECT ARRAY_AGG(RANDOM() * 10 + g % 40 + i * 0)
+                    FROM GENERATE_SERIES(1, 16) AS i
+                )::VECTOR(16)
+            FROM GENERATE_SERIES(501, 66000) AS g
+        "#,
+    );
+    let (records, notices) =
+        capture_notices(|| records_of("over_grown_idx"));
+    assert_eq!(records, Some(66_000), "{notices:?}");
+}
+
+/// The status of a ledger is of the file it was opened for.
+#[pg_test]
+fn the_status_forgets_the_debt_of_another_file() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    build_index_with_drift("status_file", 69, 1_000, 0);
+    run_sql("SELECT cubelet.schedule_maintenance('status_file_idx')");
+    assert_eq!(crate::maintain::run_round(), 0);
+    let shown = || {
+        Spi::get_one::<bool>(
+            r#"
+                SELECT debt IS NOT NULL AND overread IS NOT NULL
+                FROM cubelet.maintenance_status()
+            "#,
+        )
+        .expect("status")
+        .unwrap()
+    };
+    assert!(shown());
+    run_sql("REINDEX INDEX status_file_idx");
+    assert!(!shown());
 }
 
 /// A schedule deleted while its index is checked has no failure to
@@ -2473,6 +2627,7 @@ fn searches_of_a_shifted_index_make_it_due() {
     assert_eq!(crate::maintain::run_round(), 1, "due");
     assert_eq!(drift_of(&index).0, 0, "rebuilt");
     assert_eq!(number("debt"), 0.0);
+    assert_eq!(number("overread"), 0.0);
     // Not written before the REINDEX, whose locks it could then
     // deadlock with.
     assert_eq!(column("ledger_file"), file);

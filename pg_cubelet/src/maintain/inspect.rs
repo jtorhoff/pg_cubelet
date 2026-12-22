@@ -116,9 +116,13 @@ pub(crate) fn index_overread(
         match debt::measure(&table, open.index(), &meta, queries) {
             Ok(reading) => reading,
             Err(why) => {
-                errors::Notice::new(format!(
+                let notice = errors::Notice::new(format!(
                     "{FUNC}: {name} cannot be tested: {why}"
-                ))
+                ));
+                match why.remedy(&name) {
+                    Some(remedy) => notice.hint(remedy),
+                    None => notice,
+                }
                 .notice();
 
                 return (None, None, None, None, None, None);

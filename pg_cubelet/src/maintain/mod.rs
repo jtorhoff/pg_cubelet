@@ -163,8 +163,25 @@ impl FlatGrowth {
     }
 }
 
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: whether the next [`flat_growth`] fails, for a
+    /// reason that passes.
+    pub(crate) static TEST_FAIL_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// `None` unless `index` is a flat index this build reads.
 pub(crate) fn flat_growth(index: Index) -> Option<FlatGrowth> {
+    #[cfg(feature = "pg_test")]
+    if TEST_FAIL_ONCE.take() {
+        errors::SqlError::new(
+            PgSqlErrorCode::ERRCODE_IO_ERROR,
+            "a read that fails once",
+        )
+        .raise()
+    }
+
     metapage::peek_flat_rows(index).map(|rows| growth_of(index, rows))
 }
 

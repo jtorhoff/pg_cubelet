@@ -6,17 +6,19 @@
 
 #![forbid(unsafe_code)]
 
+use std::panic::AssertUnwindSafe;
+
 use pgrx::{prelude::*, spi::Spi};
 
 use super::{
     leftovers::rekey_swapped_out,
-    outgrown::{Found, schedule_outgrown, verdict},
+    outgrown::{FlatVerdict, Found, schedule_outgrown, verdict},
     table::{
-        Attempt, Outcome, attempt, candidates, purge_gone,
-        record_failure, record_success,
+        Attempt, Outcome, attempt, candidates, held_by_another,
+        purge_gone, record_failure, record_success,
     },
 };
-use crate::{spi::format_sql, worker::wake};
+use crate::{guard, spi::format_sql, worker::wake};
 
 /// What a round does first: the indexes for it to [`check`], each in
 /// a transaction of its own. None while `cubelet.auto_maintain` is
@@ -24,7 +26,7 @@ use crate::{spi::format_sql, worker::wake};
 pub(crate) fn begin_round() -> Vec<pg_sys::Oid> {
     // Even with maintenance off: a schedule left on `_ccold` is
     // purged once that is dropped.
-    rekey_swapped_out();
+    without_waiting(rekey_swapped_out);
     if !crate::gucs::AUTO_MAINTAIN.get() {
         return Vec::new();
     }
@@ -35,6 +37,27 @@ pub(crate) fn begin_round() -> Vec<pg_sys::Oid> {
     }
 
     scheduled
+}
+
+/// Runs `body`, which writes schedules, rolled back and `None` if it
+/// waits over a second for a lock: an open
+/// `cubelet.schedule_maintenance` is not to hold up the round.
+pub(super) fn without_waiting<T>(
+    body: impl FnOnce() -> T
+) -> Option<T> {
+    guard::isolated_unless(
+        AssertUnwindSafe(|| {
+            Spi::run("SET LOCAL lock_timeout = '1s'").expect(
+                "pg_cubelet: capping a round's lock_timeout failed",
+            );
+
+            body()
+        }),
+        |caught| {
+            caught.code != PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE
+        },
+    )
+    .ok()
 }
 
 /// Once per database, until it is back on: a WARNING that
@@ -48,12 +71,16 @@ fn warn_uncounted() {
         "pg_cubelet: track_counts is off: searches are not counted, \
          so scheduled maintenance rebuilds no index for them",
     )
-    .hint(
-        "ALTER SYSTEM SET track_counts = on; SELECT \
-         pg_reload_conf(); where pg_db_role_setting has it off, \
-         ALTER DATABASE or ALTER ROLE ... RESET track_counts; SELECT \
-         * FROM cubelet.doctor() then shows maintenance ok",
-    )
+    .hint(format!(
+        "{} Where a role's own setting has it off: ALTER ROLE ... \
+         RESET track_counts.",
+        format_sql(
+            "ALTER SYSTEM SET track_counts = on; SELECT \
+             pg_reload_conf(); ALTER DATABASE %I RESET \
+             track_counts; SELECT * FROM cubelet.doctor();",
+            &[&crate::pg::database_name()],
+        )
+    ))
     .warning();
 }
 
@@ -73,6 +100,9 @@ pub(crate) fn check(
     index_relid: pg_sys::Oid,
     rebuild: bool,
 ) -> Checked {
+    if held_by_another(index_relid) {
+        return Checked::Nothing;
+    }
     let (flat, drift) = match verdict(index_relid) {
         Ok(Found::Read(read)) => read,
         // Passed over: a later round asks again.
@@ -122,7 +152,7 @@ pub(crate) fn check(
 
                 return Checked::Rebuilt;
             }
-            Outcome::Due => match due(index_relid) {
+            Outcome::Due => match due(index_relid, flat) {
                 Some(due) => return Checked::Due(due),
                 None => purge_gone(index_relid),
             },
@@ -171,6 +201,10 @@ pub(crate) struct Due {
     owner: pg_sys::Oid,
     pub(super) table_relid: pg_sys::Oid,
     relam: pg_sys::Oid,
+    /// Its file when it was found due, and whether by its debt (else
+    /// a flat index's growth): [`still_due`].
+    file: pg_sys::Oid,
+    by_debt: bool,
     /// The table's invalid indexes before the rebuild: none of them
     /// is its leftover.
     pub(super) invalid_before: Vec<pg_sys::Oid>,
@@ -187,7 +221,10 @@ impl Due {
 }
 
 /// Reads what [`Due`] needs of `index_relid`; `None` if it is gone.
-fn due(index_relid: pg_sys::Oid) -> Option<Due> {
+fn due(
+    index_relid: pg_sys::Oid,
+    flat: FlatVerdict,
+) -> Option<Due> {
     Spi::connect(|client| {
         let row = client
             .select(
@@ -207,6 +244,7 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
                         t.relowner AS owner,
                         x.indrelid AS table_relid,
                         c.relam,
+                        c.relfilenode,
                         ARRAY (
                         SELECT i.indexrelid
                         FROM pg_catalog.pg_index AS i
@@ -241,12 +279,43 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
             owner: get("owner"),
             table_relid: get("table_relid"),
             relam: get("relam"),
+            file: get("relfilenode"),
+            by_debt: flat == FlatVerdict::Lists,
             qualified: crate::spi::col(&row, "qualified"),
             statement: crate::spi::col(&row, "statement"),
             name: crate::spi::col(&row, "name"),
             invalid_before: crate::spi::col(&row, "invalid_before"),
         })
     })
+}
+
+/// Whether `due` is to be rebuilt still, when its turn comes: the
+/// rebuilds before it can take hours, in which its owner may have
+/// rebuilt it, raised its threshold or ended its schedule.
+pub(super) fn still_due(due: &Due) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM cubelet.index_maintenance AS m
+                JOIN
+                    pg_catalog.pg_class AS c
+                    ON c.oid = m.index_relid::OID
+                WHERE
+                    c.oid = $1
+                    AND c.relfilenode = $2
+                    AND NOT m.queue_parked
+                    AND (NOT $3 OR m.debt >= m.debt_threshold)
+            )
+        "#,
+        &[
+            due.index_relid.into(),
+            due.file.into(),
+            due.by_debt.into(),
+        ],
+    )
+    .expect("pg_cubelet: the due index's schedule lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
 }
 
 /// Records how `due`'s rebuild ended (`failure`: its message). A

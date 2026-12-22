@@ -308,6 +308,8 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- Whether they ran on `calibration_queries`.
 -- Whether the last test was put off, as they could not
 -- be read.
+-- The WAL timeline `searches` was counted on: another
+-- after a failover, whose count is another server's.
 -- `inserted_since_build` and the records in the lists at
 -- the last test, NULL before one.
 CREATE TABLE cubelet.index_maintenance (
@@ -331,6 +333,7 @@ CREATE TABLE cubelet.index_maintenance (
     overread double precision NOT NULL DEFAULT 0,
     real_queries boolean NOT NULL DEFAULT false,
     put_off boolean NOT NULL DEFAULT false,
+    timeline bigint NOT NULL DEFAULT 0,
     tested_inserted bigint,
     tested_records bigint
 );

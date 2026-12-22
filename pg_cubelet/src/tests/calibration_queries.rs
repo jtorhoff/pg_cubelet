@@ -964,7 +964,7 @@ fn native_calib_queries_a_rebuild_falls_back_to_rows_with_a_warning()
         Some("public.calq_fb_view"),
     ));
     assert_sql_error(&error, "P0001", &["SECRET-TEXT-FROM-VIEW"]);
-    assert_sql_hint(&error, "Make the table readable");
+    assert_sql_hint(&error, "Fix the table by that message");
 
     // An interruption (here a deadlock) is not about the table:
     // raised as caught, without the hint, at a rebuild too.
@@ -1070,7 +1070,7 @@ fn native_calib_queries_a_rebuild_falls_back_to_rows_with_a_warning()
         Some("public.calq_fb_locked"),
     ));
     assert_sql_error(&error, "55P03", &["calq 55P03"]);
-    assert_sql_hint(&error, "Make the table readable");
+    assert_sql_hint(&error, "Fix the table by that message");
 }
 
 #[pg_test]

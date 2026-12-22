@@ -19,6 +19,29 @@ pub(crate) fn current_database() -> pg_sys::Oid {
     unsafe { pg_sys::MyDatabaseId }
 }
 
+/// This database's name.
+pub(crate) fn database_name() -> String {
+    // SAFETY: a catalog lookup by OID returning a palloc'd copy or
+    // null.
+    unsafe {
+        take_cstring(pg_sys::get_database_name(current_database()))
+    }
+    .unwrap_or_default()
+}
+
+/// The WAL timeline this server writes, another one after a
+/// failover; 0 on a standby, which writes none.
+pub(crate) fn timeline() -> i64 {
+    // SAFETY: read shared state; past recovery, as Postgres asserts.
+    unsafe {
+        if pg_sys::RecoveryInProgress() {
+            0
+        } else {
+            i64::from(pg_sys::GetWALInsertionTimeLine())
+        }
+    }
+}
+
 /// This process's pid (`MyProcPid`).
 pub(crate) fn my_pid() -> i32 {
     // SAFETY: reads a backend global.

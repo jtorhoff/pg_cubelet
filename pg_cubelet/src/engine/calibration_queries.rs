@@ -511,26 +511,33 @@ pub(crate) fn draw(
             // A rebuild's WARNING reaches whoever ran it, not the
             // owner: the text of an error a view
             // raised stays in the server log.
+            let name =
+                format_sql("%I.%I", &[&spec.schema, &spec.table]);
             let message = if purpose != Purpose::Create {
                 log!(
-                    "pg_cubelet: calibration_queries: reading the \
-                     table failed: {}",
+                    "pg_cubelet: calibration_queries: reading \
+                     \"{name}\" failed: {}",
                     caught.message
                 );
                 format!(
-                    "reading the table failed with SQLSTATE {} (the \
-                     server log has the message)",
+                    "reading \"{name}\" failed with SQLSTATE {} \
+                     (the server log has the message)",
                     sqlstate(caught.code)
                 )
             } else {
                 caught.message
             };
-            let error = SqlError::new(caught.code, about(message))
-                .hint(
-                    "Make the table readable to the owner of the \
-                     indexed table, or leave calibration_queries \
-                     out.",
-                );
+            let hint = if caught.code
+                == PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE
+            {
+                "Make the table readable to the owner of the indexed \
+                 table, or leave calibration_queries out."
+            } else {
+                "Fix the table by that message, or leave \
+                 calibration_queries out."
+            };
+            let error =
+                SqlError::new(caught.code, about(message)).hint(hint);
 
             report(error, purpose)
         }
@@ -640,15 +647,18 @@ fn fetch(
     }
     let rows = Spi::get_one_with_args::<f32>(
         r#"
-            SELECT c.reltuples
-            FROM pg_catalog.pg_class AS c
-            WHERE
-                c.oid = $1::OID
+            SELECT (
+                SELECT c.reltuples
+                FROM pg_catalog.pg_class AS c
+                WHERE
+                    c.oid = $1::OID
+            )
         "#,
         &[relid.into()],
     )
     .expect("pg_cubelet: reltuples query failed")
-    .unwrap_or(-1.0);
+    // Dropped since its name was looked up.
+    .ok_or_else(missing)?;
     let too_big = |rows: &str| {
         invalid(about(format!(
             "table \"{name}\" has {rows} rows: drawing the queries \
@@ -846,9 +856,9 @@ fn may_be_scanned(
             )),
         )
         .hint(format_sql(
-            "Name a table or a materialized view of the queries: \
-             ALTER INDEX %s SET (calibration_queries = \
-             'schema.materialized_view');",
+            "Create a materialized view of the queries, as the \
+             table's owner, and name it: ALTER INDEX %s SET \
+             (calibration_queries = '<schema.materialized_view>');",
             &[&index_name(index)],
         )));
     }
@@ -902,14 +912,17 @@ pub(crate) fn scan(
             .map_err(|malformed| {
                 let what = format!("a query in \"{name}\"");
 
-                bad_data(about(malformed.message(&what)))
-                    .hint("Re-embed or delete the row.")
+                bad_data(about(malformed.message(&what))).hint(
+                    "Re-embed or delete the row (a materialized \
+                         view's in its source, then refresh it).",
+                )
             })
             .and_then(|vector| {
                 if vector.dim() != dim as usize {
                     return Err(another_dim(
                         name,
                         &column.name,
+                        indexed_type,
                         vector.dim(),
                         dim,
                     ));
@@ -963,23 +976,45 @@ pub(crate) fn scan(
     Ok(Some(least.into_values().collect()))
 }
 
+/// Before a hint's SQL that reads a table of queries: its owner may
+/// have put a view in its place, whose functions run as the reader.
+const AS_ITS_OWNER: &str =
+    "Connect as the table's owner, not as a superuser, and run:";
+
 /// The refusal of a table for one row of `got` dimensions, which a
 /// build passes over unless it draws it.
 fn another_dim(
     name: &str,
     column: &str,
+    ty: pg_sys::Oid,
     got: usize,
     dim: u32,
 ) -> SqlError {
+    let namespace = crate::catalog::pgvector_namespace()
+        .unwrap_or_else(|_| "public".to_string());
+    let ty = crate::pg::type_name(ty)
+        .unwrap_or_else(|| "vector".to_string());
+
     wrong_type(about(format!(
         "a query in \"{name}\" has {got} dimensions, the index has \
          {dim}: a scheduled test reads every row, and one is enough \
          to refuse the table"
     )))
+    // The cast makes pgvector's function the exact match, whatever
+    // others there are for a domain over the type.
     .hint(format_sql(
-        "Re-embed or delete such rows: SELECT * FROM %s WHERE \
-         vector_dims(%I) <> %L;",
-        &[&name, &column, &dim],
+        "Re-embed or delete such rows (a materialized view's in its \
+         source, then refresh it). %s SELECT * FROM %s WHERE \
+         %I.vector_dims(%I::%I.%I) <> %L;",
+        &[
+            &AS_ITS_OWNER,
+            &name,
+            &namespace,
+            &column,
+            &namespace,
+            &ty,
+            &dim,
+        ],
     ))
 }
 
@@ -1184,11 +1219,17 @@ fn read(
                             "a query in \"{table}\""
                         ))))
                         .hint(format_sql(
-                            "Re-embed or delete the row: SELECT * \
+                            "Re-embed or delete the row. %s SELECT * \
                              FROM %s WHERE pg_catalog.\
                              hashtextextended(%I::pg_catalog.\
                              text, %L) = %L;",
-                            &[&table, &column, &(seed as i64), &hash],
+                            &[
+                                &AS_ITS_OWNER,
+                                &table,
+                                &column,
+                                &(seed as i64),
+                                &hash,
+                            ],
                         )),
                     );
 

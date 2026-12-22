@@ -6,7 +6,7 @@
 use pgrx::{prelude::*, spi::Spi};
 
 use super::outgrown::FlatVerdict;
-use crate::pg;
+use crate::{guard, pg};
 
 extension_sql!(
     r#"
@@ -55,6 +55,9 @@ extension_sql!(
             -- Whether the last test was put off, as they could not
             -- be read.
             put_off BOOLEAN NOT NULL DEFAULT FALSE,
+            -- The WAL timeline `searches` was counted on: another
+            -- after a failover, whose count is another server's.
+            timeline BIGINT NOT NULL DEFAULT 0,
             -- `inserted_since_build` and the records in the lists at
             -- the last test, NULL before one.
             tested_inserted BIGINT,
@@ -292,6 +295,47 @@ fn concurrent_reindex_may_run() -> bool {
     .expect("pg_cubelet: EXISTS is NULL")
 }
 
+/// Whether another transaction holds the row of `index_relid`'s
+/// schedule (an open `cubelet.schedule_maintenance`). The worker
+/// serves every owner of the database and waits for none: the
+/// statements below skip such a row, and a round the index.
+pub(super) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
+    let held = guard::rolled_back_caught_unless(
+        || {
+            Spi::get_one_with_args::<bool>(
+                r#"
+                    WITH free AS MATERIALIZED (
+                        SELECT m.index_relid
+                        FROM cubelet.index_maintenance AS m
+                        WHERE
+                            m.index_relid::OID = $1
+                        FOR UPDATE SKIP LOCKED
+                    )
+
+                    SELECT
+                        NOT EXISTS (
+                            SELECT 1
+                            FROM free
+                        )
+                        AND EXISTS (
+                            SELECT 1
+                            FROM cubelet.index_maintenance AS m
+                            WHERE
+                                m.index_relid::OID = $1
+                        )
+                "#,
+                &[index_relid.into()],
+            )
+            .expect("pg_cubelet: the schedule's lock lookup failed")
+            .expect("pg_cubelet: EXISTS is NULL")
+        },
+        |_| true,
+    );
+
+    // Every ERROR is raised.
+    held.unwrap_or(true)
+}
+
 /// Deletes a schedule whose index no longer exists (dropped between
 /// `schedule_maintenance` and this round). Not while a `REINDEX
 /// CONCURRENTLY` may run: it drops the index it copied before its
@@ -312,7 +356,13 @@ pub(super) fn purge_gone(index_relid: pg_sys::Oid) {
             WITH d AS (
                 DELETE FROM cubelet.index_maintenance
                 WHERE
-                    index_relid::OID = $1::OID
+                    index_relid = (
+                        SELECT m.index_relid
+                        FROM cubelet.index_maintenance AS m
+                        WHERE
+                            m.index_relid::OID = $1::OID
+                        FOR UPDATE SKIP LOCKED
+                    )
                 RETURNING 1
             )
 
@@ -353,7 +403,13 @@ pub(crate) fn record_failure(
                     last_error = $2,
                     last_checked_at = NOW()
                 WHERE
-                    index_relid::OID = $1::OID
+                    index_relid = (
+                        SELECT m.index_relid
+                        FROM cubelet.index_maintenance AS m
+                        WHERE
+                            m.index_relid::OID = $1::OID
+                        FOR UPDATE SKIP LOCKED
+                    )
                 RETURNING attempts
             )
 
@@ -365,7 +421,8 @@ pub(crate) fn record_failure(
         &[index_relid.into(), message.into()],
     )
     .expect("pg_cubelet: maintenance failure record update failed");
-    // Unscheduled meanwhile: nothing to record.
+    // Unscheduled meanwhile, or its row is held by another: nothing
+    // to record.
     let Some(attempts) = attempts else {
         return;
     };
@@ -378,7 +435,13 @@ pub(crate) fn record_failure(
                     queue_parked = TRUE,
                     parked_reason = $2
                 WHERE
-                    index_relid::OID = $1::OID
+                    index_relid = (
+                        SELECT m.index_relid
+                        FROM cubelet.index_maintenance AS m
+                        WHERE
+                            m.index_relid::OID = $1::OID
+                        FOR UPDATE SKIP LOCKED
+                    )
             "#,
             &[index_relid.into(), message.into()],
         )
@@ -412,7 +475,13 @@ pub(super) fn record_success(
                 debt = CASE WHEN $3 THEN 0 ELSE debt END,
                 overread = CASE WHEN $3 THEN 0 ELSE overread END
             WHERE
-                index_relid::OID = $1::OID
+                index_relid = (
+                    SELECT m.index_relid
+                    FROM cubelet.index_maintenance AS m
+                    WHERE
+                        m.index_relid::OID = $1::OID
+                    FOR UPDATE SKIP LOCKED
+                )
         "#,
         &[index_relid.into(), drift.into(), reindexed.into()],
     )

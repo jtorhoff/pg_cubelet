@@ -85,6 +85,8 @@ struct Ledger {
     real_queries: bool,
     /// Whether the last test was put off: they could not be read.
     put_off: bool,
+    /// The WAL timeline `searches` was counted on.
+    timeline: i64,
     /// Rows inserted since the build, and records in the lists, at
     /// the last test; `None` before one.
     tested: Option<(i64, i64)>,
@@ -92,10 +94,27 @@ struct Ledger {
 
 impl Ledger {
     /// An index's first round, or its first of a new build.
-    fn opened(searches: i64) -> Self {
+    fn opened(
+        searches: i64,
+        timeline: i64,
+    ) -> Self {
         Ledger {
             searches,
+            timeline,
             ..Ledger::default()
+        }
+    }
+
+    /// After a failover the count is another server's, of searches
+    /// from before this build too: it starts from here.
+    fn count_from(
+        &mut self,
+        searches: i64,
+        timeline: i64,
+    ) {
+        if self.timeline != timeline {
+            self.searches = searches;
+            self.timeline = timeline;
         }
     }
 
@@ -185,11 +204,15 @@ impl Ledger {
             self.real_queries = real_queries;
         }
         let fresh = load.inserted as f64 <= FRESH_SHARE * load.rows;
-        let zero = *self.zero.get_or_insert(if fresh {
-            reading.overread
-        } else {
-            shadow::FRESH
-        });
+        // Not fresh: this first reading is of the excess itself, with
+        // no earlier one to average.
+        if self.zero.is_none() && !fresh {
+            self.zero = Some(shadow::FRESH);
+            self.overread = reading.overread - shadow::FRESH;
+
+            return;
+        }
+        let zero = *self.zero.get_or_insert(reading.overread);
         self.overread =
             f64::midpoint(self.overread, reading.overread - zero);
     }
@@ -217,6 +240,7 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
                         overread,
                         real_queries,
                         put_off,
+                        timeline,
                         tested_inserted,
                         tested_records
                     FROM cubelet.index_maintenance
@@ -242,12 +266,15 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
                 overread: crate::spi::col(&row, "overread"),
                 real_queries: crate::spi::col(&row, "real_queries"),
                 put_off: crate::spi::col(&row, "put_off"),
+                timeline: crate::spi::col(&row, "timeline"),
                 tested: inserted.zip(records),
             },
         })
     })
 }
 
+/// Nothing while another holds the schedule's row, for which the
+/// worker never waits: the searches are charged by a later round.
 fn store(
     index_relid: pg_sys::Oid,
     file: pg_sys::Oid,
@@ -266,9 +293,16 @@ fn store(
                 real_queries = $8,
                 tested_inserted = $9,
                 tested_records = $10,
-                put_off = $11
+                put_off = $11,
+                timeline = $12
             WHERE
-                index_relid::OID = $1
+                index_relid = (
+                    SELECT m.index_relid
+                    FROM cubelet.index_maintenance AS m
+                    WHERE
+                        m.index_relid::OID = $1
+                    FOR UPDATE SKIP LOCKED
+                )
         "#,
         &[
             index_relid.into(),
@@ -282,6 +316,7 @@ fn store(
             ledger.tested.map(|(inserted, _)| inserted).into(),
             ledger.tested.map(|(_, records)| records).into(),
             ledger.put_off.into(),
+            ledger.timeline.into(),
         ],
     )
     .expect("pg_cubelet: storing a search ledger failed");
@@ -319,17 +354,14 @@ pub(crate) fn settle_debt(
     let mut ledger = if stored.file == Some(file) {
         stored.ledger
     } else {
-        Ledger::opened(searches)
+        Ledger::opened(searches, pg::timeline())
     };
+    ledger.count_from(searches, pg::timeline());
     let load = load(index, &meta, searches, ledger.tested);
     ledger.charge(&load);
     if ledger.wants_test(&load) {
         test_into(&mut ledger, &load, &table, index, &meta);
     }
-    // Before the schedule's row is written: whoever holds its lock
-    // may go on to lock these.
-    drop(open);
-    drop(table);
     let due = ledger.debt >= stored.threshold;
     if !(due && rebuild) {
         store(index_relid, file, &ledger);
@@ -359,10 +391,13 @@ fn test_into(
     if let Err(why) = reading {
         let (schema, name) =
             pg::relation_name(index.oid()).unwrap_or_default();
+        let index =
+            crate::spi::format_sql("%I.%I", &[&schema, &name]);
         log!(
-            "pg_cubelet: index {} cannot be tested for overread, so \
-             its last reading stands, or none: {why}",
-            crate::spi::format_sql("%I.%I", &[&schema, &name])
+            "pg_cubelet: index {index} cannot be tested for \
+             overread, so its last reading stands, or none: {why}. \
+             {}",
+            why.remedy(&index).unwrap_or_default()
         );
     }
     let real_queries = source == QueriesSource::Table;
@@ -521,7 +556,7 @@ mod tests {
     /// however often it is searched.
     #[test]
     fn a_fresh_index_runs_up_no_debt() {
-        let mut ledger = Ledger::opened(500);
+        let mut ledger = Ledger::opened(500, 1);
         assert!(ledger.wants_test(&at(500, 0)));
         ledger.take(reading(-0.12), true, &at(500, 0));
         assert_eq!(ledger.zero, Some(-0.12));
@@ -539,7 +574,7 @@ mod tests {
     /// is debt, so a rebuild is due after five times its work.
     #[test]
     fn searches_run_up_their_excess() {
-        let mut ledger = Ledger::opened(0);
+        let mut ledger = Ledger::opened(0, 1);
         ledger.take(reading(-0.10), true, &at(0, 0));
         // Averaged with the 0 before it.
         ledger.take(reading(0.40), true, &at(0, 200));
@@ -556,7 +591,7 @@ mod tests {
 
     #[test]
     fn a_test_waits_for_search_work_and_new_rows() {
-        let mut ledger = Ledger::opened(0);
+        let mut ledger = Ledger::opened(0, 1);
         ledger.take(reading(-0.10), true, &at(0, 0));
         ledger.charge(&at(1_999, 500));
         assert!(!ledger.wants_test(&at(1_999, 500)));
@@ -586,12 +621,15 @@ mod tests {
     /// An index scheduled long after its build has no reading of it.
     #[test]
     fn a_late_first_reading_is_held_to_the_usual_zero() {
-        let mut ledger = Ledger::opened(0);
+        let mut ledger = Ledger::opened(0, 1);
         ledger.take(reading(0.10), true, &at(0, 51));
         assert_eq!(ledger.zero, Some(shadow::FRESH));
-        assert!(close(ledger.overread, 0.10), "{ledger:?}");
+        // Whole: no reading of 0 went before it.
+        assert!(close(ledger.overread, 0.20), "{ledger:?}");
+        ledger.take(reading(0.00), true, &at(0, 200));
+        assert!(close(ledger.overread, 0.15), "then averaged");
 
-        let mut early = Ledger::opened(0);
+        let mut early = Ledger::opened(0, 1);
         early.take(reading(0.10), true, &at(0, 50));
         assert_eq!(early.zero, Some(0.10));
     }
@@ -635,11 +673,29 @@ mod tests {
         assert!(close(ledger.debt, 0.1), "{ledger:?}");
     }
 
+    /// A failover: the new server's count, of its searches as a
+    /// standby, is no news; those after it are.
+    #[test]
+    fn another_servers_count_is_not_charged() {
+        let mut ledger = Ledger {
+            overread: 0.25,
+            real_queries: true,
+            ..Ledger::opened(1_000, 1)
+        };
+        for (searches, timeline, debt) in
+            [(100_000, 2, 0.0), (105_000, 2, 1.0), (105_000, 3, 1.0)]
+        {
+            ledger.count_from(searches, timeline);
+            ledger.charge(&at(searches, 0));
+            assert!(close(ledger.debt, debt), "{ledger:?}");
+        }
+    }
+
     /// A test that cannot tell leaves the excess, and is not run
     /// again at once; queries of another kind start another zero.
     #[test]
     fn a_reading_replaces_only_what_it_measured() {
-        let mut ledger = Ledger::opened(0);
+        let mut ledger = Ledger::opened(0, 1);
         ledger.take(reading(-0.10), true, &at(0, 0));
         ledger.take(reading(0.30), true, &at(0, 200));
         let before = ledger.overread;
@@ -650,14 +706,14 @@ mod tests {
         ledger.take(reading(0.10), false, &at(0, 600));
         assert_eq!(ledger.zero, Some(shadow::FRESH));
         assert!(!ledger.real_queries);
-        assert!(close(ledger.overread, 0.10), "{ledger:?}");
+        assert!(close(ledger.overread, 0.20), "{ledger:?}");
     }
 
     /// Queries that cannot be read now cost a test its reading, not
     /// the ledger its zero; it waits for as many searches again.
     #[test]
     fn a_test_put_off_keeps_the_zero() {
-        let mut ledger = Ledger::opened(0);
+        let mut ledger = Ledger::opened(0, 1);
         ledger.take(reading(-0.02), true, &at(0, 0));
         ledger.charge(&at(2_000, 500));
         assert!(ledger.wants_test(&at(2_000, 500)));

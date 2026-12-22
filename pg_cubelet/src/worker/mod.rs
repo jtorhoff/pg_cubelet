@@ -317,6 +317,27 @@ const fn step(
     }
 }
 
+/// [`step`] for each of `databases`.
+fn steps(
+    databases: Vec<pg_sys::Oid>,
+    asked: &HashSet<pg_sys::Oid>,
+    tracked: impl Fn(pg_sys::Oid) -> bool,
+    cooling: impl Fn(pg_sys::Oid) -> bool,
+) -> Vec<(pg_sys::Oid, Step)> {
+    databases
+        .into_iter()
+        .map(|dboid| {
+            let step = step(
+                tracked(dboid),
+                asked.contains(&dboid),
+                cooling(dboid),
+            );
+
+            (dboid, step)
+        })
+        .collect()
+}
+
 /// The databases to serve: `cubelet.databases` if set, else every
 /// connectable non-template one (cached when empty, see
 /// [`DiscoveryCache`]).
@@ -575,16 +596,19 @@ impl Launcher {
         });
         self.served.record(&asked, now, naptime);
 
-        for dboid in discover_databases(&mut self.discovery, naptime)
-        {
-            let worker = self.workers.get(&dboid);
-            match step(
-                worker.is_some(),
-                asked.contains(&dboid),
-                self.respawn_cooldown.should_skip(dboid, naptime),
-            ) {
+        let databases =
+            discover_databases(&mut self.discovery, naptime);
+        let steps = steps(
+            databases,
+            &asked,
+            |dboid| self.workers.contains_key(&dboid),
+            |dboid| self.respawn_cooldown.should_skip(dboid, naptime),
+        );
+        for (dboid, step) in steps {
+            match step {
                 Step::Leave => {}
                 Step::Wake => {
+                    let worker = self.workers.get(&dboid);
                     // One not started yet begins with a round.
                     if let Some(Ok(pid)) = worker.map(|w| w.pid()) {
                         crate::pg::set_latch(pid);
@@ -706,16 +730,29 @@ fn pause(duration: Duration) -> bool {
     true
 }
 
-/// Pins two settings a database's owner could set for its sessions:
-/// the `search_path`, as statements run as a table's owner
+/// Pins three settings a database's owner could set for its
+/// sessions: the `search_path`, as statements run as a table's owner
 /// ([`top_level`]) fire event triggers, which must not resolve names
-/// in a schema that owner controls; and the isolation level, as a
-/// check under a lock must see what was committed before it.
+/// in a schema that owner controls; the isolation level, as a check
+/// under a lock must see what was committed before it; and no
+/// `transaction_timeout`, as autovacuum has none: it would end the
+/// worker in a long check or rebuild, and the next one in the same.
 pub(crate) fn pin_session() {
     Spi::run("SET search_path = pg_catalog, pg_temp")
         .expect("pg_cubelet: pinning the worker's search_path");
     Spi::run("SET default_transaction_isolation = 'read committed'")
         .expect("pg_cubelet: pinning the worker's isolation level");
+    Spi::run("SET transaction_timeout = 0")
+        .expect("pg_cubelet: pinning the worker's timeout failed");
+}
+
+/// What a worker does first, in one transaction: pins its settings
+/// and takes its database's lock. False if another worker has it or
+/// the extension is not installed: there is nothing to do.
+fn join() -> bool {
+    pin_session();
+
+    try_take_singleton_lock() && extension_ready()
 }
 
 /// One round, `None` if the guard skipped it. Each check is a
@@ -802,13 +839,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
 
-    let ready = BackgroundWorker::transaction(
-        std::panic::AssertUnwindSafe(|| {
-            pin_session();
-            try_take_singleton_lock() && extension_ready()
-        }),
-    );
-    if !ready {
+    if !BackgroundWorker::transaction(join) {
         return;
     }
 
@@ -873,7 +904,11 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
-    BackgroundWorker::transaction(pin_session);
+    if !BackgroundWorker::transaction(join) {
+        warning!("pg_cubelet test round: another worker is there");
+
+        return;
+    }
 
     match interruptible_round(&mut VersionGuard::new()) {
         ControlFlow::Continue(Some(_)) => {}
@@ -907,6 +942,29 @@ pub(crate) fn start_test_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a database asked for is woken, or spawned while its
+    /// cooldown runs.
+    #[test]
+    fn a_tick_serves_the_databases_asked_for() {
+        let db = |oid: u32| pg_sys::Oid::from(oid);
+        let steps = steps(
+            (1..=5).map(db).collect(),
+            &HashSet::from([db(1), db(3)]),
+            |dboid| dboid == db(1) || dboid == db(2),
+            |dboid| dboid == db(3) || dboid == db(4),
+        );
+        assert_eq!(
+            steps,
+            [
+                (db(1), Step::Wake),
+                (db(2), Step::Leave),
+                (db(3), Step::Spawn),
+                (db(4), Step::Leave),
+                (db(5), Step::Spawn),
+            ]
+        );
+    }
 
     #[test]
     fn parse_databases_list_trims_and_skips_empty_entries() {

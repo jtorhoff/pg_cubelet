@@ -104,8 +104,9 @@ struct ScheduleRow {
 
 /// Implements `cubelet.maintenance_status`: one row per schedule with
 /// a fresh drift read (the table holds a handful of rows) and the
-/// debt and excess of the last round's ledger. A dropped index shows
-/// `'<dropped:OID>'` and `NULL` drift, never an error.
+/// debt and excess of the last round's ledger, `NULL` once the index
+/// has another file, which no round has seen yet. A dropped index
+/// shows `'<dropped:OID>'` and `NULL` drift, never an error.
 pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
     let rows: Vec<ScheduleRow> = Spi::connect(|client| {
         client
@@ -115,11 +116,17 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
                         index_relid::OID AS index_relid,
                         debt_threshold,
                         CASE
-                            WHEN ledger_file IS NOT NULL THEN debt
+                            WHEN ledger_file
+                                = pg_catalog.pg_relation_filenode(
+                                    index_relid
+                                ) THEN debt
                         END AS debt,
                         CASE
                             WHEN zero_reading IS NOT NULL
-                                THEN overread
+                                AND ledger_file
+                                = pg_catalog.pg_relation_filenode(
+                                    index_relid
+                                ) THEN overread
                         END AS overread,
                         queue_parked,
                         last_error,

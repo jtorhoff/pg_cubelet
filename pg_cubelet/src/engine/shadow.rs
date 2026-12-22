@@ -190,6 +190,40 @@ impl std::fmt::Display for Untestable {
     }
 }
 
+impl Untestable {
+    /// What to run for `index` (its quoted name) to be tested, where
+    /// something can be done.
+    pub(crate) fn remedy(
+        &self,
+        index: &str,
+    ) -> Option<String> {
+        let template = match self {
+            Untestable::FewRows { .. }
+            | Untestable::Costly { .. } => {
+                "ALTER INDEX %s SET (n_lists = <fewer>); REINDEX \
+                 INDEX CONCURRENTLY %s;"
+            }
+            Untestable::Memory { .. } => {
+                "ALTER SYSTEM SET cubelet.build_work_mem = \
+                 '<more>'; SELECT pg_reload_conf(); REINDEX \
+                 INDEX CONCURRENTLY %s;"
+            }
+            Untestable::Flat
+            | Untestable::FewRecords(_)
+            | Untestable::FewQueries(_)
+            | Untestable::NoNeighbours => return None,
+        };
+        let names: &[&dyn std::fmt::Display] =
+            if matches!(self, Untestable::Memory { .. }) {
+                &[&index]
+            } else {
+                &[&index, &index]
+            };
+
+        Some(crate::spi::format_sql(template, names))
+    }
+}
+
 /// A record: its row, named as the list pages do.
 type Tid = (u32, u16);
 
