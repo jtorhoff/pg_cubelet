@@ -6,18 +6,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
-
 use pgrx::{prelude::*, spi::Spi};
 
 use super::{
     leftovers::rekey_swapped_out,
-    outgrown::{flat_due, schedule_outgrown},
+    outgrown::{Found, schedule_outgrown, verdict},
     table::{
         Attempt, Outcome, attempt, candidates, purge_gone,
         record_failure, record_success,
     },
 };
+use crate::worker::wake;
 
 /// What a round does first: the indexes for it to [`check`], each in
 /// a transaction of its own. None while `cubelet.auto_maintain` is
@@ -38,15 +37,11 @@ pub(crate) fn begin_round() -> Vec<pg_sys::Oid> {
     scheduled
 }
 
-/// Once per worker process, until it is back on: a WARNING that
+/// Once per database, until it is back on: a WARNING that
 /// `track_counts` is off, so that no search runs up a debt. A role's
 /// own setting does not show here (`cubelet.doctor()` warns of it).
 fn warn_uncounted() {
-    thread_local! {
-        static WARNED: Cell<bool> = const { Cell::new(false) };
-    }
-    let counted = crate::pg::counts_searches();
-    if WARNED.replace(!counted) || counted {
+    if !wake::newly_uncounted(crate::pg::counts_searches()) {
         return;
     }
     crate::errors::Notice::new(
@@ -56,7 +51,8 @@ fn warn_uncounted() {
     .hint(
         "ALTER SYSTEM SET track_counts = on; SELECT \
          pg_reload_conf(); where pg_db_role_setting has it off, \
-         ALTER DATABASE or ALTER ROLE ... RESET track_counts",
+         ALTER DATABASE or ALTER ROLE ... RESET track_counts; SELECT \
+         * FROM cubelet.doctor() then shows maintenance ok",
     )
     .warning();
 }
@@ -77,12 +73,25 @@ pub(crate) fn check(
     index_relid: pg_sys::Oid,
     rebuild: bool,
 ) -> Checked {
-    let flat = match flat_due(index_relid) {
-        Ok(Some(flat)) => flat,
-        // Locked: passed over, a later round asks again.
-        Ok(None) => {
-            if crate::pg::relation_name(index_relid).is_none() {
-                purge_gone(index_relid);
+    let (flat, drift) = match verdict(index_relid) {
+        Ok(Found::Read(read)) => read,
+        // Passed over: a later round asks again.
+        Ok(Found::Locked) => return Checked::Nothing,
+        Ok(Found::NotOurs) => {
+            match crate::pg::relation_name(index_relid) {
+                None => purge_gone(index_relid),
+                Some((schema, name)) => record_failure(
+                    index_relid,
+                    &format!(
+                        "pg_cubelet: {} is not a pg_cubelet index \
+                         (schedules are restored by name): delete \
+                         its row of cubelet.index_maintenance",
+                        crate::errors::qualified(
+                            Some(&schema),
+                            &name
+                        )
+                    ),
+                ),
             }
 
             return Checked::Nothing;
@@ -99,7 +108,7 @@ pub(crate) fn check(
             record_failure(index_relid, &message)
         }
         Attempt::PassedOver => {}
-        Attempt::Checked { outcome, drift } => match outcome {
+        Attempt::Checked(outcome) => match outcome {
             Outcome::NotDue => {
                 record_success(index_relid, false, drift)
             }

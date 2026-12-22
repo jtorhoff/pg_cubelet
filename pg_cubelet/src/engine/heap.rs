@@ -13,7 +13,7 @@
 //! [`FilterKind`]. A column's type cannot change under an index
 //! without rebuilding it.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, ops::ControlFlow};
 #[cfg(feature = "pg_test")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -96,6 +96,66 @@ impl Drop for OpenTable {
 
         // SAFETY: opened by `of_index_if_free`.
         unsafe { pg_sys::table_close(self.rel, ACCESS_SHARE) }
+    }
+}
+
+/// Hands `each` the vectors in column `attnum` (a `halfvec` for
+/// `half`) of the rows of `table` the active snapshot sees, NULLs
+/// left out, until it breaks. A plain scan: no planner and no
+/// function but pgvector's own type. The caller holds a lock on
+/// `table`, a table or materialized view, under which it found
+/// `attnum` to be of that type.
+pub(crate) fn scan_vectors(
+    table: pg_sys::Oid,
+    attnum: i16,
+    half: bool,
+    mut each: impl FnMut(
+        Result<Components<'_>, crate::vector::Malformed>,
+    ) -> ControlFlow<()>,
+) {
+    // SAFETY: a relation with a table's storage and a column of that
+    // type (the caller's); the scan and the slot are ended below, or
+    // by the abort after an ERROR.
+    unsafe {
+        let no_lock = pg_sys::NoLock as pg_sys::LOCKMODE;
+        let rel = pg_sys::table_open(table, no_lock);
+        let scan = pg_sys::table_beginscan(
+            rel,
+            pg_sys::GetActiveSnapshot(),
+            0,
+            std::ptr::null_mut(),
+            pg_sys::ScanOptions::SO_NONE,
+        );
+        let slot =
+            pg_sys::table_slot_create(rel, std::ptr::null_mut());
+        while pg_sys::table_scan_getnextslot(
+            scan,
+            pg_sys::ScanDirection::ForwardScanDirection,
+            slot,
+        ) {
+            pgrx::check_for_interrupts();
+            let mut null = true;
+            let datum =
+                pg_sys::slot_getattr(slot, attnum as i32, &mut null);
+            if null {
+                continue;
+            }
+            // `Err` before `each` has run, so it runs once.
+            let flow = match crate::vector::with_components(
+                datum,
+                half,
+                |v| each(Ok(v)),
+            ) {
+                Ok(flow) => flow,
+                Err(malformed) => each(Err(malformed)),
+            };
+            if flow.is_break() {
+                break;
+            }
+        }
+        pg_sys::ExecDropSingleTupleTableSlot(slot);
+        pg_sys::table_endscan(scan);
+        pg_sys::table_close(rel, no_lock);
     }
 }
 

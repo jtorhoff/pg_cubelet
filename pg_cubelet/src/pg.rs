@@ -181,6 +181,21 @@ pub(crate) fn counts_searches() -> bool {
     unsafe { pg_sys::pgstat_track_counts }
 }
 
+/// Runs `body` under a snapshot taken now: what it reads of a
+/// relation locked just before is no older than the lock. After an
+/// ERROR the (sub)transaction's abort drops the snapshot.
+pub(crate) fn with_latest_snapshot<T>(body: impl FnOnce() -> T) -> T {
+    // SAFETY: pushed and popped in pairs.
+    unsafe {
+        pg_sys::PushActiveSnapshot(pg_sys::GetLatestSnapshot())
+    };
+    let out = body();
+    // SAFETY: as above.
+    unsafe { pg_sys::PopActiveSnapshot() };
+
+    out
+}
+
 /// This backend's command progress report (`pg_stat_progress_*`), to
 /// begin again after a subtransaction's rollback, which ends it.
 pub(crate) struct Progress {

@@ -11,26 +11,34 @@
 //! owner cannot. The read runs in a
 //! subtransaction that is rolled back: its locks end with the read
 //! and any ERROR comes out as an answer.
+//! The worker's shadow test scans the table instead ([`scan`]).
 //!
 //! A problem is an ERROR at CREATE INDEX. At a rebuild it is a
 //! WARNING and the build calibrates on table rows instead: a REINDEX
 //! must not fail because a table the owner dropped is gone. So it is
 //! for a shadow test ([`Purpose`]), which draws them too.
 
-use std::panic::AssertUnwindSafe;
+use std::{
+    collections::BTreeMap, ops::ControlFlow, panic::AssertUnwindSafe,
+};
 
-use pgrx::{PgSqlErrorCode, prelude::*, spi::Spi};
+use pgrx::{
+    PgSqlErrorCode,
+    prelude::*,
+    spi::{Spi, SpiClient},
+};
 
 use super::{
     calibrate::MIN_SAMPLES, metapage::QueriesSource,
-    metric::first_non_finite,
+    metric::first_non_finite, rng::SplitMix64,
 };
 use crate::{
     errors::{
         SqlError, bad_data, invalid, no_privilege, undefined_column,
-        wrong_type,
+        wrong_state, wrong_type,
     },
     guard::{self, Caught, sqlstate},
+    opclass::VectorType,
     spi::format_sql,
 };
 
@@ -38,11 +46,11 @@ use crate::{
 /// sample).
 pub(crate) const MIN_QUERIES: usize = MIN_SAMPLES;
 
-/// A table of more rows than this is refused: the draw sorts all of
-/// them (about 2 s for 100,000 768-d rows), and a few hundred queries
-/// are all it uses. The planner's estimate refuses early; a count up
-/// to the cap decides, as the estimate can be stale (a load after the
-/// last ANALYZE) or absent (a view).
+/// A table of more rows than this is refused: a build's draw sorts
+/// all of them (about 2 s for 100,000 768-d rows), and a few hundred
+/// queries are all it uses. The planner's estimate refuses early; a
+/// count up to the cap decides, as the estimate can be stale (a load
+/// after the last ANALYZE) or absent (a view).
 const MAX_ROWS: f32 = 100_000.0;
 
 /// How long the read waits for a lock the table's indexes or TOAST
@@ -65,11 +73,13 @@ pub(crate) enum Purpose {
     /// The shadow test (`engine::shadow`) of
     /// `cubelet.index_overread`: a WARNING.
     Test,
-    /// The maintenance worker's: a WARNING too, and one for what may
-    /// run code of its owner ([`runs_owners_code`]). An index's
-    /// owner has it read unasked, and no limit of time or catch of
-    /// an error would keep such code from holding up or ending the
-    /// worker, which serves every owner.
+    /// The maintenance worker's: a WARNING too. It scans a table's
+    /// own rows ([`scan`]) and refuses the rest: SQL may run
+    /// functions its owner wrote, a view's or those the planner
+    /// evaluates (in an index, a statistics object, a CHECK). An
+    /// index's owner has it read unasked, and no limit of time or
+    /// catch of an error would keep such code from holding up or
+    /// ending the worker, which serves every owner.
     WorkerTest,
 }
 
@@ -84,14 +94,23 @@ fn report(
             "calibrating on table rows instead",
             "ALTER INDEX ... RESET (calibration_queries) stops \
              this; fix or restore the table and REINDEX to \
-             calibrate on it again.",
+             calibrate on it again."
+                .to_string(),
         ),
-        Purpose::Test | Purpose::WorkerTest => (
-            "the test of the index's overread cannot use it",
-            "ALTER INDEX ... RESET (calibration_queries) stops \
-             this; fix or restore the table and the next test uses \
-             it again.",
-        ),
+        Purpose::Test | Purpose::WorkerTest => {
+            let fix = error.hint.as_deref().unwrap_or(
+                "Fix or restore the table: the next test uses it \
+                 again.",
+            );
+
+            (
+                "the test of the index's overread cannot use it",
+                format!(
+                    "{fix} ALTER INDEX ... RESET \
+                     (calibration_queries) stops this."
+                ),
+            )
+        }
     };
     crate::errors::Notice::new(format!(
         "{}; {instead}",
@@ -196,6 +215,7 @@ pub(crate) fn parse(raw: &str) -> Result<Spec, SqlError> {
 /// A live column of the queries table.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Column {
+    pub(crate) attnum: i16,
     pub(crate) name: String,
     /// For messages: `format_type` of the column's type.
     pub(crate) type_name: String,
@@ -540,15 +560,19 @@ fn fetch(
     };
     let namespace =
         crate::pg::schema_oid(&spec.schema).ok_or_else(missing)?;
-    let may_use_schema = Spi::get_one_with_args::<bool>(
-        "SELECT pg_catalog.has_schema_privilege($1::OID, $2::OID, \
-         'USAGE')",
-        &[owner.into(), namespace.into()],
-    )
-    .expect("pg_cubelet: has_schema_privilege failed")
-    .unwrap_or(false);
-    if !may_use_schema {
-        return Err(no_privilege(about(format!(
+    let may_enter = || {
+        let may_use_schema = Spi::get_one_with_args::<bool>(
+            "SELECT pg_catalog.has_schema_privilege($1::OID, \
+             $2::OID, 'USAGE')",
+            &[owner.into(), namespace.into()],
+        )
+        .expect("pg_cubelet: has_schema_privilege failed")
+        .unwrap_or(false);
+        if may_use_schema {
+            return Ok(());
+        }
+
+        Err(no_privilege(about(format!(
             "permission denied for schema \"{}\": a build reads the \
              table as the owner of \"{heap_name}\" ({who})",
             spec.schema
@@ -556,8 +580,9 @@ fn fetch(
         .hint(grant_hint(
             &format_sql("USAGE ON SCHEMA %I", &[&spec.schema]),
             &role,
-        )));
-    }
+        )))
+    };
+    may_enter()?;
     let relid = crate::pg::relation_oid(&spec.table, namespace)
         .ok_or_else(missing)?;
     if relid == heap_id {
@@ -590,7 +615,10 @@ fn fetch(
             PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
             about(format!("\"{name}\" is not a table or view")),
         )
-        .hint("Name a table or view that holds the queries."));
+        .hint(
+            "Name a table or a materialized view that holds the \
+             queries.",
+        ));
     }
     let rows = Spi::get_one_with_args::<f32>(
         r#"
@@ -609,7 +637,7 @@ fn fetch(
              sorts all of them, and a few hundred are enough"
         )))
         .hint(
-            "Name a table or a view over a sample of at most \
+            "Name a table or a materialized view of at most \
              100,000 queries.",
         )
     };
@@ -626,23 +654,32 @@ fn fetch(
         &ty,
         dim,
     )?;
-    let may_select = Spi::get_one_with_args::<bool>(
-        "SELECT pg_catalog.has_column_privilege($1::OID, $2::OID, \
-         $3, 'SELECT')",
-        &[owner.into(), relid.into(), column.name.as_str().into()],
-    )
-    .expect("pg_cubelet: has_column_privilege failed")
-    .unwrap_or(false);
-    if !may_select {
-        return Err(no_privilege(about(format!(
+    let may_read = |column: &Column| {
+        let may_select = Spi::get_one_with_args::<bool>(
+            "SELECT pg_catalog.has_column_privilege($1::OID, \
+             $2::OID, $3, 'SELECT')",
+            &[
+                owner.into(),
+                relid.into(),
+                column.name.as_str().into(),
+            ],
+        )
+        .expect("pg_cubelet: has_column_privilege failed")
+        .unwrap_or(false);
+        if may_select {
+            return Ok(());
+        }
+
+        Err(no_privilege(about(format!(
             "permission denied for table \"{name}\": a build reads \
              it as the owner of \"{heap_name}\" ({who})"
         )))
         .hint(grant_hint(
             &format_sql("SELECT ON %s", &[&name]),
             &role,
-        )));
-    }
+        )))
+    };
+    may_read(column)?;
     // No wait: a refresh that holds the table must not stall a
     // rebuild, which holds the indexed table's lock. The
     // subtransaction's rollback gives the lock back, and the timeout
@@ -678,18 +715,36 @@ fn fetch(
     {
         return Err(missing());
     }
-    if purpose == Purpose::WorkerTest && runs_owners_code(relid) {
-        // The WARNING it becomes keeps no hint of its own.
-        return Err(SqlError::new(
-            PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
-            about(format!(
-                "reading \"{name}\" may run its owner's code, which \
-                 the maintenance worker does only to rebuild (a \
-                 materialized view would be read, or a table without \
-                 row security, child tables, or indexes and \
-                 statistics on expressions)"
-            )),
-        ));
+    if purpose == Purpose::WorkerTest {
+        // Of what the lock keeps as it is: the statement's snapshot
+        // is older.
+        return crate::pg::with_latest_snapshot(|| {
+            may_enter()?;
+            may_be_scanned(relid, &name)?;
+            let columns = columns_of(relid, indexed_type);
+            let column = choose_column(
+                &name,
+                &columns,
+                spec.column.as_deref(),
+                &ty,
+                dim,
+            )?;
+            may_read(column)?;
+            let vectors = scan(
+                relid,
+                &name,
+                column.attnum,
+                indexed_type,
+                dim,
+                seed,
+                limit,
+            )?
+            .ok_or_else(|| {
+                too_big(&format!("more than {MAX_ROWS:.0}"))
+            })?;
+
+            enough(name.clone(), &column.name, vectors)
+        });
     }
     // The estimate above is a fast refusal, not a pass: it is stale
     // after a load or absent for a view.
@@ -700,42 +755,205 @@ fn fetch(
     read(spec, &column.name, indexed_type, dim, seed, limit)
 }
 
-/// Whether a query of `relid` may run functions its owner wrote: a
-/// view's, a row security policy's, a child table's (it may be
-/// foreign), and those in an index's or a statistics object's
-/// expressions, which the planner evaluates where they are constant.
-fn runs_owners_code(relid: pg_sys::Oid) -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT
-                c.relkind NOT IN ('r', 'm')
-                OR c.relrowsecurity
-                OR c.relhassubclass
-                OR EXISTS (
-                    SELECT 1
-                    FROM pg_catalog.pg_index AS x
+/// The most a table of queries may take for [`scan`] to read it: its
+/// NULLs and dead rows count for nothing else. A row a page, for
+/// [`MAX_ROWS`].
+const MAX_SCANNED_BYTES: i64 = 100_000 * 8_192;
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: in place of [`MAX_SCANNED_BYTES`].
+    pub(crate) static TEST_MAX_BYTES: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn max_scanned_bytes() -> i64 {
+    #[cfg(feature = "pg_test")]
+    if let Some(bytes) = TEST_MAX_BYTES.get() {
+        return bytes;
+    }
+
+    MAX_SCANNED_BYTES
+}
+
+/// Whether [`scan`] may read `relid`, called `name`: a table or a
+/// filled materialized view, without row security or children, of
+/// no more than [`MAX_SCANNED_BYTES`].
+fn may_be_scanned(
+    relid: pg_sys::Oid,
+    name: &str,
+) -> Result<(), SqlError> {
+    let look_up = |client: &SpiClient<'_>| {
+        let row = client
+            .select(
+                r#"
+                    SELECT
+                        c.relkind IN ('r', 'm')
+                        AND NOT c.relrowsecurity
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_inherits AS i
+                            WHERE
+                                i.inhparent = c.oid
+                        ) AS own,
+                        c.relispopulated AS filled,
+                        pg_catalog.pg_relation_size(c.oid) AS bytes
+                    FROM pg_catalog.pg_class AS c
                     WHERE
-                        x.indrelid = c.oid
-                        AND (
-                            x.indexprs IS NOT NULL
-                            OR x.indpred IS NOT NULL
-                        )
-                )
-                OR EXISTS (
-                    SELECT 1
-                    FROM pg_catalog.pg_statistic_ext AS s
-                    WHERE
-                        s.stxrelid = c.oid
-                        AND s.stxexprs IS NOT NULL
-                )
-            FROM pg_catalog.pg_class AS c
-            WHERE
-                c.oid = $1::OID
-        "#,
-        &[relid.into()],
-    )
-    .expect("pg_cubelet: the queries table's catalog lookup failed")
-    .unwrap_or(true)
+                        c.oid = $1::OID
+                "#,
+                None,
+                &[relid.into()],
+            )
+            .expect("pg_cubelet: the queries table's lookup failed")
+            .next()?;
+
+        Some((
+            crate::spi::col::<bool>(&row, "own"),
+            crate::spi::col::<bool>(&row, "filled"),
+            // NULL for a relation without storage, a view.
+            crate::spi::opt::<i64>(&row, "bytes").unwrap_or(0),
+        ))
+    };
+    let (own, filled, bytes) =
+        Spi::connect(look_up).unwrap_or((false, false, 0));
+    if !own {
+        return Err(SqlError::new(
+            PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
+            about(format!(
+                "\"{name}\" is a view, or has row security, \
+                 partitions or child tables: reading it may run its \
+                 owner's code, which the maintenance worker does \
+                 only to rebuild"
+            )),
+        )
+        .hint(
+            "Name a table or a materialized view of the queries: \
+             ALTER INDEX ... SET (calibration_queries = \
+             'schema.materialized_view').",
+        ));
+    }
+    if !filled {
+        return Err(wrong_state(about(format!(
+            "materialized view \"{name}\" has not been populated"
+        )))
+        .hint(format_sql(
+            "REFRESH MATERIALIZED VIEW %s;",
+            &[&name],
+        )));
+    }
+    if bytes > max_scanned_bytes() {
+        return Err(invalid(about(format!(
+            "table \"{name}\" takes {} MB, dead rows and NULLs \
+             included: a few hundred queries are enough",
+            bytes / 1_000_000
+        )))
+        .hint(
+            "VACUUM FULL it, or name a materialized view of a \
+             sample.",
+        ));
+    }
+
+    Ok(())
+}
+
+/// [`read`]'s draw without SQL ([`Purpose::WorkerTest`]), by another
+/// hash, so not of the same queries: up to `limit` distinct vectors
+/// of column `attnum` of `relid`, which is locked and
+/// [`may_be_scanned`], those of the least seeded hash of their
+/// components. `None` past [`MAX_ROWS`] queries.
+fn scan(
+    relid: pg_sys::Oid,
+    name: &str,
+    attnum: i16,
+    indexed_type: pg_sys::Oid,
+    dim: u32,
+    seed: u64,
+    limit: usize,
+) -> Result<Option<Vec<Vec<f32>>>, SqlError> {
+    // The scan parses the column's bytes as this type's.
+    let ty =
+        crate::pg::base_type(crate::pg::column_type(relid, attnum));
+    if ty != indexed_type {
+        return Err(wrong_type(about(format!(
+            "a column of \"{name}\" changed type while it was being \
+             read"
+        )))
+        .hint("Retry."));
+    }
+    let half = VectorType::of_column(ty) == Some(VectorType::Halfvec);
+    let mut least: BTreeMap<u64, Vec<f32>> = BTreeMap::new();
+    let mut rows = 0usize;
+    let mut rejected = None;
+    super::heap::scan_vectors(relid, attnum, half, |vector| {
+        rows += 1;
+        let vector = match vector {
+            Ok(vector) => vector.to_vec(),
+            Err(malformed) => {
+                rejected =
+                    Some(
+                        bad_data(about(malformed.message(&format!(
+                            "a query in \"{name}\""
+                        ))))
+                        .hint("Re-embed or delete the row."),
+                    );
+
+                return ControlFlow::Break(());
+            }
+        };
+        least.insert(seeded_hash(&vector, seed), vector);
+        if least.len() > limit {
+            least.pop_last();
+        }
+
+        if rows as f32 > MAX_ROWS {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    if let Some(error) = rejected {
+        return Err(error);
+    }
+    if rows as f32 > MAX_ROWS {
+        return Ok(None);
+    }
+    for vector in least.values() {
+        check_vector(name, vector, dim as usize)?;
+    }
+
+    Ok(Some(least.into_values().collect()))
+}
+
+fn seeded_hash(
+    vector: &[f32],
+    seed: u64,
+) -> u64 {
+    vector.iter().fold(seed, |hash, x| {
+        SplitMix64::new(hash ^ u64::from(x.to_bits())).next_u64()
+    })
+}
+
+/// `vectors`, distinct ones of `column` of `table`, if they are
+/// [`MIN_QUERIES`].
+fn enough(
+    table: String,
+    column: &str,
+    vectors: Vec<Vec<f32>>,
+) -> Result<Drawn, SqlError> {
+    if vectors.len() < MIN_QUERIES {
+        return Err(invalid(about(format!(
+            "table \"{table}\" has {} distinct queries in column \
+             \"{column}\": calibration needs at least {MIN_QUERIES}",
+            vectors.len()
+        )))
+        .hint(
+            "Add a few hundred real queries, embedded with the \
+             model of the indexed column.",
+        ));
+    }
+
+    Ok(Drawn { table, vectors })
 }
 
 /// Whether `spec`'s table holds more than [`MAX_ROWS`] queries in
@@ -776,6 +994,7 @@ fn columns_of(
             .select(
                 r#"
                     SELECT
+                        a.attnum,
                         a.attname::TEXT AS name,
                         pg_catalog.format_type(a.atttypid,
                             NULL) AS type_name,
@@ -799,6 +1018,7 @@ fn columns_of(
                 let base = crate::pg::base_type(ty);
 
                 Column {
+                    attnum: crate::spi::col(&row, "attnum"),
                     name: crate::spi::col(&row, "name"),
                     type_name: crate::spi::col(&row, "type_name"),
                     typmod: crate::pg::base_typmod(ty, typmod),
@@ -930,33 +1150,36 @@ fn read(
     if let Some(error) = rejected {
         return Err(error);
     }
-    if vectors.len() < MIN_QUERIES {
-        return Err(invalid(about(format!(
-            "table \"{table}\" has {} distinct queries in column \
-             \"{column}\": calibration needs at least {MIN_QUERIES}",
-            vectors.len()
-        )))
-        .hint(
-            "Add a few hundred real queries, embedded with the \
-             model of the indexed column.",
-        ));
-    }
 
-    Ok(Drawn {
-        table: table.to_string(),
-        vectors,
-    })
+    enough(table, column, vectors)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Every component counts, in its place, and so does the seed.
+    #[test]
+    fn a_query_is_drawn_by_all_of_it() {
+        let hash = |v: [f32; 3], seed| seeded_hash(&v, seed);
+        let one = hash([1.0, 2.0, 3.0], 7);
+        assert_eq!(one, hash([1.0, 2.0, 3.0], 7));
+        for (v, seed) in [
+            ([1.0, 2.0, 3.0], 8),
+            ([2.0, 1.0, 3.0], 7),
+            ([1.0, 2.0, 3.5], 7),
+            ([1.5, 2.0, 3.0], 7),
+        ] {
+            assert_ne!(one, hash(v, seed), "{v:?} {seed}");
+        }
+    }
+
     fn vector_column(
         name: &str,
         dim: i32,
     ) -> Column {
         Column {
+            attnum: 1,
             name: name.into(),
             type_name: "vector".into(),
             typmod: dim,
@@ -970,6 +1193,7 @@ mod tests {
         type_name: &str,
     ) -> Column {
         Column {
+            attnum: 1,
             name: name.into(),
             type_name: type_name.into(),
             typmod: -1,
@@ -1122,6 +1346,7 @@ mod tests {
     #[test]
     fn a_type_that_is_only_called_vector_is_not_one() {
         let lookalike = [Column {
+            attnum: 1,
             name: "q".into(),
             type_name: "vector".into(),
             typmod: -1,

@@ -191,7 +191,13 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
     }
     let Some(open) = OpenIndex::open(index_relid, ACCESS_SHARE)
     else {
-        return (format!("<dropped:{index_relid}>"), None);
+        // Another kind of relation, by a schedule restored by name.
+        let name = pg::relation_name(index_relid).map_or_else(
+            || format!("<dropped:{index_relid}>"),
+            |(_, name)| name,
+        );
+
+        return (name, None);
     };
     let index = open.index();
     if !metapage::peek(index).1 {

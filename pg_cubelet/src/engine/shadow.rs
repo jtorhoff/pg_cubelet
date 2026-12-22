@@ -69,6 +69,31 @@ const MIN_TRUTH_PROBES: usize = 64;
 /// Candidates rescored for them.
 const TRUTH_POOL: usize = 400;
 
+/// A rebuild's CPU in scanned codes. Measured on an Apple M1: 9,100
+/// to 10,400 a row at 768 dimensions, 4,100 to 4,800 at 128.
+pub(crate) fn rebuild_codes(
+    rows: f64,
+    dim: u32,
+) -> f64 {
+    rows * (4_000.0 + 8.0 * f64::from(dim))
+}
+
+/// The CPU of clustering a sample of `rows` rows into `lists` lists,
+/// in scanned codes: each iteration, and the assignment after them,
+/// compares every row with every centroid. A comparison took about
+/// 20 ns at 768 dimensions where a code took 13.
+fn clustering_codes(
+    rows: usize,
+    lists: usize,
+    dim: u32,
+) -> f64 {
+    let compared = rows as f64 * lists as f64;
+
+    compared
+        * (ITERATIONS + 1) as f64
+        * (1.0 + f64::from(dim) / 512.0)
+}
+
 /// What a test read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Reading {
@@ -96,6 +121,12 @@ pub(crate) enum Untestable {
     /// A sample of [`LEAST_ROWS_PER_LIST`] rows a list is far past
     /// `cubelet.build_work_mem`.
     Memory {
+        lists: usize,
+    },
+    /// Clustering a sample into this many lists costs more than a
+    /// rebuild is taken to: `n_lists` is far past what the rows call
+    /// for.
+    Costly {
         lists: usize,
     },
     /// Fewer than two sampled rows a list.
@@ -130,13 +161,22 @@ impl std::fmt::Display for Untestable {
                 f,
                 "a rebuild would make {lists} lists, too many for \
                  the {rows} rows a test samples: lower n_lists, or \
-                 VACUUM the table if most of its rows are deleted"
+                 VACUUM the table if most of its rows are deleted, \
+                 then REINDEX the index to have it tested again"
             ),
             Untestable::Memory { lists } => write!(
                 f,
                 "a sample for the {lists} lists of a rebuild takes \
                  over {ROOM_FACTOR} times cubelet.build_work_mem: \
-                 raise it, or lower n_lists"
+                 raise it, or lower n_lists, then REINDEX the index \
+                 to have it tested again"
+            ),
+            Untestable::Costly { lists } => write!(
+                f,
+                "a rebuild would make {lists} lists, and clustering \
+                 a sample into so many costs more than a test may: \
+                 lower n_lists, then REINDEX the index to have it \
+                 tested again"
             ),
             Untestable::NoNeighbours => write!(
                 f,
@@ -203,6 +243,11 @@ pub(crate) fn measure(
             rows: rows.len(),
             lists,
         });
+    }
+    if clustering_codes(rows.len(), lists, meta.dim)
+        > rebuild_codes(records as f64, meta.dim)
+    {
+        return Err(Untestable::Costly { lists });
     }
     let sample = read_rows(heap, meta, rows);
     let queries: Vec<Query> = match external {
@@ -682,6 +727,28 @@ mod tests {
             rows_within(MAX_BATCH_ROWS, usize::MAX),
             Some(MAX_BATCH_ROWS)
         );
+    }
+
+    /// The lists a build makes by itself cost a small part of it at
+    /// any size, and so do many more; a hundred times as many do not.
+    #[test]
+    fn a_test_clusters_for_less_than_a_rebuild() {
+        let share = |rows: usize, n_lists: u32| {
+            let lists = lists_for(rows, n_lists);
+            let sampled = rows_within(lists, usize::MAX).unwrap();
+
+            clustering_codes(sampled.min(rows), lists, 768)
+                / rebuild_codes(rows as f64, 768)
+        };
+        for rows in [500, 75_000, 1_000_000, 100_000_000] {
+            assert!(
+                share(rows, 0) < 0.1,
+                "{rows}: {}",
+                share(rows, 0)
+            );
+        }
+        assert!(share(75_000, 1_500) < 1.0);
+        assert!(share(100_000, 49_000) > 10.0);
     }
 
     /// As a build partitions them: cosine's rows by direction alone.

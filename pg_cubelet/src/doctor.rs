@@ -1039,7 +1039,10 @@ impl Schedules {
                                 )
                             )
                             AND CASE
-                                WHEN c.setting LIKE 'track_counts=%'
+                                WHEN pg_catalog.starts_with(
+                                    c.setting,
+                                    'track_counts='
+                                )
                                     THEN NOT pg_catalog.split_part(
                                         c.setting,
                                         '=',

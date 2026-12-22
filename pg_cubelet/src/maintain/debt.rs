@@ -36,12 +36,10 @@ use crate::{
         heap::OpenTable,
         metapage::{self, MetaPage, QueriesSource},
         options,
-        shadow::{self, Reading, Untestable},
+        shadow::{self, Reading, Untestable, rebuild_codes},
     },
     pg,
 };
-
-use super::ACCESS_SHARE;
 
 /// Search work, in rebuilds, between two tests.
 const TEST_AFTER: f64 = 2.0;
@@ -55,15 +53,6 @@ const FRESH_SHARE: f64 = 0.05;
 /// real queries, and by about 0.08 with rows of the table.
 const NOISE: f64 = 0.05;
 const NOISE_OF_ROWS: f64 = 0.10;
-
-/// A rebuild's CPU in scanned codes. Measured on an Apple M1: 9,100
-/// to 10,400 a row at 768 dimensions, 4,100 to 4,800 at 128.
-fn rebuild_codes(
-    rows: f64,
-    dim: u32,
-) -> f64 {
-    rows * (4_000.0 + 8.0 * f64::from(dim))
-}
 
 /// What an index serves and holds, as a round finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -302,8 +291,8 @@ fn store(
 /// brings `index_relid`'s ledger up to date, testing the index if it
 /// is time, and says whether a rebuild is due. False with no
 /// schedule and at a threshold of infinity, which nothing reaches.
-/// `None`, and nothing changed, while a lock on the table would make
-/// it wait: a later round charges the searches.
+/// `None`, and nothing changed, while a lock on the table or the
+/// index would make it wait: a later round charges the searches.
 ///
 /// `rebuild`: the caller REINDEXes a due index in this transaction.
 /// Its ledger ends there, and is not stored: the row's lock, held
@@ -321,7 +310,7 @@ pub(crate) fn settle_debt(
     }
     // The table first, as DDL locks them.
     let table = OpenTable::of_index_if_free(index_relid)?;
-    let open = OpenIndex::open(index_relid, ACCESS_SHARE)?;
+    let open = OpenIndex::open_if_free(index_relid)?;
     let index = open.index();
     let meta = metapage::read(index);
     let file = index.relfilenode();
@@ -427,9 +416,10 @@ fn load(
     }
 }
 
-/// The `calibration_queries` of `index`, read as a rebuild reads
-/// them: as the table's owner. `None` without any, and, with a
-/// WARNING, for unusable ones ([`QueriesSource::Fallback`]).
+/// The `calibration_queries` of `index`, drawn as the table's owner
+/// for `purpose` ([`Purpose::WorkerTest`] reads less). `None` without
+/// any, and, with a WARNING, for unusable ones
+/// ([`QueriesSource::Fallback`]).
 pub(super) fn draw_queries(
     table: &OpenTable,
     index: Index,

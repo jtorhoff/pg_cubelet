@@ -210,9 +210,8 @@ impl DiscoveryCache {
 
 /// Per-database respawn cooldown after a worker exits. Without it an
 /// idle-exited worker is respawned on the next tick, which defeats
-/// the idle exit. Drift is then re-checked about once per window,
-/// enough for a threshold of 20-30 %. A database asked for (`wake`)
-/// does not wait for it.
+/// the idle exit. Search debt is then brought up to date about once
+/// per window. A database asked for (`wake`) does not wait for it.
 struct RespawnCooldown {
     exited_at: HashMap<pg_sys::Oid, Instant>,
 }
@@ -732,7 +731,7 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
         match checked {
             Checked::Nothing => {}
             Checked::Rebuilt => reindexed += 1,
-            Checked::Due(index) => due.push(index),
+            Checked::Due(due_index) => due.push(due_index),
         }
     }
     reindexed += maintain::rebuild_all(due);

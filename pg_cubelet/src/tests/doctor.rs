@@ -371,6 +371,9 @@ fn doctor_warns_that_searches_are_not_counted() {
         Spi::run(&format_sql(sql, &[&here])).expect(sql);
         assert_eq!(status(), want, "{sql}");
     }
+    Spi::run("ALTER DATABASE template1 SET track_counts = off")
+        .expect("off in another database");
+    assert_eq!(status(), "ok", "of no concern here");
 }
 
 #[pg_test]

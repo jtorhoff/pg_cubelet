@@ -421,6 +421,85 @@ CREATE EVENT TRIGGER pg_cubelet_on_create_vector
 -- requires:
 --   cubelet
 --   pg_cubelet_index_maintenance
+--   _settle_debt
+CREATE FUNCTION cubelet._maintenance_attempt(
+    p_index_relid oid,
+    -- Whether to REINDEX an index found due.
+    p_rebuild boolean,
+    -- A flat index's verdict (`maintain`, "Flat indexes"),
+    -- NULL for one its search debt decides.
+    p_flat_due boolean,
+    -- NULL: passed over, it or its table is locked.
+    OUT due boolean,
+    OUT reindexed boolean,
+    OUT gone boolean,
+    OUT error text
+)
+LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
+AS $$
+        DECLARE
+            v_schema name;
+            v_index name;
+            v_owner name;
+        BEGIN
+            due := FALSE;
+            reindexed := FALSE;
+            gone := FALSE;
+            error := NULL;
+            -- Resolves the CURRENT schema-qualified name AND the
+            -- underlying table's CURRENT owner straight from the
+            -- catalogs rather than `p_index_relid::regclass::text`
+            -- (whose rendering depends on the CALLER's `search_path`,
+            -- unqualified whenever the index's schema happens to be
+            -- on it) or the `scheduled_by` column (which can go stale
+            -- if ownership changes after scheduling) — `%I.%I`/`%I`
+            -- below are always unambiguous, and this doubles as the
+            -- existence check `_maintenance_attempt` needs anyway.
+            SELECT
+                n.nspname,
+                c.relname,
+                pg_catalog.pg_get_userbyid(t.relowner)
+            INTO
+                v_schema,
+                v_index,
+                v_owner
+            FROM
+                pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid =
+                    c.relnamespace
+                JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
+                JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+            WHERE
+                c.oid = p_index_relid;
+            IF v_schema IS NULL THEN
+                gone := TRUE;
+                RETURN;
+            END IF;
+            due := COALESCE(p_flat_due, cubelet._settle_debt
+                (p_index_relid, p_rebuild));
+            IF due AND p_rebuild THEN
+                EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
+                EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
+                    v_schema, v_index);
+                RESET ROLE;
+                reindexed := TRUE;
+            END IF;
+        EXCEPTION
+            -- OTHERS leaves a cancel out, and what the REINDEX runs
+            -- of the table's owner may raise one: it would end the
+            -- worker. A shutdown is no ERROR.
+            WHEN OTHERS OR query_canceled THEN
+                error := SQLERRM;
+        END;
+        $$;
+
+REVOKE execute ON FUNCTION cubelet._maintenance_attempt(
+    oid, boolean, boolean
+) FROM public;
+
+-- requires:
+--   cubelet
+--   pg_cubelet_index_maintenance
 --   _take_concurrent_copies
 CREATE FUNCTION cubelet._carry_schedules()
 RETURNS event_trigger
@@ -542,94 +621,6 @@ REVOKE execute ON FUNCTION cubelet._take_concurrent_copies() FROM public;
 CREATE EVENT TRIGGER pg_cubelet_on_reindex
     ON ddl_command_end WHEN tag IN ('REINDEX')
     EXECUTE FUNCTION cubelet._carry_schedules();
-
--- requires:
---   cubelet
---   pg_cubelet_index_maintenance
---   index_drift
---   _settle_debt
-CREATE FUNCTION cubelet._maintenance_attempt(
-    p_index_relid oid,
-    -- Whether to REINDEX an index found due.
-    p_rebuild boolean,
-    -- A flat index's verdict (`maintain`, "Flat indexes"),
-    -- NULL for one its search debt decides.
-    p_flat_due boolean,
-    -- NULL: passed over, the table is locked.
-    OUT due boolean,
-    OUT reindexed boolean,
-    OUT drift_fraction double precision,
-    OUT gone boolean,
-    OUT error text
-)
-LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
-AS $$
-        DECLARE
-            v_schema name;
-            v_index name;
-            v_owner name;
-        BEGIN
-            due := FALSE;
-            reindexed := FALSE;
-            gone := FALSE;
-            error := NULL;
-            drift_fraction := NULL;
-            -- Resolves the CURRENT schema-qualified name AND the
-            -- underlying table's CURRENT owner straight from the
-            -- catalogs rather than `p_index_relid::regclass::text`
-            -- (whose rendering depends on the CALLER's `search_path`,
-            -- unqualified whenever the index's schema happens to be
-            -- on it) or the `scheduled_by` column (which can go stale
-            -- if ownership changes after scheduling) — `%I.%I`/`%I`
-            -- below are always unambiguous, and this doubles as the
-            -- existence check `_maintenance_attempt` needs anyway.
-            SELECT
-                n.nspname,
-                c.relname,
-                pg_catalog.pg_get_userbyid(t.relowner)
-            INTO
-                v_schema,
-                v_index,
-                v_owner
-            FROM
-                pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace n ON n.oid =
-                    c.relnamespace
-                JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
-                JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
-            WHERE
-                c.oid = p_index_relid;
-            IF v_schema IS NULL THEN
-                gone := TRUE;
-                RETURN;
-            END IF;
-            SELECT
-                d.drift_fraction
-            INTO
-                drift_fraction
-            FROM
-                cubelet.index_drift (p_index_relid::regclass) AS d;
-            due := COALESCE(p_flat_due, cubelet._settle_debt
-                (p_index_relid, p_rebuild));
-            IF due AND p_rebuild THEN
-                EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
-                EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
-                    v_schema, v_index);
-                RESET ROLE;
-                reindexed := TRUE;
-            END IF;
-        EXCEPTION
-            -- OTHERS leaves a cancel out, and what the REINDEX runs
-            -- of the table's owner may raise one: it would end the
-            -- worker. A shutdown is no ERROR.
-            WHEN OTHERS OR query_canceled THEN
-                error := SQLERRM;
-        END;
-        $$;
-
-REVOKE execute ON FUNCTION cubelet._maintenance_attempt(
-    oid, boolean, boolean
-) FROM public;
 
 CREATE SCHEMA IF NOT EXISTS cubelet;
 

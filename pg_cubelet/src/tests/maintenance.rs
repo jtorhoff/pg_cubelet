@@ -1833,7 +1833,13 @@ fn a_debt_is_due_at_the_schedules_threshold() {
     build_index_with_drift("debt_own", 57, 1000, 0);
     run_sql("SELECT cubelet.schedule_maintenance('debt_own_idx', 3)");
     owe(index);
-    run_sql("UPDATE cubelet.index_maintenance SET debt = 2");
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                debt = 2
+        "#,
+    );
     assert_eq!(crate::maintain::run_round(), 0, "2 of 3");
 
     run_sql(
@@ -1890,19 +1896,20 @@ fn unreadable_queries_keep_the_zero() {
     let (_, source, _) = overread_of(index);
     assert_eq!(source, "fallback");
 
-    run_sql("ALTER TABLE debt_gone RENAME TO debt_questions");
+    // The put off test is remembered: gone for good, it seems.
     searched(20_000_000);
-    assert_eq!(crate::maintain::run_round(), 0, "tested again");
+    assert_eq!(crate::maintain::run_round(), 0, "on rows");
     assert_eq!(column("tested_inserted").as_deref(), Some("1000"));
-    assert_eq!(column("zero_reading"), zero);
+    assert_eq!(column("real_queries").as_deref(), Some("false"));
     assert_eq!(column("put_off").as_deref(), Some("false"));
     crate::maintain::TEST_SEARCHES.set(None);
 }
 
-/// What may run its owner's code is not read for the worker's tests,
-/// each such table refused with a WARNING; a plain one is.
+/// The worker's tests read a table's own rows without SQL, so they
+/// run nothing the planner would evaluate; a view, a table with row
+/// security and one with children are refused.
 #[pg_test]
-fn a_round_reads_only_plain_tables_of_queries() {
+fn a_round_reads_queries_without_running_their_owners_code() {
     install_am_opclasses();
     run_sql("SET cubelet.auto_maintain = on");
     let index = "plain_idx";
@@ -1920,68 +1927,291 @@ fn a_round_reads_only_plain_tables_of_queries() {
             WHERE
                 id <= 200;
 
+            INSERT INTO plain_q
+            VALUES
+                (1000, NULL);
+
             CREATE VIEW plain_view AS
             SELECT *
             FROM plain_q;
 
-            CREATE FUNCTION plain_f(i BIGINT) RETURNS BIGINT
-                LANGUAGE sql
-                IMMUTABLE
-                RETURN i;
+            CREATE MATERIALIZED VIEW plain_sample AS
+            SELECT *
+            FROM plain_q;
 
-            SELECT cubelet.schedule_maintenance('plain_idx')
+            -- Raises where it is evaluated with the trap set.
+            CREATE FUNCTION plain_f(i BIGINT) RETURNS BIGINT
+                LANGUAGE plpgsql
+                IMMUTABLE
+                AS $$
+            BEGIN
+                IF CURRENT_SETTING('plain.trap', TRUE) = 'on' THEN
+                    RAISE EXCEPTION 'evaluated';
+                END IF;
+                RETURN i;
+            END
+            $$;
+
+            CREATE INDEX plain_x ON plain_q (public.plain_f(1));
+
+            CREATE STATISTICS plain_s ON (public.plain_f(1) + id)
+                FROM plain_q;
+
+            ALTER TABLE plain_q
+                ADD CHECK (public.plain_f(1) = 1);
+
+            SELECT cubelet.schedule_maintenance('plain_idx');
+
+            SET constraint_exclusion = on;
+
+            SET plain.trap = 'on'
         "#,
     );
+    let evaluated = sql_error(
+        "SELECT id FROM plain_q WHERE embedding IS NOT NULL",
+    );
+    assert_eq!(evaluated.message, "evaluated", "premise");
+    // Whether a round reads `queries`, and its WARNINGs.
     let read = |queries: &str| {
         run_sql(&format_sql(
             "ALTER INDEX plain_idx SET (calibration_queries = %L)",
             &[&format!("public.{queries}")],
         ));
         run_sql(
-            "UPDATE cubelet.index_maintenance SET ledger_file = NULL",
+            r#"
+                UPDATE cubelet.index_maintenance
+                SET
+                    ledger_file = NULL
+            "#,
         );
-        let (_, warnings) =
-            capture_warnings(crate::maintain::run_round);
-        let refused =
-            warnings.iter().any(|w| w.contains("owner's code"));
+        let (_, reports) =
+            capture_reports(crate::maintain::run_round);
         let real = schedule_column(index, "real_queries");
-        assert_eq!(real.as_deref() == Some("false"), refused);
+        let warned: Vec<String> = reports
+            .into_iter()
+            .filter(|r| r.elevel == pg_sys::WARNING as i32)
+            .map(|r| format!("{} HINT {}", r.message, r.hint))
+            .collect();
 
-        !refused
+        (real.as_deref() == Some("true"), warned)
     };
 
-    assert!(read("plain_q"));
-    assert!(!read("plain_view"), "a view");
-    for (make, undo) in [
-        (
-            "ALTER TABLE plain_q ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE plain_q DISABLE ROW LEVEL SECURITY",
+    assert_eq!(read("plain_q"), (true, vec![]));
+    assert_eq!(read("plain_sample"), (true, vec![]));
+    let refused = |queries: &str, what: &str| {
+        let (real, warned) = read(queries);
+        assert!(!real, "{what}");
+        assert!(
+            warned.iter().any(|w| w.contains("owner's code")
+                && w.contains("HINT Name a table or a materialized")),
+            "{what}: {warned:?}"
+        );
+    };
+    refused("plain_view", "a view");
+    run_sql("ALTER TABLE plain_q ENABLE ROW LEVEL SECURITY");
+    refused("plain_q", "row security");
+    run_sql("ALTER TABLE plain_q DISABLE ROW LEVEL SECURITY");
+    run_sql("CREATE TABLE plain_child () INHERITS (plain_q)");
+    refused("plain_q", "a child table");
+    run_sql("DROP TABLE plain_child");
+    assert_eq!(read("plain_q"), (true, vec![]));
+
+    // The same limits as the SQL read has.
+    run_sql(
+        r#"
+            SET plain.trap = 'off';
+
+            DELETE FROM plain_q
+            WHERE
+                id > 40;
+
+            INSERT INTO plain_q
+            SELECT
+                id + 5000,
+                embedding
+            FROM plain_q
+        "#,
+    );
+    let (real, warned) = read("plain_q");
+    assert!(!real, "too few");
+    assert!(warned[0].contains("40 distinct queries"), "{warned:?}");
+}
+
+/// What the worker's scan refuses beside views: each a WARNING that
+/// says what to do, and rows are used.
+#[pg_test]
+fn a_round_refuses_queries_it_cannot_scan() {
+    use crate::engine::calibration_queries::TEST_MAX_BYTES;
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    shifted_index("scanned", 281, 1_000, 0);
+    run_sql(
+        r#"
+            CREATE MATERIALIZED VIEW scanned_empty AS
+            SELECT embedding
+            FROM scanned
+            WITH NO DATA;
+
+            CREATE TABLE scanned_dim AS
+            SELECT ARRAY[id::REAL, 1]::VECTOR AS embedding
+            FROM scanned;
+
+            CREATE MATERIALIZED VIEW scanned_many AS
+            SELECT ARRAY_FILL(g, ARRAY[16])::VECTOR(16) AS embedding
+            FROM GENERATE_SERIES(1, 100001) AS g;
+
+            CREATE TABLE scanned_big AS
+            SELECT embedding
+            FROM scanned;
+
+            SELECT cubelet.schedule_maintenance('scanned_idx')
+        "#,
+    );
+    let warned = |queries: &str| {
+        run_sql(&format_sql(
+            "ALTER INDEX scanned_idx SET (calibration_queries = %L)",
+            &[&queries],
+        ));
+        run_sql(
+            r#"
+                UPDATE cubelet.index_maintenance
+                SET
+                    ledger_file = NULL
+            "#,
+        );
+        let (_, reports) =
+            capture_reports(crate::maintain::run_round);
+        let real = schedule_column("scanned_idx", "real_queries");
+        assert_eq!(real.as_deref(), Some("false"), "{queries}");
+
+        reports
+            .into_iter()
+            .filter(|r| r.elevel == pg_sys::WARNING as i32)
+            .map(|r| format!("{} HINT {}", r.message, r.hint))
+            .collect::<String>()
+    };
+
+    let empty = warned("public.scanned_empty");
+    assert!(empty.contains("has not been populated"), "{empty}");
+    assert!(
+        empty.contains(
+            "HINT REFRESH MATERIALIZED VIEW public.scanned_empty;"
         ),
-        (
-            "CREATE INDEX plain_x ON plain_q (plain_f(id))",
-            "DROP INDEX plain_x",
-        ),
-        (
-            "CREATE INDEX plain_x ON plain_q (id) WHERE \
-             plain_f(1) = 1",
-            "DROP INDEX plain_x",
-        ),
-        (
-            "CREATE STATISTICS plain_s ON (plain_f(id)) FROM plain_q",
-            "DROP STATISTICS plain_s",
-        ),
-        (
-            "CREATE TABLE plain_child () INHERITS (plain_q)",
-            "SELECT 1",
-        ),
-    ] {
-        run_sql(make);
-        assert!(!read("plain_q"), "{make}");
-        run_sql(undo);
-        if undo != "SELECT 1" {
-            assert!(read("plain_q"), "{undo}");
-        }
+        "{empty}"
+    );
+    let dim = warned("public.scanned_dim(embedding)");
+    assert!(dim.contains("has 2 dimensions"), "{dim}");
+    let many = warned("public.scanned_many");
+    assert!(many.contains("more than 100000 rows"), "{many}");
+    TEST_MAX_BYTES.set(Some(8_192));
+    let big = warned("public.scanned_big");
+    TEST_MAX_BYTES.set(None);
+    assert!(big.contains("dead rows and NULLs included"), "{big}");
+}
+
+/// The worker's scan reads a `halfvec` as one, and draws as many as
+/// asked for, the same for a seed.
+#[pg_test]
+fn a_scan_draws_halfvec_queries_by_the_seed() {
+    use crate::engine::calibration_queries::{Draw, Purpose, draw};
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE half_rows (
+                embedding HALFVEC(8)
+            );
+
+            CREATE TABLE half_queries AS
+            SELECT ARRAY[g, 0.5, -2, 0, 0, 0, 0, 1]::HALFVEC(8)
+                AS embedding
+            FROM GENERATE_SERIES(1, 200) AS g
+        "#,
+    );
+    let heap =
+        pgrx::PgRelation::open_with_name_and_share_lock("half_rows")
+            .expect("heap");
+    let owner = table_owner(heap.oid());
+    let drawn = |seed| {
+        let Draw::Drawn(drawn) = draw(
+            Some("public.half_queries"),
+            heap.oid(),
+            owner,
+            1,
+            8,
+            seed,
+            60,
+            Purpose::WorkerTest,
+        ) else {
+            panic!("expected the table's queries");
+        };
+
+        drawn.vectors().to_vec()
+    };
+
+    let first = drawn(7);
+    assert_eq!(first.len(), 60);
+    for v in &first {
+        assert_eq!(v[1..], [0.5, -2.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert!((1.0..=200.0).contains(&v[0]), "{v:?}");
     }
+    assert_eq!(first, drawn(7));
+    assert_ne!(first, drawn(8));
+}
+
+/// An `n_lists` that would make a test cost more than a rebuild is
+/// refused before a row is read.
+#[pg_test]
+fn index_overread_refuses_a_costly_test() {
+    install_am_opclasses();
+    shifted_index("over_costly", 283, 4_000, 0);
+    run_sql("ALTER INDEX over_costly_idx SET (n_lists = 1500)");
+    let (records, notices) =
+        capture_notices(|| records_of("over_costly_idx"));
+    assert_eq!(records, None);
+    assert!(
+        notices.iter().any(|n| n.contains("more than a test may")),
+        "{notices:?}"
+    );
+}
+
+/// A schedule restored by name to another kind of index fails and
+/// parks, where every round would pass over it unseen.
+#[pg_test]
+fn a_schedule_of_another_kind_of_index_fails() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    build_index_with_drift("other_kind", 63, 200, 0);
+    run_sql(
+        r#"
+            CREATE INDEX other_btree ON other_kind (id);
+
+            SELECT cubelet.schedule_maintenance('other_kind_idx');
+
+            UPDATE cubelet.index_maintenance
+            SET
+                index_relid = 'other_btree'::REGCLASS
+        "#,
+    );
+
+    assert_eq!(crate::maintain::run_round(), 0);
+
+    let error = schedule_column("other_btree", "last_error");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e
+                .contains("other_btree is not a pg_cubelet index")),
+        "{error:?}"
+    );
+    let attempts = schedule_column("other_btree", "attempts");
+    assert_eq!(attempts.as_deref(), Some("1"));
+    let shown = Spi::get_one::<String>(
+        r#"
+            SELECT index_name
+            FROM cubelet.maintenance_status()
+        "#,
+    );
+    assert_eq!(shown, Ok(Some("other_btree".to_string())));
 }
 
 /// A cancel raised in a round's own REINDEX, by a view of the
@@ -2057,16 +2287,16 @@ fn an_untestable_index_shows_no_overread() {
     );
     let shown = Spi::get_one::<bool>(
         r#"
-            SELECT overread IS NULL
-                AND last_error IS NULL
+            SELECT overread IS NULL AND last_error IS NULL
             FROM cubelet.maintenance_status()
         "#,
     );
     assert_eq!(shown, Ok(Some(true)));
 }
 
-/// With `track_counts` off no search is counted: a round says so
-/// once, as long as an index is scheduled.
+/// With `track_counts` off no search is counted: a round says so, as
+/// long as an index is scheduled. (Once: `worker::wake`. Other tests'
+/// rounds share the mark.)
 #[pg_test]
 fn a_round_warns_that_searches_are_not_counted() {
     install_am_opclasses();
@@ -2084,7 +2314,6 @@ fn a_round_warns_that_searches_are_not_counted() {
         "SELECT cubelet.schedule_maintenance('debt_uncounted_idx')",
     );
     assert!(warned());
-    assert!(!warned(), "once");
     run_sql("SET track_counts = on");
     assert!(!warned());
     run_sql("SET track_counts = off");

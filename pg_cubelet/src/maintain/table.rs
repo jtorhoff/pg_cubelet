@@ -90,10 +90,9 @@ extension_sql!(
             -- A flat index's verdict (`maintain`, "Flat indexes"),
             -- NULL for one its search debt decides.
             p_flat_due boolean,
-            -- NULL: passed over, the table is locked.
+            -- NULL: passed over, it or its table is locked.
             OUT due boolean,
             OUT reindexed boolean,
-            OUT drift_fraction double precision,
             OUT gone boolean,
             OUT error text)
             LANGUAGE plpgsql
@@ -108,7 +107,6 @@ extension_sql!(
             reindexed := FALSE;
             gone := FALSE;
             error := NULL;
-            drift_fraction := NULL;
             -- Resolves the CURRENT schema-qualified name AND the
             -- underlying table's CURRENT owner straight from the
             -- catalogs rather than `p_index_relid::regclass::text`
@@ -138,12 +136,6 @@ extension_sql!(
                 gone := TRUE;
                 RETURN;
             END IF;
-            SELECT
-                d.drift_fraction
-            INTO
-                drift_fraction
-            FROM
-                cubelet.index_drift (p_index_relid::regclass) AS d;
             due := COALESCE(p_flat_due, cubelet._settle_debt
                 (p_index_relid, p_rebuild));
             IF due AND p_rebuild THEN
@@ -166,12 +158,8 @@ extension_sql!(
             boolean, boolean) FROM PUBLIC;
     "#,
     name = "pg_cubelet_maintenance_attempt",
-    requires = [
-        cubelet,
-        "pg_cubelet_index_maintenance",
-        index_drift,
-        _settle_debt
-    ],
+    requires =
+        [cubelet, "pg_cubelet_index_maintenance", _settle_debt],
 );
 
 /// The schedules a round attempts: every one not parked.
@@ -184,6 +172,7 @@ pub(super) fn candidates() -> Vec<pg_sys::Oid> {
                     FROM cubelet.index_maintenance
                     WHERE
                         NOT queue_parked
+                    ORDER BY index_relid::OID
                 "#,
                 None,
                 &[],
@@ -210,12 +199,9 @@ pub(super) enum Attempt {
     Gone,
     /// The check or the REINDEX raised this message.
     Failed(String),
-    /// Not checked: the table is locked.
+    /// Not checked: the table or the index is locked.
     PassedOver,
-    Checked {
-        outcome: Outcome,
-        drift: f64,
-    },
+    Checked(Outcome),
 }
 
 /// One `_maintenance_attempt`: brings the search ledger of
@@ -257,15 +243,6 @@ pub(super) fn attempt(
         let Some(due) = crate::spi::opt::<bool>(&row, "due") else {
             return Attempt::PassedOver;
         };
-        let drift = crate::spi::opt::<f64>(&row, "drift_fraction");
-        // `index_drift` always reports a fraction; if it ever does
-        // not, only this index's schedule records it.
-        let Some(drift) = drift else {
-            return Attempt::Failed(
-                "pg_cubelet: index_drift reported no drift_fraction"
-                    .to_string(),
-            );
-        };
         let reindexed = crate::spi::col::<bool>(&row, "reindexed");
         let outcome = match (due, reindexed) {
             (_, true) => Outcome::Rebuilt,
@@ -273,7 +250,7 @@ pub(super) fn attempt(
             (false, false) => Outcome::NotDue,
         };
 
-        Attempt::Checked { outcome, drift }
+        Attempt::Checked(outcome)
     })
 }
 

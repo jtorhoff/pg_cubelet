@@ -22,7 +22,8 @@ threshold; it does nothing else. So it matters only while an index is scheduled 
 be (grown to twice its threshold, its table's statistics showing the threshold's worth of vectors), and
 `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
 **Symptom**: `cubelet.maintenance_status()` shows an index whose `debt` is past its threshold that is never
-rebuilt, or whose `debt` and `overread` stand still though it is searched and written to, or
+rebuilt, or whose `debt` stands still though it is searched and its `overread` is at least 0.05 (0.10
+without `calibration_queries`), or
 `cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
 not grown to twice its threshold is no symptom: the worker rebuilds it only into lists, see
 [Index maintenance](#index-maintenance).)
@@ -225,8 +226,8 @@ report, and the first round after charges the searches made meanwhile. What the 
   rebuild: `cubelet.doctor()` warns, and so does the worker unless only another role has it off.
 - **It runs no code of the table's owner to test an index**, since that could hold up or end the worker for
   every table. So `calibration_queries` must be a table or a **materialized view**: for a plain view, or a table
-  with row security, child tables, or an index or statistics on an expression, it tests on rows of the table
-  and warns in the server log. (`cubelet.index_overread` reads them all.)
+  with row security, partitions or child tables, or over 800 MB, it tests on rows of the indexed table and
+  warns in the server log. (`cubelet.index_overread` reads them all.)
 - **Known limitation: its rebuilds do run that code.** A rebuild reads whatever `calibration_queries` names, as
   the table's owner and with no time limit, so a view that is slow, never ends or ends the session holds up or
   stops maintenance of every index in the database. Name a table or a materialized view. To get out of it, set
@@ -237,7 +238,8 @@ report, and the first round after charges the searches made meanwhile. What the 
 - **It passes over an index that is locked, or whose table is** (an open `ALTER TABLE` or `REINDEX`), and checks
   it in a later round.
 - **An index it cannot test** keeps its last reading, or has none and runs up no debt; the server log says why
-  (an `n_lists` too high for the rows a test samples, say).
+  (an `n_lists` far past what the table's rows call for, say). `REINDEX` it after the fix: that has it
+  tested again.
 - **Deletes alone** prompt no test. Lists that VACUUM emptied still take up probes until a `REINDEX`.
 
 **A flat index that outgrows its threshold is scheduled for you.** A flat index (a table below

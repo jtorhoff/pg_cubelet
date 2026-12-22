@@ -235,9 +235,11 @@ mod cubelet {
     /// maintenance worker does. `queries_source` is `fallback` where
     /// `calibration_queries` could not be read and rows were used.
     /// NULLs, and a NOTICE saying why, for an index it cannot test:
-    /// a flat one, one of under 500 records or one with an `n_lists`
-    /// too high for its rows. Reads every list page, and rows of
-    /// the table for its sample and the queries' true neighbours.
+    /// a flat one, one of under 500 records or one whose `n_lists`
+    /// asks for too many lists for its rows, for
+    /// `cubelet.build_work_mem` or for the cost of a rebuild.
+    /// Reads every list page, and rows of the table for its
+    /// sample and the queries' true neighbours.
     /// 55P03 while the table is locked. The table's owner only.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
@@ -258,8 +260,8 @@ mod cubelet {
     }
 
     /// Brings the search debt of a scheduled index up to date, and
-    /// says whether it is due (`NULL`: its table is locked, ask
-    /// again later): for `cubelet._maintenance_attempt`.
+    /// says whether it is due (`NULL`: it or its table is locked,
+    /// ask again later): for `cubelet._maintenance_attempt`.
     #[pg_extern]
     fn _settle_debt(
         index: pg_sys::Oid,

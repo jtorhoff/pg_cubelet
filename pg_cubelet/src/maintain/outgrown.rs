@@ -11,9 +11,15 @@ use std::{
 
 use pgrx::{prelude::*, spi::Spi};
 
-use super::{ACCESS_SHARE, flat_growth, table::schedule_by_worker};
+use super::{
+    ACCESS_SHARE, compute_drift, flat_growth,
+    table::schedule_by_worker,
+};
 use crate::{
-    engine::buffer::{Index, OpenIndex},
+    engine::{
+        buffer::{Index, OpenIndex},
+        metapage,
+    },
     guard, pg,
 };
 
@@ -66,26 +72,36 @@ fn unscheduled() -> Vec<(pg_sys::Oid, pg_sys::Oid)> {
     })
 }
 
-/// What `ask` reads of the pg_cubelet index `index_relid`. `None`
-/// while a lock on it would make the read wait (a `REINDEX` holds
-/// its to the end), or if it is gone: the next round asks again.
+/// What [`asked`] found of an index.
+pub(super) enum Found<T> {
+    /// A lock on it would make the read wait (a `REINDEX` holds its
+    /// to the end): the next round asks again.
+    Locked,
+    /// Gone, or no pg_cubelet index.
+    NotOurs,
+    Read(T),
+}
+
+/// What `ask` reads of the pg_cubelet index `index_relid`.
 /// The rollback gives the lock back, so a round holds one at a
 /// time, and an ERROR stays this index's.
 fn asked<T>(
     index_relid: pg_sys::Oid,
     ask: impl FnOnce(Index) -> T + UnwindSafe,
-) -> Result<Option<T>, guard::Caught> {
+) -> Result<Found<T>, guard::Caught> {
     const NO_LOCK: pg_sys::LOCKMODE =
         pg_sys::NoLock as pg_sys::LOCKMODE;
 
     guard::rolled_back_caught_unless(
         move || {
             if !pg::try_lock_relation(index_relid, ACCESS_SHARE) {
-                return None;
+                return Found::Locked;
             }
 
             OpenIndex::open(index_relid, NO_LOCK)
-                .map(|open| ask(open.index()))
+                .map_or(Found::NotOurs, |open| {
+                    Found::Read(ask(open.index()))
+                })
         },
         guard::Caught::ends_the_call,
     )
@@ -130,14 +146,13 @@ fn outgrown(
     };
 
     match asked(index_relid, flat_growth) {
-        // Busy or gone.
-        Ok(None) => false,
-        Ok(Some(None)) => {
+        Ok(Found::Locked | Found::NotOurs) => false,
+        Ok(Found::Read(None)) => {
             answer(Some(Asked::Settled(file)));
 
             false
         }
-        Ok(Some(Some(growth))) => {
+        Ok(Found::Read(Some(growth))) => {
             answer(None);
 
             growth.schedules()
@@ -174,7 +189,7 @@ fn outgrown(
 /// its `small_n_threshold`, where an insert first warns, if its
 /// table holds lists by its statistics: at the default threshold,
 /// in the name of the round's role. This round finds it due
-/// ([`flat_due`]).
+/// ([`verdict`]).
 pub(super) fn schedule_outgrown() {
     let unscheduled = unscheduled();
     ASKED.with_borrow_mut(|asked| {
@@ -223,21 +238,21 @@ impl FlatVerdict {
     }
 }
 
-/// [`FlatVerdict`] of `index_relid`, `None` for one it cannot ask
-/// now (locked, maybe by an `ALTER INDEX` that keeps it flat) or
-/// that is gone; or the message of a read
-/// that raised, for the round to record as a failed attempt: the
-/// search debt cannot decide for a flat index.
-pub(super) fn flat_due(
+/// [`FlatVerdict`] of `index_relid` and its drift, read under one
+/// lock it does not wait for; or the message of a read that raised,
+/// for the round to record as a failed attempt.
+pub(super) fn verdict(
     index_relid: pg_sys::Oid
-) -> Result<Option<FlatVerdict>, String> {
-    match asked(index_relid, flat_growth) {
-        Ok(None) => Ok(None),
-        Ok(Some(None)) => Ok(Some(FlatVerdict::Lists)),
-        Ok(Some(Some(growth))) if growth.rebuilds() => {
-            Ok(Some(FlatVerdict::Rebuild))
-        }
-        Ok(Some(Some(_))) => Ok(Some(FlatVerdict::Leave)),
-        Err(caught) => Err(caught.message),
-    }
+) -> Result<Found<(FlatVerdict, f64)>, String> {
+    asked(index_relid, |index| {
+        let drift = compute_drift(index, &metapage::read(index));
+        let verdict = match flat_growth(index) {
+            None => FlatVerdict::Lists,
+            Some(growth) if growth.rebuilds() => FlatVerdict::Rebuild,
+            Some(_) => FlatVerdict::Leave,
+        };
+
+        (verdict, drift.fraction)
+    })
+    .map_err(|caught| caught.message)
 }

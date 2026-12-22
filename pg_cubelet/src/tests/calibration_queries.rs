@@ -1380,18 +1380,12 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
     )
     .expect("heap");
     let owner = table_owner(heap.oid());
-    let call = |raw: Option<&str>, rebuild: bool| {
-        let purpose = if rebuild {
-            Purpose::Rebuild
-        } else {
-            Purpose::Create
-        };
-
+    let call = |raw: Option<&str>, purpose: Purpose| {
         draw(raw, heap.oid(), owner, 2, 8, 7, 200, purpose)
     };
     let (fell_back, warnings) = capture_warnings(|| {
         matches!(
-            call(Some("public.calq_lonely_q"), true),
+            call(Some("public.calq_lonely_q"), Purpose::Rebuild),
             Draw::Fallback
         )
     });
@@ -1407,7 +1401,7 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
         "{warnings:?}"
     );
     let error = error_of(std::panic::AssertUnwindSafe(|| {
-        call(Some("public.calq_lonely_q"), false);
+        call(Some("public.calq_lonely_q"), Purpose::Create);
     }));
     assert_sql_error(
         &error,
@@ -1417,7 +1411,7 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
 
     Spi::run("GRANT SELECT ON calq_lonely_q TO calq_lonely")
         .expect("grant");
-    match call(Some("public.calq_lonely_q"), false) {
+    match call(Some("public.calq_lonely_q"), Purpose::Create) {
         Draw::Drawn(drawn) => {
             assert_eq!(
                 drawn.vectors().len(),
@@ -1428,8 +1422,8 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
         }
         _ => panic!("expected the table's queries"),
     }
-    assert!(matches!(call(None, false), Draw::Unset));
-    assert!(matches!(call(Some("  "), false), Draw::Unset));
+    assert!(matches!(call(None, Purpose::Create), Draw::Unset));
+    assert!(matches!(call(Some("  "), Purpose::Create), Draw::Unset));
 }
 
 /// A column whose type is only called `vector` (a domain in
