@@ -13,7 +13,7 @@ use pgrx::{
 };
 
 use super::pages::ListRecord;
-use super::rows::{Held, Sample};
+use super::rows::Sample;
 
 /// A `tuplesort` datum sort, ended on drop: datums are put, then
 /// sorted once, then read.
@@ -324,8 +324,9 @@ impl Records {
 /// (`kmeans::draw_sample`), not a stretch of it.
 pub(crate) struct SampleRows {
     sort: Sort,
-    /// How each row is held.
-    held: Held,
+    /// A sample of no rows, held as the rows are and about their
+    /// center: every row put and batch read is like it.
+    form: Sample,
     /// One datum; `u32`s for the varlena header's alignment.
     buf: Vec<u32>,
     /// The datum's bytes, header included.
@@ -338,16 +339,15 @@ pub(crate) struct SampleRows {
 const PLACE_BYTES: usize = 4;
 
 impl SampleRows {
-    /// Of rows of `dim` dimensions, each held as `held`.
+    /// Of rows held as `form`'s are.
     pub(crate) fn new(
-        held: Held,
-        dim: usize,
+        form: &Sample,
         memory: u64,
     ) -> SampleRows {
-        let len = HEADER + PLACE_BYTES + held.row_bytes(dim);
+        let len = HEADER + PLACE_BYTES + form.row_bytes();
 
         SampleRows {
-            held,
+            form: form.like(0),
             sort: Sort::new(
                 pg_sys::BYTEAOID,
                 pg_sys::ByteaLessOperator,
@@ -364,6 +364,24 @@ impl SampleRows {
         self.len - HEADER - PLACE_BYTES
     }
 
+    /// Panics unless `sample` holds its rows as these are held.
+    fn check_form(
+        &self,
+        sample: &Sample,
+    ) {
+        // internal: every sample of a build is like its first.
+        assert_eq!(
+            sample.held(),
+            self.form.held(),
+            "pg_cubelet: a spilled row's form"
+        );
+        // internal: as above.
+        assert!(
+            sample.same_center(&self.form),
+            "pg_cubelet: a spilled row's center"
+        );
+    }
+
     /// Puts the row at `place` in: the one row of `row`, held as
     /// the rows are, which their length alone does not tell.
     pub(crate) fn put(
@@ -371,11 +389,7 @@ impl SampleRows {
         place: u32,
         row: &Sample,
     ) {
-        assert_eq!(
-            row.held(),
-            self.held,
-            "pg_cubelet: a spilled row's form"
-        );
+        self.check_form(row);
         // Big-endian: bytea's `<` is byte order.
         let mut datum = place.to_be_bytes().to_vec();
         row.write_row(0, &mut datum);
@@ -417,11 +431,7 @@ impl SampleRows {
         batch: &mut Sample,
         at: usize,
     ) -> bool {
-        assert_eq!(
-            batch.held(),
-            self.held,
-            "pg_cubelet: a spilled row's form"
-        );
+        self.check_form(batch);
         let Some(datum) = self.sort.next() else {
             return false;
         };

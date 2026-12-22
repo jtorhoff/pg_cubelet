@@ -14,7 +14,7 @@ thread_local! {
     pub(crate) static TEST_NEVER_HOLD: Cell<bool> =
         const { Cell::new(false) };
     /// TEST-ONLY: hold the k-means sample as the column's own
-    /// values, whatever its rows' spread.
+    /// values, whatever its dimensions.
     pub(crate) static TEST_OWN_SAMPLE: Cell<bool> =
         const { Cell::new(false) };
     /// TEST-ONLY: the count reads this many random blocks, no more.
@@ -103,6 +103,13 @@ pub(super) fn test_keep_rows() -> Option<usize> {
     return TEST_KEEP_ROWS.with(Cell::get);
     #[cfg(not(feature = "pg_test"))]
     None
+}
+
+pub(super) fn test_own_sample() -> bool {
+    #[cfg(feature = "pg_test")]
+    return TEST_OWN_SAMPLE.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    false
 }
 
 pub(super) fn test_batch_rows() -> Option<usize> {
