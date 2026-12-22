@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgrx::pg_sys;
 
+use super::buffer::{OpenIndex, corrupt};
 use super::filter::FilterKind;
 use super::metric::{Metric, exact_key, exact_key_fp16s};
 use crate::{spi::format_sql, vector::Components};
@@ -65,6 +66,33 @@ impl<'scan> Heap<'scan> {
                 pg_sys::FullTransactionId { value: fxid },
             )
         }
+    }
+
+    /// `tid` as a list page holds it, for a fetch: XX002 unless it
+    /// can name a row. Postgres does not check: a fetch that has read
+    /// no page yet takes `InvalidBlockNumber` for the page it is on
+    /// and locks a buffer it does not have. Any other block past the
+    /// table's end is its own error.
+    fn checked(
+        self,
+        tid: pg_sys::ItemPointerData,
+    ) -> pg_sys::ItemPointerData {
+        let (block, offset) =
+            pgrx::itemptr::item_pointer_get_both(tid);
+        if block != pg_sys::InvalidBlockNumber && offset != 0 {
+            return tid;
+        }
+        let lock = pg_sys::NoLock as pg_sys::LOCKMODE;
+        let Some(open) = OpenIndex::open(self.index, lock) else {
+            // internal: the caller has the index open (`from_raw`).
+            pgrx::error!("pg_cubelet: the scan's index is gone")
+        };
+
+        corrupt!(
+            open.index(),
+            "pg_cubelet: corrupt list page — a record names heap \
+             tuple ({block},{offset})"
+        )
     }
 
     /// The table's schema-qualified, quoted name, for a message.
@@ -224,10 +252,11 @@ impl Fetch<'_> {
         query: &[f32],
         scratch: &mut [f32],
     ) -> Option<f32> {
-        let mut found_tid = tid;
+        let mut found_tid = self.heap.checked(tid);
         // SAFETY: a live fetch and slot (`Heap::fetch`), the scan's
-        // snapshot; the datum is a `vector` (module docs), detoasted
-        // before its header is read.
+        // snapshot, a TID of a valid block (`Heap::checked`); the
+        // datum is a `vector` (module docs), detoasted before its
+        // header is read.
         let key = unsafe {
             let (mut call_again, mut all_dead) = (false, false);
             if !pg_sys::table_index_fetch_tuple(
@@ -294,6 +323,7 @@ impl Fetch<'_> {
     ) -> SplitRead {
         let live = &raw mut pg_sys::SnapshotSelfData;
         let any = &raw mut pg_sys::SnapshotAnyData;
+        let tid = self.heap.checked(tid);
         let (mut again, mut found) = (false, tid);
         if self.version(&mut found, live, &mut again)
             && self.column(attnum).is_some()
@@ -326,8 +356,9 @@ impl Fetch<'_> {
         self.split_vector(found, attnum, dim)
     }
 
-    /// Puts the next version of the HOT chain at `tid` that
-    /// `snapshot`, a static one, sees in the slot, `tid` its place.
+    /// Puts the next version of the HOT chain at `tid`, a
+    /// [`Heap::checked`] one, that `snapshot`, a static one, sees in
+    /// the slot, `tid` its place.
     /// `again` is false for the first and Postgres's to keep between
     /// calls. (An MVCC snapshot would start over each time.)
     fn version(
@@ -336,8 +367,8 @@ impl Fetch<'_> {
         snapshot: pg_sys::Snapshot,
         again: &mut bool,
     ) -> bool {
-        // SAFETY: a live fetch and slot (`Heap::fetch`) and a static
-        // snapshot.
+        // SAFETY: a live fetch and slot (`Heap::fetch`), a static
+        // snapshot and a TID of a valid block (above).
         unsafe {
             pg_sys::table_index_fetch_tuple(
                 self.fetch,

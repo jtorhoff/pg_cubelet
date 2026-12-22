@@ -172,9 +172,9 @@ pub(crate) fn insert_row(
                 crate::errors::SqlError::new(
                     PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
                     format!(
-                        "pg_cubelet: every list of index \"{}\" is \
+                        "pg_cubelet: every list of index {} is \
                          sealed for a split",
-                        idx.name()
+                        idx.qualified_name()
                     ),
                 )
                 .hint(format!(

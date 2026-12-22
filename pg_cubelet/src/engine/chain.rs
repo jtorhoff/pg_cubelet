@@ -237,9 +237,9 @@ fn retired_chain(
         crate::errors::SqlError::new(
             pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
             format!(
-                "pg_cubelet: index \"{}\" changed under this scan: \
+                "pg_cubelet: index {} changed under this scan: \
                  a VACUUM that split a list reused block {block}",
-                index.name()
+                index.qualified_name()
             ),
         )
         .hint(

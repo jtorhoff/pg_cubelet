@@ -332,6 +332,15 @@ impl<'rel> Index<'rel> {
             .raise()
     }
 
+    /// The index's name for a message: schema-qualified, quoted by
+    /// Postgres.
+    pub(crate) fn qualified_name(self) -> String {
+        crate::errors::qualified(
+            self.schema().as_deref(),
+            &self.name(),
+        )
+    }
+
     /// The index's name, unqualified.
     pub(crate) fn name(self) -> String {
         // SAFETY: an open relation's `rd_rel` and its NUL-terminated

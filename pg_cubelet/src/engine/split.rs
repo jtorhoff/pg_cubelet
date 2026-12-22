@@ -16,7 +16,7 @@
 //! with topics the build never saw, splits kept the scan cost at
 //! matched recall within -4..+10% of a fresh build, where the
 //! unsplit index paid +6..+50%. An index of fewer than [`MIN_LISTS`]
-//! lists is not split: inserts need a list that is not sealed.
+//! non-empty lists is not split: inserts need one not sealed.
 //!
 //! ## How, for list `l`
 //! 1. Seal: the `SEALED` flag on `l`'s tail. An insert that meets it
@@ -59,14 +59,16 @@
 //! `l` whole. The metapage's split flag is set before the first seal
 //! and cleared after the last split: a crash or a cancel between
 //! leaves at most a sealed list and unnamed pages. The next VACUUM
-//! unseals the list and stamps the pages, freed like retired ones.
+//! unseals the list, and frees the pages if an older stamp is past,
+//! else stamps them, freed like retired ones.
 //!
 //! Each split runs in a subtransaction of its own, and
 //! `amvacuumcleanup` runs the whole in one: an error is a WARNING,
 //! and the other lists and the VACUUM go on. A list whose split came
-//! to nothing (an error, too few rows, rows alike, a half left empty
-//! or nearly as long as the list was) keeps its row count on its head
-//! and is not tried again until it has grown a quarter.
+//! to nothing (an error, too few rows, rows alike, a half left empty)
+//! keeps its row count on its head and is not tried again until it
+//! has grown a quarter; so does a half past the bound and nearly as
+//! long as its list was.
 
 #![forbid(unsafe_code)]
 
@@ -143,7 +145,7 @@ pub(crate) enum Step {
     /// Unsealing the list after its split failed: it may stay sealed
     /// until the next VACUUM.
     Repair,
-    /// Marking a half as long as its list, for it to wait.
+    /// Marking a half nearly as long as its list, for it to wait.
     Mark,
 }
 
@@ -207,7 +209,7 @@ pub(crate) fn split_bound(
 /// list; past the stamp, reuses retired pages; unseals what an
 /// interrupted VACUUM left sealed; then splits each list past
 /// [`split_bound`], largest first. What it did goes to `outcome`,
-/// which outlives an error. `heap` reads rows under `SnapshotAny`.
+/// which outlives an error.
 pub(crate) fn maintain(
     index: Index,
     heap: Heap,
@@ -257,10 +259,7 @@ pub(crate) fn maintain_with(
     let queue = due(&lists, bound, &mut outcome.unsplit);
     if lists.len() < MIN_LISTS && !queue.is_empty() {
         outcome.unsplit.few_lists = queue.len() as u32;
-        // More lists would not part rows all alike.
-        if (meta.n_lists as usize) < MIN_LISTS {
-            warn_few_lists(index);
-        }
+        warn_few_lists(index, meta.n_lists as usize);
     } else if !queue.is_empty() {
         set_running(index, true);
         let unsealed = split_all(index, heap, queue, bound, outcome);
@@ -278,25 +277,33 @@ pub(crate) fn maintain_with(
     }
 }
 
-/// The WARNING for a list grown in an index of too few lists.
-fn warn_few_lists(index: Index) {
-    let name = crate::errors::qualified(
-        index.schema().as_deref(),
-        &index.name(),
-    );
+/// The WARNING for a list grown in an index of too few non-empty
+/// lists, of its `n_lists`. Inserts fill only non-empty lists, so
+/// where the build's rows were all alike, one takes every later row.
+fn warn_few_lists(
+    index: Index,
+    n_lists: usize,
+) {
+    let reindex = index.reindex_hint();
+    let hint = if n_lists < MIN_LISTS {
+        let sql = crate::spi::format_sql(
+            "ALTER INDEX %s RESET (n_lists); %s",
+            &[&index.qualified_name(), &reindex],
+        );
+
+        format!("to size the lists by the table: {sql}")
+    } else {
+        format!(
+            "unless the table's vectors are all alike, spread them \
+             over the lists: {reindex}"
+        )
+    };
     Notice::new(format!(
-        "pg_cubelet: index \"{}\" has fewer than {MIN_LISTS} lists, \
-         too few to split one",
-        index.name()
+        "pg_cubelet: index {} has fewer than {MIN_LISTS} \
+         non-empty lists, too few to split one",
+        index.qualified_name()
     ))
-    .hint(format!(
-        "to size the lists by the table: {}; {}",
-        crate::spi::format_sql(
-            "ALTER INDEX %s RESET (n_lists)",
-            &[&name],
-        ),
-        index.reindex_hint()
-    ))
+    .hint(hint)
     .warning();
 }
 
@@ -317,9 +324,9 @@ fn split_all(
         if metapage::read_split_state(index).n_lists >= MAX_N_LISTS {
             outcome.unsplit.full = queue.len() as u32 + 1;
             Notice::new(format!(
-                "pg_cubelet: index \"{}\" has the most lists an \
+                "pg_cubelet: index {} has the most lists an \
                  index holds ({MAX_N_LISTS}): no more are split",
-                index.name()
+                index.qualified_name()
             ))
             .hint(format!(
                 "to even its lists out, run {}",
@@ -351,6 +358,8 @@ fn split_all(
                     } else {
                         outcome.unsplit.not_shrunk += 1;
                         let marked = isolated(|| {
+                            #[cfg(feature = "pg_test")]
+                            test_mark_failure_point();
                             let meta = metapage::read(index);
                             set_tried(index, &meta, &half)
                         });
@@ -365,10 +374,12 @@ fn split_all(
                 }
                 queue.sort_unstable();
             }
-            Ok(Ended::Nothing { why, .. }) => match why {
-                Why::TooFew => outcome.unsplit.too_few += 1,
-                Why::Unparted => outcome.unsplit.unparted += 1,
-            },
+            Ok(Ended::Nothing {
+                why: Why::TooFew, ..
+            }) => outcome.unsplit.too_few += 1,
+            Ok(Ended::Nothing {
+                why: Why::Unparted, ..
+            }) => outcome.unsplit.unparted += 1,
             Err(caught) => {
                 outcome.failed.push(Failure {
                     entry,
@@ -468,7 +479,10 @@ impl Pending {
 }
 
 /// Each non-empty list. Raises where the metapage's next chain id is
-/// not past every entry's: a new chain could take a live list's id.
+/// not past every entry's (a new chain could take a live list's id),
+/// and where [`recycle`] could free a list's pages: two entries of
+/// one chain id, or an empty one of another than the build gave it
+/// (`entry + 1`; only a split changes an id, and none empties one).
 fn survey(
     index: Index,
     meta: &MetaPage,
@@ -487,6 +501,19 @@ fn survey(
             "pg_cubelet: corrupt metapage — next_chain_id {next} is \
              not past the directory's chain id {top}"
         );
+    }
+    let mut seen = HashSet::new();
+    for entry in 0..directory.n_entries() {
+        let id = directory.chain_id(entry);
+        let empty = directory.list_head(entry) == INVALID_BLOCK;
+        if !seen.insert(id) || (empty && id as usize != entry + 1) {
+            corrupt!(
+                index,
+                "pg_cubelet: corrupt centroid directory — \
+                 entry {entry} names chain {id}, another entry's or \
+                 not its own"
+            );
+        }
     }
 
     (0..directory.n_entries())
@@ -518,8 +545,8 @@ fn survey(
 enum Ended {
     /// Published: the halves, and the dead rows dropped.
     Split { halves: [Pending; 2], dead: u64 },
-    /// `list` is whole but still sealed ([`came_to_nothing`]); new
-    /// pages were `wrote` or not.
+    /// `list` is whole but still sealed, for [`came_to_nothing`] to
+    /// unseal. `wrote`: new pages were written.
     Nothing {
         list: Pending,
         why: Why,
@@ -573,8 +600,6 @@ fn split(
         }
     };
     let stride = rows.div_ceil(sample_cap(meta.dim as usize)).max(1);
-    #[cfg(feature = "pg_test")]
-    TEST_MAX_STRIDE.set(TEST_MAX_STRIDE.get().max(stride));
     let mut sample = Vec::new();
     let mut at = 0usize;
     walk_records(index, chain, &geometry, |record| {
@@ -583,6 +608,8 @@ fn split(
         }
         at += 1;
     });
+    #[cfg(feature = "pg_test")]
+    TEST_MAX_SAMPLE.set(TEST_MAX_SAMPLE.get().max(sample.len()));
     if sample.len() * stride < MIN_SPLIT_ROWS {
         return Ended::Nothing {
             list,
@@ -884,8 +911,7 @@ fn walk_records(
         let page = read_chain_page(index, chain, block, Lock::Share);
         let (page, (records, next)) =
             parsed(index, page, geometry, |list_page| {
-                let records: Vec<ListRecord<'static>> = (0
-                    ..list_page.n)
+                let records: Vec<_> = (0..list_page.n)
                     .map(|i| owned(list_page.record(i)))
                     .collect();
 
@@ -1110,8 +1136,7 @@ fn parsed<T>(
     f: impl FnOnce(&ListPage<'_>) -> T,
 ) -> (PageBuf, T) {
     let out = ListPage::parse_with(page.contents(), geometry)
-        .map(|list_page| f(&list_page))
-        .map_err(|problem| problem.to_string());
+        .map(|list_page| f(&list_page));
     match out {
         Ok(out) => (page, out),
         Err(problem) => {
@@ -1455,9 +1480,19 @@ thread_local! {
     /// TEST-ONLY: [`came_to_nothing`] raises.
     pub(crate) static TEST_FAIL_REPAIR: Cell<bool> =
         const { Cell::new(false) };
-    /// TEST-ONLY: the largest stride a split sampled a list by.
-    pub(crate) static TEST_MAX_STRIDE: Cell<usize> =
+    /// TEST-ONLY: marking a half to wait raises.
+    pub(crate) static TEST_FAIL_MARK: Cell<bool> =
+        const { Cell::new(false) };
+    /// TEST-ONLY: the most rows a split sampled.
+    pub(crate) static TEST_MAX_SAMPLE: Cell<usize> =
         const { Cell::new(0) };
+}
+
+#[cfg(feature = "pg_test")]
+fn test_mark_failure_point() {
+    if TEST_FAIL_MARK.get() {
+        crate::errors::bad_data("a test failed the mark").raise()
+    }
 }
 
 #[cfg(feature = "pg_test")]

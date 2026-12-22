@@ -419,14 +419,14 @@ pub(crate) fn report_maintenance(
     let errors =
         done.failed.iter().filter(|f| f.step == Step::Split).count();
     let line = format!(
-        "pg_cubelet: index \"{}\": {} lists split, {} dead rows \
+        "pg_cubelet: index {}: {} lists split, {} dead rows \
          dropped, {} pages freed; {} halves nearly as long as their \
          list; left unsplit: {} with too few rows, {} whose rows \
          2-means cannot part, {} not grown a quarter since a split \
          came to nothing, {} in an index of fewer than {MIN_LISTS} \
          non-empty lists, {} at the list ceiling, {} by \
          an error{}{}",
-        index.name(),
+        index.qualified_name(),
         done.splits,
         done.dead,
         done.freed,
@@ -476,8 +476,8 @@ fn warn_of(
     });
 
     errors::Notice::new(format!(
-        "pg_cubelet: index \"{}\": {what}: {}",
-        index.name(),
+        "pg_cubelet: index {}: {what}: {}",
+        index.qualified_name(),
         caught.message
     ))
     .detail(format!(
