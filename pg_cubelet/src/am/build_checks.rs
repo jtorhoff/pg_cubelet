@@ -239,7 +239,7 @@ pub(crate) fn bad_filter_type(
     ))
     .hint(
         "a pg_cubelet filter column must be smallint, integer, \
-         bigint, text, or varchar",
+         bigint, text, or varchar, or a domain over one of them",
     )
 }
 
@@ -295,7 +295,8 @@ fn validate_filter_column(
             // internal
             error!("pg_cubelet: filter column not found on {display}")
         });
-    let Some(kind) = FilterKind::from_typname(&fcol.type_name) else {
+    let ty = crate::pg::column_type(heap_relid, f_attnum);
+    let Some(kind) = FilterKind::of_column(ty) else {
         bad_filter_type(
             "pg_cubelet",
             &fcol.name,

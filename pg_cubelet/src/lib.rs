@@ -298,7 +298,8 @@ mod cubelet {
     /// USING cubelet (col <opclass>)`, the operator class picked from
     /// `metric` (`cosine`, `l2` or `ip`). `filter_column` makes the
     /// index `(col, filter_column)`: `smallint`, `integer`, `bigint`,
-    /// `text` or `varchar`, the one equality key a scan pushes down.
+    /// `text` or `varchar`, or a domain over one of them, the one
+    /// equality key a scan pushes down.
     /// `index_name` defaults to `<table>_<col>_cubelet_idx`.
     #[pg_extern]
     fn create_index(

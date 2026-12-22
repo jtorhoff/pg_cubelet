@@ -305,8 +305,8 @@ cubelet.create_index(tbl regclass, col text, metric text DEFAULT 'cosine',
 Runs `CREATE INDEX <index_name> ON tbl USING cubelet (col <opclass>[, filter_column])` as the caller:
 `metric` picks the operator class (`cosine`: `vector_cosine_ops`, `l2`: `vector_l2_ops`, `ip`:
 `vector_ip_ops`; `halfvec_..._ops` on a `halfvec` column), `index_name` defaults to `<table>_<col>_cubelet_idx` (cut to 63 bytes), and
-`filter_column` (`smallint`, `integer`, `bigint`, `text` or `varchar` with a deterministic collation) is
-the one equality key a scan pushes down. A plain `CREATE INDEX ... USING cubelet` does the same and
+`filter_column` (`smallint`, `integer`, `bigint`, `text` or `varchar` with a deterministic collation, or a
+domain over one of them) is the one equality key a scan pushes down. A plain `CREATE INDEX ... USING cubelet` does the same and
 takes the reloptions too.
 
 ### Index format version
@@ -376,7 +376,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 22023 | `unrecognized parameter "mode"` | `CREATE INDEX ... USING cubelet WITH (mode = ...)`: pg_pinecone's `mode` reloption is gone. | Drop `mode` from the `WITH` clause. |
 | see cause | `pg_cubelet: calibration_queries: ...` (SQLSTATE 22023 for a name that is not `schema.table` or `schema.table(column)` or a table with fewer than 50 distinct queries, 42P01 no such table, 42703 no such or no `vector` column (`halfvec` for a `halfvec` index), 42804 a column that is not of the indexed type and dimension or a query of another dimension, 42702 two candidate columns, 42809 not a table or view, or a foreign table, 42501 the owner of the indexed table cannot read it, 55P03 the table is locked, 22000 a non-finite value) | `CREATE INDEX .. WITH (calibration_queries = ..)`, or `ALTER INDEX .. SET` for the name's shape. At a rebuild the same problems are a WARNING (`calibrating on table rows instead`) and `queries_source` reads `fallback`; an error raised while reading (a view's function) is reported by its SQLSTATE, its text in the server log. | Name `schema.table` or `schema.table(column)` of 50 or more queries of the indexed dimension that the owner of the indexed table can `SELECT`; `ALTER INDEX .. RESET (calibration_queries)` drops the setting; see [Calibrated defaults](#native-engine-calibrated-defaults). |
 | - | `pg_cubelet worker ... idle: extension is ... — restart Postgres to load the new worker` (WARNING, once per database and change) | The preloaded library and the installed extension differ, between an upgrade's restart and its `ALTER EXTENSION pg_cubelet UPDATE` (or after an update that came before the restart): the worker skips every round, so no scheduled maintenance runs. | Run the update if `compiled` is newer, restart if it is older (`cubelet.worker_version()`); see the [runbook](runbook.md#after-alter-extension-pg_cubelet-update). |
-| 22023 / 42703 / 42804 / 42804 | `cubelet.create_index: metric '...' is not supported` / `column "..." not found` / `... has type ..., not vector or halfvec` / `filter column "..." of ... has type ...` | A metric other than `cosine`, `l2` or `ip`, or a column that is missing, not a `vector` or `halfvec`, or (the filter column) not `smallint`, `integer`, `bigint`, `text` or `varchar`. | Fix the argument. |
+| 22023 / 42703 / 42804 / 42804 | `cubelet.create_index: metric '...' is not supported` / `column "..." not found` / `... has type ..., not vector or halfvec` / `filter column "..." of ... has type ...` | A metric other than `cosine`, `l2` or `ip`, or a column that is missing, not a `vector` or `halfvec`, or (the filter column) not `smallint`, `integer`, `bigint`, `text` or `varchar` nor a domain over one of them. | Fix the argument. |
 | 42704 | `cubelet.create_index: operator class ... for cubelet does not exist` | The column's opclass is missing, as when pgvector gained `halfvec` but installing its opclasses failed. | `SELECT cubelet._install_opclasses()` as a superuser; `cubelet.doctor()` lists what is missing. |
 
 ## Limits
@@ -418,7 +418,8 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   page** (page-format-derived, similar order of magnitude to pgvector's own `ivfflat` cap) —
   enforced with a clear error at `CREATE INDEX`/`REINDEX` time, regardless of table size.
 - **A composite index takes at most one filter column** (`smallint`, `integer`, `bigint`, `text`
-  or `varchar` with a deterministic collation): `cubelet.create_index(..., filter_column => 'col')`,
+  or `varchar` with a deterministic collation, or a domain over one of them):
+  `cubelet.create_index(..., filter_column => 'col')`,
   or `CREATE INDEX ... USING cubelet (col opclass, filter_col)`. A scan pushes `WHERE filter_col = v`
   into the list scan, compared per record (no bitmap); every other qual runs after the index returns a
   batch (see [Iterative scan](#iterative-scan)).

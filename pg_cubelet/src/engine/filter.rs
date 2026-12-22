@@ -46,20 +46,17 @@ impl FilterKind {
         self as u8
     }
 
-    /// The kind of a column of this `pg_type.typname`; `None` for a
-    /// type with no filter opclass.
-    pub(crate) fn from_typname(typname: &str) -> Option<Self> {
-        match typname {
-            "int2" => Some(FilterKind::Int2),
-            "int4" => Some(FilterKind::Int4),
-            "int8" => Some(FilterKind::Int8),
-            "text" | "varchar" => Some(FilterKind::Text),
-            _ => None,
-        }
+    /// The kind of a column of type `oid`, or of the type a domain
+    /// is over: its operator class is that type's. `None` for a type
+    /// that cannot be filtered by. By OID: a type's name may be that
+    /// of another in another schema.
+    pub(crate) fn of_column(oid: pg_sys::Oid) -> Option<Self> {
+        Self::from_type(crate::pg::base_type(oid))
     }
 
-    /// The kind of a column or constant of type `oid`; `None` for a
-    /// type with no filter opclass.
+    /// The kind of a constant or an operator class's input of type
+    /// `oid`, `None` for any other. For a column, which may be a
+    /// domain: [`of_column`](Self::of_column).
     pub(crate) fn from_type(oid: pg_sys::Oid) -> Option<Self> {
         match oid {
             pg_sys::INT2OID => Some(FilterKind::Int2),

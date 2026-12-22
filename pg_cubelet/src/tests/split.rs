@@ -2532,8 +2532,119 @@ fn a_damaged_filter_kind_is_a_corrupt_index() {
     Spi::run(&insert).expect("the right kind");
 }
 
+/// The nearest row of `table` to `vector` with `tenant` `value` is
+/// `want`, by a scan of the index.
+fn split_filter_finds(
+    table: &str,
+    value: &str,
+    vector: &[f32],
+    want: i64,
+) {
+    let query = format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            WHERE
+                tenant = %L
+            ORDER BY embedding <-> %L::VECTOR
+            LIMIT 1
+        "#,
+        &[&table, &value, &vector_literal(vector)],
+    );
+    split_path(false);
+    let plan = explain_lines(&query);
+    let found = Spi::get_one::<i64>(&query);
+    Spi::run("SET enable_seqscan = on").expect("restore seqscan");
+    let scan = format!("Index Scan using {table}_idx");
+    assert!(plan.iter().any(|l| l.contains(&scan)), "{plan:?}");
+    assert!(
+        plan.iter().any(|l| l.contains("Index Cond: (")),
+        "{plan:?}"
+    );
+    assert_eq!(found, Ok(Some(want)), "{table}");
+}
+
+/// An index on each type a filter column may have, a domain too, one
+/// named as another type is: it takes inserts, finds them by the
+/// filter, and is built again.
+#[pg_test]
+fn every_filter_type_builds_and_reads_back() {
+    install_am_opclasses();
+    run_sql("CREATE SCHEMA split_types");
+    run_sql("CREATE DOMAIN split_types.int4 AS BIGINT");
+    run_sql("CREATE DOMAIN split_types.name AS VARCHAR(20)");
+    let vectors = gaussian_mixture(227, 600, 8, 10, 2.0);
+    // Past 32 bits: a value cut to them would match no row.
+    for (table, ty, value) in [
+        ("split_int2", "SMALLINT", "7"),
+        ("split_int4", "INTEGER", "70000"),
+        ("split_int8", "BIGINT", "5000000001"),
+        ("split_text", "TEXT", "seven"),
+        ("split_varchar", "VARCHAR(20)", "seven"),
+        ("split_dom_int", "split_types.int4", "5000000001"),
+        ("split_dom_text", "split_types.name", "seven"),
+    ] {
+        // `ty` is one of the literals above.
+        run_sql(&format_sql(
+            r#"
+                CREATE TABLE %I (
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(8),
+                    tenant %s
+                )
+            "#,
+            &[&table, &ty],
+        ));
+        insert_more_vectors(table, &vectors, 0, vectors.len());
+        run_sql(&format_sql(
+            "UPDATE %I SET tenant = %L WHERE id %% 2 = 0",
+            &[&table, &value],
+        ));
+        // Its check of the type, then the build's.
+        run_sql(&format_sql(
+            r#"
+                SELECT cubelet.create_index(
+                    %L,
+                    'embedding',
+                    metric => 'l2',
+                    filter_column => 'tenant',
+                    index_name => %L
+                )
+            "#,
+            &[&table, &format!("{table}_idx")],
+        ));
+        let insert = |id: i64| {
+            run_sql(&format_sql(
+                "INSERT INTO %I VALUES (%L, %L, %L)",
+                &[&table, &id, &vector_literal(&vectors[0]), &value],
+            ))
+        };
+        insert(9_999);
+        // Row 1 is as near, but has no `tenant`.
+        split_filter_finds(table, value, &vectors[0], 9_999);
+
+        // Flat so far; with lists, the build stores the values.
+        let index = format!("{table}_idx");
+        assert!(index_meta(&index).is_flat, "{table}");
+        run_sql(&format_sql(
+            "ALTER INDEX %I SET (small_n_threshold = 100)",
+            &[&index],
+        ));
+        run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
+        assert!(!index_meta(&index).is_flat, "{table}");
+        split_filter_finds(table, value, &vectors[0], 9_999);
+        run_sql(&format_sql(
+            "DELETE FROM %I WHERE id = 9999",
+            &[&table],
+        ));
+        insert(10_000);
+        split_filter_finds(table, value, &vectors[0], 10_000);
+    }
+}
+
 /// A filter column changed to a domain over its type keeps the index
-/// as it is, with no rebuild: still a healthy one.
+/// as it is, with no rebuild: still a healthy one, and REINDEX builds
+/// it again.
 #[pg_test]
 fn a_filter_column_made_a_domain_keeps_its_index() {
     install_am_opclasses();
@@ -2565,21 +2676,11 @@ fn a_filter_column_made_a_domain_keeps_its_index() {
         &[vector_literal(&vectors[0]).into()],
     )
     .expect("insert");
-    split_path(false);
-    let found = Spi::get_one_with_args::<i64>(
-        r#"
-            SELECT id
-            FROM split_domain
-            WHERE
-                tenant = 2
-            ORDER BY embedding <-> $1::VECTOR
-            LIMIT 1
-        "#,
-        &[vector_literal(&vectors[0]).into()],
-    );
-    Spi::run("SET enable_seqscan = on").expect("restore seqscan");
-    assert_eq!(found, Ok(Some(9_999)));
+    split_filter_finds("split_domain", "2", &vectors[0], 9_999);
     assert_eq!(split_rows(oid), vectors.len() + 1);
+
+    Spi::run("REINDEX INDEX split_domain_idx").expect("reindex");
+    split_filter_finds("split_domain", "2", &vectors[0], 9_999);
 }
 
 /// An error that is not the list's, a full disk, does not make it

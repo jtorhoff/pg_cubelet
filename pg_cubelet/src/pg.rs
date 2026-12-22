@@ -232,6 +232,13 @@ pub(crate) fn column_type(
     unsafe { pg_sys::get_atttype(relid, attnum) }
 }
 
+/// The type under a domain, through domains over domains; `oid`
+/// itself if it is no domain.
+pub(crate) fn base_type(oid: pg_sys::Oid) -> pg_sys::Oid {
+    // SAFETY: syscache lookups.
+    unsafe { pg_sys::getBaseType(oid) }
+}
+
 /// Column `attnum` of `relid`'s collation; Postgres raises if there
 /// is no such column.
 pub(crate) fn column_collation(
