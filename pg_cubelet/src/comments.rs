@@ -41,13 +41,11 @@ extension_sql!(
         'SELECT * FROM '
         'cubelet.index_drift(''items_embedding_cubelet_idx'')';
 
-        COMMENT ON FUNCTION cubelet.index_fit (regclass) IS
-            'How well a native index''s records fit their lists: '
-        'their count against the build''s, and their mean '
-        'squared distance to their centroid, which the '
-        'maintenance worker compares with its build''s. Example: '
-        'SELECT * FROM '
-        'cubelet.index_fit(''items_embedding_cubelet_idx'')';
+        COMMENT ON FUNCTION cubelet.index_overread (regclass) IS
+            'How much more a scan of a native index reads than '
+        'after a rebuild, tested on a small sample; a fresh '
+        'index reads about -0.1. Example: SELECT * FROM '
+        'cubelet.index_overread(''items_embedding_cubelet_idx'')';
 
         COMMENT ON FUNCTION cubelet.index_format (regclass) IS
             'The on-disk format version of a cubelet index and '
@@ -62,20 +60,20 @@ extension_sql!(
         'x'')';
 
         COMMENT ON FUNCTION cubelet.schedule_maintenance (regclass,
-            double precision, double precision) IS
+            double precision) IS
             'Registers a native index for automatic REINDEX by the '
-        'worker once its growth or misfit (cubelet.index_fit) '
-        'reaches growth_threshold or misfit_threshold (needs '
-        'cubelet.auto_maintain = on; a flat index only once it '
-        'has grown to twice its small_n_threshold). Example: '
-        'SELECT cubelet.schedule_maintenance(''items_embedding_'
-        'cubelet_idx'')';
+        'worker once its searches have read debt_threshold '
+        'rebuilds'' worth of records more than a fresh index''s '
+        '(needs cubelet.auto_maintain = on; a flat index only '
+        'once it has grown to twice its small_n_threshold). '
+        'Example: SELECT cubelet.schedule_maintenance('
+        '''items_embedding_cubelet_idx'')';
 
         COMMENT ON FUNCTION cubelet.maintenance_status () IS
             'One row per index scheduled for maintenance (with '
         'cubelet.schedule_maintenance, or by the worker for a '
         'flat index that outgrew its small_n_threshold), with '
-        'its drift, last growth and misfit, and last error. '
+        'its drift, search debt and overread, and last error. '
         'Example: SELECT * '
         'FROM cubelet.maintenance_status()';
 

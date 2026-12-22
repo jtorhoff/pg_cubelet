@@ -313,7 +313,7 @@ fn am_format_another_format_is_refused_until_reindex() {
             "#,
             r#"
                 SELECT *
-                FROM cubelet.index_fit($1::REGCLASS)
+                FROM cubelet.index_overread($1::REGCLASS)
             "#,
             r#"
                 SELECT *

@@ -13,7 +13,7 @@
 //! A flat index scores every row, and an insert cannot rebuild it
 //! (`engine::insert`). Once inserts have grown one to twice its
 //! `small_n_threshold`, a round schedules it at the default
-//! thresholds and the same round rebuilds it into lists, and it
+//! threshold and the same round rebuilds it into lists, and it
 //! stays scheduled.
 //!
 //! Only where the table's statistics say that the rebuild makes
@@ -21,8 +21,8 @@
 //! deleted or rolled back since, so a small table can reach it,
 //! and a rebuild that leaves the index flat changes nothing. For
 //! the same reason a round rebuilds a scheduled flat index, whose
-//! records have no centroid to fit, only from twice its threshold,
-//! and not against the statistics: the thresholds do not apply.
+//! scans are exact and run up no debt, only from twice its
+//! threshold, and not against the statistics.
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round
@@ -34,27 +34,11 @@
 //! indexes a failed or cut-short `REINDEX CONCURRENTLY` left
 //! ([`drop_dead_copies`]).
 //!
-//! ## Triggers
-//! A clustered index is due once [`index_fit`] (`engine::fit`)
-//! shows either (the runbook has the measurements):
-//! - **Growth**, records per row the build wrote, reaches
-//!   `growth_threshold` (2.5): the lists keep the build's count
-//!   and lengthen.
-//! - **Misfit**, the rise of the records' mean squared distance
-//!   to their centroid over the baseline, reaches
-//!   `misfit_threshold` (0.03): rows unlike the built ones, which
-//!   cost recall early. Rows like them leave it near 0.
-//!
-//! The baseline is the first read of the index's file (its
-//! `relfilenode`, which every rebuild changes); a read the file
-//! changed under is dropped. A baseline of 0, every record on its
-//! centroid, measures no misfit, as a rebuild leaves it 0 again.
-//! A round reads every list page only on a new file or once
-//! inserts moved a fiftieth of the built rows; between reads the
-//! last one of that file stands.
-//!
-//! [`index_drift`] is reported, not a trigger: an `UPDATE` counts
-//! as an insert, and a delete not at all.
+//! ## Trigger
+//! A clustered index is due once its searches have read as much in
+//! excess of a fresh index's as a rebuild costs ([`debt`]).
+//! [`index_drift`] is reported, not a trigger: writes alone cost
+//! nothing.
 //!
 //! ## Failure handling
 //! Each attempt runs in `cubelet._maintenance_attempt`, whose
@@ -72,6 +56,7 @@
 mod api;
 mod carry;
 mod concurrent;
+mod debt;
 mod inspect;
 mod leftovers;
 mod outgrown;
@@ -82,13 +67,14 @@ pub(crate) use self::{
     api::{maintenance_status, schedule_maintenance},
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{drop_dead_copies, rebuild_all},
+    debt::settle_debt,
     inspect::{
-        index_calibration, index_drift, index_fit, index_format,
+        index_calibration, index_drift, index_format, index_overread,
     },
     round::{due_round, run_round},
 };
 #[cfg(feature = "pg_test")]
-pub(crate) use self::table::schedule_by_worker;
+pub(crate) use self::{debt::TEST_SEARCHES, table::schedule_by_worker};
 
 use pgrx::{PgRelation, prelude::*};
 

@@ -79,6 +79,16 @@ pub(crate) fn index_table(index: pg_sys::Oid) -> pg_sys::Oid {
     unsafe { pg_sys::IndexGetRelation(index, false) }
 }
 
+/// [`index_table`], `None` if the index is gone.
+pub(crate) fn find_index_table(
+    index: pg_sys::Oid
+) -> Option<pg_sys::Oid> {
+    // SAFETY: a syscache lookup by OID.
+    let table = unsafe { pg_sys::IndexGetRelation(index, true) };
+
+    (table != pg_sys::InvalidOid).then_some(table)
+}
+
 /// Whether `reindex_index` is rebuilding `index` (REINDEX, VACUUM
 /// FULL, CLUSTER, TRUNCATE).
 pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
@@ -112,6 +122,56 @@ pub(crate) fn reports_create_index_concurrently() -> bool {
             && (*entry).st_progress_param[COMMAND as usize]
                 == i64::from(CIC)
     }
+}
+
+/// Counts a search of the open relation `index`
+/// (`pg_stat_all_indexes.idx_scan`): what `pgstat_count_index_scan`,
+/// a macro, does.
+///
+/// # Safety
+/// `index` is an open index.
+pub(crate) unsafe fn count_index_scan(index: pg_sys::Relation) {
+    // SAFETY: the caller's open index; `pgstat_info` is null or this
+    // backend's own pending counts.
+    unsafe {
+        if (*index).pgstat_info.is_null() {
+            if !(*index).pgstat_enabled {
+                return;
+            }
+            pg_sys::pgstat_assoc_relation(index);
+        }
+        (*(*index).pgstat_info).counts.numscans += 1;
+    }
+}
+
+/// Runs `body` as `owner` under the restrictions a build puts on
+/// what it calls (`index_build`): the worker is a superuser, and
+/// `body` may run a view's functions.
+pub(crate) fn as_table_owner<T>(
+    owner: pg_sys::Oid,
+    body: impl FnOnce() -> T,
+) -> T {
+    let (mut user, mut context) = (pg_sys::InvalidOid, 0);
+    // SAFETY: backend state, set back below; an error in `body` has
+    // the (sub)transaction's abort set it back.
+    let nest = unsafe {
+        pg_sys::GetUserIdAndSecContext(&mut user, &mut context);
+        pg_sys::SetUserIdAndSecContext(
+            owner,
+            context | pg_sys::SECURITY_RESTRICTED_OPERATION as i32,
+        );
+        let nest = pg_sys::NewGUCNestLevel();
+        pg_sys::RestrictSearchPath();
+        nest
+    };
+    let out = body();
+    // SAFETY: as above.
+    unsafe {
+        pg_sys::AtEOXact_GUC(false, nest);
+        pg_sys::SetUserIdAndSecContext(user, context);
+    }
+
+    out
 }
 
 /// This backend's command progress report (`pg_stat_progress_*`), to

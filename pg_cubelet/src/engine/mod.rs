@@ -28,8 +28,6 @@
 //! - [`heap`]: safe access to the indexed table's rows — fetches by
 //!   TID for the rescore, a flat index's sequential scan and the
 //!   build's scan.
-//! - [`fit`]: how well the records fit their lists, which the
-//!   maintenance worker compares against the build's.
 //! - [`chain`]: the walks along a list's page chain and the
 //!   centroid directory's, with their cancel and cycle guards.
 //! - [`pages`]: shared on-disk layout math for the centroid-directory
@@ -52,6 +50,8 @@
 //!   counter).
 //! - [`split`]: `amvacuumcleanup`'s list splits and the reuse of
 //!   the pages they retire.
+//! - [`shadow`]: how much more a scan reads than after a rebuild,
+//!   by a small sample clustered as a build would.
 //! - [`cost`]: `amcostestimate` math.
 //! - [`cpu_paths`]: the backend's popcount kernel, and the log line
 //!   for a SIMD path that failed its self-check.
@@ -74,7 +74,6 @@ pub(crate) mod cpu_paths;
 pub(crate) mod distance;
 pub(crate) mod features;
 pub(crate) mod filter;
-pub(crate) mod fit;
 pub(crate) mod heap;
 pub(crate) mod insert;
 pub(crate) mod kernel;
@@ -92,6 +91,7 @@ pub(crate) mod scan;
 pub(crate) mod scorer;
 pub(crate) mod sorter;
 pub(crate) mod source;
+pub(crate) mod shadow;
 pub(crate) mod split;
 pub(crate) mod stats;
 #[cfg(any(test, feature = "pg_test"))]

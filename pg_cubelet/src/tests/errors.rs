@@ -114,49 +114,15 @@ fn maintain_errors_carry_sqlstate_and_hint() {
     );
     assert_sql_hint(&error, "USING cubelet");
 
-    for (sql, argument, hint) in [
-        (
-            "SELECT cubelet.schedule_maintenance('err_maint_idx', \
-             growth_threshold => 1)",
-            "growth_threshold",
-            "2.5, 0.03)",
-        ),
-        (
-            "SELECT cubelet.schedule_maintenance('err_maint_idx', \
-             growth_threshold => 'NaN')",
-            "growth_threshold",
-            "2.5, 0.03)",
-        ),
-        (
-            "SELECT cubelet.schedule_maintenance('err_maint_idx', \
-             misfit_threshold => 0)",
-            "misfit_threshold",
-            "2.5, 0.03)",
-        ),
-        (
-            "SELECT cubelet.schedule_maintenance('err_maint_idx', \
-             misfit_threshold => 'NaN')",
-            "misfit_threshold",
-            "2.5, 0.03)",
-        ),
+    for sql in [
+        "SELECT cubelet.schedule_maintenance('err_maint_idx', 0)",
+        "SELECT cubelet.schedule_maintenance('err_maint_idx', -1)",
+        "SELECT cubelet.schedule_maintenance('err_maint_idx', 'NaN')",
     ] {
         let error = sql_error(sql);
-        assert_sql_error(&error, "22023", &[argument]);
-        assert_sql_hint(&error, hint);
+        assert_sql_error(&error, "22023", &["debt_threshold"]);
+        assert_sql_hint(&error, "err_maint_idx', 1)");
     }
-    // Either trigger can be off; both, and a NOTICE says so.
-    let ((), notices) = capture_notices(|| {
-        Spi::run(
-            "SELECT \
-             cubelet.schedule_maintenance('err_maint_idx'::REGCLASS, \
-             'infinity', 'infinity')",
-        )
-        .expect("both off")
-    });
-    assert!(
-        notices.iter().any(|n| n.contains("never rebuilds")),
-        "{notices:?}"
-    );
 }
 
 /// A `vector` datum whose dimension its length does not hold is

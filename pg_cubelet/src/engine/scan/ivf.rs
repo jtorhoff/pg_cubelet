@@ -181,6 +181,72 @@ fn rescore_candidates(
     (outcome, rows)
 }
 
+/// The live rows nearest `query`, best first, each with its list: the
+/// best `pool` candidates of the `probes` nearest lists, rescored
+/// (`engine::shadow`). No session setting applies, and
+/// `cubelet.last_scan_stats()` keeps the last scan's.
+pub(crate) fn nearest(
+    index: Index,
+    heap: Heap,
+    meta: &MetaPage,
+    directory: &Directory,
+    query: &[f32],
+    probes: usize,
+    pool: usize,
+) -> Vec<((u32, u16), usize)> {
+    let mut scorer = scorer(index, meta, query);
+    let mut counters = ScanCounters::default();
+    let mut found: Vec<(Candidate, usize)> = Vec::new();
+    for (entry, _) in directory
+        .ranked(meta.metric, query)
+        .into_iter()
+        .take(probes)
+    {
+        check_for_interrupts();
+        scorer.prepare(
+            entry as u32,
+            directory.centroid(entry),
+            directory.rotated(entry),
+        );
+        let mut buf = CandBuf::best(pool);
+        scan_list(
+            index,
+            directory.chain(entry),
+            meta,
+            &scorer.scoring(false),
+            None,
+            &mut buf,
+            &mut counters,
+        );
+        found.extend(
+            buf.into_candidates().into_iter().map(|c| (c, entry)),
+        );
+    }
+    found.sort_by(|a, b| nan_last(a.0.est, b.0.est));
+    found.truncate(pool);
+
+    let mut fetch = heap.fetch();
+    let mut scratch = vec![0f32; meta.dim as usize];
+    let mut rows: Vec<(f32, (u32, u16), usize)> = found
+        .into_iter()
+        .filter_map(|(c, list)| {
+            check_for_interrupts();
+            let key = fetch.exact_key(
+                tid_of(c.tid),
+                meta.heap_attnum,
+                meta.metric,
+                query,
+                &mut scratch,
+            )?;
+
+            Some((key, c.tid, list))
+        })
+        .collect();
+    rows.sort_by(|a, b| nan_last(a.0, b.0).then(a.1.cmp(&b.1)));
+
+    rows.into_iter().map(|(_, tid, list)| (tid, list)).collect()
+}
+
 /// What an iterative mode-H scan carries between `amgettuple` calls:
 /// the lists ranked once on the first call, the position of the next
 /// unprobed one, the probed lists' candidates not yet rescored, and

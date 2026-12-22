@@ -1001,6 +1001,29 @@ fn scan_stats() -> ScanStats {
     })
 }
 
+/// Runs up a debt on the schedule of `index` that a round finds
+/// due, whatever its threshold.
+fn owe_sql(index: &str) -> String {
+    format_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                ledger_file = pg_catalog.pg_relation_filenode(
+                    index_relid),
+                debt = 1E18,
+                tested_inserted = 0,
+                tested_records = 1
+            WHERE
+                index_relid = %L::REGCLASS
+        "#,
+        &[&index],
+    )
+}
+
+fn owe(index: &str) {
+    Spi::run(&owe_sql(index)).expect("run up a debt");
+}
+
 /// Builds a pg_cubelet index on `table` with `n_build` rows (flat
 /// below the default `small_n_threshold`), then `INSERT`s `n_extra`
 /// more (exercising `insert_row`'s counter bump). Returns every

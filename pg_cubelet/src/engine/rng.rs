@@ -45,6 +45,9 @@ pub(crate) mod domain {
     /// split list's chain id too: not on-disk format. ASCII
     /// "SPLIT___".
     pub(crate) const SPLIT: u64 = 0x5350_4C49_545F_5F5F;
+    /// The shadow test's sample (`shadow.rs`): not on-disk format.
+    /// ASCII "SHADOW__".
+    pub(crate) const SHADOW: u64 = 0x5348_4144_4F57_5F5F;
 }
 
 /// A SplitMix64 generator, seeded once and then advanced via

@@ -899,7 +899,7 @@ fn a_concurrent_reindex_carries_the_schedule() {
                     FROM cubelet.index_maintenance
                     WHERE
                         index_relid = %L::REGCLASS
-                        AND growth_threshold = 3
+                        AND debt_threshold = 3
                 "#,
                 &[&index],
             ),
@@ -949,12 +949,12 @@ fn a_concurrent_reindex_carries_the_schedule() {
         followed(&notices),
         "the REINDEX says the schedule did not follow: {notices:?}"
     );
-    // Its HINT schedules the rebuilt index, both values quoted.
+    // Its HINT schedules the rebuilt index at the same threshold.
     assert!(
         notices.iter().any(|n| n.contains(
             "Schedule the rebuilt index again: SELECT \
              cubelet.schedule_maintenance('public.cic_sched_cos', \
-             '3', '0.03')"
+             '3')"
         )),
         "{notices:?}"
     );
@@ -1353,10 +1353,9 @@ fn a_listless_flat_index_counts_its_inserts() {
 }
 
 /// A scratch database with `ric_idx`, a cubelet index on a
-/// 1,000-row table `ric` that 200 more rows grew past its
-/// schedule's growth threshold of 1.1, and the worker's maintenance
-/// on; returns the
-/// conninfo and the index oid. The table's owner, `<db>_owner`, is
+/// 1,000-row table `ric` that took 200 more rows and is due by its
+/// debt, and the worker's maintenance on; returns the conninfo and
+/// the index oid. The table's owner, `<db>_owner`, is
 /// no superuser: the worker rebuilds as that role.
 fn drifted_schedule(db: &str) -> (String, i64) {
     let conninfo = concurrent_db(db);
@@ -1375,8 +1374,9 @@ fn drifted_schedule(db: &str) -> (String, i64) {
     dblink_exec(
         &conninfo,
         "DO $d$ BEGIN PERFORM \
-         cubelet.schedule_maintenance('ric_idx', 1.1); END $d$",
+         cubelet.schedule_maintenance('ric_idx'); END $d$",
     );
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
     dblink_exec(
         &conninfo,
         &format_sql(
@@ -1489,6 +1489,7 @@ fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
             &insert_batch_sql("ric", 1_000, batch),
         );
     }
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the second round ended");
     assert_ne!(oid(), after, "rebuilt again");
@@ -1996,13 +1997,53 @@ fn sigterm_ends_a_plain_reindex() {
     drop_scratch(db);
 }
 
-/// [`drifted_schedule`] with nothing due: its threshold is 1.
+/// A check that would wait for the table's lock (an open `ALTER
+/// TABLE`) passes the index over: no failure, no ledger, and the
+/// next round checks it.
+#[pg_test]
+fn a_round_passes_over_a_locked_table() {
+    let db = "cubelet_worker_locked";
+    let (conninfo, _) = drifted_schedule(db);
+    dblink_exec(
+        &conninfo,
+        "UPDATE cubelet.index_maintenance SET ledger_file = NULL, \
+         debt = 0, tested_inserted = NULL, tested_records = NULL",
+    );
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS EXCLUSIVE MODE"],
+    );
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
+    release();
+    assert!(ended, "the round waited for the table");
+    worker.wait_for_shutdown().expect("the round ended");
+    let checked = |ledger: &str| {
+        dblink_i64(
+            &conninfo,
+            &format_sql(
+                "SELECT count(*) FROM cubelet.index_maintenance \
+                 WHERE attempts = 0 AND last_checked_at IS NOT NULL \
+                 AND (ledger_file IS NOT NULL) = %L::BOOLEAN",
+                &[&ledger],
+            ),
+        )
+    };
+    assert_eq!(checked("false"), 1, "passed over");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(checked("true"), 1, "then checked");
+    drop_scratch(db);
+}
+
+/// [`drifted_schedule`] with nothing due, whatever its debt.
 fn idle_schedule(db: &str) -> String {
     let (conninfo, _) = drifted_schedule(db);
     dblink_exec(
         &conninfo,
         "DO $d$ BEGIN PERFORM \
-         cubelet.schedule_maintenance('ric_idx', 'infinity', \
+         cubelet.schedule_maintenance('ric_idx', \
          'infinity'); END $d$",
     );
 
@@ -2092,7 +2133,7 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     dblink_exec(
         &conninfo,
         "DO $d$ BEGIN PERFORM \
-         cubelet.schedule_maintenance('ric_idx_ccold', 'infinity', \
+         cubelet.schedule_maintenance('ric_idx_ccold', \
          'infinity'); END $d$",
     );
     dblink_exec(
@@ -2235,7 +2276,7 @@ fn a_round_drops_the_clipped_dead_copy_of_a_long_name() {
         &conninfo,
         &format_sql(
             "CREATE INDEX %I ON ric USING cubelet %s; DO $d$ BEGIN \
-             PERFORM cubelet.schedule_maintenance(%L, 'infinity', \
+             PERFORM cubelet.schedule_maintenance(%L, \
              'infinity'); END $d$",
             &[&long, &RIC_IDX, &long],
         ),
@@ -2810,14 +2851,15 @@ fn a_failed_rebuild_leaves_the_rest_of_the_round() {
         &format_sql(
             r#"
                 DO $d$ BEGIN PERFORM
-                    cubelet.schedule_maintenance('ric_b_idx',
-                    1.1); END $d$;
+                    cubelet.schedule_maintenance('ric_b_idx');
+                    END $d$;
 
                 ALTER TABLE ric_b OWNER TO %I
             "#,
             &[&blocked],
         ),
     );
+    dblink_exec(&conninfo, &owe_sql("ric_b_idx"));
     // The REINDEX of ric_b waits for this lock, and times out.
     dblink_exec(
         &conninfo,
@@ -2998,7 +3040,7 @@ fn gate_schedules(
                 FROM cubelet.index_maintenance
                 WHERE
                     index_relid = 'gate_idx'::REGCLASS
-                    AND growth_threshold = %L
+                    AND debt_threshold = %L
             "#,
             &[&threshold],
         ),

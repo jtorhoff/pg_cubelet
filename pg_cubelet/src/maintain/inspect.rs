@@ -1,13 +1,16 @@
-//! Reading an index's state: drift, fit, on-disk format and
+//! Reading an index's state: drift, overread, on-disk format and
 //! calibration.
 
 #![forbid(unsafe_code)]
 
 use pgrx::{PgRelation, prelude::*};
 
-use super::{compute_drift, open_native, require_native_index};
+use super::{
+    api::require_table_owner, compute_drift, debt, open_native,
+    require_native_index,
+};
 use crate::{
-    engine::{fit, metapage},
+    engine::{heap::OpenTable, metapage},
     errors, pg,
     spi::format_sql,
 };
@@ -66,33 +69,47 @@ pub(crate) fn index_drift(
     )
 }
 
-/// Implements `cubelet.index_fit` (needs `SELECT`, see
-/// [`require_readable`]): `(records, built_records, growth,
-/// mean_residual, overflowed)` from every list page
-/// (`engine::fit`), all `NULL` for a flat index.
+/// Implements `cubelet.index_overread`: `(records, queries,
+/// queries_source, codes, shadow_codes, overread)` of a shadow test
+/// (`engine::shadow`), `NULL`s where it cannot tell. For the table's
+/// owner, as whom it reads the rows and `calibration_queries`.
 #[allow(clippy::type_complexity)]
-pub(crate) fn index_fit(
+pub(crate) fn index_overread(
     idx: PgRelation
 ) -> (
     Option<i64>,
-    Option<i64>,
+    Option<i32>,
+    Option<String>,
     Option<f64>,
     Option<f64>,
-    Option<i64>,
+    Option<f64>,
 ) {
-    let (open, meta) =
-        require_native_index(&idx, "cubelet.index_fit");
-    require_readable(&idx, "cubelet.index_fit");
-    let Some(fit) = fit::measure(open.index(), &meta) else {
-        return (None, None, None, None, None);
+    const FUNC: &str = "cubelet.index_overread";
+    let (open, meta) = require_native_index(&idx, FUNC);
+    require_table_owner(&idx, FUNC);
+    // The argument's lock on the index is held already: no order of
+    // the two is left to keep.
+    let Some(table) = OpenTable::of_index(idx.oid()) else {
+        return (None, None, None, None, None, None);
+    };
+    let (reading, real_queries) =
+        debt::test(&table, open.index(), &meta);
+    let Some(reading) = reading else {
+        return (None, None, None, None, None, None);
+    };
+    let source = if real_queries {
+        "table"
+    } else {
+        "rows"
     };
 
     (
-        Some(fit.records as i64),
-        Some(i64::from(meta.total_vectors)),
-        fit.growth(meta.total_vectors),
-        Some(fit.mean_residual),
-        Some(fit.overflowed as i64),
+        Some(reading.records as i64),
+        Some(reading.queries as i32),
+        Some(source.to_string()),
+        Some(reading.codes),
+        Some(reading.shadow_codes),
+        Some(reading.overread),
     )
 }
 

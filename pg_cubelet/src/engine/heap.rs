@@ -34,6 +34,82 @@ pub(crate) struct Heap<'scan> {
     _scan: PhantomData<&'scan pg_sys::RelationData>,
 }
 
+const ACCESS_SHARE: pg_sys::LOCKMODE =
+    pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+
+/// The table of a `cubelet` index, opened under `AccessShareLock` to
+/// be read by the active snapshot; closed, the lock released, on
+/// drop.
+pub(crate) struct OpenTable {
+    rel: pg_sys::Relation,
+    index: pg_sys::Oid,
+}
+
+impl OpenTable {
+    /// Opens the table of index `index`: before the index, as every
+    /// DDL locks them. `None` if either is gone.
+    pub(crate) fn of_index(index: pg_sys::Oid) -> Option<Self> {
+        let table = crate::pg::find_index_table(index)?;
+
+        Self::open(table, index, ACCESS_SHARE)
+    }
+
+    /// [`Self::of_index`], and `None` too while another's lock on
+    /// the table would make it wait.
+    pub(crate) fn of_index_if_free(
+        index: pg_sys::Oid
+    ) -> Option<Self> {
+        let table = crate::pg::find_index_table(index)?;
+        if !crate::pg::try_lock_relation(table, ACCESS_SHARE) {
+            return None;
+        }
+
+        // The lock is taken: `drop` releases it.
+        Self::open(table, index, pg_sys::NoLock as pg_sys::LOCKMODE)
+    }
+
+    fn open(
+        table: pg_sys::Oid,
+        index: pg_sys::Oid,
+        lock: pg_sys::LOCKMODE,
+    ) -> Option<Self> {
+        // SAFETY: `try_table_open` takes any OID.
+        let rel = unsafe { pg_sys::try_table_open(table, lock) };
+
+        (!rel.is_null()).then_some(OpenTable { rel, index })
+    }
+
+    pub(crate) fn owner(&self) -> pg_sys::Oid {
+        // SAFETY: an open relation's `rd_rel`.
+        unsafe { (*(*self.rel).rd_rel).relowner }
+    }
+
+    pub(crate) fn heap(&self) -> Heap<'_> {
+        // SAFETY: the index's table, open and locked while `self` is
+        // borrowed; the active snapshot is the statement's, which
+        // outlives the borrow.
+        unsafe {
+            Heap::from_raw(
+                self.rel,
+                self.index,
+                pg_sys::GetActiveSnapshot(),
+            )
+        }
+    }
+}
+
+impl Drop for OpenTable {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The abort closes it.
+            return;
+        }
+
+        // SAFETY: opened by `of_index`.
+        unsafe { pg_sys::table_close(self.rel, ACCESS_SHARE) }
+    }
+}
+
 impl<'scan> Heap<'scan> {
     /// # Safety
     /// `rel` is the open, locked table `cubelet` index `index` is
@@ -305,6 +381,26 @@ impl Fetch<'_> {
         Some(key)
     }
 
+    /// The vector (`attnum`) of the row at `tid`, its version visible
+    /// to the snapshot: `None` as [`exact_key`](Self::exact_key).
+    pub(crate) fn visible(
+        &mut self,
+        tid: pg_sys::ItemPointerData,
+        attnum: i16,
+        dim: usize,
+    ) -> Option<Vec<f32>> {
+        let mut found = self.heap.checked(tid);
+        let snapshot = self.heap.snapshot;
+        if !self.version(&mut found, snapshot, &mut false) {
+            return None;
+        }
+
+        match self.split_vector(found, attnum, dim) {
+            SplitRead::Vector(vector) => Some(vector),
+            SplitRead::Gone => None,
+        }
+    }
+
     /// The vector (`attnum`) a split (`engine::split`) encodes anew
     /// for the record of `tid`: of the version live now, else (an
     /// insert in progress, a row deleted since a snapshot still open)
@@ -358,18 +454,18 @@ impl Fetch<'_> {
     }
 
     /// Puts the next version of the HOT chain at `tid`, a
-    /// [`Heap::checked`] one, that `snapshot`, a static one, sees in
-    /// the slot, `tid` its place.
+    /// [`Heap::checked`] one, that `snapshot` sees in the slot, `tid`
+    /// its place.
     /// `again` is false for the first and Postgres's to keep between
-    /// calls. (An MVCC snapshot would start over each time.)
+    /// calls. (An MVCC snapshot starts over each time: call once.)
     fn version(
         &mut self,
         tid: &mut pg_sys::ItemPointerData,
         snapshot: pg_sys::Snapshot,
         again: &mut bool,
     ) -> bool {
-        // SAFETY: a live fetch and slot (`Heap::fetch`), a static
-        // snapshot and a TID of a valid block (above).
+        // SAFETY: a live fetch and slot (`Heap::fetch`), the heap's
+        // or a static snapshot and a TID of a valid block (above).
         unsafe {
             pg_sys::table_index_fetch_tuple(
                 self.fetch,

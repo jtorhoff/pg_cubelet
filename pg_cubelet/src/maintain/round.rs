@@ -10,7 +10,7 @@ use super::{
     leftovers::rekey_swapped_out,
     outgrown::{flat_due, schedule_outgrown},
     table::{
-        Attempt, Measured, Outcome, attempt, candidates, purge_gone,
+        Attempt, Outcome, attempt, candidates, purge_gone,
         record_failure, record_success,
     },
 };
@@ -40,18 +40,9 @@ pub(crate) fn run_round() -> u32 {
             Attempt::Failed(message) => {
                 record_failure(index_relid, &message)
             }
-            Attempt::Checked {
-                outcome,
-                drift,
-                measured,
-            } => {
+            Attempt::Checked { outcome, drift } => {
                 let rebuilt = outcome == Outcome::Rebuilt;
-                record_success(
-                    index_relid,
-                    rebuilt,
-                    drift,
-                    &measured,
-                );
+                record_success(index_relid, rebuilt, drift);
                 reindexed += u32::from(rebuilt);
             }
         }
@@ -60,7 +51,7 @@ pub(crate) fn run_round() -> u32 {
     reindexed
 }
 
-/// An index that reached a threshold, for a `REINDEX CONCURRENTLY`
+/// An index that is due, for a `REINDEX CONCURRENTLY`
 /// after the round commits (`super::concurrent`).
 pub(crate) struct Due {
     index_relid: pg_sys::Oid,
@@ -178,8 +169,7 @@ pub(crate) fn due_round() -> Vec<Due> {
             Attempt::Checked {
                 outcome: Outcome::NotDue,
                 drift,
-                measured,
-            } => record_success(index_relid, false, drift, &measured),
+            } => record_success(index_relid, false, drift),
             Attempt::Checked { .. } => match due(index_relid) {
                 Some(d) => due_now.push(d),
                 None => purge_gone(index_relid),
@@ -263,7 +253,7 @@ pub(super) fn settle(
     };
 
     match failure {
-        None => record_success(keyed, true, 0.0, &Measured::Nothing),
+        None => record_success(keyed, true, 0.0),
         Some(message) => record_failure(keyed, message),
     }
 }

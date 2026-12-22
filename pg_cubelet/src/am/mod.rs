@@ -593,6 +593,10 @@ unsafe extern "C-unwind" fn amgettuple(
         let st = &mut *(*scan)
             .opaque
             .cast::<crate::engine::scan::ScanState>();
+        // Once a (re)scan, as Postgres's own access methods count.
+        if st.starts() {
+            crate::pg::count_index_scan((*scan).indexRelation);
+        }
         let view = crate::engine::scan::Scan::from_raw(scan);
         let Some(tid) = crate::engine::scan::amgettuple(&view, st)
         else {

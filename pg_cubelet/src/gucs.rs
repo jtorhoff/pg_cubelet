@@ -214,13 +214,13 @@ pub(crate) fn init() {
     GucRegistry::define_bool_guc(
         c"cubelet.auto_maintain",
         c"Whether the pg_cubelet background worker automatically \
-          REINDEXes a pg_cubelet index once one of \
-          cubelet.schedule_maintenance's thresholds is reached, \
+          REINDEXes a pg_cubelet index once its search debt \
+          reaches cubelet.schedule_maintenance's threshold, \
           and schedules (and so rebuilds) a flat index that inserts \
           grew to twice its small_n_threshold, once its table's \
           statistics show small_n_threshold vectors. Off, \
-          index_fit, index_drift and maintenance_status still \
-          report.",
+          index_overread, index_drift and maintenance_status \
+          still report.",
         c"",
         &AUTO_MAINTAIN,
         GucContext::Userset,

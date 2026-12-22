@@ -202,8 +202,8 @@ pub(super) fn schedule_outgrown() {
 /// (`_maintenance_attempt`'s `p_flat_due`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FlatVerdict {
-    /// It holds lists: the thresholds decide.
-    Thresholds,
+    /// It holds lists: its search debt decides.
+    Lists,
     /// A flat index to rebuild
     /// ([`super::FlatGrowth::rebuilds`]).
     Rebuild,
@@ -215,10 +215,10 @@ pub(super) enum FlatVerdict {
 }
 
 impl FlatVerdict {
-    /// As `p_flat_due` takes it: `NULL` for the thresholds.
+    /// As `p_flat_due` takes it: `NULL` for one with lists.
     pub(super) fn flat_due(self) -> Option<bool> {
         match self {
-            FlatVerdict::Thresholds => None,
+            FlatVerdict::Lists => None,
             FlatVerdict::Rebuild => Some(true),
             FlatVerdict::Leave => Some(false),
         }
@@ -232,7 +232,7 @@ pub(super) fn flat_due(
     index_relid: pg_sys::Oid
 ) -> Result<FlatVerdict, String> {
     match asked(index_relid, flat_growth) {
-        Ok(Some(None)) => Ok(FlatVerdict::Thresholds),
+        Ok(Some(None)) => Ok(FlatVerdict::Lists),
         Ok(Some(Some(growth))) if growth.rebuilds() => {
             Ok(FlatVerdict::Rebuild)
         }
