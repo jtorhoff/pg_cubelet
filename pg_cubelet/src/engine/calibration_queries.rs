@@ -205,7 +205,7 @@ fn describe(
 /// column of the indexed type `ty` (`vector` or `halfvec`) and
 /// dimension (a bare one has no dimension to match, so it is only
 /// ever named). A domain over the type counts only where no column
-/// is of the type itself.
+/// of the type itself has the dimension.
 pub(crate) fn choose_column<'a>(
     table: &str,
     columns: &'a [Column],
