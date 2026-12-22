@@ -22,8 +22,8 @@
 //! halves. A sealed tail with the metapage's generation moved, or a
 //! tail of another chain id, means this backend's directory is older
 //! than the split: it is read again and the row placed anew. A seal
-//! with the generation unmoved is what a crash left: the row is
-//! appended.
+//! with the generation unmoved is what a split that stopped left: the
+//! row is appended.
 //!
 //! ## Concurrency
 //! The chain walk locks one page at a time, exclusively, and re-reads
@@ -182,6 +182,10 @@ pub(crate) fn insert_row(
                 warn_flat_growth(idx, &meta, inserted, outgrown);
             }
         }
+        #[cfg(feature = "pg_test")]
+        if let Some(split) = TEST_BEFORE_APPEND.take() {
+            split();
+        }
         let Err(Retired) = append_to_chain(
             idx,
             directory.chain(entry),
@@ -204,6 +208,15 @@ pub(crate) fn insert_row(
         meta = now;
         directory = scan::cached_directory(idx, &meta);
     }
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: runs once, after an insert chose its list and
+    /// before it appends to it.
+    pub(crate) static TEST_BEFORE_APPEND:
+        std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Refuses `vector` if a component is not finite: no build can

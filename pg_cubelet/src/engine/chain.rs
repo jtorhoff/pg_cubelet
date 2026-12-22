@@ -53,7 +53,8 @@ impl fmt::Display for Chain {
 }
 
 /// The walks of one index. The hop ceiling is its block count when
-/// the walker is made: a walker kept across a long sweep keeps it.
+/// the walker is made; a walk past it reads the count again
+/// ([`Hops::step`]).
 pub(crate) struct Walker<'rel> {
     index: Index<'rel>,
     max_hops: u64,
@@ -299,10 +300,14 @@ pub(crate) struct Hops<'rel> {
 
 impl Hops<'_> {
     /// Before reading the next page: raises on a cancel, or once the
-    /// walk has taken more hops than [`metapage::max_chain_hops`].
+    /// walk has taken more hops than [`metapage::max_chain_hops`],
+    /// read again first: inserts may have grown the chain since.
     pub(crate) fn step(&mut self) {
         pgrx::check_for_interrupts();
         self.taken += 1;
+        if self.taken > self.max {
+            self.max = metapage::max_chain_hops(self.index);
+        }
         if self.taken > self.max {
             corrupt!(
                 self.index,

@@ -29,15 +29,14 @@
 //!    so the rows past the last one read are the new ones. Copy them
 //!    in rounds, each of the rows there when it starts, until `l`'s
 //!    tail, locked exclusively, holds none. A list that inserts keep
-//!    ahead of ([`MAX_ROUNDS`], or a round of more than a page longer
-//!    than the one before) stays whole.
+//!    ahead of ([`MAX_ROUNDS`], or a round longer than both the one
+//!    before and a page) stays whole.
 //! 4. Publish under that lock: set the `SEALED` flag on the tail,
 //!    then, in one WAL record, entry `l` becomes `(c1, A)`, a new
 //!    last entry `(c2, B)`, and the metapage counts the list, moves
 //!    its generation and stamps the retirement. An insert that waited
 //!    for the lock finds the seal and the generation moved, and reads
-//!    the directory again (`engine::insert`), so no row waits in a
-//!    neighbour's list.
+//!    the directory again (`engine::insert`).
 //!
 //! Before 4 a scan reads `l`'s old chain, after it `A` and `B`: each
 //! row is in one list of any directory. A scan keeps the directory
@@ -948,7 +947,7 @@ impl Cursor {
 /// stopped, never on a page read whole that has a next one: VACUUM
 /// may have emptied the last ones. `most` is what the chain held:
 /// inserts append meanwhile, and a walk to its end might chase them
-/// past the hop ceiling.
+/// for as long as they come.
 fn walk_records(
     index: Index,
     chain: ChainRef,
@@ -1214,11 +1213,11 @@ fn dir_blocks(
 /// `written[0]`, a new last entry the other half, and the metapage
 /// counts them, in one WAL record; the old list's seal is a record of
 /// its own before it. Returns the new entry, or `None`, with nothing
-/// written, if the old list holds rows past `whole`. The locks: the
-/// old list's tail, held throughout, then a fresh directory page (if
-/// the last is full) that nothing names, then the metapage, then the
-/// directory pages in chain order; a scan takes the metapage and a
-/// directory page one at a time.
+/// written, if `whole` gives no tail (rows are still unread). The
+/// locks: the old list's tail, held throughout, then a fresh
+/// directory page (if the last is full) that nothing names, then the
+/// metapage, then the directory pages in chain order; a scan takes
+/// the metapage and a directory page one at a time.
 fn publish(
     index: Index,
     meta: &MetaPage,

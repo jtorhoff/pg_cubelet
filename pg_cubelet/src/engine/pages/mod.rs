@@ -39,10 +39,11 @@
 //! reuses their pages, so a reader holding an older directory checks
 //! it to tell its list's page from a reused one; [`NO_CHAIN`], 0, is
 //! no chain's. `flags` ([`PageFlags`]) holds `SEALED` (a split
-//! retired the chain: inserts read the directory again) and `FREE` (a
-//! reusable page, in the free space map). A head's `tried` is the
-//! rows of the list when a split of it last came to nothing; a
-//! rewrite in place keeps both ([`ListBody::finish_rewrite`]).
+//! retired the chain, or was about to: inserts look at the metapage's
+//! generation) and `FREE` (a reusable page, in the free space map). A
+//! head's `tried` is the rows of the list when a split of it last
+//! came to nothing; a rewrite in place keeps both
+//! ([`ListBody::finish_rewrite`]).
 //!
 //! The filter value sits beside the code, not in a sidecar, so mode H
 //! can skip records before scoring and mode L can collect TIDs

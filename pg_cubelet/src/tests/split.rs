@@ -647,6 +647,41 @@ fn a_retired_chain_takes_no_insert() {
     assert_eq!(split_rows(oid), vectors.len());
 }
 
+/// A split published after an insert chose its list and before it
+/// appends: the insert reads the directory again and the row goes to
+/// a list of the new one, once.
+#[pg_test]
+fn an_insert_a_split_overtakes_is_placed_anew() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(139, 4_000, 8, 40, 2.0);
+    let case = SplitCase::new("split_overtakes");
+    let oid = case.build(&vectors);
+    let lists = index_meta(&case.index()).n_lists as usize;
+    let largest = split_largest(oid);
+    let mut center = Vec::new();
+    split_with(oid, |index, meta| {
+        center = crate::engine::scan::cached_directory(index, meta)
+            .centroid(largest)
+            .to_vec()
+    });
+    let splits = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = splits.clone();
+    crate::engine::insert::TEST_BEFORE_APPEND.set(Some(Box::new(
+        move || {
+            let done = crate::am::test_vacuum_cleanup(oid, false);
+            assert!(done.failed.is_empty(), "{done:?}");
+            seen.set(done.splits);
+        },
+    )));
+
+    let took = split_insert_one(&case, oid, 10_000, &center);
+
+    assert!(splits.get() > 0);
+    assert!(took == largest || took >= lists, "list {took}");
+    assert_eq!(took, split_home(oid, &center));
+    assert_eq!(split_rows(oid), vectors.len() + 1);
+}
+
 /// Inserts `n` rows from id `from` on, each at the centroid of list
 /// `entry`, so they go to it. Returns the centroid.
 fn split_insert_into(
@@ -758,10 +793,91 @@ fn rows_inserted_during_a_split_go_to_its_halves() {
     let center = center.borrow();
     let near = split_nearest(case.table, "<->", &center, 10, false);
     assert!(near.iter().all(|id| *id >= 10_000), "{near:?}");
+    split_path(false);
+    let plan = explain_lines(&format_sql(
+        r#"
+            SELECT id
+            FROM split_catch_up
+            ORDER BY embedding <-> %L::VECTOR
+            LIMIT 10
+        "#,
+        &[&vector_literal(&center)],
+    ));
+    Spi::run("SET enable_seqscan = on").expect("restore seqscan");
+    let scan = format!("Index Scan using {}", case.index());
+    assert!(plan.iter().any(|l| l.contains(&scan)), "{plan:?}");
 }
 
-/// A list that grows by more than the free hops of its walk while it
-/// is copied, in an index of that one list: no corrupt chain.
+/// A round longer than the one before, but within a page: the split
+/// is not behind, and goes on.
+#[pg_test]
+fn a_few_more_rows_than_the_last_round_do_not_stop_a_split() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(149, 4_000, 8, 40, 2.0);
+    let case = SplitCase::new("split_trickle");
+    let oid = case.build(&vectors);
+    let largest = split_largest(oid);
+    let came = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = came.clone();
+    crate::engine::split::TEST_ROUND.set(Some(Box::new(
+        move |entry, round| {
+            let n = match (seen.get(), round) {
+                (0, 0) => 1,
+                (1, 1) => 5,
+                _ => return,
+            };
+            if entry == largest {
+                let id = 10_000 + seen.get();
+                split_insert_into("split_trickle", oid, entry, id, n);
+                seen.set(seen.get() + n);
+            }
+        },
+    )));
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    crate::engine::split::TEST_ROUND.set(None);
+    assert_eq!(came.get(), 6);
+    assert!(done.splits > 0 && done.failed.is_empty(), "{done:?}");
+    assert_eq!(done.unsplit.busy, 0, "{done:?}");
+    assert_eq!(split_rows(oid), vectors.len() + 6);
+}
+
+/// A chain that grows past the index's size at the start of its walk
+/// is no corrupt one: the walk reads the size again.
+#[pg_test]
+fn a_walk_goes_on_past_the_size_the_index_had() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(151, 400, 8, 10, 2.0);
+    let case = SplitCase {
+        built: 200,
+        options: "n_lists = 1, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new("split_walk")
+    };
+    let oid = case.build(&vectors);
+    split_with(oid, |index, meta| {
+        let chain =
+            crate::engine::scan::cached_directory(index, meta)
+                .chain(0);
+        let walker = crate::engine::chain::Walker::new(index);
+        let geometry = walker.geometry(meta);
+        let blocks = index.n_blocks() as usize;
+        split_insert_into("split_walk", oid, 0, 10_000, 1_500);
+
+        let (mut pages, mut rows) = (0, 0);
+        walker.chain_pages(chain, &geometry, |_, page| {
+            pages += 1;
+            rows += page.n;
+        });
+
+        assert!(pages > blocks + 1, "{pages} pages, {blocks} blocks");
+        assert_eq!(rows, vectors.len() + 1_500);
+    });
+}
+
+/// A list that grows, while it is copied, to more pages than the
+/// index had: no corrupt chain. The round stops at the rows there
+/// when it started, and a second one copies the others.
 #[pg_test]
 fn a_list_may_outgrow_the_index_while_it_is_split() {
     install_am_opclasses();
@@ -784,8 +900,16 @@ fn a_list_may_outgrow_the_index_while_it_is_split() {
         },
     )));
 
+    let last = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = last.clone();
+    crate::engine::split::TEST_ROUND.set(Some(Box::new(
+        move |_, round| seen.set(seen.get().max(round)),
+    )));
+
     let done = crate::am::test_vacuum_cleanup(oid, false);
 
+    crate::engine::split::TEST_ROUND.set(None);
+    assert_eq!(last.get(), 1, "rounds past the first");
     assert!(done.splits > 0 && done.failed.is_empty(), "{done:?}");
     assert_eq!(done.unsplit.busy, 0, "{done:?}");
     assert_eq!(split_rows(oid), vectors.len() + 1_500);

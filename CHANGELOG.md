@@ -23,6 +23,9 @@ pg_pinecone's history.
     `autovacuum_work_mem`).
   - The metapage (tag 5) and list pages (layout 4) changed: an index a development build wrote needs a
     REINDEX.
+- **No false "corrupt chain" while inserts grow a list.** A scan, an insert or a VACUUM that walked a list
+  while inserts added more pages than the index had to spare raised XX002 with a REINDEX hint. The walk now
+  reads the index's size again before it raises; a cyclic chain still does.
 - **A build draws its samples without bias, and faster.** The k-means sample and its shuffle (which sets
   the first centroids and the batches), calibration's query rows and the count's blocks took a random
   index by a multiply-shift, which favours some indices by about `bound / 2^32`; a draw that would favour
