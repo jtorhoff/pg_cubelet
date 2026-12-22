@@ -739,8 +739,8 @@ fn validate_untrusted_fields(
 }
 
 /// What is wrong with `meta`'s table columns, if anything: Postgres
-/// reads a row's column by them unchecked, and another column's
-/// datum would be taken for a vector.
+/// reads a row's column by them unchecked, and a datum of another
+/// column or type would be taken for a vector or a text.
 fn column_problem(
     index: Index,
     meta: &MetaPage,
@@ -752,19 +752,26 @@ fn column_problem(
             meta.heap_attnum
         ));
     }
-    let have = meta.filter_heap_attnum;
-
-    match index.filter_attnum() {
-        _ if !meta.has_filter() => None,
-        Some(want) if want == have => None,
-        Some(want) => Some(format!(
-            "filter column {have}, the index's is {want}"
-        )),
-        None => Some(
+    let Some((want, ty)) = index.filter_column() else {
+        return meta.has_filter().then(|| {
             "a filter column on an index with no column for it"
-                .to_string(),
-        ),
+                .to_string()
+        });
+    };
+    if meta.filter_heap_attnum != want {
+        return Some(format!(
+            "filter column {}, the index's is {want}",
+            meta.filter_heap_attnum
+        ));
     }
+
+    (FilterKind::from_type(ty) != Some(meta.filter_kind)).then(|| {
+        format!(
+            "filter kind {:?} for a column of type {}",
+            meta.filter_kind,
+            crate::pg::type_name(ty).unwrap_or_default()
+        )
+    })
 }
 
 /// What is wrong with `meta`'s bounded fields, if anything.

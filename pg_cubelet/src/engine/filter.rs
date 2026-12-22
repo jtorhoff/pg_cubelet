@@ -58,6 +58,20 @@ impl FilterKind {
         }
     }
 
+    /// The kind of a column or constant of type `oid`; `None` for a
+    /// type with no filter opclass.
+    pub(crate) fn from_type(oid: pg_sys::Oid) -> Option<Self> {
+        match oid {
+            pg_sys::INT2OID => Some(FilterKind::Int2),
+            pg_sys::INT4OID => Some(FilterKind::Int4),
+            pg_sys::INT8OID => Some(FilterKind::Int8),
+            pg_sys::TEXTOID | pg_sys::VARCHAROID => {
+                Some(FilterKind::Text)
+            }
+            _ => None,
+        }
+    }
+
     /// Converts one non-NULL datum OF THIS KIND'S OWN TYPE to the
     /// stored `i64` filter value — used at build time (`build/`'s
     /// collect callback) and by the flat scan path's live-heap filter

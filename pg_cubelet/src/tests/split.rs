@@ -1200,8 +1200,10 @@ fn a_failed_repair_is_left_to_the_next_vacuum() {
 
     crate::engine::split::TEST_FAIL_SPLIT.set(None);
     // Not marked, so neither WARNING says it waits.
-    let warned = split_warning(&said);
-    assert!(!warned.detail.contains("grown"), "{warned:?}");
+    for part in ["the split of list", "cleaning up after list"] {
+        let warned = split_said(&said, part);
+        assert!(!warned.detail.contains("grown"), "{warned:?}");
+    }
     crate::engine::split::TEST_FAIL_REPAIR.set(false);
     assert_eq!(
         split_steps(&done),
@@ -1510,9 +1512,12 @@ fn an_error_marking_a_half_leaves_the_others_to_split() {
     let oid = case.build(&vectors);
     crate::engine::split::TEST_FAIL_MARK.set(true);
 
-    let done = crate::am::test_vacuum_cleanup(oid, false);
+    let (done, said) = capture_reports(|| {
+        crate::am::test_vacuum_cleanup(oid, false)
+    });
 
     crate::engine::split::TEST_FAIL_MARK.set(false);
+    split_said(&said, "to wait stopped");
     let alike = split_largest(oid);
     assert_eq!(
         split_steps(&done),
@@ -2238,8 +2243,9 @@ fn a_page_in_use_is_not_taken_from_a_stale_free_space_map() {
     assert_eq!(near, [1]);
 }
 
-/// A split published during a walk of the directory: the walk starts
-/// again, and gives the new one whole.
+/// A split published after a walk of the directory, or during it, so
+/// that the walk meets more entries than the metapage it read counts:
+/// the walk starts again, and gives the new one whole.
 #[pg_test]
 fn a_directory_a_split_moved_is_read_again() {
     install_am_opclasses();
@@ -2269,6 +2275,14 @@ fn a_directory_a_split_moved_is_read_again() {
     assert!(new.n_lists > old.n_lists);
     assert_eq!(entries, new.n_lists as usize);
     assert_eq!(generation, new.generation);
+
+    let entries = split_with(oid, |index, _| {
+        // The metapage as it was, and no directory.
+        crate::engine::cache::put_meta(index, old);
+
+        crate::engine::scan::cached_directory(index, &old).n_entries()
+    });
+    assert_eq!(entries, new.n_lists as usize);
 }
 
 /// A flat index's one list is no list of codes: it is never split,
@@ -2458,7 +2472,6 @@ fn a_damaged_column_number_is_a_corrupt_index() {
             })
         };
         for wrong in wrongs {
-            // Opened first: `split_with` reads the metapage.
             set(wrong);
             let scan = sql_error(&query);
             assert_sql_error(&scan, "XX002", &["column"]);
@@ -2466,6 +2479,7 @@ fn a_damaged_column_number_is_a_corrupt_index() {
                 crate::am::test_vacuum_cleanup(oid, false);
             });
             assert_sql_error(&vacuum, "XX002", &["column"]);
+            // Not `split_with`: it reads the damaged metapage.
             let open = open_index_oid(oid);
             crate::engine::metapage::test_set_attnum(
                 open.index(),
@@ -2478,13 +2492,108 @@ fn a_damaged_column_number_is_a_corrupt_index() {
     Spi::run("SET enable_seqscan = on").expect("restore seqscan");
 }
 
+/// A metapage that names another type than the filter column's is
+/// corrupt: an integer read as a text would be a wild pointer.
+#[pg_test]
+fn a_damaged_filter_kind_is_a_corrupt_index() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(211, 600, 8, 10, 2.0);
+    let case = SplitCase {
+        tenant: Some(|i| Some(i as i64 % 3)),
+        ..SplitCase::new("split_bad_kind")
+    };
+    let oid = case.build(&vectors);
+    let insert = format_sql(
+        r#"
+            INSERT INTO split_bad_kind (id, embedding, tenant)
+            VALUES
+                (9999, %L, 1)
+        "#,
+        &[&vector_literal(&vectors[0])],
+    );
+    let set = |kind| {
+        let open = open_index_oid(oid);
+        crate::engine::metapage::test_write_filter_kind(
+            open.index(),
+            kind,
+        );
+    };
+    // `tenant` is a BIGINT, 3: none, an int4 and a text.
+    for wrong in [0, 2, 4] {
+        set(wrong);
+        let error = sql_error(&insert);
+        assert_sql_error(
+            &error,
+            "XX002",
+            &["filter kind", "of type int8"],
+        );
+    }
+    set(3);
+    Spi::run(&insert).expect("the right kind");
+}
+
+/// A filter column changed to a domain over its type keeps the index
+/// as it is, with no rebuild: still a healthy one.
+#[pg_test]
+fn a_filter_column_made_a_domain_keeps_its_index() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(223, 600, 8, 10, 2.0);
+    let case = SplitCase {
+        tenant: Some(|i| Some(i as i64 % 3)),
+        ..SplitCase::new("split_domain")
+    };
+    let oid = case.build(&vectors);
+    let file = split_with(oid, |index, _| index.relfilenode());
+
+    Spi::run("CREATE DOMAIN split_tenant AS BIGINT")
+        .expect("create domain");
+    Spi::run(
+        "ALTER TABLE split_domain ALTER COLUMN tenant TYPE \
+         split_tenant",
+    )
+    .expect("change the type");
+
+    let oid = split_oid(&case.index());
+    let kept = split_with(oid, |index, _| index.relfilenode());
+    assert_eq!(kept, file, "not rebuilt");
+    Spi::run_with_args(
+        r#"
+            INSERT INTO split_domain (id, embedding, tenant)
+            VALUES
+                (9999, $1::VECTOR, 2)
+        "#,
+        &[vector_literal(&vectors[0]).into()],
+    )
+    .expect("insert");
+    split_path(false);
+    let found = Spi::get_one_with_args::<i64>(
+        r#"
+            SELECT id
+            FROM split_domain
+            WHERE
+                tenant = 2
+            ORDER BY embedding <-> $1::VECTOR
+            LIMIT 1
+        "#,
+        &[vector_literal(&vectors[0]).into()],
+    );
+    Spi::run("SET enable_seqscan = on").expect("restore seqscan");
+    assert_eq!(found, Ok(Some(9_999)));
+    assert_eq!(split_rows(oid), vectors.len() + 1);
+}
+
 /// An error that is not the list's, a full disk, does not make it
 /// wait: the next VACUUM splits it. The WARNING says so.
 #[pg_test]
 fn a_list_a_full_disk_stopped_is_split_by_the_next_vacuum() {
     install_am_opclasses();
-    let vectors = gaussian_mixture(193, 4_000, 8, 40, 2.0);
-    let case = SplitCase::new("split_disk_full");
+    let vectors = gaussian_mixture(193, 1_000, 8, 10, 2.0);
+    // One list: no other's split stamps the pages.
+    let case = SplitCase {
+        built: 200,
+        options: "n_lists = 1, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new("split_disk_full")
+    };
     let oid = case.build(&vectors);
     let failing = split_largest(oid);
     let rows = split_longest(oid);
@@ -2504,9 +2613,11 @@ fn a_list_a_full_disk_stopped_is_split_by_the_next_vacuum() {
     assert!(warned.detail.contains("the next VACUUM"), "{warned:?}");
     assert!(!warned.detail.contains("grown"), "{warned:?}");
     assert_eq!(split_tried(oid, failing), 0);
+    assert_eq!(done.splits, 0, "{done:?}");
     assert!(split_state(oid).recycle.is_some());
     assert_eq!(split_longest(oid), rows);
-    let next = crate::am::test_vacuum_cleanup(oid, false);
+    let next = crate::am::test_vacuum_cleanup(oid, true);
+    assert!(next.freed > 0, "the stopped split's pages: {next:?}");
     assert!(next.splits > 0 && next.failed.is_empty(), "{next:?}");
     assert!(split_longest(oid) < rows);
     assert_eq!(split_rows(oid), vectors.len());
@@ -2514,9 +2625,17 @@ fn a_list_a_full_disk_stopped_is_split_by_the_next_vacuum() {
 
 /// The WARNING of a split that stopped.
 fn split_warning(said: &[LogReport]) -> &LogReport {
+    split_said(said, "the split of list")
+}
+
+/// The report whose message holds `part`.
+fn split_said<'a>(
+    said: &'a [LogReport],
+    part: &str,
+) -> &'a LogReport {
     said.iter()
-        .find(|r| r.message.contains("the split of list"))
-        .unwrap_or_else(|| panic!("no WARNING: {said:?}"))
+        .find(|r| r.message.contains(part))
+        .unwrap_or_else(|| panic!("no {part:?}: {said:?}"))
 }
 
 /// A cancel in a later list does not lose the WARNING of an earlier

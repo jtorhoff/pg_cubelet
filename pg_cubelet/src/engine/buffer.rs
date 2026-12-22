@@ -364,15 +364,21 @@ impl<'rel> Index<'rel> {
         }
     }
 
-    /// The table column of the filter, the second key column, if
-    /// any.
-    pub(crate) fn filter_attnum(self) -> Option<i16> {
-        // SAFETY: an open index's `rd_index`; `indkey` holds
-        // `indnatts` columns.
+    /// The table column of the filter, the second key column, and the
+    /// type its operator class takes, if any. The column's own type
+    /// may be another with the same datums: a varchar, or a domain
+    /// `ALTER TABLE` gave it without a rebuild of the index.
+    pub(crate) fn filter_column(self) -> Option<(i16, pg_sys::Oid)> {
+        // SAFETY: an open index's `rd_index`; `indkey` and
+        // `rd_opcintype` hold its `indnkeyatts` key columns.
         unsafe {
             let index = (*self.rel).rd_index;
-            ((*index).indnatts > 1).then(|| {
-                (*index).indkey.values.as_ptr().add(1).read()
+
+            ((*index).indnkeyatts > 1).then(|| {
+                (
+                    (*index).indkey.values.as_ptr().add(1).read(),
+                    (*self.rel).rd_opcintype.add(1).read(),
+                )
             })
         }
     }

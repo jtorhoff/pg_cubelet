@@ -22,11 +22,12 @@ pg_pinecone's history.
     is not the list's (a full disk).
   - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
     split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
-    `autovacuum_work_mem`), but is at least 256 rows.
+    `autovacuum_work_mem`); where that holds fewer than 256 rows, the limit is 256.
   - The metapage (tag 5) and list pages (layout 4) changed: an index a development build wrote needs a
     REINDEX.
-- **A damaged column number in the metapage is an error, not a crash.** A scan read the table by the numbers
-  stored in the index unchecked; they must now be the index's own columns, else XX002 with a REINDEX hint.
+- **A damaged column in the metapage is an error, not a crash.** Scans and inserts trusted the column numbers
+  and the filter's type stored in the index; they must now match the index's own columns, else XX002 with a
+  REINDEX hint.
 - **No false "corrupt chain" while inserts grow a list.** A scan, an insert or a VACUUM that walked a list
   while inserts added more pages than the index had to spare raised XX002 with a REINDEX hint. The walk now
   reads the index's size again before it raises; a cyclic chain still does.
