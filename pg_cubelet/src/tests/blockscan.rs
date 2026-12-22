@@ -1300,7 +1300,7 @@ fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_i
         crate::engine::insert::test_set_pd_lower(
             rel,
             block as u32,
-            24 + 8,
+            24 + crate::engine::pages::LIST_HEADER_SIZE as u16,
         );
         drop(rel_open);
     }
@@ -1321,7 +1321,7 @@ fn an_insert_into_a_list_page_whose_header_ends_before_its_arrays_is_a_corrupt_i
     assert_sql_error(
         &error,
         "XX002",
-        &["pd_lower 32 ends before its arrays"],
+        &["pd_lower 44 ends before its arrays"],
     );
     assert_sql_hint(&error, "REINDEX INDEX");
 }

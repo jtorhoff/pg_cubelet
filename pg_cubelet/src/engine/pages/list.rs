@@ -21,6 +21,7 @@ pub(crate) struct ListRecord<'a> {
 
 /// A list page's body under construction. The one writer for build,
 /// insert and VACUUM, so the layout has a single implementation.
+#[derive(Clone)]
 pub(crate) struct ListBody {
     geo: Geometry,
     n: u32,
@@ -101,16 +102,33 @@ impl ListBody {
         }
     }
 
-    /// The bytes to write at `PageGetContents`: the header, then each
-    /// array at its offset, the unused slots zero.
+    /// [`finish`](Self::finish) for a page that replaces `old` where
+    /// it is: `old`'s links, chain id, flags and `tried`.
+    pub(crate) fn finish_rewrite(
+        self,
+        old: &ListPage<'_>,
+    ) -> Vec<u8> {
+        let mut body = self.finish(old.next_block, old.chain_id);
+        set_flags_in_place(&mut body, old.flags);
+        set_tried_in_place(&mut body, old.tried);
+
+        body
+    }
+
+    /// A new page's bytes to write at `PageGetContents`: the header
+    /// (no flags), then each array at its offset, the unused slots
+    /// zero.
     pub(crate) fn finish(
         self,
         next_block: u32,
+        chain_id: u32,
     ) -> Vec<u8> {
         let l = self.geo.layout(self.n as usize);
         let mut body = vec![0; l.end];
         body[..4].copy_from_slice(&next_block.to_le_bytes());
         body[4..8].copy_from_slice(&self.n.to_le_bytes());
+        body[CHAIN_ID_OFFSET..CHAIN_ID_OFFSET + 4]
+            .copy_from_slice(&chain_id.to_le_bytes());
         for (off, array) in [
             (l.codes_off, &self.codes),
             (l.rnorm_off, &self.rnorm),
@@ -196,6 +214,76 @@ pub(crate) fn append_in_place(
     Ok(())
 }
 
+/// A list page's header flags (`pages` module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageFlags(u32);
+
+impl PageFlags {
+    /// A split retired the chain, or is about to: an insert appends
+    /// only if the metapage's generation has not moved.
+    const SEALED: u32 = 1;
+    /// The page belongs to no chain and waits for reuse.
+    const FREE: u32 = 2;
+}
+
+/// Sets `flags` in the header of the list page whose contents are
+/// `buf`, in place.
+fn set_flags_in_place(
+    buf: &mut [u8],
+    flags: PageFlags,
+) {
+    buf[FLAGS_OFFSET..FLAGS_OFFSET + 4]
+        .copy_from_slice(&flags.0.to_le_bytes());
+}
+
+/// Seals the list page whose contents are `buf`, in place.
+pub(crate) fn seal_in_place(buf: &mut [u8]) {
+    let flags = read_u32(buf, FLAGS_OFFSET) | PageFlags::SEALED;
+    set_flags_in_place(buf, PageFlags(flags));
+}
+
+/// Sets a head's `tried` (`pages` module docs) in place.
+pub(crate) fn set_tried_in_place(
+    buf: &mut [u8],
+    rows: u32,
+) {
+    buf[TRIED_OFFSET..TRIED_OFFSET + 4]
+        .copy_from_slice(&rows.to_le_bytes());
+}
+
+/// The chain id in the header of the list page whose contents are
+/// `buf`, read before the page is parsed: a reader checks it first,
+/// so a reused page of another kind is not parsed as its list's.
+pub(crate) fn chain_id_of(buf: &[u8]) -> Option<u32> {
+    (buf.len() >= LIST_HEADER_SIZE)
+        .then(|| read_u32(buf, CHAIN_ID_OFFSET))
+}
+
+impl ListPage<'_> {
+    pub(crate) fn sealed(&self) -> bool {
+        self.flags.0 & PageFlags::SEALED != 0
+    }
+}
+
+/// Whether the page whose used contents (up to `pd_lower`) are
+/// `used` is a page VACUUM freed: exactly [`free_page_body`]. A free
+/// space map entry can outlive a crash, so a page is taken only on
+/// this signature, which no directory page (at least one entry) and
+/// no list page of a chain (its id) matches.
+pub(crate) fn is_free(used: &[u8]) -> bool {
+    used == free_page_body()
+}
+
+/// The body VACUUM writes over a page it frees: an empty list page
+/// of [`NO_CHAIN`], flagged free.
+pub(crate) fn free_page_body() -> Vec<u8> {
+    let mut body = vec![0; LIST_HEADER_SIZE];
+    body[..4].copy_from_slice(&metapage::INVALID_BLOCK.to_le_bytes());
+    set_flags_in_place(&mut body, PageFlags(PageFlags::FREE));
+
+    body
+}
+
 /// The scalars of one block, copied out of the page as native values.
 pub(crate) struct BlockScalars {
     pub(crate) rnorm: [f32; 64],
@@ -220,6 +308,11 @@ impl BlockScalars {
 pub(crate) struct ListPage<'a> {
     pub(crate) next_block: u32,
     pub(crate) n: usize,
+    /// The chain the page was written for (module docs).
+    pub(crate) chain_id: u32,
+    flags: PageFlags,
+    /// On a head: the rows when a split last came to nothing.
+    pub(crate) tried: u32,
     geo: Geometry,
     codes: &'a [u8],
     rnorm: &'a [u8],
@@ -274,6 +367,9 @@ impl<'a> ListPage<'a> {
         }
         let next_block = read_u32(buf, 0);
         let n = read_u32(buf, 4) as usize;
+        let chain_id = read_u32(buf, CHAIN_ID_OFFSET);
+        let flags = PageFlags(read_u32(buf, FLAGS_OFFSET));
+        let tried = read_u32(buf, TRIED_OFFSET);
         if n > geo.capacity {
             return Err(format!(
                 "n_in_page {n} exceeds this page's capacity {}",
@@ -284,6 +380,9 @@ impl<'a> ListPage<'a> {
             return Ok(ListPage {
                 next_block,
                 n,
+                chain_id,
+                flags,
+                tried,
                 geo,
                 codes: &[],
                 rnorm: &[],
@@ -311,6 +410,9 @@ impl<'a> ListPage<'a> {
         Ok(ListPage {
             next_block,
             n,
+            chain_id,
+            flags,
+            tried,
             geo,
             codes: region(
                 buf,

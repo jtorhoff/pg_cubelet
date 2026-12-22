@@ -130,6 +130,8 @@ pub(super) fn write_index(
             INVALID_BLOCK
         },
         inserted_since_build: 0,
+        generation: 0,
+        built_lists: n_lists as u32,
     };
     metapage::write(idx, &meta);
     if let Some(mut values) = values {
@@ -145,7 +147,6 @@ pub(super) fn write_index(
         dim_n,
         &km.centroids,
         &heads,
-        &counts,
         d_pages,
         dir_start,
     );
@@ -168,6 +169,13 @@ pub(super) fn write_index(
         counts,
         total,
     }
+}
+
+/// The chain id a build gives list `list` (`pages` module docs):
+/// `1..=n_lists`, so `n_lists` lists leave `n_lists + 1` for the
+/// first split.
+fn chain_id(list: usize) -> u32 {
+    list as u32 + 1
 }
 
 /// Writes each list's chain from `records`, which come list by list
@@ -222,7 +230,7 @@ fn write_lists(
             } else {
                 INVALID_BLOCK
             };
-            write_page(index, &body.finish(next));
+            write_page(index, &body.finish(next, chain_id(list)));
         }
     }
 
@@ -241,7 +249,6 @@ fn write_dir_pages(
     dim: usize,
     centroids: &[Vec<f32>],
     list_heads: &[u32],
-    list_counts: &[u32],
     d_pages: usize,
     dir_start: u32,
 ) {
@@ -257,21 +264,17 @@ fn write_dir_pages(
             INVALID_BLOCK
         };
 
-        let mut body = Vec::with_capacity(
-            pages::DIR_HEADER_SIZE
-                + (end - start) * pages::dir_entry_size(dim),
-        );
-        body.extend_from_slice(&next.to_le_bytes());
-        body.extend_from_slice(&((end - start) as u32).to_le_bytes());
-        for i in start..end {
-            for &f in &centroids[i] {
-                body.extend_from_slice(&f.to_le_bytes());
-            }
-            body.extend_from_slice(&list_heads[i].to_le_bytes());
-            body.extend_from_slice(&list_counts[i].to_le_bytes());
-        }
+        let entries: Vec<Vec<u8>> = (start..end)
+            .map(|i| {
+                pages::dir_entry(
+                    &centroids[i],
+                    list_heads[i],
+                    chain_id(i),
+                )
+            })
+            .collect();
 
-        write_page(index, &body);
+        write_page(index, &pages::dir_page_body(next, &entries));
     }
 }
 

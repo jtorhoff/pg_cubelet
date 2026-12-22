@@ -100,15 +100,14 @@ pub(crate) fn check(
                 "pg_cubelet: indexed column not found on {display}"
             )
         });
-    if component_bytes(&column.type_name).is_none() {
+    let Some(ty) = VectorType::of_column(column.type_oid) else {
         // The column-order hint only when the vector column is
-        // the second one; a domain over vector, say,
-        // is first and gets the general hint.
+        // the second one.
         let second_is_vector = n_key_atts == 2 && {
             let second = shape.key_columns[1];
             columns.iter().any(|c| {
                 c.attnum == second
-                    && component_bytes(&c.type_name).is_some()
+                    && VectorType::of_column(c.type_oid).is_some()
             })
         };
         let hint = if second_is_vector {
@@ -125,8 +124,8 @@ pub(crate) fn check(
             &column.type_name,
         )
         .hint(hint)
-        .raise();
-    }
+        .raise()
+    };
     let dimension =
         catalog::vector_dimension(heap_relid, &column.name);
     if dimension <= 0 {
@@ -140,7 +139,7 @@ pub(crate) fn check(
         )
         .hint(format!(
             "declare it as {0}(n), e.g. {0}(1536)",
-            column.type_name
+            ty.name()
         ))
         .raise();
     }
@@ -162,8 +161,7 @@ pub(crate) fn check(
         &columns,
         &display,
     );
-    let component_bytes =
-        component_bytes(&column.type_name).unwrap_or(4);
+    let component_bytes = ty.component_bytes();
     notice_if_plain_storage_would_help(
         heap_relid,
         &schema,
@@ -179,15 +177,6 @@ pub(crate) fn check(
         component_bytes,
         metric,
         filter,
-    }
-}
-
-/// Bytes per component of a column of pgvector type `type_name`:
-/// `None` for a type the access method does not index.
-pub(crate) fn component_bytes(type_name: &str) -> Option<usize> {
-    match VectorType::named(type_name)? {
-        VectorType::Vector => Some(4),
-        VectorType::Halfvec => Some(2),
     }
 }
 
@@ -239,7 +228,7 @@ pub(crate) fn bad_filter_type(
     ))
     .hint(
         "a pg_cubelet filter column must be smallint, integer, \
-         bigint, text, or varchar",
+         bigint, text, or varchar, or a domain over one of them",
     )
 }
 
@@ -295,7 +284,8 @@ fn validate_filter_column(
             // internal
             error!("pg_cubelet: filter column not found on {display}")
         });
-    let Some(kind) = FilterKind::from_typname(&fcol.type_name) else {
+    let ty = crate::pg::column_type(heap_relid, f_attnum);
+    let Some(kind) = FilterKind::of_column(ty) else {
         bad_filter_type(
             "pg_cubelet",
             &fcol.name,

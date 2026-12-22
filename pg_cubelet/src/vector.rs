@@ -8,7 +8,7 @@
 
 use pgrx::prelude::*;
 
-use crate::errors;
+use crate::{errors, opclass::VectorType};
 // In scope for `fp8` and `fp16` (`super::features`); the bench
 // includes them next to its own `features` module.
 use crate::engine::features;
@@ -105,11 +105,13 @@ impl Malformed {
     }
 }
 
-/// Whether index `index`'s vector column (its first) is a `halfvec`:
+/// Whether index `index`'s vector column (its first) is a `halfvec`,
+/// or a domain over one:
 /// what [`parse`] and [`with_components`] take.
 pub(crate) fn indexes_halfvec(index: pg_sys::Oid) -> bool {
-    crate::pg::type_name(crate::pg::column_type(index, 1)).as_deref()
-        == Some("halfvec")
+    let ty = crate::pg::column_type(index, 1);
+
+    VectorType::of_column(ty) == Some(VectorType::Halfvec)
 }
 
 /// The components of a `vector` payload, or a `halfvec` one for

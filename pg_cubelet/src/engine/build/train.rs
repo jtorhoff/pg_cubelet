@@ -1,16 +1,13 @@
 //! The `sample` and `kmeans` phases: the k-means sample drawn by
 //! place among the live rows, then trained a batch at a time.
 
-// `pg_test`-only: the own-sample hook below reads it.
-#[cfg(feature = "pg_test")]
-use std::cell::Cell;
-
 use pgrx::prelude::*;
 
 use crate::engine::{
     calibrate,
     heap::{IndexRow, ScanRange},
     kmeans::{self, KMeans},
+    metric::Metric,
     rebuild::Rebuild,
     rows::{Fit, Held, Sample},
     sorter::SampleRows,
@@ -19,15 +16,15 @@ use crate::engine::{
 
 use super::{
     BuildCtx, Counted, Plan, Trained,
-    hooks::{test_batch_rows, test_cancel_batches, test_keep_rows},
+    hooks::{
+        test_batch_rows, test_cancel_batches, test_keep_rows,
+        test_own_sample,
+    },
     phases::{Phases, SCAN_SAMPLE_ROWS},
     report::{
         report_fallback, report_short_count, report_short_memory,
     },
 };
-// `pg_test`-only, as `Cell` above.
-#[cfg(feature = "pg_test")]
-use super::hooks::TEST_OWN_SAMPLE;
 
 /// Sample, then k-means. A flat index, planned so or because the
 /// counted rows were gone by the sample, gets one zero centroid.
@@ -78,48 +75,37 @@ fn sample_and_train(
     } else {
         Vec::new()
     };
-    let mut sampler = Sampler::new(places, query_rows, fit, dim_n);
-    #[cfg(feature = "pg_test")]
-    if TEST_OWN_SAMPLE.with(Cell::get) {
-        sampler = sampler.unprobed();
-    }
-    let mut later = LaterBatches::new(dim_n, ctx.memory.spill());
-    let (mut sample, found) = loop {
-        let mut spill =
-            |place: usize, one: &Sample| later.put(place, one);
-        fill_sampler(
-            ctx,
-            counted,
-            held,
-            &mut sampler,
-            &mut spill,
-            phases,
-        );
-        match sampler.finish(&mut spill) {
-            Ok(filled) => break filled,
-            // The table's first rows settled it, and are unlike
-            // the rest. Once: own values are not rounded.
-            Err(own) => {
-                debug1!(
-                    "pg_cubelet: E3M4 rounds the k-means sample \
-                     away: it is read again"
-                );
-                later = LaterBatches::new(dim_n, ctx.memory.spill());
-                sampler = *own;
-            }
-        }
+    let empty = if fit.rounds() && !test_own_sample() {
+        assert_eq!(counted.center.len(), dim_n, "pg_cubelet: center");
+        Sample::about(counted.center.clone(), 0)
+    } else {
+        Sample::zeroed(fit.native(), dim_n, 0)
     };
+    let unit =
+        empty.held() == Held::FP8E3M4 && ctx.metric == Metric::Cosine;
+    let mut sampler =
+        Sampler::new(places, query_rows, fit, empty, unit);
+    let mut later = LaterBatches::new(ctx.memory.spill());
+    let mut spill =
+        |place: usize, one: &Sample| later.put(place, one);
+    fill_sampler(
+        ctx,
+        counted,
+        held,
+        &mut sampler,
+        &mut spill,
+        phases,
+    );
+    let (mut sample, found) = sampler.finish();
     later.finish();
     let held_as = sample.held();
-    if fit.rounds() {
-        debug1!(
-            "pg_cubelet: the k-means sample is held as {}",
-            match held_as {
-                Held::FP8E3M4 => "E3M4",
-                Held::FP32 | Held::FP16 => "the column's own values",
-            }
-        );
-    }
+    debug1!(
+        "pg_cubelet: the k-means sample is held as {}",
+        match held_as {
+            Held::FP8E3M4 => "E3M4",
+            Held::FP32 | Held::FP16 => "the column's own values",
+        }
+    );
     phases.end("sample");
     // The batches past the first, each read in the first's place.
     let batch_rows = fit.rows(held_as).max(1);
@@ -208,22 +194,15 @@ fn sample_and_train(
 /// by place as the sampler offers them, then read back a batch at a
 /// time in the first batch's place.
 struct LaterBatches {
-    /// From the first row put, held as it is.
+    /// Made from the first row put: every row is held as that one
+    /// is, about its center.
     rows: Option<SampleRows>,
-    dim: usize,
     memory: u64,
 }
 
 impl LaterBatches {
-    fn new(
-        dim: usize,
-        memory: u64,
-    ) -> Self {
-        LaterBatches {
-            rows: None,
-            dim,
-            memory,
-        }
+    fn new(memory: u64) -> Self {
+        LaterBatches { rows: None, memory }
     }
 
     /// Puts `one`, the sample's row at `place`.
@@ -232,10 +211,9 @@ impl LaterBatches {
         place: usize,
         one: &Sample,
     ) {
-        let (dim, memory) = (self.dim, self.memory);
-        let rows = self.rows.get_or_insert_with(|| {
-            SampleRows::new(one.held(), dim, memory)
-        });
+        let rows = self
+            .rows
+            .get_or_insert_with(|| SampleRows::new(one, self.memory));
         // Below `ROWS_PER_LIST` rows for each of `MAX_BATCH_ROWS`
         // lists.
         let place =

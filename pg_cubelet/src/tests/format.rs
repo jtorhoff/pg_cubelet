@@ -238,7 +238,7 @@ fn am_format_another_format_is_refused_until_reindex() {
         (
             3 | 2 << 8,
             "has format version 3 with page layout 2 (this build \
-             reads layout 3)",
+             reads layout 4)",
         ),
     ] {
         let table = format!("am_fmt_other_{word}");
@@ -367,7 +367,7 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
     let table = "am_fmt_newer_layout";
     let vectors = am_format_native(table, false);
     let index = format!("{table}_idx");
-    am_format_set(&index, 3 | 4 << 8);
+    am_format_set(&index, 3 | 5 << 8);
     // The metric, flat, filter-kind and pad bytes.
     am_format_write(&index, 4, 0xFF);
     Spi::run("SET enable_seqscan = OFF").expect("force the index");
@@ -390,7 +390,7 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
         assert_sql_error(
             &error,
             "55000",
-            &["format version 3 with page layout 4", "REINDEX it"],
+            &["format version 3 with page layout 5", "REINDEX it"],
         );
     };
     refused(error);
@@ -833,7 +833,7 @@ fn one_list_filtered_index(
 
 /// Every walk of a list chain stops at a cycle with its own XX002,
 /// naming the chain: the scan, mode L, an insert, VACUUM's sweep and
-/// `_debug_list_pages` (by the list's number).
+/// `_debug_list_pages`.
 #[pg_test]
 fn every_list_walk_raises_on_a_cyclic_chain() {
     let table = "every_walk_cycle";
@@ -901,12 +901,12 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
         "#,
         &[format!("{table}_idx").into()],
     );
-    assert_sql_error(&dump, "XX002", &["list 0 chain exceeds"]);
+    assert_sql_error(&dump, "XX002", &["list page chain exceeds"]);
 }
 
 /// A directory whose pages claim more entries than the metapage's
-/// `n_lists` is refused by both directory walks: the scan's cached
-/// directory and the list heads `_debug_list_pages` reads.
+/// `n_lists` is refused by a scan and by `_debug_list_pages`, which
+/// both read the cached directory.
 #[pg_test]
 fn the_directory_walks_refuse_more_entries_than_n_lists() {
     let table = "dir_over_n_lists";
@@ -947,6 +947,51 @@ fn the_directory_walks_refuse_more_entries_than_n_lists() {
         &[format!("{table}_idx").into()],
     );
     assert_sql_error(&dump, "XX002", &[over]);
+}
+
+/// Fewer entries than `n_lists`: a scan would pass lists over, and a
+/// VACUUM would take their pages for unused.
+#[pg_test]
+fn the_directory_walks_refuse_fewer_entries_than_n_lists() {
+    let table = "dir_under_n_lists";
+    let index_oid = one_list_filtered_index(table, 2);
+    {
+        let index_open = open_index_oid(index_oid);
+        let index = index_open.index();
+        let meta = crate::engine::metapage::read(index);
+        crate::engine::scan::test_corrupt_directory_n_entries(
+            index,
+            meta.centroid_dir_start,
+            1,
+        );
+    }
+    let under = "fewer entries across its pages than the metapage's \
+                 n_lists (2)";
+
+    let scan = sql_error(&format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY embedding <-> '[0.1,0.2,0.3,0.4]'
+            LIMIT 5
+        "#,
+        &[&table],
+    ));
+    assert_sql_error(&scan, "XX002", &[under]);
+    let sweep = error_of(|| {
+        let open = open_index_oid(index_oid);
+        let meta = crate::engine::metapage::read(open.index());
+        crate::engine::vacuum::bulk_delete(
+            open.index(),
+            &meta,
+            |_| false,
+        );
+    });
+    assert_sql_error(&sweep, "XX002", &[under]);
+    let cleanup = error_of(|| {
+        crate::am::test_vacuum_cleanup(index_oid, true);
+    });
+    assert_sql_error(&cleanup, "XX002", &[under]);
 }
 
 /// A stored vector whose finite 1e20 components overflow to Inf in

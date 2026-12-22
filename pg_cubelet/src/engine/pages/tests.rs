@@ -342,7 +342,7 @@ fn body_of(
         body.push(&record_of(i, code_bytes, has_filter));
     }
 
-    body.finish(next)
+    body.finish(next, 1)
 }
 
 /// A page-sized, 8-aligned buffer holding `body` at its start
@@ -526,7 +526,7 @@ fn a_small_page_has_the_documented_bytes() {
             fnull: false,
         });
     }
-    let bytes = body.finish(0x0102_0304);
+    let bytes = body.finish(0x0102_0304, 1);
     // A full page: 150 records of 20 bytes beside 5 blocks of 32
     // codes (40 + 5 * 1024 + 150 * 20 fits 8168 bytes; a
     // sixth block leaves room for 99 records, fewer than five
@@ -536,9 +536,10 @@ fn a_small_page_has_the_documented_bytes() {
     assert_eq!(bytes.len(), 40 + 5 * 32 * 32 + slots * 20);
     assert_eq!(&bytes[0..4], &0x0102_0304u32.to_le_bytes());
     assert_eq!(&bytes[4..8], &3u32.to_le_bytes());
+    assert_eq!(&bytes[8..12], &1u32.to_le_bytes(), "the chain id");
     assert!(
-        bytes[8..40].iter().all(|b| *b == 0),
-        "padding up to the first block"
+        bytes[12..40].iter().all(|b| *b == 0),
+        "no flags, and padding up to the first block"
     );
     for (r, j) in [(0, 0), (2, 5), (1, 31)] {
         assert_eq!(
@@ -602,7 +603,7 @@ fn appending_and_compacting_give_the_bytes_of_a_fresh_build() {
         }
         appended.push(&record_of(n, code_bytes, has_filter));
         assert_eq!(
-            appended.finish(5),
+            appended.finish(5, 1),
             body_of(n + 1, code_bytes, has_filter, 5),
             "append at {n} records"
         );
@@ -624,8 +625,8 @@ fn appending_and_compacting_give_the_bytes_of_a_fresh_build() {
             fresh.push(&record_of(i, code_bytes, has_filter));
         }
         assert_eq!(
-            compacted.finish(9),
-            fresh.finish(9),
+            compacted.finish(9, 1),
+            fresh.finish(9, 1),
             "compaction of {n} records"
         );
     }
@@ -658,7 +659,7 @@ fn sixty_five_and_a_thousand_records_fill_pages_and_blocks_exactly() {
             for i in seen..seen + n {
                 body.push(&record_of(i, code_bytes, has_filter));
             }
-            let page = page_with(&body.finish(p as u32 + 1));
+            let page = page_with(&body.finish(p as u32 + 1, 1));
             let parsed = parse(&page, code_bytes, has_filter);
             assert_eq!(parsed.n, n);
             assert_eq!(parsed.n_blocks(), n.div_ceil(geo.lanes));

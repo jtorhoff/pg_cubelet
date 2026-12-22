@@ -188,8 +188,25 @@ impl VectorType {
         }
     }
 
+    /// The one a column of type `oid` holds, itself or through a
+    /// domain: a domain's operator class and datums are its base
+    /// type's.
+    pub(crate) fn of_column(oid: pg_sys::Oid) -> Option<Self> {
+        let name = crate::pg::type_name(crate::pg::base_type(oid))?;
+
+        Self::named(&name)
+    }
+
+    /// Bytes per component.
+    pub(crate) fn component_bytes(self) -> usize {
+        match self {
+            VectorType::Vector => 4,
+            VectorType::Halfvec => 2,
+        }
+    }
+
     /// The type named `name`, if it is one.
-    pub(crate) fn named(name: &str) -> Option<Self> {
+    fn named(name: &str) -> Option<Self> {
         [VectorType::Vector, VectorType::Halfvec]
             .into_iter()
             .find(|ty| ty.name() == name)

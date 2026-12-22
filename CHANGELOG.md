@@ -5,21 +5,36 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
-- **Scheduled maintenance rebuilds an index when its lists have grown or fit their rows badly, not by
-  its insert count.** `cubelet.schedule_maintenance(idx, growth_threshold => 2.5, misfit_threshold =>
-  0.03)` replaces `drift_threshold`: the worker rebuilds once the lists hold 2.5 times the rows the build
-  wrote, or once the records' mean squared distance to their centroid has risen 3% over the one it read
-  after the last build. Measured on wiki_dpr (768d) and SIFT (128d) against a fresh build of the same
-  rows: rows like the built ones cost nothing until the table doubles (7% more work at recall@10 0.95 at
-  2.5 times), and nothing at all in place of built ones, where `drift_fraction` reads up to 0.5 and the
-  old 0.2 rebuilt for nothing; rows unlike them (a new topic) cost 8 to 16% and 0.03 to 0.05 of recall
-  after a tenth of the rows, before the drift reached 0.2. `cubelet.index_fit(idx)` reports `records`,
-  `built_records`, `growth`, `mean_residual` and `overflowed` from the list pages;
-  `maintenance_status()` shows both thresholds and the worker's last `growth` and `misfit` in place of
-  `drift_threshold`.
-  `cubelet.index_drift` stays, as a report. A scheduled flat index is rebuilt once it has grown to twice
-  its `small_n_threshold`, whatever its thresholds (a high drift threshold held it before). The worker
-  reads every list page after a rebuild and once inserts moved a fiftieth of the built rows. No reindex.
+- **VACUUM splits grown lists.** A list past 1.5 times the average list at the build, times the square root
+  of the table's growth since, is split in two by 2-means. With the automatic list count that is 1.5 times a
+  fresh build's list, so an index that takes inserts keeps lists near that size between REINDEXes; one built
+  with `n_lists` set gains lists at the same pace. The other lists' rows stay where they are. In simulation
+  on SIFT1M and wiki_dpr, at up to 4x growth and with topics the build never saw, the scan cost at recall@10
+  0.95 stayed within -4..+10% of a fresh build (+6..+50% without splits). The default probe count grows with
+  the square root of the list count.
+  - Inserts go on: a list being split keeps taking rows, which VACUUM copies in further rounds; it locks the
+    list's last page only to publish the halves. A list that inserts keep ahead of stays whole.
+  - The old list's pages are reused by a later VACUUM, once no snapshot is older than the last split. A
+    standby query that reads a page a replayed VACUUM reused is cancelled (40001) unless
+    `hot_standby_feedback` is on.
+  - An error in one list's split is a WARNING; the other lists split and the VACUUM goes on. A list whose
+    split came to nothing is tried again once it has grown a quarter, or at the next VACUUM after an error that
+    is not the list's (a full disk).
+  - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
+    split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
+    `autovacuum_work_mem`); where that holds fewer than 256 rows, the limit is 256.
+  - The metapage (tag 5) and list pages (layout 4) changed: an index a development build wrote needs a
+    REINDEX.
+- **A damaged column in the metapage is an error, not a crash.** Scans and inserts trusted the column numbers
+  and the filter's type stored in the index; they must now match the index's own columns, else XX002 with a
+  REINDEX hint.
+- **The vector and the filter column may be domains**, over `vector(n)` or `halfvec(n)` and over a filter type.
+  A build refused both, so an index whose column `ALTER TABLE` made a domain could not be rebuilt; with one
+  over `halfvec`, its inserts and searches failed too (`malformed`). A domain was also taken for the filter
+  type of the same name: one called `int4` over `bigint` had its values cut to 32 bits.
+- **No false "corrupt chain" while inserts grow a list.** A scan, an insert or a VACUUM that walked a list
+  while inserts added more pages than the index had to spare raised XX002 with a REINDEX hint. The walk now
+  reads the index's size again before it raises; a cyclic chain still does.
 - **A build draws its samples without bias, and faster.** The k-means sample and its shuffle (which sets
   the first centroids and the batches), calibration's query rows and the count's blocks took a random
   index by a multiply-shift, which favours some indices by about `bound / 2^32`; a draw that would favour
@@ -54,16 +69,15 @@ pg_pinecone's history.
   (from 400 lists on: a table of 160,000 rows at the automatic list count), still held 100,000 rows at a
   time: the 10 Lloyd iterations run on the first batch as before, and each further batch is one step of
   mini-batch k-means (Sculley 2010), read back from a Postgres external sort the sample pass fills (on
-  temporary files past its memory: 7.4 GB for 100M rows at 768 dimensions, a quarter of that where the
-  rows round little). Measured on 1M rows in 1,000 lists at recall@10 0.95, over Lloyd's on 1,000 rows a
-  list at once: after one batch of 10 rows a list a scan read 44% more rows (SIFT1M) and 39% more
-  (wiki_dpr 768-d), after the further batches 12% and 8% more; with batches of 100 rows a list, a table
-  of 1M rows, the further rows changed little (reference: K-means in batches). A
-  `cubelet.build_work_mem` too small for a full batch makes the batches smaller, not the sample. The
-  draw takes at most a quarter of the setting, 24 bytes a sample row (700,000 rows at 64 MB, 2.8M at 256
-  MB), and a NOTICE names the setting that draws the whole sample, or that holds a least batch of 10
-  rows a list where that is over it. A table of up to 160,000 rows whose sample fit the memory builds
-  the index it did. A cancel is taken between batches. A table counted from random blocks that hold
+  temporary files past its memory: about 1.9 GB for 100M rows at 768 dimensions). Measured on 1M rows in
+  1,000 lists at recall@10 0.95, over Lloyd's on 1,000 rows a list at once: after one batch of 10 rows a
+  list a scan read 44% more rows (SIFT1M) and 39% more (wiki_dpr 768-d), after the further batches 12% and
+  8% more; with batches of 100 rows a list, a table of 1M rows, the further rows changed little (reference:
+  K-means in batches). A `cubelet.build_work_mem` too small for a full batch makes the batches smaller, not
+  the sample. The draw takes at most a quarter of the setting, 24 bytes a sample row (700,000 rows at 64
+  MB, 2.8M at 256 MB), and a NOTICE names the setting that draws the whole sample, or that holds a least
+  batch of 10 rows a list where that is over it. A table of up to 160,000 rows whose sample fit the memory
+  builds the index it did. A cancel is taken between batches. A table counted from random blocks that hold
   fewer live rows than the sample asks (wide rows a block holds few of, as a `STORAGE PLAIN` column's)
   trains on the rows counted, and a NOTICE says how many. No reindex: a rebuilt index of a larger table
   gets the new centroids.
@@ -71,16 +85,19 @@ pg_pinecone's history.
   a unit vector already (its squared norm within 1e-6 of 1) as it is: pre-normalized embeddings are encoded
   and scored bit for bit as stored. Others are scaled by `1 / |v|`, a last-place bit off the quotient at
   most. No reindex: codes written before estimate as well, and the rescore reads the table's vectors.
-- **A build holds its k-means sample at a byte a component where that rounds its rows little.** It rounds
-  the first 64 sample rows in table order to an 8-bit float (E3M4: 3 exponent and 4 mantissa bits, with a
-  power-of-two scale a row) and, if that moves them by at most 1% of their squared spread about their
-  mean, holds the sample so: about 80 MB for a full batch of 100,000 rows at 768 dimensions, against about
-  310 MB of `f32`s. A `cubelet.build_work_mem` too small for a full batch of `f32`s then takes batches of
-  up to 3.9 times the rows (twice, for a `halfvec` column). Rows it would round away (about a large common
-  offset, or with one dominant component) keep their own values, in smaller batches where those do not
-  fit; if the whole sample turns out to round away though its first rows did not, the build reads it a
-  second time. Only the sample is rounded: the codes, calibration and the rescore read the table's exact
-  vectors, so only where the centroids land moves. NEON and AVX2 convert the rows, and
+- **A build holds its k-means sample at a byte a component.** A sample of 32 dimensions or more holds each
+  row as an 8-bit float a component (E3M4: 3 exponent and 4 mantissa bits, with a power-of-two scale a
+  row): about 80 MB for a full batch of 100,000 rows at 768 dimensions, against about 310 MB of `f32`s. A
+  `cubelet.build_work_mem` too small for a full batch of `f32`s then takes batches of up to 3.9 times the
+  rows (twice, for a `halfvec` column). A row is held less a center or as it is, whichever is the shorter:
+  the center is the median, a component at a time, of 256 live rows the count keeps at random. E3M4 moves a
+  row by about 2^-5 of that length at most, so an offset the rows share does not round them away, nor do a
+  few huge rows or a group far from the rest. Rows far from both the center and the origin round by the
+  nearer's distance, and beside a component far larger than the rest the others round more coarsely. For a
+  cosine index the rows of such a sample are normalized first, so each weighs the same. A column of fewer
+  dimensions keeps its own values: there the rows of one of many lists lie close next to that rounding, and
+  E3M4 saves less. Only the sample is rounded: the codes, calibration and the rescore read the table's
+  exact vectors, so only where the centroids land moves. NEON and AVX2 convert the rows, and
   `cubelet.doctor()`'s `cpu_paths` names the path. No reindex.
 - **One way to refuse an index of another format, and no `reindex_native_indexes()`.** A later format
   keeps reading and writing every format a release wrote, as btree and GIN do, so an upgrade refuses no
@@ -199,8 +216,7 @@ pg_pinecone's history.
   with `auto_maintain` on, drops `<index>_ccold`). While a `REINDEX CONCURRENTLY` runs in its database, or
   a session there has `track_activities` off (the worker reads `pg_stat_activity`), the worker purges no
   schedule of a dropped index: the one the REINDEX is about to move stays. A cancel or a termination while
-  the copy looks up the index it copies ends the REINDEX. Page layout 3: indexes of layout 2 need a
-  `REINDEX`.
+  the copy looks up the index it copies ends the REINDEX.
 - **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
   `cubelet.schedule_maintenance` once it reaches one of its thresholds, without a separate opt-in; an
   unscheduled index is never rebuilt. To keep scheduled indexes reporting only, `ALTER SYSTEM SET
@@ -224,7 +240,7 @@ pg_pinecone's history.
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
-  on-disk format is not: one metapage layout (tag 4, no `mode` byte) for filtered and unfiltered indexes,
+  on-disk format is not: one metapage layout (tag 5, no `mode` byte) for filtered and unfiltered indexes,
   and the list page layout below. A pg_pinecone index's metapage is an unknown version: every scan and
   insert refuses it until a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and
   build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at
@@ -315,23 +331,22 @@ pg_pinecone's history.
   count, scan, write) and, on Linux, the backend's `RssAnon` at its end and its peak. A second line says
   whether the build's sort fit in memory or how many kB it wrote to disk. Nothing new at the default level.
 - **A build stays within `cubelet.build_work_mem`**, a new setting: 256 MB unless set, at least 64 MB, with
-  no maximum of its own (k-means takes a batch of its sample at a time, which 256 MB holds at 1,000 lists
-  where the rows round little: more goes to the sort and to holding a small table, which the build reads a
-  second time instead, with a NOTICE, if the system refuses the memory).
-  `maintenance_work_mem`, which also sizes `VACUUM` and every other index's build, does not change a build.
-  No session's `SET` reaches the worker's `REINDEX`: `ALTER SYSTEM` or `ALTER DATABASE .. SET` it there.
-  K-means keeps at least 10 sample rows a list: about 140 MB at 100M rows of 768-d (350 MB if its sample
-  keeps the column's own values), whatever the setting, beside the sample's draw and sort (up to three
-  eighths of the setting). A build used to hold every row until its pages were written (3.2 GB a million
-  rows at 768-d). Now it counts the table, trains k-means on a sample, then encodes the rows in batches
-  into Postgres's external sort, which runs to temporary files past its memory (`temp_tablespaces`; about
-  126 bytes a row at 768 dimensions, 21 more with a filter column), and writes the lists from the sort.
+  no maximum of its own (k-means takes a batch of its sample at a time, which 256 MB holds at 1,000 lists:
+  more goes to the sort and to holding a small table, which the build reads a second time instead, with a
+  NOTICE, if the system refuses the memory). `maintenance_work_mem`, which also sizes `VACUUM` and every
+  other index's build, does not change a build. No session's `SET` reaches the worker's `REINDEX`: `ALTER
+  SYSTEM` or `ALTER DATABASE .. SET` it there. K-means keeps at least 10 sample rows a list: about 140 MB
+  at 100M rows of 768-d, whatever the setting, beside the sample's draw and sort (up to three eighths of
+  the setting). A build used to hold every row until its pages were written (3.2 GB a million rows at
+  768-d). Now it counts the table, trains k-means on a sample, then encodes the rows in batches into
+  Postgres's external sort, which runs to temporary files past its memory (`temp_tablespaces`; about 126
+  bytes a row at 768 dimensions, 21 more with a filter column), and writes the lists from the sort.
   Calibration reads the lists it wrote. A table that fits half the memory is read once and held. If a full
-  batch of the k-means sample (100,000 rows) does not fit, the batches are smaller; the reference lists
-  the least to set for a full batch by dimension. A sort `temp_file_limit` or a full disk stops is `53400`
-  or `53100` with a hint. The same seed, table and `cubelet.build_work_mem` give the same index at any
-  `build_parallelism`. A concurrent build whose table lost every row between its passes builds a flat
-  index and says so in a NOTICE.
+  batch of the k-means sample (100,000 rows) does not fit, the batches are smaller; the reference lists the
+  least to set for a full batch by dimension. A sort `temp_file_limit` or a full disk stops is `53400` or
+  `53100` with a hint. The same seed, table and `cubelet.build_work_mem` give the same index at any
+  `build_parallelism`. A concurrent build whose table lost every row between its passes builds a flat index
+  and says so in a NOTICE.
 
 ## 0.13.0 — 2026-11-16
 

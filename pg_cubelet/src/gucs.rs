@@ -142,8 +142,7 @@ pub(crate) static BUILD_PARALLELISM: GucSetting<i32> =
 /// holds (`engine::build`). 256 MB fits a full batch of the
 /// k-means sample held as E3M4 at 1,000 lists for any column an
 /// index takes (250 MB at 2,000 dimensions, with the sample's draw
-/// and sort); more lists, or a column's own values where they take
-/// more, make a batch smaller.
+/// and sort); more lists make a batch smaller.
 pub(crate) static BUILD_WORK_MEM: GucSetting<i32> =
     GucSetting::<i32>::new(DEFAULT_BUILD_WORK_MEM);
 

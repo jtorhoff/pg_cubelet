@@ -39,6 +39,33 @@ pub(crate) fn set_latch(pid: i32) {
     }
 }
 
+/// The next full transaction id, as a `u64`: what a split stamps
+/// retired pages with (`engine::split`).
+pub(crate) fn next_full_xid() -> u64 {
+    // SAFETY: reads shared state under its own lock.
+    unsafe { pg_sys::ReadNextFullTransactionId().value }
+}
+
+/// The memory a VACUUM may use, in bytes: `autovacuum_work_mem` in an
+/// autovacuum worker if set, else `maintenance_work_mem`, as
+/// Postgres's own index cleanups take it.
+pub(crate) fn vacuum_work_mem_bytes() -> usize {
+    // SAFETY: reads backend globals (GUCs, in kB).
+    let kb = unsafe {
+        let own = pg_sys::autovacuum_work_mem;
+        if pg_sys::MyBackendType
+            == pg_sys::BackendType::B_AUTOVAC_WORKER
+            && own != -1
+        {
+            own
+        } else {
+            pg_sys::maintenance_work_mem
+        }
+    };
+
+    usize::try_from(kb).unwrap_or(0).saturating_mul(1024)
+}
+
 /// Whether a `CREATE EXTENSION` or `ALTER EXTENSION UPDATE` script is
 /// running.
 pub(crate) fn creating_extension() -> bool {
@@ -84,6 +111,54 @@ pub(crate) fn reports_create_index_concurrently() -> bool {
             && (*entry).st_progress_command == CREATE
             && (*entry).st_progress_param[COMMAND as usize]
                 == i64::from(CIC)
+    }
+}
+
+/// This backend's command progress report (`pg_stat_progress_*`), to
+/// begin again after a subtransaction's rollback, which ends it.
+pub(crate) struct Progress {
+    command: pg_sys::ProgressCommandType::Type,
+    target: pg_sys::Oid,
+    params: [i64; pg_sys::PGSTAT_NUM_PROGRESS_PARAM as usize],
+}
+
+impl Progress {
+    /// The report now, `None` if there is none.
+    pub(crate) fn now() -> Option<Self> {
+        use pg_sys::ProgressCommandType::PROGRESS_COMMAND_INVALID;
+
+        // SAFETY: as `reports_create_index_concurrently`.
+        unsafe {
+            let entry = pg_sys::MyBEEntry;
+
+            (!entry.is_null()
+                && (*entry).st_progress_command
+                    != PROGRESS_COMMAND_INVALID)
+                .then(|| Progress {
+                    command: (*entry).st_progress_command,
+                    target: (*entry).st_progress_command_target,
+                    params: (*entry).st_progress_param,
+                })
+        }
+    }
+
+    pub(crate) fn begin_again(&self) {
+        let at: [i32; pg_sys::PGSTAT_NUM_PROGRESS_PARAM as usize] =
+            std::array::from_fn(|i| i as i32);
+
+        // SAFETY: writes this backend's own entry; `at` and `params`
+        // are that many long.
+        unsafe {
+            pg_sys::pgstat_progress_start_command(
+                self.command,
+                self.target,
+            );
+            pg_sys::pgstat_progress_update_multi_param(
+                at.len() as i32,
+                at.as_ptr(),
+                self.params.as_ptr(),
+            );
+        }
     }
 }
 
@@ -155,6 +230,28 @@ pub(crate) fn column_type(
 ) -> pg_sys::Oid {
     // SAFETY: a syscache lookup.
     unsafe { pg_sys::get_atttype(relid, attnum) }
+}
+
+/// The type under a domain, through domains over domains; `oid`
+/// itself if it is no domain.
+pub(crate) fn base_type(oid: pg_sys::Oid) -> pg_sys::Oid {
+    // SAFETY: syscache lookups.
+    unsafe { pg_sys::getBaseType(oid) }
+}
+
+/// The type modifier of a column of type `oid` declared with
+/// `typmod`: a domain's is the one it was made with.
+pub(crate) fn base_typmod(
+    oid: pg_sys::Oid,
+    typmod: i32,
+) -> i32 {
+    let mut base = typmod;
+    // SAFETY: syscache lookups into a local. A domain takes no
+    // modifier of its own, so `typmod` is -1 for one, as Postgres
+    // asserts.
+    unsafe { pg_sys::getBaseTypeAndTypmod(oid, &mut base) };
+
+    base
 }
 
 /// Column `attnum` of `relid`'s collation; Postgres raises if there

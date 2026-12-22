@@ -1,12 +1,16 @@
 //! The `count` phase: rows and live rows, from every block or
-//! random ones; a table that fits half the memory is held here.
+//! random ones, and the k-means sample's center; a table that fits
+//! half the memory is held here.
 
 use pgrx::prelude::*;
 
 use crate::engine::{
     heap::{IndexRow, ScanRange},
     kmeans::MAX_BATCH_ROWS,
-    source::{COUNT_BLOCKS, Count, HeldRows, Push, draw_blocks},
+    metric::Metric,
+    source::{
+        COUNT_BLOCKS, Count, HeldRows, Push, Reservoir, draw_blocks,
+    },
 };
 
 use super::{
@@ -60,9 +64,9 @@ fn next_draw(
 }
 
 /// The `count` phase: rows with a vector and live rows, from every
-/// block or from random ones; a table that fits half the memory is
-/// read and held, returned for the later phases, and never read
-/// again.
+/// block or from random ones, and the median of some live rows at
+/// random; a table that fits half the memory is read and held,
+/// returned for the later phases, and never read again.
 pub(super) fn count_rows(
     ctx: &BuildCtx,
     phases: &mut Phases,
@@ -81,6 +85,8 @@ pub(super) fn count_rows(
             .filter(|&n| n < blocks)
             .map(|n| draw_blocks(blocks, n, ctx.seed));
         let mut count = Count::default();
+        let unit = ctx.metric == Metric::Cosine;
+        let mut kept = Reservoir::new(ctx.seed, ctx.dim_n, unit);
         // Rows of some blocks are no table to build from.
         let mut held = (hold && chosen.is_none()).then(|| {
             let limit =
@@ -98,22 +104,33 @@ pub(super) fn count_rows(
             {
                 phases.sample();
             }
-            if let Some(rows) = held.as_mut() {
-                let (entry, vector) = ctx
-                    .read(&row, alive)
-                    .expect("a row with a vector");
-                let pushed = if test_no_hold_memory() {
-                    Push::NoMemory
-                } else {
-                    rows.push(entry, &vector)
-                };
-                match pushed {
-                    Push::Held => {}
-                    Push::OverLimit => held = None,
-                    Push::NoMemory => {
-                        report_no_hold_memory();
-                        held = None;
-                    }
+            let Some(rows) = held.as_mut() else {
+                if alive {
+                    kept.offer(|| {
+                        ctx.read(&row, true)
+                            .expect("a row with a vector")
+                            .1
+                    });
+                }
+
+                return;
+            };
+            let (entry, vector) =
+                ctx.read(&row, alive).expect("a row with a vector");
+            if alive {
+                kept.offer(|| vector.clone());
+            }
+            let pushed = if test_no_hold_memory() {
+                Push::NoMemory
+            } else {
+                rows.push(entry, &vector)
+            };
+            match pushed {
+                Push::Held => {}
+                Push::OverLimit => held = None,
+                Push::NoMemory => {
+                    report_no_hold_memory();
+                    held = None;
                 }
             }
         };
@@ -147,6 +164,7 @@ pub(super) fn count_rows(
                 chosen,
                 rows,
                 live,
+                center: kept.center(),
             },
             held,
         );

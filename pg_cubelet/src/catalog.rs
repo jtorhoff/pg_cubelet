@@ -17,6 +17,7 @@ use crate::pg;
 pub(crate) struct ColumnCatalog {
     pub(crate) name: String,
     pub(crate) attnum: i16,
+    pub(crate) type_oid: pg_sys::Oid,
     pub(crate) type_name: String,
 }
 
@@ -63,6 +64,7 @@ pub(crate) fn all_columns(relid: pg_sys::Oid) -> Vec<ColumnCatalog> {
     pg::attributes(relid)
         .into_iter()
         .map(|attribute| ColumnCatalog {
+            type_oid: attribute.type_oid,
             type_name: type_name(attribute.type_oid),
             name: attribute.name,
             attnum: attribute.attnum,
@@ -79,16 +81,6 @@ fn type_name(oid: pg_sys::Oid) -> String {
     })
 }
 
-/// The type of a single named live column, or `None` if `relid` has
-/// no such column.
-pub(crate) fn column_type(
-    relid: pg_sys::Oid,
-    column: &str,
-) -> Option<String> {
-    pg::attribute_by_name(relid, column)
-        .map(|attribute| type_name(attribute.type_oid))
-}
-
 /// `column`'s `attstorage` letter: `p` plain, `e` external, `m` main,
 /// `x` extended.
 pub(crate) fn column_storage(
@@ -98,20 +90,21 @@ pub(crate) fn column_storage(
     pg::attribute_by_name(relid, column).map(|a| a.storage)
 }
 
-/// The declared `atttypmod` of `column`, i.e. its `vector` dimension
-/// (`-1` when undeclared, e.g. a bare `vector` column with no `(n)`).
+/// The declared dimension of vector column `column`, its own or its
+/// domain's (`-1` when undeclared, e.g. a bare `vector` column with
+/// no `(n)`).
 /// Panics if `column` doesn't exist — callers must already have
-/// validated that via [`all_columns`] or [`column_type`].
+/// validated that via [`all_columns`] or [`pg::attribute_by_name`].
 pub(crate) fn vector_dimension(
     relid: pg_sys::Oid,
     column: &str,
 ) -> i32 {
-    pg::attribute_by_name(relid, column)
-        .expect(
-            "pg_cubelet: column disappeared between its catalog \
-             lookup and the dimension check",
-        )
-        .typmod
+    let attribute = pg::attribute_by_name(relid, column).expect(
+        "pg_cubelet: column disappeared between its catalog lookup \
+         and the dimension check",
+    );
+
+    pg::base_typmod(attribute.type_oid, attribute.typmod)
 }
 
 /// The opclass of `index_relid`'s first key column, keyed by the

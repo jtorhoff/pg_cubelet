@@ -1,13 +1,14 @@
 //! The centroid directory and the rotation, read or built once per
-//! relcache lifetime into the backend's cache.
+//! relcache lifetime (the directory once per metapage generation
+//! too) into the backend's cache.
 
 use std::rc::Rc;
 
 use crate::engine::{
     buffer::Index,
     cache::{self, Directory},
-    chain::Walker,
-    metapage::MetaPage,
+    chain::{MoreEntries, Walker, too_few_entries, too_many_entries},
+    metapage::{self, MetaPage},
     rotation::{self, Rotation},
 };
 
@@ -31,16 +32,63 @@ pub(crate) fn cached_rotation(
 }
 
 /// The centroid directory, read from its page chain on the first
-/// clustered scan per relcache lifetime and cached
-/// ([`crate::engine::cache`]): at 1M x 768d it is ~3MB of locked page
-/// reads.
+/// clustered scan per relcache lifetime and metapage generation, and
+/// cached ([`crate::engine::cache`]): at 1M x 768d it is ~3MB of
+/// locked page reads. Of `meta`'s generation or a later one.
+///
+/// A split (`engine::split`) changes the directory and bumps the
+/// generation in one WAL record, but a walk locks one page at a
+/// time: a walk is kept only if the generation it started at is
+/// still the one after it, else it starts again.
 pub(crate) fn cached_directory(
     index: Index,
     meta: &MetaPage,
 ) -> Rc<Directory> {
-    if let Some(directory) = cache::directory(index) {
+    if let Some(directory) = cache::directory(index, meta.generation)
+    {
         return directory;
     }
+    let mut meta = *meta;
+    loop {
+        let read = read_directory(index, &meta);
+        #[cfg(feature = "pg_test")]
+        if let Some(split) = TEST_DIRECTORY_READ.take() {
+            split();
+        }
+        let moved = metapage::read(index);
+        if moved.generation != meta.generation {
+            meta = moved;
+            continue;
+        }
+        // An unmoved metapage names the entries there are.
+        let Ok(directory) = read else {
+            too_many_entries(index, meta.n_lists);
+        };
+        if directory.n_entries() != meta.n_lists as usize {
+            too_few_entries(index, meta.n_lists);
+        }
+        let directory = Rc::new(directory);
+        cache::put_directory(index, directory.clone());
+
+        return directory;
+    }
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: runs once, after a walk of a directory and before
+    /// the metapage is read again.
+    pub(crate) static TEST_DIRECTORY_READ:
+        std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// One walk of the directory `meta` names, which a split may move
+/// under it: `Err` where the pages hold more entries.
+fn read_directory(
+    index: Index,
+    meta: &MetaPage,
+) -> Result<Directory, MoreEntries> {
     let dim = meta.dim as usize;
     let padded = rotation::padded_dim(dim);
     // Bounded by `metapage::read`'s validation, but the one place a
@@ -55,9 +103,12 @@ pub(crate) fn cached_directory(
             meta.n_lists
         );
     }
-    let Ok(mut directory) =
-        Directory::try_with_capacity(dim, padded, n_lists)
-    else {
+    let Ok(mut directory) = Directory::try_with_capacity(
+        dim,
+        padded,
+        n_lists,
+        meta.generation,
+    ) else {
         crate::errors::SqlError::new(
             pgrx::PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
             format!(
@@ -75,7 +126,7 @@ pub(crate) fn cached_directory(
         ))
         .raise()
     };
-    // `P^T c` for every entry, once per relcache lifetime.
+    // `P^T c` for every entry, once per directory read.
     let rotation = cached_rotation(index, meta);
 
     Walker::new(index).dir_pages(meta, |dir_page| {
@@ -88,15 +139,13 @@ pub(crate) fn cached_directory(
                     .iter()
                     .map(|&f| f32::from_le_bytes(f)),
                 dir_page.list_head(i),
+                dir_page.chain_id(i),
                 |centroid, out| rotation.apply_into(centroid, out),
             );
         }
-    });
+    })?;
 
-    let directory = Rc::new(directory);
-    cache::put_directory(index, directory.clone());
-
-    directory
+    Ok(directory)
 }
 
 /// Test-only: overwrites directory page `block`'s `n_entries`, the

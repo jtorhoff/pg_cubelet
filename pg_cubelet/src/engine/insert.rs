@@ -12,23 +12,30 @@
 //! within `MAX_GENERIC_XLOG_PAGES`.
 //!
 //! **Empty lists stay empty.** A list empty at build time has no head
-//! in the directory, and each backend caches the directory on the
-//! grounds that only a rebuild changes it. Such an insert goes to the
-//! nearest centroid with a non-empty list instead: assignment is
-//! approximate anyway, that centroid ranks next, and the rescore is
-//! exact. A list never loses its head (VACUUM keeps emptied pages in
-//! the chain).
+//! in the directory. Such an insert goes to the nearest centroid with
+//! a non-empty list instead: assignment is approximate anyway, that
+//! centroid ranks next, and the rescore is exact. A list never loses
+//! its head (VACUUM keeps emptied pages in the chain).
+//!
+//! **Splits.** VACUUM splits a grown list (`engine::split`) while
+//! inserts append to it, and seals its tail as it publishes the
+//! halves. A sealed tail with the metapage's generation moved, or a
+//! tail of another chain id, means this backend's directory is older
+//! than the split: it is read again and the row placed anew. A seal
+//! with the generation unmoved is what a split that stopped left: the
+//! row is appended.
 //!
 //! ## Concurrency
 //! The chain walk locks one page at a time, exclusively, and re-reads
 //! `next_block` under the lock before treating a page as the tail:
 //! `next_block` only goes `INVALID -> valid`, so a page that grew a
 //! `next` forwards the walk. Racing extenders of one tail serialize
-//! on its lock; extenders of different tails on the relation
-//! extension lock (`buffer::Index::extend`). The counter bump locks
+//! on its lock; extenders of different tails get different
+//! pages (`buffer::Index::allocate`: a freed page's conditional lock,
+//! or the relation extension lock). The counter bump locks
 //! block 0 alone and releases it before the walk, so no path holds
 //! two page locks but tail + fresh page, which no other backend can
-//! reach yet.
+//! reach yet, and a sealed tail + block 0, in a split's order.
 //!
 //! ## The drift counter
 //! Every insert bumps `inserted_since_build` in its own record, after
@@ -72,26 +79,17 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::{self, Image, Index, Lock},
-    cache::Directory,
-    chain::{Chain, Walker},
+    chain::{Chain, ChainRef, Walker},
     metapage::{self, FlatRows, Format, INVALID_BLOCK, MetaPage},
     metric::{Metric, first_non_finite, normalise_into},
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq, scan,
 };
 
-/// The non-empty list whose centroid is nearest to `vector` (module
-/// docs) and its head block. A list at a NaN distance (`inf - inf`
-/// from finite inputs) is picked only if every one is.
-fn nearest_list(
-    directory: &Directory,
-    metric: Metric,
-    vector: &[f32],
-) -> Option<(usize, pg_sys::BlockNumber)> {
-    directory
-        .nearest(metric, vector)
-        .map(|i| (i, directory.list_head(i)))
-}
+/// [`append_to_chain`] did not append: a split has retired the chain
+/// since this backend read its directory (or the index is corrupt).
+#[derive(Debug)]
+pub(crate) struct Retired;
 
 /// `aminsert` (module docs). `decode` reads the row's vector and
 /// filter value; the listless reset image never calls it, so there
@@ -134,20 +132,6 @@ pub(crate) fn insert_row(
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
 
-    let directory = scan::cached_directory(idx, meta);
-    // k-means centroids come from data, so some list is non-empty;
-    // a flat index's one chain always has a head; no chain is ever
-    // removed. A directory with no head is a corrupt one.
-    let Some((entry, head)) =
-        nearest_list(&directory, meta.metric, &vector)
-    else {
-        crate::engine::buffer::corrupt!(
-            idx,
-            "pg_cubelet: corrupt index — no list has a head page to \
-             insert into"
-        )
-    };
-
     // Encoded relative to its list's centroid; the unit vector for
     // cosine, as the build.
     let rotation = scan::cached_rotation(idx, meta);
@@ -158,34 +142,81 @@ pub(crate) fn insert_row(
     } else {
         &vector
     };
-    let code =
-        rabitq::encode(&rotation, x, directory.centroid(entry));
-    let code_bytes: Vec<u8> =
-        code.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let record = ListRecord {
-        code: Cow::Borrowed(&code_bytes),
-        rnorm: code.rnorm,
-        dot: code.dot,
-        rc: code.rc,
-        tid: heap_tid,
-        fval,
-        fnull,
-    };
 
-    // After validation, before the append (module docs).
-    let inserted = bump_inserted_count(idx);
-    if meta.is_flat {
-        warn_flat_growth(idx, meta, inserted, outgrown);
+    let mut outgrown = Some(outgrown);
+
+    // A split (`engine::split`) that has published since the
+    // directory was read moves the generation: read it again.
+    let mut meta = *meta;
+    let mut directory = scan::cached_directory(idx, &meta);
+    loop {
+        // k-means centroids come from data, so some list is
+        // non-empty; a flat index's one chain always has a head; no
+        // list loses its head. A directory with no head is a corrupt
+        // one.
+        let Some(entry) = directory.nearest(meta.metric, &vector)
+        else {
+            crate::engine::buffer::corrupt!(
+                idx,
+                "pg_cubelet: corrupt index — no list has a head page \
+                 to insert into"
+            )
+        };
+        let code =
+            rabitq::encode(&rotation, x, directory.centroid(entry));
+        let code_bytes: Vec<u8> =
+            code.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let record = ListRecord {
+            code: Cow::Borrowed(&code_bytes),
+            rnorm: code.rnorm,
+            dot: code.dot,
+            rc: code.rc,
+            tid: heap_tid,
+            fval,
+            fnull,
+        };
+        // After validation, before the append (module docs); once.
+        if let Some(outgrown) = outgrown.take() {
+            let inserted = bump_inserted_count(idx);
+            if meta.is_flat {
+                warn_flat_growth(idx, &meta, inserted, outgrown);
+            }
+        }
+        #[cfg(feature = "pg_test")]
+        if let Some(split) = TEST_BEFORE_APPEND.take() {
+            split();
+        }
+        let Err(Retired) = append_to_chain(
+            idx,
+            directory.chain(entry),
+            meta.format,
+            meta.code_bytes(),
+            meta.has_filter(),
+            &record,
+        ) else {
+            return;
+        };
+        let now = metapage::read(idx);
+        if now.generation == meta.generation {
+            // No split published, yet the chain is another's.
+            crate::engine::buffer::corrupt!(
+                idx,
+                "pg_cubelet: corrupt index — list {entry}'s chain \
+                 carries another chain id"
+            )
+        }
+        meta = now;
+        directory = scan::cached_directory(idx, &meta);
     }
+}
 
-    append_to_chain(
-        idx,
-        head,
-        meta.format,
-        meta.code_bytes(),
-        meta.has_filter(),
-        &record,
-    );
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: runs once, after an insert chose its list and
+    /// before it appends to it.
+    pub(crate) static TEST_BEFORE_APPEND:
+        std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Refuses `vector` if a component is not finite: no build can
@@ -292,28 +323,34 @@ fn should_warn_flat_growth(
         && (effective_total / threshold).is_power_of_two()
 }
 
-/// Walks `head`'s chain to its tail and appends one record: in place
-/// (one page) or by extending the chain (two pages, one record). See
-/// the module docs on locking.
-fn append_to_chain(
+/// Walks `chain` to its tail and appends one record: in place (one
+/// page) or by extending the chain (two pages, one record). See the
+/// module docs on locking. Refuses a chain a split has retired, and
+/// a page of another chain.
+pub(crate) fn append_to_chain(
     index: Index,
-    head: pg_sys::BlockNumber,
+    chain: ChainRef,
     format: Format,
     code_bytes: usize,
     has_filter: bool,
     record: &ListRecord<'_>,
-) {
+) -> Result<(), Retired> {
     let geometry =
         pages::Geometry::new(format, code_bytes, has_filter);
     let capacity = geometry.capacity;
     let mut hops = Walker::new(index).hops(Chain::List);
-    let mut block = head;
+    let mut block = chain.head;
+    let chain_id = chain.id;
 
     loop {
         // A corrupt, cyclic chain must raise, not spin holding page
         // locks.
         hops.step();
         let mut tail = index.read(block, Lock::Exclusive);
+        // Before the parse: a reused page may be of another kind.
+        if pages::chain_id_of(tail.contents()) != Some(chain_id) {
+            return Err(Retired);
+        }
         let list_page = match ListPage::parse(
             tail.contents(),
             format,
@@ -336,6 +373,14 @@ fn append_to_chain(
         if next_block != INVALID_BLOCK {
             block = next_block;
             continue;
+        }
+        // Under the tail's lock, which a split holds from its seal to
+        // its publish.
+        if list_page.sealed()
+            && metapage::read_generation_fresh(index)
+                != Some(chain.generation)
+        {
+            return Err(Retired);
         }
         let n = list_page.n;
 
@@ -375,7 +420,7 @@ fn append_to_chain(
                 );
             }
 
-            return;
+            return Ok(());
         }
 
         if n < capacity {
@@ -387,17 +432,18 @@ fn append_to_chain(
                 appended.push(&list_page.record(i));
             }
             appended.push(record);
-            let body = appended.finish(next_block);
+            let body = appended.finish_rewrite(&list_page);
             write_whole(index, &mut tail, &body);
 
-            return;
+            return Ok(());
         }
 
         // Tail full: extend. The fresh page is allocated under the
         // tail's lock so the link and the fresh contents commit as
         // one record; no walker sees one without the other.
         //
-        // `Index::extend` takes the extension lock: under
+        // A freed page is locked conditionally (`Index::allocate`);
+        // else `Index::extend` takes the extension lock: under
         // `aminsert`'s RowExclusiveLock two backends extending
         // different tails could otherwise get the same block and
         // cross-link the chains. Taking it while holding the tail is
@@ -413,11 +459,11 @@ fn append_to_chain(
                  pd_lower {lower} ends inside its header"
             );
         }
-        let mut fresh = index.extend();
+        let mut fresh = index.allocate();
         let fresh_block = fresh.block();
         let mut single = ListBody::with_capacity(&geometry, 1);
         single.push(record);
-        let body = single.finish(INVALID_BLOCK);
+        let body = single.finish(INVALID_BLOCK, chain_id);
         buffer::write(
             index,
             [(&mut tail, Image::Delta), (&mut fresh, Image::Full)],
@@ -429,7 +475,7 @@ fn append_to_chain(
             },
         );
 
-        return;
+        return Ok(());
     }
 }
 
@@ -461,7 +507,7 @@ pub(crate) fn test_set_pd_lower(
 
 #[cfg(test)]
 mod tests {
-    use super::{flat_outgrown, nearest_list, should_warn_flat_growth};
+    use super::{flat_outgrown, should_warn_flat_growth};
     use crate::engine::{
         cache::Directory, metapage::INVALID_BLOCK, metric::Metric,
     };
@@ -474,7 +520,8 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for nan in [f32::NAN, -f32::NAN] {
                 let mut directory =
-                    Directory::try_with_capacity(2, 64, 5).unwrap();
+                    Directory::try_with_capacity(2, 64, 5, 0)
+                        .unwrap();
                 for (centroid, head) in [
                     ([nan; 2], 10),
                     ([1.0, 0.0], INVALID_BLOCK),
@@ -482,11 +529,11 @@ mod tests {
                     ([1.0, 0.5], 13),
                     ([nan; 2], 14),
                 ] {
-                    directory.push(centroid, head, |_, _| ());
+                    directory.push(centroid, head, 1, |_, _| ());
                 }
                 assert_eq!(
-                    nearest_list(&directory, metric, &[1.0, 0.0]),
-                    Some((3, 13)),
+                    directory.nearest(metric, &[1.0, 0.0]),
+                    Some(3),
                     "{metric:?}"
                 );
             }

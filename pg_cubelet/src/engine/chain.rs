@@ -4,7 +4,8 @@
 //! and counts its hops ([`metapage::max_chain_hops`]), so a corrupt,
 //! cyclic `next_block` raises instead of spinning.
 //!
-//! The read-only walks are here whole. VACUUM's sweep and an insert's
+//! The read-only walks are here whole; a list's checks its chain id
+//! on every page. VACUUM's sweep and an insert's
 //! tail append rewrite the page they hold, so they read it
 //! themselves and take only the [`Hops`] guard.
 
@@ -17,18 +18,24 @@ use pgrx::pg_sys;
 use super::{
     buffer::{Index, Lock, corrupt},
     metapage::{self, INVALID_BLOCK, MetaPage},
-    pages::{DirPage, Geometry, ListPage},
+    pages::{self, DirPage, Geometry, ListPage},
 };
+
+/// A list's chain as a directory entry names it: the first block,
+/// the id its pages carry, and the metapage generation of the
+/// directory it was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainRef {
+    pub(crate) head: pg_sys::BlockNumber,
+    pub(crate) id: u32,
+    pub(crate) generation: u32,
+}
 
 /// Which chain a walk follows, as its errors name it.
 #[derive(Clone, Copy)]
 pub(crate) enum Chain {
-    /// A list's pages, for a walk that does not know the list's
-    /// number.
+    /// A list's pages.
     List,
-    /// The pages of list number `.0`, for one that does
-    /// (`_debug_list_pages`).
-    NumberedList(usize),
     /// The centroid directory's pages.
     Directory,
 }
@@ -40,14 +47,14 @@ impl fmt::Display for Chain {
     ) -> fmt::Result {
         match self {
             Chain::List => f.write_str("list page"),
-            Chain::NumberedList(list) => write!(f, "list {list}"),
             Chain::Directory => f.write_str("centroid directory"),
         }
     }
 }
 
 /// The walks of one index. The hop ceiling is its block count when
-/// the walker is made: a walker kept across a long sweep keeps it.
+/// the walker is made; a walk past it reads the count again
+/// ([`Hops::step`]).
 pub(crate) struct Walker<'rel> {
     index: Index<'rel>,
     max_hops: u64,
@@ -93,21 +100,38 @@ impl<'rel> Walker<'rel> {
         }
     }
 
-    /// Visits each page of the list chain from `head` in order,
-    /// share-locked and parsed with `geometry`
-    /// ([`geometry`](Self::geometry)).
-    pub(crate) fn list_pages(
+    /// Visits each page of the chain a directory entry names, in
+    /// order, share-locked and parsed with `geometry`
+    /// ([`geometry`](Self::geometry)). Every page must carry the
+    /// chain's id, checked before the page is parsed
+    /// (`pages::chain_id_of`). A standby's scan whose directory is
+    /// older than the reuse of a page (`engine::split`) finds another
+    /// id: nothing makes the replay wait for it, and where the
+    /// generation has moved since, the query is cancelled as a
+    /// recovery conflict would. (A primary's reuse waits for every
+    /// snapshot that could hold that directory.) With the generation
+    /// unmoved it is corruption.
+    pub(crate) fn chain_pages(
         &self,
-        head: pg_sys::BlockNumber,
+        chain: ChainRef,
         geometry: &Geometry,
-        chain: Chain,
         mut visit: impl FnMut(pg_sys::BlockNumber, &ListPage<'_>),
     ) {
-        let mut hops = self.hops(chain);
-        let mut block = head;
+        let mut hops = self.hops(Chain::List);
+        let mut block = chain.head;
         while block != INVALID_BLOCK {
             hops.step();
             let page = self.index.read(block, Lock::Share);
+            let found = pages::chain_id_of(page.contents());
+            if found != Some(chain.id) {
+                drop(page);
+                retired_chain(
+                    self.index,
+                    block,
+                    chain,
+                    found.unwrap_or(pages::NO_CHAIN),
+                )
+            }
             let list_page =
                 match ListPage::parse_with(page.contents(), geometry)
                 {
@@ -126,13 +150,15 @@ impl<'rel> Walker<'rel> {
         }
     }
 
-    /// Visits the centroid directory's pages in order, share-locked.
-    /// Raises once they hold more entries than `meta`'s `n_lists`.
+    /// Visits the centroid directory's pages in order, share-locked,
+    /// stopping with `Err` where they hold more entries than `meta`'s
+    /// `n_lists`: a split that appended one after `meta` was read
+    /// (`scan::directory`), or corruption.
     pub(crate) fn dir_pages(
         &self,
         meta: &MetaPage,
         mut visit: impl FnMut(&DirPage<'_>),
-    ) {
+    ) -> Result<(), MoreEntries> {
         let dim = meta.dim as usize;
         let n_lists = meta.n_lists as usize;
         let mut seen = 0;
@@ -154,19 +180,14 @@ impl<'rel> Walker<'rel> {
                 }
             };
             if seen + dir_page.n_entries > n_lists {
-                drop(page);
-                corrupt!(
-                    self.index,
-                    "pg_cubelet: corrupt centroid directory — more \
-                     entries across its pages than the metapage's \
-                     n_lists ({})",
-                    meta.n_lists
-                );
+                return Err(MoreEntries);
             }
             seen += dir_page.n_entries;
             visit(&dir_page);
             block = dir_page.next_block;
         }
+
+        Ok(())
     }
 
     /// Each directory entry's `list_head`, in list order, without the
@@ -176,16 +197,89 @@ impl<'rel> Walker<'rel> {
         meta: &MetaPage,
     ) -> Vec<pg_sys::BlockNumber> {
         let mut heads = Vec::with_capacity(meta.n_lists as usize);
-        self.dir_pages(meta, |dir_page| {
+        let walked = self.dir_pages(meta, |dir_page| {
             heads.extend(
                 (0..dir_page.n_entries)
                     .map(|i| dir_page.list_head(i)),
             );
         });
+        if walked.is_err() {
+            too_many_entries(self.index, meta.n_lists);
+        }
+        if heads.len() != meta.n_lists as usize {
+            too_few_entries(self.index, meta.n_lists);
+        }
 
         heads
     }
 }
+
+/// [`Walker::chain_pages`]'s error for a page of another chain.
+fn retired_chain(
+    index: Index,
+    block: pg_sys::BlockNumber,
+    chain: ChainRef,
+    found: u32,
+) -> ! {
+    // Not whether this is a standby: it may have been promoted since
+    // the scan read its directory.
+    if metapage::read_generation_fresh(index)
+        != Some(chain.generation)
+    {
+        crate::errors::SqlError::new(
+            pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+            format!(
+                "pg_cubelet: index {} changed under this scan: \
+                 a VACUUM that split a list reused block {block}",
+                index.qualified_name()
+            ),
+        )
+        .hint(
+            "retry the query; on a standby, hot_standby_feedback = \
+             on keeps the primary from reusing pages a query still \
+             reads",
+        )
+        .raise()
+    }
+
+    corrupt!(
+        index,
+        "pg_cubelet: corrupt list page at block {block} — chain id \
+         {found}, the directory names {}",
+        chain.id
+    )
+}
+
+/// Raises for directory pages that hold more entries than an
+/// unmoved metapage's `n_lists`.
+pub(crate) fn too_many_entries(
+    index: Index,
+    n_lists: u32,
+) -> ! {
+    corrupt!(
+        index,
+        "pg_cubelet: corrupt centroid directory — more entries \
+         across its pages than the metapage's n_lists ({n_lists})"
+    )
+}
+
+/// As [`too_many_entries`], for fewer: a walk that took them for all
+/// would pass lists over, or take their pages for unused.
+pub(crate) fn too_few_entries(
+    index: Index,
+    n_lists: u32,
+) -> ! {
+    corrupt!(
+        index,
+        "pg_cubelet: corrupt centroid directory — fewer entries \
+         across its pages than the metapage's n_lists ({n_lists})"
+    )
+}
+
+/// The directory's pages hold more entries than the metapage read
+/// before the walk names ([`Walker::dir_pages`]).
+#[derive(Debug)]
+pub(crate) struct MoreEntries;
 
 /// The guard of one walk: [`step`](Self::step) before each page.
 #[must_use = "a walk must `step` its guard before each page"]
@@ -198,10 +292,14 @@ pub(crate) struct Hops<'rel> {
 
 impl Hops<'_> {
     /// Before reading the next page: raises on a cancel, or once the
-    /// walk has taken more hops than [`metapage::max_chain_hops`].
+    /// walk has taken more hops than [`metapage::max_chain_hops`],
+    /// read again first: inserts may have grown the chain since.
     pub(crate) fn step(&mut self) {
         pgrx::check_for_interrupts();
         self.taken += 1;
+        if self.taken > self.max {
+            self.max = metapage::max_chain_hops(self.index);
+        }
         if self.taken > self.max {
             corrupt!(
                 self.index,

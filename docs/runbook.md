@@ -133,13 +133,18 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 - **Dump and restore.** `pg_dump` writes the option into the `CREATE INDEX`, which a restore runs after loading the data but before it restores GRANTs and refreshes materialized views. The build then fails, and the restore goes on without the index (or stops, with `--exit-on-error` or `ON_ERROR_STOP`), when the owner of the indexed table reads the queries through a GRANT (a table or schema another role owns) or the queries are a materialized view. A parallel `pg_restore -j` can also build the index before the queries table is loaded (it does not know the dependency). Restore without `-j` when the queries are a table (or a view over tables) the indexed table's owner owns, in `public` or a schema that role owns; otherwise create the index after the restore.
 - **Refresh.** Replace the rows when the workload moves and `REINDEX`: inserts into the table of queries recalibrate nothing.
 
-**When centroids are rebuilt.** The IVF centroids (and the calibrated probe count and pool) are computed
-once at `CREATE INDEX` and recomputed **only** by a full build/REINDEX — there is no incremental or
-scheduled centroid refresh, and `aminsert` never moves them (it assigns each new row to the nearest
-existing centroid). So the centroid-rebuild cadence is exactly your REINDEX cadence: **none for an
-unscheduled clustered index** (its centroids never change after the initial build until you `REINDEX` by hand),
-or — once `cubelet.schedule_maintenance` schedules it and `cubelet.auto_maintain` is on (the
-default) — once the lists have grown or the rows fit them badly enough to cost scans (below).
+**When centroids change.** The IVF centroids (and the calibrated probe count and pool) are computed at
+`CREATE INDEX` and recomputed in full only by a REINDEX. `aminsert` never moves them: it assigns each new
+row to the nearest existing centroid. **VACUUM splits a list that has grown** past 1.5 times the average list
+at the build, times the square root of the table's growth since (4x the rows: 3 times), by 2-means on that
+list's rows; no other list's rows move. With the automatic list count that is 1.5 times the list a fresh build
+of the current rows would have; an index built with `n_lists` set gains lists past that count at the same pace.
+Autovacuum's insert threshold sets the pace; a manual `VACUUM` splits at once (`VACUUM (VERBOSE)` reports the
+splits at INFO, other VACUUMs in the server log). The default probe count grows with the square root of the
+list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw, the split
+index scanned within -4..+10% of a fresh build at the same recall, the unsplit one +6..+50%. A REINDEX still
+recalibrates; `cubelet.schedule_maintenance` schedules one at `drift_threshold` inserts (default `0.2`, see
+below). Deletes never trigger a recompute.
 
 **What makes a rebuild pay.** Measured on wiki_dpr (768d, 100,000 rows growing to 400,000) and SIFT
 (128d, 200,000 to 800,000), as the work a query does to reach recall@10 0.95 against a fresh build of
@@ -306,32 +311,29 @@ scheduling and the attempt). A split shows up as a repeated `must be owner of in
 `ALTER TABLE ... OWNER TO <role>` (which reassigns the table's indexes with it), then re-run
 `schedule_maintenance` to unpark.
 
-**What this does NOT do.** No incremental per-list re-cluster/split-merge: a scheduled REINDEX always rebuilds the
-whole index from the live heap, never patches individual IVF lists in place. No adaptive/
-self-tuning threshold — the thresholds are whatever you set them to, forever, until you
-reschedule. REINDEX past a threshold is the only rebuild path.
+**What this does NOT do.** No merge of shrunken lists: VACUUM's list splits (above) are the only in-place
+re-cluster, and they do not recalibrate. A scheduled REINDEX rebuilds the whole index from the live heap. No
+adaptive threshold: `drift_threshold` is whatever you set it to until you reschedule, and nothing reclusters
+below it but those splits.
 
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `cubelet.build_work_mem`
-(256 MB unless set, at least 64 MB; [reference](reference.md)): it encodes the rows into
-Postgres's external sort, which writes runs to temporary files past that. The exception is a batch
-of the k-means sample, at least 10 rows a list: about 140 MB for 100M rows at 768 dimensions, 350 MB
-if its rows keep their own values, however small the setting, beside the sample's draw and sort (up
-to three eighths of the setting). A NOTICE, or the worker's WARNING in the server log, names the
-setting that holds it; one also says when the count's random blocks hold fewer live rows than the
-sample asks, or the system refuses the memory to hold a small table (neither needs anything done).
-Give `temp_tablespaces`
-room for about 126 bytes a row at 768 dimensions (21 more with a filter column), and
-`temp_file_limit` too if set. A table past 160,000 rows trains k-means on 250 sample rows a list
-in batches of 100,000, and the rows past the first batch wait in a second sort: at 768 dimensions
-2.1 GB of temporary files for 10M rows and 7.4 GB for 100M, a quarter of that where the rows round
-little. Below a full batch (100,000 rows: about 300 MB at 768 dimensions, 80 MB where its rows
-round little; by dimension in the
-[reference](reference.md#native-engine-probe-count-pool-and-storage-plain)), the batches are
-smaller, and the sample's rows the same, up to those whose draw (24 bytes a row) takes a quarter of
-the setting: 700,000 at 64 MB, 2.8M at 256 MB, with a NOTICE past them. `maintenance_work_mem`,
-which sizes `VACUUM` and every other index's build, does not change a build. No session's `SET`
-reaches the worker's REINDEX: `ALTER SYSTEM` or `ALTER DATABASE .. SET` `cubelet.build_work_mem`
-for the worker.
+(256 MB unless set, at least 64 MB; [reference](reference.md)): it encodes the rows into Postgres's
+external sort, which writes runs to temporary files past that. The exception is a batch of the
+k-means sample, at least 10 rows a list: about 140 MB for 100M rows at 768 dimensions, however
+small the setting, beside the sample's draw and sort (up to three eighths of the setting). A
+NOTICE, or the worker's WARNING in the server log, names the setting that holds it; one also says
+when the count's random blocks hold fewer live rows than the sample asks, or the system refuses the
+memory to hold a small table (neither needs anything done). Give `temp_tablespaces` room for about
+126 bytes a row at 768 dimensions (21 more with a filter column), and `temp_file_limit` too if set.
+A table past 160,000 rows trains k-means on 250 sample rows a list in batches of 100,000, and the
+rows past the first batch wait in a second sort: at 768 dimensions about 0.5 GB of temporary files
+for 10M rows and 1.9 GB for 100M. Below a full batch (100,000 rows: about 80 MB at 768 dimensions;
+by dimension in the [reference](reference.md#native-engine-probe-count-pool-and-storage-plain)),
+the batches are smaller, and the sample's rows the same, up to those whose draw (24 bytes a row)
+takes a quarter of the setting: 700,000 at 64 MB, 2.8M at 256 MB, with a NOTICE past them.
+`maintenance_work_mem`, which sizes `VACUUM` and every other index's build, does not change a
+build. No session's `SET` reaches the worker's REINDEX: `ALTER SYSTEM` or `ALTER DATABASE .. SET`
+`cubelet.build_work_mem` for the worker.
 
 **The filtered probe-fraction ramp, and its limits.** A filtered scan in mode H
 automatically probes more IVF lists than an unfiltered one — `min(0.5, 4x the unfiltered
@@ -363,7 +365,7 @@ A changed function signature or default lives in the catalog, so it takes effect
 
 **A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
 
-**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and `VACUUM` (autovacuum too) fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 3): REINDEX it` (SQLSTATE 55000), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
+**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (another metapage layout: every development build before list splits) or `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 
