@@ -11,7 +11,7 @@ mod cost;
 use pgrx::{PgBox, PgMemoryContexts, prelude::*};
 
 use crate::engine::{
-    split::{Outcome, Step},
+    split::{self, Outcome, Step},
     buffer::Index,
     heap::IndexRow,
     metapage::{self, MetaPage},
@@ -224,13 +224,6 @@ unsafe extern "C-unwind" fn aminsert(
         let idx = Index::from_raw(index);
         let meta = metapage::read(idx);
         let columns = (*(*index).rd_att).natts as usize;
-        if meta.has_filter() && columns < 2 {
-            crate::engine::buffer::corrupt!(
-                idx,
-                "pg_cubelet: corrupt metapage — a filter column \
-                 on an index with no column for it"
-            );
-        }
         let half = crate::vector::indexes_halfvec((*index).rd_id);
         let row = IndexRow::from_raw(
             (*heap).rd_id,
@@ -368,7 +361,7 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
         let mut done = Outcome::default();
         let stopped = crate::guard::isolated_unless(
             std::panic::AssertUnwindSafe(|| {
-                crate::engine::split::maintain(index, heap, &mut done)
+                split::maintain(index, heap, &mut done)
             }),
             |caught| caught.ends_the_call(),
         )
@@ -380,37 +373,24 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
     }
 }
 
-/// The WARNINGs of the errors a cleanup went on after, and the log
+/// The WARNING of the error that `stopped` a cleanup, and the log
 /// line of one that did something: INFO under `VACUUM (VERBOSE)`,
-/// else LOG, so the server log shows autovacuum's.
+/// else LOG, so the server log shows autovacuum's. The errors it went
+/// on after have had their WARNINGs (`Failure::warn`).
 pub(crate) fn report_maintenance(
     index: Index,
     done: &Outcome,
     stopped: Option<&Caught>,
     verbose: bool,
 ) {
-    for failure in &done.failed {
-        let entry = failure.entry;
-        let (what, next) = match failure.step {
-            Step::Split => (
-                format!("the split of list {entry} stopped"),
-                "the list is tried again once it has grown a quarter",
-            ),
-            Step::Mark => (
-                format!("marking list {entry} to wait stopped"),
-                "the next VACUUM may try to split the list again",
-            ),
-            Step::Repair => (
-                format!("cleaning up after list {entry} stopped"),
-                "the next VACUUM may try to split the list again; \
-                 a later one frees the pages the split wrote",
-            ),
-        };
-        warn_of(index, &what, next, &failure.caught);
-    }
     if let Some(caught) = stopped {
         let next = "the next VACUUM tries again";
-        warn_of(index, "list maintenance stopped", next, caught);
+        split::warn_of(
+            index,
+            "list maintenance stopped",
+            next,
+            caught,
+        );
     }
     if done.is_empty() && stopped.is_none() {
         return;
@@ -454,39 +434,6 @@ pub(crate) fn report_maintenance(
     }
 }
 
-/// A WARNING of an error the VACUUM went on after: its SQLSTATE and
-/// DETAIL, what comes `next`, and its own HINT, else where to look if
-/// it comes back.
-fn warn_of(
-    index: Index,
-    what: &str,
-    next: &str,
-    caught: &Caught,
-) {
-    let detail = caught
-        .detail
-        .as_ref()
-        .map_or(String::new(), |detail| format!(" {detail}"));
-    let hint = caught.hint.clone().unwrap_or_else(|| {
-        format!(
-            "if it comes back: SELECT * FROM cubelet.doctor(), or {}",
-            index.reindex_hint()
-        )
-    });
-
-    errors::Notice::new(format!(
-        "pg_cubelet: index {}: {what}: {}",
-        index.qualified_name(),
-        caught.message
-    ))
-    .detail(format!(
-        "SQLSTATE {}; the VACUUM went on; {next}.{detail}",
-        crate::guard::sqlstate(caught.code)
-    ))
-    .hint(hint)
-    .warning();
-}
-
 /// TEST-ONLY: `amvacuumcleanup`'s body on index `oid`, in the
 /// test's transaction. `removable` stands in for the horizon test of
 /// the recycle stamp, which the test's own snapshot holds back.
@@ -497,12 +444,7 @@ pub(crate) fn test_vacuum_cleanup(
 ) -> Outcome {
     let mut done = Outcome::default();
     test_with_heap(oid, |index, heap| {
-        crate::engine::split::maintain_with(
-            index,
-            heap,
-            |_| removable,
-            &mut done,
-        )
+        split::maintain_with(index, heap, |_| removable, &mut done)
     });
 
     done

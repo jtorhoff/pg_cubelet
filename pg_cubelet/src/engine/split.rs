@@ -74,7 +74,9 @@
 //! to nothing (an error, too few rows, rows alike, a half left empty,
 //! inserts it could not catch up with) keeps its row count on its
 //! head and is not tried again until it has grown a quarter; so does
-//! a half past the bound and nearly as long as its list was.
+//! a half past the bound and nearly as long as its list was. After an
+//! error that is not the list's (`Caught::transient`: a full disk)
+//! the next VACUUM tries it again.
 
 #![forbid(unsafe_code)]
 
@@ -141,7 +143,44 @@ pub(crate) struct Failure {
     /// The list's directory entry.
     pub(crate) entry: usize,
     pub(crate) step: Step,
+    /// Whether the list waits to grow before it is split again, not
+    /// just for the next VACUUM.
+    pub(crate) waits: bool,
     pub(crate) caught: Caught,
+}
+
+impl Failure {
+    /// The WARNING of it.
+    pub(crate) fn warn(
+        &self,
+        index: Index,
+    ) {
+        let entry = self.entry;
+        let what = match self.step {
+            Step::Split => {
+                format!("the split of list {entry} stopped")
+            }
+            Step::Mark => {
+                format!("marking list {entry} to wait stopped")
+            }
+            Step::Repair => {
+                format!("cleaning up after list {entry} stopped")
+            }
+        };
+        let next = match (self.waits, self.step) {
+            (true, _) => {
+                "the list is tried again once it has grown a quarter"
+            }
+            (false, Step::Split | Step::Mark) => {
+                "the next VACUUM may try to split the list again"
+            }
+            (false, Step::Repair) => {
+                "the next VACUUM may try to split the list again; \
+                 a later one frees the pages the split wrote"
+            }
+        };
+        warn_of(index, &what, next, &self.caught);
+    }
 }
 
 /// What a [`Failure`] stopped.
@@ -153,6 +192,39 @@ pub(crate) enum Step {
     Repair,
     /// Marking a half nearly as long as its list, for it to wait.
     Mark,
+}
+
+/// A WARNING of an error the VACUUM went on after: its SQLSTATE and
+/// DETAIL, what comes `next`, and its own HINT, else where to look if
+/// it comes back.
+pub(crate) fn warn_of(
+    index: Index,
+    what: &str,
+    next: &str,
+    caught: &Caught,
+) {
+    let detail = caught
+        .detail
+        .as_ref()
+        .map_or(String::new(), |detail| format!(" {detail}"));
+    let hint = caught.hint.clone().unwrap_or_else(|| {
+        format!(
+            "if it comes back: SELECT * FROM cubelet.doctor(), or {}",
+            index.reindex_hint()
+        )
+    });
+
+    Notice::new(format!(
+        "pg_cubelet: index {}: {what}: {}",
+        index.qualified_name(),
+        caught.message
+    ))
+    .detail(format!(
+        "SQLSTATE {}; the VACUUM went on; {next}.{detail}",
+        crate::guard::sqlstate(caught.code)
+    ))
+    .hint(hint)
+    .warning();
 }
 
 /// Lists past the bound a VACUUM left unsplit.
@@ -173,6 +245,17 @@ pub(crate) struct Unsplit {
 }
 
 impl Outcome {
+    /// Warns of `failure` at once, as a cancel later in the VACUUM
+    /// would lose it, and counts it.
+    fn fail(
+        &mut self,
+        index: Index,
+        failure: Failure,
+    ) {
+        failure.warn(index);
+        self.failed.push(failure);
+    }
+
     /// Nothing done and nothing wrong: no log line. Every field, so
     /// a new one cannot be left out.
     pub(crate) fn is_empty(&self) -> bool {
@@ -331,11 +414,13 @@ fn split_all(
                             set_tried(index, &meta, &half)
                         });
                         if let Err(caught) = marked {
-                            outcome.failed.push(Failure {
+                            let failure = Failure {
                                 entry: half.entry,
                                 step: Step::Mark,
+                                waits: false,
                                 caught,
-                            });
+                            };
+                            outcome.fail(index, failure);
                         }
                     }
                 }
@@ -351,20 +436,33 @@ fn split_all(
                 outcome.unsplit.busy += 1
             }
             Err(caught) => {
-                outcome.failed.push(Failure {
+                // A full disk or the like is not the list's: it does
+                // not wait to grow.
+                let waits = !caught.transient;
+                // First: the WARNING says when it is next tried.
+                let repaired = isolated(|| {
+                    if waits {
+                        came_to_nothing(index, &list, true)
+                    } else {
+                        stamp(index)
+                    }
+                });
+                let failure = Failure {
                     entry,
                     step: Step::Split,
+                    waits: waits && repaired.is_ok(),
                     caught,
-                });
-                if let Err(caught) =
-                    isolated(|| came_to_nothing(index, &list, true))
-                {
+                };
+                outcome.fail(index, failure);
+                if let Err(caught) = repaired {
                     stamped = false;
-                    outcome.failed.push(Failure {
+                    let failure = Failure {
                         entry,
                         step: Step::Repair,
+                        waits: false,
                         caught,
-                    });
+                    };
+                    outcome.fail(index, failure);
                 }
             }
         }
@@ -544,6 +642,7 @@ fn split(
         entry,
         tried: 0,
     };
+    let nothing = |why, wrote| Ended::Nothing { list, why, wrote };
     let mut fetch = heap.fetch();
     let mut read = |record: &ListRecord<'_>| {
         check_for_interrupts();
@@ -572,11 +671,7 @@ fn split(
     #[cfg(feature = "pg_test")]
     TEST_MAX_SAMPLE.set(TEST_MAX_SAMPLE.get().max(sample.len()));
     if sample.len() * stride < MIN_SPLIT_ROWS {
-        return Ended::Nothing {
-            list,
-            why: Why::TooFew,
-            wrote: false,
-        };
+        return nothing(Why::TooFew, false);
     }
     let seed = SplitMix64::for_domain(
         meta.seed ^ u64::from(chain.id),
@@ -587,11 +682,7 @@ fn split(
     });
     drop(sample);
     let Some(centroids) = parted else {
-        return Ended::Nothing {
-            list,
-            why: Why::Unparted,
-            wrote: false,
-        };
+        return nothing(Why::Unparted, false);
     };
 
     // 2.
@@ -629,16 +720,13 @@ fn split(
                 ));
             },
         );
-        let written = writers.each_ref().map(ChainWriter::save);
+        let saved = writers.each_ref().map(ChainWriter::save);
         #[cfg(feature = "pg_test")]
         test_after_round(entry, _round);
-        if written.iter().any(|w| w.rows == 0) {
-            return Ended::Nothing {
-                list,
-                why: Why::Unparted,
-                wrote: true,
-            };
-        }
+        let [Some(kept), Some(added)] = saved else {
+            return nothing(Why::Unparted, true);
+        };
+        let written = [kept, added];
 
         // 4.
         let whole = || end.tail_if_read(index, chain, &geometry);
@@ -667,11 +755,7 @@ fn split(
         };
     }
 
-    Ended::Nothing {
-        list,
-        why: Why::Busy,
-        wrote: true,
-    }
+    nothing(Why::Busy, true)
 }
 
 /// The most rows a split's 2-means samples: half of the memory a
@@ -1015,8 +1099,7 @@ struct Taken {
     current: pg_sys::BlockNumber,
 }
 
-/// The chain a [`ChainWriter`] wrote, `head` `INVALID_BLOCK` for no
-/// row.
+/// The chain a [`ChainWriter`] wrote, of at least one row.
 struct Written {
     id: u32,
     head: pg_sys::BlockNumber,
@@ -1114,20 +1197,17 @@ impl<'a> ChainWriter<'a> {
     }
 
     /// The chain so far, every record on its pages; more may follow.
-    fn save(&self) -> Written {
-        if let Some(taken) = self.pages {
-            let body = self.body.clone();
-            self.put(
-                taken.current,
-                &body.finish(INVALID_BLOCK, self.id),
-            );
-        }
+    /// `None` for no record.
+    fn save(&self) -> Option<Written> {
+        let taken = self.pages?;
+        let body = self.body.clone();
+        self.put(taken.current, &body.finish(INVALID_BLOCK, self.id));
 
-        Written {
+        Some(Written {
             id: self.id,
-            head: self.pages.map_or(INVALID_BLOCK, |t| t.head),
+            head: taken.head,
             rows: self.rows,
-        }
+        })
     }
 }
 
@@ -1262,19 +1342,25 @@ fn publish(
         .and_then(|published| published)
     };
     // A page must end where its entries do: an edit reaches no byte
-    // past `pd_lower`, and a new entry moves it by one entry.
+    // past `pd_lower`, and a new entry moves it by one entry. It must
+    // also be free up to its end, as every page is written: the
+    // record clears `pd_lower..pd_upper`, and a `pd_lower` moved past
+    // `pd_upper` has it clear the memory after the page.
     let ends = |image: &PageImage, dir: &DirBlock| {
         let want = pages::CONTENTS_OFFSET
             + pages::dir_used_bytes(dir.n_entries, dim);
-        let lower = image.lower();
+        let (lower, upper) = (image.lower(), image.upper());
+        let end = pg_sys::BLCKSZ as usize;
 
-        (lower == want).then_some(()).ok_or_else(|| {
-            format!(
-                "directory page {} ends at {lower}, its {} entries \
-                 at {want}",
-                dir.block, dir.n_entries
-            )
-        })
+        (lower == want && upper == end).then_some(()).ok_or_else(
+            || {
+                format!(
+                    "directory page {} is free from {lower} to \
+                     {upper}, its {} entries leave {want} to {end}",
+                    dir.block, dir.n_entries
+                )
+            },
+        )
     };
 
     // From here to the record no insert appends to the list. The lock
@@ -1574,6 +1660,27 @@ fn test_after_round(
     }
 }
 
+/// TEST-ONLY: ends the free space of the first directory page at its
+/// `pd_lower`, or (`lower`) moves that back a byte: damage a publish
+/// must refuse.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_damage_directory(
+    index: Index,
+    meta: &MetaPage,
+    lower: bool,
+) {
+    let mut page =
+        index.read(meta.centroid_dir_start, Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        let at = image.lower();
+        if lower {
+            image.set_lower(at - 1);
+        } else {
+            image.set_upper(at as u16);
+        }
+    });
+}
+
 /// TEST-ONLY: seals entry `entry`'s one-page list, as a crash between
 /// the seal and the publish leaves it.
 #[cfg(feature = "pg_test")]
@@ -1659,16 +1766,18 @@ pub(crate) fn test_write_chain(
     let geometry = walker.geometry(meta);
     let id = edit_meta_result(index, |f| f.reserve_chain_ids(1));
     let mut writer = ChainWriter::new(index, &geometry, id);
-    let mut left = n;
     let chain = directory.chain(0);
     let start = Cursor::start(chain);
     walk_records(index, chain, &geometry, start, 1, |record| {
-        while left > 0 {
+        for _ in 0..n {
             writer.push(record);
-            left -= 1;
         }
     });
-    let written = writer.save();
+    let Some(written) = writer.save() else {
+        assert_eq!(n, 0);
+
+        return Vec::new();
+    };
     assert_eq!((written.id, written.rows), (id, n));
     let chain = ChainRef {
         head: written.head,
@@ -1766,7 +1875,7 @@ mod tests {
     }
 
     /// Two far outliers beside two clouds: the clouds are parted, not
-    /// the outliers peeled off, whatever row seeds the first run.
+    /// the outliers peeled off, for most seeds.
     #[test]
     fn two_means_parts_the_clouds_not_the_outliers() {
         let mut points = Vec::new();

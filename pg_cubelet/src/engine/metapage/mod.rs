@@ -728,11 +728,42 @@ fn validate_untrusted_fields(
     index: Index,
     meta: &MetaPage,
 ) {
-    if let Some(problem) = untrusted_field_problem(meta) {
+    let problem = untrusted_field_problem(meta)
+        .or_else(|| column_problem(index, meta));
+    if let Some(problem) = problem {
         crate::engine::buffer::corrupt!(
             index,
             "pg_cubelet: corrupt metapage — {problem}"
         );
+    }
+}
+
+/// What is wrong with `meta`'s table columns, if anything: Postgres
+/// reads a row's column by them unchecked, and another column's
+/// datum would be taken for a vector.
+fn column_problem(
+    index: Index,
+    meta: &MetaPage,
+) -> Option<String> {
+    let want = index.vector_attnum();
+    if meta.heap_attnum != want {
+        return Some(format!(
+            "vector column {}, the index is on {want}",
+            meta.heap_attnum
+        ));
+    }
+    let have = meta.filter_heap_attnum;
+
+    match index.filter_attnum() {
+        _ if !meta.has_filter() => None,
+        Some(want) if want == have => None,
+        Some(want) => Some(format!(
+            "filter column {have}, the index's is {want}"
+        )),
+        None => Some(
+            "a filter column on an index with no column for it"
+                .to_string(),
+        ),
     }
 }
 
@@ -1054,17 +1085,60 @@ pub(crate) fn write(
     });
 }
 
+/// `meta`'s payload with the split fields of `old`: [`MetaPage`] does
+/// not carry them, or may hold an older value.
+fn payload_over(
+    old: &Payload,
+    meta: &MetaPage,
+) -> Payload {
+    let old = MetaPageRaw::decode(old);
+
+    MetaPageRaw {
+        generation: old.generation,
+        next_chain_id: old.next_chain_id,
+        recycle_xid: old.recycle_xid,
+        split_state: old.split_state,
+        ..MetaPageRaw::decode(&payload_of(meta))
+    }
+    .encode()
+}
+
 /// Writes `meta` over block 0, which [`write`] made: the build's
 /// last write, once calibration has read the lists.
 pub(crate) fn rewrite(
     index: Index,
     meta: &MetaPage,
 ) {
-    let payload = payload_of(meta);
     let mut page = index.read(0, Lock::Exclusive);
+    let old = page.contents()[..PAYLOAD_LEN]
+        .try_into()
+        .expect("a page holds a metapage payload"); // internal
+    let payload = payload_over(old, meta);
     buffer::write(index, [(&mut page, Image::Full)], |[image]| {
         image.write_body(&payload)
     });
+}
+
+/// TEST-ONLY: overwrites the metapage's vector column number, or
+/// (`filter`) its filter column's, as a damaged page would read.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_set_attnum(
+    index: Index,
+    filter: bool,
+    attnum: i32,
+) {
+    let mut page = index.read(0, Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        let at = if filter {
+            std::mem::offset_of!(MetaPageRaw, filter_heap_attnum)
+        } else {
+            std::mem::offset_of!(MetaPageRaw, heap_attnum)
+        };
+        image.contents_mut()[at..at + 4]
+            .copy_from_slice(&attnum.to_ne_bytes())
+    });
+    drop(page);
+    index.invalidate_relcache();
 }
 
 /// Writes a fresh metapage as block 0 of `INIT_FORKNUM`

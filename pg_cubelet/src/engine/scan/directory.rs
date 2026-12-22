@@ -51,6 +51,10 @@ pub(crate) fn cached_directory(
     let mut meta = *meta;
     loop {
         let read = read_directory(index, &meta);
+        #[cfg(feature = "pg_test")]
+        if let Some(split) = TEST_DIRECTORY_READ.take() {
+            split();
+        }
         let moved = metapage::read(index);
         if moved.generation != meta.generation {
             meta = moved;
@@ -64,14 +68,19 @@ pub(crate) fn cached_directory(
             too_few_entries(index, meta.n_lists);
         }
         let directory = Rc::new(directory);
-        cache::put_directory(
-            index,
-            meta.generation,
-            directory.clone(),
-        );
+        cache::put_directory(index, directory.clone());
 
         return directory;
     }
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: runs once, after a walk of a directory and before
+    /// the metapage is read again.
+    pub(crate) static TEST_DIRECTORY_READ:
+        std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// One walk of the directory `meta` names, which a split may move
@@ -94,9 +103,12 @@ fn read_directory(
             meta.n_lists
         );
     }
-    let Ok(mut directory) =
-        Directory::try_with_capacity(dim, padded, n_lists)
-    else {
+    let Ok(mut directory) = Directory::try_with_capacity(
+        dim,
+        padded,
+        n_lists,
+        meta.generation,
+    ) else {
         crate::errors::SqlError::new(
             pgrx::PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
             format!(
@@ -117,7 +129,7 @@ fn read_directory(
     // `P^T c` for every entry, once per directory read.
     let rotation = cached_rotation(index, meta);
 
-    Walker::new(index).dir_pages_of(meta, |dir_page| {
+    Walker::new(index).dir_pages(meta, |dir_page| {
         for i in 0..dir_page.n_entries {
             let entry = dir_page.entry(i);
             directory.push(
@@ -132,7 +144,6 @@ fn read_directory(
             );
         }
     })?;
-    directory.set_generation(meta.generation);
 
     Ok(directory)
 }

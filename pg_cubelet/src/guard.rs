@@ -177,8 +177,9 @@ pub(crate) fn rolled_back_caught_unless<T>(
 }
 
 /// [`isolated`], except that an ERROR `raise` picks is raised again
-/// after the rollback, unchanged. For a build: a rollback ends its
-/// progress report (`AbortSubTransaction`), a commit does not.
+/// after the rollback, unchanged. For a build or a VACUUM: a rollback
+/// ends its progress report (`AbortSubTransaction`), a commit does
+/// not, and after an ERROR the report begins again.
 pub(crate) fn isolated_unless<T>(
     body: impl FnOnce() -> T + UnwindSafe,
     raise: impl Fn(&Caught) -> bool,
@@ -198,6 +199,11 @@ fn caught_unless<T>(
     let result = PgTryBuilder::new(|| Ok(body()))
         .catch_others(|error| Err(Box::new(error)))
         .execute();
+    // As late as this: a parallel VACUUM's workers count in it too.
+    let progress = result
+        .as_ref()
+        .err()
+        .and_then(|_| crate::pg::Progress::now());
     end(frame, commit && result.is_ok());
 
     result.map_err(|error| {
@@ -205,6 +211,10 @@ fn caught_unless<T>(
         if raise(&caught) {
             (*error).rethrow();
         }
+        if let Some(progress) = progress {
+            progress.begin_again();
+        }
+
         caught
     })
 }

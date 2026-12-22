@@ -1751,10 +1751,11 @@ fn rq_decode(
                 let fval_at = tid_at + 6 * c;
                 let fnull_at = fval_at + 8 * c;
                 // The chain id and flags at 8..16
-                // (`pages::CHAIN_ID_OFFSET`), then padding.
+                // (`pages::CHAIN_ID_OFFSET`), `tried` (0 here) at
+                // 16..20, then padding.
                 assert!(
                     body[16..RQ_CODES_AT].iter().all(|b| *b == 0),
-                    "padding before the first block"
+                    "`tried` and padding before the first block"
                 );
                 let byte = |i: usize, j: usize| {
                     body[RQ_CODES_AT

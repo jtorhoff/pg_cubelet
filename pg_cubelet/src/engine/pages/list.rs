@@ -224,10 +224,6 @@ impl PageFlags {
     const SEALED: u32 = 1;
     /// The page belongs to no chain and waits for reuse.
     const FREE: u32 = 2;
-
-    pub(crate) fn sealed(self) -> bool {
-        self.0 & Self::SEALED != 0
-    }
 }
 
 /// Sets `flags` in the header of the list page whose contents are
@@ -265,7 +261,7 @@ pub(crate) fn chain_id_of(buf: &[u8]) -> Option<u32> {
 
 impl ListPage<'_> {
     pub(crate) fn sealed(&self) -> bool {
-        self.flags.sealed()
+        self.flags.0 & PageFlags::SEALED != 0
     }
 }
 

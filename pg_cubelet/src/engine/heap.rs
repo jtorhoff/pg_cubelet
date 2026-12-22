@@ -37,7 +37,8 @@ pub(crate) struct Heap<'scan> {
 impl<'scan> Heap<'scan> {
     /// # Safety
     /// `rel` is the open, locked table `cubelet` index `index` is
-    /// on, and `snapshot` a registered snapshot, both for `'scan`.
+    /// on, and `snapshot` a registered or static snapshot, both for
+    /// `'scan`.
     pub(crate) unsafe fn from_raw(
         rel: pg_sys::Relation,
         index: pg_sys::Oid,
@@ -132,7 +133,7 @@ impl<'scan> Heap<'scan> {
         vector_attnum: i16,
         filter: Option<(i16, FilterKind)>,
     ) -> SeqScan<'scan> {
-        // SAFETY: an open table and a registered snapshot
+        // SAFETY: an open table and a registered or static snapshot
         // (`from_raw`); `SeqScan` ends both.
         unsafe {
             let scan = pg_sys::table_beginscan(
@@ -387,8 +388,8 @@ impl Fetch<'_> {
         attnum: i16,
     ) -> Option<pg_sys::Datum> {
         let mut isnull = false;
-        // SAFETY: the slot holds a row; Postgres raises for a column
-        // it does not have.
+        // SAFETY: the slot holds a row; `attnum` is a column of the
+        // index's (`metapage::read` checks it).
         let datum = unsafe {
             pg_sys::slot_getattr(
                 self.slot,

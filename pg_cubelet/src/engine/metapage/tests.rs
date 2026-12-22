@@ -760,9 +760,34 @@ fn the_probe_count_scales_with_the_root_of_the_list_growth() {
     // 4x the lists: 2x the probes; 2x: ceil(10 * 1.414...).
     assert_eq!(scaled_nprobe(10, 100, 400), 20);
     assert_eq!(scaled_nprobe(10, 100, 200), 15);
-    // Every list probed stays every list, near enough: within one.
+    // Just past the build, probing every list stays within one of
+    // every list.
     assert_eq!(scaled_nprobe(100, 100, 101), 101);
     assert_eq!(scaled_nprobe(100, 100, 102), 101);
+}
+
+/// A rewrite takes its fields from the build, not the split state,
+/// which the page alone knows.
+#[test]
+fn a_rewrite_keeps_the_split_fields() {
+    let mut old = MetaPageRaw::decode(&payload_of(&meta(128)));
+    old.generation = 7;
+    old.next_chain_id = 1_000;
+    old.recycle_xid = 99;
+    old.split_state = SPLIT_RUNNING;
+    let calibrated = MetaPage {
+        calib_nprobe: 3,
+        ..meta(128)
+    };
+
+    let new = MetaPageRaw::decode(&payload_over(
+        &old.encode(),
+        &calibrated,
+    ));
+
+    assert_eq!(new.calib_nprobe, 3);
+    old.calib_nprobe = 3;
+    assert_eq!(new, old);
 }
 
 /// A publish and a stopped split each move the stamp forward: pages

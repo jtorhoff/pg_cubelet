@@ -134,8 +134,10 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 
 **When centroids change.** The IVF centroids (and the calibrated probe count and pool) are computed at
 `CREATE INDEX` and recomputed in full only by a REINDEX. `aminsert` never moves them: it assigns each new
-row to the nearest existing centroid. **VACUUM splits a list that has grown** past 1.5 times the size a fresh
-build of the current rows would give it, by 2-means on that list's rows; no other list's rows move.
+row to the nearest existing centroid. **VACUUM splits a list that has grown** past 1.5 times the average list
+at the build, times the square root of the table's growth since (4x the rows: 3 times), by 2-means on that
+list's rows; no other list's rows move. With the automatic list count that is 1.5 times the list a fresh build
+of the current rows would have; an index built with `n_lists` set gains lists past that count at the same pace.
 Autovacuum's insert threshold sets the pace; a manual `VACUUM` splits at once (`VACUUM (VERBOSE)` reports the
 splits at INFO, other VACUUMs in the server log). The default probe count grows with the square root of the
 list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw, the split
@@ -330,7 +332,7 @@ A changed function signature or default lives in the catalog, so it takes effect
 
 **A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
 
-**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and `VACUUM` (autovacuum too) fail with `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
+**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (another metapage layout: every development build before list splits) or `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 

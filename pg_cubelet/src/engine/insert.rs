@@ -520,7 +520,8 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for nan in [f32::NAN, -f32::NAN] {
                 let mut directory =
-                    Directory::try_with_capacity(2, 64, 5).unwrap();
+                    Directory::try_with_capacity(2, 64, 5, 0)
+                        .unwrap();
                 for (centroid, head) in [
                     ([nan; 2], 10),
                     ([1.0, 0.0], INVALID_BLOCK),

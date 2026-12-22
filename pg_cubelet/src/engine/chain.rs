@@ -128,9 +128,8 @@ impl<'rel> Walker<'rel> {
                 retired_chain(
                     self.index,
                     block,
-                    chain.id,
+                    chain,
                     found.unwrap_or(pages::NO_CHAIN),
-                    chain.generation,
                 )
             }
             let list_page =
@@ -151,23 +150,11 @@ impl<'rel> Walker<'rel> {
         }
     }
 
-    /// Visits the centroid directory's pages in order, share-locked.
-    /// Raises once they hold more entries than `meta`'s `n_lists`.
-    pub(crate) fn dir_pages(
-        &self,
-        meta: &MetaPage,
-        visit: impl FnMut(&DirPage<'_>),
-    ) {
-        if self.dir_pages_of(meta, visit).is_err() {
-            too_many_entries(self.index, meta.n_lists);
-        }
-    }
-
-    /// [`dir_pages`](Self::dir_pages), stopping with `Err` where
-    /// the pages hold more entries than `meta`'s `n_lists`: a split
-    /// that appended one after `meta` was read
+    /// Visits the centroid directory's pages in order, share-locked,
+    /// stopping with `Err` where they hold more entries than `meta`'s
+    /// `n_lists`: a split that appended one after `meta` was read
     /// (`scan::directory`), or corruption.
-    pub(crate) fn dir_pages_of(
+    pub(crate) fn dir_pages(
         &self,
         meta: &MetaPage,
         mut visit: impl FnMut(&DirPage<'_>),
@@ -210,12 +197,15 @@ impl<'rel> Walker<'rel> {
         meta: &MetaPage,
     ) -> Vec<pg_sys::BlockNumber> {
         let mut heads = Vec::with_capacity(meta.n_lists as usize);
-        self.dir_pages(meta, |dir_page| {
+        let walked = self.dir_pages(meta, |dir_page| {
             heads.extend(
                 (0..dir_page.n_entries)
                     .map(|i| dir_page.list_head(i)),
             );
         });
+        if walked.is_err() {
+            too_many_entries(self.index, meta.n_lists);
+        }
         if heads.len() != meta.n_lists as usize {
             too_few_entries(self.index, meta.n_lists);
         }
@@ -228,13 +218,14 @@ impl<'rel> Walker<'rel> {
 fn retired_chain(
     index: Index,
     block: pg_sys::BlockNumber,
-    want: u32,
+    chain: ChainRef,
     found: u32,
-    generation: u32,
 ) -> ! {
     // Not whether this is a standby: it may have been promoted since
     // the scan read its directory.
-    if metapage::read_generation_fresh(index) != Some(generation) {
+    if metapage::read_generation_fresh(index)
+        != Some(chain.generation)
+    {
         crate::errors::SqlError::new(
             pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
             format!(
@@ -254,7 +245,8 @@ fn retired_chain(
     corrupt!(
         index,
         "pg_cubelet: corrupt list page at block {block} — chain id \
-         {found}, the directory names {want}"
+         {found}, the directory names {}",
+        chain.id
     )
 }
 
@@ -285,7 +277,7 @@ pub(crate) fn too_few_entries(
 }
 
 /// The directory's pages hold more entries than the metapage read
-/// before the walk names ([`Walker::dir_pages_of`]).
+/// before the walk names ([`Walker::dir_pages`]).
 #[derive(Debug)]
 pub(crate) struct MoreEntries;
 

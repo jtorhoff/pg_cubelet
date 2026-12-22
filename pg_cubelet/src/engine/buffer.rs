@@ -364,6 +364,19 @@ impl<'rel> Index<'rel> {
         }
     }
 
+    /// The table column of the filter, the second key column, if
+    /// any.
+    pub(crate) fn filter_attnum(self) -> Option<i16> {
+        // SAFETY: an open index's `rd_index`; `indkey` holds
+        // `indnatts` columns.
+        unsafe {
+            let index = (*self.rel).rd_index;
+            ((*index).indnatts > 1).then(|| {
+                (*index).indkey.values.as_ptr().add(1).read()
+            })
+        }
+    }
+
     /// Whether it is a temporary table's: only its backend reads
     /// it.
     pub(crate) fn is_temporary(self) -> bool {
@@ -411,7 +424,7 @@ impl<'rel> Index<'rel> {
     /// A page for a list chain, locked exclusively: write it whole
     /// with [`Image::Full`]. A page VACUUM freed (`engine::split`)
     /// if the free space map has one this backend can lock at once
-    /// and that still carries the free signature
+    /// and that is still new or carries the free signature
     /// (`pages::is_free`), else [`extend`](Self::extend). Only list
     /// chains take reused pages: a directory page is extended.
     /// The conditional lock, as nbtree's `_bt_allocbuf`: the caller
@@ -848,6 +861,27 @@ impl PageImage {
         unsafe {
             (*(self.page as *const pg_sys::PageHeaderData)).pd_lower
                 as usize
+        }
+    }
+
+    pub(crate) fn upper(&self) -> usize {
+        // SAFETY: as `contents_mut`.
+        unsafe {
+            (*(self.page as *const pg_sys::PageHeaderData)).pd_upper
+                as usize
+        }
+    }
+
+    /// TEST-ONLY: a header whose free space ends at `upper`.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn set_upper(
+        &mut self,
+        upper: u16,
+    ) {
+        // SAFETY: as `contents_mut`.
+        unsafe {
+            (*self.page.cast::<pg_sys::PageHeaderData>()).pd_upper =
+                upper;
         }
     }
 

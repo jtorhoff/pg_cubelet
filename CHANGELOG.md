@@ -5,24 +5,28 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
-- **VACUUM splits grown lists.** A list past 1.5 times the size a fresh build of the current rows would
-  give it is split in two by 2-means, so an index that takes inserts keeps lists near a fresh build's size
-  between REINDEXes. The other lists' rows stay where they are. In simulation on SIFT1M and wiki_dpr, at up
-  to 4x growth and with topics the build never saw, the scan cost at recall@10 0.95 stayed within -4..+10%
-  of a fresh build (+6..+50% without splits). The default probe count grows with the square root of the
-  list count.
+- **VACUUM splits grown lists.** A list past 1.5 times the average list at the build, times the square root
+  of the table's growth since, is split in two by 2-means. With the automatic list count that is 1.5 times a
+  fresh build's list, so an index that takes inserts keeps lists near that size between REINDEXes; one built
+  with `n_lists` set gains lists at the same pace. The other lists' rows stay where they are. In simulation
+  on SIFT1M and wiki_dpr, at up to 4x growth and with topics the build never saw, the scan cost at recall@10
+  0.95 stayed within -4..+10% of a fresh build (+6..+50% without splits). The default probe count grows with
+  the square root of the list count.
   - Inserts go on: a list being split keeps taking rows, which VACUUM copies in further rounds; it locks the
     list's last page only to publish the halves. A list that inserts keep ahead of stays whole.
   - The old list's pages are reused by a later VACUUM, once no snapshot is older than the last split. A
     standby query that reads a page a replayed VACUUM reused is cancelled (40001) unless
     `hot_standby_feedback` is on.
   - An error in one list's split is a WARNING; the other lists split and the VACUUM goes on. A list whose
-    split came to nothing is tried again once it has grown a quarter.
+    split came to nothing is tried again once it has grown a quarter, or at the next VACUUM after an error that
+    is not the list's (a full disk).
   - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
     split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
-    `autovacuum_work_mem`).
+    `autovacuum_work_mem`), but is at least 256 rows.
   - The metapage (tag 5) and list pages (layout 4) changed: an index a development build wrote needs a
     REINDEX.
+- **A damaged column number in the metapage is an error, not a crash.** A scan read the table by the numbers
+  stored in the index unchecked; they must now be the index's own columns, else XX002 with a REINDEX hint.
 - **No false "corrupt chain" while inserts grow a list.** A scan, an insert or a VACUUM that walked a list
   while inserts added more pages than the index had to spare raised XX002 with a REINDEX hint. The walk now
   reads the index's size again before it raises; a cyclic chain still does.

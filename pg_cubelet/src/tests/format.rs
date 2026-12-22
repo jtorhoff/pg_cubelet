@@ -828,7 +828,7 @@ fn one_list_filtered_index(
 
 /// Every walk of a list chain stops at a cycle with its own XX002,
 /// naming the chain: the scan, mode L, an insert, VACUUM's sweep and
-/// `_debug_list_pages` (by the list's number).
+/// `_debug_list_pages`.
 #[pg_test]
 fn every_list_walk_raises_on_a_cyclic_chain() {
     let table = "every_walk_cycle";
@@ -900,8 +900,8 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
 }
 
 /// A directory whose pages claim more entries than the metapage's
-/// `n_lists` is refused by both directory walks: the scan's cached
-/// directory and the list heads `_debug_list_pages` reads.
+/// `n_lists` is refused by a scan and by `_debug_list_pages`, which
+/// both read the cached directory.
 #[pg_test]
 fn the_directory_walks_refuse_more_entries_than_n_lists() {
     let table = "dir_over_n_lists";

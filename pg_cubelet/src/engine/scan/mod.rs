@@ -103,7 +103,9 @@ pub(crate) use self::{
     last_scan::{last_scan_mode_name, last_scan_stats},
 };
 #[cfg(feature = "pg_test")]
-pub(crate) use self::directory::test_corrupt_directory_n_entries;
+pub(crate) use self::directory::{
+    TEST_DIRECTORY_READ, test_corrupt_directory_n_entries,
+};
 
 use pgrx::prelude::*;
 

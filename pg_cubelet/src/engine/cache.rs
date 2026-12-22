@@ -53,17 +53,20 @@ pub(crate) struct Directory {
     heads: Vec<u32>,
     chains: Vec<u32>,
     rotated: Vec<f32>,
-    /// The metapage generation it was read at.
+    /// The metapage generation it was read at, which its
+    /// [`ChainRef`]s carry.
     generation: u32,
 }
 
 impl Directory {
-    /// An empty directory with room for `n` entries; `Err` rather
-    /// than an abort when the allocator refuses.
+    /// An empty directory with room for `n` entries, to be read at
+    /// metapage generation `generation`; `Err` rather than an abort
+    /// when the allocator refuses.
     pub(crate) fn try_with_capacity(
         dim: usize,
         padded: usize,
         n: usize,
+        generation: u32,
     ) -> Result<Self, std::collections::TryReserveError> {
         let mut directory = Directory {
             dim,
@@ -73,7 +76,7 @@ impl Directory {
             heads: Vec::new(),
             chains: Vec::new(),
             rotated: Vec::new(),
-            generation: 0,
+            generation,
         };
         directory.centroids.try_reserve_exact(n * dim)?;
         directory.norms.try_reserve_exact(n)?;
@@ -151,15 +154,6 @@ impl Directory {
             id: self.chains[i],
             generation: self.generation,
         }
-    }
-
-    /// Records the metapage generation the directory was read at,
-    /// which its [`ChainRef`]s carry.
-    pub(crate) fn set_generation(
-        &mut self,
-        generation: u32,
-    ) {
-        self.generation = generation;
     }
 
     /// The entries with a non-empty list and their distance to
@@ -385,19 +379,18 @@ pub(crate) fn directory(
     })
 }
 
-/// Caches `directory`, read at `generation`, with `index`'s metapage
-/// entry, if that is still there and of that generation (an
+/// Caches `directory` with `index`'s metapage entry, if that is
+/// still there and of the generation the directory was read at (an
 /// invalidation or a newer metapage may have replaced it while the
 /// directory was read).
 pub(crate) fn put_directory(
     index: Index,
-    generation: u32,
     directory: Rc<Directory>,
 ) {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
     with_cache(|cache| {
         if let Some(entry) = live(cache, oid, relfilenode)
-            && entry.meta.generation == generation
+            && entry.meta.generation == directory.generation
         {
             entry.directory = Some(directory);
         }
@@ -479,10 +472,15 @@ mod tests {
     fn a_directory_too_large_to_allocate_is_an_error() {
         // 2^60 floats: past `isize::MAX` bytes, refused up front.
         assert!(
-            Directory::try_with_capacity(1 << 20, 1 << 20, 1 << 40)
-                .is_err()
+            Directory::try_with_capacity(
+                1 << 20,
+                1 << 20,
+                1 << 40,
+                0
+            )
+            .is_err()
         );
-        assert!(Directory::try_with_capacity(8, 64, 4).is_ok());
+        assert!(Directory::try_with_capacity(8, 64, 4, 0).is_ok());
     }
 
     fn directory(
@@ -491,7 +489,7 @@ mod tests {
     ) -> Directory {
         let dim = centroids[0].len();
         let mut directory =
-            Directory::try_with_capacity(dim, 64, centroids.len())
+            Directory::try_with_capacity(dim, 64, centroids.len(), 0)
                 .unwrap();
         for (i, c) in centroids.iter().enumerate() {
             let head = if empty.contains(&i) {

@@ -114,6 +114,54 @@ pub(crate) fn reports_create_index_concurrently() -> bool {
     }
 }
 
+/// This backend's command progress report (`pg_stat_progress_*`), to
+/// begin again after a subtransaction's rollback, which ends it.
+pub(crate) struct Progress {
+    command: pg_sys::ProgressCommandType::Type,
+    target: pg_sys::Oid,
+    params: [i64; pg_sys::PGSTAT_NUM_PROGRESS_PARAM as usize],
+}
+
+impl Progress {
+    /// The report now, `None` if there is none.
+    pub(crate) fn now() -> Option<Self> {
+        use pg_sys::ProgressCommandType::PROGRESS_COMMAND_INVALID;
+
+        // SAFETY: as `reports_create_index_concurrently`.
+        unsafe {
+            let entry = pg_sys::MyBEEntry;
+
+            (!entry.is_null()
+                && (*entry).st_progress_command
+                    != PROGRESS_COMMAND_INVALID)
+                .then(|| Progress {
+                    command: (*entry).st_progress_command,
+                    target: (*entry).st_progress_command_target,
+                    params: (*entry).st_progress_param,
+                })
+        }
+    }
+
+    pub(crate) fn begin_again(&self) {
+        let at: [i32; pg_sys::PGSTAT_NUM_PROGRESS_PARAM as usize] =
+            std::array::from_fn(|i| i as i32);
+
+        // SAFETY: writes this backend's own entry; `at` and `params`
+        // are that many long.
+        unsafe {
+            pg_sys::pgstat_progress_start_command(
+                self.command,
+                self.target,
+            );
+            pg_sys::pgstat_progress_update_multi_param(
+                at.len() as i32,
+                at.as_ptr(),
+                self.params.as_ptr(),
+            );
+        }
+    }
+}
+
 /// `rel`'s blocks, its main fork's.
 ///
 /// # Safety
