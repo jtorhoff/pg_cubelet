@@ -118,7 +118,7 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
                             WHEN ledger_file IS NOT NULL THEN debt
                         END AS debt,
                         CASE
-                            WHEN tested_records IS NOT NULL
+                            WHEN zero_reading IS NOT NULL
                                 THEN overread
                         END AS overread,
                         queue_parked,

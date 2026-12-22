@@ -15,7 +15,7 @@
 //!
 //! Per-database worker: takes the database's singleton advisory lock
 //! (exits if held), checks `pg_cubelet` is installed, then loops
-//! [`crate::maintain::run_round`] with a commit per round and a
+//! rounds ([`round`]), with a commit per index checked and a
 //! `naptime` wait. It exits when `cubelet.worker_enabled` goes off,
 //! the extension is dropped, or after [`IDLE_EXIT_ROUNDS`] idle
 //! rounds (freeing its `max_worker_processes` slot; the launcher
@@ -50,6 +50,7 @@ use pgrx::{
 use crate::{
     catalog,
     gucs::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS},
+    maintain::{self, Checked},
 };
 
 /// First key of the per-database worker's advisory lock; the second
@@ -470,8 +471,8 @@ impl VersionGuard {
     }
 }
 
-/// Runs `work` unless the guard skips the round (`None`). Reads the
-/// installed version in the round's own transaction.
+/// Runs `work` unless the guard skips it (`None`, which ends the
+/// round). Reads the installed version in the caller's transaction.
 pub(crate) fn guarded<T>(
     guard: &mut VersionGuard,
     compiled: &str,
@@ -714,36 +715,40 @@ fn pin_search_path() {
         .expect("pg_cubelet: pinning the worker's search_path");
 }
 
-/// One round, `None` if the guard skipped it. Concurrent rebuilds
-/// (`cubelet.maintain_concurrently`) run after its transaction,
-/// then, in both modes, the drops of dead copies.
+/// One round, `None` if the guard skipped it. Each check is a
+/// transaction of its own, the guard asked again in each. Concurrent
+/// rebuilds (`cubelet.maintain_concurrently`) run after them, then,
+/// in both modes, the drops of dead copies.
 fn round(version_guard: &mut VersionGuard) -> Option<u32> {
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
-    let reindexed = if concurrently {
-        let due = BackgroundWorker::transaction(
-            std::panic::AssertUnwindSafe(|| {
-                guarded(
-                    version_guard,
-                    env!("CARGO_PKG_VERSION"),
-                    crate::maintain::due_round,
-                )
-            }),
-        )?;
-        crate::maintain::rebuild_all(due)
-    } else {
-        BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
-            || {
-                guarded(
-                    version_guard,
-                    env!("CARGO_PKG_VERSION"),
-                    crate::maintain::run_round,
-                )
-            },
-        ))?
-    };
-    crate::maintain::drop_dead_copies();
+    let scheduled =
+        guarded_transaction(version_guard, maintain::begin_round)?;
+    let mut due = Vec::new();
+    let mut reindexed = 0;
+    for index in scheduled {
+        let checked = guarded_transaction(version_guard, || {
+            maintain::check(index, !concurrently)
+        })?;
+        match checked {
+            Checked::Nothing => {}
+            Checked::Rebuilt => reindexed += 1,
+            Checked::Due(index) => due.push(index),
+        }
+    }
+    reindexed += maintain::rebuild_all(due);
+    maintain::drop_dead_copies();
 
     Some(reindexed)
+}
+
+/// [`guarded`] `work` in a transaction of its own.
+fn guarded_transaction<T>(
+    version_guard: &mut VersionGuard,
+    work: impl FnOnce() -> T,
+) -> Option<T> {
+    BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
+        || guarded(version_guard, env!("CARGO_PKG_VERSION"), work),
+    ))
 }
 
 unsafe extern "C-unwind" {

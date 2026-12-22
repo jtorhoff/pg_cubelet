@@ -79,8 +79,8 @@ COMMENT ON FUNCTION cubelet.last_scan_stats() IS
 COMMENT ON TABLE cubelet.index_maintenance IS
     'The native indexes scheduled for maintenance (with '
     'cubelet.schedule_maintenance, or by the worker for a flat index '
-    'that outgrew its small_n_threshold) and their thresholds. Read '
-    'it through cubelet.maintenance_status().';
+    'that outgrew its small_n_threshold) and their debt thresholds. '
+    'Read it through cubelet.maintenance_status().';
 
 -- pg_cubelet::am::am_handler
 CREATE FUNCTION cubelet._am_handler(
@@ -113,7 +113,7 @@ CREATE FUNCTION cubelet._settle_debt(
     index oid,   /* pg_sys :: Oid */
     rebuild bool /* bool */
 )
-RETURNS bool /* bool */
+RETURNS bool /* Option < bool > */
 RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$_settle_debt_wrapper$$;
@@ -306,6 +306,8 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- The reading that stands for no excess, and the excess
 -- averaged over the tests.
 -- Whether they ran on `calibration_queries`.
+-- Whether the last test was put off, as they could not
+-- be read.
 -- `inserted_since_build` and the records in the lists at
 -- the last test, NULL before one.
 CREATE TABLE cubelet.index_maintenance (
@@ -328,6 +330,7 @@ CREATE TABLE cubelet.index_maintenance (
     zero_reading double precision,
     overread double precision NOT NULL DEFAULT 0,
     real_queries boolean NOT NULL DEFAULT false,
+    put_off boolean NOT NULL DEFAULT false,
     tested_inserted bigint,
     tested_records bigint
 );
@@ -552,6 +555,7 @@ CREATE FUNCTION cubelet._maintenance_attempt(
     -- A flat index's verdict (`maintain`, "Flat indexes"),
     -- NULL for one its search debt decides.
     p_flat_due boolean,
+    -- NULL: passed over, the table is locked.
     OUT due boolean,
     OUT reindexed boolean,
     OUT drift_fraction double precision,
@@ -615,7 +619,10 @@ AS $$
                 reindexed := TRUE;
             END IF;
         EXCEPTION
-            WHEN OTHERS THEN
+            -- OTHERS leaves a cancel out, and what the REINDEX runs
+            -- of the table's owner may raise one: it would end the
+            -- worker. A shutdown is no ERROR.
+            WHEN OTHERS OR query_canceled THEN
                 error := SQLERRM;
         END;
         $$;

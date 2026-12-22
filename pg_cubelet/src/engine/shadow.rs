@@ -18,6 +18,11 @@
 //! indexes VACUUM had split the reading less its zero is within 0.05
 //! (one standard deviation) with held-out queries, correlation 0.83.
 //! Table rows for queries see less of a shift (about 0.5).
+//!
+//! The rows are sampled as they are walked, by algorithm R (Vitter,
+//! "Random Sampling with a Reservoir", ACM TOMS 1985). Clean-room
+//! from the paper: no code from any proprietary or third-party
+//! implementation.
 
 #![forbid(unsafe_code)]
 
@@ -29,7 +34,7 @@ use super::{
     calibrate::{MIN_ROWS, MIN_SAMPLES, RESCORE_COST, TOP_K},
     chain::Walker,
     heap::{Heap, tid_of},
-    kmeans::{KMeans, default_n_lists},
+    kmeans::{KMeans, MAX_BATCH_ROWS, batch_lists, default_n_lists},
     metapage::{self, INVALID_BLOCK, MetaPage},
     metric::{Metric, normalise_into},
     options::{Options, build_parallelism},
@@ -44,13 +49,18 @@ const TARGET: f64 = 0.95;
 /// iterations: 0.047 for 0.044), at up to 13 times the work.
 const ROWS_PER_LIST: usize = 16;
 const ITERATIONS: usize = 3;
-/// Rows a list at least, though `cubelet.build_work_mem` hold
-/// fewer: as a build's least batch of its k-means sample.
+/// Rows a list at least, up to [`ROOM_FACTOR`] times past
+/// `cubelet.build_work_mem`.
 const LEAST_ROWS_PER_LIST: usize = 4;
+/// How far past `cubelet.build_work_mem` that least sample may go.
+const ROOM_FACTOR: usize = 4;
+/// Rows assigned to the shadow's lists between two checks for
+/// interrupts.
+const ASSIGNED_AT_ONCE: usize = 1_024;
 /// Queries a test runs.
 pub(crate) const QUERIES: usize = 300;
 /// What a fresh index reads: the mean of nine builds, which read
-/// -0.07 to -0.15.
+/// -0.07 to -0.15. Later ones read -0.02 to -0.16.
 pub(crate) const FRESH: f64 = -0.10;
 /// Lists searched for a query's true neighbours, in times the
 /// default probe count, and at least.
@@ -75,6 +85,67 @@ pub(crate) struct Reading {
     pub(crate) overread: f64,
 }
 
+/// Why a test read nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Untestable {
+    /// Every scan of a flat index reads every row.
+    Flat,
+    FewRecords(u64),
+    /// Of the queries drawn, those that could be read.
+    FewQueries(usize),
+    /// A sample of [`LEAST_ROWS_PER_LIST`] rows a list is far past
+    /// `cubelet.build_work_mem`.
+    Memory {
+        lists: usize,
+    },
+    /// Fewer than two sampled rows a list.
+    FewRows {
+        rows: usize,
+        lists: usize,
+    },
+    NoNeighbours,
+}
+
+impl std::fmt::Display for Untestable {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        match self {
+            Untestable::Flat => write!(
+                f,
+                "it is flat: every scan reads every row, as after a \
+                 rebuild that stays flat"
+            ),
+            Untestable::FewRecords(n) => write!(
+                f,
+                "it holds {n} records, and a test needs {MIN_ROWS}"
+            ),
+            Untestable::FewQueries(n) => write!(
+                f,
+                "only {n} queries could be read, and a test needs \
+                 {MIN_SAMPLES}"
+            ),
+            Untestable::FewRows { rows, lists } => write!(
+                f,
+                "a rebuild would make {lists} lists, too many for \
+                 the {rows} rows a test samples: lower n_lists, or \
+                 VACUUM the table if most of its rows are deleted"
+            ),
+            Untestable::Memory { lists } => write!(
+                f,
+                "a sample for the {lists} lists of a rebuild takes \
+                 over {ROOM_FACTOR} times cubelet.build_work_mem: \
+                 raise it, or lower n_lists"
+            ),
+            Untestable::NoNeighbours => write!(
+                f,
+                "a search found none of its queries' neighbours"
+            ),
+        }
+    }
+}
+
 /// A record: its row, named as the list pages do.
 type Tid = (u32, u16);
 
@@ -85,34 +156,34 @@ struct Query {
 }
 
 /// Tests `index`, on `external` queries or else on rows of the
-/// table. `None` for a flat index and where too few rows or queries
-/// are left to tell.
+/// table.
 pub(crate) fn measure(
     index: Index,
     heap: Heap,
     meta: &MetaPage,
     opts: &Options,
     external: Option<Vec<Vec<f32>>>,
-) -> Option<Reading> {
+) -> Result<Reading, Untestable> {
     if meta.is_flat || meta.n_lists == 0 {
-        return None;
+        return Err(Untestable::Flat);
     }
     let directory = cached_directory(index, meta);
-    let seed = meta.seed;
-    let mut rng = SplitMix64::for_domain(seed, domain::SHADOW);
+    let mut rng = SplitMix64::for_domain(meta.seed, domain::SHADOW);
     // At least the records there are: every insert counts, deleted
     // since or not. The rows drawn are few enough not to matter.
     let most = meta.total_vectors as usize
         + metapage::read_inserted_count_fresh(index) as usize;
     let mut drawn = Reservoir::of(
-        ROWS_PER_LIST * lists_for(most, opts) + QUERIES,
+        (ROWS_PER_LIST * lists_for(most, opts.n_lists))
+            .min(MAX_BATCH_ROWS)
+            + QUERIES,
     );
     let sizes = walk(index, meta, &directory, &mut |tid| {
         drawn.offer(tid, &mut rng)
     });
     let records: u64 = sizes.iter().sum();
     if records < MIN_ROWS as u64 {
-        return None;
+        return Err(Untestable::FewRecords(records));
     }
 
     // Split before the sort by place: the reservoir is in no order.
@@ -123,8 +194,16 @@ pub(crate) fn measure(
     } else {
         rows.split_off(rows.len() - QUERIES.min(rows.len() / 4))
     };
-    let lists = lists_for(records as usize, opts);
-    rows.truncate(rows_within(lists, room(meta.dim as usize)));
+    let lists = lists_for(records as usize, opts.n_lists);
+    let within = rows_within(lists, room(meta.dim as usize))
+        .ok_or(Untestable::Memory { lists })?;
+    rows.truncate(within);
+    if rows.len() < 2 * lists {
+        return Err(Untestable::FewRows {
+            rows: rows.len(),
+            lists,
+        });
+    }
     let sample = read_rows(heap, meta, rows);
     let queries: Vec<Query> = match external {
         Some(vectors) => vectors
@@ -140,8 +219,14 @@ pub(crate) fn measure(
             })
             .collect(),
     };
-    if queries.len() < MIN_SAMPLES || sample.len() < 2 * lists {
-        return None;
+    if queries.len() < MIN_SAMPLES {
+        return Err(Untestable::FewQueries(queries.len()));
+    }
+    if sample.len() < 2 * lists {
+        return Err(Untestable::FewRows {
+            rows: sample.len(),
+            lists,
+        });
     }
 
     let found = neighbours(index, heap, meta, &directory, &queries);
@@ -150,19 +235,19 @@ pub(crate) fn measure(
         &ranked(&directory, meta.metric, &queries),
         &here,
         &found.lists,
-    );
+    )
+    .ok_or(Untestable::NoNeighbours)?;
 
-    let shadow =
-        Shadow::of(&sample, records, lists, meta, seed, &mut rng);
+    let shadow = Shadow::of(&sample, records, lists, meta, &mut rng);
     let shadow_codes = codes_to_reach(
         &ranked(&shadow.directory, meta.metric, &queries),
         &shadow.sizes,
         &shadow.lists_of(&found.vectors, meta.metric),
-    );
-    let (codes, shadow_codes) = (codes?, shadow_codes?);
+    )
+    .ok_or(Untestable::NoNeighbours)?;
     let rescore = RESCORE_COST * f64::from(meta.default_pool());
 
-    Some(Reading {
+    Ok(Reading {
         records,
         queries: queries.len(),
         codes,
@@ -171,29 +256,40 @@ pub(crate) fn measure(
     })
 }
 
-/// The lists a rebuild of `rows` rows makes.
+/// The lists a rebuild of `rows` rows makes, within a build's own
+/// bound: `n_lists` may ask for a million.
 fn lists_for(
     rows: usize,
-    opts: &Options,
+    n_lists: u32,
 ) -> usize {
-    match opts.n_lists {
-        0 => default_n_lists(rows) as usize,
-        n => n as usize,
-    }
+    let asked = match n_lists {
+        0 => default_n_lists(rows),
+        n => n,
+    };
+
+    batch_lists(rows, asked)
 }
 
 /// The sample's rows for `lists` lists where `room` vectors fit,
 /// the shadow's centroids (twice), the queries and their neighbours
 /// among them: [`ROWS_PER_LIST`] or as many as do, but at least
-/// [`LEAST_ROWS_PER_LIST`], whatever the room.
+/// [`LEAST_ROWS_PER_LIST`], and never more than a build trains on
+/// at once. `None` where the least takes over [`ROOM_FACTOR`] times
+/// the room.
 fn rows_within(
     lists: usize,
     room: usize,
-) -> usize {
+) -> Option<usize> {
     let beside = 2 * lists + QUERIES * (1 + TOP_K);
+    let least = (LEAST_ROWS_PER_LIST * lists).min(MAX_BATCH_ROWS);
+    if least + beside > room.saturating_mul(ROOM_FACTOR) {
+        return None;
+    }
 
-    room.saturating_sub(beside)
-        .clamp(LEAST_ROWS_PER_LIST * lists, ROWS_PER_LIST * lists)
+    let fit = room.saturating_sub(beside);
+    let most = (ROWS_PER_LIST * lists).min(MAX_BATCH_ROWS);
+
+    Some(fit.clamp(least, most))
 }
 
 /// The vectors `cubelet.build_work_mem` holds.
@@ -203,8 +299,7 @@ fn room(dim: usize) -> usize {
     bytes / (dim * size_of::<f32>())
 }
 
-/// A uniform sample of a stream (Vitter's algorithm R, "Random
-/// Sampling with a Reservoir", ACM TOMS 1985).
+/// A uniform sample of a stream (algorithm R, module docs).
 struct Reservoir {
     kept: Vec<Tid>,
     room: usize,
@@ -394,7 +489,6 @@ impl Shadow {
         records: u64,
         lists: usize,
         meta: &MetaPage,
-        seed: u64,
         rng: &mut SplitMix64,
     ) -> Self {
         let dim = meta.dim as usize;
@@ -408,13 +502,18 @@ impl Shadow {
             dim,
             lists as u32,
             meta.metric,
-            SplitMix64::for_domain(seed, domain::KMEANS),
+            SplitMix64::for_domain(meta.seed, domain::KMEANS),
             build_parallelism(),
-            ITERATIONS,
+            (0..ITERATIONS).inspect(|_| check_for_interrupts()),
             |_| false,
         );
         let mut list_of = vec![0; rows.len()];
-        km.assign_rows(&rows, meta.metric, &mut list_of);
+        let slots = list_of.chunks_mut(ASSIGNED_AT_ONCE);
+        for (rows, lists) in rows.chunks(ASSIGNED_AT_ONCE).zip(slots)
+        {
+            check_for_interrupts();
+            km.assign_rows(rows, meta.metric, lists);
+        }
         let share = records as f64 / rows.len() as f64;
         let mut sizes = vec![0.0; km.centroids.len()];
         for &list in &list_of {
@@ -446,6 +545,7 @@ impl Shadow {
         vectors
             .iter()
             .map(|near| {
+                check_for_interrupts();
                 let rows: Vec<&[f32]> =
                     near.iter().map(Vec::as_slice).collect();
                 let mut lists = vec![0; rows.len()];
@@ -557,14 +657,43 @@ mod tests {
     /// Less memory thins the sample, down to 4 rows a list.
     #[test]
     fn the_sample_shrinks_to_the_memory() {
-        let beside = 2 * 100 + 11 * 300;
+        let beside: usize = 2 * 100 + 11 * 300;
         for (room, rows) in [
-            (beside + 9_999, 1_600),
-            (beside + 1_599, 1_599),
-            (beside + 399, 400),
-            (0, 400),
+            (beside + 9_999, Some(1_600)),
+            (beside + 1_599, Some(1_599)),
+            (beside + 399, Some(400)),
+            // 400 rows and what is beside them, in four rooms.
+            ((beside + 400).div_ceil(4), Some(400)),
+            ((beside + 400).div_ceil(4) - 1, None),
         ] {
             assert_eq!(rows_within(100, room), rows, "{room}");
+        }
+    }
+
+    /// `n_lists` of a million asks no more of a test than of a
+    /// build.
+    #[test]
+    fn a_test_is_bounded_as_a_build_is() {
+        assert_eq!(lists_for(1_000_000, 0), 1_000);
+        assert_eq!(lists_for(1_000_000, 50), 50);
+        assert_eq!(lists_for(5_000_000, 1_000_000), MAX_BATCH_ROWS);
+        assert_eq!(lists_for(600, 1_000), 600);
+        assert_eq!(
+            rows_within(MAX_BATCH_ROWS, usize::MAX),
+            Some(MAX_BATCH_ROWS)
+        );
+    }
+
+    /// As a build partitions them: cosine's rows by direction alone.
+    #[test]
+    fn a_cosine_test_reads_unit_vectors() {
+        let row = || vec![30.0, 0.0, -40.0];
+        let unit = in_partition_space(Metric::Cosine, row());
+        for (got, want) in unit.iter().zip([0.6f32, 0.0, -0.8]) {
+            assert!((got - want).abs() < 1e-6, "{unit:?}");
+        }
+        for metric in [Metric::L2, Metric::Ip] {
+            assert_eq!(in_partition_space(metric, row()), row());
         }
     }
 

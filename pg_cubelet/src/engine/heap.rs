@@ -46,16 +46,9 @@ pub(crate) struct OpenTable {
 }
 
 impl OpenTable {
-    /// Opens the table of index `index`: before the index, as every
-    /// DDL locks them. `None` if either is gone.
-    pub(crate) fn of_index(index: pg_sys::Oid) -> Option<Self> {
-        let table = crate::pg::find_index_table(index)?;
-
-        Self::open(table, index, ACCESS_SHARE)
-    }
-
-    /// [`Self::of_index`], and `None` too while another's lock on
-    /// the table would make it wait.
+    /// Opens the table of index `index`, or `None`: while another's
+    /// lock on it would make this wait, or if either is gone. DDL
+    /// locks the table before the index.
     pub(crate) fn of_index_if_free(
         index: pg_sys::Oid
     ) -> Option<Self> {
@@ -63,18 +56,14 @@ impl OpenTable {
         if !crate::pg::try_lock_relation(table, ACCESS_SHARE) {
             return None;
         }
-
-        // The lock is taken: `drop` releases it.
-        Self::open(table, index, pg_sys::NoLock as pg_sys::LOCKMODE)
-    }
-
-    fn open(
-        table: pg_sys::Oid,
-        index: pg_sys::Oid,
-        lock: pg_sys::LOCKMODE,
-    ) -> Option<Self> {
-        // SAFETY: `try_table_open` takes any OID.
-        let rel = unsafe { pg_sys::try_table_open(table, lock) };
+        // SAFETY: `try_table_open` takes any OID; the lock is taken,
+        // and `drop` releases it.
+        let rel = unsafe {
+            pg_sys::try_table_open(
+                table,
+                pg_sys::NoLock as pg_sys::LOCKMODE,
+            )
+        };
 
         (!rel.is_null()).then_some(OpenTable { rel, index })
     }
@@ -105,7 +94,7 @@ impl Drop for OpenTable {
             return;
         }
 
-        // SAFETY: opened by `of_index`.
+        // SAFETY: opened by `of_index_if_free`.
         unsafe { pg_sys::table_close(self.rel, ACCESS_SHARE) }
     }
 }

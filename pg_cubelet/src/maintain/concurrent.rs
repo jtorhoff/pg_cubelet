@@ -1,7 +1,7 @@
 //! The worker's `REINDEX CONCURRENTLY`, the default
 //! (`cubelet.maintain_concurrently`). It cannot run in a function
-//! or a transaction, so the round only picks the indexes due
-//! ([`super::round::due_round`]); after it commits, the worker
+//! or a transaction, so the round's checks only pick the indexes due
+//! ([`super::round::check`]); after them, each committed, the worker
 //! rebuilds each as a client's top-level statement would run
 //! (`crate::worker::top_level`), which also fires the REINDEX
 //! trigger that carries the schedule (`super::carry`).

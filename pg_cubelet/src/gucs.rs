@@ -34,9 +34,9 @@ pub(crate) static WORKER_NAPTIME_MS: GucSetting<i32> =
 pub(crate) static WORKER_DATABASES: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c""));
 
-/// Whether the worker REINDEXes an index that reached one of its
-/// schedule's thresholds. On by default: scheduling an index is the
-/// opt-in.
+/// Whether the worker REINDEXes an index whose search debt reached
+/// its schedule's threshold. On by default: scheduling an index is
+/// the opt-in.
 pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 

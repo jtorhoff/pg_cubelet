@@ -1169,7 +1169,7 @@ fn a_build_in_batches_trains_as_its_batches_do() {
             metric,
             rng,
             1,
-            MAX_ITERATIONS,
+            0..MAX_ITERATIONS,
             |batch| match batches.next() {
                 Some(next) => {
                     *batch = next;

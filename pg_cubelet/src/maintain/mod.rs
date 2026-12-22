@@ -26,11 +26,11 @@
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round
-//! the worker calls [`due_round`] and rebuilds what it returns
-//! `CONCURRENTLY` ([`concurrent`]); with
-//! `cubelet.maintain_concurrently` off it calls [`run_round`], whose
-//! plain REINDEX runs in a function, where CONCURRENTLY cannot, so
-//! it blocks writes. Then it drops the dead copies of scheduled
+//! the worker checks each schedule ([`begin_round`], [`check`]) and
+//! rebuilds the due indexes `CONCURRENTLY` ([`concurrent`]); with
+//! `cubelet.maintain_concurrently` off the check itself runs a plain
+//! REINDEX, in a function, where CONCURRENTLY cannot run, so it
+//! blocks writes. Then it drops the dead copies of scheduled
 //! indexes a failed or cut-short `REINDEX CONCURRENTLY` left
 //! ([`drop_dead_copies`]).
 //!
@@ -43,7 +43,7 @@
 //! ## Failure handling
 //! Each attempt runs in `cubelet._maintenance_attempt`, whose
 //! plpgsql `EXCEPTION` block is a subtransaction: a Rust-level
-//! `PgTryBuilder` catch would leave the round's transaction unusable
+//! `PgTryBuilder` catch would leave the check's transaction unusable
 //! for its own bookkeeping (see `error_of` in `tests/support.rs`).
 //! A concurrent rebuild runs in transactions of its own, so its
 //! failure is recorded in the next one.
@@ -71,10 +71,14 @@ pub(crate) use self::{
     inspect::{
         index_calibration, index_drift, index_format, index_overread,
     },
-    round::{due_round, run_round},
+    round::{Checked, begin_round, check},
 };
 #[cfg(feature = "pg_test")]
-pub(crate) use self::{debt::TEST_SEARCHES, table::schedule_by_worker};
+pub(crate) use self::{
+    debt::TEST_SEARCHES,
+    round::{due_round, run_round},
+    table::{record_failure, schedule_by_worker},
+};
 
 use pgrx::{PgRelation, prelude::*};
 

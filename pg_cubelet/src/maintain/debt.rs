@@ -8,7 +8,10 @@
 //! one that reads no more than a fresh one, however much was
 //! written. At a threshold of 1 this is rent-or-buy: searches and
 //! rebuilds together cost at most about twice what the best moments
-//! for a rebuild, known ahead, would.
+//! for a rebuild, known ahead, would (Karlin, Manasse, Rudolph and
+//! Sleator, "Competitive Snoopy Caching", Algorithmica 1988).
+//! Clean-room from the paper: no code from any proprietary or
+//! third-party implementation.
 //!
 //! The excess is [`shadow`]'s reading less the one taken right after
 //! the build, which stands for 0. A reading costs 5 to 11% of a
@@ -29,11 +32,11 @@ use crate::{
     engine::{
         buffer::{Index, OpenIndex},
         calibrate::RESCORE_COST,
-        calibration_queries,
+        calibration_queries::{self, Purpose},
         heap::OpenTable,
-        metapage::{self, MetaPage},
+        metapage::{self, MetaPage, QueriesSource},
         options,
-        shadow::{self, Reading},
+        shadow::{self, Reading, Untestable},
     },
     pg,
 };
@@ -91,6 +94,8 @@ struct Ledger {
     overread: f64,
     /// Whether the tests ran on `calibration_queries`.
     real_queries: bool,
+    /// Whether the last test was put off: they could not be read.
+    put_off: bool,
     /// Rows inserted since the build, and records in the lists, at
     /// the last test; `None` before one.
     tested: Option<(i64, i64)>,
@@ -152,6 +157,20 @@ impl Ledger {
         self.untested >= TEST_AFTER && new >= CHANGED * load.rows
     }
 
+    /// Queries that read the zero cannot be read now: puts the test
+    /// off until as many searches again, rather than lose the zero
+    /// to rows of the table. Once: false the second time in a row,
+    /// when they may be gone for good.
+    fn puts_off(&mut self) -> bool {
+        if !self.real_queries || self.put_off {
+            return false;
+        }
+        self.untested = 0.0;
+        self.put_off = true;
+
+        true
+    }
+
     /// Takes a test's `reading`: `None` where it could not tell, and
     /// the last one stands.
     fn take(
@@ -161,6 +180,7 @@ impl Ledger {
         load: &Load,
     ) {
         self.untested = 0.0;
+        self.put_off = false;
         let records = reading.map_or(load.rows as i64, |reading| {
             reading.records as i64
         });
@@ -168,9 +188,11 @@ impl Ledger {
         let Some(reading) = reading else {
             return;
         };
-        // Queries of another kind read another zero.
+        // Queries of another kind read another zero, and another
+        // excess.
         if self.real_queries != real_queries {
             self.zero = None;
+            self.overread = 0.0;
             self.real_queries = real_queries;
         }
         let fresh = load.inserted as f64 <= FRESH_SHARE * load.rows;
@@ -205,6 +227,7 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
                         zero_reading,
                         overread,
                         real_queries,
+                        put_off,
                         tested_inserted,
                         tested_records
                     FROM cubelet.index_maintenance
@@ -229,6 +252,7 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
                 zero: crate::spi::opt(&row, "zero_reading"),
                 overread: crate::spi::col(&row, "overread"),
                 real_queries: crate::spi::col(&row, "real_queries"),
+                put_off: crate::spi::col(&row, "put_off"),
                 tested: inserted.zip(records),
             },
         })
@@ -252,7 +276,8 @@ fn store(
                 overread = $7,
                 real_queries = $8,
                 tested_inserted = $9,
-                tested_records = $10
+                tested_records = $10,
+                put_off = $11
             WHERE
                 index_relid::OID = $1
         "#,
@@ -267,6 +292,7 @@ fn store(
             ledger.real_queries.into(),
             ledger.tested.map(|(inserted, _)| inserted).into(),
             ledger.tested.map(|(_, records)| records).into(),
+            ledger.put_off.into(),
         ],
     )
     .expect("pg_cubelet: storing a search ledger failed");
@@ -275,9 +301,9 @@ fn store(
 /// Implements `cubelet._settle_debt`, for the worker's attempt:
 /// brings `index_relid`'s ledger up to date, testing the index if it
 /// is time, and says whether a rebuild is due. False with no
-/// schedule, at a threshold of infinity, which nothing reaches, and
-/// while a lock on the table would make it wait: a later round
-/// charges the searches.
+/// schedule and at a threshold of infinity, which nothing reaches.
+/// `None`, and nothing changed, while a lock on the table would make
+/// it wait: a later round charges the searches.
 ///
 /// `rebuild`: the caller REINDEXes a due index in this transaction.
 /// Its ledger ends there, and is not stored: the row's lock, held
@@ -286,21 +312,16 @@ fn store(
 pub(crate) fn settle_debt(
     index_relid: pg_sys::Oid,
     rebuild: bool,
-) -> bool {
+) -> Option<bool> {
     let Some(stored) = stored(index_relid) else {
-        return false;
+        return Some(false);
     };
     if stored.threshold.is_infinite() {
-        return false;
+        return Some(false);
     }
     // The table first, as DDL locks them.
-    let Some(table) = OpenTable::of_index_if_free(index_relid) else {
-        return false;
-    };
-    let Some(open) = OpenIndex::open(index_relid, ACCESS_SHARE)
-    else {
-        return false;
-    };
+    let table = OpenTable::of_index_if_free(index_relid)?;
+    let open = OpenIndex::open(index_relid, ACCESS_SHARE)?;
     let index = open.index();
     let meta = metapage::read(index);
     let file = index.relfilenode();
@@ -314,15 +335,45 @@ pub(crate) fn settle_debt(
     let load = load(index, &meta, searches, ledger.tested);
     ledger.charge(&load);
     if ledger.wants_test(&load) {
-        let (reading, real_queries) = test(&table, index, &meta);
-        ledger.take(reading, real_queries, &load);
+        test_into(&mut ledger, &load, &table, index, &meta);
     }
+    // Before the schedule's row is written: whoever holds its lock
+    // may go on to lock these.
+    drop(open);
+    drop(table);
     let due = ledger.debt >= stored.threshold;
     if !(due && rebuild) {
         store(index_relid, file, &ledger);
     }
 
-    due
+    Some(due)
+}
+
+/// Tests `index` into its `ledger`.
+fn test_into(
+    ledger: &mut Ledger,
+    load: &Load,
+    table: &OpenTable,
+    index: Index,
+    meta: &MetaPage,
+) {
+    let (queries, source) =
+        draw_queries(table, index, meta, Purpose::WorkerTest);
+    if source == QueriesSource::Fallback && ledger.puts_off() {
+        return;
+    }
+    let reading = measure(table, index, meta, queries);
+    if let Err(why) = reading {
+        let (schema, name) =
+            pg::relation_name(index.oid()).unwrap_or_default();
+        log!(
+            "pg_cubelet: index {} cannot be tested for overread, so \
+             its last reading stands, or none: {why}",
+            crate::spi::format_sql("%I.%I", &[&schema, &name])
+        );
+    }
+    let real_queries = source == QueriesSource::Table;
+    ledger.take(reading.ok(), real_queries, load);
 }
 
 /// `idx_scan`: every search of the index, this server's alone (a
@@ -376,14 +427,15 @@ fn load(
     }
 }
 
-/// The shadow test of `index`, and whether it ran on its
-/// `calibration_queries`, read as a rebuild reads them: as the
-/// table's owner. Unusable ones are a WARNING, and rows are used.
-pub(super) fn test(
+/// The `calibration_queries` of `index`, read as a rebuild reads
+/// them: as the table's owner. `None` without any, and, with a
+/// WARNING, for unusable ones ([`QueriesSource::Fallback`]).
+pub(super) fn draw_queries(
     table: &OpenTable,
     index: Index,
     meta: &MetaPage,
-) -> (Option<Reading>, bool) {
+    purpose: Purpose,
+) -> (Option<Vec<Vec<f32>>>, QueriesSource) {
     let opts = options::effective(index);
     let owner = table.owner();
     let drawn = pg::as_table_owner(owner, || {
@@ -395,17 +447,26 @@ pub(super) fn test(
             meta.dim,
             meta.seed,
             shadow::QUERIES,
-            true,
+            purpose,
         )
     });
+    let source = drawn.source();
     let queries =
         drawn.into_drawn().map(|drawn| drawn.vectors().to_vec());
-    let real_queries = queries.is_some();
 
-    (
-        shadow::measure(index, table.heap(), meta, &opts, queries),
-        real_queries,
-    )
+    (queries, source)
+}
+
+/// The shadow test of `index` on `queries`, or on rows of `table`.
+pub(super) fn measure(
+    table: &OpenTable,
+    index: Index,
+    meta: &MetaPage,
+    queries: Option<Vec<Vec<f32>>>,
+) -> Result<Reading, Untestable> {
+    let opts = options::effective(index);
+
+    shadow::measure(index, table.heap(), meta, &opts, queries)
 }
 
 #[cfg(test)]
@@ -595,5 +656,28 @@ mod tests {
         ledger.take(reading(0.10), false, &at(0, 600));
         assert_eq!(ledger.zero, Some(shadow::FRESH));
         assert!(!ledger.real_queries);
+        assert!(close(ledger.overread, 0.10), "{ledger:?}");
+    }
+
+    /// Queries that cannot be read now cost a test its reading, not
+    /// the ledger its zero; it waits for as many searches again.
+    #[test]
+    fn a_test_put_off_keeps_the_zero() {
+        let mut ledger = Ledger::opened(0);
+        ledger.take(reading(-0.02), true, &at(0, 0));
+        ledger.charge(&at(2_000, 500));
+        assert!(ledger.wants_test(&at(2_000, 500)));
+        assert!(ledger.puts_off());
+        assert_eq!(ledger.zero, Some(-0.02));
+        assert!(!ledger.wants_test(&at(2_000, 500)));
+        ledger.charge(&at(4_000, 500));
+        assert!(ledger.wants_test(&at(4_000, 500)));
+        assert!(!ledger.puts_off(), "gone for good: rows it is");
+
+        ledger.take(reading(-0.02), true, &at(4_000, 500));
+        assert!(ledger.puts_off(), "read in between");
+        // Rows read the zero: nothing to lose.
+        ledger.take(reading(-0.05), false, &at(4_000, 500));
+        assert!(!ledger.puts_off());
     }
 }

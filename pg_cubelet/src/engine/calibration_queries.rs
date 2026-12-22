@@ -14,7 +14,8 @@
 //!
 //! A problem is an ERROR at CREATE INDEX. At a rebuild it is a
 //! WARNING and the build calibrates on table rows instead: a REINDEX
-//! must not fail because a table the owner dropped is gone.
+//! must not fail because a table the owner dropped is gone. So it is
+//! for a shadow test ([`Purpose`]), which draws them too.
 
 use std::panic::AssertUnwindSafe;
 
@@ -54,32 +55,52 @@ fn about(problem: impl std::fmt::Display) -> String {
     format!("pg_cubelet: calibration_queries: {problem}")
 }
 
-/// At a rebuild: a WARNING, and the build calibrates on table rows.
-fn fallback(error: SqlError) -> Draw {
+/// What the queries are drawn for: what a problem with them does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// `CREATE INDEX`: an ERROR.
+    Create,
+    /// A rebuild: a WARNING, and it calibrates on table rows.
+    Rebuild,
+    /// The shadow test (`engine::shadow`) of
+    /// `cubelet.index_overread`: a WARNING.
+    Test,
+    /// The maintenance worker's: a WARNING too, and one for what may
+    /// run code of its owner ([`runs_owners_code`]). An index's
+    /// owner has it read unasked, and no limit of time or catch of
+    /// an error would keep such code from holding up or ending the
+    /// worker, which serves every owner.
+    WorkerTest,
+}
+
+/// The ERROR, or a WARNING and [`Draw::Fallback`], by `purpose`.
+fn report(
+    error: SqlError,
+    purpose: Purpose,
+) -> Draw {
+    let (instead, hint) = match purpose {
+        Purpose::Create => error.raise(),
+        Purpose::Rebuild => (
+            "calibrating on table rows instead",
+            "ALTER INDEX ... RESET (calibration_queries) stops \
+             this; fix or restore the table and REINDEX to \
+             calibrate on it again.",
+        ),
+        Purpose::Test | Purpose::WorkerTest => (
+            "the test of the index's overread cannot use it",
+            "ALTER INDEX ... RESET (calibration_queries) stops \
+             this; fix or restore the table and the next test uses \
+             it again.",
+        ),
+    };
     crate::errors::Notice::new(format!(
-        "{}; calibrating on table rows instead",
+        "{}; {instead}",
         error.message
     ))
-    .hint(
-        "ALTER INDEX ... RESET (calibration_queries) stops this; \
-         fix or restore the table and REINDEX to calibrate on it \
-         again.",
-    )
+    .hint(hint)
     .warning();
 
     Draw::Fallback
-}
-
-/// [`fallback`] at a rebuild, else the ERROR.
-fn report(
-    error: SqlError,
-    rebuild: bool,
-) -> Draw {
-    if rebuild {
-        fallback(error)
-    } else {
-        error.raise()
-    }
 }
 
 /// `schema.table` or `schema.table(column)`, as parsed from the
@@ -361,8 +382,8 @@ impl Drawn {
 pub(crate) enum Draw {
     /// Not set: calibrate on table rows.
     Unset,
-    /// Set but unusable at a rebuild (a WARNING said why): calibrate
-    /// on table rows.
+    /// Set but unusable at a rebuild or a test (a WARNING said why):
+    /// use table rows.
     Fallback,
     Drawn(Drawn),
 }
@@ -400,8 +421,8 @@ fn is_interruption(caught: &Caught) -> bool {
 
 /// Reads up to `limit` distinct queries of the table `raw` names, as
 /// `owner`, the owner of the indexed table `heap_id`, would. A
-/// problem is an ERROR at CREATE INDEX and, at a rebuild, a WARNING
-/// and [`Draw::Fallback`]; an interruption is raised either way.
+/// problem is an ERROR or a WARNING and [`Draw::Fallback`], by
+/// `purpose`; an interruption is raised either way.
 // one arg per ambuild-resolved build input
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(
@@ -412,7 +433,7 @@ pub(crate) fn draw(
     dim: u32,
     seed: u64,
     limit: usize,
-    rebuild: bool,
+    purpose: Purpose,
 ) -> Draw {
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty())
     else {
@@ -420,7 +441,7 @@ pub(crate) fn draw(
     };
     let spec = match parse(raw) {
         Ok(spec) => spec,
-        Err(error) => return report(error, rebuild),
+        Err(error) => return report(error, purpose),
     };
     // Its base type, if a domain: the queries are read as one.
     let indexed_type = crate::pg::base_type(crate::pg::column_type(
@@ -439,6 +460,7 @@ pub(crate) fn draw(
                 dim,
                 seed,
                 limit,
+                purpose,
             )
         }),
         is_interruption,
@@ -446,12 +468,12 @@ pub(crate) fn draw(
 
     match attempt {
         Ok(Ok(drawn)) => Draw::Drawn(drawn),
-        Ok(Err(error)) => report(error, rebuild),
+        Ok(Err(error)) => report(error, purpose),
         Err(caught) => {
             // A rebuild's WARNING reaches whoever ran it, not the
             // owner: the text of an error a view
             // raised stays in the server log.
-            let message = if rebuild {
+            let message = if purpose != Purpose::Create {
                 log!(
                     "pg_cubelet: calibration_queries: reading the \
                      table failed: {}",
@@ -472,7 +494,7 @@ pub(crate) fn draw(
                      out.",
                 );
 
-            report(error, rebuild)
+            report(error, purpose)
         }
     }
 }
@@ -493,6 +515,8 @@ fn grant_hint(
 /// The catalog and privilege checks, the lock and the read, in that
 /// order: nothing is locked or read that the owner of the indexed
 /// table could not read.
+// what `draw` takes, parsed and resolved
+#[allow(clippy::too_many_arguments)]
 fn fetch(
     spec: &Spec,
     owner: pg_sys::Oid,
@@ -501,6 +525,7 @@ fn fetch(
     dim: u32,
     seed: u64,
     limit: usize,
+    purpose: Purpose,
 ) -> Result<Drawn, SqlError> {
     let heap_name = crate::catalog::display_name_of(heap_id);
     let name = format_sql("%I.%I", &[&spec.schema, &spec.table]);
@@ -653,6 +678,19 @@ fn fetch(
     {
         return Err(missing());
     }
+    if purpose == Purpose::WorkerTest && runs_owners_code(relid) {
+        // The WARNING it becomes keeps no hint of its own.
+        return Err(SqlError::new(
+            PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
+            about(format!(
+                "reading \"{name}\" may run its owner's code, which \
+                 the maintenance worker does only to rebuild (a \
+                 materialized view would be read, or a table without \
+                 row security, child tables, or indexes and \
+                 statistics on expressions)"
+            )),
+        ));
+    }
     // The estimate above is a fast refusal, not a pass: it is stale
     // after a load or absent for a view.
     if count_past_cap(spec, &column.name) {
@@ -660,6 +698,44 @@ fn fetch(
     }
 
     read(spec, &column.name, indexed_type, dim, seed, limit)
+}
+
+/// Whether a query of `relid` may run functions its owner wrote: a
+/// view's, a row security policy's, a child table's (it may be
+/// foreign), and those in an index's or a statistics object's
+/// expressions, which the planner evaluates where they are constant.
+fn runs_owners_code(relid: pg_sys::Oid) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT
+                c.relkind NOT IN ('r', 'm')
+                OR c.relrowsecurity
+                OR c.relhassubclass
+                OR EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_index AS x
+                    WHERE
+                        x.indrelid = c.oid
+                        AND (
+                            x.indexprs IS NOT NULL
+                            OR x.indpred IS NOT NULL
+                        )
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_statistic_ext AS s
+                    WHERE
+                        s.stxrelid = c.oid
+                        AND s.stxexprs IS NOT NULL
+                )
+            FROM pg_catalog.pg_class AS c
+            WHERE
+                c.oid = $1::OID
+        "#,
+        &[relid.into()],
+    )
+    .expect("pg_cubelet: the queries table's catalog lookup failed")
+    .unwrap_or(true)
 }
 
 /// Whether `spec`'s table holds more than [`MAX_ROWS`] queries in

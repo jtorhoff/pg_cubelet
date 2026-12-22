@@ -321,7 +321,7 @@ impl Way {
             metric,
             rng,
             threads,
-            iterations,
+            0..iterations,
             |held| {
                 batches.next().map(|b| *held = b.to_vec()).is_some()
             },

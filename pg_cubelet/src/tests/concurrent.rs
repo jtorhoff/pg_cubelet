@@ -1645,7 +1645,8 @@ fn the_worker_passes_over_a_locked_outgrown_flat_index() {
 
 /// A plain REINDEX's round does not rebuild a flat index it finds
 /// locked: the statement that holds it may be the `ALTER INDEX`
-/// that keeps it flat, which a rebuild after the wait would miss.
+/// that keeps it flat, which a rebuild after a wait would miss. The
+/// next round sees it.
 #[pg_test]
 fn the_worker_rebuilds_no_flat_index_it_found_locked() {
     let db = "cubelet_worker_flat_altered";
@@ -1691,27 +1692,28 @@ fn the_worker_rebuilds_no_flat_index_it_found_locked() {
         ],
     );
 
-    let (worker, pid) = start_round(db);
-    // Its drift read, which waits for the lock.
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
-        &[&pid],
-    );
+    let checked = |when: &str| {
+        scheduled_where(
+            &conninfo,
+            &format_sql(
+                "attempts = 0 AND last_maintained_at IS NULL AND \
+                 (last_checked_at IS NOT NULL) = %L::BOOLEAN",
+                &[&when],
+            ),
+        )
+    };
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
     release();
+    assert!(ended, "the round waited for the index");
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!(file(), before, "not rebuilt");
-    assert_eq!(
-        dblink_i64(
-            &conninfo,
-            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
-             attempts = 0 AND last_checked_at IS NOT NULL AND \
-             last_maintained_at IS NULL"
-        ),
-        1,
-        "checked"
-    );
+    assert_eq!(checked("false"), 1, "passed over");
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(file(), before, "kept flat");
+    assert_eq!(checked("true"), 1, "then checked");
     dblink_exec(
         &dblink_conninfo(),
         &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
@@ -1989,7 +1991,7 @@ fn sigterm_ends_a_plain_reindex() {
              last_maintained_at IS NULL AND attempts = 0"
         ),
         1,
-        "nothing recorded: the round's transaction aborted"
+        "nothing recorded: the check's transaction aborted"
     );
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");
@@ -1997,17 +1999,59 @@ fn sigterm_ends_a_plain_reindex() {
     drop_scratch(db);
 }
 
-/// A check that would wait for the table's lock (an open `ALTER
-/// TABLE`) passes the index over: no failure, no ledger, and the
-/// next round checks it.
-#[pg_test]
-fn a_round_passes_over_a_locked_table() {
-    let db = "cubelet_worker_locked";
+/// [`drifted_schedule`] with a ledger not opened yet.
+fn new_schedule(db: &str) -> String {
     let (conninfo, _) = drifted_schedule(db);
     dblink_exec(
         &conninfo,
-        "UPDATE cubelet.index_maintenance SET ledger_file = NULL, \
-         debt = 0, tested_inserted = NULL, tested_records = NULL",
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                ledger_file = NULL,
+                debt = 0,
+                tested_inserted = NULL,
+                tested_records = NULL
+        "#,
+    );
+
+    conninfo
+}
+
+/// The schedules for which `filter` holds.
+fn scheduled_where(
+    conninfo: &str,
+    filter: &str,
+) -> i64 {
+    dblink_i64(
+        conninfo,
+        &format_sql(
+            r#"
+                SELECT COUNT(*)
+                FROM cubelet.index_maintenance
+                WHERE
+                    %s
+            "#,
+            &[&filter],
+        ),
+    )
+}
+
+/// A check that would wait for the table's lock (an open `ALTER
+/// TABLE`) passes the index over, its failures so far still counted;
+/// the next round checks it. `index_overread`, which holds the
+/// index's lock by then, does not wait either.
+#[pg_test]
+fn a_round_passes_over_a_locked_table() {
+    let db = "cubelet_worker_locked";
+    let conninfo = new_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                attempts = 3,
+                last_error = 'earlier'
+        "#,
     );
     hold(
         &conninfo,
@@ -2015,25 +2059,221 @@ fn a_round_passes_over_a_locked_table() {
     );
     let (worker, _) = start_round(db);
     let ended = ends_within_30s(&worker);
-    release();
-    assert!(ended, "the round waited for the table");
-    worker.wait_for_shutdown().expect("the round ended");
-    let checked = |ledger: &str| {
+    let error = error_of(|| {
         dblink_i64(
             &conninfo,
-            &format_sql(
-                "SELECT count(*) FROM cubelet.index_maintenance \
-                 WHERE attempts = 0 AND last_checked_at IS NOT NULL \
-                 AND (ledger_file IS NOT NULL) = %L::BOOLEAN",
-                &[&ledger],
-            ),
-        )
-    };
-    assert_eq!(checked("false"), 1, "passed over");
+            "SELECT records FROM cubelet.index_overread('ric_idx')",
+        );
+    });
+    release();
+    assert!(ended, "the round waited for the table");
+    assert_sql_error(&error, "55P03", &["is locked"]);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "attempts = 3 AND last_error = 'earlier' \
+             AND last_checked_at IS NULL AND ledger_file IS NULL"
+        ),
+        1,
+        "passed over"
+    );
 
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");
-    assert_eq!(checked("true"), 1, "then checked");
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "attempts = 0 AND ledger_file IS NOT NULL"
+        ),
+        1,
+        "then checked"
+    );
+    drop_scratch(db);
+}
+
+/// A check that waits for its schedule's row holds no lock on the
+/// table, which whoever has the row may go on to change.
+#[pg_test]
+fn a_check_waits_for_its_schedule_without_the_tables_lock() {
+    let db = "cubelet_worker_row";
+    let conninfo = new_schedule(db);
+    hold(
+        &conninfo,
+        &[
+            "BEGIN",
+            "DO $d$ BEGIN PERFORM \
+             cubelet.schedule_maintenance('ric_idx'); END $d$",
+        ],
+    );
+    let (worker, pid) = start_round(db);
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
+         granted",
+        &[&pid],
+    );
+    let held = dblink_i64(
+        &conninfo,
+        &format_sql(
+            r#"
+                SELECT COUNT(*)
+                FROM pg_locks
+                WHERE
+                    pid = %L
+                    AND relation IN (
+                        'ric'::REGCLASS, 'ric_idx'::REGCLASS
+                    )
+            "#,
+            &[&pid],
+        ),
+    );
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(held, 0, "locks on the table and its index");
+    assert_eq!(scheduled_where(&conninfo, "attempts = 0"), 1);
+    drop_scratch(db);
+}
+
+/// A round reads the searches Postgres counted, of other sessions.
+#[pg_test]
+fn a_round_reads_the_searches_postgres_counted() {
+    let db = "cubelet_worker_searches";
+    let conninfo = new_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            DO $d$
+            BEGIN
+                SET LOCAL enable_seqscan = off;
+                FOR i IN 1..3 LOOP
+                    PERFORM id
+                    FROM ric
+                    ORDER BY embedding <-> (
+                        SELECT embedding
+                        FROM ric
+                        WHERE
+                            id = i
+                    )
+                    LIMIT 5;
+                END LOOP;
+                PERFORM pg_stat_force_next_flush();
+            END
+            $d$
+        "#,
+    );
+    wait_until(
+        &conninfo,
+        "SELECT pg_stat_get_numscans(%L::REGCLASS) / 3",
+        &[&"ric_idx"],
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(scheduled_where(&conninfo, "searches = 3"), 1);
+    drop_scratch(db);
+}
+
+/// The worker does not run a view its owner made for
+/// `calibration_queries` to test an index, which nobody asked for:
+/// it could end the worker or never end. Rows are used, and a
+/// materialized view is read.
+#[pg_test]
+fn a_check_runs_no_code_of_the_tables_owner() {
+    let db = "cubelet_worker_view";
+    let conninfo = new_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE FUNCTION ric_trap(v VECTOR) RETURNS VECTOR
+                LANGUAGE plpgsql
+                AS $f$
+            BEGIN
+                -- Ends the session: no handler catches it.
+                PERFORM set_config('transaction_timeout', '1', TRUE);
+                PERFORM pg_sleep(600);
+                RETURN v;
+            END
+            $f$;
+
+            CREATE VIEW ric_queries AS
+            SELECT public.ric_trap(embedding)::VECTOR(16)
+                AS embedding
+            FROM public.ric;
+
+            CREATE MATERIALIZED VIEW ric_sample AS
+            SELECT embedding
+            FROM public.ric
+            WHERE
+                id <= 200;
+
+            GRANT SELECT ON ric_queries, ric_sample TO PUBLIC;
+
+            ALTER INDEX ric_idx SET (calibration_queries =
+                'public.ric_queries')
+        "#,
+    );
+
+    let (worker, _) = start_round(db);
+    assert!(ends_within_30s(&worker), "the view held the round");
+    worker.wait_for_shutdown().expect("the round ended");
+    let tested = "attempts = 0 AND zero_reading IS NOT NULL AND ";
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            &format!("{tested} NOT real_queries")
+        ),
+        1,
+        "tested on rows"
+    );
+
+    dblink_exec(
+        &conninfo,
+        "ALTER INDEX ric_idx SET (calibration_queries = \
+         'public.ric_sample')",
+    );
+    dblink_exec(
+        &conninfo,
+        "UPDATE cubelet.index_maintenance SET ledger_file = NULL",
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(
+        scheduled_where(&conninfo, &format!("{tested} real_queries")),
+        1,
+        "tested on the materialized view"
+    );
+    drop_scratch(db);
+}
+
+/// A plain REINDEX someone holds open has the index's lock: the
+/// round passes over it without waiting, its failures still counted.
+#[pg_test]
+fn a_round_passes_over_a_locked_index() {
+    let db = "cubelet_worker_locked_idx";
+    let conninfo = new_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                attempts = 3,
+                last_error = 'earlier'
+        "#,
+    );
+    hold(&conninfo, &["BEGIN", "REINDEX INDEX ric_idx"]);
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
+    release();
+    assert!(ended, "the round waited for the index");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "attempts = 3 AND last_error = 'earlier' \
+             AND last_checked_at IS NULL"
+        ),
+        1
+    );
     drop_scratch(db);
 }
 

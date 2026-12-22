@@ -22,7 +22,8 @@ threshold; it does nothing else. So it matters only while an index is scheduled 
 be (grown to twice its threshold, its table's statistics showing the threshold's worth of vectors), and
 `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
 **Symptom**: `cubelet.maintenance_status()` shows an index whose `debt` is past its threshold that is never
-rebuilt, or `cubelet.doctor()` warns on `worker`. (A scheduled flat index that has
+rebuilt, or whose `debt` and `overread` stand still though it is searched and written to, or
+`cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
 not grown to twice its threshold is no symptom: the worker rebuilds it only into lists, see
 [Index maintenance](#index-maintenance).)
 Checklist, in order:
@@ -157,8 +158,8 @@ reach recall@10 0.95 against a fresh build of the same rows (two such builds dif
 - **Every built row replaced by rows of new topics** cost 7 to 12% on wiki_dpr and 41 to 62% on SIFT, more
   than half of whose test queries still asked for the topics gone.
 
-So how much was written says little about whether a rebuild pays; how often the index is searched says as
-much. The worker therefore keeps a **search debt**: the searches since the last build (`idx_scan`) times
+So how much was written says little about whether a rebuild pays; how often the index is searched matters
+as much. The worker therefore keeps a **search debt**: the searches since the last build (`idx_scan`) times
 what each reads in excess. It rebuilds once the debt has reached a rebuild's own work. An index nobody
 searches is never rebuilt, nor one that reads no more than a fresh one.
 
@@ -183,9 +184,10 @@ as the table's owner, as a rebuild reads them): with rows of the table for queri
 (correlation about 0.5), and the worker ignores an excess below 10% instead of 5%.
 
 A test reads every list page, as a VACUUM's pass over the index does, and 16 rows a list from the table
-(16,000 at a million rows), or as many as fit in `cubelet.build_work_mem`, but at least 4 a list, held in
-memory (about 370 MB for 100M rows at 1536 dimensions). It took a tenth of a rebuild's CPU at 75,000 rows
-and a twentieth at 300,000 (768d).
+(16,000 at a million rows), at most the 100,000 a build trains on at once. They are held in memory: as many as
+fit in `cubelet.build_work_mem`, but at least 4 a list (about 370 MB for 100M rows at 1536 dimensions); past
+four times the setting the index is not tested. A test took a tenth of a rebuild's CPU at 75,000 rows and a
+twentieth at 300,000 (768d).
 
 **Scheduling maintenance:**
 
@@ -194,19 +196,24 @@ SELECT cubelet.schedule_maintenance('docs_idx');   -- debt_threshold 1: one rebu
 SELECT * FROM cubelet.maintenance_status();       -- the debt, in rebuilds, and the overread
 ```
 
+`overread` there is not `index_overread`'s: it is that reading less the one after the build, averaged over the
+tests, so a fresh index shows about 0. It is `NULL` before a reading. Below 0.05 (0.10 without
+`calibration_queries`) it is taken for noise and adds no debt.
+
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
 background worker brings every scheduled index's debt up to date each round and REINDEXes it once `debt`
 reaches `debt_threshold` (a flat index only once it has grown to twice its threshold, see below),
-**while `cubelet.auto_maintain` is `on`** (the default). `'infinity'` never rebuilds and never tests. Turn
-the worker's rebuilds off to keep scheduled indexes reporting without rebuilding them:
+**while `cubelet.auto_maintain` is `on`** (the default). `'infinity'` never tests or rebuilds an index with
+lists (a flat one is still rebuilt once it has outgrown its threshold). To stop its tests and
+rebuilds:
 
 ```sql
 ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET
 SELECT pg_reload_conf();
 ```
 
-(With it off no round runs, so the debt stands still too; the searches made meanwhile are charged by the
-first round after.) What the worker does:
+With it off `debt` and `overread` stand still; `cubelet.index_overread` and `cubelet.index_drift` still
+report, and the first round after charges the searches made meanwhile. What the worker does:
 
 - **After each build** it tests the index once: that reading stands for no excess. An index scheduled when
   more than 5% of its rows are newer than its build has no such reading, and is held to -0.1.
@@ -214,6 +221,18 @@ first round after.) What the worker does:
   are new, and averages the reading with the ones before.
 - **It counts this server's searches only.** Those on a standby are not in `idx_scan` here: an index searched
   mostly there needs a lower threshold. `pg_stat_reset()` loses the searches since the last round, not the debt.
+  With `track_counts` off, for the server, a database or a role, those searches are not counted and prompt no
+  rebuild: `cubelet.doctor()` warns, and so does the worker unless only another role has it off.
+- **It runs no code of the table's owner to test an index**, since that could hold up or end the worker for
+  every table. So `calibration_queries` must be a table or a **materialized view**: for a plain view, or a table
+  with row security, child tables, or an index or statistics on an expression, it tests on rows of the table
+  and warns in the server log. (A rebuild reads them all, as `cubelet.index_overread` does.)
+- **If the queries cannot be read once**, it keeps the last reading and tests again after as many searches; the
+  second time in a row it tests on rows of the table.
+- **It passes over an index that is locked, or whose table is** (an open `ALTER TABLE` or `REINDEX`), and checks
+  it in a later round.
+- **An index it cannot test** keeps its last reading, or has none and runs up no debt; the server log says why
+  (an `n_lists` too high for the rows a test samples, say).
 - **Deletes alone** prompt no test. Lists that VACUUM emptied still take up probes until a `REINDEX`.
 
 **A flat index that outgrows its threshold is scheduled for you.** A flat index (a table below
@@ -276,16 +295,16 @@ maintenance window.
 
 **Choosing the threshold.** At 1, the default, searches and rebuilds together cost at most about twice what
 rebuilding at the best moments, known ahead, would (the rent-or-buy rule). The worker's price of a rebuild is
-CPU time, measured on an Apple M1 at 9,000 to 10,000 scanned records a row at 768 dimensions and 4,000 to 5,000
+CPU time, measured on an Apple M1 at 9,100 to 10,400 scanned records a row at 768 dimensions and 4,100 to 4,800
 at 128. Raise the threshold where a rebuild costs you more than its CPU (room for a second copy of the index,
 a busy window, WAL to a standby), lower it where recall matters more: an index in excess also misses a little
-recall at its default probe count, up to 0.06 in the runs above.
+recall at its default probe count, up to 0.06 in the measurements.
 
 In a simulation from the measured excesses (a million rows; growth, shifts and replacement; 1, 10 and 100
-searches per inserted row) this rule rebuilt 19 times where a fifth of new rows as the trigger rebuilt 114, and
-searches with rebuilds and tests did 7% more work than on an always-fresh index, against 42%. Its weak case is a table
-whose topics never stop changing: each rebuild is soon stale again, and at 10 searches per inserted row never
-rebuilding did less (10% against 15%). Set `'infinity'` there.
+searches per inserted row) this rule rebuilt 19 times where a fifth of new rows as the trigger rebuilt 114,
+and searches with rebuilds and tests did 7% more work than on an always-fresh index, against 42%. Its weak
+case is a table whose topics never stop changing: each rebuild is soon stale again, and at 10 searches per
+inserted row never rebuilding did less (10% against 15%). Set `'infinity'` there.
 
 **Who may schedule, and who the REINDEX runs as.** `cubelet.schedule_maintenance` requires the
 caller to own the index's table (same rule as `REINDEX` itself; superuser bypasses), and records

@@ -1,8 +1,12 @@
-//! One worker round: [`run_round`] with a plain REINDEX, or
-//! [`due_round`] and [`settle`] around the worker's `REINDEX
-//! CONCURRENTLY` (`super::concurrent`).
+//! One worker round: [`begin_round`], then a [`check`] of each
+//! scheduled index in a transaction of its own, so none holds the
+//! locks of another. A check runs a plain REINDEX itself; the
+//! worker's `REINDEX CONCURRENTLY` (`super::concurrent`) follows the
+//! checks, and [`settle`] records it.
 
 #![forbid(unsafe_code)]
+
+use std::cell::Cell;
 
 use pgrx::{prelude::*, spi::Spi};
 
@@ -15,44 +19,132 @@ use super::{
     },
 };
 
-/// One worker round; only [`rekey_swapped_out`] while
-/// `cubelet.auto_maintain` is off.
-/// Returns how many indexes were REINDEXed.
-pub(crate) fn run_round() -> u32 {
+/// What a round does first: the indexes for it to [`check`], each in
+/// a transaction of its own. None while `cubelet.auto_maintain` is
+/// off, but for [`rekey_swapped_out`].
+pub(crate) fn begin_round() -> Vec<pg_sys::Oid> {
     // Even with maintenance off: a schedule left on `_ccold` is
     // purged once that is dropped.
     rekey_swapped_out();
     if !crate::gucs::AUTO_MAINTAIN.get() {
-        return 0;
+        return Vec::new();
     }
     schedule_outgrown();
-    let mut reindexed = 0u32;
-    for index_relid in candidates() {
-        let flat = match flat_due(index_relid) {
-            Ok(flat) => flat,
-            Err(message) => {
-                record_failure(index_relid, &message);
-                continue;
-            }
-        };
-        match attempt(index_relid, true, flat) {
-            Attempt::Gone => purge_gone(index_relid),
-            Attempt::Failed(message) => {
-                record_failure(index_relid, &message)
-            }
-            Attempt::Checked { outcome, drift } => {
-                let rebuilt = outcome == Outcome::Rebuilt;
-                record_success(index_relid, rebuilt, drift);
-                reindexed += u32::from(rebuilt);
-            }
-        }
+    let scheduled = candidates();
+    if !scheduled.is_empty() {
+        warn_uncounted();
     }
 
-    reindexed
+    scheduled
 }
 
-/// An index that is due, for a `REINDEX CONCURRENTLY`
-/// after the round commits (`super::concurrent`).
+/// Once per worker process, until it is back on: a WARNING that
+/// `track_counts` is off, so that no search runs up a debt. A role's
+/// own setting does not show here (`cubelet.doctor()` warns of it).
+fn warn_uncounted() {
+    thread_local! {
+        static WARNED: Cell<bool> = const { Cell::new(false) };
+    }
+    let counted = crate::pg::counts_searches();
+    if WARNED.replace(!counted) || counted {
+        return;
+    }
+    crate::errors::Notice::new(
+        "pg_cubelet: track_counts is off: searches are not counted, \
+         so scheduled maintenance rebuilds no index for them",
+    )
+    .hint(
+        "ALTER SYSTEM SET track_counts = on; SELECT \
+         pg_reload_conf(); where pg_db_role_setting has it off, \
+         ALTER DATABASE or ALTER ROLE ... RESET track_counts",
+    )
+    .warning();
+}
+
+/// What [`check`] leaves to do for an index.
+pub(crate) enum Checked {
+    Nothing,
+    /// Rebuilt by the check.
+    Rebuilt,
+    /// Due, for [`super::rebuild_all`] once the check's transaction
+    /// has committed.
+    Due(Due),
+}
+
+/// Checks one scheduled index and records how that went, a rebuild
+/// apart ([`settle`]). A plain REINDEX of a due one if `rebuild`.
+pub(crate) fn check(
+    index_relid: pg_sys::Oid,
+    rebuild: bool,
+) -> Checked {
+    let flat = match flat_due(index_relid) {
+        Ok(Some(flat)) => flat,
+        // Locked: passed over, a later round asks again.
+        Ok(None) => {
+            if crate::pg::relation_name(index_relid).is_none() {
+                purge_gone(index_relid);
+            }
+
+            return Checked::Nothing;
+        }
+        Err(message) => {
+            record_failure(index_relid, &message);
+
+            return Checked::Nothing;
+        }
+    };
+    match attempt(index_relid, rebuild, flat) {
+        Attempt::Gone => purge_gone(index_relid),
+        Attempt::Failed(message) => {
+            record_failure(index_relid, &message)
+        }
+        Attempt::PassedOver => {}
+        Attempt::Checked { outcome, drift } => match outcome {
+            Outcome::NotDue => {
+                record_success(index_relid, false, drift)
+            }
+            Outcome::Rebuilt => {
+                record_success(index_relid, true, drift);
+
+                return Checked::Rebuilt;
+            }
+            Outcome::Due => match due(index_relid) {
+                Some(due) => return Checked::Due(due),
+                None => purge_gone(index_relid),
+            },
+        },
+    }
+
+    Checked::Nothing
+}
+
+/// TEST-ONLY: the checks of a concurrent round, in the test's own
+/// transaction: the indexes due.
+#[cfg(feature = "pg_test")]
+pub(crate) fn due_round() -> Vec<Due> {
+    begin_round()
+        .into_iter()
+        .filter_map(|index| match check(index, false) {
+            Checked::Due(due) => Some(due),
+            Checked::Nothing | Checked::Rebuilt => None,
+        })
+        .collect()
+}
+
+/// TEST-ONLY: a round of plain REINDEXes in the test's own
+/// transaction; how many it ran.
+#[cfg(feature = "pg_test")]
+pub(crate) fn run_round() -> u32 {
+    begin_round()
+        .into_iter()
+        .map(|index| {
+            u32::from(matches!(check(index, true), Checked::Rebuilt))
+        })
+        .sum()
+}
+
+/// An index that is due, for a `REINDEX CONCURRENTLY` once its
+/// check has committed (`super::concurrent`).
 pub(crate) struct Due {
     index_relid: pg_sys::Oid,
     /// `schema.index`, quoted.
@@ -141,43 +233,6 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
             invalid_before: crate::spi::col(&row, "invalid_before"),
         })
     })
-}
-
-/// [`run_round`] for `cubelet.maintain_concurrently`: records the
-/// checks that found nothing due and returns the indexes due, which
-/// [`settle`] records after their rebuild.
-pub(crate) fn due_round() -> Vec<Due> {
-    rekey_swapped_out();
-    if !crate::gucs::AUTO_MAINTAIN.get() {
-        return Vec::new();
-    }
-    schedule_outgrown();
-    let mut due_now = Vec::new();
-    for index_relid in candidates() {
-        let flat = match flat_due(index_relid) {
-            Ok(flat) => flat,
-            Err(message) => {
-                record_failure(index_relid, &message);
-                continue;
-            }
-        };
-        match attempt(index_relid, false, flat) {
-            Attempt::Gone => purge_gone(index_relid),
-            Attempt::Failed(message) => {
-                record_failure(index_relid, &message)
-            }
-            Attempt::Checked {
-                outcome: Outcome::NotDue,
-                drift,
-            } => record_success(index_relid, false, drift),
-            Attempt::Checked { .. } => match due(index_relid) {
-                Some(d) => due_now.push(d),
-                None => purge_gone(index_relid),
-            },
-        }
-    }
-
-    due_now
 }
 
 /// Records how `due`'s rebuild ended (`failure`: its message). A

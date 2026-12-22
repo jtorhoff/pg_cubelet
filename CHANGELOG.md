@@ -19,6 +19,10 @@ pg_pinecone's history.
     `cubelet.index_drift` stays, as a report.
   - A scheduled flat index is rebuilt once it has grown to twice its `small_n_threshold`, whatever its
     threshold (a high drift threshold held it before).
+  - `cubelet.doctor()` warns while an index is scheduled and `track_counts` is off, which leaves searches
+    uncounted.
+- **Each index a maintenance round checks is a transaction of its own**, so a round holds no index's locks
+  while it checks another.
 - **`pg_stat_user_indexes.idx_scan` counts the searches of a pg_cubelet index.** It stayed 0.
 - **VACUUM splits grown lists.** A list past 1.5 times the average list at the build, times the square root
   of the table's growth since, is split in two by 2-means. With the automatic list count that is 1.5 times a

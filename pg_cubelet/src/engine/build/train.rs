@@ -165,7 +165,7 @@ fn sample_and_train(
         ctx.metric,
         rng,
         ctx.parallelism,
-        kmeans::MAX_ITERATIONS,
+        0..kmeans::MAX_ITERATIONS,
         |batch| {
             phases.sample();
             let more = next(batch);

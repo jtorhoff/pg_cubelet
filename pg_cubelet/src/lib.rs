@@ -232,9 +232,13 @@ mod cubelet {
     /// `overread` compares the two, the rescore included. The small
     /// sample flatters the index: a fresh one reads about -0.1, so
     /// compare with a reading taken after a rebuild, as the
-    /// maintenance worker does. NULLs for a flat index and a table
-    /// of under 500 rows. Reads every list page and a few thousand
-    /// rows. The table's owner only.
+    /// maintenance worker does. `queries_source` is `fallback` where
+    /// `calibration_queries` could not be read and rows were used.
+    /// NULLs, and a NOTICE saying why, for an index it cannot test:
+    /// a flat one, one of under 500 records or one with an `n_lists`
+    /// too high for its rows. Reads every list page, and rows of
+    /// the table for its sample and the queries' true neighbours.
+    /// 55P03 while the table is locked. The table's owner only.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn index_overread(
@@ -254,12 +258,13 @@ mod cubelet {
     }
 
     /// Brings the search debt of a scheduled index up to date, and
-    /// says whether it is due: for `cubelet._maintenance_attempt`.
+    /// says whether it is due (`NULL`: its table is locked, ask
+    /// again later): for `cubelet._maintenance_attempt`.
     #[pg_extern]
     fn _settle_debt(
         index: pg_sys::Oid,
         rebuild: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         crate::maintain::settle_debt(index, rebuild)
     }
 
@@ -327,8 +332,9 @@ mod cubelet {
     /// have read `debt_threshold` rebuilds' worth of records more
     /// than a fresh index's would (`cubelet.index_overread`):
     /// `CONCURRENTLY` unless `cubelet.maintain_concurrently` is off.
-    /// `'infinity'`: never. Re-running it updates the threshold and
-    /// clears any park (see `maintain`).
+    /// `'infinity'`: never, but for a flat index, which is rebuilt
+    /// once it has outgrown its threshold. Re-running it updates
+    /// the threshold and clears any park (see `maintain`).
     #[pg_extern]
     fn schedule_maintenance(
         idx: PgRelation,
@@ -363,9 +369,12 @@ mod cubelet {
 
     /// Lists every index registered via
     /// `cubelet.schedule_maintenance`, with a fresh drift read per
-    /// row, the search `debt`, in rebuilds, and the `overread` the
-    /// worker last charged its searches with (`NULL` before its
-    /// first round, and for a flat index). An index
+    /// row, and the search `debt`, in rebuilds, and `overread` as of
+    /// the worker's last round. That is `index_overread`'s reading
+    /// less the one after the build, averaged over the tests: about
+    /// 0 for a fresh index, `NULL` before a reading and for a flat
+    /// index. Under 0.05 (0.10 without `calibration_queries`) it
+    /// adds no debt. An index
     /// dropped since it was scheduled shows `index_name =
     /// '<dropped:OID>'` and `NULL` drift columns.
     #[pg_extern]
@@ -409,8 +418,7 @@ mod cubelet {
 // The worker's alone: it reads and tests any scheduled index.
 extension_sql!(
     "REVOKE EXECUTE ON FUNCTION cubelet._settle_debt (oid, \
-     boolean) FROM \
-     PUBLIC;",
+     boolean) FROM PUBLIC;",
     name = "pg_cubelet_settle_debt_revoke",
     requires = [cubelet, _settle_debt],
 );

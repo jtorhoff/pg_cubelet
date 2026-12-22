@@ -93,7 +93,7 @@ extension_sql!(
             'The native indexes scheduled for maintenance (with '
         'cubelet.schedule_maintenance, or by the worker for a '
         'flat index that outgrew its small_n_threshold) and '
-        'their thresholds. Read it through '
+        'their debt thresholds. Read it through '
         'cubelet.maintenance_status().';
     "#,
     name = "pg_cubelet_comments",

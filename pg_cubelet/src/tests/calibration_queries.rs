@@ -1360,7 +1360,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
 #[pg_test]
 fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
  {
-    use crate::engine::calibration_queries::{Draw, draw};
+    use crate::engine::calibration_queries::{Draw, Purpose, draw};
     install_am_opclasses();
     Spi::run("CREATE ROLE calq_lonely").expect("create role");
     let data = tk::mixture(&calq_spec(8), 700, 80, 0xCA);
@@ -1381,7 +1381,13 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
     .expect("heap");
     let owner = table_owner(heap.oid());
     let call = |raw: Option<&str>, rebuild: bool| {
-        draw(raw, heap.oid(), owner, 2, 8, 7, 200, rebuild)
+        let purpose = if rebuild {
+            Purpose::Rebuild
+        } else {
+            Purpose::Create
+        };
+
+        draw(raw, heap.oid(), owner, 2, 8, 7, 200, purpose)
     };
     let (fell_back, warnings) = capture_warnings(|| {
         matches!(
@@ -1596,7 +1602,7 @@ fn native_calib_queries_repeated_queries_count_once() {
 #[pg_test]
 fn native_calib_queries_vectors_arrive_intact_and_the_lock_ends_with_the_read()
  {
-    use crate::engine::calibration_queries::{Draw, draw};
+    use crate::engine::calibration_queries::{Draw, Purpose, draw};
     let dim = 1_024;
     let data = tk::mixture(&calq_spec(dim), 10, 120, 0xCD);
     rq_table("calq_wide", dim, "");
@@ -1654,7 +1660,7 @@ fn native_calib_queries_vectors_arrive_intact_and_the_lock_ends_with_the_read()
         dim as u32,
         7,
         200,
-        false,
+        Purpose::Create,
     ) {
         Draw::Drawn(drawn) => drawn,
         _ => panic!("expected the table's queries"),

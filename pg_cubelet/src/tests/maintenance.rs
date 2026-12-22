@@ -1114,7 +1114,7 @@ fn a_round_passes_over_an_index_it_cannot_schedule() {
 }
 
 /// Scheduling an outgrown flat index changes no schedule there
-/// is: one its owner scheduled keeps its thresholds, which a flat
+/// is: one its owner scheduled keeps its threshold, which a flat
 /// index is rebuilt without, and a parked one stays parked. An
 /// index of lists gets none.
 #[pg_test]
@@ -1575,18 +1575,73 @@ fn index_overread_tells_a_shifted_index_from_a_fresh_one() {
     assert_eq!((queries, source.as_str()), (300, "rows"));
     assert!(codes > 0.0 && shadow > 0.0, "{codes} {shadow}");
     assert!(fresh < 0.05, "fresh: {fresh}");
+    assert_eq!(records_of(&index), Some(4_000));
 
     insert_more_vectors(table, &vectors, 4_000, 8_000);
     let (.., [.., shifted]) = overread_of(&index);
     assert!(shifted > fresh + 0.05, "{fresh}, then {shifted}");
+    // A scan reads a deleted row's record until VACUUM sweeps it.
+    run_sql(&format_sql("DELETE FROM %I WHERE id <= 100", &[&table]));
+    assert_eq!(records_of(&index), Some(8_000));
 
     run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
     let (.., [.., rebuilt]) = overread_of(&index);
     assert!(rebuilt < 0.05, "rebuilt: {rebuilt}");
 }
 
-/// NULLs where a test cannot tell: a flat index, and a table of too
-/// few rows.
+/// `cubelet.index_overread(index)`'s `records`.
+fn records_of(index: &str) -> Option<i64> {
+    Spi::get_one_with_args::<i64>(
+        r#"
+            SELECT records
+            FROM cubelet.index_overread($1::REGCLASS)
+        "#,
+        &[index.into()],
+    )
+    .expect("index_overread")
+}
+
+/// A fresh cosine index reads as an L2 one does, whatever its rows'
+/// lengths.
+#[pg_test]
+fn index_overread_of_a_cosine_index_ignores_lengths() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE over_cos (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(16)
+            )
+        "#,
+    );
+    // Lengths over four orders of magnitude, in no order of place.
+    let vectors: Vec<Vec<f32>> =
+        gaussian_mixture(263, 4_000, 16, 40, 1.0)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let scale = 10f32.powi((i * 7 % 5) as i32 - 2);
+
+                v.into_iter().map(|x| x * scale).collect()
+            })
+            .collect();
+    insert_more_vectors("over_cos", &vectors, 0, 4_000);
+    run_sql(
+        r#"
+            CREATE INDEX over_cos_idx ON over_cos
+            USING cubelet (embedding vector_cosine_ops)
+            WITH (small_n_threshold = 100, seed = 7)
+        "#,
+    );
+
+    let (.., [codes, shadow, fresh]) = overread_of("over_cos_idx");
+
+    assert!(fresh < 0.05, "{fresh}");
+    assert!(codes > shadow / 2.0, "{codes} {shadow}");
+}
+
+/// NULLs where a test cannot tell, with a NOTICE saying why: a flat
+/// index, a table of too few rows, and one with too many lists.
 #[pg_test]
 fn index_overread_is_null_where_it_cannot_tell() {
     install_am_opclasses();
@@ -1594,16 +1649,20 @@ fn index_overread_is_null_where_it_cannot_tell() {
     insert_rows("over_flat", 1, 19);
     shifted_index("over_few", 243, 499, 1);
     assert!(!index_meta("over_few_idx").is_flat);
-    for index in ["over_flat_idx", "over_few_idx"] {
-        let overread = Spi::get_one_with_args::<f64>(
-            r#"
-                SELECT overread
-                FROM cubelet.index_overread($1::REGCLASS)
-            "#,
-            &[index.into()],
-        )
-        .expect("index_overread");
-        assert_eq!(overread, None, "{index}");
+    shifted_index("over_lists", 245, 1_000, 0);
+    run_sql("ALTER INDEX over_lists_idx SET (n_lists = 1000000)");
+    for (index, why) in [
+        ("over_flat_idx", "it is flat"),
+        ("over_few_idx", "499 records"),
+        ("over_lists_idx", "lower n_lists"),
+    ] {
+        let (records, notices) =
+            capture_notices(|| records_of(index));
+        assert_eq!(records, None, "{index}");
+        assert!(
+            notices.iter().any(|n| n.contains(why)),
+            "{index}: {notices:?}"
+        );
     }
 }
 
@@ -1618,12 +1677,29 @@ fn index_overread_reads_the_queries_as_the_owner() {
         r#"
             CREATE ROLE over_owner;
 
+            CREATE ROLE over_other;
+
+            GRANT over_other TO over_owner;
+
             CREATE FUNCTION over_guard(v VECTOR) RETURNS VECTOR
-                LANGUAGE plpgsql AS $$
+                LANGUAGE plpgsql
+                AS $$
             BEGIN
                 IF CURRENT_USER <> 'over_owner' THEN
                     RAISE EXCEPTION 'run as %', CURRENT_USER;
                 END IF;
+                IF CURRENT_SETTING('search_path')
+                    <> 'pg_catalog, pg_temp' THEN
+                    RAISE EXCEPTION 'search_path is %',
+                        CURRENT_SETTING('search_path');
+                END IF;
+                BEGIN
+                    SET ROLE over_other;
+                    RAISE EXCEPTION 'took another role';
+                EXCEPTION
+                    WHEN insufficient_privilege THEN
+                        NULL;
+                END;
                 RETURN v;
             END $$;
 
@@ -1695,8 +1771,8 @@ fn a_search_is_counted_in_idx_scan() {
                     id <= 3
                 OFFSET 0
             ) AS q
-            CROSS JOIN LATERAL
-                (
+            CROSS JOIN
+                LATERAL (
                 SELECT id
                 FROM scan_count
                 ORDER BY embedding <-> q.embedding
@@ -1706,6 +1782,313 @@ fn a_search_is_counted_in_idx_scan() {
     );
     assert_eq!(count(), before + 4, "one a row");
     run_sql("SET enable_seqscan = on");
+}
+
+/// The searches of `index`, holding `rows` rows of 16 dimensions,
+/// that read as much as a rebuild costs.
+fn searches_a_rebuild(
+    index: &str,
+    rows: f64,
+) -> f64 {
+    let meta = index_meta(index);
+    let codes = f64::from(meta.default_nprobe()) * rows
+        / f64::from(meta.n_lists)
+        + 100.0 * f64::from(meta.default_pool());
+
+    rows * (4_000.0 + 8.0 * 16.0) / codes
+}
+
+/// Searches add up over rounds to the two rebuilds a test waits for.
+#[pg_test]
+fn searches_of_several_rounds_prompt_a_test() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    let index = "debt_steady_idx";
+    let vectors = shifted_index("debt_steady", 269, 2_000, 1_000);
+    run_sql("SELECT cubelet.schedule_maintenance('debt_steady_idx')");
+    let searched = |n| crate::maintain::TEST_SEARCHES.set(Some(n));
+    searched(0);
+    assert_eq!(crate::maintain::run_round(), 0, "the zero");
+    insert_more_vectors("debt_steady", &vectors, 2_000, 3_000);
+    let rebuild = searches_a_rebuild(index, 3_000.0);
+
+    for (rebuilds, tested) in [(1.2, "0"), (2.4, "1000")] {
+        searched((rebuild * rebuilds) as i64);
+        assert_eq!(crate::maintain::run_round(), 0);
+        assert_eq!(
+            schedule_column(index, "tested_inserted").as_deref(),
+            Some(tested),
+            "after {rebuilds} rebuilds"
+        );
+    }
+    crate::maintain::TEST_SEARCHES.set(None);
+}
+
+/// Each schedule's own threshold decides, not one rebuild.
+#[pg_test]
+fn a_debt_is_due_at_the_schedules_threshold() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    let index = "debt_own_idx";
+    build_index_with_drift("debt_own", 57, 1000, 0);
+    run_sql("SELECT cubelet.schedule_maintenance('debt_own_idx', 3)");
+    owe(index);
+    run_sql("UPDATE cubelet.index_maintenance SET debt = 2");
+    assert_eq!(crate::maintain::run_round(), 0, "2 of 3");
+
+    run_sql(
+        "SELECT cubelet.schedule_maintenance('debt_own_idx', 1.5)",
+    );
+    assert_eq!(crate::maintain::run_round(), 1, "2 of 1.5");
+}
+
+/// Queries that cannot be read for once cost the ledger a reading,
+/// not the zero they measured; the WARNING speaks of the test.
+#[pg_test]
+fn unreadable_queries_keep_the_zero() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    let index = "debt_queries_idx";
+    let vectors = shifted_index("debt_queries", 271, 2_000, 1_000);
+    run_sql(
+        r#"
+            CREATE TABLE debt_questions AS
+            SELECT embedding
+            FROM debt_queries
+            WHERE
+                id <= 300;
+
+            ALTER INDEX debt_queries_idx SET (calibration_queries =
+                'public.debt_questions');
+
+            SELECT cubelet.schedule_maintenance('debt_queries_idx')
+        "#,
+    );
+    let searched = |n| crate::maintain::TEST_SEARCHES.set(Some(n));
+    searched(0);
+    assert_eq!(crate::maintain::run_round(), 0, "the zero");
+    let zero = schedule_column(index, "zero_reading");
+    assert!(zero.is_some());
+    insert_more_vectors("debt_queries", &vectors, 2_000, 3_000);
+    run_sql("ALTER TABLE debt_questions RENAME TO debt_gone");
+
+    searched(10_000_000);
+    let (rebuilt, warnings) =
+        capture_warnings(crate::maintain::run_round);
+
+    assert_eq!(rebuilt, 0);
+    assert!(
+        warnings.iter().any(|w| w.contains("test of the index")),
+        "{warnings:?}"
+    );
+    let column = |name| schedule_column(index, name);
+    assert_eq!(column("zero_reading"), zero);
+    assert_eq!(column("real_queries").as_deref(), Some("true"));
+    assert_eq!(column("tested_inserted").as_deref(), Some("0"));
+    assert_eq!(column("untested").as_deref(), Some("0"), "put off");
+    assert_eq!(column("put_off").as_deref(), Some("true"));
+    let (_, source, _) = overread_of(index);
+    assert_eq!(source, "fallback");
+
+    run_sql("ALTER TABLE debt_gone RENAME TO debt_questions");
+    searched(20_000_000);
+    assert_eq!(crate::maintain::run_round(), 0, "tested again");
+    assert_eq!(column("tested_inserted").as_deref(), Some("1000"));
+    assert_eq!(column("zero_reading"), zero);
+    assert_eq!(column("put_off").as_deref(), Some("false"));
+    crate::maintain::TEST_SEARCHES.set(None);
+}
+
+/// What may run its owner's code is not read for the worker's tests,
+/// each such table refused with a WARNING; a plain one is.
+#[pg_test]
+fn a_round_reads_only_plain_tables_of_queries() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    let index = "plain_idx";
+    shifted_index("plain", 275, 1_000, 0);
+    run_sql(
+        r#"
+            CREATE TABLE plain_q (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(16)
+            );
+
+            INSERT INTO plain_q
+            SELECT *
+            FROM plain
+            WHERE
+                id <= 200;
+
+            CREATE VIEW plain_view AS
+            SELECT *
+            FROM plain_q;
+
+            CREATE FUNCTION plain_f(i BIGINT) RETURNS BIGINT
+                LANGUAGE sql
+                IMMUTABLE
+                RETURN i;
+
+            SELECT cubelet.schedule_maintenance('plain_idx')
+        "#,
+    );
+    let read = |queries: &str| {
+        run_sql(&format_sql(
+            "ALTER INDEX plain_idx SET (calibration_queries = %L)",
+            &[&format!("public.{queries}")],
+        ));
+        run_sql(
+            "UPDATE cubelet.index_maintenance SET ledger_file = NULL",
+        );
+        let (_, warnings) =
+            capture_warnings(crate::maintain::run_round);
+        let refused =
+            warnings.iter().any(|w| w.contains("owner's code"));
+        let real = schedule_column(index, "real_queries");
+        assert_eq!(real.as_deref() == Some("false"), refused);
+
+        !refused
+    };
+
+    assert!(read("plain_q"));
+    assert!(!read("plain_view"), "a view");
+    for (make, undo) in [
+        (
+            "ALTER TABLE plain_q ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE plain_q DISABLE ROW LEVEL SECURITY",
+        ),
+        (
+            "CREATE INDEX plain_x ON plain_q (plain_f(id))",
+            "DROP INDEX plain_x",
+        ),
+        (
+            "CREATE INDEX plain_x ON plain_q (id) WHERE \
+             plain_f(1) = 1",
+            "DROP INDEX plain_x",
+        ),
+        (
+            "CREATE STATISTICS plain_s ON (plain_f(id)) FROM plain_q",
+            "DROP STATISTICS plain_s",
+        ),
+        (
+            "CREATE TABLE plain_child () INHERITS (plain_q)",
+            "SELECT 1",
+        ),
+    ] {
+        run_sql(make);
+        assert!(!read("plain_q"), "{make}");
+        run_sql(undo);
+        if undo != "SELECT 1" {
+            assert!(read("plain_q"), "{undo}");
+        }
+    }
+}
+
+/// A cancel raised in a round's own REINDEX, by a view of the
+/// table's owner, is that index's failed attempt.
+#[pg_test]
+fn a_cancel_in_a_rebuild_is_a_failed_attempt() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    for (table, seed) in [("cancel_a", 277), ("cancel_b", 279)] {
+        shifted_index(table, seed, 1_000, 0);
+        let index = format!("{table}_idx");
+        run_sql(&format_sql(
+            "SELECT cubelet.schedule_maintenance(%L)",
+            &[&index],
+        ));
+        owe(&index);
+    }
+    run_sql(
+        r#"
+            CREATE FUNCTION cancel_f(v VECTOR) RETURNS VECTOR
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'mine' USING ERRCODE = '57014';
+            END
+            $$;
+
+            CREATE VIEW cancel_q AS
+            SELECT public.cancel_f(embedding)::VECTOR(16)
+                AS embedding
+            FROM cancel_b;
+
+            ALTER INDEX cancel_a_idx SET (calibration_queries =
+                'public.cancel_q')
+        "#,
+    );
+
+    assert_eq!(crate::maintain::run_round(), 1, "the other one");
+
+    let error = schedule_column("cancel_a_idx", "last_error");
+    assert_eq!(error.as_deref(), Some("mine"));
+    let attempts = schedule_column("cancel_a_idx", "attempts");
+    assert_eq!(attempts.as_deref(), Some("1"));
+}
+
+/// A schedule deleted while its index is checked has no failure to
+/// record.
+#[pg_test]
+fn a_failure_of_an_unscheduled_index_is_no_error() {
+    install_am_opclasses();
+    build_index_with_drift("failed_gone", 61, 200, 0);
+    let index = am_format_oid("failed_gone_idx");
+    crate::maintain::record_failure(index, "gone meanwhile");
+    assert_eq!(schedules_where("TRUE"), 0);
+}
+
+/// An index no test can read shows no overread, not a healthy 0.
+#[pg_test]
+fn an_untestable_index_shows_no_overread() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    shifted_index("debt_lists", 273, 1_000, 0);
+    run_sql(
+        r#"
+            ALTER INDEX debt_lists_idx SET (n_lists = 1000);
+
+            SELECT cubelet.schedule_maintenance('debt_lists_idx')
+        "#,
+    );
+    assert_eq!(crate::maintain::run_round(), 0);
+    assert!(
+        schedule_column("debt_lists_idx", "tested_records").is_some()
+    );
+    let shown = Spi::get_one::<bool>(
+        r#"
+            SELECT overread IS NULL
+                AND last_error IS NULL
+            FROM cubelet.maintenance_status()
+        "#,
+    );
+    assert_eq!(shown, Ok(Some(true)));
+}
+
+/// With `track_counts` off no search is counted: a round says so
+/// once, as long as an index is scheduled.
+#[pg_test]
+fn a_round_warns_that_searches_are_not_counted() {
+    install_am_opclasses();
+    run_sql("SET cubelet.auto_maintain = on");
+    run_sql("SET track_counts = off");
+    let warned = || {
+        let (_, warnings) =
+            capture_warnings(crate::maintain::run_round);
+
+        warnings.iter().any(|w| w.contains("track_counts is off"))
+    };
+    assert!(!warned(), "nothing scheduled");
+    build_index_with_drift("debt_uncounted", 59, 1000, 0);
+    run_sql(
+        "SELECT cubelet.schedule_maintenance('debt_uncounted_idx')",
+    );
+    assert!(warned());
+    assert!(!warned(), "once");
+    run_sql("SET track_counts = on");
+    assert!(!warned());
+    run_sql("SET track_counts = off");
+    assert!(warned(), "off again");
 }
 
 /// The life of a schedule: a first round takes the zero, writes
@@ -1758,15 +2141,23 @@ fn searches_of_a_shifted_index_make_it_due() {
         &[&index],
     ));
 
+    assert_eq!(number("tested_records"), 8_000.0);
+    let over = number("overread");
     searched(10_000_100);
     assert_eq!(crate::maintain::run_round(), 0, "100 more");
+    let search = 1.0 / searches_a_rebuild(&index, 8_000.0);
+    let owed = 100.0 * search * over / (1.0 + over);
     let debt = number("debt");
-    assert!(debt > 0.0 && debt < 1.0);
+    assert!((debt / owed - 1.0).abs() < 1e-6, "{debt} for {owed}");
 
     searched(20_000_000);
     assert_eq!(crate::maintain::run_round(), 1, "due");
     assert_eq!(drift_of(&index).0, 0, "rebuilt");
     assert_eq!(number("debt"), 0.0);
+    // Not written before the REINDEX, whose locks it could then
+    // deadlock with.
+    assert_eq!(column("ledger_file"), file);
+    assert_eq!(number("searches"), 10_000_100.0);
     assert_eq!(crate::maintain::run_round(), 0, "a new zero");
     assert_ne!(column("ledger_file"), file);
     assert!(number("zero_reading") < 0.05);

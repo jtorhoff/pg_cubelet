@@ -136,7 +136,7 @@ impl KMeans {
             metric,
             rng,
             parallelism,
-            MAX_ITERATIONS,
+            0..MAX_ITERATIONS,
             |batch| match batches.next() {
                 Some(next) => {
                     *batch = next;
@@ -191,7 +191,7 @@ impl KMeans {
             rng,
             parallelism,
         );
-        training.iterate(sample, MAX_ITERATIONS, stop_early);
+        training.iterate(sample, 0..MAX_ITERATIONS, stop_early);
 
         KMeans {
             centroids: training.centroids,
@@ -204,7 +204,8 @@ impl KMeans {
     /// and `next` puts the next in its place, `false` after the
     /// last. `iterations` of Lloyd's run on the first batch (the
     /// build's: [`MAX_ITERATIONS`]), and each further batch is one
-    /// mini-batch step ([`Training::step`]).
+    /// mini-batch step ([`Training::step`]). An iterator, so that a
+    /// caller can check for interrupts between them.
     ///
     /// `parallelism` (0: serial; N: up to N scoped threads) never
     /// changes the result for a fixed input ([`UPDATE_CHUNK_SIZE`]).
@@ -219,7 +220,7 @@ impl KMeans {
         metric: Metric,
         rng: SplitMix64,
         parallelism: usize,
-        iterations: usize,
+        iterations: impl Iterator<Item = usize>,
         mut next: impl FnMut(&mut S) -> bool,
     ) -> Self {
         let mut training = Training::start(
@@ -325,7 +326,7 @@ impl Training {
     fn iterate<S: Sample + ?Sized>(
         &mut self,
         sample: &S,
-        iterations: usize,
+        iterations: impl Iterator<Item = usize>,
         stop_early: bool,
     ) {
         let sample_idx: Vec<usize> = (0..sample.len()).collect();
@@ -337,7 +338,7 @@ impl Training {
         // gives the centroids all `iterations` would.
         let mut last: Option<Vec<usize>> = None;
         let mut restarted = false;
-        for _ in 0..iterations {
+        for _ in iterations {
             self.assign(&mut assignment, &sample_idx, sample);
             if stop_early
                 && !restarted
@@ -1446,7 +1447,7 @@ mod tests {
             metric,
             rng,
             parallelism,
-            MAX_ITERATIONS,
+            0..MAX_ITERATIONS,
             |batch| batches.next().map(|b| *batch = b).is_some(),
         )
         .centroids
@@ -1511,7 +1512,7 @@ mod tests {
                 Metric::L2,
                 rng(),
                 0,
-                MAX_ITERATIONS,
+                0..MAX_ITERATIONS,
                 |batch| {
                     batch.clear();
                     left -= usize::from(left > 0);
@@ -1540,7 +1541,7 @@ mod tests {
             let mut training =
                 Training::start(first, dim, k as u32, metric, rng, 0);
             let init = training.centroids.clone();
-            training.iterate(first, 1, false);
+            training.iterate(first, 0..1, false);
             let mut sums = vec![[0f64; 3]; k];
             let mut counts = vec![0usize; k];
             let mut add =

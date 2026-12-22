@@ -162,6 +162,7 @@ pub(crate) fn as_table_owner<T>(
         );
         let nest = pg_sys::NewGUCNestLevel();
         pg_sys::RestrictSearchPath();
+
         nest
     };
     let out = body();
@@ -172,6 +173,12 @@ pub(crate) fn as_table_owner<T>(
     }
 
     out
+}
+
+/// Whether this backend sees searches counted (`track_counts`).
+pub(crate) fn counts_searches() -> bool {
+    // SAFETY: reads a GUC's variable.
+    unsafe { pg_sys::pgstat_track_counts }
 }
 
 /// This backend's command progress report (`pg_stat_progress_*`), to

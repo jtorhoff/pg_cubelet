@@ -10,7 +10,7 @@ use pgrx::prelude::*;
 use crate::engine::{
     buffer::{self, Index},
     calibrate,
-    calibration_queries::{self, Drawn},
+    calibration_queries::{self, Drawn, Purpose},
     kmeans::KMeans,
     metapage::{self, Fallback, QueriesSource},
     options::ASSUMED_TOP_K,
@@ -140,7 +140,11 @@ pub(super) fn plan_calibration(
             ctx.dim,
             ctx.seed,
             calibrate::query_sample_size(live as usize),
-            ctx.rebuild,
+            if ctx.rebuild {
+                Purpose::Rebuild
+            } else {
+                Purpose::Create
+            },
         );
         let source = draw.source();
         (draw.into_drawn(), source)

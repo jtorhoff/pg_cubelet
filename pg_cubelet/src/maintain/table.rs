@@ -52,6 +52,9 @@ extension_sql!(
             overread DOUBLE PRECISION NOT NULL DEFAULT 0,
             -- Whether they ran on `calibration_queries`.
             real_queries BOOLEAN NOT NULL DEFAULT FALSE,
+            -- Whether the last test was put off, as they could not
+            -- be read.
+            put_off BOOLEAN NOT NULL DEFAULT FALSE,
             -- `inserted_since_build` and the records in the lists at
             -- the last test, NULL before one.
             tested_inserted BIGINT,
@@ -87,6 +90,7 @@ extension_sql!(
             -- A flat index's verdict (`maintain`, "Flat indexes"),
             -- NULL for one its search debt decides.
             p_flat_due boolean,
+            -- NULL: passed over, the table is locked.
             OUT due boolean,
             OUT reindexed boolean,
             OUT drift_fraction double precision,
@@ -150,7 +154,10 @@ extension_sql!(
                 reindexed := TRUE;
             END IF;
         EXCEPTION
-            WHEN OTHERS THEN
+            -- OTHERS leaves a cancel out, and what the REINDEX runs
+            -- of the table's owner may raise one: it would end the
+            -- worker. A shutdown is no ERROR.
+            WHEN OTHERS OR query_canceled THEN
                 error := SQLERRM;
         END;
         $$;
@@ -203,6 +210,8 @@ pub(super) enum Attempt {
     Gone,
     /// The check or the REINDEX raised this message.
     Failed(String),
+    /// Not checked: the table is locked.
+    PassedOver,
     Checked {
         outcome: Outcome,
         drift: f64,
@@ -245,6 +254,9 @@ pub(super) fn attempt(
         if let Some(message) = error {
             return Attempt::Failed(message);
         }
+        let Some(due) = crate::spi::opt::<bool>(&row, "due") else {
+            return Attempt::PassedOver;
+        };
         let drift = crate::spi::opt::<f64>(&row, "drift_fraction");
         // `index_drift` always reports a fraction; if it ever does
         // not, only this index's schedule records it.
@@ -254,10 +266,8 @@ pub(super) fn attempt(
                     .to_string(),
             );
         };
-        let outcome = match (
-            crate::spi::col::<bool>(&row, "due"),
-            crate::spi::col::<bool>(&row, "reindexed"),
-        ) {
+        let reindexed = crate::spi::col::<bool>(&row, "reindexed");
+        let outcome = match (due, reindexed) {
             (_, true) => Outcome::Rebuilt,
             (true, false) => Outcome::Due,
             (false, false) => Outcome::NotDue,
@@ -269,7 +279,7 @@ pub(super) fn attempt(
 
 /// Whether another backend of this database may run a `REINDEX
 /// CONCURRENTLY`: its statement says so, or it shows none
-/// (`track_activities` off). Read fresh: a round's transaction may
+/// (`track_activities` off). Read fresh: a check's transaction may
 /// be long. Any statement of those two words counts, which only
 /// delays a purge.
 fn concurrent_reindex_may_run() -> bool {
@@ -353,28 +363,35 @@ pub(super) fn purge_gone(index_relid: pg_sys::Oid) {
 /// Records a failed attempt: increments `attempts`, sets
 /// `last_error`, and — past `cubelet.maintenance_max_attempts`
 /// consecutive failures — parks the schedule.
-pub(super) fn record_failure(
+pub(crate) fn record_failure(
     index_relid: pg_sys::Oid,
     message: &str,
 ) {
     let attempts = Spi::get_one_with_args::<i32>(
         r#"
-            UPDATE cubelet.index_maintenance
-            SET
-                attempts = attempts + 1,
-                last_error = $2,
-                last_checked_at = NOW()
-            WHERE
-                index_relid::OID = $1::OID
-            RETURNING attempts
+            WITH failed AS (
+                UPDATE cubelet.index_maintenance
+                SET
+                    attempts = attempts + 1,
+                    last_error = $2,
+                    last_checked_at = NOW()
+                WHERE
+                    index_relid::OID = $1::OID
+                RETURNING attempts
+            )
+
+            SELECT (
+                SELECT attempts
+                FROM failed
+            )
         "#,
         &[index_relid.into(), message.into()],
     )
-    .expect("pg_cubelet: maintenance failure record update failed")
-    .expect(
-        "pg_cubelet: maintenance failure record RETURNING attempts \
-         unexpectedly NULL",
-    );
+    .expect("pg_cubelet: maintenance failure record update failed");
+    // Unscheduled meanwhile: nothing to record.
+    let Some(attempts) = attempts else {
+        return;
+    };
 
     if attempts >= crate::gucs::MAINTENANCE_MAX_ATTEMPTS.get() {
         Spi::run_with_args(

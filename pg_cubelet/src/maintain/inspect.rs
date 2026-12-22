@@ -10,7 +10,9 @@ use super::{
     require_native_index,
 };
 use crate::{
-    engine::{heap::OpenTable, metapage},
+    engine::{
+        calibration_queries::Purpose, heap::OpenTable, metapage,
+    },
     errors, pg,
     spi::format_sql,
 };
@@ -71,7 +73,8 @@ pub(crate) fn index_drift(
 
 /// Implements `cubelet.index_overread`: `(records, queries,
 /// queries_source, codes, shadow_codes, overread)` of a shadow test
-/// (`engine::shadow`), `NULL`s where it cannot tell. For the table's
+/// (`engine::shadow`), `NULL`s and a NOTICE where it cannot tell.
+/// 55P03 while another's lock on the table is in the way. For its
 /// owner, as whom it reads the rows and `calibration_queries`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn index_overread(
@@ -87,26 +90,45 @@ pub(crate) fn index_overread(
     const FUNC: &str = "cubelet.index_overread";
     let (open, meta) = require_native_index(&idx, FUNC);
     require_table_owner(&idx, FUNC);
-    // The argument's lock on the index is held already: no order of
-    // the two is left to keep.
-    let Some(table) = OpenTable::of_index(idx.oid()) else {
-        return (None, None, None, None, None, None);
+    // DDL locks the table before the index, whose lock the argument
+    // holds: waiting here could deadlock with it. The index is
+    // there, so its table is.
+    let name = format_sql("%I.%I", &[&idx.namespace(), &idx.name()]);
+    let Some(table) = OpenTable::of_index_if_free(idx.oid()) else {
+        errors::SqlError::new(
+            PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
+            format!("{FUNC}: the table of {name} is locked"),
+        )
+        .hint(format_sql(
+            "try again once that transaction has ended: SELECT * \
+             FROM cubelet.index_overread(%L)",
+            &[&name],
+        ))
+        .raise()
     };
-    let (reading, real_queries) =
-        debt::test(&table, open.index(), &meta);
-    let Some(reading) = reading else {
-        return (None, None, None, None, None, None);
-    };
-    let source = if real_queries {
-        "table"
-    } else {
-        "rows"
-    };
+    let (queries, source) = debt::draw_queries(
+        &table,
+        open.index(),
+        &meta,
+        Purpose::Test,
+    );
+    let reading =
+        match debt::measure(&table, open.index(), &meta, queries) {
+            Ok(reading) => reading,
+            Err(why) => {
+                errors::Notice::new(format!(
+                    "{FUNC}: {name} cannot be tested: {why}"
+                ))
+                .notice();
+
+                return (None, None, None, None, None, None);
+            }
+        };
 
     (
         Some(reading.records as i64),
         Some(reading.queries as i32),
-        Some(source.to_string()),
+        Some(source.as_str().to_string()),
         Some(reading.codes),
         Some(reading.shadow_codes),
         Some(reading.overread),
