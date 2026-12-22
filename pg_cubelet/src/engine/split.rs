@@ -277,9 +277,10 @@ pub(crate) fn maintain_with(
     }
 }
 
-/// The WARNING for a list grown in an index of too few non-empty
-/// lists, of its `n_lists`. Inserts fill only non-empty lists, so
-/// where the build's rows were all alike, one takes every later row.
+/// The WARNING for a grown list in an index with fewer than
+/// [`MIN_LISTS`] non-empty lists out of `n_lists`. Inserts fill only
+/// non-empty lists, so where the build's rows were all alike, one
+/// takes every later row.
 fn warn_few_lists(
     index: Index,
     n_lists: usize,
@@ -294,8 +295,9 @@ fn warn_few_lists(
         format!("to size the lists by the table: {sql}")
     } else {
         format!(
-            "unless the table's vectors are all alike, spread them \
-             over the lists: {reindex}"
+            "unless the table's vectors are all alike (for cosine: \
+             all in one direction), spread them over the lists: \
+             {reindex}"
         )
     };
     Notice::new(format!(

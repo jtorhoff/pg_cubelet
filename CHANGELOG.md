@@ -18,7 +18,7 @@ pg_pinecone's history.
     `hot_standby_feedback` is on.
   - An error in one list's split is a WARNING; the other lists split and the VACUUM goes on. A list whose
     split came to nothing is tried again once it has grown a quarter. An index with only one non-empty list
-    is not split: VACUUM warns once that list is past the bound.
+    is not split: VACUUM warns while that list is past the bound.
   - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
     split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
     `autovacuum_work_mem`).

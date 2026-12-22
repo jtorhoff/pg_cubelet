@@ -641,7 +641,11 @@ fn an_insert_with_every_list_sealed_is_told_to_retry() {
         .expect("an ERROR, not an SpiError");
     });
 
-    assert_sql_error(&error, "55P03", &["sealed for a split"]);
+    assert_sql_error(
+        &error,
+        "55P03",
+        &["list of index public.split_all_sealed_idx is sealed"],
+    );
     assert_sql_hint(&error, "retry the statement");
     assert_sql_hint(
         &error,
@@ -852,10 +856,12 @@ fn a_corrupt_chain_id_frees_no_page() {
         crate::engine::scan::cached_directory(open.index(), &meta)
             .chain_id(entry)
     };
-    let (own, unused) = (id_of(1), 1);
-    assert!(
-        own != unused && (0..9).all(|e| id_of(e) != own || e == 1)
-    );
+    let own = id_of(1);
+    let entries = index_meta(&case.index()).n_lists as usize;
+    // A split list's old id.
+    let unused = (1..split_state(oid).next_chain_id)
+        .find(|&id| (0..entries).all(|e| id_of(e) != id))
+        .expect("an id no entry names");
     let set = |id| {
         split_with(oid, |index, meta| {
             crate::engine::split::test_set_entry_chain_id(
@@ -1068,7 +1074,13 @@ fn an_index_of_one_list_is_left_with_a_warning() {
     assert_eq!((done.splits, done.unsplit.few_lists), (0, 1));
     let said = format!("{said:?}");
     assert!(said.contains("fewer than 2 non-empty"), "{said}");
-    assert!(said.contains("RESET (n_lists); REINDEX"), "{said}");
+    for part in [
+        "index public.split_one_list_idx has",
+        "ALTER INDEX public.split_one_list_idx RESET (n_lists); \
+         REINDEX INDEX public.split_one_list_idx",
+    ] {
+        assert!(said.contains(part), "lacks {part}: {said}");
+    }
     assert_eq!(split_rows(oid), vectors.len());
 }
 
@@ -1099,9 +1111,9 @@ fn an_index_with_one_list_in_use_is_left_with_a_warning() {
     assert!(said.contains("REINDEX INDEX"), "{said}");
     assert!(!said.contains("RESET (n_lists)"), "{said}");
 
-    // An empty entry of another id than the build gave it, one of no
-    // chain or one a split took: the pages of its own are unnamed,
-    // and must not be freed.
+    // An empty entry of another id than the build gave it (0, no
+    // chain's; 9, one taken since) may be a list whose head and id
+    // were damaged: VACUUM must not free its pages.
     let mut empty = 0;
     split_with(oid, |index, meta| {
         // Takes id 9.
@@ -1208,8 +1220,9 @@ fn a_failed_repair_after_no_split_is_left_to_the_next_vacuum() {
 }
 
 /// A record whose TID can name no row is a corrupt index to a split
-/// and a scan. Postgres would lock a buffer it does not have for the
-/// first block, so neither may hand it over.
+/// and a scan. A fetch that starts at `InvalidBlockNumber` has
+/// Postgres lock a buffer it does not have, so neither may hand it
+/// such a TID.
 #[pg_test]
 fn a_tid_that_names_no_row_is_a_corrupt_index() {
     install_am_opclasses();
@@ -1405,7 +1418,11 @@ fn a_scan_of_a_directory_older_than_the_reuse_is_cancelled() {
     let error = error_of(std::panic::AssertUnwindSafe(|| {
         rows();
     }));
-    assert_sql_error(&error, "40001", &["changed under this scan"]);
+    assert_sql_error(
+        &error,
+        "40001",
+        &["index public.split_standby_idx changed under this scan"],
+    );
     assert_sql_hint(&error, "hot_standby_feedback");
 }
 
@@ -1814,13 +1831,13 @@ fn the_report_names_the_error_and_counts_the_work() {
 
     let said = format!("{said:?}");
     for part in [
-        "the split of list 7 stopped",
+        "index public.split_report_idx: the split of list 7 stopped",
         "SQLSTATE 22012",
         "cubelet.doctor()",
         "until the next VACUUM repairs it",
         "SQLSTATE 22P02",
         "once it has grown a quarter",
-        "3 lists split",
+        "index public.split_report_idx: 3 lists split",
         "2 not grown",
         "marking list 9 to wait stopped",
         "SQLSTATE 22003",

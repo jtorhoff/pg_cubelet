@@ -84,7 +84,7 @@ impl<'scan> Heap<'scan> {
         }
         let lock = pg_sys::NoLock as pg_sys::LOCKMODE;
         let Some(open) = OpenIndex::open(self.index, lock) else {
-            // internal: the caller has the index open (`from_raw`).
+            // internal: the table's lock keeps it (`from_raw`).
             pgrx::error!("pg_cubelet: the scan's index is gone")
         };
 
