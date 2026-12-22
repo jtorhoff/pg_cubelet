@@ -28,9 +28,10 @@ pg_pinecone's history.
 - **A damaged column in the metapage is an error, not a crash.** Scans and inserts trusted the column numbers
   and the filter's type stored in the index; they must now match the index's own columns, else XX002 with a
   REINDEX hint.
-- **A filter column may be a domain** over one of the filter types. A build refused it, so an index whose column
-  `ALTER TABLE` made a domain could not be rebuilt, and it took a domain for the type of the same name: one
-  called `int4` over `bigint` had its values cut to 32 bits.
+- **The vector and the filter column may be domains**, over `vector(n)` or `halfvec(n)` and over a filter type.
+  A build refused both, so an index whose column `ALTER TABLE` made a domain could not be rebuilt; with one
+  over `halfvec`, its inserts and searches failed too (`malformed`). A domain was also taken for the filter
+  type of the same name: one called `int4` over `bigint` had its values cut to 32 bits.
 - **No false "corrupt chain" while inserts grow a list.** A scan, an insert or a VACUUM that walked a list
   while inserts added more pages than the index had to spare raised XX002 with a REINDEX hint. The walk now
   reads the index's size again before it raises; a cyclic chain still does.

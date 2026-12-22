@@ -178,12 +178,13 @@ pub(crate) struct Column {
     pub(crate) name: String,
     /// For messages: `format_type` of the column's type.
     pub(crate) type_name: String,
-    /// `atttypmod`: the dimension of a `vector(n)`, -1 for a bare
-    /// `vector`.
+    /// The dimension of a `vector(n)`, or of a domain over one, -1
+    /// for a bare `vector`.
     pub(crate) typmod: i32,
-    /// Whether the column has the indexed column's type (its oid,
-    /// not just a type called `vector`: a domain or composite of
-    /// that name would hand the read something else).
+    /// Whether the column has the indexed column's type, each a
+    /// domain's base type (by oid, not just a type called `vector`:
+    /// a domain or composite of that name may hand the read
+    /// something else).
     pub(crate) is_vector: bool,
 }
 
@@ -415,7 +416,11 @@ pub(crate) fn draw(
         Ok(spec) => spec,
         Err(error) => return report(error, rebuild),
     };
-    let indexed_type = crate::pg::column_type(heap_id, heap_attnum);
+    // Its base type, if a domain: the queries are read as one.
+    let indexed_type = crate::pg::base_type(crate::pg::column_type(
+        heap_id,
+        heap_attnum,
+    ));
     // An interruption says nothing about the table: it is raised
     // again as it was.
     let attempt = guard::rolled_back_caught_unless(
@@ -693,7 +698,7 @@ fn columns_of(
                         pg_catalog.format_type(a.atttypid,
                             NULL) AS type_name,
                         a.atttypmod AS typmod,
-                        a.atttypid = $2::OID AS is_vector
+                        a.atttypid AS type_oid
                     FROM pg_catalog.pg_attribute AS a
                     WHERE
                         a.attrelid = $1::OID
@@ -702,14 +707,21 @@ fn columns_of(
                     ORDER BY a.attnum
                 "#,
                 None,
-                &[relid.into(), indexed_type.into()],
+                &[relid.into()],
             )
             .expect("pg_cubelet: column catalog query failed")
-            .map(|row| Column {
-                name: crate::spi::col(&row, "name"),
-                type_name: crate::spi::col(&row, "type_name"),
-                typmod: crate::spi::col(&row, "typmod"),
-                is_vector: crate::spi::col(&row, "is_vector"),
+            .map(|row| {
+                let ty: pg_sys::Oid =
+                    crate::spi::col(&row, "type_oid");
+                let typmod = crate::spi::col(&row, "typmod");
+
+                Column {
+                    name: crate::spi::col(&row, "name"),
+                    type_name: crate::spi::col(&row, "type_name"),
+                    typmod: crate::pg::base_typmod(ty, typmod),
+                    is_vector: crate::pg::base_type(ty)
+                        == indexed_type,
+                }
             })
             .collect()
     })
@@ -774,7 +786,7 @@ fn read(
                  unreadable",
             )
             .value();
-        if returned != indexed_type {
+        if crate::pg::base_type(returned) != indexed_type {
             rejected = Some(
                 wrong_type(about(format!(
                     "column \"{column}\" of \"{table}\" changed \
@@ -791,8 +803,8 @@ fn read(
             ) else {
                 continue;
             };
-            // SAFETY: a non-NULL value of the indexed column's type
-            // (checked above), `half` says which.
+            // SAFETY: a non-NULL value of the indexed column's type,
+            // or a domain over it (checked above); `half` says which.
             let vector = match unsafe {
                 crate::vector::parse(datum, half)
             } {

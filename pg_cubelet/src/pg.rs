@@ -239,6 +239,21 @@ pub(crate) fn base_type(oid: pg_sys::Oid) -> pg_sys::Oid {
     unsafe { pg_sys::getBaseType(oid) }
 }
 
+/// The type modifier of a column of type `oid` declared with
+/// `typmod`: a domain's is the one it was made with.
+pub(crate) fn base_typmod(
+    oid: pg_sys::Oid,
+    typmod: i32,
+) -> i32 {
+    let mut base = typmod;
+    // SAFETY: syscache lookups into a local. A domain takes no
+    // modifier of its own, so `typmod` is -1 for one, as Postgres
+    // asserts.
+    unsafe { pg_sys::getBaseTypeAndTypmod(oid, &mut base) };
+
+    base
+}
+
 /// Column `attnum` of `relid`'s collation; Postgres raises if there
 /// is no such column.
 pub(crate) fn column_collation(

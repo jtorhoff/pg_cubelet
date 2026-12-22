@@ -104,16 +104,15 @@ pub(crate) fn create_index(
     let table = tbl.name().to_string();
     let table_ident = format_sql("%I.%I", &[&schema, &table]);
 
-    let column_type = catalog::column_type(relid, col)
-        .unwrap_or_else(|| {
-            missing_column("column", col, &display, &table_ident)
-        });
-    let Some(ty) = VectorType::named(&column_type) else {
+    let Some(attribute) = pg::attribute_by_name(relid, col) else {
+        missing_column("column", col, &display, &table_ident)
+    };
+    let Some(ty) = VectorType::of_column(attribute.type_oid) else {
         build_checks::not_a_vector(
             "cubelet.create_index",
             col,
             &display,
-            &column_type,
+            &pg::type_name(attribute.type_oid).unwrap_or_default(),
         )
         .hint("pass a vector(n) or halfvec(n) column")
         .raise()

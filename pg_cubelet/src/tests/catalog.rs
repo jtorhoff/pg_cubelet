@@ -34,12 +34,12 @@ fn catalog_lookups_skip_a_dropped_column() {
             ("embedding".to_string(), 4, "vector".to_string()),
         ]
     );
-    assert_eq!(crate::catalog::column_type(relid, "gone"), None);
+    assert!(crate::pg::attribute_by_name(relid, "gone").is_none());
     // The dropped column's row survives under this name.
     let dropped = "........pg.dropped.2........";
-    assert_eq!(crate::catalog::column_type(relid, dropped), None);
+    assert!(crate::pg::attribute_by_name(relid, dropped).is_none());
     assert_eq!(crate::catalog::column_storage(relid, dropped), None);
-    assert_eq!(crate::catalog::column_type(relid, "ctid"), None);
+    assert!(crate::pg::attribute_by_name(relid, "ctid").is_none());
     assert_eq!(
         crate::catalog::vector_dimension(relid, "embedding"),
         3

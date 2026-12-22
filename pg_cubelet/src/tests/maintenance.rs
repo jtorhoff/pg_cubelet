@@ -336,56 +336,226 @@ fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
     }
 }
 
-/// A column whose type is not `vector` itself (a domain over it
-/// passes the opclass) is 42804 with a hint naming the fix.
+/// A first column of no vector type (a filter type's operator class
+/// is a default one) is 42804 with a hint naming the fix, not the
+/// column order. So is no declared dimension, 42P16, and the hint
+/// names the domain's base type.
 #[pg_test]
-fn ambuild_refuses_a_domain_over_vector_with_a_hint() {
+fn ambuild_refuses_a_column_it_cannot_index_with_a_hint() {
     install_am_opclasses();
-    run_sql("CREATE DOMAIN ambuild_vec AS VECTOR(4)");
+    run_sql("CREATE DOMAIN ambuild_bare AS HALFVEC");
     run_sql(
         r#"
-            CREATE TABLE ambuild_domain (
-                id BIGINT,
-                embedding AMBUILD_VEC,
+            CREATE TABLE ambuild_refused (
+                bare AMBUILD_BARE,
                 tenant INTEGER
             )
         "#,
     );
 
-    // With a filter column too: the domain is already first, so
-    // the hint is not the column-order one.
-    for (key, sql) in [
+    for (sql, sqlstate, message, hint) in [
         (
-            "",
-            "CREATE INDEX ON ambuild_domain USING cubelet (embedding \
-             vector_l2_ops)",
+            "CREATE INDEX ON ambuild_refused USING cubelet (tenant)",
+            "42804",
+            "has type int4, not vector",
+            "vector(n)",
         ),
         (
-            ", tenant",
-            "CREATE INDEX ON ambuild_domain USING cubelet (embedding \
-             vector_l2_ops, tenant)",
+            "CREATE INDEX ON ambuild_refused USING cubelet (bare \
+             halfvec_l2_ops)",
+            "42P16",
+            "undeclared vector dimension",
+            "halfvec(n)",
         ),
     ] {
         let error = sql_error(sql);
         assert_sql_error(
             &error,
-            "42804",
-            &["has type ambuild_vec, not vector"],
+            sqlstate,
+            &["pg_cubelet: ", message],
         );
-        assert!(
-            error.message.starts_with("pg_cubelet: "),
-            "{error:?}"
-        );
-        assert_sql_hint(&error, "vector(n)");
+        assert_sql_hint(&error, hint);
         assert!(
             !error
                 .hint
                 .as_deref()
                 .unwrap_or_default()
                 .contains("FIRST column"),
-            "{key:?}: {error:?}"
+            "{error:?}"
         );
     }
+}
+
+/// A vector column changed to a domain over its type keeps the index
+/// as it is, with no rebuild. It takes inserts and finds them, and is
+/// built again, by REINDEX and by `create_index`, over a domain over
+/// a domain too.
+#[pg_test]
+fn a_vector_column_made_a_domain_keeps_its_index() {
+    install_am_opclasses();
+    run_sql("CREATE SCHEMA vec_domains");
+    // Named as the other type is, to be told apart by what it holds.
+    run_sql("CREATE DOMAIN vec_domains.halfvec AS VECTOR(8)");
+    run_sql("CREATE DOMAIN vec_domains.inner_half AS HALFVEC(8)");
+    run_sql(
+        "CREATE DOMAIN vec_domains.vector AS vec_domains.inner_half",
+    );
+    let vectors = gaussian_mixture(229, 600, 8, 10, 2.0);
+    for (table, ty, domain, opclass) in [
+        ("vec_dom", "VECTOR", "halfvec", "vector_l2_ops"),
+        ("vec_dom_half", "HALFVEC", "vector", "halfvec_l2_ops"),
+    ] {
+        let index = format!("{table}_idx");
+        // `ty` is one of the literals above.
+        run_sql(&format_sql(
+            r#"
+                CREATE TABLE %I (
+                    id BIGINT PRIMARY KEY,
+                    embedding %s(8)
+                )
+            "#,
+            &[&table, &ty],
+        ));
+        insert_more_vectors(table, &vectors, 1, vectors.len());
+        run_sql(&format_sql(
+            r#"
+                CREATE INDEX %I ON %I
+                USING cubelet (embedding %I)
+                WITH (small_n_threshold = 100)
+            "#,
+            &[&index, &table, &opclass],
+        ));
+        let file = || {
+            Spi::get_one_with_args::<pg_sys::Oid>(
+                "SELECT pg_relation_filenode($1::REGCLASS)",
+                &[index.as_str().into()],
+            )
+            .expect("filenode")
+        };
+        let built = file();
+
+        run_sql(&format_sql(
+            "ALTER TABLE %I ALTER COLUMN embedding TYPE \
+             vec_domains.%I",
+            &[&table, &domain],
+        ));
+
+        assert_eq!(file(), built, "{table}: not rebuilt");
+        insert_more_vectors(table, &vectors, 0, 1);
+        let finds = |index: &str, when: &str| {
+            let query = format_sql(
+                r#"
+                    SELECT id
+                    FROM %I
+                    ORDER BY embedding <-> %L::%s
+                    LIMIT 1
+                "#,
+                &[&table, &vector_literal(&vectors[0]), &ty],
+            );
+            run_sql("SET enable_seqscan = off");
+            let plan = explain_lines(&query);
+            let found = Spi::get_one::<i64>(&query);
+            run_sql("SET enable_seqscan = on");
+            let scan = format!("Index Scan using {index}");
+            assert!(
+                plan.iter().any(|l| l.contains(&scan)),
+                "{when}: {plan:?}"
+            );
+            assert_eq!(found, Ok(Some(1)), "{table}, {when}");
+        };
+        finds(&index, "after ALTER TABLE");
+
+        run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
+        assert_ne!(file(), built, "{table}: rebuilt");
+        assert!(!index_meta(&index).is_flat, "{table}");
+        assert_eq!(index_meta(&index).dim, 8, "{table}");
+        finds(&index, "after REINDEX");
+
+        run_sql(&format_sql("DROP INDEX %I", &[&index]));
+        let made = format!("{table}_made");
+        run_sql(&format_sql(
+            r#"
+                SELECT cubelet.create_index(
+                    %L,
+                    'embedding',
+                    metric => 'l2',
+                    index_name => %L
+                )
+            "#,
+            &[&table, &made],
+        ));
+        finds(&made, "after create_index");
+    }
+}
+
+/// An index on a domain column is calibrated on queries of the
+/// domain's base type or of the domain itself, found by its type and
+/// dimension or named; a domain of another dimension is refused.
+#[pg_test]
+fn a_domain_column_is_calibrated_on_queries_of_its_type() {
+    install_am_opclasses();
+    run_sql("CREATE DOMAIN calq_half AS HALFVEC(8)");
+    run_sql("CREATE DOMAIN calq_other AS HALFVEC(4)");
+    run_sql(
+        r#"
+            CREATE TABLE calq_domain (
+                id BIGINT PRIMARY KEY,
+                embedding CALQ_HALF
+            )
+        "#,
+    );
+    let vectors = gaussian_mixture(233, 2_000, 8, 10, 2.0);
+    insert_more_vectors("calq_domain", &vectors, 0, vectors.len());
+    run_sql(
+        r#"
+            CREATE TABLE calq_domain_q AS
+            SELECT
+                embedding::HALFVEC(8) AS plain,
+                embedding AS made
+            FROM calq_domain
+            WHERE
+                id <= 200
+        "#,
+    );
+    run_sql(
+        r#"
+            CREATE VIEW calq_domain_only AS
+            SELECT made
+            FROM calq_domain_q
+        "#,
+    );
+    run_sql("CREATE TABLE calq_domain_other (made CALQ_OTHER)");
+
+    let build = |queries: &str| {
+        format_sql(
+            r#"
+                CREATE INDEX calq_domain_idx ON calq_domain
+                USING cubelet (embedding halfvec_l2_ops)
+                WITH (
+                    small_n_threshold = 100,
+                    calibration_queries = %L
+                )
+            "#,
+            &[&queries],
+        )
+    };
+    for queries in [
+        "public.calq_domain_q(plain)",
+        "public.calq_domain_q(made)",
+        "public.calq_domain_only",
+    ] {
+        run_sql(&build(queries));
+
+        let meta = index_meta("calq_domain_idx");
+        assert_eq!(
+            meta.calib_queries,
+            crate::engine::metapage::QueriesSource::Table,
+            "{queries}"
+        );
+        run_sql("DROP INDEX calq_domain_idx");
+    }
+    let error = sql_error(&build("public.calq_domain_other(made)"));
+    assert_sql_error(&error, "42804", &["halfvec(4)", "halfvec(8)"]);
 }
 
 #[pg_test]
